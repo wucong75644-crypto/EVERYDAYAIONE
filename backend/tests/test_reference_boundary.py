@@ -77,7 +77,8 @@ async def test_real_saved_draft_to_next_turn_router_uses_only_wire_selectors(mon
                 'size': {'aspect_ratio': '1:1', 'resolution': '1K'}, 'platform': None,
                 'media': {'tool': 'generate_image', 'wait_for': [], 'wait_all': False,
                           'approved': [], 'confirmation_only': False},
-                'deliveries': [], 'materials': None, 'image_action': None}}
+                'deliveries': [], 'materials': None, 'image_action': None,
+                'image_completion_scope': {'after_images':'unknown','evidence':[]}}}
         Draft202012Validator(kwargs['tools'][0]['function']['parameters']).validate(answer)
         seen.append(answer)
         return {'choices': [{'message': {'tool_calls': [{'function': {

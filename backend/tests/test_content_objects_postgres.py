@@ -881,6 +881,7 @@ async def test_chat_executes_from_registration_to_page_receipt(content_db, monke
             model_arguments['edit_instruction'] = body
         if scenario.endswith('-explicit'):
             model_arguments.update(source_message_id=materials[0]['reference']['message_id'], source_content_index=0)
+    natural_receipt = '已经按你说的开始做了，会保留纸面纹理、装订孔和商标。做好后图片会显示在这里。'
     seen = 0
     if not followup:
         row = selection = None
@@ -967,7 +968,7 @@ async def test_chat_executes_from_registration_to_page_receipt(content_db, monke
                 yield tool_chunk('generate_image', arguments=json.dumps(model_arguments, ensure_ascii=False))
             else:
                 assert receipts and seen == (3 if repairs_arguments else 2), kwargs['messages'][-4:]
-                yield StreamChunk(content='图片任务已受理。')
+                yield StreamChunk(content=natural_receipt if request_followup else '图片任务已受理。')
         elif seen == 1:
             args = {'document':copy.deepcopy(doc),'continue_execution':True}
             yield StreamChunk(tool_calls=[ToolCallDelta(index=0,id='save',name=co.SAVE,
@@ -1005,8 +1006,11 @@ async def test_chat_executes_from_registration_to_page_receipt(content_db, monke
         else:
             restored = {}
         sink, blocks, _ = await run_content_loop(r, p, h, q, model, blocks=copy.deepcopy(restored.get('content_blocks', [])))
-        expected_rounds = 1 if request_followup else 4 if history_import else 1 if followup else 2 if inline and not repairs_arguments else 3
+        expected_rounds = 2 if request_followup else 4 if history_import else 1 if followup else 2 if inline and not repairs_arguments else 3
         assert seen == expected_rounds and len(receipts) == 1, blocks
+        if request_followup:
+            assert sink.text == natural_receipt
+            assert not any(block.get('image_receipt_status') for block in blocks)
         if inline:
             from services.task_execution.inline_image_action import read_record
             from services.task_execution.pending_batch import pending_calls
