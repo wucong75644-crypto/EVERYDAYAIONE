@@ -40,7 +40,16 @@ class RepositoryOriginalSource:
         from services.skills.resolver import SkillCandidate
         self.values={};self.candidates=[];self.assets={}
         root=Path(__file__).resolve().parents[2]/'examples/skills/catalog/platform'
+        # This fixture replays the original two published packages, not every
+        # newer revision registered for the same Skill. v4 has its own exact-body
+        # activation/save/handoff coverage in test_reference_prompt_release.py.
+        original_revisions = {
+            'reference-image-prompts': 'vf540a7eb0eff4862b924d9af0f7032bd',
+            'ecommerce-image-prompts': 'v5d3a01973e41404981324860769e3750',
+        }
         for (package,key,revision,checksum),_profile in PROFILES.items():
+            if original_revisions.get(key) != revision:
+                continue
             path=root/key/'v3/SKILL.md';raw=path.read_bytes()
             lines=raw.decode().splitlines(keepends=True);end=next(i for i in range(1,len(lines)) if lines[i].strip()=='---')
             body=''.join(lines[end+1:]);assert hashlib.sha256(body.encode()).hexdigest()==checksum
