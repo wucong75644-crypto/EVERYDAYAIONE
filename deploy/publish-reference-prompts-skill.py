@@ -1,7 +1,7 @@
 """Publish the approved reference-prompt revision to its existing organization grant.
 
 Only release.sh invokes apply while owning the production release lock. Uses the
-application role, existing catalog API, immutable storage and scoped assignment.
+application role, existing authoring approval API, immutable storage and scoped assignment.
 """
 import argparse
 from contextlib import contextmanager
@@ -55,6 +55,8 @@ def install(raw, root, alias, relative):
 
 def publish(connection, settings, raw, token, *, app=APP, backup_root=Path('/root'), alias=None):
     from core.db_scope import DatabaseAccessKind, DatabaseScope, SET_DATABASE_SCOPE_SQL
+    from services.skills.authoring import SkillAuthoring
+    from services.skills.authoring_contracts import DraftContent, SaveDraft, TransitionDraft
     from services.skills.catalog import SkillCatalog
     from services.skills.contracts import PackageCreate, PublishRevision
     from services.skills.repository import SkillRepository
@@ -89,7 +91,6 @@ def publish(connection, settings, raw, token, *, app=APP, backup_root=Path('/roo
             yield connection
 
     repository = SkillRepository(PinnedPool(), scope, owner_scope='platform')
-    catalog = SkillCatalog(repository, settings)
     package = repository.get_owned_package(PACKAGE_ID)
     if package.skill_key != KEY:
         raise ValueError('SKILL_RELEASE_TARGET_MISMATCH')
@@ -102,8 +103,7 @@ def publish(connection, settings, raw, token, *, app=APP, backup_root=Path('/roo
         (PACKAGE_ID, ORG_ID)).fetchone()
     if previous is None or previous['status'] != 'published':
         raise ValueError('SKILL_EXISTING_ASSIGNMENT_REQUIRED')
-    expected = ((BASE_REVISION, BASE_BODY_HASH), (REVISION, publication.body_sha256))
-    if (previous['revision'], previous['body_sha256']) not in expected:
+    if previous['body_sha256'] not in (BASE_BODY_HASH, publication.body_sha256):
         raise ValueError('SKILL_RELEASE_BASE_CHANGED')
     members = connection.execute('''SELECT m.user_id FROM org_members m JOIN users u ON u.id=m.user_id
         JOIN organizations o ON o.id=m.org_id WHERE m.org_id=%s AND m.status='active'
@@ -117,19 +117,67 @@ def publish(connection, settings, raw, token, *, app=APP, backup_root=Path('/roo
         before.write_text(json.dumps(dict(previous), default=str) + '\n')
         before.chmod(0o600)
     storage = SkillStorage(settings.skill_storage_root, workspace_root=settings.file_workspace_root)
-    install(raw, storage.root, alias or Path(settings.file_workspace_root) / '.platform-skills', validated.nas_path)
-    storage.validate(package, publication)
-    existing = connection.execute('SELECT * FROM skill_revisions WHERE package_id=%s AND revision=%s',
-                                  (PACKAGE_ID, REVISION)).fetchone()
-    if existing:
-        if (existing['content_sha256'] != CONTENT_HASH or existing['body_sha256'] != publication.body_sha256
-                or existing['status'] != 'published'):
-            raise ValueError('SKILL_IMMUTABLE_REVISION_CONFLICT')
-        revision_id = existing['id']
+    operator_alias = alias or Path(settings.file_workspace_root) / '.platform-skills'
+
+    class ManagementStorage:
+        # Only filesystem placement differs; authoring still validates and approves
+        # the exact immutable bytes through the normal service and database guards.
+        def __getattr__(self, name):
+            return getattr(storage, name)
+
+        def publish(self, package, publication, content, *, assets=None, sources=None):
+            if assets or sources:
+                raise ValueError('SKILL_RELEASE_SOURCE_INVALID')
+            checked = storage.validate_bytes(package, publication, content)
+            install(content, storage.root, operator_alias, checked.nas_path)
+            return storage.validate(package, publication)
+
+    class ReleaseAuthoring(SkillAuthoring):
+        def _storage(self):
+            return ManagementStorage()
+
+    connection.execute(SET_DATABASE_SCOPE_SQL, scope.settings)
+    operators = connection.execute("SELECT id FROM users WHERE status='active' AND role='super_admin' ORDER BY id").fetchall()
+    if len(operators) != 1:
+        raise ValueError('SKILL_RELEASE_OPERATOR_AMBIGUOUS')
+    operator_scope = DatabaseScope(str(operators[0]['id']), None, DatabaseAccessKind.RUNTIME_ADMIN, request_id)
+    authoring = ReleaseAuthoring(SkillRepository(PinnedPool(), operator_scope, owner_scope='platform'), settings)
+    detail = authoring.detail(PACKAGE_ID)
+    draft = detail['draft']
+    metadata = validated.catalog_metadata.model_dump(mode='json')
+    metadata.update(task_stage={'version': 1, 'output_profile': 'reference-prompts-v1', 'restriction_scope': 'phase'},
+        coordination={'version': 1, 'kind': 'workflow', 'claims': [
+            {'scope': 'image.prompting', 'method': 'image.prompt', 'actions': ['plan']}]})
+    content = DraftContent(description=validated.summary, body=validated.body, catalog_metadata=metadata)
+    if previous['body_sha256'] == publication.body_sha256:
+        if (not draft or draft['status'] != 'published' or draft['revision'] != previous['revision']
+                or DraftContent.model_validate(draft['content']) != content):
+            raise ValueError('SKILL_RELEASE_BASE_CHANGED')
     else:
-        connection.execute(SET_DATABASE_SCOPE_SQL, scope.settings)
-        connection.execute("SELECT set_config('app.skill_action', 'platform_publish', true)")
-        revision_id = catalog.publish_revision(PACKAGE_ID, publication).id
+        if previous['revision'] != BASE_REVISION:
+            raise ValueError('SKILL_RELEASE_BASE_CHANGED')
+        if draft and (hashlib.sha256(draft['content']['body'].encode()).hexdigest() != BASE_BODY_HASH
+                      or draft['status'] not in ('draft', 'published')):
+            raise ValueError('SKILL_RELEASE_DRAFT_CHANGED')
+        (backup / 'draft-before.json').write_text(json.dumps(draft, default=str) + '\n')
+        (backup / 'draft-before.json').chmod(0o600)
+        if not draft or draft['status'] == 'published':
+            detail = authoring.transition(PACKAGE_ID, TransitionDraft(action='start_draft',
+                expected_version=draft['version'] if draft else 0))
+        detail = authoring.save(PACKAGE_ID, SaveDraft(expected_version=detail['draft']['version'], content=content))
+        for action in ('submit', 'approve', 'publish'):
+            detail = authoring.transition(PACKAGE_ID, TransitionDraft(action=action,
+                expected_version=detail['draft']['version']))
+    actual_revision = detail['draft']['revision']
+    connection.execute(SET_DATABASE_SCOPE_SQL, operator_scope.settings)
+    existing = connection.execute('SELECT * FROM skill_revisions WHERE package_id=%s AND revision=%s',
+                                  (PACKAGE_ID, actual_revision)).fetchone()
+    if (not existing or existing['status'] != 'published' or existing.get('reviewed') is not True
+            or existing['body_sha256'] != publication.body_sha256):
+        raise ValueError('SKILL_PRODUCTION_HASH_MISMATCH')
+    revision_id = existing['id']
+    publication = PublishRevision(revision=actual_revision, content_sha256=existing['content_sha256'],
+                                  body_sha256=existing['body_sha256'])
     org_repository = SkillRepository(PinnedPool(), org_scope)
     SkillCatalog(org_repository, settings).set_assignment(
         PACKAGE_ID, revision_id, enabled=True, priority=previous['priority'])
@@ -140,15 +188,15 @@ def publish(connection, settings, raw, token, *, app=APP, backup_root=Path('/roo
         context = SkillResolutionContext(actor_user_id=actor, org_id=ORG_ID, conversation_scope='user',
             agent_domain='general', execution_mode='interactive', enabled_feature_flags=flags)
         matches = [c for c in SkillResolver().select(context, reader.catalog_candidates()) if c.skill_key == KEY]
-        if len(matches) != 1 or matches[0].package_id != PACKAGE_ID or matches[0].revision != REVISION:
+        if len(matches) != 1 or matches[0].package_id != PACKAGE_ID or matches[0].revision != actual_revision:
             raise ValueError('SKILL_PRODUCTION_DISCOVERY_FAILED')
-        if reader.assigned_revision(PACKAGE_ID, REVISION).body_sha256 != publication.body_sha256:
+        if reader.assigned_revision(PACKAGE_ID, actual_revision).body_sha256 != publication.body_sha256:
             raise ValueError('SKILL_PRODUCTION_HASH_MISMATCH')
         reader.assigned_revision(PACKAGE_ID, BASE_REVISION, restoring=True)
     storage.validate(package, publication)
-    result = {'skill_key': KEY, 'revision': REVISION, 'enabled': True,
+    result = {'skill_key': KEY, 'source_revision': REVISION, 'revision': actual_revision, 'enabled': True,
               'scope': 'existing_organization_only', 'verified_contexts': len(members),
-              'content_sha256': CONTENT_HASH, 'body_sha256': publication.body_sha256,
+              'source_sha256': CONTENT_HASH, 'content_sha256': publication.content_sha256, 'body_sha256': publication.body_sha256,
               'old_revision_retained': True}
     (backup / 'result.json').write_text(json.dumps(result) + '\n')
     return result

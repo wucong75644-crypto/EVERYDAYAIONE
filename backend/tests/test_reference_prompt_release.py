@@ -35,6 +35,9 @@ def target(environment, tmp_path, monkeypatch):
     validated = SkillStorage(config.skill_storage_root, workspace_root=config.file_workspace_root).publish(package, publication, old)
     other_org = uuid4()
     with env.pool.connection(privileged=True) as c:
+        review_migration=(ROOT/'backend/migrations/264_scheduled_skill_snapshots.sql').read_text()
+        c.execute('ALTER TABLE skill_revisions ADD COLUMN reviewed BOOLEAN NOT NULL DEFAULT FALSE')
+        c.execute(review_migration[review_migration.index('CREATE FUNCTION public.attest_skill_revision_review()'):review_migration.index('ALTER TABLE public.scheduled_tasks\n')])
         c.execute('INSERT INTO organizations(id) VALUES (%s)', (other_org,))
         c.execute('INSERT INTO skill_packages(id,skill_key,source,scope_kind) VALUES (%s,%s,%s,%s)',
                   (release.PACKAGE_ID, release.KEY, 'platform', 'platform'))
@@ -45,6 +48,9 @@ def target(environment, tmp_path, monkeypatch):
         c.execute('''INSERT INTO skill_assignments(org_id,package_id,revision_id,enabled,priority)
             VALUES (%s,%s,%s,true,9),(%s,%s,%s,false,2)''',
             (env.org, release.PACKAGE_ID, old_id, other_org, release.PACKAGE_ID, old_id))
+    from services.skills.authoring_contracts import TransitionDraft
+    admin = env.service(user=env.super_admin, owner_scope='platform')
+    admin.transition(release.PACKAGE_ID, TransitionDraft(action='start_draft', expected_version=0))
     app = tmp_path/'app';app.mkdir()
     lock = Path(str(app)+'.release-lock');lock.mkdir();(lock/'owner').write_text('local-test')
     backup = tmp_path/'backup';backup.mkdir()
@@ -65,25 +71,63 @@ def target(environment, tmp_path, monkeypatch):
 
 def test_publish_readback_idempotency_and_old_version_restore_keep_existing_scope(target):
     env,config,app,backup,other_org,apply,facts=target
-    assert apply()['enabled'] is True
-    assert apply()['revision']=='v4'
+    first=apply()
+    assert first['enabled'] is True and first['source_revision']=='v4'
+    actual=first['revision']
+    assert actual != 'v4' and apply()['revision']==actual
+    with env.pool.connection(privileged=True) as c:
+        assert c.execute('SELECT reviewed FROM skill_revisions WHERE package_id=%s AND revision=%s',
+            (release.PACKAGE_ID,actual)).fetchone()[0] is True
+    detail=env.service(user=env.super_admin, owner_scope='platform').detail(release.PACKAGE_ID)
+    assert detail['draft']['status']=='published' and detail['draft']['approved_by']==env.super_admin
+    assert detail['draft']['content']['body']==RAW.split(b'---\n',2)[2].decode()
     versions,grants=facts()
-    assert versions==[(release.REVISION,'published'),(release.BASE_REVISION,'published')]
-    assert set(grants)=={(env.org,'v4',True,9),(other_org,release.BASE_REVISION,False,2)}
+    assert set(versions)=={(actual,'published'),(release.BASE_REVISION,'published')}
+    assert set(grants)=={(env.org,actual,True,9),(other_org,release.BASE_REVISION,False,2)}
     before=json.loads((backup/'everydayai-reference-prompts-local-test/before.json').read_text())
     assert before['revision']==release.BASE_REVISION
     scope=DatabaseScope(str(env.actor),str(env.org),DatabaseAccessKind.PROJECTION)
     reader=SkillRepository(env.pool,scope)
     assert reader.assigned_revision(release.PACKAGE_ID, release.BASE_REVISION,restoring=True).body_sha256==release.BASE_BODY_HASH
+    candidate=next(c for c in reader.catalog_candidates() if c.skill_key==release.KEY)
+    from services.skills.workflow_contracts import contract_for
+    assert candidate.catalog_metadata.task_stage.restriction_scope=='phase'
+    assert contract_for(candidate,first['body_sha256']).claims[0].method=='image.prompt'
+
+
+def test_unrelated_draft_is_not_overwritten(target):
+    env,config,app,backup,other_org,apply,facts=target
+    from services.skills.authoring_contracts import DraftContent,SaveDraft
+    admin=env.service(user=env.super_admin,owner_scope='platform')
+    draft=admin.detail(release.PACKAGE_ID)['draft']
+    changed=DraftContent.model_validate(draft['content']).model_copy(update={'body':'Unrelated editing work.'})
+    admin.save(release.PACKAGE_ID,SaveDraft(expected_version=draft['version'],content=changed))
+    before=facts()
+    with pytest.raises(ValueError,match='SKILL_RELEASE_DRAFT_CHANGED'):apply()
+    assert facts()==before
+    assert admin.detail(release.PACKAGE_ID)['draft']['content']['body']==changed.body
+
+
+def test_install_never_overwrites_existing_bytes(tmp_path):
+    relative='platform/reference-image-prompts/v4/SKILL.md'
+    release.install(RAW,tmp_path,tmp_path,relative)
+    release.install(RAW,tmp_path,tmp_path,relative)
+    with pytest.raises(ValueError,match='SKILL_IMMUTABLE_REVISION_CONFLICT'):
+        release.install(b'changed',tmp_path,tmp_path,relative)
 
 
 def test_changed_base_stops_without_publishing_or_switching(target):
     env,config,app,backup,other_org,apply,facts=target
+    from services.skills.authoring_contracts import DraftContent,SaveDraft
+    from tests.test_skill_authoring_postgres import publish
+    admin=env.service(user=env.super_admin,owner_scope='platform')
+    draft=admin.detail(release.PACKAGE_ID)['draft']
+    admin.save(release.PACKAGE_ID,SaveDraft(expected_version=draft['version'],
+        content=DraftContent.model_validate(draft['content']).model_copy(update={'body':'Another released body.'})))
+    detail=publish(admin,release.PACKAGE_ID)
     with env.pool.connection(privileged=True) as c:
-        changed = c.execute('''INSERT INTO skill_revisions(package_id,revision,nas_path,content_sha256,body_sha256,summary,catalog_metadata)
-            SELECT package_id,'another-published-revision','platform/reference-image-prompts/another-published-revision/SKILL.md',
-            content_sha256,body_sha256,summary,catalog_metadata FROM skill_revisions WHERE package_id=%s RETURNING id''',
-            (release.PACKAGE_ID,)).fetchone()[0]
+        changed=c.execute('SELECT id FROM skill_revisions WHERE package_id=%s AND revision=%s',
+            (release.PACKAGE_ID,detail['draft']['revision'])).fetchone()[0]
         c.execute('UPDATE skill_assignments SET revision_id=%s WHERE package_id=%s AND org_id=%s',
                   (changed,release.PACKAGE_ID,env.org))
     before=facts()
@@ -99,18 +143,16 @@ def test_discovery_failure_rolls_back_database_and_keeps_immutable_bytes(target,
     monkeypatch.setattr(SkillResolver,'select',lambda *a,**kw:[])
     with pytest.raises(ValueError,match='SKILL_PRODUCTION_DISCOVERY_FAILED'):apply()
     assert facts()==before
-    assert (Path(config.skill_storage_root)/'platform/reference-image-prompts/v4/SKILL.md').read_bytes()==RAW
+    files=list((Path(config.skill_storage_root)/'platform/reference-image-prompts').glob('*/SKILL.md'))
+    assert any(p.read_bytes().split(b'---\n',2)[2]==RAW.split(b'---\n',2)[2] for p in files)
 
 
-@pytest.mark.parametrize('failure',['wrong-owner','candidate-present','source-changed','immutable-conflict'])
+@pytest.mark.parametrize('failure',['wrong-owner','candidate-present','source-changed'])
 def test_rejects_unowned_release_or_changed_source_without_switching(target,failure):
     env,config,app,backup,other_org,apply,facts=target
     before=facts()
     if failure=='wrong-owner':Path(str(app)+'.release-lock/owner').write_text('another-task')
     elif failure=='candidate-present':(app/'.release-provenance').write_text('existing candidate')
-    elif failure=='immutable-conflict':
-        p=Path(config.skill_storage_root)/'platform/reference-image-prompts/v4/SKILL.md'
-        p.parent.mkdir(parents=True);p.write_text('different immutable content')
     if failure=='source-changed':
         with env.pool.connection() as c,c.transaction():
             with pytest.raises(ValueError,match='SKILL_SOURCE_HASH_MISMATCH'):
