@@ -61,7 +61,9 @@ async def test_verified_writing_phase_streams_before_finish_and_registers_exact_
     text = reference_markdown()
     async def stream(**kwargs):
         save = next(t for t in kwargs['tools'] if t['function']['name'] == co.SAVE)
-        assert 'confirmation' in save['function']['parameters']['properties']
+        assert set(save['function']['parameters']['properties']) == {'document', 'delivery_complete'}
+        assert 'confirmation' not in save['function']['description']
+        assert 'continue_execution' not in save['function']['description']
         assert any(m.get('content') == content_tools.REFERENCE_TEXT_INSTRUCTION for m in kwargs['messages'])
         yield StreamChunk(content=text[:30])
         assert sink.text == text[:30]  # Already visible, before completion/registration.

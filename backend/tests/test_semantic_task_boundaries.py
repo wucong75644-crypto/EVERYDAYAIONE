@@ -200,13 +200,13 @@ async def test_semantic_authoring_publishes_commentary_and_exact_document_withou
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('variant',['nullable','ready_selection','known_pending','unrelated_pending'])
+@pytest.mark.parametrize('variant',['nullable','ready_selection','known_pending','unrelated_pending','invalid_approval'])
 async def test_workflow_wire_normalization_keeps_backend_owned_identity(monkeypatch,variant):
     import json
     from services.agent.image.ecommerce_planner.workflow import classify_workflow
     from services.intent_router import IntentRouter
     media=None if variant=='nullable' else {'tool':('generate_video' if variant=='known_pending' else 'generate_image' if variant=='unrelated_pending' else None),
-        'approved':[2], 'confirmation_only':True}
+        'approved':[] if variant=='ready_selection' else [2], 'confirmation_only':variant!='ready_selection'}
     frame={'size':None,'platform':'JD','media':media,'deliveries':[]}
     result={'kind':'ordinary_image','mode':'new','reuse_through_stage':0,'intent':'write',
         'image_count':3,'request_context':frame}
@@ -218,6 +218,12 @@ async def test_workflow_wire_normalization_keeps_backend_owned_identity(monkeypa
     context={'saved_groups':[{'artifact_id':'saved-original','revision':7,'confirmation_tool':'generate_video',
         'items':[{'item_index':2,'awaiting_confirmation':True}]}]} if variant in {'known_pending','unrelated_pending'} else None
     value=await classify_workflow([{'type':'text','text':'第二条可以了'}],None,context=context)
+    if variant == 'invalid_approval':
+        assert value['kind'] == 'unavailable'
+        assert value['rejection']['code'] == 'IMAGE_WORKFLOW_ARGUMENTS_INVALID'
+        assert any(issue['path'].startswith('$.request_context.media') for issue in value['rejection']['issues'])
+        assert value['rejection']['recovery']['action'] == 'repair_arguments'
+        return
     assert value['request_context']['size']=={} and value['request_context']['platform']=='京东'
     directive=value['request_context']['media']
     if variant=='known_pending':
