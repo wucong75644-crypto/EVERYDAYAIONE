@@ -9,6 +9,7 @@ import copy
 import hashlib
 import re
 import json
+from services.tools.argument_validation import decode_tool_arguments
 from dataclasses import replace
 from uuid import UUID
 
@@ -228,8 +229,8 @@ def context_message(runtime,*,state=None):
         for artifact in facts['previous_task'].get('artifacts',[]):artifact.pop('inline_text',None)
     from .content_objects import TAG, catalog, with_item_sources
     facts['content_objects'] = catalog(state, for_model=True)
-    from .request_resolution import model_context
-    request_context = model_context(runtime)
+    from .request_resolution import native_context
+    request_context = native_context(runtime)
     if request_context is not None:
         facts['current_request'] = request_context
     if source is not None and state is None and (request_context or {}).get('catalog_version') != 2:
@@ -250,7 +251,8 @@ def context_message(runtime,*,state=None):
     artifacts = facts['previous_task']['artifacts'] if 'previous_task' in facts else facts.get('artifacts', ())
     if isinstance(artifacts, list):
         artifacts[:] = [artifact for artifact in artifacts if TAG not in artifact.get('validations', ())]
-    return {'role':'system','content':PREFIX+INSTRUCTIONS+'\n'+json.dumps(facts,ensure_ascii=False)}
+    return {'role':'system','content':PREFIX+INSTRUCTIONS+'\n'+json.dumps(facts,ensure_ascii=False),
+            '_host_context_kind': 'task_execution'}
 
 
 def schemas(runtime,controller=None):
@@ -258,7 +260,10 @@ def schemas(runtime,controller=None):
     result=[PLAN_SCHEMA, save_schema(runtime)]
     from .request_resolution import context, RESPONSE_SCHEMA, selection_schema
     if context(runtime) is not None:
-        result.append(copy.deepcopy(RESPONSE_SCHEMA))
+        response = copy.deepcopy(RESPONSE_SCHEMA)
+        from .text_delivery import GUIDANCE
+        response['function']['description'] += GUIDANCE
+        result.append(response)
         result.append(selection_schema(runtime))
     if runtime.task_execution_state is None and followup_source(runtime):result.append(RESUME_SCHEMA)
     if controller is not None:
@@ -279,8 +284,8 @@ def plan_guard_calls(calls):
     normalized=[]
     for call in calls:
         try:
-            WorkingPlanUpdate.model_validate(json.loads(call.get('arguments','')))
-        except (ValueError,TypeError):
+            WorkingPlanUpdate.model_validate(decode_tool_arguments(call.get('arguments','')))
+        except (ValueError,TypeError,RecursionError):
             normalized.append({**call,'arguments':'{"invalid_working_plan":true}'})
         else:normalized.append(call)
     return normalized
@@ -297,7 +302,7 @@ def stage_plan_calls(runtime,prepared,blocks,calls,assistant):
     prepared.messages.append(copy.deepcopy(assistant))
     for call in plans:
         try:
-            update = WorkingPlanUpdate.model_validate_json(call.get('arguments', ''))
+            update = WorkingPlanUpdate.model_validate(decode_tool_arguments(call.get('arguments', '')))
             plan = WorkingPlan(explanation=update.explanation, steps=update.steps)
             state = runtime.task_execution_state
             plan_id = runtime.task_direct_plan_id
@@ -317,7 +322,7 @@ def stage_plan_calls(runtime,prepared,blocks,calls,assistant):
         except TaskError as error:
             result = {'ok': False, 'code': str(error), 'state_unchanged': True,
                 'instruction': '目标计划或版本不可用。核对当前候选及用户意图，不能为修改请求另建计划。'}
-        except (ValueError,TypeError) as error:
+        except (ValueError,TypeError,RecursionError) as error:
             errors=error.errors(include_input=False,include_url=False,include_context=False)[:12] if isinstance(error,ValidationError) else [
                 {'loc':[],'type':'json_object_required','msg':'arguments必须为JSON对象。'}]
             result={'ok':False,'code':'TASK_WORKING_PLAN_INVALID','state_unchanged':True,
@@ -669,10 +674,11 @@ def content_followup_state(runtime):
     return None
 
 
-async def select_content_owner(runtime, calls):
+async def resolve_content_handoff(runtime, calls):
     """Bind a path offered by the scoped catalog; recheck it under the current Turn lease."""
-    groups = getattr(runtime, 'task_content_groups', ())
-    if not groups or runtime.task_execution_state is not None:
+    from .request_resolution import groups as content_groups
+    groups = content_groups(runtime)
+    if runtime.task_execution_state is not None:
         return
     selected = set()
     for call in calls:
@@ -684,19 +690,26 @@ async def select_content_owner(runtime, calls):
             return
     roots = {row['root_task_id'] for row in groups if row['artifact_id'] in selected}
     if len(roots) == 1 and selected <= {row['artifact_id'] for row in groups}:
-        source = await runtime.read_content_root(roots.pop())
+        from .content_source import _cache
+        sources = [_cache(runtime).get(identity) for identity in selected]
+        resolved = sources[0] if sources and all(sources) else None
+        reader = getattr(runtime, 'read_content_root', None)
+        source = resolved.handoff if resolved is not None else (await reader(roots.pop()) if reader else None)
         if source:
-            runtime.task_followup_candidate = source
+            return source
 
 
-def can_resume_content_calls(runtime, calls, request, *, server_image_plan=False):
+def can_resume_content_calls(runtime, calls, request, *, server_image_plan=False, source=None):
     from services.handlers.chat.content_tools import INPUT_TOOLS, bind_image_selection, validate_model_input
     from .content_objects import SAVE, SaveContent, compile_input, is_current, load
 
     revision = len(calls) == 1 and calls[0]['name'] == SAVE
     if not calls or (not revision and any(call['name'] not in INPUT_TOOLS for call in calls)):
         return False
-    state = content_followup_state(runtime)
+    from .request_resolution import binding
+    if (binding(runtime) or {}).get('action') is not None and source is None:
+        return False
+    state = TaskState.model_validate(source['state']) if source is not None else content_followup_state(runtime)
     if state is None:
         return False
     try:
@@ -739,35 +752,27 @@ def restored_content_calls(runtime, visible_tools):
             or changes[0].message_sha256 != followup.get('input_sha256')):
         return []
 
-    messages = initial.get('messages', ())
-    selected = set()
-    for message in reversed(messages):
-        if message.get('role') == 'tool':
-            try:
-                result = json.loads(message.get('content', ''))
-            except (TypeError, ValueError):
-                return []
-            if (isinstance(result, dict) and result.get('content_followup') is True
-                    and result.get('status') == 'resuming' and result.get('accepted') is False):
-                selected.add(message.get('tool_call_id'))
-            continue
-        if message.get('role') == 'system':
-            continue
-        original = message.get('tool_calls') or ()
-        if message.get('role') != 'assistant' or not original or selected != {c['id'] for c in original}:
-            return []
-        if any(c['function']['name'] not in visible_tools for c in original):
-            return []
-        return [{**c['function'], 'id': c['id'] + ':continued'} for c in original]
-    return []
+    from .content_delivery import KEY
+    proposal = initial.get(KEY) or {}
+    if (proposal.get('phase') != 'proposed' or proposal.get('handoff_root_task_id') != str(state.root_task_id)
+            or proposal.get('owner_task_id') != str(runtime.task_id)):
+        return []
+    original = proposal.get('calls') or []
+    if (not original or proposal.get('calls_sha256') != digest(original)
+            or any(c['name'] not in visible_tools for c in original)):
+        return []
+    from .reference_boundary import NativeArguments, NativeToolCall
+    return [NativeToolCall(name=c['name'], arguments=NativeArguments(json.loads(c['arguments'])),
+        call_id=c['id'] + ':continued') for c in original]
+
 
 
 async def resume_from_model(runtime,prepared,blocks,calls,assistant,*,turn,model_round,build_checkpoint,
-                            selected_content=False):
+                            selected_content=False, source=None, request=None):
     """The main model chooses affiliation; the original fenced transfer commits it."""
     from .followup import FollowupObservation,apply
     from .content_objects import SAVE
-    source=followup_source(runtime)
+    source=source or followup_source(runtime)
     chosen = calls if selected_content else [c for c in calls if c['name'] == 'resume_task_execution']
     observation=None;error_code=None
     try:
@@ -807,5 +812,10 @@ async def resume_from_model(runtime,prepared,blocks,calls,assistant,*,turn,model
         await runtime.safe_point(SafePoint.AFTER_TOOL,replay_payload=build_checkpoint(
             prepared.messages,blocks,turn,next_model_round=model_round))
         return
+    if selected_content:
+        from .content_delivery import stage_response
+        await stage_response(runtime, request=request, prepared=prepared, blocks=blocks, turn=turn,
+            model_round=model_round, text='', calls=calls, finish='tool_calls', build_checkpoint=build_checkpoint,
+            handoff=source)
     await apply(runtime,prepared,blocks,observation.model_dump_json(),False,
-        model_round=model_round,turn=turn,build_checkpoint=build_checkpoint)
+        model_round=model_round,turn=turn,build_checkpoint=build_checkpoint, source=source)

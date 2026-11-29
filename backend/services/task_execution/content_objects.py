@@ -6,6 +6,8 @@ import re
 from typing import Annotated, Any, Literal
 from uuid import UUID
 from pydantic import Field, field_validator, model_serializer, model_validator
+from pydantic.json_schema import SkipJsonSchema
+from .reference_prompt_format import ReferenceSectionPatch, RENDERED_LIMITS
 from .contracts import Artifact, Fact, Key, TaskError, MAX_INLINE_TEXT_CHARS
 from .item_confirmation import MediaDirective
 from .reducer import digest, register_artifacts, complete_step
@@ -33,6 +35,7 @@ class ContentReference(Fact):
     sha256: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
 
 class ImageMessageReference(Fact):
+    model_config = {**Fact.model_config, 'json_schema_extra': {'x-reference-kind': 'image'}}
     message_id: UUID
     content_index: int = Field(strict=True, ge=0)
 
@@ -66,6 +69,7 @@ _MATERIAL_LOCATOR_FIELDS = frozenset(key for locator in _MATERIAL_LOCATORS for k
 
 class MaterialReference(Fact):
     model_config = {**Fact.model_config, 'json_schema_extra': {
+        'x-reference-kind': 'image',
         'oneOf': [
             {'required': list(locator), 'properties': {
                 key: {'type': locator.get(key, 'null')} for key in sorted(_MATERIAL_LOCATOR_FIELDS)
@@ -108,7 +112,7 @@ class Material(Fact):
 
 class Presentation(Fact):
     display_prefix: str | None = Field(
-        default=None, min_length=1, max_length=12000,
+        default=None, min_length=1, max_length=RENDERED_LIMITS['presentation'],
         description='用户可见的原版 Markdown 前缀，包含本块标题和展示段落；后端只展示一次，不传给执行工具。')
 
     @model_serializer(mode='wrap')
@@ -121,7 +125,7 @@ class Presentation(Fact):
 
 class ContentItem(Presentation):
     title: str = Field(min_length=1, max_length=300, description='条目名称，由页面添加编号。')
-    body: str = Field(min_length=1, max_length=20000,description='用户可见并交给目标工具的完整最终原文，包括全部执行要求、限制和禁止项；后台逐字传递，不再拼接其他文字。')
+    body: str = Field(min_length=1, max_length=RENDERED_LIMITS['prompt'],description='用户可见并交给目标工具的完整最终原文，包括全部执行要求、限制和禁止项；后台逐字传递，不再拼接其他文字。')
     materials: tuple[Material, ...] = Field(default=(), max_length=16,
         description='按用户意图填写实际使用的素材。只交付文字时可省略，后台保留当前原图供后续选择。' + MATERIAL_GUIDANCE)
     options: dict[str, Any] = Field(default_factory=dict,
@@ -216,8 +220,16 @@ class ContentRecord(Fact):
 
 
 class ContentItemPatch(Presentation):
+    reference_sections: SkipJsonSchema[ReferenceSectionPatch | None] = None
+
+    @model_serializer(mode='wrap')
+    def native_fields(self, handler):
+        value = handler(self)
+        if self.reference_sections is None:
+            value.pop('reference_sections', None)
+        return value
     title: str | None = Field(default=None,min_length=1,max_length=300)
-    body: str | None = Field(default=None,min_length=1,max_length=20000,description='修改后的完整最终原文；替换该条原文，不附加旧版本的文字。')
+    body: str | None = Field(default=None,min_length=1,max_length=RENDERED_LIMITS['prompt'],description='修改后的完整最终原文；替换该条原文，不附加旧版本的文字。')
     materials: tuple[Material,...] | None = Field(default=None,max_length=16,description='仅用户要求改变执行素材时提供；否则省略，由后台保留原引用，不重新填写。')
     options: dict[str,Any] | None = Field(default=None,description='仅修改输出规格时提供；否则省略，由后台保留原规格。')
 
@@ -253,15 +265,15 @@ class SaveContent(Fact):
     ], 'allOf': [{'if': {'required': ['new_content'], 'properties': {'new_content': {'const': True}}},
                    'then': {'required': ['continue_execution', 'document'], 'properties': {'continue_execution': {'const': True}}}}]}}
     document: ContentDocument | None = None
-    base: ContentReference | None = None
+    base: ContentReference | None = Field(default=None, description='修订已有稿件时，原样复制读取回执中的content_source；与updates一起填写，不与document或message_source混用。')
     message_source: MessageContentSource | None = None
-    updates: tuple[ItemUpdate, ...] = Field(default=(), max_length=100)
+    updates: tuple[ItemUpdate, ...] = Field(default=(), max_length=100, description='仅列用户选定且需要修改的条目。item_index沿用原编号；item仅填写变化字段，body若提供必须是完整修订正文。未列条目及省略字段由后台保留；options若提供则须保留原有未改选项。')
     delivery_complete: bool = Field(default=True, description='本轮文字已完整交付时为true。仍需继续保存其他稿件时为false；这只控制文字交付结束，不授权图片或其他执行。')
     continue_execution: bool = Field(default=False, description='仅在本轮还要求实际执行时设为 true。保存成功后仍需调用目标工具。')
     confirmation: MediaDirective | None = Field(
         default=None, description='仅当用户设置了后续确认条件时填写tool、wait_for或wait_all。不是审批开关，不能填approved来批准刚写出的稿件。普通方案不新增确认。')
     new_content: Literal[True] | None = Field(
-        default=None, description='仅当本轮已明确要求实际执行且 continue_execution=true 时，随 document 标记新的执行正文。仅撰写文字、方案或新系列设计必须省略本字段，不能因内容是新作就填写。可在 materials 指定已选成图或原图。修订已有文字用 base 和 updates。')
+        default=None, description='仅当本轮已明确要求实际执行且 continue_execution=true 时，随 document 标记新的执行正文。仅撰写文字、方案或新系列设计必须省略本字段，不能因内容是新作就填写。每个条目的图片放 document.items[].materials，顶层没有materials。修订已有文字用 base 和 updates。')
     show_content: bool | None = Field(default=None, description=(
         '仅在用户同时要求交付文字且继续执行时设为true；只要求执行时省略，输入在后台登记。'))
 
@@ -285,11 +297,85 @@ class SaveContent(Fact):
             raise ValueError('CONTENT_NEW_SOURCE_INVALID')
         return self
 
+def revision_examples(require_presentation=True):
+    # Illustrative references only; the model must copy the real read receipt.
+    patch = {'base': {'artifact_id': 'content-example', 'item_index': 3},
+             'updates': [{'item_index': 3, 'item': {
+                 'body': '## 完整生图提示词\n参考用户所选原图制作绿叶封面，保留本子外形与原图构图。正方形，2K。\n\n## 负面提示词\n禁止改变本子结构、装订方式与数量，禁止添加水印。',
+                 'display_prefix': '## 方案三：绿叶封面\n\n### 方案内容\n米白封面中央绘制三片细长绿叶，左上安排浅灰小字Spring，右下保留留白。\n\n### 视觉设定\n低饱和浅绿与米白配色，细线平面印刷，柔和自然光，正方形1:1，2K。\n\n### 参考图使用方式\n以原图作为产品结构参考，保持本子外形、扣带、缝线、斜置角度和布面背景，仅替换封面图案。',
+                 'options': {'aspect_ratio': '1:1', 'resolution': '2K', 'output_format': 'png'}}}],
+             'continue_execution': False}
+    if not require_presentation:
+        patch['updates'][0]['item'] = {'body': '春季新品将于周五上午十点发布。活动持续三天，具体商品和价格以活动页面为准。'}
+    return [patch, {**patch, 'continue_execution': True}]
+
+
+def revision_usage(require_presentation=True):
+    from .content_revision import READ_GUIDANCE
+    return (READ_GUIDANCE +
+        'base复制读取回执中的稿件引用，updates[].item_index沿用原编号，仅列用户指定条目。'
+        'item只提交变化字段；body是完整修订正文，保留未改细节和原结构。'
+        'options若填写会整体替换旧值，先复制完整原options再改指定字段；不换素材省略materials。'
+        '只改文字continue_execution=false；用户明确要求改稿并执行才为true，保存本身不派发。'
+        '以下两个完整JSON分别示范仅修改与修改后继续执行：'
+        + json.dumps(revision_examples(require_presentation), ensure_ascii=False)
+        + '。示例身份、正文和options仅示意格式，必须替换为真实读取的引用及原稿修订后的完整内容；'
+          '不能复制示例覆盖用户原稿。普通文字不添加图片章节。'
+          '第二例保存后用新回执content_source调用执行工具，其他条目的确认条件不变。')
+
+
+REVISION_USAGE = revision_usage()
+
+
+def creation_examples(require_presentation=False):
+    item = {'title': '方案一：绿叶封面', 'body': '参考用户所选原图制作绿叶封面，保留本子外形。',
+            'options': {'aspect_ratio': '1:1', 'resolution': '2K'}}
+    document = {'title': '绿叶封面方案', 'items': [item]}
+    if require_presentation:
+        item.update(revision_examples(True)[0]['updates'][0]['item'])
+        item['display_prefix'] = item['display_prefix'].replace('方案三', '方案一')
+        document['display_prefix'] = ('# 参考图判断\n\n- 识别模式：产品摄影参考图\n'
+            '- 判断依据：可见本子厚度、透视及布面背景\n- 原图宽高比：以实际素材元数据为准\n'
+            '- 原图画布方向：以实际素材元数据为准\n- 最终输出类型：产品摄影展示图\n'
+            '- 统一保留内容：本子结构、扣带与拍摄关系\n- 统一替换内容：封面图案\n\n---')
+    return [{'document': document, 'confirmation': {'tool': 'generate_image', 'wait_for': [1]},
+             'continue_execution': False}]
+
+
 def save_parameters(*, require_presentation=False):
     parameters = SaveContent.model_json_schema()
+    parameters['x-content-profile'] = 'reference-prompts-v1' if require_presentation else 'ordinary'
+    patch = parameters['$defs']['ContentItemPatch']
+    patch['minProperties'] = 1
+    for field in patch['properties'].values():
+        if 'anyOf' in field:
+            alternatives = [v for v in field['anyOf'] if v.get('type') != 'null']
+            field['anyOf'] = alternatives
+            field.pop('default', None)
+    parameters['allOf'].extend([
+        {'if': {'required': ['base']}, 'then': {'properties': {'updates': {'minItems': 1}}},
+         'else': {'properties': {'updates': {'maxItems': 0}}}},
+        {'if': {'required': ['message_source']}, 'then': {
+            'required': ['continue_execution'], 'properties': {
+                'continue_execution': {'const': True}, 'show_content': {'enum': [False, None]}}}},
+    ])
+    # SaveContent.choice already forbids approving existing items here. Mirror
+    # that rule in the shared directive's model-visible save-only projection.
+    approval = parameters['$defs']['MediaDirective']['properties']['approved']
+    approval.update(const=[], description='本保存工具不接受条目批准，省略或空数组；本次批准由真实用户请求及后台决策绑定。')
+    directive = parameters['$defs']['MediaDirective']
+    directive['properties']['confirmation_only']['const'] = False
+    for field in ('wait_for', 'approved'):
+        directive['properties'][field]['uniqueItems'] = True
+    directive['allOf'] = [{'if': {'anyOf': [
+        {'required': ['wait_all'], 'properties': {'wait_all': {'const': True}}},
+        {'required': ['wait_for'], 'properties': {'wait_for': {'minItems': 1}}},
+        {'required': ['approved'], 'properties': {'approved': {'minItems': 1}}},
+    ]}, 'then': {'required': ['tool'], 'properties': {'tool': {'type': 'string'}}}}]
     # Advertise each selector as an object. The oneOf controls the selector choice.
     parameters['properties']['document'] = parameters['$defs'][ContentDocument.__name__]
-    parameters['properties']['base'] = selection_parameters()
+    parameters['properties']['base'] = {**selection_parameters(),
+        'description': SaveContent.model_fields['base'].description}
     parameters['properties']['message_source'] = parameters['$defs'][MessageContentSource.__name__]
     del parameters['$defs'][ContentReference.__name__]
     if require_presentation:
@@ -319,6 +405,21 @@ def selection_parameters(model=ContentReference):
     return parameters
 
 
+IMAGE_REVISION_GUIDANCE = (
+    ' 用户要求旧图片方案修改比例、清晰度或内容并出图时，不是原样执行：先读取所选条目的完整正文、options和素材，'
+    '用save_task_text的base及updates修订同一稿件，保存成功后再提交新回执中的content_source。'
+    '比例修改包括旧options.aspect_ratio为auto的情况；同时修订body、display_prefix内与新规格冲突的竖版/横版等要求。'
+    'updates[].item.options会整体替换旧options，须复制完整原options再只改用户指定字段，保留未改的分辨率和输出格式；'
+    '未要求换素材就省略materials，由后台保留。用户已要求修订并出图时continue_execution=true，'
+    '无需让用户再说一次先改方案；已有等待确认条件仍有效，不将本说明作为批准。'
+    '用户只要求改方案或先看文字时不提交图片。'
+    '目录items[].options是各条实际保存规格，不以整组标题推断其他条目的规格。'
+    '收到CONTENT_IMAGE_REVISION_REQUIRED表示尚未派发，可在同一轮按recovery读取并修订保存；'
+    '必须用保存成功回执中的新artifact_id执行，不能再次提交旧content_source。'
+    '待确认条目若在本次明确要求改规格并出图，后台仅将本次已确认条目绑定到保存成功的新版本，'
+    '回执approved_execution给出可执行条目；其他条目的等待条件保留。修改但未明确出图不算批准。')
+
+
 SCHEMA = {'type': 'function', 'function': {'name': SAVE,
     'description': '保存或修订结构化稿件。新写分条方案、提示词或脚本可直接回复编号标题与完整正文，后台自动登记，无需重复保存。'
         '明确结构化保存时提交document，每条写title和body，页面展示原文。整组优先一次保存；分次交付时前几次delivery_complete=false，最后一次才为true，不能用continue_execution表示继续写稿。'
@@ -328,9 +429,10 @@ SCHEMA = {'type': 'function', 'function': {'name': SAVE,
         '只执行已有成果时，直接将目录条目的content_source交给目标工具。未登记的分条正文用message_source指定原回复消息，后台定位整组原文；continue_execution=true。'
         '仅后台无法识别边界时才按已核实的完整行范围指定条目。'
         '用户明确修改一张成图时，可用document和new_content=true编写新的编辑指令，在materials绑定这张图。只修订历史文字用base和updates。'
-        'body包含最终要求和限制；按用户或方法要求交付的可见结构放display_prefix，内部说明放notes。materials记录用于执行或分析的素材，options仅记已确定执行规格。'
+        'body包含最终要求和限制；按用户或方法要求交付的可见结构放display_prefix，内部说明放notes。document.items[].materials记录每个条目用于执行或分析的素材，顶层没有materials；options仅记已确定执行规格。'
         '修订既有条目时，base使用该条目的content_source，updates每项为{item_index,item:{body:完整修订正文}}。后台绑定版本并保留未改条目、素材和规格。'
-        '本轮还要求执行时设continue_execution=true，再调用目标工具。有当前上传图片时，在每条的materials中绑定所用图片。还要求看文字时设show_content=true。',
+        '本轮还要求执行时设continue_execution=true，再调用目标工具。有当前上传图片时，在document.items[].materials中绑定所用图片。还要求看文字时设show_content=true。'
+        + revision_usage(False),
     'parameters': save_parameters()}}
 
 
@@ -338,11 +440,24 @@ def save_schema(runtime):
     from .direct_loop import active_image_methods
     from .methods import REFERENCE_PROMPTS_PROFILE, REFERENCE_PROMPTS_PRESENTATION
 
-    if not any(method[0] == REFERENCE_PROMPTS_PROFILE for method in active_image_methods(runtime).values()):
+    from .content_revision import selected_format, READ_GUIDANCE
+    selected = selected_format(runtime)
+    reference = (selected['profile_id'] == REFERENCE_PROMPTS_PROFILE if selected is not None else
+                 any(method[0] == REFERENCE_PROMPTS_PROFILE for method in active_image_methods(runtime).values()))
+    if selected is None and not reference:
         return SCHEMA
+    description = (REFERENCE_PROMPTS_PRESENTATION if reference else '') + SCHEMA['function']['description'] + READ_GUIDANCE
+    if selected is not None:
+        description += ' 所选旧稿的真实格式合同：' + json.dumps(selected, ensure_ascii=False)
+    parameters = save_parameters(require_presentation=reference)
+    parameters['examples'] = revision_examples(reference)
+    if reference:
+        parameters['$defs']['ContentItemPatch']['properties']['body']['description'] += (
+            ' 按旧稿format_contract保留完整生图提示词、负面提示词两个独立Markdown章节及完整正文。')
+        parameters['$defs']['ContentItemPatch']['properties']['display_prefix']['description'] += (
+            ' 复制读取回执的原版详细内容，只改用户指定部分；不能用简短概述代替。')
     return {**SCHEMA, 'function': {**SCHEMA['function'],
-        'description': REFERENCE_PROMPTS_PRESENTATION + SCHEMA['function']['description'],
-        'parameters': save_parameters(require_presentation=True)}}
+        'description': description, 'parameters': parameters}}
 
 
 def objects(state):
@@ -592,28 +707,50 @@ def current_source_images(request, runtime=None):
     return tuple(images)
 
 
-def registration_source_images(request, runtime):
+def registration_source_images(request, runtime, *, semantic_context=None):
     # Historic candidates are provenance, not current attachment positions.
     images = list(current_source_images(request, runtime))
     for image in historical_source_images(runtime):
         if image.reference not in [value.reference for value in images]:
             images.append(image)
+    # An unfinished prior request may have uploads but no saved document yet.
+    # Only add the explicitly selected, server-observed identities; never pick
+    # the latest image merely because this turn has no attachment.
+    if semantic_context is not None and semantic_context.materials:
+        from .request_resolution import context
+        from .image_history import recovered
+        snapshot = context(runtime) or {}
+        known = [image for row in snapshot.get('requests', ()) for image in row.get('images', ())]
+        known += [{'name': image.get('name') or '已生成结果', 'reference': {
+            'message_id': image['source_message_id'], 'content_index': image['content_index']}}
+            for image in snapshot.get('image_results', ())]
+        known += list(recovered(runtime))
+        for material in semantic_context.materials:
+            if material.reference in [image.reference for image in images]:
+                continue
+            matched = next((image for image in known
+                if MaterialReference.model_validate(image['reference']) == material.reference), None)
+            if matched is None:
+                raise TaskError('CONTENT_SOURCE_IMAGE_UNAVAILABLE')
+            images.append(SourceImage(name=matched.get('name') or '所选参考图', reference=material.reference))
     return tuple(images)
 
 
 def save(runtime, call, registry, *, has_image_attachments=False, source_images=(), checked_message=None,
          display_gaps=(), author_request=None, allow_implicit_execution_materials=False, confirmation_items=(),
-         confirmation_tool=None, request_context=None):
+         confirmation_tool=None, request_context=None, waiting_conditions=None):
     from services.tools import ToolCall
     from .model_directed import record_calls, call_binding
     from .direct_loop import active_image_methods
-    from .methods import REFERENCE_PROMPTS_PROFILE, valid_reference_prompts_presentation
+    from .methods import REFERENCE_PROMPTS_PROFILE
     value = SaveContent.model_validate_json(call['arguments'])
+    if any(update.item.reference_sections is not None for update in value.updates):
+        raise TaskError('CONTENT_SECTION_PATCH_REQUIRES_READ')
     if request_context is None and '_media_decisions_v1' in getattr(runtime,'checkpoint_base',{}):
         from services.agent.image.ecommerce_planner.workflow import ImageRequestContext
         request_context = ImageRequestContext()
-    if value.confirmation is not None:
-        conditions = value.confirmation
+    conditions = value.confirmation or waiting_conditions
+    if conditions is not None:
         selected = tuple(range(1, len(value.document.items) + 1)) if conditions.wait_all and value.document else tuple(conditions.wait_for)
         confirmation_items = tuple(sorted(set(confirmation_items) | set(selected)))
         confirmation_tool = conditions.tool if selected else confirmation_tool
@@ -660,7 +797,8 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
         document, source_images, message_proof = checked_message
         display_gaps = tuple(message_proof.get('display_gaps', ()))
         message_proof = {k: v for k, v in message_proof.items() if k != 'display_gaps'}
-    if document is not None and source_images and (author_request is not None or explicit_execution or value.message_source is not None):
+    if document is not None and (request_context is not None or source_images and (
+            author_request is not None or explicit_execution or value.message_source is not None)):
         from .content_groups import bind_group
         document = bind_group(document, source_images, author_request or '', infer_materials=not explicit_execution,
             semantic_context=request_context)
@@ -683,7 +821,7 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
         confirmation_items = tuple(sorted(set(confirmation_items) | set(prior_record.confirmation_items)))
         confirmation_tool = prior_record.confirmation_tool or confirmation_tool
         source_images = prior_record.source_images
-        presentation_profile = prior_record.presentation_profile or presentation_profile
+        presentation_profile = prior_record.presentation_profile
         if not is_current(state, prior_artifact.id):
             raise TaskError('CONTENT_BASE_VERSION_CHANGED')
         object_key, revision = prior_record.object_key, prior_record.revision+1
@@ -692,12 +830,18 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
             if update.item_index in indices or update.item_index > len(items): raise TaskError('CONTENT_UPDATE_INVALID')
             items[update.item_index-1] = ContentItem.model_validate({**items[update.item_index-1].model_dump(mode='json'),**update.item.model_dump(mode='json',exclude_unset=True)}); indices.add(update.item_index)
         document = previous.model_copy(update={'items':tuple(items)})
-    if value.confirmation is not None and value.confirmation.wait_all:
+    if conditions is not None and conditions.wait_all:
         confirmation_items = tuple(range(1,len(document.items)+1))
-        confirmation_tool = value.confirmation.tool
-    if (presentation_profile == REFERENCE_PROMPTS_PROFILE
-            and not valid_reference_prompts_presentation(document)):
-        raise TaskError(PRESENTATION_INCOMPLETE)
+        confirmation_tool = conditions.tool
+    from .methods import presentation_issues, ContentPresentationError
+    issues = presentation_issues(document, presentation_profile)
+    if issues:
+        if value.base is not None:
+            for issue in issues:
+                for position, update in enumerate(value.updates):
+                    issue['path'] = issue['path'].replace(
+                        f'$.document.items[{update.item_index - 1}].', f'$.updates[{position}].item.')
+        raise ContentPresentationError(issues, presentation_profile)
     if presentation_profile == REFERENCE_PROMPTS_PROFILE and value.message_source is None:
         from services.handlers.image_size_requirements import image_draft_options_schema
         from services.tools.argument_validation import _issues

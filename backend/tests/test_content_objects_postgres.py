@@ -9,7 +9,7 @@ from services.task_execution.direct_loop import end_candidate
 from services.task_execution.contracts import TaskState
 from tests.test_content_objects import document, ref
 from tests.test_model_directed_loop import case, execute
-from tests.test_task_execution_model_bridge import call
+from tests.model_update_fixtures import call
 from tests.test_task_execution_postgres import save
 from tests.test_model_directed_dispatch_postgres import dispatch_db, controls_db
 from tests.test_skill_composition_postgres import seed, connect
@@ -19,13 +19,13 @@ from tests.test_task_execution_followup_reuse_postgres import (followup_db,new_t
 def content_db(dispatch_db):
     root=__import__('pathlib').Path(__file__).parents[1]
     with psycopg.connect(dispatch_db) as c:
-        for migration in ('347_agent_task_image_reconciliation','376_agent_task_image_method_handoff','377_agent_task_content_objects','378_agent_content_followup_groups','381_agent_media_confirmation_slots','382_agent_semantic_media_confirmations','384_agent_request_resolution'):
+        for migration in ('347_agent_task_image_reconciliation','376_agent_task_image_method_handoff','377_agent_task_content_objects','378_agent_content_followup_groups','381_agent_media_confirmation_slots','382_agent_semantic_media_confirmations','384_agent_request_resolution','385_agent_saved_content_item_options','386_agent_request_execution_windows','387_agent_followup_window_receipts','388_agent_image_provenance'):
             c.execute((root/f'migrations/{migration}.sql').read_text())
     yield dispatch_db
     with psycopg.connect(dispatch_db) as c:
         c.execute("DELETE FROM conversation_turn_checkpoints WHERE state ? '_task_execution'")
         c.execute('DELETE FROM agent_task_events');c.execute('DELETE FROM agent_task_states');c.execute('SET CONSTRAINTS ALL IMMEDIATE')
-        for migration in ('384_agent_request_resolution','382_agent_semantic_media_confirmations','381_agent_media_confirmation_slots','378_agent_content_followup_groups','377_agent_task_content_objects','376_agent_task_image_method_handoff','347_agent_task_image_reconciliation'):
+        for migration in ('388_agent_image_provenance','387_agent_followup_window_receipts','386_agent_request_execution_windows','385_agent_saved_content_item_options','384_agent_request_resolution','382_agent_semantic_media_confirmations','381_agent_media_confirmation_slots','378_agent_content_followup_groups','377_agent_task_content_objects','376_agent_task_image_method_handoff','347_agent_task_image_reconciliation'):
             c.execute((root/f'migrations/rollback/{migration}_rollback.sql').read_text())
 
 @pytest.mark.asyncio
@@ -81,6 +81,11 @@ async def test_registered_object_survives_real_new_turn_and_patch_without_new_re
     r2.task_followup_adopt=transfer
     selection = {'artifact_id': original['artifact_id'], 'item_index': 2}
     changes = {'base': selection, 'updates':[{'item_index':2,'item':{'body':'修订正文\n修订后的完整限制'}}]}
+    # Read through the real control and persist its receipt before adoption.
+    from unittest.mock import patch
+    h2.db = None
+    with patch('services.handlers.chat.content_tools.check_source_scope'):
+        await execute(r2,p2,h2,q2,[call('read_conversation_text', {'content_source': selection}, 'read-before-adopt')])
     with pytest.raises(FollowupRestart):
         await execute(r2,p2,h2,q2,[call(co.SAVE,changes,'second-revision')])
     with connect(new) as c:
@@ -113,6 +118,77 @@ async def test_registered_object_survives_real_new_turn_and_patch_without_new_re
         forged=copy.deepcopy(raw);forged['artifacts'][0]['validations']=['artifact.exists']
         assert not c.execute('SELECT agent_task_direct_records_valid(%s)',(Jsonb(forged),)).fetchone()[0]
     h._execute_tool_calls.assert_not_awaited();h2._execute_tool_calls.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_revised_size_approval_keeps_the_real_database_confirmation_contract(content_db):
+    import hashlib
+    from psycopg.types.json import Jsonb
+    from tests.semantic_fixtures import semantic_request
+    r, p, h, q = case()
+    p.content_controls_available = True
+    draft = document()
+    draft['items'][2]['options']['aspect_ratio'] = '3:4'
+    await execute(r, p, h, q, [call(co.SAVE, {'document': draft,
+        'confirmation': {'tool': 'generate_image', 'wait_all': True}}, 'waiting')])
+    old, = co.catalog(r.task_execution_state)
+    q = semantic_request(q, 'execute_saved', size={'aspect_ratio': '1:1'}, media={
+        'tool': 'generate_image', 'approved': [3], 'artifact_id': old['artifact_id'],
+        'revision': old['revision'], 'confirmation_only': False})
+    message = '第三个方案改成正方形，再帮我出一张图。'
+    event = {'event_id': 'current-event', 'owner_task_id': str(r.task_id),
+        'message': message, 'message_sha256': hashlib.sha256(message.encode()).hexdigest(), 'delivered': True}
+    r.checkpoint_base['_task_user_changes'] = {'items': [event]}
+    r.checkpoint_base['_media_decisions_v1'] = {'version': 1, 'items': [{
+        'event_id': event['event_id'], 'owner_task_id': event['owner_task_id'],
+        'message_sha256': event['message_sha256'], 'artifact_id': old['artifact_id'],
+        'object_key': old['object_key'], 'revision': old['revision'],
+        'tool': 'generate_image', 'approved_items': [3]}]}
+    from tests.semantic_fixtures import observed_revision
+    observed_revision(r, q, old, [3])
+    await execute(r, p, h, q, [call(co.SAVE, {'base': ref(old, 3), 'updates': [
+        {'item_index': 3, 'item': {'body': '正方形画布，其他图案与结构保持原样。',
+            'options': {**draft['items'][2]['options'], 'aspect_ratio': '1:1'}}}],
+        'continue_execution': True}, 'approved-revision')])
+    assert __import__('json').loads(p.messages[-1]['content'])['ok'] is True
+    with psycopg.connect(content_db) as db:
+        state = r.task_execution_state.model_dump(mode='json')
+        assert db.execute('SELECT agent_media_decision_items(%s,%s,%s)',
+            (Jsonb(state), Jsonb(r.checkpoint_base), event['event_id'])).fetchone()[0] == [3]
+        forged = copy.deepcopy(r.checkpoint_base)
+        forged['_media_decisions_v1']['items'][0]['revision'] = old['revision']
+        assert db.execute('SELECT agent_media_decision_items(%s,%s,%s)',
+            (Jsonb(state), Jsonb(forged), event['event_id'])).fetchone()[0] == []
+
+
+@pytest.mark.asyncio
+async def test_older_catalog_exposes_each_actual_item_specification(content_db):
+    async def publish(turn, draft):
+        r, p, h, q = case()
+        b = r.task_bootstrap
+        r.task_bootstrap = replace(b, task_id=UUID(turn['task']), conversation_id=UUID(turn['conv']),
+            actor_user_id=UUID(turn['user']), input_message_id=UUID(turn['message']),
+            execution_identity=b.execution_identity.model_copy(update={'workspace_owner_id': turn['user']}))
+        r.task_id, r.turn_id, r.conversation_id = turn['task'], turn['turn'], turn['conv']
+        p.content_controls_available = True
+        await execute(r, p, h, q, [call(co.SAVE, {'document': draft}, 'catalog-draft')])
+        with connect(turn) as connection:
+            assert save(connection, turn, r.checkpoint_base, expected=0)['outcome'] == 'saved'
+        return co.catalog(r.task_execution_state)[0]
+
+    first = seed(content_db)
+    draft = document()
+    draft['items'][2]['options'] = {'aspect_ratio': 'auto', 'resolution': '2K', 'output_format': 'png'}
+    old = await publish(first, draft)
+    _, second, _, _, _ = new_turn(content_db, old=first, text='另外写一份新方案')
+    await publish(second, document())
+    _, third, _, _, _ = new_turn(content_db, old=second, text='把最早那份第三个方案改成正方形再出图')
+    with connect(third) as connection:
+        history = connection.execute('SELECT read_agent_task_followup(%s,%s)',
+            (third['task'], third['token'])).fetchone()[0]
+    group = next(g for g in history['other_groups'] if g['artifact_id'] == old['artifact_id'])
+    assert [item['options'] for item in group['items']] == [item['options'] for item in draft['items']]
+    assert all(item['has_bound_inputs'] for item in group['items'])
 
 
 @pytest.mark.asyncio
@@ -881,7 +957,9 @@ async def test_chat_executes_from_registration_to_page_receipt(content_db, monke
                 offered = next(tool['function']['parameters'] for tool in kwargs['tools']
                                if tool['function']['name'] == 'generate_image')
                 if 'edit_instruction' in model_arguments or previous_edit:
-                    assert set(offered['properties']) == {'source_message_id', 'source_content_index', 'edit_instruction', 'materials'}
+                    assert set(offered['properties']) == {'source_message_id', 'source_content_index', 'source_reference', 'edit_instruction', 'materials'}
+                    assert offered['required'] == ['edit_instruction']
+                    assert any(set(branch['required']) == {'source_message_id', 'source_content_index'} for branch in offered['oneOf'])
                     assert 'previous_result_edit' not in offered['properties']
                 else:
                     assert 'draft' in offered['properties']

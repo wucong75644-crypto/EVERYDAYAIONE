@@ -1,4 +1,6 @@
 """Private discovery and read-only history; existing checkpoint verification."""
+from services.task_execution.request_window import projection as request_projection
+
 import copy
 import hashlib
 import json
@@ -13,7 +15,8 @@ from services.tools.runtime_context import _check_identity
 
 DISCOVER = 'find_available_tools'
 READ = 'read_conversation_text'
-CONTROLS = frozenset({DISCOVER, READ, 'respond_without_execution', 'resolve_request_target'})
+from services.task_execution.image_history import TOOL as LIST_IMAGES, SCHEMA as LIST_IMAGES_SCHEMA
+CONTROLS = frozenset({DISCOVER, READ, LIST_IMAGES, 'respond_without_execution', 'resolve_request_target'})
 INPUT_TOOLS = frozenset({'generate_video', 'generate_image', 'code_execute'})
 MEDIA_TOOLS = frozenset({'generate_video', 'generate_image'})
 STATE = '_chat_content_tools'
@@ -23,7 +26,7 @@ MISSING_IMAGE_PROMPT_QUESTION = (
 
 def semantic_intent(request, runtime=None):
     """One frozen workflow decision; consumers never reclassify its user words."""
-    projection = getattr(runtime, 'workflow_projection', None) or (getattr(request, 'params', None) or {}).get('_ecom_workflow')
+    projection = request_projection(runtime, request)
     if not isinstance(projection, dict):
         return None
     return projection.get('intent')
@@ -42,6 +45,31 @@ def semantic_runtime(runtime):
 def requests_generated_image_edit(request, *, allow_named_output=False, runtime=None):
     """The existing semantic decision owns the action, including implicit edits."""
     return semantic_intent(request, runtime) == 'edit'
+
+
+def repeats_delivered_image(runtime, request, calls, blocks=None):
+    """A completed display is not another operation, even after recovery."""
+    from services.task_execution.content_delivery import input_revision
+    from services.task_execution.reference_boundary import for_runtime
+    record = (getattr(runtime, 'checkpoint_base', {}) or {}).get('_displayed_image_delivery_v1')
+    if (not record or record.get('input_revision') != input_revision(runtime, request)
+            or record.get('owner_task_id') != str(runtime.task_id)
+            or semantic_intent(request, runtime) != 'explain' or len(calls) != 1
+            or calls[0]['name'] != READ):
+        return False
+    try:
+        args = json.loads(calls[0]['arguments'])
+        refs = for_runtime(runtime)
+        args = refs.arguments(args)
+    except (ValueError, TypeError):
+        return False
+    if blocks is not None and not any(
+            b.get('type') == 'image' and b.get('url')
+            and b.get('source_message_id') == record['source_message_id']
+            and b.get('source_content_index') == record['source_content_index'] for b in blocks):
+        return False
+    return args == {'show_image': {'message_id': record['source_message_id'],
+                                  'content_index': record['source_content_index']}}
 
 
 def is_single_generated_image_edit(request, runtime=None):
@@ -127,21 +155,21 @@ def image_writing_only_request(request, runtime=None):
 
 
 def requested_delivery_tools(request, runtime=None):
-    projection = getattr(runtime, 'workflow_projection', None) or (getattr(request, 'params', None) or {}).get('_ecom_workflow') or {}
+    projection = request_projection(runtime, request)
     context = projection.get('request_context') or {}
     labels = {'generate_video': '视频', 'code_execute': '文件'}
     return {tool: labels[tool] for tool in context.get('deliveries', ()) if tool in labels}
 
 
 def requires_continued_delivery(request, runtime=None):
-    projection = getattr(runtime, 'workflow_projection', None) or (getattr(request, 'params', None) or {}).get('_ecom_workflow') or {}
+    projection = request_projection(runtime, request)
     context = projection.get('request_context') or {}
     return bool(context.get('continue_delivery') or requested_delivery_tools(request, runtime))
 
 
 
 def waits_for_video_confirmation(request, runtime=None):
-    projection = getattr(runtime, 'workflow_projection', None) or (getattr(request, 'params', None) or {}).get('_ecom_workflow') or {}
+    projection = request_projection(runtime, request)
     media = (projection.get('request_context') or {}).get('media') or {}
     return media.get('tool') == 'generate_video' and bool(media.get('wait_for') or media.get('wait_all'))
 
@@ -214,11 +242,15 @@ def prefers_reference_text(request, runtime, *, saved_source_available=False, se
     """Only a verified, fresh writing phase may use host text registration."""
     from services.task_execution.direct_loop import active_image_methods
     from services.task_execution.methods import REFERENCE_PROMPTS_PROFILE
+    from services.task_execution import item_confirmation
 
     if (server_image_plan or saved_source_available or image_execution_request(request, runtime)
             or requires_continued_delivery(request, runtime) or getattr(runtime, 'task_image_completion', None) is not None
             or getattr(getattr(runtime, 'task_user_changes', None), 'items', ())
             or getattr(runtime, '_steer_messages', ())):
+        return False
+    media = item_confirmation.directive(request, runtime)
+    if media.wait_for or media.wait_all:
         return False
     methods = active_image_methods(runtime)
     return len(methods) == 1 and next(iter(methods.values()))[0] == REFERENCE_PROMPTS_PROFILE
@@ -241,7 +273,15 @@ def prefers_plain_image_text(request, runtime, *, saved_source_available=False, 
 
 
 def selects_previous_item(request, runtime=None):
-    return semantic_intent(request, runtime) in {'execute_saved', 'repeat'}
+    from services.task_execution.action_target_contract import uses_saved_protocol
+    frame = semantic_context(request, runtime)
+    return uses_saved_protocol(semantic_intent(request, runtime), frame.target.kind if frame and frame.target else None)
+
+
+def revises_saved_item(request, runtime=None):
+    frame = semantic_context(request, runtime)
+    return (semantic_intent(request, runtime) in {'write', 'write_then_submit_images'}
+            and frame is not None and frame.target is not None and frame.target.kind == 'content')
 
 
 
@@ -319,20 +359,22 @@ READ_MODE_GUIDANCE = (
 )
 
 
-READ_SCHEMA = schema(READ, '在当前会话固定历史中读取资料。修订已保存提示词时用content_source读取指定版本的完整条目。'
+READ_SCHEMA = schema(READ, '在当前会话固定历史中读取资料。修订已保存提示词时用content_source读取指定版本的完整条目及format_contract；'
+                 '每个待修改条目均须先成功读取。后台记录当前输入、版本和条目；历史摘要不能代替读取。'
                  '按原图重做用image_task_id读取所选成图的原始输入、实际提示词和规格。查询当前任务内已登记的图片受理或结果用image_task_status。'
                  '用message_id查看指定消息。定位历史图时设list_images=true，仅返回图片分组和定位。图片序号只在所属消息或成果组内有效，仍有多个候选时请用户选择。'
-                 '模型需要看图分析时用view_image。用户要看旧图时用show_image交付，两个参数都复制所选图片的reference。只读动作不会提交生成。'
+                 '最近目录不是全部历史；找更早图片或未知消息时先用list_conversation_images分页查询，核图后选择其image_ref。'
+                 '模型需要看图分析时用view_image。用户要看旧图时用show_image交付，两个参数都复制所选图片的reference。view_image只供模型看图，不向用户发图；show_image成功并保存本轮图片内容块才算交付。结构化image_action=analyze时不回显；display_existing时后台可直接交付，收到delivered_existing后不要重复展示。只读动作不会提交生成。'
                  'text_exact/text_exacts读取逐字片段。'
                  '执行已登记稿件时把其content_source交给目标工具。' + READ_MODE_GUIDANCE,
            {'content_source': {'type': 'object', 'additionalProperties': False,
                                'required': ['artifact_id', 'item_index'],
                                'properties': {'artifact_id': {'type': 'string'}, 'item_index': {'type': 'integer'},
                                               'sha256': {'type': 'string'}}},
-            'view_image': {'type': 'object', 'additionalProperties': False,
+            'view_image': {'type': 'object', 'x-reference-kind': 'image', 'additionalProperties': False,
                            'required': ['message_id', 'content_index'],
                            'properties': {'message_id': {'type': 'string'}, 'content_index': {'type': 'integer'}}},
-            'show_image': {'type': 'object', 'additionalProperties': False,
+            'show_image': {'type': 'object', 'x-reference-kind': 'image', 'additionalProperties': False,
                            'required': ['message_id', 'content_index'],
                            'properties': {'message_id': {'type': 'string'}, 'content_index': {'type': 'integer'}}},
             'image_task_id': {'type': 'string'}, 'image_task_status': {'type': 'string'}, 'list_images': {'type': 'boolean'}, 'message_id': {'type': 'string'}, 'text_exact': {'type': 'string', 'minLength': 1, 'maxLength': 20000},
@@ -357,10 +399,28 @@ SCHEMAS = (
     schema(DISCOVER, '查找当前可用工具。用精确工具名或简短目标查找，只返回当前权限范围内的匹配项。后续按实际提供的定义调用；没有匹配时不要猜工具名。',
            {'query': {'type': 'string', 'minLength': 1, 'maxLength': 160}}, ('query',)),
     READ_SCHEMA,
+    LIST_IMAGES_SCHEMA,
 )
 
-def model_tools(tools, *, selectable_source_images=False, saved_text_available=False, server_image_plan=False, reuse_source=False, first_delivery=False, current_images=(), inline_image=False, generated_image_edit=False, single_image_edit=False, inline_only=False, previous_image_reference=None, planned_image_count=None, image_reference_catalog=None):
+def _authoring_schema(value):
+    """Keep the fixed storage protocol version out of model-authored documents."""
+    if isinstance(value, list):
+        return [_authoring_schema(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    result = {key: _authoring_schema(item) for key, item in value.items()}
+    if result.get('title') == 'ContentDocument':
+        result.get('properties', {}).pop('version', None)
+        result['required'] = [key for key in result.get('required', ()) if key != 'version']
+    # JSON examples are input objects, not schema nodes. Keep them aligned too.
+    if isinstance(result.get('document'), dict):
+        result['document'].pop('version', None)
+    return result
+
+
+def model_tools(tools, *, selected_saved=False, selectable_source_images=False, saved_text_available=False, server_image_plan=False, reuse_source=False, revise_saved=False, first_delivery=False, current_images=(), inline_image=False, generated_image_edit=False, single_image_edit=False, inline_only=False, previous_image_reference=None, planned_image_count=None, image_reference_catalog=None, writing_new=False):
     """Project the one entry contract selected by the current workflow."""
+    from services.task_execution.reference_boundary import ModelReferenceBoundary
     from services.task_execution.content_objects import ContentReference, ImageContentReference, selection_parameters
     from services.handlers.image_size_requirements import SIZE_GUIDANCE
     result=[]
@@ -383,41 +443,70 @@ def model_tools(tools, *, selectable_source_images=False, saved_text_available=F
         if inline_only and name == 'save_task_text':
             # The inline entry already saves its draft atomically.
             continue
-        if name == 'save_task_text' and not server_image_plan and (reuse_source or first_delivery or current_images):
+        if name == 'save_task_text':
+            original = copy.deepcopy(original)
+            original['function']['parameters'] = _authoring_schema(original['function']['parameters'])
+        if name == 'save_task_text' and not server_image_plan and (reuse_source or revise_saved or first_delivery or current_images or writing_new):
             # Project the same backend action. The first turn has no historical
             # source to recover; an explicit follow-up already has its source.
             tool = copy.deepcopy(original)
             function = tool['function']
             parameters = function['parameters']
-            excluded = {'document', 'new_content'} if reuse_source else {'base', 'updates', 'message_source', 'new_content'}
-            for key in excluded if reuse_source or first_delivery else ():
+            saved_revision = reuse_source or revise_saved
+            excluded = {'document', 'new_content'} if saved_revision else {'base', 'updates', 'message_source', 'new_content'}
+            if revise_saved or selected_saved:
+                excluded.add('message_source')
+            for key in excluded if saved_revision or first_delivery or writing_new else ():
                 parameters['properties'].pop(key, None)
             forms = [form for form in parameters.pop('oneOf')
-                     if not (reuse_source or first_delivery) or excluded.isdisjoint(form['required'])]
+                     if not (saved_revision or first_delivery or writing_new) or excluded.isdisjoint(form['required'])]
+            parameters['allOf'] = [rule for rule in parameters.get('allOf', ())
+                if not set(rule.get('if', {}).get('required', ())) & excluded]
+            if not parameters['allOf']:
+                parameters.pop('allOf')
             if len(forms) == 1:
                 parameters['required'] = forms[0]['required']
             else:
                 parameters['oneOf'] = forms
-            if reuse_source:
-                function['description'] = ('执行已保存的条目直接调用目标工具。仅恢复历史正文时用message_source和'
-                                           'continue_execution=true；修订用base和updates。')
-            elif first_delivery:
+            if revise_saved:
+                from services.task_execution.content_objects import revision_usage, revision_examples, SCHEMA
+                reference = parameters.get('x-content-profile') == 'reference-prompts-v1'
+                presentation = function['description'].replace(SCHEMA['function']['description'], '', 1)
+                function['description'] = presentation + ('修订本次已明确选择的保存稿。先读取完整条目，再用base和updates修改原稿；'
+                    '不要重新登记整组document或message_source，不另建一组来代替修订。保留未选择条目、素材及未改规格。'
+                    '只改方案或先看文字时continue_execution=false；仅用户明确要求修改并出图时才设为true。'
+                    + revision_usage(reference))
+                parameters['examples'] = revision_examples(reference)
+            elif reuse_source:
+                from services.task_execution.content_objects import revision_usage, revision_examples, SCHEMA
+                reference = parameters.get('x-content-profile') == 'reference-prompts-v1'
+                parameters['examples'] = revision_examples(reference)
+                presentation = function['description'].replace(SCHEMA['function']['description'], '', 1)
+                recovery = ('仅恢复未登记历史正文时用message_source和continue_execution=true；'
+                            if 'message_source' in parameters['properties'] else '')
+                function['description'] = presentation + ('执行已保存的条目直接调用目标工具。'
+                    + recovery + '修订用base和updates。' + revision_usage(reference))
+            elif first_delivery or writing_new:
                 # Preserve authoring Skill presentation requirements in the prefix.
-                from services.task_execution.content_objects import SCHEMA, MIXED_TEXT_GUIDANCE
-                description = function['description'].removesuffix(SCHEMA['function']['description'])
+                from services.task_execution.content_objects import SCHEMA, MIXED_TEXT_GUIDANCE, creation_examples
+                parameters['examples'] = creation_examples(parameters.get('x-content-profile') == 'reference-prompts-v1')
+                description = function['description'].replace(SCHEMA['function']['description'], '', 1)
                 function['description'] = description + MIXED_TEXT_GUIDANCE + (
                     '普通新写方案、提示词或脚本可直接用编号标题及完整正文回复，由后台登记。'
                     '用户设置后续确认条件时，必须通过本工具一次交付document和confirmation（tool及wait_for或wait_all），'
                     '方案说明可放document.display_prefix，整组正文放items，不把等待条件当成批准。'
                     '结构化保存优先一次document，每条body保留完整原文和限制；分次写稿时前几次delivery_complete=false，最后一次才为true，'
-                    '只交付文字时页面直接展示正文，后台保留当前原图待选。还要求执行时设continue_execution=true，'
+                    '只交付文字时页面直接展示正文，已明确选定的原图与逐项规格由后台校验并保存；未选的历史图仅作候选。还要求执行时设continue_execution=true，'
                     '有上传图片则在每条的materials中绑定所用图片，保存后再调用目标工具。')
             if current_images and not reuse_source:
                 candidates = material_candidates(current_images)
-                refs = json.dumps(image_reference_catalog.encode(candidates) if image_reference_catalog else candidates, ensure_ascii=False)
+                refs = json.dumps(ModelReferenceBoundary(image_reference_catalog).value(candidates), ensure_ascii=False)
                 function['description'] += (
                     ' 本轮上传图的可选 materials[].reference（仅按用户意图选择）：' + refs
                 )
+            if saved_text_available:
+                from services.task_execution.content_objects import IMAGE_REVISION_GUIDANCE
+                function['description'] += IMAGE_REVISION_GUIDANCE
             # Definitions for other forms can include long reference/patch schemas.
             # Only publish definitions reachable from the advertised arguments.
             definitions = parameters.pop('$defs', {})
@@ -476,6 +565,12 @@ def model_tools(tools, *, selectable_source_images=False, saved_text_available=F
                    '每次调用处理一张图。多张已选且相互独立的图片按条目顺序在同一轮提交各自的调用。' + SIZE_GUIDANCE
                    if name == 'generate_image' else ' 仅接受文字脚本，不传图片素材；不支持视频剪辑。')
             )
+            if name == 'generate_image':
+                from services.task_execution.content_objects import IMAGE_REVISION_GUIDANCE
+                tool['function']['description'] = tool['function']['description'].replace(
+                    '直接把该条的content_source作为同名参数提交，无需重新保存。',
+                    '用户未修改该条内容或规格时，直接把该条的content_source作为同名参数提交，无需重新保存。')
+                tool['function']['description'] += IMAGE_REVISION_GUIDANCE
             if name == 'generate_image' and reuse_source:
                 tool['function']['description'] += (
                     ' 这轮要沿用已有原稿。目录未定位时先查会话原文；'
@@ -502,8 +597,7 @@ def model_tools(tools, *, selectable_source_images=False, saved_text_available=F
                     if previous_image_reference:
                         tool['function']['description'] += (
                             ' 上一轮唯一已完成结果的候选引用（仅按用户指代选择，不是强制底图）：'
-                            + json.dumps(image_reference_catalog.encode(previous_image_reference)
-                                         if image_reference_catalog else previous_image_reference, ensure_ascii=False))
+                            + json.dumps(ModelReferenceBoundary(image_reference_catalog).value(previous_image_reference), ensure_ascii=False))
                     result.append(tool)
                     continue
                 projected = tool['function']['parameters']
@@ -623,39 +717,32 @@ def check_source_scope(db, context):
     _check_identity(SimpleNamespace(db=db), context)
 
 
-async def read_saved_item(runtime, db, context, reference):
-    from services.task_execution.content_objects import ContentReference, is_current, load
-    from services.task_execution.contracts import TaskState
-    from services.task_execution.direct_loop import content_followup_state
+async def read_saved_item(runtime, db, context, reference, *, request=None):
+    from services.task_execution.content_objects import ContentReference
     import asyncio
 
     await asyncio.to_thread(check_source_scope, db, context)
     target = ContentReference.model_validate(reference)
-    state = runtime.task_execution_state or content_followup_state(runtime)
-    if not is_current(state, target.artifact_id):
-        roots = {row['root_task_id'] for row in getattr(runtime, 'task_content_groups', ())
-                 if row['artifact_id'] == target.artifact_id}
-        if len(roots) != 1 or runtime.task_execution_state is not None:
-            raise ValueError('CHAT_CONTENT_VERSION_UNAVAILABLE')
-        root = roots.pop()
-        source = await runtime.read_content_root(root)
-        if not source:
-            raise ValueError('CHAT_CONTENT_VERSION_UNAVAILABLE')
-        state = TaskState.model_validate(source['state'])
-        if str(state.root_task_id) != str(root):
-            raise PermissionError('CHAT_SOURCE_DENIED')
-    if state is None or (str(state.conversation_id), str(state.org_id), str(state.actor_user_id)) != (
-            str(context.conversation_id), str(context.org_id), str(context.actor_user_id)):
-        raise PermissionError('CHAT_SOURCE_DENIED')
-    identity = state.execution_identity
-    if (identity.workspace_owner_id != str(context.workspace_owner_id)
-            or identity.context_scope != context.context_scope
-            or identity.personal_context_allowed != context.personal_context_allowed):
-        raise PermissionError('CHAT_SOURCE_DENIED')
-    if not is_current(state, target.artifact_id):
-        raise ValueError('CHAT_CONTENT_VERSION_UNAVAILABLE')
-    artifact, document, item = load(state, target)
-    return {'document_title': document.title,
+    runtime._content_source_request = request
+    from services.task_execution.content_source import resolve, ContentSourceError
+    try:
+        source = await resolve(runtime, target, context=context, refresh=True)
+    except ContentSourceError as error:
+        if str(error) == 'CONTENT_SOURCE_SCOPE_DENIED':
+            raise PermissionError('CHAT_SOURCE_DENIED') from error
+        if str(error) in {'CONTENT_SOURCE_UNAVAILABLE', 'CONTENT_BASE_VERSION_CHANGED'}:
+            raise ValueError('CHAT_CONTENT_VERSION_UNAVAILABLE') from error
+        raise
+    state = source.state
+    from services.task_execution.content_objects import _load_record
+    from services.task_execution.content_revision import record_read
+    from services.task_execution.methods import content_format_contract
+    artifact, record, item = _load_record(state, target)
+    document = record.document
+    contract = content_format_contract(record.presentation_profile)
+    if request is not None:
+        record_read(runtime, request, artifact, record, target.item_index)
+    return {'document_title': document.title, 'format_contract': contract,
             'content_source': {**target.model_dump(mode='json'), 'sha256': artifact.sha256},
             'item': item.model_dump(mode='json', exclude_none=True)}
 
@@ -682,7 +769,7 @@ def read_image_view(handler, request, context, reference):
 
 def show_image(handler, request, context, reference):
     locator, image, url = _resolve_image_view(handler, request, context, reference)
-    return {'type': 'image', 'url': url, 'alt': '会话中的已有图片',
+    return {'type': 'image', 'url': url, 'alt': '会话中的已有图片', 'image_presentation': 'existing_image',
             'width': image.get('width'), 'height': image.get('height'),
             'source_message_id': locator['message_id'], 'source_content_index': locator['content_index']}
 
@@ -993,7 +1080,7 @@ def verified_video_status_text(text, *, fresh=False, confirmed_item=None):
 
 
 def semantic_context(request, runtime=None):
-    projection = getattr(runtime, 'workflow_projection', None) or (getattr(request, 'params', None) or {}).get('_ecom_workflow') or {}
+    projection = request_projection(runtime, request)
     raw = projection.get('request_context')
     if raw is None:
         return None

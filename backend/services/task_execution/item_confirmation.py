@@ -1,7 +1,32 @@
 """User-authored confirmation conditions for numbered content plans."""
+from services.task_execution.request_window import projection as request_projection
+
 import json
 from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class WaitingConditions(BaseModel):
+    """Future waiting conditions, with no fields capable of granting approval."""
+    model_config = ConfigDict(extra='forbid', strict=True, json_schema_extra={'examples': [
+        {'tool': 'generate_image', 'wait_for': [3], 'wait_all': False},
+        {'tool': 'generate_image', 'wait_for': [], 'wait_all': True}], 'allOf': [
+        {'if': {'anyOf': [
+            {'required': ['wait_all'], 'properties': {'wait_all': {'const': True}}},
+            {'required': ['wait_for'], 'properties': {'wait_for': {'minItems': 1}}}]},
+         'then': {'required': ['tool'], 'properties': {'tool': {'type': 'string',
+             'enum': ['generate_image', 'generate_video']}}}}]})
+    tool: Literal['generate_image', 'generate_video'] | None = None
+    wait_for: list[Annotated[int, Field(ge=1, le=100)]] = Field(default_factory=list, max_length=100, json_schema_extra={'uniqueItems': True})
+    wait_all: bool = False
+
+    @model_validator(mode='after')
+    def bounded(self):
+        if (self.wait_for or self.wait_all) and self.tool is None:
+            raise ValueError('CONTENT_CONFIRMATION_TOOL_REQUIRED')
+        if len(set(self.wait_for)) != len(self.wait_for):
+            raise ValueError('CONTENT_CONFIRMATION_DUPLICATE_ITEM')
+        return self
 
 
 class MediaDirective(BaseModel):
@@ -12,7 +37,7 @@ class MediaDirective(BaseModel):
     wait_all: bool = Field(default=False, description='用户要求该工具的全部成果等后续确认才执行；即使本轮尚未写出方案也要填写。')
     approved: list[Annotated[int, Field(ge=1, le=100)]] = Field(default_factory=list, max_length=100,
         description='本轮同意的真实待确认条目；普通选择ready方案不是新的审批。')
-    confirmation_only: bool = False
+    confirmation_only: bool = Field(default=False, description='true表示只确认原版执行；false且approved非空表示已批准先修订再执行，旧版不可直接派发。')
     artifact_id: str | None = Field(default=None, min_length=1, max_length=200)
     revision: int | None = Field(default=None, ge=1)
 
@@ -26,9 +51,11 @@ class MediaDirective(BaseModel):
 
 
 def directive(request, runtime):
-    projection = getattr(runtime, 'workflow_projection', None) or (getattr(request, 'params', None) or {}).get('_ecom_workflow') or {}
+    projection = request_projection(runtime, request)
     raw = (projection.get('request_context') or {}).get('media')
-    return MediaDirective.model_validate(raw) if raw is not None else MediaDirective()
+    value = MediaDirective.model_validate(raw) if raw is not None else MediaDirective()
+    from .saved_image_revision import revised_approval
+    return revised_approval(runtime, request, value)
 
 
 def record_decision(runtime, request, state, value):
@@ -79,7 +106,7 @@ def record_slot(runtime, state, call, reference):
 
 def _check_directive(call, state, value, *, allow_new=False):
     from . import content_objects as content
-    approval = set(value.approved) if value.confirmation_only and value.tool==call['name'] else set()
+    approval = set(value.approved) if value.tool==call['name'] else set()
     current_wait = value.tool==call['name'] and bool(value.wait_all or value.wait_for)
     catalog = content.catalog(state, for_model=True)
     if not current_wait and not approval and not any(row.get('confirmation_tool') for row in catalog):

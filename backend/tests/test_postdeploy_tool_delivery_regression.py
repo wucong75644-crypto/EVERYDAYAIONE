@@ -14,7 +14,8 @@ from services.task_execution.contracts import Artifact, TaskState
 from services.task_execution.direct_loop import schemas
 from tests.test_model_directed_loop import case, execute
 from tests.test_model_directed_records import operation_state, record_calls, Registry
-from tests.test_task_execution_model_bridge import call
+from tests.model_update_fixtures import call
+from tests.test_task_execution_model_bridge import call as raw_call
 from services.tools import ToolCall
 
 
@@ -255,17 +256,19 @@ async def test_task_total_text_budget_still_rejects_without_losing_saved_drafts(
 
 @pytest.mark.asyncio
 async def test_wrong_patch_nesting_is_repaired_without_rewriting_other_items_or_authorizing_images():
+    from tests.semantic_fixtures import observed_revision
     r, p, h, q = case()
     initial = {'title': '三套方案', 'items': [{'title': str(i), 'body': f'原稿{i}'} for i in range(1, 4)]}
     await execute(r, p, h, q, [call(co.SAVE, {'document': initial}, 'save-original')])
     old = r.task_execution_state
     row, = co.catalog(old)
     base = {'artifact_id': row['artifact_id'], 'item_index': 1}
-    await execute(r, p, h, q, [call(co.SAVE, {'base': base,
-        'updates': [{'item_index': 1, 'body': '第一套修订原文'}]}, 'bad-patch')])
+    observed_revision(r, q, row, [1])
+    await execute(r, p, h, q, [raw_call(co.SAVE, {'base': base,
+        'updates': [{'item_index': 1, 'item': {'body': '第一套修订原文'}}]}, 'bad-patch')])
     error = json.loads(p.messages[-1]['content'])
-    assert error['code'] == co.INVALID_OBJECT
-    assert any(issue['loc'] == ['updates', 0, 'item'] for issue in error['issues'])
+    assert error['code'] == 'CONTENT_PRESENTATION_ARGUMENTS_INVALID'
+    assert any(issue['path'] == '$.updates[0].item' for issue in error['issues'])
     assert r.task_execution_state == old
     await execute(r, p, h, q, [call(co.SAVE, {'base': base,
         'updates': [{'item_index': 1, 'item': {'body': '第一套修订原文'}}]}, 'fixed-patch')])
@@ -286,7 +289,7 @@ def test_semantic_previous_result_binds_the_receipt_but_explicit_old_image_stays
     tool, = model_tools([image], inline_image=True, generated_image_edit=True,
         previous_image_reference={'message_id': 'prior', 'content_index': 0}, single_image_edit=True)
     properties = tool['function']['parameters']['properties']
-    assert set(properties) == {'materials', 'source_message_id', 'source_content_index', 'edit_instruction'}
+    assert set(properties) == {'materials', 'source_reference', 'source_message_id', 'source_content_index', 'edit_instruction'}
     from pydantic import ValidationError
     with pytest.raises(ValidationError):
         request_type(properties, {'draft': {'title': '旧底图'}}).model_validate({'draft': {'title': '旧底图'}})

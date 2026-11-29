@@ -6,14 +6,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 import pytest
-from tests.semantic_fixtures import semantic_request
+from tests.semantic_fixtures import semantic_request, observed_revision
 from services.task_execution import content_objects as co
 from services.task_execution.contracts import TaskError, TaskState
 from services.task_execution.direct_loop import context_message, schemas, image_plan_item
 from services.task_execution.reducer import digest
 from services.tools.catalog import build_capability_catalog
 from tests.test_model_directed_loop import case, execute
-from tests.test_task_execution_model_bridge import call
+from tests.model_update_fixtures import call
 from tests.test_skill_storage import storage  # noqa: F401
 
 
@@ -30,6 +30,7 @@ async def registered():
     assert len(blocks)==1 and blocks[0]['type']=='text' and blocks[0]['content_delivery_final']
     h._execute_tool_calls.assert_not_awaited()
     row=co.catalog(r.task_execution_state)[0]
+    observed_revision(r, q, row)
     return r,p,h,q,row
 
 
@@ -49,6 +50,7 @@ async def test_authored_display_markdown_survives_revision_without_entering_tool
     first, = await execute(r, p, h, q, [call(co.SAVE, {'document': draft}, 'write')])
     assert first['text'] == '\n\n'.join((intro, prefix, original))
     row, = co.catalog(r.task_execution_state)
+    observed_revision(r, q, row)
     revised_block, = await execute(r, p, h, q, [call(co.SAVE, {
         'base': {'artifact_id': row['artifact_id'], 'item_index': 1},
         'updates': [{'item_index': 1, 'item': {'body': revised}}],
@@ -102,6 +104,7 @@ async def test_writing_records_one_shared_origin_and_only_explicit_execution_sel
         with pytest.raises(TaskError, match='CONTENT_SOURCE_IMAGE_UNAVAILABLE'):
             co.compile_input(r.task_execution_state, 'generate_image', {}, {**reference, 'source_image_indices': indices})
 
+    observed_revision(r, q, row, [2])
     await execute(r, p, h, q, [call(co.SAVE, {'base': reference,
         'updates': [{'item_index': 2, 'item': {'body': '修订版原文。'}}]}, 'revise')])
     revised, = co.catalog(r.task_execution_state)
@@ -288,6 +291,7 @@ async def test_fresh_upload_revision_single_and_all_reach_native_snapshot(monkey
     for item in doc['items']: item['materials']=[{'reference':{'message_id':source_id,'content_index':1},'role':'原产品','usage':'input'}]
     await execute(r,p,h,q,[call(co.SAVE,{'document':doc},'write')])
     row=co.catalog(r.task_execution_state)[0]
+    observed_revision(r, q, row, [2])
     edited={**doc['items'][1],'body':'刚改的第二条：樱花主视觉，FUJI-3776m'}
     await execute(r,p,h,q,[call(co.SAVE,{'base':ref(row,2),'updates':[{'item_index':2,'item':edited}]},'edit')])
     row=co.catalog(r.task_execution_state)[0]; snapshots=[]
@@ -802,7 +806,12 @@ async def test_plain_answer_still_delivered_when_registration_tool_is_available(
     delivery = CollectingExecutionSink()
 
     async def stream(**kwargs):
-        assert co.SCHEMA in kwargs['tools']
+        from services.handlers.chat.content_tools import model_tools
+        projected, = model_tools([co.SCHEMA])
+        from services.task_execution.reference_boundary import ModelReferenceBoundary
+        projected = ModelReferenceBoundary(None).schema(projected)
+        assert projected in kwargs['tools']
+        assert 'version' not in projected['function']['parameters']['$defs']['ContentDocument']['properties']
         yield StreamChunk(content='普通')
         assert delivery.text == '普通'
         yield StreamChunk(content='回答')
@@ -1693,7 +1702,9 @@ async def test_steer_attachments_project_to_original_turn_with_verified_workspac
     text, visual = entry['content']
     assert text['text'].startswith(directive)
     assert all(item['resource_ref'] in text['text'] for item in attachments)
-    assert visual == {'type': 'image_url', 'image_url': {'url': 'https://cdn.example.test/ref.png'}}
+    assert visual['_visual_reference']['resource_ref'] == attachments[0]['resource_ref']
+    from services.adapters.chat_protocol import chat_messages
+    assert chat_messages([entry])[0]['content'][1] == {'type': 'image_url', 'image_url': {'url': 'https://cdn.example.test/ref.png'}}
     from services.handlers.chat_context.attachments import format_attachments
     initial = format_attachments([{'name': 'brief.txt', 'workspace_path': 'brief.txt'}])
     records = json.loads(text['text'].split('\n')[-1])
@@ -1759,7 +1770,10 @@ def test_steer_visual_input_requires_verified_image_kind(tmp_path, monkeypatch):
     assert ordinary['path'] == 'renamed.png'
     assert verified['visually_present'] is True
     assert urls == ['verified.png']
-    assert images == [{'type': 'image_url', 'image_url': {'url': 'https://cdn.example.test/verified.png'}}]
+    assert images[0]['_visual_reference']['resource_ref'] == bound[1].resource_ref
+    from services.adapters.chat_protocol import chat_messages
+    assert chat_messages([{'role': 'user', 'content': images}])[0]['content'] == [
+        {'type': 'image_url', 'image_url': {'url': 'https://cdn.example.test/verified.png'}}]
 
 
 @pytest.mark.asyncio

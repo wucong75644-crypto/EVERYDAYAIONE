@@ -13,6 +13,7 @@ from uuid import UUID
 from pydantic import Field, StrictInt, field_validator, model_validator
 
 from .contracts import Fact, TaskError, TaskState
+from . import action_target_contract
 
 CONTEXT = '_request_context_v1'
 KEY = '_request_resolution_v1'
@@ -39,7 +40,8 @@ class Target(Fact):
     source_message_id: str | None = Field(default=None, description='图片复制target_fields.source_message_id；稿件复制source_request.message_id。不是轮次数或文件ID。')
     artifact_id: str | None = Field(default=None, min_length=1, max_length=200)
     revision: int | None = Field(default=None, strict=True, ge=1)
-    item_indices: tuple[StrictInt, ...] = Field(default=(), max_length=100)
+    item_indices: tuple[StrictInt, ...] = Field(default=(), max_length=100,
+        description='只列用户本次实际操作的原条目编号。第三个为[3]；第一和第三个为[1,3]。目录有三项不代表操作全部，未改项后台保留。')
     content_index: int | None = Field(default=None, strict=True, ge=0, description='复制target_fields.content_index，不自行按图片数量计数。')
 
     @field_validator('source_message_id')
@@ -82,10 +84,17 @@ def selection_schema(runtime=None):
         for key in ('media', 'deliveries', 'continue_delivery', 'platform_changed', 'platform'):
             frame['properties'].pop(key, None)
     frame['required'] = ['target', 'focus']
+    from .image_history import selection_purpose
+    purpose = selection_purpose(runtime) if runtime is not None else None
+    examples = [example for example in action_target_contract.selection_examples() if purpose is None or example['intent'] == purpose[0]]
+    guidance = action_target_contract.GUIDANCE if purpose else action_target_contract.SELECTION_GUIDANCE
     return {'type': 'function', 'function': {'name': SELECT,
         'description': '核对最近请求或读取来源后，明确选择/纠正本次动作与目标。只单独调用，不执行业务；'
-                       'request_context填写所选需求的规格、素材和target，不沿用无关旧方案。未准备执行稿、未派发且没有接回旧任务时可纠正。',
+                       'request_context填写所选需求的规格、素材和target，不沿用无关旧方案。intent=explain时用image_action=analyze表示分析，display_existing表示实际向用户展示已有图；改成其他意图时image_action填null。未准备执行稿、未派发且没有接回旧任务时可纠正。'
+                       ' 历史图片的名称和模型填写的role不是视觉事实；requires_view_before_selection=true时先单独调用read_conversation_text.view_image核实，再选择该图。重新展示仍引用原图image_ref，不作为新的生成事件。'
+                       + guidance,
         'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['intent', 'request_context'],
+                       'allOf': action_target_contract.schema_rules(), 'examples': examples,
                        '$defs': definitions,
                        'properties': {'intent': {'type': 'string', 'enum': list(IMAGE_INTENTS)}, 'request_context': frame}}}}
 
@@ -100,7 +109,7 @@ async def select(runtime, request, prepared, args):
         old_target = Target.model_validate(merged['target']).model_dump(exclude={'basis'}) if merged.get('target') else None
         new_target = Target.model_validate(raw_frame['target']).model_dump(exclude={'basis'}) if raw_frame.get('target') else None
         if old_target != new_target:
-            for field in ('size', 'canvas_image', 'canvas_resource', 'materials', 'reference_usage'):
+            for field in ('size', 'size_rules', 'canvas_image', 'canvas_resource', 'materials', 'reference_usage'):
                 merged.pop(field, None)
             # Approval belongs to an exact saved object, never to a corrected
             # image/request. Waiting conditions may survive an alias change
@@ -115,6 +124,8 @@ async def select(runtime, request, prepared, args):
                     or old_source and new_source and old_source != new_source):
                 merged.pop('media', None)
         raw_frame = {**merged, **raw_frame}
+    if args['intent'] != 'explain':
+        raw_frame = {**raw_frame, 'image_action': None}
     frame = ImageRequestContext.model_validate(raw_frame)
     if frame.target is None or frame.focus is None or workflow is None or workflow.value is None or workflow.value.kind != 'ordinary_image':
         raise TaskError('REQUEST_TARGET_CONTROL_UNAVAILABLE')
@@ -172,7 +183,12 @@ def groups(runtime):
     unique = {}
     for group in result:
         unique.setdefault((group['artifact_id'], group['revision']), group)
-    return list(unique.values())
+    latest = {}
+    for group in unique.values():
+        key = (group.get('root_task_id'), group.get('object_key') or group['artifact_id'])
+        latest[key] = max(latest.get(key, 0), group['revision'])
+    return [group for group in unique.values() if group['revision'] == latest[
+        (group.get('root_task_id'), group.get('object_key') or group['artifact_id'])]]
 
 
 def active_request(snapshot):
@@ -195,7 +211,7 @@ def active_request(snapshot):
     return None
 
 
-def model_context(runtime):
+def native_context(runtime):
     snapshot = context(runtime)
     if snapshot is None:
         return None
@@ -222,6 +238,11 @@ def model_context(runtime):
                 '目标不明确或缺少资料时，用respond_without_execution提交具体问题；该工具不执行业务。'
                 '已读来源后需要纠正选择时，先单独调用resolve_request_target，不能直接换content_source。'
                 '目标缺稿时依据真实需求准备新稿，不执行无关旧稿。'}
+    if snapshot.get('image_reference_version') == 1:
+        from .image_history import selection_metadata
+        selection_metadata(runtime, result['image_results'], model_view=True)
+        for row in requests:
+            selection_metadata(runtime, row.get('images', []), model_view=True)
     if snapshot.get('catalog_version') == 2:
         from .request_catalog import project
         result['image_results'] = [{**image, 'target_fields': {'kind': 'image',
@@ -248,36 +269,49 @@ def model_context(runtime):
             'quoted_images是客户端携带的历史引用，保留原始来源；selected_images是模型解析的使用关系，不能冒充用户明确指定。'
             'chat_turn_status只表示聊天回合，不表示图片任务完成。没有保存稿的需求仍是有效候选，不用旧稿补缺。'
             '保存稿标题属于历史记录，不解释为当前任务。content目标填写source_message_id，复制其source_request.message_id；'
-            '图片目标复制reference.message_id和content_index，纠正和路由用相同引用。'
+            '图片目标复制目录中的图片选择字段，纠正和路由使用同一引用。'
             '新上传和历史参考可同时使用，没有上传不代表自动继承最近图片。')
         result['instruction'] += ('用户已经明确的约束应当保留，不自行提出删除/改写等新选项或反复确认；'
             '仅当执行确实缺少必要信息且无法从原话取得时澄清。目标已明确且未改变时无需重复调用目标纠正工具。')
-    from .image_reference_catalog import for_runtime
-    images = for_runtime(runtime)
-    if images is not None:
-        result = images.encode(result)
-        result['image_reference_version'] = 1
-        result['image_reference_catalog'] = images.candidates
-        result['instruction'] = result['instruction'].replace(
-            '图片目标复制reference.message_id和content_index，纠正和路由用相同引用。',
-            '图片目标复制image_ref，纠正和路由用同一短引用。')
-        result['instruction'] += ('图片选择复制image_ref；编辑、素材和只读图片工具使用同一短引用。'
-            '编号绑定当前输入快照，不复制其他输入中的编号。后台保留真实消息ID、位置及轮次来源。'
-            '尚未保存的需求选request或image后准备新稿，不能编造content目标、稿件ID或basis；'
-            'content仅用于目录中真实存在且版本匹配的保存稿。')
-    return result
+    rejection = (result.get('resolution') or {}).get('rejection') or {}
+    candidate = rejection.get('candidate_target') or {}
+    if rejection.get('code') == 'REQUEST_TARGET_IMAGE_REQUIRES_VIEW' and candidate.get('kind') == 'image':
+        from .image_history import selection_recovery
+        rejection['recovery'] = selection_recovery(runtime, {
+            'message_id': candidate['source_message_id'], 'content_index': candidate['content_index']},
+            intent=rejection.get('requested_intent', 'explain'),
+            image_action=rejection.get('image_action', 'display_existing'), model_view=True)
+        rejection['instruction'] = '按recovery指定的tool和arguments继续，保留原候选和用户动作；核图或选择不等于展示或生成。'
+    from .reference_boundary import NativeContext
+    return NativeContext(result)
 
 
-def freeze_frame(runtime, request, frame, intent):
+def model_context(runtime):
+    """Explicit transport projection; native consumers use native_context."""
+    result = native_context(runtime)
+    if result is None:
+        return None
+    from .reference_boundary import for_runtime
+    boundary = for_runtime(runtime)
+    projected = boundary.context(result)
+
+    return projected
+
+
+def freeze_frame(runtime, request, frame, intent, *, image_count=None):
     """One admission contract for router choices and later model corrections."""
     raw = frame.target.model_dump(mode='json', exclude_none=True) if frame.target else None
+    if raw:
+        action_target_contract.validate(intent, raw['kind'])
     if (context(runtime) or {}).get('catalog_version') == 2 and raw:
         if raw['kind'] == 'content' and intent in {'execute_saved', 'repeat'} and frame.focus == 'current_request':
             raise TaskError('REQUEST_TARGET_FOCUS_CONFLICT')
         if raw['kind'] == 'content' and intent in {'execute_saved', 'repeat'}:
             selected = next((g for g in groups(runtime) if g['artifact_id'] == raw['artifact_id'] and g['revision'] == raw['revision']), None)
-            if (selected and frame.size.mode == 'inherit_reference'
-                    and any(item['item_index'] in raw['item_indices'] and item.get('options', {}).get('aspect_ratio') == 'auto'
+            if (selected
+                    and any(item['item_index'] in raw['item_indices']
+                            and frame.size_for(item['item_index']).get('mode') == 'inherit_reference'
+                            and item.get('options', {}).get('aspect_ratio') == 'auto'
                             for item in selected['items'])):
                 # Do not adopt the old task and then discover this known frozen
                 # size conflict at native dispatch. Preserve the recipe or
@@ -292,7 +326,17 @@ def freeze_frame(runtime, request, frame, intent):
                 if inputs and all(inputs) and any(m.usage == 'input' and (
                         m.reference.message_id, m.reference.content_index) not in allowed for m in frame.materials):
                     raise TaskError('REQUEST_TARGET_SAVED_INPUTS_CHANGED')
-    return freeze(runtime, request, raw, focus=frame.focus)
+    selected = next((g for g in groups(runtime) if raw and raw['kind'] == 'content'
+        and g['artifact_id'] == raw['artifact_id'] and g['revision'] == raw['revision']), None)
+    from .request_window import normalize_media
+    normalize_media(frame, selected)
+    result = freeze(runtime, request, raw, focus=frame.focus)
+    if result is not None:
+        description = frame.model_dump(mode='json', exclude_none=True, exclude={'target', 'focus'})
+        if raw and raw['kind'] != 'content' and frame.confirmation is not None:
+            description['media'] = {**description['media'], 'wait_for': [], 'wait_all': False}
+        result['action'] = {'intent': intent, 'image_count': image_count, 'request_context': description}
+    return result
 
 
 def freeze(runtime, request, raw, *, focus=None):
@@ -311,12 +355,20 @@ def freeze(runtime, request, raw, *, focus=None):
         if target.kind == 'request' and source is None:
             raise TaskError('REQUEST_TARGET_NOT_VISIBLE')
         if target.kind == 'image':
+            from .image_history import requires_view
+            reference = {'message_id': target.source_message_id, 'content_index': target.content_index}
+            if snapshot.get('image_reference_version') == 1 and requires_view(runtime, reference):
+                raise TaskError('REQUEST_TARGET_IMAGE_REQUIRES_VIEW')
             if target.basis == 'current_input' and target.source_message_id != snapshot['input_message_id']:
                 if target.source_message_id != active_request(snapshot):
                     raise TaskError('REQUEST_TARGET_BASIS_INVALID')
                 value['basis'] = 'active_request'  # Same focused source, canonical relation.
             actual = next((i for i in snapshot.get('image_results', ())
                            if (i['source_message_id'], i['content_index']) == (target.source_message_id, target.content_index)), None)
+            if actual is None:
+                from .image_history import recovered
+                actual = next((i for i in recovered(runtime)
+                    if (i['source_message_id'], i['content_index']) == (target.source_message_id, target.content_index)), None)
             if not actual and not (source and any(i['reference']['content_index'] == target.content_index for i in source.get('images', ()))):
                 raise TaskError('REQUEST_TARGET_IMAGE_NOT_FOUND')
             if actual:
@@ -394,6 +446,31 @@ def check(runtime, request, call, *, root_task_id=None):
     if value is None or value['status'] != 'resolved' or value['input_revision'] != input_revision(runtime, request):
         return ('REQUEST_TARGET_UNRESOLVED', '本次目标尚未明确或输入已变化。核对最近需求与方案，不派发历史旧稿；有歧义时询问具体目标。')
     target = value['target']
+    from services.handlers.chat.content_tools import semantic_intent
+    if call['name'] == 'save_task_text' and target['kind'] != 'content' and semantic_intent(request, runtime) == 'write':
+        if args.get('base') or args.get('message_source') or args.get('new_content'):
+            return ('REQUEST_TARGET_NEW_DRAFT_REQUIRED',
+                    '本次要求新写文字方案。使用document新建，素材放document.items[].materials；'
+                    '省略new_content，不修订无关旧稿。continue_execution=false。')
+    try:
+        action_target_contract.validate(semantic_intent(request, runtime), target['kind'])
+    except TaskError:
+        return (action_target_contract.CODE, action_target_contract.GUIDANCE)
+    if (call['name'] == 'save_task_text' and target['kind'] == 'content'
+            and ('document' in args or 'message_source' in args)):
+        from .content_objects import REVISION_USAGE
+        return ('REQUEST_TARGET_REVISION_REQUIRED',
+            '本次已选定真实保存稿。先用read_conversation_text读取所选完整条目，'
+            '再用save_task_text的base和updates修订原稿；不要重新登记整组document或message_source。'
+            '仅更新用户指定的条目和字段，保留其他条目、未改规格与素材。'
+            '用户只要求修改方案、不出图时continue_execution=false；修改并出图才设为true。' + REVISION_USAGE)
+    if call['name'] == 'save_task_text' and target['kind'] == 'content':
+        updates = args.get('updates')
+        if (isinstance(updates, list) and all(isinstance(u, dict) and type(u.get('item_index')) is int for u in updates)
+                and not {u['item_index'] for u in updates} <= set(target['item_indices'])):
+            return ('REQUEST_TARGET_ITEM_SELECTION_MISMATCH',
+                '本次仅选择了条目' + str(target['item_indices']) + '，未保存任何修改。'
+                'updates只提交这些条目；其他条目由后台原样保留，不重新填写。')
     if call['name'] == 'read_task_result':
         if target['kind'] == 'content':
             from .content_objects import content_image_receipts
@@ -427,8 +504,14 @@ def check(runtime, request, call, *, root_task_id=None):
         state = getattr(runtime, 'task_execution_state', None)
         from .content_objects import objects
         fresh = state and any(a.id == ref.get('artifact_id') and str(a.source_task_id) == value['execution_task_id'] for a in objects(state))
-        if fresh:
+        if fresh and target['kind'] != 'content':
             return None
+        if fresh and ref.get('artifact_id') != target.get('artifact_id'):
+            from .content_revision import saved_reference
+            saved = saved_reference(runtime, request, target)
+            if (saved and saved['artifact_id'] == ref.get('artifact_id')
+                    and ref.get('item_index') in target.get('item_indices', ())):
+                return None
         if (target['kind'] != 'content' or ref.get('artifact_id') != target.get('artifact_id')
                 or ref.get('item_index') not in target.get('item_indices', ())):
             return ('REQUEST_TARGET_CONTENT_MISMATCH', '调用引用的方案与本次目标不一致。本次未执行，请使用目标版本，不能改用旧成品。')
@@ -437,6 +520,10 @@ def check(runtime, request, call, *, root_task_id=None):
         return check(runtime, request, call, root_task_id=(source or {}).get('state', {}).get('root_task_id', ''))
     elif target['kind'] == 'image' and call['name'] == 'generate_image':
         selected = (target['source_message_id'], target['content_index'])
+        from .image_history import requires_view
+        if context(runtime).get('image_reference_version') == 1 and requires_view(runtime, {
+                'message_id': selected[0], 'content_index': selected[1]}):
+            return ('REQUEST_TARGET_IMAGE_REQUIRES_VIEW', '尚未核实这张历史图片，先用view_image读取，核对用户要求后选择；本次未派发。')
         draft = args.get('draft')
         if isinstance(draft, dict) and not isinstance(draft.get('materials', ()), (list, tuple)):
             return None
@@ -468,9 +555,13 @@ def check_display(runtime, request, reference):
     from services.handlers.chat.content_tools import semantic_intent
     from .content_delivery import input_revision
     value = binding(runtime)
+    from services.handlers.chat.existing_image_delivery import action
+    if semantic_intent(request, runtime) != 'explain':
+        raise TaskError('REQUEST_TARGET_EXISTING_RESULT_NOT_REQUESTED')
     if (value is None or value['status'] != 'resolved'
-            or value['input_revision'] != input_revision(runtime, request)
-            or semantic_intent(request, runtime) != 'explain'):
+            or value['input_revision'] != input_revision(runtime, request)):
+        raise TaskError('REQUEST_TARGET_SELECTION_REQUIRED')
+    if action(runtime, request) == 'analyze':
         raise TaskError('REQUEST_TARGET_EXISTING_RESULT_NOT_REQUESTED')
     target = value['target']
     if target['kind'] == 'image' and (reference.get('message_id'), reference.get('content_index')) != (
@@ -478,11 +569,15 @@ def check_display(runtime, request, reference):
         raise TaskError('REQUEST_TARGET_IMAGE_MISMATCH')
     if target['kind'] == 'request':
         row = next((r for r in context(runtime)['requests'] if r['message_id'] == target['source_message_id']), None)
+        if action(runtime, request) == 'display_existing' and len((row or {}).get('images', ())) != 1:
+            raise TaskError('REQUEST_TARGET_IMAGE_SELECTION_REQUIRED')
         if not any(image['reference'] == reference for image in (row or {}).get('images', ())):
             raise TaskError('REQUEST_TARGET_IMAGE_MISMATCH')
 
     if target['kind'] == 'content':
         selected = next((g for g in groups(runtime) if g['artifact_id'] == target['artifact_id']), None)
+        if action(runtime, request) == 'display_existing' and (selected or {}).get('revision') != target['revision']:
+            raise TaskError('REQUEST_TARGET_CONTENT_CHANGED')
         task_ids = {i.get('image_task_id') for i in (selected or {}).get('items', ()) if i['item_index'] in target['item_indices']}
         if not any(i.get('task_id') in task_ids and i.get('task_id') is not None
                    and (i['source_message_id'], i['content_index']) == (reference.get('message_id'), reference.get('content_index'))
@@ -508,19 +603,31 @@ async def recover_display_selection(runtime, request, prepared, reference):
             'source_message_id': reference['message_id'], 'content_index': reference['content_index']}}})
 
 
-def image_status_reply(runtime, request):
-    """Describe only this input's effects, or the explicitly selected old slot."""
+def current_image_effects(runtime, request):
+    """Shared native evidence, not model success prose or old task results."""
     from .content_delivery import input_revision
     from .reducer import digest
-    from services.handlers.chat.content_tools import IMAGE_STATUS_NOT_SUBMITTED
     value = binding(runtime)
     if value is None or value['input_revision'] != input_revision(runtime, request):
-        return IMAGE_STATUS_NOT_SUBMITTED
+        return [], False
     state = getattr(runtime, 'task_execution_state', None)
     steps = {b.step_id for b in state.call_bindings if b.tool_name == 'generate_image'
              and b.input_sha256 == digest(sorted(getattr(runtime, 'task_direct_seen', ())))} if state else set()
     operations = [op for op in state.operations if op.step_id in steps
                   and str(op.owner_task_id) == value['execution_task_id']] if state else []
+    reused = bool(state and any(a.kind == 'image' and a.image_reuse is not None and a.step_id in steps
+                     and str(a.delivery_task_id) == value['execution_task_id'] for a in state.artifacts))
+    return operations, reused
+
+
+def image_status_reply(runtime, request):
+    """Describe only this input's effects, or the explicitly selected old slot."""
+    from services.handlers.chat.content_tools import IMAGE_STATUS_NOT_SUBMITTED
+    from .content_delivery import input_revision
+    value = binding(runtime)
+    if value is None or value['input_revision'] != input_revision(runtime, request):
+        return IMAGE_STATUS_NOT_SUBMITTED
+    operations, reused = current_image_effects(runtime, request)
     statuses = {op.status for op in operations}
     if statuses & {'reserved', 'uncertain'}:
         return '图片请求的受理状态尚未确认，本轮不会重复提交。'
@@ -530,9 +637,9 @@ def image_status_reply(runtime, request):
         return '本次图片请求未全部成功，请查看具体错误。'
     if statuses and statuses <= {'completed'}:
         return '本次图片任务已完成。'
-    if state and any(a.kind == 'image' and a.image_reuse is not None and a.step_id in steps
-                     and str(a.delivery_task_id) == value['execution_task_id'] for a in state.artifacts):
+    if reused:
         return '已复用所选方案的已有图片，本轮没有新增生成。'
+    state = getattr(runtime, 'task_execution_state', None)
     target = value['target']
     if target['kind'] == 'content':
         from .content_objects import content_image_receipts
