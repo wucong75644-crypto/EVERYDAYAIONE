@@ -31,7 +31,7 @@ def test_target_example_and_field_descriptions_match_offered_short_contract():
     assert 'target_fields.source_message_id' not in field['description']
 
 
-def test_short_projection_only_replaces_host_metadata_keeps_authored_prose_and_legacy_view():
+def test_short_projection_keeps_authored_prose_and_separates_image_facts():
     from services.handlers.chat_context.history_loader import _append_image_locators
     refs = ImageReferences(snapshot())
     ref = next(iter(refs.references.values()))
@@ -41,13 +41,21 @@ def test_short_projection_only_replaces_host_metadata_keeps_authored_prose_and_l
         'content': [{'type': 'image', 'workspace_path': '测试/灯塔.png'}],
         '_trusted_image_sources': [{'name': '灯塔.png', **ref, 'reference': ref}]})
     original = copy.deepcopy(messages)
-    public = refs.messages(messages)
+    from services.task_execution.reference_boundary import ModelReferenceBoundary
+    public, _ = ModelReferenceBoundary(refs).model_input(messages, [])
     assert messages == original
     assert public[0]['content'].startswith(authored)
-    assert '对话图片目录' in public[0]['content'] and '对话图片定位' not in public[0]['content']
-    assert ref['message_id'] not in public[0]['content']
-    assert '_image_locator_projection' not in public[0]
-    assert '对话图片定位' in messages[0]['content']  # Legacy surface remains available.
+    assert public[0]['content'] == authored
+    host = [m['content'] for m in public if m['role'] == 'system'
+            and m['content'].startswith('[Historical source facts:')]
+    assert len(host) == 1 and 'image_ref' in host[0]
+    facts = json.loads(host[0].split('\n')[-1])
+    assert facts['source_message_id'] == ref['message_id']  # Source provenance is not a selectable image reference.
+    assert facts['image_sources'][0]['reference'] == {'image_ref': next(iter(refs.references))}
+    assert ref['message_id'] not in json.dumps(facts['image_sources'])
+    assert '_history_facts' not in public[0]
+    assert messages[0]['content'] == authored
+    assert messages[0]['_history_facts']['image_sources'][0]['reference'] == ref
 
 
 @pytest.mark.asyncio
