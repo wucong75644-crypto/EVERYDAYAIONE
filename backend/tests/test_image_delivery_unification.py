@@ -264,3 +264,8 @@ async def test_model_sees_actual_current_visual_inputs_as_public_refs_not_stale_
     assert '历史viewed或文字描述不代表本次还附着那张图' in actual
     assert len(json.loads(actual)['current_visual_input']) == 1
     assert r.pending_image_inputs is None  # Request-scoped visual authority is cleared after delivery.
+
+
+def test_accepted_flag_without_task_identity_is_not_a_real_image_receipt():
+    result = AgentResult('received',metadata={'accepted':True})
+    assert result_kind(result) is None

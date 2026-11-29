@@ -400,7 +400,6 @@ def test_exact_history_over_response_budget_requires_smaller_selection(context):
 
 def test_history_visual_budget_tracks_actual_parts_and_preserves_failed_slot_positions():
     from services.handlers.chat_context.history_loader import _row_to_oai_messages
-    import json
 
     generated = {'id': 'generated', 'role': 'assistant', 'content': [
         {'type': 'image', 'url': 'https://images.invalid/generated.png', 'workspace_path': 'result.png'},
@@ -414,14 +413,16 @@ def test_history_visual_budget_tracks_actual_parts_and_preserves_failed_slot_pos
 
     history, used = _row_to_oai_messages(generated, 1)
     assert used == 0
-    assert 'generated-task' in history[-1]['content']
+    from services.handlers.chat_context.history_outcomes import HISTORY_FACTS
+    assert history[-1]['content'] == ''
+    assert history[-1][HISTORY_FACTS]['image_sources'][0]['task_id'] == 'generated-task'
     messages, used = _row_to_oai_messages(user, 1)
     parts = messages[0]['content']
     assert used == 1
     assert [part['image_url']['url'] for part in parts if part['type'] == 'image_url'] == [
         'https://images.invalid/selected.png',
     ]
-    refs = json.loads(parts[-1]['text'].splitlines()[-1])
+    refs = messages[0][HISTORY_FACTS]['image_sources']
     assert [(item['image_index'], item['content_index'], item['visually_present']) for item in refs] == [
         (1, 0, False), (2, 2, True),
     ]

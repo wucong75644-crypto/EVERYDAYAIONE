@@ -13,7 +13,7 @@ def result_kind(result, *, failed=False):
     if (metadata.get('reused') is True and metadata.get('completed') is True
             and metadata.get('task_id')):
         return 'delivered_existing'
-    if metadata.get('accepted') is True:
+    if metadata.get('accepted') is True and metadata.get('task_id'):
         return 'accepted'
     if metadata.get('accepted') is False:
         return 'rejected'
