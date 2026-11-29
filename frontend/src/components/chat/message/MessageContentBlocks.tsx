@@ -370,7 +370,7 @@ export default function MessageContentBlocks({
       })()}
       {(isStreaming || isRegenerating) && (
         <LoadingPlaceholder text={agentStepHint || (
-          lastPart?.type === 'text' ? 'AI 正在输出'
+          lastPart?.type === 'text' && Boolean(lastPart.text) ? 'AI 正在输出'
             : lastPart?.type === 'thinking' && streamingThinking ? 'AI 正在思考' : 'AI 正在处理'
         )} />
       )}
