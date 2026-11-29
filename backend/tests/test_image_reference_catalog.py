@@ -241,6 +241,9 @@ async def test_only_new_short_schema_errors_get_one_bounded_read_only_repair(mon
 async def test_route_repairs_complete_json_and_action_without_guessing_user_words(monkeypatch, failure):
     from services.agent.image.ecommerce_planner import workflow
     from services.intent_router import IntentRouter
+    from core.config import get_settings
+    monkeypatch.setattr(get_settings(), 'intent_router_enabled', True)
+    monkeypatch.setattr(get_settings(), 'dashscope_api_key', 'test-mocked-transport')
     source = snapshot(); source['catalog_version'] = 2
     good = {'kind': 'ordinary_image', 'mode': 'new', 'reuse_through_stage': 0,
         'intent': 'execute_saved', 'image_count': None, 'request_context': {
@@ -248,7 +251,8 @@ async def test_route_repairs_complete_json_and_action_without_guessing_user_word
                 'artifact_id': 'recipe', 'revision': 1, 'item_indices': [3], 'source_message_id': source['input_message_id']},
             'size_rules': [{'scope': 'items', 'item_indices': [3], 'size': {'aspect_ratio': '1:1', 'resolution': '1K'}}],
             'media': {'tool': 'generate_image', 'approved': [3], 'artifact_id': 'recipe', 'revision': 1}}}
-    good['request_context'].update(size={}, platform=None, deliveries=[], materials=[], image_action=None)
+    good['request_context'].update(size={}, platform=None, deliveries=[], materials=[], image_action=None,
+        image_completion_scope={'after_images':'unknown','evidence':[]})
     good['request_context']['media'].update(wait_for=[], wait_all=False, confirmation_only=False)
     bad = copy.deepcopy(good)
     if failure == 'missing_intent': bad.pop('intent')

@@ -20,6 +20,7 @@ def instruction_message(active, candidate, *, manual: bool, context_version: int
                   else '用户已明确选择此 Skill 处理本轮请求。' if manual
                   else '此 Skill 由模型自动加载。先核对它是否适用于用户当前动作；不适用时调用 deactivate_skill 退出，不能改变用户任务来满足方法。')
         content = (prefix + metadata + '\n' + intent
+                   + '此处方法正文已经加载，不需要再次activate_skill；按本轮实际tools中的业务工具继续。'
                    + '以下正文定义任务方法、前置资料和输出要求；结合用户最新请求遵循正文，'
                    '历史只补充相关背景，不续做已完成的其他任务。\n'
                    '只检查当前执行阶段真正依赖的必要输入；前文已完成的阶段不重跑。已有最终提示词并要求生图时，不重新检查商品策划资料。'

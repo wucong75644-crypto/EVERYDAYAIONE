@@ -711,3 +711,18 @@ it.each([
   })} isStreaming />);
   expect(container.querySelector('[data-message-id]')).not.toBeNull();
 });
+
+
+it('hides the empty completed image receipt while keeping the independent image card', () => {
+  const { container } = render(<MessageItem message={makeMessage({ role: 'assistant', status: 'completed',
+    content: [{ type: 'tool_step', tool_name: 'generate_image', tool_call_id: 'accepted', status: 'completed' }],
+  })} />);
+  expect(container.querySelector('[data-message-id]')).toBeNull();
+});
+
+it('does not hide a real image tool failure as an empty receipt', () => {
+  const { container } = render(<MessageItem message={makeMessage({ role: 'assistant', status: 'failed',
+    content: [{ type: 'tool_step', tool_name: 'generate_image', tool_call_id: 'rejected', status: 'error', output: '图片未能提交' }],
+  })} />);
+  expect(container.querySelector('[data-message-id]')).not.toBeNull();
+});

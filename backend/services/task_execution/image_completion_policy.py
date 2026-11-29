@@ -62,6 +62,50 @@ def verified_scope(scope, text, *, continued=False):
     return value
 
 
+def can_wait_for_images(runtime, request):
+    """Skip status-only sampling; the normal native completion review still runs."""
+    from . import request_resolution as resolution
+    from .request_window import input_revision
+    from .content_completion import phase
+    from .pending_batch import pending_calls
+    selected = resolution.binding(runtime) or {}
+    state = getattr(runtime, 'task_execution_state', None)
+    if (not state or not state.model_directed or state.status != 'active'
+            or selected.get('status') != 'resolved'
+            or selected.get('input_revision') != input_revision(runtime, request)
+            or selected.get('execution_task_id') != str(runtime.task_id)
+            or getattr(runtime, 'task_unreviewed_changes', None)
+            or getattr(runtime, 'task_image_completion', None) is not None):
+        return False
+    frame = (selected.get('action') or {}).get('request_context') or {}
+    scope = verified_scope(advisory_scope(frame.get('image_completion_scope')), user_text(request, runtime),
+        continued=bool(frame.get('deliveries') or frame.get('continue_delivery')))
+    if (not scope or scope.after_images != 'terminal' or frame.get('confirmation')
+            or phase(runtime, request) or pending_calls(runtime.checkpoint_base.get('messages', ()))[0]):
+        return False
+    media = frame.get('media') or {}
+    if media.get('wait_all') or set(media.get('wait_for', ())) - set(media.get('approved', ())):
+        return False
+    if any(not change.delivered for change in getattr(getattr(runtime, 'task_user_changes', None), 'items', ())):
+        return False
+    if any(op.status in {'reserved', 'uncertain'} for op in state.operations):
+        return False
+    if state.working_plan and any(step.status != 'completed' for step in state.working_plan.steps):
+        return False
+    draft = runtime.checkpoint_base.get('_content_response_v1') or {}
+    if draft and (draft.get('phase') not in {'committed', 'superseded'} or draft.get('delivery_complete') is False):
+        return False
+    operations, reused = resolution.current_image_effects(runtime, request)
+    target = selected['target']
+    expected = (len(target['item_indices']) if target['kind'] == 'content' else
+                1 if target['kind'] == 'image' else (selected.get('action') or {}).get('image_count'))
+    if expected is None:
+        from .inline_image_action import read_record
+        expected = 1 if read_record(runtime) is not None else None
+    return bool(not reused and expected and len(operations) == expected
+        and all(op.status in {'accepted', 'completed'} and op.receipt_ref for op in operations))
+
+
 def completion_decision(source, candidate, checkpoint, task, children, failures):
     """Called only inside the authenticated native image continuation adapter.
 

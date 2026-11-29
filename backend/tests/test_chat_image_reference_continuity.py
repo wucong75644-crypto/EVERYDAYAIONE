@@ -14,14 +14,9 @@ from services.media_tool_executor import MediaToolMixin
 
 
 def locators(messages):
-    for message in messages:
-        content = message.get("content")
-        parts = content if isinstance(content, list) else [{"type": "text", "text": content}]
-        for part in parts:
-            text = part.get("text") or ""
-            if "对话图片定位" in text:
-                return json.loads(text.split("对话图片定位", 1)[1].split("\n", 1)[1])
-    raise AssertionError("Historical image identity was dropped")
+    refs = [ref for message in messages for ref in message.get('_history_facts', {}).get('image_sources', [])]
+    assert refs, 'Historical image identity was dropped'
+    return refs
 
 
 @pytest.fixture
@@ -72,7 +67,8 @@ def test_locators_survive_visual_budget_without_granting_or_selecting_references
     row, _, _ = source
     messages, count = _row_to_oai_messages(dict(row, role=role), 0)
     assert count == 0 and len(locators(messages)) == 2
-    assert "不是自动选定" in json.dumps(messages, ensure_ascii=False)
+    assert any(m.get("_history_facts") for m in messages)
+    assert "对话图片定位" not in json.dumps(messages, ensure_ascii=False)
     assert '"type": "image_url"' not in json.dumps(messages)
     assert "https://media.test/" not in json.dumps(locators(messages))
 

@@ -162,8 +162,9 @@ async def compact_loop_with_summary(
     for idx in reversed(stale_indices):
         msg = messages[idx]
         outcome = archived_outcome_content(msg.get("content")) if msg.get("role") == "assistant" else None
-        if outcome:
-            msg["content"] = outcome
+        if outcome or msg.get("_history_facts"):
+            msg["content"] = outcome or "[已归档]"
+            msg.pop('tool_calls', None)  # Its stale results are removed below; retain facts, not orphan calls.
             msg.pop("_dashscope_output", None)
             msg.pop("reasoning_content", None)
         else:

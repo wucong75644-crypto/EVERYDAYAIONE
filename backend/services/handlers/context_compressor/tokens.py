@@ -33,6 +33,8 @@ def estimate_tokens(messages: List[Dict[str, Any]]) -> int:
     """估算 messages 列表的总 token 数（基于字符数，偏保守）"""
     total_chars = 0
     for msg in messages:
+        if msg.get("_history_facts"):
+            total_chars += len(json.dumps(msg["_history_facts"], ensure_ascii=False))
         content = msg.get("content")
         if isinstance(content, str):
             total_chars += len(content)

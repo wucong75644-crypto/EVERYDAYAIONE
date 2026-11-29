@@ -19,9 +19,30 @@ CONTEXT = '_request_context_v1'
 KEY = '_request_resolution_v1'
 RESPOND = 'respond_without_execution'
 SELECT = 'resolve_request_target'
+
+
+def routing_incomplete(runtime, request):
+    """A failed advisory route is not a resolved text-only request."""
+    from .request_window import input_revision
+    selected = binding(runtime) or {}
+    return bool(selected.get('status') == 'ambiguous'
+        and selected.get('input_revision') == input_revision(runtime, request)
+        and (selected.get('rejection') or {}).get('code'))
+
+
+def routing_recovery(runtime):
+    return {'ok': False, 'accepted': False, 'code': 'REQUEST_ACTION_UNRESOLVED',
+        'message': '前置动作解析未完成，不表示用户表达有歧义。先核对最新要求，单独用resolve_request_target恢复动作与目标。'
+            '按候选next_step继续；历史图要求核实时先view_image，再单独选择目标。'
+            '只看旧图用explain和display_existing；分析用analyze；文字闲聊用other和current目标。'
+            '参考所附工具JSON及当前目录，不能以历史的已展示/已生成记录作为本次交付。'
+            '确实无法确定用户目标时用respond_without_execution的clarification具体询问。',
+        'tool': SELECT, 'parameters': selection_schema(runtime)['function']['parameters'],
+        'recovery': copy.deepcopy((binding(runtime) or {}).get('rejection', {}).get('recovery'))}
 RESPONSE_SCHEMA = {'type': 'function', 'function': {'name': RESPOND,
     'description': '缺少信息或目标有歧义时，单独提交本轮澄清问题或解释并结束本轮，不执行业务。'
-                   '仅填写需要用户回答的问题或事实说明，不声称已受理/生成。写方案用保存正文工具。',
+                   '仅填写需要用户回答的问题或事实说明，不声称已受理/生成。写方案用保存正文工具。'
+                   '前置动作解析失败时，explanation不能代替恢复动作；先单独resolve_request_target，确需询问才用clarification。',
     'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['purpose', 'text'],
                    'properties': {'purpose': {'type': 'string', 'enum': ['clarification', 'explanation']},
                                   'text': {'type': 'string', 'minLength': 1, 'maxLength': 4000}}}}}
@@ -108,6 +129,10 @@ async def select(runtime, request, prepared, args):
         merged = previous.model_dump(mode='json', exclude_none=True) if previous else {}
         old_target = Target.model_validate(merged['target']).model_dump(exclude={'basis'}) if merged.get('target') else None
         new_target = Target.model_validate(raw_frame['target']).model_dump(exclude={'basis'}) if raw_frame.get('target') else None
+        rejection = (binding(runtime) or {}).get('rejection') or {}
+        if (rejection.get('code') == 'REQUEST_TARGET_IMAGE_REQUIRES_VIEW'
+                and rejection.get('candidate_target')):
+            old_target = Target.model_validate(rejection['candidate_target']).model_dump(exclude={'basis'})
         if old_target != new_target:
             merged.pop('image_completion_scope', None)
             for field in ('size', 'size_rules', 'canvas_image', 'canvas_resource', 'materials', 'reference_usage'):

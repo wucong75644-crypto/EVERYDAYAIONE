@@ -23,7 +23,6 @@ import ToolStepCard from './ToolStepCard';
 import ChangeSetCard from './ChangeSetCard';
 import SkillDraftCard from './SkillDraftCard';
 import SkillChatProposalCard from './SkillChatProposalCard';
-import { imagePlanText } from './chatImageDisplay';
 import { MESSAGE_CONTENT_LAYOUT } from './messageContentLayout';
 import { isSkillUiEnabled } from '../../../config/featureFlags';
 import { skillVersion } from '../../../services/skills';
@@ -53,7 +52,6 @@ export default function MessageContentBlocks({
   fileBlocks,
   isStreaming,
   isRegenerating,
-  textContent,
   agentStepHint,
   streamingThinking,
   thinkingStartTime,
@@ -62,7 +60,6 @@ export default function MessageContentBlocks({
   animateInitialTail = false,
 }: MessageContentBlocksProps) {
   const presentation = taskStepPresentation(message.content);
-  const hasImageTool = message.content.some(part => part.type === 'tool_step' && part.tool_name === 'generate_image');
   const firstScheduledTaskFormIndex = message.content.findIndex((part) => (
     part.type === 'form'
     && (part as import('../../../types/message').FormPart)
@@ -71,7 +68,7 @@ export default function MessageContentBlocks({
   const displayText = (rawText: string, index: number) => {
     const part = message.content[index];
     if (part?.type === 'text' && part.content_artifact_id) return rawText;
-    const text = hasImageTool ? imagePlanText(rawText) : rawText;
+    const text = rawText;
     // Retain the existing filter for legacy text following scheduled-task forms.
     return index > firstScheduledTaskFormIndex
       && /配置表单已生成|任务预览|请确认是否创建此定时任务/.test(text) ? '' : text;
@@ -373,7 +370,8 @@ export default function MessageContentBlocks({
       })()}
       {(isStreaming || isRegenerating) && (
         <LoadingPlaceholder text={agentStepHint || (
-          textContent ? 'AI 正在输出' : streamingThinking ? 'AI 正在思考' : 'AI 正在处理'
+          lastPart?.type === 'text' ? 'AI 正在输出'
+            : lastPart?.type === 'thinking' && streamingThinking ? 'AI 正在思考' : 'AI 正在处理'
         )} />
       )}
     </div>

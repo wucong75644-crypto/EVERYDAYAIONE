@@ -267,20 +267,14 @@ class ImageReferences:
             function['description'] = update_description(function['description'])
         if isinstance(function, dict) and function.get('name') in {'generate_image', 'resolve_request_target', 'read_conversation_text'}:
             function['description'] = function.get('description', '') + ' 图片选择使用当前目录image_ref，后台解析真实图片身份，不填写图片消息ID和位置。'
-        message_handle = next((handle for handle, ref in self.references.items() if 'message_id' in ref), None)
-        if self.ready_image_refs is not None:
-            message_handle = self.example_image_ref
-        if isinstance(function, dict) and function.get('name') == 'read_conversation_text' and message_handle:
-            if 'show_image' in function['parameters'].get('properties', {}):
-                example = {'show_image': {'image_ref': message_handle}}
-                function['description'] += (' 已有图片展示参数示例（从目录选择用户指定图，不默认选示例）：'
+        if isinstance(function, dict) and function.get('name') == 'read_conversation_text':
+            fields = function['parameters'].get('properties', {})
+            form = 'show_image' if 'show_image' in fields else 'view_image' if 'view_image' in fields else None
+            if form:
+                example = {form: {'image_ref': '复制所选图片的image_ref'}}
+                function['description'] += (' 图片参数结构示例（引用为占位说明，必须从实际目录选择，不能照抄）：'
                     + json.dumps(example, ensure_ascii=False)
-                    + '。view_image同样填写对象，但只供模型分析，不能代替向用户展示。')
-            elif 'view_image' in function['parameters'].get('properties', {}):
-                example = {'view_image': {'image_ref': message_handle}}
-                function['description'] += (' 当前可用核图参数示例（只说明字段，不替用户选图）：'
-                    + json.dumps(example, ensure_ascii=False)
-                    + '。核图不等于展示，需展示时核对后单独选择目标。')
+                    + '。view_image只供模型分析；show_image才向用户交付。示例不指定任何候选图片。')
         selection_handle = next((handle for handle in self.references if 'message_id' in self.references[handle]
             and (self.ready_image_refs is None or handle in self.ready_image_refs)), None)
         if self.ready_image_refs is not None:
@@ -632,9 +626,12 @@ def for_runtime(runtime):
         for image in recovered(runtime):
             handle = catalog.add(image['reference'])
             if not any(i['image_ref'] == handle for i in catalog.candidates):
+                completion = getattr(runtime, 'task_image_completion', None)
+                current = bool(completion and image.get('completion_event_id') == str(completion.event_id))
                 catalog.candidates.append({'image_ref': handle, 'name': image.get('name'),
                     'turn_number': image.get('source_turn'), 'provenance': image['provenance'],
-                    'context_revision': image['context_revision'], 'retrieved_from_history': True})
+                    'context_revision': image['context_revision'], 'retrieved_from_history': not current,
+                    'current_completion_result': current})
         from .image_history import requires_view, selection_metadata, selection_purpose
         catalog.selection_action = selection_purpose(runtime)
         from .request_resolution import binding

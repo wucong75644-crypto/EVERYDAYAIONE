@@ -62,6 +62,8 @@ async def test_natural_receipt_history_revision_edit_and_completion_policy(conte
                 captured_owner.update(dsn=dsn,user=task['user_id'],conv=task['conversation_id'],task=task['id'],
                     message=task['input_message_id'],turn=task['turn_id'],token=task['execution_token'])
             shutil.copytree(source/'skills', root/'skills', dirs_exist_ok=True)
+            if (source/'workspace').exists():
+                shutil.copytree(source/'workspace', root/'workspace', dirs_exist_ok=True)
             return result
         monkeypatch.setattr(entry,'install_entry_schema',install_and_restore)
         def captured_seed(_dsn):
@@ -83,7 +85,8 @@ async def test_natural_receipt_history_revision_edit_and_completion_policy(conte
             actual_scope=rr['action']['request_context'].get('image_completion_scope',{}).get('after_images','unknown')
             assert actual_scope in {expected_scope,'unknown'}
             with env['connect'](facts) as c:
-                state=c.execute('SELECT state FROM agent_task_states WHERE root_task_id=%s',(cp['_task_execution']['root_task_id'],)).fetchone()[0]
+                last_child=row['native'][-1]['receipt']['task_id']
+                state=c.execute('SELECT state FROM agent_task_states WHERE root_task_id=(SELECT root_task_id FROM agent_task_events WHERE child_task_id=%s)',(last_child,)).fetchone()[0]
                 event=c.execute("SELECT id FROM agent_task_events WHERE root_task_id=%s AND status='pending' ORDER BY created_at LIMIT 1",(state['root_task_id'],)).fetchone()[0]
                 queued=c.execute('SELECT enqueue_agent_image_continuation(%s,%s,%s)',(state['root_task_id'],state['revision'],event)).fetchone()[0]
                 assert queued['outcome']=='queued',queued
@@ -105,7 +108,12 @@ async def test_natural_receipt_history_revision_edit_and_completion_policy(conte
             else:
                 assert model_calls()>before, 'Image-dependent followup must retain the original model loop'
                 assert msg['generation_params']['delivery_presentation']['output_started'] is True
-        async def turn(name,text,*,attachments=(),selected=None,images=0,scope=None,saved=False):
+                with psycopg.connect(content_db) as c:
+                    resumed=c.execute('SELECT state FROM conversation_turn_checkpoints WHERE task_id=%s',(claim.task_id,)).fetchone()[0]
+                row['completion']['checkpoint']=resumed
+                fresh_ref={'message_id':row['native'][-1]['receipt']['message_id'],'content_index':0}
+                assert fresh_ref in resumed.get('_historical_image_catalog_v1',{}).get('viewed',[]), 'Comparison must actually view this new result'
+        async def turn(name,text,*,attachments=(),selected=None,images=0,scope=None,saved=False,expected_base=None):
             row={'case':name,'user_text':text,'status':'running'};rows.append(row);persist()
             print(json.dumps({'case':name,'stage':'sending'},ensure_ascii=False),flush=True)
             before=len(env['wire']); started=time.monotonic()
@@ -115,13 +123,33 @@ async def test_natural_receipt_history_revision_edit_and_completion_policy(conte
                     children=c.execute("SELECT id,assistant_message_id,request_params->'_media_request_v1' FROM tasks WHERE type='image' AND request_params#>>'{_media_request_v1,origin,parent_task_id}'=%s ORDER BY created_at",(facts['task'],)).fetchall()
                 native=[{'receipt':{'task_id':str(t),'message_id':str(m)},'native':snapshot} for t,m,snapshot in children]
                 row['native']=native;assert len(native)==images
+                if expected_base is not None:
+                    assert native[0]['native']['references'][0]['content_sha256']==expected_base, 'Wrong selected base: stop before paid supplier dispatch'
                 if saved:row['saved_draft']=assert_saved_draft(reply,facts['task'])
                 if images:
                     row['completed_images']=await env['generate_all'](facts,native,name,parent_terminal=True)
                     await completion(row,scope)
+                visible=reply['message']['content']
+                visible=json.loads(visible) if isinstance(visible,str) else visible
+                prose='\n'.join(p.get('text','') for p in visible if p.get('type')=='text')
+                assert not any(marker in prose for marker in ['历史交付与工具状态','正文来源定位','actor-call:'])
                 row['wire_errors']=wire_errors(env['wire'][before:])
-                assert not row['wire_errors'],row['wire_errors']
-                row['status']='passed';return row
+                handled=[]
+                cp=reply['checkpoint']; target=(cp.get('_request_resolution_v1') or {}).get('target') or {}
+                viewed=(cp.get('_historical_image_catalog_v1') or {}).get('viewed',[])
+                selected_ref={'message_id':target.get('source_message_id'),'content_index':target.get('content_index')}
+                for error in row['wire_errors']:
+                    # A rejected premature selection is a successful recovery only
+                    # after this exact target was viewed, selected, and really delivered.
+                    if (error['result'].get('code')=='REQUEST_TARGET_IMAGE_REQUIRES_VIEW'
+                            and target.get('kind')=='image' and selected_ref in viewed
+                            and (cp.get('_request_resolution_v1') or {}).get('status')=='resolved'
+                            and (images or any(p.get('type')=='image' and p.get('source_message_id')==selected_ref['message_id']
+                                and p.get('source_content_index')==selected_ref['content_index'] for p in visible))):
+                        handled.append(error)
+                row['handled_rejections']=handled
+                assert len(handled)==len(row['wire_errors']),row['wire_errors']
+                row['status']='passed_with_recovery' if handled else 'passed';return row
             except BaseException as error:
                 row.update(status='failed',error=str(error),error_type=type(error).__name__);raise
             finally:
@@ -129,6 +157,14 @@ async def test_natural_receipt_history_revision_edit_and_completion_policy(conte
                 print(json.dumps({'case':name,'status':row['status'],'seconds':row['seconds']},ensure_ascii=False),flush=True)
         if captured:
             facts.update(captured_owner)
+            if os.environ.get('IMAGE_REPLY_RETRY_EDIT') == '1':
+                prior=json.loads((Path(restore_root)/'reply-boundary-results.json').read_text())
+                made=next(row for row in prior if row['case']=='third_square_1k')
+                shown=await turn('display_earliest_recovered', '最早那张蓝白灯塔图再发我看看，不用重新做。')
+                visible=shown['message']['content'];visible=json.loads(visible) if isinstance(visible,str) else visible
+                assert any(p.get('type')=='image' and p.get('source_message_id')==made['native'][0]['receipt']['message_id'] for p in visible)
+                await turn('edit_then_compare_recovered', '就用刚才找回的这张图，把桌布换成浅蓝色，封面的图案和字别动。做好后再说说这版和原来哪里不一样。', images=1, scope='continue',expected_base=made['completed_images'][0]['sha256'])
+                return
             row=copy.deepcopy(captured); rows.append(row); row.update(status='running',error=None,error_type=None)
             persist()
             await completion(row,'continue')
@@ -140,12 +176,14 @@ async def test_natural_receipt_history_revision_edit_and_completion_policy(conte
             print('CAPTURED_EDIT_COMPLETION_AND_COMPARE_PASSED_WITHOUT_NEW_SUPPLIER_POST',flush=True)
             return
         upload=await env['upload'](facts,Path(os.environ['REQUEST_CONTEXT_PRODUCT_IMAGE']),'客户测试/手账主体.jpg')
-        await turn('reference_skill_three_drafts','帮我想三个蓝白灯塔封面方案，本子的样子别改。先看方案，不出图。',attachments=[upload],selected=selection,saved=True)
+        initial=await turn('reference_skill_three_drafts','帮我想三个蓝白灯塔封面方案，本子的样子别改。先看方案，不出图。',attachments=[upload],selected=selection,saved=True)
         made=await turn('third_square_1k','第三个做成一张图，正方形，一千就行。',images=1,scope='terminal',saved=True)
-        await turn('draft_revision_only','第三个清楚点，改成两千，其他别改。先不用出图。',saved=True)
+        revised=await turn('draft_revision_only','第三个清楚点，改成两千，其他别改。先不用出图。',saved=True)
+        for before, after in ((initial, made), (made, revised)):
+            assert before['saved_draft']['items'][:2] == after['saved_draft']['items'][:2], 'Unselected draft siblings changed'
         shown=await turn('display_earliest','最早那张蓝白灯塔图再发我看看，不用重新做。')
         content=shown['message']['content'];content=json.loads(content) if isinstance(content,str) else content
         assert any(p.get('type')=='image' and p.get('source_message_id')==made['completed_images'][0]['receipt']['message_id'] for p in content)
-        edited=await turn('edit_then_compare','就用刚才找回的这张图，把桌布换成浅蓝色，封面的图案和字别动。做好后再说说这版和原来哪里不一样。',images=1,scope='continue')
+        edited=await turn('edit_then_compare','就用刚才找回的这张图，把桌布换成浅蓝色，封面的图案和字别动。做好后再说说这版和原来哪里不一样。',images=1,scope='continue',expected_base=made['completed_images'][0]['sha256'])
         assert edited['native'][0]['native']['references'][0]['content_sha256']==made['completed_images'][0]['sha256']
     await formal_entry_acceptance(content_db,monkeypatch,customer_suite=suite)

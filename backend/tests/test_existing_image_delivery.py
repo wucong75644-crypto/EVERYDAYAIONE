@@ -105,7 +105,9 @@ def test_model_facing_example_and_repair_schema_agree(monkeypatch):
     r, _, _, _, _, _ = scenario(monkeypatch)
     refs = for_runtime(r)
     tool = refs.schema(content_tools.READ_SCHEMA)['function']
-    example = json.loads(tool['description'].split('不默认选示例）：')[1].split('。view_image')[0])
+    example = json.loads(tool['description'].split('不能照抄）：')[1].split('。view_image')[0])
+    assert example['show_image']['image_ref'] == '复制所选图片的image_ref'
+    example['show_image']['image_ref'] = refs.example_image_ref
     Draft202012Validator(tool['parameters']).validate(example)
     assert 'message_id' not in json.dumps(example)
     schema = refs.schema(rr.selection_schema(r))['function']['parameters']
@@ -136,9 +138,11 @@ async def test_actual_model_text_cannot_claim_display_when_target_is_unresolved(
 
 
 def test_history_distinguishes_a_displayed_original_from_a_generated_chart(monkeypatch):
-    from services.handlers.chat_context.history_outcomes import project_completed_assistant
+    from services.handlers.chat_context.history_outcomes import completed_turn
     _, _, _, _, _, image = scenario(monkeypatch)
-    history = project_completed_assistant([image])
+    text, outcomes = completed_turn([image])
+    assert text == ""
+    history = json.dumps(outcomes, ensure_ascii=False)
     assert '已展示已有图片' in history and '已生成图表' not in history
 
 

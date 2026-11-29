@@ -771,6 +771,7 @@ def show_image(handler, request, context, reference):
     locator, image, url = _resolve_image_view(handler, request, context, reference)
     return {'type': 'image', 'url': url, 'alt': '会话中的已有图片', 'image_presentation': 'existing_image',
             'width': image.get('width'), 'height': image.get('height'),
+            **{key: image[key] for key in ('workspace_path', 'name') if image.get(key)},
             'source_message_id': locator['message_id'], 'source_content_index': locator['content_index']}
 
 

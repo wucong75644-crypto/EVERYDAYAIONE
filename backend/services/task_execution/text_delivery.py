@@ -13,6 +13,16 @@ def check(runtime, request, arguments):
 
     if arguments.get('purpose') != 'explanation':
         return None
+    from .request_resolution import routing_incomplete, routing_recovery
+    if routing_incomplete(runtime, request):
+        revision = input_revision(runtime, request)
+        previous = runtime.checkpoint_base.get(KEY) or {}
+        count = (previous.get('control_rejections', 0) if previous.get('input_revision') == revision else 0) + 1
+        runtime.checkpoint_base[KEY] = {**previous, 'input_revision': revision, 'control_rejections': count}
+        result = {**routing_recovery(runtime), 'stopped': count >= 2}
+        if result['stopped']:
+            result['message'] = '这次未能完成动作和目标核实，尚未展示或提交新的图片；已完成的历史结果仍保留。'
+        return result
     from .content_completion import phase, incomplete_text
     pending = phase(runtime, request)
     if pending is None and semantic_intent(request, runtime) != 'write':

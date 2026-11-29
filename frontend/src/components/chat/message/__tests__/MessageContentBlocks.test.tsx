@@ -238,19 +238,18 @@ it.each(['running', 'completed', 'cancelled'])('hides image tool details while s
   expect(screen.queryByText('private-task-id')).not.toBeInTheDocument();
 });
 
-it('keeps selected plans but hides the old submission summary', () => {
+it('preserves natural comparison and explanation after an image tool', () => {
+  const explanation = '这两个方案风格差异明显。说明：这次只换了桌布，封面的图案和文字没有改。';
   const message = normalizeMessage({
-    id: 'receipt', conversation_id: 'c1', role: 'assistant', status: 'completed',
+    id: 'natural-reply', conversation_id: 'c1', role: 'assistant', status: 'completed',
     content: [{ type: 'text', text: '方案1 · 星空音乐家' },
       { type: 'tool_step', tool_name: 'generate_image', tool_call_id: 'call1', status: 'completed' },
-      { type: 'text', text: '✅ 1张图片任务已全部提交成功！\n\n本次提交的任务：\n\n|任务ID|状态|\n|---|---|\n|private-task-id|排队中|\n\n说明：每张6积分' }],
+      { type: 'text', text: explanation }],
   });
   render(<MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
     isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />);
   expect(screen.getByText('方案1 · 星空音乐家')).toBeInTheDocument();
-  expect(screen.queryByText(/本次提交/)).not.toBeInTheDocument();
-  expect(screen.queryByText(/排队中/)).not.toBeInTheDocument();
-  expect(screen.queryByText(/private-task-id/)).not.toBeInTheDocument();
+  expect(screen.getByText(explanation)).toBeInTheDocument();
 });
 
 vi.mock('../TaskProgressCard', () => ({ default: ({ rootTaskId, messageId }: { rootTaskId: string; messageId: string }) =>
@@ -283,4 +282,15 @@ it.each([true, false])('keeps background source reads out of the message while s
     isRegenerating={false} textContent="方案已准备好" onImageClick={vi.fn()} />);
   expect(screen.queryByText(/get_conversation_context/)).not.toBeInTheDocument();
   expect(screen.queryByText(/private source metadata/)).not.toBeInTheDocument();
+});
+
+
+it('does not call stale reasoning an active thinking phase after a tool result', () => {
+  const message = normalizeMessage({ id: 'after-tool', conversation_id: 'c1', role: 'assistant', status: 'streaming',
+    content: [{ type: 'thinking', text: '先核对图片' },
+      { type: 'tool_step', tool_name: 'read_conversation_text', tool_call_id: 'view', status: 'completed' }] });
+  render(<MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
+    isStreaming isRegenerating={false} textContent="" streamingThinking="先核对图片" onImageClick={vi.fn()} />);
+  expect(screen.getByText('AI 正在处理')).toBeInTheDocument();
+  expect(screen.queryByText('AI 正在思考')).not.toBeInTheDocument();
 });

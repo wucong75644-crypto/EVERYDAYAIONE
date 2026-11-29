@@ -1,9 +1,9 @@
 """Normalize multimodal planner messages at the Chat Completions boundary."""
-from copy import deepcopy
 
 
 def chat_messages(messages):
-    result = deepcopy(messages)
+    from services.handlers.chat_context.history_outcomes import model_history
+    result = model_history(messages)
     for message in result:
         message.pop('_image_locator_projection', None)
         message.pop('_visual_input_sources', None)

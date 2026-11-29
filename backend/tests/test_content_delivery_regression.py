@@ -8,7 +8,7 @@ import pytest
 from services.adapters.types import StreamChunk
 from services.conversation_commands import SafePoint
 from services.handlers.chat.outcome_builder import build_content_parts
-from services.handlers.chat_context.history_outcomes import project_completed_assistant
+from services.handlers.chat_context.history_outcomes import completed_turn
 from services.task_execution import content_objects as co
 from services.task_execution.content_delivery import KEY, pending_response, stage_response
 from tests.test_content_objects import case, document, model_save_chunk, run_content_loop, ref
@@ -44,7 +44,9 @@ async def test_explicit_intro_saves_displays_and_reuses_every_body_once():
     assert proposed[KEY]['text'] == draft['display_prefix']
     assert not any(m.get('tool_calls') for m in proposed['messages'])
     assert saved[-1][1][KEY]['phase'] == 'committed'
-    history = project_completed_assistant([part.model_dump(mode='json')])
+    text, outcomes = completed_turn([part.model_dump(mode='json')])
+    assert text == canonical
+    history = json.dumps(outcomes, ensure_ascii=False)
     assert '已登记并展示正文' in history and row['artifact_id'] in history
     h._execute_tool_calls.assert_not_awaited()
 
@@ -91,7 +93,8 @@ async def test_prose_after_failed_save_cannot_complete_delivery_even_without_tas
     assert rounds == 2 and not co.catalog(r.task_execution_state)
     assert blocks[-1]['content_incomplete'] is True
     parts = build_content_parts(blocks, fallback_text=totals.text)
-    history = project_completed_assistant([x.model_dump(mode='json') for x in parts])
+    _, outcomes = completed_turn([x.model_dump(mode='json') for x in parts])
+    history = json.dumps(outcomes, ensure_ascii=False)
     assert '正文未完整交付' in history
     assert '已登记并展示正文' not in history
 

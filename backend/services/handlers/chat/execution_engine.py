@@ -651,6 +651,17 @@ async def _run_loop(
                 'credits_cost': handler._calculate_credits(totals.usage) if request.calculate_credits else 0,
                 'tool_digest': _build_digest(prepared.messages, request.conversation_id, prepared.budget.turns_used)
                     if parts or getattr(runtime, 'task_image_completion', None) is None else None}
+    async def finish_image_wait(turn_index, next_round):
+        from services.task_execution.image_completion_policy import can_wait_for_images
+        if not can_wait_for_images(runtime, request):
+            return False
+        from services.task_execution.model_bridge import review_model_completion
+        await review_model_completion(runtime=runtime, prepared=prepared, blocks=blocks,
+            build_checkpoint=_build_replay_context, turn=turn_index, next_model_round=next_round,
+            repeated_tool_call_guard=repeated_tool_call_guard, sink=sink,
+            terminal_result=terminal_task_result)
+        return runtime.task_execution_state.status != 'active'
+
     thinking_mode = request.thinking_mode
     entry_question = next((b for b in blocks if b.get("ecom_entry_question") is True), None)
     if entry_question:
@@ -680,6 +691,8 @@ async def _run_loop(
             sink=sink, totals=totals, blocks=blocks, cancellation_event=cancellation_event,
             model_round=model_round, execute_tools=_execute_tools, repeated_tool_call_guard=repeated_tool_call_guard)
         if runtime.task_execution_state is not None and runtime.task_execution_state.status != 'active':
+            return None
+        if await finish_image_wait(prepared.budget.turns_used, model_round):
             return None
     while not prepared.budget.stop_reason:
         correcting = image_arguments.start_round(model_round)
@@ -1182,6 +1195,25 @@ async def _run_loop(
                         block.update(status='cancelled', output='已收到补充素材，按更新后的要求继续。')
                         await sink.on_block_update(block)
                 continue
+        from services.task_execution.request_resolution import routing_incomplete, routing_recovery
+        if not calls and routing_incomplete(runtime, request):
+            if totals.last_finish_reason != 'length' and existing_image_delivery.can_continue(runtime, request, prepared):
+                from services.task_execution.content_delivery import input_revision
+                journal = runtime.checkpoint_base.get('_existing_image_recovery_v1') or {}
+                revision = input_revision(runtime, request)
+                count = journal.get('attempts', 0) if journal.get('input_revision') == revision else 0
+                runtime.checkpoint_base['_existing_image_recovery_v1'] = {'input_revision': revision, 'attempts': count + 1}
+                recovery = routing_recovery(runtime)
+                recovery.pop('parameters', None)
+                prepared.messages.append({'role': 'system', 'content': json.dumps(recovery, ensure_ascii=False)})
+                await runtime.safe_point(SafePoint.AFTER_MODEL, replay_payload=_build_replay_context(
+                    prepared.messages, blocks, turn, next_model_round=model_round,
+                    repeated_tool_call_guard=repeated_tool_call_guard))
+                continue
+            notice = {'type': 'text', 'text': '这次未能完成动作和目标核实，尚未展示或提交新的图片；已完成的历史结果仍保留。'}
+            blocks.append(notice); totals.text += notice['text']
+            await sink.on_block(notice)
+            return None
         from services.task_execution.content_completion import phase as content_phase, incomplete_text
         pending_content = content_phase(runtime, request)
         if not calls and pending_content:
@@ -1470,6 +1502,8 @@ async def _run_loop(
             return None
         if form_hint:
             return form_hint
+        if await finish_image_wait(turn, model_round):
+            return None
     if direct_enabled(runtime) and content_objects.retry_pending(prepared.messages):
         notice = {'type': 'text', 'text': content_objects.SAVE_FAILED_TEXT, 'content_delivery_final': True, 'content_incomplete': True}
         blocks.append(notice)
@@ -1562,7 +1596,10 @@ async def _read_turn_impl(
                        and not existing_image_delivery.complete(runtime, request, blocks))
     from services.task_execution.content_completion import phase as content_phase
     draft_pending = content_phase(runtime, request) if not task_review else None
-    defer_narrative = defer_narrative or image_reply or bool(missing_delivery) or video_pending or display_pending or bool(draft_pending)
+    from services.task_execution.request_resolution import routing_incomplete
+    route_pending = not task_review and not image_completion and routing_incomplete(runtime, request)
+    defer_narrative = (defer_narrative or image_reply or bool(missing_delivery) or video_pending
+                       or display_pending or bool(draft_pending) or route_pending)
     from services.handlers.interrupt_anchor import project_interrupt_history
 
     skills = runtime.skill_runtime if runtime and not task_review else None
@@ -1577,6 +1614,8 @@ async def _read_turn_impl(
         instruction = (
             '这是已核验的图片任务完成事件。图片结果已由系统发布，按完成事件处理原目标剩余的要求。'
             '如有失败，按已记录的结果说明，不自动重提交失败的图片。'
+            '需要视觉比较时，先用read_conversation_text的view_image读取published_images中对应的image_ref及原图；'
+            '本次成果已发布不表示已经看过，不能拿其他历史图代替。'
         )
         failures = model_recovery_facts(runtime)
         if failures:
@@ -1610,11 +1649,20 @@ async def _read_turn_impl(
                   '实际执行回执才表示已提交。缺少必要信息时用clarification询问，不以说明代替保存或执行。'})
     else:
         model_messages, tools = ModelReferenceBoundary(None).model_input(model_messages, tools)
+    if route_pending:
+        from services.task_execution.request_resolution import routing_recovery
+        recovery = routing_recovery(runtime)
+        recovery.pop('parameters', None)  # The exact public schema is already in this request's tools.
+        from services.task_execution.reference_boundary import NativeContext
+        recovery = ModelReferenceBoundary(image_references).value(NativeContext(recovery))
+        model_messages.append({'role': 'system', 'content': '[Current action recovery]\n'
+            + json.dumps(recovery, ensure_ascii=False)})
     if (not task_review and not image_completion
             and content_tools.semantic_intent(request, runtime) in {'generate', 'edit', 'write_then_submit_images', 'execute_saved', 'repeat'}):
         model_messages.append({'role': 'system', 'content':
             '工具回执是执行状态事实：accepted只是已受理，不是图片已完成；completed须有真实发布结果。'
-            '取得工具回执后用自然语言回应本次用户要求，不照抄固定状态模板；不要声称回执没有证明的保存、展示或完成。'
+            '图片受理与生成状态由独立图片卡片展示，纯出图不需要补写固定确认句。'
+            '需要解释时根据真实回执自然回应，不照抄固定状态模板；不要声称回执没有证明的保存、展示或完成。'
             '用户还有其他交付时继续完成；图片仍在后台执行时结束本次自然回复，等待原结果事件，不重复生图或循环查询。'
             '当前语义动作包含实际图片交付。先核对所选需求及其等待条件；未要求等待确认时，'
             '不要只返回提示词正文或只保存后结束。单图可用generate_image的编辑或draft形式；'
@@ -1851,6 +1899,8 @@ async def _read_turn_impl(
         timings.append({'round': model_round, **timing})
     logger.info('Chat model timing | task={} | round={} | metrics={}',
                 request.task_id if request else None, model_round, timing)
+    if route_pending:
+        turn_text = ''
     if image_reply and not content_output:
         from services.task_execution.request_resolution import context as request_context
         if ordered_calls:

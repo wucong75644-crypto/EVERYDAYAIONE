@@ -21,6 +21,9 @@ REFERENCE_GUIDANCE = (
     '示例只说明结构，引用必须取自实际候选。'
     '最近目录不是全部历史，缺少指定旧图时先list_conversation_images分页查询并view_image核实；'
     '已找回历史图也可选择，不用其他候选替代。'
+    '用户指刚才展示的图片时，依据该展示记录的original_reference或image_ref定位原图；'
+    '历史上传图和后来生成的结果不是同一张图，当前可见图也不是默认底图。'
+    '核图与用户描述不符时继续查找或澄清，不把模型填写的role、旧标题当作视觉事实。'
     '尚未保存的需求选request或image后准备新稿，不能编造content目标或稿件编号；'
     'content仅用于目录中真实存在且版本匹配的保存稿。'
 )
@@ -107,6 +110,8 @@ class ModelReferenceBoundary:
         return self.catalog.encode(value) if self.catalog else copy.deepcopy(value)
 
     def model_input(self, messages, tools, *, plain_text_registration=False):
+        from services.handlers.chat_context.history_outcomes import model_history
+        messages = model_history(messages)
         if not self.catalog:
             return messages, self.schema(tools)
         return (self.catalog.messages(messages),

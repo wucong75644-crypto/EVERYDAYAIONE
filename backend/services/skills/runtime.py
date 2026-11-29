@@ -42,6 +42,7 @@ ACTIVATE_SKILL_SCHEMA = {
         "description": (
             "显式激活本 Turn 的 Skill。skill_id 使用目录中的稳定 ID；模板值由服务端提供。"
             "只影响本 Turn，不能创建、升级或移除会话固定绑定。"
+            "当前已加载的方法无需重复激活，直接使用其正文和本轮实际提供的业务工具。"
             "此调用是批次屏障，请在下一轮请求业务工具。"
         ),
         "parameters": {
@@ -661,6 +662,12 @@ class SkillRuntime:
             candidate = self.directory.get(request["skill_id"])
             if self._retired(request["skill_id"]):
                 raise SkillError("SKILL_NOT_AVAILABLE")
+            previous = (self.active.get(candidate.skill_key) or self.resident.get(candidate.skill_key)) if candidate else None
+            if previous:
+                # A pinned user/session method may intentionally not be model-selectable.
+                # This acknowledges the already loaded version; it grants no new activation.
+                return control_result("SKILL_ALREADY_ACTIVE", ok=True, skill_id=candidate.skill_key,
+                                      revision=previous.revision)
             if candidate is None or (
                 not candidate.catalog_metadata.model_selectable
                 and not (manual and candidate.skill_key == self.manual_skill_id)
@@ -668,10 +675,6 @@ class SkillRuntime:
                 and not (scheduled and self.scheduled_snapshot is not None)
             ):
                 raise SkillError("SKILL_NOT_AVAILABLE")
-            previous = self.active.get(candidate.skill_key) or self.resident.get(candidate.skill_key)
-            if previous:
-                return control_result("SKILL_ALREADY_ACTIVE", ok=True, skill_id=candidate.skill_key,
-                                      revision=previous.revision)
             if len(self.active) >= MAX_ACTIVE_SKILLS:
                 raise SkillError("SKILL_TURN_BUDGET_EXCEEDED")
             if self.checkpoint_version == 2 and candidate.catalog_metadata.coordination is not None:
