@@ -1579,6 +1579,8 @@ async def _read_turn_impl(
     awaiting_content_owner = runtime is not None and runtime.task_execution_state is None and followup_source(runtime) is not None
     defer_narrative = getattr(prepared, "defer_ecom_narrative", False)
     image_completion = not task_review and getattr(runtime, 'task_image_completion', None) is not None
+    from services.task_execution.image_delivery import has_receipt, REPLY_GUIDANCE
+    verified_image_receipt = bool(request is not None and has_receipt(runtime, request))
     image_reply = (not task_review and not image_completion and request is not None and not defer_narrative
                    and (content_tools.image_execution_request(request, runtime)
                         or getattr(prepared, 'saved_image_repeat', False)))
@@ -1586,7 +1588,7 @@ async def _read_turn_impl(
     delivery = (content_tools.requested_delivery_tools(request, runtime)
                 if not task_review and not native_continuation and not image_completion
                 and request is not None and not defer_narrative else {})
-    delivery_status = {tool: content_tools.delivery_status(runtime, prepared, blocks, tool) for tool in delivery}
+    delivery_status = {tool: content_tools.delivery_status(runtime, prepared, blocks, tool, request=request) for tool in delivery}
     missing_delivery = {tool: label for tool, label in delivery.items() if delivery_status[tool] is None}
     video_receipts = set(getattr(prepared, 'video_acceptance_by_task', {}).values()) if (
         not task_review and not native_continuation) else set()
@@ -1598,7 +1600,7 @@ async def _read_turn_impl(
     draft_pending = content_phase(runtime, request) if not task_review else None
     from services.task_execution.request_resolution import routing_incomplete
     route_pending = not task_review and not image_completion and routing_incomplete(runtime, request)
-    defer_narrative = (defer_narrative or image_reply or bool(missing_delivery) or video_pending
+    defer_narrative = (defer_narrative or (image_reply and not verified_image_receipt) or bool(missing_delivery) or video_pending
                        or display_pending or bool(draft_pending) or route_pending)
     from services.handlers.interrupt_anchor import project_interrupt_history
 
@@ -1628,6 +1630,12 @@ async def _read_turn_impl(
     if runtime is not None and not task_review:
         from services.task_execution.image_visual_input import prepare as prepare_visual_input
         visual_input = prepare_visual_input(runtime, model_messages)
+        if visual_input is not None:
+            model_messages = [*model_messages, {'role':'system', 'content':json.dumps({
+                'current_visual_input':visual_input['references'],
+                'meaning':'当前这次模型输入实际附带的图片，不是全部历史图库，也不是历史看图回执。',
+                'instruction':'比较图片时，两个准确来源都要在当前附图中；缺少的用read_conversation_text.view_image读取。'
+                    '历史viewed或文字描述不代表本次还附着那张图，不用其他上传图代替。'}, ensure_ascii=False)}]
         from services.task_execution.direct_loop import context_message
         model_messages = [context_message(runtime) if m.get('_host_context_kind') == 'task_execution' else
             {**m, 'content': existing_image_delivery.recovery_context(runtime, request, blocks)}
@@ -1668,6 +1676,9 @@ async def _read_turn_impl(
             '不要只返回提示词正文或只保存后结束。单图可用generate_image的编辑或draft形式；'
             '需要先保存完整方案再执行时，用save_task_text显式continue_execution=true后按真实保存回执提交。'
             '有用户等待条件时仍须遵守，不把这条说明当作批准，也不能执行无关历史稿。'})
+    if not task_review and (image_completion or content_tools.semantic_intent(request, runtime) in {
+            'generate', 'edit', 'write_then_submit_images', 'execute_saved', 'repeat', 'explain'}):
+        model_messages.append({'role': 'system', 'content': REPLY_GUIDANCE})
     prepared.model_visible_tools = {t['function']['name']: t['function'] for t in tools if 'function' in t}
     if getattr(prepared, 'delivery_start_pending', False):
         await sink.start()
@@ -1890,7 +1901,7 @@ async def _read_turn_impl(
     if draft_pending and ordered_calls:
         turn_text = ''  # Publish the actual saved document/receipt after commit.
     prepared.last_thinking_duration_ms = model_timing.thinking_duration_ms
-    timing = model_timing.summary(held=False,
+    timing = model_timing.summary(held=defer_narrative,
                                   review=task_review)
     if not hasattr(prepared, 'model_turn_timings'):
         prepared.model_turn_timings = []
@@ -1905,7 +1916,7 @@ async def _read_turn_impl(
         from services.task_execution.request_resolution import context as request_context
         if ordered_calls:
             turn_text = ''  # Await actual effects before a final natural-language receipt.
-        if not getattr(prepared, 'image_receipt_seen', False) and not any(
+        if not (verified_image_receipt or getattr(prepared, 'image_receipt_seen', False)) and not any(
                 c['name'] == content_objects.SAVE for c in ordered_calls):
             if request_context(runtime) is None:
                 turn_text = content_tools.unconfirmed_image_reply(turn_text, bool(ordered_calls))
@@ -1944,7 +1955,7 @@ async def _read_turn_impl(
         confirmed_item = media.approved[0] if media and media.confirmation_only and len(media.approved) == 1 else None
         turn_text = content_tools.verified_video_status_text(
             turn_text, fresh=video_receipts == {'new'}, confirmed_item=confirmed_item)
-    if (image_reply or missing_delivery or video_pending or display_pending) and not content_output and turn_text and not draft_pending:
+    if defer_narrative and (image_reply or missing_delivery or video_pending or display_pending) and not content_output and turn_text and not draft_pending:
         totals.text += turn_text
         await sink.on_text(turn_text)
     return turn_text, turn_thinking, ordered_calls, previewed_call_ids
@@ -3387,9 +3398,9 @@ async def _execute_tools_impl(
             handler._tool_result_stop_reason = getattr(result, "summary", None) or _display
     # Confirmed child placeholders are the final delivery; never synthesize
     # another acknowledgement. Errors and mixed tool batches keep their flow.
+    from services.task_execution.image_delivery import result_kind
     accepted_images = [call['id'] for call, result, is_error, _ in results
-                       if call['name'] == 'generate_image' and not is_error
-                       and getattr(result, 'metadata', {}).get('accepted') is True
+                       if call['name'] == 'generate_image' and result_kind(result, failed=is_error) == 'accepted'
                        and getattr(result, 'metadata', {}).get('task_id')]
     native_receipts = {call['name'] for call, result, is_error, _ in results
                        if call['name'] in content_tools.MEDIA_TOOLS and not is_error
@@ -3408,7 +3419,8 @@ async def _execute_tools_impl(
                     video_acceptance[task_id] = kind
         prepared.video_acceptance_by_task = video_acceptance
     if any(call['name'] == 'generate_image' for call, *_ in results):
-        prepared.image_receipt_seen = len(accepted_images) == sum(call['name'] == 'generate_image' for call, *_ in results)
+        prepared.image_receipt_seen = all(result_kind(result, failed=is_error) in {'accepted', 'delivered_existing'}
+            for call, result, is_error, _ in results if call['name'] == 'generate_image')
     handler._terminal_image_pending = bool(results) and len(accepted_images) == len(results)
     from services.task_execution.image_binding import managed_image_task
     managed_images = bool(runtime and managed_image_task(runtime.task_execution_state))

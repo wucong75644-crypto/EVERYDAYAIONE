@@ -17,6 +17,8 @@ REFERENCE_GUIDANCE = (
     '稿件条目编号、版本和来源轮次分别保留；短引用不代表执行授权。'
     '图片素材填写{"reference":{"image_ref":"当前目录编号"},"role":"底图","usage":"input"}；'
     '读稿填写{"content_source":{"content_ref":"当前目录编号","item_index":3}}；'
+    '按旧稿出新图填写{"content_source":{"content_ref":"当前目录编号","item_index":3}}；'
+    '稿件已有成图不改变这个结构，后台绑定本次新生成身份；不要用展示工具代替新生成。'
     '看旧图填写{"show_image":{"image_ref":"当前目录编号"}}。'
     '示例只说明结构，引用必须取自实际候选。'
     '最近目录不是全部历史，缺少指定旧图时先list_conversation_images分页查询并view_image核实；'

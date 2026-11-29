@@ -394,3 +394,33 @@ async def test_router_short_reference_is_decoded_before_original_frame_validatio
     expected = refs.references[handle]
     assert target['source_message_id'] == expected['message_id'] and target['content_index'] == expected['content_index']
     assert result['request_context']['materials'][0]['reference']['message_id'] == expected['message_id']
+
+
+def test_visual_payload_has_its_own_verified_reference_label_without_losing_history():
+    source = snapshot(); refs = ImageReferences(source)
+    original = source['requests'][1]['images'][0]['reference']
+    generated = {'message_id':source['image_results'][0]['source_message_id'],'content_index':0}
+    messages = [{'role':'user','content':[
+        {'type':'image_url','image_url':{'url':'original'},'_visual_reference':original}]},
+        {'role':'user','content':[{'type':'text','text':'工具返回图片'},
+            {'type':'image_url','image_url':{'url':'generated'}},
+            {'type':'image_url','image_url':{'url':'unattested'}}],
+         '_visual_input_sources':[{'url':'generated','reference':generated},
+            {'url':'different-url','reference':original}]}]
+    before = copy.deepcopy(messages)
+    projected = refs.messages(messages)
+    assert messages == before
+    images = []
+    labels = []
+    for message in projected:
+        for index, part in enumerate(message.get('content',[]) if isinstance(message.get('content'),list) else []):
+            if part.get('type') == 'image_url':
+                images.append(part['image_url']['url'])
+                if part['image_url']['url'] != 'unattested':
+                    labels.append(message['content'][index-1]['text'])
+    assert images == ['original','generated','unattested']
+    assert json.dumps(refs.encode(original),ensure_ascii=False) in labels[0]
+    assert json.dumps(refs.encode(generated),ensure_ascii=False) in labels[1]
+    assert original['message_id'] not in '\n'.join(labels)
+    assert generated['message_id'] not in '\n'.join(labels)
+    assert projected[1]['content'][-2]['type'] == 'image_url'  # No invented label for unknown URL.

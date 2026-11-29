@@ -81,13 +81,13 @@ def repeats_saved_image(request, runtime=None):
     return semantic_intent(request, runtime) == 'repeat'
 
 
-def image_regeneration_variant(request, evidence=None, runtime=None):
+def image_regeneration_variant(request, evidence=None, runtime=None, *, new_generation=False):
     """Bind a semantic repeat to the authenticated input, never to matching words."""
     text = ' '.join(part.text for part in request.content if part.type == 'text').strip()
     if evidence is not None and (not isinstance(evidence, str) or evidence.strip() != text
-                                 or not repeats_saved_image(request, runtime)):
+                                 or not (repeats_saved_image(request, runtime) or new_generation)):
         raise ValueError('CONTENT_IMAGE_REGENERATION_UNCONFIRMED')
-    if not repeats_saved_image(request, runtime):
+    if not repeats_saved_image(request, runtime) and not new_generation:
         return None
     try:
         message_id = UUID(str(image_input_id(request)))
@@ -105,7 +105,9 @@ IMAGE_STATUS_NOT_SUBMITTED = '本轮尚未提交图片任务。'
 IMAGE_CALL_REPAIR = (
     '[Current image action correction] 用户本轮要求执行已存在的图片方案。'
     '检查当前目录和原文，目标明确时调用本轮提供的图片工具。'
-    '用户明确要求再生成时填写 regenerate 和原条目引用；如果确有多个候选，询问用户选择。'
+    '按已完成旧稿新出图，仍填写对应content_source，后台绑定当前输入的生成身份；'
+    '用户明确重做时可填写regenerate为本轮完整原话。同一次操作恢复不得重复提交。'
+    '如果确有多个候选，询问用户选择。'
     '仅在实际受理后说明任务已提交。'
 )
 
@@ -133,7 +135,33 @@ def bind_image_selection(runtime, request, state, reference):
         if evidence is not None:
             raise ValueError('CONTENT_IMAGE_REGENERATION_UNCONFIRMED')
         return reference, {}
-    variant = image_regeneration_variant(request, evidence, runtime)
+    new_generation = False
+    if semantic_intent(request, runtime) == 'execute_saved' and state is not None:
+        from services.task_execution.image_delivery import current_effects
+        from services.task_execution.content_objects import is_regeneration_variant
+        operations, reused = current_effects(runtime, request)
+        variants = []
+        if operations or reused:
+            from services.task_execution.reducer import digest
+            steps = {b.step_id for b in state.call_bindings if b.tool_name == 'generate_image'
+                and b.input_sha256 == digest(sorted(getattr(runtime, 'task_direct_seen', ())))}
+            _, record, _ = content_objects._load_record(state, selection)
+            same_object = {a.id for a in content_objects.objects(state)
+                if content_objects.ContentRecord.model_validate_json(a.inline_text).object_key == record.object_key}
+            for artifact in state.artifacts:
+                if artifact.step_id not in steps or 'image.direct.recipe' not in artifact.validations:
+                    continue
+                recipe = json.loads(artifact.inline_text)['normalized']
+                source = ((recipe.get('source_prompt') or {}).get('content_object') or {}).get('source', {})
+                if source.get('artifact_id') in same_object and source.get('item_index') == selection.item_index:
+                    variants.append(recipe.get('variant_id'))
+        if variants:
+            # A sibling's receipt cannot change this slot's generation identity.
+            new_generation = any(is_regeneration_variant(v) and v == f'regenerate:{image_input_id(request)}' for v in variants)
+        else:
+            receipt = content_objects.content_image_receipts(state).get((selection.artifact_id, selection.item_index))
+            new_generation = bool(receipt and receipt['status'] == 'completed')
+    variant = image_regeneration_variant(request, evidence, runtime, new_generation=new_generation)
     if variant is None:
         return reference, {}
     selected = selection.model_dump(mode='json', exclude={'regenerate'}, exclude_none=True)
@@ -174,12 +202,20 @@ def waits_for_video_confirmation(request, runtime=None):
     return media.get('tool') == 'generate_video' and bool(media.get('wait_for') or media.get('wait_all'))
 
 
-def delivery_status(runtime, prepared, blocks, tool):
+def delivery_status(runtime, prepared, blocks, tool, request=None):
     artifact_type = {'code_execute': 'file', 'generate_video': 'video'}.get(tool)
     if artifact_type and any(block.get('type') == artifact_type and block.get('url') and not block.get('failed')
                              for block in blocks):
         return 'published'
     if tool == 'code_execute':
+        return None
+    if tool == 'generate_image':
+        from services.task_execution.image_delivery import current_effects
+        operations, reused = current_effects(runtime, request)
+        if reused or operations and all(op.status == 'completed' and op.receipt_ref for op in operations):
+            return 'published'
+        if any(op.status == 'accepted' and op.receipt_ref for op in operations):
+            return 'accepted'
         return None
     state = getattr(runtime, 'task_execution_state', None)
     statuses = {op.status for op in state.operations
@@ -560,8 +596,8 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
                 f'异步生成{media}。执行已有稿件时，按标题、序号或最近修订从成果目录选中条目，'
                 '直接把该条的content_source作为同名参数提交，无需重新保存。'
                 '后台逐字读取选中条目的原文及已确定的执行规格；受理后由页面展示进度和结果。'
-                + (' 已绑定的图自动复用。继续其余条目时跳过已有受理或结果的项；用户明确换图时只替换此次参考图。'
-                   '用户明确要求按同一方案再生成时，使用同一 content_source，并填写 regenerate 为本轮完整原话。'
+                + (' 已绑定的参考素材按原稿保留。同一次执行的重试恢复原回执；新的出图要求不能由历史成图替代。继续未完成任务时保留已有受理和成果；用户明确换参考图时只替换此次指定素材。'
+                   '按已完成稿件新出图仍使用对应content_source，后台绑定本次生成身份；用户明确重做时可填写regenerate为本轮完整原话。'
                    '每次调用处理一张图。多张已选且相互独立的图片按条目顺序在同一轮提交各自的调用。' + SIZE_GUIDANCE
                    if name == 'generate_image' else ' 仅接受文字脚本，不传图片素材；不支持视频剪辑。')
             )
@@ -769,10 +805,10 @@ def read_image_view(handler, request, context, reference):
 
 def show_image(handler, request, context, reference):
     locator, image, url = _resolve_image_view(handler, request, context, reference)
-    return {'type': 'image', 'url': url, 'alt': '会话中的已有图片', 'image_presentation': 'existing_image',
-            'width': image.get('width'), 'height': image.get('height'),
-            **{key: image[key] for key in ('workspace_path', 'name') if image.get(key)},
-            'source_message_id': locator['message_id'], 'source_content_index': locator['content_index']}
+    from services.task_execution.image_delivery import existing_part
+    from schemas.media_parts import ImagePart
+    public = {key: value for key, value in image.items() if key in ImagePart.model_fields}
+    return existing_part({**public, 'url': url, 'alt': '会话中的已有图片'}, locator)
 
 
 def visual_budget_remaining(messages):

@@ -143,7 +143,7 @@ class ImageArgumentCorrection:
     def observe(self, results):
         repairing = bool(self.repair and self.repair.get("used") and not self.repair.get("done"))
         image_results = []
-        for call, result, _, display in results:
+        for call, result, failed, display in results:
             if call["name"] != "generate_image":
                 continue
             image_results.append((result, display))
@@ -154,6 +154,8 @@ class ImageArgumentCorrection:
                        and result.execution.status == "not_started" and not result.execution.handler_started)
             protected = _protected(_arguments(call)) if invalid else None
             metadata = result.metadata if isinstance(result, ToolResult) else getattr(result, "metadata", {})
+            from services.task_execution.image_delivery import result_kind
+            outcome = result_kind(result, failed=failed)
             facts = {"initial": not repairing, "invalid": invalid, "accepted": metadata.get("accepted") is True,
                      "repairable": invalid and bool(protected), "corrected": repairing and metadata.get("accepted") is True}
             block[KEY] = facts
@@ -163,7 +165,7 @@ class ImageArgumentCorrection:
                 if self.repair is None:
                     self.repair = {"used": False, "done": False, "model_round": None}
                     facts["repair"] = self.repair
-            elif invalid or metadata.get("accepted") is False:
+            elif invalid or (outcome == "rejected" and metadata.get("accepted") is False):
                 detail = ("参数校验未通过：" + "；".join(f"{i['path']}：{i['reason']}" for i in result.exception.issues[:3])
                           if invalid else str(display))
                 self.stop_message = (_STOP if invalid else _INPUT_STOP) + "\n" + detail

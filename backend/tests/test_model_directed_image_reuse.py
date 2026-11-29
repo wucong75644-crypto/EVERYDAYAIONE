@@ -25,7 +25,7 @@ async def test_direct_reuse_binds_original_inputs_and_never_falls_back_on_denial
     r.task_execution_state=state
     row={'task_id':str(uuid4()),'message_id':str(uuid4()),'content_index':0,
         'part':{'type':'image','url':'https://example.invalid/existing.png'},'part_sha256':'a'*64,
-        'request':{**args,'references':[],'request_hash':'b'*64,'origin':{'tool_call_id':'original'}}}
+        'request':{**args,'references':[],'request_hash':'b'*64,'origin':{'tool_call_id':'original','input_message_id':str(r.task_bootstrap.input_message_id)}}}
     if fault=='changed':row['request']['prompt']='不同提示词'
     if fault=='denied':resolver.side_effect=PermissionError('current access revoked')
     reader=SimpleNamespace(reusable_images=AsyncMock(return_value=[row]));r.task_artifact_reader=reader
@@ -35,15 +35,16 @@ async def test_direct_reuse_binds_original_inputs_and_never_falls_back_on_denial
         assert not results and not parts and not done.results
         assert bool(errors)==(fault=='denied')  # only an actual miss permits a fresh call
     else:
-        assert not errors and parts==[row['part']] and len(done.results)==1
+        assert not errors and parts==[{**row['part'], 'image_presentation':'existing_image', 'source_message_id':row['message_id'], 'source_content_index':0}] and len(done.results)==1
         assert results[0][1].metadata['reused']
-        # A later authentic user request may reuse the same image, without a new effect.
+        # A later authenticated input cannot reuse this output as a new generation.
         later={**raw,'id':'reuse-2'}
+        r.checkpoint_base['_request_context_v1'] = {'input_message_id':str(uuid4())}
         r.task_execution_state=record_calls(done,r.task_bootstrap,[ToolCall(later['id'],later['name'],args)],catalog,input_sha256=digest(['new-input']))
         r.task_execution_state,errors=await bind_image_recipes(r,[later],catalog)
         assert not errors
         again,results,parts,errors=await reuse_images(r,[later])
-        assert not errors and len(again.results)==2 and parts==[row['part']] and not again.operations
+        assert not errors and len(again.results)==1 and not results and not parts and not again.operations
 
 
 @pytest.mark.parametrize('fault',[None,'parameters','resource_version','missing_recipe'])

@@ -43,7 +43,7 @@ class ImageMessageReference(Fact):
 class ImageContentReference(ContentReference):
     regenerate: str | None = Field(
         default=None, min_length=1, max_length=1000,
-        description='用户本轮明确要求再生成一张新图时，逐字填写包含该要求的完整本轮文字。查看或继续已有图片时省略。')
+        description='用户本轮明确要求再生成一张新图时，逐字填写包含该要求的完整本轮文字。按已完成稿件出图时后台也会绑定当前生成身份；查看或继续已有任务时省略，不填写原生变体ID。')
     source_image_indices: tuple[Annotated[int, Field(strict=True, ge=1)], ...] | None = Field(
         default=None, min_length=1, max_length=16,
         description='使用所选成果里尚未绑定的原图时，填写 source_images 序号。')

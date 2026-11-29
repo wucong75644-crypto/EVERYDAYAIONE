@@ -997,9 +997,11 @@ async def test_image_completion_event_continues_original_goal_without_asking_for
         sink=sink, cancellation_event=runtime.cancellation_event, runtime=runtime)
     assert len(model_inputs) == 1
     assert sum(m['role'] == 'user' for m in model_inputs[0]) == 1
-    assert '图片任务完成事件' in model_inputs[0][-1]['content']
-    assert '<image-delivery-complete/>' not in model_inputs[0][-1]['content']
-    assert '原目标剩余的要求' in model_inputs[0][-1]['content']
+    instructions='\n'.join(m['content'] for m in model_inputs[0] if m['role']=='system')
+    assert '图片任务完成事件' in instructions
+    assert '<image-delivery-complete/>' not in instructions
+    assert '原目标剩余的要求' in instructions
+    assert '已保存某种规格的稿件不等于已有该规格成图' in instructions
     assert not any('当前语义动作包含实际图片交付' in str(m.get('content','')) for m in model_inputs[0])
     assert sink.text == (expected or '')
     assert [p.text for p in parts if p.type == 'text'] == ([expected] if expected else [])
@@ -1103,7 +1105,7 @@ async def test_explicit_regeneration_bypasses_old_image_reuse_but_deduplicates_s
     part = {'type': 'image', 'url': 'https://local.invalid/original-image.png'}
     previous = {'task_id': original_image, 'message_id': str(uuid4()), 'content_index': 0, 'part': part,
         'part_sha256': digest(part), 'request': {**baseline, 'references': resolved,
-            'request_hash': '1' * 64, 'origin': {'tool_call_id': 'previous'}}}
+            'request_hash': '1' * 64, 'origin': {'tool_call_id': 'previous', 'input_message_id':str(runtime.task_bootstrap.input_message_id)}}}
 
     alternative_reference = str(uuid4())
 
@@ -1126,7 +1128,7 @@ async def test_explicit_regeneration_bypasses_old_image_reuse_but_deduplicates_s
     original_calls = [call('generate_image', baseline, 'baseline')]
     await bind(original_calls)
     state, reused, parts, errors = await reuse_images(runtime, original_calls)
-    assert not errors and len(reused) == 1 and parts == [part]
+    assert not errors and len(reused) == 1 and parts == [{**part, 'image_presentation':'existing_image', 'source_message_id':previous['message_id'], 'source_content_index':0}]
     runtime.task_execution_state = state
 
     fresh = call('generate_image', generated, 'fresh')

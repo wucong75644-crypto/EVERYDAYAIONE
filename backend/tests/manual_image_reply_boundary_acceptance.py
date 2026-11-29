@@ -133,7 +133,14 @@ async def test_natural_receipt_history_revision_edit_and_completion_policy(conte
                 visible=json.loads(visible) if isinstance(visible,str) else visible
                 prose='\n'.join(p.get('text','') for p in visible if p.get('type')=='text')
                 assert not any(marker in prose for marker in ['历史交付与工具状态','正文来源定位','actor-call:'])
-                row['wire_errors']=wire_errors(env['wire'][before:])
+                # Wire aliases can be rebound when a historical owner is adopted.
+                # The persisted host call ID retains its actual originating turn.
+                errors=wire_errors([{'kind':'formal_model_request', 'body':{
+                    'messages':reply['checkpoint']['messages']}}])
+                prefix=f"actor-call:{reply['message']['turn_id']}:"
+                row['inherited_wire_errors']=[e for e in errors if not str(e['call_id']).startswith(prefix)]
+                row['wire_errors']=[e for e in errors if str(e['call_id']).startswith(prefix)]
+                row['wire_observed_errors']=wire_errors(env['wire'][before:])
                 handled=[]
                 cp=reply['checkpoint']; target=(cp.get('_request_resolution_v1') or {}).get('target') or {}
                 viewed=(cp.get('_historical_image_catalog_v1') or {}).get('viewed',[])
@@ -157,6 +164,37 @@ async def test_natural_receipt_history_revision_edit_and_completion_policy(conte
                 print(json.dumps({'case':name,'status':row['status'],'seconds':row['seconds']},ensure_ascii=False),flush=True)
         if captured:
             facts.update(captured_owner)
+            if os.environ.get('IMAGE_REPLY_SKILL_RESUME_ONLY') == '1':
+                prior=json.loads((Path(restore_root)/'reply-boundary-results.json').read_text())
+                initial=next(row for row in prior if row['case']=='reference_skill_three_drafts')
+                made=await turn('third_square_1k_after_transport_failure','第三个做成一张图，正方形，一千就行。',images=1,scope='terminal',saved=True)
+                assert initial['saved_draft']['items'][:2] == made['saved_draft']['items'][:2]
+                native=made['native'][0]['native']
+                assert native['source_prompt']['content_object']['source']['item_index']==3
+                assert native['aspect_ratio']=='1:1' and native['resolution']=='1K'
+                return
+            if os.environ.get('IMAGE_REPLY_RETRY_COMPARE') == '1':
+                compared=await turn('brief_result_comparison','刚改好的这张和原来哪里不一样？简单说两句就行。')
+                visible=compared['message']['content'];visible=json.loads(visible) if isinstance(visible,str) else visible
+                prose='\n'.join(p.get('text','') for p in visible if p.get('type')=='text')
+                assert not re.search(r'\b(?:img|doc)_[0-9a-f]{10}_',prose), 'Internal selectors must stay out of ordinary result prose'
+                assert len(prose)<650, 'A simple two-sentence comparison should remain concise'
+                return
+            if os.environ.get('IMAGE_REPLY_RETRY_NEW_REQUEST') == '1' or os.environ.get('IMAGE_REPLY_RETRY_REMAINING') == '1':
+                original=Path(os.environ.get('IMAGE_REPLY_ORIGINAL_CAPTURE',restore_root))
+                prior=json.loads((original/'reply-boundary-results.json').read_text())
+                made=next(row for row in prior if row['case']=='third_square_1k')
+                if os.environ.get('IMAGE_REPLY_RETRY_NEW_REQUEST') == '1':
+                    repeated=await turn('new_request_same_saved_plan_recovered','第三个做成一张图，正方形，一千就行。',images=1,scope='terminal')
+                    assert repeated['native'][0]['receipt']['task_id'] != made['native'][0]['receipt']['task_id']
+                revised=await turn('draft_revision_only_recovered','第三个清楚点，改成两千，其他别改。先不用出图。',saved=True)
+                baseline=next(row for row in prior if row['case']=='reference_skill_three_drafts')
+                assert baseline['saved_draft']['items'][:2] == revised['saved_draft']['items'][:2]
+                shown=await turn('display_earliest_recovered','最早那张蓝白灯塔图再发我看看，不用重新做。')
+                visible=shown['message']['content'];visible=json.loads(visible) if isinstance(visible,str) else visible
+                assert any(p.get('type')=='image' and p.get('source_message_id')==made['native'][0]['receipt']['message_id'] for p in visible)
+                await turn('edit_then_compare_recovered','就用刚才找回的这张图，把桌布换成浅蓝色，封面的图案和字别动。做好后再说说这版和原来哪里不一样。',images=1,scope='continue',expected_base=made['completed_images'][0]['sha256'])
+                return
             if os.environ.get('IMAGE_REPLY_RETRY_EDIT') == '1':
                 prior=json.loads((Path(restore_root)/'reply-boundary-results.json').read_text())
                 made=next(row for row in prior if row['case']=='third_square_1k')
@@ -177,7 +215,18 @@ async def test_natural_receipt_history_revision_edit_and_completion_policy(conte
             return
         upload=await env['upload'](facts,Path(os.environ['REQUEST_CONTEXT_PRODUCT_IMAGE']),'客户测试/手账主体.jpg')
         initial=await turn('reference_skill_three_drafts','帮我想三个蓝白灯塔封面方案，本子的样子别改。先看方案，不出图。',attachments=[upload],selected=selection,saved=True)
+        skill = initial['checkpoint']['skill_runtime']
+        assert any(s.get('skill_key')=='reference-image-prompts' for s in [*skill.get('active',[]),*skill.get('resident',[])]), 'Requested method was not actually loaded'
         made=await turn('third_square_1k','第三个做成一张图，正方形，一千就行。',images=1,scope='terminal',saved=True)
+        assert initial['saved_draft']['items'][:2] == made['saved_draft']['items'][:2]
+        if os.environ.get('IMAGE_REPLY_SKILL_CHAIN_ONLY') == '1':
+            import hashlib
+            native=made['native'][0]['native']
+            assert native['aspect_ratio']=='1:1' and native['resolution']=='1K'
+            assert native['references'][0]['content_sha256']==hashlib.sha256(Path(os.environ['REQUEST_CONTEXT_PRODUCT_IMAGE']).read_bytes()).hexdigest()
+            return
+        repeated=await turn('new_request_same_saved_plan','第三个做成一张图，正方形，一千就行。',images=1,scope='terminal')
+        assert repeated['native'][0]['receipt']['task_id'] != made['native'][0]['receipt']['task_id']
         revised=await turn('draft_revision_only','第三个清楚点，改成两千，其他别改。先不用出图。',saved=True)
         for before, after in ((initial, made), (made, revised)):
             assert before['saved_draft']['items'][:2] == after['saved_draft']['items'][:2], 'Unselected draft siblings changed'

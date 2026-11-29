@@ -36,7 +36,7 @@ class MediaDirective(BaseModel):
     wait_for: list[Annotated[int, Field(ge=1, le=100)]] = Field(default_factory=list, max_length=100)
     wait_all: bool = Field(default=False, description='用户要求该工具的全部成果等后续确认才执行；即使本轮尚未写出方案也要填写。')
     approved: list[Annotated[int, Field(ge=1, le=100)]] = Field(default_factory=list, max_length=100,
-        description='本轮同意的真实待确认条目；普通选择ready方案不是新的审批。')
+        description='本次用户同意执行的真实待确认条目，按当前目录的稿件引用和revision绑定；awaiting_confirmation为true的已完成稿，本次要求新出图仍需填写。只找回旧图或只改稿不批准新生成，普通ready条目保持空。')
     confirmation_only: bool = Field(default=False, description='true表示只确认原版执行；false且approved非空表示已批准先修订再执行，旧版不可直接派发。')
     artifact_id: str | None = Field(default=None, min_length=1, max_length=200)
     revision: int | None = Field(default=None, ge=1)

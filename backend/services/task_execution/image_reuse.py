@@ -8,6 +8,7 @@ class ReuseImageInput(Fact):
     expected_revision: int=Field(strict=True,ge=0)
     arguments: dict
     source_task_id: UUID | None=None
+    input_message_id: UUID | None=None
 
 
 def slots(state):
@@ -91,6 +92,7 @@ async def reuse(state,value,*,reader,resolver,owner_task_id,call_id='reuse-check
         current_steps={b.step_id for b in state.call_bindings if b.input_sha256==current_input}
     used={str(a.source_task_id) for a in state.artifacts if a.kind=='image' and a.step_id in current_steps and a.reference.startswith('task-image:')}
     matches=[r for r in rows if r['task_id'] not in used
+        and (value.input_message_id is None or r['request'].get('origin', {}).get('input_message_id') == str(value.input_message_id))
         and all(key not in normalized or r['request'].get(key)==normalized[key]
             for key in ('resolution','output_format','background','model','source_prompt'))
         and all(key not in value.arguments or r['request'].get(key)==value.arguments[key] for key in ('variant_id','plan_item_id','source_task_id'))
@@ -109,4 +111,5 @@ async def reuse(state,value,*,reader,resolver,owner_task_id,call_id='reuse-check
     artifact=Artifact(id='reuse-image-'+digest([str(state.root_task_id),proof.model_dump(mode='json'),source['task_id']])[:32],
         kind='image',reference='task-image:'+source['task_id'],sha256=source['part_sha256'],source_task_id=source['task_id'],
         delivery_task_id=owner_task_id,source_call_id=source['request']['origin']['tool_call_id'],step_id=binding.step_id,image_reuse=proof)
-    return artifact,source['part']
+    from .image_delivery import existing_part
+    return artifact,existing_part(source['part'],source)

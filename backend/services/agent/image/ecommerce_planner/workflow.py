@@ -335,6 +335,13 @@ async def classify_workflow(text, previous=None, *, org_id=None, selected_skill=
         "否定、解释或修改正文不是批准；确认不能授权旧版方案。用户说等我点头、说可以再做等含义一样的要求均属于等待，"
         "按完整条件含义理解，不要求固定说法。用户没设等待条件时不新增确认。已保存等待条件继续有效，且media.tool必须使用原工具。"
         "target.kind=content时以所选稿件实际等待条目为准；普通ready方案执行approved=[]，不创建wait_for。"
+        "已有成图/已完成不是普通ready，也不表示本次已授权或本次不必出图；awaiting_confirmation仍表示新执行需要本次批准。"
+        "用户本次明确要求所选等待稿出一张图，即批准该条本次执行；不要因该条image_status=completed而漏填approved。"
+        "例如当前稿件第3条awaiting_confirmation=true且image_status=completed，用户说第三个做成一张图，"
+        '应选execute_saved和该条content目标，media的JSON结构为'
+        '{"tool":"generate_image","approved":[3],"confirmation_only":true,"wait_for":[],"wait_all":false}，'
+        "并从该真实条目目录复制稿件引用和revision绑定；示例编号仅在用户确实选中第3条时适用。"
+        "若用户同时要求改规格，confirmation_only=false；只找回旧图或只修改稿件不批准新生成。"
         "本次明确新增后续等待条件填写request_context.confirmation，再由保存工具保存；不把批准执行当作新的等待。")
     prompt += SCOPE_GUIDANCE
     prompt += ("deliveries只列用户本轮明确要求实际交付的视频generate_video或文件code_execute；"

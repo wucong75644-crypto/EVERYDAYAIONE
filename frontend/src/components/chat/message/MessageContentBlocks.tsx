@@ -12,7 +12,7 @@ import EcomPlanBlock from './EcomPlanBlock';
 import FormBlock from './FormBlock';
 import InlineChartImage from './InlineChartImage';
 import { AiGeneratedImage } from './MessageImageBlocks';
-import { getImagePlaceholderSize } from '../../../utils/settingsStorage';
+import { getImagePlaceholderSizeFromDimensions } from '../../../utils/settingsStorage';
 import LoadingPlaceholder from './LoadingPlaceholder';
 import MarkdownRenderer from './MarkdownRenderer';
 import { TableBlock } from './TableBlock';
@@ -159,9 +159,7 @@ export default function MessageContentBlocks({
           const existingImage = img.image_presentation === 'existing_image'
             || (typeof img.source_message_id === 'string' && Number.isInteger(img.source_content_index));
           if (existingImage) {
-            const base = getImagePlaceholderSize('1:1').width;
-            const ratio = img.width && img.height && img.width > 0 && img.height > 0 ? img.width / img.height : 1;
-            const size = ratio >= 1 ? { width: base * ratio, height: base } : { width: base, height: base / ratio };
+            const size = getImagePlaceholderSizeFromDimensions(img.width, img.height);
             return <AiGeneratedImage
               key={`${originalUrl}:${idx}`}
               imageAsset={imageAssets[imgIndex] || { originalUrl, sourcePart: img, sourceContentIndex: idx }}

@@ -90,6 +90,8 @@ class MessageService:
             result = query.execute()
 
             messages = [format_message(msg) for msg in result.data]
+            from services.task_execution.image_delivery import project_existing_messages
+            messages = project_existing_messages(self.db, messages, conversation_id)
 
             logger.info(
                 f"Messages retrieved | conversation_id={conversation_id} | "
@@ -159,7 +161,8 @@ class MessageService:
                 )
                 raise NotFoundError("消息不存在")
 
-            return format_message(result.data)
+            from services.task_execution.image_delivery import project_existing_messages
+            return project_existing_messages(self.db, [format_message(result.data)], conversation_id)[0]
         except (NotFoundError, PermissionDeniedError):
             raise
         except Exception as e:
@@ -244,6 +247,8 @@ class MessageService:
 
             result = query_builder.execute()
             messages = [format_message(msg) for msg in result.data]
+            from services.task_execution.image_delivery import project_existing_messages
+            messages = project_existing_messages(self.db, messages, conversation_id)
 
             logger.info(
                 f"Messages searched | conversation_id={conversation_id} | "

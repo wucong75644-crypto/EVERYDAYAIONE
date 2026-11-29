@@ -635,20 +635,8 @@ async def recover_display_selection(runtime, request, prepared, reference):
 
 
 def current_image_effects(runtime, request):
-    """Shared native evidence, not model success prose or old task results."""
-    from .content_delivery import input_revision
-    from .reducer import digest
-    value = binding(runtime)
-    if value is None or value['input_revision'] != input_revision(runtime, request):
-        return [], False
-    state = getattr(runtime, 'task_execution_state', None)
-    steps = {b.step_id for b in state.call_bindings if b.tool_name == 'generate_image'
-             and b.input_sha256 == digest(sorted(getattr(runtime, 'task_direct_seen', ())))} if state else set()
-    operations = [op for op in state.operations if op.step_id in steps
-                  and str(op.owner_task_id) == value['execution_task_id']] if state else []
-    reused = bool(state and any(a.kind == 'image' and a.image_reuse is not None and a.step_id in steps
-                     and str(a.delivery_task_id) == value['execution_task_id'] for a in state.artifacts))
-    return operations, reused
+    from .image_delivery import current_effects
+    return current_effects(runtime, request)
 
 
 def image_status_reply(runtime, request):

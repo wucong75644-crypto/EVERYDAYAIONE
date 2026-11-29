@@ -73,7 +73,8 @@ async def test_exact_reuse_marks_only_one_slot_and_cannot_generate_that_slot_aga
     assert not updated.operations and reused.reference=='task-image:'+row['task_id']
     from services.tools.catalog import build_capability_catalog
     with pytest.raises(TaskError):bind_image_call(updated,native(1),build_capability_catalog())
-    assert part==row['part']
+    assert part=={**row['part'], 'image_presentation':'existing_image',
+        'source_message_id':row['message_id'], 'source_content_index':row['content_index']}
 
 
 @pytest.mark.asyncio

@@ -637,6 +637,12 @@ async def reuse_images(runtime,calls):
     state=runtime.task_execution_state
     results=[];parts=[];errors={}
     if state is None:return state,results,parts,errors
+    checkpoint = getattr(runtime, 'checkpoint_base', {})
+    input_id = ((checkpoint.get('_task_followup') or {}).get('input_message_id')
+        or (checkpoint.get('_request_context_v1') or {}).get('input_message_id')
+        or getattr(getattr(state, 'execution_window', None), 'input_message_id', None)
+        or getattr(getattr(runtime, 'task_bootstrap', None), 'input_message_id', None))
+    if not input_id:return state,results,parts,errors
     reader=getattr(runtime,'task_artifact_reader',None)
     resolver=getattr(runtime,'task_image_resource_resolver',None)
     if reader is None or not hasattr(reader,'reusable_images'):return state,results,parts,errors
@@ -647,7 +653,7 @@ async def reuse_images(runtime,calls):
             from .model_directed import call_binding
             step,_=call_binding(state,ToolCall(raw['id'],raw['name'],args))
             if any(o.step_id==step.id for o in state.operations):continue
-            artifact,part=await reuse(state,ReuseImageInput(expected_revision=state.revision,arguments=args),
+            artifact,part=await reuse(state,ReuseImageInput(expected_revision=state.revision,arguments=args,input_message_id=input_id),
                 reader=reader,resolver=resolver,owner_task_id=runtime.task_id,call_id=raw['id'])
             state=register_artifacts(state,[artifact])
             state=complete_step(state,step.id,[artifact.id],owner_task_id=runtime.task_id)

@@ -481,10 +481,23 @@ class ImageReferences:
     def messages(self, messages):
         result = copy.deepcopy(messages)
         for message in result:
-            message.pop('_visual_input_sources', None)
+            from .image_visual_input import image_url
+            sources = message.pop('_visual_input_sources', ())
             message.pop('_host_context_kind', None)
-            for part in message.get('content', ()) if isinstance(message.get('content'), list) else ():
-                part.pop('_visual_reference', None)
+            if isinstance(message.get('content'), list):
+                parts = []
+                for part in message['content']:
+                    reference = part.pop('_visual_reference', None)
+                    url = image_url(part)
+                    if url and reference is None:
+                        reference = next((s['reference'] for s in sources if s.get('url') == url), None)
+                    handle = self.reverse.get(self.identity(reference)) if reference else None
+                    if url and handle:
+                        parts.append({'type':'text', 'text':'紧随其后的图片来源引用：'
+                            + json.dumps({'image_ref':handle}, ensure_ascii=False)
+                            + '。标签只标识这张图，按用户指定的来源对照，不把其他附件当作同一原图。'})
+                    parts.append(part)
+                message['content'] = parts
             metadata = message.pop('_image_locator_projection', None)
             if metadata:
                 from services.handlers.image_size_requirements import SIZE_GUIDANCE
