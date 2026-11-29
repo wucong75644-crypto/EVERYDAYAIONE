@@ -226,8 +226,35 @@ REFERENCE_TEXT_INSTRUCTION = (
     '直接按已激活方法要求流式输出完整 Markdown 正文。保留参考图判断、各方案的方案内容、'
     '视觉设定、参考图使用方式，以及完整生图提示词和负面提示词；保留原版编号和全部限制。'
     '后台在正文完成后校验、保存并生成可引用编号，本轮无需调用保存工具，也不要把正文改写成保存参数。'
-    '例外：用户对新稿设置后续确认条件时，用save_task_text的confirmation结构化保存整组及条件，不适用此正文快路径。'
+    '用户对新稿设置的后续确认条件由后台从真实请求绑定到保存稿，不在正文之外提交JSON或调用保存工具。'
 )
+
+PROMPT_ITEMS_INSTRUCTION = (
+    '[Prompt items delivery]\n'
+    '按当前Skill和用户要求，在同一次生成中通过save_task_text的document.items交付各方案。'
+    '这是平台内部文字交付入口；Skill中直接输出或不调用工具的要求不阻止该保存入口，不授权外部执行。'
+    '一个可独立执行的方案对应一个item；每条title命名方案，body保存该方案完整提示词，'
+    '包括该方案适用的共享要求、参考图使用要求、负面限制，不写“同上”或依赖其他条目。'
+    '每个方案内部不拆章节字段，body可以采用Skill要求的任意段落、标题、表格或其他表达。'
+    '方案分析和展示说明可放display_prefix，但执行所需要求必须在该条body内完整写全。'
+    'materials绑定实际素材，options只记已确定的工具规格；不从示例编造规格。'
+    '不要先回复一份正文再复制保存，不额外调用模型整理。保存的正文由后台直接展示，内部保存卡不展示。'
+    '用户设置的等待条件保留原编号，不自行新增确认；只写提示词时continue_execution=false，不调用生图工具。'
+)
+
+
+def prefers_prompt_items(request, runtime, *, server_image_plan=False):
+    """A fresh Skill draft explicitly authors independent executable items."""
+    if (server_image_plan or image_execution_request(request, runtime)
+            or requires_continued_delivery(request, runtime)
+            or selects_previous_item(request, runtime) or revises_saved_item(request, runtime)
+            or getattr(runtime, 'task_image_completion', None) is not None):
+        return False
+    skills = getattr(runtime, 'skill_runtime', None)
+    if not skills or not skills.has_active_skills:
+        return False
+    return (semantic_intent(request, runtime) == 'write'
+            or semantic_intent(request, runtime) is None and prefers_reference_text(request, runtime))
 
 PLAIN_IMAGE_TEXT_INSTRUCTION = (
     '[Image prompt delivery]\n'
@@ -242,15 +269,11 @@ def prefers_reference_text(request, runtime, *, saved_source_available=False, se
     """Only a verified, fresh writing phase may use host text registration."""
     from services.task_execution.direct_loop import active_image_methods
     from services.task_execution.methods import REFERENCE_PROMPTS_PROFILE
-    from services.task_execution import item_confirmation
 
     if (server_image_plan or saved_source_available or image_execution_request(request, runtime)
             or requires_continued_delivery(request, runtime) or getattr(runtime, 'task_image_completion', None) is not None
             or getattr(getattr(runtime, 'task_user_changes', None), 'items', ())
             or getattr(runtime, '_steer_messages', ())):
-        return False
-    media = item_confirmation.directive(request, runtime)
-    if media.wait_for or media.wait_all:
         return False
     methods = active_image_methods(runtime)
     return len(methods) == 1 and next(iter(methods.values()))[0] == REFERENCE_PROMPTS_PROFILE
@@ -418,7 +441,7 @@ def _authoring_schema(value):
     return result
 
 
-def model_tools(tools, *, selected_saved=False, selectable_source_images=False, saved_text_available=False, server_image_plan=False, reuse_source=False, revise_saved=False, first_delivery=False, current_images=(), inline_image=False, generated_image_edit=False, single_image_edit=False, inline_only=False, previous_image_reference=None, planned_image_count=None, image_reference_catalog=None, writing_new=False):
+def model_tools(tools, *, selected_saved=False, selectable_source_images=False, saved_text_available=False, server_image_plan=False, reuse_source=False, revise_saved=False, first_delivery=False, current_images=(), inline_image=False, generated_image_edit=False, single_image_edit=False, inline_only=False, previous_image_reference=None, planned_image_count=None, image_reference_catalog=None, writing_new=False, prompt_items=False):
     """Project the one entry contract selected by the current workflow."""
     from services.task_execution.reference_boundary import ModelReferenceBoundary
     from services.task_execution.content_objects import ContentReference, ImageContentReference, selection_parameters
@@ -444,9 +467,17 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
             # The inline entry already saves its draft atomically.
             continue
         if name == 'save_task_text':
+            if prompt_items:
+                from services.task_execution.content_objects import SCHEMA
+                original = SCHEMA
             original = copy.deepcopy(original)
             original['function']['parameters'] = _authoring_schema(original['function']['parameters'])
-        if name == 'save_task_text' and not server_image_plan and (reuse_source or revise_saved or first_delivery or current_images or writing_new):
+            if prompt_items:
+                from services.handlers.image_size_requirements import image_draft_options_schema
+                parameters = original['function']['parameters']
+                parameters['$defs']['ContentItem']['properties']['options'] = image_draft_options_schema()
+                parameters['properties']['continue_execution']['const'] = False
+        if name == 'save_task_text' and not server_image_plan and (reuse_source or revise_saved or first_delivery or current_images or writing_new or prompt_items):
             # Project the same backend action. The first turn has no historical
             # source to recover; an explicit follow-up already has its source.
             tool = copy.deepcopy(original)
@@ -456,10 +487,10 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
             excluded = {'document', 'new_content'} if saved_revision else {'base', 'updates', 'message_source', 'new_content'}
             if revise_saved or selected_saved:
                 excluded.add('message_source')
-            for key in excluded if saved_revision or first_delivery or writing_new else ():
+            for key in excluded if saved_revision or first_delivery or writing_new or prompt_items else ():
                 parameters['properties'].pop(key, None)
             forms = [form for form in parameters.pop('oneOf')
-                     if not (saved_revision or first_delivery or writing_new) or excluded.isdisjoint(form['required'])]
+                     if not (saved_revision or first_delivery or writing_new or prompt_items) or excluded.isdisjoint(form['required'])]
             parameters['allOf'] = [rule for rule in parameters.get('allOf', ())
                 if not set(rule.get('if', {}).get('required', ())) & excluded]
             if not parameters['allOf']:
@@ -486,12 +517,16 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
                             if 'message_source' in parameters['properties'] else '')
                 function['description'] = presentation + ('执行已保存的条目直接调用目标工具。'
                     + recovery + '修订用base和updates。' + revision_usage(reference))
-            elif first_delivery or writing_new:
+            elif first_delivery or writing_new or prompt_items:
                 # Preserve authoring Skill presentation requirements in the prefix.
                 from services.task_execution.content_objects import SCHEMA, MIXED_TEXT_GUIDANCE, creation_examples
-                parameters['examples'] = creation_examples(parameters.get('x-content-profile') == 'reference-prompts-v1')
+                parameters['examples'] = ([{'document': {'title': '产品提示词', 'items': [
+                    {'title': '绿叶封面', 'body': '保留参考图中本子结构、扣带、材质与光影，封面改为绿叶图案。禁止变形、水印或修改标识。'},
+                    {'title': '小鹿封面', 'body': '保留参考图中本子结构、扣带、材质与光影，封面改为小鹿图案。禁止变形、水印或修改标识。'}]},
+                    'continue_execution': False}] if prompt_items else
+                    creation_examples(parameters.get('x-content-profile') == 'reference-prompts-v1'))
                 description = function['description'].replace(SCHEMA['function']['description'], '', 1)
-                function['description'] = description + MIXED_TEXT_GUIDANCE + (
+                function['description'] = PROMPT_ITEMS_INSTRUCTION if prompt_items else description + MIXED_TEXT_GUIDANCE + (
                     '普通新写方案、提示词或脚本可直接用编号标题及完整正文回复，由后台登记。'
                     '用户设置后续确认条件时，必须通过本工具一次交付document和confirmation（tool及wait_for或wait_all），'
                     '方案说明可放document.display_prefix，整组正文放items，不把等待条件当成批准。'

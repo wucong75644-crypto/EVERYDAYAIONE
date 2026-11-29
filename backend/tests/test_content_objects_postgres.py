@@ -1726,10 +1726,14 @@ async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_
     from tests.test_content_objects import run_content_loop
     data = json.loads(Path(__file__).with_name('fixtures').joinpath('chat_skill_failures_20261122.json').read_text())
     if writing_method:
-        from tests.test_skill_delivery_reliability import reference_markdown
-        from services.task_execution.content_groups import index_document
-        data['plan']['response'] = reference_markdown(5)
-        data['plan']['expected_items'] = [{'body': item.body} for item in index_document(data['plan']['response']).document.items]
+        from tests.test_skill_delivery_reliability import reference_document
+        authored = reference_document(2)
+        authored['items'][0]['options'] = {'aspect_ratio': '1:1', 'resolution': '1K'}
+        authored['items'][1]['options'] = {'aspect_ratio': '3:4', 'resolution': '2K'}
+        data['plan']['response'] = co.render(co.ContentDocument.model_validate(authored))
+        data['plan']['expected_items'] = authored['items']
+        data['plan']['selection'] = '按刚才保存的第二个方案生成一张图片，原文、参考图和各项规格保持不变。'
+    selected_indices = (2,) if writing_method else (1, 3)
     first = seed(content_db)
     async def checkpoint(point, payload):
         with connect(first) as c:
@@ -1758,10 +1762,18 @@ async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_
         c.execute("UPDATE messages SET status='completed',context_revision=0,turn_id=%s,content=%s WHERE id=%s",
                   (first['turn'], Jsonb([value.model_dump(mode='json') for value in q.content]), first['message']))
     q.params['_ecom_workflow'] = {'intent':'write', 'request_context':{'reference_usage':'input'}}  # Frozen coordinator output; enters below execute_chat.
+    author_samples = []
     async def model(**kwargs):
-        yield StreamChunk(content=data['plan']['response'])
-        yield StreamChunk(finish_reason='stop')
+        author_samples.append(kwargs)
+        if writing_method:
+            from tests.test_prompt_items_delivery import delivery_chunks
+            for chunk in delivery_chunks(authored):
+                yield chunk
+        else:
+            yield StreamChunk(content=data['plan']['response'])
+            yield StreamChunk(finish_reason='stop')
     _, blocks, totals = await run_content_loop(r, p, h, q, model)
+    assert len(author_samples) == 1
     part, = build_content_parts(blocks, fallback_text=totals.text)
     assert part.text == data['plan']['response']
     before = r.task_execution_state
@@ -1771,13 +1783,14 @@ async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_
     with connect(first) as c:
         assert save(c, first, payload, expected=before.revision)['outcome'] == 'saved'
         stored = c.execute('SELECT state FROM conversation_turn_checkpoints WHERE task_id=%s', (first['task'],)).fetchone()[0]
-        assert stored[KEY]['phase'] == 'committed' and stored[KEY]['projection_source'] == 'visible_text'
+        assert stored[KEY]['phase'] == 'committed'
+        assert stored[KEY]['projection_source'] == ('prompt_items' if writing_method else 'visible_text')
     _, second, source, _, _ = new_turn(content_db, old=first, text=data['plan']['selection'])
     original = TaskState.model_validate(source['state'])
     row, = co.catalog(original)
     assert row['artifact_id'] == part.content_artifact_id
-    assert len(row['items']) == 5
-    for index in (1, 3):
+    assert len(row['items']) == len(data['plan']['expected_items'])
+    for index in selected_indices:
         arguments, _ = co.compile_input(original, 'generate_image', {}, ref(row, index))
         assert arguments['prompt'] == data['plan']['expected_items'][index - 1]['body']
         assert arguments['references'][0]['message_id'] == first['message']
@@ -1826,7 +1839,7 @@ async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_
         assert 'content_source' in offered['properties']
         assert 'draft' not in offered['properties']
         yield StreamChunk(tool_calls=[ToolCallDelta(index=i,id=f'select-{index}',name='generate_image',
-            arguments_delta=json.dumps({'content_source':ref(row,index)})) for i,index in enumerate((1,3))])
+            arguments_delta=json.dumps({'content_source':ref(row,index)})) for i,index in enumerate(selected_indices)])
         yield StreamChunk(finish_reason='tool_calls')
     with pytest.raises(FollowupRestart):
         await run_content_loop(r2, p2, h2, q2, no_selection_rewrite)
@@ -1860,6 +1873,13 @@ async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_
             index = native['source_prompt']['content_object']['source']['item_index']
             assert native['prompt'] == data['plan']['expected_items'][index - 1]['body']
             assert native['references'][0]['message_id'] == first['message']
+            assert native['references'][0]['content_index'] == 1
+            assert native['mode'] == 'image_to_image'
+            if writing_method:
+                assert native['aspect_ratio'] == '3:4' and native['resolution'] == '2K'
+                assert native['prompt'] != authored['items'][0]['body']
+                assert '禁止变形、禁止水印' in native['prompt']
+
             selected.append(index)
         raise DispatchBoundary()
     h2._execute_tool_calls.side_effect = submit
@@ -1869,7 +1889,7 @@ async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_
     try:
         with pytest.raises(DispatchBoundary):
             await run_content_loop(r2, p2, h2, q2, no_rewrite)
-        assert sorted(selected) == [1, 3]
+        assert sorted(selected) == list(selected_indices)
     finally:
         database.close()
 

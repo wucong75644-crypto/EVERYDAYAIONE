@@ -3,7 +3,7 @@
 from services.skills.renderer import encoded
 
 
-def instruction_message(active, candidate, *, manual: bool, context_version: int, session: bool = False, scheduled: bool = False):
+def instruction_message(active, candidate, *, manual: bool, context_version: int, session: bool = False, scheduled: bool = False, prompt_items_delivery: bool = False):
     prefix = '[Turn Skill instructions: apply only within existing tool policy and authorization]\n'
     if context_version == 1:
         # Already persisted conversations retain their original message shape.
@@ -38,7 +38,10 @@ def instruction_message(active, candidate, *, manual: bool, context_version: int
         from services.task_execution.methods import REFERENCE_PROMPTS_PROFILE, profile_for
 
         profile = profile_for(candidate, active)
-        if profile and profile[0] == REFERENCE_PROMPTS_PROFILE:
+        if profile and profile[0] == REFERENCE_PROMPTS_PROFILE and prompt_items_delivery:
+            from services.handlers.chat.content_tools import PROMPT_ITEMS_INSTRUCTION
+            content += '\n\n[当前平台文字交付规则] ' + PROMPT_ITEMS_INSTRUCTION
+        elif profile and profile[0] == REFERENCE_PROMPTS_PROFILE:
             from services.task_execution.reference_prompt_format import MODEL_GUIDANCE
             content += ('\n\n[当前平台文字交付规则] 本方法正文中“不调用工具”指不直接执行生图、联网或外部业务，'
                         '不禁止使用平台save_task_text保存和展示文字方案。用户要求先看方案时不出图，'
@@ -47,6 +50,7 @@ def instruction_message(active, candidate, *, manual: bool, context_version: int
                         'options逐项记录已确定的比例与清晰度；materials绑定实际执行会用到的原图，usage=input，'
                         '仅供分析才用analysis。旧稿先读取再用base、updates修订，历史图按真实来源选择。'
                         '资料齐全时交付方案，不用respond_without_execution的解释代替正文。')
+        if profile and profile[0] == REFERENCE_PROMPTS_PROFILE:
             content += ('\n\n[当前平台执行尺寸规则] 以下只覆盖本方法正文中关于输出画布和像素的要求。'
                         + SIZE_GUIDANCE)
     return {'role': 'system', 'content': content}

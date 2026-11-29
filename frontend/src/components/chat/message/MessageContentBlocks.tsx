@@ -62,6 +62,11 @@ export default function MessageContentBlocks({
   animateInitialTail = false,
 }: MessageContentBlocksProps) {
   const presentation = taskStepPresentation(message.content);
+  const saveStatusUnconfirmed = !isStreaming && !isRegenerating
+    && message.content.some(part => part.type === 'tool_step'
+      && part.tool_name === 'save_task_text' && ['error', 'cancelled'].includes(part.status))
+    && !message.content.some(part => part.type === 'text'
+      && (part.content_artifact_id || part.content_incomplete));
   const hasImageTool = message.content.some(part => part.type === 'tool_step' && part.tool_name === 'generate_image');
   const firstScheduledTaskFormIndex = message.content.findIndex((part) => (
     part.type === 'form'
@@ -371,6 +376,11 @@ export default function MessageContentBlocks({
           />
         );
       })()}
+      {saveStatusUnconfirmed && (
+        <p role="status" className="text-sm text-text-secondary">
+          内容保存曾出现异常，保存状态尚未确认，请确认后再用于后续生成。
+        </p>
+      )}
       {(isStreaming || isRegenerating) && (
         <LoadingPlaceholder text={agentStepHint || (
           textContent ? 'AI 正在输出' : streamingThinking ? 'AI 正在思考' : 'AI 正在处理'

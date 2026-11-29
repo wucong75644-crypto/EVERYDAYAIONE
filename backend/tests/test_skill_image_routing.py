@@ -149,7 +149,7 @@ async def test_ordinary_action_rejects_ecommerce_activation_before_loading_body(
 
 @pytest.mark.parametrize('key,revision', [
     ('ecommerce-main-images', 'v4'), ('chat-image-orchestration', 'v2'),
-    ('reference-image-prompts', 'v3'), ('ecommerce-image-prompts', 'v3'),
+    ('reference-image-prompts', 'v3'), ('reference-image-prompts', 'v4'), ('ecommerce-image-prompts', 'v3'),
 ])
 def test_new_skill_versions_validate_without_altering_old_versions(tmp_path, key, revision):
     import hashlib

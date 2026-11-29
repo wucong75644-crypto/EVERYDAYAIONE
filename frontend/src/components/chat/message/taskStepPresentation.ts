@@ -14,16 +14,22 @@ const reuse = new Set([
 ]);
 
 export function taskStepPresentation(content: Message['content']) {
-  // Legacy transcripts keep their original presentation. New delivery marks
-  // the task protocol explicitly; tool names alone never erase old history.
+  // Other legacy steps keep their original presentation. Internal saving is
+  // hidden in both old and new transcripts without deleting diagnostic data.
   const modern = content.some(part => (part.type === 'task_progress' || part.type === 'tool_step')
     && part.presentation === 'model_directed');
+  // Saving is an internal operation, including in persisted older messages.
+  // Terminal save failures are explained by the delivered business notice.
   const hidden = new Set<number>();
   const recovery = new Set<number>();
-  if (!modern) return { hidden, recovery };
   let latestReuse: number | undefined;
   content.forEach((part, index) => {
     if (part.type !== 'tool_step') return;
+    if (part.tool_name === 'save_task_text') {
+      hidden.add(index);
+      return;
+    }
+    if (!modern) return;
     // Keep actionable failures visible until a real final task status is
     // available. Coalescing must not turn an unsuccessful reuse into success.
     if (part.status === 'error' || part.status === 'cancelled') return;

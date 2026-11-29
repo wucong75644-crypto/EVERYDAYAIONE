@@ -520,7 +520,7 @@ class SkillRuntime:
             | ({'composition'} if self.checkpoint_version == 1 else set())
         ))
 
-    def model_messages(self, messages, tools):
+    def model_messages(self, messages, tools, *, prompt_items_delivery=False):
         from services.agent.observability.chat_lifecycle import chat_phase
         visible = [a for a in self.active.values() if not self._retired(a.skill_key)]
         chat_phase('skill.context', turn_id=self.turn_id, metrics={
@@ -543,7 +543,7 @@ class SkillRuntime:
                     "[Skill suggestions — metadata only]\n这些是可忽略的候选，不代表已加载或获得工具权限。"
                     "需要使用时仍须调用 activate_skill；不合适时继续普通流程。\n" + encoded(suggestions))})
         # Rebuild from current filtered schemas; do not persist stale capabilities.
-        if self.context_version == 1:
+        if self.context_version == 1 and not prompt_items_delivery:
             return messages
         visible_active = [a for a in self.active.values() if not self._retired(a.skill_key)]
         if not visible_active and not self.resident:
@@ -564,6 +564,15 @@ class SkillRuntime:
             boundary = next((i for i in range(len(view) - 1, -1, -1)
                              if view[i].get('role') == 'user'), len(view))
             return [*view[:boundary], {'role': 'system', 'content': content}, *view[boundary:]]
+        if prompt_items_delivery:
+            # Replace the old profile-specific host instruction from checkpoints;
+            # the model must see one generic item protocol for fresh drafts.
+            structured = [instruction_message(
+                a, self.directory[a.skill_key], manual=a.skill_key == self.manual_skill_id,
+                context_version=self.context_version, session=a.skill_key in self.session_skill_ids,
+                scheduled=self.scheduled_snapshot is not None,
+            ) for a in visible_active]
+            messages = [message for message in messages if message not in structured]
         return model_messages(messages, tools, [
             {'skill_id': a.skill_key, 'revision': a.revision,
              'selection': ('scheduled' if self.scheduled_snapshot is not None else 'session' if a.skill_key in self.session_skill_ids
@@ -573,6 +582,7 @@ class SkillRuntime:
             a, self.directory[a.skill_key], manual=a.skill_key == self.manual_skill_id,
             context_version=self.context_version,
             session=a.skill_key in self.session_skill_ids, scheduled=self.scheduled_snapshot is not None,
+            prompt_items_delivery=prompt_items_delivery,
         ) for a in visible_active])
 
     async def deactivate(self, raw_arguments: str) -> dict:

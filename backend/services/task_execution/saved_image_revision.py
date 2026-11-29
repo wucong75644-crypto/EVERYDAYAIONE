@@ -144,9 +144,10 @@ def execution_requirement(runtime, request, reference, *, options, materials, re
         'saved_materials': [m.model_dump(mode='json', exclude_none=True) for m in inputs], 'message': reason} if changes else None
 
 
-def required_update_fields(changes, *, has_presentation):
-    fields = (['options', 'body'] + (['display_prefix'] if has_presentation else [])
-              if {'aspect_ratio', 'resolution', 'orientation'} & changes.keys() else [])
+def required_update_fields(changes, *, has_presentation, complete_prompt=False):
+    fields = []
+    if {'aspect_ratio', 'resolution', 'orientation'} & changes.keys():
+        fields = ['options'] if complete_prompt else ['options', 'body'] + (['display_prefix'] if has_presentation else [])
     return fields + (['materials'] if changes.get('materials') else [])
 
 
@@ -171,6 +172,7 @@ def pending_execution(runtime, request):
         requirement = execution_requirement(runtime, request, reference, options=item.get('options', {}),
             materials=inputs[index - 1] if len(inputs) >= index else (), revision=group['revision'])
         if requirement:
+            complete_prompt = False
             from .content_source import state_for
             saved = state_for(runtime, reference)
             if saved is None:
@@ -179,10 +181,12 @@ def pending_execution(runtime, request):
                 proof = _journal(runtime).get('items', {}).get(f'{reference.artifact_id}:{index}', {})
                 has_presentation = proof.get('has_presentation', True)
             else:
-                _, _, saved_item = co.load(saved, reference)
+                _, document, saved_item = co.load(saved, reference)
                 has_presentation = bool(saved_item.display_prefix)
+                complete_prompt = co.has_complete_prompt_bodies(document)
             result.append({'content_source': reference.model_dump(mode='json', exclude_none=True), **requirement,
-                'required_update_fields': required_update_fields(requirement['required_changes'], has_presentation=has_presentation)})
+                'required_update_fields': required_update_fields(requirement['required_changes'],
+                    has_presentation=has_presentation, complete_prompt=complete_prompt)})
     return result
 
 
@@ -215,6 +219,7 @@ def check(runtime, request, calls, state):
             elif call['name'] == co.SAVE and args.get('base'):
                 draft = co.SaveContent.model_validate(args)
                 _, document, _ = co.load(state, draft.base)
+                complete_prompt = co.has_complete_prompt_bodies(document)
                 for update in draft.updates:
                     if update.item_index > len(document.items):
                         continue  # Existing save validation owns invalid indices.
@@ -235,12 +240,12 @@ def check(runtime, request, calls, state):
                     revised = patch.options if patch.options is not None else item.options
                     changed_keys = set(changes) | ({'aspect_ratio'} if 'orientation' in changes else set())
                     unchanged = {key: value for key, value in item.options.items() if key not in changed_keys}
-                    required = required_update_fields(changes, has_presentation=bool(item.display_prefix))
+                    required = required_update_fields(changes, has_presentation=bool(item.display_prefix), complete_prompt=complete_prompt)
                     if (any(getattr(patch, field) is None for field in required)
                             or size_changes(revised, size)
                             or any(revised.get(key) != value for key, value in unchanged.items())
-                            or patch.body is None or patch.body == item.body
-                            or item.display_prefix and patch.display_prefix is None):
+                            or not complete_prompt and (patch.body is None or patch.body == item.body
+                                or item.display_prefix and patch.display_prefix is None)):
                         reference = draft.base.model_copy(update={'item_index': update.item_index})
                         reason = '修订尚未完整：保留未修改规格，并同步修改正文及原有展示说明中的画布要求。'
                         break

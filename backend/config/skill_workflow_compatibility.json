@@ -190,6 +190,25 @@
     {
       "package_id": "725d179e-a6fe-4282-9e8a-83876c336ff4",
       "skill_key": "reference-image-prompts",
+      "revision": "v4",
+      "body_sha256": "b08f3c55e18fbe411f2c2980556aacdcd68b17bef65faf19f7b7d40e423699de",
+      "contract": {
+        "version": 1,
+        "kind": "workflow",
+        "claims": [
+          {
+            "scope": "image.prompting",
+            "method": "image.prompt",
+            "actions": [
+              "plan"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "package_id": "725d179e-a6fe-4282-9e8a-83876c336ff4",
+      "skill_key": "reference-image-prompts",
       "revision": "vf540a7eb0eff4862b924d9af0f7032bd",
       "body_sha256": "dd85988f88e96ae446ff5588866b0d2641113d96b9a73bae332c947606e6e90e",
       "contract": {

@@ -381,7 +381,8 @@ def test_skill_budget_environment_configuration(monkeypatch):
                  jwt_secret_key='isolated-test-key')
 
 
-def test_reference_prompt_size_guidance_only_applies_to_the_reviewed_skill():
+@pytest.mark.parametrize('published_revision', ['vf540a7eb0eff4862b924d9af0f7032bd', 'v4'])
+def test_reference_prompt_size_guidance_only_applies_to_the_reviewed_skill(published_revision):
     from services.handlers.image_size_requirements import SIZE_GUIDANCE
     from services.skills.context import instruction_message
     from services.task_execution.methods import PROFILES, REFERENCE_PROMPTS_PROFILE
@@ -389,7 +390,7 @@ def test_reference_prompt_size_guidance_only_applies_to_the_reviewed_skill():
     from services.skills.renderer import argument_summary
 
     (package, key, revision, sha), = [identity for identity, profile in PROFILES.items()
-                                     if profile[0] == REFERENCE_PROMPTS_PROFILE]
+                                     if profile[0] == REFERENCE_PROMPTS_PROFILE and identity[2] == published_revision]
     body = '原版提示词和完整工作步骤'
     active = ActiveSkill(skill_key=key, revision=revision, body_sha256=sha,
                          rendered=body, rendered_sha256=digest(body),
@@ -400,6 +401,12 @@ def test_reference_prompt_size_guidance_only_applies_to_the_reviewed_skill():
     assert active.rendered in context['content'] and SIZE_GUIDANCE in context['content']
     assert '[当前平台文字交付规则]' in context['content']
     assert 'save_task_text' in context['content'] and 'usage=input' in context['content']
+    direct = instruction_message(active, candidate, manual=True, context_version=2,
+                                 prompt_items_delivery=True)['content']
+    assert active.rendered in direct and SIZE_GUIDANCE in direct
+    assert '同一次生成' in direct and '每条' in direct
+    assert 'save_task_text' in direct and '不要提交display_prefix或body' not in direct
+    assert '整份原文存为一份' not in direct
     candidate.package_id = 'custom-package'
     unrelated = instruction_message(active, candidate, manual=True, context_version=2)
     assert unrelated['content'].endswith(active.rendered) and SIZE_GUIDANCE not in unrelated['content']

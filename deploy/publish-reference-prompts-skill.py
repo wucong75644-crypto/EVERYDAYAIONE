@@ -1,0 +1,177 @@
+"""Publish the approved reference-prompt revision to its existing organization grant.
+
+Only release.sh invokes apply while owning the production release lock. Uses the
+application role, existing catalog API, immutable storage and scoped assignment.
+"""
+import argparse
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+from uuid import UUID
+
+APP = Path('/var/www/everydayai')
+KEY = 'reference-image-prompts'
+PACKAGE_ID = UUID('725d179e-a6fe-4282-9e8a-83876c336ff4')
+ORG_ID = UUID('eadc4c11-7e83-4279-a849-cfe0cbf6982b')
+REVISION = 'v4'
+CONTENT_HASH = '4a94b666d0bf8bf89f6f5e563f079458d9ae7b486da99b385ca881d01990e3ba'
+BASE_REVISION = 'vf540a7eb0eff4862b924d9af0f7032bd'
+BASE_BODY_HASH = 'dd85988f88e96ae446ff5588866b0d2641113d96b9a73bae332c947606e6e90e'
+
+
+def verify_lock(app, token):
+    if (not re.fullmatch(r'[a-zA-Z0-9-]+', token)
+            or Path(str(app) + '.release-lock/owner').read_text().strip() != token
+            or (app / '.release-provenance').exists()):
+        raise ValueError('SKILL_RELEASE_LOCK_REQUIRED')
+
+
+def install(raw, root, alias, relative):
+    if not alias.is_dir() or alias.is_symlink():
+        raise ValueError('SKILL_OPERATOR_ALIAS_INVALID')
+    target = alias / relative
+    for directory in (target.parent.parent.parent, target.parent.parent, target.parent):
+        directory.mkdir(mode=0o750, exist_ok=True)
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            raise ValueError('SKILL_OPERATOR_ALIAS_INVALID')
+    try:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o440)
+    except FileExistsError:
+        if target.is_symlink() or target.read_bytes() != raw:
+            raise ValueError('SKILL_IMMUTABLE_REVISION_CONFLICT') from None
+    else:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+    if (root / relative).read_bytes() != raw:
+        raise ValueError('SKILL_CANONICAL_READBACK_FAILED')
+
+
+def publish(connection, settings, raw, token, *, app=APP, backup_root=Path('/root'), alias=None):
+    from core.db_scope import DatabaseAccessKind, DatabaseScope, SET_DATABASE_SCOPE_SQL
+    from services.skills.catalog import SkillCatalog
+    from services.skills.contracts import PackageCreate, PublishRevision
+    from services.skills.repository import SkillRepository
+    from services.skills.resolver import SkillResolutionContext, SkillResolver
+    from services.skills.storage import SkillStorage
+    from psycopg.rows import dict_row
+
+    verify_lock(app, token)
+    if hashlib.sha256(raw).hexdigest() != CONTENT_HASH:
+        raise ValueError('SKILL_SOURCE_HASH_MISMATCH')
+    if not all((settings.skill_catalog_enabled, settings.skill_runtime_enabled,
+                settings.chat_image_async_enabled)):
+        raise ValueError('SKILL_REQUIRED_FEATURE_DISABLED')
+    publication = PublishRevision(revision=REVISION, content_sha256=CONTENT_HASH,
+                                  body_sha256=hashlib.sha256(raw.split(b'---\n', 2)[2]).hexdigest())
+    validated = SkillStorage.validate_bytes(
+        PackageCreate(skill_key=KEY, source='platform', scope_kind='platform'), publication, raw)
+    if (validated.catalog_metadata.model_selectable or validated.catalog_metadata.allowed_tool_names
+            or validated.resources.assets or validated.resources.template_variables):
+        raise ValueError('SKILL_RELEASE_SOURCE_INVALID')
+    connection.row_factory = dict_row
+    request_id = 'reference-prompts-release:' + token
+    scope = DatabaseScope(None, None, DatabaseAccessKind.RUNTIME_ADMIN, request_id)
+    connection.execute(SET_DATABASE_SCOPE_SQL, scope.settings)
+    role = connection.execute('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()
+    if role['rolsuper'] or role['rolbypassrls']:
+        raise ValueError('SKILL_APPLICATION_ROLE_REQUIRED')
+
+    class PinnedPool:
+        @contextmanager
+        def connection(self):
+            yield connection
+
+    repository = SkillRepository(PinnedPool(), scope, owner_scope='platform')
+    catalog = SkillCatalog(repository, settings)
+    package = repository.get_owned_package(PACKAGE_ID)
+    if package.skill_key != KEY:
+        raise ValueError('SKILL_RELEASE_TARGET_MISMATCH')
+    with repository._cursor() as cursor:
+        repository.lock_package_write(cursor, PACKAGE_ID)
+    org_scope = DatabaseScope(None, str(ORG_ID), DatabaseAccessKind.RUNTIME_ADMIN, request_id)
+    connection.execute(SET_DATABASE_SCOPE_SQL, org_scope.settings)
+    previous = connection.execute('''SELECT a.*,r.revision,r.body_sha256,r.status FROM skill_assignments a
+        JOIN skill_revisions r ON r.id=a.revision_id WHERE a.package_id=%s AND a.org_id=%s FOR UPDATE OF a''',
+        (PACKAGE_ID, ORG_ID)).fetchone()
+    if previous is None or previous['status'] != 'published':
+        raise ValueError('SKILL_EXISTING_ASSIGNMENT_REQUIRED')
+    expected = ((BASE_REVISION, BASE_BODY_HASH), (REVISION, publication.body_sha256))
+    if (previous['revision'], previous['body_sha256']) not in expected:
+        raise ValueError('SKILL_RELEASE_BASE_CHANGED')
+    members = connection.execute('''SELECT m.user_id FROM org_members m JOIN users u ON u.id=m.user_id
+        JOIN organizations o ON o.id=m.org_id WHERE m.org_id=%s AND m.status='active'
+        AND u.status='active' AND o.status='active' ORDER BY m.user_id''', (ORG_ID,)).fetchall()
+    if not members:
+        raise ValueError('SKILL_ACTIVE_CONTEXT_REQUIRED')
+    backup = backup_root / ('everydayai-reference-prompts-' + token)
+    backup.mkdir(mode=0o700, exist_ok=True)
+    before = backup / 'before.json'
+    if not before.exists():
+        before.write_text(json.dumps(dict(previous), default=str) + '\n')
+        before.chmod(0o600)
+    storage = SkillStorage(settings.skill_storage_root, workspace_root=settings.file_workspace_root)
+    install(raw, storage.root, alias or Path(settings.file_workspace_root) / '.platform-skills', validated.nas_path)
+    storage.validate(package, publication)
+    existing = connection.execute('SELECT * FROM skill_revisions WHERE package_id=%s AND revision=%s',
+                                  (PACKAGE_ID, REVISION)).fetchone()
+    if existing:
+        if (existing['content_sha256'] != CONTENT_HASH or existing['body_sha256'] != publication.body_sha256
+                or existing['status'] != 'published'):
+            raise ValueError('SKILL_IMMUTABLE_REVISION_CONFLICT')
+        revision_id = existing['id']
+    else:
+        connection.execute(SET_DATABASE_SCOPE_SQL, scope.settings)
+        connection.execute("SELECT set_config('app.skill_action', 'platform_publish', true)")
+        revision_id = catalog.publish_revision(PACKAGE_ID, publication).id
+    org_repository = SkillRepository(PinnedPool(), org_scope)
+    SkillCatalog(org_repository, settings).set_assignment(
+        PACKAGE_ID, revision_id, enabled=True, priority=previous['priority'])
+    flags = frozenset(name for name in type(settings).model_fields if getattr(settings, name) is True)
+    for member in members:
+        actor = str(member['user_id'])
+        reader = SkillRepository(PinnedPool(), DatabaseScope(actor, str(ORG_ID), DatabaseAccessKind.PROJECTION))
+        context = SkillResolutionContext(actor_user_id=actor, org_id=ORG_ID, conversation_scope='user',
+            agent_domain='general', execution_mode='interactive', enabled_feature_flags=flags)
+        matches = [c for c in SkillResolver().select(context, reader.catalog_candidates()) if c.skill_key == KEY]
+        if len(matches) != 1 or matches[0].package_id != PACKAGE_ID or matches[0].revision != REVISION:
+            raise ValueError('SKILL_PRODUCTION_DISCOVERY_FAILED')
+        if reader.assigned_revision(PACKAGE_ID, REVISION).body_sha256 != publication.body_sha256:
+            raise ValueError('SKILL_PRODUCTION_HASH_MISMATCH')
+        reader.assigned_revision(PACKAGE_ID, BASE_REVISION, restoring=True)
+    storage.validate(package, publication)
+    result = {'skill_key': KEY, 'revision': REVISION, 'enabled': True,
+              'scope': 'existing_organization_only', 'verified_contexts': len(members),
+              'content_sha256': CONTENT_HASH, 'body_sha256': publication.body_sha256,
+              'old_revision_retained': True}
+    (backup / 'result.json').write_text(json.dumps(result) + '\n')
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--lock-token', required=True)
+    args = parser.parse_args()
+    verify_lock(APP, args.lock_token)
+    os.chdir(APP / 'backend')
+    sys.path.insert(0, str(APP / 'backend'))
+    from core.config import get_settings
+    from core.database import get_db
+    raw = sys.stdin.buffer.read(1024 * 1024 + 1)
+    db = get_db()
+    try:
+        with db.pool.connection() as connection, connection.transaction():
+            result = publish(connection, get_settings(), raw, args.lock_token)
+        print('REFERENCE_PROMPTS_SKILL_RESULT ' + json.dumps(result))
+    finally:
+        db.close()
+
+
+if __name__ == '__main__':
+    main()

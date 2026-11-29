@@ -597,6 +597,15 @@ def has_selectable_source_images(state):
     return any(row.get('source_images') for row in catalog(state, for_model=True))
 
 
+def has_complete_prompt_bodies(document):
+    """Each independently executable prompt is authored in one complete body."""
+    try:
+        notes = json.loads(document.notes or '{}')
+        return notes.get('_chat_prompt_items') is True
+    except (ValueError, AttributeError):
+        return False
+
+
 def render(document, gaps=()):
     if gaps and len(gaps) == len(document.items) + 1:
         return gaps[0] + ''.join(item.body + gap for item, gap in zip(document.items, gaps[1:]))
@@ -738,12 +747,14 @@ def registration_source_images(request, runtime, *, semantic_context=None):
 
 def save(runtime, call, registry, *, has_image_attachments=False, source_images=(), checked_message=None,
          display_gaps=(), author_request=None, allow_implicit_execution_materials=False, confirmation_items=(),
-         confirmation_tool=None, request_context=None, waiting_conditions=None):
+         confirmation_tool=None, request_context=None, waiting_conditions=None, prompt_items=False):
     from services.tools import ToolCall
     from .model_directed import record_calls, call_binding
     from .direct_loop import active_image_methods
     from .methods import REFERENCE_PROMPTS_PROFILE
     value = SaveContent.model_validate_json(call['arguments'])
+    if prompt_items and (value.document is None or value.base is not None or value.message_source is not None):
+        raise TaskError(INVALID_OBJECT)
     if any(update.item.reference_sections is not None for update in value.updates):
         raise TaskError('CONTENT_SECTION_PATCH_REQUIRES_READ')
     if request_context is None and '_media_decisions_v1' in getattr(runtime,'checkpoint_base',{}):
@@ -787,7 +798,7 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
         return state, artifact, ContentRecord.model_validate_json(artifact.inline_text).document, value
     document = value.document
     # Layout is produced only from the verified author output, never from model notes.
-    if document is not None and '_chat_display_layout' in document.notes:
+    if document is not None and any(key in document.notes for key in ('_chat_display_layout', '_chat_prompt_items')):
         raise TaskError(INVALID_OBJECT)
     explicit_execution = value.continue_execution and not allow_implicit_execution_materials
     message_proof = None
@@ -802,6 +813,8 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
         from .content_groups import bind_group
         document = bind_group(document, source_images, author_request or '', infer_materials=not explicit_execution,
             semantic_context=request_context)
+    if prompt_items:
+        document = document.model_copy(update={'notes': json.dumps({'_chat_prompt_items': True, **({'author_notes': document.notes} if document.notes else {})}, ensure_ascii=False)})
     if (value.message_source is None and document is not None and value.continue_execution and has_image_attachments
             and any(not item.materials for item in document.items)):
         raise TaskError(ATTACHMENT_USAGE_REQUIRED)
@@ -815,6 +828,8 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
         raise TaskError('CONTENT_METHOD_CONFLICT')
     presentation_profile = next((method[0] for method in methods.values()
                                  if method[0] == REFERENCE_PROMPTS_PROFILE), None)
+    if prompt_items:
+        presentation_profile = None
     if base_record is not None:
         prior_artifact, prior_record, _ = base_record
         previous = prior_record.document
@@ -842,12 +857,12 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
                     issue['path'] = issue['path'].replace(
                         f'$.document.items[{update.item_index - 1}].', f'$.updates[{position}].item.')
         raise ContentPresentationError(issues, presentation_profile)
-    if presentation_profile == REFERENCE_PROMPTS_PROFILE and value.message_source is None:
+    if (presentation_profile == REFERENCE_PROMPTS_PROFILE or has_complete_prompt_bodies(document)) and value.message_source is None:
         from services.handlers.image_size_requirements import image_draft_options_schema
         from services.tools.argument_validation import _issues
 
         changed_options = ([update.item.options for update in value.updates if 'options' in update.item.model_fields_set]
-                           if base_record is not None else [item.options for item in value.document.items])
+                           if base_record is not None else [item.options for item in document.items])
         options_schema = image_draft_options_schema()
         if any(_issues(options, options_schema) for options in changed_options):
             raise TaskError('CONTENT_IMAGE_OPTIONS_INVALID')

@@ -1022,6 +1022,7 @@ async def _run_loop(
             and not (runtime.task_execution_state is not None and revision_blocked(runtime)))
         prepared.content_output_available = False
         prepared.reference_text_delivery = False
+        prepared.prompt_items_delivery = False
         prepared.plain_image_text_delivery = False
         prepared.saved_image_repeat = False
         prepared.allow_image_call_repair = False
@@ -1057,6 +1058,8 @@ async def _run_loop(
                     content_state, handler, request, prepared.execution_context)
             from services.task_execution.image_reference_catalog import for_runtime
             selected_context = content_tools.semantic_context(request, runtime)
+            prepared.prompt_items_delivery = content_tools.prefers_prompt_items(
+                request, runtime, server_image_plan=server_image_plan)
             tools = [*content_tools.model_tools(
                 tools, selectable_source_images=content_objects.has_selectable_source_images(content_state),
                 saved_text_available=saved_source_available,
@@ -1074,6 +1077,7 @@ async def _run_loop(
                 current_images=content_objects.current_source_images(request),
                 first_delivery=first_delivery,
                 image_reference_catalog=for_runtime(runtime),
+                prompt_items=prepared.prompt_items_delivery,
                 writing_new=(content_tools.semantic_intent(request, runtime) == 'write'
                              and not content_tools.revises_saved_item(request, runtime)),
             ), *content_tools.SCHEMAS]
@@ -1104,11 +1108,13 @@ async def _run_loop(
                 tools = revision_offer(runtime, request, tools)
             prepared.content_output_available = not server_image_plan
             prepared.reference_text_delivery = content_tools.prefers_reference_text(
-                request, runtime, saved_source_available=saved_source_available, server_image_plan=server_image_plan)
+                request, runtime, saved_source_available=saved_source_available, server_image_plan=server_image_plan) and not prepared.prompt_items_delivery
             prepared.plain_image_text_delivery = content_tools.prefers_plain_image_text(
                 request,runtime,saved_source_available=saved_source_available,server_image_plan=server_image_plan)
-            # Direct text is the default, while the existing save tool remains
-            # available to carry user-defined waiting conditions in this same call.
+            # The host owns registration (including waiting conditions) for
+            # reference authoring; do not offer a competing JSON delivery path.
+            if prepared.reference_text_delivery:
+                tools = [tool for tool in tools if tool.get('function', {}).get('name') != content_objects.SAVE]
             if content_tools.image_writing_only_request(request, runtime):
                 tools = [tool for tool in tools if tool.get('function', {}).get('name') != 'generate_image']
             prepared.saved_delivery_available = saved_source_available and not server_image_plan
@@ -1241,7 +1247,8 @@ async def _run_loop(
         if direct_enabled(runtime) and any(c['name'] == content_objects.SAVE for c in calls):
             from services.task_execution.content_delivery import stage_response
             await stage_response(runtime, request, prepared, blocks, turn, current_model_round,
-                                 turn_text, calls, totals.last_finish_reason, _build_replay_context)
+                                 turn_text, calls, totals.last_finish_reason, _build_replay_context,
+                                 source='prompt_items' if prepared.prompt_items_delivery else 'tool')
         if prepared.delivery_call_repair and not prepared.budget.stop_reason:
             state = content_tools.checkpoint_state(runtime)
             targets = prepared.delivery_call_repair
@@ -1276,7 +1283,7 @@ async def _run_loop(
                 mixed_draft = isinstance(draft, dict) and 'document' in draft and not draft.get('continue_execution')
             except ValueError:
                 pass
-        if (prepared.content_output_available and not tagged and totals.last_finish_reason != 'length'
+        if (not prepared.prompt_items_delivery and prepared.content_output_available and not tagged and totals.last_finish_reason != 'length'
                 and (not calls or mixed_draft)):
             from services.task_execution.content_groups import index_document
             try:
@@ -1312,7 +1319,7 @@ async def _run_loop(
                     document = indexed.document
             except ValueError:
                 indexed = None  # An unindexable answer is still the user's completed reply.
-        reference_unregistered = prepared.reference_text_delivery and not calls and not indexed
+        reference_unregistered = (prepared.reference_text_delivery or prepared.prompt_items_delivery) and not calls and not indexed
         if indexed or tagged or reference_unregistered:
             await _append_turn_blocks(blocks, sink, thinking=turn_thinking, text='',
                                       thinking_duration_ms=getattr(prepared, 'last_thinking_duration_ms', None))
@@ -1592,7 +1599,8 @@ async def _read_turn_impl(
     model_gateway = _get_model_gateway(prepared)
     # Old in-band delivery markers must never be emitted as text. Ordinary
     # response chunks use the chat stream directly, independently of tools.
-    probing_legacy = not task_review and getattr(prepared, 'content_output_available', False)
+    probing_legacy = (not task_review and getattr(prepared, 'content_output_available', False)
+                      and not getattr(prepared, 'prompt_items_delivery', False))
     from services.task_execution.direct_loop import followup_source
     awaiting_content_owner = runtime is not None and runtime.task_execution_state is None and followup_source(runtime) is not None
     defer_narrative = getattr(prepared, "defer_ecom_narrative", False)
@@ -1620,7 +1628,9 @@ async def _read_turn_impl(
 
     skills = runtime.skill_runtime if runtime and not task_review else None
     messages = project_interrupt_history(prepared.messages)
-    if not task_review and getattr(prepared, 'reference_text_delivery', False):
+    if not task_review and getattr(prepared, 'prompt_items_delivery', False):
+        messages = [*messages, {'role': 'system', 'content': content_tools.PROMPT_ITEMS_INSTRUCTION}]
+    elif not task_review and getattr(prepared, 'reference_text_delivery', False):
         messages = [*messages, {'role': 'system', 'content': content_tools.REFERENCE_TEXT_INSTRUCTION}]
     elif not task_review and getattr(prepared, 'plain_image_text_delivery', False):
         messages = [*messages, {'role': 'system', 'content': content_tools.PLAIN_IMAGE_TEXT_INSTRUCTION}]
@@ -1643,7 +1653,10 @@ async def _read_turn_impl(
                 '如果用户还要求其他交付，直接完成那些工作。'
             )
         messages = [*messages, {'role': 'system', 'content': instruction}]
-    model_messages = skills.model_messages(messages, tools) if skills else messages
+    if skills and getattr(prepared, 'prompt_items_delivery', False):
+        model_messages = skills.model_messages(messages, tools, prompt_items_delivery=True)
+    else:
+        model_messages = skills.model_messages(messages, tools) if skills else messages
     visual_input = None
     if runtime is not None and not task_review:
         from services.task_execution.image_visual_input import prepare as prepare_visual_input
@@ -2714,6 +2727,10 @@ async def _execute_tools_impl(
                             author_request=content_tools.visual_author_request(request, content_output_registration, runtime),
                             allow_implicit_execution_materials=server_image_plan,
                             request_context=save_context, waiting_conditions=conditions,
+                            prompt_items=((getattr(prepared, 'prompt_items_delivery', False)
+                                or delivery_record.get('projection_source') == 'prompt_items'
+                                and delivery_record.get('input_revision') == input_revision(runtime, request))
+                                and save_value.document is not None and not content_output_registration),
                         )
                         result = {'ok':True,'object':next(row for row in content_objects.catalog(candidate, for_model=True)
                                                          if row['artifact_id']==artifact.id)}
@@ -2815,7 +2832,8 @@ async def _execute_tools_impl(
             from services.task_execution.content_delivery import finish_response
             finish_response(runtime, saved_block, result, request=request,
                 delivery_complete=value.delivery_complete if result.get('ok') else True,
-                source='visible_text' if content_output_registration else 'tool')
+                source='visible_text' if content_output_registration
+                    else 'prompt_items' if getattr(prepared, 'prompt_items_delivery', False) else 'tool')
             original_skills=runtime.skill_runtime
             runtime.skill_runtime=retire_saved_image_method(runtime,candidate)
             await commit_projection(runtime=runtime,candidate=candidate,prepared=prepared,blocks=blocks,
