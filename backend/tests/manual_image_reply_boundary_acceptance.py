@@ -164,6 +164,20 @@ async def test_natural_receipt_history_revision_edit_and_completion_policy(conte
                 print(json.dumps({'case':name,'status':row['status'],'seconds':row['seconds']},ensure_ascii=False),flush=True)
         if captured:
             facts.update(captured_owner)
+            if os.environ.get('IMAGE_REPLY_RETRY_PLAIN_WRITE') == '1':
+                with psycopg.connect(content_db) as c:
+                    old=c.execute('SELECT root_task_id,state FROM agent_task_states WHERE conversation_id=%s',(facts['conv'],)).fetchall()
+                authored=await turn('fresh_plain_authoring_old_conversation','帮我想三个蓝白灯塔封面方案，本子的样子别改。先看方案，不出图。',saved=True)
+                cp=authored['checkpoint']; assert cp['_request_resolution_v1']['action']['intent']=='write'
+                visible=authored['message']['content'];visible=json.loads(visible) if isinstance(visible,str) else visible
+                assert not any(p.get('type')=='tool_step' and p.get('tool_name')=='save_task_text' for p in visible)
+                from services.task_execution import content_objects as co
+                from services.task_execution.contracts import TaskState
+                with psycopg.connect(content_db) as c:
+                    for root,state in old:
+                        current=c.execute('SELECT state FROM agent_task_states WHERE root_task_id=%s',(root,)).fetchone()[0]
+                        assert co.catalog(TaskState.model_validate(current))==co.catalog(TaskState.model_validate(state))
+                return
             if os.environ.get('IMAGE_REPLY_SKILL_RESUME_ONLY') == '1':
                 prior=json.loads((Path(restore_root)/'reply-boundary-results.json').read_text())
                 initial=next(row for row in prior if row['case']=='reference_skill_three_drafts')

@@ -168,7 +168,8 @@ async def test_final_router_schema_prompt_examples_and_frozen_action_agree(monke
     sent=router.call_tool_model.await_args.kwargs
     tool=sent['tool']['function'] if 'tool' in sent else sent['tools'][0]['function']
     schema=tool['parameters'];scope=schema['$defs']['ImageCompletionScope']
-    assert 'image_completion_scope' in schema['properties']['request_context']['required']
+    assert 'image_completion_scope' not in schema['properties']['request_context'].get('required', [])
+    assert schema['examples'][0]['request_context']['image_completion_scope'] is None
     for example in scope['examples']:
         Draft202012Validator(scope).validate(example)
         assert ImageCompletionScope.model_validate(example).model_dump()==example

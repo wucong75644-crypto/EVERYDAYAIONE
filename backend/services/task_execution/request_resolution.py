@@ -41,7 +41,7 @@ def routing_recovery(runtime):
         'recovery': copy.deepcopy((binding(runtime) or {}).get('rejection', {}).get('recovery'))}
 RESPONSE_SCHEMA = {'type': 'function', 'function': {'name': RESPOND,
     'description': '缺少信息或目标有歧义时，单独提交本轮澄清问题或解释并结束本轮，不执行业务。'
-                   '仅填写需要用户回答的问题或事实说明，不声称已受理/生成。写方案用保存正文工具。'
+                   '仅填写需要用户回答的问题或事实说明，不声称已受理/生成。文字方案应交付完整正文，普通新稿由后台登记。'
                    '前置动作解析失败时，explanation不能代替恢复动作；先单独resolve_request_target，确需询问才用clarification。',
     'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['purpose', 'text'],
                    'properties': {'purpose': {'type': 'string', 'enum': ['clarification', 'explanation']},
@@ -117,7 +117,10 @@ def selection_schema(runtime=None):
         'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['intent', 'request_context'],
                        'allOf': action_target_contract.schema_rules(), 'examples': examples,
                        '$defs': definitions,
-                       'properties': {'intent': {'type': 'string', 'enum': list(IMAGE_INTENTS)}, 'request_context': frame}}}}
+                       'properties': {'intent': {'type': 'string', 'enum': list(IMAGE_INTENTS)},
+                           'image_count': {'type': ['integer', 'null'], 'minimum': 1,
+                               'description': '新写稿件的总条目数；数量明确时填写整数，确实未指定时null。同一需求已核实且未改数量可省略保留；改变需求时按用户实际要求重填，不从等待编号推算。'},
+                           'request_context': frame}}}}
 
 
 async def select(runtime, request, prepared, args):
@@ -163,9 +166,18 @@ async def select(runtime, request, prepared, args):
     old = copy.deepcopy(binding(runtime))
     old_value = workflow.value
     try:
-        value = freeze_frame(runtime, request, frame, args['intent'])
+        prior_action = (old or {}).get('action') or {}
+        same_source = (old or {}).get('target', {}).get('source_message_id') == (
+            context(runtime)['input_message_id'] if frame.target.kind == 'current' else frame.target.source_message_id)
+        from .request_window import input_revision
+        same_requirement = ((old or {}).get('input_revision') == input_revision(runtime, request)
+            and (same_source or (old or {}).get('focus') == frame.focus == 'current_request'))
+        count = args.get('image_count', prior_action.get('image_count', getattr(old_value, 'image_count', None)) if same_requirement else None)
+        if args['intent'] not in {'write', 'write_then_submit_images'} or frame.target.kind == 'content':
+            count = None
+        value = freeze_frame(runtime, request, frame, args['intent'], image_count=count)
         workflow.value = workflow.value.model_copy(update={'intent': args['intent'], 'request_context': frame,
-            'input_revision': value['input_revision'], 'image_count': None})
+            'input_revision': value['input_revision'], 'image_count': count})
         await workflow.save()
         workflow._coordinated = False
     except BaseException:

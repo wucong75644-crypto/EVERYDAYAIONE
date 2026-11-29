@@ -146,8 +146,8 @@ def test_history_distinguishes_a_displayed_original_from_a_generated_chart(monke
     assert '已展示已有图片' in history and '已生成图表' not in history
 
 
-async def test_router_wire_requires_and_explains_the_display_action(monkeypatch):
-    from services.agent.image.ecommerce_planner.workflow import classify_workflow
+async def test_router_wire_preserves_and_explains_the_explicit_display_action(monkeypatch):
+    from services.agent.image.ecommerce_planner.workflow import classify_workflow, ImageRequestContext
     r, _, _, _, ref, _ = scenario(monkeypatch)
     output = {'kind': 'ordinary_image', 'mode': 'new', 'reuse_through_stage': 0, 'intent': 'explain',
         'image_count': None, 'request_context': {'image_action': 'display_existing', 'focus': 'selected_target',
@@ -164,7 +164,16 @@ async def test_router_wire_requires_and_explains_the_display_action(monkeypatch)
     assert 'display_existing' in json.dumps(wire, ensure_ascii=False)
     assert 'analyze' in json.dumps(wire, ensure_ascii=False)
     context = wire['tools'][0]['function']['parameters']['properties']['request_context']
-    assert 'image_action' in context['required']
+    # The existing route contract permits omission for ordinary writing. An
+    # explicit display must survive; omission must never imply display.
+    assert 'image_action' in context['properties']
+    Draft202012Validator(wire['tools'][0]['function']['parameters']).validate(output)
+    missing = copy.deepcopy(output['request_context'])
+    missing.pop('image_action')
+    assert ImageRequestContext.model_validate(missing).image_action is None
+    invalid = copy.deepcopy(output)
+    invalid['request_context']['image_action'] = 'generate'
+    assert list(Draft202012Validator(wire['tools'][0]['function']['parameters']).iter_errors(invalid))
 
 
 async def test_checkpoint_contains_image_and_receipt_before_stream_emits_it(monkeypatch):

@@ -86,8 +86,9 @@ class NativeToolCall(dict):
 
 
 class ModelReferenceBoundary:
-    def __init__(self, catalog):
+    def __init__(self, catalog, *, chat_contract=None):
         self.catalog = catalog
+        self.chat_contract = chat_contract
 
     def register_context(self, value: NativeContext):
         if not isinstance(value, NativeContext):
@@ -116,12 +117,16 @@ class ModelReferenceBoundary:
         messages = model_history(messages)
         if not self.catalog:
             return messages, self.schema(tools)
-        return (self.catalog.messages(messages),
-                self.catalog.tools(tools, plain_text_registration=plain_text_registration))
+        return (self.catalog.messages(messages, chat_contract=self.chat_contract),
+                self.catalog.tools(tools, plain_text_registration=plain_text_registration, chat_contract=self.chat_contract))
 
     def schema(self, value):
+        from .model_tool_contract import PublishedFunction, publish
+        if isinstance(value, PublishedFunction) or (isinstance(value, dict)
+                and isinstance(value.get('function'), PublishedFunction)):
+            return copy.deepcopy(value)
         if self.catalog:
-            return self.catalog.schema(value)
+            return self.catalog.schema(value, chat_contract=self.chat_contract)
         if isinstance(value, list):
             return [self.schema(item) for item in value]
         if not isinstance(value, dict):
@@ -133,7 +138,9 @@ class ModelReferenceBoundary:
             result['description'] = result.get('description', '') + workflow_guidance(value['_content_workflow'])
         if result.get('function', {}).get('name') == 'save_task_text':
             from .content_update_wire import project
-            result['function'] = project(result['function'])
+            result['function'] = publish(project(result['function']), workflow=value.get('function', {}).get('_content_workflow'), chat_contract=self.chat_contract)
+        elif isinstance(result.get('function'), dict):
+            result['function'] = publish(result['function'], chat_contract=self.chat_contract)
         return result
 
     def arguments(self, value, *, tool=None) -> NativeArguments:
@@ -205,6 +212,8 @@ class ModelReferenceBoundary:
                 result['required_fields'], result['allowed_forms'] = save_recovery_fields(result['parameters'], roots)
                 result['message'] = public['description'] + ' 仅修正错误字段，保留目标、原文、素材和规格。'
         from .content_update_wire import public_error
+        if self.chat_contract is not None:
+            return self.chat_contract.repair(result, offered)
         return public_error(result)
 
 

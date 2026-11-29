@@ -544,11 +544,15 @@ async def test_model_request_assembles_one_current_contract_per_tool(monkeypatch
     assert '仅接受文字脚本' in offered['generate_video']['description']
     assert '保留用户给出的来源、时间' in offered['web_search']['parameters']['properties']['query']['description']
     assert 'keyword' in offered['file_search']['parameters']['properties']
-    assert {'find_available_tools', 'read_conversation_text', 'save_task_text'} <= offered.keys()
-    save_material = offered['save_task_text']['parameters']['$defs']['Material']
-    assert set(save_material['required']) == {'reference', 'role', 'usage'}
-    assert save_material['properties']['role']['description'] == co.MATERIAL_ROLE_GUIDANCE
-    assert save_material['properties']['usage']['enum'] == ['input', 'analysis']
+    assert {'find_available_tools', 'read_conversation_text'} <= offered.keys()
+    assert 'save_task_text' in offered
+    if image_fields is None:
+        assert set(offered['save_task_text']['parameters']['properties']) == {'document', 'delivery_complete'}
+    if 'save_task_text' in offered:
+        save_material = offered['save_task_text']['parameters']['$defs']['Material']
+        assert set(save_material['required']) == {'reference', 'role', 'usage'}
+        assert save_material['properties']['role']['description'] == co.MATERIAL_ROLE_GUIDANCE
+        assert save_material['properties']['usage']['enum'] == ['input', 'analysis']
     if image_fields is not None and 'draft' in image_fields:
         assert offered['generate_image']['parameters']['$defs']['Material'] == save_material
     system = ' '.join(message['content'] for message in sent['messages'] if message['role'] == 'system')
@@ -1195,9 +1199,9 @@ async def test_author_contract_keeps_user_format_and_original_when_model_omits_o
     doc = {'title': '设计', 'items': [{'title': '甲', 'body': '第一份原文。'}, {'title': '乙', 'body': original}]}
 
     async def model(**kwargs):
-        save = next(t for t in kwargs['tools'] if t['function']['name'] == co.SAVE)
-        assert 'confirmation' in save['function']['parameters']['properties']
-        # The host registers the visible original, including mixed CRLF/LF.
+        save = next(t['function'] for t in kwargs['tools'] if t['function']['name'] == co.SAVE)
+        assert set(save['parameters']['properties']) == {'document', 'delivery_complete'}
+        # Plain writing publishes the original; backend registration keeps mixed CRLF/LF.
         yield StreamChunk(content='## 1. 甲\n\n```text\n第一份原文。\n```\n\n## 2. 乙\n\n```text\n'+original+'\n```')
         yield StreamChunk(finish_reason='stop')
 

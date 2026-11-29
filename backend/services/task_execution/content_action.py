@@ -17,7 +17,7 @@ class ActionView:
 
 def evaluate(runtime, request):
     from .request_resolution import binding, context, current_image_effects
-    from .content_delivery import input_revision, KEY
+    from .content_delivery import input_revision
     from .content_revision import pending_reads, saved_reference
     from .saved_image_revision import pending_execution
     from . import content_objects as co
@@ -31,16 +31,17 @@ def evaluate(runtime, request):
     intent, target = semantic_intent(request, runtime), selected['target']
     frame = semantic_context(request, runtime)
     if valid and intent == 'write' and target['kind'] != 'content':
-        delivery = runtime.checkpoint_base.get(KEY) or {}
-        artifact = next((a for a in co.objects(getattr(runtime, 'task_execution_state', None))
-                         if a.id == delivery.get('artifact_id')), None)
-        if (artifact and delivery.get('phase') == 'committed'
-                and delivery.get('owner_task_id') == str(runtime.task_id)
-                and delivery.get('input_revision') == input_revision(runtime, request)
-                and delivery.get('delivery_complete') is not False):
+        from .content_completion import progress
+        delivered = progress(runtime, request)
+        if delivered['complete']:
             return ActionView()
-        return ActionView(completion={'stage': 'author_required', 'next_tool': co.SAVE,
-            'message': '本次要求的新方案尚未完整保存。用document保存整组及confirmation，不填写new_content。'})
+        structured = bool(frame and (frame.confirmation or frame.media.wait_for or frame.media.wait_all))
+        from services.handlers.chat.content_tools import requires_continued_delivery
+        structured = structured or requires_continued_delivery(request, runtime)
+        return ActionView(completion={'stage': 'author_required',
+            **({'next_tool': co.SAVE} if structured else {'next_action': 'deliver_text'}),
+            **delivered, 'message': '本次文字尚未完整交付。直接输出完整正文，由后台登记；'
+            '需要逐条素材、规格或后续等待条件时，按当前提供的结构化分支交付。保存成功不表示已交齐。'})
     if target['kind'] != 'content':
         return ActionView()
     revised = saved_reference(runtime, request, target)

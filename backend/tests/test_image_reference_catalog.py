@@ -121,7 +121,7 @@ def test_provider_save_schema_and_embedded_upload_example_use_same_contract():
     image = SimpleNamespace(reference=MaterialReference.model_validate(identity))
     tools = model_tools([co.SCHEMA], first_delivery=True, current_images=[image], image_reference_catalog=refs)
     tool, = response_tools([refs.schema(t) for t in tools], ())
-    example = json.loads(tool['description'].split('（仅按用户意图选择）：')[-1].split(' 新建参数')[0])
+    example, _ = json.JSONDecoder().raw_decode(tool['description'].split('（仅按用户意图选择）：')[-1])
     assert example == [refs.encode(identity)]
     assert identity['message_id'] not in tool['description']
     assert 'content_index' not in tool['description']
@@ -130,7 +130,9 @@ def test_provider_save_schema_and_embedded_upload_example_use_same_contract():
     assert item['additionalProperties'] is False
     assert 'name' not in item['properties'] and 'heading' not in item['properties']
     Draft202012Validator.check_schema(tool['parameters'])
-    authored = json.loads(tool['description'].split('素材另按目录绑定）：')[1].split('。items')[0])
+    rendered, _ = json.JSONDecoder().raw_decode(tool['description'].split('以下完整JSON只说明结构，引用及正文须按实际要求填写：')[-1])
+    assert rendered == tool['parameters']['examples']
+    authored = copy.deepcopy(rendered[0])
     Draft202012Validator(tool['parameters']).validate(authored)
     authored['confirmation'] = {'tool': 'generate_image', 'wait_for': [1]}
     Draft202012Validator(tool['parameters']).validate(authored)
@@ -220,7 +222,7 @@ def test_canvas_short_reference_uses_actual_current_image_order_and_rejects_hist
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('short,repair_succeeds', [(False, False), (True, False), (True, True)])
-async def test_only_new_short_schema_errors_get_one_bounded_read_only_repair(monkeypatch, short, repair_succeeds):
+async def test_schema_errors_get_one_bounded_read_only_repair(monkeypatch, short, repair_succeeds):
     from services.agent.image.ecommerce_planner import workflow
     failure = {'kind': 'unavailable', 'rejection': {'code': 'IMAGE_WORKFLOW_ARGUMENTS_INVALID', 'issues': [{'path': ['media']}]}}
     expected = {'kind': 'ordinary_image'} if repair_succeeds else failure
@@ -230,10 +232,9 @@ async def test_only_new_short_schema_errors_get_one_bounded_read_only_repair(mon
     result = await workflow.classify_current_window('原始要求', context=context,
         image_references=ImageReferences(snapshot()) if short else None)
     assert result == expected
-    assert model.await_count == (2 if short else 1)
+    assert model.await_count == 2
     assert 'routing_parameter_correction' not in context
-    if short:
-        assert model.await_args.kwargs['context']['routing_parameter_correction'] == failure['rejection']
+    assert model.await_args.kwargs['context']['routing_parameter_correction'] == failure['rejection']
 
 
 @pytest.mark.asyncio
@@ -303,12 +304,12 @@ def test_saved_options_are_data_even_when_they_resemble_a_schema():
 
 
 @pytest.mark.parametrize('plain_text', [False, True])
-def test_only_verified_host_registered_text_drops_duplicate_model_save_protocol(plain_text):
+def test_reference_encoding_preserves_phase_selected_authoring_tools(plain_text):
     refs = ImageReferences(snapshot())
     tools = [{'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}
              for name in ['save_task_text', 'read_conversation_text']]
     public = refs.tools(tools, plain_text_registration=plain_text)
-    assert [t['function']['name'] for t in public] == (['read_conversation_text'] if plain_text else ['save_task_text', 'read_conversation_text'])
+    assert [t['function']['name'] for t in public] == ['save_task_text', 'read_conversation_text']
     assert tools[0]['function']['name'] == 'save_task_text'
 
 

@@ -31,7 +31,9 @@ def test_model_visible_revision_examples_validate_after_final_tool_projection(pr
     assert 'content_ref' in function['description'] and 'artifact_id' not in function['description']
     if presentation:
         from services.task_execution.reference_prompt_format import MODEL_GUIDANCE
-        assert function['description'].startswith(MODEL_GUIDANCE)
+        assert '固定Markdown标题由后台生成' in function['description']
+        assert '先读取本次选定版本' in function['description']
+        assert 'prompt' in function['description'] and 'presentation' in function['description']
     assert not {'document', 'new_content', 'message_source'} & schema['properties'].keys()
     for example in schema['examples']:
         Draft202012Validator(schema).validate(example)
