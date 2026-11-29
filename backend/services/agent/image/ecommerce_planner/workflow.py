@@ -218,7 +218,7 @@ async def store_binding(scope, task_id, token, value):
     return binding(saved)
 
 
-async def classify_workflow(text, previous=None, *, org_id=None, selected_skill=None, context=None, image_references=None):
+async def classify_workflow(text, previous=None, *, org_id=None, selected_skill=None, context=None, image_references=None, chat_contract=None):
     """Select specialized planning only on explicit intent; errors are not missing input."""
     from core.config import get_settings
     from services.intent_router import IntentRouter
@@ -414,7 +414,7 @@ async def classify_workflow(text, previous=None, *, org_id=None, selected_skill=
         tool = references.schema(tool)
         context = references.context(NativeContext(context))
         prompt = prompt.replace('artifact_id', 'content_ref')
-        prompt += REFERENCE_GUIDANCE
+        prompt += chat_contract.reference_guidance(REFERENCE_GUIDANCE) if chat_contract else REFERENCE_GUIDANCE
         prompt = prompt.replace('canvas_image只选本轮实际附件中的编辑目标，不选风格参考。',
                                 'canvas_ref只选本条实际附件中的编辑目标，不选风格参考。')
         prompt = prompt.replace('origin=append的图片属于独立追加事件，选为底图时用canvas_resource填写image:<material_index>，不把它编号成原消息附件。',
@@ -433,14 +433,17 @@ async def classify_workflow(text, previous=None, *, org_id=None, selected_skill=
         'request_context.image_completion_scope、request_context.size、request_context.target。'
         '只写方案时request_context.image_completion_scope=null，不填成图片已交付。')
     prompt += workflow_contract.describe(tool, groups=native_saved_groups,
-        encode=references.value)
+        encode=references.value, chat_contract=chat_contract)
     router = IntentRouter()
     try:
         payload = await router.call_tool_model(api_key=settings.dashscope_api_key, model=settings.intent_router_model,
             system_prompt=prompt, text=json.dumps({"raw_user_input": routed_input, "previous_workflow": references.context(NativeContext(previous)) if image_references is not None and previous is not None else previous, "selected_skill": selected_skill,
                 "available_context": context}, ensure_ascii=False),
             tools=[tool], timeout=settings.intent_router_timeout if turn_catalog else min(settings.intent_router_timeout, 5.0), max_tokens=2048)
-        args = workflow_contract.decode(payload, tool['function']['parameters'])
+        correction = (context or {}).get('routing_parameter_correction') or {}
+        scope_retry = bool(chat_contract and any(issue.get('path') == '$.request_context.image_completion_scope'
+                           for issue in correction.get('issues', ())))
+        args = workflow_contract.decode(payload, tool['function']['parameters'], unknown_scope_fallback=scope_retry)
         if image_references is not None:
             args = references.arguments(args)
         if 'request_context' in args:
@@ -522,7 +525,8 @@ async def classify_workflow(text, previous=None, *, org_id=None, selected_skill=
                 and args.get('intent') in {'write', 'write_then_submit_images', 'execute_saved', 'repeat'}):
             args.update(kind='ordinary_image', mode='new', reuse_through_stage=0)
         elif args.get('intent') in {'edit', 'generate'}:
-            args.update(kind='ordinary_image', mode='new', reuse_through_stage=0, image_count=None)
+            count = args.get('image_count') if chat_contract is not None and args['intent'] == 'generate' else None
+            args.update(kind='ordinary_image', mode='new', reuse_through_stage=0, image_count=count)
         elif args.get('intent') == 'explain' or args.get('intent') == 'other' and args.get('kind') != 'main_images':
             args.update(kind='unrelated', mode='new', reuse_through_stage=0, image_count=None)
         elif args.get('intent') == 'execute_saved':
@@ -790,7 +794,7 @@ class EcommerceWorkflow:
             selection = getattr(self.request, 'selected_skill', None)
             self.route = await classify_current_window(self.action_input(), prior, org_id=self.handler.org_id,
                 selected_skill=selection.skill_id if selection else None, context=self.action_context(),
-                image_references=for_runtime(self.runtime))
+                image_references=for_runtime(self.runtime), chat_contract=getattr(self, 'chat_contract', None))
         from services.task_execution import request_resolution
         if request_resolution.context(self.runtime) is not None:
             from services.task_execution.contracts import TaskError
@@ -908,7 +912,8 @@ class EcommerceWorkflow:
         if (self.value is not None or (self.request.replay_context and not resuming_control) or image_context(self.input)
                 or not getattr(self.runtime,'skill_coordination',False)):
             return False
-        route=await classify_current_window(self.action_input(),context={'authored_item_count':count},org_id=self.handler.org_id)
+        route=await classify_current_window(self.action_input(),context={'authored_item_count':count},org_id=self.handler.org_id,
+            chat_contract=getattr(self, 'chat_contract', None))
         if route.get('kind') not in {'ordinary_image','unrelated'} or route.get('intent')!='write':
             return False
         if route.get('image_count') is not None and route['image_count']!=count:

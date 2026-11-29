@@ -50,6 +50,7 @@ def build_content_parts(
     fallback_text: str,
     fallback_thinking: str = "",
     fallback_thinking_duration_ms: int | None = None,
+    chat_contract=None,
 ) -> list[ContentPart]:
     """从可信内部内容块构建 ContentPart；普通文本不会被扫描成媒体。"""
     if not blocks:
@@ -66,13 +67,13 @@ def build_content_parts(
 
     parts = []
     for block in blocks:
-        part = _build_part(block)
+        part = _build_part(block, chat_contract=chat_contract)
         if part is not None:
             parts.append(part)
     return parts
 
 
-def _build_part(block: dict[str, Any]) -> ContentPart | None:
+def _build_part(block: dict[str, Any], *, chat_contract=None) -> ContentPart | None:
     block_type = block.get("type")
     if block_type == "thinking":
         return ThinkingPart(
@@ -107,6 +108,8 @@ def _build_part(block: dict[str, Any]) -> ContentPart | None:
             files=block.get("files", []),
         )
     if block_type == "image":
+        if chat_contract is not None:
+            return ImagePart.model_validate({key: value for key, value in block.items() if key in ImagePart.model_fields})
         return ImagePart(
             url=block.get("url"),
             alt=block.get("alt"),

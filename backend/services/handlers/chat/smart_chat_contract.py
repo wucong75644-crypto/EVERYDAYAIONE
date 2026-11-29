@@ -5,6 +5,22 @@ from dataclasses import dataclass
 from services.tools.argument_validation import _issues
 
 
+def for_entry(runtime, request, prepared):
+    """Opt in before routing; a route still cannot grant server-plan authority."""
+    from .content_tools import enabled
+    context = getattr(prepared, 'execution_context', None)
+    skills = getattr(runtime, 'skill_runtime', None)
+    selection = getattr(request, 'selected_skill', None)
+    if (getattr(selection, 'skill_id', None) == 'ecommerce-main-images'
+            or getattr(skills, 'manual_skill_id', None) == 'ecommerce-main-images'
+            or 'ecommerce-main-images' in (getattr(skills, 'session_skill_ids', ()) or ())):
+        return None
+    if (runtime is not None and context is not None and enabled(runtime, context)
+            and (getattr(request, 'params', None) or {}).get('_is_smart_mode') is True):
+        return ChatContract()
+    return None
+
+
 def resolve_scope(runtime, request, prepared, *, task_review=False):
     from . import content_tools
     from services.task_execution.request_window import input_revision
@@ -37,11 +53,33 @@ class ChatContract:
                 raise ValueError('MODEL_TOOL_EXAMPLE_CONTRACT_MISMATCH')
         return examples
 
+    def route_schema(self, parameters):
+        # Require coverage only for ordinary image execution; other routes keep
+        # their original contract. Unknown is valid and grants no authority.
+        image = {'required': ['kind', 'intent'], 'properties': {
+            'kind': {'const': 'ordinary_image'},
+            'intent': {'enum': ['generate', 'edit', 'execute_saved', 'repeat', 'write_then_submit_images']}}}
+        parameters.setdefault('allOf', []).append({'anyOf': [
+            {'not': image}, {'required': ['request_context'], 'properties': {
+                'request_context': {'required': ['image_completion_scope']}}}]})
+
+    def reference_guidance(self, guide):
+        return guide.replace('看旧图填写{"show_image":{"image_ref":"当前目录编号"}}。',
+            '找回旧图按当前阶段的next_step查询、view_image核图和选择；'
+            '只有当前tools提供show_image时才能填写show_image，否则选定后由后台展示。')
+
     def finalize(self, function):
         from services.task_execution.model_tool_contract import _node
         parameters = function.get('parameters', {})
         examples = parameters.get('examples', [])
         self.examples(examples, parameters)
+        if function.get('name') == 'resolve_request_target':
+            from services.agent.image.ecommerce_planner.workflow import ImageRequestContext
+            frame = ImageRequestContext.model_json_schema()
+            parameters['properties']['request_context']['properties']['image_completion_scope'] = frame['properties']['image_completion_scope']
+            function['description'] += (' 当前请求结束语义可用request_context.image_completion_scope纠正；'
+                'terminal表示图片发布即最后交付，continue表示发布后继续工作，无法证明用unknown。'
+                'evidence引用当前用户原话；不增加执行批准。')
         if function.get('name') == 'save_task_text':
             fields = parameters.get('properties', {})
             required_form = ('updates' if 'updates' in fields and 'document' not in fields else

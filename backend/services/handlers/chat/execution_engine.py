@@ -278,6 +278,8 @@ async def execute_chat(
                 and prepared.execution_context.execution_mode == "interactive"):
             from services.agent.image.ecommerce_planner.workflow import KEY as ECOM_WORKFLOW_KEY, SKILL as SERVER_PLANNER
             workflow = EcommerceWorkflow(handler, request, runtime, prepared)
+            from .smart_chat_contract import for_entry
+            workflow.chat_contract = for_entry(runtime, request, prepared)
             workflow.allow_server_planning = planning_entry
             if (runtime.skill_coordination or (runtime.task_bootstrap is None and runtime.task_execution_state is None)
                     or request.params.get(ECOM_WORKFLOW_KEY)
@@ -568,7 +570,9 @@ async def _finalize_output_parts(*, handler, prepared, totals, blocks, sink,
             and runtime.task_execution_state.status == 'completed'
             and not blocks and not totals.text and not totals.thinking and not form_hint):
         return []
-    parts = build_content_parts(blocks, fallback_text=totals.text, fallback_thinking=totals.thinking)
+    from .smart_chat_contract import resolve_scope
+    parts = build_content_parts(blocks, fallback_text=totals.text, fallback_thinking=totals.thinking,
+        chat_contract=resolve_scope(runtime, request, prepared))
     if isinstance(knowledge_run, KnowledgeRun):
         for part in parts:
             if isinstance(part, TextPart):
@@ -687,8 +691,10 @@ async def _run_loop(
         runtime.task_usage=totals.usage
     async def terminal_task_result():
         from schemas.message import serialize_content_parts
+        from .smart_chat_contract import resolve_scope
         parts = (await finalize_task() if finalize_task is not None else build_content_parts(
-            blocks, fallback_text=totals.text, fallback_thinking=totals.thinking))
+            blocks, fallback_text=totals.text, fallback_thinking=totals.thinking,
+            chat_contract=resolve_scope(runtime, request, prepared)))
         return {'checkpoint_kind': 'commit_ready',
                 'result_content': serialize_content_parts(parts),
                 'usage': dict(totals.usage),
@@ -1154,7 +1160,9 @@ async def _run_loop(
                 and not any(block.get('type') == 'tool_step' and block.get('tool_name') not in content_tools.CONTROLS
                             for block in blocks))
         from . import existing_image_delivery
-        tools = existing_image_delivery.offer(runtime, request, tools)
+        from .smart_chat_contract import resolve_scope
+        chat_contract = resolve_scope(runtime, request, prepared)
+        tools = existing_image_delivery.offer(runtime, request, tools, chat_contract=chat_contract)
         from services.tools.model_contracts import project_model_tool
         tools = [project_model_tool(tool) for tool in tools]
         prepared.content_visible_tools = {tool['function']['name']: tool['function'] for tool in tools if 'function' in tool}
@@ -1191,7 +1199,7 @@ async def _run_loop(
         if existing_image_delivery.action(runtime, request) == 'display_existing':
             prepared.messages[:] = [m for m in prepared.messages if not (m.get('role') == 'system'
                 and isinstance(m.get('content'), str) and m['content'].startswith('[Existing image delivery]'))]
-            prepared.messages.append({'role': 'system', 'content': existing_image_delivery.recovery_context(runtime, request, blocks),
+            prepared.messages.append({'role': 'system', 'content': existing_image_delivery.recovery_context(runtime, request, blocks, chat_contract=chat_contract),
                                      '_host_context_kind': 'existing_image_delivery'})
         before_usage = dict(totals.usage) if correcting else {}
         try:
@@ -1290,7 +1298,7 @@ async def _run_loop(
                 repeated_tool_call_guard=repeated_tool_call_guard))
             continue
         if not calls and existing_image_delivery.action(runtime, request) == 'display_existing' and not existing_image_delivery.complete(runtime, request, blocks):
-            if totals.last_finish_reason != 'length' and existing_image_delivery.request_continuation(runtime, request, prepared, blocks):
+            if totals.last_finish_reason != 'length' and existing_image_delivery.request_continuation(runtime, request, prepared, blocks, chat_contract=chat_contract):
                 await runtime.safe_point(SafePoint.AFTER_MODEL, replay_payload=_build_replay_context(
                     prepared.messages, blocks, turn, next_model_round=model_round,
                     repeated_tool_call_guard=repeated_tool_call_guard))
@@ -1610,8 +1618,10 @@ async def _read_turn(
     model_round: int = 0, task_review: bool | str = False,
 ) -> tuple[str, str, list[dict[str, Any]], set[str]]:
     from services.agent.observability.model_request import capture_requests
+    from .smart_chat_contract import resolve_scope
+    private_contract = resolve_scope(runtime, request, prepared, task_review=task_review) is not None
     rows = []
-    with capture_requests(rows):
+    with capture_requests(rows, private_contract=private_contract):
         try:
             return await _read_turn_impl(prepared, tools, cancellation_event, sink, totals, blocks,
                                          runtime, thinking_effort, thinking_mode, request, model_round, task_review)
@@ -1623,6 +1633,14 @@ async def _read_turn(
                 # Scalar logs retain digests/sizes, never prompts or schemas.
                 runtime.checkpoint_base['_model_wire_v1'] = [
                     {**row, 'requested_mode': thinking_mode, 'requested_effort': thinking_effort} for row in rows]
+                if private_contract:
+                    from services.agent.observability.model_request import retain_contracts
+                    from services.task_execution.request_window import input_revision
+                    try:
+                        retain_contracts(runtime.checkpoint_base, rows,
+                            input_revision=input_revision(runtime, request), model_round=model_round)
+                    except Exception:
+                        logger.warning('Private model contract evidence unavailable')
 
 
 async def _read_turn_impl(
@@ -1732,7 +1750,7 @@ async def _read_turn_impl(
                     '历史viewed或文字描述不代表本次还附着那张图，不用其他上传图代替。'}, ensure_ascii=False)}]
         from services.task_execution.direct_loop import context_message
         model_messages = [context_message(runtime) if m.get('_host_context_kind') == 'task_execution' else
-            {**m, 'content': existing_image_delivery.recovery_context(runtime, request, blocks)}
+            {**m, 'content': existing_image_delivery.recovery_context(runtime, request, blocks, chat_contract=chat_contract)}
             if m.get('_host_context_kind') == 'existing_image_delivery' else m for m in model_messages]
     if not task_review and (visual_notice := content_tools.visual_context_notice(model_messages)):
         model_messages = [*model_messages, {'role': 'system', 'content': visual_notice}]
@@ -1789,6 +1807,10 @@ async def _read_turn_impl(
         "thinking_mode": thinking_mode,
         **prepared.stream_kwargs,
     }
+    if chat_contract and display_pending:
+        journal = runtime.checkpoint_base.get('_existing_image_recovery_v1') or {}
+        if journal.get('attempts', 0):
+            stream_kwargs.update(tool_choice='required', enable_builtin_tools=False)
     if task_review:
         from services.model_reasoning import supports_off
         review_mode = ('disabled' if supports_off(getattr(model_gateway, 'model_id', ''),
@@ -2448,15 +2470,15 @@ async def _execute_tools_impl(
                             from services.task_execution import request_resolution
                             if len(calls) != 1 or request_resolution.context(runtime) is None:
                                 raise ValueError('CHAT_TARGET_CONTROL_INVALID')
-                            rejection = offered_argument_error(call['name'], args, request_resolution.selection_schema(runtime)['function']['parameters'])
+                            rejection = offered_argument_error(call['name'], args, request_resolution.selection_schema(runtime, chat_contract=chat_contract)['function']['parameters'])
                             if rejection:
                                 result = {**json.loads(rejection), 'ok': False, 'accepted': False}
                                 if image_references is not None:
                                     result = image_references.selection_repair(result,
                                         model_call_arguments[call['id']],
-                                        request_resolution.selection_schema(runtime)['function']['parameters'])
+                                        request_resolution.selection_schema(runtime, chat_contract=chat_contract)['function']['parameters'])
                             else:
-                                result = await request_resolution.select(runtime, request, prepared, args)
+                                result = await request_resolution.select(runtime, request, prepared, args, chat_contract=chat_contract)
                         elif call['name'] == content_tools.DISCOVER and set(args) == {'query'}:
                             from services.tools.runtime_context import _check_identity
                             from types import SimpleNamespace
@@ -2574,7 +2596,7 @@ async def _execute_tools_impl(
                         result = {'ok': False, 'code': code if code.startswith(('CHAT_', 'REQUEST_TARGET_')) else 'CHAT_CONTENT_UNAVAILABLE'}
                         if call['name'] == 'resolve_request_target':
                             from services.task_execution.request_resolution import selection_schema
-                            result.update(parameters=selection_schema(runtime)['function']['parameters'],
+                            result.update(parameters=selection_schema(runtime, chat_contract=chat_contract)['function']['parameters'],
                                 message='按参数定义复制真实目标。source_sha256、root_task_id和输入版本由后台填写；继续最近需求用active_request，不把历史图片编号当成本轮附件。')
                             if code == 'REQUEST_TARGET_FOCUS_CONFLICT':
                                 result.update(issues=[{'path': '$.request_context.focus',

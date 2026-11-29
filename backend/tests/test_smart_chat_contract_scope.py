@@ -167,13 +167,34 @@ async def test_customer_old_scheme_read_stop_then_revision_uses_chat_contract(mo
 @pytest.mark.asyncio
 async def test_customer_find_old_image_promises_then_really_displays_under_chat_scope(monkeypatch):
     from tests import test_history_display_workflow as customer
-    original=customer.workflow
-    def scoped_workflow(r,p,q):
-        workflow=original(r,p,q)
-        workflow.value.input_revision=input_revision(r,q)
-        return workflow
-    monkeypatch.setattr(customer,'workflow',scoped_workflow)
-    await customer.test_plain_promise_is_not_published_and_loop_continues_to_actual_image(monkeypatch)
+    from services.adapters.types import ToolCallDelta
+    from services.handlers.chat import existing_image_delivery as display
+    from services.handlers.chat import content_tools as ct
+    from services.task_execution.image_reference_catalog import for_runtime
+    from tests.test_existing_image_delivery import scenario
+    r,p,h,q,ref,image=scenario(monkeypatch)
+    rr.freeze(r,q,{'kind':'ambiguous','basis':'ambiguous'})
+    workflow=customer.workflow(r,p,q)
+    workflow.value.input_revision=input_revision(r,q)
+    rounds=[]
+    async def stream(**kwargs):
+        rounds.append(kwargs)
+        if len(rounds)==1:
+            yield StreamChunk(content='我核实后再发给你。')
+        else:
+            assert kwargs['tool_choice']=='required' and kwargs['enable_builtin_tools'] is False
+            assert {t['function']['name'] for t in kwargs['tools']} <= {
+                ct.READ,ct.LIST_IMAGES,rr.SELECT,rr.RESPOND}
+            args=for_runtime(r).encode(display.selection_arguments(ref))
+            yield StreamChunk(tool_calls=[ToolCallDelta(index=0,id='choose',name=rr.SELECT,arguments_delta=json.dumps(args))])
+    _,blocks,totals=await run_content_loop(r,p,h,q,stream)
+    assert len(rounds)==2 and display.complete(r,q,blocks)
+    assert [b for b in blocks if b.get('type')=='image']==[image]
+    assert '我核实后再发给你' not in totals.text
+    assert not any(m.get('role')=='assistant' and m.get('content')=='我核实后再发给你。' for m in p.messages)
+    failed=[json.loads(m['content']) for m in p.messages if m.get('role')=='system'
+            and str(m.get('content','')).startswith('{"unpublished_attempt"')]
+    assert failed[0]['delivered'] is False and failed[0]['unpublished_attempt']=='我核实后再发给你。'
 
 
 @pytest.mark.asyncio
