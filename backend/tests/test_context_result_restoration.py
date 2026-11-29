@@ -11,7 +11,6 @@ import pytest
 from services.agent.agent_result import AgentResult
 from services.handlers.chat.tool_loop import apply_tool_results, prepare_tool_turn
 from services.handlers.chat_context.history_loader import _row_to_oai_messages
-from services.handlers.chat_context.history_outcomes import HISTORY_FACTS, model_history
 from services.handlers.tool_loop_context import ToolLoopContext
 from services.tools import ToolCall, ToolResult
 from services.tools.policy import ToolDecision
@@ -28,10 +27,6 @@ def assert_original_result_with_metadata(content, original):
         metadata = json.loads(content[len(original) + 1:])
     assert metadata["platform_metadata"]["source"] == "platform_tool_context"
     return metadata["platform_metadata"]["state"]
-
-
-def facts_text(message):
-    return message.get("content", "") + json.dumps(message.get(HISTORY_FACTS, {}), ensure_ascii=False)
 
 
 def history(blocks, preserve=False):
@@ -59,11 +54,8 @@ def test_nontext_completed_outcome_survives_without_reexecuting(block, expected,
     before = copy.deepcopy(encoded)
     messages = history(encoded)
     assert len(messages) == 1 and messages[0]["role"] == "assistant"
-    assert facts_text(messages[0]).count(expected) == 1
-    assert "private-" not in facts_text(messages[0])
-    if messages[0].get(HISTORY_FACTS) and block["type"] != "tool_result":
-        assert expected not in messages[0]["content"]
-        assert any(expected in m["content"] for m in model_history(messages) if m["role"] == "system")
+    assert messages[0]["content"].count(expected) == 1
+    assert "private-" not in messages[0]["content"]
     assert not messages[0].get("tool_calls")
     assert encoded == before
 
@@ -74,16 +66,16 @@ def test_form_projection_does_not_invent_mutable_business_success():
                            "next_form": {"type": "form", "form_id": "later"}}])
                  for status in ("open", "submitted", "cancelled")]
     assert snapshots[0] == snapshots[1] == snapshots[2]
-    assert snapshots[0] and "已提供表单" in facts_text(snapshots[0][0])
-    assert "任务已生效" not in facts_text(snapshots[0][0])
-    assert "later" not in facts_text(snapshots[0][0])
+    assert snapshots[0] and "已提供表单" in snapshots[0][0]["content"]
+    assert "任务已生效" not in snapshots[0][0]["content"]
+    assert "later" not in snapshots[0][0]["content"]
 
 
 def test_text_and_distinct_same_name_files_keep_their_own_references():
     messages = history([{"type": "text", "text": "已完成。"},
                         {"type": "file", "name": "汇总.csv", "workspace_path": "a/汇总.csv"},
                         {"type": "file", "name": "汇总.csv", "workspace_path": "b/汇总.csv"}])
-    text = facts_text(messages[0])
+    text = messages[0]["content"]
     assert text.startswith("已完成。")
     assert "a/汇总.csv" in text and "b/汇总.csv" in text
 
@@ -91,7 +83,7 @@ def test_text_and_distinct_same_name_files_keep_their_own_references():
 def test_distinct_tables_are_not_collapsed_just_because_their_titles_match():
     tables = [{"type": "table", "title": "库存", "columns": ["SKU"], "rows": [{"SKU": sku}]}
               for sku in ("private-A", "private-B")]
-    text = facts_text(history(tables + [copy.deepcopy(tables[0])])[0])
+    text = history(tables + [copy.deepcopy(tables[0])])[0]["content"]
     assert text.count("已展示表格") == 2
     assert "private-" not in text
 
@@ -102,8 +94,7 @@ def test_legacy_digest_without_text_has_an_independent_history_message():
     _append_tool_digest(messages, {"role": "assistant", "content": [], "generation_params": {
         "tool_digest": {"tools": [{"name": "web_search", "ok": False, "hint": "检索关键词"}]}}})
     assert len(messages) == 1
-    assert messages[0]["content"] == ""
-    assert messages[0][HISTORY_FACTS]["tool_digest"] == [{"name": "web_search", "ok": False, "hint": "检索关键词"}]
+    assert "web_search" in messages[0]["content"] and "✗" in messages[0]["content"]
 
 
 def test_explicit_step_state_is_not_duplicated_or_overruled_by_old_digest():
@@ -113,8 +104,8 @@ def test_explicit_step_state_is_not_duplicated_or_overruled_by_old_digest():
         "tool_digest": {"tools": [{"name": "file_analyze", "ok": True}]}}}
     messages = history(blocks)
     _append_tool_digest(messages, row)
-    assert facts_text(messages[0]).count("file_analyze") == 1
-    assert "调用失败" in facts_text(messages[0]) and "✓" not in facts_text(messages[0])
+    assert messages[0]["content"].count("file_analyze") == 1
+    assert "调用失败" in messages[0]["content"] and "✓" not in messages[0]["content"]
 
 
 def test_tool_steps_keep_status_without_old_code_or_success_inference():
@@ -124,7 +115,7 @@ def test_tool_steps_keep_status_without_old_code_or_success_inference():
              for i, state in enumerate(("completed", "error", "cancelled", "running"))]
     messages = history(steps)
     assert len(messages) == 1
-    text = facts_text(messages[0])
+    text = messages[0]["content"]
     assert all(f"c{i}" in text for i in range(3)) and "c3" not in text
     assert "调用已返回" in text and "调用失败" in text and "已取消" in text
     assert "private-" not in text and "成功" not in text
@@ -235,12 +226,11 @@ def test_budget_dedup_does_not_delete_unrelated_rules_or_duplicate_current_conte
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("old_prefix", ["conv:msgs", "conv:msgs:canvas-v5"])
-async def test_projection_cache_isolated_from_old_empty_history(monkeypatch, old_prefix):
+async def test_projection_cache_isolated_from_old_empty_history(monkeypatch):
     from services.handlers import conversation_cache as cache
     monkeypatch.setattr(cache, "get_closed_messages", real_cache_get)
     monkeypatch.setattr(cache, "set_closed_messages", real_cache_set)
-    old_key = f"{old_prefix}:o1:c1"
+    old_key = "conv:msgs:o1:c1"
     storage = {old_key: json.dumps({"schema_version": 2, "revision": 2,
                                   "through_message_id": "m2", "closed_messages": []})}
     redis = AsyncMock()
@@ -268,8 +258,7 @@ def test_budget_compression_keeps_delivery_facts_when_body_is_archived(method, m
     else:
         enforce_history_budget_sync(messages, 250)
     assert len(old["content"]) < 1000
-    assert old["content"] == "[已归档]"
-    assert "staging/汇总.csv" in facts_text(old) and "已提供文件" in facts_text(old)
+    assert "staging/汇总.csv" in old["content"] and "已提供文件" in old["content"]
     assert not old.get("tool_calls")
 
 
@@ -284,7 +273,7 @@ async def test_loop_summary_keeps_historical_outcomes_and_latest_tool_pairs(monk
             {"role": "tool", "tool_call_id": f"call-{i}", "content": "读取结果" * 600}])
     monkeypatch.setattr("services.handlers.session_memory.format_session_memory", lambda: "已读取数据")
     assert await compact_loop_with_summary(messages, 100, 0.1)
-    assert any(m["role"] == "assistant" and "form-before" in facts_text(m) for m in messages)
+    assert any(m["role"] == "assistant" and "form-before" in str(m["content"]) for m in messages)
     for i in (1, 2):
         assert any(m.get("tool_call_id") == f"call-{i}" for m in messages)
         assert any(any(c["id"] == f"call-{i}" for c in m.get("tool_calls", [])) for m in messages)
@@ -329,8 +318,7 @@ async def test_history_cache_snapshot_provider_and_checkpoint_preserve_outcomes(
     second = await build_context_snapshot(db, anchor, latest_text)
     assert first.history_messages == second.history_messages
     assert len(first.history_messages) == 4
-    assert first.history_messages[-1]["content"] == ""
-    assert "old-form" in facts_text(first.history_messages[-1])
+    assert "old-form" in first.history_messages[-1]["content"]
     assert first.resource_manifest.allowed_paths == frozenset({"new.csv"})
     user = UserLayer.render(UserMessageInput(text=latest_text))
     messages = PromptBuilder._compose_messages("规则", "会话", "时间", second.history_messages, None, user)
@@ -343,10 +331,7 @@ async def test_history_cache_snapshot_provider_and_checkpoint_preserve_outcomes(
         adapter._client = client
         _ = [chunk async for chunk in adapter.stream_chat(messages)]
     from tests.prompt_builder_test_utils import normalize_cache_transport
-    expected_messages = model_history(messages)
-    sent = normalize_cache_transport(captured[0]["messages"], expected_messages)
-    assert sent == expected_messages and sent[-1]["content"] == latest_text
+    sent = normalize_cache_transport(captured[0]["messages"], messages)
+    assert sent == messages and sent[-1]["content"] == latest_text
     assert any("old-form" in str(m["content"]) for m in sent)
-    assert _build_replay_context(messages, [], 0)["messages"] == messages
-    assert model_history(_build_replay_context(messages, [], 0)["messages"]) == sent
-    assert all("old-form" not in str(m["content"]) for m in sent if m["role"] == "assistant")
+    assert _build_replay_context(messages, [], 0)["messages"] == sent

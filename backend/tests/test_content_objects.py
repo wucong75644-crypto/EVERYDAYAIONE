@@ -544,15 +544,11 @@ async def test_model_request_assembles_one_current_contract_per_tool(monkeypatch
     assert '仅接受文字脚本' in offered['generate_video']['description']
     assert '保留用户给出的来源、时间' in offered['web_search']['parameters']['properties']['query']['description']
     assert 'keyword' in offered['file_search']['parameters']['properties']
-    assert {'find_available_tools', 'read_conversation_text'} <= offered.keys()
-    assert 'save_task_text' in offered
-    if image_fields is None:
-        assert set(offered['save_task_text']['parameters']['properties']) == {'document', 'delivery_complete'}
-    if 'save_task_text' in offered:
-        save_material = offered['save_task_text']['parameters']['$defs']['Material']
-        assert set(save_material['required']) == {'reference', 'role', 'usage'}
-        assert save_material['properties']['role']['description'] == co.MATERIAL_ROLE_GUIDANCE
-        assert save_material['properties']['usage']['enum'] == ['input', 'analysis']
+    assert {'find_available_tools', 'read_conversation_text', 'save_task_text'} <= offered.keys()
+    save_material = offered['save_task_text']['parameters']['$defs']['Material']
+    assert set(save_material['required']) == {'reference', 'role', 'usage'}
+    assert save_material['properties']['role']['description'] == co.MATERIAL_ROLE_GUIDANCE
+    assert save_material['properties']['usage']['enum'] == ['input', 'analysis']
     if image_fields is not None and 'draft' in image_fields:
         assert offered['generate_image']['parameters']['$defs']['Material'] == save_material
     system = ' '.join(message['content'] for message in sent['messages'] if message['role'] == 'system')
@@ -994,19 +990,17 @@ async def test_image_completion_event_continues_original_goal_without_asking_for
         if followup:
             yield StreamChunk(content=followup)
         else:
-            yield StreamChunk(finish_reason='stop')
+            yield StreamChunk(thinking_content='图片已交付')
+            yield StreamChunk(content='<image-delivery-')
+            yield StreamChunk(content='complete/>', finish_reason='stop')
 
     sink, blocks, totals = await run_content_loop(runtime, prepared, handler, request, stream)
     parts = await _finalize_output_parts(handler=handler, prepared=prepared, totals=totals, blocks=blocks,
         sink=sink, cancellation_event=runtime.cancellation_event, runtime=runtime)
     assert len(model_inputs) == 1
     assert sum(m['role'] == 'user' for m in model_inputs[0]) == 1
-    instructions='\n'.join(m['content'] for m in model_inputs[0] if m['role']=='system')
-    assert '图片任务完成事件' in instructions
-    assert '<image-delivery-complete/>' not in instructions
-    assert '原目标剩余的要求' in instructions
-    assert '已保存某种规格的稿件不等于已有该规格成图' in instructions
-    assert not any('当前语义动作包含实际图片交付' in str(m.get('content','')) for m in model_inputs[0])
+    assert '图片任务完成事件' in model_inputs[0][-1]['content']
+    assert ('<image-delivery-complete/>' in model_inputs[0][-1]['content']) == (operation_status == 'completed')
     assert sink.text == (expected or '')
     assert [p.text for p in parts if p.type == 'text'] == ([expected] if expected else [])
     if not expected:
@@ -1109,7 +1103,7 @@ async def test_explicit_regeneration_bypasses_old_image_reuse_but_deduplicates_s
     part = {'type': 'image', 'url': 'https://local.invalid/original-image.png'}
     previous = {'task_id': original_image, 'message_id': str(uuid4()), 'content_index': 0, 'part': part,
         'part_sha256': digest(part), 'request': {**baseline, 'references': resolved,
-            'request_hash': '1' * 64, 'origin': {'tool_call_id': 'previous', 'input_message_id':str(runtime.task_bootstrap.input_message_id)}}}
+            'request_hash': '1' * 64, 'origin': {'tool_call_id': 'previous'}}}
 
     alternative_reference = str(uuid4())
 
@@ -1132,7 +1126,7 @@ async def test_explicit_regeneration_bypasses_old_image_reuse_but_deduplicates_s
     original_calls = [call('generate_image', baseline, 'baseline')]
     await bind(original_calls)
     state, reused, parts, errors = await reuse_images(runtime, original_calls)
-    assert not errors and len(reused) == 1 and parts == [{**part, 'image_presentation':'existing_image', 'source_message_id':previous['message_id'], 'source_content_index':0}]
+    assert not errors and len(reused) == 1 and parts == [part]
     runtime.task_execution_state = state
 
     fresh = call('generate_image', generated, 'fresh')
@@ -1199,9 +1193,9 @@ async def test_author_contract_keeps_user_format_and_original_when_model_omits_o
     doc = {'title': '设计', 'items': [{'title': '甲', 'body': '第一份原文。'}, {'title': '乙', 'body': original}]}
 
     async def model(**kwargs):
-        save = next(t['function'] for t in kwargs['tools'] if t['function']['name'] == co.SAVE)
-        assert set(save['parameters']['properties']) == {'document', 'delivery_complete'}
-        # Plain writing publishes the original; backend registration keeps mixed CRLF/LF.
+        save = next(t for t in kwargs['tools'] if t['function']['name'] == co.SAVE)
+        assert 'confirmation' in save['function']['parameters']['properties']
+        # The host registers the visible original, including mixed CRLF/LF.
         yield StreamChunk(content='## 1. 甲\n\n```text\n第一份原文。\n```\n\n## 2. 乙\n\n```text\n'+original+'\n```')
         yield StreamChunk(finish_reason='stop')
 

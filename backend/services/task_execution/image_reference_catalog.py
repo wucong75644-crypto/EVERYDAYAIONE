@@ -168,16 +168,12 @@ class ImageReferences:
             result['image_ref'] = handle
         return result
 
-    def schema(self, value, *, chat_contract=None):
-        from .model_tool_contract import PublishedFunction, publish
-        if isinstance(value, PublishedFunction) or (isinstance(value, dict)
-                and isinstance(value.get('function'), PublishedFunction)):
-            return copy.deepcopy(value)
+    def schema(self, value):
         if isinstance(value, list):
-            return [self.schema(item, chat_contract=chat_contract) for item in value]
+            return [self.schema(item) for item in value]
         if not isinstance(value, dict):
             return value
-        result = {key: self.schema(item, chat_contract=chat_contract) for key, item in value.items() if key not in {'x-content-profile', 'x-reference-kind'}}
+        result = {key: self.schema(item) for key, item in value.items() if key not in {'x-content-profile', 'x-reference-kind'}}
         if isinstance(result.get('description'), str):
             from .content_objects import MATERIAL_REFERENCE_GUIDANCE
             result['description'] = result['description'].replace(MATERIAL_REFERENCE_GUIDANCE,
@@ -196,6 +192,18 @@ class ImageReferences:
             profile = value.get('function', {}).get('parameters', {}).get('x-content-profile')
             if profile is not None:
                 function['parameters']['x-content-profile'] = profile
+            if 'document' in function['parameters'].get('properties', {}):
+                from .content_objects import creation_examples
+                document_schema = function['parameters']['properties']['document']
+                reference = function['parameters'].get('x-content-profile') == 'reference-prompts-v1'
+                already_public = 'reference_analysis' in document_schema.get('properties', {})
+                example = creation_examples(reference)[0]
+                if not reference and not already_public:
+                    function['description'] += (' 新建参数的对象结构示例（内容须按实际要求填写，素材另按目录绑定）：'
+                    + json.dumps(example, ensure_ascii=False)
+                    + '。items每项的标题字段固定为title，执行正文固定为body。'
+                    '如用户要求等待确认，confirmation是JSON对象，例如'
+                    '{"tool":"generate_image","wait_for":[1]}，不是序列化后的字符串；等待条目按实际要求填写。')
             from .reference_prompt_format import project_tool
             result['function'] = function = project_tool(function)
             workflow = function.pop('_content_workflow', None)
@@ -226,9 +234,8 @@ class ImageReferences:
             if 'examples' in function['parameters']:
                 from services.tools.argument_validation import _issues
                 function['parameters']['examples'] = [self.contents.example(v) for v in function['parameters']['examples']]
-                function['parameters']['examples'] = (chat_contract.examples(function['parameters']['examples'], function['parameters'])
-                    if chat_contract is not None else [v for v in function['parameters']['examples']
-                    if not _issues(v, function['parameters'], image_hints=False)])
+                function['parameters']['examples'] = [v for v in function['parameters']['examples']
+                    if not _issues(v, function['parameters'], image_hints=False)]
             from .content_update_wire import project as flat_updates
             result['function'] = function = flat_updates(function)
             if profile == 'reference-prompts-v1' or (function['parameters'].get('properties', {}).get('document', {}).get('properties', {}).get('reference_analysis')):
@@ -260,14 +267,20 @@ class ImageReferences:
             function['description'] = update_description(function['description'])
         if isinstance(function, dict) and function.get('name') in {'generate_image', 'resolve_request_target', 'read_conversation_text'}:
             function['description'] = function.get('description', '') + ' 图片选择使用当前目录image_ref，后台解析真实图片身份，不填写图片消息ID和位置。'
-        if isinstance(function, dict) and function.get('name') == 'read_conversation_text':
-            fields = function['parameters'].get('properties', {})
-            form = 'show_image' if 'show_image' in fields else 'view_image' if 'view_image' in fields else None
-            if form:
-                example = {form: {'image_ref': '复制所选图片的image_ref'}}
-                function['description'] += (' 图片参数结构示例（引用为占位说明，必须从实际目录选择，不能照抄）：'
+        message_handle = next((handle for handle, ref in self.references.items() if 'message_id' in ref), None)
+        if self.ready_image_refs is not None:
+            message_handle = self.example_image_ref
+        if isinstance(function, dict) and function.get('name') == 'read_conversation_text' and message_handle:
+            if 'show_image' in function['parameters'].get('properties', {}):
+                example = {'show_image': {'image_ref': message_handle}}
+                function['description'] += (' 已有图片展示参数示例（从目录选择用户指定图，不默认选示例）：'
                     + json.dumps(example, ensure_ascii=False)
-                    + '。view_image只供模型分析；show_image才向用户交付。示例不指定任何候选图片。')
+                    + '。view_image同样填写对象，但只供模型分析，不能代替向用户展示。')
+            elif 'view_image' in function['parameters'].get('properties', {}):
+                example = {'view_image': {'image_ref': message_handle}}
+                function['description'] += (' 当前可用核图参数示例（只说明字段，不替用户选图）：'
+                    + json.dumps(example, ensure_ascii=False)
+                    + '。核图不等于展示，需展示时核对后单独选择目标。')
         selection_handle = next((handle for handle in self.references if 'message_id' in self.references[handle]
             and (self.ready_image_refs is None or handle in self.ready_image_refs)), None)
         if self.ready_image_refs is not None:
@@ -361,8 +374,6 @@ class ImageReferences:
         result = self.contents.schema(result)
         if 'examples' in result:
             result['examples'] = [self.contents.example(self.encode(v)) for v in result['examples']]
-        if isinstance(function, dict):
-            result['function'] = publish(function, workflow=workflow if function.get('name') == 'save_task_text' else None, chat_contract=chat_contract)
         return result
 
     @staticmethod
@@ -400,22 +411,49 @@ class ImageReferences:
                            if part == 'display_prefix' else 'prompt' if part == 'body' else part
                            for i, part in enumerate(loc)]
                     issue['loc'] = loc
+        roots = {str(issue['loc'][0]) for issue in result.get('issues', ()) if issue.get('loc')}
         if offered:
-            public = self.schema({'function': offered})['function']
-            roots = {str(issue['loc'][0]) for issue in result.get('issues', ()) if issue.get('loc')}
-            roots.update(issue['path'][2:].split('.', 1)[0].split('[', 1)[0]
-                for issue in result.get('issues', ()) if str(issue.get('path', '')).startswith('$.'))
-            from .reference_prompt_format import save_recovery_fields
-            required, forms = save_recovery_fields(public['parameters'], roots)
-            result.update(parameters=public['parameters'], required_fields=required, allowed_forms=forms,
-                message=public['description'] + ' 仅修复所报字段，保持原操作形式、全部正文、素材及规格。')
+            roots &= result['parameters'].get('properties', {}).keys()
+        required = {}
+        if 'document' in roots:
+            required.update({'document': ['title', 'items'], 'document.items[]': ['title', 'body'],
+                             'document.items[].materials[]': ['reference', 'role', 'usage']})
+            result['message'] += ' document.items每项填写title及body，素材填写reference:{image_ref}、role、usage。'
+        if 'message_source' in roots:
+            required.update({'message_source': ['message_id'],
+                             'message_source.items[]': ['title', 'first_line', 'last_line']})
+            result['message'] += ' message_source须引用已读取原消息的行范围first_line和last_line，不重新编写原文。'
+        if 'confirmation' in roots:
+            result['message'] += ' confirmation须为JSON对象，按用户要求填写tool及wait_for或wait_all。'
+        if roots & {'base', 'updates'}:
+            from .content_objects import revision_usage, revision_examples
+            reference = bool(self.reference_format or (offered and
+                offered.get('parameters', {}).get('x-content-profile') == 'reference-prompts-v1'))
+            required.update({'base': ['content_ref', 'item_index'],
+                             'updates[]': ['item_index', 'item']})
+            usage = revision_usage(reference)
+            native = revision_examples(reference)
+            usage = usage.replace(json.dumps(native, ensure_ascii=False), json.dumps(
+                [self.contents.example(v) for v in native], ensure_ascii=False)).replace('artifact_id', 'content_ref')
+            result['message'] += usage
+        if required:
+            result['required_fields'] = required
+        from .reference_prompt_format import MODEL_GUIDANCE, save_recovery_fields
+        if self.reference_format or (offered and offered.get('parameters', {}).get('x-content-profile') == 'reference-prompts-v1'):
+            result['message'] = MODEL_GUIDANCE
+        if offered:
+            required, forms = save_recovery_fields(result['parameters'], roots)
+            result['required_fields'] = required
+            result['allowed_forms'] = forms
+        result['message'] += ' 仅按所附parameters修复出错字段，保留原操作形式、全部正文、素材用途及规格。'
         from .content_update_wire import public_error
         return public_error(result)
 
-    def tools(self, tools, *, plain_text_registration=False, chat_contract=None):
-        # The authoring phase has already projected the one allowed save form.
-        # Reference encoding must not erase per-item material/specification input.
-        return self.schema(tools, chat_contract=chat_contract)
+    def tools(self, tools, *, plain_text_registration=False):
+        # Pure fresh text already has a frozen, durable host-registration path.
+        # Do not offer a second authoring protocol for that same delivery.
+        return self.schema([tool for tool in tools if not (plain_text_registration
+            and tool.get('function', {}).get('name') == 'save_task_text')])
 
     def selection_repair(self, rejection, arguments, parameters):
         """Explain the offered form; never infer or repair a user's selection."""
@@ -446,26 +484,13 @@ class ImageReferences:
                     + guidance + '不要重新编写或丢弃原稿。')
         return rejection
 
-    def messages(self, messages, *, chat_contract=None):
+    def messages(self, messages):
         result = copy.deepcopy(messages)
         for message in result:
-            from .image_visual_input import image_url
-            sources = message.pop('_visual_input_sources', ())
+            message.pop('_visual_input_sources', None)
             message.pop('_host_context_kind', None)
-            if isinstance(message.get('content'), list):
-                parts = []
-                for part in message['content']:
-                    reference = part.pop('_visual_reference', None)
-                    url = image_url(part)
-                    if url and reference is None:
-                        reference = next((s['reference'] for s in sources if s.get('url') == url), None)
-                    handle = self.reverse.get(self.identity(reference)) if reference else None
-                    if url and handle:
-                        parts.append({'type':'text', 'text':'紧随其后的图片来源引用：'
-                            + json.dumps({'image_ref':handle}, ensure_ascii=False)
-                            + '。标签只标识这张图，按用户指定的来源对照，不把其他附件当作同一原图。'})
-                    parts.append(part)
-                message['content'] = parts
+            for part in message.get('content', ()) if isinstance(message.get('content'), list) else ():
+                part.pop('_visual_reference', None)
             metadata = message.pop('_image_locator_projection', None)
             if metadata:
                 from services.handlers.image_size_requirements import SIZE_GUIDANCE
@@ -494,14 +519,13 @@ class ImageReferences:
                             pass  # Failed/unknown historical forms remain evidence, never repaired by guessing.
                     function['arguments'] = self.text(function['arguments'])
             if message.get('role') in {'system', 'tool'} and isinstance(message.get('content'), str):
-                message['content'] = self.text(message['content'], chat_contract=chat_contract)
+                message['content'] = self.text(message['content'])
             elif message.get('role') in {'system', 'tool'} and isinstance(message.get('content'), list):
                 for part in message['content']:
                     if isinstance(part, dict) and part.get('type') in {'text', 'input_text'} and isinstance(part.get('text'), str):
-                        part['text'] = self.text(part['text'], chat_contract=chat_contract)
+                        part['text'] = self.text(part['text'])
         from .reference_boundary import REFERENCE_GUIDANCE
-        guide = chat_contract.reference_guidance(REFERENCE_GUIDANCE) if chat_contract else REFERENCE_GUIDANCE
-        result.append({'role': 'system', 'content': guide +
+        result.append({'role': 'system', 'content': REFERENCE_GUIDANCE +
             '图片选择统一复制当前目录的image_ref；编辑用image_ref和edit_instruction，'
             '素材项的reference必须是对象{"image_ref":"当前目录编号"}，不能直接填编号字符串；'
             'view_image、show_image填写对象中的image_ref。不要填写图片消息ID和位置。'
@@ -511,7 +535,7 @@ class ImageReferences:
             'content_ref只定位稿件，image_ref只定位图片，后台保留真实ID、版本、轮次和权限校验。'})
         return result
 
-    def text(self, text, *, chat_contract=None):
+    def text(self, text):
         # Host facts are JSON, sometimes preceded by a system instruction line.
         # User prose and authored prompt bodies are never rewritten.
         prefix, sep, tail = text.rpartition('\n')
@@ -526,7 +550,7 @@ class ImageReferences:
             if (isinstance(metadata, dict) and set(metadata) == {'platform_metadata'}
                     and isinstance(metadata['platform_metadata'], dict)
                     and metadata['platform_metadata'].get('source') == 'platform_tool_context'):
-                return self.text(prefix, chat_contract=chat_contract) + sep + json.dumps(metadata, ensure_ascii=False)
+                return self.text(prefix) + sep + json.dumps(metadata, ensure_ascii=False)
         for candidate, head in ((text, ''), (tail, prefix + sep)):
             try:
                 parsed = json.loads(candidate)
@@ -536,8 +560,7 @@ class ImageReferences:
             if isinstance(projected, dict):
                 if projected.get('code') == 'CONTENT_PRESENTATION_INCOMPLETE':
                     from .reference_prompt_format import MODEL_GUIDANCE
-                    if not projected.get('parameters'):
-                        projected['message'] = MODEL_GUIDANCE
+                    projected['message'] = MODEL_GUIDANCE
                     for issue in projected.get('issues', ()):
                         issue['path'] = issue['path'].replace('$.document.display_prefix', '$.document.reference_analysis').replace(
                             '.display_prefix', '.presentation').replace('.body', '.prompt')
@@ -560,11 +583,9 @@ class ImageReferences:
                         if issue.get('path') in {'$.source_message_id', '$.source_content_index'}:
                             issue['path'] = '$.image_ref'
                 if isinstance(projected.get('tools'), list):
-                    projected['tools'] = self.schema(projected['tools'], chat_contract=chat_contract)
+                    projected['tools'] = self.schema(projected['tools'])
                 if isinstance(projected.get('parameters'), dict):
-                    projected['parameters'] = self.schema(projected['parameters'], chat_contract=chat_contract)
-            if chat_contract is not None:
-                projected = chat_contract.receipt(projected)
+                    projected['parameters'] = self.schema(projected['parameters'])
             return head + json.dumps(projected, ensure_ascii=False)
         return text
 
@@ -611,12 +632,9 @@ def for_runtime(runtime):
         for image in recovered(runtime):
             handle = catalog.add(image['reference'])
             if not any(i['image_ref'] == handle for i in catalog.candidates):
-                completion = getattr(runtime, 'task_image_completion', None)
-                current = bool(completion and image.get('completion_event_id') == str(completion.event_id))
                 catalog.candidates.append({'image_ref': handle, 'name': image.get('name'),
                     'turn_number': image.get('source_turn'), 'provenance': image['provenance'],
-                    'context_revision': image['context_revision'], 'retrieved_from_history': not current,
-                    'current_completion_result': current})
+                    'context_revision': image['context_revision'], 'retrieved_from_history': True})
         from .image_history import requires_view, selection_metadata, selection_purpose
         catalog.selection_action = selection_purpose(runtime)
         from .request_resolution import binding

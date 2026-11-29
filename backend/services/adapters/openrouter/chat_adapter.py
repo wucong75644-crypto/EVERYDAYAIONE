@@ -101,8 +101,7 @@ class OpenRouterChatAdapter(BaseChatAdapter):
     def _chat_messages(cls, messages):
         """Project compatible tool IDs and Responses content into chat messages."""
         result = []
-        from services.handlers.chat_context.history_outcomes import model_history
-        for message in model_history(messages):
+        for message in messages:
             message = {key: value for key, value in message.items() if key != '_image_locator_projection'}
             if message.get("role") == "assistant" and message.get("tool_calls"):
                 message = {**message, "tool_calls": [

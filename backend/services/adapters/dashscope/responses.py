@@ -70,8 +70,6 @@ def chat_messages(messages: list[dict], *, cache: bool | None) -> list[dict]:
 
 
 def response_input(messages: list[dict], model: str) -> list[dict]:
-    from services.handlers.chat_context.history_outcomes import model_history
-    messages = model_history(messages)
     result = []
     for message in wire_messages(messages):
         role = message.get("role")

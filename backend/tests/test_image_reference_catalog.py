@@ -121,7 +121,7 @@ def test_provider_save_schema_and_embedded_upload_example_use_same_contract():
     image = SimpleNamespace(reference=MaterialReference.model_validate(identity))
     tools = model_tools([co.SCHEMA], first_delivery=True, current_images=[image], image_reference_catalog=refs)
     tool, = response_tools([refs.schema(t) for t in tools], ())
-    example, _ = json.JSONDecoder().raw_decode(tool['description'].split('（仅按用户意图选择）：')[-1])
+    example = json.loads(tool['description'].split('（仅按用户意图选择）：')[-1].split(' 新建参数')[0])
     assert example == [refs.encode(identity)]
     assert identity['message_id'] not in tool['description']
     assert 'content_index' not in tool['description']
@@ -130,9 +130,7 @@ def test_provider_save_schema_and_embedded_upload_example_use_same_contract():
     assert item['additionalProperties'] is False
     assert 'name' not in item['properties'] and 'heading' not in item['properties']
     Draft202012Validator.check_schema(tool['parameters'])
-    rendered, _ = json.JSONDecoder().raw_decode(tool['description'].split('以下完整JSON只说明结构，引用及正文须按实际要求填写：')[-1])
-    assert rendered == tool['parameters']['examples']
-    authored = copy.deepcopy(rendered[0])
+    authored = json.loads(tool['description'].split('素材另按目录绑定）：')[1].split('。items')[0])
     Draft202012Validator(tool['parameters']).validate(authored)
     authored['confirmation'] = {'tool': 'generate_image', 'wait_for': [1]}
     Draft202012Validator(tool['parameters']).validate(authored)
@@ -222,7 +220,7 @@ def test_canvas_short_reference_uses_actual_current_image_order_and_rejects_hist
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('short,repair_succeeds', [(False, False), (True, False), (True, True)])
-async def test_schema_errors_get_one_bounded_read_only_repair(monkeypatch, short, repair_succeeds):
+async def test_only_new_short_schema_errors_get_one_bounded_read_only_repair(monkeypatch, short, repair_succeeds):
     from services.agent.image.ecommerce_planner import workflow
     failure = {'kind': 'unavailable', 'rejection': {'code': 'IMAGE_WORKFLOW_ARGUMENTS_INVALID', 'issues': [{'path': ['media']}]}}
     expected = {'kind': 'ordinary_image'} if repair_succeeds else failure
@@ -232,9 +230,10 @@ async def test_schema_errors_get_one_bounded_read_only_repair(monkeypatch, short
     result = await workflow.classify_current_window('原始要求', context=context,
         image_references=ImageReferences(snapshot()) if short else None)
     assert result == expected
-    assert model.await_count == 2
+    assert model.await_count == (2 if short else 1)
     assert 'routing_parameter_correction' not in context
-    assert model.await_args.kwargs['context']['routing_parameter_correction'] == failure['rejection']
+    if short:
+        assert model.await_args.kwargs['context']['routing_parameter_correction'] == failure['rejection']
 
 
 @pytest.mark.asyncio
@@ -242,9 +241,6 @@ async def test_schema_errors_get_one_bounded_read_only_repair(monkeypatch, short
 async def test_route_repairs_complete_json_and_action_without_guessing_user_words(monkeypatch, failure):
     from services.agent.image.ecommerce_planner import workflow
     from services.intent_router import IntentRouter
-    from core.config import get_settings
-    monkeypatch.setattr(get_settings(), 'intent_router_enabled', True)
-    monkeypatch.setattr(get_settings(), 'dashscope_api_key', 'test-mocked-transport')
     source = snapshot(); source['catalog_version'] = 2
     good = {'kind': 'ordinary_image', 'mode': 'new', 'reuse_through_stage': 0,
         'intent': 'execute_saved', 'image_count': None, 'request_context': {
@@ -252,8 +248,7 @@ async def test_route_repairs_complete_json_and_action_without_guessing_user_word
                 'artifact_id': 'recipe', 'revision': 1, 'item_indices': [3], 'source_message_id': source['input_message_id']},
             'size_rules': [{'scope': 'items', 'item_indices': [3], 'size': {'aspect_ratio': '1:1', 'resolution': '1K'}}],
             'media': {'tool': 'generate_image', 'approved': [3], 'artifact_id': 'recipe', 'revision': 1}}}
-    good['request_context'].update(size={}, platform=None, deliveries=[], materials=[], image_action=None,
-        image_completion_scope={'after_images':'unknown','evidence':[]})
+    good['request_context'].update(size={}, platform=None, deliveries=[], materials=[], image_action=None)
     good['request_context']['media'].update(wait_for=[], wait_all=False, confirmation_only=False)
     bad = copy.deepcopy(good)
     if failure == 'missing_intent': bad.pop('intent')
@@ -304,12 +299,12 @@ def test_saved_options_are_data_even_when_they_resemble_a_schema():
 
 
 @pytest.mark.parametrize('plain_text', [False, True])
-def test_reference_encoding_preserves_phase_selected_authoring_tools(plain_text):
+def test_only_verified_host_registered_text_drops_duplicate_model_save_protocol(plain_text):
     refs = ImageReferences(snapshot())
     tools = [{'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}
              for name in ['save_task_text', 'read_conversation_text']]
     public = refs.tools(tools, plain_text_registration=plain_text)
-    assert [t['function']['name'] for t in public] == ['save_task_text', 'read_conversation_text']
+    assert [t['function']['name'] for t in public] == (['read_conversation_text'] if plain_text else ['save_task_text', 'read_conversation_text'])
     assert tools[0]['function']['name'] == 'save_task_text'
 
 
@@ -395,33 +390,3 @@ async def test_router_short_reference_is_decoded_before_original_frame_validatio
     expected = refs.references[handle]
     assert target['source_message_id'] == expected['message_id'] and target['content_index'] == expected['content_index']
     assert result['request_context']['materials'][0]['reference']['message_id'] == expected['message_id']
-
-
-def test_visual_payload_has_its_own_verified_reference_label_without_losing_history():
-    source = snapshot(); refs = ImageReferences(source)
-    original = source['requests'][1]['images'][0]['reference']
-    generated = {'message_id':source['image_results'][0]['source_message_id'],'content_index':0}
-    messages = [{'role':'user','content':[
-        {'type':'image_url','image_url':{'url':'original'},'_visual_reference':original}]},
-        {'role':'user','content':[{'type':'text','text':'工具返回图片'},
-            {'type':'image_url','image_url':{'url':'generated'}},
-            {'type':'image_url','image_url':{'url':'unattested'}}],
-         '_visual_input_sources':[{'url':'generated','reference':generated},
-            {'url':'different-url','reference':original}]}]
-    before = copy.deepcopy(messages)
-    projected = refs.messages(messages)
-    assert messages == before
-    images = []
-    labels = []
-    for message in projected:
-        for index, part in enumerate(message.get('content',[]) if isinstance(message.get('content'),list) else []):
-            if part.get('type') == 'image_url':
-                images.append(part['image_url']['url'])
-                if part['image_url']['url'] != 'unattested':
-                    labels.append(message['content'][index-1]['text'])
-    assert images == ['original','generated','unattested']
-    assert json.dumps(refs.encode(original),ensure_ascii=False) in labels[0]
-    assert json.dumps(refs.encode(generated),ensure_ascii=False) in labels[1]
-    assert original['message_id'] not in '\n'.join(labels)
-    assert generated['message_id'] not in '\n'.join(labels)
-    assert projected[1]['content'][-2]['type'] == 'image_url'  # No invented label for unknown URL.

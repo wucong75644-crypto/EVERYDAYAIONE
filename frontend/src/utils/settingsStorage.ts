@@ -147,13 +147,6 @@ export function getImagePlaceholderSize(aspectRatio: AspectRatio): PlaceholderSi
 
   const [w, h] = ratioMap[aspectRatio] || [1, 1];
 
-  return getImagePlaceholderSizeFromDimensions(w, h);
-}
-
-/** Shared by generated media and existing images delivered in chat. */
-export function getImagePlaceholderSizeFromDimensions(width?: number, height?: number): PlaceholderSize {
-  const w = width && width > 0 ? width : 1;
-  const h = height && height > 0 ? height : 1;
   // 以 PLACEHOLDER_BASE_SIZE 为基准计算尺寸
   // 横版（宽>高）：高度固定为 base，宽度按比例
   // 竖版（高>宽）：宽度固定为 base，高度按比例

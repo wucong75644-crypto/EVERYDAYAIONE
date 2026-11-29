@@ -49,11 +49,7 @@ def test_model_examples_and_backend_render_the_same_complete_six_sections():
         assert rendered.count(heading) == 1
     assert doc.items[0].body.endswith(item['prompt']['negative'])
     assert 'scheme_content' not in rendered
-    assert json.dumps(tool['parameters']['examples'], ensure_ascii=False) in tool['description']
-    # Formatting guarantees are proved by the public structure and rendering,
-    # not by requiring an obsolete generic instruction prefix.
-    assert all(item['prompt'][key] for key in PROMPT_FIELDS)
-    assert all(item['presentation'][key] for key in DISPLAY_FIELDS)
+    assert tool['description'].startswith(MODEL_GUIDANCE)
 
 
 def test_missing_section_and_duplicate_native_fields_are_rejected_at_public_path():
@@ -231,24 +227,11 @@ def test_selection_and_read_examples_use_the_same_draft_identity_protocol():
     refs, groups = refs_with_drafts()
     function = refs.tools([rr.selection_schema()])[0]['function']
     examples = function['parameters']['examples']
-    kinds = set()
     for example in examples:
         Draft202012Validator(function['parameters']).validate(example)
         target = example['request_context']['target']
-        kinds.add(target['kind'])
-        assert 'artifact_id' not in target
-        if target['kind'] == 'content':
-            assert target['content_ref'] in refs.contents.available()
-            assert refs.decode(example)['request_context']['target']['artifact_id'] in {g['artifact_id'] for g in groups}
-            invalid = copy.deepcopy(example)
-            invalid['request_context']['target']['content_ref'] = 'doc-unknown'
-            with pytest.raises(ContentReferenceError):
-                refs.decode(invalid)
-        else:
-            assert target['kind'] == 'current'
-            assert 'content_ref' not in target and target['basis'] == 'current_input'
-            assert refs.decode(example)['request_context']['target'] == target
-    assert {'content', 'current'} <= kinds
+        assert 'artifact_id' not in target and target['content_ref'] in refs.contents.available()
+        assert refs.decode(example)['request_context']['target']['artifact_id'] in {g['artifact_id'] for g in groups}
     assert json.dumps(examples, ensure_ascii=False) in function['description']
     assert '"artifact_id"' not in function['description']
 

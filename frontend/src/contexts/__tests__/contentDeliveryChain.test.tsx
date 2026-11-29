@@ -6,40 +6,13 @@ import realFailure from '../../../../backend/tests/fixtures/chat_skill_failures_
 import realSupplier from '../../../../backend/tests/fixtures/chat_skill_real_supplier_delivery_20261122.json';
 import formalDelivery from '../../../../backend/tests/fixtures/chat_skill_formal_delivery_20261123.json';
 import image2Delivery from '../../../../backend/tests/fixtures/chat_skill_image2_delivery_20261123.json';
-import existingImageWire from '../../../../backend/tests/fixtures/smart_chat_existing_image_wire.json';
 import { createStreamingSlice, type StreamingSlice, type StreamingSliceDeps } from '../../stores/slices/streamingSlice';
 import { createMessageStreamProjection } from '../messageStreamProjection';
 import type { HandlerDeps } from '../wsMessageHandlerShared';
-import { calcRemainingText, normalizeMessage, getImageAssets } from '../../utils/messageUtils';
+import { calcRemainingText, normalizeMessage } from '../../utils/messageUtils';
 import MessageContentBlocks from '../../components/chat/message/MessageContentBlocks';
 
 afterEach(cleanup);
-
-it('projects backend old-image delivery once and preserves the media thumbnail after reload', async () => {
-  type Store = StreamingSlice & StreamingSliceDeps;
-  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
-  store.getState().startStreaming('conv', 'assistant');
-  const projection = createMessageStreamProjection({
-    getStore: () => store.getState(), taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn(),
-  } as unknown as HandlerDeps);
-  const event = { event_type: existingImageWire.event.type, payload: existingImageWire.event.payload,
-    delivery_seq: existingImageWire.event.payload.delivery_seq };
-  for (const e of [event, event]) projection.projectReplayEvent('conv', 'assistant', 'task', 'stream', 1, e);
-  const live = store.getState().optimisticMessages.get('conv')![0];
-  expect(live.content).toEqual([{ type: 'text', text: '' }, ...existingImageWire.final_content]);
-  const persisted = normalizeMessage({ ...live, status: 'completed', content: JSON.stringify(existingImageWire.final_content) });
-  expect(persisted.content).toEqual(live.content.filter(part => part.type !== 'text'));
-  const props = { fileBlocks: [], isRegenerating: false, textContent: '', onImageClick: vi.fn() };
-  const view = await act(async () => render(<MessageContentBlocks {...props} message={live}
-    imageAssets={getImageAssets(live)} isStreaming={true} />));
-  expect(screen.getAllByRole('button', { name: '查看大图' })).toHaveLength(1);
-  expect(view.container.querySelector('img')?.parentElement?.style.getPropertyValue('--max-width')).toBe('270px');
-  await act(async () => view.rerender(<MessageContentBlocks {...props} message={persisted}
-    imageAssets={getImageAssets(persisted)} isStreaming={false} />));
-  expect(screen.getAllByRole('button', { name: '查看大图' })).toHaveLength(1);
-  expect(persisted.content[0]).toMatchObject({ asset_id: 'original-asset', task_id: 'original-image-task',
-    source_message_id: 'original-message', source_content_index: 0, image_presentation: 'existing_image' });
-});
 
 it('keeps commentary separate from the registered original through replay and reload', async () => {
   type Store = StreamingSlice & StreamingSliceDeps;

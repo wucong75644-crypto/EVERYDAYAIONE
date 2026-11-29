@@ -50,9 +50,6 @@ async def stage_response(runtime, request, prepared, blocks, turn, model_round, 
     if control_pending:
         value['control_pending']=True
     previous = runtime.checkpoint_base.get(KEY) or {}
-    if previous.get('input_revision') == value['input_revision']:
-        value['artifact_ids'] = list(dict.fromkeys([*previous.get('artifact_ids', ()),
-            *([previous['artifact_id']] if previous.get('artifact_id') else [])]))
     if previous.get('input_revision') == value['input_revision'] and previous.get('control_rejections'):
         value['control_rejections'] = previous['control_rejections']
     if (previous.get('phase') == 'rejected' and previous.get('error_code') == co.DRAFT_CONFLICT
@@ -86,9 +83,3 @@ def finish_response(runtime, block, result, *, request=None, source='tool', deli
         'projected': block is not None, 'projection_source': source,
         'owner_task_id': str(runtime.task_id), 'delivery_complete': delivery_complete,
         'error_code': result.get('code')}
-
-    if result.get('ok') is True:
-        committed = runtime.checkpoint_base[KEY]
-        identity = committed.get('artifact_id')
-        committed['artifact_ids'] = list(dict.fromkeys([*committed.get('artifact_ids', ()),
-            *([identity] if identity else [])]))

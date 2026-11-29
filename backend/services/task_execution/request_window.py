@@ -55,7 +55,7 @@ def projection(runtime, request=None):
     value = copy.deepcopy(raw)
     selected = action(runtime, request)
     if selected is not None:
-        value.update(intent=selected.intent, image_count=selected.image_count, request_context=copy.deepcopy(selected.request_context),
+        value.update(intent=selected.intent, request_context=copy.deepcopy(selected.request_context),
                      input_revision=input_revision(runtime, request))
     return value
 

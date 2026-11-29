@@ -81,13 +81,13 @@ def repeats_saved_image(request, runtime=None):
     return semantic_intent(request, runtime) == 'repeat'
 
 
-def image_regeneration_variant(request, evidence=None, runtime=None, *, new_generation=False):
+def image_regeneration_variant(request, evidence=None, runtime=None):
     """Bind a semantic repeat to the authenticated input, never to matching words."""
     text = ' '.join(part.text for part in request.content if part.type == 'text').strip()
     if evidence is not None and (not isinstance(evidence, str) or evidence.strip() != text
-                                 or not (repeats_saved_image(request, runtime) or new_generation)):
+                                 or not repeats_saved_image(request, runtime)):
         raise ValueError('CONTENT_IMAGE_REGENERATION_UNCONFIRMED')
-    if not repeats_saved_image(request, runtime) and not new_generation:
+    if not repeats_saved_image(request, runtime):
         return None
     try:
         message_id = UUID(str(image_input_id(request)))
@@ -105,9 +105,7 @@ IMAGE_STATUS_NOT_SUBMITTED = '本轮尚未提交图片任务。'
 IMAGE_CALL_REPAIR = (
     '[Current image action correction] 用户本轮要求执行已存在的图片方案。'
     '检查当前目录和原文，目标明确时调用本轮提供的图片工具。'
-    '按已完成旧稿新出图，仍填写对应content_source，后台绑定当前输入的生成身份；'
-    '用户明确重做时可填写regenerate为本轮完整原话。同一次操作恢复不得重复提交。'
-    '如果确有多个候选，询问用户选择。'
+    '用户明确要求再生成时填写 regenerate 和原条目引用；如果确有多个候选，询问用户选择。'
     '仅在实际受理后说明任务已提交。'
 )
 
@@ -135,33 +133,7 @@ def bind_image_selection(runtime, request, state, reference):
         if evidence is not None:
             raise ValueError('CONTENT_IMAGE_REGENERATION_UNCONFIRMED')
         return reference, {}
-    new_generation = False
-    if semantic_intent(request, runtime) == 'execute_saved' and state is not None:
-        from services.task_execution.image_delivery import current_effects
-        from services.task_execution.content_objects import is_regeneration_variant
-        operations, reused = current_effects(runtime, request)
-        variants = []
-        if operations or reused:
-            from services.task_execution.reducer import digest
-            steps = {b.step_id for b in state.call_bindings if b.tool_name == 'generate_image'
-                and b.input_sha256 == digest(sorted(getattr(runtime, 'task_direct_seen', ())))}
-            _, record, _ = content_objects._load_record(state, selection)
-            same_object = {a.id for a in content_objects.objects(state)
-                if content_objects.ContentRecord.model_validate_json(a.inline_text).object_key == record.object_key}
-            for artifact in state.artifacts:
-                if artifact.step_id not in steps or 'image.direct.recipe' not in artifact.validations:
-                    continue
-                recipe = json.loads(artifact.inline_text)['normalized']
-                source = ((recipe.get('source_prompt') or {}).get('content_object') or {}).get('source', {})
-                if source.get('artifact_id') in same_object and source.get('item_index') == selection.item_index:
-                    variants.append(recipe.get('variant_id'))
-        if variants:
-            # A sibling's receipt cannot change this slot's generation identity.
-            new_generation = any(is_regeneration_variant(v) and v == f'regenerate:{image_input_id(request)}' for v in variants)
-        else:
-            receipt = content_objects.content_image_receipts(state).get((selection.artifact_id, selection.item_index))
-            new_generation = bool(receipt and receipt['status'] == 'completed')
-    variant = image_regeneration_variant(request, evidence, runtime, new_generation=new_generation)
+    variant = image_regeneration_variant(request, evidence, runtime)
     if variant is None:
         return reference, {}
     selected = selection.model_dump(mode='json', exclude={'regenerate'}, exclude_none=True)
@@ -202,20 +174,12 @@ def waits_for_video_confirmation(request, runtime=None):
     return media.get('tool') == 'generate_video' and bool(media.get('wait_for') or media.get('wait_all'))
 
 
-def delivery_status(runtime, prepared, blocks, tool, request=None):
+def delivery_status(runtime, prepared, blocks, tool):
     artifact_type = {'code_execute': 'file', 'generate_video': 'video'}.get(tool)
     if artifact_type and any(block.get('type') == artifact_type and block.get('url') and not block.get('failed')
                              for block in blocks):
         return 'published'
     if tool == 'code_execute':
-        return None
-    if tool == 'generate_image':
-        from services.task_execution.image_delivery import current_effects
-        operations, reused = current_effects(runtime, request)
-        if reused or operations and all(op.status == 'completed' and op.receipt_ref for op in operations):
-            return 'published'
-        if any(op.status == 'accepted' and op.receipt_ref for op in operations):
-            return 'accepted'
         return None
     state = getattr(runtime, 'task_execution_state', None)
     statuses = {op.status for op in state.operations
@@ -261,104 +225,32 @@ REFERENCE_TEXT_INSTRUCTION = (
     '[Reference prompt delivery]\n'
     '直接按已激活方法要求流式输出完整 Markdown 正文。保留参考图判断、各方案的方案内容、'
     '视觉设定、参考图使用方式，以及完整生图提示词和负面提示词；保留原版编号和全部限制。'
-    '后台在正文完成后校验、保存并生成可引用编号，普通写作无需调用保存工具；仅需逐条绑定不同素材或规格时，可用精简document交付完整正文。'
+    '后台在正文完成后校验、保存并生成可引用编号，本轮无需调用保存工具，也不要把正文改写成保存参数。'
+    '例外：用户对新稿设置后续确认条件时，用save_task_text的confirmation结构化保存整组及条件，不适用此正文快路径。'
 )
 
 PLAIN_IMAGE_TEXT_INSTRUCTION = (
     '[Image prompt delivery]\n'
     '按用户要求交付方案，用同级编号标题分开各项。每项最终生图提示词及其全部执行限制'
     '写在一个独立的 ```prompt 代码块中；方案说明放在块外。整组比较、总结或追问放在'
-    '单独同级的无编号标题下，避免混入最后一项提示词。后台保存正文和原编号，普通写作无需调用保存工具；仅需逐条绑定不同素材或规格时可用精简document交付。'
+    '单独同级的无编号标题下，避免混入最后一项提示词。后台保存正文和原编号，无需调用保存工具。'
+    '若用户设置了后续确认条件，改用save_task_text的confirmation保存整组，不适用此正文快路径。'
 )
-
-
-def _historical_content_blocks_text(request, runtime, available):
-    if not available:
-        return False
-    from services.task_execution.request_resolution import binding
-    from services.task_execution.request_window import input_revision
-    selected = binding(runtime)
-    return not (selected and selected.get('status') == 'resolved'
-        and selected.get('input_revision') == input_revision(runtime, request)
-        and selected['target']['kind'] in {'current', 'image'}
-        and semantic_intent(request, runtime) == 'write')
-
-
-def _future_text_confirmation(request, runtime):
-    from services.task_execution import item_confirmation
-    media = item_confirmation.directive(request, runtime)
-    frame = semantic_context(request, runtime)
-    waiting = frame.confirmation if frame else None
-    return bool(media.wait_for or media.wait_all or waiting and (waiting.wait_for or waiting.wait_all))
-
-
-def direct_text_delivery(prepared):
-    return bool(getattr(prepared, 'reference_text_delivery', False)
-        or getattr(prepared, 'plain_image_text_delivery', False))
-
-
-def delivery_mode_rejection(runtime, request, prepared, tool):
-    """The same phase boundary controls tool offers and admission, not user words."""
-    from services.task_execution import request_resolution as resolution
-    from services.task_execution.request_window import input_revision
-    if tool not in {'save_task_text', 'generate_image'}:
-        return None
-    selected = resolution.binding(runtime)
-    if selected and 'input_revision' in selected and (selected.get('status') != 'resolved'
-            or selected.get('input_revision') != input_revision(runtime, request)):
-        return {'ok':False, 'accepted':False, 'code':'REQUEST_TARGET_UNRESOLVED',
-            'submission_state':'not_dispatched', 'recovery':{'tool':resolution.SELECT,'source':'current_tool_schema'},
-            'message':'当前动作或来源尚未核实，先单独用resolve_request_target核对最新用户要求。'
-                '只写新方案用write和本条新要求；沿用历史图片可在materials绑定真实来源，不等于执行旧稿。'
-                '不要为满足保存参数而改成出图；确有歧义才询问用户。'}
-    return None
-
-
-def text_authoring_tools(tools, prepared):
-    """Keep per-item materials while excluding execution/recovery from pure writing."""
-    if not direct_text_delivery(prepared):
-        return tools
-    from services.task_execution.content_objects import creation_examples
-    result = []
-    for original in tools:
-        if original.get('function', {}).get('name') != 'save_task_text':
-            result.append(original)
-            continue
-        tool = copy.deepcopy(original)
-        function = tool['function']
-        parameters = function['parameters']
-        allowed = {'document', 'delivery_complete'}
-        parameters['properties'] = {key: value for key, value in parameters['properties'].items() if key in allowed}
-        parameters['required'] = ['document']
-        for key in ('oneOf', 'allOf', 'anyOf'):
-            parameters.pop(key, None)
-        reference = parameters.get('x-content-profile') == 'reference-prompts-v1'
-        parameters['examples'] = [{key: value for key, value in example.items() if key in allowed}
-            for example in creation_examples(reference)]
-        function['description'] = (
-            '仅交付新写文字方案，不执行图片任务。普通写方案优先直接回复编号标题及完整正文，由后台登记。'
-            '需要为各条方案分别绑定素材、规格时，可通过document一次交付整组；每条写title与完整body，'
-            'materials和options保留各自已选素材与规格，页面展示原文。'
-            '分段交付文字时前几次delivery_complete=false，最后一次才为true；通常省略。'
-            '本入口没有继续执行、历史修订或新执行稿标记，不填写这些参数。'
-            + (' 参考图稿保留参考图判断、方案内容、视觉设定、参考图使用方式、完整生图提示词和负面提示词。'
-               if reference else ' body保留完整提示词和所有限制，说明可放display_prefix；不改写成摘要。')
-            + ' 结构化文字交付的完整JSON案例：' + json.dumps(parameters['examples'], ensure_ascii=False))
-        result.append(tool)
-    return result
 
 
 def prefers_reference_text(request, runtime, *, saved_source_available=False, server_image_plan=False):
     """Only a verified, fresh writing phase may use host text registration."""
     from services.task_execution.direct_loop import active_image_methods
     from services.task_execution.methods import REFERENCE_PROMPTS_PROFILE
+    from services.task_execution import item_confirmation
 
-    if (server_image_plan or _historical_content_blocks_text(request, runtime, saved_source_available) or image_execution_request(request, runtime)
+    if (server_image_plan or saved_source_available or image_execution_request(request, runtime)
             or requires_continued_delivery(request, runtime) or getattr(runtime, 'task_image_completion', None) is not None
             or getattr(getattr(runtime, 'task_user_changes', None), 'items', ())
             or getattr(runtime, '_steer_messages', ())):
         return False
-    if _future_text_confirmation(request, runtime):
+    media = item_confirmation.directive(request, runtime)
+    if media.wait_for or media.wait_all:
         return False
     methods = active_image_methods(runtime)
     return len(methods) == 1 and next(iter(methods.values()))[0] == REFERENCE_PROMPTS_PROFILE
@@ -367,11 +259,13 @@ def prefers_reference_text(request, runtime, *, saved_source_available=False, se
 def prefers_plain_image_text(request, runtime, *, saved_source_available=False, server_image_plan=False):
     """Fresh prompt writing is host-registered using the frozen semantic intent."""
     from services.task_execution.direct_loop import active_image_methods
-    if (server_image_plan or _historical_content_blocks_text(request, runtime, saved_source_available) or selects_previous_item(request, runtime) or active_image_methods(runtime)
+    from services.task_execution import item_confirmation
+    if (server_image_plan or saved_source_available or selects_previous_item(request, runtime) or active_image_methods(runtime)
             or requires_continued_delivery(request, runtime)
             or getattr(runtime, 'task_image_completion', None) is not None):
         return False
-    return semantic_intent(request, runtime) == 'write' and not _future_text_confirmation(request, runtime)
+    media = item_confirmation.directive(request, runtime)
+    return semantic_intent(request, runtime) == 'write' and not (media.wait_for or media.wait_all)
 
 
 
@@ -606,9 +500,7 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
                     '有上传图片则在每条的materials中绑定所用图片，保存后再调用目标工具。')
             if current_images and not reuse_source:
                 candidates = material_candidates(current_images)
-                visible = ModelReferenceBoundary(image_reference_catalog).value(candidates)
-                function['_source_candidates'] = visible
-                refs = json.dumps(visible, ensure_ascii=False)
+                refs = json.dumps(ModelReferenceBoundary(image_reference_catalog).value(candidates), ensure_ascii=False)
                 function['description'] += (
                     ' 本轮上传图的可选 materials[].reference（仅按用户意图选择）：' + refs
                 )
@@ -668,8 +560,8 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
                 f'异步生成{media}。执行已有稿件时，按标题、序号或最近修订从成果目录选中条目，'
                 '直接把该条的content_source作为同名参数提交，无需重新保存。'
                 '后台逐字读取选中条目的原文及已确定的执行规格；受理后由页面展示进度和结果。'
-                + (' 已绑定的参考素材按原稿保留。同一次执行的重试恢复原回执；新的出图要求不能由历史成图替代。继续未完成任务时保留已有受理和成果；用户明确换参考图时只替换此次指定素材。'
-                   '按已完成稿件新出图仍使用对应content_source，后台绑定本次生成身份；用户明确重做时可填写regenerate为本轮完整原话。'
+                + (' 已绑定的图自动复用。继续其余条目时跳过已有受理或结果的项；用户明确换图时只替换此次参考图。'
+                   '用户明确要求按同一方案再生成时，使用同一 content_source，并填写 regenerate 为本轮完整原话。'
                    '每次调用处理一张图。多张已选且相互独立的图片按条目顺序在同一轮提交各自的调用。' + SIZE_GUIDANCE
                    if name == 'generate_image' else ' 仅接受文字脚本，不传图片素材；不支持视频剪辑。')
             )
@@ -877,10 +769,9 @@ def read_image_view(handler, request, context, reference):
 
 def show_image(handler, request, context, reference):
     locator, image, url = _resolve_image_view(handler, request, context, reference)
-    from services.task_execution.image_delivery import existing_part
-    from schemas.media_parts import ImagePart
-    public = {key: value for key, value in image.items() if key in ImagePart.model_fields}
-    return existing_part({**public, 'url': url, 'alt': '会话中的已有图片'}, locator)
+    return {'type': 'image', 'url': url, 'alt': '会话中的已有图片', 'image_presentation': 'existing_image',
+            'width': image.get('width'), 'height': image.get('height'),
+            'source_message_id': locator['message_id'], 'source_content_index': locator['content_index']}
 
 
 def visual_budget_remaining(messages):

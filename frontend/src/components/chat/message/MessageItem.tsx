@@ -1,4 +1,3 @@
-import { deliveryPresentation } from '../../../utils/messageUtils';
 import { observeChatBody } from '../../../utils/chatTiming';
 import { KnowledgeReferenceTags } from '../../knowledge/KnowledgeReferenceTags';
 /**
@@ -343,11 +342,7 @@ export default memo(function MessageItem({
   // A persisted progress-only update belongs to the header, not a cancelled
   // message placeholder. Keep live thinking and actual errors visible.
   const silentAssistant = !isUser && Array.isArray(message.content)
-    && message.content.every(part => part.type === 'task_progress' || (part.type === 'text' && !part.text.trim())
-      || (part.type === 'tool_step' && part.tool_name === 'generate_image' && part.status === 'completed'));
-  if (silentAssistant && deliveryPresentation(message)?.output_started === false
-      && ['pending', 'streaming', 'completed'].includes(message.status)
-      && !isRegenerating && !isErrorMessage && !message.error) return null;
+    && message.content.every(part => part.type === 'task_progress' || (part.type === 'text' && !part.text.trim()));
   if (silentAssistant && message.status === 'completed'
       && !isStreaming && !isRegenerating && !isErrorMessage) return null;
 

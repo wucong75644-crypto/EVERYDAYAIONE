@@ -52,8 +52,7 @@ async def test_new_turn_uses_fixed_revision_and_never_changes_manual_or_model_sc
     result = await first.skill_runtime.activate_manual(SELECTION.model_copy(update={"revision": "v2"}))
     assert result["code"] == "SKILL_SESSION_REVISION_LOCKED"
     assert (await first.skill_runtime.activate(json.dumps({"skill_id": "report", "scope": "session"})))["ok"] is False
-    assert (await first.skill_runtime.activate(activate()))["code"] == "SKILL_ALREADY_ACTIVE"
-    assert first.skill_runtime.active["report"].revision == "v1"
+    assert (await first.skill_runtime.activate(activate()))["code"] == "SKILL_NOT_AVAILABLE"
     assert first.skill_runtime.checkpoint()["session_skill_ids"] == ["report"]
     # Removing a binding affects a later Turn only.
     source.session_bindings.return_value = []

@@ -22,7 +22,7 @@ from services.handlers.interrupt_anchor import (
     TASK_RESUMPTION_TEMPLATE,
     fix_orphan_tool_calls,
 )
-from .history_outcomes import completed_tool_names, completed_turn, HISTORY_FACTS
+from .history_outcomes import completed_tool_names, project_completed_assistant
 
 
 def _build_history_query(
@@ -53,7 +53,7 @@ def _build_history_query(
 def _append_image_locators(messages, row, *, org_id=None, visible_indices=()):
     if not row.get("id"):
         return  # Legacy non-persisted caller fixtures have no selectable source.
-    from .image_sources import content_parts, image_sources
+    from .image_sources import content_parts, image_sources, format_image_sources
     sources = row.get("_trusted_image_sources")
     if sources is None:
         sources = image_sources(row, org_id)
@@ -61,23 +61,30 @@ def _append_image_locators(messages, row, *, org_id=None, visible_indices=()):
         {**source, "visually_present": source.get("content_index") in visible_indices}
         for source in sources
     ]
+    image_text = format_image_sources(projected_sources)
+    text = image_text
     import hashlib
     text_sources = [{'message_id': str(row['id']), 'content_index': i, 'role': row['role'],
                      'context_revision': row.get('context_revision'), 'chars': len(part['text']),
                      'sha256': hashlib.sha256(part['text'].encode()).hexdigest()}
                     for i, part in enumerate(content_parts(row.get('content')))
                     if isinstance(part, dict) and part.get('type') == 'text' and isinstance(part.get('text'), str) and part['text']]
-    target = next((message for message in reversed(messages) if message.get('role') == row['role']), None)
-    if target is None:
-        target = {'role': row['role'], 'content': ''}
-        messages.append(target)
-    facts = target.setdefault(HISTORY_FACTS, {})
-    facts.update(source_message_id=str(row['id']), source_role=row['role'],
-                 context_revision=row.get('context_revision'))
     if text_sources:
-        facts['text_sources'] = text_sources
-    if projected_sources:
-        facts['image_sources'] = projected_sources
+        text = ('正文来源定位（与图片reference分开；供读取和理解历史；执行已登记内容使用content_source）：\n'
+                + json.dumps(text_sources, ensure_ascii=False) + ('\n' + text if text else ''))
+    if not text:
+        return
+    target = next((message for message in reversed(messages)
+                   if message.get("role") == row["role"] and message.get("content") is not None), None)
+    if target is None:
+        messages.append({"role": row["role"], "content": text})
+    elif isinstance(target["content"], list):
+        target["content"].append({"type": "text", "text": text})
+    else:
+        target["content"] += "\n\n" + text
+    if image_text:
+        (target if target is not None else messages[-1])['_image_locator_projection'] = {
+            'text': image_text, 'sources': projected_sources}
 
 
 def _row_to_oai_messages(
@@ -94,8 +101,8 @@ def _row_to_oai_messages(
     raw_content = row.get("content")
     role = row["role"]
     if role == "assistant" and not preserve_tool_protocol:
-        text, outcomes = completed_turn(raw_content)
-        messages = [{"role": "assistant", "content": text, **({HISTORY_FACTS: {"outcomes": outcomes}} if outcomes else {})}]
+        text = project_completed_assistant(raw_content)
+        messages = [{"role": "assistant", "content": text}] if text else []
         _append_image_locators(messages, row, org_id=org_id)
         return messages, 0  # Completed assistant results are represented by metadata.
     else:
@@ -165,8 +172,6 @@ def _estimate_message_tokens(messages: List[Dict[str, Any]]) -> int:
     """保守估算一组标准消息的 token 数，仅用于加载日志和批次上限。"""
     chars = 0
     for message in messages:
-        if message.get(HISTORY_FACTS):
-            chars += len(json.dumps(message[HISTORY_FACTS], ensure_ascii=False))
         content = message.get("content")
         if isinstance(content, str):
             chars += len(content)
@@ -187,23 +192,39 @@ def _append_tool_digest(
     messages: List[Dict[str, Any]],
     row: Dict[str, Any],
 ) -> None:
-    """Keep the legacy digest as host facts, never as an assistant answer."""
-    params = row.get('generation_params') or {}
-    digest = params.get('tool_digest') if isinstance(params, dict) else None
-    if not isinstance(digest, dict):
+    """把工具摘要追加到当前 assistant 行的用户可见文本。"""
+    params = row.get("generation_params") or {}
+    digest = params.get("tool_digest") if isinstance(params, dict) else None
+    if not digest:
         return
-    represented = completed_tool_names(row.get('content'))
-    tools = [{k: t[k] for k in ('name', 'ok', 'hint') if k in t}
-             for t in digest.get('tools', ()) if isinstance(t, dict) and t.get('name') not in represented]
-    if not tools:
+
+    # Explicit step status outranks a legacy digest inferred from result text.
+    represented = completed_tool_names(row.get("content"))
+    if represented and isinstance(digest, dict):
+        digest = {**digest, "tools": [t for t in digest.get("tools", [])
+                                     if t.get("name") not in represented]}
+
+    from services.handlers.tool_digest import format_tool_digest
+
+    annotation = format_tool_digest(digest)
+    if not annotation:
         return
-    target = next((m for m in reversed(messages) if m.get('role') == 'assistant' and not m.get('tool_calls')), None)
+    target = next(
+        (
+            message for message in reversed(messages)
+            if message.get("role") == "assistant"
+            and not message.get("tool_calls")
+            and isinstance(message.get("content"), (str, list))
+        ),
+        None,
+    )
     if target is None:
-        target = {'role': 'assistant', 'content': ''}
-        messages.append(target)
-    facts = target.setdefault(HISTORY_FACTS, {})
-    facts.update(source_message_id=str(row.get('id')), context_revision=row.get('context_revision'),
-                 tool_digest=tools)
+        messages.append({"role": "assistant", "content": annotation.lstrip()})
+        return
+    if isinstance(target["content"], str):
+        target["content"] += annotation
+    else:
+        target["content"].append({"type": "text", "text": annotation})
 
 
 def _finalize_history(

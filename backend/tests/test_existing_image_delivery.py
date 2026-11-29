@@ -105,9 +105,7 @@ def test_model_facing_example_and_repair_schema_agree(monkeypatch):
     r, _, _, _, _, _ = scenario(monkeypatch)
     refs = for_runtime(r)
     tool = refs.schema(content_tools.READ_SCHEMA)['function']
-    example = json.loads(tool['description'].split('不能照抄）：')[1].split('。view_image')[0])
-    assert example['show_image']['image_ref'] == '复制所选图片的image_ref'
-    example['show_image']['image_ref'] = refs.example_image_ref
+    example = json.loads(tool['description'].split('不默认选示例）：')[1].split('。view_image')[0])
     Draft202012Validator(tool['parameters']).validate(example)
     assert 'message_id' not in json.dumps(example)
     schema = refs.schema(rr.selection_schema(r))['function']['parameters']
@@ -138,16 +136,14 @@ async def test_actual_model_text_cannot_claim_display_when_target_is_unresolved(
 
 
 def test_history_distinguishes_a_displayed_original_from_a_generated_chart(monkeypatch):
-    from services.handlers.chat_context.history_outcomes import completed_turn
+    from services.handlers.chat_context.history_outcomes import project_completed_assistant
     _, _, _, _, _, image = scenario(monkeypatch)
-    text, outcomes = completed_turn([image])
-    assert text == ""
-    history = json.dumps(outcomes, ensure_ascii=False)
+    history = project_completed_assistant([image])
     assert '已展示已有图片' in history and '已生成图表' not in history
 
 
-async def test_router_wire_preserves_and_explains_the_explicit_display_action(monkeypatch):
-    from services.agent.image.ecommerce_planner.workflow import classify_workflow, ImageRequestContext
+async def test_router_wire_requires_and_explains_the_display_action(monkeypatch):
+    from services.agent.image.ecommerce_planner.workflow import classify_workflow
     r, _, _, _, ref, _ = scenario(monkeypatch)
     output = {'kind': 'ordinary_image', 'mode': 'new', 'reuse_through_stage': 0, 'intent': 'explain',
         'image_count': None, 'request_context': {'image_action': 'display_existing', 'focus': 'selected_target',
@@ -164,16 +160,7 @@ async def test_router_wire_preserves_and_explains_the_explicit_display_action(mo
     assert 'display_existing' in json.dumps(wire, ensure_ascii=False)
     assert 'analyze' in json.dumps(wire, ensure_ascii=False)
     context = wire['tools'][0]['function']['parameters']['properties']['request_context']
-    # The existing route contract permits omission for ordinary writing. An
-    # explicit display must survive; omission must never imply display.
-    assert 'image_action' in context['properties']
-    Draft202012Validator(wire['tools'][0]['function']['parameters']).validate(output)
-    missing = copy.deepcopy(output['request_context'])
-    missing.pop('image_action')
-    assert ImageRequestContext.model_validate(missing).image_action is None
-    invalid = copy.deepcopy(output)
-    invalid['request_context']['image_action'] = 'generate'
-    assert list(Draft202012Validator(wire['tools'][0]['function']['parameters']).iter_errors(invalid))
+    assert 'image_action' in context['required']
 
 
 async def test_checkpoint_contains_image_and_receipt_before_stream_emits_it(monkeypatch):

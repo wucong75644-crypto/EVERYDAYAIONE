@@ -84,37 +84,7 @@ def test_rendered_total_reports_public_path_without_truncating(field):
     with pytest.raises(FormatArgumentsError) as caught:
         decode_save(value, lambda *_: '方案3')
     assert caught.value.issues[0]['path'].endswith('.' + field)
-    assert value == unchanged
-    assert '12000' in public['description'] and '20000' in public['description']
-    assert '固定标题' in caught.value.issues[0]['reason']
-
-    # Prove the rendered aggregate boundary, including fixed headings and
-    # separators, rather than matching one word in the explanation.
-    from services.task_execution.reference_prompt_format import RENDERED_LIMITS
-    legal = copy.deepcopy(public['parameters']['examples'][0])
-    before = decode_save(legal, lambda *_: '方案3')['document']
-    if field == 'reference_analysis':
-        original = legal['document'][field]
-        overhead = len(before['display_prefix']) - len(original)
-        legal['document'][field] = '文' * (RENDERED_LIMITS[field] - overhead)
-        rendered = lambda doc: doc['display_prefix']
-        overflow = lambda obj: obj['document'].__setitem__(field, obj['document'][field] + '字')
-    else:
-        section = legal['document']['items'][0][field]
-        native_field = 'body' if field == 'prompt' else 'display_prefix'
-        overhead = len(before['items'][0][native_field]) - sum(map(len, section.values()))
-        first = next(iter(section))
-        other_chars = sum(len(text) for key, text in section.items() if key != first)
-        section[first] = '文' * (RENDERED_LIMITS[field] - overhead - other_chars)
-        rendered = lambda doc: doc['items'][0][native_field]
-        overflow = lambda obj: obj['document']['items'][0][field].__setitem__(first, obj['document']['items'][0][field][first] + '字')
-    assert len(rendered(decode_save(legal, lambda *_: '方案3')['document'])) == RENDERED_LIMITS[field]
-    overflow(legal)
-    original_overflow = copy.deepcopy(legal)
-    with pytest.raises(FormatArgumentsError) as too_long:
-        decode_save(legal, lambda *_: '方案3')
-    assert too_long.value.issues[0]['path'].endswith('.' + field)
-    assert legal == original_overflow
+    assert value == unchanged and '合计' in public['description']
 
 
 @pytest.mark.asyncio

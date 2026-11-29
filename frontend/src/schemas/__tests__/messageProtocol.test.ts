@@ -1,17 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { parseContentPart, parseContentParts } from '../messageProtocol';
 import { scheduledTaskForm } from '../../test/fixtures/scheduledTaskForm';
-import imageWire from '../../../../backend/tests/fixtures/smart_chat_existing_image_wire.json';
-
-it('keeps the actual smart-chat image contract through live events and persisted JSON', () => {
-  expect(parseContentPart(imageWire.event.payload.block)).toEqual(imageWire.final_content[0]);
-  expect(parseContentParts(JSON.parse(JSON.stringify(imageWire.final_content)))).toEqual(imageWire.final_content);
-  const image = imageWire.final_content[0];
-  expect(parseContentPart({ ...image, image_presentation: null })).toEqual(
-    Object.fromEntries(Object.entries(image).filter(([key]) => key !== 'image_presentation')));
-  expect(parseContentPart({ ...image, image_presentation: 'future_marker' }))
-    .toMatchObject({ image_presentation: 'future_marker', source_message_id: image.source_message_id });
-});
 
 it('keeps product review outcome and reasons after refresh without publishing internal observations', () => {
   const quality = { product_fidelity: { status: 'rejected', issues: ['没有80页的依据'],

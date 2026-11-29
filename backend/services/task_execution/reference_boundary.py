@@ -17,15 +17,10 @@ REFERENCE_GUIDANCE = (
     '稿件条目编号、版本和来源轮次分别保留；短引用不代表执行授权。'
     '图片素材填写{"reference":{"image_ref":"当前目录编号"},"role":"底图","usage":"input"}；'
     '读稿填写{"content_source":{"content_ref":"当前目录编号","item_index":3}}；'
-    '按旧稿出新图填写{"content_source":{"content_ref":"当前目录编号","item_index":3}}；'
-    '稿件已有成图不改变这个结构，后台绑定本次新生成身份；不要用展示工具代替新生成。'
     '看旧图填写{"show_image":{"image_ref":"当前目录编号"}}。'
     '示例只说明结构，引用必须取自实际候选。'
     '最近目录不是全部历史，缺少指定旧图时先list_conversation_images分页查询并view_image核实；'
     '已找回历史图也可选择，不用其他候选替代。'
-    '用户指刚才展示的图片时，依据该展示记录的original_reference或image_ref定位原图；'
-    '历史上传图和后来生成的结果不是同一张图，当前可见图也不是默认底图。'
-    '核图与用户描述不符时继续查找或澄清，不把模型填写的role、旧标题当作视觉事实。'
     '尚未保存的需求选request或image后准备新稿，不能编造content目标或稿件编号；'
     'content仅用于目录中真实存在且版本匹配的保存稿。'
 )
@@ -86,9 +81,8 @@ class NativeToolCall(dict):
 
 
 class ModelReferenceBoundary:
-    def __init__(self, catalog, *, chat_contract=None):
+    def __init__(self, catalog):
         self.catalog = catalog
-        self.chat_contract = chat_contract
 
     def register_context(self, value: NativeContext):
         if not isinstance(value, NativeContext):
@@ -113,20 +107,14 @@ class ModelReferenceBoundary:
         return self.catalog.encode(value) if self.catalog else copy.deepcopy(value)
 
     def model_input(self, messages, tools, *, plain_text_registration=False):
-        from services.handlers.chat_context.history_outcomes import model_history
-        messages = model_history(messages)
         if not self.catalog:
             return messages, self.schema(tools)
-        return (self.catalog.messages(messages, chat_contract=self.chat_contract),
-                self.catalog.tools(tools, plain_text_registration=plain_text_registration, chat_contract=self.chat_contract))
+        return (self.catalog.messages(messages),
+                self.catalog.tools(tools, plain_text_registration=plain_text_registration))
 
     def schema(self, value):
-        from .model_tool_contract import PublishedFunction, publish
-        if isinstance(value, PublishedFunction) or (isinstance(value, dict)
-                and isinstance(value.get('function'), PublishedFunction)):
-            return copy.deepcopy(value)
         if self.catalog:
-            return self.catalog.schema(value, chat_contract=self.chat_contract)
+            return self.catalog.schema(value)
         if isinstance(value, list):
             return [self.schema(item) for item in value]
         if not isinstance(value, dict):
@@ -138,9 +126,7 @@ class ModelReferenceBoundary:
             result['description'] = result.get('description', '') + workflow_guidance(value['_content_workflow'])
         if result.get('function', {}).get('name') == 'save_task_text':
             from .content_update_wire import project
-            result['function'] = publish(project(result['function']), workflow=value.get('function', {}).get('_content_workflow'), chat_contract=self.chat_contract)
-        elif isinstance(result.get('function'), dict):
-            result['function'] = publish(result['function'], chat_contract=self.chat_contract)
+            result['function'] = project(result['function'])
         return result
 
     def arguments(self, value, *, tool=None) -> NativeArguments:
@@ -212,8 +198,6 @@ class ModelReferenceBoundary:
                 result['required_fields'], result['allowed_forms'] = save_recovery_fields(result['parameters'], roots)
                 result['message'] = public['description'] + ' 仅修正错误字段，保留目标、原文、素材和规格。'
         from .content_update_wire import public_error
-        if self.chat_contract is not None:
-            return self.chat_contract.repair(result, offered)
         return public_error(result)
 
 

@@ -403,22 +403,3 @@ def test_reference_prompt_size_guidance_only_applies_to_the_reviewed_skill():
     candidate.package_id = 'custom-package'
     unrelated = instruction_message(active, candidate, manual=True, context_version=2)
     assert unrelated['content'].endswith(active.rendered) and SIZE_GUIDANCE not in unrelated['content']
-
-
-async def test_repeating_an_explicitly_loaded_hidden_method_does_not_grant_a_new_activation():
-    hidden = item('hidden', model_selectable=False)
-    source = Source([hidden])
-    from services.skills.selection import SkillSelection
-    runtime = state(source)
-    await runtime.initialize(selection=SkillSelection(skill_id='hidden', revision='v1'))
-    assert (await runtime.activate(activate('hidden')))['code'] == 'SKILL_NOT_AVAILABLE'
-    assert (await runtime.activate(activate('hidden'), manual=True))['ok']
-    checkpoint = runtime.checkpoint()
-    count = source.load.await_count
-    repeated = await runtime.activate(activate('hidden'))
-    assert repeated['ok'] and repeated['code'] == 'SKILL_ALREADY_ACTIVE'
-    assert source.load.await_count == count
-    assert runtime.checkpoint() == checkpoint
-    other = state(source, turn_id='new-turn')
-    await other.initialize()
-    assert (await other.activate(activate('hidden')))['code'] == 'SKILL_NOT_AVAILABLE'

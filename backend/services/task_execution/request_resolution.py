@@ -19,30 +19,9 @@ CONTEXT = '_request_context_v1'
 KEY = '_request_resolution_v1'
 RESPOND = 'respond_without_execution'
 SELECT = 'resolve_request_target'
-
-
-def routing_incomplete(runtime, request):
-    """A failed advisory route is not a resolved text-only request."""
-    from .request_window import input_revision
-    selected = binding(runtime) or {}
-    return bool(selected.get('status') == 'ambiguous'
-        and selected.get('input_revision') == input_revision(runtime, request)
-        and (selected.get('rejection') or {}).get('code'))
-
-
-def routing_recovery(runtime):
-    return {'ok': False, 'accepted': False, 'code': 'REQUEST_ACTION_UNRESOLVED',
-        'message': '前置动作解析未完成，不表示用户表达有歧义。先核对最新要求，单独用resolve_request_target恢复动作与目标。'
-            '按候选next_step继续；历史图要求核实时先view_image，再单独选择目标。'
-            '只看旧图用explain和display_existing；分析用analyze；文字闲聊用other和current目标。'
-            '参考所附工具JSON及当前目录，不能以历史的已展示/已生成记录作为本次交付。'
-            '确实无法确定用户目标时用respond_without_execution的clarification具体询问。',
-        'tool': SELECT, 'parameters': selection_schema(runtime)['function']['parameters'],
-        'recovery': copy.deepcopy((binding(runtime) or {}).get('rejection', {}).get('recovery'))}
 RESPONSE_SCHEMA = {'type': 'function', 'function': {'name': RESPOND,
     'description': '缺少信息或目标有歧义时，单独提交本轮澄清问题或解释并结束本轮，不执行业务。'
-                   '仅填写需要用户回答的问题或事实说明，不声称已受理/生成。文字方案应交付完整正文，普通新稿由后台登记。'
-                   '前置动作解析失败时，explanation不能代替恢复动作；先单独resolve_request_target，确需询问才用clarification。',
+                   '仅填写需要用户回答的问题或事实说明，不声称已受理/生成。写方案用保存正文工具。',
     'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['purpose', 'text'],
                    'properties': {'purpose': {'type': 'string', 'enum': ['clarification', 'explanation']},
                                   'text': {'type': 'string', 'minLength': 1, 'maxLength': 4000}}}}}
@@ -92,7 +71,7 @@ class Target(Fact):
         return self
 
 
-def selection_schema(runtime=None, *, chat_contract=None):
+def selection_schema(runtime=None):
     from services.agent.image.ecommerce_planner.workflow import IMAGE_INTENTS, ImageRequestContext
     frame = ImageRequestContext.model_json_schema()
     definitions = frame.pop('$defs', {})
@@ -102,20 +81,14 @@ def selection_schema(runtime=None, *, chat_contract=None):
                 branch['required'].append('source_message_id')
         # This control repairs a target, not unrelated delivery authorization.
         # Unmentioned validated directives remain with the existing workflow.
-        for key in ('media', 'deliveries', 'continue_delivery', 'platform_changed', 'platform', 'image_completion_scope'):
-            if key == 'image_completion_scope' and chat_contract is not None:
-                continue
+        for key in ('media', 'deliveries', 'continue_delivery', 'platform_changed', 'platform'):
             frame['properties'].pop(key, None)
     frame['required'] = ['target', 'focus']
     from .image_history import selection_purpose
     purpose = selection_purpose(runtime) if runtime is not None else None
     examples = [example for example in action_target_contract.selection_examples() if purpose is None or example['intent'] == purpose[0]]
-    if chat_contract is not None:
-        for example in examples:
-            if example['intent'] in {'generate', 'edit', 'execute_saved', 'repeat', 'write_then_submit_images'}:
-                example['request_context']['image_completion_scope'] = {'after_images': 'unknown', 'evidence': []}
     guidance = action_target_contract.GUIDANCE if purpose else action_target_contract.SELECTION_GUIDANCE
-    tool = {'type': 'function', 'function': {'name': SELECT,
+    return {'type': 'function', 'function': {'name': SELECT,
         'description': '核对最近请求或读取来源后，明确选择/纠正本次动作与目标。只单独调用，不执行业务；'
                        'request_context填写所选需求的规格、素材和target，不沿用无关旧方案。intent=explain时用image_action=analyze表示分析，display_existing表示实际向用户展示已有图；改成其他意图时image_action填null。未准备执行稿、未派发且没有接回旧任务时可纠正。'
                        ' 历史图片的名称和模型填写的role不是视觉事实；requires_view_before_selection=true时先单独调用read_conversation_text.view_image核实，再选择该图。重新展示仍引用原图image_ref，不作为新的生成事件。'
@@ -123,39 +96,19 @@ def selection_schema(runtime=None, *, chat_contract=None):
         'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['intent', 'request_context'],
                        'allOf': action_target_contract.schema_rules(), 'examples': examples,
                        '$defs': definitions,
-                       'properties': {'intent': {'type': 'string', 'enum': list(IMAGE_INTENTS)},
-                           'image_count': {'type': ['integer', 'null'], 'minimum': 1,
-                               'description': '新写稿件的总条目数；数量明确时填写整数，确实未指定时null。同一需求已核实且未改数量可省略保留；改变需求时按用户实际要求重填，不从等待编号推算。'},
-                           'request_context': frame}}}}
-    if chat_contract is not None:
-        tool['function']['parameters']['properties']['image_count']['description'] += (
-            ' generate时为本次要求的新图张数，不是历史成图数量。')
-    return tool
+                       'properties': {'intent': {'type': 'string', 'enum': list(IMAGE_INTENTS)}, 'request_context': frame}}}}
 
 
-async def select(runtime, request, prepared, args, *, chat_contract=None):
+async def select(runtime, request, prepared, args):
     from services.agent.image.ecommerce_planner.workflow import ImageRequestContext
     workflow = getattr(prepared, 'ecom_workflow', None)
     raw_frame = args['request_context']
     if (context(runtime) or {}).get('catalog_version') == 2 and workflow and workflow.value:
         previous = workflow.value.request_context
         merged = previous.model_dump(mode='json', exclude_none=True) if previous else {}
-        if chat_contract is not None:
-            from .request_window import action
-            current = action(runtime, request)
-            if current is not None:
-                merged = copy.deepcopy(current.request_context)
-            if args['intent'] != (binding(runtime) or {}).get('action', {}).get('intent'):
-                merged.pop('image_completion_scope', None)
         old_target = Target.model_validate(merged['target']).model_dump(exclude={'basis'}) if merged.get('target') else None
         new_target = Target.model_validate(raw_frame['target']).model_dump(exclude={'basis'}) if raw_frame.get('target') else None
-        rejection = (binding(runtime) or {}).get('rejection') or {}
-        if (rejection.get('code') == 'REQUEST_TARGET_IMAGE_REQUIRES_VIEW'
-                and rejection.get('candidate_target')):
-            old_target = Target.model_validate(rejection['candidate_target']).model_dump(exclude={'basis'})
         if old_target != new_target:
-            if chat_contract is None or args['intent'] != (binding(runtime) or {}).get('action', {}).get('intent'):
-                merged.pop('image_completion_scope', None)
             for field in ('size', 'size_rules', 'canvas_image', 'canvas_resource', 'materials', 'reference_usage'):
                 merged.pop(field, None)
             # Approval belongs to an exact saved object, never to a corrected
@@ -173,9 +126,6 @@ async def select(runtime, request, prepared, args, *, chat_contract=None):
         raw_frame = {**merged, **raw_frame}
     if args['intent'] != 'explain':
         raw_frame = {**raw_frame, 'image_action': None}
-    if (chat_contract is not None and args['intent'] in {'generate', 'edit', 'execute_saved', 'repeat', 'write_then_submit_images'}
-            and not raw_frame.get('image_completion_scope')):
-        raw_frame = {**raw_frame, 'image_completion_scope': {'after_images': 'unknown', 'evidence': []}}
     frame = ImageRequestContext.model_validate(raw_frame)
     if frame.target is None or frame.focus is None or workflow is None or workflow.value is None or workflow.value.kind != 'ordinary_image':
         raise TaskError('REQUEST_TARGET_CONTROL_UNAVAILABLE')
@@ -187,19 +137,9 @@ async def select(runtime, request, prepared, args, *, chat_contract=None):
     old = copy.deepcopy(binding(runtime))
     old_value = workflow.value
     try:
-        prior_action = (old or {}).get('action') or {}
-        same_source = (old or {}).get('target', {}).get('source_message_id') == (
-            context(runtime)['input_message_id'] if frame.target.kind == 'current' else frame.target.source_message_id)
-        from .request_window import input_revision
-        same_requirement = ((old or {}).get('input_revision') == input_revision(runtime, request)
-            and (same_source or (old or {}).get('focus') == frame.focus == 'current_request'))
-        count = args.get('image_count', prior_action.get('image_count', getattr(old_value, 'image_count', None)) if same_requirement else None)
-        count_intents = {'write', 'write_then_submit_images', *({'generate'} if chat_contract is not None else set())}
-        if args['intent'] not in count_intents or frame.target.kind == 'content':
-            count = None
-        value = freeze_frame(runtime, request, frame, args['intent'], image_count=count)
+        value = freeze_frame(runtime, request, frame, args['intent'])
         workflow.value = workflow.value.model_copy(update={'intent': args['intent'], 'request_context': frame,
-            'input_revision': value['input_revision'], 'image_count': count})
+            'input_revision': value['input_revision'], 'image_count': None})
         await workflow.save()
         workflow._coordinated = False
     except BaseException:
@@ -395,11 +335,6 @@ def freeze_frame(runtime, request, frame, intent, *, image_count=None):
         description = frame.model_dump(mode='json', exclude_none=True, exclude={'target', 'focus'})
         if raw and raw['kind'] != 'content' and frame.confirmation is not None:
             description['media'] = {**description['media'], 'wait_for': [], 'wait_all': False}
-        from .image_completion_policy import verified_scope, user_text
-        scope = verified_scope(description.get('image_completion_scope'), user_text(request, runtime),
-            continued=bool(description.get('continue_delivery') or description.get('deliveries')))
-        if scope is not None:
-            description['image_completion_scope'] = scope.model_dump(mode='json')
         result['action'] = {'intent': intent, 'image_count': image_count, 'request_context': description}
     return result
 
@@ -669,8 +604,20 @@ async def recover_display_selection(runtime, request, prepared, reference):
 
 
 def current_image_effects(runtime, request):
-    from .image_delivery import current_effects
-    return current_effects(runtime, request)
+    """Shared native evidence, not model success prose or old task results."""
+    from .content_delivery import input_revision
+    from .reducer import digest
+    value = binding(runtime)
+    if value is None or value['input_revision'] != input_revision(runtime, request):
+        return [], False
+    state = getattr(runtime, 'task_execution_state', None)
+    steps = {b.step_id for b in state.call_bindings if b.tool_name == 'generate_image'
+             and b.input_sha256 == digest(sorted(getattr(runtime, 'task_direct_seen', ())))} if state else set()
+    operations = [op for op in state.operations if op.step_id in steps
+                  and str(op.owner_task_id) == value['execution_task_id']] if state else []
+    reused = bool(state and any(a.kind == 'image' and a.image_reuse is not None and a.step_id in steps
+                     and str(a.delivery_task_id) == value['execution_task_id'] for a in state.artifacts))
+    return operations, reused
 
 
 def image_status_reply(runtime, request):

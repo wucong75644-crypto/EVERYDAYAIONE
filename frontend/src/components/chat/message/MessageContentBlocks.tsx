@@ -12,7 +12,7 @@ import EcomPlanBlock from './EcomPlanBlock';
 import FormBlock from './FormBlock';
 import InlineChartImage from './InlineChartImage';
 import { AiGeneratedImage } from './MessageImageBlocks';
-import { getImagePlaceholderSizeFromDimensions } from '../../../utils/settingsStorage';
+import { getImagePlaceholderSize } from '../../../utils/settingsStorage';
 import LoadingPlaceholder from './LoadingPlaceholder';
 import MarkdownRenderer from './MarkdownRenderer';
 import { TableBlock } from './TableBlock';
@@ -23,6 +23,7 @@ import ToolStepCard from './ToolStepCard';
 import ChangeSetCard from './ChangeSetCard';
 import SkillDraftCard from './SkillDraftCard';
 import SkillChatProposalCard from './SkillChatProposalCard';
+import { imagePlanText } from './chatImageDisplay';
 import { MESSAGE_CONTENT_LAYOUT } from './messageContentLayout';
 import { isSkillUiEnabled } from '../../../config/featureFlags';
 import { skillVersion } from '../../../services/skills';
@@ -52,6 +53,7 @@ export default function MessageContentBlocks({
   fileBlocks,
   isStreaming,
   isRegenerating,
+  textContent,
   agentStepHint,
   streamingThinking,
   thinkingStartTime,
@@ -60,6 +62,7 @@ export default function MessageContentBlocks({
   animateInitialTail = false,
 }: MessageContentBlocksProps) {
   const presentation = taskStepPresentation(message.content);
+  const hasImageTool = message.content.some(part => part.type === 'tool_step' && part.tool_name === 'generate_image');
   const firstScheduledTaskFormIndex = message.content.findIndex((part) => (
     part.type === 'form'
     && (part as import('../../../types/message').FormPart)
@@ -68,7 +71,7 @@ export default function MessageContentBlocks({
   const displayText = (rawText: string, index: number) => {
     const part = message.content[index];
     if (part?.type === 'text' && part.content_artifact_id) return rawText;
-    const text = rawText;
+    const text = hasImageTool ? imagePlanText(rawText) : rawText;
     // Retain the existing filter for legacy text following scheduled-task forms.
     return index > firstScheduledTaskFormIndex
       && /配置表单已生成|任务预览|请确认是否创建此定时任务/.test(text) ? '' : text;
@@ -159,7 +162,9 @@ export default function MessageContentBlocks({
           const existingImage = img.image_presentation === 'existing_image'
             || (typeof img.source_message_id === 'string' && Number.isInteger(img.source_content_index));
           if (existingImage) {
-            const size = getImagePlaceholderSizeFromDimensions(img.width, img.height);
+            const base = getImagePlaceholderSize('1:1').width;
+            const ratio = img.width && img.height && img.width > 0 && img.height > 0 ? img.width / img.height : 1;
+            const size = ratio >= 1 ? { width: base * ratio, height: base } : { width: base, height: base / ratio };
             return <AiGeneratedImage
               key={`${originalUrl}:${idx}`}
               imageAsset={imageAssets[imgIndex] || { originalUrl, sourcePart: img, sourceContentIndex: idx }}
@@ -368,8 +373,7 @@ export default function MessageContentBlocks({
       })()}
       {(isStreaming || isRegenerating) && (
         <LoadingPlaceholder text={agentStepHint || (
-          lastPart?.type === 'text' && Boolean(lastPart.text) ? 'AI 正在输出'
-            : lastPart?.type === 'thinking' && streamingThinking ? 'AI 正在思考' : 'AI 正在处理'
+          textContent ? 'AI 正在输出' : streamingThinking ? 'AI 正在思考' : 'AI 正在处理'
         )} />
       )}
     </div>

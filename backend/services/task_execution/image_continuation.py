@@ -80,7 +80,7 @@ def advance_images(state, children, *, owner_task_id, base_revision):
                 source_call_id=operation.invocation_id, step_id=operation.step_id)
             artifacts.append(artifact)
             sources.append({'artifact_id': artifact.id, 'task_id': child['child_task_id'],
-                'message_id': child['message_id'], 'content_index': content.index(part), 'sha256': child['part_sha256']})
+                'message_id': child['message_id'], 'content_index': 0, 'sha256': child['part_sha256']})
         elif child['status'] in {'failed','cancelled'}:
             failures.append({'task_id': child['child_task_id'], 'status': child['status']})
         else:
@@ -122,17 +122,11 @@ def continuation_payload(bundle, *, task, claim, execution_scope):
     from .continuation_checkpoint import build_context
     checkpoint = dict(bundle['checkpoint'])
     checkpoint.pop(RECOVERY_KEY, None)
-    from .image_completion_policy import completion_decision
-    if completion_decision(source, candidate, checkpoint, task, bundle['children'], failures) == 'finish':
-        candidate = candidate.model_copy(update={'status': 'completed'})
     if failures:
         checkpoint[RECOVERY_KEY] = failure_recovery(bundle['children'], failures, task['delivery_context']['event_id'])
-    payload, candidate = build_context(checkpoint,source,candidate,task=task,claim=claim,message=message,
+    return build_context(checkpoint,source,candidate,task=task,claim=claim,message=message,
         content_blocks=[],  # The worker has already published the actual result messages.
         event_artifact_ids=tuple(item['artifact_id'] for item in images))
-    from .image_history import register_completed_images
-    register_completed_images(payload, images, bundle['children'], event_id=task['delivery_context']['event_id'])
-    return payload, candidate
 
 
 async def prepare_image_continuation(db, *, task, claim, execution_scope):

@@ -114,8 +114,7 @@ async def test_saved_entry_reuses_exact_published_child_without_business_submiss
         return
     artifact,part=await reuse(s,ReuseImageInput(expected_revision=s.revision,arguments=args),reader=reader,resolver=resolver,owner_task_id=s.root_task_id)
     assert not s.operations and image_slots(register_artifacts(s,[artifact]))[0]['status']=='completed'
-    assert part=={**row['part'], 'image_presentation':'existing_image', 'source_message_id':row['message_id'], 'source_content_index':0}
-    resolver.prepare_request.assert_awaited_once()
+    assert part==row['part'];resolver.prepare_request.assert_awaited_once()
     if kind=='regeneration':
         args.pop('variant_id')
         with pytest.raises(TaskError,match='REGENERATION_REQUEST'):

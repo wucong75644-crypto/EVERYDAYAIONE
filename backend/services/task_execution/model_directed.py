@@ -191,9 +191,7 @@ def record_calls(state, bootstrap, calls, registry,*,input_sha256=None,media_slo
         siblings = {step for step, prior in prior_slots.items() if slot and prior != slot
                     and prior.split(':', 1)[0] == slot.split(':', 1)[0]}
         same_slot = [v for v in previous_operations if slot and prior_slots.get(v.step_id) == slot
-                     and v.status != 'failed_before_dispatch'
-                     and (v.status in {'reserved', 'accepted', 'uncertain'} or any(
-                         b.step_id == v.step_id and b.input_sha256 == input_sha256 for b in bindings))]
+                     and v.status != 'failed_before_dispatch']
         if any(v.arguments_sha256 != checksum or v.status in {'completed', 'failed_after_dispatch'} for v in same_slot):
             raise TaskError('TASK_DIRECT_RESULT_REUSE_REQUIRED')
         matches = [v for v in previous_operations

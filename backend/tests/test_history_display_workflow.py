@@ -58,9 +58,7 @@ def test_schema_and_examples_follow_selection_and_analysis_stage(monkeypatch):
     assert 'view_image' in offered['parameters']['properties']
     assert read == original
     wire = refs.schema({'type': 'function', 'function': offered})['function']
-    assert '图片参数结构示例' in wire['description']
-    assert '复制所选图片的image_ref' in wire['description']
-    assert not any(handle in wire['description'] for handle in refs.references)
+    assert '当前可用核图参数示例' in wire['description']
     assert '"show_image":' not in wire['description']
     schema = refs.schema(rr.selection_schema(r))['function']
     readonly = [e for e in schema['parameters']['examples'] if e['intent'] == 'explain']

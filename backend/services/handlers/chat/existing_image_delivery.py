@@ -128,28 +128,20 @@ def stage(runtime, request, blocks):
     return 'ready_to_deliver' if references(runtime, request) else 'needs_selection'
 
 
-def recovery_context(runtime, request, blocks, *, chat_contract=None):
+def recovery_context(runtime, request, blocks):
     from services.task_execution.image_history import recovered, selection_metadata, canonical_reference
     from services.task_execution.reference_boundary import for_runtime, NativeContext
     snapshot = resolution.context(runtime) or {}
-    candidates = [{**copy.deepcopy(image), **({'turn_number': row.get('turn_number'), 'origin_kind': 'user_upload'}
-                   if chat_contract else {})} for row in snapshot.get('requests', ()) for image in row.get('images', ())]
+    candidates = [copy.deepcopy(image) for row in snapshot.get('requests', ()) for image in row.get('images', ())]
     candidates += [{**copy.deepcopy(image), 'reference': {'message_id': image['source_message_id'],
                       'content_index': image['content_index']}} for image in snapshot.get('image_results', ())]
     candidates += copy.deepcopy(recovered(runtime))
     examples = []
     for candidate in candidates:
         ref = canonical_reference(runtime, candidate['reference'])
-        keys = ('name', 'turn_number', 'original_turn', 'generated_for_turn', 'source_turn', 'origin_kind',
-                'provenance', 'displayed_in') if chat_contract else ('name', 'turn_number')
-        existing = next((image for image in examples if image['reference'] == ref), None)
-        if existing is not None:
-            if chat_contract:
-                # A later generated/recovered record may carry the source facts
-                # missing from an upload/display alias of the same native image.
-                existing.update({key: candidate[key] for key in keys if candidate.get(key) is not None})
+        if any(image['reference'] == ref for image in examples):
             continue
-        examples.append({'reference': ref, **{key: candidate[key] for key in keys if key in candidate}})
+        examples.append({'reference': ref, **{key: candidate[key] for key in ('name', 'turn_number') if key in candidate}})
     selection_metadata(runtime, examples, model_view=True)
     retry = runtime.checkpoint_base.get('_existing_image_recovery_v1', {})
     attempts = retry.get('attempts', 0) if retry.get('input_revision') == input_revision(runtime, request) else 0
@@ -165,7 +157,7 @@ def recovery_context(runtime, request, blocks, *, chat_contract=None):
     return '[Existing image delivery]\n' + json.dumps(for_runtime(runtime).context(NativeContext(facts)), ensure_ascii=False)
 
 
-def offer(runtime, request, tools, *, chat_contract=None):
+def offer(runtime, request, tools):
     mode = action(runtime, request)
     from services.handlers.chat.content_tools import semantic_intent
     selected = resolution.binding(runtime) or {}
@@ -175,9 +167,6 @@ def offer(runtime, request, tools, *, chat_contract=None):
     if mode not in {'display_existing', 'analyze'} or resolution.context(runtime) is None:
         return tools
     ready = mode == 'display_existing' and bool(references(runtime, request))
-    if chat_contract and mode == 'display_existing' and not ready:
-        allowed = {'read_conversation_text', 'list_conversation_images', 'resolve_request_target', 'respond_without_execution'}
-        tools = [tool for tool in tools if tool.get('function', {}).get('name') in allowed]
     result = []
     for original in tools:
         if original.get('function', {}).get('name') != 'read_conversation_text':
@@ -191,16 +180,6 @@ def offer(runtime, request, tools, *, chat_contract=None):
             tool['function']['description'] += (' 本次仅分析，不提供show_image，使用view_image核图。' if mode == 'analyze' else ' 当前目标尚未绑定，show_image暂不提供。')
             tool['function']['description'] += (' 对需要展示的目标，'
                 '先查询、必要时view_image核图，再单独resolve_request_target。绑定成功后开放展示或后台自动交付。')
-            if chat_contract and mode == 'display_existing':
-                allowed = {'view_image', 'message_id', 'list_images'}
-                params['properties'] = {k: v for k, v in params['properties'].items() if k in allowed}
-                params['oneOf'] = [form for form in params.get('oneOf', [])
-                                  if set(form.get('properties', ())) <= allowed]
-                tool['function']['description'] = ('定位本次要求的已有图。每次只选一种读取方式：'
-                    'view_image读取候选给模型核实；message_id读取来源消息；message_id与list_images=true读取该消息图片目录。'
-                    '核图后单独resolve_request_target选择，后台展示。尚未绑定目标，本次不提供show_image。'
-                    '缺少更早候选用list_conversation_images分页查找，无法核实用respond_without_execution澄清。'
-                    '查询与核图都不代表用户已收到图片，不重新生成。')
         result.append(tool)
     return result
 
@@ -216,7 +195,7 @@ def can_continue(runtime, request, prepared):
             and (state is None or state.budget_rounds_used < state.model_round_limit))
 
 
-def request_continuation(runtime, request, prepared, blocks, *, chat_contract=None):
+def request_continuation(runtime, request, prepared, blocks):
     """Bounded, checkpointed retries when a model returns prose before delivery."""
     if not can_continue(runtime, request, prepared):
         return False
@@ -227,11 +206,8 @@ def request_continuation(runtime, request, prepared, blocks, *, chat_contract=No
     runtime.checkpoint_base[key] = {'input_revision': revision, 'attempts': count + 1}
     draft = getattr(prepared, 'pending_display_narrative', None)
     if draft:
-        prepared.messages.append({'role': 'system' if chat_contract else 'assistant',
-            'content': json.dumps({'unpublished_attempt': draft, 'delivered': False,
-                'instruction': '此为未交付的失败尝试，不能当作已发送事实。执行当前next_step或明确澄清。'}, ensure_ascii=False)
-                if chat_contract else draft})
+        prepared.messages.append({'role': 'assistant', 'content': draft})
     prepared.pending_display_narrative = None
-    prepared.messages.append({'role': 'system', 'content': recovery_context(runtime, request, blocks, chat_contract=chat_contract),
+    prepared.messages.append({'role': 'system', 'content': recovery_context(runtime, request, blocks),
                              '_host_context_kind': 'existing_image_delivery'})
     return True

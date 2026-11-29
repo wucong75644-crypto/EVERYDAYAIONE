@@ -58,38 +58,6 @@ def recovered(runtime):
         return []
 
 
-def register_completed_images(checkpoint, images, children, *, event_id):
-    """Append only results already authenticated by advance_images, atomically
-    with the continuation checkpoint. Keep the frozen snapshot and old handles.
-    """
-    snapshot = checkpoint.get('_request_context_v1') or {}
-    if snapshot.get('image_reference_version') != 1:
-        return
-    identity = hashlib.sha256(json.dumps(snapshot, sort_keys=True, default=str).encode()).hexdigest()
-    journal = copy.deepcopy(checkpoint.get(KEY) or {})
-    if journal.get('scope') != identity:
-        journal = {'scope': identity, 'images': [], 'cursors': {}, 'pages': {}}
-    source = next((row for row in snapshot.get('requests', ())
-                   if row['message_id'] == snapshot.get('input_message_id')), {})
-    for image in images:
-        reference = {'message_id': image['message_id'], 'content_index': image['content_index']}
-        child = next(c for c in children if c['child_task_id'] == image['task_id'])
-        existing = next((i for i in journal['images'] if i['reference'] == reference), None)
-        if existing is not None:
-            if existing.get('source_sha256') != image['sha256']:
-                raise ValueError('CHAT_IMAGE_RESULT_IDENTITY_CHANGED')
-            continue
-        part = child['part']
-        journal['images'].append({'reference': reference,
-            'source_message_id': reference['message_id'], 'content_index': reference['content_index'],
-            'source_sha256': image['sha256'], 'context_revision': child['message_revision'],
-            'provenance': 'generated_result', 'name': part.get('name'),
-            'width': part.get('width'), 'height': part.get('height'),
-            'source_turn': source.get('turn_number'), 'generated_for_message_id': snapshot.get('input_message_id'),
-            'task_id': image['task_id'], 'completion_event_id': str(event_id)})
-    checkpoint[KEY] = journal
-
-
 def canonical_reference(runtime, reference):
     """Only frozen server-verified redisplay aliases can identify the original."""
     snapshot = (getattr(runtime, 'checkpoint_base', {}) or {}).get('_request_context_v1') or {}

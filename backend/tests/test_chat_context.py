@@ -542,8 +542,7 @@ class TestBuildContextMessages:
         assert result[0] == {"role": "user", "content": _ts("第一条消息")}
         assert result[1]["role"] == "assistant"
         # assistant 图片不以 image_url 发送，转为文本占位符
-        assert result[1]["content"] == ""
-        assert "📊 [已生成图表]" in json.dumps(result[1]["_history_facts"], ensure_ascii=False)
+        assert "📊 [已生成图表]" in result[1]["content"]
         assert isinstance(result[1]["content"], str)
 
     @pytest.mark.asyncio
@@ -773,8 +772,7 @@ class TestBuildContextMessages:
         older = result[0]
         assert older["role"] == "assistant"
         assert isinstance(older["content"], str)
-        assert older["content"] == "生成了两张"
-        assert "📊 [已生成图表]" in json.dumps(older["_history_facts"], ensure_ascii=False)
+        assert "📊 [已生成图表]" in older["content"]
         # 新消息（正序第二条）：user 图片保留 image_url 格式
         newer = result[1]
         assert newer["role"] == "user"
@@ -831,7 +829,7 @@ class TestBuildContextMessages:
         # url=None 的图片被跳过，只剩文本 → 纯文本格式
         assert result[0]["role"] == "assistant"
         assert result[0]["content"].startswith(_ts("正在生成"))
-        assert "图片尚无可用结果" in json.dumps(result[0]["_history_facts"], ensure_ascii=False)
+        assert "图片尚无可用结果" in result[0]["content"]
         assert "已生成图表" not in result[0]["content"]
 
 
@@ -859,11 +857,8 @@ class TestToolDigestInjection:
         assistant_msgs = [m for m in result if m["role"] == "assistant"]
         assert len(assistant_msgs) == 1
         content = assistant_msgs[0]["content"]
-        assert "[上轮工具执行记录]" not in content
-        facts = result[1]["_history_facts"]
-        assert facts["tool_digest"] == digest["tools"]
-        assert "erp_agent" not in content
-        assert "erp_agent" in json.dumps(facts)
+        assert "[上轮工具执行记录]" in content
+        assert "erp_agent" in content
         # V3.3: 不再注入 staging 路径
         assert "staging/" not in content
 
@@ -1556,8 +1551,7 @@ class TestBuildContextMessagesStructured:
         assert "读取这个文件" in result[0]["content"]
         assistant_text = result[1]["content"]
         assert "分析完成" in assistant_text
-        assert "file_analyze" not in assistant_text
-        assert "file_analyze" in json.dumps(result[1]["_history_facts"], ensure_ascii=False)
+        assert "file_analyze" in assistant_text
         assert "staging/" not in assistant_text
         assert "错误堆栈" not in assistant_text
         assert not any(message.get("tool_calls") for message in result)

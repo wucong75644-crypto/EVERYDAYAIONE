@@ -17,7 +17,7 @@ const nullEquivalentFields: Record<string, readonly string[]> = {
   image: [
     'original_url', 'thumbnail_url', 'preview_url', 'download_url', 'asset_id',
     'width', 'height', 'alt', 'failed', 'error', 'error_code', 'name',
-    'workspace_path', 'size', 'mime_type', 'task_id', 'source_task_id', 'source_message_id', 'source_content_index', 'image_presentation', 'has_transparency', 'quality_checks',
+    'workspace_path', 'size', 'mime_type', 'task_id', 'source_task_id', 'source_message_id', 'source_content_index', 'has_transparency', 'quality_checks',
   ],
   video: ['duration', 'thumbnail'],
   audio: ['duration', 'transcript'],
@@ -113,9 +113,6 @@ const contentPartSchema = z.preprocess(normalizeNullEquivalentFields, z.discrimi
     source_task_id: optionalString,
     source_message_id: optionalString,
     source_content_index: z.number().int().nonnegative().optional(),
-    // existing_image has a defined renderer; unknown future markers retain the
-    // previous passthrough behavior and never grant a different media action.
-    image_presentation: z.union([z.literal('existing_image'), z.unknown()]).optional(),
     has_transparency: z.boolean().optional(),
     quality_checks: z.object({ file_integrity: z.boolean().optional(),
       alpha_min: z.number().int().min(0).max(255).optional(), alpha_max: z.number().int().min(0).max(255).optional(),
