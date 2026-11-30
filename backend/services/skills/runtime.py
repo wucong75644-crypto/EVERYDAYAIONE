@@ -380,6 +380,25 @@ class SkillRuntime:
         return [c for c in self.directory.values()
                 if c.catalog_metadata.model_selectable and not self._retired(c.skill_key)]
 
+    def activation_candidates(self):
+        """One candidate set for the model catalog, tool schema and new activation."""
+        if not self.allows_dynamic_activation:
+            return []
+        from services.task_execution.methods import completed_phase_bindings
+        completed = ({b.skill_key for b in completed_phase_bindings(self.task_execution_state)}
+                     if self.task_execution_state is not None else set())
+        excluded = set(self.active) | set(self.resident) | completed
+        return [c for c in self.model_candidates() if c.skill_key not in excluded]
+
+    def activation_schema(self):
+        candidates = self.activation_candidates()
+        if not candidates:
+            return None
+        schema = copy.deepcopy(ACTIVATE_SKILL_SCHEMA)
+        schema['function']['parameters']['properties']['skill_id']['enum'] = sorted(c.skill_key for c in candidates)
+        schema['function']['description'] += '仅用于当前候选中尚未加载的方法；active_skills 中的方法已加载，直接使用。'
+        return schema
+
     @measure_skill("initialize")
     async def initialize(self, checkpoint: dict | None = None, selection: SkillSelection | None = None,
                          *, load_session_bindings: bool = True, discover_catalog: bool = True):
@@ -458,7 +477,7 @@ class SkillRuntime:
 
     def messages(self) -> list[dict[str, str]]:
         messages = []
-        advertised = self.model_candidates() if self.allows_dynamic_activation else []
+        advertised = self.activation_candidates()
         if advertised:
             messages.append({"role": "system", "content": self._directory_text(advertised)})
         for active in self.active.values():
@@ -483,9 +502,7 @@ class SkillRuntime:
         has_retired = any(self._retired(key) for key in self.directory)
         if self.checkpoint_version == 2 or has_retired:
             current = self.messages()
-            prefixes = ('[Turn Skill instructions:', '[Current Skill composition]')
-            if has_retired:
-                prefixes += ('[Turn Skill catalog]',)
+            prefixes = ('[Turn Skill instructions:', '[Current Skill composition]', '[Turn Skill catalog]')
             messages[:] = [m for m in messages if not (
                 m.get('role') == 'system' and isinstance(m.get('content'), str)
                 and m['content'].startswith(prefixes) and m not in current)]
@@ -521,6 +538,20 @@ class SkillRuntime:
         ))
 
     def model_messages(self, messages, tools, *, prompt_items_delivery=False):
+        # Project only the final tool schema's candidates; never retain a stale catalog.
+        schema = next((t['function'] for t in tools if t['function']['name'] == ACTIVATE_SKILL), None)
+        allowed = (set(schema['parameters']['properties']['skill_id'].get('enum',
+                       [c.skill_key for c in self.activation_candidates()])) if schema else set())
+        advertised = [c for c in self.activation_candidates() if c.skill_key in allowed]
+        had_catalog = any(m.get('role') == 'system' and isinstance(m.get('content'), str)
+                          and m['content'].startswith('[Turn Skill catalog]') for m in messages)
+        if had_catalog:
+            messages = [m for m in messages if not (m.get('role') == 'system'
+                        and isinstance(m.get('content'), str) and m['content'].startswith('[Turn Skill catalog]'))]
+        if advertised and (self.context_version != 1 or prompt_items_delivery or had_catalog):
+            messages = list(messages)
+            boundary = next((i for i, m in enumerate(messages) if m.get('role') != 'system'), len(messages))
+            messages.insert(boundary, {'role': 'system', 'content': self._directory_text(advertised)})
         from services.agent.observability.chat_lifecycle import chat_phase
         visible = [a for a in self.active.values() if not self._retired(a.skill_key)]
         chat_phase('skill.context', turn_id=self.turn_id, metrics={
@@ -532,10 +563,8 @@ class SkillRuntime:
             suggestions = [{"skill_id": c.skill_id, "revision": c.revision,
                             "reasons": [r.model_dump(mode="json") for r in c.reasons]}
                            for c in self.recommendation_batch.candidates
-                           if c.skill_id not in self.active and c.skill_id in self.directory
-                           and not self._retired(c.skill_id)
-                           and self.directory[c.skill_id].revision == c.revision
-                           and self.directory[c.skill_id].catalog_metadata.model_selectable]
+                           if c.skill_id in {candidate.skill_key for candidate in advertised}
+                           and self.directory[c.skill_id].revision == c.revision]
             if suggestions:
                 messages = list(messages)
                 boundary = next((i for i, m in enumerate(messages) if m.get("role") != "system"), len(messages))
@@ -548,7 +577,6 @@ class SkillRuntime:
         visible_active = [a for a in self.active.values() if not self._retired(a.skill_key)]
         if not visible_active and not self.resident:
             names = [tool['function']['name'] for tool in tools]
-            advertised = self.model_candidates()
             if not self.allows_dynamic_activation or ACTIVATE_SKILL not in names or not advertised:
                 return messages
             catalog = self._directory_text(advertised)
@@ -671,17 +699,25 @@ class SkillRuntime:
             candidate = self.directory.get(request["skill_id"])
             if self._retired(request["skill_id"]):
                 raise SkillError("SKILL_NOT_AVAILABLE")
-            if candidate is None or (
-                not candidate.catalog_metadata.model_selectable
-                and not (manual and candidate.skill_key == self.manual_skill_id)
-                and not (session and candidate.skill_key in self.session_skill_ids)
-                and not (scheduled and self.scheduled_snapshot is not None)
-            ):
+            if candidate is None:
                 raise SkillError("SKILL_NOT_AVAILABLE")
-            previous = self.active.get(candidate.skill_key) or self.resident.get(candidate.skill_key)
+            from services.task_execution.methods import completed_phase_bindings
+            completed = ({b.skill_key for b in completed_phase_bindings(self.task_execution_state)}
+                         if self.task_execution_state is not None else set())
+            if candidate.skill_key in self.resident or candidate.skill_key in completed:
+                raise SkillError('TASK_METHOD_PHASE_COMPLETED')
+            previous = self.active.get(candidate.skill_key)
             if previous:
+                await self.source.verify_active(candidate, previous)
+                self._check_cancelled()
                 return control_result("SKILL_ALREADY_ACTIVE", ok=True, skill_id=candidate.skill_key,
                                       revision=previous.revision)
+            trusted_selection = (
+                manual and candidate.skill_key == self.manual_skill_id
+                or session and candidate.skill_key in self.session_skill_ids
+                or scheduled and self.scheduled_snapshot is not None)
+            if not trusted_selection and candidate.skill_key not in {c.skill_key for c in self.activation_candidates()}:
+                raise SkillError("SKILL_NOT_AVAILABLE")
             if len(self.active) >= MAX_ACTIVE_SKILLS:
                 raise SkillError("SKILL_TURN_BUDGET_EXCEEDED")
             if self.checkpoint_version == 2 and candidate.catalog_metadata.coordination is not None:

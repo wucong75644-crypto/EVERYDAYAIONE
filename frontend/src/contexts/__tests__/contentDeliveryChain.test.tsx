@@ -227,3 +227,53 @@ it('replays native ready plan text once and preserves its saved number reference
     expect(screen.queryByRole('button', { name: /确认.*生成/ })).not.toBeInTheDocument();
   } finally { getPlan.mockRestore(); }
 });
+
+it('upserts streamed prompt previews and promotes the same block after save, including replay and reload', async () => {
+  const wire = (await import('../../../../backend/tests/fixtures/prompt_streaming_wire.json')).default;
+  type Store = StreamingSlice & StreamingSliceDeps;
+  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  store.getState().startStreaming('conv', 'assistant');
+  const projection = createMessageStreamProjection({ getStore: () => store.getState(),
+    taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn() } as unknown as HandlerDeps);
+  const events = wire.blocks.map((block, index) => ({ event_type: 'content_block_add',
+    payload: { block }, delivery_seq: index + 1 }));
+  for (const event of events.slice(0, -1)) {
+    projection.projectReplayEvent('conv', 'assistant', 'task', 'stream', 1, event);
+    const content = store.getState().optimisticMessages.get('conv')![0].content;
+    expect(content).toHaveLength(1);
+    expect(content[0]).toMatchObject({ content_incomplete: true, content_delivery_id: event.payload.block.content_delivery_id });
+    expect(content[0]).not.toHaveProperty('content_artifact_id');
+  }
+  const pending = store.getState().optimisticMessages.get('conv')![0];
+  const pendingView = render(<MessageContentBlocks message={pending} imageAssets={[]} fileBlocks={[]}
+    isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />);
+  expect(screen.getByText('已显示的内容尚未完整保存，暂不可用于生图。')).toBeInTheDocument();
+  pendingView.unmount();
+  for (const event of [...events, ...events]) projection.projectReplayEvent('conv', 'assistant', 'task', 'stream', 1, event);
+  const message = store.getState().optimisticMessages.get('conv')![0];
+  expect(message.content).toHaveLength(1);
+  expect(message.content[0]).toMatchObject({ text: wire.text, content_artifact_id: 'saved-plans-v1', content_incomplete: false });
+  const restored = normalizeMessage({ ...message, status: 'completed', content: JSON.stringify(message.content) });
+  expect(restored.content[0]).toMatchObject(message.content[0]);
+  render(<MessageContentBlocks message={restored} imageAssets={[]} fileBlocks={[]}
+    isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />);
+  expect(screen.getAllByRole('heading', { name: '1. 方案一' })).toHaveLength(1);
+  expect(screen.queryByText('已显示的内容尚未完整保存，暂不可用于生图。')).not.toBeInTheDocument();
+});
+
+it('keeps ordinary text separate from a preview and removes a repaired intro exactly once', () => {
+  type Store = StreamingSlice & StreamingSliceDeps;
+  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  store.getState().startStreaming('conv', 'assistant');
+  const draft = { type: 'text' as const, text: '原始预览', content_delivery_id: 'delivery', content_incomplete: true };
+  store.getState().appendContentBlock('conv', draft);
+  store.getState().appendStreamingContent('conv', '前言');
+  const pending = store.getState().optimisticMessages.get('conv')![0];
+  expect(pending.content).toHaveLength(2);
+  expect(pending.content[0]).toMatchObject(draft);
+  const final = { ...draft, text: '前言\n\n完整正文', content_artifact_id: 'saved',
+    content_incomplete: false, content_replaces_text: '前言' };
+  store.getState().appendContentBlock('conv', final);
+  store.getState().appendContentBlock('conv', final);
+  expect(store.getState().optimisticMessages.get('conv')![0].content).toEqual([final]);
+});

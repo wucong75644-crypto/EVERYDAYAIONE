@@ -75,7 +75,7 @@ export default function MessageContentBlocks({
   ));
   const displayText = (rawText: string, index: number) => {
     const part = message.content[index];
-    if (part?.type === 'text' && part.content_artifact_id) return rawText;
+    if (part?.type === 'text' && (part.content_artifact_id || part.content_delivery_id)) return rawText;
     const text = hasImageTool ? imagePlanText(rawText) : rawText;
     // Retain the existing filter for legacy text following scheduled-task forms.
     return index > firstScheduledTaskFormIndex
@@ -376,6 +376,12 @@ export default function MessageContentBlocks({
           />
         );
       })()}
+      {!isStreaming && !isRegenerating && message.content.some(part => part.type === 'text'
+        && part.content_delivery_id && part.content_incomplete && !part.content_artifact_id) && (
+        <p role="status" className="text-sm text-text-secondary">
+          已显示的内容尚未完整保存，暂不可用于生图。
+        </p>
+      )}
       {saveStatusUnconfirmed && (
         <p role="status" className="text-sm text-text-secondary">
           内容保存曾出现异常，保存状态尚未确认，请确认后再用于后续生成。

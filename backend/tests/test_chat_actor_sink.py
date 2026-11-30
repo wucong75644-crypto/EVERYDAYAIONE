@@ -233,3 +233,32 @@ async def test_sink_stops_when_delivery_persistence_retries_are_exhausted():
 
     assert len(delivery_store.event_ids) == 3
     assert websocket.messages == []
+
+@pytest.mark.asyncio
+async def test_prompt_stream_updates_one_block_and_snapshot_through_final_promotion():
+    import json
+    from pathlib import Path
+    from services.handlers.chat.outcome_builder import build_content_parts
+    wire=json.loads((Path(__file__).parent/'fixtures/prompt_streaming_wire.json').read_text())
+    db,ws,store=_DB([]),_WebSocket(),_DeliveryStore()
+    sink=ActorWebSink(db,_delivery(),asyncio.Event(),ws,store)
+    await sink.start()
+    for block in wire['blocks']:
+        await sink.on_block(block)
+    assert sink._text==wire['text'] and sink._blocks==[wire['blocks'][-1]]
+    assert store.snapshots[-1]==(wire['text'],[wire['blocks'][-1]])
+    delivered=[payload['block'] for kind,payload in store.events if kind=='content_block_add']
+    assert delivered==wire['blocks']
+    assert all(b['content_incomplete'] and not b.get('content_artifact_id') for b in delivered[:-1])
+    assert build_content_parts(sink._blocks,fallback_text=sink._text)[0].content_delivery_id==wire['blocks'][-1]['content_delivery_id']
+
+@pytest.mark.asyncio
+async def test_restored_preview_rebuilds_its_text_offset_before_final_promotion():
+    sink=ActorWebSink(_DB([]),_delivery(),asyncio.Event(),_WebSocket(),_DeliveryStore())
+    draft={'type':'text','text':'原稿','content_delivery_id':'delivery','content_incomplete':True}
+    await sink.on_block(draft)
+    sink.seed_progress('前言原稿',[{'type':'text','text':'前言'},draft])
+    final={**draft,'text':'完整正文','content_artifact_id':'saved','content_incomplete':False}
+    await sink.on_block(final)
+    assert sink._text=='前言完整正文'
+    assert sink._blocks==[{'type':'text','text':'前言'},final]

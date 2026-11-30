@@ -140,7 +140,7 @@ export const createStreamingSlice: StateCreator<
       // 如果最后一个 block 不是 text（如 tool_result），创建新 text block
       const lastIndex = content.length - 1;
       const lastPart = content[lastIndex];
-      if (lastPart?.type === 'text' && !lastPart.content_artifact_id) {
+      if (lastPart?.type === 'text' && !lastPart.content_artifact_id && !lastPart.content_delivery_id) {
         content[lastIndex] = { type: 'text', text: lastPart.text + chunk };
       } else {
         // 没有 text block 或最后一个不是 text → 创建新 text block
@@ -169,7 +169,20 @@ export const createStreamingSlice: StateCreator<
 
       const target = list[targetIndex];
       const content = inheritStreamingTextDisplaySnapshot([...target.content], target.content);
-      if (block.type === 'tool_step' && block.tool_call_id) {
+      if (block.type === 'text' && block.content_delivery_id) {
+        if (block.content_replaces_text && block.text.startsWith(block.content_replaces_text + '\n\n')) {
+          const introIndex = content.map(part => part.type === 'text'
+            && !part.content_delivery_id && !part.content_artifact_id && part.text === block.content_replaces_text).lastIndexOf(true);
+          if (introIndex >= 0) content.splice(introIndex, 1);
+        }
+        const existingIndex = content.findIndex(part => part.type === 'text'
+          && part.content_delivery_id === block.content_delivery_id);
+        const placeholderIndex = content.findIndex(part => part.type === 'text'
+          && !part.text && !part.content_artifact_id && !part.content_delivery_id);
+        if (existingIndex >= 0) content[existingIndex] = block;
+        else if (placeholderIndex >= 0) content[placeholderIndex] = block;
+        else content.push(block);
+      } else if (block.type === 'tool_step' && block.tool_call_id) {
         const existingIndex = content.findIndex((part) => (
           part.type === 'tool_step' && part.tool_call_id === block.tool_call_id
         ));

@@ -35,6 +35,7 @@ class Source:
             c for c in self.candidates if c.skill_key == selection.skill_id])
         self.session_bindings = AsyncMock(return_value=[])
         self.load = AsyncMock(side_effect=self._load)
+        self.verify_active = AsyncMock()
 
     async def _load(self, c, *, restoring=False):
         return ValidatedSkill("never-advertise/private/SKILL.md", c.skill_key, c.revision,
@@ -117,7 +118,7 @@ async def test_duplicate_activation_and_retry_after_replay_do_not_reinject_or_wi
     for _ in range(3):
         assert (await runtime.activate(activate()))["code"] == "SKILL_ALREADY_ACTIVE"
         runtime.ensure_messages(messages)
-    assert len(messages) == 2 and source.load.await_count == 1
+    assert len(messages) == 1 and source.load.await_count == 1
     assert (await runtime.activate(activate(topic="different")))["ok"] is False
     checkpoint = runtime.checkpoint()
     saved = checkpoint["active"][0]
@@ -129,7 +130,7 @@ async def test_duplicate_activation_and_retry_after_replay_do_not_reinject_or_wi
     assert source.load.await_count == 2  # Revalidation is mandatory; rendering is not repeated.
     assert (await restored.activate(activate()))["code"] == "SKILL_ALREADY_ACTIVE"
     restored.ensure_messages(messages)
-    assert source.load.await_count == 2 and len(messages) == 2
+    assert source.load.await_count == 2 and len(messages) == 1
     assert restored.checkpoint() == checkpoint
 
 

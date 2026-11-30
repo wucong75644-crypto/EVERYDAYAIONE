@@ -1,0 +1,24 @@
+{
+  "blocks": [
+    {
+      "type": "text",
+      "text": "# 产品方案\n\n## 1. 方案一\n\n森林",
+      "content_delivery_id": "prompt-items:wire-turn",
+      "content_incomplete": true
+    },
+    {
+      "type": "text",
+      "text": "前言\n\n## 1. 方案一\n\n森林主题，保留扣带。\n禁止水印。\n\n## 2. 方案二\n\n海洋主题",
+      "content_delivery_id": "prompt-items:wire-turn",
+      "content_incomplete": true
+    },
+    {
+      "type": "text",
+      "text": "前言\n\n## 1. 方案一\n\n森林主题，保留扣带。\n禁止水印。\n\n## 2. 方案二\n\n海洋主题，保留产品尺寸与构图。",
+      "content_delivery_id": "prompt-items:wire-turn",
+      "content_incomplete": false,
+      "content_artifact_id": "saved-plans-v1"
+    }
+  ],
+  "text": "前言\n\n## 1. 方案一\n\n森林主题，保留扣带。\n禁止水印。\n\n## 2. 方案二\n\n海洋主题，保留产品尺寸与构图。"
+}

@@ -35,7 +35,7 @@ from services.conversation_commands import (
 )
 from services.conversation_turn_runtime import ConversationTurnRuntime
 from services.conversation_state import ConversationState, ConversationStopRequested
-from services.skills.runtime import (ACTIVATE_SKILL, ACTIVATE_SKILL_SCHEMA, DEACTIVATE_SKILL,
+from services.skills.runtime import (ACTIVATE_SKILL, DEACTIVATE_SKILL,
     DEACTIVATE_SKILL_SCHEMA, SKILL_CONTROL_TOOLS, control_result, READ_SKILL_ASSET, READ_SKILL_ASSET_SCHEMA)
 from services.skills.selection import SkillSelection
 from services.skills.feedback import skill_step
@@ -964,11 +964,12 @@ async def _run_loop(
             execution_context=prepared.execution_context,
         )
         if (runtime and runtime.skill_runtime is not None and runtime.skill_runtime.allows_dynamic_activation
-                and runtime.skill_runtime.model_candidates()):
-            tools.append(ACTIVATE_SKILL_SCHEMA)
-            if any(key != runtime.skill_runtime.manual_skill_id and key not in runtime.skill_runtime.session_skill_ids
-                   for key in runtime.skill_runtime.active):
-                tools.append(DEACTIVATE_SKILL_SCHEMA)
+                and (activation_schema := runtime.skill_runtime.activation_schema())):
+            tools.append(activation_schema)
+        if (runtime and runtime.skill_runtime is not None and runtime.skill_runtime.allows_dynamic_activation
+                and any(key != runtime.skill_runtime.manual_skill_id and key not in runtime.skill_runtime.session_skill_ids
+                        for key in runtime.skill_runtime.active)):
+            tools.append(DEACTIVATE_SKILL_SCHEMA)
         if runtime and runtime.skill_runtime is not None:
             if runtime.skill_runtime.has_deferred_assets:
                 tools.append(READ_SKILL_ASSET_SCHEMA)
@@ -1016,7 +1017,10 @@ async def _run_loop(
         from services.task_execution.requirement_changes import blocked as revision_blocked,SCHEMA as REVISION_SCHEMA,phase_repair
         if runtime and runtime.task_execution_state is not None and revision_blocked(runtime):
             tools=[REVISION_SCHEMA]
-            if phase_repair(runtime):tools.extend([ACTIVATE_SKILL_SCHEMA,DEACTIVATE_SKILL_SCHEMA])
+            if phase_repair(runtime) and runtime.skill_runtime is not None:
+                if schema := runtime.skill_runtime.activation_schema():
+                    tools.append(schema)
+                tools.append(DEACTIVATE_SKILL_SCHEMA)
         prepared.content_controls_available = (content_tools.enabled(runtime, prepared.execution_context)
             and not fast_knowledge and not coverage_blocked(runtime)
             and not (runtime.task_execution_state is not None and revision_blocked(runtime)))
@@ -1716,6 +1720,9 @@ async def _read_turn_impl(
     stream = model_gateway.stream_chat(
         **stream_kwargs,
     )
+    from .content_stream import PromptPreview
+    prompt_preview = (PromptPreview(runtime) if runtime is not None and not task_review
+                      and getattr(prepared, 'prompt_items_delivery', False) else None)
     stream_iterator = stream.__aiter__()
     while True:
         next_chunk = asyncio.create_task(stream_iterator.__anext__())
@@ -1833,6 +1840,8 @@ async def _read_turn_impl(
                     await sink.on_text(visible)
         if chunk.tool_calls:
             accumulate_tool_call_delta(calls, chunk.tool_calls)
+            if prompt_preview is not None and not turn_text.strip():
+                await prompt_preview.update(calls, blocks, sink)
             if runtime is not None and not task_review:
                 for index, call in calls.items():
                     if (index in previewed_indices or not call.get("name")
@@ -1862,6 +1871,8 @@ async def _read_turn_impl(
                         blocks.append(preview_block)
                         await sink.on_block(preview_block)
         _accumulate_usage(totals, chunk)
+    if prompt_preview is not None and not turn_text.strip():
+        await prompt_preview.update(calls, blocks, sink, force=True)
     from services.adapters.dashscope.responses import CACHE_MODELS
     prepared.last_reasoning_content = turn_thinking if getattr(model_gateway, "model_id", "") in CACHE_MODELS else ""
     content_output = (not task_review and getattr(prepared, 'content_output_available', False)
@@ -2813,6 +2824,11 @@ async def _execute_tools_impl(
                 if not content_output_registration:
                     prepared.messages.append({'role':'tool','tool_call_id':call['id'],'content':json.dumps(result,ensure_ascii=False)})
                 blocks[:] = [b for b in blocks if b.get('tool_call_id') != call['id']]
+            if (saved_block is not None and getattr(prepared, 'prompt_items_delivery', False)
+                    and len(calls) == 1):
+                from .content_stream import delivery_id
+                saved_block.update(content_delivery_id=delivery_id(runtime), content_incomplete=False)
+                blocks[:] = [b for b in blocks if b.get('content_delivery_id') != saved_block['content_delivery_id']]
             if saved_block is not None:
                 prefix = save_value.document.display_prefix if save_value.document is not None else None
                 text_index = next((i for i in range(len(blocks) - 1, -1, -1)
@@ -3695,13 +3711,14 @@ async def _execute_skill_batch_impl(
                         from services.skills.coordination import ActionContext
                         activation_options['action'] = ActionContext(action='plan', source='workflow')
                     result = await skills.activate(call.get("arguments", ""), **activation_options)
-                    if result.get('ok') and runtime.task_execution_state is not None:
+                    if (result.get('ok') and result.get('code') != 'SKILL_ALREADY_ACTIVE'
+                            and runtime.task_execution_state is not None):
                         from services.task_execution.methods import append_active_methods
                         runtime.task_execution_state = append_active_methods(runtime.task_execution_state, skills,
                             activated_skill_id=result['skill_id'])
                         result = {**result, 'task_revision': runtime.task_execution_state.revision}
         if call["name"] == ACTIVATE_SKILL and result.get('code') not in {
-            'SKILL_CANDIDATE_ALREADY_REJECTED',
+            'SKILL_CANDIDATE_ALREADY_REJECTED', 'SKILL_ALREADY_ACTIVE',
         }:
             block = skill_step(result, skills, step_id=call["id"])
             if (not result['ok'] and isinstance(key, str) and skills is not None

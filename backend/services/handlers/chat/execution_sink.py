@@ -62,6 +62,7 @@ class CollectingExecutionSink:
         self.text = ""
         self.thinking = ""
         self.blocks: list[dict[str, Any]] = []
+        self._content_offsets: dict[str, int] = {}
 
     async def start(self) -> None:
         return None
@@ -73,6 +74,11 @@ class CollectingExecutionSink:
         self.thinking += text
 
     async def on_block(self, block: dict[str, Any]) -> None:
+        from .content_stream import upsert
+        updated = upsert(self.blocks, block, self.text, self._content_offsets)
+        if updated is not None:
+            self.text = updated
+            return
         self.blocks.append(block)
 
     async def on_block_update(self, block: dict[str, Any]) -> None:
@@ -125,6 +131,7 @@ class WebSocketExecutionSink:
         self.text = ""
         self.thinking = ""
         self.blocks: list[dict[str, Any]] = []
+        self._content_offsets: dict[str, int] = {}
         self._chunk_count = 0
 
     async def start(self) -> None:
@@ -166,6 +173,13 @@ class WebSocketExecutionSink:
         )
 
     async def on_block(self, block: dict[str, Any]) -> None:
+        from .content_stream import upsert
+        updated = upsert(self.blocks, block, self.text, self._content_offsets)
+        if updated is not None:
+            self.text = updated
+            await self._send_block(block)
+            await self._save_blocks(self._task_id, self.blocks)
+            return
         self.blocks.append(dict(block))
         await self._send_block(block)
         await self._save_blocks(self._task_id, self.blocks)

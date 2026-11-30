@@ -62,6 +62,7 @@ class ActorWebSink:
         self._text = ""
         self._thinking = ""
         self._blocks: list[dict[str, Any]] = []
+        self._content_offsets: dict[str, int] = {}
         self._chunks_since_persist = 0
         self._diagnostics = ChatStreamDiagnostics()
         self._body_events = 0
@@ -143,17 +144,22 @@ class ActorWebSink:
         replacement = block.get('content_replaces_text')
         text_index = next((i for i in range(len(self._blocks) - 1, -1, -1)
                            if self._blocks[i].get('type') == 'text'), None)
-        if (block.get('content_artifact_id') and replacement and text_index is not None
+        if (not block.get('content_delivery_id') and block.get('content_artifact_id') and replacement and text_index is not None
                 and not self._blocks[text_index].get('content_artifact_id')
                 and self._blocks[text_index].get('text') == replacement
                 and block['text'].startswith(replacement + '\n\n')):
             self._blocks.pop(text_index)
-        if block.get('content_artifact_id'):
+        if block.get('content_artifact_id') and not block.get('content_delivery_id'):
             if replacement and self._text.endswith(replacement):
                 self._text = self._text[:-len(replacement)] + block['text']
             elif not self._text.endswith(block['text']):
                 self._text += block['text']
-        self._blocks.append(block)
+        from .content_stream import upsert
+        updated = upsert(self._blocks, block, self._text, self._content_offsets)
+        if updated is not None:
+            self._text = updated
+        else:
+            self._blocks.append(block)
         delivery_seq = await self._append_event(
             "content_block_add", {"block": block},
         )
@@ -249,6 +255,7 @@ class ActorWebSink:
     ) -> None:
         """RESUME 时把 checkpoint 前已确认的 delivery 进度带入新 attempt。"""
         self._text = accumulated_content or ""
+        self._content_offsets.clear()
         self._blocks = [
             dict(block) for block in (accumulated_blocks or [])
             if isinstance(block, dict)

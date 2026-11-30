@@ -89,7 +89,7 @@ async def test_model_hints_load_nothing_leave_permissions_and_checkpoint_unchang
     batch = RecommendationBatch(status="ready", candidates=tuple(recommend(facts(), source.candidates, audience="model")))
     runtime.recommendation_batch = batch
     original_messages = runtime.messages()
-    messages = runtime.model_messages(original_messages, [])
+    messages = runtime.model_messages(original_messages, [runtime.activation_schema()])
     assert any("Skill suggestions" in m["content"] for m in messages)
     assert "SECRET SKILL BODY" not in str(messages)
     assert messages != original_messages
@@ -200,7 +200,7 @@ async def test_create_runtime_advertises_recommendations_once_and_replay_never_r
     actor = SimpleNamespace(turn_id=str(uuid4()), cancellation_event=asyncio.Event())
     runtime = await create_skill_runtime(handler=SimpleNamespace(), context=source_context(), runtime=actor)
     assert runtime.recommendation_batch.status == "ready"
-    assert "Skill suggestions" in str(runtime.model_messages(runtime.messages(), []))
+    assert "Skill suggestions" in str(runtime.model_messages(runtime.messages(), [runtime.activation_schema()]))
     source.load.assert_not_awaited()
     repo.record.assert_called_once()
     checkpoint = runtime.checkpoint()
