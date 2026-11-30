@@ -17,6 +17,7 @@ from services.task_execution import content_objects as co
 from services.task_execution.content_groups import index_document
 from services.task_execution.contracts import TaskState
 from tests.test_content_objects import case, ref, run_content_loop
+from tests.legacy_content_fixtures import stage_legacy_response
 
 FIXTURE = json.loads(Path(__file__).with_name('fixtures').joinpath('chat_skill_failures_20261122.json').read_text())
 
@@ -41,7 +42,9 @@ async def test_actual_plain_reply_is_saved_displayed_and_referenced_after_checkp
         for pos in range(0, len(original), 137):
             yield StreamChunk(content=original[pos:pos + 137])
         yield StreamChunk(finish_reason='stop')
-    _, blocks, totals = await run_content_loop(r, p, h, q, model)
+    replay_blocks = [{'type': 'thinking', 'text': '构思新的卡册方案。'}] if thinking else []
+    await stage_legacy_response(r,p,q,original,blocks=replay_blocks)
+    _, blocks, totals = await run_content_loop(r, p, h, q, model, blocks=replay_blocks)
     texts = [part for part in build_content_parts(blocks, fallback_text=totals.text) if part.type == 'text']
     assert len(texts) == 1 and texts[0].text == original
     assert len(saved) > 0 and '_task_execution' in saved[-1]
@@ -165,6 +168,7 @@ async def test_plain_reply_resumes_exact_original_after_registration_checkpoint_
     async def original(**kwargs):
         yield StreamChunk(content=FIXTURE['plan']['response'])
         yield StreamChunk(finish_reason='stop')
+    await stage_legacy_response(r,p,q,FIXTURE['plan']['response'])
     with pytest.raises(RuntimeError, match='simulated lost checkpoint'):
         await run_content_loop(r, p, h, q, original)
     assert not co.catalog(r.task_execution_state)
@@ -275,6 +279,7 @@ async def test_actual_plain_actor_delivery_matches_browser_fixture():
     async def model(**kwargs):
         yield StreamChunk(content=FIXTURE['plan']['response'])
         yield StreamChunk(finish_reason='stop')
+    await stage_legacy_response(r,p,q,FIXTURE['plan']['response'])
     _, blocks, _ = await run_content_loop(r, p, h, q, model, sink=sink)
     observed = []
     for kind, payload in events.events:

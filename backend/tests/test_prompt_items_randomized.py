@@ -51,10 +51,10 @@ async def test_random_plan_bodies_references_specs_and_stream_boundaries(seed, m
                 materials.append({'reference': locator, 'role': role, 'usage': usage})
                 if usage == 'input': inputs.append({**locator, 'role': role})
         item = {'title': rng.choice(['方案', '设计 A', '任意标题', '方案二']) + f' {index}',
-                'body': body, 'materials': materials, 'options': options}
-        if rng.choice([True, False]): item['display_prefix'] = '方案说明，仅供展示，不传入生图工具。'
+                'blocks': [{'title': '完整要求', 'text': body}], 'materials': materials, 'options': options}
+        if rng.choice([True, False]): item['blocks'].append({'title': '补充要求', 'text': '保留留白与完整产品边缘。'})
         items.append(item)
-        expected.append({'prompt': body, **options, 'references': inputs,
+        expected.append({'prompt': '\n\n'.join('## '+b['title']+'\n\n'+b['text'] for b in item['blocks']), **options, 'references': inputs,
                          'mode': 'image_to_image' if inputs else 'text_to_image'})
     q = semantic_request(q, 'write', reference_usage='input' if image_count else None, size_rules=rules)
     authored = {'title': f'随机产品方案 {seed}', 'items': items}
@@ -81,7 +81,7 @@ async def test_random_plan_bodies_references_specs_and_stream_boundaries(seed, m
     for index, wanted in enumerate(expected, 1):
         native, _ = co.compile_input(frozen, 'generate_image', {}, ref(row, index))
         assert {key: native[key] for key in wanted} == wanted, (seed, index)
-        assert co.load(frozen, ref(row, index))[2].body == wanted['prompt']
+        assert [b.text for b in co.load(frozen, ref(row, index))[2].blocks] == [b['text'] for b in items[index-1]['blocks']]
         assert '方案说明，仅供展示' not in native['prompt']
         # An injected replacement prompt cannot override the saved body.
         with pytest.raises(TaskError, match='CONTENT_ARGUMENT_CONFLICT'):

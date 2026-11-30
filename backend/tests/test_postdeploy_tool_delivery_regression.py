@@ -156,7 +156,7 @@ async def test_model_loop_can_finish_all_three_text_saves_without_image_authoriz
         assert index <= 3
         yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id=f'save-{index}', name=co.SAVE,
             arguments_delta=json.dumps({'document': {'title': f'方案{index}',
-                'items': [{'title': f'方案{index}', 'body': f'第{index}套完整正文'}]},
+                'items': [{'title': f'方案{index}', 'blocks': [{'title': '完整内容', 'text': f'第{index}套完整正文'}]}]},
                 'delivery_complete': index == 3}, ensure_ascii=False))])
     _, blocks, _ = await run_content_loop(r, p, h, q, stream)
     assert rounds == [1, 2, 3]
@@ -227,7 +227,7 @@ async def test_explicitly_unfinished_text_is_partial_when_the_model_stops():
         if len(rounds) == 1:
             yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id='save-first', name=co.SAVE,
                 arguments_delta=json.dumps({'document': {'title': '第一套',
-                    'items': [{'title': '第一套', 'body': '第一套完整稿'}]}, 'delivery_complete': False}))])
+                    'items': [{'title': '第一套', 'blocks': [{'title': '完整内容', 'text': '第一套完整稿'}]}]}, 'delivery_complete': False}))])
         else:
             yield StreamChunk(content='先给你第一套，还有两套尚未写完。')
     _, blocks, _ = await run_content_loop(r, p, h, q, stream)

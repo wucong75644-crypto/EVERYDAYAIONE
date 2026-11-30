@@ -178,7 +178,7 @@ def test_fresh_edit_inherits_native_canvas_instead_of_model_invented_pixels(user
 @pytest.mark.asyncio
 @pytest.mark.parametrize('fenced',[False,True,'mixed'])
 @pytest.mark.parametrize('explicit_size',[False,True])
-async def test_optional_size_advice_does_not_reject_visible_prose_registration_or_next_turn_source(fenced,explicit_size):
+async def test_legacy_size_advice_survives_recovery_and_next_turn_source(fenced,explicit_size):
     from dataclasses import replace
     from services.adapters.types import StreamChunk
     from services.task_execution import content_objects as co
@@ -212,11 +212,13 @@ async def test_optional_size_advice_does_not_reject_visible_prose_registration_o
         rounds.append(kwargs)
         yield StreamChunk(content=text)
         yield StreamChunk(finish_reason='stop')
+    from tests.legacy_content_fixtures import stage_legacy_response
+    await stage_legacy_response(r,p,q,text)
     _,blocks,totals=await run_content_loop(r,p,h,q,stream)
     part,=build_content_parts(blocks,fallback_text=totals.text)
     assert part.text==text and not part.content_incomplete
     row,=co.catalog(r.task_execution_state)
-    assert len(row['items'])==2 and len(rounds)==1
+    assert len(row['items'])==2 and len(rounds)==0
     args,_=co.compile_input(r.task_execution_state,'generate_image',{},ref(row,2))
     assert args['prompt']==text.split('### 方案二：桌面场景\n' if fenced else '**选项二：桌面场景**\n')[1]
     if explicit_size:

@@ -1344,7 +1344,7 @@ async def _run_loop(
                 except ValueError:
                     rejection = 'invalid_structure'
             if document is not None:
-                if not calls:
+                if not calls and proposal is None:
                     # Register exactly this completed visible reply after a crash;
                     # never ask the model to author a replacement on recovery.
                     from services.task_execution.content_delivery import stage_response

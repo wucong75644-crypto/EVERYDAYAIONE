@@ -202,5 +202,5 @@ async def test_released_v4_uses_real_body_and_hands_saved_items_to_existing_imag
     assert len(samples)==1 and artifact.image_method.body_sha256==publication.body_sha256
     assert release.KEY in r.skill_runtime.resident
     for index,text in enumerate(texts,1):
-        assert co.compile_input(r.task_execution_state,'generate_image',{},ref(row,index))[0]['prompt']==text
+        assert co.compile_input(r.task_execution_state,'generate_image',{},ref(row,index))[0]['prompt']=='## 完整内容\n\n'+text
     h._execute_tool_calls.assert_not_awaited()

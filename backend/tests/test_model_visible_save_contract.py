@@ -33,7 +33,7 @@ async def test_actual_model_stage_and_tool_use_the_same_public_fields():
         and m['content'].startswith('[Current saved draft action]'))
     stage = json.JSONDecoder().raw_decode(message.split('\n', 1)[1])[0]
     tool_stage = workflow(offers['read_conversation_text'])
-    assert stage['items'][0]['required_update_fields'] == tool_stage['items'][0]['required_update_fields'] == ['options', 'prompt', 'presentation']
+    assert stage['items'][0]['required_update_fields'] == tool_stage['items'][0]['required_update_fields'] == ['options']
     assert cr.pending_reads(r, q)  # Model projection is not a read proof.
 
 
@@ -42,11 +42,11 @@ async def test_explanation_stop_and_discovery_recovery_share_public_field_projec
     from services.task_execution.text_delivery import check
     r, p, h, q, row = await revision_case(reference=True)
     result = check(r, q, {'purpose': 'explanation'})
-    assert result['pending_action']['items'][0]['required_update_fields'] == ['options', 'prompt', 'presentation']
+    assert result['pending_action']['items'][0]['required_update_fields'] == ['options']
     native = {'recovery': {'items': [{'required_update_fields': ['options', 'body', 'display_prefix']} ]},
         'options': {'body': 'literal user data'}, 'body': 'body and display_prefix are authored prose'}
     public = cr.public_fields(r, native)
-    assert public['recovery']['items'][0]['required_update_fields'] == ['options', 'prompt', 'presentation']
+    assert public['recovery']['items'][0]['required_update_fields'] == ['options', 'body', 'display_prefix']
     assert native['recovery']['items'][0]['required_update_fields'] == ['options', 'body', 'display_prefix']
     assert public['options'] == native['options'] and public['body'] == native['body']
 
@@ -67,7 +67,7 @@ def test_missing_update_closure_is_diagnosed_without_repairing_or_repeating_sche
     assert (issue['kind'], issue['expected_token'], issue['actual_token']) == ('container_not_closed', '}', ']')
     assert result['submission_state'] == 'not_dispatched' and not result['accepted']
     assert 'parameters' not in result and result['tool_name'] == co.SAVE
-    assert result['allowed_forms'] == [['base', 'updates']]
+    assert result['allowed_forms'] == [['base']]
     with pytest.raises(ValueError):
         decode_tool_arguments(raw)
 
@@ -81,24 +81,21 @@ def test_other_syntax_errors_do_not_claim_a_missing_object_closure(raw):
 
 def test_public_examples_have_concrete_sections_and_decode_to_valid_native_input():
     from tests.test_save_contract_failure_paths import contract
-    from services.task_execution.reference_prompt_format import workflow_examples
+    from services.task_execution.content_block_contract import workflow_examples
     refs, _, tool = contract(True, revise_saved=True)
     state = {'items': [{'content_source': tool['parameters']['examples'][0]['base'],
-        'required_update_fields': ['options', 'prompt', 'presentation'],
-        'saved_options': {'aspect_ratio': '1:1', 'resolution': '2K'}, 'requested_size': {'resolution': '1K'}}],
+        'required_update_fields': ['options'], 'required_changes': {'resolution': '1K'},
+        'saved_options': {'aspect_ratio': '1:1', 'resolution': '2K'}}],
         'continue_execution': True}
-    from tests.model_update_fixtures import model_arguments
-    sample, = [model_arguments(s) for s in workflow_examples(tool['parameters']['examples'], state)]
+    sample, = workflow_examples(state)
     Draft202012Validator(tool['parameters']).validate(sample)
     native = refs.decode_call(co.SAVE, sample)
     parsed = co.SaveContent.model_validate(native)
-    assert parsed.updates[0].item.options == {'aspect_ratio': '1:1', 'resolution': '1K'}
-    assert '## 完整生图提示词' in parsed.updates[0].item.body
+    patch = parsed.updates[0].item
+    assert patch.options == {'aspect_ratio': '1:1', 'resolution': '1K'}
+    assert patch.model_fields_set == {'options'}  # No fabricated replacement prose.
     assert '原稿全部' not in json.dumps(sample, ensure_ascii=False)
-    from services.task_execution.methods import presentation_issues, REFERENCE_PROMPTS_PROFILE
-    document = co.ContentDocument(title='结构示例', display_prefix='# 参考图判断\n\n产品摄影参考图。',
-        items=(co.ContentItem(title='蓝白灯塔', **parsed.updates[0].item.model_dump(exclude_unset=True)),))
-    assert not presentation_issues(document, REFERENCE_PROMPTS_PROFILE)
+
 
 
 async def test_customer_gate_rejects_failed_save_and_stale_success_receipts():
