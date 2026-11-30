@@ -10,8 +10,16 @@ from services.task_execution import content_objects as co
 from services.task_execution.content_delivery import MAX_BYTES
 
 
-def delivery_id(runtime):
-    return 'prompt-items:' + str(runtime.turn_id)
+def delivery_id(runtime, *, new=False):
+    checkpoint = runtime.checkpoint_base
+    owner = f'{runtime.task_id}:{runtime.turn_id}'
+    current = checkpoint.get('_content_preview_v1') or {}
+    committed = (checkpoint.get('_content_response_v1') or {}).get('phase') == 'committed'
+    if current.get('owner') != owner or new and committed:
+        sequence = current.get('sequence', 0) + 1 if current.get('owner') == owner else 1
+        current = {'owner': owner, 'sequence': sequence, 'id': f'content-delivery:{owner}:{sequence}'}
+        checkpoint['_content_preview_v1'] = current
+    return current['id']
 
 
 def upsert(blocks, block, text='', offsets=None):
@@ -20,6 +28,8 @@ def upsert(blocks, block, text='', offsets=None):
     if not key or block.get('type') != 'text':
         return None
     index = next((i for i, b in enumerate(blocks) if b.get('content_delivery_id') == key), None)
+    if index is not None and blocks[index].get('content_artifact_id') and not block.get('content_artifact_id'):
+        return text  # A replayed preview cannot downgrade a committed delivery.
     replacement = block.get('content_replaces_text')
     if replacement and block['text'].startswith(replacement + '\n\n'):
         intro = next((i for i in range(len(blocks) - 1, -1, -1)
@@ -60,9 +70,25 @@ def upsert(blocks, block, text='', offsets=None):
     return text[:offset] + block['text'] + text[offset + len(old):] if offset >= 0 else text + block['text']
 
 
+def closed_json_tail(raw):
+    """A complete operation must end outside strings, even in a partial root."""
+    if not raw.rstrip().endswith(('}', ']')):
+        return False
+    quoted = escaped = False
+    for char in raw:
+        if escaped:
+            escaped = False
+        elif quoted and char == '\\':
+            escaped = True
+        elif char == '"':
+            quoted = not quoted
+    return not quoted
+
+
 class PromptPreview:
     def __init__(self, runtime):
-        self.key = delivery_id(runtime)
+        self.runtime = runtime
+        self.key = delivery_id(runtime, new=True)
         self.updated_at = 0.0
         self.text = ''
 
@@ -88,10 +114,23 @@ class PromptPreview:
             return
         document = value.get('document') if isinstance(value, dict) else None
         if not isinstance(document, dict):
+            await self.update_revision(raw, blocks=blocks, sink=sink)
             return
         items = []
+        def blocks_view(value):
+            return tuple(SimpleNamespace(title=block.get('title', '') if isinstance(block.get('title', ''), str) else '',
+                text=block['text']) for block in value if isinstance(block, dict) and isinstance(block.get('text'), str))
+        structured = 'shared_blocks' in document or any(isinstance(item, dict) and 'blocks' in item
+            for item in (document.get('items', []) if isinstance(document.get('items'), list) else []))
         for item in document.get('items', []) if isinstance(document.get('items'), list) else []:
-            if not isinstance(item, dict) or not isinstance(item.get('body'), str):
+            if not isinstance(item, dict):
+                break
+            if structured:
+                items.append(SimpleNamespace(title=item.get('title', '') if isinstance(item.get('title', ''), str) else '',
+                    blocks=blocks_view(item.get('blocks', []) if isinstance(item.get('blocks'), list) else []),
+                    body='', display_prefix=None))
+                continue
+            if not isinstance(item.get('body'), str):
                 break
             items.append(SimpleNamespace(title=item.get('title') if isinstance(item.get('title'), str) else '',
                 display_prefix=item.get('display_prefix') if isinstance(item.get('display_prefix'), str) else None,
@@ -100,7 +139,8 @@ class PromptPreview:
         prefix = document.get('display_prefix') if isinstance(document.get('display_prefix'), str) else None
         if not title and not prefix and not items:
             return
-        text = co.render(SimpleNamespace(title=title, display_prefix=prefix, items=items))
+        text = co.render(SimpleNamespace(version=3 if structured else 2, title=title, display_prefix=prefix, items=items,
+            shared_blocks=blocks_view(document.get('shared_blocks', []) if isinstance(document.get('shared_blocks'), list) else [])))
         # A split escape may temporarily omit the trailing string. Keep the last
         # readable draft instead of flashing an older prefix while it completes.
         if text == self.text or self.text.startswith(text):
@@ -108,6 +148,55 @@ class PromptPreview:
         try:
             text.encode('utf-8')
         except UnicodeError:
+            return
+        self.text = text
+        block = {'type': 'text', 'text': text, 'content_delivery_id': self.key, 'content_incomplete': True}
+        upsert(blocks, block)
+        await sink.on_block(block)
+
+    async def update_revision(self, raw, *, blocks, sink):
+        from services.task_execution.content_update_wire import native_updates
+        from services.task_execution.content_source import state_for
+        from services.task_execution.content_revision import check_call
+        from services.task_execution.content_blocks import apply_operations, item_view, ContentBlock
+        import json
+        runtime = self.runtime
+        if not closed_json_tail(raw):
+            return
+        try:
+            # Unlike creation text, an operation must contain closed strings
+            # before it can alter a preview of an existing verified document.
+            args = native_updates(from_json(raw, allow_partial=True))
+            value = co.SaveContent.model_validate(args)
+            if value.base is None:
+                return
+            state = state_for(runtime, value.base)
+            if state is None or not co.is_current(state, value.base.artifact_id):
+                return
+            request = getattr(runtime, '_content_source_request', None)
+            if check_call(runtime, request, {'id': 'preview-only', 'name': co.SAVE,
+                    'arguments': json.dumps(args, ensure_ascii=False)}) is not None:
+                return
+            value = co.resolve_updates(value, state)
+            _, record, _ = co._load_record(state, value.base)
+            document = record.document
+            items = list(document.items)
+            for update in value.updates:
+                item = items[update.item_index - 1]
+                patch = {}
+                if update.item.title is not None:
+                    patch['title'] = update.item.title
+                if update.item.block_ops:
+                    original = tuple(ContentBlock.model_validate(b) for b in item_view(record, update.item_index)['blocks'])
+                    patch.update(blocks=apply_operations(original, update.item.block_ops, self.key), body='', display_prefix=None)
+                items[update.item_index - 1] = item.model_copy(update=patch)
+            shared = document.shared_blocks
+            if value.shared_block_ops:
+                shared = apply_operations(shared, value.shared_block_ops, self.key, allow_empty=True)
+            text = co.render(document.model_copy(update={'version': 3, 'items': tuple(items), 'shared_blocks': shared}))
+        except (ValueError, KeyError, TypeError, IndexError):
+            return
+        if self.text == text:
             return
         self.text = text
         block = {'type': 'text', 'text': text, 'content_delivery_id': self.key, 'content_incomplete': True}

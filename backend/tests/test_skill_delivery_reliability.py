@@ -51,10 +51,10 @@ async def writing_case(checkpoint=None):
 
 
 def reference_document(count=6):
-    return {'title': '参考图方案', 'display_prefix': '# 参考图判断\n\n真实参考图的材质和构图。',
-            'items': [{'title': f'主题{i}', 'body':
+    return {'title': '参考图方案', 'shared_blocks': [{'title': '参考图判断', 'text': '真实参考图的材质和构图。'}],
+            'items': [{'title': f'主题{i}', 'blocks': [{'title': '完整要求', 'text':
                 f'主题{i}：保留真实产品材质、结构和标识，沿用原图视角与光影，采用独立设计{i}。\n'
-                '负面限制：禁止变形、禁止水印。'} for i in range(1, count + 1)]}
+                '负面限制：禁止变形、禁止水印。'}]} for i in range(1, count + 1)]}
 
 
 @pytest.mark.asyncio
@@ -70,7 +70,7 @@ async def test_skill_authors_independent_items_once_and_host_publishes_saved_bod
     async def stream(**kwargs):
         samples.append(kwargs)
         assert co.SAVE in {t['function']['name'] for t in kwargs['tools']}
-        assert any(m.get('content') == content_tools.PROMPT_ITEMS_INSTRUCTION for m in kwargs['messages'])
+        assert any('blocks' in t['function']['parameters']['$defs']['ContentItem']['properties'] for t in kwargs['tools'] if t['function']['name'] == co.SAVE)
         for chunk in delivery_chunks(document):
             yield chunk
     _, blocks, totals = await run_content_loop(r, p, h, q, stream)
@@ -80,8 +80,8 @@ async def test_skill_authors_independent_items_once_and_host_publishes_saved_bod
     row, = co.catalog(restored)
     assert len(row['items']) == 6
     for i, item in enumerate(document['items'], 1):
-        assert co.load(restored, ref(row, i))[2].body == item['body']
-        assert co.compile_input(restored, 'generate_image', {}, ref(row, i))[0]['prompt'] == item['body']
+        assert co.load(restored, ref(row, i))[2].blocks[0].text == item['blocks'][0]['text']
+        assert co.compile_input(restored, 'generate_image', {}, ref(row, i))[0]['prompt'].endswith(item['blocks'][0]['text'])
     assert shown['text'] == totals.text == co.render(co.load(restored, ref(row))[1])
     assert not shown.get('content_incomplete')
     assert r.skill_runtime.resident['report'].body_sha256
@@ -128,7 +128,7 @@ async def test_reference_skill_saves_two_independent_bodies_and_keeps_original_w
     assert len(document.items) == 2 and record.presentation_profile is None
     assert record.confirmation_items == waiting
     for i, item in enumerate(authored['items'], 1):
-        assert co.compile_input(r.task_execution_state, 'generate_image', {}, ref(row, i))[0]['prompt'] == item['body']
+        assert co.compile_input(r.task_execution_state, 'generate_image', {}, ref(row, i))[0]['prompt'].endswith(item['blocks'][0]['text'])
     h._execute_tool_calls.assert_not_awaited()
 
 
@@ -165,7 +165,7 @@ async def test_authored_items_recover_from_proposal_without_another_model_call()
     with pytest.raises(RuntimeError, match='simulated projection interruption'):
         await run_content_loop(r, p, h, q, stream)
     assert r.checkpoint_base[KEY]['phase'] == 'proposed'
-    assert pending_response(r, q)['calls'] and pending_response(r, q)['projection_source'] == 'prompt_items'
+    assert pending_response(r, q)['calls'] and pending_response(r, q)['projection_source'] == 'tool'
     async def recovered(point, payload):
         return {'outcome': 'saved'}
     r._replay_checkpoint_callback = recovered
@@ -178,7 +178,7 @@ async def test_authored_items_recover_from_proposal_without_another_model_call()
     row, = co.catalog(r.task_execution_state)
     assert len(row['items']) == 2
     for i, item in enumerate(document['items'], 1):
-        assert co.load(r.task_execution_state, ref(row, i))[2].body == item['body']
+        assert co.load(r.task_execution_state, ref(row, i))[2].blocks[0].text == item['blocks'][0]['text']
     h._execute_tool_calls.assert_not_awaited()
 
 

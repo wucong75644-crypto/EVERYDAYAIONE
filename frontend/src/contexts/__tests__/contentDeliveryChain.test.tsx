@@ -277,3 +277,17 @@ it('keeps ordinary text separate from a preview and removes a repaired intro exa
   store.getState().appendContentBlock('conv', final);
   expect(store.getState().optimisticMessages.get('conv')![0].content).toEqual([final]);
 });
+
+it('keeps separate drafts in one turn and never downgrades a committed draft to a preview', () => {
+  type Store = StreamingSlice & StreamingSliceDeps;
+  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  store.getState().startStreaming('conv', 'assistant');
+  const first = { type: 'text' as const, text: '第一份完整稿', content_delivery_id: 'delivery:1',
+    content_artifact_id: 'artifact:1', content_incomplete: false };
+  const second = { type: 'text' as const, text: '第二份预览', content_delivery_id: 'delivery:2', content_incomplete: true };
+  store.getState().appendContentBlock('conv', first);
+  store.getState().appendContentBlock('conv', second);
+  store.getState().appendContentBlock('conv', { type: 'text', text: '过期预览',
+    content_delivery_id: 'delivery:1', content_incomplete: true });
+  expect(store.getState().optimisticMessages.get('conv')![0].content).toEqual([first, second]);
+});

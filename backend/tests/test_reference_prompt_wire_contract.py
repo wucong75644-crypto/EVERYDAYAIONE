@@ -33,38 +33,36 @@ def public_first_tool(refs):
     return refs.tools(content_tools.model_tools([tool], first_delivery=True))[0]['function']
 
 
-def test_model_examples_and_backend_render_the_same_complete_six_sections():
+def test_model_contract_keeps_all_skill_sections_without_fixed_field_names():
+    from services.task_execution.content_blocks import assign_document, render_plan
+    from services.task_execution.content_block_contract import GUIDANCE
     refs, _ = refs_with_drafts()
     tool = public_first_tool(refs)
     example = tool['parameters']['examples'][0]
+    headings = ('参考图判断', '方案内容', '视觉设定', '参考图使用方式', '完整生图提示词', '负面提示词')
+    example['document']['items'][0]['blocks'] = [{'title': name, 'text': name + '完整要求。'} for name in headings]
     Draft202012Validator(tool['parameters']).validate(example)
-    item = example['document']['items'][0]
-    assert set(item['presentation']) == set(DISPLAY_FIELDS)
-    assert set(item['prompt']) == set(PROMPT_FIELDS)
-    assert 'body' not in item and 'display_prefix' not in item
-    doc = co.SaveContent.model_validate(refs.decode_call(co.SAVE, example)).document
-    assert not presentation_issues(doc, 'reference-prompts-v1')
+    doc = assign_document(co.SaveContent.model_validate(refs.decode_call(co.SAVE, example)).document, 'test')
     rendered = co.render(doc)
-    for heading in ('参考图判断', '方案内容', '视觉设定', '参考图使用方式', '完整生图提示词', '负面提示词'):
-        assert rendered.count(heading) == 1
-    assert doc.items[0].body.endswith(item['prompt']['negative'])
-    assert 'scheme_content' not in rendered
-    assert tool['description'].startswith(MODEL_GUIDANCE)
+    assert all(rendered.count('## ' + name + '\n') == 1 for name in headings)
+    assert render_plan(doc, doc.items[0]).endswith('负面提示词完整要求。')
+    assert 'body' not in example['document']['items'][0]
+    assert tool['description'].startswith(GUIDANCE)
 
 
-def test_missing_section_and_duplicate_native_fields_are_rejected_at_public_path():
+def test_missing_text_and_duplicate_native_body_are_rejected_at_public_path():
     refs, _ = refs_with_drafts()
     tool = public_first_tool(refs)
     value = copy.deepcopy(tool['parameters']['examples'][0])
-    del value['document']['items'][0]['prompt']['negative']
+    del value['document']['items'][0]['blocks'][0]['text']
     assert not Draft202012Validator(tool['parameters']).is_valid(value)
-    with pytest.raises(FormatArgumentsError) as caught:
-        refs.decode_call(co.SAVE, value)
-    assert caught.value.issues[0]['path'] == '$.document.items[0].prompt.negative'
+    with pytest.raises(ValueError):
+        co.SaveContent.model_validate(refs.decode_call(co.SAVE, value))
     value = copy.deepcopy(tool['parameters']['examples'][0])
     value['document']['items'][0]['body'] = '不能覆盖结构化正文'
-    with pytest.raises(FormatArgumentsError):
-        refs.decode_call(co.SAVE, value)
+    assert not Draft202012Validator(tool['parameters']).is_valid(value)
+    with pytest.raises(ValueError):
+        co.SaveContent.model_validate(refs.decode_call(co.SAVE, value))
 
 
 def test_draft_typo_stale_input_and_conflicting_identity_never_choose_another_draft():
@@ -98,7 +96,7 @@ async def test_old_draft_read_short_save_and_execution_preserve_other_items_and_
     receipt = await read(r, p, h, q, row, 3)
     visible = refs.encode(receipt)
     assert visible['content_source']['content_ref'] == selected['content_ref']
-    assert set(visible['item']['presentation']) == set(DISPLAY_FIELDS)
+    assert len(visible['item']['blocks']) == 1
     assert 'body' not in visible['item'] and 'display_prefix' not in visible['item']
     assert 'sha256' not in visible['content_source'] and visible['content_sha256']
     Draft202012Validator(refs.schema(content_tools.READ_SCHEMA)['function']['parameters']).validate(
@@ -113,9 +111,7 @@ async def test_old_draft_read_short_save_and_execution_preserve_other_items_and_
     unchanged = copy.deepcopy(history)
     projected_history = refs.messages(history)
     historical_args = json.loads(projected_history[0]['tool_calls'][0]['function']['arguments'])
-    assert 'reference_analysis' in historical_args['document']
-    assert 'presentation' in historical_args['document']['items'][0]
-    assert 'prompt' in historical_args['document']['items'][0]
+    assert historical_args['document']['items'][0].get('body') or historical_args['document']['items'][0].get('prompt')
     assert history == unchanged
     # Read proof remains server-observed; making a handle is not a read.
     before = r.task_execution_state
@@ -148,13 +144,11 @@ async def test_old_draft_read_short_save_and_execution_preserve_other_items_and_
     with pytest.raises(ContentReferenceError):
         refs.decode(selected)
     receipt = refs.encode(await read(r, p, h, q, latest, 3))
-    presentation = copy.deepcopy(receipt['item']['presentation'])
-    presentation['visual_settings'] += '\n保持主体原位置，留白更干净。'
-    prompt = copy.deepcopy(receipt['item']['prompt'])
-    prompt['positive'] += '\n保持主体原位置，留白更干净。'
+    block = receipt['item']['blocks'][0]
+    text = block['text'] + '\n保持主体原位置，留白更干净。'
     before_second = r.task_execution_state
     await execute(r, p, h, q, [call(co.SAVE, {'base': receipt['content_source'], 'updates': [
-        {'item_index': 3, 'item': {'presentation': presentation, 'prompt': prompt}}],
+        {'item_index': 3, 'item': {'block_ops': [{'op': 'replace', 'block_id': block['id'], 'text': text}]}}],
         'continue_execution': False}, 'wire-sections')])
     result = json.loads(p.messages[-1]['content'])
     assert result['ok'], result
@@ -162,9 +156,10 @@ async def test_old_draft_read_short_save_and_execution_preserve_other_items_and_
     final_document = co.load(r.task_execution_state, ref(final, 3))[1]
     assert final['revision'] == 3 and final['object_key'] == row['object_key']
     assert final_document.items[:2] == co.load(before_second, ref(latest, 3))[1].items[:2]
-    assert not presentation_issues(final_document, 'reference-prompts-v1')
-    assert final_document.items[2].body.count('## 完整生图提示词') == 1
-    assert final_document.items[2].body.count('## 负面提示词') == 1
+    assert final_document.version == 3
+    assert final_document.items[2].blocks[0].text == text
+    assert text.count('## 完整生图提示词') == 1
+    assert text.count('## 负面提示词') == 1
     assert final_document.items[2].options == document.items[2].options
     h._execute_tool_calls.assert_not_awaited()
 
@@ -271,6 +266,6 @@ async def test_public_reference_schema_is_enforced_before_native_save(restored):
         assert result['code'] == co.INVALID_OBJECT
         assert any(i['path'] == '$.updates[0].body' for i in result['issues'])
         patch = result['parameters']['properties']['updates']['items']
-        assert 'prompt' in patch['properties'] and 'body' not in patch['properties']
+        assert 'block_ops' in patch['properties'] and 'body' not in patch['properties']
     assert r.task_execution_state == before
     h._execute_tool_calls.assert_not_awaited()

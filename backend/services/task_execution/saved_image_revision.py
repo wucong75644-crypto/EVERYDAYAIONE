@@ -23,12 +23,14 @@ def approves_revision(state, draft, frame):
     if media.tool != 'generate_image' or not media.approved:
         return False
     try:
+        draft = co.resolve_updates(draft, state)
         artifact, record, _ = co._load_record(state, draft.base)
         return (media.artifact_id == artifact.id and media.revision == record.revision
             and record.confirmation_tool == media.tool
             and set(media.approved) <= set(record.confirmation_items)
-            and set(media.approved) == {update.item_index for update in draft.updates}
-            and (not media.confirmation_only or any(size_changes(record.document.items[index - 1].options,
+            and (set(media.approved) == {update.item_index for update in draft.updates}
+                 or draft.shared_block_ops and set(media.approved) <= set(range(1, len(record.document.items) + 1)))
+            and (frame.content_change in {'options', 'body'} or not media.confirmation_only or any(size_changes(record.document.items[index - 1].options,
                 frame.size_for(index)) for index in media.approved)))
     except (ValueError, KeyError, IndexError):
         return False
@@ -48,6 +50,9 @@ def bind_approval(runtime, request, before, draft, artifact, candidate):
     proof = {'owner_task_id': str(runtime.task_id), 'input_revision': input_revision(runtime, request),
         'previous_artifact_id': draft.base.artifact_id, 'previous_revision': frame.media.revision,
         'artifact_id': artifact.id, 'revision': record.revision, 'approved_items': sorted(frame.media.approved)}
+    if record.version == 3:
+        from .content_blocks import recipe_identity
+        proof['recipes'] = recipe_identity(record, proof['approved_items'])
     journal = runtime.checkpoint_base.setdefault(KEY, {})
     journal.update(input_revision=proof['input_revision'], approval_revision=proof)
     # A rejected direct execution may already have recorded the old approval.
@@ -61,6 +66,8 @@ def bind_approval(runtime, request, before, draft, artifact, candidate):
                 and existing.get('approved_items') == proof['approved_items']):
             proof['previous_decision'] = dict(existing)
             existing.update(artifact_id=artifact.id, revision=record.revision)
+            if 'recipes' in proof:
+                existing['recipes'] = proof['recipes']
     return {'tool': 'generate_image', 'artifact_id': artifact.id, 'revision': record.revision,
             'item_indices': proof['approved_items']}
 
@@ -123,13 +130,14 @@ def execution_requirement(runtime, request, reference, *, options, materials, re
     changes = size_changes(options, size)
     reason = '旧稿规格与本次要求不同，尚未提交图片。'
     target = frame.target
-    if (semantic_intent(request, runtime) in {'write', 'write_then_submit_images', 'edit'}
+    if ((frame.content_change == 'body' or frame.content_change is None
+            and semantic_intent(request, runtime) in {'write', 'write_then_submit_images', 'edit'})
             and target is not None and target.kind == 'content'
             and target.artifact_id == reference.artifact_id and target.revision == revision):
         changes['saved_revision'] = 'required'
         reason = '当前请求要求修订所选旧稿；先读取并保存修改，不能直接执行未修改的版本。'
     media = directive(request, runtime)
-    if (media.tool == 'generate_image' and media.approved and not media.confirmation_only
+    if (frame.content_change in {None, 'body'} and media.tool == 'generate_image' and media.approved and not media.confirmation_only
             and reference.artifact_id == media.artifact_id and revision == media.revision
             and reference.item_index in media.approved):
         changes['saved_revision'] = 'required'
@@ -147,7 +155,9 @@ def execution_requirement(runtime, request, reference, *, options, materials, re
 def required_update_fields(changes, *, has_presentation, complete_prompt=False):
     fields = []
     if {'aspect_ratio', 'resolution', 'orientation'} & changes.keys():
-        fields = ['options'] if complete_prompt else ['options', 'body'] + (['display_prefix'] if has_presentation else [])
+        fields = ['options']
+    if changes.get('saved_revision'):
+        fields.append('block_ops')
     return fields + (['materials'] if changes.get('materials') else [])
 
 
@@ -207,8 +217,10 @@ def check(runtime, request, calls, state):
             args = json.loads(call['arguments'])
             if call['name'] == 'generate_image' and isinstance(args.get('content_source'), dict):
                 reference = co.ContentReference.model_validate({key: args['content_source'][key]
-                    for key in ('artifact_id', 'item_index', 'sha256') if key in args['content_source']})
+                    for key in ('artifact_id', 'item_index', 'sha256', 'plan_id', 'revision') if key in args['content_source']})
                 _, record, item = co._load_record(state, reference)
+                if reference.plan_id:
+                    reference = reference.model_copy(update={'item_index': co.plan_index(record.document, reference.plan_id, record.object_key)})
                 requirement = execution_requirement(runtime, request, reference, options=item.options,
                     materials=item.materials, revision=record.revision)
                 if requirement is None:
@@ -217,7 +229,7 @@ def check(runtime, request, calls, state):
                 changes = requirement['required_changes']
                 reason = requirement['message']
             elif call['name'] == co.SAVE and args.get('base'):
-                draft = co.SaveContent.model_validate(args)
+                draft = co.resolve_updates(co.SaveContent.model_validate(args), state)
                 _, document, _ = co.load(state, draft.base)
                 complete_prompt = co.has_complete_prompt_bodies(document)
                 for update in draft.updates:
@@ -244,10 +256,9 @@ def check(runtime, request, calls, state):
                     if (any(getattr(patch, field) is None for field in required)
                             or size_changes(revised, size)
                             or any(revised.get(key) != value for key, value in unchanged.items())
-                            or not complete_prompt and (patch.body is None or patch.body == item.body
-                                or item.display_prefix and patch.display_prefix is None)):
+                            ):
                         reference = draft.base.model_copy(update={'item_index': update.item_index})
-                        reason = '修订尚未完整：保留未修改规格，并同步修改正文及原有展示说明中的画布要求。'
+                        reason = '修订尚未完整：只更新指定参数并保留未修改规格、正文和素材。'
                         break
                 else:
                     continue

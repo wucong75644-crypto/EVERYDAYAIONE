@@ -121,16 +121,16 @@ def test_provider_save_schema_and_embedded_upload_example_use_same_contract():
     image = SimpleNamespace(reference=MaterialReference.model_validate(identity))
     tools = model_tools([co.SCHEMA], first_delivery=True, current_images=[image], image_reference_catalog=refs)
     tool, = response_tools([refs.schema(t) for t in tools], ())
-    example = json.loads(tool['description'].split('（仅按用户意图选择）：')[-1].split(' 新建参数')[0])
+    example, _ = json.JSONDecoder().raw_decode(tool['description'].split('（仅按用户意图选择）：')[-1])
     assert example == [refs.encode(identity)]
     assert identity['message_id'] not in tool['description']
     assert 'content_index' not in tool['description']
     item = tool['parameters']['properties']['document']['properties']['items']['items']
-    assert {'title', 'body'} <= set(item['required'])
+    assert {'title', 'blocks'} <= set(item['required'])
     assert item['additionalProperties'] is False
     assert 'name' not in item['properties'] and 'heading' not in item['properties']
     Draft202012Validator.check_schema(tool['parameters'])
-    authored = json.loads(tool['description'].split('素材另按目录绑定）：')[1].split('。items')[0])
+    authored = copy.deepcopy(tool['parameters']['examples'][0])
     Draft202012Validator(tool['parameters']).validate(authored)
     authored['confirmation'] = {'tool': 'generate_image', 'wait_for': [1]}
     Draft202012Validator(tool['parameters']).validate(authored)
@@ -155,7 +155,7 @@ async def test_save_repair_returns_exact_short_schema_without_renaming_invalid_f
     rr.context(r)['image_reference_version'] = 1
     rr.freeze(r, q, {'kind': 'request', 'basis': 'active_request', 'source_message_id': rows[1]['message_id']})
     p.content_controls_available = True
-    p.content_visible_tools = {co.SAVE: co.SCHEMA['function']}
+    p.content_visible_tools = {co.SAVE: co.save_schema(None)['function']}
     refs = for_runtime(r)
     text = '完整原文，保持所有文字与限制。'
     args = {'document': {'title': '方案', 'items': [{wrong_title: '错误字段', 'body': text,
@@ -164,8 +164,8 @@ async def test_save_repair_returns_exact_short_schema_without_renaming_invalid_f
     await execute(r, p, h, q, [call(co.SAVE, args)])
     result = json.loads(refs.text(p.messages[-1]['content']))
     assert result['code'] == co.INVALID_OBJECT and result['ok'] is False
-    assert result['parameters'] == refs.schema(co.SCHEMA)['function']['parameters']
-    assert result['required_fields']['document.items[]'] == ['title', 'body']
+    assert result['parameters'] == refs.schema(co.save_schema(None))['function']['parameters']
+    assert result['required_fields']['document.items[]'] == ['title', 'blocks']
     assert result['required_fields']['document.items[].materials[]'] == ['reference', 'role', 'usage']
     material = result['parameters']['properties']['document']['properties']['items']['items']['properties']['materials']['items']
     assert 'image_ref' in material['properties']['reference']['properties']
@@ -241,10 +241,12 @@ async def test_only_new_short_schema_errors_get_one_bounded_read_only_repair(mon
 async def test_route_repairs_complete_json_and_action_without_guessing_user_words(monkeypatch, failure):
     from services.agent.image.ecommerce_planner import workflow
     from services.intent_router import IntentRouter
+    monkeypatch.setattr('core.config.get_settings', lambda: SimpleNamespace(intent_router_enabled=True,
+        dashscope_api_key='offline', intent_router_model='offline', intent_router_timeout=5))
     source = snapshot(); source['catalog_version'] = 2
     good = {'kind': 'ordinary_image', 'mode': 'new', 'reuse_through_stage': 0,
         'intent': 'execute_saved', 'image_count': None, 'request_context': {
-            'focus': 'selected_target', 'target': {'kind': 'content', 'basis': 'explicit_reference',
+            'content_change': 'options', 'focus': 'selected_target', 'target': {'kind': 'content', 'basis': 'explicit_reference',
                 'artifact_id': 'recipe', 'revision': 1, 'item_indices': [3], 'source_message_id': source['input_message_id']},
             'size_rules': [{'scope': 'items', 'item_indices': [3], 'size': {'aspect_ratio': '1:1', 'resolution': '1K'}}],
             'media': {'tool': 'generate_image', 'approved': [3], 'artifact_id': 'recipe', 'revision': 1}}}

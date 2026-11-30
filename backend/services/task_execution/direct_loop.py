@@ -168,7 +168,8 @@ def image_plan_item(state, skills_profiles, arguments, *, artifact_id=None, serv
         reference = ImageContentReference.model_validate(source['content_object']['source'])
         artifact,_document,item=load(state,reference)
         if artifact_id is not None and artifact.id!=artifact_id:raise TaskError('TASK_IMAGE_ARGUMENTS_NOT_PLANNED')
-        if arguments.get('prompt')!=item.body:raise TaskError('CONTENT_ARGUMENT_CHANGED')
+        from .content_blocks import render_plan
+        if arguments.get('prompt')!=render_plan(_document, item):raise TaskError('CONTENT_ARGUMENT_CHANGED')
         return {'artifact_id':artifact.id,'image_item_index':reference.item_index} if artifact.image_method else None
     if artifact_id is None and server_image_plan and arguments.get('plan_source'):
         return None  # The native server workflow verifies its separate plan and receipt.
@@ -227,7 +228,7 @@ def context_message(runtime,*,state=None):
     if source is not None and state is None:
         facts['previous_task']={k:copy.deepcopy(source['state'].get(k)) for k in ('root_task_id','original_goal','status','operations','artifacts')}
         for artifact in facts['previous_task'].get('artifacts',[]):artifact.pop('inline_text',None)
-    from .content_objects import TAG, catalog, with_item_sources
+    from .content_objects import TAG, BLOCK_TAG, catalog, with_item_sources
     facts['content_objects'] = catalog(state, for_model=True)
     from .request_resolution import native_context
     request_context = native_context(runtime)
@@ -250,7 +251,7 @@ def context_message(runtime,*,state=None):
             facts['content_objects'] = [g for g in request_context['saved_groups'] if g['root_task_id'] == str(state.root_task_id)]
     artifacts = facts['previous_task']['artifacts'] if 'previous_task' in facts else facts.get('artifacts', ())
     if isinstance(artifacts, list):
-        artifacts[:] = [artifact for artifact in artifacts if TAG not in artifact.get('validations', ())]
+        artifacts[:] = [artifact for artifact in artifacts if not {TAG, BLOCK_TAG}.intersection(artifact.get('validations', ()))]
     return {'role':'system','content':PREFIX+INSTRUCTIONS+'\n'+json.dumps(facts,ensure_ascii=False),
             '_host_context_kind': 'task_execution'}
 

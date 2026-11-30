@@ -26,8 +26,8 @@ async def prompt_case(**context):
     return r, p, h, semantic_request(q, 'write', reference_usage='input', **context)
 
 def delivery_document(texts):
-    return {'title': '产品方案', 'display_prefix': '产品结构保持一致，各方案可独立使用。',
-        'items': [{'title': f'方案{i}', 'body': text} for i, text in enumerate(texts, 1)]}
+    return {'title': '产品方案',
+        'items': [{'title': f'方案{i}', 'blocks': [{'title': '完整内容', 'text': text}]} for i, text in enumerate(texts, 1)]}
 
 def delivery_chunks(document, *, finish='tool_calls'):
     args = json.dumps({'document': document}, ensure_ascii=False)
@@ -63,7 +63,7 @@ async def test_plans_save_separately_without_parser_or_extra_model_and_compile_e
         assert 'visual_settings' not in parameters and 'scheme_content' not in parameters
         assert tool['parameters']['properties']['continue_execution']['const'] is False
         assert all('confirmation' not in sample for sample in tool['parameters']['examples'])
-        assert any(m.get('content') == content_tools.PROMPT_ITEMS_INSTRUCTION for m in kwargs['messages'])
+        assert 'blocks' in tool['parameters']['$defs']['ContentItem']['properties']
         for chunk in delivery_chunks(delivery_document(texts)): yield chunk
     _, blocks, totals = await run_content_loop(r, p, h, q, model)
     assert len(samples) == 1
@@ -74,7 +74,8 @@ async def test_plans_save_separately_without_parser_or_extra_model_and_compile_e
     for index, expected in enumerate(texts, 1):
         saved = co.load(frozen, ref(row, index))[2]
         native, _ = co.compile_input(frozen, 'generate_image', {}, ref(row, index))
-        assert saved.body == native['prompt'] == expected
+        assert saved.blocks[0].text == expected
+        assert native['prompt'] == '## 完整内容\n\n' + expected
         assert native['aspect_ratio'] == '3:4' and native['resolution'] == '2K'
         assert native['mode'] == 'image_to_image'
         assert native['references'] == [{'message_id': message, 'content_index': 1, 'role': '原图参考'}]
@@ -97,14 +98,13 @@ async def test_each_plan_keeps_its_own_specs_and_waiting_condition():
     assert record.confirmation_items == (2,) and record.confirmation_tool == 'generate_image'
     for index, ratio, resolution in [(1, '1:1', '1K'), (2, '3:4', '2K')]:
         native, _ = co.compile_input(r.task_execution_state, 'generate_image', {}, ref(row, index))
-        assert native['prompt'] == TEXTS[index-1]
+        assert native['prompt'] == '## 完整内容\n\n' + TEXTS[index-1]
         assert native['aspect_ratio'] == ratio and native['resolution'] == resolution
     h._execute_tool_calls.assert_not_awaited()
 
 async def test_plan_spec_revision_preserves_body_and_unselected_sibling():
     r, p, h, q = await prompt_case(size={'aspect_ratio': '1:1', 'resolution': '1K'})
     authored = delivery_document(TEXTS[:2])
-    authored['items'][1]['display_prefix'] = '只作展示的方案说明，不参与执行。'
     async def model(**kwargs):
         for chunk in delivery_chunks(authored): yield chunk
     await run_content_loop(r, p, h, q, model)
@@ -113,15 +113,15 @@ async def test_plan_spec_revision_preserves_body_and_unselected_sibling():
     p.content_controls_available = True
     p.content_visible_tools = {}
     p.model_visible_tools = {}
-    q = semantic_request(q, 'write', target={'kind': 'content', 'basis': 'explicit_reference', 'artifact_id': row['artifact_id'], 'revision': row['revision'], 'item_indices': [2]}, size={'aspect_ratio': '3:4', 'resolution': '2K'})
+    q = semantic_request(q, 'write', content_change='options', target={'kind': 'content', 'basis': 'explicit_reference', 'artifact_id': row['artifact_id'], 'revision': row['revision'], 'item_indices': [2]}, size={'aspect_ratio': '3:4', 'resolution': '2K'})
     await execute(r, p, h, q, [call(co.SAVE, {'base': ref(row, 2), 'updates': [
         {'item_index': 2, 'item': {'options': {'aspect_ratio': '3:4', 'resolution': '2K'}}}]}, 'revise-specs')])
     current, = co.catalog(r.task_execution_state)
     assert current['revision'] == 2, p.messages[-1]
-    assert co.load(r.task_execution_state, ref(current, 2))[2].display_prefix == authored['items'][1]['display_prefix']
+    assert co.load(r.task_execution_state, ref(current, 2))[2].blocks[0].text == TEXTS[1]
     for index, ratio in [(1, '1:1'), (2, '3:4')]:
         native, _ = co.compile_input(r.task_execution_state, 'generate_image', {}, ref(current, index))
-        assert native['prompt'] == TEXTS[index-1] and native['aspect_ratio'] == ratio
+        assert native['prompt'] == '## 完整内容\n\n' + TEXTS[index-1] and native['aspect_ratio'] == ratio
     with pytest.raises(TaskError, match='CONTENT_BASE_VERSION_CHANGED'):
         co.compile_input(r.task_execution_state, 'generate_image', {}, ref(row, 2))
 

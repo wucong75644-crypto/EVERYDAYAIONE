@@ -179,7 +179,11 @@ export const createStreamingSlice: StateCreator<
           && part.content_delivery_id === block.content_delivery_id);
         const placeholderIndex = content.findIndex(part => part.type === 'text'
           && !part.text && !part.content_artifact_id && !part.content_delivery_id);
-        if (existingIndex >= 0) content[existingIndex] = block;
+        if (existingIndex >= 0) {
+          const previous = content[existingIndex];
+          if (previous.type === 'text' && previous.content_artifact_id && !block.content_artifact_id) return state;
+          content[existingIndex] = block;
+        }
         else if (placeholderIndex >= 0) content[placeholderIndex] = block;
         else content.push(block);
       } else if (block.type === 'tool_step' && block.tool_call_id) {

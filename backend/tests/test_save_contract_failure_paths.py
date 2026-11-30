@@ -84,7 +84,7 @@ def test_rendered_total_reports_public_path_without_truncating(field):
     with pytest.raises(FormatArgumentsError) as caught:
         decode_save(value, lambda *_: '方案3')
     assert caught.value.issues[0]['path'].endswith('.' + field)
-    assert value == unchanged and '合计' in public['description']
+    assert value == unchanged and '合计' in caught.value.issues[0]['reason']
 
 
 @pytest.mark.asyncio
@@ -118,7 +118,8 @@ async def test_invalid_json_never_reaches_save_or_business_io(raw, with_catalog)
 def test_selected_saved_has_only_revision_form_and_matching_examples(reference):
     refs, _, public = contract(reference, reuse_source=True, selected_saved=True)
     params = public['parameters']
-    assert 'message_source' not in params['properties'] and params['required'] == ['base', 'updates']
+    assert 'message_source' not in params['properties'] and params['required'] == ['base']
+    assert 'shared_block_ops' in params['properties']
     for value in params['examples']:
         Draft202012Validator(params).validate(value)
         assert not _issues(value, params, image_hints=False)
@@ -257,7 +258,8 @@ def test_no_catalog_path_retains_native_revision_phase_without_private_tool_meta
     visible = tools[0]['function']
     assert 'revision_required' in visible['description']
     assert not {'x-content-profile', 'x-reference-kind', '_content_workflow'} & set(json.dumps(visible).split('"'))
-    assert 'body' in visible['parameters']['$defs']['ContentItemPatch']['properties']
+    assert 'block_ops' in visible['parameters']['$defs']['ContentItemPatch']['properties']
+    assert 'body' not in visible['parameters']['$defs']['ContentItemPatch']['properties']
 
 
 @pytest.mark.asyncio

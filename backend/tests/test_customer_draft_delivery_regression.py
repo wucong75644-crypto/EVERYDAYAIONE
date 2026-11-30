@@ -41,19 +41,13 @@ def test_first_save_examples_match_final_projected_schema_and_presentation(refer
     final = refs.tools(projected)[0]['function']
     assert 'base' not in final['parameters']['properties']
     examples = final['parameters']['examples']
-    # The appended prose JSON must use the very same new-document contract.
-    if reference:
-        described = final['description'].split('完整JSON案例（示例不代表本次目标，引用须按真实目录选择）：')[1]
-        example = json.JSONDecoder().raw_decode(described)[0][0]
-    else:
-        described = final['description'].split('新建参数的对象结构示例（内容须按实际要求填写，素材另按目录绑定）：')[1]
-        example, _ = json.JSONDecoder().raw_decode(described)
+    # Current examples use the same generic document/block contract for every Skill.
+    example = copy.deepcopy(examples[0])
     for value in [*examples, example]:
         Draft202012Validator(final['parameters']).validate(value)
         parsed = co.SaveContent.model_validate(refs.decode_call(co.SAVE, value))
         assert parsed.base is None and not parsed.continue_execution
-        if reference:
-            assert valid_reference_prompts_presentation(parsed.document)
+        assert parsed.document.items[0].blocks and not parsed.document.items[0].body
 
 
 @pytest.mark.asyncio

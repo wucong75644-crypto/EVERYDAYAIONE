@@ -537,7 +537,7 @@ class SkillRuntime:
             | ({'composition'} if self.checkpoint_version == 1 else set())
         ))
 
-    def model_messages(self, messages, tools, *, prompt_items_delivery=False):
+    def model_messages(self, messages, tools):
         # Project only the final tool schema's candidates; never retain a stale catalog.
         schema = next((t['function'] for t in tools if t['function']['name'] == ACTIVATE_SKILL), None)
         allowed = (set(schema['parameters']['properties']['skill_id'].get('enum',
@@ -548,7 +548,7 @@ class SkillRuntime:
         if had_catalog:
             messages = [m for m in messages if not (m.get('role') == 'system'
                         and isinstance(m.get('content'), str) and m['content'].startswith('[Turn Skill catalog]'))]
-        if advertised and (self.context_version != 1 or prompt_items_delivery or had_catalog):
+        if advertised and (self.context_version != 1 or had_catalog):
             messages = list(messages)
             boundary = next((i for i, m in enumerate(messages) if m.get('role') != 'system'), len(messages))
             messages.insert(boundary, {'role': 'system', 'content': self._directory_text(advertised)})
@@ -572,7 +572,10 @@ class SkillRuntime:
                     "[Skill suggestions — metadata only]\n这些是可忽略的候选，不代表已加载或获得工具权限。"
                     "需要使用时仍须调用 activate_skill；不合适时继续普通流程。\n" + encoded(suggestions))})
         # Rebuild from current filtered schemas; do not persist stale capabilities.
-        if self.context_version == 1 and not prompt_items_delivery:
+        if self.context_version == 1:
+            if any(tool['function']['name'] == 'save_task_text' for tool in tools):
+                from services.task_execution.content_block_contract import GUIDANCE
+                return [*messages, {'role': 'system', 'content': '[当前平台成果交付规则] ' + GUIDANCE}]
             return messages
         visible_active = [a for a in self.active.values() if not self._retired(a.skill_key)]
         if not visible_active and not self.resident:
@@ -592,15 +595,6 @@ class SkillRuntime:
             boundary = next((i for i in range(len(view) - 1, -1, -1)
                              if view[i].get('role') == 'user'), len(view))
             return [*view[:boundary], {'role': 'system', 'content': content}, *view[boundary:]]
-        if prompt_items_delivery:
-            # Replace the old profile-specific host instruction from checkpoints;
-            # the model must see one generic item protocol for fresh drafts.
-            structured = [instruction_message(
-                a, self.directory[a.skill_key], manual=a.skill_key == self.manual_skill_id,
-                context_version=self.context_version, session=a.skill_key in self.session_skill_ids,
-                scheduled=self.scheduled_snapshot is not None,
-            ) for a in visible_active]
-            messages = [message for message in messages if message not in structured]
         return model_messages(messages, tools, [
             {'skill_id': a.skill_key, 'revision': a.revision,
              'selection': ('scheduled' if self.scheduled_snapshot is not None else 'session' if a.skill_key in self.session_skill_ids
@@ -610,7 +604,6 @@ class SkillRuntime:
             a, self.directory[a.skill_key], manual=a.skill_key == self.manual_skill_id,
             context_version=self.context_version,
             session=a.skill_key in self.session_skill_ids, scheduled=self.scheduled_snapshot is not None,
-            prompt_items_delivery=prompt_items_delivery,
         ) for a in visible_active])
 
     async def deactivate(self, raw_arguments: str) -> dict:

@@ -28,8 +28,8 @@ def native_updates(value):
             from .reference_prompt_format import FormatArgumentsError
             raise FormatArgumentsError([{'path': f'$.updates[{index}].item',
                 'reason': '不使用item包装；将修改字段直接放在updates每项，与item_index并列。'}])
-        result['updates'][index] = {'item_index': update.get('item_index'),
-            'item': {key: child for key, child in update.items() if key != 'item_index'}}
+        result['updates'][index] = {**{key: update[key] for key in ('item_index', 'plan_id') if key in update},
+            'item': {key: child for key, child in update.items() if key not in {'item_index', 'plan_id'}}}
     return result
 
 
@@ -61,8 +61,10 @@ def project(function):
             patch = _local_schema_reference(root, patch['$ref'])
         if not patch.get('properties') or 'item_index' not in props:
             return result
-        node['properties'] = {'item_index': props['item_index'], **copy.deepcopy(patch['properties'])}
-        node['required'] = ['item_index', *patch.get('required', ())]
+        targets = {key: props[key] for key in ('item_index', 'plan_id') if key in props}
+        node['properties'] = {**targets, **copy.deepcopy(patch['properties'])}
+        node['required'] = [*patch.get('required', ())]
+        node.setdefault('anyOf', [{'required': [key]} for key in targets])
         node['minProperties'] = patch.get('minProperties', 1) + 1
         for rule in node.get('allOf', ()):
             then = rule.get('then', {})

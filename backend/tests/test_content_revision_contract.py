@@ -63,9 +63,9 @@ async def test_model_cannot_save_or_adopt_without_read_then_actual_read_unlocks_
     h._execute_tool_calls.assert_not_awaited()
     result = await read(r, p, h, q, row, 3)
     assert result['ok'] and result['format_contract']['profile_id'] is None
-    assert result['item']['body'] == '完整正文3，文字 ORIGINAL-3\n保持原产品结构，禁止水印。\n不能变形，条目限制3。'
+    assert result['item']['blocks'][0]['text'] == '完整正文3，文字 ORIGINAL-3\n保持原产品结构，禁止水印。\n不能变形，条目限制3。'
     await execute(r, p, h, q, [model_call(save['name'], json.loads(save['arguments']), save['id'])])
-    assert json.loads(p.messages[-1]['content'])['ok']
+    assert json.loads(p.messages[-1]['content'])['ok'], p.messages[-1]
     latest, = co.catalog(r.task_execution_state)
     _, document, item = co.load(r.task_execution_state, ref(latest, 3))
     assert item.body == '第三项修订后的完整正文。'
@@ -110,40 +110,25 @@ async def test_old_reference_contract_is_visible_without_active_skill_and_repair
     r.checkpoint_base[rr.KEY] = {'target': {'kind': 'content', 'artifact_id': row['artifact_id'], 'revision': 1}}
     # Do not install request context here; target scope integration has its own tests.
     schema = co.save_schema(r)
-    assert schema['function']['description'].startswith('按当前参考图提示词方法')
+    assert 'blocks' in schema['function']['parameters']['$defs']['ContentItem']['properties']
     offered = content_tools.model_tools([schema], saved_text_available=True, selected_saved=True,
         reuse_source=intent == 'execute_saved', revise_saved=intent == 'write')[0]
     refs = ImageReferences({'input_message_id': 'current', 'saved_groups': [row]})
     projected = refs.schema(offered)['function']
-    params = projected['parameters']
-    for example in params['examples']:
-        Draft202012Validator(params).validate(example)
-        assert json.dumps(example, ensure_ascii=False) in projected['description']
-        native = refs.decode_call(co.SAVE, example)
-        if 'reference_sections' in native['updates'][0]['item']:
-            patch = co.ContentItemPatch.model_validate(native['updates'][0]['item'])
-            assert patch.reference_sections.prompt['positive']
-            continue  # Verified-read merging is covered by the customer regression.
-        item = co.ContentItem(title='案例', **native['updates'][0]['item'])
-        assert valid_reference_prompts_presentation(co.ContentDocument(title='案例', display_prefix='# 参考图判断\n摄影参考。', items=(item,)))
+    for example in projected['parameters']['examples']:
+        Draft202012Validator(projected['parameters']).validate(example)
     result = await read(r, p, h, q, row, 3)
-    assert result['format_contract'] == content_format_contract(REFERENCE_PROMPTS_PROFILE)
-    bad = {'base': ref(row, 3), 'updates': [{'item_index': 3, 'item': {'body': '漏掉标题的正文\n\n## 负面提示词\n不要水印。'}}]}
+    assert result['format_contract']['version'] == 3 and result['format_contract']['profile_id'] is None
+    block = result['item']['blocks'][0]
     before = r.task_execution_state
-    await execute(r, p, h, q, [model_call(co.SAVE, bad, 'bad-presentation')])
-    result = json.loads(p.messages[-1]['content'])
-    assert result['code'] == co.PRESENTATION_INCOMPLETE
-    assert result['issues'] == [{'path': '$.updates[0].item.body', 'reason': '缺少必需章节：完整生图提示词'}]
-    assert result['format_contract']['profile_id'] == REFERENCE_PROMPTS_PROFILE
-    assert r.task_execution_state == before
-    fixed = copy.deepcopy(bad)
-    fixed['updates'][0]['item']['body'] = '## 完整生图提示词\n修订后的完整封面提示词。\n\n## 负面提示词\n不要水印。'
-    await execute(r, p, h, q, [model_call(co.SAVE, fixed, 'fixed-presentation')])
-    assert json.loads(p.messages[-1]['content'])['ok']
+    update = {'base': result['content_source'], 'updates': [{'plan_id': result['item']['id'],
+        'item': {'block_ops': [{'op': 'replace', 'block_id': block['id'], 'text': block['text'] + '\n新要求完整保留。'}]}}]}
+    await execute(r, p, h, q, [model_call(co.SAVE, update, 'edit-block')])
+    assert json.loads(p.messages[-1]['content'])['ok'], p.messages[-1]
     latest, = co.catalog(r.task_execution_state)
-    _, doc, _ = co.load(r.task_execution_state, ref(latest, 3))
-    assert valid_reference_prompts_presentation(doc)
-    h._execute_tool_calls.assert_not_awaited()
+    revised = co.load(r.task_execution_state, ref(latest, 3))[1]
+    assert revised.version == 3 and revised.items[2].blocks[0].id == block['id']
+    assert revised.items[:2] == co.load(before, ref(row))[1].items[:2]
 
 
 @pytest.mark.asyncio
@@ -177,9 +162,9 @@ async def test_stored_generic_format_does_not_gain_an_unrelated_active_image_pro
         lambda _: {'reference': (REFERENCE_PROMPTS_PROFILE, True, 'reviewed')})
     schema = co.save_schema(r)['function']
     assert not schema['description'].startswith('按当前参考图提示词方法')
-    assert all('完整生图提示词' not in e['updates'][0]['item']['body'] for e in schema['parameters']['examples'])
+    assert 'reference_sections' not in schema['parameters']['$defs']['ContentItemPatch']['properties']
     params = schema['parameters']
-    valid = {'document': {'title': '普通稿件', 'items': [{'title': '通知', 'body': '正文。'}]},
+    valid = {'document': {'title': '普通稿件', 'items': [{'title': '通知', 'blocks': [{'title': '正文', 'text': '正文。'}]}]},
         'confirmation': {'tool': 'generate_image', 'wait_all': True}}
     Draft202012Validator(params).validate(valid)
     invalid = copy.deepcopy(valid)

@@ -1026,7 +1026,7 @@ async def _run_loop(
             and not (runtime.task_execution_state is not None and revision_blocked(runtime)))
         prepared.content_output_available = False
         prepared.reference_text_delivery = False
-        prepared.prompt_items_delivery = False
+        prepared.content_preview_available = False
         prepared.plain_image_text_delivery = False
         prepared.saved_image_repeat = False
         prepared.allow_image_call_repair = False
@@ -1062,8 +1062,6 @@ async def _run_loop(
                     content_state, handler, request, prepared.execution_context)
             from services.task_execution.image_reference_catalog import for_runtime
             selected_context = content_tools.semantic_context(request, runtime)
-            prepared.prompt_items_delivery = content_tools.prefers_prompt_items(
-                request, runtime, server_image_plan=server_image_plan)
             tools = [*content_tools.model_tools(
                 tools, selectable_source_images=content_objects.has_selectable_source_images(content_state),
                 saved_text_available=saved_source_available,
@@ -1081,10 +1079,13 @@ async def _run_loop(
                 current_images=content_objects.current_source_images(request),
                 first_delivery=first_delivery,
                 image_reference_catalog=for_runtime(runtime),
-                prompt_items=prepared.prompt_items_delivery,
                 writing_new=(content_tools.semantic_intent(request, runtime) == 'write'
                              and not content_tools.revises_saved_item(request, runtime)),
             ), *content_tools.SCHEMAS]
+            if content_tools.image_writing_only_request(request, runtime):
+                for tool in tools:
+                    if tool['function']['name'] == content_objects.SAVE:
+                        tool['function']['parameters']['properties']['continue_execution']['const'] = False
             from services.task_execution import item_confirmation
             media = item_confirmation.directive(request, runtime)
             waits = tuple(media.wait_for)
@@ -1111,12 +1112,10 @@ async def _run_loop(
                 from services.task_execution.content_revision import offer as revision_offer
                 tools = revision_offer(runtime, request, tools)
             prepared.content_output_available = not server_image_plan
-            prepared.reference_text_delivery = content_tools.prefers_reference_text(
-                request, runtime, saved_source_available=saved_source_available, server_image_plan=server_image_plan) and not prepared.prompt_items_delivery
-            prepared.plain_image_text_delivery = content_tools.prefers_plain_image_text(
-                request,runtime,saved_source_available=saved_source_available,server_image_plan=server_image_plan)
-            # The host owns registration (including waiting conditions) for
-            # reference authoring; do not offer a competing JSON delivery path.
+            prepared.reference_text_delivery = False
+            prepared.plain_image_text_delivery = False
+            prepared.content_preview_available = any(
+                t.get('function', {}).get('name') == content_objects.SAVE for t in tools)
             if prepared.reference_text_delivery:
                 tools = [tool for tool in tools if tool.get('function', {}).get('name') != content_objects.SAVE]
             if content_tools.image_writing_only_request(request, runtime):
@@ -1183,12 +1182,16 @@ async def _run_loop(
                 restored = restored_content_calls(runtime, prepared.content_visible_tool_names)
             from services.task_execution.content_delivery import pending_response
             proposal = pending_response(runtime, request) if runtime and not restored else None
+            prepared.legacy_content_replay = bool(proposal and proposal.get('version') == 1)
+            if prepared.legacy_content_replay:
+                prepared.content_preview_available = False
             if proposal:
                 turn_text, turn_thinking, calls, previewed_call_ids = proposal['text'], '', proposal['calls'], set()
                 totals.last_finish_reason = proposal.get('finish_reason')
+                prepared.content_output_references = ''
                 prepared.last_provider_output = None
                 prepared.last_reasoning_content = ''
-                if turn_text:
+                if turn_text and not (prepared.legacy_content_replay and content_objects.is_content_output(turn_text)):
                     totals.text += turn_text
                     await sink.on_text(turn_text)
             elif restored:
@@ -1248,11 +1251,11 @@ async def _run_loop(
                     prepared.messages, blocks, turn, next_model_round=model_round,
                     repeated_tool_call_guard=repeated_tool_call_guard))
                 continue
-        if direct_enabled(runtime) and any(c['name'] == content_objects.SAVE for c in calls):
+        if direct_enabled(runtime) and not proposal and any(c['name'] == content_objects.SAVE for c in calls):
             from services.task_execution.content_delivery import stage_response
             await stage_response(runtime, request, prepared, blocks, turn, current_model_round,
                                  turn_text, calls, totals.last_finish_reason, _build_replay_context,
-                                 source='prompt_items' if prepared.prompt_items_delivery else 'tool')
+                                 source='tool')
         if prepared.delivery_call_repair and not prepared.budget.stop_reason:
             state = content_tools.checkpoint_state(runtime)
             targets = prepared.delivery_call_repair
@@ -1278,7 +1281,8 @@ async def _run_loop(
             turn_text = content_tools.IMAGE_NOT_SUBMITTED
             totals.text += turn_text
             await sink.on_text(turn_text)
-        tagged = prepared.content_output_available and content_objects.is_content_output(turn_text)
+        tagged = bool(getattr(prepared, 'legacy_content_replay', False)
+            and prepared.content_output_available and content_objects.is_content_output(turn_text))
         indexed = None
         mixed_draft = False
         if len(calls) == 1 and calls[0]['name'] == content_objects.SAVE:
@@ -1287,7 +1291,9 @@ async def _run_loop(
                 mixed_draft = isinstance(draft, dict) and 'document' in draft and not draft.get('continue_execution')
             except ValueError:
                 pass
-        if (not prepared.prompt_items_delivery and prepared.content_output_available and not tagged and totals.last_finish_reason != 'length'
+        if (prepared.content_output_available and (not getattr(prepared, 'content_preview_available', False)
+                     or getattr(prepared, 'legacy_content_replay', False))
+                and not tagged and totals.last_finish_reason != 'length'
                 and (not calls or mixed_draft)):
             from services.task_execution.content_groups import index_document
             try:
@@ -1323,7 +1329,7 @@ async def _run_loop(
                     document = indexed.document
             except ValueError:
                 indexed = None  # An unindexable answer is still the user's completed reply.
-        reference_unregistered = (prepared.reference_text_delivery or prepared.prompt_items_delivery) and not calls and not indexed
+        reference_unregistered = prepared.reference_text_delivery and not calls and not indexed
         if indexed or tagged or reference_unregistered:
             await _append_turn_blocks(blocks, sink, thinking=turn_thinking, text='',
                                       thinking_duration_ms=getattr(prepared, 'last_thinking_duration_ms', None))
@@ -1450,6 +1456,13 @@ async def _run_loop(
         repeated_tool_call_action = repeated_tool_call_guard.observe(
             guard_calls, input_revision=input_revision(runtime, request))
         if repeated_tool_call_action == "stop":
+            if all(call['name'] == content_objects.SAVE for call in calls):
+                notice = {'type': 'text', 'text': content_objects.SAVE_FAILED_TEXT,
+                          'content_delivery_final': True, 'content_incomplete': True}
+                blocks.append(notice)
+                totals.text += notice['text']
+                await sink.on_block(notice)
+                return None
             await _stop_repeated_tool_calls(
                 calls=calls,
                 previewed_call_ids=previewed_call_ids,
@@ -1480,6 +1493,12 @@ async def _run_loop(
         )
         if blocks and blocks[-1].get('content_delivery_final') is True:
             return None
+        if saving_content:
+            response = runtime.checkpoint_base.get('_content_response_v1') or {}
+            if (response.get('phase') == 'committed' and response.get('delivery_complete')
+                    and any(b.get('content_artifact_id') == response.get('artifact_id')
+                            and b.get('content_delivery_final') for b in blocks)):
+                return None
         if saving_content and content_objects.save_repair_exhausted(prepared.messages):
             break
         executor = getattr(handler, "_tool_executor", None)
@@ -1603,8 +1622,8 @@ async def _read_turn_impl(
     model_gateway = _get_model_gateway(prepared)
     # Old in-band delivery markers must never be emitted as text. Ordinary
     # response chunks use the chat stream directly, independently of tools.
-    probing_legacy = (not task_review and getattr(prepared, 'content_output_available', False)
-                      and not getattr(prepared, 'prompt_items_delivery', False))
+    probing_legacy = (not task_review and getattr(prepared, 'legacy_content_replay', False)
+                      and getattr(prepared, 'content_output_available', False))
     from services.task_execution.direct_loop import followup_source
     awaiting_content_owner = runtime is not None and runtime.task_execution_state is None and followup_source(runtime) is not None
     defer_narrative = getattr(prepared, "defer_ecom_narrative", False)
@@ -1632,12 +1651,6 @@ async def _read_turn_impl(
 
     skills = runtime.skill_runtime if runtime and not task_review else None
     messages = project_interrupt_history(prepared.messages)
-    if not task_review and getattr(prepared, 'prompt_items_delivery', False):
-        messages = [*messages, {'role': 'system', 'content': content_tools.PROMPT_ITEMS_INSTRUCTION}]
-    elif not task_review and getattr(prepared, 'reference_text_delivery', False):
-        messages = [*messages, {'role': 'system', 'content': content_tools.REFERENCE_TEXT_INSTRUCTION}]
-    elif not task_review and getattr(prepared, 'plain_image_text_delivery', False):
-        messages = [*messages, {'role': 'system', 'content': content_tools.PLAIN_IMAGE_TEXT_INSTRUCTION}]
     if image_completion:
         from services.task_execution.image_continuation import model_recovery_facts
 
@@ -1657,10 +1670,7 @@ async def _read_turn_impl(
                 '如果用户还要求其他交付，直接完成那些工作。'
             )
         messages = [*messages, {'role': 'system', 'content': instruction}]
-    if skills and getattr(prepared, 'prompt_items_delivery', False):
-        model_messages = skills.model_messages(messages, tools, prompt_items_delivery=True)
-    else:
-        model_messages = skills.model_messages(messages, tools) if skills else messages
+    model_messages = skills.model_messages(messages, tools) if skills else messages
     visual_input = None
     if runtime is not None and not task_review:
         from services.task_execution.image_visual_input import prepare as prepare_visual_input
@@ -1722,7 +1732,7 @@ async def _read_turn_impl(
     )
     from .content_stream import PromptPreview
     prompt_preview = (PromptPreview(runtime) if runtime is not None and not task_review
-                      and getattr(prepared, 'prompt_items_delivery', False) else None)
+                      and getattr(prepared, 'content_preview_available', False) else None)
     stream_iterator = stream.__aiter__()
     while True:
         next_chunk = asyncio.create_task(stream_iterator.__anext__())
@@ -1875,8 +1885,8 @@ async def _read_turn_impl(
         await prompt_preview.update(calls, blocks, sink, force=True)
     from services.adapters.dashscope.responses import CACHE_MODELS
     prepared.last_reasoning_content = turn_thinking if getattr(model_gateway, "model_id", "") in CACHE_MODELS else ""
-    content_output = (not task_review and getattr(prepared, 'content_output_available', False)
-                      and content_objects.is_content_output(turn_text))
+    content_output = (not task_review and getattr(prepared, 'legacy_content_replay', False)
+                      and getattr(prepared, 'content_output_available', False) and content_objects.is_content_output(turn_text))
     if builtin_sources:
         from services.handlers.chat.builtin_tools import source_text
         references = source_text(builtin_sources)
@@ -2159,6 +2169,7 @@ async def _execute_tools_impl(
                 # All original read, scope, target and version gates still run below.
                 if (call['name'] == content_objects.SAVE and not recovery_only
                         and not content_output_registration
+                        and not getattr(prepared, 'legacy_content_replay', False)
                         and not isinstance(call, NativeToolCall)):
                     offered = getattr(prepared, 'model_visible_tools', {}).get(call['name'])
                     if offered is None:
@@ -2213,7 +2224,7 @@ async def _execute_tools_impl(
                 if block is not None:
                     block.update(status='error', output=output)
                     await sink.on_block_update(block)
-                else:
+                elif call['name'] != content_objects.SAVE:
                     block = {'type': 'tool_step', 'tool_call_id': call['id'], 'tool_name': call['name'],
                              'input': call['arguments'], 'status': 'error', 'output': output}
                     blocks.append(block)
@@ -2665,6 +2676,7 @@ async def _execute_tools_impl(
             if not content_output_registration:
                 prepared.messages.append(assistant)
             saved_block = None
+            preview_position = None
             for call in calls:
                 result = {'ok':False,'code':'CONTENT_SAVE_BATCH_BARRIER'}
                 if call['name'] == content_objects.SAVE and len(calls) == 1:
@@ -2691,7 +2703,8 @@ async def _execute_tools_impl(
                         delivery_record = runtime.checkpoint_base.get(delivery_key) or {}
                         visible_draft = (delivery_record.get('visible_draft') if delivery_record.get('input_revision')
                                          == input_revision(runtime, request) else None)
-                        if not content_tools.semantic_runtime(runtime) and visible_draft and (save_value.document is None
+                        structured_draft = bool(save_value.document and any(item.blocks for item in save_value.document.items))
+                        if not structured_draft and not content_tools.semantic_runtime(runtime) and visible_draft and (save_value.document is None
                                 or visible_draft not in content_objects.render(save_value.document)):
                             raise TaskError(content_objects.DRAFT_CONFLICT)
                         visible_prefix = content_objects.matches_visible_prefix(save_value, turn_text)
@@ -2699,7 +2712,7 @@ async def _execute_tools_impl(
                         # document as separate visible blocks. Only the document
                         # is registered as executable text; neither is replaced.
                         # Old replay proposals retain their original contract.
-                        if (not content_tools.semantic_runtime(runtime) and turn_text.strip() and not visible_prefix
+                        if (not structured_draft and not content_tools.semantic_runtime(runtime) and turn_text.strip() and not visible_prefix
                                 and (not save_value.continue_execution or save_value.show_content)):
                             raise TaskError(content_objects.DRAFT_CONFLICT)
                         from services.task_execution.content_source import call_state
@@ -2738,10 +2751,7 @@ async def _execute_tools_impl(
                             author_request=content_tools.visual_author_request(request, content_output_registration, runtime),
                             allow_implicit_execution_materials=server_image_plan,
                             request_context=save_context, waiting_conditions=conditions,
-                            prompt_items=((getattr(prepared, 'prompt_items_delivery', False)
-                                or delivery_record.get('projection_source') == 'prompt_items'
-                                and delivery_record.get('input_revision') == input_revision(runtime, request))
-                                and save_value.document is not None and not content_output_registration),
+
                         )
                         result = {'ok':True,'object':next(row for row in content_objects.catalog(candidate, for_model=True)
                                                          if row['artifact_id']==artifact.id)}
@@ -2824,10 +2834,12 @@ async def _execute_tools_impl(
                 if not content_output_registration:
                     prepared.messages.append({'role':'tool','tool_call_id':call['id'],'content':json.dumps(result,ensure_ascii=False)})
                 blocks[:] = [b for b in blocks if b.get('tool_call_id') != call['id']]
-            if (saved_block is not None and getattr(prepared, 'prompt_items_delivery', False)
+            if (saved_block is not None and getattr(prepared, 'content_preview_available', False)
                     and len(calls) == 1):
                 from .content_stream import delivery_id
                 saved_block.update(content_delivery_id=delivery_id(runtime), content_incomplete=False)
+                preview_position = next((i for i,b in enumerate(blocks)
+                    if b.get('content_delivery_id') == saved_block['content_delivery_id']), None)
                 blocks[:] = [b for b in blocks if b.get('content_delivery_id') != saved_block['content_delivery_id']]
             if saved_block is not None:
                 prefix = save_value.document.display_prefix if save_value.document is not None else None
@@ -2841,7 +2853,10 @@ async def _execute_tools_impl(
                     blocks.pop(text_index)
                     if totals.text.endswith(replaced):
                         totals.text = totals.text[:-len(replaced)]
-                blocks.append(saved_block)
+                if preview_position is None:
+                    blocks.append(saved_block)
+                else:
+                    blocks.insert(preview_position, saved_block)
                 if content_output_registration:
                     assistant.pop('tool_calls', None)
                     prepared.messages.append({**assistant, 'content': saved_block['text']})
@@ -2849,7 +2864,7 @@ async def _execute_tools_impl(
             finish_response(runtime, saved_block, result, request=request,
                 delivery_complete=value.delivery_complete if result.get('ok') else True,
                 source='visible_text' if content_output_registration
-                    else 'prompt_items' if getattr(prepared, 'prompt_items_delivery', False) else 'tool')
+                    else 'tool')
             original_skills=runtime.skill_runtime
             runtime.skill_runtime=retire_saved_image_method(runtime,candidate)
             await commit_projection(runtime=runtime,candidate=candidate,prepared=prepared,blocks=blocks,
@@ -2862,7 +2877,10 @@ async def _execute_tools_impl(
                        elapsed_ms=(time.monotonic() - content_save_started) * 1000, metrics={'ok': result.get('ok') is True})
             if saved_block is not None:
                 if not indexed_gaps:
-                    totals.text += saved_block['text']
+                    if preview_position is not None and turn_text and totals.text.endswith(turn_text):
+                        totals.text = totals.text[:-len(turn_text)] + saved_block['text'] + turn_text
+                    else:
+                        totals.text += saved_block['text']
                 await sink.on_block(saved_block)
                 chat_phase('content.published', task_id=request.task_id,
                            elapsed_ms=(time.monotonic() - content_save_started) * 1000,
@@ -3050,7 +3068,7 @@ async def _execute_tools_impl(
                     slot = item_confirmation.slot(runtime.task_execution_state, call['name'], source['reference'])
                     if slot is not None:
                         media_slots[call['id']] = slot
-                        item_confirmation.record_slot(runtime, runtime.task_execution_state, call, source['reference'])
+                        item_confirmation.record_slot(runtime, runtime.task_execution_state, call, source['reference'], compiled=resolved)
                     projected_calls.append({**call,'arguments':json.dumps(resolved,ensure_ascii=False)})
                     continue
                 projected_calls.append(call)

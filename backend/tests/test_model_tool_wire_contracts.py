@@ -135,7 +135,7 @@ async def test_image_and_save_admit_same_material_reference(wire_contracts, refe
     ]}
     for name, arguments, model in (
         ('generate_image', {'draft': item}, InlineRequest),
-        ('save_task_text', {'document': {'title': '新图', 'items': [item]}}, content_objects.SaveContent),
+        ('save_task_text', {'document': {'title': '新图', 'items': [{k:v for k,v in item.items() if k != 'body'} | {'blocks': [{'title': '完整提示', 'text': item['body']}]}]}}, content_objects.SaveContent),
     ):
         parameters = wire_contracts[name]
         assert Draft202012Validator(parameters).is_valid(arguments) is valid

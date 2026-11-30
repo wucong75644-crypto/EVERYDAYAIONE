@@ -11,7 +11,16 @@ from services.handlers.chat.outcome_builder import build_content_parts
 from services.handlers.chat_context.history_outcomes import project_completed_assistant
 from services.task_execution import content_objects as co
 from services.task_execution.content_delivery import KEY, pending_response, stage_response
-from tests.test_content_objects import case, document, model_save_chunk, run_content_loop, ref
+from tests.test_content_objects import case, document as legacy_document, model_save_chunk, run_content_loop, ref
+from services.task_execution.content_blocks import assign_document, render_plan
+
+
+def document():
+    value = legacy_document()
+    value.pop("notes", None)
+    for item in value["items"]:
+        item["blocks"] = [{"title": "完整内容", "text": item.pop("body")}]
+    return value
 
 
 @pytest.mark.asyncio
@@ -21,27 +30,29 @@ async def test_explicit_intro_saves_displays_and_reuses_every_body_once():
         saved.append((point, copy.deepcopy(payload)))
         return {'outcome': 'saved'}
     r, p, h, q = case(checkpoint)
-    draft = document() | {'display_prefix': '下面是三条完整提示词。'}
+    draft = document()
+    intro = '下面是三条完整提示词。'
     async def stream(**kwargs):
-        yield StreamChunk(content=draft['display_prefix'])
+        yield StreamChunk(content=intro)
         yield model_save_chunk(draft)
     from services.agent.observability.chat_lifecycle import capture_chat_lifecycle
     timings = []
     with capture_chat_lifecycle(timings):
         _, blocks, totals = await run_content_loop(r, p, h, q, stream)
     assert {'content.proposal_saved', 'content.registration.end', 'content.published'} <= {row['phase'] for row in timings}
-    part, = build_content_parts(blocks, fallback_text=totals.text)
-    canonical = co.render(co.ContentDocument.model_validate(draft))
-    assert part.text == canonical == totals.text
-    assert all(canonical.count(item['body']) == 1 for item in draft['items'])
+    parts = build_content_parts(blocks, fallback_text=totals.text)
+    part, = [p for p in parts if getattr(p, 'content_artifact_id', None)]
+    canonical = co.render(assign_document(co.ContentDocument.model_validate(draft), 'expected'))
+    assert part.text == canonical and totals.text == intro + canonical
+    assert all(canonical.count(item['blocks'][0]['text']) == 1 for item in draft['items'])
     row, = co.catalog(r.task_execution_state)
     assert part.content_artifact_id == row['artifact_id']
     for i, item in enumerate(draft['items'], 1):
         native, _ = co.compile_input(r.task_execution_state, 'generate_image', {}, ref(row, i))
-        assert native['prompt'] == item['body']
+        assert native['prompt'] == '## 完整内容\n\n' + item['blocks'][0]['text']
         assert native['references'] == [{'message_id': 'original', 'content_index': 1, 'role': '原产品'}]
     proposed = next(value for point, value in saved if point == SafePoint.BEFORE_TOOL)
-    assert proposed[KEY]['text'] == draft['display_prefix']
+    assert proposed[KEY]['text'] == intro
     assert not any(m.get('tool_calls') for m in proposed['messages'])
     assert saved[-1][1][KEY]['phase'] == 'committed'
     history = project_completed_assistant([part.model_dump(mode='json')])
@@ -51,26 +62,21 @@ async def test_explicit_intro_saves_displays_and_reuses_every_body_once():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('thinking_on_repair', [False, True])
-async def test_intro_without_explicit_prefix_gets_one_protocol_repair_not_silent_success(thinking_on_repair):
+async def test_intro_stays_separate_without_forcing_a_second_authoring_call(thinking_on_repair):
     r, p, h, q = case()
     draft, rounds = document(), []
     intro = '下面是三条完整提示词。'
     async def stream(**kwargs):
-        rounds.append(copy.deepcopy(kwargs['messages']))
-        if len(rounds) == 1:
-            yield StreamChunk(content=intro)
-            yield model_save_chunk(draft)
-        else:
-            assert co.DRAFT_CONFLICT in json.dumps(kwargs['messages'], ensure_ascii=False)
-            if thinking_on_repair:
-                yield StreamChunk(thinking_content='核对原文和前言。')
-            yield model_save_chunk(draft | {'display_prefix': intro})
+        rounds.append(kwargs)
+        if thinking_on_repair:
+            yield StreamChunk(thinking_content='核对原文。')
+        yield StreamChunk(content=intro)
+        yield model_save_chunk(draft)
     _, blocks, totals = await run_content_loop(r, p, h, q, stream)
-    assert len(rounds) == 2
-    assert len(co.catalog(r.task_execution_state)) == 1
-    assert all(any(item['body'] in b.get('text', '') for b in blocks) for item in draft['items'])
+    assert len(rounds) == 1 and len(co.catalog(r.task_execution_state)) == 1
+    assert all(any(item['blocks'][0]['text'] in b.get('text', '') for b in blocks) for item in draft['items'])
     assert not any(b.get('content_incomplete') for b in blocks)
-    assert len([b for b in blocks if b.get('type') == 'text']) == 1
+    assert len([b for b in blocks if b.get('type') == 'text']) == 2
     assert totals.text.count(intro) == 1
     h._execute_tool_calls.assert_not_awaited()
 
@@ -84,7 +90,9 @@ async def test_prose_after_failed_save_cannot_complete_delivery_even_without_tas
         rounds += 1
         if rounds == 1:
             yield StreamChunk(content='五条提示词已经保存。')
-            yield model_save_chunk(document())
+            invalid = document()
+            del invalid['items'][0]['blocks'][0]['text']
+            yield model_save_chunk(invalid)
         else:
             yield StreamChunk(content='已完成，直接使用即可。')
     _, blocks, totals = await run_content_loop(r, p, h, q, stream)
@@ -146,10 +154,14 @@ async def test_actual_actor_events_match_the_frontend_replay_fixture():
     events = _DeliveryStore()
     sink = ActorWebSink(_DB([]), _delivery(), r.cancellation_event, _WebSocket(), delivery_store=events)
     await sink.start()
-    async def stream(**kwargs):
-        yield StreamChunk(content=fixture['proposal']['display_prefix'])
-        yield model_save_chunk(fixture['proposal'])
-    _, blocks, _ = await run_content_loop(r, p, h, q, stream, sink=sink)
+    from services.handlers.chat.execution_engine import _build_replay_context
+    old_call = {'id': 'legacy-durable', 'name': co.SAVE, 'arguments': json.dumps({'document': fixture['proposal']})}
+    await stage_response(r, q, p, [], 0, 0, fixture['proposal']['display_prefix'], [old_call], 'tool_calls', _build_replay_context)
+    r.checkpoint_base[KEY]['version'] = 1
+    async def no_model(**kwargs):
+        pytest.fail('Durable legacy proposals must replay without a model call')
+        yield
+    _, blocks, _ = await run_content_loop(r, p, h, q, no_model, sink=sink)
     observed = []
     for event, payload in events.events:
         if event == 'message_chunk' or (event == 'content_block_add' and payload['block'].get('content_artifact_id')):
@@ -206,7 +218,7 @@ async def test_new_input_after_rejected_draft_does_not_inherit_old_visible_const
     finish_response(r, None, {'ok': False, 'code': co.DRAFT_CONFLICT}, request=q)
     # Authenticated subsequent input, not a model-provided substitute.
     changed = replace(q, context_anchor=SimpleNamespace(input_message_id='new-input', base_revision=1))
-    new_draft = document() | {'display_prefix': '新要求对应的前言。'}
+    new_draft = document()
     new_call = {**call, 'id': 'new-save', 'arguments': json.dumps({'document': new_draft})}
     await stage_response(r, changed, p, [], 1, 1, '', [new_call], None, _build_replay_context)
     assert 'visible_draft' not in r.checkpoint_base[KEY]

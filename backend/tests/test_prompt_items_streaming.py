@@ -58,7 +58,7 @@ async def test_visible_before_generation_finishes_then_same_text_commits_and_com
     assert sink.blocks==blocks
     for index,text in enumerate(texts,1):
         args,_=co.compile_input(r.task_execution_state,'generate_image',{},ref(row,index))
-        assert args['prompt']==text and args['aspect_ratio']=='3:4' and args['resolution']=='2K'
+        assert args['prompt']=='## 完整内容\n\n'+text and args['aspect_ratio']=='3:4' and args['resolution']=='2K'
     h._execute_tool_calls.assert_not_awaited()
 
 async def test_truncated_parameters_leave_uncommitted_preview_not_an_executable_plan():
@@ -177,15 +177,15 @@ async def test_prose_after_partial_parameters_repairs_without_duplicate_intro_or
         nonlocal rounds
         rounds+=1
         doc=delivery_document(TEXTS[:2])
-        if rounds==2:doc['display_prefix']=intro
         raw=json.dumps({'document':doc},ensure_ascii=False)
         yield StreamChunk(tool_calls=[ToolCallDelta(index=0,id='plans',name=co.SAVE,arguments_delta=raw[:len(raw)//2])])
         if rounds==1:yield StreamChunk(content=intro)
         yield StreamChunk(tool_calls=[ToolCallDelta(index=0,arguments_delta=raw[len(raw)//2:])])
         yield StreamChunk(finish_reason='tool_calls')
     _,blocks,totals=await run_content_loop(r,p,h,q,model,sink=sink)
-    assert rounds==2
+    assert rounds==1
     row,=co.catalog(r.task_execution_state);_,doc,_=co.load(r.task_execution_state,ref(row))
-    assert totals.text==sink.text==co.render(doc)
-    assert len([b for b in sink.blocks if b.get('type')=='text'])==1
+    assert totals.text==sink.text
+    assert co.render(doc) in sink.text
+    assert len([b for b in sink.blocks if b.get('content_delivery_id')])==1
     assert sink.text.count(intro)==1

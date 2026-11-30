@@ -159,7 +159,8 @@ class ModelReferenceBoundary:
 
     def repair(self, error, offered=None):
         from .content_reference_catalog import ContentReferenceError
-        from .reference_prompt_format import FormatArgumentsError, MODEL_GUIDANCE
+        from .reference_prompt_format import FormatArgumentsError
+        from .content_block_contract import GUIDANCE
         from .content_source import ContentSourceError
         if isinstance(error, ContentSourceError):
             result = error.repair()
@@ -175,7 +176,7 @@ class ModelReferenceBoundary:
             result = {'ok': False, 'accepted': False, 'code': str(error),
                 'submission_state': 'not_dispatched', 'issues': error.issues,
                 'recovery': {'action': 'repair_arguments'},
-                'message': (offered or {}).get('description') or MODEL_GUIDANCE}
+                'message': (offered or {}).get('description') or GUIDANCE}
         else:
             result = {'ok': False, 'accepted': False, 'code': str(error),
                 'submission_state': 'not_dispatched', 'recovery': {'action': 'repair_arguments'},

@@ -70,7 +70,7 @@ class SkillCapabilityStatus(Contract):
 class TaskStageContract(Contract):
     """Explicit output protocol; it never declares business authority."""
     version: Literal[1] = 1
-    output_profile: Literal['reference-prompts-v1', 'ecommerce-image-plan-v1']
+    output_profile: Literal['reference-prompts-v1', 'content-blocks-v1', 'ecommerce-image-plan-v1']
     restriction_scope: Literal['phase', 'task'] = 'task'
 
 

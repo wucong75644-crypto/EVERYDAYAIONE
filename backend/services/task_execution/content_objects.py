@@ -10,6 +10,7 @@ from pydantic.json_schema import SkipJsonSchema
 from .reference_prompt_format import ReferenceSectionPatch, RENDERED_LIMITS
 from .contracts import Artifact, Fact, Key, TaskError, MAX_INLINE_TEXT_CHARS
 from .item_confirmation import MediaDirective
+from .content_blocks import ContentBlock, BlockOperation, BODY_LIMIT, render_blocks, render_plan, block_hash
 from .reducer import digest, register_artifacts, complete_step
 
 SAVE = 'save_task_text'
@@ -20,6 +21,7 @@ ATTACHMENT_USAGE_REQUIRED = 'CONTENT_ATTACHMENT_USAGE_REQUIRED'
 PRESENTATION_INCOMPLETE = 'CONTENT_PRESENTATION_INCOMPLETE'
 SAVE_FAILED_TEXT = '这次没能保存完整原文，尚未交付方案。请让我重新整理后再执行。'
 TAG = 'content.object.v2'
+BLOCK_TAG = 'content.object.v3'
 PROTOCOL = 'content-objects-v2'
 OUTPUT_START = '<content-delivery>'
 OUTPUT_END = '</content-delivery>'
@@ -31,8 +33,36 @@ OUTPUT_MARKERS = re.compile(
 
 class ContentReference(Fact):
     artifact_id: Key
-    item_index: int = Field(strict=True, ge=1, le=100)
+    item_index: int = Field(default=1, strict=True, ge=1, le=100)
+    revision: int | None = Field(default=None, strict=True, ge=1)
+    plan_id: Key | None = None
     sha256: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
+
+    @model_serializer(mode='wrap')
+    def stored_fields(self, handler):
+        result = handler(self)
+        for key in ('revision', 'plan_id'):
+            if getattr(self, key) is None:
+                result.pop(key, None)
+        if self.plan_id and 'item_index' not in self.model_fields_set:
+            result.pop('item_index', None)
+        return result
+
+
+class ContentReadReference(ContentReference):
+    plan_ids: tuple[Key, ...] | None = Field(default=None, min_length=1, max_length=100)
+    block_ids: tuple[Key, ...] | None = Field(default=None, min_length=1, max_length=100)
+    all_items: bool = False
+
+    @model_validator(mode='after')
+    def selectors(self):
+        choices = sum((self.plan_ids is not None, self.block_ids is not None, self.all_items))
+        if choices > 1 or choices and ('item_index' in self.model_fields_set or self.plan_id is not None):
+            raise ValueError('CONTENT_READ_SELECTION_CONFLICT')
+        for values in (self.plan_ids, self.block_ids):
+            if values and len(values) != len(set(values)):
+                raise ValueError('CONTENT_READ_SELECTION_DUPLICATE')
+        return self
 
 class ImageMessageReference(Fact):
     model_config = {**Fact.model_config, 'json_schema_extra': {'x-reference-kind': 'image'}}
@@ -55,6 +85,8 @@ class ImageContentReference(ContentReference):
 
     @model_validator(mode='after')
     def image_choice(self):
+        if 'item_index' not in self.model_fields_set and self.plan_id is None:
+            raise ValueError('CONTENT_IMAGE_PLAN_REQUIRED')
         if sum(choice is not None for choice in (
                 self.source_image_indices, self.image_override, self.without_reference)) > 1:
             raise ValueError('CONTENT_IMAGE_SELECTION_CONFLICT')
@@ -124,8 +156,10 @@ class Presentation(Fact):
 
 
 class ContentItem(Presentation):
+    id: Key | None = None
+    blocks: tuple[ContentBlock, ...] = Field(default=(), max_length=100)
     title: str = Field(min_length=1, max_length=300, description='条目名称，由页面添加编号。')
-    body: str = Field(min_length=1, max_length=RENDERED_LIMITS['prompt'],description='用户可见并交给目标工具的完整最终原文，包括全部执行要求、限制和禁止项；后台逐字传递，不再拼接其他文字。')
+    body: str = Field(default='', max_length=BODY_LIMIT, description='旧稿完整原文；新版由后台从blocks组装，不与blocks同时填写。')
     materials: tuple[Material, ...] = Field(default=(), max_length=16,
         description='按用户意图填写实际使用的素材。只交付文字时可省略，后台保留当前原图供后续选择。' + MATERIAL_GUIDANCE)
     options: dict[str, Any] = Field(default_factory=dict,
@@ -136,15 +170,40 @@ class ContentItem(Presentation):
     def output_options(self):
         if set(self.options).intersection({'prompt','references','source_prompt','content_source','plan_source','chat_input','code'}):
             raise ValueError('CONTENT_OPTIONS_RESERVED')
-        if not self.body.strip():
+        if not self.body.strip() and not self.blocks:
             raise ValueError('CONTENT_BODY_EMPTY')
+        if self.body and self.blocks:
+            raise ValueError('CONTENT_BODY_BLOCKS_CONFLICT')
         return self
 
+    @model_serializer(mode='wrap')
+    def stored_fields(self, handler):
+        result = handler(self)
+        if self.display_prefix is None:
+            result.pop('display_prefix', None)
+        if self.id is None:
+            result.pop('id', None)
+        if not self.blocks:
+            result.pop('blocks', None)
+        else:
+            result.pop('body', None)
+        return result
+
 class ContentDocument(Presentation):
-    version: Literal[2] = 2
+    version: Literal[2, 3] = 2
+    shared_blocks: tuple[ContentBlock, ...] = Field(default=(), max_length=100)
     title: str = Field(min_length=1, max_length=300)
     notes: str = Field(default='', max_length=8000)
     items: tuple[ContentItem, ...] = Field(min_length=1, max_length=100)
+
+    @model_serializer(mode='wrap')
+    def stored_fields(self, handler):
+        result = handler(self)
+        if self.display_prefix is None:
+            result.pop('display_prefix', None)
+        if not self.shared_blocks:
+            result.pop('shared_blocks', None)
+        return result
 
 
 def is_content_output(text):
@@ -196,7 +255,7 @@ class SourceImage(Fact):
 
 
 class ContentRecord(Fact):
-    version: Literal[2] = 2
+    version: Literal[2, 3] = 2
     object_key: str
     revision: int = Field(strict=True, ge=1)
     document: ContentDocument
@@ -205,6 +264,20 @@ class ContentRecord(Fact):
     presentation_profile: str | None = None
     confirmation_items: tuple[int, ...] = ()
     confirmation_tool: Literal['generate_image', 'generate_video'] | None = None
+
+    @model_validator(mode='after')
+    def consistent_structure(self):
+        if self.version != self.document.version:
+            raise ValueError('CONTENT_RECORD_VERSION_MISMATCH')
+        if self.version == 3:
+            ids = [block.id for block in self.document.shared_blocks]
+            for item in self.document.items:
+                if item.blocks or item.id is not None:
+                    ids.extend([item.id, *(block.id for block in item.blocks)])
+                render_plan(self.document, item)
+            if any(key is None for key in ids) or len(ids) != len(set(ids)):
+                raise ValueError('CONTENT_ID_COLLISION')
+        return self
 
     @property
     def display_gaps(self):
@@ -220,6 +293,7 @@ class ContentRecord(Fact):
 
 
 class ContentItemPatch(Presentation):
+    block_ops: tuple[BlockOperation, ...] | None = Field(default=None, min_length=1, max_length=100)
     reference_sections: SkipJsonSchema[ReferenceSectionPatch | None] = None
 
     @model_serializer(mode='wrap')
@@ -227,6 +301,8 @@ class ContentItemPatch(Presentation):
         value = handler(self)
         if self.reference_sections is None:
             value.pop('reference_sections', None)
+        if self.block_ops is None:
+            value.pop('block_ops', None)
         return value
     title: str | None = Field(default=None,min_length=1,max_length=300)
     body: str | None = Field(default=None,min_length=1,max_length=RENDERED_LIMITS['prompt'],description='修改后的完整最终原文；替换该条原文，不附加旧版本的文字。')
@@ -240,8 +316,25 @@ class ContentItemPatch(Presentation):
         return self
 
 class ItemUpdate(Fact):
-    item_index: int = Field(strict=True, ge=1, le=100)
+    model_config = {**Fact.model_config, 'json_schema_extra': {'anyOf': [
+        {'required': ['item_index'], 'properties': {'item_index': {'type': 'integer'}}},
+        {'required': ['plan_id'], 'properties': {'plan_id': {'type': 'string'}}}]}}
+    item_index: int | None = Field(default=None, strict=True, ge=1, le=100)
+    plan_id: Key | None = None
     item: ContentItemPatch
+
+    @model_validator(mode='after')
+    def target(self):
+        if self.item_index is None and self.plan_id is None:
+            raise ValueError('CONTENT_UPDATE_TARGET_REQUIRED')
+        return self
+
+    @model_serializer(mode='wrap')
+    def stored_fields(self, handler):
+        result = handler(self)
+        if self.plan_id is None:
+            result.pop('plan_id', None)
+        return result
 
 class MessageItem(Fact):
     title: str = Field(min_length=1, max_length=300)
@@ -268,6 +361,7 @@ class SaveContent(Fact):
     base: ContentReference | None = Field(default=None, description='修订已有稿件时，原样复制读取回执中的content_source；与updates一起填写，不与document或message_source混用。')
     message_source: MessageContentSource | None = None
     updates: tuple[ItemUpdate, ...] = Field(default=(), max_length=100, description='仅列用户选定且需要修改的条目。item_index沿用原编号；item仅填写变化字段，body若提供必须是完整修订正文。未列条目及省略字段由后台保留；options若提供则须保留原有未改选项。')
+    shared_block_ops: tuple[BlockOperation, ...] | None = Field(default=None, min_length=1, max_length=100)
     delivery_complete: bool = Field(default=True, description='本轮文字已完整交付时为true。仍需继续保存其他稿件时为false；这只控制文字交付结束，不授权图片或其他执行。')
     continue_execution: bool = Field(default=False, description='仅在本轮还要求实际执行时设为 true。保存成功后仍需调用目标工具。')
     confirmation: MediaDirective | None = Field(
@@ -276,6 +370,13 @@ class SaveContent(Fact):
         default=None, description='仅当本轮已明确要求实际执行且 continue_execution=true 时，随 document 标记新的执行正文。仅撰写文字、方案或新系列设计必须省略本字段，不能因内容是新作就填写。每个条目的图片放 document.items[].materials，顶层没有materials。修订已有文字用 base 和 updates。')
     show_content: bool | None = Field(default=None, description=(
         '仅在用户同时要求交付文字且继续执行时设为true；只要求执行时省略，输入在后台登记。'))
+
+    @model_serializer(mode='wrap')
+    def stored_fields(self, handler):
+        result = handler(self)
+        if self.shared_block_ops is None:
+            result.pop('shared_block_ops', None)
+        return result
 
     @field_validator('document', 'base', mode='before')
     @classmethod
@@ -289,7 +390,8 @@ class SaveContent(Fact):
         if self.confirmation is not None and (self.confirmation.approved or self.confirmation.confirmation_only):
             raise ValueError('CONTENT_CONFIRMATION_EXISTING_ITEM_REQUIRED')
         if (sum(value is not None for value in (self.document, self.base, self.message_source)) != 1
-                or self.base is None and self.updates or self.base is not None and not self.updates):
+                or self.base is None and (self.updates or self.shared_block_ops)
+                or self.base is not None and not (self.updates or self.shared_block_ops)):
             raise ValueError('CONTENT_SAVE_FORM_INVALID')
         if self.message_source is not None and (not self.continue_execution or self.show_content):
             raise ValueError('CONTENT_MESSAGE_SOURCE_REQUIRES_EXECUTION')
@@ -311,17 +413,8 @@ def revision_examples(require_presentation=True):
 
 
 def revision_usage(require_presentation=True):
-    from .content_revision import READ_GUIDANCE
-    return (READ_GUIDANCE +
-        'base复制读取回执中的稿件引用，updates[].item_index沿用原编号，仅列用户指定条目。'
-        'item只提交变化字段；body是完整修订正文，保留未改细节和原结构。'
-        'options若填写会整体替换旧值，先复制完整原options再改指定字段；不换素材省略materials。'
-        '只改文字continue_execution=false；用户明确要求改稿并执行才为true，保存本身不派发。'
-        '以下两个完整JSON分别示范仅修改与修改后继续执行：'
-        + json.dumps(revision_examples(require_presentation), ensure_ascii=False)
-        + '。示例身份、正文和options仅示意格式，必须替换为真实读取的引用及原稿修订后的完整内容；'
-          '不能复制示例覆盖用户原稿。普通文字不添加图片章节。'
-          '第二例保存后用新回执content_source调用执行工具，其他条目的确认条件不变。')
+    from .content_block_contract import GUIDANCE
+    return GUIDANCE + ' 示例身份仅说明结构，必须复制真实读取回执的方案和板块ID，不能使用示例代替原稿。'
 
 
 REVISION_USAGE = revision_usage()
@@ -398,6 +491,8 @@ def selection_parameters(model=ContentReference):
     parameters = model.model_json_schema()
     del parameters['properties']['sha256']
     if model is ImageContentReference:
+        parameters['anyOf'] = [{'required': ['item_index']}, {'required': ['plan_id'],
+            'properties': {'plan_id': {'type': 'string'}}}]
         definitions = parameters.pop('$defs')
         array = next(option for option in parameters['properties']['image_override']['anyOf']
                      if option['type'] == 'array')
@@ -406,20 +501,14 @@ def selection_parameters(model=ContentReference):
 
 
 IMAGE_REVISION_GUIDANCE = (
-    ' 用户要求旧图片方案修改比例、清晰度或内容并出图时，不是原样执行：先读取所选条目的完整正文、options和素材，'
-    '用save_task_text的base及updates修订同一稿件，保存成功后再提交新回执中的content_source。'
-    '比例修改包括旧options.aspect_ratio为auto的情况；同时修订body、display_prefix内与新规格冲突的竖版/横版等要求。'
-    'updates[].item.options会整体替换旧options，须复制完整原options再只改用户指定字段，保留未改的分辨率和输出格式；'
-    '未要求换素材就省略materials，由后台保留。用户已要求修订并出图时continue_execution=true，'
-    '无需让用户再说一次先改方案；已有等待确认条件仍有效，不将本说明作为批准。'
-    '用户只要求改方案或先看文字时不提交图片。'
-    '目录items[].options是各条实际保存规格，不以整组标题推断其他条目的规格。'
-    '收到CONTENT_IMAGE_REVISION_REQUIRED表示尚未派发，可在同一轮按recovery读取并修订保存；'
-    '必须用保存成功回执中的新artifact_id执行，不能再次提交旧content_source。'
-    '待确认条目若在本次明确要求改规格并出图，后台仅将本次已确认条目绑定到保存成功的新版本，'
-    '回执approved_execution给出可执行条目；其他条目的等待条件保留。修改但未明确出图不算批准。')
+    ' 原样执行已保存方案直接传content_source，不重新整理或保存。'
+    '仅改输出规格时读取原options，再用base和updates只改options，保留全部未改规格、板块和素材。'
+    '改内容时先读取所改板块，按稳定plan_id和block_id提交block_ops，提交成功后执行新回执。'
+    '默认规格解析不算改稿。参数不重复写入板块text。确认和执行权限以真实用户请求及后台账本为准。')
 
 
+
+# Native v2 replay contract only; current model tools always use save_schema().
 SCHEMA = {'type': 'function', 'function': {'name': SAVE,
     'description': '保存或修订结构化稿件。新写分条方案、提示词或脚本可直接回复编号标题与完整正文，后台自动登记，无需重复保存。'
         '明确结构化保存时提交document，每条写title和body，页面展示原文。整组优先一次保存；分次交付时前几次delivery_complete=false，最后一次才为true，不能用continue_execution表示继续写稿。'
@@ -437,33 +526,14 @@ SCHEMA = {'type': 'function', 'function': {'name': SAVE,
 
 
 def save_schema(runtime):
-    from .direct_loop import active_image_methods
-    from .methods import REFERENCE_PROMPTS_PROFILE, REFERENCE_PROMPTS_PRESENTATION
-
-    from .content_revision import selected_format, READ_GUIDANCE
-    selected = selected_format(runtime)
-    reference = (selected['profile_id'] == REFERENCE_PROMPTS_PROFILE if selected is not None else
-                 any(method[0] == REFERENCE_PROMPTS_PROFILE for method in active_image_methods(runtime).values()))
-    if selected is None and not reference:
-        return SCHEMA
-    description = (REFERENCE_PROMPTS_PRESENTATION if reference else '') + SCHEMA['function']['description'] + READ_GUIDANCE
-    if selected is not None:
-        description += ' 所选旧稿的真实格式合同：' + json.dumps(selected, ensure_ascii=False)
-    parameters = save_parameters(require_presentation=reference)
-    parameters['examples'] = revision_examples(reference)
-    if reference:
-        parameters['$defs']['ContentItemPatch']['properties']['body']['description'] += (
-            ' 按旧稿format_contract保留完整生图提示词、负面提示词两个独立Markdown章节及完整正文。')
-        parameters['$defs']['ContentItemPatch']['properties']['display_prefix']['description'] += (
-            ' 复制读取回执的原版详细内容，只改用户指定部分；不能用简短概述代替。')
-    return {**SCHEMA, 'function': {**SCHEMA['function'],
-        'description': description, 'parameters': parameters}}
+    from .content_block_contract import save_schema as unified_schema
+    return unified_schema()
 
 
 def objects(state):
     if state is None: return []
     committed = {a for result in state.results for a in result.artifact_ids}
-    return [a for a in state.artifacts if TAG in a.validations and a.id in committed]
+    return [a for a in state.artifacts if {TAG, BLOCK_TAG}.intersection(a.validations) and a.id in committed]
 
 
 def _load_record(state, reference):
@@ -474,8 +544,38 @@ def _load_record(state, reference):
     if hashlib.sha256(artifact.inline_text.encode()).hexdigest() != artifact.sha256:
         raise TaskError('CONTENT_OBJECT_CHANGED')
     record = ContentRecord.model_validate_json(artifact.inline_text)
+    if reference.revision is not None and record.revision != reference.revision:
+        raise TaskError('CONTENT_BASE_VERSION_CHANGED')
+    if reference.plan_id:
+        index = plan_index(record.document, reference.plan_id, record.object_key)
+        if 'item_index' in reference.model_fields_set and reference.item_index != index:
+            raise TaskError('CONTENT_PLAN_SELECTION_CONFLICT')
+        return artifact, record, record.document.items[index - 1]
     if reference.item_index > len(record.document.items): raise TaskError('CONTENT_ITEM_UNAVAILABLE')
     return artifact, record, record.document.items[reference.item_index-1]
+
+
+def plan_index(document, plan_id, object_key):
+    from .content_blocks import identity
+    for index, item in enumerate(document.items, 1):
+        if (item.id or identity(object_key, 'p', index - 1)) == plan_id:
+            return index
+    raise TaskError('CONTENT_PLAN_UNAVAILABLE')
+
+
+def resolve_updates(value, state):
+    if value.base is None or not any(update.plan_id for update in value.updates):
+        return value
+    _, record, _ = _load_record(state, value.base)
+    updates = []
+    for update in value.updates:
+        if update.plan_id:
+            index = plan_index(record.document, update.plan_id, record.object_key)
+            if update.item_index is not None and update.item_index != index:
+                raise TaskError('CONTENT_PLAN_SELECTION_CONFLICT')
+            update = update.model_copy(update={'item_index': index})
+        updates.append(update)
+    return value.model_copy(update={'updates': tuple(updates)})
 
 
 def load(state, reference):
@@ -515,7 +615,7 @@ def content_image_receipts(state):
         if prior:
             for index, (old, new) in enumerate(zip(prior.items, record.document.items), 1):
                 previous = receipts.get((record.base_artifact_id, index))
-                if previous and old == new:
+                if previous and old == new and prior.shared_blocks == record.document.shared_blocks:
                     receipts.setdefault((artifact.id, index), previous)
         documents[artifact.id] = record.document
     return receipts
@@ -547,8 +647,7 @@ def catalog(state, *, for_model=False, include_image_markers=False):
     documents = {}
     for artifact in objects(state):
         record = ContentRecord.model_validate_json(artifact.inline_text)
-        if for_model:
-            documents[artifact.id] = record.document
+        documents[artifact.id] = record.document
         previous = latest.get(record.object_key)
         if previous is None or record.revision > previous[1].revision:
             latest[record.object_key] = (artifact,record)
@@ -558,11 +657,18 @@ def catalog(state, *, for_model=False, include_image_markers=False):
         items = []
         for index, item in enumerate(record.document.items, 1):
             entry = {'item_index': index, 'title': item.title, 'options': item.options}
+            from .content_blocks import item_view
+            view = item_view(record, index)
+            if item.blocks:
+                entry['image_prompt_budget'] = view['image_prompt_budget']
+            entry.update(plan_id=view['id'], blocks=[{'block_id': block['id'], 'title': block['title']}
+                                                    for block in view['blocks']])
             if index in record.confirmation_items:
                 entry['awaiting_confirmation'] = True
             if for_model:
                 entry['has_bound_inputs'] = any(material.usage == 'input' for material in item.materials)
-                if base and index <= len(base.items) and item != base.items[index - 1]:
+                if base and index <= len(base.items) and (item != base.items[index - 1]
+                        or record.document.shared_blocks != base.shared_blocks):
                     entry['changed_in_revision'] = record.revision
                 receipt = receipts.get((artifact.id, index))
                 if receipt:
@@ -570,11 +676,18 @@ def catalog(state, *, for_model=False, include_image_markers=False):
                     if receipt.get('image_task_id'):
                         entry['image_task_id'] = receipt['image_task_id']
             else:
-                entry['body_sha256'] = hashlib.sha256(item.body.encode()).hexdigest()
+                entry['body_sha256'] = block_hash(record.document, item)
                 entry['materials'] = [material.model_dump(mode='json', exclude_none=True) for material in item.materials]
             items.append(entry)
         row = {'artifact_id': artifact.id, 'object_key': record.object_key,
                'revision': record.revision, 'title': record.document.title, 'items': items}
+        if record.document.version == 3:
+            row['assembly_version'] = 1
+            row['shared_blocks'] = [{'block_id': b.id, 'title': b.title} for b in record.document.shared_blocks]
+        if base:
+            row['affected_plan_ids'] = [item_view(record, index)['id'] for index, item in enumerate(record.document.items, 1)
+                if index > len(base.items) or item != base.items[index - 1]
+                or record.document.shared_blocks != base.shared_blocks]
         if for_model and record.confirmation_tool:
             row['confirmation_tool'] = record.confirmation_tool
         if not for_model:
@@ -599,6 +712,8 @@ def has_selectable_source_images(state):
 
 def has_complete_prompt_bodies(document):
     """Each independently executable prompt is authored in one complete body."""
+    if document.version == 3:
+        return True
     try:
         notes = json.loads(document.notes or '{}')
         return notes.get('_chat_prompt_items') is True
@@ -607,6 +722,14 @@ def has_complete_prompt_bodies(document):
 
 
 def render(document, gaps=()):
+    if getattr(document, 'version', 2) == 3:
+        parts = ['# ' + document.title]
+        if document.shared_blocks:
+            parts.append(render_blocks(document.shared_blocks))
+        for index, item in enumerate(document.items, 1):
+            parts.extend([f'## {index}. {item.title}', render_blocks(item.blocks) if item.blocks else
+                          '\n\n'.join(v for v in (item.display_prefix, item.body) if v)])
+        return '\n\n'.join(parts)
     if gaps and len(gaps) == len(document.items) + 1:
         return gaps[0] + ''.join(item.body + gap for item, gap in zip(document.items, gaps[1:]))
     parts = [document.display_prefix or f'# {document.title}']
@@ -747,14 +870,12 @@ def registration_source_images(request, runtime, *, semantic_context=None):
 
 def save(runtime, call, registry, *, has_image_attachments=False, source_images=(), checked_message=None,
          display_gaps=(), author_request=None, allow_implicit_execution_materials=False, confirmation_items=(),
-         confirmation_tool=None, request_context=None, waiting_conditions=None, prompt_items=False):
+         confirmation_tool=None, request_context=None, waiting_conditions=None):
     from services.tools import ToolCall
     from .model_directed import record_calls, call_binding
     from .direct_loop import active_image_methods
     from .methods import REFERENCE_PROMPTS_PROFILE
-    value = SaveContent.model_validate_json(call['arguments'])
-    if prompt_items and (value.document is None or value.base is not None or value.message_source is not None):
-        raise TaskError(INVALID_OBJECT)
+    value = resolve_updates(SaveContent.model_validate_json(call['arguments']), runtime.task_execution_state)
     if any(update.item.reference_sections is not None for update in value.updates):
         raise TaskError('CONTENT_SECTION_PATCH_REQUIRES_READ')
     if request_context is None and '_media_decisions_v1' in getattr(runtime,'checkpoint_base',{}):
@@ -796,10 +917,23 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
         artifact = next((a for a in objects(state) if a.source_call_id == call['id']),None)
         if artifact is None: raise TaskError('CONTENT_SAVE_UNCONFIRMED')
         return state, artifact, ContentRecord.model_validate_json(artifact.inline_text).document, value
+    journal = runtime.checkpoint_base.get('_content_response_v1') or {}
+    legacy_prompt_items = (journal.get('version') == 1 and journal.get('phase') == 'proposed'
+        and journal.get('projection_source') == 'prompt_items'
+        and any(c.get('id') == call['id'] for c in journal.get('calls', ())))
     document = value.document
+    if document is not None and (document.shared_blocks or any(item.blocks for item in document.items)):
+        if (any(block.id for block in document.shared_blocks)
+                or any(item.id or any(block.id for block in item.blocks) for item in document.items)):
+            raise TaskError('CONTENT_NEW_ID_HOST_OWNED')
+        if not all(item.blocks for item in document.items) or document.display_prefix or any(item.display_prefix for item in document.items):
+            raise TaskError('CONTENT_BODY_BLOCKS_CONFLICT')
     # Layout is produced only from the verified author output, never from model notes.
     if document is not None and any(key in document.notes for key in ('_chat_display_layout', '_chat_prompt_items')):
         raise TaskError(INVALID_OBJECT)
+    if legacy_prompt_items and document is not None:
+        document = document.model_copy(update={'notes': json.dumps({'_chat_prompt_items': True,
+            **({'author_notes': document.notes} if document.notes else {})}, ensure_ascii=False)})
     explicit_execution = value.continue_execution and not allow_implicit_execution_materials
     message_proof = None
     if value.message_source is not None:
@@ -813,12 +947,13 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
         from .content_groups import bind_group
         document = bind_group(document, source_images, author_request or '', infer_materials=not explicit_execution,
             semantic_context=request_context)
-    if prompt_items:
-        document = document.model_copy(update={'notes': json.dumps({'_chat_prompt_items': True, **({'author_notes': document.notes} if document.notes else {})}, ensure_ascii=False)})
     if (value.message_source is None and document is not None and value.continue_execution and has_image_attachments
             and any(not item.materials for item in document.items)):
         raise TaskError(ATTACHMENT_USAGE_REQUIRED)
-    identity = message_identity(message_proof) if message_proof is not None else [str(runtime.task_id), call['id']]
+    proposal = runtime.checkpoint_base.get('_content_response_v1') or {}
+    proposal_id = (proposal.get('proposal_id') if any(c.get('id') == call['id'] for c in proposal.get('calls', ())) else None)
+    save_seed = proposal_id or call['id']
+    identity = message_identity(message_proof) if message_proof is not None else [str(runtime.task_id), save_seed]
     object_key = 'object-'+digest(identity)[:32]
     revision = 1
     # Importing a completed message supplies an execution source without
@@ -828,7 +963,7 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
         raise TaskError('CONTENT_METHOD_CONFLICT')
     presentation_profile = next((method[0] for method in methods.values()
                                  if method[0] == REFERENCE_PROMPTS_PROFILE), None)
-    if prompt_items:
+    if legacy_prompt_items:
         presentation_profile = None
     if base_record is not None:
         prior_artifact, prior_record, _ = base_record
@@ -843,8 +978,36 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
         items = list(previous.items); indices = set()
         for update in value.updates:
             if update.item_index in indices or update.item_index > len(items): raise TaskError('CONTENT_UPDATE_INVALID')
-            items[update.item_index-1] = ContentItem.model_validate({**items[update.item_index-1].model_dump(mode='json'),**update.item.model_dump(mode='json',exclude_unset=True)}); indices.add(update.item_index)
+            old = items[update.item_index - 1]
+            patch = update.item.model_dump(mode='json', exclude_unset=True)
+            if update.item.block_ops:
+                from .content_blocks import apply_operations, identity
+                blocks = old.blocks or (ContentBlock(id=identity(object_key, 'legacy', update.item_index),
+                    title='原始完整内容', text='\n\n'.join(v for v in (old.display_prefix, old.body) if v)),)
+                patch.pop('block_ops', None)
+                if 'body' in patch or 'display_prefix' in patch:
+                    raise TaskError('CONTENT_BODY_BLOCKS_CONFLICT')
+                patch.update(blocks=apply_operations(blocks, update.item.block_ops,
+                    f'{runtime.task_id}:{save_seed}:{update.item_index}'), body='', display_prefix=None)
+            elif old.blocks and 'body' in patch:
+                raise TaskError('CONTENT_BODY_BLOCKS_CONFLICT')
+            items[update.item_index-1] = ContentItem.model_validate({**old.model_dump(mode='json'), **patch})
+            indices.add(update.item_index)
         document = previous.model_copy(update={'items':tuple(items)})
+        if value.shared_block_ops:
+            from .content_blocks import apply_operations, identity
+            # Shared changes deliberately affect every scheme, including legacy
+            # items; expose one lossless block rather than guessing old headings.
+            document = document.model_copy(update={'items': tuple(item if item.blocks else item.model_copy(update={
+                'blocks': (ContentBlock(id=identity(object_key, 'legacy', index), title='原始完整内容',
+                    text='\n\n'.join(v for v in (item.display_prefix, item.body) if v)),),
+                'body': '', 'display_prefix': None}) for index, item in enumerate(document.items, 1))})
+            document = document.model_copy(update={'shared_blocks': apply_operations(
+                document.shared_blocks, value.shared_block_ops, f'{runtime.task_id}:{save_seed}:shared', allow_empty=True)})
+    if document.shared_blocks or any(item.blocks for item in document.items):
+        from .content_blocks import assign_document
+        document = assign_document(document, object_key)
+        presentation_profile = None
     if conditions is not None and conditions.wait_all:
         confirmation_items = tuple(range(1,len(document.items)+1))
         confirmation_tool = conditions.tool
@@ -857,7 +1020,11 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
                     issue['path'] = issue['path'].replace(
                         f'$.document.items[{update.item_index - 1}].', f'$.updates[{position}].item.')
         raise ContentPresentationError(issues, presentation_profile)
-    if (presentation_profile == REFERENCE_PROMPTS_PROFILE or has_complete_prompt_bodies(document)) and value.message_source is None:
+    if (presentation_profile == REFERENCE_PROMPTS_PROFILE or document.version == 2 and has_complete_prompt_bodies(document)
+            or request_context is not None and request_context.media.tool != 'generate_video'
+                and 'generate_video' not in request_context.deliveries and (request_context.media.tool == 'generate_image'
+                or request_context.reference_usage is not None
+                or bool(request_context.size.model_dump(exclude_none=True)) or request_context.size_rules)) and value.message_source is None:
         from services.handlers.image_size_requirements import image_draft_options_schema
         from services.tools.argument_validation import _issues
 
@@ -881,7 +1048,7 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
             'notes': json.dumps(notes, ensure_ascii=False, separators=(',', ':'))})
     if any(not 1 <= index <= len(document.items) for index in confirmation_items):
         raise TaskError('CONTENT_CONFIRMATION_ITEMS_REQUIRED')
-    body = ContentRecord(object_key=object_key,revision=revision,document=document,source_images=source_images,
+    body = ContentRecord(version=document.version,object_key=object_key,revision=revision,document=document,source_images=source_images,
                          base_artifact_id=value.base.artifact_id if value.base else None,
                          presentation_profile=presentation_profile, confirmation_items=confirmation_items,
                          confirmation_tool=confirmation_tool).model_dump_json(exclude={
@@ -915,7 +1082,7 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
         method = base_record[0].image_method.model_copy(update={'requirement_ids': (requirement.id,)})
     artifact = Artifact(id='content-'+digest(step.id)[:32], kind='text', reference='task-text:'+str(state.root_task_id)+':content-'+digest(step.id)[:32],
         sha256=checksum, inline_text=body, source_task_id=UUID(str(runtime.task_id)), delivery_task_id=UUID(str(runtime.task_id)),
-        source_call_id=call['id'], step_id=step.id, validations=('artifact.exists',TAG),image_method=method)
+        source_call_id=call['id'], step_id=step.id, validations=('artifact.exists', BLOCK_TAG if document.version == 3 else TAG),image_method=method)
     state = register_artifacts(state,[artifact])
     return complete_step(state,step.id,[artifact.id],owner_task_id=runtime.task_id), artifact, document, value
 
@@ -995,9 +1162,12 @@ def compile_input(state, name, arguments, reference, *, allow_old=False):
         # User evidence is used at the chat boundary and never becomes part of a native proof.
         selection = selection.model_copy(update={'regenerate': None})
     artifact, record, item = _load_record(state, selection)
+    if selection.plan_id:
+        selection = selection.model_copy(update={'item_index': plan_index(record.document, selection.plan_id, record.object_key)})
+        reference = {**reference, 'item_index': selection.item_index}
     if not allow_old and not is_current(state, artifact.id):
         raise TaskError('CONTENT_BASE_VERSION_CHANGED')
-    text = item.body
+    text = render_plan(record.document, item)
     inputs = [{**m.reference.model_dump(mode='json',exclude_none=True),'role':m.role} for m in item.materials if m.usage=='input']
     result = dict(item.options)
     if name == 'generate_image':
@@ -1032,6 +1202,10 @@ def compile_input(state, name, arguments, reference, *, allow_old=False):
             result = _legacy_image_options(result, state.original_goal, bool(inputs))
         mode='image_to_image' if inputs else 'text_to_image'
         if result.get('mode',mode)!=mode: raise TaskError('CONTENT_ARGUMENT_CONFLICT')
+        if item.blocks:
+            from .content_blocks import image_prompt_budget
+            if not image_prompt_budget(record.document, item, mode=mode)['fits']:
+                raise TaskError('CONTENT_IMAGE_PROMPT_TOO_LONG')
         result.update(prompt=text,references=inputs,mode=mode)
         result.setdefault('plan_item_id',reference['artifact_id']+':'+str(reference['item_index']))
         variant = arguments.get('variant_id')
@@ -1070,4 +1244,7 @@ def compile_input(state, name, arguments, reference, *, allow_old=False):
     if name=='generate_image': result['source_prompt']={'content_object':proof}
     binding = {'kind':'content_object','reference':proof['source'],'input_arguments':arguments,'allow_old':allow_old,
                'text':text,'mode':'exact','proof':proof}
+    if item.blocks:
+        binding['assembly'] = {'version': 1, 'plan_id': item.id,
+            'body_sha256': block_hash(record.document, item), 'block_ids': [b.id for b in (*record.document.shared_blocks, *item.blocks)]}
     return result,binding

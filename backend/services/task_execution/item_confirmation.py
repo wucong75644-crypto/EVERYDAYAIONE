@@ -37,7 +37,7 @@ class MediaDirective(BaseModel):
     wait_all: bool = Field(default=False, description='用户要求该工具的全部成果等后续确认才执行；即使本轮尚未写出方案也要填写。')
     approved: list[Annotated[int, Field(ge=1, le=100)]] = Field(default_factory=list, max_length=100,
         description='本轮同意的真实待确认条目；普通选择ready方案不是新的审批。')
-    confirmation_only: bool = Field(default=False, description='true表示只确认原版执行；false且approved非空表示已批准先修订再执行，旧版不可直接派发。')
+    confirmation_only: bool = Field(default=False, description='旧快照兼容字段；新请求用content_change表达修改范围，不用本字段决定是否改稿。', json_schema_extra={'deprecated': True})
     artifact_id: str | None = Field(default=None, min_length=1, max_length=200)
     revision: int | None = Field(default=None, ge=1)
 
@@ -54,6 +54,9 @@ def directive(request, runtime):
     projection = request_projection(runtime, request)
     raw = (projection.get('request_context') or {}).get('media')
     value = MediaDirective.model_validate(raw) if raw is not None else MediaDirective()
+    change = (projection.get('request_context') or {}).get('content_change')
+    if value.approved and change is not None:
+        value = value.model_copy(update={'confirmation_only': change == 'none'})
     from .saved_image_revision import revised_approval
     return revised_approval(runtime, request, value)
 
@@ -80,6 +83,9 @@ def record_decision(runtime, request, state, value):
     proof = {'event_id':str(source.event_id), 'owner_task_id':str(source.owner_task_id),
         'message_sha256':source.message_sha256, 'artifact_id':artifact.id, 'object_key':record.object_key,
         'revision':record.revision, 'tool':value.tool, 'approved_items':sorted(value.approved)}
+    if record.version == 3:
+        from .content_blocks import recipe_identity
+        proof['recipes'] = recipe_identity(record, sorted(value.approved))
     ledger = runtime.checkpoint_base.setdefault('_media_decisions_v1', {'version':1, 'items':[]})
     previous = next((p for p in ledger['items'] if p['event_id']==proof['event_id']), None)
     if previous is not None and previous!=proof:
@@ -88,7 +94,7 @@ def record_decision(runtime, request, state, value):
         ledger['items'].append(proof)
 
 
-def record_slot(runtime, state, call, reference):
+def record_slot(runtime, state, call, reference, *, compiled=None):
     from . import content_objects as content
     from .contracts import TaskError
     ledger = runtime.checkpoint_base.get('_media_decisions_v1')
@@ -97,6 +103,12 @@ def record_slot(runtime, state, call, reference):
     artifact, record, _ = content._load_record(state, {k:reference[k] for k in ('artifact_id','item_index','sha256') if k in reference})
     proof = {'artifact_id':artifact.id, 'object_key':record.object_key, 'revision':record.revision,
              'item_index':reference['item_index'], 'tool':call['name']}
+    if record.version == 3:
+        from .content_blocks import recipe_identity
+        from .reducer import digest
+        proof['recipes'] = recipe_identity(record, [reference['item_index']])
+        if compiled is not None:
+            proof['compiled_arguments_sha256'] = digest({k:v for k,v in compiled.items() if k != 'source_prompt'})
     bindings = ledger.setdefault('bindings', {})
     previous = bindings.get(call['id'])
     if previous is not None and previous!=proof:

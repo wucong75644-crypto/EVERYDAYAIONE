@@ -400,14 +400,12 @@ def test_reference_prompt_size_guidance_only_applies_to_the_reviewed_skill(publi
                                 catalog_metadata=SimpleNamespace(task_stage=None, name='参考图提示词'))
     context = instruction_message(active, candidate, manual=True, context_version=2)
     assert active.rendered in context['content'] and SIZE_GUIDANCE in context['content']
-    assert '[当前平台文字交付规则]' in context['content']
-    assert 'save_task_text' in context['content'] and 'usage=input' in context['content']
-    direct = instruction_message(active, candidate, manual=True, context_version=2,
-                                 prompt_items_delivery=True)['content']
-    assert active.rendered in direct and SIZE_GUIDANCE in direct
-    assert '同一次生成' in direct and '每条' in direct
-    assert 'save_task_text' in direct and '不要提交display_prefix或body' not in direct
-    assert '整份原文存为一份' not in direct
+    from services.skills.context import model_messages
+    from services.task_execution.content_objects import save_schema
+    messages = model_messages([context], [save_schema(None)], [], [context])
+    platform = next(m['content'] for m in messages if '[当前平台成果交付规则]' in m['content'])
+    assert 'blocks' in platform and 'save_task_text' in platform
+    assert '产品实际尺寸' in platform and 'options' in platform
     candidate.package_id = 'custom-package'
     unrelated = instruction_message(active, candidate, manual=True, context_version=2)
     assert unrelated['content'].endswith(active.rendered) and SIZE_GUIDANCE not in unrelated['content']

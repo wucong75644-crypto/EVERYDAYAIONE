@@ -68,8 +68,7 @@ async def test_customer_reads_then_saves_then_can_generate_without_first_old_dra
     p.content_visible_tools = offered
     old = co.load(r.task_execution_state, ref(row, 3))[2]
     await execute(r, p, h, q, [call(co.SAVE, {'base': for_runtime(r).encode(receipt)['content_source'],
-        'updates': [{'item_index': 3, 'item': {'body': old.body + '\n2K清晰度。',
-            'options': {**old.options, 'resolution': '2K'}}}], 'continue_execution': True}, 'customer-revision')])
+        'updates': [{'item_index': 3, 'item': {'options': {**old.options, 'resolution': '2K'}}}], 'continue_execution': True}, 'customer-revision')])
     assert json.loads(p.messages[-1]['content'])['ok']
     latest, = co.catalog(r.task_execution_state)
     assert latest['revision'] == row['revision'] + 1

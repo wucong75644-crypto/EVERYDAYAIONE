@@ -23,12 +23,20 @@ def input_revision(runtime, request):
 
 def pending_response(runtime, request):
     value = runtime.checkpoint_base.get(KEY)
-    if not isinstance(value, dict) or value.get('version') != 1 or value.get('phase') != 'proposed':
+    if not isinstance(value, dict) or value.get('version') not in (1, 2) or value.get('phase') != 'proposed':
         return None
     if value.get('input_revision') != input_revision(runtime, request):
         runtime.checkpoint_base[KEY] = {**value, 'phase': 'superseded'}
         return None
+    if value.get('finish_reason') == 'length':
+        runtime.checkpoint_base[KEY] = {**value, 'phase': 'rejected', 'error_code': 'CONTENT_OUTPUT_INCOMPLETE'}
+        return None
     calls = value.get('calls') or []
+    if value.get('version') == 2:
+        from .reducer import digest
+        from .contracts import TaskError
+        if value.get('calls_sha256') != digest(calls):
+            raise TaskError('CONTENT_PROPOSAL_CHANGED')
     if (value.get('projection_source') == 'visible_text' and not calls
             and isinstance(value.get('text'), str) and value.get('finish_reason') != 'length'):
         return copy.deepcopy(value)
@@ -40,9 +48,13 @@ def pending_response(runtime, request):
 
 
 async def stage_response(runtime, request, prepared, blocks, turn, model_round, text, calls, finish, build_checkpoint, *, source='tool', control_pending=False, handoff=None):
-    value = {'version': 1, 'phase': 'proposed', 'input_revision': input_revision(runtime, request),
+    value = {'version': 2, 'phase': 'proposed', 'input_revision': input_revision(runtime, request),
              'model_round': model_round, 'text': text, 'calls': copy.deepcopy(calls), 'finish_reason': finish,
              'projection_source': source}
+    from services.handlers.chat.content_stream import delivery_id
+    from .reducer import digest
+    value.update(proposal_id=delivery_id(runtime), logical_delivery_id=delivery_id(runtime),
+        calls_sha256=digest(value['calls']))
     if handoff is not None:
         from .reducer import digest
         value.update(handoff_root_task_id=str(handoff['state']['root_task_id']), owner_task_id=str(runtime.task_id),
@@ -82,4 +94,6 @@ def finish_response(runtime, block, result, *, request=None, source='tool', deli
         'artifact_id': block.get('content_artifact_id') if block else (result.get('object') or {}).get('artifact_id'),
         'projected': block is not None, 'projection_source': source,
         'owner_task_id': str(runtime.task_id), 'delivery_complete': delivery_complete,
-        'error_code': result.get('code')}
+        'error_code': result.get('code'),
+        'identity_map': [{key: item[key] for key in ('item_index', 'plan_id', 'blocks') if key in item}
+                         for item in (result.get('object') or {}).get('items', ())]}

@@ -28,7 +28,7 @@ async def revision_case(reference=False, adopted=True, intent='write'):
     r.checkpoint_base[rr.CONTEXT] = {'input_message_id': str(uuid4()), 'requests': [], 'image_reference_version': 1}
     target = {'kind': 'content', 'basis': 'explicit_reference', 'artifact_id': row['artifact_id'],
               'revision': row['revision'], 'item_indices': [3]}
-    q = semantic_request(q, intent, target=target, size={'resolution': '4K'})
+    q = semantic_request(q, intent, content_change='options', target=target, size={'resolution': '4K'})
     q = replace(q, content=[TextPart(text='第三个清楚点，改成四千，其他别改。先不用出图。')])
     rr.freeze(r, q, target)
     if not adopted:
@@ -84,13 +84,6 @@ async def test_actual_read_then_model_stop_then_save_advances_same_main_loop(mon
         elif len(rounds) == 3:
             name = co.SAVE
             item = {'options': {**before.items[2].options, 'resolution': '4K'}}
-            if reference:
-                from services.task_execution.reference_prompt_format import encode_item
-                original = encode_item(before.items[2].model_dump(mode='json'))
-                item.update(prompt={**original['prompt'], 'positive': original['prompt']['positive'] + '\n4K清晰度。'},
-                            presentation={**original['presentation'], 'visual_settings': original['presentation']['visual_settings'] + '\n4K清晰度。'})
-            else:
-                item['body'] = before.items[2].body + '\n4K清晰度。'
             args = {'base': for_runtime(r).encode({'artifact_id': row['artifact_id'], 'item_index': 3}), 'updates': [
                 {'item_index': 3, 'item': item}],
                 'continue_execution': False}
@@ -109,7 +102,7 @@ async def test_actual_read_then_model_stop_then_save_advances_same_main_loop(mon
     latest, = co.catalog(r.task_execution_state)
     document = co.load(r.task_execution_state, ref(latest, 3))[1]
     assert document.items[:2] == before.items[:2]
-    assert '4K清晰度。' in document.items[2].body
+    assert document.items[2].body == before.items[2].body
     assert document.items[2].options['resolution'] == '4K'
     assert latest['revision'] == row['revision'] + 1
     assert saved_revision(r, q, rr.binding(r)['target'])['artifact_id'] == latest['artifact_id']

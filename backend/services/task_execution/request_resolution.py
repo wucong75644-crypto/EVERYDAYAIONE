@@ -109,7 +109,7 @@ async def select(runtime, request, prepared, args):
         old_target = Target.model_validate(merged['target']).model_dump(exclude={'basis'}) if merged.get('target') else None
         new_target = Target.model_validate(raw_frame['target']).model_dump(exclude={'basis'}) if raw_frame.get('target') else None
         if old_target != new_target:
-            for field in ('size', 'size_rules', 'canvas_image', 'canvas_resource', 'materials', 'reference_usage'):
+            for field in ('size', 'size_rules', 'canvas_image', 'canvas_resource', 'materials', 'reference_usage', 'content_change'):
                 merged.pop(field, None)
             # Approval belongs to an exact saved object, never to a corrected
             # image/request. Waiting conditions may survive an alias change
@@ -465,6 +465,25 @@ def check(runtime, request, call, *, root_task_id=None):
             '仅更新用户指定的条目和字段，保留其他条目、未改规格与素材。'
             '用户只要求修改方案、不出图时continue_execution=false；修改并出图才设为true。' + REVISION_USAGE)
     if call['name'] == 'save_task_text' and target['kind'] == 'content':
+        if any(isinstance(update, dict) and update.get('plan_id') for update in args.get('updates', ())):
+            from .content_objects import SaveContent, resolve_updates
+            from .content_source import state_for
+            from .content_update_wire import native_updates
+            try:
+                draft = SaveContent.model_validate(args if any('item' in update for update in args.get('updates', ())) else native_updates(args))
+                resolved = resolve_updates(draft, state_for(runtime, draft.base))
+                args = {**args, 'updates': [update.model_dump(mode='json') for update in resolved.updates]}
+            except (ValueError, TypeError):
+                return ('CONTENT_PLAN_UNAVAILABLE', '方案ID或版本不可用，未保存任何修改。')
+        if args.get('shared_block_ops'):
+            from .content_source import state_for
+            from .content_objects import load
+            try:
+                _, document, _ = load(state_for(runtime, args['base']), args['base'])
+                if set(target['item_indices']) != set(range(1, len(document.items) + 1)):
+                    return ('REQUEST_TARGET_SHARED_SCOPE_MISMATCH', '共享内容影响整组方案；请明确选择整组后再修改。')
+            except (ValueError, KeyError, TypeError):
+                return ('CONTENT_SOURCE_UNAVAILABLE', '共享内容来源未核实，未保存任何修改。')
         updates = args.get('updates')
         if (isinstance(updates, list) and all(isinstance(u, dict) and type(u.get('item_index')) is int for u in updates)
                 and not {u['item_index'] for u in updates} <= set(target['item_indices'])):

@@ -73,7 +73,7 @@ async def test_real_saved_draft_to_next_turn_router_uses_only_wire_selectors(mon
         answer = {'kind': 'ordinary_image', 'mode': 'new', 'reuse_through_stage': 0,
             'intent': 'execute_saved' if target_kind == 'content' else 'edit',
             'image_count': 1 if target_kind == 'content' else None,
-            'request_context': {'target': target, 'focus': 'selected_target',
+            'request_context': {'content_change': 'options' if target_kind == 'content' else 'none', 'target': target, 'focus': 'selected_target',
                 'size': {'aspect_ratio': '1:1', 'resolution': '1K'}, 'platform': None,
                 'media': {'tool': 'generate_image', 'wait_for': [], 'wait_all': False,
                           'approved': [], 'confirmation_only': False},

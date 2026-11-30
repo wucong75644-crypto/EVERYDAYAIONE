@@ -54,7 +54,7 @@ class ImageMethodDocument(MethodDocumentFact):
 
 
 from .reference_prompt_format import PROFILE as REFERENCE_PROMPTS_PROFILE, DISPLAY_FIELDS, PROMPT_FIELDS, RENDERED_LIMITS
-OUTPUT_PROFILES = frozenset({REFERENCE_PROMPTS_PROFILE, 'ecommerce-image-plan-v1'})
+OUTPUT_PROFILES = frozenset({REFERENCE_PROMPTS_PROFILE, 'content-blocks-v1', 'ecommerce-image-plan-v1'})
 
 
 REFERENCE_PROMPTS_BODY_HEADINGS = tuple(PROMPT_FIELDS.values())
