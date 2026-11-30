@@ -23,8 +23,11 @@ def test_public_authoring_schema_does_not_ask_model_for_fixed_protocol_version(r
     assert 'version' not in doc['required']
     for value in function['parameters']['examples']:
         Draft202012Validator(function['parameters']).validate(value)
-        assert 'version' not in value['document']
-        assert all('version' not in item for item in value['document']['items'])
+        if 'document' in value:
+            assert 'version' not in value['document']
+            assert all('version' not in item for item in value['document']['items'])
+        else:
+            assert set(value) == {'text'}
     assert original == co.SCHEMA  # No native schema or storage model was changed.
 
 

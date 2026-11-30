@@ -1725,7 +1725,7 @@ async def test_confirmed_sibling_has_an_independent_slot_and_preserves_previous_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('writing_method', [False, True], ids=['ordinary', 'reference-method'])
+@pytest.mark.parametrize('writing_method', [False, True, 'untitled'], ids=['ordinary', 'reference-method', 'untitled-method'])
 async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_new_turn(content_db, monkeypatch, tmp_path, writing_method):
     import json
     from pathlib import Path
@@ -1743,6 +1743,10 @@ async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_
     if writing_method:
         from tests.test_skill_delivery_reliability import reference_document
         authored = reference_document(2)
+        if writing_method == 'untitled':
+            authored.pop('title')
+            authored['items'][1].pop('title')
+            authored['items'][1]['blocks'][0].pop('title')
         authored['items'][0]['options'] = {'aspect_ratio': '1:1', 'resolution': '1K'}
         authored['items'][1]['options'] = {'aspect_ratio': '3:4', 'resolution': '2K'}
         from services.task_execution.content_blocks import render_plan
@@ -1982,3 +1986,33 @@ def test_content_blocks_migration_roundtrip_preserves_existing_policy_and_permis
         c.execute((root / '390_agent_content_block_records.sql').read_text())
         assert c.execute(query).fetchall() == before
         assert admitted('content.object.v3') is not None
+
+
+@pytest.mark.asyncio
+async def test_untitled_plain_text_is_atomic_and_executable_after_postgres_restore(content_db):
+    f=seed(content_db)
+    async def checkpoint(point,payload):
+        with connect(f) as c:return save(c,f,payload,expected=payload.get('_task_execution_expected_revision',0))
+    r,p,h,q=case(checkpoint)
+    r.task_bootstrap=replace(r.task_bootstrap,task_id=UUID(f['task']),conversation_id=UUID(f['conv']),
+        actor_user_id=UUID(f['user']),input_message_id=UUID(f['message']),
+        execution_identity=r.task_bootstrap.execution_identity.model_copy(update={'workspace_owner_id':f['user']}))
+    r.task_id,r.conversation_id,r.turn_id=f['task'],f['conv'],f['turn']
+    p.execution_context=replace(p.execution_context,actor_user_id=f['user'],workspace_owner_id=f['user'],
+        conversation_id=f['conv'],task_id=f['task'])
+    q=replace(q,user_id=f['user'],conversation_id=f['conv'],task_id=f['task'])
+    text='  产品30cm，主体占画面三分之二。\r\n- 保留缝线。\r\n- 禁止水印。'
+    blocks=await execute(r,p,h,q,[call(co.SAVE,{'text':text},'plain-untitled')])
+    with connect(f) as c:
+        payload=c.execute('SELECT state FROM conversation_turn_checkpoints WHERE task_id=%s',(f['task'],)).fetchone()[0]
+        assert c.execute('SELECT count(*) FROM credit_transactions WHERE task_id=%s',(f['task'],)).fetchone()[0]==0
+    restored=TaskState.model_validate(payload['_task_execution'])
+    row,=co.catalog(restored)
+    _,doc,item=co.load(restored,{'artifact_id':row['artifact_id'],'plan_id':row['items'][0]['plan_id']})
+    assert doc.title is None and item.title is None and item.blocks[0].title is None
+    assert blocks[-1]['text']==text and blocks[-1]['content_delivery_final']
+    assert payload['_task_execution']['artifacts']
+    native,_=co.compile_input(restored,'generate_image',{},ref(row))
+    assert native['prompt']==text and native['mode']=='text_to_image' and not native['references']
+    assert not restored.operations
+    h._execute_tool_calls.assert_not_awaited()

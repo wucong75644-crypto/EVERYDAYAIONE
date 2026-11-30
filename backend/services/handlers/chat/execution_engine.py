@@ -2778,7 +2778,7 @@ async def _execute_tools_impl(
                         if result['code'] == content_objects.DRAFT_CONFLICT:
                             result['message'] = (
                                 '上一条回复同时含聊天草稿和登记内容，尚未保存。请重新独立登记，'
-                                '把草稿中原版可见结构放进对应display_prefix，每条完整执行正文和限制放进body，'
+                                '按当前工具定义保留原版Markdown，每个方案的完整正文和限制放进blocks[].text，'
                                 '按原条目保留素材和规格。不要再输出聊天正文。'
                             )
                         if result['code'] == content_objects.ATTACHMENT_USAGE_REQUIRED:
@@ -2816,7 +2816,7 @@ async def _execute_tools_impl(
                         if result['code'] == content_objects.INVALID_OBJECT:
                             result.update(stage='validate', recovery={'action': 'repair_arguments'})
                             result['message'] = (
-                                '按当前工具定义提交有效 JSON。新建用 document（标题及条目的标题和完整正文），'
+                                '按当前工具定义提交有效 JSON。单段文字用text，多方案用document.items和blocks，标题可省略；'
                                 '修订用 base 和 updates。'
                             )
                         if hasattr(error,'errors'):

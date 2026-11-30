@@ -180,4 +180,4 @@ def test_saved_image_tools_explain_revision_without_changing_video_contract():
         Draft202012Validator.check_schema(tool['function']['parameters'])
     save = next(t['function'] for t in public if t['function']['name'] == co.SAVE)
     assert 'block_ops' in str(save['parameters'])
-    assert '省略字段保留' in save['description']
+    assert '省略修改字段保留原值' in save['description']

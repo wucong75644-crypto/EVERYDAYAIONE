@@ -154,7 +154,7 @@ def check_call(runtime, request, call):
             if not proof.get('complete') and (any(op.op != 'replace' for op in operations)
                     or not required <= set(proof.get('block_ids', ()))):
                 needed.append({'content_source': {'artifact_id': value.base.artifact_id, 'item_index': update.item_index}})
-        elif proof.get('complete') is False and any(key in update.item.model_fields_set for key in ('body', 'display_prefix')):
+        if proof.get('complete') is False and any(key in update.item.model_fields_set for key in ('body', 'display_prefix', 'title', 'clear_title')):
             needed.append({'content_source': {'artifact_id': value.base.artifact_id, 'item_index': update.item_index}})
     if value.shared_block_ops:
         proof = proofs.get(f'{value.base.artifact_id}:0', {})

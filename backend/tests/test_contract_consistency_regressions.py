@@ -112,8 +112,11 @@ def test_fresh_json_error_cannot_teach_unavailable_revision_fields(loc):
     offered = public_first_tool(refs)
     result = refs.save_repair({'message': '参数错误。', 'issues': [{'loc': loc}]}, offered)
     assert set(result['parameters']['properties']).isdisjoint({'base', 'updates'})
-    assert result['allowed_forms'] == [['document']]
-    assert 'document' in result['required_fields']
+    assert result['allowed_forms'] == [['text'], ['document']]
+    if loc == ['document', 'items']:
+        assert 'document' in result['required_fields']
+    else:
+        assert 'document' not in result['required_fields']  # text is also a valid creation form.
     assert 'base' not in result['required_fields'] and 'updates[]' not in result['required_fields']
     for example in result['parameters']['examples']:
         Draft202012Validator(result['parameters']).validate(example)

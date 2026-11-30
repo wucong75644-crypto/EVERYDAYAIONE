@@ -454,7 +454,7 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
             function = tool['function']
             parameters = function['parameters']
             saved_revision = reuse_source or revise_saved or selected_saved
-            excluded = {'document', 'new_content'} if saved_revision else {'base', 'updates', 'shared_block_ops', 'message_source', 'new_content'}
+            excluded = {'document', 'text', 'new_content'} if saved_revision else {'base', 'updates', 'shared_block_ops', 'message_source', 'new_content'}
             if revise_saved or selected_saved:
                 excluded.add('message_source')
             if revise_saved or selected_saved or reuse_source:

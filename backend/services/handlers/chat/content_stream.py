@@ -113,6 +113,9 @@ class PromptPreview:
         except ValueError:
             return
         document = value.get('document') if isinstance(value, dict) else None
+        if isinstance(value, dict) and isinstance(value.get('text'), str) and not any(
+                key in value for key in ('document', 'base', 'message_source')):
+            document = {'items': [{'blocks': [{'text': value['text']}]}]}
         if not isinstance(document, dict):
             await self.update_revision(raw, blocks=blocks, sink=sink)
             return
@@ -186,6 +189,8 @@ class PromptPreview:
                 patch = {}
                 if update.item.title is not None:
                     patch['title'] = update.item.title
+                if update.item.clear_title:
+                    patch['title'] = None
                 if update.item.block_ops:
                     original = tuple(ContentBlock.model_validate(b) for b in item_view(record, update.item_index)['blocks'])
                     patch.update(blocks=apply_operations(original, update.item.block_ops, self.key), body='', display_prefix=None)

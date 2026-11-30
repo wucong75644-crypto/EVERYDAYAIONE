@@ -157,8 +157,10 @@ class Presentation(Fact):
 
 class ContentItem(Presentation):
     id: Key | None = None
-    blocks: tuple[ContentBlock, ...] = Field(default=(), max_length=100)
-    title: str = Field(min_length=1, max_length=300, description='条目名称，由页面添加编号。')
+    blocks: tuple[ContentBlock, ...] = Field(default=(), max_length=100,
+        description='按实际顺序保存本方案全部内容，章节数量与名称由Skill及用户要求决定；无标题段落只填text。')
+    title: str | None = Field(default=None, min_length=1, max_length=300, pattern=r'\S',
+        description='可选的实际方案名称；没有标题时省略，后台用ID定位，不新增方案名。')
     body: str = Field(default='', max_length=BODY_LIMIT, description='旧稿完整原文；新版由后台从blocks组装，不与blocks同时填写。')
     materials: tuple[Material, ...] = Field(default=(), max_length=16,
         description='按用户意图填写实际使用的素材。只交付文字时可省略，后台保留当前原图供后续选择。' + MATERIAL_GUIDANCE)
@@ -183,6 +185,8 @@ class ContentItem(Presentation):
             result.pop('display_prefix', None)
         if self.id is None:
             result.pop('id', None)
+        if self.title is None:
+            result.pop('title', None)
         if not self.blocks:
             result.pop('blocks', None)
         else:
@@ -192,9 +196,11 @@ class ContentItem(Presentation):
 class ContentDocument(Presentation):
     version: Literal[2, 3] = 2
     shared_blocks: tuple[ContentBlock, ...] = Field(default=(), max_length=100)
-    title: str = Field(min_length=1, max_length=300)
+    title: str | None = Field(default=None, min_length=1, max_length=300, pattern=r'\S',
+        description='可选文档索引名称；没有则省略，不要求创作额外总述或标题。')
     notes: str = Field(default='', max_length=8000)
-    items: tuple[ContentItem, ...] = Field(min_length=1, max_length=100)
+    items: tuple[ContentItem, ...] = Field(min_length=1, max_length=100,
+        description='实际独立方案的有序列表；生成几个就保存几个，不为满足示例新增方案。')
 
     @model_serializer(mode='wrap')
     def stored_fields(self, handler):
@@ -203,6 +209,8 @@ class ContentDocument(Presentation):
             result.pop('display_prefix', None)
         if not self.shared_blocks:
             result.pop('shared_blocks', None)
+        if self.title is None:
+            result.pop('title', None)
         return result
 
 
@@ -295,6 +303,8 @@ class ContentRecord(Fact):
 class ContentItemPatch(Presentation):
     block_ops: tuple[BlockOperation, ...] | None = Field(default=None, min_length=1, max_length=100)
     reference_sections: SkipJsonSchema[ReferenceSectionPatch | None] = None
+    clear_title: Literal[True] | None = Field(default=None,
+        description='仅清除已有方案标题时填true；省略保留原标题，不与title同时提供。')
 
     @model_serializer(mode='wrap')
     def native_fields(self, handler):
@@ -303,14 +313,18 @@ class ContentItemPatch(Presentation):
             value.pop('reference_sections', None)
         if self.block_ops is None:
             value.pop('block_ops', None)
+        if self.clear_title is None:
+            value.pop('clear_title', None)
         return value
-    title: str | None = Field(default=None,min_length=1,max_length=300)
+    title: str | None = Field(default=None,min_length=1,max_length=300,pattern=r'\S')
     body: str | None = Field(default=None,min_length=1,max_length=RENDERED_LIMITS['prompt'],description='修改后的完整最终原文；替换该条原文，不附加旧版本的文字。')
     materials: tuple[Material,...] | None = Field(default=None,max_length=16,description='仅用户要求改变执行素材时提供；否则省略，由后台保留原引用，不重新填写。')
     options: dict[str,Any] | None = Field(default=None,description='仅修改输出规格时提供；否则省略，由后台保留原规格。')
 
     @model_validator(mode='after')
     def changes(self):
+        if self.clear_title and 'title' in self.model_fields_set:
+            raise ValueError('CONTENT_TITLE_CHANGE_CONFLICT')
         if not self.model_fields_set or any(getattr(self,key) is None for key in self.model_fields_set):
             raise ValueError('CONTENT_PATCH_EMPTY_OR_NULL')
         return self
@@ -357,6 +371,8 @@ class SaveContent(Fact):
         {'required': ['document']}, {'required': ['base', 'updates']}, {'required': ['message_source']},
     ], 'allOf': [{'if': {'required': ['new_content'], 'properties': {'new_content': {'const': True}}},
                    'then': {'required': ['continue_execution', 'document'], 'properties': {'continue_execution': {'const': True}}}}]}}
+    text: str | None = Field(default=None, min_length=1, max_length=BODY_LIMIT,
+        description='单段完整Markdown正文，与document/base/message_source互斥；没有标题不补标题。')
     document: ContentDocument | None = None
     base: ContentReference | None = Field(default=None, description='修订已有稿件时，原样复制读取回执中的content_source；与updates一起填写，不与document或message_source混用。')
     message_source: MessageContentSource | None = None
@@ -374,9 +390,24 @@ class SaveContent(Fact):
     @model_serializer(mode='wrap')
     def stored_fields(self, handler):
         result = handler(self)
+        if self.text is None:
+            result.pop('text', None)
         if self.shared_block_ops is None:
             result.pop('shared_block_ops', None)
         return result
+
+    @model_validator(mode='before')
+    @classmethod
+    def normalize_text(cls, value):
+        if isinstance(value, dict) and 'text' in value:
+            if any(value.get(key) is not None for key in ('document', 'base', 'message_source')):
+                raise ValueError('CONTENT_SAVE_FORM_INVALID')
+            text = value['text']
+            if not isinstance(text, str) or not text.strip() or len(text) > BODY_LIMIT:
+                raise ValueError('CONTENT_BODY_EMPTY')
+            return {**{k: v for k, v in value.items() if k != 'text'},
+                    'document': {'items': [{'blocks': [{'text': text}]}]}}
+        return value
 
     @field_validator('document', 'base', mode='before')
     @classmethod
@@ -478,7 +509,7 @@ def save_parameters(*, require_presentation=False):
             parameters['$defs'][name]['properties']['options'] = image_draft_options_schema()
         for name in ('ContentDocument', 'ContentItem'):
             shape = parameters['$defs'][name]
-            shape['required'].append('display_prefix')
+            shape.setdefault('required', []).append('display_prefix')
             prefix = shape['properties']['display_prefix']
             shape['properties']['display_prefix'] = {
                 **next(branch for branch in prefix['anyOf'] if branch['type'] == 'string'),
@@ -656,13 +687,13 @@ def catalog(state, *, for_model=False, include_image_markers=False):
         base = documents.get(record.base_artifact_id)
         items = []
         for index, item in enumerate(record.document.items, 1):
-            entry = {'item_index': index, 'title': item.title, 'options': item.options}
+            entry = {'item_index': index, 'title': item.title or f'第{index}项', 'options': item.options}
             from .content_blocks import item_view
             view = item_view(record, index)
             if item.blocks:
                 entry['image_prompt_budget'] = view['image_prompt_budget']
-            entry.update(plan_id=view['id'], blocks=[{'block_id': block['id'], 'title': block['title']}
-                                                    for block in view['blocks']])
+            entry.update(plan_id=view['id'], blocks=[{'block_id': block['id'], 'title': block.get('title') or f'第{position}板块'}
+                                                    for position, block in enumerate(view['blocks'], 1)])
             if index in record.confirmation_items:
                 entry['awaiting_confirmation'] = True
             if for_model:
@@ -680,7 +711,7 @@ def catalog(state, *, for_model=False, include_image_markers=False):
                 entry['materials'] = [material.model_dump(mode='json', exclude_none=True) for material in item.materials]
             items.append(entry)
         row = {'artifact_id': artifact.id, 'object_key': record.object_key,
-               'revision': record.revision, 'title': record.document.title, 'items': items}
+               'revision': record.revision, 'title': record.document.title or '已保存内容', 'items': items}
         if record.document.version == 3:
             row['assembly_version'] = 1
             row['shared_blocks'] = [{'block_id': b.id, 'title': b.title} for b in record.document.shared_blocks]
@@ -723,18 +754,24 @@ def has_complete_prompt_bodies(document):
 
 def render(document, gaps=()):
     if getattr(document, 'version', 2) == 3:
-        parts = ['# ' + document.title]
+        from .content_blocks import display_blocks
+        parts = []
         if document.shared_blocks:
-            parts.append(render_blocks(document.shared_blocks))
-        for index, item in enumerate(document.items, 1):
-            parts.extend([f'## {index}. {item.title}', render_blocks(item.blocks) if item.blocks else
-                          '\n\n'.join(v for v in (item.display_prefix, item.body) if v)])
+            parts.append(display_blocks(document.shared_blocks, 1))
+        for item in document.items:
+            if item.title:
+                parts.append('# ' + item.title)
+            parts.append(display_blocks(item.blocks, 2 if item.title else 1) if item.blocks else
+                         '\n\n'.join(v for v in (item.display_prefix, item.body) if v))
         return '\n\n'.join(parts)
     if gaps and len(gaps) == len(document.items) + 1:
         return gaps[0] + ''.join(item.body + gap for item, gap in zip(document.items, gaps[1:]))
-    parts = [document.display_prefix or f'# {document.title}']
+    parts = [document.display_prefix] if document.display_prefix else ([f'# {document.title}'] if document.title else [])
     for i, item in enumerate(document.items, 1):
-        parts.extend([item.display_prefix or f'## {i}. {item.title}', item.body])
+        heading = item.display_prefix or (f'## {i}. {item.title}' if item.title else None)
+        if heading:
+            parts.append(heading)
+        parts.append(item.body)
     return '\n\n'.join(parts)
 
 
@@ -980,6 +1017,8 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
             if update.item_index in indices or update.item_index > len(items): raise TaskError('CONTENT_UPDATE_INVALID')
             old = items[update.item_index - 1]
             patch = update.item.model_dump(mode='json', exclude_unset=True)
+            if patch.pop('clear_title', False):
+                patch['title'] = None
             if update.item.block_ops:
                 from .content_blocks import apply_operations, identity
                 blocks = old.blocks or (ContentBlock(id=identity(object_key, 'legacy', update.item_index),

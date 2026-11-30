@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_validator, model_serializer
 
 from .contracts import Fact, Key, TaskError
 
@@ -14,37 +14,49 @@ ASSEMBLY_VERSION = 1
 
 class ContentBlock(Fact):
     id: Key | None = None
-    title: str = Field(min_length=1, max_length=300)
-    text: str = Field(min_length=1, max_length=BODY_LIMIT)
+    title: str | None = Field(default=None, min_length=1, max_length=300, pattern=r'\S',
+        description='可选的实际章节名称；正文没有章节标题时省略，不为保存新增标题。')
+    text: str = Field(min_length=1, max_length=BODY_LIMIT, pattern=r'\S')
 
     @model_validator(mode='after')
     def nonempty(self):
-        if not self.title.strip() or not self.text.strip():
+        if (self.title is not None and not self.title.strip()) or not self.text.strip():
             raise ValueError('CONTENT_BLOCK_EMPTY')
         return self
+
+    @model_serializer(mode='wrap')
+    def stored_fields(self, handler):
+        result = handler(self)
+        if self.title is None:
+            result.pop('title', None)
+        return result
 
 
 class BlockOperation(Fact):
     op: Literal['replace', 'add', 'delete', 'move']
     block_id: Key | None = None
-    title: str | None = Field(default=None, min_length=1, max_length=300)
+    title: str | None = Field(default=None, min_length=1, max_length=300, pattern=r'\S')
     text: str | None = Field(default=None, min_length=1, max_length=BODY_LIMIT)
     before_id: Key | None = None
+    clear_title: Literal[True] | None = Field(default=None,
+        description='仅replace操作清除已有板块标题时填true；省略保留，不与title同时提供。')
 
     @model_validator(mode='after')
     def shape(self):
         fields = self.model_fields_set - {'op'}
-        allowed = {'replace': {'block_id', 'title', 'text'},
+        allowed = {'replace': {'block_id', 'title', 'text', 'clear_title'},
                    'add': {'title', 'text', 'before_id'},
                    'delete': {'block_id'}, 'move': {'block_id', 'before_id'}}[self.op]
         if not fields <= allowed:
             raise ValueError('CONTENT_BLOCK_OPERATION_FIELDS')
         if self.op == 'add':
-            if self.title is None or self.text is None:
+            if self.text is None:
                 raise ValueError('CONTENT_BLOCK_ADD_REQUIRED')
         elif self.block_id is None:
             raise ValueError('CONTENT_BLOCK_ID_REQUIRED')
-        if self.op == 'replace' and not fields.intersection({'title', 'text'}):
+        if self.clear_title and 'title' in fields:
+            raise ValueError('CONTENT_TITLE_CHANGE_CONFLICT')
+        if self.op == 'replace' and not fields.intersection({'title', 'text', 'clear_title'}):
             raise ValueError('CONTENT_BLOCK_PATCH_EMPTY')
         if any(getattr(self, key) is None for key in fields - {'before_id'}):
             raise ValueError('CONTENT_BLOCK_PATCH_NULL')
@@ -53,13 +65,25 @@ class BlockOperation(Fact):
                 raise ValueError('CONTENT_BLOCK_EMPTY')
         return self
 
+    @model_serializer(mode='wrap')
+    def stored_fields(self, handler):
+        result = handler(self)
+        if self.clear_title is None:
+            result.pop('clear_title', None)
+        return result
+
 
 def identity(seed, kind, position):
     return kind + '_' + hashlib.sha256(f'{seed}:{kind}:{position}'.encode()).hexdigest()[:32]
 
 
 def render_blocks(blocks):
-    return '\n\n'.join('## ' + block.title + '\n\n' + block.text for block in blocks)
+    # Execution format is stable for historical titled records.
+    return '\n\n'.join(('## ' + block.title + '\n\n' if block.title else '') + block.text for block in blocks)
+
+
+def display_blocks(blocks, level):
+    return '\n\n'.join(('#' * level + ' ' + block.title + '\n\n' if block.title else '') + block.text for block in blocks)
 
 
 def render_plan(document, item):
@@ -93,6 +117,8 @@ def apply_operations(blocks, operations, seed, *, allow_empty=False):
             position = None
         if operation.op == 'replace':
             patch = operation.model_dump(include={'title', 'text'}, exclude_unset=True)
+            if operation.clear_title:
+                patch['title'] = None
             result[position] = ContentBlock.model_validate({**result[position].model_dump(), **patch})
         elif operation.op == 'delete':
             result.pop(position)

@@ -64,6 +64,8 @@ def project(function):
         targets = {key: props[key] for key in ('item_index', 'plan_id') if key in props}
         node['properties'] = {**targets, **copy.deepcopy(patch['properties'])}
         node['required'] = [*patch.get('required', ())]
+        if 'not' in patch:
+            node['not'] = copy.deepcopy(patch['not'])
         node.setdefault('anyOf', [{'required': [key]} for key in targets])
         node['minProperties'] = patch.get('minProperties', 1) + 1
         for rule in node.get('allOf', ()):

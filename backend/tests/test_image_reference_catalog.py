@@ -126,7 +126,8 @@ def test_provider_save_schema_and_embedded_upload_example_use_same_contract():
     assert identity['message_id'] not in tool['description']
     assert 'content_index' not in tool['description']
     item = tool['parameters']['properties']['document']['properties']['items']['items']
-    assert {'title', 'blocks'} <= set(item['required'])
+    assert item['required'] == ['blocks']
+    assert 'title' in item['properties']
     assert item['additionalProperties'] is False
     assert 'name' not in item['properties'] and 'heading' not in item['properties']
     Draft202012Validator.check_schema(tool['parameters'])
@@ -165,7 +166,7 @@ async def test_save_repair_returns_exact_short_schema_without_renaming_invalid_f
     result = json.loads(refs.text(p.messages[-1]['content']))
     assert result['code'] == co.INVALID_OBJECT and result['ok'] is False
     assert result['parameters'] == refs.schema(co.save_schema(None))['function']['parameters']
-    assert result['required_fields']['document.items[]'] == ['title', 'blocks']
+    assert result['required_fields']['document.items[]'] == ['blocks']
     assert result['required_fields']['document.items[].materials[]'] == ['reference', 'role', 'usage']
     material = result['parameters']['properties']['document']['properties']['items']['items']['properties']['materials']['items']
     assert 'image_ref' in material['properties']['reference']['properties']
