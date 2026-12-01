@@ -108,7 +108,8 @@ class ContentReferences:
     def schema(self, schema):
         """Called on every schema node after child projection."""
         props = schema.get('properties', {})
-        if 'artifact_id' in props and (set(props) & {'item_index', 'kind', 'approved'}):
+        if 'artifact_id' in props and (set(props) & {'item_index', 'kind', 'approved'}
+                or schema.get('title') == 'ContentDeliveryReference'):
             props.pop('artifact_id')
             field = {'type': 'string', **({'enum': self.available()} if self.available() else {}),
                      'description': '从当前稿件目录或读取回执复制content_ref；绑定真实稿件版本，不能猜号、抄示例或沿用其他输入的编号。'}

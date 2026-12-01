@@ -47,7 +47,7 @@ async def commit_projection(*, runtime, candidate, prepared, blocks, point,
 
 async def review_model_completion(*, runtime, prepared, blocks, build_checkpoint,
                                   turn, next_model_round, repeated_tool_call_guard=None,
-                                  exhausted=False, sink=None, terminal_result=None):
+                                  exhausted=False, sink=None, terminal_result=None, completion_notice=None):
     """A model final response does not mark an incomplete logical task done.
 
     Returns True only when another model round is useful. Exhaustion is partial,
@@ -60,20 +60,25 @@ async def review_model_completion(*, runtime, prepared, blocks, build_checkpoint
         from .direct_loop import advance_results,end_candidate
         current=await advance_results(runtime,prepared)
         candidate=end_candidate(current)
-        from .content_delivery import KEY
-        delivery = runtime.checkpoint_base.get(KEY) or {}
+        from .content_delivery import receipt
+        delivery = receipt(runtime, getattr(runtime, '_content_delivery_request', None))
+        from .completion import execution_required, awaiting_user_input
+        request = getattr(runtime, '_content_delivery_request', None)
+        pending = execution_required(runtime, request, prepared=prepared, blocks=blocks) if request is not None else None
         notice = None
         if exhausted:
             candidate = candidate.model_copy(update={'status': 'partial'})
-            notice = {'type': 'text', 'text': '本次处理达到执行上限，尚未全部完成。已完成的内容和已受理的图片任务均已保留，未提交的操作没有执行；待核实的图片不会重复提交。',
-                      'task_status': 'partial', 'stop_reason': 'max_turns'}
+            notice = {'type': 'text', 'text': completion_notice or '本次处理达到执行上限，尚未全部完成。已完成的内容和已受理的图片任务均已保留，未提交的操作没有执行；待核实的图片不会重复提交。',
+                      'task_status': 'partial', 'stop_reason': 'max_turns', 'content_incomplete': True}
             blocks.append(notice)
-        elif (delivery.get('phase') == 'committed' and delivery.get('owner_task_id') == str(runtime.task_id)
-                and delivery.get('delivery_complete') is False and candidate.status == 'completed'):
+        elif awaiting_user_input(runtime, request) and candidate.status == 'completed':
+            candidate = candidate.model_copy(update={'status': 'waiting_input'})
+        elif (delivery['state'] == 'open' or pending) and candidate.status == 'completed':
             candidate = candidate.model_copy(update={'status': 'partial'})
-            notice = {'type': 'text', 'text': '文字稿尚未全部交付，已保留当前稿件，可接续完成剩余内容。',
-                      'task_status': 'partial', 'content_incomplete': True}
-            blocks.append(notice)
+            if not (pending and getattr(prepared, 'delivery_status_incomplete', False)):
+                notice = {'type': 'text', 'text': pending['message'] if pending else '文字稿尚未全部交付，已保存的稿件保留，可接续关闭交付。',
+                          'task_status': 'partial', 'content_incomplete': True}
+                blocks.append(notice)
         sequence = runtime.replay_save_sequence
         try:
             await commit_projection(runtime=runtime,candidate=candidate,prepared=prepared,blocks=blocks,

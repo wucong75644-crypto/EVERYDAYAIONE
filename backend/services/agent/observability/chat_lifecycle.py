@@ -21,7 +21,7 @@ _SKILL_STAGES = ('intent', 'initialize', 'bindings', 'discovery', 'selection', '
                  'permissions', 'body', 'assets', 'activate', 'media_prompt')
 _PHASES |= frozenset(f'skill.{stage}.{boundary}' for stage in _SKILL_STAGES for boundary in ('begin', 'end'))
 _PHASES |= {'skill.context', 'skill.context_budget', 'content.proposal_saved',
-            'content.registration.end', 'content.published'}
+            'content.registration.end', 'content.published', 'content.decision'}
 _METRICS = frozenset({'ok', 'cancelled', 'candidate_count', 'active_count', 'asset_count',
                       'rendered_bytes', 'tool_count', 'estimated_input_tokens', 'output_reserve_tokens', 'context_window'})
 
@@ -45,7 +45,7 @@ def capture_chat_lifecycle(rows):
         _CAPTURE.reset(token)
 
 
-def chat_phase(phase, *, task_id=None, turn_id=None, attempt=None, model_round=None, elapsed_ms=None, rpc_started_ns=None, metrics=None):
+def chat_phase(phase, *, task_id=None, turn_id=None, attempt=None, model_round=None, elapsed_ms=None, rpc_started_ns=None, metrics=None, decision=None):
     if phase not in _PHASES:
         return
     scope = _SCOPE.get() or {}
@@ -62,6 +62,8 @@ def chat_phase(phase, *, task_id=None, turn_id=None, attempt=None, model_round=N
     if metrics:
         row['metrics'] = {key: value for key, value in metrics.items()
                           if key in _METRICS and type(value) in (int, bool) and 0 <= value <= 100_000_000}
+    if phase == 'content.decision' and decision:
+        row['decision'] = decision
     try:
         observer = _CAPTURE.get()
         if observer is not None:
@@ -72,6 +74,23 @@ def chat_phase(phase, *, task_id=None, turn_id=None, attempt=None, model_round=N
         task = asyncio.get_running_loop().create_task(_publish(row))
         _PENDING.add(task)
         task.add_done_callback(_PENDING.discard)
+    except Exception:
+        pass
+
+
+def completion_decision(runtime, request, *, status, reason):
+    """Bounded identity-only diagnostics; never capture authored text or media."""
+    try:
+        from services.task_execution.content_delivery import current, saved_batches, input_revision
+        value = current(runtime, request)
+        state = getattr(runtime, 'task_execution_state', None)
+        chat_phase('content.decision', task_id=runtime.task_id, turn_id=runtime.turn_id, decision={
+            'contract_version': value.get('contract_version'), 'input_revision': input_revision(runtime, request),
+            'status': status, 'reason_code': reason,
+            'content_sources': [{key: entry[key] for key in ('artifact_id', 'revision')}
+                for entry in saved_batches(runtime, request)][:256],
+            'operation_ids': [op.id for op in state.operations if str(op.owner_task_id) == str(runtime.task_id)][:256]
+                if state is not None else []})
     except Exception:
         pass
 

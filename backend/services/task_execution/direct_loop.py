@@ -222,6 +222,9 @@ def context_message(runtime,*,state=None):
     plan=getattr(runtime,'task_direct_plan',None) or (state.working_plan if state else None)
     facts={'original_goal':state.original_goal if state else bootstrap.original_goal,
         'working_plan':plan.model_dump(mode='json') if plan else None}
+    from .completion import awaiting_user_input
+    if awaiting_user_input(runtime, getattr(runtime, '_content_delivery_request', None)):
+        facts['waiting_for_user_input'] = True
     if state is None and plan is None and runtime.task_plan_candidates:
         facts['editable_working_plans'] = list(runtime.task_plan_candidates.values())
     source=followup_source(runtime)
@@ -259,13 +262,15 @@ def context_message(runtime,*,state=None):
 def schemas(runtime,controller=None):
     from .content_objects import save_schema
     result=[PLAN_SCHEMA, save_schema(runtime)]
-    from .request_resolution import context, RESPONSE_SCHEMA, selection_schema
-    if context(runtime) is not None:
-        response = copy.deepcopy(RESPONSE_SCHEMA)
+    from .request_resolution import context, response_schema, selection_schema
+    from .content_delivery import is_open
+    if context(runtime) is not None or is_open(runtime, None):
+        response = response_schema(runtime)
         from .text_delivery import GUIDANCE
         response['function']['description'] += GUIDANCE
         result.append(response)
-        result.append(selection_schema(runtime))
+        if context(runtime) is not None:
+            result.append(selection_schema(runtime))
     if runtime.task_execution_state is None and followup_source(runtime):result.append(RESUME_SCHEMA)
     if controller is not None:
         for schema in controller.schemas():

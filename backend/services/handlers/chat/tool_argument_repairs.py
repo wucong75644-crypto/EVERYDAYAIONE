@@ -62,6 +62,24 @@ def stop_message(runtime):
     return CANVAS_STOP if state and state.reason=='canvas_binding' else STOP
 
 
+def control_failure(runtime, request, call, detail):
+    """Use the same input-scoped repair ledger for invalid delivery controls."""
+    previous = read(runtime)
+    input_id = _input_id(runtime, request, previous)
+    version = _input_version(runtime, input_id)
+    counts = dict(previous.counts) if previous and previous.input_version == version else {}
+    target = digest([call['name'], None, INVALID])
+    batch = Batch(Checkpoint(input_id=input_id, input_version=version, counts=counts, stopped=False),
+                  {call['id']: json.dumps(detail, ensure_ascii=False)}, {call['id']: target})
+    batch.finish([call])
+    runtime.checkpoint_base[KEY] = batch.state.model_dump(mode='json', exclude_none=True)
+    result = json.loads(batch.rejections[call['id']])
+    result['stopped'] = batch.state.stopped
+    if result['stopped']:
+        result['message'] = '本轮收尾校验次数已用完，已保存稿件保留，交付尚未关闭。'
+    return result
+
+
 def _operation(args, parameters):
     # Only a declared enum can select a different operation. Unknown fields,
     # cursors, and arbitrary prose never create another correction budget.

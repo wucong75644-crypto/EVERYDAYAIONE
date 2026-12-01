@@ -236,6 +236,8 @@ async def execute_chat(
     handler._terminal_change_set_pending = False
     handler._tool_result_stop_reason = ""
     handler._request_response_stop = False
+    handler._content_delivery_closed = False
+    handler._content_delivery_close_stopped = False
     # 保留 T3 的跨 Task 关联出口；模型 retry 已在 Gateway 内执行。
     handler._last_model_attempt_context = None
     totals = StreamTotals()
@@ -604,11 +606,11 @@ async def _run_loop(
     finalize_task=None,
 ) -> str | None:
     from services.task_execution.model_directed import enabled as direct_enabled
+    if runtime is not None:
+        runtime._content_delivery_request = request
     if direct_enabled(runtime):
         from services.task_execution.inline_image_action import read_record
         read_record(runtime)
-        if any(block.get('content_delivery_final') is True for block in blocks):
-            return None
         stopped = content_tools.checkpoint_state(runtime).get('stop_message')
         if stopped:
             blocks.append({'type': 'text', 'text': stopped})
@@ -648,6 +650,27 @@ async def _run_loop(
                 'credits_cost': handler._calculate_credits(totals.usage) if request.calculate_credits else 0,
                 'tool_digest': _build_digest(prepared.messages, request.conversation_id, prepared.budget.turns_used)
                     if parts or getattr(runtime, 'task_image_completion', None) is None else None}
+    async def finish_saved_delivery(turn_index, next_round):
+        from services.task_execution.content_delivery import current, receipt
+        from services.task_execution.completion import execution_required, delivery_blocked
+        from services.task_execution.content_action import evaluate
+        value = current(runtime, request)
+        if (not value or receipt(runtime, request)['state'] != 'complete' or delivery_blocked(runtime)
+                or execution_required(runtime, request, prepared=prepared, blocks=blocks)
+                or evaluate(runtime, request).completion):
+            return False
+        from services.task_execution.model_bridge import review_model_completion
+        if runtime.task_execution_state is not None:
+            again = await review_model_completion(runtime=runtime, prepared=prepared, blocks=blocks,
+                build_checkpoint=_build_replay_context, turn=turn_index, next_model_round=next_round,
+                repeated_tool_call_guard=repeated_tool_call_guard, sink=sink, terminal_result=terminal_task_result)
+            return not again
+        return True
+
+    if any(block.get('content_delivery_final') is True for block in blocks):
+        if await finish_saved_delivery(prepared.budget.turns_used, model_round):
+            return None
+
     async def finish_inline_receipt(turn_index, next_round):
         from services.task_execution import request_resolution, inline_image_action
         from services.task_execution.content_delivery import input_revision
@@ -1228,13 +1251,29 @@ async def _run_loop(
                 continue
         from services.task_execution.content_completion import phase as content_phase, incomplete_text
         pending_content = content_phase(runtime, request)
-        if not calls and pending_content:
+        # Native image correction owns its existing one-round budget. The
+        # shared completion projection must not open a second repair loop.
+        native_image_repair = bool(pending_content and pending_content['stage'] == 'execute_required'
+            and (prepared.allow_image_call_repair or (
+                content_tools.image_input_id(request) and content_tools.checkpoint_state(runtime).get(
+                    'image_call_repair_input') == content_tools.image_input_id(request))))
+        if not calls and pending_content and not proposal and not native_image_repair:
             from services.task_execution.text_delivery import check as check_delivery
             from services.task_execution.reference_boundary import for_runtime as reference_boundary
             rejection = check_delivery(runtime, request, {'purpose': 'explanation'})
             if turn_text:
                 prepared.messages.append({'role': 'assistant', 'content': turn_text})
             if rejection['stopped'] or prepared.budget.stop_reason:
+                if runtime.task_execution_state is not None:
+                    from services.task_execution.model_bridge import review_model_completion
+                    before_notice = len(blocks)
+                    await review_model_completion(runtime=runtime, prepared=prepared, blocks=blocks,
+                        build_checkpoint=_build_replay_context, turn=prepared.budget.turns_used,
+                        next_model_round=model_round, repeated_tool_call_guard=repeated_tool_call_guard,
+                        exhausted=True, sink=sink, terminal_result=terminal_task_result,
+                        completion_notice=incomplete_text(pending_content))
+                    totals.text += ''.join(block.get('text', '') for block in blocks[before_notice:])
+                    return None
                 notice = {'type': 'text', 'text': incomplete_text(pending_content), 'content_incomplete': True}
                 blocks.append(notice); totals.text += notice['text']
                 await sink.on_block(notice)
@@ -1491,13 +1530,22 @@ async def _run_loop(
                 if repeated_tool_call_action == "nudge" else None
             ),
         )
-        if blocks and blocks[-1].get('content_delivery_final') is True:
+        if getattr(handler, '_content_delivery_close_stopped', False):
+            handler._content_delivery_close_stopped = False
             return None
+        if blocks and blocks[-1].get('content_delivery_final') is True:
+            if await finish_saved_delivery(turn, model_round):
+                return None
         if saving_content:
             response = runtime.checkpoint_base.get('_content_response_v1') or {}
             if (response.get('phase') == 'committed' and response.get('delivery_complete')
                     and any(b.get('content_artifact_id') == response.get('artifact_id')
                             and b.get('content_delivery_final') for b in blocks)):
+                if await finish_saved_delivery(turn, model_round):
+                    return None
+        if getattr(handler, '_content_delivery_closed', False):
+            handler._content_delivery_closed = False
+            if await finish_saved_delivery(turn, model_round):
                 return None
         if saving_content and content_objects.save_repair_exhausted(prepared.messages):
             break
@@ -1514,7 +1562,18 @@ async def _run_loop(
             if response and response['input_revision'] != request_input_revision(runtime, request):
                 handler._request_response_stop = False
                 handler._tool_result_stop_reason = ''
+                if (response.get('projected') and runtime.task_execution_state is not None
+                        and runtime.task_execution_state.status == 'waiting_input'):
+                    from services.task_execution.model_bridge import commit_projection
+                    candidate = runtime.task_execution_state.model_copy(update={
+                        'revision': runtime.task_execution_state.revision + 1, 'status': 'active'})
+                    await commit_projection(runtime=runtime, candidate=candidate, prepared=prepared,
+                        blocks=blocks, point=SafePoint.BEFORE_MODEL, build_checkpoint=_build_replay_context,
+                        turn=turn, next_model_round=model_round,
+                        repeated_tool_call_guard=repeated_tool_call_guard)
                 continue  # A delivered answer/attachment superseded the question.
+            if response and response.get('projected'):
+                return None  # Question and waiting state were committed together.
         if getattr(handler, "_terminal_image_pending", False) and not resource_stop and not direct_enabled(runtime):
             return None
         stop_message = resource_stop or result_stop
@@ -1558,6 +1617,9 @@ _IMAGE_DELIVERY_COMPLETE = '<image-delivery-complete/>'
 
 def _image_delivery_can_finish_silently(runtime):
     """Only an applied image event with a complete physical outcome can close silently."""
+    from services.task_execution.completion import awaiting_user_input
+    if awaiting_user_input(runtime, getattr(runtime, '_content_delivery_request', None)):
+        return False
     event = getattr(runtime, 'task_image_completion', None)
     if event is None or not event.event_artifact_ids or runtime.task_unreviewed_changes:
         return False
@@ -1638,6 +1700,7 @@ async def _read_turn_impl(
                 and request is not None and not defer_narrative else {})
     delivery_status = {tool: content_tools.delivery_status(runtime, prepared, blocks, tool) for tool in delivery}
     missing_delivery = {tool: label for tool, label in delivery.items() if delivery_status[tool] is None}
+    prepared.delivery_status_incomplete = bool(missing_delivery)
     video_receipts = set(getattr(prepared, 'video_acceptance_by_task', {}).values()) if (
         not task_review and not native_continuation) else set()
     video_pending = delivery_status.get('generate_video') == 'accepted' or bool(video_receipts)
@@ -2129,6 +2192,8 @@ async def _execute_tools_impl(
     indexed_gaps: tuple[str, ...] = (),
 ) -> str | None:
     totals = totals or StreamTotals()
+    if runtime is not None:
+        runtime._content_delivery_request = request
     from services.task_execution.model_bridge import TASK_CONTROL_TOOLS, execute_control_batch
     from services.task_execution.model_directed import enabled as direct_enabled
     from services.task_execution.requirement_review import coverage_blocked
@@ -2240,6 +2305,20 @@ async def _execute_tools_impl(
                 return None
             assistant_already_present = True
         calls = decoded_calls
+    from services.task_execution import delivery_finish
+    if runtime is not None and any(delivery_finish.is_call(call) for call in calls):
+        finish_assistant = _assistant_tool_message(turn_text, calls)
+        if getattr(prepared, 'last_provider_output', None):
+            finish_assistant['_dashscope_output'] = prepared.last_provider_output
+        if getattr(prepared, 'last_reasoning_content', ''):
+            finish_assistant['reasoning_content'] = prepared.last_reasoning_content
+        await delivery_finish.execute(runtime=runtime, request=request, prepared=prepared,
+            handler=handler, calls=calls, blocks=blocks, sink=sink, turn=turn,
+            next_model_round=next_model_round, build_checkpoint=_build_replay_context,
+            assistant_message=finish_assistant, recovery_only=recovery_only,
+            assistant_already_present=assistant_already_present,
+            repeated_tool_call_guard=repeated_tool_call_guard)
+        return None
     candidate_workflow = getattr(prepared, 'ecom_workflow_candidate', None)
     if candidate_workflow is not None and prepared.ecom_workflow is None:
         from services.agent.image.ecommerce_planner.workflow import SKILL as SERVER_PLANNER
@@ -2307,6 +2386,8 @@ async def _execute_tools_impl(
             viewed_images = []
             viewed_references = []
             delivered_images = []
+            response_wait_state = None
+            response_notice = None
             from . import existing_image_delivery
             for call in calls:
                 result = {'ok': False, 'code': 'CHAT_CONTENT_CONTROL_BARRIER'}
@@ -2343,10 +2424,10 @@ async def _execute_tools_impl(
                                     handler._tool_result_stop_reason = rejection['message']
                                     handler._request_response_stop = True
                             else:
-                                from services.task_execution.request_resolution import image_status_reply, binding
-                                selected = binding(runtime) or {}
-                                effect = any(op.tool_name == 'generate_image' and str(op.owner_task_id) == selected.get('execution_task_id')
-                                             for op in runtime.task_execution_state.operations) if runtime.task_execution_state else False
+                                from services.task_execution.request_resolution import image_status_reply
+                                from services.task_execution.completion import image_effects
+                                effects = image_effects(runtime, request)
+                                effect = effects['status'] == 'native_effect'
                                 rendered = (image_status_reply(runtime, request) if args['purpose'] == 'explanation'
                                             else args['text'] + '\n\n' + image_status_reply(runtime, request)) if effect else args['text'] + '\n\n本轮未提交新的图片任务。'
                                 from . import existing_image_delivery
@@ -2358,7 +2439,19 @@ async def _execute_tools_impl(
                                     'rendered_text': rendered}
                                 handler._tool_result_stop_reason = rendered
                                 handler._request_response_stop = True
-                                result = {'ok': True, 'accepted': False, 'status': 'not_submitted'}
+                                result = {'ok': True, 'accepted': False, **effects}
+                                if args['purpose'] == 'clarification':
+                                    from services.task_execution.completion import clarification_candidate, question_events
+                                    response_wait_state = clarification_candidate(runtime.task_execution_state)
+                                    status = response_wait_state.status if response_wait_state is not None else 'waiting_input'
+                                    runtime.checkpoint_base['_request_response_v1'].update(
+                                        projected=True, waiting_for_input=True, task_status=status,
+                                        root_task_id=str(response_wait_state.root_task_id) if response_wait_state is not None else None,
+                                        question_event_ids=question_events(runtime))
+                                    response_notice = {'type': 'text', 'text': rendered,
+                                        'request_response_final': True, 'task_status': status}
+                                    blocks.append(response_notice)
+                                    result['task_status'] = status
                         elif call['name'] == 'resolve_request_target':
                             from services.task_execution import request_resolution
                             if len(calls) != 1 or request_resolution.context(runtime) is None:
@@ -2531,9 +2624,19 @@ async def _execute_tools_impl(
             runtime.checkpoint_base[content_tools.STATE] = {
                 **state, 'names': sorted(names), 'observed_history': dict(list(observed.items())[-32:]),
             }
-            await runtime.safe_point(SafePoint.AFTER_TOOL, replay_payload=_build_replay_context(
-                prepared.messages, blocks, turn, next_model_round=next_model_round,
-                repeated_tool_call_guard=repeated_tool_call_guard))
+            if response_wait_state is not None:
+                from services.task_execution.model_bridge import commit_projection
+                await commit_projection(runtime=runtime, candidate=response_wait_state, prepared=prepared,
+                    blocks=blocks, point=SafePoint.AFTER_TOOL, build_checkpoint=_build_replay_context,
+                    turn=turn, next_model_round=next_model_round,
+                    repeated_tool_call_guard=repeated_tool_call_guard)
+            else:
+                await runtime.safe_point(SafePoint.AFTER_TOOL, replay_payload=_build_replay_context(
+                    prepared.messages, blocks, turn, next_model_round=next_model_round,
+                    repeated_tool_call_guard=repeated_tool_call_guard))
+            if response_notice is not None:
+                totals.text += response_notice['text']
+                await sink.on_block(response_notice)
             for block in blocks:
                 if block.get('tool_call_id') in previewed_call_ids:
                     await sink.on_block_update(block)
@@ -2864,7 +2967,13 @@ async def _execute_tools_impl(
             finish_response(runtime, saved_block, result, request=request,
                 delivery_complete=value.delivery_complete if result.get('ok') else True,
                 source='visible_text' if content_output_registration
-                    else 'tool')
+                    else 'tool', state=candidate)
+            if result.get('ok'):
+                from services.task_execution.content_delivery import receipt
+                result['delivery'] = receipt(runtime, request, state=candidate)
+                if not content_output_registration:
+                    # Replace the paired receipt in the same atomic projection.
+                    prepared.messages[-1]['content'] = json.dumps(result, ensure_ascii=False)
             original_skills=runtime.skill_runtime
             runtime.skill_runtime=retire_saved_image_method(runtime,candidate)
             await commit_projection(runtime=runtime,candidate=candidate,prepared=prepared,blocks=blocks,
@@ -2875,6 +2984,10 @@ async def _execute_tools_impl(
             from services.agent.observability.chat_lifecycle import chat_phase
             chat_phase('content.registration.end', task_id=request.task_id,
                        elapsed_ms=(time.monotonic() - content_save_started) * 1000, metrics={'ok': result.get('ok') is True})
+            from services.agent.observability.chat_lifecycle import completion_decision
+            from services.task_execution.content_delivery import receipt
+            completion_decision(runtime, request, status=receipt(runtime, request)['state'],
+                reason='content_saved' if result.get('ok') else 'content_save_rejected')
             if saved_block is not None:
                 if not indexed_gaps:
                     if preview_position is not None and turn_text and totals.text.endswith(turn_text):

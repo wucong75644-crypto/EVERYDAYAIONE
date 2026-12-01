@@ -22,9 +22,41 @@ SELECT = 'resolve_request_target'
 RESPONSE_SCHEMA = {'type': 'function', 'function': {'name': RESPOND,
     'description': '缺少信息或目标有歧义时，单独提交本轮澄清问题或解释并结束本轮，不执行业务。'
                    '仅填写需要用户回答的问题或事实说明，不声称已受理/生成。写方案用保存正文工具。',
-    'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['purpose', 'text'],
-                   'properties': {'purpose': {'type': 'string', 'enum': ['clarification', 'explanation']},
-                                  'text': {'type': 'string', 'minLength': 1, 'maxLength': 4000}}}}}
+    'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['purpose'],
+        'properties': {'purpose': {'type': 'string', 'enum': ['clarification', 'explanation', 'finish_delivery']},
+            'text': {'type': 'string', 'minLength': 1, 'maxLength': 4000},
+            'content_sources': {'type': 'array', 'minItems': 1, 'maxItems': 256, 'uniqueItems': True,
+                'items': {'type': 'object', 'title': 'ContentDeliveryReference', 'additionalProperties': False,
+                    'required': ['artifact_id', 'revision'], 'properties': {
+                        'artifact_id': {'type': 'string', 'minLength': 1, 'maxLength': 200},
+                        'revision': {'type': 'integer', 'minimum': 1}}}}},
+        'oneOf': [
+            {'properties': {'purpose': {'enum': ['clarification', 'explanation']}},
+             'required': ['text'], 'not': {'required': ['content_sources']}},
+            {'properties': {'purpose': {'const': 'finish_delivery'}}, 'required': ['content_sources'],
+             'not': {'required': ['text']}}]}}}
+
+
+def response_schema(runtime=None):
+    from .content_delivery import is_open, receipt
+    schema = copy.deepcopy(RESPONSE_SCHEMA)
+    parameters = schema['function']['parameters']
+    if runtime is not None:
+        if not is_open(runtime, None):
+            parameters['properties']['purpose']['enum'].remove('finish_delivery')
+            parameters['properties'].pop('content_sources')
+            parameters['oneOf'] = parameters['oneOf'][:1]
+        elif context(runtime) is None:
+            parameters['properties']['purpose']['enum'] = ['finish_delivery']
+            parameters['properties'].pop('text')
+            parameters['oneOf'] = parameters['oneOf'][1:]
+        if is_open(runtime, None):
+            parameters['examples'] = [{'purpose': 'finish_delivery',
+                'content_sources': receipt(runtime, None)['saved_sources']}]
+    schema['function']['description'] += (
+        ' 已保存且交付open时，purpose=finish_delivery只填写全部已提交稿件的content_sources及revision，'
+        '不填text、不复制正文，不新增保存。它只关闭文字交付，不授权或替代业务执行。')
+    return schema
 
 
 class Target(Fact):
@@ -136,10 +168,19 @@ async def select(runtime, request, prepared, args):
             raise TaskError('REQUEST_TARGET_EXECUTION_ALREADY_BOUND')
     old = copy.deepcopy(binding(runtime))
     old_value = workflow.value
+    # Correcting a target does not change the authenticated input's quantity.
+    # Never borrow an old window's count when resolving a new user request.
+    from .content_delivery import input_revision
+    revision = input_revision(runtime, request)
+    image_count = None
+    if old and old.get('input_revision') == revision:
+        image_count = (old.get('action') or {}).get('image_count')
+        if image_count is None and old_value.input_revision == revision:
+            image_count = old_value.image_count
     try:
-        value = freeze_frame(runtime, request, frame, args['intent'])
+        value = freeze_frame(runtime, request, frame, args['intent'], image_count=image_count)
         workflow.value = workflow.value.model_copy(update={'intent': args['intent'], 'request_context': frame,
-            'input_revision': value['input_revision'], 'image_count': None})
+            'input_revision': value['input_revision'], 'image_count': image_count})
         await workflow.save()
         workflow._coordinated = False
     except BaseException:
