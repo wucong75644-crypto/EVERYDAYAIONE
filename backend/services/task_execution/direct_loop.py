@@ -169,7 +169,7 @@ def image_plan_item(state, skills_profiles, arguments, *, artifact_id=None, serv
         artifact,_document,item=load(state,reference)
         if artifact_id is not None and artifact.id!=artifact_id:raise TaskError('TASK_IMAGE_ARGUMENTS_NOT_PLANNED')
         from .content_blocks import render_plan
-        if arguments.get('prompt')!=render_plan(_document, item):raise TaskError('CONTENT_ARGUMENT_CHANGED')
+        if arguments.get('prompt')!=render_plan(_document, item, reference.block_ids):raise TaskError('CONTENT_ARGUMENT_CHANGED')
         return {'artifact_id':artifact.id,'image_item_index':reference.item_index} if artifact.image_method else None
     if artifact_id is None and server_image_plan and arguments.get('plan_source'):
         return None  # The native server workflow verifies its separate plan and receipt.

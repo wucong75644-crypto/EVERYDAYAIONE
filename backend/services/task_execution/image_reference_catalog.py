@@ -404,9 +404,9 @@ class ImageReferences:
             roots &= result['parameters'].get('properties', {}).keys()
         required = {}
         if 'document' in roots:
-            required.update({'document': ['title', 'items'], 'document.items[]': ['title', 'blocks'],
+            required.update({'document': ['items'], 'document.items[]': ['blocks'],
                              'document.items[].materials[]': ['reference', 'role', 'usage']})
-            result['message'] += ' document.items每项填写title及blocks，每块填写title和完整text，素材填写reference:{image_ref}、role、usage。'
+            result['message'] += ' document.items每项填写blocks，每块填写完整text；title是可选索引，不为保存补标题。素材填写reference:{image_ref}、role、usage。'
         if 'message_source' in roots:
             required.update({'message_source': ['message_id'],
                              'message_source.items[]': ['title', 'first_line', 'last_line']})
@@ -414,9 +414,9 @@ class ImageReferences:
         if 'confirmation' in roots:
             result['message'] += ' confirmation须为JSON对象，按用户要求填写tool及wait_for或wait_all。'
         if roots & {'base', 'updates', 'shared_block_ops'}:
-            from .content_block_contract import GUIDANCE
+            from .content_block_contract import guidance
             required.update({'base': ['content_ref'], 'updates[]': ['plan_id或item_index', '修改字段']})
-            result['message'] += GUIDANCE + ' base复制读取回执的content_ref，使用真实plan_id与block_id。'
+            result['message'] += guidance() + ' base复制读取回执的content_ref，使用真实plan_id与block_id。'
         if required:
             result['required_fields'] = required
         from .reference_prompt_format import MODEL_GUIDANCE, save_recovery_fields

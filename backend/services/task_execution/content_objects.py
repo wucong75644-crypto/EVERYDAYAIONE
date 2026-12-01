@@ -71,6 +71,9 @@ class ImageMessageReference(Fact):
 
 
 class ImageContentReference(ContentReference):
+    block_ids: tuple[Key, ...] | None = Field(default=None, min_length=1, max_length=200,
+        json_schema_extra={'uniqueItems': True},
+        description='精确选择本方案及共享内容中实际用于生图的板块ID；新格式必须填写。只拼所选text，按存档顺序，不自动加入分析、标题或共享块。')
     regenerate: str | None = Field(
         default=None, min_length=1, max_length=1000,
         description='用户本轮明确要求再生成一张新图时，逐字填写包含该要求的完整本轮文字。查看或继续已有图片时省略。')
@@ -83,8 +86,22 @@ class ImageContentReference(ContentReference):
     without_reference: Literal[True] | None = Field(
         default=None, description='仅当本轮明确不使用方案的候选图片，或图片只作分析时设为 true。')
 
+    @model_serializer(mode='wrap')
+    def selection_fields(self, handler):
+        result = handler(self)
+        if self.block_ids is None:
+            result.pop('block_ids', None)
+        for key in ('revision', 'plan_id'):
+            if getattr(self, key) is None:
+                result.pop(key, None)
+        if self.plan_id and 'item_index' not in self.model_fields_set:
+            result.pop('item_index', None)
+        return result
+
     @model_validator(mode='after')
     def image_choice(self):
+        if self.block_ids is not None and len(self.block_ids) != len(set(self.block_ids)):
+            raise ValueError('CONTENT_BLOCK_SELECTION_INVALID')
         if 'item_index' not in self.model_fields_set and self.plan_id is None:
             raise ValueError('CONTENT_IMAGE_PLAN_REQUIRED')
         if sum(choice is not None for choice in (
@@ -194,6 +211,7 @@ class ContentItem(Presentation):
         return result
 
 class ContentDocument(Presentation):
+    text_format: Literal['markdown_complete_v1'] | None = None
     version: Literal[2, 3] = 2
     shared_blocks: tuple[ContentBlock, ...] = Field(default=(), max_length=100)
     title: str | None = Field(default=None, min_length=1, max_length=300, pattern=r'\S',
@@ -207,6 +225,8 @@ class ContentDocument(Presentation):
         result = handler(self)
         if self.display_prefix is None:
             result.pop('display_prefix', None)
+        if self.text_format is None:
+            result.pop('text_format', None)
         if not self.shared_blocks:
             result.pop('shared_blocks', None)
         if self.title is None:
@@ -444,8 +464,8 @@ def revision_examples(require_presentation=True):
 
 
 def revision_usage(require_presentation=True):
-    from .content_block_contract import GUIDANCE
-    return GUIDANCE + ' 示例身份仅说明结构，必须复制真实读取回执的方案和板块ID，不能使用示例代替原稿。'
+    from .content_block_contract import guidance
+    return guidance() + ' 示例身份仅说明结构，必须复制真实读取回执的方案和板块ID，不能使用示例代替原稿。'
 
 
 REVISION_USAGE = revision_usage()
@@ -532,7 +552,8 @@ def selection_parameters(model=ContentReference):
 
 
 IMAGE_REVISION_GUIDANCE = (
-    ' 原样执行已保存方案直接传content_source，不重新整理或保存。'
+    ' 原样执行已保存方案直接传content_source，不重新整理或保存。新格式图片执行须显式填写block_ids，'
+    '从回执选择实际需要的提示词及限制；不选分析和展示内容。选块后不自动补共享块，所需共享约束也须选入。'
     '仅改输出规格时读取原options，再用base和updates只改options，保留全部未改规格、板块和素材。'
     '改内容时先读取所改板块，按稳定plan_id和block_id提交block_ops，提交成功后执行新回执。'
     '默认规格解析不算改稿。参数不重复写入板块text。确认和执行权限以真实用户请求及后台账本为准。')
@@ -646,7 +667,15 @@ def content_image_receipts(state):
         if prior:
             for index, (old, new) in enumerate(zip(prior.items, record.document.items), 1):
                 previous = receipts.get((record.base_artifact_id, index))
-                if previous and old == new and prior.shared_blocks == record.document.shared_blocks:
+                unchanged = old == new and prior.shared_blocks == record.document.shared_blocks
+                if previous and prior.text_format == record.document.text_format == 'markdown_complete_v1':
+                    try:
+                        selected = previous['selection'].get('block_ids')
+                        unchanged = (old.materials == new.materials and old.options == new.options
+                            and render_plan(prior, old, selected) == render_plan(record.document, new, selected))
+                    except TaskError:
+                        unchanged = False  # A selected block was deleted; keep only the old receipt.
+                if previous and unchanged:
                     receipts.setdefault((artifact.id, index), previous)
         documents[artifact.id] = record.document
     return receipts
@@ -655,13 +684,15 @@ def content_image_receipts(state):
 def repeat_image_reference(state, reference):
     """Reuse the verified original choice when a repeat omits the reference options."""
     material_fields = ('source_image_indices', 'without_reference', 'image_override')
-    if any(reference.get(field) is not None for field in material_fields):
-        return reference
     receipt = content_image_receipts(state).get((reference['artifact_id'], reference['item_index']))
     if receipt is None:
         return reference
-    return {**reference, **{field: receipt['selection'][field] for field in material_fields
-                            if field in receipt['selection']}}
+    result = dict(reference)
+    if result.get('block_ids') is None and receipt['selection'].get('block_ids') is not None:
+        result['block_ids'] = receipt['selection']['block_ids']
+    if not any(reference.get(field) is not None for field in material_fields):
+        result.update({field: receipt['selection'][field] for field in material_fields if field in receipt['selection']})
+    return result
 
 
 def with_item_sources(row):
@@ -713,7 +744,9 @@ def catalog(state, *, for_model=False, include_image_markers=False):
         row = {'artifact_id': artifact.id, 'object_key': record.object_key,
                'revision': record.revision, 'title': record.document.title or '已保存内容', 'items': items}
         if record.document.version == 3:
-            row['assembly_version'] = 1
+            from .content_blocks import format_contract
+            row['assembly_version'] = format_contract(record.document)['assembly_version']
+            row['format_contract'] = format_contract(record.document)
             row['shared_blocks'] = [{'block_id': b.id, 'title': b.title} for b in record.document.shared_blocks]
         if base:
             row['affected_plan_ids'] = [item_view(record, index)['id'] for index, item in enumerate(record.document.items, 1)
@@ -756,6 +789,10 @@ def render(document, gaps=()):
     if getattr(document, 'version', 2) == 3:
         from .content_blocks import display_blocks
         parts = []
+        from .content_blocks import MARKDOWN_FORMAT
+        if getattr(document, 'text_format', None) == MARKDOWN_FORMAT:
+            return '\n\n'.join(block.text for block in (*document.shared_blocks,
+                *(block for item in document.items for block in item.blocks)))
         if document.shared_blocks:
             parts.append(display_blocks(document.shared_blocks, 1))
         for item in document.items:
@@ -959,6 +996,11 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
         and journal.get('projection_source') == 'prompt_items'
         and any(c.get('id') == call['id'] for c in journal.get('calls', ())))
     document = value.document
+    from .content_blocks import authoring_format
+    staged = any(c.get('id') == call['id'] for c in journal.get('calls', ()))
+    text_format = journal.get('text_format') if staged else authoring_format()
+    if document is not None and any(item.blocks for item in document.items):
+        document = document.model_copy(update={'text_format': text_format})
     if document is not None and (document.shared_blocks or any(item.blocks for item in document.items)):
         if (any(block.id for block in document.shared_blocks)
                 or any(item.id or any(block.id for block in item.blocks) for item in document.items)):
@@ -1206,7 +1248,15 @@ def compile_input(state, name, arguments, reference, *, allow_old=False):
         reference = {**reference, 'item_index': selection.item_index}
     if not allow_old and not is_current(state, artifact.id):
         raise TaskError('CONTENT_BASE_VERSION_CHANGED')
-    text = render_plan(record.document, item)
+    block_ids = selection.block_ids if isinstance(selection, ImageContentReference) else None
+    from .content_blocks import MARKDOWN_FORMAT
+    if name == 'generate_image' and record.document.text_format == MARKDOWN_FORMAT and block_ids is None:
+        raise TaskError('CONTENT_BLOCK_SELECTION_REQUIRED')
+    text = render_plan(record.document, item, block_ids)
+    if block_ids is not None:
+        from .content_blocks import selected_blocks
+        block_ids = tuple(b.id for b in selected_blocks(record.document, item, block_ids))
+        selection = selection.model_copy(update={'block_ids': block_ids})
     inputs = [{**m.reference.model_dump(mode='json',exclude_none=True),'role':m.role} for m in item.materials if m.usage=='input']
     result = dict(item.options)
     if name == 'generate_image':
@@ -1243,7 +1293,7 @@ def compile_input(state, name, arguments, reference, *, allow_old=False):
         if result.get('mode',mode)!=mode: raise TaskError('CONTENT_ARGUMENT_CONFLICT')
         if item.blocks:
             from .content_blocks import image_prompt_budget
-            if not image_prompt_budget(record.document, item, mode=mode)['fits']:
+            if not image_prompt_budget(record.document, item, mode=mode, block_ids=block_ids)['fits']:
                 raise TaskError('CONTENT_IMAGE_PROMPT_TOO_LONG')
         result.update(prompt=text,references=inputs,mode=mode)
         result.setdefault('plan_item_id',reference['artifact_id']+':'+str(reference['item_index']))
@@ -1284,6 +1334,8 @@ def compile_input(state, name, arguments, reference, *, allow_old=False):
     binding = {'kind':'content_object','reference':proof['source'],'input_arguments':arguments,'allow_old':allow_old,
                'text':text,'mode':'exact','proof':proof}
     if item.blocks:
-        binding['assembly'] = {'version': 1, 'plan_id': item.id,
-            'body_sha256': block_hash(record.document, item), 'block_ids': [b.id for b in (*record.document.shared_blocks, *item.blocks)]}
+        from .content_blocks import selected_blocks
+        binding['assembly'] = {'version': 2 if record.document.text_format == MARKDOWN_FORMAT or block_ids is not None else 1,
+            'plan_id': item.id, 'body_sha256': block_hash(record.document, item, block_ids),
+            'block_ids': [b.id for b in selected_blocks(record.document, item, block_ids)]}
     return result,binding

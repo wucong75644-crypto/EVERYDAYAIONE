@@ -42,14 +42,16 @@ async def test_explicit_intro_saves_displays_and_reuses_every_body_once():
     assert {'content.proposal_saved', 'content.registration.end', 'content.published'} <= {row['phase'] for row in timings}
     parts = build_content_parts(blocks, fallback_text=totals.text)
     part, = [p for p in parts if getattr(p, 'content_artifact_id', None)]
-    canonical = co.render(assign_document(co.ContentDocument.model_validate(draft), 'expected'))
+    canonical = co.render(assign_document(co.ContentDocument.model_validate(draft).model_copy(
+        update={'text_format': 'markdown_complete_v1'}), 'expected'))
     assert part.text == canonical and totals.text == intro + canonical
     assert all(canonical.count(item['blocks'][0]['text']) == 1 for item in draft['items'])
     row, = co.catalog(r.task_execution_state)
     assert part.content_artifact_id == row['artifact_id']
     for i, item in enumerate(draft['items'], 1):
-        native, _ = co.compile_input(r.task_execution_state, 'generate_image', {}, ref(row, i))
-        assert native['prompt'] == '## 完整内容\n\n' + item['blocks'][0]['text']
+        native, _ = co.compile_input(r.task_execution_state, 'generate_image', {},
+            {**ref(row, i), 'block_ids': [b['block_id'] for b in row['items'][i-1]['blocks']]})
+        assert native['prompt'] == item['blocks'][0]['text']
         assert native['references'] == [{'message_id': 'original', 'content_index': 1, 'role': '原产品'}]
     proposed = next(value for point, value in saved if point == SafePoint.BEFORE_TOOL)
     assert proposed[KEY]['text'] == intro

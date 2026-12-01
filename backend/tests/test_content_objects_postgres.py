@@ -1750,7 +1750,7 @@ async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_
         authored['items'][0]['options'] = {'aspect_ratio': '1:1', 'resolution': '1K'}
         authored['items'][1]['options'] = {'aspect_ratio': '3:4', 'resolution': '2K'}
         from services.task_execution.content_blocks import render_plan
-        current = co.ContentDocument.model_validate({**authored, 'version': 3})
+        current = co.ContentDocument.model_validate({**authored, 'version': 3, 'text_format':'markdown_complete_v1'})
         data['plan']['response'] = co.render(current)
         expected_prompts = [render_plan(current,item) for item in current.items]
         data['plan']['expected_items'] = authored['items']
@@ -1816,8 +1816,13 @@ async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_
     row, = co.catalog(original)
     assert row['artifact_id'] == part.content_artifact_id
     assert len(row['items']) == len(data['plan']['expected_items'])
+    def selected_source(index):
+        result=ref(row,index)
+        if writing_method:
+            result['block_ids']=[b['block_id'] for b in row['shared_blocks']]+[b['block_id'] for b in row['items'][index-1]['blocks']]
+        return result
     for index in selected_indices:
-        arguments, _ = co.compile_input(original, 'generate_image', {}, ref(row, index))
+        arguments, _ = co.compile_input(original, 'generate_image', {}, selected_source(index))
         assert arguments['prompt'] == expected_prompts[index-1]
         assert arguments['references'][0]['message_id'] == first['message']
     # Reading the next-turn catalog must not transfer ownership or spend credits.
@@ -1865,7 +1870,7 @@ async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_
         assert 'content_source' in offered['properties']
         assert 'draft' not in offered['properties']
         yield StreamChunk(tool_calls=[ToolCallDelta(index=i,id=f'select-{index}',name='generate_image',
-            arguments_delta=json.dumps({'content_source':ref(row,index)})) for i,index in enumerate(selected_indices)])
+            arguments_delta=json.dumps({'content_source':selected_source(index)})) for i,index in enumerate(selected_indices)])
         yield StreamChunk(finish_reason='tool_calls')
     with pytest.raises(FollowupRestart):
         await run_content_loop(r2, p2, h2, q2, no_selection_rewrite)
@@ -2012,7 +2017,9 @@ async def test_untitled_plain_text_is_atomic_and_executable_after_postgres_resto
     assert doc.title is None and item.title is None and item.blocks[0].title is None
     assert blocks[-1]['text']==text and blocks[-1]['content_delivery_final']
     assert payload['_task_execution']['artifacts']
-    native,_=co.compile_input(restored,'generate_image',{},ref(row))
+    assert doc.text_format=='markdown_complete_v1'
+    native,_=co.compile_input(restored,'generate_image',{},
+        {**ref(row),'block_ids':[item.blocks[0].id]})
     assert native['prompt']==text and native['mode']=='text_to_image' and not native['references']
     assert not restored.operations
     h._execute_tool_calls.assert_not_awaited()

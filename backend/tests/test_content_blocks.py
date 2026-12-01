@@ -9,11 +9,21 @@ from services.tools.argument_validation import _issues
 from tests.test_content_objects import case, execute, call, ref
 
 
+def compile_saved_input(state, name, arguments, reference):
+    # These whole-plan tests explicitly select every current block. Selection
+    # rejection and partial execution are exercised in test_markdown_complete.
+    if name == 'generate_image' and 'block_ids' not in reference:
+        _, doc, item = co.load(state, reference)
+        if doc.text_format:
+            reference = {**reference, 'block_ids': [b.id for b in (*doc.shared_blocks, *item.blocks)]}
+    return co.compile_input(state, name, arguments, reference)
+
+
 def draft():
-    return {'title': '两套任意格式方案', 'shared_blocks': [{'title': '共同限制', 'text': '保留产品。\n禁止水印。'}],
+    return {'title': '两套任意格式方案', 'shared_blocks': [{'title': '共同限制', 'text': '## 共同限制\n\n保留产品。\n禁止水印。'}],
         'items': [{'title': '主题'+str(i), 'blocks': [
-            {'title': '视觉', 'text': '| 颜色 | 要求 |\n|---|---|\n| 蓝 | 低饱和 |'},
-            {'title': '光效', 'text': '柔光 🦌\r\n  保留空格。'}],
+            {'title': '视觉', 'text': '## 视觉\n\n| 颜色 | 要求 |\n|---|---|\n| 蓝 | 低饱和 |'},
+            {'title': '光效', 'text': '## 光效\n\n柔光 🦌\r\n  保留空格。'}],
             'options': {'aspect_ratio': '3:4', 'resolution': '1K'}} for i in range(2)]}
 
 
@@ -26,7 +36,7 @@ async def test_save_blocks_display_read_and_compile_without_reauthoring():
     artifact,document,item=co.load(r.task_execution_state,ref(row,2))
     assert document.version==3 and all(it.id and all(b.id for b in it.blocks) for it in document.items)
     assert co.render(document)==result[0]['text']
-    native,proof=co.compile_input(r.task_execution_state,'generate_image',{},ref(row,2))
+    native,proof=compile_saved_input(r.task_execution_state,'generate_image',{},ref(row,2))
     assert native['prompt']==render_plan(document,item)
     assert native['prompt'].startswith('## 共同限制\n\n保留产品。')
     assert '柔光 🦌\r\n  保留空格。' in native['prompt']
@@ -85,7 +95,7 @@ async def test_partial_block_read_edits_only_that_block_and_version_conflicts_ar
     assert revised.items[0]==original.items[0]
     assert revised.items[1].id==plan.id and revised.items[1].blocks[0].id==first.id
     assert revised.items[1].blocks[1]==second and revised.shared_blocks==original.shared_blocks
-    native,proof=co.compile_input(r.task_execution_state,'generate_image',{},
+    native,proof=compile_saved_input(r.task_execution_state,'generate_image',{},
         {'artifact_id':current['artifact_id'],'revision':2,'plan_id':plan.id})
     assert '产品20×30cm，主体居中，占画面70%。' in native['prompt']
     assert native['prompt']==render_plan(revised,revised.items[1])
@@ -114,7 +124,7 @@ async def test_multi_plan_reads_preserve_selection_order_and_options_revision_do
     assert current['revision']==2
     assert revised.items[0]==original.items[0]
     assert revised.items[1].blocks==original.items[1].blocks
-    native,_=co.compile_input(r.task_execution_state,'generate_image',{},ref(current,2))
+    native,_=compile_saved_input(r.task_execution_state,'generate_image',{},ref(current,2))
     assert native['prompt']==render_plan(original,original.items[1])
     assert native['aspect_ratio']=='1:1' and native['resolution']=='2K'
 
@@ -124,7 +134,7 @@ async def test_legacy_read_is_one_lossless_block_and_only_edited_plan_upgrades(m
     from tests.test_content_objects import registered
     from services.handlers.chat import content_tools
     r,p,h,q,row=await registered();before=r.task_execution_state
-    _,original,_=co.load(before,ref(row));old_native,_=co.compile_input(before,'generate_image',{},ref(row))
+    _,original,_=co.load(before,ref(row));old_native,_=compile_saved_input(before,'generate_image',{},ref(row))
     monkeypatch.setattr(content_tools,'_check_identity',lambda *_:None);h.db=object()
     await execute(r,p,h,q,[call(content_tools.READ,{'content_source':ref(row,2)},'legacy-read')])
     view=json.loads(p.messages[-1]['content'])['item'];assert len(view['blocks'])==1
@@ -133,7 +143,7 @@ async def test_legacy_read_is_one_lossless_block_and_only_edited_plan_upgrades(m
         'plan_id':view['id'],'item':{'block_ops':[{'op':'replace','block_id':view['blocks'][0]['id'],'text':'完整新版'}]}}]},'upgrade')])
     current,=co.catalog(r.task_execution_state);_,revised,_=co.load(r.task_execution_state,ref(current))
     assert revised.version==3 and revised.items[0].body==original.items[0].body
-    assert co.compile_input(r.task_execution_state,'generate_image',{},ref(current))[0]['prompt']==old_native['prompt']
+    assert compile_saved_input(r.task_execution_state,'generate_image',{},ref(current))[0]['prompt']==old_native['prompt']
     assert revised.items[1].blocks[0].text=='完整新版'
     assert co.load(before,ref(row))[1]==original
 
@@ -149,7 +159,7 @@ async def test_native_image_source_verifies_assembled_blocks_and_rejects_tamperi
         conversation_id=str(state.conversation_id),personal_context_allowed=True,context_scope='user',
         workspace_user_id=str(state.actor_user_id))
     resolver=ChatImageInputResolver(owner,base_revision=0,input_message_id='input')
-    native,_=co.compile_input(state,'generate_image',{},ref(row,2))
+    native,_=compile_saved_input(state,'generate_image',{},ref(row,2))
     assert resolver.source_prompt(native['source_prompt'],native['prompt'])==native['source_prompt']
     assert resolver.verify_content_object(native['source_prompt']['content_object'])=={
         k:v for k,v in native.items() if k!='source_prompt'}
@@ -176,7 +186,7 @@ async def test_shared_edit_affects_all_prompts_and_cannot_use_another_scheme_blo
     _,revised,_=co.load(r.task_execution_state,ref(current))
     assert revised.items==original.items
     for index in (1,2):
-        native,_=co.compile_input(r.task_execution_state,'generate_image',{},ref(current,index))
+        native,_=compile_saved_input(r.task_execution_state,'generate_image',{},ref(current,index))
         assert '全组禁止改产品20cm实际宽度。' in native['prompt']
 
 
@@ -230,7 +240,7 @@ async def test_declared_skill_phase_and_native_image_binding_accept_blocks_witho
     assert artifact.image_method.profile_id==profile
     assert artifact.image_method.image_count==2
     assert co.BLOCK_TAG in artifact.validations
-    native,_=co.compile_input(r.task_execution_state,'generate_image',{},ref(row,2))
+    native,_=compile_saved_input(r.task_execution_state,'generate_image',{},ref(row,2))
     assert image_plan_item(r.task_execution_state,set(),native)=={'artifact_id':artifact.id,'image_item_index':2}
 
 
@@ -280,7 +290,7 @@ async def test_saved_long_plan_reports_supplier_budget_and_never_truncates_for_e
     saved=co.load(r.task_execution_state,ref(row))[2]
     assert saved.blocks[0].text==authored['items'][0]['blocks'][0]['text']
     with pytest.raises(TaskError,match='CONTENT_IMAGE_PROMPT_TOO_LONG'):
-        co.compile_input(r.task_execution_state,'generate_image',{},ref(row))
+        compile_saved_input(r.task_execution_state,'generate_image',{},ref(row))
     h._execute_tool_calls.assert_not_awaited()
 
 
@@ -291,7 +301,7 @@ async def test_block_prompt_and_specs_reach_the_native_frozen_image_request():
     r,p,h,q=case();p.content_controls_available=True
     await execute(r,p,h,q,[call(co.SAVE,{'document':draft()},'freeze-save')])
     row,=co.catalog(r.task_execution_state)
-    native,binding=co.compile_input(r.task_execution_state,'generate_image',{},ref(row,2))
+    native,binding=compile_saved_input(r.task_execution_state,'generate_image',{},ref(row,2))
     native.pop('references')  # Native preparation resolves this separate resource array.
     frozen=freeze_image_request(native,[],origin={'artifact_id':row['artifact_id']},max_requests=1,max_credits=300)
     verify_frozen_request(frozen)
@@ -313,8 +323,8 @@ async def test_generic_blocks_feed_existing_video_and_file_adapters_without_imag
         {'title':'要求','text':'保留全部内容。'}]}]}
     await execute(r,p,h,q,[call(co.SAVE,{'document':document},'script-save')])
     row,=co.catalog(r.task_execution_state)
-    video,proof=co.compile_input(r.task_execution_state,'generate_video',{},ref(row))
-    code,_=co.compile_input(r.task_execution_state,'code_execute',
+    video,proof=compile_saved_input(r.task_execution_state,'generate_video',{},ref(row))
+    code,_=compile_saved_input(r.task_execution_state,'code_execute',
         {'code':'copied = chat_source_text','description':'导出'},ref(row))
     namespace={};exec(code['code'],namespace)
     assert namespace['copied']==video['prompt']==proof['text']
@@ -341,7 +351,7 @@ async def test_durable_v1_prompt_items_resume_under_original_contract_not_new_sk
     row,=co.catalog(r.task_execution_state);_,doc,item=co.load(r.task_execution_state,ref(row))
     assert doc.version==2 and co.has_complete_prompt_bodies(doc)
     assert item.body==original
-    assert co.compile_input(r.task_execution_state,'generate_image',{},ref(row))[0]['prompt']==original
+    assert compile_saved_input(r.task_execution_state,'generate_image',{},ref(row))[0]['prompt']==original
     assert r.checkpoint_base[KEY]['phase']=='committed'
 
 

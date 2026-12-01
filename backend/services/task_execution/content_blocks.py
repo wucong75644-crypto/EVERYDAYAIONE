@@ -10,6 +10,24 @@ from .contracts import Fact, Key, TaskError
 
 BODY_LIMIT = 32_000
 ASSEMBLY_VERSION = 1
+MARKDOWN_FORMAT = 'markdown_complete_v1'
+
+
+def authoring_format():
+    import os
+    return MARKDOWN_FORMAT if os.getenv('CONTENT_MARKDOWN_COMPLETE_ENABLED', 'true').lower() in {'true', '1', 'yes'} else None
+
+
+def format_contract(document):
+    complete = getattr(document, 'text_format', None) == MARKDOWN_FORMAT
+    return {'version': document.version, 'profile_id': None, 'assembly_version': 2 if complete else 1,
+            'text_format': MARKDOWN_FORMAT if complete else 'legacy',
+            'model_input_guidance': (
+                'title仅用于索引，不改变显示。text包含实际标题及完整Markdown；后台不补标题。'
+                '图片执行必须显式选择block_ids，仅拼选中的共享块和方案块，不自动加入其他内容。'
+                if complete else '旧稿：title仍由后台拼为标题；text保留原正文，不重复添加已有索引标题。'),
+            'read_before_revision': True, 'preserve_omitted_fields': True}
+
 
 
 class ContentBlock(Fact):
@@ -77,7 +95,9 @@ def identity(seed, kind, position):
     return kind + '_' + hashlib.sha256(f'{seed}:{kind}:{position}'.encode()).hexdigest()[:32]
 
 
-def render_blocks(blocks):
+def render_blocks(blocks, *, text_format=None):
+    if text_format == MARKDOWN_FORMAT:
+        return '\n\n'.join(block.text for block in blocks)
     # Execution format is stable for historical titled records.
     return '\n\n'.join(('## ' + block.title + '\n\n' if block.title else '') + block.text for block in blocks)
 
@@ -86,18 +106,34 @@ def display_blocks(blocks, level):
     return '\n\n'.join(('#' * level + ' ' + block.title + '\n\n' if block.title else '') + block.text for block in blocks)
 
 
-def render_plan(document, item):
-    # Legacy execution text is intentionally not enlarged with display-only prose.
+def selected_blocks(document, item, block_ids=None):
+    blocks = (*document.shared_blocks, *item.blocks)
+    if block_ids is None:
+        return blocks
+    if not block_ids or len(block_ids) != len(set(block_ids)):
+        raise TaskError('CONTENT_BLOCK_SELECTION_INVALID')
+    known = {block.id for block in blocks}
+    if not set(block_ids) <= known:
+        raise TaskError('CONTENT_BLOCK_UNAVAILABLE')
+    chosen = set(block_ids)
+    return tuple(block for block in blocks if block.id in chosen)
+
+
+def render_plan(document, item, block_ids=None):
+    # Legacy body records and their historical hashes remain unchanged.
     if not item.blocks:
+        if block_ids is not None:
+            raise TaskError('CONTENT_BLOCK_SELECTION_UNSUPPORTED')
         return item.body
-    text = render_blocks((*document.shared_blocks, *item.blocks))
+    text = render_blocks(selected_blocks(document, item, block_ids),
+                         text_format=getattr(document, 'text_format', None))
     if len(text) > BODY_LIMIT:
         raise TaskError('CONTENT_PLAN_TOO_LARGE')
     return text
 
 
-def block_hash(document, item):
-    return hashlib.sha256(render_plan(document, item).encode()).hexdigest()
+def block_hash(document, item, block_ids=None):
+    return hashlib.sha256(render_plan(document, item, block_ids).encode()).hexdigest()
 
 
 def apply_operations(blocks, operations, seed, *, allow_empty=False):
@@ -173,7 +209,7 @@ def item_view(record, index):
             'blocks': blocks,
             'materials': [material.model_dump(mode='json', exclude_none=True) for material in item.materials],
             'options': dict(item.options), 'assembled_body_sha256': block_hash(record.document, item),
-            'source_kind': 'blocks_v1' if item.blocks else 'legacy_body_v2',
+            'source_kind': ('markdown_blocks_v1' if getattr(record.document, 'text_format', None) == MARKDOWN_FORMAT else 'blocks_v1') if item.blocks else 'legacy_body_v2',
             **({'image_prompt_budget': image_prompt_budget(record.document, item)} if item.blocks else {})}
 
 
@@ -187,12 +223,12 @@ def recipe_identity(record, indices):
             for index in indices]
 
 
-def image_prompt_budget(document, item, *, mode=None):
+def image_prompt_budget(document, item, *, mode=None, block_ids=None):
     from services.handlers.chat_image_request import default_chat_image_model
     from services.adapters.kie.configs import IMAGE_MODEL_CONFIGS
     mode = mode or ('image_to_image' if any(m.usage == 'input' for m in item.materials) else 'text_to_image')
     model = default_chat_image_model(mode)
     limit = IMAGE_MODEL_CONFIGS[model]['max_prompt_length']
-    length = len(render_plan(document, item))
+    length = len(render_plan(document, item, block_ids))
     return {'model': model, 'characters': length, 'max_characters': limit, 'fits': length <= limit,
             **({'code': 'CONTENT_IMAGE_PROMPT_TOO_LONG'} if length > limit else {})}

@@ -2,7 +2,7 @@
 import copy
 import json
 
-from .methods import content_format_contract
+from .content_blocks import format_contract
 
 def input_revision(runtime, request):
     from .request_window import input_revision as identity
@@ -41,7 +41,7 @@ def record_read(runtime, request, artifact, record, item_index, *, block_ids=Non
         'has_presentation': bool(item_index and record.document.items[item_index - 1].display_prefix),
         'complete': not partial or previous.get('complete', False),
         'block_ids': sorted(set(block_ids or ()) | set(previous.get('block_ids', ()))),
-        'format_contract': {'version': 3, 'profile_id': None}}
+        'format_contract': format_contract(record.document)}
     runtime.checkpoint_base[KEY] = journal
     if fresh:
         _progress(runtime)
@@ -91,7 +91,7 @@ def selected_format(runtime):
         artifact = next((a for a in objects(state) if a.id == artifact_id), None)
         if artifact is not None:
             record = ContentRecord.model_validate_json(artifact.inline_text)
-            return {'version': 3, 'profile_id': None}
+            return format_contract(record.document)
     for proof in _journal(runtime).get('items', {}).values():
         if proof['artifact_id'] == artifact_id:
             return copy.deepcopy(proof['format_contract'])

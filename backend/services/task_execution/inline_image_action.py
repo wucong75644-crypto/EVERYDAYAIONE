@@ -25,7 +25,7 @@ class InlineAction(Fact):
     save_id: str
     input_sha256: str
     arguments_sha256: str
-    reference: content.ContentReference
+    reference: content.ImageContentReference
     native_sha256: str
 
 
@@ -287,7 +287,7 @@ def restore(runtime, record, call, args):
             or record.save_id != 'inline-save-' + digest([record.turn_id, record.call_id])[:32]):
         raise TaskError('CHAT_INLINE_IMAGE_CHECKPOINT_INVALID')
     reference = record.reference.model_dump(mode='json', exclude_none=True)
-    artifact, _, _ = content.load(state, reference)
+    artifact, _, _ = content.load(state, record.reference)
     if artifact.source_call_id != record.save_id:
         raise TaskError('CHAT_INLINE_IMAGE_CHECKPOINT_INVALID')
     compiled, _ = content.compile_input(state, TOOL, {}, reference, allow_old=True)
@@ -407,11 +407,13 @@ async def prepare(runtime, handler, request, prepared, call, args, registry, *, 
     save = content.SaveContent(document=content.ContentDocument(title=item.title, items=(item,)),
                                continue_execution=True, new_content=True)
     registration_sources=content.registration_source_images(request,runtime)
-    candidate, artifact, _, _ = content.save(runtime, {
+    candidate, artifact, saved_document, _ = content.save(runtime, {
         'id': save_id, 'name': content.SAVE, 'arguments': save.model_dump_json(),
     }, registry, has_image_attachments=bool(registration_sources),
         source_images=registration_sources)
-    reference = content.ContentReference(artifact_id=artifact.id, item_index=1, sha256=artifact.sha256)
+    reference = content.ImageContentReference(artifact_id=artifact.id, item_index=1, sha256=artifact.sha256,
+        **({'block_ids': tuple(b.id for b in (*saved_document.shared_blocks, *saved_document.items[0].blocks))}
+           if saved_document.text_format else {}))
     compiled, _ = content.compile_input(candidate, TOOL, {}, reference.model_dump(mode='json'))
     validate_model_image_arguments(registry.require(TOOL), compiled)
     if ToolPolicy(registry).decide(TOOL, replace(context, call_id=call['id']), compiled).outcome == 'deny':

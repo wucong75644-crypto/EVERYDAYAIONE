@@ -230,7 +230,8 @@ REFERENCE_TEXT_INSTRUCTION = (
     '用户对新稿设置的后续确认条件由后台从真实请求绑定到保存稿，不在正文之外提交JSON或调用保存工具。'
 )
 
-from services.task_execution.content_block_contract import GUIDANCE as CONTENT_DELIVERY_INSTRUCTION
+from services.task_execution.content_block_contract import guidance as _content_delivery_guidance
+CONTENT_DELIVERY_INSTRUCTION = _content_delivery_guidance()
 
 
 PLAIN_IMAGE_TEXT_INSTRUCTION = (
@@ -458,13 +459,13 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
             if revise_saved or selected_saved:
                 excluded.add('message_source')
             if revise_saved or selected_saved or reuse_source:
-                from services.task_execution.content_block_contract import GUIDANCE, revision_examples
-                function['description'] = GUIDANCE
+                from services.task_execution.content_block_contract import guidance, revision_examples
+                function['description'] = guidance()
                 parameters['examples'] = revision_examples()
             elif first_delivery or writing_new:
-                from services.task_execution.content_block_contract import GUIDANCE, examples
+                from services.task_execution.content_block_contract import guidance, examples
                 parameters['examples'] = examples()
-                function['description'] = GUIDANCE
+                function['description'] = guidance()
             if current_images and not reuse_source:
                 candidates = material_candidates(current_images)
                 refs = json.dumps(ModelReferenceBoundary(image_reference_catalog).value(candidates), ensure_ascii=False)
@@ -698,7 +699,7 @@ def check_source_scope(db, context):
 
 async def read_saved_item(runtime, db, context, reference, *, request=None):
     from services.task_execution import content_objects as co
-    from services.task_execution.content_blocks import item_view
+    from services.task_execution.content_blocks import item_view, format_contract
     from services.task_execution.content_revision import record_read
     import asyncio
 
@@ -732,15 +733,18 @@ async def read_saved_item(runtime, db, context, reference, *, request=None):
         for key in selection.block_ids:
             if key in by_id:
                 item, block = by_id[key]
-                items.append({**item, 'blocks': [block], 'partial': True})
+                existing = next((row for row in items if row['id'] == item['id']), None)
+                if existing is None:
+                    items.append({**item, 'blocks': [block], 'partial': True})
+                else:
+                    existing['blocks'].append(block)
     elif selection.all_items:
         items = views
     else:
         index = next(i for i, item in enumerate(record.document.items, 1) if item is selected)
         items = [views[index - 1]]
     result = {'document_title': record.document.title, 'revision': record.revision,
-        'format_contract': {'version': 3, 'profile_id': None, 'assembly_version': 1,
-                            'read_before_revision': True, 'preserve_omitted_fields': True},
+        'format_contract': format_contract(record.document),
         'content_source': {**target.model_dump(mode='json', exclude_none=True), 'sha256': artifact.sha256},
         'shared_blocks': [block.model_dump() for block in record.document.shared_blocks
             if not selection.block_ids or block.id in selection.block_ids],

@@ -8,6 +8,7 @@ from services.conversation_commands import SafePoint
 from services.handlers.chat.content_stream import PromptPreview,delivery_id
 from services.handlers.chat.execution_sink import CollectingExecutionSink
 from services.task_execution import content_objects as co
+from tests.content_execution_fixtures import compile_all_saved_blocks
 from tests.test_prompt_items_delivery import prompt_case,delivery_document,TEXTS
 from tests.test_content_objects import run_content_loop,ref
 
@@ -37,7 +38,8 @@ async def test_visible_before_generation_finishes_then_same_text_commits_and_com
     async def model(**kwargs):
         nonlocal model_done
         start=0
-        for end in [len(raw)//3,2*len(raw)//3,len(raw)]:
+        first=raw.index(json.dumps(texts[0],ensure_ascii=escaped))+len(json.dumps(texts[0][:24],ensure_ascii=escaped))-1
+        for end in [first,first+(len(raw)-first)//2,len(raw)]:
             yield StreamChunk(tool_calls=[ToolCallDelta(index=0,id='plans' if start==0 else None,
                 name=co.SAVE if start==0 else None,arguments_delta=raw[start:end])])
             if start==0:
@@ -57,8 +59,8 @@ async def test_visible_before_generation_finishes_then_same_text_commits_and_com
     assert len({b['content_delivery_id'] for b in events if b.get('content_delivery_id')})==1
     assert sink.blocks==blocks
     for index,text in enumerate(texts,1):
-        args,_=co.compile_input(r.task_execution_state,'generate_image',{},ref(row,index))
-        assert args['prompt']=='## 完整内容\n\n'+text and args['aspect_ratio']=='3:4' and args['resolution']=='2K'
+        args,_=compile_all_saved_blocks(r.task_execution_state,'generate_image',{},ref(row,index))
+        assert args['prompt']==text and args['aspect_ratio']=='3:4' and args['resolution']=='2K'
     h._execute_tool_calls.assert_not_awaited()
 
 async def test_truncated_parameters_leave_uncommitted_preview_not_an_executable_plan():

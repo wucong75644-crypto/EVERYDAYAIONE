@@ -15,6 +15,7 @@ from services.handlers.chat import content_tools
 from services.handlers.chat.execution_sink import CollectingExecutionSink
 from services.prompt_builder.layers.user_layer import UserLayer, UserMessageInput
 from services.task_execution import content_objects as co
+from tests.content_execution_fixtures import compile_all_saved_blocks
 from services.task_execution.content_groups import index_document
 from services.task_execution.contracts import TaskState
 from tests.test_content_objects import case, ref, run_content_loop
@@ -81,7 +82,7 @@ async def test_skill_authors_independent_items_once_and_host_publishes_saved_bod
     assert len(row['items']) == 6
     for i, item in enumerate(document['items'], 1):
         assert co.load(restored, ref(row, i))[2].blocks[0].text == item['blocks'][0]['text']
-        assert co.compile_input(restored, 'generate_image', {}, ref(row, i))[0]['prompt'].endswith(item['blocks'][0]['text'])
+        assert compile_all_saved_blocks(restored, 'generate_image', {}, ref(row, i))[0]['prompt'].endswith(item['blocks'][0]['text'])
     assert shown['text'] == totals.text == co.render(co.load(restored, ref(row))[1])
     assert not shown.get('content_incomplete')
     assert r.skill_runtime.resident['report'].body_sha256
@@ -128,7 +129,7 @@ async def test_reference_skill_saves_two_independent_bodies_and_keeps_original_w
     assert len(document.items) == 2 and record.presentation_profile is None
     assert record.confirmation_items == waiting
     for i, item in enumerate(authored['items'], 1):
-        assert co.compile_input(r.task_execution_state, 'generate_image', {}, ref(row, i))[0]['prompt'].endswith(item['blocks'][0]['text'])
+        assert compile_all_saved_blocks(r.task_execution_state, 'generate_image', {}, ref(row, i))[0]['prompt'].endswith(item['blocks'][0]['text'])
     h._execute_tool_calls.assert_not_awaited()
 
 

@@ -8,6 +8,7 @@ import pytest
 from schemas.message import ImagePart, TextPart
 from services.adapters.types import StreamChunk, ToolCallDelta
 from services.task_execution import content_objects as co
+from tests.content_execution_fixtures import compile_all_saved_blocks
 from services.task_execution.contracts import TaskError
 from tests.semantic_fixtures import semantic_request
 from tests.test_content_objects import ref, run_content_loop
@@ -54,7 +55,7 @@ async def test_random_plan_bodies_references_specs_and_stream_boundaries(seed, m
                 'blocks': [{'title': '完整要求', 'text': body}], 'materials': materials, 'options': options}
         if rng.choice([True, False]): item['blocks'].append({'title': '补充要求', 'text': '保留留白与完整产品边缘。'})
         items.append(item)
-        expected.append({'prompt': '\n\n'.join('## '+b['title']+'\n\n'+b['text'] for b in item['blocks']), **options, 'references': inputs,
+        expected.append({'prompt': '\n\n'.join(b['text'] for b in item['blocks']), **options, 'references': inputs,
                          'mode': 'image_to_image' if inputs else 'text_to_image'})
     q = semantic_request(q, 'write', reference_usage='input' if image_count else None, size_rules=rules)
     authored = {'title': f'随机产品方案 {seed}', 'items': items}
@@ -79,13 +80,13 @@ async def test_random_plan_bodies_references_specs_and_stream_boundaries(seed, m
     row, = co.catalog(frozen)
     assert len(row['items']) == count
     for index, wanted in enumerate(expected, 1):
-        native, _ = co.compile_input(frozen, 'generate_image', {}, ref(row, index))
+        native, _ = compile_all_saved_blocks(frozen, 'generate_image', {}, ref(row, index))
         assert {key: native[key] for key in wanted} == wanted, (seed, index)
         assert [b.text for b in co.load(frozen, ref(row, index))[2].blocks] == [b['text'] for b in items[index-1]['blocks']]
         assert '方案说明，仅供展示' not in native['prompt']
         # An injected replacement prompt cannot override the saved body.
         with pytest.raises(TaskError, match='CONTENT_ARGUMENT_CONFLICT'):
-            co.compile_input(frozen, 'generate_image', {'prompt': '替换原文'}, ref(row, index))
+            compile_all_saved_blocks(frozen, 'generate_image', {'prompt': '替换原文'}, ref(row, index))
     shown, = [block for block in blocks if block['type'] == 'text']
     assert shown['content_artifact_id'] and not shown.get('content_incomplete')
     assert shown['text'] == totals.text

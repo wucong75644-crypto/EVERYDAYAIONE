@@ -11,6 +11,7 @@ from services.adapters.types import StreamChunk, ToolCallDelta
 from services.handlers.chat import content_tools
 from services.handlers.chat.execution_sink import CollectingExecutionSink
 from services.task_execution import content_objects as co
+from tests.content_execution_fixtures import compile_all_saved_blocks
 from services.task_execution.content_block_contract import save_schema
 from services.task_execution.content_blocks import ContentBlock, BlockOperation, apply_operations, render_plan
 from tests.test_content_objects import case, ref, run_content_loop
@@ -98,7 +99,7 @@ async def test_plain_text_stream_commit_read_and_image_prompt_are_identical(text
         'artifact_id': row['artifact_id'], 'plan_id': item.id}}, 'read-plain')])
     read = json.loads(p.messages[-1]['content'])
     assert read['ok'] and read['item']['blocks'][0]['text'] == text
-    native, proof = co.compile_input(r.task_execution_state, 'generate_image', {}, ref(row))
+    native, proof = compile_all_saved_blocks(r.task_execution_state, 'generate_image', {}, ref(row))
     assert native['prompt'] == proof['text'] == text
     assert native['mode'] == 'text_to_image' and native['references'] == []
     assert '第1项' not in native['prompt'] and 'None' not in native['prompt']
@@ -118,7 +119,7 @@ async def test_multiplan_partial_read_clear_titles_and_actual_image_arguments(mo
     row, = co.catalog(r.task_execution_state)
     artifact, old, _ = co.load(r.task_execution_state, ref(row))
     assert '内部索引名' not in sink.text
-    assert sink.text.startswith('# 共同要求\n\n- 保留产品形状。\n\n# 针脚情书\n\n## 画面要求')
+    assert sink.text.startswith('- 保留产品形状。\n\n- 柔光。')
     first, second = old.items
     monkeypatch.setattr(content_tools,'check_source_scope',lambda *_:None);h.db=None
     await execute(r,p,h,q,[call(content_tools.READ,{'content_source': {
@@ -155,15 +156,15 @@ async def test_multiplan_partial_read_clear_titles_and_actual_image_arguments(mo
     assert doc.items[1] == second and cleared.blocks[0].text == first.blocks[0].text
     assert doc.shared_blocks == old.shared_blocks
     for index in (1,2):
-        native,proof = co.compile_input(r.task_execution_state,'generate_image',{},ref(latest,index))
+        native,proof = compile_all_saved_blocks(r.task_execution_state,'generate_image',{},ref(latest,index))
         assert native['prompt'] == render_plan(doc,doc.items[index-1])
         assert native['aspect_ratio']=='3:4' and native['resolution']=='2K'
         assert native['references'][0]['message_id']==str(r.task_bootstrap.input_message_id)
         assert ('柔光' in native['prompt']) == (index == 1)
         assert ('月相' in native['prompt']) == (index == 2)
-    # Untouched old titled execution is byte-identical and immutable.
-    old_input,_ = co.compile_input(before,'generate_image',{},ref(row))
-    assert old_input['prompt']=='## 共同要求\n\n- 保留产品形状。\n\n## 画面要求\n\n- 柔光。\n- 保留皮纹。\n\n## 负面限制\n\n不变形。'
+    # Index title clearing leaves the original execution text byte-identical.
+    old_input,_ = compile_all_saved_blocks(before,'generate_image',{},ref(row))
+    assert old_input['prompt']=='- 保留产品形状。\n\n- 柔光。\n- 保留皮纹。\n\n不变形。'
     h._execute_tool_calls.assert_not_awaited()
 
 
@@ -209,7 +210,7 @@ async def test_plain_text_checkpoint_failure_recovers_same_id_without_new_model(
     assert blocks[-1]['text']==text and blocks[-1]['content_delivery_final']
     assert r.checkpoint_base[KEY]['logical_delivery_id']==proposal['logical_delivery_id']
     row,=co.catalog(r.task_execution_state)
-    assert co.compile_input(r.task_execution_state,'generate_image',{},ref(row))[0]['prompt']==text
+    assert compile_all_saved_blocks(r.task_execution_state,'generate_image',{},ref(row))[0]['prompt']==text
 
 
 def test_flat_model_schema_keeps_title_clear_conflict_and_current_options_contract():

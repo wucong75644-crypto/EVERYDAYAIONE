@@ -19,6 +19,7 @@ class ContentReferences:
         self.revisions = {}
         self.profiles, self.authored_calls = {}, set()
         self.plans = {}
+        self.text_formats = {}
 
     def add(self, group, *, current=True):
         from .reference_boundary import require_native
@@ -38,6 +39,7 @@ class ContentReferences:
         elif current:
             self.selectable.add(handle)
         self.objects[handle] = object_key
+        self.text_formats[handle] = (group.get('format_contract') or {}).get('text_format')
         if type(revision) is int:
             self.revisions[handle] = revision
         for item in group.get('items', ()):
@@ -116,6 +118,14 @@ class ContentReferences:
             schema['required'] = ['content_ref' if k == 'artifact_id' else k for k in schema.get('required', ())]
             for branch in schema.get('oneOf', ()):
                 branch['required'] = ['content_ref' if k == 'artifact_id' else k for k in branch.get('required', ())]
+            if 'block_ids' in props and 'regenerate' in props:
+                from .content_blocks import MARKDOWN_FORMAT
+                markdown = [handle for handle in self.available() if self.text_formats.get(handle) == MARKDOWN_FORMAT]
+                if markdown:
+                    schema.setdefault('allOf', []).append({
+                        'if': {'required': ['content_ref'], 'properties': {'content_ref': {'enum': markdown}}},
+                        'then': {'required': ['block_ids'], 'properties': {'block_ids': {
+                            'type': 'array', 'minItems': 1, 'maxItems': 200, 'uniqueItems': True}}}})
         return schema
 
     def repair(self, error):

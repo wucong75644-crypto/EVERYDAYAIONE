@@ -1,18 +1,18 @@
 # 通用方案与板块成果协议
 
-基础协议已于2026-11-30发布。2026-12-01追加的可选标题与简单文字适配尚未发布。本文取代此前正文快路径与 prompt_items 双入口的设计建议。
+基础协议已于2026-11-30发布。2026-12-01的完整Markdown正文与索引标题分离、精确选块执行正在本地验证，尚未发布。本文取代此前正文快路径与 prompt_items 双入口的设计建议。
 
 ## 目标和边界
 
 沿用 `save_task_text`、Artifact、proposal journal 和原提交检查点。模型在一次创作中按 Skill 完整写出多个方案及板块，后台确定性组装；不再按中文标题识别章节，也不再追加模型调用整理。会话上下文、图片供应商 HTTP、媒体队列与计费不迁移。原服务器电商策划的事实、连续性及 `plan_source` 保持原生结构。
 
-存储形态为 document → items（方案）→ blocks（板块）。每个方案及板块有宿主分配的稳定 ID；每个不可变 Artifact 对应一个文档 revision。板块 text 及可选 title 是完整内容的唯一权威源；正文不另存第二份。`shared_blocks` 只用于整组共同要求，限制作用范围的要求放各方案自己的 blocks。产品实际尺寸、主体占比、光效、构图和负面限制保留在 text；输出比例、清晰度等工具规格放 options，素材放 materials。不对自由文字做猜测删除。
+存储形态为 document → items（方案）→ blocks（板块）。每个方案及板块有宿主分配的稳定 ID；每个不可变 Artifact 对应一个文档 revision。新格式以板块 text 为完整可见内容的唯一权威源；可选 title 仅用于索引。旧格式仍按原标题拼接规则读取，正文不另存第二份。`shared_blocks` 只用于整组共同要求，限制作用范围的要求放各方案自己的 blocks。产品实际尺寸、主体占比、光效、构图和负面限制保留在 text；输出比例、清晰度等工具规格放 options，素材放 materials。不对自由文字做猜测删除。
 
 ## 当前模型合同
 
 公开调用保留原工具名。Skill及用户要求决定内容、顺序和Markdown，JSON字段不是创作清单。单段无分组文字可以直接提交 `{"text":"完整原文"}`，与document/base/message_source互斥；接收器只将它包装为一个无标题方案的一个无标题板块，不解析或拆分正文。新建的文档、方案及板块title均可省略；提供时为有效非空文字，公开输入不使用null。宿主仍分配稳定ID，目录可用“第N项”作为定位标签，但该标签不写回正文、不进入生图提示词。普通问答仍按原聊天路径回复。
 
-shared_blocks、options、materials有实际需要才提交；字段说明明确缺省行为和执行影响。shared_blocks展示一次，按现有执行规则拼入每个所选方案；没有共享内容不创建它，不能让第二个方案引用第一个方案的局部板块。options复用实际工具输出规格Schema，拒绝配色、包装盒型等业务内容混入参数；视觉要求必须保留在text。新建与修订使用同一规格约束；文件/视频仍通过原适配器在实际调用时填写其工具参数。
+shared_blocks、options、materials有实际需要才提交；字段说明明确缺省行为和执行影响。shared_blocks展示一次；新格式图片执行仅拼入content_source.block_ids显式选中的共享块，未选不补入。旧稿未选块时保留原自动共享行为；没有共享内容不创建它，不能让第二个方案引用第一个方案的局部板块。options复用实际工具输出规格Schema，拒绝配色、包装盒型等业务内容混入参数；视觉要求必须保留在text。新建与修订使用同一规格约束；文件/视频仍通过原适配器在实际调用时填写其工具参数。
 
 公开调用保留原工具名；下例 ID 是说明结构的占位符，实际必须使用读取回执。
 
@@ -20,12 +20,13 @@ shared_blocks、options、materials有实际需要才提交；字段说明明确
 {
   "document": {
     "title": "产品方案",
-    "shared_blocks": [{"title": "共同要求", "text": "保持产品实际20×30cm的比例关系，禁止水印。"}],
+    "shared_blocks": [{"title": "共同要求", "text": "## 共同要求\n\n保持产品实际20×30cm的比例关系，禁止水印。"}],
     "items": [{
       "title": "方案一",
       "blocks": [
-        {"title": "视觉方向", "text": "主体居中，占画面70%，柔和侧光。"},
-        {"title": "完整提示词及限制", "text": "按 Skill 写全本方案内容，表格、代码块、换行和限制原样保存。"}
+        {"title": "方案名称", "text": "# 方案一"},
+        {"title": "视觉方向", "text": "## 视觉方向\n\n主体居中，占画面70%，柔和侧光。"},
+        {"title": "完整提示词及限制", "text": "## 完整提示词及限制\n\n按 Skill 写全本方案内容，表格、代码块、换行和限制原样保存。"}
       ],
       "options": {"aspect_ratio": "3:4", "resolution": "1K"}
     }]
@@ -36,7 +37,7 @@ shared_blocks、options、materials有实际需要才提交；字段说明明确
 
 新建不接受模型分配的 ID，当前公开 schema 不提供 body、display_prefix、notes 或固定章节字段。底层仍能读旧稿和回放旧调用，但当前 authoring schema 只有一套。旧 Skill 的 output_profile 可以继续用于方法职责及阶段限制，不能再决定正文格式；增加 `content-blocks-v1` 声明别名。
 
-读取沿用 `read_conversation_text.content_source`：一个 plan_id、plan_ids 数组、block_ids 数组或 all_items，选择器不混用；也保留原 item_index。多方案按请求顺序返回。整方案读取带共享块；局部块读取标记 partial，不能作为单独生图来源。返回身份、版本、块全文、规格、素材、组装正文 hash 和图片正文容量，不以目录摘要代替读取。
+读取沿用 `read_conversation_text.content_source`：一个 plan_id、plan_ids 数组、block_ids 数组或 all_items，选择器不混用；也保留原 item_index。多方案按请求顺序返回。整方案读取带共享块；局部块读取标记partial；读取本身不改变执行选择。执行时仍须提供所选方案及block_ids，不能将一条局部读取回执当成完整方案。多个同方案板块合并为一个方案结果返回。返回身份、版本、块全文、规格、素材、组装正文 hash 和图片正文容量，不以目录摘要代替读取。
 
 修订公开 updates 是平铺形式，内部仍通过原 native ItemUpdate 适配：
 
@@ -57,15 +58,17 @@ replace 可以改 title/text，或用clear_title=true明确清除标题；不能
 
 ## 展示与执行的边界
 
-v3展示不无条件插入文档索引标题、不额外加方案编号；公共章节与方案标题为一级标题，有方案标题时内部板块为二级，无标题板块直接显示text。板块内部Markdown原样保留。流式预览和最终回执调用同一展示函数；历史消息回放沿用已保存的文字，不自动重写。
+新稿由宿主标记 `document.text_format=markdown_complete_v1`，模型不填写该字段。新格式直接按共享块、方案及块的存档顺序拼接完整text；主标题用普通首块保存，副标题在对应text中，均由Skill和用户决定，不要求无标题内容新增章节。document/item/block.title不参与显示；索引晚到、改名或clear_title不改变正文和标题层级。可见标题修改必须编辑对应text。
 
-执行仍用独立的render_plan：仅拼接真实共享块与所选方案本地块，不加入文档/方案索引名、目录定位标签或存储ID；有标题块继续使用原有“## 标题＋两行分隔＋text”，无标题块直接text，块间两行分隔。展示标题层级改变不改变已有执行正文。仍校验整体容量、原图、规格、版本与批准，不截断、猜删或调用模型整理。
+新格式图片通过现有content_source明确选择block_ids，只允许所选方案和同存档共享块。非空、不重复、同版本、同方案归属在后端校验。按存档顺序组装，引用中的ID列表不重排内容；未选块不自动补入，不按章节名称过滤分析。普通问答仍走原聊天文字路径。
+
+缺少格式标记的v2/v3旧稿继续按原规则展示/执行，不能检测text中有没有“#”猜格式。旧稿修订继承原语义，不自动把全稿升级。旧格式标题仍由title生成，未提供选块时仍组装全部共享内容；历史存档和执行hash不重写。
 
 ## 身份、流式与提交
 
 proposal journal 读 v1/v2、写 v2，沿用原 key。记录 logical_delivery_id、proposal_id、调用摘要与提交后的 ID 目录；提案重放核验摘要。新建 ID 由宿主 proposal seed 和所在位置确定，同稿修复及恢复保持身份，同轮不同稿件使用不同交付 ID。原 call binding 仍校验同一 call ID 的参数不可变。修订保留 object_key、方案/块 ID，revision 增加；旧 base 并发写返回版本冲突。
 
-`content_stream.PromptPreview` 把可解码的 blocks title/text 投影到现有 text 内容块，不显示参数与素材引用。修订预览先核实 base、读取证明，再在副本应用已完整可解析操作。预览始终 incomplete，不可执行。候选 Artifact、journal 结果、等待条件和最终消息投影沿用 `commit_projection` / `SafePoint.AFTER_TOOL`；确认提交后才发送 final。提交失败不发布成果引用。最终内容不能被迟到预览降级；Actor、收集器、WebSocket 和前端按原交付事件重放。
+`content_stream.PromptPreview` 按冻结的新建格式把可解码的完整text投影到现有 text 内容块，不显示参数与素材引用。修订预览先核实 base、读取证明，再在副本应用已完整可解析操作。预览始终 incomplete，不可执行。候选 Artifact、journal 结果、等待条件和最终消息投影沿用 `commit_projection` / `SafePoint.AFTER_TOOL`；确认提交后才发送 final。提交失败不发布成果引用。最终内容不能被迟到预览降级；Actor、收集器、WebSocket 和前端按原交付事件重放。
 
 保存内部卡片在成功和参数错误分支均不显示；模型仍得到完整工具错误回执，达到纠错上限时用户收到未完整保存的说明。交付完成、继续执行与图片任务受理是三个独立状态。
 
@@ -73,11 +76,11 @@ proposal journal 读 v1/v2、写 v2，沿用原 key。记录 logical_delivery_id
 
 `content_blocks.render_plan` 固定 assembly_version=1：先 shared_blocks，再当前方案 blocks；每块是 `## title\n\ntext`，块间两个换行，不 trim 或改写 text，不加入 ID、版本和 options。整组展示共享块一次。
 
-`compile_input` 使用组装文本填现有 prompt 字段，独立传 materials/options；原 plan_item_id、variant、source_prompt、原生参数校验与供应商冻结逻辑继续工作。`direct_loop.image_plan_item` 同样核验组装文本，避免派发前仍比较空的旧 body。组装版本、方案 ID、正文 hash 和块 ID 留在宿主 binding，不扩展供应商参数。原生 source_prompt 的五字段协议不变。
+`compile_input` 将规范化选择存入proof.source，使用所选text组装文本填现有prompt字段，独立传 materials/options；原 plan_item_id、variant、source_prompt、原生参数校验与供应商冻结逻辑继续工作。`direct_loop.image_plan_item` 同样核验组装文本，避免派发前仍比较空的旧 body。组装版本、方案 ID、正文 hash 和块 ID 留在宿主 binding，不扩展供应商参数。原生 source_prompt 的五字段协议不变。
 
 上游现有动作合同增加 content_change：none 原样执行，options 只改输出规格，body 修改内容。新模型 schema、案例和准入一致；旧持久快照允许缺省以维持回放。none 不要求重新保存，options 禁止夹带改稿，body 不能只保存 options 冒充内容修改。读取不授予执行权限。明确“改后执行”的批准只绑定成功保存的新版本和选定条目；记录方案 ID、组装正文/实际素材/规格的 recipe hash，派发槽另记编译参数 hash；包含默认规格和实际资源的最终请求仍由现有生图冻结协议及其 hash 保证，不把编译前参数摘要冒充最终供应商请求。共享修改影响整组，旧图受理凭据不会被错误继承。
 
-当前返回 affected_plan_ids 和共享块目录。未改方案保留原素材、规格及等待条件；已受理图片使用冻结的旧请求，不重发。
+当前返回affected_plan_ids、共享块目录及实际format_contract；新格式组装版本为2，旧格式为1。图片长度预算按实际所选文本判断，整方案预算只作目录参考。视频和文件复用同一格式渲染，但不增加图片选块必填要求。未改方案保留原素材、规格及等待条件；已受理图片使用冻结的旧请求，不重发。
 
 ## 历史兼容和容量
 
@@ -113,3 +116,11 @@ proposal journal 读 v1/v2、写 v2，沿用原 key。记录 logical_delivery_id
 原始发布Skill正文未修改。本轮另做真实模型的小规模评测，单独报告模型与样本，不把代码Mock回归称为真实模型验证；不调用真实图片供应商。
 
 本轮开发验证记录：受影响45个后端文件回归1269通过、20条件跳过（缺少私有录制/原发布Skill输入）。前端Markdown及预览→提交→刷新回放52项通过，使用同一份后端渲染fixture核对列表、表格和标题层级。另以Qwen3.8-Flash真实模型测试手动固定的三种文字Skill：无标题段落、两套列表方案、共同原则加表格方案，均成功保存并核对生图编译输入；最终这一轮每种仅一次save_task_text提交，复杂样本另有一次原有工作计划调用，未增加正文抽取或整理模型。评测使用合成文字资料、隔离运行状态，不请求图片供应商，不代表真实参考图质量或全量Skill都能首轮正确。前期样本曾把视觉内容放进options（已增加真实执行规格Schema约束），也曾混填text与document（保持互斥拒绝及原有有界纠错，不静默猜删字段）。
+
+### 2026-12-01 根因修复与回复元信息（本地，未部署）
+
+取消以Schema键顺序保证展示的临时修改，恢复供应商工具原有稳定化逻辑。新格式完整text包含可见标题，索引不参与排版；旧模式仅用于旧记录、已持久提案恢复和明确关闭新写入的兼容模式。Skill状态作为回复元信息显示在正文上方，保持原事件顺序，不使用CSS sticky。
+
+环境开关 `CONTENT_MARKDOWN_COMPLETE_ENABLED` 默认true，设false并重启可停止新格式写入；运行中预览及持久提案已冻结的格式继续保留，不因开关改变而换语义。关闭后模型说明和新建示例同步使用旧规则；已经保存的新稿仍按其标记读取。回退须使用兼容双格式的程序，不能回退到完全不认识新格式的二进制。
+
+详细实现范围、兼容及验收见[技术方案](../document/TECH_完整Markdown正文与索引标题分离_20261201.md)。下述旧验证记录是各次历史候选结果，不代表本轮变更验证结果。

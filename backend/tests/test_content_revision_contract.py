@@ -118,7 +118,7 @@ async def test_old_reference_contract_is_visible_without_active_skill_and_repair
     for example in projected['parameters']['examples']:
         Draft202012Validator(projected['parameters']).validate(example)
     result = await read(r, p, h, q, row, 3)
-    assert result['format_contract']['version'] == 3 and result['format_contract']['profile_id'] is None
+    assert result['format_contract']['version'] == 2 and result['format_contract']['profile_id'] is None
     block = result['item']['blocks'][0]
     before = r.task_execution_state
     update = {'base': result['content_source'], 'updates': [{'plan_id': result['item']['id'],

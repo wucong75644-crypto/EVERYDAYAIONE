@@ -13,7 +13,81 @@ import type { HandlerDeps } from '../wsMessageHandlerShared';
 import { calcRemainingText, normalizeMessage } from '../../utils/messageUtils';
 import MessageContentBlocks from '../../components/chat/message/MessageContentBlocks';
 
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.unstubAllEnvs(); });
+
+it('renders main and secondary Markdown headings before completion and preserves levels after reload', async () => {
+  type Store = StreamingSlice & StreamingSliceDeps;
+  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  store.getState().startStreaming('conv', 'assistant');
+  const delivery = { type: 'text' as const, content_delivery_id: 'markdown-complete', content_incomplete: true };
+  store.getState().appendContentBlock('conv', { ...delivery, text: '# 方案一\n\n' });
+  const current = () => store.getState().optimisticMessages.get('conv')![0];
+  const draw = (message = current()) => <MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
+    isStreaming={!message.content.some(part => part.type === 'text' && part.content_artifact_id)}
+    isRegenerating={false} textContent="" onImageClick={vi.fn()} />;
+  const view = await act(async () => render(draw()));
+  expect(await screen.findByRole('heading', { name: '方案一', level: 1 })).toBeInTheDocument();
+  const complete = '# 方案一\n\n## 画面要求\n\n柔和侧光，保留产品20cm真实宽度。';
+  store.getState().appendContentBlock('conv', { ...delivery, text: complete });
+  await act(async () => view.rerender(draw()));
+  expect(await screen.findByRole('heading', { name: '画面要求', level: 2 })).toBeInTheDocument();
+  expect(current().content[0]).toMatchObject({ content_incomplete: true });
+  store.getState().appendContentBlock('conv', { ...delivery, text: complete,
+    content_incomplete: false, content_artifact_id: 'markdown-saved', content_delivery_final: true });
+  const restored = normalizeMessage({ ...current(), status: 'completed', content: JSON.stringify(current().content) });
+  await act(async () => view.rerender(draw(restored)));
+  expect(screen.getAllByRole('heading', { name: '方案一', level: 1 })).toHaveLength(1);
+  expect(screen.getAllByRole('heading', { name: '画面要求', level: 2 })).toHaveLength(1);
+  expect(restored.content[0]).toMatchObject({ text: complete, content_incomplete: false });
+});
+
+it.each(['manual', 'automatic'] as const)('keeps %s Skill metadata above streamed headings through commit and reload', async activation => {
+  vi.stubEnv('VITE_SKILL_UI_ENABLED', 'true');
+  type Store = StreamingSlice & StreamingSliceDeps;
+  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  store.getState().startStreaming('conv', 'assistant');
+  const projection = createMessageStreamProjection({
+    getStore: () => store.getState(), taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn(),
+  } as unknown as HandlerDeps);
+  let sequence = 0;
+  const project = (block: unknown) => projection.projectReplayEvent('conv', 'assistant', 'task', 'stream', 1,
+    { event_type: 'content_block_add', payload: { block }, delivery_seq: ++sequence });
+  const skill = { type: 'skill_step', step_id: `${activation}-skill`, status: 'completed', name: '参考图多方案提示词', revision: 'v1' };
+  if (activation === 'automatic') project({ type: 'text', text: '先核对参考图。' });
+  project(skill);
+  project({ type: 'text', text: '# 纸飞机航线\n\n## 画面要求\n\n- 保留本子结构。', content_delivery_id: 'heading-draft', content_incomplete: true });
+  const current = () => store.getState().optimisticMessages.get('conv')![0];
+  // The manual sequence reproduces the real empty-placeholder replacement.
+  if (activation === 'manual') expect(current().content.map(p => p.type)).toEqual(['text', 'skill_step']);
+  const check = () => {
+    const status = screen.getByText('已启用 Skill · 参考图多方案提示词 · v1');
+    const heading = screen.getByRole('heading', { name: '画面要求', level: 2 });
+    expect(status.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getAllByText('已启用 Skill · 参考图多方案提示词 · v1')).toHaveLength(1);
+  };
+  const view = await act(async () => render(<MessageContentBlocks message={current()} imageAssets={[]} fileBlocks={[]}
+    isStreaming={true} isRegenerating={false} textContent="" onImageClick={vi.fn()} />));
+  check();
+  expect(current().content.some(p => p.type === 'text' && p.content_artifact_id)).toBe(false);
+  const text = '# 纸飞机航线\n\n## 画面要求\n\n- 保留本子结构。\n- 柔和光线。';
+  project({ type: 'text', text, content_delivery_id: 'heading-draft', content_artifact_id: 'saved-headings', content_incomplete: false });
+  project(skill); // Deduplicated replay must not move the status or duplicate text.
+  const persisted = normalizeMessage({ ...current(), status: 'completed', content: JSON.stringify(current().content) });
+  await act(async () => view.rerender(<MessageContentBlocks message={persisted} imageAssets={[]} fileBlocks={[]}
+    isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />));
+  check();
+  expect(screen.getAllByRole('listitem')).toHaveLength(2);
+  // The server snapshot orders Skill before text, unlike the local placeholder
+  // sequence. Reconciliation and a fresh mount must retain the same layout.
+  const server = normalizeMessage({ ...persisted, content: [skill, ...persisted.content.filter(p => p.type !== 'skill_step')] });
+  await act(async () => view.rerender(<MessageContentBlocks message={server} imageAssets={[]} fileBlocks={[]}
+    isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />));
+  check();
+  view.unmount();
+  await act(async () => render(<MessageContentBlocks message={server} imageAssets={[]} fileBlocks={[]}
+    isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />));
+  check();
+});
 
 it('keeps commentary separate from the registered original through replay and reload', async () => {
   type Store = StreamingSlice & StreamingSliceDeps;

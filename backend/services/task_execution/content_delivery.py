@@ -55,6 +55,9 @@ async def stage_response(runtime, request, prepared, blocks, turn, model_round, 
     from .reducer import digest
     value.update(proposal_id=delivery_id(runtime), logical_delivery_id=delivery_id(runtime),
         calls_sha256=digest(value['calls']))
+    text_format = runtime.checkpoint_base['_content_preview_v1'].get('text_format')
+    if text_format:
+        value['text_format'] = text_format
     if handoff is not None:
         from .reducer import digest
         value.update(handoff_root_task_id=str(handoff['state']['root_task_id']), owner_task_id=str(runtime.task_id),

@@ -1205,11 +1205,12 @@ async def test_author_contract_keeps_user_format_and_original_when_model_omits_o
     part, = [b for b in blocks if b['type'] == 'text']
     assert part['text'].count(original) == 1
     row, = co.catalog(runtime.task_execution_state)
-    args, _ = co.compile_input(runtime.task_execution_state, 'generate_image', {}, ref(row, 2))
-    assert args['prompt'].encode() == ('## 完整要求\n\n' + original).encode() and args['mode'] == 'image_to_image'
+    selection = {**ref(row, 2), 'block_ids': [b['block_id'] for b in row['items'][1]['blocks']]}
+    args, _ = co.compile_input(runtime.task_execution_state, 'generate_image', {}, selection)
+    assert args['prompt'].encode() == original.encode() and args['mode'] == 'image_to_image'
     assert args['references'] == [{'message_id': source, 'content_index': 1, 'role': '原图参考'}]
     with pytest.raises(TaskError, match='CONTENT_ARGUMENT_CONFLICT'):
-        co.compile_input(runtime.task_execution_state, 'generate_image', {}, {**ref(row, 2), 'without_reference': True})
+        co.compile_input(runtime.task_execution_state, 'generate_image', {}, {**selection, 'without_reference': True})
 
 
 def test_quoted_source_never_omits_an_additional_unscoped_constraint():

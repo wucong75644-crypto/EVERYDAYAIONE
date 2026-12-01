@@ -6,7 +6,9 @@ import pytest
 from schemas.message import TextPart, ImagePart
 from services.adapters.types import StreamChunk, ToolCallDelta
 from services.handlers.chat import content_tools
-from services.task_execution import content_objects as co, request_resolution as rr
+from services.task_execution import content_objects as co
+from tests.content_execution_fixtures import compile_all_saved_blocks
+from services.task_execution import request_resolution as rr
 from services.task_execution.contracts import TaskError
 from tests.semantic_fixtures import semantic_request, observed_revision
 from tests.test_content_objects import case, ref, run_content_loop
@@ -73,9 +75,9 @@ async def test_plans_save_separately_without_parser_or_extra_model_and_compile_e
     _, document, _ = co.load(frozen, ref(row))
     for index, expected in enumerate(texts, 1):
         saved = co.load(frozen, ref(row, index))[2]
-        native, _ = co.compile_input(frozen, 'generate_image', {}, ref(row, index))
+        native, _ = compile_all_saved_blocks(frozen, 'generate_image', {}, ref(row, index))
         assert saved.blocks[0].text == expected
-        assert native['prompt'] == '## 完整内容\n\n' + expected
+        assert native['prompt'] == expected
         assert native['aspect_ratio'] == '3:4' and native['resolution'] == '2K'
         assert native['mode'] == 'image_to_image'
         assert native['references'] == [{'message_id': message, 'content_index': 1, 'role': '原图参考'}]
@@ -97,8 +99,8 @@ async def test_each_plan_keeps_its_own_specs_and_waiting_condition():
     record = co.ContentRecord.model_validate_json(artifact.inline_text)
     assert record.confirmation_items == (2,) and record.confirmation_tool == 'generate_image'
     for index, ratio, resolution in [(1, '1:1', '1K'), (2, '3:4', '2K')]:
-        native, _ = co.compile_input(r.task_execution_state, 'generate_image', {}, ref(row, index))
-        assert native['prompt'] == '## 完整内容\n\n' + TEXTS[index-1]
+        native, _ = compile_all_saved_blocks(r.task_execution_state, 'generate_image', {}, ref(row, index))
+        assert native['prompt'] == TEXTS[index-1]
         assert native['aspect_ratio'] == ratio and native['resolution'] == resolution
     h._execute_tool_calls.assert_not_awaited()
 
@@ -120,10 +122,10 @@ async def test_plan_spec_revision_preserves_body_and_unselected_sibling():
     assert current['revision'] == 2, p.messages[-1]
     assert co.load(r.task_execution_state, ref(current, 2))[2].blocks[0].text == TEXTS[1]
     for index, ratio in [(1, '1:1'), (2, '3:4')]:
-        native, _ = co.compile_input(r.task_execution_state, 'generate_image', {}, ref(current, index))
-        assert native['prompt'] == '## 完整内容\n\n' + TEXTS[index-1] and native['aspect_ratio'] == ratio
+        native, _ = compile_all_saved_blocks(r.task_execution_state, 'generate_image', {}, ref(current, index))
+        assert native['prompt'] == TEXTS[index-1] and native['aspect_ratio'] == ratio
     with pytest.raises(TaskError, match='CONTENT_BASE_VERSION_CHANGED'):
-        co.compile_input(r.task_execution_state, 'generate_image', {}, ref(row, 2))
+        compile_all_saved_blocks(r.task_execution_state, 'generate_image', {}, ref(row, 2))
 
 async def test_incomplete_plain_reply_is_not_guessed_into_executable_plans():
     r, p, h, q = await prompt_case()

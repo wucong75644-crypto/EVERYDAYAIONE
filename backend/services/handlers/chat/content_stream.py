@@ -17,7 +17,9 @@ def delivery_id(runtime, *, new=False):
     committed = (checkpoint.get('_content_response_v1') or {}).get('phase') == 'committed'
     if current.get('owner') != owner or new and committed:
         sequence = current.get('sequence', 0) + 1 if current.get('owner') == owner else 1
-        current = {'owner': owner, 'sequence': sequence, 'id': f'content-delivery:{owner}:{sequence}'}
+        from services.task_execution.content_blocks import authoring_format
+        current = {'owner': owner, 'sequence': sequence, 'id': f'content-delivery:{owner}:{sequence}',
+                   'text_format': authoring_format()}
         checkpoint['_content_preview_v1'] = current
     return current['id']
 
@@ -89,6 +91,7 @@ class PromptPreview:
     def __init__(self, runtime):
         self.runtime = runtime
         self.key = delivery_id(runtime, new=True)
+        self.text_format = runtime.checkpoint_base['_content_preview_v1'].get('text_format')
         self.updated_at = 0.0
         self.text = ''
 
@@ -122,7 +125,9 @@ class PromptPreview:
         items = []
         def blocks_view(value):
             return tuple(SimpleNamespace(title=block.get('title', '') if isinstance(block.get('title', ''), str) else '',
-                text=block['text']) for block in value if isinstance(block, dict) and isinstance(block.get('text'), str))
+                text=block.get('text', '')) for block in value if isinstance(block, dict)
+                and isinstance(block.get('text', ''), str)
+                and ('text' in block or isinstance(block.get('title'), str)))
         structured = 'shared_blocks' in document or any(isinstance(item, dict) and 'blocks' in item
             for item in (document.get('items', []) if isinstance(document.get('items'), list) else []))
         for item in document.get('items', []) if isinstance(document.get('items'), list) else []:
@@ -140,10 +145,11 @@ class PromptPreview:
                 body=item['body']))
         title = document.get('title') if isinstance(document.get('title'), str) else ''
         prefix = document.get('display_prefix') if isinstance(document.get('display_prefix'), str) else None
-        if not title and not prefix and not items:
+        shared = blocks_view(document.get('shared_blocks', []) if isinstance(document.get('shared_blocks'), list) else [])
+        if not title and not prefix and not items and not shared:
             return
         text = co.render(SimpleNamespace(version=3 if structured else 2, title=title, display_prefix=prefix, items=items,
-            shared_blocks=blocks_view(document.get('shared_blocks', []) if isinstance(document.get('shared_blocks'), list) else [])))
+            shared_blocks=shared, text_format=self.text_format if structured else None))
         # A split escape may temporarily omit the trailing string. Keep the last
         # readable draft instead of flashing an older prefix while it completes.
         if text == self.text or self.text.startswith(text):

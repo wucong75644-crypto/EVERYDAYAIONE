@@ -58,8 +58,8 @@ def model_messages(messages, tools, active, instructions):
                '伪调用文字代替工具调用，也不能把打算执行说成已经执行。'
                '向用户直接说明缺少的能力或资料，不复述内部字段名或配置。')
     if 'save_task_text' in names:
-        from services.task_execution.content_block_contract import GUIDANCE
-        content += '\n[当前平台成果交付规则] Skill要求的内容完整保留；通过当前保存合同交付只改变承载方式。' + GUIDANCE
+        from services.task_execution.content_block_contract import guidance
+        content += '\n[当前平台成果交付规则] Skill要求的内容完整保留；通过当前保存合同交付只改变承载方式。' + guidance()
     if not names:
         content += ('当前没有可调用工具。输入已满足方法所需资料时直接处理；'
                     '只有确实缺少、需要从外部获取的信息时才说明工具限制并请求资料。'

@@ -177,6 +177,7 @@ async def test_released_v4_uses_real_body_and_hands_saved_items_to_existing_imag
     from services.task_execution import content_objects as co
     from tests.test_skill_runtime import Source, item, state, activate
     from tests.test_content_objects import case,ref,run_content_loop
+    from tests.content_execution_fixtures import compile_all_saved_blocks
     from tests.test_prompt_items_delivery import delivery_chunks,delivery_document
     from tests.semantic_fixtures import semantic_request
     r,p,h,q=case()
@@ -202,5 +203,5 @@ async def test_released_v4_uses_real_body_and_hands_saved_items_to_existing_imag
     assert len(samples)==1 and artifact.image_method.body_sha256==publication.body_sha256
     assert release.KEY in r.skill_runtime.resident
     for index,text in enumerate(texts,1):
-        assert co.compile_input(r.task_execution_state,'generate_image',{},ref(row,index))[0]['prompt']=='## 完整内容\n\n'+text
+        assert compile_all_saved_blocks(r.task_execution_state,'generate_image',{},ref(row,index))[0]['prompt']==text
     h._execute_tool_calls.assert_not_awaited()

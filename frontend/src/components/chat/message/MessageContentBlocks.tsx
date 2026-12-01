@@ -90,17 +90,18 @@ export default function MessageContentBlocks({
 
   return (
     <div className={`${MESSAGE_CONTENT_LAYOUT.fill} space-y-1`}>
+      {/* Skill status describes this reply; its position does not depend on text placeholders or event arrival order. */}
+      {isSkillUiEnabled() && message.content.filter(part => part.type === 'skill_step').map(part => (
+        <div key={part.step_id} role="status" className="py-1 text-xs text-text-tertiary">
+          {part.status === 'completed'
+            ? `已启用 Skill · ${part.name} · ${skillVersion(part.revision ?? '')}`
+            : `Skill 未启用 · ${part.reason ?? '暂时无法启用，请稍后重试。'}`}
+        </div>
+      ))}
       {message.content.map((part, idx) => {
         // Progress remains persisted for recovery; the header owns its display.
         if (part.type === 'task_progress') return null;
-        if (part.type === 'skill_step') {
-          if (!isSkillUiEnabled()) return null;
-          return <div key={part.step_id} role="status" className="py-1 text-xs text-text-tertiary">
-            {part.status === 'completed'
-              ? `已启用 Skill · ${part.name} · ${skillVersion(part.revision ?? '')}`
-              : `Skill 未启用 · ${part.reason ?? '暂时无法启用，请稍后重试。'}`}
-          </div>;
-        }
+        if (part.type === 'skill_step') return null;
         if (part.type === 'thinking') {
           const tp = part as { text?: string; duration_ms?: number };
           if (!tp.text && tp.duration_ms == null) return null;
