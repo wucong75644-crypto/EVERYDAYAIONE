@@ -22,10 +22,11 @@ def evaluate(runtime, request, *, include_delivery=True):
     from .saved_image_revision import pending_execution
     from . import content_objects as co
     from services.handlers.chat.content_tools import semantic_context, semantic_intent
-    from .content_delivery import receipt
-    delivery = receipt(runtime, request)
+    from .delivery_evidence import read
+    observed = read(runtime, request)
+    delivery = {**observed.generic, 'state': observed.state}
     if delivery['state'] == 'unconfirmed':
-        return ActionView(completion={'stage': 'save_unconfirmed', 'next_tool': co.SAVE,
+        return ActionView(completion={'stage': 'save_unconfirmed', 'next_tool': 'respond_without_execution' if observed.native_unconfirmed else co.SAVE,
             **delivery, 'message': '保存提案或旧版交付范围尚未核实。保留已有稿件，核验原调用与当前版本；不要重新创作或另存已保存内容。'})
     if include_delivery and delivery['state'] == 'open':
         return ActionView(completion={'stage': 'delivery_open', 'next_tool': 'respond_without_execution',

@@ -25,7 +25,7 @@ GUIDANCE = (
     '仅改规格只提交options并保留未改规格。共享修改用shared_block_ops。'
     '只写时continue_execution=false，本轮明确写完执行才为true；保存本身不派发。'
     'confirmation仅在用户明确设置等待条件时填写tool及wait_for或wait_all，不作为批准。'
-    '分批完整稿用delivery_complete，尚未结束时false，最后一次true。'
+    'delivery_complete仅说明文字是否已全部提交；分批未结束时false，最后一批true。continue_execution独立说明本轮是否还要执行生图、文件等后续动作；文字写完但仍要执行时两者均为true。只写完成后无需重复解释或再保存；有后续动作则继续调用对应工具。'
 )
 
 
@@ -33,8 +33,14 @@ def guidance():
     return GUIDANCE if authoring_format() else LEGACY_GUIDANCE
 
 
-def examples():
-    return _markdown_examples() if authoring_format() else legacy_examples()
+def examples(*, execution_requested=False):
+    rows = _markdown_examples() if authoring_format() else legacy_examples()
+    for row in rows:
+        row['delivery_complete'] = True
+        row['continue_execution'] = execution_requested
+    rows.append({'text': '已完成的第一部分正文。',
+                 'delivery_complete': False, 'continue_execution': execution_requested})
+    return rows
 
 
 def _markdown_examples():
@@ -138,7 +144,7 @@ def save_schema():
     for shape in (item, patch):
         shape['properties']['options'] = copy.deepcopy(options)
     parameters['properties']['updates']['description'] = '仅修改选定方案：plan_id或原item_index定位，block_ops修改板块，options和materials只在变化时提供。省略字段保留，options提供时保留未改规格。'
-    parameters['examples'] = examples() if complete else legacy_examples()
+    parameters['examples'] = examples()
     parameters['x-content-profile'] = 'content-blocks-v1'
     return {'type': 'function', 'function': {'name': SAVE, 'description': guidance(), 'parameters': parameters}}
 

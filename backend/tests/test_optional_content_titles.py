@@ -121,6 +121,9 @@ async def test_multiplan_partial_read_clear_titles_and_actual_image_arguments(mo
     assert '内部索引名' not in sink.text
     assert sink.text.startswith('- 保留产品形状。\n\n- 柔光。')
     first, second = old.items
+    source_message = str(r.task_bootstrap.input_message_id)
+    from tests.semantic_fixtures import content_followup_window
+    q = content_followup_window(r,p,q,'修改第一条的索引标题，正文保持不变。')
     monkeypatch.setattr(content_tools,'check_source_scope',lambda *_:None);h.db=None
     await execute(r,p,h,q,[call(content_tools.READ,{'content_source': {
         'artifact_id':row['artifact_id'],'plan_id':second.id}},'only-second')])
@@ -159,7 +162,7 @@ async def test_multiplan_partial_read_clear_titles_and_actual_image_arguments(mo
         native,proof = compile_all_saved_blocks(r.task_execution_state,'generate_image',{},ref(latest,index))
         assert native['prompt'] == render_plan(doc,doc.items[index-1])
         assert native['aspect_ratio']=='3:4' and native['resolution']=='2K'
-        assert native['references'][0]['message_id']==str(r.task_bootstrap.input_message_id)
+        assert native['references'][0]['message_id']==source_message
         assert ('柔光' in native['prompt']) == (index == 1)
         assert ('月相' in native['prompt']) == (index == 2)
     # Index title clearing leaves the original execution text byte-identical.

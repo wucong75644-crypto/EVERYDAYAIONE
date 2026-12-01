@@ -60,8 +60,8 @@ async def review_model_completion(*, runtime, prepared, blocks, build_checkpoint
         from .direct_loop import advance_results,end_candidate
         current=await advance_results(runtime,prepared)
         candidate=end_candidate(current)
-        from .content_delivery import receipt
-        delivery = receipt(runtime, getattr(runtime, '_content_delivery_request', None))
+        from .delivery_evidence import read
+        delivery = read(runtime, getattr(runtime, '_content_delivery_request', None), blocks=blocks)
         from .completion import execution_required, awaiting_user_input
         request = getattr(runtime, '_content_delivery_request', None)
         pending = execution_required(runtime, request, prepared=prepared, blocks=blocks) if request is not None else None
@@ -73,7 +73,9 @@ async def review_model_completion(*, runtime, prepared, blocks, build_checkpoint
             blocks.append(notice)
         elif awaiting_user_input(runtime, request) and candidate.status == 'completed':
             candidate = candidate.model_copy(update={'status': 'waiting_input'})
-        elif (delivery['state'] == 'open' or pending) and candidate.status == 'completed':
+        elif (delivery.state in {'open', 'unconfirmed'}
+              or delivery.state == 'complete' and delivery.publication != 'committed'
+              or pending) and candidate.status == 'completed':
             candidate = candidate.model_copy(update={'status': 'partial'})
             if not (pending and getattr(prepared, 'delivery_status_incomplete', False)):
                 notice = {'type': 'text', 'text': pending['message'] if pending else '文字稿尚未全部交付，已保存的稿件保留，可接续关闭交付。',

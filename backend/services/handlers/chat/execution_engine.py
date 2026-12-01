@@ -629,11 +629,11 @@ async def _run_loop(
                 turn=prepared.budget.turns_used,next_model_round=model_round,
                 repeated_tool_call_guard=repeated_tool_call_guard)
     from .native_plan_delivery import deliver as deliver_native_plan
-    if await deliver_native_plan(runtime,request,blocks,sink,totals):
+    async def commit_native_delivery():
         await runtime.safe_point(SafePoint.AFTER_TOOL,replay_payload=_build_replay_context(
             prepared.messages,blocks,prepared.budget.turns_used,next_model_round=model_round,
             repeated_tool_call_guard=repeated_tool_call_guard))
-        return None
+    await deliver_native_plan(runtime,request,blocks,sink,totals,commit=commit_native_delivery)
     if runtime and runtime.task_execution_state is not None and runtime.task_execution_state.status != 'active':
         # A crash may occur after logical completion was saved and before the
         # executor's commit_ready save. Reuse the saved blocks without sampling.
@@ -651,11 +651,11 @@ async def _run_loop(
                 'tool_digest': _build_digest(prepared.messages, request.conversation_id, prepared.budget.turns_used)
                     if parts or getattr(runtime, 'task_image_completion', None) is None else None}
     async def finish_saved_delivery(turn_index, next_round):
-        from services.task_execution.content_delivery import current, receipt
+        from services.task_execution.delivery_evidence import read
         from services.task_execution.completion import execution_required, delivery_blocked
         from services.task_execution.content_action import evaluate
-        value = current(runtime, request)
-        if (not value or receipt(runtime, request)['state'] != 'complete' or delivery_blocked(runtime)
+        delivery = read(runtime, request, blocks=blocks)
+        if (delivery.state != 'complete' or delivery.publication != 'committed' or delivery_blocked(runtime)
                 or execution_required(runtime, request, prepared=prepared, blocks=blocks)
                 or evaluate(runtime, request).completion):
             return False
@@ -1102,10 +1102,13 @@ async def _run_loop(
                 current_images=content_objects.current_source_images(request),
                 first_delivery=first_delivery,
                 image_reference_catalog=for_runtime(runtime),
+                execution_requested=content_tools.requires_continued_delivery(request, runtime)
+                    or content_tools.image_execution_request(request, runtime),
                 writing_new=(content_tools.semantic_intent(request, runtime) == 'write'
                              and not content_tools.revises_saved_item(request, runtime)),
             ), *content_tools.SCHEMAS]
-            if content_tools.image_writing_only_request(request, runtime):
+            if (content_tools.image_writing_only_request(request, runtime)
+                    and not content_tools.requires_continued_delivery(request, runtime)):
                 for tool in tools:
                     if tool['function']['name'] == content_objects.SAVE:
                         tool['function']['parameters']['properties']['continue_execution']['const'] = False
@@ -3656,14 +3659,12 @@ async def _execute_tools_impl(
             "content": repeated_tool_call_nudge,
         })
     form_hint = await _consume_emit_payloads(handler, blocks, sink)
-    from .native_plan_delivery import deliver as deliver_native_plan,KEY as NATIVE_PLAN_DELIVERY_KEY
-    if runtime and runtime.checkpoint_base.get(NATIVE_PLAN_DELIVERY_KEY,{}).get('phase')=='pending':
-        # Freeze the exact server-authored body and complete tool pair before
-        # page publication; recovery must not ask the model to recreate it.
+    from .native_plan_delivery import deliver as deliver_native_plan
+    async def commit_native_delivery():
         await runtime.safe_point(SafePoint.AFTER_TOOL,replay_payload=_build_replay_context(
             prepared.messages,blocks,turn,next_model_round=next_model_round,
             repeated_tool_call_guard=repeated_tool_call_guard))
-    await deliver_native_plan(runtime,request,blocks,sink,totals)
+    await deliver_native_plan(runtime,request,blocks,sink,totals,commit=commit_native_delivery)
     await compact_tool_context(
         messages=prepared.messages,
         conversation_source=handler._get_conv_source(request.conversation_id),

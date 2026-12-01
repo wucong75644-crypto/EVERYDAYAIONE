@@ -29,7 +29,8 @@ def content_db(dispatch_db):
             c.execute((root/f'migrations/rollback/{migration}_rollback.sql').read_text())
 
 @pytest.mark.asyncio
-async def test_registered_object_survives_real_new_turn_and_patch_without_new_review(content_db):
+@pytest.mark.parametrize('edit', ['body', 'options', 'titles'])
+async def test_registered_object_survives_real_new_turn_and_patch_without_new_review(content_db,edit):
     from psycopg.types.json import Jsonb
     from services.task_execution.followup import FollowupRestart
     from services.task_execution.user_changes import restore
@@ -80,7 +81,11 @@ async def test_registered_object_survives_real_new_turn_and_patch_without_new_re
     r2.task_followup_candidate=source
     r2.task_followup_adopt=transfer
     selection = {'artifact_id': original['artifact_id'], 'item_index': 2}
-    changes = {'base': selection, 'updates':[{'item_index':2,'item':{'body':'修订正文\n修订后的完整限制'}}]}
+    original_item=co.load(TaskState.model_validate(source['state']),ref(original,2))[2]
+    patch_item = ({'body':'修订正文\n修订后的完整限制'} if edit=='body' else
+                  {'options':{'aspect_ratio':'3:4','resolution':'2K'}} if edit=='options' else
+                  {'clear_title':True})
+    changes = {'base': selection, 'updates':[{'item_index':2,'item':patch_item}]}
     # Read through the real control and persist its receipt before adoption.
     from unittest.mock import patch
     h2.db = None
@@ -109,6 +114,18 @@ async def test_registered_object_survives_real_new_turn_and_patch_without_new_re
     assert displayed['content_delivery_final']
     updated=co.catalog(r2.task_execution_state)[0]
     assert updated['revision']==2
+    revised=co.load(r2.task_execution_state,ref(updated,2))[2]
+    for index in (1,3):
+        assert co.load(r2.task_execution_state,ref(updated,index))[2]==co.load(state,ref(original,index))[2]
+    if edit in {'options','titles'}:
+        assert revised.body==original_item.body and revised.blocks==original_item.blocks
+    if edit=='options':
+        assert revised.options['aspect_ratio']=='3:4' and revised.options['resolution']=='2K'
+        actual,_=co.compile_input(r2.task_execution_state,'generate_image',{},ref(updated,2))
+        assert actual['prompt']==original_item.body
+        assert actual['aspect_ratio']=='3:4' and actual['resolution']=='2K'
+    if edit=='titles':
+        assert revised.title is None and revised.id==original_item.id
     assert co.load(r2.task_execution_state,ref(updated,2))[2].materials==co.load(state,ref(original,2))[2].materials
     with connect(new) as c:
         raw=r2.task_execution_state.model_dump(mode='json')

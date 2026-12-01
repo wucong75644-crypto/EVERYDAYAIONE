@@ -418,7 +418,7 @@ def _authoring_schema(value):
     return result
 
 
-def model_tools(tools, *, selected_saved=False, selectable_source_images=False, saved_text_available=False, server_image_plan=False, reuse_source=False, revise_saved=False, first_delivery=False, current_images=(), inline_image=False, generated_image_edit=False, single_image_edit=False, inline_only=False, previous_image_reference=None, planned_image_count=None, image_reference_catalog=None, writing_new=False):
+def model_tools(tools, *, selected_saved=False, selectable_source_images=False, saved_text_available=False, server_image_plan=False, reuse_source=False, revise_saved=False, first_delivery=False, current_images=(), inline_image=False, generated_image_edit=False, single_image_edit=False, inline_only=False, previous_image_reference=None, planned_image_count=None, image_reference_catalog=None, writing_new=False, execution_requested=False):
     """Project the one entry contract selected by the current workflow."""
     from services.task_execution.reference_boundary import ModelReferenceBoundary
     from services.task_execution.content_objects import ContentReference, ImageContentReference, selection_parameters
@@ -448,6 +448,8 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
             original = save_schema(None)
             original = copy.deepcopy(original)
             original['function']['parameters'] = _authoring_schema(original['function']['parameters'])
+            from services.task_execution.content_block_contract import examples
+            original['function']['parameters']['examples'] = examples(execution_requested=execution_requested)
         if name == 'save_task_text' and not server_image_plan and (reuse_source or revise_saved or first_delivery or current_images or writing_new):
             # Project the same backend action. The first turn has no historical
             # source to recover; an explicit follow-up already has its source.
@@ -462,9 +464,11 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
                 from services.task_execution.content_block_contract import guidance, revision_examples
                 function['description'] = guidance()
                 parameters['examples'] = revision_examples()
+                for example in parameters['examples']:
+                    example.update(delivery_complete=True, continue_execution=execution_requested)
             elif first_delivery or writing_new:
                 from services.task_execution.content_block_contract import guidance, examples
-                parameters['examples'] = examples()
+                parameters['examples'] = examples(execution_requested=execution_requested)
                 function['description'] = guidance()
             if current_images and not reuse_source:
                 candidates = material_candidates(current_images)

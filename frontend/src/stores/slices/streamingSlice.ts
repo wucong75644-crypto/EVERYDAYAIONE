@@ -181,7 +181,8 @@ export const createStreamingSlice: StateCreator<
           && !part.text && !part.content_artifact_id && !part.content_delivery_id);
         if (existingIndex >= 0) {
           const previous = content[existingIndex];
-          if (previous.type === 'text' && previous.content_artifact_id && !block.content_artifact_id) return state;
+          if (previous.type === 'text' && !block.content_artifact_id
+            && (previous.content_artifact_id || (previous.content_incomplete === false && block.content_incomplete !== false))) return state;
           content[existingIndex] = block;
         }
         else if (placeholderIndex >= 0) content[placeholderIndex] = block;
@@ -247,7 +248,7 @@ export const createStreamingSlice: StateCreator<
       for (let i = content.length - 1; i >= 0; i--) {
         const part = content[i];
         if (part.type === 'text') {
-          if (part.content_artifact_id) break;
+          if (part.content_artifact_id || (part.content_delivery_id && part.content_incomplete === false)) break;
           content[i] = block;
           replaced = true;
           break;

@@ -18,8 +18,9 @@ def check(runtime, request, arguments):
     pending = phase(runtime, request)
     if pending is None and semantic_intent(request, runtime) != 'write':
         return None
-    from .content_delivery import receipt
-    delivery = receipt(runtime, request)
+    from .delivery_evidence import read
+    observed = read(runtime, request)
+    delivery = {**observed.generic, 'state': observed.state}
     delivered = delivery['saved_item_count']
     if pending is None and delivery['state'] == 'complete':
         return None
@@ -34,11 +35,17 @@ def check(runtime, request, arguments):
     stopped = count >= 2
     from .content_revision import public_fields
     pending = public_fields(runtime, pending) if pending else None
+    message = ((incomplete_text(pending) if pending else '本次方案尚未完整保存，未提交图片任务。')
+               if stopped else GUIDANCE)
+    if observed.native_unconfirmed and pending:
+        message = pending['message']
     return {'ok': False, 'accepted': False,
         'code': 'CONTENT_TEXT_DELIVERY_STOPPED' if stopped else 'CONTENT_TEXT_DELIVERY_REQUIRED',
-        'message': (incomplete_text(pending) if pending else '本次方案尚未完整保存，未提交图片任务。') if stopped else GUIDANCE,
+        'message': message,
         **({'pending_action': pending} if pending else {}),
         'delivered_items': delivered,
         'recovery': {'tool': pending['next_tool'] if pending else co.SAVE, 'source': 'current_tool_schema',
-                     'instruction': '使用当前新建或修订分支及其JSON案例；按真实要求填写，不复制示例内容。'},
+                     'instruction': ('保留原计划和原调用，核实已有来源；不要重新策划、创作或另存正文。'
+                                     if observed.native_unconfirmed else
+                                     '使用当前新建或修订分支及其JSON案例；按真实要求填写，不复制示例内容。')},
         'stopped': stopped}

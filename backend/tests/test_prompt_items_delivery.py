@@ -111,6 +111,8 @@ async def test_plan_spec_revision_preserves_body_and_unselected_sibling():
         for chunk in delivery_chunks(authored): yield chunk
     await run_content_loop(r, p, h, q, model)
     row, = co.catalog(r.task_execution_state)
+    from tests.semantic_fixtures import content_followup_window
+    q = content_followup_window(r,p,q,'修改第二条为3:4、2K，正文保持不变。')
     observed_revision(r, q, row)
     p.content_controls_available = True
     p.content_visible_tools = {}
