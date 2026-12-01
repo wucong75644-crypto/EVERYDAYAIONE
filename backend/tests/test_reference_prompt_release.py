@@ -17,15 +17,15 @@ ROOT = Path(__file__).parents[2]
 spec = importlib.util.spec_from_file_location('reference_prompt_release', ROOT/'deploy/publish-reference-prompts-skill.py')
 release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
-RAW = (ROOT/'examples/skills/catalog/platform/reference-image-prompts/v4/SKILL.md').read_bytes()
+RAW = (ROOT/'examples/skills/catalog/platform/reference-image-prompts/v5/SKILL.md').read_bytes()
 
 
 @pytest.fixture
 def target(environment, tmp_path, monkeypatch):
     env = environment
     monkeypatch.setattr(release, 'ORG_ID', env.org)
-    old = (ROOT/'examples/skills/catalog/platform/reference-image-prompts/v3/SKILL.md').read_bytes().replace(
-        b'revision: v3\n', ('revision: '+release.BASE_REVISION+'\n').encode(), 1)
+    old = (ROOT/'examples/skills/catalog/platform/reference-image-prompts/v4/SKILL.md').read_bytes().replace(
+        b'revision: v4\n', ('revision: '+release.BASE_REVISION+'\n').encode(), 1)
     body = old.split(b'---\n', 2)[2]
     publication = PublishRevision(revision=release.BASE_REVISION, content_sha256=hashlib.sha256(old).hexdigest(),
         body_sha256=hashlib.sha256(body).hexdigest())
@@ -72,9 +72,9 @@ def target(environment, tmp_path, monkeypatch):
 def test_publish_readback_idempotency_and_old_version_restore_keep_existing_scope(target):
     env,config,app,backup,other_org,apply,facts=target
     first=apply()
-    assert first['enabled'] is True and first['source_revision']=='v4'
+    assert first['enabled'] is True and first['source_revision']=='v5'
     actual=first['revision']
-    assert actual != 'v4' and apply()['revision']==actual
+    assert actual != 'v5' and apply()['revision']==actual
     with env.pool.connection(privileged=True) as c:
         assert c.execute('SELECT reviewed FROM skill_revisions WHERE package_id=%s AND revision=%s',
             (release.PACKAGE_ID,actual)).fetchone()[0] is True
@@ -109,7 +109,7 @@ def test_unrelated_draft_is_not_overwritten(target):
 
 
 def test_install_never_overwrites_existing_bytes(tmp_path):
-    relative='platform/reference-image-prompts/v4/SKILL.md'
+    relative='platform/reference-image-prompts/v5/SKILL.md'
     release.install(RAW,tmp_path,tmp_path,relative)
     release.install(RAW,tmp_path,tmp_path,relative)
     with pytest.raises(ValueError,match='SKILL_IMMUTABLE_REVISION_CONFLICT'):
@@ -133,7 +133,7 @@ def test_changed_base_stops_without_publishing_or_switching(target):
     before=facts()
     with pytest.raises(ValueError,match='SKILL_RELEASE_BASE_CHANGED'):apply()
     assert facts()==before
-    assert not (Path(config.skill_storage_root)/'platform/reference-image-prompts/v4').exists()
+    assert not (Path(config.skill_storage_root)/'platform/reference-image-prompts/v5').exists()
 
 
 def test_discovery_failure_rolls_back_database_and_keeps_immutable_bytes(target,monkeypatch):
@@ -170,7 +170,7 @@ def test_activation_requires_a_normal_backend_task_release(mode):
     assert result.returncode!=0 and '只用于包含后端的正常任务发布' in result.stdout+result.stderr
 
 
-async def test_released_v4_uses_real_body_and_hands_saved_items_to_existing_image_compiler():
+async def test_released_v5_uses_real_body_and_hands_saved_items_to_existing_image_compiler():
     from dataclasses import replace
     from schemas.message import TextPart
     from services.skills.selection import SkillSelection
@@ -184,12 +184,17 @@ async def test_released_v4_uses_real_body_and_hands_saved_items_to_existing_imag
     publication=PublishRevision(revision=release.REVISION,content_sha256=release.CONTENT_HASH,
         body_sha256=hashlib.sha256(RAW.split(b'---\n',2)[2]).hexdigest())
     validated=SkillStorage.validate_bytes(PackageCreate(skill_key=release.KEY,source='platform',scope_kind='platform'),publication,RAW)
-    candidate=item(release.KEY,revision='v4').model_copy(update={
-        'package_id':release.PACKAGE_ID,'catalog_metadata':validated.catalog_metadata})
+    from services.skills.contracts import TaskStageContract
+    # The release publisher attaches phase metadata; new revisions must not
+    # depend on historical, hash-specific compatibility entries in methods.py.
+    metadata=validated.catalog_metadata.model_copy(update={'task_stage':TaskStageContract(
+        version=1,output_profile='reference-prompts-v1',restriction_scope='phase')})
+    candidate=item(release.KEY,revision=release.REVISION).model_copy(update={
+        'package_id':release.PACKAGE_ID,'catalog_metadata':metadata})
     skills=state(Source([candidate],body=validated.body),turn_id=r.turn_id,
         platform_tool_names={'generate_image'},authorized_tool_names={'generate_image'})
-    await skills.initialize(selection=SkillSelection(skill_id=release.KEY,revision='v4'))
-    assert (await skills.activate_manual(SkillSelection(skill_id=release.KEY,revision='v4')))['ok']
+    await skills.initialize(selection=SkillSelection(skill_id=release.KEY,revision=release.REVISION))
+    assert (await skills.activate_manual(SkillSelection(skill_id=release.KEY,revision=release.REVISION)))['ok']
     r.skill_runtime=skills
     q=semantic_request(replace(q,content=[TextPart(text='写两个方案，不生图')]),'write')
     texts=['晨林小鹿，保留产品结构，禁止水印。','海岸灯塔，保留扣带与文字，禁止变形。']
