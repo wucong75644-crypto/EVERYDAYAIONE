@@ -731,8 +731,9 @@ def catalog(state, *, for_model=False, include_image_markers=False):
             view = item_view(record, index)
             if item.blocks:
                 entry['image_prompt_budget'] = view['image_prompt_budget']
-            entry.update(plan_id=view['id'], blocks=[{'block_id': block['id'], 'title': block.get('title') or f'第{position}板块'}
-                                                    for position, block in enumerate(view['blocks'], 1)])
+            entry.update(plan_id=view['id'], blocks=[{'block_id': block['id'], 'title': block.get('title') or f'第{position}板块',
+                **({'purpose': block['purpose']} if block.get('purpose') is not None else {})}
+                for position, block in enumerate(view['blocks'], 1)])
             if index in record.confirmation_items:
                 entry['awaiting_confirmation'] = True
             if for_model:
@@ -759,7 +760,8 @@ def catalog(state, *, for_model=False, include_image_markers=False):
             from .content_blocks import format_contract
             row['assembly_version'] = format_contract(record.document)['assembly_version']
             row['format_contract'] = format_contract(record.document)
-            row['shared_blocks'] = [{'block_id': b.id, 'title': b.title} for b in record.document.shared_blocks]
+            row['shared_blocks'] = [{'block_id': b.id, 'title': b.title,
+                **({'purpose': b.purpose} if b.purpose is not None else {})} for b in record.document.shared_blocks]
         if base:
             row['affected_plan_ids'] = [item_view(record, index)['id'] for index, item in enumerate(record.document.items, 1)
                 if index > len(base.items) or item != base.items[index - 1]
@@ -1270,6 +1272,10 @@ def compile_input(state, name, arguments, reference, *, allow_old=False, request
     from .content_blocks import MARKDOWN_FORMAT
     if name == 'generate_image' and record.document.text_format == MARKDOWN_FORMAT and block_ids is None:
         raise TaskError('CONTENT_BLOCK_SELECTION_REQUIRED')
+    if name == 'generate_image' and block_ids is not None:
+        from .content_blocks import selected_blocks
+        if any(block.purpose == 'display' for block in selected_blocks(record.document, item, block_ids)):
+            raise TaskError('CONTENT_BLOCK_DISPLAY_ONLY')
     text = render_plan(record.document, item, block_ids)
     if block_ids is not None:
         from .content_blocks import selected_blocks

@@ -10,12 +10,12 @@ from services.task_execution import content_objects as co
 from services.task_execution.content_delivery import MAX_BYTES
 
 
-def delivery_id(runtime, *, new=False):
+def delivery_id(runtime, *, new=False, rotate=False):
     checkpoint = runtime.checkpoint_base
     owner = f'{runtime.task_id}:{runtime.turn_id}'
     current = checkpoint.get('_content_preview_v1') or {}
     committed = (checkpoint.get('_content_response_v1') or {}).get('phase') == 'committed'
-    if current.get('owner') != owner or new and committed:
+    if current.get('owner') != owner or rotate or new and committed:
         sequence = current.get('sequence', 0) + 1 if current.get('owner') == owner else 1
         from services.task_execution.content_blocks import authoring_format
         current = {'owner': owner, 'sequence': sequence, 'id': f'content-delivery:{owner}:{sequence}',
@@ -87,6 +87,30 @@ def upsert(blocks, block, text='', offsets=None):
                 offsets[other] = start + delta
         offsets[key] = offset
     return text[:offset] + block['text'] + text[offset + len(old):] if offset >= 0 else text + block['text']
+
+
+def append_reply(blocks, text, key, accumulated='', offsets=None):
+    previous = next((block['text'] for block in blocks
+                     if block.get('content_delivery_id') == key), '')
+    block = {'type': 'text', 'text': previous + text, 'content_delivery_id': key,
+             'content_incomplete': True, 'content_append_only': True}
+    return upsert(blocks, block, accumulated, offsets)
+
+
+def is_reply_source(runtime, request=None):
+    preview = runtime.checkpoint_base.get('_content_preview_v1', {}) if runtime else {}
+    if not preview.get('reply_source'):
+        return False
+    if request is None:
+        return True
+    from services.task_execution.content_delivery import input_revision
+    return preview.get('reply_input_revision') == input_revision(runtime, request)
+
+
+def reply_text(runtime, request=None):
+    if not is_reply_source(runtime, request):
+        return ''
+    return runtime.checkpoint_base['_content_preview_v1'].get('visible_text', '')
 
 
 def saved_status(block):

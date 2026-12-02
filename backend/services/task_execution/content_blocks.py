@@ -24,7 +24,7 @@ def format_contract(document):
             'text_format': MARKDOWN_FORMAT if complete else 'legacy',
             'model_input_guidance': (
                 'title仅用于索引，不改变显示。text包含实际标题及完整Markdown；后台不补标题。'
-                '图片执行必须显式选择block_ids，仅拼选中的共享块和方案块，不自动加入其他内容。'
+                '图片执行必须显式选择block_ids，仅拼选中的共享块和方案块；purpose=display的板块只供阅读。'
                 if complete else '旧稿：title仍由后台拼为标题；text保留原正文，不重复添加已有索引标题。'),
             'read_before_revision': True, 'preserve_omitted_fields': True}
 
@@ -35,6 +35,7 @@ class ContentBlock(Fact):
     title: str | None = Field(default=None, min_length=1, max_length=300, pattern=r'\S',
         description='可选的实际章节名称；正文没有章节标题时省略，不为保存新增标题。')
     text: str = Field(min_length=1, max_length=BODY_LIMIT, pattern=r'\S')
+    purpose: Literal['display', 'input'] | None = None
 
     @model_validator(mode='after')
     def nonempty(self):
@@ -47,6 +48,8 @@ class ContentBlock(Fact):
         result = handler(self)
         if self.title is None:
             result.pop('title', None)
+        if self.purpose is None:
+            result.pop('purpose', None)
         return result
 
 
@@ -56,14 +59,15 @@ class BlockOperation(Fact):
     title: str | None = Field(default=None, min_length=1, max_length=300, pattern=r'\S')
     text: str | None = Field(default=None, min_length=1, max_length=BODY_LIMIT)
     before_id: Key | None = None
+    purpose: Literal['display', 'input'] | None = None
     clear_title: Literal[True] | None = Field(default=None,
         description='仅replace操作清除已有板块标题时填true；省略保留，不与title同时提供。')
 
     @model_validator(mode='after')
     def shape(self):
         fields = self.model_fields_set - {'op'}
-        allowed = {'replace': {'block_id', 'title', 'text', 'clear_title'},
-                   'add': {'title', 'text', 'before_id'},
+        allowed = {'replace': {'block_id', 'title', 'text', 'clear_title', 'purpose'},
+                   'add': {'title', 'text', 'before_id', 'purpose'},
                    'delete': {'block_id'}, 'move': {'block_id', 'before_id'}}[self.op]
         if not fields <= allowed:
             raise ValueError('CONTENT_BLOCK_OPERATION_FIELDS')
@@ -152,7 +156,7 @@ def apply_operations(blocks, operations, seed, *, allow_empty=False):
         else:
             position = None
         if operation.op == 'replace':
-            patch = operation.model_dump(include={'title', 'text'}, exclude_unset=True)
+            patch = operation.model_dump(include={'title', 'text', 'purpose'}, exclude_unset=True)
             if operation.clear_title:
                 patch['title'] = None
             result[position] = ContentBlock.model_validate({**result[position].model_dump(), **patch})
@@ -166,7 +170,7 @@ def apply_operations(blocks, operations, seed, *, allow_empty=False):
                     raise TaskError('CONTENT_BLOCK_OPERATION_CONFLICT')
                 block = result.pop(position)
             else:
-                block = ContentBlock(id=identity(seed, 'b', index), title=operation.title, text=operation.text)
+                block = ContentBlock(id=identity(seed, 'b', index), title=operation.title, text=operation.text, purpose=operation.purpose)
             target = len(result) if operation.before_id is None else next(
                 (i for i, existing in enumerate(result) if existing.id == operation.before_id), None)
             if target is None:
@@ -229,6 +233,10 @@ def image_prompt_budget(document, item, *, mode=None, block_ids=None):
     mode = mode or ('image_to_image' if any(m.usage == 'input' for m in item.materials) else 'text_to_image')
     model = default_chat_image_model(mode)
     limit = IMAGE_MODEL_CONFIGS[model]['max_prompt_length']
-    length = len(render_plan(document, item, block_ids))
+    if block_ids is None:
+        blocks = selected_blocks(document, item)
+        if any(block.purpose is not None for block in blocks):
+            block_ids = [block.id for block in blocks if block.purpose != 'display']
+    length = len(render_plan(document, item, block_ids)) if block_ids != [] else 0
     return {'model': model, 'characters': length, 'max_characters': limit, 'fits': length <= limit,
             **({'code': 'CONTENT_IMAGE_PROMPT_TOO_LONG'} if length > limit else {})}

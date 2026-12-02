@@ -16,8 +16,9 @@ from tests.test_model_directed_loop import execute
 from tests.model_update_fixtures import call
 from tests.test_skill_runtime import Source, item, state, activate
 
-async def prompt_case(**context):
+async def prompt_case(*, ordinary_reply=False, **context):
     r, p, h, q = case()
+    p.legacy_tool_argument_fixture = not ordinary_reply
     source = Source([item('freeform-product', tools=())], body='按用户要求写产品提示词，格式自由，不直接生图。')
     skills = state(source, turn_id=r.turn_id, platform_tool_names={'generate_image'}, authorized_tool_names={'generate_image'})
     await skills.initialize()

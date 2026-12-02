@@ -447,13 +447,20 @@ class ChatGenerationExecutor:
         }.get(point)
         if boundary is None:
             return {"outcome": "ignored"}
+        args = dict(task_id=claim.task_id, execution_token=claim.execution_token,
+                    boundary=boundary, payload=dict(payload))
+        strict_save = ((payload.get('_content_preview_v1') or {}).get('reply_protocol') == 'strict_json'
+                       and (payload.get('_content_response_v1') or {}).get('reply_source') is True)
         try:
-            result = await store.write(
-                task_id=claim.task_id,
-                execution_token=claim.execution_token,
-                boundary=boundary,
-                payload=dict(payload),
-            )
+            try:
+                result = await store.write(**args)
+            except Exception as error:
+                # These SQL states indicate an aborted write, so the identical
+                # fenced checkpoint can be submitted again without re-authoring.
+                if (not strict_save or point not in {SafePoint.BEFORE_TOOL, SafePoint.AFTER_TOOL}
+                        or getattr(error, 'sqlstate', None) not in {'40001', '40P01', '55P03'}):
+                    raise
+                result = await store.write(**args)
         except Exception as error:
             if 'ACTOR_STEER_ATTACHMENT_BEFORE_COMMIT' in str(error):
                 raise

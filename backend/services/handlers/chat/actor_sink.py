@@ -87,7 +87,7 @@ class ActorWebSink:
             )
         )
 
-    async def on_text(self, text: str, *, content_delivery_id=None, content_offset=None) -> None:
+    async def on_text(self, text: str, *, content_delivery_id=None, content_offset=None, from_reply=False) -> None:
         from services.agent.observability.chat_lifecycle import chat_phase
         self._body_events += 1
         if self._body_events == 1:
@@ -95,6 +95,9 @@ class ActorWebSink:
         self._diagnostics.on_text(len(text))
         if content_delivery_id is None:
             self._text += text
+        elif from_reply:
+            from .content_stream import append_reply
+            self._text = append_reply(self._blocks, text, content_delivery_id, self._text, self._content_offsets)
         payload = {"chunk": text}
         if content_delivery_id is not None:
             payload.update(content_delivery_id=content_delivery_id, content_offset=content_offset)

@@ -1,0 +1,168 @@
+"""Strict provider output for first-time Skill drafts and its append-only Markdown projection."""
+import io
+import os
+import re
+
+from pydantic_core import from_json
+
+from services.adapters.dashscope.chat_adapter import STRICT_JSON_MODELS
+from services.tools.argument_validation import _issues, decode_tool_arguments
+
+from .content_blocks import BODY_LIMIT
+from .content_delivery import MAX_BYTES
+
+GUIDANCE = (
+    '这是 Skill 新稿。遵循 Skill 和用户的内容、语言及排版要求，在指定 JSON 中创作一次完整正文。'
+    '每个方案是一项；没有章节的一段提示词就是一个板块。'
+    'markdown 直接写实际要展示的完整 Markdown（含本来需要的主标题和副标题），按原展示顺序给出。'
+    '方案和板块可选的 title 只用于搜索，且只填原文确实有的标题；没有标题就省略。'
+    '开头、方案标题、参考分析等只供阅读的独立板块填 purpose=display；'
+    '实际交给下游工具的完整提示、负面要求或其他执行正文填 purpose=input。'
+    '没有独立标题的一段完整提示词直接填 input；不要为配合字段新增章节。'
+    '仅各方案共同内容放在 shared_blocks，先输出该数组，无共同内容填 []，再输出 items。'
+    '每个板块先写 markdown，让正文可以边写边显示。'
+    '示例里的空白标签、括号说明与模板占位语必须用本次实际创作的内容替换。完整生图提示词若是交付的一部分，写出可直接给图像模型的具体主体、保留要求、场景、材质和构图；负面限制若是交付的一部分，写出本方案的具体限制。'
+    '默认继承本轮已经确认的材料和规格；方案需要单独选择时，按当前目录填写 materials，'
+    '只供分析用 analysis、确实传给生图用 input。'
+    '输出比例、分辨率等执行参数由平台从本轮已确认的规格设置；Markdown 保留必要的商品尺寸与视觉构图。'
+    '本轮只返回 JSON 成果正文和素材选择，登记由平台完成。'
+)
+_PLACEHOLDER = re.compile(r'【[^【】\r\n]+】')
+
+
+def object_schema(properties, required=()):
+    return {'type': 'object', 'properties': properties, 'required': list(required), 'additionalProperties': False}
+
+
+def supported(gateway):
+    return (os.getenv('CHAT_SKILL_STRICT_REPLY_ENABLED', 'true').lower() in {'true', '1', 'yes'}
+            and getattr(gateway, 'provider', None) == 'dashscope' and getattr(gateway, 'model_id', None) in STRICT_JSON_MODELS)
+
+
+def requires_skill_tools(skills):
+    if skills is None:
+        return False
+    for active in (*skills.active.values(), *skills.resident.values()):
+        metadata = skills.directory[active.skill_key].catalog_metadata
+        if active.deferred_asset_ids or metadata.required_capabilities:
+            return True
+    return False
+
+
+def inherit_material_selection(context, images):
+    if context is None:
+        return False
+    if context.materials is not None or context.reference_usage == 'analysis':
+        return True
+    return context.reference_usage == 'input' and len(images) == 1
+
+
+def response_format(count, *, inherit_materials=False):
+    title = {'type': 'string', 'minLength': 1, 'maxLength': 300}
+    block = object_schema({
+        'markdown': {'type': 'string', 'minLength': 1, 'maxLength': BODY_LIMIT,
+                     'description': '本轮具体、完整的可见内容，补全示例模板中的空白和占位语。'},
+        'purpose': {'type': 'string', 'enum': ['display', 'input']},
+        'title': title,
+    }, ('markdown', 'purpose'))
+    material = object_schema({
+        'reference': object_schema({
+            'image_ref': {'type': 'string'}, 'resource_ref': {'type': 'string'},
+            'file_id': {'type': 'string'}, 'asset_id': {'type': 'string'},
+        }),
+        'role': {'type': 'string', 'minLength': 1, 'maxLength': 200},
+        'usage': {'type': 'string', 'enum': ['input', 'analysis']},
+    }, ('reference', 'role', 'usage'))
+    properties = {
+        'blocks': {'type': 'array', 'items': block, 'minItems': 1, 'maxItems': 100},
+        'title': title,
+        'materials': {'type': 'array', 'items': material, 'maxItems': 16},
+    }
+    if inherit_materials:
+        properties.pop('materials')
+    item = object_schema(properties, ('blocks',))
+    schema = object_schema({
+        'shared_blocks': {'type': 'array', 'items': block, 'maxItems': 100},
+        'items': {'type': 'array', 'items': item, 'minItems': count or 1, 'maxItems': count or 100},
+    }, ('shared_blocks', 'items'))
+    return {'type': 'json_schema', 'json_schema': {'name': 'skill_draft', 'strict': True, 'schema': schema}}
+
+
+def ordered_blocks(value):
+    shared = value.get('shared_blocks')
+    if not isinstance(shared, list):
+        return
+    yield from shared
+    items = value.get('items')
+    if isinstance(items, list):
+        for item in items:
+            blocks = item.get('blocks') if isinstance(item, dict) else None
+            if not isinstance(blocks, list):
+                return
+            yield from blocks
+
+
+def markdown(value):
+    parts = []
+    for block in ordered_blocks(value):
+        text = block.get('markdown') if isinstance(block, dict) else None
+        if not isinstance(text, str) or not text:
+            break
+        parts.append(text)
+    return '\n\n'.join(parts)
+
+
+class SkillDraft:
+    def __init__(self, format, instructions):
+        self.schema = format['json_schema']['schema']
+        self.instructions = instructions
+        self.source = io.StringIO()
+        self.size = 0
+        self.visible = ''
+        self.invalid = False
+
+    def feed(self, chunk):
+        if self.invalid:
+            return ''
+        try:
+            self.size += len(chunk.encode('utf-8'))
+            if self.size > MAX_BYTES:
+                self.invalid = True
+                return ''
+            self.source.write(chunk)
+            value = from_json(self.source.getvalue(), allow_partial='trailing-strings')
+            text = markdown(value) if isinstance(value, dict) else ''
+            text.encode('utf-8')
+        except (UnicodeError, ValueError):
+            # A JSON escape or string can span provider chunks.
+            return ''
+        if not text.startswith(self.visible):
+            return ''
+        delta = text[len(self.visible):]
+        self.visible = text
+        return delta
+
+    def completed(self):
+        if self.invalid:
+            return None
+        try:
+            value = decode_tool_arguments(self.source.getvalue())
+            text = markdown(value)
+            if _issues(value, self.schema, image_hints=False) or text != self.visible:
+                return None
+            text.encode('utf-8')
+        except (ValueError, RecursionError):
+            return None
+        for block in ordered_blocks(value):
+            body = block['markdown'].strip()
+            if not body or (block['purpose'] == 'input' and any(
+                    _PLACEHOLDER.fullmatch(line.strip()) and line.strip() in self.instructions
+                    for line in body.splitlines())):
+                return None
+        shared_input = any(block['purpose'] == 'input' for block in value['shared_blocks'])
+        if not shared_input and any(not any(block['purpose'] == 'input' for block in item['blocks'])
+                                    for item in value['items']):
+            return None
+        for block in ordered_blocks(value):
+            block['text'] = block.pop('markdown')
+        return value

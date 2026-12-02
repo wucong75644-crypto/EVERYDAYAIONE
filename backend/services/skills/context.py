@@ -60,9 +60,9 @@ def model_messages(messages, tools, active, instructions):
     if 'save_task_text' in names:
         from services.task_execution.content_block_contract import guidance
         function = next(t['function'] for t in tools if t['function']['name'] == 'save_task_text')
-        repairing = bool({'repair','continuation'} & function.get('parameters', {}).get('properties', {}).keys())
+        specific_contract = bool({'repair', 'continuation', 'reply_text'} & function.get('parameters', {}).get('properties', {}).keys())
         content += ('\n[当前平台成果交付规则] Skill要求的内容完整保留；通过当前保存合同交付只改变承载方式。'
-                    + (function['description'] if repairing else guidance()))
+                    + (function['description'] if specific_contract else guidance()))
     if not names:
         content += ('当前没有可调用工具。输入已满足方法所需资料时直接处理；'
                     '只有确实缺少、需要从外部获取的信息时才说明工具限制并请求资料。'

@@ -1082,6 +1082,7 @@ async def _run_loop(
         prepared.content_output_available = False
         prepared.reference_text_delivery = False
         prepared.content_preview_available = False
+        prepared.reply_content_available = False
         prepared.plain_image_text_delivery = False
         prepared.saved_image_repeat = False
         prepared.allow_image_call_repair = False
@@ -1171,6 +1172,26 @@ async def _run_loop(
                 tools = revision_offer(runtime, request, tools)
             from services.task_execution.save_parameter_repair import offer as repair_offer
             tools = repair_offer(runtime, request, tools)
+            from services.task_execution.content_delivery import current as current_delivery
+            from services.task_execution.content_blocks import authoring_format
+            current_response = current_delivery(runtime, request)
+            from services.task_execution import reply_content_source
+            from .content_stream import is_reply_source
+            if ((reply_content_source.enabled() or is_reply_source(runtime, request)) and authoring_format() and not server_image_plan and not reuse_source
+                    and selected_context is not None and getattr(runtime.skill_runtime, 'has_active_skills', False)
+                    and content_tools.semantic_intent(request, runtime) in {'write', 'write_then_submit_images'}
+                    and not content_tools.revises_saved_item(request, runtime)
+                    and not (selected_context.target and selected_context.target.kind == 'content')
+                    and not (current_response.get('phase') == 'committed' and current_response.get('delivery_complete'))
+                    and current_response.get('phase') != 'proposed'):
+                for index, tool in enumerate(tools):
+                    parameters = tool['function'].get('parameters', {})
+                    if (tool['function']['name'] == content_objects.SAVE
+                            and 'document' in parameters.get('properties', {})
+                            and 'base' not in parameters['properties']
+                            and 'ContentBlock' in parameters.get('$defs', {})):
+                        tools[index] = reply_content_source.offer(tool)
+                        prepared.reply_content_available = True
             prepared.content_output_available = not server_image_plan
             prepared.reference_text_delivery = False
             prepared.plain_image_text_delivery = False
@@ -1251,7 +1272,9 @@ async def _run_loop(
                 prepared.content_output_references = ''
                 prepared.last_provider_output = None
                 prepared.last_reasoning_content = ''
-                if turn_text and not (prepared.legacy_content_replay and content_objects.is_content_output(turn_text)):
+                if turn_text and proposal.get('reply_source'):
+                    totals.text += turn_text
+                elif turn_text and not (prepared.legacy_content_replay and content_objects.is_content_output(turn_text)):
                     totals.text += turn_text
                     await sink.on_text(turn_text)
             elif restored:
@@ -1297,6 +1320,54 @@ async def _run_loop(
             and (prepared.allow_image_call_repair or (
                 content_tools.image_input_id(request) and content_tools.checkpoint_state(runtime).get(
                     'image_call_repair_input') == content_tools.image_input_id(request))))
+        from .content_stream import is_reply_source, reply_text
+        reply_source = is_reply_source(runtime, request)
+        active_reply = reply_source and not (runtime.checkpoint_base.get('_content_response_v1', {}).get('phase') == 'committed')
+        if active_reply and turn_text and (getattr(prepared, 'reply_content_available', False)
+                or proposal and proposal.get('reply_source')):
+            from services.task_execution.content_delivery import finish_response, stage_response
+            incomplete = totals.last_finish_reason in {None, 'length', 'incomplete'}
+            document = runtime.checkpoint_base['_content_preview_v1'].get('reply_document')
+            if incomplete or not document:
+                strict_draft = runtime.checkpoint_base['_content_preview_v1'].get('reply_protocol') == 'strict_json'
+                if proposal is None:
+                    await stage_response(runtime, request, prepared, blocks, turn, current_model_round,
+                        turn_text, [], totals.last_finish_reason, _build_replay_context, reply_source=True)
+                prepared.messages.append({'role': 'assistant', 'content': turn_text})
+                finish_response(runtime, None, {'ok': False, 'code':
+                    'CONTENT_REPLY_CONTINUATION_REQUIRED' if incomplete and not strict_draft
+                    else 'CONTENT_REPLY_BOUNDARY_INVALID'}, request=request)
+                if strict_draft:
+                    notice = {'type': 'text', 'text': '（正文已保留，校验未通过，尚未保存为可执行方案。）',
+                              'content_incomplete': True, 'content_delivery_final': True}
+                    blocks.append(notice)
+                    await sink.on_block(notice)
+                await runtime.safe_point(SafePoint.AFTER_TOOL if strict_draft else SafePoint.AFTER_MODEL,
+                    replay_payload=_build_replay_context(prepared.messages, blocks, turn, next_model_round=model_round))
+                if incomplete and not strict_draft:
+                    continue
+                return None
+            if not calls:
+                save_arguments = {'reply_text': True}
+                if runtime.checkpoint_base['_content_preview_v1'].get('reply_protocol') == 'strict_json':
+                    needs_images = content_tools.semantic_intent(request, runtime) == 'write_then_submit_images'
+                    if needs_images or content_tools.requires_continued_delivery(request, runtime):
+                        save_arguments['continue_execution'] = True
+                    if needs_images:
+                        save_arguments['new_content'] = True
+                arguments = json.dumps(save_arguments, separators=(',', ':'))
+                from services.task_execution.content_delivery import current as current_delivery
+                previous = current_delivery(runtime, request)
+                if previous.get('error_code') == 'CONTENT_REPLY_SOURCE_MISSING':
+                    # The provider may send valid plan metadata before it sends
+                    # any text. Keep that input for the next ordinary reply.
+                    arguments = previous['calls'][0]['arguments']
+                calls = [{'id': _stable_actor_tool_call_id(runtime.turn_id, current_model_round, 0,
+                         content_objects.SAVE, arguments), 'name': content_objects.SAVE, 'arguments': arguments}]
+        if active_reply and not calls and not turn_text and getattr(prepared, 'reply_content_available', False):
+            if runtime.checkpoint_base['_content_preview_v1'].get('reply_protocol') == 'strict_json':
+                await _append_turn_blocks(blocks, sink, thinking='', text='（本轮未收到可保存的方案正文。）')
+            return None
         if not calls and pending_content and not proposal and not native_image_repair:
             from services.task_execution.text_delivery import check as check_delivery
             from services.task_execution.reference_boundary import for_runtime as reference_boundary
@@ -1333,8 +1404,9 @@ async def _run_loop(
         if direct_enabled(runtime) and not proposal and any(c['name'] == content_objects.SAVE for c in calls):
             from services.task_execution.content_delivery import stage_response
             await stage_response(runtime, request, prepared, blocks, turn, current_model_round,
-                                 turn_text, calls, totals.last_finish_reason, _build_replay_context,
-                                 source='tool')
+                                 reply_text(runtime, request) if active_reply else turn_text, calls,
+                                 totals.last_finish_reason, _build_replay_context, source='tool',
+                                 reply_source=active_reply or getattr(prepared, 'reply_content_available', False))
         if prepared.delivery_call_repair and not prepared.budget.stop_reason:
             state = content_tools.checkpoint_state(runtime)
             targets = prepared.delivery_call_repair
@@ -1474,6 +1546,7 @@ async def _run_loop(
             if not saving_content:
                 turn_text = ""
         if (prepared.content_output_available and totals.last_finish_reason == 'length'
+                and not active_reply
                 and not (saving_content and getattr(prepared, 'content_preview_available', False))):
             await _append_turn_blocks(blocks, sink, thinking=turn_thinking, text='',
                                       thinking_duration_ms=getattr(prepared, 'last_thinking_duration_ms', None))
@@ -1491,7 +1564,8 @@ async def _run_loop(
             sink,
             thinking=turn_thinking,
             thinking_duration_ms=getattr(prepared, 'last_thinking_duration_ms', None),
-            text='' if saving_content and prepared.defer_ecom_narrative else turn_text,
+            text='' if active_reply and turn_text == reply_text(runtime, request)
+                or saving_content and prepared.defer_ecom_narrative else turn_text,
         )
         if not calls:
             if direct_enabled(runtime) and content_objects.retry_pending(prepared.messages):
@@ -1729,6 +1803,31 @@ async def _read_turn_impl(
     prepared.last_reasoning_content = ""
     prepared.content_output_references = ""
     totals.last_finish_reason = None
+    reply_authoring = not task_review and getattr(prepared, 'reply_content_available', False)
+    from .content_stream import append_reply, delivery_id, reply_text
+    pending_reply = reply_text(runtime, request) if reply_authoring else ''
+    from services.task_execution.content_delivery import current as current_delivery
+    response = current_delivery(runtime, request) if reply_authoring else {}
+    reply_continuation = bool(pending_reply and response.get('error_code') == 'CONTENT_REPLY_CONTINUATION_REQUIRED')
+    reply_retry = bool(pending_reply and response.get('phase') == 'rejected' and not reply_continuation)
+    reply_key = delivery_id(runtime) if reply_continuation else None
+    if reply_authoring and not reply_retry:
+        from services.task_execution.reply_content_source import ReplyDocument
+        reply_document = ReplyDocument()
+        previous_markup = runtime.checkpoint_base.get('_content_preview_v1', {}).get('reply_markup', '') if reply_continuation else ''
+        if previous_markup:
+            reply_document.feed(previous_markup)
+        reply_markup = previous_markup
+
+        async def publish_reply(visible):
+            if not visible:
+                return
+            preview = runtime.checkpoint_base['_content_preview_v1']
+            offset = len(preview['visible_text'].encode('utf-8'))
+            preview['visible_text'] += visible
+            append_reply(blocks, visible, reply_key)
+            totals.text += visible
+            await sink.on_text(visible, content_delivery_id=reply_key, content_offset=offset, from_reply=True)
     builtin_sources: dict[str, str] = {}
     previewed_indices: set[int] = set()
     preview_ids: dict[int, str] = {}
@@ -1784,7 +1883,12 @@ async def _read_turn_impl(
                 '如果用户还要求其他交付，直接完成那些工作。'
             )
         messages = [*messages, {'role': 'system', 'content': instruction}]
-    model_messages = skills.model_messages(messages, tools) if skills else messages
+    strict_request = False
+    if reply_authoring and not (reply_continuation or reply_retry or pending_reply or response.get('phase')):
+        from services.task_execution import structured_skill_reply
+        strict_request = (structured_skill_reply.supported(model_gateway)
+                          and not structured_skill_reply.requires_skill_tools(skills))
+    model_messages = skills.model_messages(messages, [] if strict_request else tools) if skills else messages
     visual_input = None
     if runtime is not None and not task_review:
         from services.task_execution.image_visual_input import prepare as prepare_visual_input
@@ -1809,7 +1913,31 @@ async def _read_turn_impl(
                 '有用户等待条件时仍须遵守，不把这条说明当作批准，也不能执行无关历史稿。'})
     else:
         model_messages, tools = ModelReferenceBoundary(None).model_input(model_messages, tools)
-    if draft_pending:
+    strict_reply = None
+    if strict_request:
+        from services.task_execution.request_window import action as resolved_action
+        action = resolved_action(runtime, request)
+        fixed_materials = structured_skill_reply.inherit_material_selection(
+            content_tools.semantic_context(request, runtime), content_objects.current_source_images(request, runtime))
+        response_format = structured_skill_reply.response_format(
+            action.image_count if action else None, inherit_materials=fixed_materials)
+        strict_reply = structured_skill_reply.SkillDraft(response_format, '\n'.join(
+            m['content'] for m in model_messages if m['role'] in {'system', 'developer'} and isinstance(m.get('content'), str)))
+        material_notice = ' 本轮素材用途已确定，由后台绑定；方案中省略 materials。' if fixed_materials else ''
+        model_messages.append({'role': 'system', 'content': structured_skill_reply.GUIDANCE + material_notice})
+    if reply_retry:
+        model_messages.append({'role': 'system', 'content':
+            '上一份普通回复已显示，板块已由平台记录。只修正 save_task_text 的登记参数，不再输出正文。'})
+    if reply_continuation:
+        model_messages.append({'role': 'system', 'content':
+            '上一份正文被截断，只从断点继续输出缺少的部分，后续方案和板块使用已说明的标记。'
+            '不要重写已显示正文，也不要重复已有标记。'})
+    elif reply_authoring and strict_reply is None and not reply_retry:
+        from services.task_execution.reply_content_source import GUIDANCE as reply_guidance
+        model_messages.append({'role': 'system', 'content':
+            '当前是新稿创作，正文直接写在普通助手回复。以下传输规则适用于全部可见板块。'
+            + reply_guidance})
+    if draft_pending and not reply_authoring:
         from services.task_execution.content_revision import model_view as content_model_view
         action_instruction = ('仅按当前修复Schema提交，禁止document整组重交；原稿保留，成功回执前不能宣称已保存。'
             if draft_pending['stage'] == 'save_repair_required' else
@@ -1826,6 +1954,16 @@ async def _read_turn_impl(
         "thinking_mode": thinking_mode,
         **prepared.stream_kwargs,
     }
+    if strict_reply is not None:
+        # Keep the application-side save definition for validation and recovery.
+        # The provider authors only the structured draft in this sampling round.
+        stream_kwargs.update(response_format=response_format, tools=[], enable_builtin_tools=False)
+        stream_kwargs.pop('tool_choice', None)
+        stream_kwargs.pop('max_tokens', None)
+        stream_kwargs.pop('max_completion_tokens', None)
+    if reply_authoring and response.get('error_code') in {
+            'CONTENT_REPLY_SOURCE_MISSING', 'CONTENT_REPLY_CONTINUATION_REQUIRED'}:
+        stream_kwargs['tool_choice'] = 'none'  # This provider round needs assistant text first.
     if task_review:
         from services.model_reasoning import supports_off
         review_mode = ('disabled' if supports_off(getattr(model_gateway, 'model_id', ''),
@@ -1848,6 +1986,7 @@ async def _read_turn_impl(
     )
     from .content_stream import PromptPreview
     prompt_preview = (PromptPreview(runtime) if runtime is not None and not task_review
+                      and not reply_authoring and not reply_text(runtime, request)
                       and getattr(prepared, 'content_preview_available', False) else None)
     from services.adapters.dashscope.chat_adapter import DashScopeStreamProtocolError
     from services.model_gateway_retry import ModelGatewayError
@@ -1917,7 +2056,10 @@ async def _read_turn_impl(
         except (DashScopeStreamProtocolError, ModelGatewayError) as error:
             if not isinstance(getattr(error, 'original', error), DashScopeStreamProtocolError):
                 raise
-            if not prompt_preview or not prompt_preview.text or len(calls) != 1 or any(c.get('name') != content_objects.SAVE for c in calls.values()):
+            visible_reply = reply_authoring and bool(turn_text)
+            if not visible_reply and (
+                    not prompt_preview or not prompt_preview.text or len(calls) != 1
+                    or any(c.get('name') != content_objects.SAVE for c in calls.values())):
                 raise
             totals.last_finish_reason = 'incomplete'
             break
@@ -1956,12 +2098,33 @@ async def _read_turn_impl(
             if not defer_narrative:
                 totals.thinking += chunk.thinking_content
                 await sink.on_thinking(chunk.thinking_content)
-        if chunk.content and not silent_save_repair:
+        if chunk.content and not silent_save_repair and not reply_retry:
             model_timing.on_text()
             if model_timing.chunks == 1:
                 chat_phase('model.first_body', task_id=request.task_id if request else None, model_round=model_round)
-            turn_text += chunk.content
-            if not defer_narrative:
+            if reply_authoring:
+                if reply_key is None:
+                    from services.task_execution.content_delivery import input_revision
+                    previous = runtime.checkpoint_base.get('_content_preview_v1', {})
+                    reply_key = delivery_id(runtime, new=True, rotate=bool(previous.get('visible_text')))
+                    runtime.checkpoint_base['_content_preview_v1'].update(
+                        reply_source=True, visible_text='', reply_input_revision=input_revision(runtime, request))
+                    if strict_reply is not None:
+                        runtime.checkpoint_base['_content_preview_v1']['reply_protocol'] = 'strict_json'
+                if strict_reply is not None:
+                    visible = strict_reply.feed(chunk.content)
+                else:
+                    reply_markup += chunk.content
+                    visible = reply_document.feed(chunk.content)
+                turn_text += visible
+                await publish_reply(visible)
+                if strict_reply is not None and strict_reply.invalid:
+                    totals.last_finish_reason = 'incomplete'
+                    await stream_iterator.aclose()
+                    break
+            else:
+                turn_text += chunk.content
+            if not reply_authoring and not defer_narrative:
                 visible = chunk.content
                 if probing_legacy:
                     prefix = turn_text.lstrip()
@@ -1973,7 +2136,7 @@ async def _read_turn_impl(
                 if visible:
                     totals.text += visible
                     await sink.on_text(visible)
-        if chunk.tool_calls:
+        if chunk.tool_calls and strict_reply is None:
             accumulate_tool_call_delta(calls, chunk.tool_calls)
             if prompt_preview is not None and not turn_text.strip():
                 await prompt_preview.update(calls, blocks, sink)
@@ -2052,7 +2215,23 @@ async def _read_turn_impl(
     if visual_input is not None and totals.last_finish_reason is not None:
         commit_visual_input(runtime, visual_input)
     chat_phase('model.end', task_id=request.task_id if request else None, model_round=model_round)
-    if draft_pending and ordered_calls:
+    if reply_authoring and not reply_retry and reply_key is not None:
+        preview = runtime.checkpoint_base['_content_preview_v1']
+        if strict_reply is not None:
+            preview['reply_document'] = strict_reply.completed() if totals.last_finish_reason == 'stop' else None
+        elif totals.last_finish_reason in {None, 'length', 'incomplete'}:
+            preview['reply_markup'] = reply_markup
+            preview.pop('reply_document', None)
+        else:
+            preview.pop('reply_markup', None)
+            await publish_reply(reply_document.feed('', final=True))
+            preview['reply_document'] = reply_document.completed()
+        if reply_continuation and preview.get('reply_markup') == previous_markup:
+            ordered_calls = []
+            turn_text = ''
+        else:
+            turn_text = preview['visible_text']
+    if draft_pending and ordered_calls and not reply_authoring:
         turn_text = ''  # Publish the actual saved document/receipt after commit.
     prepared.last_thinking_duration_ms = model_timing.thinking_duration_ms
     timing = model_timing.summary(held=False,
@@ -2064,7 +2243,7 @@ async def _read_turn_impl(
         timings.append({'round': model_round, **timing})
     logger.info('Chat model timing | task={} | round={} | metrics={}',
                 request.task_id if request else None, model_round, timing)
-    if image_reply and not content_output:
+    if image_reply and not content_output and not reply_authoring:
         from services.task_execution.request_resolution import context as request_context, image_status_reply
         if request_context(runtime) is not None:
             turn_text = '' if ordered_calls else image_status_reply(runtime, request)
@@ -2078,7 +2257,7 @@ async def _read_turn_impl(
                     and any(tool['function']['name'] == 'generate_image' for tool in tools)):
                 prepared.image_call_repair_needed = True
                 turn_text = ''
-    if missing_delivery and not content_output:
+    if missing_delivery and not content_output and not reply_authoring:
         if ordered_calls:
             # Wait for the actual result instead of streaming speculative status.
             turn_text = ''
@@ -2112,7 +2291,7 @@ async def _read_turn_impl(
         confirmed_item = media.approved[0] if media and media.confirmation_only and len(media.approved) == 1 else None
         turn_text = content_tools.verified_video_status_text(
             turn_text, fresh=video_receipts == {'new'}, confirmed_item=confirmed_item)
-    if (image_reply or silent_delivery or missing_delivery or video_pending or display_pending) and not content_output and turn_text and not draft_pending:
+    if (image_reply or silent_delivery or missing_delivery or video_pending or display_pending) and not content_output and turn_text and not draft_pending and not reply_authoring:
         totals.text += turn_text
         await sink.on_text(turn_text)
     return turn_text, turn_thinking, ordered_calls, previewed_call_ids
@@ -2298,19 +2477,44 @@ async def _execute_tools_impl(
                 if (call['name'] == content_objects.SAVE and current_proposal(runtime, request).get('finish_reason')
                         in {'length', 'incomplete'} and not ({'repair','continuation'} & raw.keys())):
                     raise TaskError('CONTENT_RESPONSE_INCOMPLETE')
+                proposal = current_proposal(runtime, request)
+                from_reply = (call['name'] == content_objects.SAVE and proposal.get('reply_source')
+                              and not ({'repair', 'continuation'} & raw.keys()))
                 projected = raw
+                if from_reply:
+                    from services.task_execution.reply_content_source import materialize, offer as reply_offer
+                    from services.tools.argument_validation import _issues
+                    from services.task_execution.reference_prompt_format import FormatArgumentsError
+                    offered = getattr(prepared, 'model_visible_tools', {}).get(call['name'])
+                    if offered is None or 'reply_text' not in offered['parameters'].get('properties', {}):
+                        native = getattr(prepared, 'content_visible_tools', {}).get(call['name'])
+                        offered = reference_boundary.schema(reply_offer({'function': native}))['function'] if native else None
+                    if offered is None:
+                        raise TaskError('CONTENT_REPLY_SOURCE_UNAVAILABLE')
+                    issues = _issues(raw, offered['parameters'], image_hints=False)
+                    if issues:
+                        raise FormatArgumentsError(issues[:16], code=content_objects.INVALID_OBJECT)
+                    if not proposal['text'].strip():
+                        raise FormatArgumentsError([{'path': '$', 'reason': '本轮已经收到登记参数，先输出完整普通正文。'}],
+                                                   code='CONTENT_REPLY_SOURCE_MISSING')
+                    try:
+                        projected = materialize(raw, runtime.checkpoint_base.get('_content_preview_v1', {}).get('reply_document'))
+                    except TaskError as error:
+                        reason = '分块或方案元数据与已显示原稿不符，请核对方案数量和顺序。'
+                        raise FormatArgumentsError([{'path': '$.document', 'reason': reason}], code=str(error)) from error
+                    repair_wire_arguments[call['id']] = call['arguments']
                 if call['name'] == content_objects.SAVE and not isinstance(call, NativeToolCall):
-                    projected = save_parameter_repair.expand(runtime, request, raw)
+                    projected = save_parameter_repair.expand(runtime, request, projected)
                     if 'repair' in raw or 'continuation' in raw:
                         repair_wire_arguments[call['id']] = call['arguments']
                 decoded = (reference_boundary.native_call(call) if isinstance(call, NativeToolCall)
                            else reference_boundary.arguments(projected, tool=call['name']))
-                if call['id'] in repair_wire_arguments:
+                if call['id'] in repair_wire_arguments and not from_reply:
                     save_parameter_repair.note_expansion(runtime, request, call['id'], decoded)
                 # Authenticated handoffs already contain canonical native args.
                 # All original read, scope, target and version gates still run below.
                 if (call['name'] == content_objects.SAVE and not recovery_only
-                        and not content_output_registration
+                        and not content_output_registration and not from_reply
                         and not getattr(prepared, 'legacy_content_replay', False)
                         and not isinstance(call, NativeToolCall)):
                     offered = getattr(prepared, 'model_visible_tools', {}).get(call['name'])
@@ -2350,7 +2554,9 @@ async def _execute_tools_impl(
                 offered = (getattr(prepared, 'model_visible_tools', {}).get(content_objects.SAVE)
                            or getattr(prepared, 'content_visible_tools', {}).get(content_objects.SAVE) or {})
                 save_parameter_repair.arm(runtime, request, blocks, offered.get('parameters'))
-                finish_response(runtime, None, {'ok': False, 'code': content_objects.INVALID_OBJECT}, request=request)
+                code = ('CONTENT_REPLY_SOURCE_MISSING' if str(reference_error) == 'CONTENT_REPLY_SOURCE_MISSING'
+                        else content_objects.INVALID_OBJECT)
+                finish_response(runtime, None, {'ok': False, 'code': code}, request=request)
             if not assistant_already_present:
                 prepared.messages.append(_assistant_tool_message(turn_text, calls, original_arguments=repair_wire_arguments))
             for call in rejected_calls:
@@ -2939,9 +3145,12 @@ async def _execute_tools_impl(
 
                         )
                         record = content_objects.ContentRecord.model_validate_json(artifact.inline_text)
-                        display_text = content_objects.render(document, record.display_gaps)
+                        from .content_stream import reply_text
+                        proposal = current_proposal(runtime, request)
+                        original_reply = reply_text(runtime, request) if proposal.get('reply_source') else ''
+                        display_text = original_reply or content_objects.render(document, record.display_gaps)
                         preview = runtime.checkpoint_base.get('_content_preview_v1', {})
-                        if (save_value.document is not None and preview.get('visible_text')
+                        if (not original_reply and save_value.document is not None and preview.get('visible_text')
                                 and preview.get('text_format') == 'markdown_complete_v1'
                                 and not indexed_gaps):
                             from .content_stream import partial_text
@@ -2957,7 +3166,7 @@ async def _execute_tools_impl(
                         approval = bind_approval(runtime, request, related_state, save_value, artifact, candidate)
                         if approval is not None:
                             result['approved_execution'] = approval
-                        if not value.continue_execution or value.show_content:
+                        if original_reply or not value.continue_execution or value.show_content:
                             saved_block = {'type': 'text', 'text': display_text,
                                            'content_artifact_id': artifact.id, 'content_delivery_final': value.delivery_complete and not value.continue_execution}
                     except (ValueError,TypeError,KeyError,PermissionError) as error:
@@ -3035,11 +3244,13 @@ async def _execute_tools_impl(
                 if not content_output_registration:
                     prepared.messages.append({'role':'tool','tool_call_id':call['id'],'content':json.dumps(result,ensure_ascii=False)})
                 blocks[:] = [b for b in blocks if b.get('tool_call_id') != call['id']]
-            if (saved_block is not None and getattr(prepared, 'content_preview_available', False)
-                    and len(calls) == 1):
-                from .content_stream import delivery_id
+            from .content_stream import delivery_id, is_reply_source
+            preview = runtime.checkpoint_base.get('_content_preview_v1', {})
+            current_preview = not preview.get('reply_source') or is_reply_source(runtime, request)
+            if (saved_block is not None and current_preview and len(calls) == 1
+                    and getattr(prepared, 'content_preview_available', False)):
                 saved_block.update(content_delivery_id=delivery_id(runtime), content_incomplete=False)
-                if runtime.checkpoint_base.get('_content_preview_v1', {}).get('visible_text'):
+                if preview.get('visible_text'):
                     saved_block['content_append_only'] = True
                 preview_position = next((i for i,b in enumerate(blocks)
                     if b.get('content_delivery_id') == saved_block['content_delivery_id']), None)
@@ -3049,7 +3260,7 @@ async def _execute_tools_impl(
                 text_index = next((i for i in range(len(blocks) - 1, -1, -1)
                                    if blocks[i].get('type') == 'text'), None)
                 replaced = blocks[text_index].get('text') if text_index is not None else None
-                if replaced and replaced == prefix and not blocks[text_index].get('content_artifact_id'):
+                if replaced and replaced == prefix and not current_proposal(runtime, request).get('reply_source') and not blocks[text_index].get('content_artifact_id'):
                     # Explicit prefix identity is independent of intervening
                     # thinking/status blocks and survives a corrective round.
                     saved_block['content_replaces_text'] = replaced
@@ -3089,7 +3300,7 @@ async def _execute_tools_impl(
             completion_decision(runtime, request, status=receipt(runtime, request)['state'],
                 reason='content_saved' if result.get('ok') else 'content_save_rejected')
             if saved_block is not None:
-                if not indexed_gaps:
+                if not indexed_gaps and not current_proposal(runtime, request).get('reply_source'):
                     if preview_position is not None and turn_text and totals.text.endswith(turn_text):
                         totals.text = totals.text[:-len(turn_text)] + saved_block['text'] + turn_text
                     else:
@@ -3293,6 +3504,7 @@ async def _execute_tools_impl(
                 code = str(error)
                 code = code if code.startswith(('CHAT_INPUT_', 'CHAT_SOURCE_', 'CONTENT_', 'ECOM_PLAN_')) else 'CHAT_INPUT_MAPPING_INVALID'
                 guidance = {
+                    'CONTENT_BLOCK_DISPLAY_ONLY': '所选板块只供展示。请使用成果详情中 purpose=input 的板块。',
                     'CONTENT_IMAGE_INPUT_REQUIRED': '当前请求要求参考图，但所选稿件没有可执行图片。先读取该方案的材料与source_images，按真实候选选择，或修订materials后执行；不要重写正文、猜图片或改成文生图。',
                     'CONTENT_MATERIAL_ROLE_TOO_LONG': '同图执行用途合并超过200字，请读取并精简该方案materials的role参数，保留图片身份、usage和完整正文。',
                     'CONTENT_IMAGE_REGENERATION_UNCONFIRMED': '未提交新的图片任务。请明确要重新生成哪个方案，或要查看哪张已有图片。',

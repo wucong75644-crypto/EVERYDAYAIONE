@@ -490,8 +490,14 @@ async def run_content_loop(r, p, h, q, stream, blocks=None, *, sink=None):
     totals = StreamTotals()
     p.stream_kwargs = {}
     p.adapter.stream_chat = stream
-    await _run_loop(handler=h, request=q, prepared=p, cancellation_event=r.cancellation_event,
-                    sink=sink, totals=totals, blocks=blocks, runtime=r)
+    from contextlib import nullcontext
+    from unittest.mock import patch
+
+    legacy_fixture = getattr(p, 'legacy_tool_argument_fixture', False)
+    contract = patch('services.task_execution.reply_content_source.enabled', return_value=False) if legacy_fixture else nullcontext()
+    with contract:
+        await _run_loop(handler=h, request=q, prepared=p, cancellation_event=r.cancellation_event,
+                        sink=sink, totals=totals, blocks=blocks, runtime=r)
     return sink, blocks, totals
 
 

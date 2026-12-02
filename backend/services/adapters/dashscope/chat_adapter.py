@@ -26,6 +26,8 @@ from ..base import (
 )
 
 
+STRICT_JSON_MODELS = frozenset({"qwen3.8-max", "qwen3.8-flash"})
+
 # ============================================================
 # 模型定价配置（积分/百万 token）
 # ============================================================
@@ -204,12 +206,15 @@ class DashScopeChatAdapter(BaseChatAdapter):
             body["temperature"] = kwargs["temperature"]
         if self._model_id in {"qwen3.8-max", "qwen3.8-flash"} and kwargs.get("max_tokens") is not None:
             body["max_tokens"] = kwargs["max_tokens"]
-        if self._model_id in {"qwen3.8-max", "qwen3.8-flash"}:
-            response_format=kwargs.get("response_format")
+        if self._model_id in STRICT_JSON_MODELS:
+            response_format = kwargs.get("response_format")
             if response_format is not None:
-                if response_format!={"type":"json_object"}:
+                schema = response_format.get("json_schema") if isinstance(response_format, dict) else None
+                strict = (isinstance(schema, dict) and response_format.get("type") == "json_schema"
+                          and schema.get("strict") is True and isinstance(schema.get("schema"), dict))
+                if response_format != {"type": "json_object"} and not strict:
                     raise ValueError("QWEN_RESPONSE_FORMAT_UNSUPPORTED")
-                body["response_format"]=response_format
+                body["response_format"] = response_format
         if self._model_id == "kimi-k3":
             if reasoning_effort is not None:
                 if reasoning_effort not in {"low", "high", "max"}:

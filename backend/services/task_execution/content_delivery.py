@@ -96,7 +96,7 @@ def pending_response(runtime, request):
     if value.get('input_revision') != input_revision(runtime, request):
         runtime.checkpoint_base[KEY] = {**value, 'phase': 'superseded'}
         return None
-    if value.get('finish_reason') == 'length' and not value.get('parameter_repair'):
+    if value.get('finish_reason') == 'length' and not (value.get('parameter_repair') or value.get('reply_source')):
         runtime.checkpoint_base[KEY] = {**value, 'phase': 'rejected', 'error_code': 'CONTENT_OUTPUT_INCOMPLETE'}
         return None
     calls = value.get('calls') or []
@@ -105,8 +105,9 @@ def pending_response(runtime, request):
         from .contracts import TaskError
         if value.get('calls_sha256') != digest(calls):
             raise TaskError('CONTENT_PROPOSAL_CHANGED')
-    if (value.get('projection_source') == 'visible_text' and not calls
-            and isinstance(value.get('text'), str) and value.get('finish_reason') != 'length'):
+    if ((value.get('projection_source') == 'visible_text' or value.get('reply_source')) and not calls
+            and isinstance(value.get('text'), str)
+            and (value.get('reply_source') or value.get('finish_reason') != 'length')):
         return copy.deepcopy(value)
     if (isinstance(calls, list) and len(calls) == 1 and isinstance(calls[0], dict)
             and calls[0].get('name') == co.SAVE and isinstance(calls[0].get('arguments'), str)
@@ -115,7 +116,7 @@ def pending_response(runtime, request):
     return None
 
 
-async def stage_response(runtime, request, prepared, blocks, turn, model_round, text, calls, finish, build_checkpoint, *, source='tool', control_pending=False, handoff=None):
+async def stage_response(runtime, request, prepared, blocks, turn, model_round, text, calls, finish, build_checkpoint, *, source='tool', control_pending=False, handoff=None, reply_source=False):
     previous = current(runtime, request)
     value = {'version': 2, 'contract_version': CONTRACT_VERSION, 'phase': 'proposed',
              'owner_task_id': str(runtime.task_id), 'input_revision': input_revision(runtime, request),
@@ -125,6 +126,8 @@ async def stage_response(runtime, request, prepared, blocks, turn, model_round, 
     from .reducer import digest
     value.update(proposal_id=delivery_id(runtime), logical_delivery_id=delivery_id(runtime),
         calls_sha256=digest(value['calls']))
+    if reply_source:
+        value['reply_source'] = True
     if previous.get('parameter_repair'):
         value['parameter_repair'] = copy.deepcopy(previous['parameter_repair'])
     text_format = runtime.checkpoint_base['_content_preview_v1'].get('text_format')

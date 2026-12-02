@@ -197,10 +197,13 @@ def arm(runtime, request, blocks, parameters):
     if preview is None or not preview.get('text'):
         return
     continuation = False
+    from_reply = value.get('reply_source') is True
     from services.tools.argument_validation import decode_tool_arguments
     try:
         args = decode_tool_arguments(raw)
     except json.JSONDecodeError:
+        if from_reply:
+            return  # Metadata retries reuse the parsed reply document.
         from pydantic_core import from_json
         try:
             args = from_json(raw, allow_partial='trailing-strings')
@@ -209,6 +212,12 @@ def arm(runtime, request, blocks, parameters):
             return
     except ValueError:
         args = {}  # Duplicate/invalid fields cannot be repaired by appending.
+    if from_reply:
+        from .reply_content_source import materialize
+        try:
+            args = materialize(args, runtime.checkpoint_base.get('_content_preview_v1', {}).get('reply_document'))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return  # No proven block boundaries to freeze.
     if not isinstance(args, dict) or any(k in args for k in ('base', 'message_source')):
         return
     if not args and not continuation:
@@ -224,7 +233,8 @@ def arm(runtime, request, blocks, parameters):
         document = document.model_copy(update={'version': 3 if structured else document.version,
                                                'text_format': value.get('text_format')})
         from services.handlers.chat.content_stream import partial_text
-        display = (partial_text(raw, value['text_format']) if value.get('text_format') == 'markdown_complete_v1'
+        display = (value['text'] if from_reply else
+                   partial_text(raw, value['text_format']) if value.get('text_format') == 'markdown_complete_v1'
                    else co.render(document))
         if display == preview['text']:
             props = _item_properties(parameters) if 'document' in body else {}
@@ -414,8 +424,9 @@ def verify_display(runtime, request, text):
         else text != repair['display_text'] or digest(text) != repair['display_sha256'])
     if repair is None:
         preview = runtime.checkpoint_base.get('_content_preview_v1', {}) if runtime else {}
-        from services.handlers.chat.content_stream import delivery_id
-        if preview.get('visible_text') and preview.get('id') == delivery_id(runtime):
+        from services.handlers.chat.content_stream import delivery_id, is_reply_source
+        current_preview = not preview.get('reply_source') or is_reply_source(runtime, request)
+        if current_preview and preview.get('visible_text') and preview.get('id') == delivery_id(runtime):
             changed = not text.startswith(preview['visible_text'])
     if changed:
         raise TaskError('CONTENT_REPAIR_BODY_CHANGED')
