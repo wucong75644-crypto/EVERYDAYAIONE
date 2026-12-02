@@ -485,7 +485,11 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
                         for item in sample['document']['items']:
                             item['materials'] = [{'reference': json.loads(refs)[0],
                                 'role': '产品参考图', 'usage': 'input'}]
+                        if len(json.loads(refs)) > 1:
+                            sample['document']['items'][0]['materials'].append({
+                                'reference': json.loads(refs)[1], 'role': '其他图的风格参考', 'usage': 'input'})
                         parameters.setdefault('examples', []).append(sample)
+                        function['description'] += ' 结构案例不替用户选图；各方案显式materials为完整集合，按真实用途填写，风格图需用于生图时也是input。'
             if saved_text_available:
                 from services.task_execution.content_objects import IMAGE_REVISION_GUIDANCE
                 function['description'] += IMAGE_REVISION_GUIDANCE

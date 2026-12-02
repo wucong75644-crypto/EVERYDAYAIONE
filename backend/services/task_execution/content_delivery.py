@@ -96,7 +96,7 @@ def pending_response(runtime, request):
     if value.get('input_revision') != input_revision(runtime, request):
         runtime.checkpoint_base[KEY] = {**value, 'phase': 'superseded'}
         return None
-    if value.get('finish_reason') == 'length':
+    if value.get('finish_reason') == 'length' and not value.get('parameter_repair'):
         runtime.checkpoint_base[KEY] = {**value, 'phase': 'rejected', 'error_code': 'CONTENT_OUTPUT_INCOMPLETE'}
         return None
     calls = value.get('calls') or []
@@ -147,6 +147,18 @@ async def stage_response(runtime, request, prepared, blocks, turn, model_round, 
         from core.exceptions import AppException
         raise AppException('CONTENT_RESPONSE_TOO_LARGE', '本轮方案超出可恢复记录上限，尚未保存，请分批提交。', 422)
     runtime.checkpoint_base[KEY] = checked_size(value)
+    if source == 'tool' and len(calls) == 1 and calls[0].get('name') == co.SAVE:
+        from services.tools.argument_validation import decode_tool_arguments
+        incomplete = finish in {'length', 'incomplete'}
+        try:
+            decode_tool_arguments(calls[0]['arguments'])
+        except ValueError:
+            incomplete = True
+        if incomplete:
+            from .save_parameter_repair import arm
+            offered = (getattr(prepared, 'model_visible_tools', {}).get(co.SAVE)
+                       or getattr(prepared, 'content_visible_tools', {}).get(co.SAVE) or {})
+            arm(runtime, request, blocks, offered.get('parameters'))
     started = time.monotonic()
     await runtime.safe_point(SafePoint.BEFORE_TOOL, replay_payload=build_checkpoint(
         prepared.messages, blocks, turn, next_model_round=model_round))

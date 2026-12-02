@@ -163,8 +163,9 @@ async def test_explicit_image_override_changes_only_execution_references():
     assert all(arguments[key] == before[key] for key in ('prompt', 'aspect_ratio', 'resolution', 'output_format'))
     assert binding['reference']['image_override'] == [replacement]
     assert co.compile_input(state, 'generate_image', {}, reference)[0] == before
-    with pytest.raises(TaskError, match='CONTENT_IMAGE_SELECTION_CONFLICT'):
-        co.compile_input(state, 'generate_image', {}, {**reference, 'image_override': [replacement, replacement]})
+    repeated, _ = co.compile_input(state, 'generate_image', {}, {**reference, 'image_override': [replacement, replacement]})
+    assert repeated['references'] == arguments['references']
+    assert co.compile_input(state, 'generate_image', {}, reference)[0] == before
 
 
 @pytest.mark.asyncio
@@ -181,7 +182,7 @@ async def test_registration_renders_same_source_and_roundtrips_checkpoint():
     # The model receives an index, not every full plan for each execution.
     assert '完整正文' not in str(facts['content_objects'])
     assert row['artifact_id'] not in {artifact['id'] for artifact in facts['artifacts']}
-    assert all(item['has_bound_inputs'] and 'materials' not in item for item in facts['content_objects'][0]['items'])
+    assert all(item['has_bound_inputs'] and item['materials'][0]['usage']=='input' for item in facts['content_objects'][0]['items'])
 
 @pytest.mark.asyncio
 async def test_patch_only_second_preserves_other_items_and_all_shared_fields():

@@ -20,7 +20,7 @@ def _adapt_legacy_canvas(prompt, legacy, aspect_ratio):
     return prompt
 
 
-def prepare_input(resolver,args,*,scoped,workflow,settings,composition=None,entry_checked=False,reference_cache=None):
+def prepare_input(resolver,args,*,scoped,workflow,settings,composition=None,entry_checked=False,reference_cache=None,deduplicate_materials=None):
     owner=resolver.owner
     if not entry_checked:validate_entry(owner,args,scoped=scoped,workflow=workflow,settings=settings,composition=composition)
     plan_source=args.get("plan_source")
@@ -100,6 +100,14 @@ def prepare_input(resolver,args,*,scoped,workflow,settings,composition=None,entr
             reference_cache[cache_key] = resolver.resolve(references)
         refs = deepcopy(reference_cache[cache_key])
         resolver.verify(refs, digest=False)
+    if not plan_proof:
+        from services.task_execution.material_binding import resolved_inputs, normalization_enabled
+        if deduplicate_materials is None:
+            from services.tools.dispatcher import _dispatch_call_id
+            state = getattr(getattr(owner, '_actor_runtime', None), 'task_execution_state', None)
+            deduplicate_materials = normalization_enabled(state, _dispatch_call_id.get())
+        if deduplicate_materials:
+            refs, normalized = resolved_inputs(refs, normalized)
     if plan_proof:
         frozen_sources={entry["source_id"]:entry for entry in plan["input_snapshot"]["resolved_references"]}
         from services.agent.image.ecommerce_planner.contracts import source_id

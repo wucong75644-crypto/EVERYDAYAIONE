@@ -64,7 +64,8 @@ async def test_appended_position_labels_use_resolved_identity_and_keep_model_ord
         reference={'resource_ref':ref},role='参考',usage='input')for ref in reversed(refs)))
     class Resolver:
         def resolve(self,selectors):
-            return [{'workspace_path':row['resource_ref']+'.png','content_sha256':str(refs.index(row['resource_ref']))*64}for row in selectors]
+            return [{**row,'workspace_path':row['resource_ref']+'.png','file_version':[1,2,3,4],
+                     'content_sha256':str(refs.index(row['resource_ref']))*64}for row in selectors]
     monkeypatch.setattr('services.task_execution.image_resources.native_resolver',lambda *a:Resolver())
     result=await label_current_inputs(item,None,q,None,runtime=r)
     assert result.body=='输入图片1对应追加图2（用户图2）。\n输入图片2对应追加图1（用户图1）。\n\n'+original

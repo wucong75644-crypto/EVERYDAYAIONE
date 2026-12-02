@@ -1,5 +1,7 @@
 """Metadata-only repair survives the original fenced SQL checkpoint path."""
 import copy
+import json
+from services.adapters.types import StreamChunk,ToolCallDelta
 
 import pytest
 from services.conversation_commands import SafePoint
@@ -16,10 +18,16 @@ from tests.test_save_parameter_repair import chunks,patches
 
 
 @pytest.mark.parametrize('failure',['after_rejection','before_save_commit','lost_save_reply'])
-async def test_original_sql_recovery_never_resamples_or_replaces_the_authored_body(content_db,failure):
+@pytest.mark.parametrize('continuation',[False,True])
+async def test_original_sql_recovery_never_resamples_or_replaces_the_authored_body(content_db,failure,continuation):
     f,_,r,p,h,q,blocks=await seeded(content_db,request_context=True)
     base_count=len(co.catalog(r.task_execution_state));callback=r._replay_checkpoint_callback
     switches={'crashed':False};rounds=0
+    full=json.dumps({'document':delivery_document(TEXTS[:2])},ensure_ascii=False)
+    cut=full.index('不改变扣带')+3
+    def continued(runtime):
+        from tests.test_save_continuation import continuation_for
+        return continuation_for(runtime)
     async def fault(point,payload):
         has_repair=bool(payload.get('_content_response_v1',{}).get(repair.FIELD))
         committed=(payload.get('_content_response_v1',{}).get('phase')=='committed'
@@ -34,7 +42,13 @@ async def test_original_sql_recovery_never_resamples_or_replaces_the_authored_bo
     async def model(**kwargs):
         nonlocal rounds
         rounds+=1
-        if rounds==1:
+        if continuation:
+            if rounds==1:
+                yield StreamChunk(tool_calls=[ToolCallDelta(index=0,id='source',name=co.SAVE,arguments_delta=full[:cut])])
+                yield StreamChunk(finish_reason='tool_calls')
+                return
+            args=continued(r)
+        elif rounds==1:
             args={'document':delivery_document(TEXTS[:2])};args['document']['items'][0]['options']={'aspect_ratio':'invalid'}
         else:args=patches(r)
         for chunk in chunks(args):yield chunk
@@ -45,7 +59,11 @@ async def test_original_sql_recovery_never_resamples_or_replaces_the_authored_bo
     assert len(co.catalog(state))==base_count+(failure=='lost_save_reply')
     if failure!='lost_save_reply':
         assert repair.FIELD in cp['_content_response_v1']
-        assert TEXTS[0] in cp['_content_response_v1'][repair.FIELD]['display_text']
+        visible = cp['_content_response_v1'][repair.FIELD]['display_text']
+        if continuation and failure=='after_rejection':
+            assert visible and TEXTS[0].startswith(visible)
+        else:
+            assert TEXTS[0] in visible
     r2,p2,h2,_=case(callback)
     r2.task_bootstrap=r.task_bootstrap;r2.task_id=r.task_id;r2.conversation_id=r.conversation_id;r2.turn_id=r.turn_id
     r2.task_execution_state=state;r2.committed_task_execution_revision=state.revision
@@ -55,7 +73,7 @@ async def test_original_sql_recovery_never_resamples_or_replaces_the_authored_bo
     async def recover(**kwargs):
         samples.append(True)
         assert failure=='after_rejection','A durable proposed or committed save cannot sample the model'
-        for chunk in chunks(patches(r2)):yield chunk
+        for chunk in chunks(continued(r2) if continuation else patches(r2)):yield chunk
     _,restored,_=await run_content_loop(r2,p2,h2,q,recover,blocks=copy.deepcopy(cp['content_blocks']))
     assert len(samples)==(1 if failure=='after_rejection' else 0)
     persisted=loaded(f)
@@ -65,7 +83,8 @@ async def test_original_sql_recovery_never_resamples_or_replaces_the_authored_bo
     row=next(row for row in rows if len(row['items'])==2)
     _,doc,_=co.load(r2.task_execution_state,ref(row))
     assert [it.blocks[0].text for it in doc.items]==TEXTS[:2]
-    assert doc.items[0].options['aspect_ratio']=='3:4'
-    assert doc.items[0].options['resolution']=='2K'
+    if not continuation:
+        assert doc.items[0].options['aspect_ratio']=='3:4'
+        assert doc.items[0].options['resolution']=='2K'
     saved=[b for b in restored if b.get('content_artifact_id')==row['artifact_id']]
     assert len(saved)==1 and saved[0]['text']==co.render(doc)

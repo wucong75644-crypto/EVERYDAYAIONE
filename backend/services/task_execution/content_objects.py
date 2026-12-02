@@ -80,9 +80,9 @@ class ImageContentReference(ContentReference):
     source_image_indices: tuple[Annotated[int, Field(strict=True, ge=1)], ...] | None = Field(
         default=None, min_length=1, max_length=16,
         description='使用所选成果里尚未绑定的原图时，填写 source_images 序号。')
-    image_override: tuple[ImageMessageReference, ...] | None = Field(
+    image_override: tuple['MaterialReference', ...] | None = Field(
         default=None, min_length=1, max_length=16,
-        description='复用完整原稿且用户明确指定不同参考图时填写。修改已生成图的内容时，以所选成图为新编辑指令的素材。复制所选图片的 message_id 和 content_index。')
+        description='复用完整原稿且用户明确指定不同参考图时填写。修改已生成图的内容时，以所选成图为新编辑指令的素材。复制当前图片目录的引用对象；支持image_ref短引用及已核验resource_ref/file_id/asset_id，后台核验权限和版本。')
     without_reference: Literal[True] | None = Field(
         default=None, description='仅当本轮明确不使用方案的候选图片，或图片只作分析时设为 true。')
 
@@ -139,6 +139,8 @@ class MaterialReference(Fact):
             raise ValueError('CONTENT_MATERIAL_IDENTITY_REQUIRED')
         return self
 
+ImageContentReference.model_rebuild()
+
 MATERIAL_REFERENCE_GUIDANCE = (
     '原样复制系统提供的实际引用。只选 resource_ref、file_id、asset_id 其中一个，'
     '或成对填写 message_id 和 content_index。'
@@ -147,7 +149,10 @@ MATERIAL_ROLE_GUIDANCE = '用简短自然语言描述素材在任务中的角色
 MATERIAL_USAGE_GUIDANCE = ('只填 input（实际传给执行工具）或 analysis（仅供分析，不传给执行工具）。'
     '图片任务中目标底图和需要借用其视觉特征的参考图都用input，包括风格、颜色、纹理参考；'
     '不能因为某张图不是修改目标就标成analysis。只有不需让执行模型看到、仅用于理解资料的素材才用analysis。')
+from .material_binding import GUIDANCE as MATERIAL_BINDING_GUIDANCE
+
 MATERIAL_GUIDANCE = (
+    MATERIAL_BINDING_GUIDANCE +
     f'每项素材须填写 reference、role、usage。填写 reference 时，{MATERIAL_REFERENCE_GUIDANCE}'
     f'填写 role 时，{MATERIAL_ROLE_GUIDANCE}usage {MATERIAL_USAGE_GUIDANCE}'
 )
@@ -547,7 +552,7 @@ def selection_parameters(model=ContentReference):
         definitions = parameters.pop('$defs')
         array = next(option for option in parameters['properties']['image_override']['anyOf']
                      if option['type'] == 'array')
-        array['items'] = definitions[ImageMessageReference.__name__]
+        array['items'] = definitions[MaterialReference.__name__]
     return parameters
 
 
@@ -729,6 +734,10 @@ def catalog(state, *, for_model=False, include_image_markers=False):
                 entry['awaiting_confirmation'] = True
             if for_model:
                 entry['has_bound_inputs'] = any(material.usage == 'input' for material in item.materials)
+                entry['materials'] = [m.model_dump(mode='json', exclude_none=True) for m in item.materials[:4]]
+                if len(item.materials) > 4:
+                    entry['materials_count'] = len(item.materials)
+                    entry['materials_read_required'] = True
                 if base and index <= len(base.items) and (item != base.items[index - 1]
                         or record.document.shared_blocks != base.shared_blocks):
                     entry['changed_in_revision'] = record.revision
@@ -1233,7 +1242,7 @@ def _legacy_image_options(options, original_goal, has_reference):
     return result
 
 
-def compile_input(state, name, arguments, reference, *, allow_old=False):
+def compile_input(state, name, arguments, reference, *, allow_old=False, request_context=None):
     """Copy the one saved execution text; adapters only translate parameter names."""
     from services.tools.catalog import build_tool_catalog
     from services.tools.argument_validation import _issues
@@ -1257,13 +1266,13 @@ def compile_input(state, name, arguments, reference, *, allow_old=False):
         from .content_blocks import selected_blocks
         block_ids = tuple(b.id for b in selected_blocks(record.document, item, block_ids))
         selection = selection.model_copy(update={'block_ids': block_ids})
-    inputs = [{**m.reference.model_dump(mode='json',exclude_none=True),'role':m.role} for m in item.materials if m.usage=='input']
+    from .material_binding import execution_inputs
+    inputs = execution_inputs(item.materials)
     result = dict(item.options)
     if name == 'generate_image':
         if selection.image_override:
-            if len({(image.message_id, image.content_index) for image in selection.image_override}) != len(selection.image_override):
-                raise TaskError('CONTENT_IMAGE_SELECTION_CONFLICT')
-            inputs = [{**image.model_dump(mode='json'), 'role': '原图参考'} for image in selection.image_override]
+            inputs = execution_inputs(tuple(Material(reference=image, role='原图参考', usage='input')
+                                            for image in selection.image_override))
             if result.get('size_requirement', {}).get('mode') == 'inherit_reference':
                 # The old index belongs to the original material array. A new
                 # image selection keeps its own canvas/receipt authoritative.
@@ -1276,8 +1285,12 @@ def compile_input(state, name, arguments, reference, *, allow_old=False):
                 result = {**previous['specs'], **result}
             result.pop('mode', None)
         elif selection.without_reference:
-            if inputs:
+            if request_context is not None and request_context.reference_usage == 'input':
+                raise TaskError('CONTENT_IMAGE_INPUT_REQUIRED')
+            if inputs and not (allow_old or request_context is not None
+                    and request_context.reference_usage == 'analysis'):
                 raise TaskError('CONTENT_ARGUMENT_CONFLICT')
+            inputs = []
         elif indices := selection.source_image_indices:
             selected = _selected_image_inputs(record, indices, inputs)
             if inputs:
@@ -1289,6 +1302,8 @@ def compile_input(state, name, arguments, reference, *, allow_old=False):
                 raise TaskError('CONTENT_SOURCE_IMAGE_SELECTION_REQUIRED')
         if {'width', 'height'}.intersection(item.options):
             result = _legacy_image_options(result, state.original_goal, bool(inputs))
+        if not inputs and request_context is not None and request_context.reference_usage == 'input':
+            raise TaskError('CONTENT_IMAGE_INPUT_REQUIRED')
         mode='image_to_image' if inputs else 'text_to_image'
         if result.get('mode',mode)!=mode: raise TaskError('CONTENT_ARGUMENT_CONFLICT')
         if item.blocks:

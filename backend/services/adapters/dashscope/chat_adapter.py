@@ -152,11 +152,13 @@ class DashScopeChatAdapter(BaseChatAdapter):
                 if response.status_code != 200:
                     raise DashScopeAPIError.from_http(await response.aread(), response.status_code,
                         getattr(response, "headers", {}).get("x-request-id"))
+                terminal = False
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):
                         continue
                     data = line[5:].strip()
                     if data == "[DONE]":
+                        terminal = True
                         break
                     event = json.loads(data)
                     # Bailian can send an admission error as a data frame with HTTP 200.
@@ -283,18 +285,20 @@ class DashScopeChatAdapter(BaseChatAdapter):
                         getattr(response, "headers", {}).get("x-request-id"),
                     )
 
+                terminal = False
                 async for line in response.aiter_lines():
                     if not line or not line.startswith("data: "):
                         continue
 
                     data = line[6:]  # 去掉 "data: "
                     if data == "[DONE]":
+                        terminal = True
                         break
 
                     try:
                         chunk = json.loads(data)
-                    except json.JSONDecodeError:
-                        continue
+                    except json.JSONDecodeError as error:
+                        raise DashScopeStreamProtocolError("Invalid JSON in SSE frame") from error
 
                     # 检查错误
                     if chunk.get("error"):
@@ -315,6 +319,7 @@ class DashScopeChatAdapter(BaseChatAdapter):
                         content = delta.get("content")
                         thinking_content = delta.get("reasoning_content")
                         finish_reason = choices[0].get("finish_reason")
+                        terminal = terminal or bool(finish_reason)
 
                         # 提取 tool_calls 增量
                         raw_tcs = delta.get("tool_calls")
@@ -367,6 +372,8 @@ class DashScopeChatAdapter(BaseChatAdapter):
                         tool_calls=tc_deltas,
                     )
 
+                if not terminal:
+                    raise DashScopeStreamProtocolError("Stream ended without a terminal event")
         except DashScopeAPIError:
             raise
         except httpx.TimeoutException as e:
@@ -545,3 +552,7 @@ class DashScopeAPIError(Exception):
                 and self.provider_message.strip() in self._DOWNLOAD_MESSAGES
             or self.error_code == "invalid_parameter_error"
                 and self.provider_message.strip() == "<400> InternalError.Algo.InvalidParameter: Download multimodal file timed out")
+
+
+class DashScopeStreamProtocolError(DashScopeAPIError):
+    """A partial response is not a completed model/tool proposal."""

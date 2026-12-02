@@ -196,9 +196,12 @@ async def test_cross_turn_style_is_available_to_router_and_saved_with_new_subjec
     subject = co.Material(reference=current[0].reference, role='手账主体', usage='input')
     style = co.Material(reference=old.reference, role='波点参考', usage='input')
     context = ImageRequestContext(materials=[subject, style])
-    doc = co.ContentDocument(title='修订三套', items=tuple(co.ContentItem(title=str(i), body=f'新正文{i}', materials=(subject,)) for i in range(3)))
+    doc = co.ContentDocument(title='修订三套', items=tuple(co.ContentItem(title=str(i), body=f'新正文{i}') for i in range(3)))
     bound = bind_group(doc, current, '', semantic_context=context)
     assert all(item.materials == (subject, style) for item in bound.items)
+    # Omission inherits both; an explicit subset does not silently add style.
+    subset = doc.model_copy(update={'items': (doc.items[0].model_copy(update={'materials': (subject,)}),)})
+    assert bind_group(subset, current, '', semantic_context=context).items[0].materials == (subject,)
     # Shared inputs never override an explicit per-item analysis-only choice.
     analysis = style.model_copy(update={'usage': 'analysis'})
     explicit = doc.model_copy(update={'items': (doc.items[0].model_copy(update={'materials': (subject, analysis)}),)})

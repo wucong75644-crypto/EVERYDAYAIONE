@@ -312,8 +312,8 @@ class TestStreamChat:
         assert len(chunks) == 1
 
     @pytest.mark.asyncio
-    async def test_invalid_json_skipped(self):
-        """畸形 JSON 被静默跳过"""
+    async def test_invalid_json_is_a_protocol_error(self):
+        """A damaged SSE frame must never silently discard part of tool arguments."""
         lines = [
             "data: {broken json!!!",
             _sse_line(_make_chunk(content="ok")),
@@ -330,12 +330,9 @@ class TestStreamChat:
         adapter._client.is_closed = False
         adapter._client.stream = mock_stream
 
-        chunks = []
-        async for chunk in adapter.stream_chat(messages=[{"role": "user", "content": "hi"}]):
-            chunks.append(chunk)
-
-        assert len(chunks) == 1
-        assert chunks[0].content == "ok"
+        with pytest.raises(DashScopeAPIError, match='Invalid JSON in SSE frame'):
+            async for _ in adapter.stream_chat(messages=[{'role':'user','content':'hi'}]):
+                pass
 
     @pytest.mark.asyncio
     async def test_error_in_chunk_raises(self):
@@ -791,3 +788,19 @@ def test_qwen_forwards_explicit_output_limit_without_inventing_default(model,str
     kwargs={'stream':stream,'reasoning_effort':None,'thinking_mode':'disabled'}
     assert adapter._request_body([],max_tokens=2048,**kwargs)['max_tokens']==2048
     assert 'max_tokens' not in adapter._request_body([],**kwargs)
+
+
+@pytest.mark.parametrize('tail,valid',[('',False),('data: [DONE]\n\n',True),('data: damaged-json\n\ndata: [DONE]\n\n',False)])
+async def test_actual_http_stream_requires_intact_frames_and_terminal(tail,valid):
+    from services.adapters.dashscope.chat_adapter import DashScopeStreamProtocolError
+    body='data: '+json.dumps({'choices':[{'delta':{'tool_calls':[{'index':0,'id':'x','function':{'name':'save_task_text','arguments':'{"text":"原稿'}}]}}]})+'\n\n'+tail
+    adapter=DashScopeChatAdapter('synthetic-no-network','qwen3.8-flash')
+    adapter._client=httpx.AsyncClient(base_url='https://example.test',transport=httpx.MockTransport(lambda _:httpx.Response(200,content=body)))
+    try:
+        if valid:
+            chunks=[c async for c in adapter.stream_chat([])]
+            assert chunks[0].tool_calls[0].arguments_delta=='{"text":"原稿'
+        else:
+            with pytest.raises(DashScopeStreamProtocolError):
+                _=[c async for c in adapter.stream_chat([])]
+    finally:await adapter.close()

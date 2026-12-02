@@ -16,6 +16,8 @@ def phase(runtime, request):
 
 
 def incomplete_text(pending):
+    if pending['stage'] == 'save_repair_required':
+        return '已显示的原稿保留，保存修复尚未完成，不能作为已保存方案执行。'
     if pending['stage'] == 'save_unconfirmed':
         return '当前保存或交付范围尚未核实，已有稿件保留；不能将其当作未保存而重复提交。'
     if pending['stage'] == 'delivery_open':

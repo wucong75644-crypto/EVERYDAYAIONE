@@ -1286,6 +1286,9 @@ async def _run_loop(
                         block.update(status='cancelled', output='已收到补充素材，按更新后的要求继续。')
                         await sink.on_block_update(block)
                 continue
+        if not calls and read_save_repair(runtime, request) is not None:
+            if await stop_parameter_repair(turn, model_round, exhausted=True):
+                return None
         from services.task_execution.content_completion import phase as content_phase, incomplete_text
         pending_content = content_phase(runtime, request)
         # Native image correction owns its existing one-round budget. The
@@ -1470,7 +1473,8 @@ async def _run_loop(
             turn_thinking = ""
             if not saving_content:
                 turn_text = ""
-        if prepared.content_output_available and totals.last_finish_reason == 'length':
+        if (prepared.content_output_available and totals.last_finish_reason == 'length'
+                and not (saving_content and getattr(prepared, 'content_preview_available', False))):
             await _append_turn_blocks(blocks, sink, thinking=turn_thinking, text='',
                                       thinking_duration_ms=getattr(prepared, 'last_thinking_duration_ms', None))
             for block in blocks:
@@ -1797,14 +1801,7 @@ async def _read_turn_impl(
     if image_references is not None:
         model_messages, tools = ModelReferenceBoundary(image_references).model_input(
             model_messages, tools, plain_text_registration=getattr(prepared, 'plain_image_text_delivery', False))
-        if draft_pending:
-            from services.task_execution.content_revision import model_view as content_model_view
-            model_messages.append({'role': 'system', 'content': '[Current saved draft action]\n'
-                + json.dumps(content_model_view(runtime, draft_pending), ensure_ascii=False)
-                + '\n按当前next_tool继续。需要修订时按实际读取条目填写base+updates；'
-                  '要求出图时continue_execution=true，只改文字为false。保存成功回执才表示已保存；'
-                  '实际执行回执才表示已提交。缺少必要信息时用clarification询问，不以说明代替保存或执行。'})
-        if content_tools.semantic_intent(request, runtime) in {'generate', 'edit', 'write_then_submit_images'}:
+        if not silent_save_repair and content_tools.semantic_intent(request, runtime) in {'generate', 'edit', 'write_then_submit_images'}:
             model_messages.append({'role': 'system', 'content':
                 '当前语义动作包含实际图片交付。先核对所选需求及其等待条件；未要求等待确认时，'
                 '不要只返回提示词正文或只保存后结束。单图可用generate_image的编辑或draft形式；'
@@ -1812,6 +1809,15 @@ async def _read_turn_impl(
                 '有用户等待条件时仍须遵守，不把这条说明当作批准，也不能执行无关历史稿。'})
     else:
         model_messages, tools = ModelReferenceBoundary(None).model_input(model_messages, tools)
+    if draft_pending:
+        from services.task_execution.content_revision import model_view as content_model_view
+        action_instruction = ('仅按当前修复Schema提交，禁止document整组重交；原稿保留，成功回执前不能宣称已保存。'
+            if draft_pending['stage'] == 'save_repair_required' else
+            '按当前next_tool继续。需要修订时按实际读取条目填写base+updates；'
+            '要求出图时continue_execution=true，只改文字为false。保存成功回执才表示已保存；'
+            '实际执行回执才表示已提交。缺少必要信息时用clarification询问，不以说明代替保存或执行。')
+        model_messages.append({'role': 'system', 'content': '[Current saved draft action]\n'
+            + json.dumps(content_model_view(runtime, draft_pending), ensure_ascii=False) + '\n' + action_instruction})
     prepared.model_visible_tools = {t['function']['name']: t['function'] for t in tools if 'function' in t}
     stream_kwargs = {
         "messages": model_messages,
@@ -1843,6 +1849,8 @@ async def _read_turn_impl(
     from .content_stream import PromptPreview
     prompt_preview = (PromptPreview(runtime) if runtime is not None and not task_review
                       and getattr(prepared, 'content_preview_available', False) else None)
+    from services.adapters.dashscope.chat_adapter import DashScopeStreamProtocolError
+    from services.model_gateway_retry import ModelGatewayError
     stream_iterator = stream.__aiter__()
     while True:
         next_chunk = asyncio.create_task(stream_iterator.__anext__())
@@ -1905,6 +1913,13 @@ async def _read_turn_impl(
         try:
             chunk = next_chunk.result()
         except StopAsyncIteration:
+            break
+        except (DashScopeStreamProtocolError, ModelGatewayError) as error:
+            if not isinstance(getattr(error, 'original', error), DashScopeStreamProtocolError):
+                raise
+            if not prompt_preview or not prompt_preview.text or len(calls) != 1 or any(c.get('name') != content_objects.SAVE for c in calls.values()):
+                raise
+            totals.last_finish_reason = 'incomplete'
             break
         if runtime:
             await runtime.safe_point(SafePoint.MODEL_CHUNK)
@@ -2031,6 +2046,8 @@ async def _read_turn_impl(
                 )
     else:
         ordered_calls.sort(key=lambda call: call.get("id", ""))
+    from services.agent.observability.model_request import record_response
+    record_response(runtime, model_round, totals.last_finish_reason, ordered_calls)
     from services.task_execution.image_visual_input import commit as commit_visual_input
     if visual_input is not None and totals.last_finish_reason is not None:
         commit_visual_input(runtime, visual_input)
@@ -2277,10 +2294,14 @@ async def _execute_tools_impl(
                 except (ValueError, TypeError, RecursionError) as error:
                     raise ArgumentSyntaxError(call.get('arguments'), error, call['name']) from error
                 model_call_arguments[call['id']] = raw
+                from services.task_execution.content_delivery import current as current_proposal
+                if (call['name'] == content_objects.SAVE and current_proposal(runtime, request).get('finish_reason')
+                        in {'length', 'incomplete'} and not ({'repair','continuation'} & raw.keys())):
+                    raise TaskError('CONTENT_RESPONSE_INCOMPLETE')
                 projected = raw
                 if call['name'] == content_objects.SAVE and not isinstance(call, NativeToolCall):
                     projected = save_parameter_repair.expand(runtime, request, raw)
-                    if 'repair' in raw:
+                    if 'repair' in raw or 'continuation' in raw:
                         repair_wire_arguments[call['id']] = call['arguments']
                 decoded = (reference_boundary.native_call(call) if isinstance(call, NativeToolCall)
                            else reference_boundary.arguments(projected, tool=call['name']))
@@ -3010,6 +3031,8 @@ async def _execute_tools_impl(
                     and len(calls) == 1):
                 from .content_stream import delivery_id
                 saved_block.update(content_delivery_id=delivery_id(runtime), content_incomplete=False)
+                if runtime.checkpoint_base.get('_content_preview_v1', {}).get('visible_text'):
+                    saved_block['content_append_only'] = True
                 preview_position = next((i for i,b in enumerate(blocks)
                     if b.get('content_delivery_id') == saved_block['content_delivery_id']), None)
                 blocks[:] = [b for b in blocks if b.get('content_delivery_id') != saved_block['content_delivery_id']]
@@ -3245,7 +3268,8 @@ async def _execute_tools_impl(
                             original.update(action)
                     resolved, source = content_objects.compile_input(
                         runtime.task_execution_state, call['name'], original, reference,
-                        allow_old=recovery_only and not inline_calls)
+                        allow_old=recovery_only and not inline_calls,
+                        request_context=content_tools.semantic_context(request, runtime))
                     bound_sources[call['id']] = (original,source,resolved)
                     slot = item_confirmation.slot(runtime.task_execution_state, call['name'], source['reference'])
                     if slot is not None:
@@ -3258,6 +3282,8 @@ async def _execute_tools_impl(
                 code = str(error)
                 code = code if code.startswith(('CHAT_INPUT_', 'CHAT_SOURCE_', 'CONTENT_', 'ECOM_PLAN_')) else 'CHAT_INPUT_MAPPING_INVALID'
                 guidance = {
+                    'CONTENT_IMAGE_INPUT_REQUIRED': '当前请求要求参考图，但所选稿件没有可执行图片。先读取该方案的材料与source_images，按真实候选选择，或修订materials后执行；不要重写正文、猜图片或改成文生图。',
+                    'CONTENT_MATERIAL_ROLE_TOO_LONG': '同图执行用途合并超过200字，请读取并精简该方案materials的role参数，保留图片身份、usage和完整正文。',
                     'CONTENT_IMAGE_REGENERATION_UNCONFIRMED': '未提交新的图片任务。请明确要重新生成哪个方案，或要查看哪张已有图片。',
                     'CONTENT_VIDEO_OPTIONS_UNSUPPORTED': '本次未提交视频。请检查该条 options，当前聊天视频工具固定采用横屏及默认参数。用户要求不同规格时请确认；其余镜头设想写入正文。',
                     'CONTENT_MATERIAL_NOT_SUPPORTED_BY_TOOL': '本次未派发。当前视频工具只接收文字脚本。素材仅作创作参考时，请修订该条，把素材用途设为 analysis 并保留正文后再提交；用户要求将原图作为视频输入时，请说明能力限制。',

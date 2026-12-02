@@ -30,7 +30,8 @@ GUIDANCE = (
 
 
 def guidance():
-    return GUIDANCE if authoring_format() else LEGACY_GUIDANCE
+    from .material_binding import GUIDANCE as MATERIAL_RULES
+    return (GUIDANCE if authoring_format() else LEGACY_GUIDANCE) + MATERIAL_RULES
 
 
 def examples(*, execution_requested=False):

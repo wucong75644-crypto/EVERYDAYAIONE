@@ -69,16 +69,9 @@ class SingleImageEdit(Fact):
 
     def content_item(self):
         reference = self.reference
-        additional = []
-        for material in self.materials:
-            if material.reference == reference:
-                if material.usage != 'input':
-                    raise TaskError('CHAT_INLINE_IMAGE_SELECTION_CONFLICT')
-                continue  # Same base named twice is one input, never two images.
-            additional.append(material)
         return content.ContentItem(title='编辑图片', body=self.edit_instruction, materials=(
             content.Material(reference=reference, role='编辑底图', usage='input'),
-            *additional,
+            *self.materials,
         ))
 
 
@@ -196,34 +189,28 @@ def previous_result_reference(state, handler, request, context):
     return reference  # Discovery only; prepare/accept retain native resource validation.
 
 
-async def complete_transfer_materials(item, handler, request, context, *, runtime=None):
+async def complete_transfer_materials(item, handler, request, context, *, runtime=None, provided=None, required=None):
     """Merge semantic material selections by verified native identity, not wording."""
     from services.handlers.chat.content_tools import semantic_context
-    from .image_resources import native_resolver
-    import asyncio
     frame = semantic_context(request, runtime)
     if frame is None or frame.materials is None:
         return item
     if runtime is not None and (getattr(getattr(runtime, 'task_user_changes', None), 'items', ())
                                 or getattr(runtime, '_steer_messages', ())):
         return item  # Never reapply initiating material choices over a newer input.
-    def resolve():
-        native = native_resolver(handler, request, context)
-        def selectors(materials):
-            return [{**m.reference.model_dump(mode='json', exclude_none=True), 'role': m.role} for m in materials]
-        return native.resolve(selectors(item.materials)), native.resolve(selectors(frame.materials))
-    existing, wanted = await asyncio.to_thread(resolve)
-    materials = list(item.materials)
-    for material, resolved in zip(frame.materials, wanted, strict=True):
-        matches = [i for i, original in enumerate(existing)
-                   if original['workspace_path'] == resolved['workspace_path']]
-        if matches:
-            for index in matches:
-                materials[index] = materials[index].model_copy(update={'usage': material.usage})
+    from .material_binding import select
+    materials = select(item, frame.materials, provided=provided)
+    if required is not None:
+        matching = [m for m in materials if m.reference == required.reference and m.usage == 'input']
+        if matching:
+            from .material_binding import roles
+            primary = matching[0]
+            materials = tuple(m.model_copy(update={'role': roles([m.role, required.role])})
+                if m is primary else m for m in materials)
         else:
-            materials.append(material)
-            existing.append(resolved)
-    return item.model_copy(update={'materials': tuple(materials)})
+            materials = (required, *materials)
+    return item.model_copy(update={'materials': materials})
+
 
 
 async def label_current_inputs(item, handler, request, context, *, runtime=None, edit_reference=None):
@@ -236,12 +223,15 @@ async def label_current_inputs(item, handler, request, context, *, runtime=None,
     message_id = getattr(getattr(request, 'context_anchor', None), 'input_message_id', None)
     if len(sources) < 2 or not inputs or not message_id:
         return item
+    from .material_binding import execution_inputs, resolved_inputs, resolved_identity
     def resolve():
         native = native_resolver(handler, request, context)
-        selected = native.resolve([{**m.reference.model_dump(mode='json', exclude_none=True), 'role':m.role} for m in inputs])
+        selected = native.resolve(execution_inputs(inputs))
+        selected, _ = resolved_inputs(selected, {})
         current = native.resolve([{**source.reference.model_dump(mode='json',exclude_none=True),'role':'输入位置核验'} for source in sources])
-        return selected, current
-    selected, current = await asyncio.to_thread(resolve)
+        base = native.resolve([{**edit_reference, 'role':'编辑底图定位'}])[0] if edit_reference else None
+        return selected, current, base
+    selected, current, base = await asyncio.to_thread(resolve)
     lines = []
     for position, source in enumerate(selected, 1):
         matches = [number for number, original in enumerate(current, 1)
@@ -258,7 +248,7 @@ async def label_current_inputs(item, handler, request, context, *, runtime=None,
                 else f'输入图片{position}对应追加图{number-len(images)}（用户图{number}）。')
     if lines and edit_reference:
         positions = [i for i, source in enumerate(selected, 1)
-                     if all(source.get(key) == value for key, value in edit_reference.items())]
+                     if resolved_identity(source) == resolved_identity(base)]
         if len(positions) != 1:
             raise TaskError('CHAT_INLINE_IMAGE_SELECTION_CONFLICT')
         number = next((n for n, original in enumerate(current, 1)
@@ -348,7 +338,8 @@ async def prepare(runtime, handler, request, prepared, call, args, registry, *, 
             raise TaskError('CHAT_INLINE_IMAGE_INPUT_CHANGED')
         from .request_window import projection as request_projection
         frame = request_projection(runtime, request).get('request_context') or {}
-        selected = [m.get('reference', {}) for m in frame.get('materials') or () if m.get('usage') == 'input']
+        selected = [m.get('reference', {}) for m in frame.get('materials') or ()
+                    if m.get('usage') == 'input'] if 'materials' not in edit.model_fields_set else []
         ordinals = sorted({target, *(images.index(ref['content_index']) + 1 for ref in selected
             if str(ref.get('message_id')) == message and ref.get('content_index') in images)})
         if any(number>len(images) for number in ordinals):
@@ -366,8 +357,10 @@ async def prepare(runtime, handler, request, prepared, call, args, registry, *, 
         # Keep the instruction intact; label_current_inputs describes actual resolved positions below.
         item=content.ContentItem(title='图片编辑稿',
             body=edit.edit_instruction, options=item.options, materials=tuple(materials))
-    from services.handlers.chat.content_tools import semantic_intent
-    item = await complete_transfer_materials(item, handler, request, context, runtime=runtime)
+    from services.handlers.chat.content_tools import semantic_intent, semantic_context
+    item = await complete_transfer_materials(item, handler, request, context, runtime=runtime,
+        provided=('materials' in edit.model_fields_set) if edit is not None else None,
+        required=next((m for m in item.materials if m.reference == edit.reference and m.usage == 'input'), None) if edit is not None else None)
     if edit is not None:
         base = next(m for m in item.materials if m.reference == edit.reference)
         if base.usage != 'input':
@@ -400,8 +393,6 @@ async def prepare(runtime, handler, request, prepared, call, args, registry, *, 
     if item.display_prefix is not None:
         raise TaskError('CHAT_INLINE_IMAGE_OPTIONS_INVALID')
     selectors = [material.reference.model_dump(mode='json', exclude_none=True) for material in item.materials]
-    if len({digest(selector) for selector in selectors}) != len(selectors):
-        raise TaskError('CHAT_INLINE_IMAGE_DUPLICATE_SOURCE')
     turn_id = str(runtime.turn_id)
     save_id = 'inline-save-' + digest([turn_id, call['id']])[:32]
     save = content.SaveContent(document=content.ContentDocument(title=item.title, items=(item,)),
@@ -414,7 +405,8 @@ async def prepare(runtime, handler, request, prepared, call, args, registry, *, 
     reference = content.ImageContentReference(artifact_id=artifact.id, item_index=1, sha256=artifact.sha256,
         **({'block_ids': tuple(b.id for b in (*saved_document.shared_blocks, *saved_document.items[0].blocks))}
            if saved_document.text_format else {}))
-    compiled, _ = content.compile_input(candidate, TOOL, {}, reference.model_dump(mode='json'))
+    compiled, _ = content.compile_input(candidate, TOOL, {}, reference.model_dump(mode='json'),
+        request_context=semantic_context(request, runtime))
     validate_model_image_arguments(registry.require(TOOL), compiled)
     if ToolPolicy(registry).decide(TOOL, replace(context, call_id=call['id']), compiled).outcome == 'deny':
         raise PermissionError('CHAT_INLINE_IMAGE_DENIED')

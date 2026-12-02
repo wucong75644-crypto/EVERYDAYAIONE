@@ -550,7 +550,7 @@ async def bind_image_recipes(runtime,calls,registry,*,server_image_plan=False):
                 continue
             if prepare is None:raise TaskError('TASK_IMAGE_REUSE_NATIVE_PREPARATION_REQUIRED')
             normalized,resolved,proof=await prepare(args,state,raw['id'],binding_required=False)
-            recipe = {'arguments_sha256':binding.arguments_sha256,'normalized':normalized,
+            recipe = {'material_binding_version':1,'arguments_sha256':binding.arguments_sha256,'normalized':normalized,
                       'resolved':fingerprint(resolved),'source_proof':proof}
             if handoff:
                 recipe['method_handoff'] = handoff
@@ -706,7 +706,7 @@ async def resolve_content_handoff(runtime, calls):
 
 
 def can_resume_content_calls(runtime, calls, request, *, server_image_plan=False, source=None):
-    from services.handlers.chat.content_tools import INPUT_TOOLS, bind_image_selection, validate_model_input
+    from services.handlers.chat.content_tools import INPUT_TOOLS, bind_image_selection, validate_model_input, semantic_context
     from .content_objects import SAVE, SaveContent, compile_input, is_current, load
 
     revision = len(calls) == 1 and calls[0]['name'] == SAVE
@@ -735,7 +735,7 @@ def can_resume_content_calls(runtime, calls, request, *, server_image_plan=False
             if call['name'] == 'generate_image':
                 reference, action = bind_image_selection(runtime, request, state, reference)
                 args.update(action)
-            compile_input(state, call['name'], args, reference)
+            compile_input(state, call['name'], args, reference, request_context=semantic_context(request, runtime))
     except (ValueError, TypeError, KeyError):
         return False
     return True

@@ -71,8 +71,9 @@ async def test_truncated_parameters_leave_uncommitted_preview_not_an_executable_
         yield StreamChunk(finish_reason='length')
     _,blocks,_=await run_content_loop(r,p,h,q,model,sink=sink)
     assert not co.catalog(r.task_execution_state)
-    draft,=[b for b in blocks if b.get('content_delivery_id')]
+    draft,notice=[b for b in blocks if b.get('content_delivery_id')]
     assert draft['content_incomplete'] and not draft.get('content_artifact_id')
+    assert notice['task_status']=='partial' and ':save-status:' in notice['content_delivery_id']
     assert all(not b.get('content_artifact_id') for b in sink.blocks)
     h._execute_tool_calls.assert_not_awaited()
 
@@ -195,3 +196,12 @@ async def test_prose_after_partial_parameters_repairs_without_duplicate_intro_or
     assert co.render(doc) in sink.text
     assert len([b for b in sink.blocks if b.get('content_delivery_id')])==1
     assert sink.text.count(intro)==1
+
+
+async def test_index_title_never_leaks_as_a_temporary_visible_heading():
+    r,p,h,q=await prompt_case();preview=PromptPreview(r);blocks=[];sink=CollectingExecutionSink()
+    await preview.update({0:{'name':co.SAVE,'arguments':'{"document":{"title":"检索索引",'}},blocks,sink,force=True)
+    assert not blocks
+    raw=json.dumps({'document':{'title':'检索索引','items':[{'blocks':[{'text':'# 真正标题\n\n正文'}]}]}},ensure_ascii=False)
+    await preview.update({0:{'name':co.SAVE,'arguments':raw}},blocks,sink,force=True)
+    assert blocks[0]['text']=='# 真正标题\n\n正文' and blocks[0]['content_append_only']

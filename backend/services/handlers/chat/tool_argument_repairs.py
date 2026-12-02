@@ -90,6 +90,10 @@ def _operation(args, parameters):
 
 # These errors come from the host's pre-dispatch source projection.
 _SOURCE_RECOVERY = {
+    'CONTENT_IMAGE_INPUT_REQUIRED': ('reload_source',
+        '当前请求需要参考图，但所选稿件未绑定执行输入。读取当前方案材料及source_images，按真实候选选择或修订materials；不重写正文，不自动改为文生图。'),
+    'CONTENT_MATERIAL_ROLE_TOO_LONG': ('reload_source',
+        '同图输入用途合并超过200字。读取所选稿件并精简材料role，保留原图、usage与正文。'),
     'IMAGE_CANVAS_BINDING_INVALID': ('stop', CANVAS_STOP),
     'CONTENT_IMAGE_REGENERATION_UNCONFIRMED': ('repair_arguments',
         'regenerate只用于按原稿再生成。修改图片时填写底图 source_message_id、source_content_index 及 edit_instruction；不重新执行旧提示词。'),

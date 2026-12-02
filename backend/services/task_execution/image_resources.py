@@ -157,7 +157,9 @@ def create_resolver(handler,request,context):
             from services.skills.coordination import Composition
             composition=(parent.get('request_params') or {}).get('_skill_composition')
             composition=Composition.model_validate(composition) if composition is not None else None
-            normalized,refs,_target,proof=prepare_input(native,dict(arguments),scoped=scoped,workflow=workflow,settings=get_settings(),composition=composition,reference_cache=reference_cache)
+            from .material_binding import normalization_enabled
+            normalized,refs,_target,proof=prepare_input(native,dict(arguments),scoped=scoped,workflow=workflow,settings=get_settings(),composition=composition,reference_cache=reference_cache,
+                deduplicate_materials=normalization_enabled(state,call_id))
             verify_native_resources(state.model_dump(mode='json'),call_id,arguments,normalized,refs,native=native,
                 binding_required=binding_required)
             settings=validate_single_image_request(normalized,len(refs))

@@ -79,3 +79,27 @@ def record_request(body, protocol):
     except Exception:
         # Measurement must not change transport, cancellation or billing behavior.
         pass
+
+
+def record_response(runtime, model_round, finish_reason, calls):
+    """Bounded per-round evidence; content remains in its private proposal ledger."""
+    if runtime is None:
+        return
+    from services.tools.argument_validation import decode_tool_arguments
+    values = []
+    for call in calls:
+        raw = call.get('arguments', '')
+        encoded = raw.encode('utf-8', errors='surrogatepass')
+        value = {'name':call.get('name'), 'argument_bytes':len(encoded),
+                 'argument_sha256':hashlib.sha256(encoded).hexdigest()}
+        try:
+            decode_tool_arguments(raw)
+            value['json_valid'] = True
+        except (ValueError, TypeError) as error:
+            value['json_valid'] = False
+            if isinstance(error,json.JSONDecodeError):
+                value['character_offset'] = error.pos
+        values.append(value)
+    rows = runtime.checkpoint_base.setdefault('_model_responses_v1', [])
+    rows.append({'round':model_round,'finish_reason':finish_reason,'calls':values[:16]})
+    del rows[:-48]

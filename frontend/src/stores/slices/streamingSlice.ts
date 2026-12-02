@@ -181,6 +181,7 @@ export const createStreamingSlice: StateCreator<
           && !part.text && !part.content_artifact_id && !part.content_delivery_id);
         if (existingIndex >= 0) {
           const previous = content[existingIndex];
+          if (previous.type === 'text' && previous.content_append_only && !block.text.startsWith(previous.text)) return state;
           if (previous.type === 'text' && !block.content_artifact_id
             && (previous.content_artifact_id || (previous.content_incomplete === false && block.content_incomplete !== false))) return state;
           content[existingIndex] = block;

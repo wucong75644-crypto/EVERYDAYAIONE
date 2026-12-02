@@ -411,3 +411,16 @@ describe('streamingSlice - suggestions', () => {
     });
   });
 });
+
+it('keeps already visible append-only drafts on stale or conflicting preview events', () => {
+  const store = createTestStore();
+  store.getState().startStreaming('c', 'm');
+  const draft = { type: 'text' as const, text: '# 标题\n\n已经显示的正文', content_delivery_id: 'same', content_incomplete: true, content_append_only: true };
+  store.getState().appendContentBlock('c', draft);
+  store.getState().appendContentBlock('c', { ...draft, text: '# 标题' });
+  store.getState().appendContentBlock('c', { ...draft, text: '# 新稿\n\n换掉的正文' });
+  expect(store.getState().optimisticMessages.get('c')?.[0].content).toEqual([draft]);
+  const saved = { ...draft, text: draft.text + '，以及后续内容。', content_incomplete: false, content_artifact_id: 'saved' };
+  store.getState().appendContentBlock('c', saved);
+  expect(store.getState().optimisticMessages.get('c')?.[0].content).toEqual([saved]);
+});
