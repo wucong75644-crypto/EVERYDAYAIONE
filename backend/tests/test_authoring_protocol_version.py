@@ -27,7 +27,12 @@ def test_public_authoring_schema_does_not_ask_model_for_fixed_protocol_version(r
             assert 'version' not in value['document']
             assert all('version' not in item for item in value['document']['items'])
         else:
-            assert set(value) == {'text'}
+            assert set(value) == {'text', 'delivery_complete', 'continue_execution'}
+        assert type(value['delivery_complete']) is bool
+        assert value['continue_execution'] is False
+        parsed = co.SaveContent.model_validate(value)
+        assert parsed.delivery_complete is value['delivery_complete']
+        assert parsed.continue_execution is value['continue_execution']
     assert original == co.SCHEMA  # No native schema or storage model was changed.
 
 
