@@ -366,6 +366,16 @@ async def prepare(runtime, handler, request, prepared, call, args, registry, *, 
         if base.usage != 'input':
             raise TaskError('CHAT_INLINE_IMAGE_SELECTION_CONFLICT')
     if semantic_intent(request, runtime) == 'edit':
+        frame = semantic_context(request, runtime)
+        changed = (getattr(getattr(runtime, 'task_user_changes', None), 'items', ())
+                   or getattr(runtime, '_steer_messages', ()))
+        from .request_window import action as current_action
+        if frame is not None and frame.materials is not None and (not changed or current_action(runtime, request) is not None):
+            def validate_selection():
+                from .material_binding import execution_inputs, require_edit_materials
+                resolver = native_resolver(handler, request, context)
+                require_edit_materials(frame.materials, resolver.resolve(execution_inputs(item.materials)), resolver)
+            await asyncio.to_thread(validate_selection)
         item = await label_current_inputs(item, handler, request, context, runtime=runtime, edit_reference=(edit.reference.model_dump(mode='json', exclude_none=True) if edit is not None else None))
     if edit is not None:
         def verify_edit_source():

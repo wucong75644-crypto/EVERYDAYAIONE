@@ -196,8 +196,8 @@ def test_explicit_analysis_material_is_not_sent_to_the_image_supplier():
     assert [m.reference for m in saved.items[0].materials if m.usage=='input']==[materials[1].reference]
     per_item=original.model_copy(update={'items':(original.items[0].model_copy(update={'materials':(materials[1],)}),)})
     scoped=bind_group(per_item,record.source_images,'',semantic_context=context)
-    # Shared analysis provenance stays readable but must never become supplier input.
-    assert scoped.items[0].materials==tuple(materials)
+    # Explicit per-item selections stay complete; the original source roster remains available.
+    assert scoped.items[0].materials==(materials[1],)
     assert [m.reference for m in scoped.items[0].materials if m.usage=='input']==[materials[1].reference]
     assert scoped.items[0].body==original.items[0].body
     runtime,_,_,_=case()

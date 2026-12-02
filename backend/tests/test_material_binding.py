@@ -156,3 +156,90 @@ async def test_inline_labels_use_the_same_deduplicated_sequence_as_native_genera
     assert '编辑底图为输入图片2（用户图2）。' in labeled.body
     assert '输入图片3' not in labeled.body and labeled.body.endswith(item.body)
     assert labeled.materials==item.materials
+
+
+def test_serialization_preserves_omission_empty_and_explicit_materials():
+    import json
+    implicit=co.ContentItem(body='完整原文')
+    empty=co.ContentItem(body='完整原文',materials=())
+    explicit=co.ContentItem(body='完整原文',materials=(material(A),))
+    document=co.ContentDocument(items=(implicit,empty,explicit))
+    wire=json.loads(document.model_dump_json())
+    assert 'materials' not in wire['items'][0]
+    assert wire['items'][1]['materials']==[]
+    assert wire['items'][2]['materials'][0]['usage']=='input'
+    restored=co.ContentDocument.model_validate(wire)
+    bound=bind_group(restored,(co.SourceImage(name='A',reference=A),co.SourceImage(name='B',reference=B)),
+        '本次要求',semantic_context=ImageRequestContext(materials=[material(B)],reference_usage='input'))
+    assert bound.items[0].materials==(material(B),)
+    assert bound.items[1].materials==()
+    assert bound.items[2].materials==(material(A),)
+
+
+def test_old_save_fingerprint_replays_without_creating_or_mutating_an_artifact():
+    import copy,json
+    from tests.test_content_objects import case
+    from services.tools.catalog import build_capability_catalog
+    from services.task_execution.reducer import digest
+    r,_,_,_=case();wire={'document':{'items':[{'body':'保持旧原文'}]}}
+    call={'id':'old-save','name':co.SAVE,'arguments':json.dumps(wire,ensure_ascii=False)}
+    state,artifact,_,_=co.save(r,call,build_capability_catalog())
+    canonical=co.SaveContent.model_validate(wire).model_dump(mode='json')
+    for key in ('delivery_complete','show_content','message_source','new_content','confirmation'):
+        canonical.pop(key,None)
+    canonical['document']['items'][0]['materials']=[]
+    binding=next(b for b in state.call_bindings if b.call_id=='old-save')
+    assert binding.arguments_sha256!=digest(canonical)
+    state=state.model_copy(update={'call_bindings':tuple(b.model_copy(update={'arguments_sha256':digest(canonical)})
+        if b.call_id=='old-save' else b for b in state.call_bindings)})
+    r.task_execution_state=state;before=state.model_dump_json()
+    replay,replayed_artifact,_,_=co.save(r,call,build_capability_catalog())
+    assert replay.model_dump_json()==before and replayed_artifact==artifact
+    changed=copy.deepcopy(wire);changed['document']['items'][0]['body']='改写旧原文'
+    with pytest.raises(co.TaskError,match='CONTENT_SAVE_CALL_CHANGED'):
+        co.save(r,{**call,'arguments':json.dumps(changed)},build_capability_catalog())
+
+
+def test_edit_constraints_use_native_aliases_and_never_promote_analysis():
+    from types import SimpleNamespace
+    from services.task_execution.material_binding import require_edit_materials
+    def resolve(values):
+        return [{**v,'workspace_path':'A' if v.get('file_id')=='alias-A' or v.get('content_index')==1 else 'B',
+            'file_version':[1,2,3,4],'content_sha256':'verified'} for v in values]
+    native=SimpleNamespace(resolve=resolve)
+    required=[material(A),material(B)]
+    require_edit_materials(required,resolve([{'file_id':'alias-A'},{'message_id':'a','content_index':2}]),native)
+    with pytest.raises(co.TaskError,match='CONTENT_MATERIAL_SELECTION_CONFLICT'):
+        require_edit_materials(required,resolve([{'message_id':'a','content_index':2}]),native)
+    with pytest.raises(co.TaskError,match='CONTENT_MATERIAL_SELECTION_CONFLICT'):
+        require_edit_materials([material(A,'analysis'),material(B)],resolve(execution_inputs(required)),native)
+    # One image can have both purposes; analysis must not cancel its required input.
+    require_edit_materials([material(A),material(A,'analysis'),material(B)],resolve(execution_inputs(required)),native)
+
+
+def test_native_edit_uses_current_request_constraints_instead_of_old_task_defaults(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from schemas.message import TextPart
+    from services.file_resources import file_version
+    from tests.test_chat_image_request import resolver as resolver_fixture
+    from tests.test_content_objects import case
+    from tests.semantic_fixtures import semantic_request
+    from services.handlers.chat_image_preparation import prepare_input
+    resolver=resolver_fixture.__wrapped__(tmp_path)
+    refs={name:co.MaterialReference(resource_ref=resolver.files.codec.issue(name,file_version(
+        resolver.files.files.resolve_safe_path(name)))) for name in ('A.png','B.png')}
+    r,_,_,q=case();q=semantic_request(q,'edit',materials=[
+        material(refs['A.png'],'analysis').model_dump(mode='json'),material(refs['B.png']).model_dump(mode='json')])
+    r._content_delivery_request=q
+    resolver.owner._actor_runtime=r
+    monkeypatch.setattr(resolver,'locate_source_prompt',lambda _:None)
+    monkeypatch.setattr(resolver,'size_context',lambda **kwargs:({},{}))
+    old=SimpleNamespace(intent='edit',request_context=ImageRequestContext(materials=[material(v) for v in refs.values()]))
+    args={'mode':'image_to_image','prompt':'完整原文不改写','references':execution_inputs([material(refs['B.png'])]),
+          'aspect_ratio':'1:1','size_requirement':{'mode':'explicit'}}
+    actual,selected,_,_=prepare_input(resolver,args,scoped=None,workflow=old,
+        settings=SimpleNamespace(chat_image_transparent_enabled=False),entry_checked=True)
+    assert [v['workspace_path'] for v in selected]==['B.png'] and actual['prompt']==args['prompt']
+    with pytest.raises(co.TaskError,match='CONTENT_MATERIAL_SELECTION_CONFLICT'):
+        prepare_input(resolver,{**args,'references':execution_inputs([material(v) for v in refs.values()])},
+            scoped=None,workflow=old,settings=SimpleNamespace(chat_image_transparent_enabled=False),entry_checked=True)

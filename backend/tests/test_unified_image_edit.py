@@ -28,15 +28,19 @@ def arguments():
             'edit_instruction': '背景改黑，保留产品，不改变比例。'}
 
 
-def test_repeated_base_reference_is_one_input_but_analysis_conflict_is_rejected():
+def test_repeated_base_keeps_all_purposes_and_compiles_to_one_execution_input():
+    from services.task_execution.material_binding import execution_inputs
     args = arguments()
     args['materials'] = [{'reference': {'message_id': args['source_message_id'], 'content_index': 0},
                           'role': '用于保留产品细节的编辑底图', 'usage': 'input'}]
     value = inline.SingleImageEdit.model_validate(args).content_item()
-    assert len(value.materials) == 1 and value.body == args['edit_instruction']
+    assert len(value.materials) == 2 and value.body == args['edit_instruction']
+    inputs=execution_inputs(value.materials)
+    assert len(inputs)==1 and '用于保留产品细节' in inputs[0]['role']
     args['materials'][0]['usage'] = 'analysis'
-    with pytest.raises(ValueError, match='CHAT_INLINE_IMAGE_SELECTION_CONFLICT'):
-        inline.SingleImageEdit.model_validate(args).content_item()
+    value=inline.SingleImageEdit.model_validate(args).content_item()
+    assert [m.usage for m in value.materials]==['input','analysis']
+    assert len(execution_inputs(value.materials))==1
 
 
 @pytest.mark.parametrize('reference_count', [0, 1, 3])

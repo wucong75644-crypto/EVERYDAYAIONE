@@ -1,6 +1,7 @@
 """Versioned content in the existing Artifact ledger; one rendered/executable source."""
 from __future__ import annotations
 import hashlib
+import copy
 import json
 import re
 from typing import Annotated, Any, Literal
@@ -209,6 +210,8 @@ class ContentItem(Presentation):
             result.pop('id', None)
         if self.title is None:
             result.pop('title', None)
+        if 'materials' not in self.model_fields_set and not self.materials:
+            result.pop('materials', None)
         if not self.blocks:
             result.pop('blocks', None)
         else:
@@ -995,7 +998,13 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
         arguments.pop('confirmation')
     bound = next((b for b in state.call_bindings if b.call_id == call['id']),None) if state else None
     if bound:
-        if bound.tool_name != SAVE or bound.arguments_sha256 != digest(arguments):
+        # Before presence-aware serialization, omitted materials were hashed as [].
+        # Only replay the existing call; this never changes its saved artifact.
+        legacy_arguments = copy.deepcopy(arguments)
+        if value.document is not None:
+            for item in legacy_arguments.get('document', {}).get('items', []):
+                item.setdefault('materials', [])
+        if bound.tool_name != SAVE or bound.arguments_sha256 not in {digest(arguments), digest(legacy_arguments)}:
             raise TaskError('CONTENT_SAVE_CALL_CHANGED')
         artifact = next((a for a in objects(state) if a.source_call_id == call['id']),None)
         if artifact is None: raise TaskError('CONTENT_SAVE_UNCONFIRMED')

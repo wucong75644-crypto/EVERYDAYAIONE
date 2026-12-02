@@ -126,6 +126,16 @@ def prepare_input(resolver,args,*,scoped,workflow,settings,composition=None,entr
     fresh_draft = False
     semantic_context = getattr(workflow, 'request_context', None)
     action = getattr(workflow, 'intent', None)
+    constraint_action, constraint_context = action, semantic_context
+    actor = getattr(owner, '_actor_runtime', None)
+    active_request = getattr(actor, '_content_delivery_request', None)
+    if active_request is not None:
+        from services.handlers.chat.content_tools import semantic_intent, semantic_context as current_context
+        constraint_action = semantic_intent(active_request, actor)
+        constraint_context = current_context(active_request, actor)
+    if constraint_action == 'edit' and constraint_context is not None and not plan_proof:
+        from services.task_execution.material_binding import require_edit_materials
+        require_edit_materials(constraint_context.materials, refs, resolver)
     if source and 'content_object' in source:
         intent, previous = resolver.size_context(use_previous=False, infer_attachment_canvas=False,
             **({'item_index': source['content_object'].get('source', {}).get('item_index')}

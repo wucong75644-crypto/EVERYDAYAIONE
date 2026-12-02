@@ -259,6 +259,15 @@ async def test_real_image_input_resolution_keeps_both_references_and_uses_target
         draft['materials'][0]['reference'] = {'file_id': compute_fid(None, 'input2.png')}
     if omitted_style == 'analysis':
         draft['materials'][0]['usage'] = 'analysis'
+    if omitted_style:
+        await execute(r, p, h, q, [{'id': 'bad-selection', 'name': 'generate_image', 'arguments': json.dumps({'draft': draft})}])
+        h._execute_tool_calls.assert_not_awaited()
+        assert not co.catalog(r.task_execution_state)
+        assert any('CONTENT_MATERIAL_SELECTION_CONFLICT' in m.get('content','') for m in p.messages if m.get('role')=='tool')
+        if omitted_style == 'analysis':
+            draft['materials'][0]['usage']='input'
+        else:
+            draft['materials'].append({'reference':{'message_id':source,'content_index':1},'role':'波点风格','usage':'input'})
     await execute(r, p, h, q, [{'id': 'image', 'name': 'generate_image', 'arguments': json.dumps({'draft': draft})}])
     assert len(captured) == 1
     assert h._execute_tool_calls.await_count == 1

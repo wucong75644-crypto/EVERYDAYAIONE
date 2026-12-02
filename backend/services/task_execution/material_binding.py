@@ -6,7 +6,9 @@ from .contracts import TaskError
 GUIDANCE = ('新稿每个方案省略materials表示继承已确认的共享素材；显式数组是该方案完整选择，'
             '不再添加其他共享图，[]表示该方案无图。各方案独立。'
             '同图的不同role/usage完整保留；analysis不会取消同图input。'
-            '执行时仅取input，同图稳定去重一次并保留全部执行用途；只写文字不等于素材只能analysis。')
+            '执行时仅取input，同图稳定去重一次并保留全部执行用途；只写文字不等于素材只能analysis。'
+            '当前编辑请求已明确的输入素材不能漏选或降为analysis；只供分析的素材不能改为input。'
+            '冲突时仅纠正素材参数，保留正文；后台不会静默加图或删图。')
 
 
 def identity(reference):
@@ -89,3 +91,20 @@ def normalization_enabled(state, call_id):
         if artifact.source_call_id == call_id and 'image.direct.recipe' in artifact.validations:
             return json.loads(artifact.inline_text).get('material_binding_version') == 1
     return True
+
+
+def require_edit_materials(materials, selected, resolver):
+    """Enforce current edit constraints by verified identity, independent of aliases."""
+    if not materials:
+        return
+    wanted = execution_inputs(materials)
+    analysis = [{**m.reference.model_dump(mode='json', exclude_none=True), 'role':m.role}
+                for m in materials if m.usage == 'analysis']
+    required = {resolved_identity(r) for r in resolver.resolve(wanted)} if wanted else set()
+    analysis_only = ({resolved_identity(r) for r in resolver.resolve(analysis)} if analysis else set()) - required
+    actual = {resolved_identity(r) for r in selected}
+    if required - actual or analysis_only & actual:
+        error = TaskError('CONTENT_MATERIAL_SELECTION_CONFLICT')
+        error.guidance = ('本次未派发。素材参数与当前编辑请求不一致：已确认的input图片不可漏选或降为analysis，'
+                          '仅分析图片不可传给生图。对照当前请求素材目录纠正完整materials，原正文与规格保持不变。')
+        raise error

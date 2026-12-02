@@ -141,10 +141,11 @@ async def test_real_acceptance_preparation_uses_default_and_preserves_uncertain_
     scoped.table.return_value.select.return_value.eq.return_value.eq.return_value.eq.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data=[]
     monkeypatch.setattr("core.db_scope.ScopedDatabaseClient",lambda *_:scoped)
     resolver=MagicMock()
+    resolver.owner=exe
     resolver.size_context.return_value=(None, {})
     resolver.normalize_legacy.side_effect=deepcopy
     resolver.locate_source_prompt.return_value=None
-    resolver.resolve.return_value=([{"workspace_path":"original.png","content_sha256":"a"*64,"role":"subject","width":1024,"height":1024,"aspect_ratio":"1:1"}] if mode=="image_to_image" else [])
+    resolver.resolve.return_value=([{"message_id":"input","content_index":0,"file_version":[1,2,3,4],"workspace_path":"original.png","content_sha256":"a"*64,"role":"subject","width":1024,"height":1024,"aspect_ratio":"1:1"}] if mode=="image_to_image" else [])
     monkeypatch.setattr("services.handlers.chat_image_request.ChatImageInputResolver",lambda *_,**__:resolver)
     if outcome=="invalid_input":
         resolver.verify.side_effect=ValueError("IMAGE_RESOURCE_CHANGED")
