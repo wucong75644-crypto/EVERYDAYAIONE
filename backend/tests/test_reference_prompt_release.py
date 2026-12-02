@@ -178,9 +178,12 @@ async def test_released_v5_uses_real_body_and_hands_saved_items_to_existing_imag
     from tests.test_skill_runtime import Source, item, state, activate
     from tests.test_content_objects import case,ref,run_content_loop
     from tests.content_execution_fixtures import compile_all_saved_blocks
-    from tests.test_prompt_items_delivery import delivery_chunks,delivery_document
+    from services.adapters.types import StreamChunk
+    from tests.test_structured_skill_reply import block
     from tests.semantic_fixtures import semantic_request
     r,p,h,q=case()
+    p.adapter.provider = "dashscope"
+    p.adapter.model_id = "qwen3.8-flash"
     publication=PublishRevision(revision=release.REVISION,content_sha256=release.CONTENT_HASH,
         body_sha256=hashlib.sha256(RAW.split(b'---\n',2)[2]).hexdigest())
     validated=SkillStorage.validate_bytes(PackageCreate(skill_key=release.KEY,source='platform',scope_kind='platform'),publication,RAW)
@@ -201,7 +204,11 @@ async def test_released_v5_uses_real_body_and_hands_saved_items_to_existing_imag
     samples=[]
     async def model(**kwargs):
         samples.append(kwargs)
-        for chunk in delivery_chunks(delivery_document(texts)):yield chunk
+        assert not kwargs['tools']
+        assert kwargs['response_format']['json_schema']['strict'] is True
+        wire = {'shared_blocks': [], 'items': [{'blocks': [block(text)]} for text in texts]}
+        yield StreamChunk(content=json.dumps(wire, ensure_ascii=False))
+        yield StreamChunk(finish_reason='stop')
     await run_content_loop(r,p,h,q,model)
     row,=co.catalog(r.task_execution_state)
     artifact,_,_=co.load(r.task_execution_state,ref(row))

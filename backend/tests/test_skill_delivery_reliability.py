@@ -97,8 +97,10 @@ async def test_skill_authors_independent_items_once_and_host_publishes_saved_bod
 ])
 @pytest.mark.parametrize('context_version', [1, 2])
 async def test_reference_skill_saves_two_independent_bodies_and_keeps_original_wait_indices(media, waiting, context_version):
-    from tests.test_prompt_items_delivery import delivery_chunks
+    from tests.test_structured_skill_reply import block
     r, p, h, q = case()
+    p.adapter.provider = "dashscope"
+    p.adapter.model_id = "qwen3.8-flash"
     await attach_writing_method(r, 'reference-image-prompts')
     from services.skills.context import instruction_message
     skills = r.skill_runtime
@@ -111,16 +113,25 @@ async def test_reference_skill_saves_two_independent_bodies_and_keeps_original_w
         'write', media=media)
     authored = reference_document(2)
     async def stream(**kwargs):
-        tool = next(t for t in kwargs['tools'] if t['function']['name'] == co.SAVE)
-        assert 'visual_settings' not in json.dumps(tool)
+        assert not kwargs['tools']
+        contract = kwargs['response_format']
+        assert contract['json_schema']['strict'] is True
+        assert 'visual_settings' not in json.dumps(contract)
         instructions = '\n'.join(m['content'] for m in kwargs['messages']
             if m.get('role') == 'system' and isinstance(m.get('content'), str))
-        assert '同一次生成' in instructions
+        assert '创作一次完整正文' in instructions
         assert '不要调用保存工具' not in instructions
         assert '不要提交display_prefix或body' not in instructions
         assert '整份原文存为一份' not in instructions
-        for chunk in delivery_chunks(authored):
-            yield chunk
+        wire = {
+            'shared_blocks': [block(part['text'], 'display') for part in authored['shared_blocks']],
+            'items': [
+                {'title': plan['title'], 'blocks': [block(part['text']) for part in plan['blocks']]}
+                for plan in authored['items']
+            ],
+        }
+        yield StreamChunk(content=json.dumps(wire, ensure_ascii=False))
+        yield StreamChunk(finish_reason='stop')
     _, blocks, _ = await run_content_loop(r, p, h, q, stream)
     assert not any(b.get('tool_name') == co.SAVE for b in blocks)
     row, = co.catalog(r.task_execution_state)
@@ -129,7 +140,10 @@ async def test_reference_skill_saves_two_independent_bodies_and_keeps_original_w
     assert len(document.items) == 2 and record.presentation_profile is None
     assert record.confirmation_items == waiting
     for i, item in enumerate(authored['items'], 1):
-        assert compile_all_saved_blocks(r.task_execution_state, 'generate_image', {}, ref(row, i))[0]['prompt'].endswith(item['blocks'][0]['text'])
+        stored = document.items[i - 1]
+        source = dict(ref(row, i), block_ids=[part.id for part in stored.blocks])
+        assert co.compile_input(r.task_execution_state, 'generate_image', {}, source)[0]['prompt'] == item['blocks'][0]['text']
+    assert document.shared_blocks[0].text == authored['shared_blocks'][0]['text']
     h._execute_tool_calls.assert_not_awaited()
 
 

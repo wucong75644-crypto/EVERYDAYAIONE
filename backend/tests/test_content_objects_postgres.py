@@ -1788,6 +1788,9 @@ async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_
     if writing_method:
         from tests.test_skill_delivery_reliability import attach_writing_method
         await attach_writing_method(r)
+        # Seed the previous authoring contract; the next turn uses current code
+        # to load the persisted numbered draft and prepare the image request.
+        p.legacy_tool_argument_fixture = True
     p.execution_context = replace(p.execution_context, actor_user_id=first['user'], workspace_owner_id=first['user'],
         task_id=first['task'], conversation_id=first['conv'])
     q = replace(q, task_id=first['task'], conversation_id=first['conv'], user_id=first['user'],
