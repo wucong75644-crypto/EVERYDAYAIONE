@@ -121,8 +121,16 @@ def test_provider_save_schema_and_embedded_upload_example_use_same_contract():
     image = SimpleNamespace(reference=MaterialReference.model_validate(identity))
     tools = model_tools([co.SCHEMA], first_delivery=True, current_images=[image], image_reference_catalog=refs)
     tool, = response_tools([refs.schema(t) for t in tools], ())
-    example, _ = json.JSONDecoder().raw_decode(tool['description'].split('（仅按用户意图选择）：')[-1])
-    assert example == [refs.encode(identity)]
+    encoded_reference = refs.encode(identity)
+    assert json.dumps([encoded_reference], ensure_ascii=False) in tool['description']
+    material_examples = [example for example in tool['parameters']['examples']
+                         if any(item.get('materials') for item in example.get('document', {}).get('items', []))]
+    assert material_examples
+    for example in material_examples:
+        assert 'materials' not in example
+        Draft202012Validator(tool['parameters']).validate(example)
+        for entry in example['document']['items']:
+            assert entry['materials'][0]['reference'] == encoded_reference
     assert identity['message_id'] not in tool['description']
     assert 'content_index' not in tool['description']
     item = tool['parameters']['properties']['document']['properties']['items']['items']
