@@ -474,8 +474,18 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
                 candidates = material_candidates(current_images)
                 refs = json.dumps(ModelReferenceBoundary(image_reference_catalog).value(candidates), ensure_ascii=False)
                 function['description'] += (
-                    ' 本轮上传图的可选 materials[].reference（仅按用户意图选择）：' + refs
+                    ' 本轮上传图可填写在document.items[].materials[].reference（每个方案各自绑定，顶层没有materials，必须为数组而非字符串）：' + refs
                 )
+                # The example follows the same nested location as the schema.
+                # Use actual current catalog references, never fabricated IDs.
+                if not saved_revision and 'document' in parameters['properties']:
+                    sample = next((copy.deepcopy(e) for e in reversed(parameters.get('examples', ()))
+                                   if e.get('document', {}).get('items')), None)
+                    if sample is not None:
+                        for item in sample['document']['items']:
+                            item['materials'] = [{'reference': json.loads(refs)[0],
+                                'role': '产品参考图', 'usage': 'input'}]
+                        parameters.setdefault('examples', []).append(sample)
             if saved_text_available:
                 from services.task_execution.content_objects import IMAGE_REVISION_GUIDANCE
                 function['description'] += IMAGE_REVISION_GUIDANCE

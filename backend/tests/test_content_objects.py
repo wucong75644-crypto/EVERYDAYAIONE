@@ -1296,7 +1296,7 @@ async def test_explicit_current_image_binding_survives_different_wording(instruc
 
 
 @pytest.mark.asyncio
-async def test_save_repair_stops_after_three_failures_even_when_invalid_keys_change():
+async def test_unknown_body_fields_stop_without_reauthoring_the_visible_draft():
     from services.adapters.types import StreamChunk
 
     r, p, h, q = case()
@@ -1309,7 +1309,8 @@ async def test_save_repair_stops_after_three_failures_even_when_invalid_keys_cha
         yield StreamChunk(finish_reason='tool_calls')
 
     _, blocks, _ = await run_content_loop(r, p, h, q, stream)
-    assert len(offers) == 3
+    assert len(offers) == 1
+    assert any('完整正文' in b.get('text', '') for b in blocks)
     assert [b['text'] for b in blocks if b.get('content_delivery_final')] == [co.SAVE_FAILED_TEXT]
     assert not co.objects(r.task_execution_state)
     h._execute_tool_calls.assert_not_awaited()

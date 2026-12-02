@@ -96,6 +96,9 @@ class PromptPreview:
         self.text = ''
 
     async def update(self, calls, blocks, sink, *, force=False):
+        from services.task_execution.save_parameter_repair import read
+        if read(self.runtime) is not None:
+            return  # Parameter repair is not another visible authoring stream.
         now = time.monotonic()
         if not force and now - self.updated_at < 0.1:
             return

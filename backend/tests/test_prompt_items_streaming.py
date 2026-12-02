@@ -105,14 +105,18 @@ async def test_partial_decoder_retains_split_unicode_and_never_shows_internal_fi
     assert '中文\n海洋世界' in blocks[0]['text'] and 'internal-token' not in blocks[0]['text']
     assert len(blocks)==len(sink.blocks)==1
 
-async def test_repaired_save_replaces_the_same_preview_and_saves_only_valid_content():
+async def test_repaired_save_promotes_the_original_preview_without_replaying_body():
     r,p,h,q=await prompt_case();sink=CollectingExecutionSink();rounds=0
     async def model(**kwargs):
         nonlocal rounds
         rounds+=1
-        doc=delivery_document(TEXTS[:2])
-        if rounds==1:doc['items'][0]['options']={'aspect_ratio':'invalid-ratio'}
-        raw=json.dumps({'document':doc},ensure_ascii=False)
+        if rounds==1:
+            doc=delivery_document(TEXTS[:2]);doc['items'][0]['options']={'aspect_ratio':'invalid-ratio'}
+            args={'document':doc}
+        else:
+            from tests.test_save_parameter_repair import patches
+            args=patches(r)
+        raw=json.dumps(args,ensure_ascii=False)
         yield StreamChunk(tool_calls=[ToolCallDelta(index=0,id='plans',name=co.SAVE,arguments_delta=raw)])
         yield StreamChunk(finish_reason='tool_calls')
     _,blocks,_=await run_content_loop(r,p,h,q,model,sink=sink)

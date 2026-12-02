@@ -85,6 +85,19 @@ describe('streamingSlice - thinking methods', () => {
     ]);
   });
 
+  it('promotes the unchanged visible draft after silent parameter repair and ignores late previews', () => {
+    const state = store.getState();
+    state.startStreaming('conv_1', 'msg_1');
+    const draft = { type: 'text' as const, text: '# 原稿\n\n完整正文和限制。',
+      content_delivery_id: 'proposal-one', content_incomplete: true };
+    state.appendContentBlock('conv_1', draft);
+    // Parameter repair emits no replacement text; success adds storage identity.
+    const saved = { ...draft, content_artifact_id: 'content-one', content_incomplete: false };
+    state.appendContentBlock('conv_1', saved);
+    state.appendContentBlock('conv_1', { ...draft, text: '# 迟到的旧片段' });
+    expect(store.getState().optimisticMessages.get('conv_1')?.[0].content).toEqual([saved]);
+  });
+
   describe('appendStreamingThinking', () => {
     it('should append chunk to empty thinking', () => {
       store.getState().appendStreamingThinking('conv_1', '思考');

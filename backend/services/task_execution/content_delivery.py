@@ -125,6 +125,8 @@ async def stage_response(runtime, request, prepared, blocks, turn, model_round, 
     from .reducer import digest
     value.update(proposal_id=delivery_id(runtime), logical_delivery_id=delivery_id(runtime),
         calls_sha256=digest(value['calls']))
+    if previous.get('parameter_repair'):
+        value['parameter_repair'] = copy.deepcopy(previous['parameter_repair'])
     text_format = runtime.checkpoint_base['_content_preview_v1'].get('text_format')
     if text_format:
         value['text_format'] = text_format
@@ -174,6 +176,12 @@ def finish_response(runtime, block, result, *, request=None, source='tool', deli
                          for item in (result.get('object') or {}).get('items', ())]}
     updated['contract_version'] = CONTRACT_VERSION
     if result.get('ok') is True:
+        repair = updated.pop('parameter_repair', None)
+        if repair:
+            updated['repair_receipt'] = {key: repair[key] for key in (
+                'proposal_ref', 'source_call_id', 'source_sha256', 'body_sha256', 'display_sha256')}
+            updated['repair_receipt'].update({key: repair[key] for key in
+                ('repair_call_id', 'canonical_sha256') if key in repair})
         obj = result['object']
         batch = {key: obj[key] for key in ('artifact_id', 'object_key', 'revision')}
         batch.update(source_call_id=(value.get('calls') or [{}])[0].get('id'),

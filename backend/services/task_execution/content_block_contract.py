@@ -2,7 +2,7 @@
 import copy
 from .content_blocks import authoring_format
 
-LEGACY_GUIDANCE = '用户要求创作或修订可复用成果时使用本工具；普通问答直接回复。Skill和用户要求决定内容、章节顺序及Markdown格式；JSON字段只是承载位置，不是创作清单。在同一次生成中按Skill完整创作并通过save_task_text提交，不先回复再复制保存。单段无分组正文用text；多个独立方案放document.items，各方案blocks按原顺序保存全部内容。文档、方案和板块的title均可选，仅在实际有标题时填写；不为填JSON新增标题、总述或章节。text保留完整段落、列表符号、表格、代码块、空格及限制，不缩写、不省略、不写同上或引用不存在的板块。可选字段有对应内容才填写，没有则省略，不填null；Skill要求的内容不能因承载字段可选而省略。shared_blocks仅保存实际适用于整组的共同内容，展示在各方案前一次，执行每个方案时自动带上；没有共同内容则省略，不能放进第一个方案再让其他方案引用它。新建不填写ID或版本，后台分配；不填写body或display_prefix，不另存重复正文。materials仅在需要显式绑定真实素材时填写；省略时沿用后台已有的原图保留与选择规则，不虚构引用。options仅填写当前Schema列出的执行参数，没有需要提交的规格则省略；配色、造型、材质、印刷工艺及其他视觉要求写入text，不放options。后台已管理的参数不重填，不在text重复规定输出参数。产品实际尺寸、比例关系和构图要求完整保留在text。已有方案执行直接引用content_source，不重新抄写或保存；修订先读指定版本，base复制真实引用，updates用plan_id定位，block_ops明确replace/add/delete/move；replace提交该块完整新text。省略修改字段保留原值；清除方案或板块标题显式用clear_title=true，不同时提供title。仅改规格只提交options并保留未改规格。共享修改用shared_block_ops。只写时continue_execution=false，本轮明确写完执行才为true；保存本身不派发。confirmation仅在用户明确设置等待条件时填写tool及wait_for或wait_all，不作为批准。分批完整稿用delivery_complete，尚未结束时false，最后一次true。'
+LEGACY_GUIDANCE = '用户要求创作或修订可复用成果时使用本工具；普通问答直接回复。Skill和用户要求决定内容、章节顺序及Markdown格式；JSON字段只是承载位置，不是创作清单。在同一次生成中按Skill完整创作并通过save_task_text提交，不先回复再复制保存。单段无分组正文用text；多个独立方案放document.items，各方案blocks按原顺序保存全部内容。文档、方案和板块的title均可选，仅在实际有标题时填写；不为填JSON新增标题、总述或章节。text保留完整段落、列表符号、表格、代码块、空格及限制，不缩写、不省略、不写同上或引用不存在的板块。可选字段有对应内容才填写，没有则省略，不填null；Skill要求的内容不能因承载字段可选而省略。shared_blocks仅保存实际适用于整组的共同内容，展示在各方案前一次，执行每个方案时自动带上；没有共同内容则省略，不能放进第一个方案再让其他方案引用它。新建不填写ID或版本，后台分配；不填写body或display_prefix，不另存重复正文。素材仅填写在document.items[].materials，顶层没有materials；materials是数组，reference是对象，不序列化为字符串；仅在需要显式绑定真实素材时填写；省略时沿用后台已有的原图保留与选择规则，不虚构引用。options仅填写当前Schema列出的执行参数，没有需要提交的规格则省略；配色、造型、材质、印刷工艺及其他视觉要求写入text，不放options。后台已管理的参数不重填，不在text重复规定输出参数。产品实际尺寸、比例关系和构图要求完整保留在text。已有方案执行直接引用content_source，不重新抄写或保存；修订先读指定版本，base复制真实引用，updates用plan_id定位，block_ops明确replace/add/delete/move；replace提交该块完整新text。省略修改字段保留原值；清除方案或板块标题显式用clear_title=true，不同时提供title。仅改规格只提交options并保留未改规格。共享修改用shared_block_ops。只写时continue_execution=false，本轮明确写完执行才为true；保存本身不派发。confirmation仅在用户明确设置等待条件时填写tool及wait_for或wait_all，不作为批准。分批完整稿用delivery_complete，尚未结束时false，最后一次true。'
 
 GUIDANCE = (
     '用户要求创作或修订可复用成果时使用本工具；普通问答直接回复。'
@@ -16,7 +16,7 @@ GUIDANCE = (
     'shared_blocks保存实际适用于整组的共同内容，展示在各方案前一次；图片执行须在content_source.block_ids中显式选择需要的共享块和方案块，后台仅组装所选text，不自动加入分析、标题或其他共享块；'
     '没有共同内容则省略，不能放进第一个方案再让其他方案引用它。'
     '新建不填写ID或版本，后台分配；不填写body或display_prefix，不另存重复正文。'
-    'materials仅在需要显式绑定真实素材时填写；省略时沿用后台已有的原图保留与选择规则，不虚构引用。'
+    '素材仅填写在document.items[].materials，顶层没有materials；materials是数组，reference是对象，不序列化为字符串；仅在需要显式绑定真实素材时填写；省略时沿用后台已有的原图保留与选择规则，不虚构引用。'
     'options仅填写当前Schema列出的执行参数，没有需要提交的规格则省略；配色、造型、材质、印刷工艺及其他视觉要求写入text，不放options。后台已管理的参数不重填，不在text重复规定输出参数。'
     '产品实际尺寸、比例关系和构图要求完整保留在text。'
     '已有方案执行直接引用content_source，新格式图片必填真实block_ids，不重新抄写或保存；修订先读指定版本并遵循回执format_contract，旧稿仍保留原标题拼接规则，不能擅自转成新格式。base复制真实引用，'
