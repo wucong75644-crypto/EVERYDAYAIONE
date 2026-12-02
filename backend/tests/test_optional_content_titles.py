@@ -87,7 +87,13 @@ async def test_plain_text_stream_commit_read_and_image_prompt_are_identical(text
     assert document.title is None and item.title is None and item.blocks[0].title is None
     assert item.id and item.blocks[0].id and item.blocks[0].text == text
     assert totals.text == sink.text == co.render(document) == text
-    assert any(e.get('content_incomplete') and e['text'] for e in events)
+    deltas = [e for e in events if e['type'] == 'content_text_delta']
+    assert deltas and ''.join(e['chunk'] for e in deltas) == text
+    offset = 0
+    for event in deltas:
+        assert event['content_offset'] == offset
+        offset += len(event['chunk'].encode('utf-8'))
+    assert events[-1]['type'] == 'content_delivery_status' and 'text' not in events[-1]
     assert events[-1]['content_delivery_final'] and blocks[-1]['text'] == text
     stored = json.loads(artifact.inline_text)['document']
     assert 'title' not in stored and 'title' not in stored['items'][0]
