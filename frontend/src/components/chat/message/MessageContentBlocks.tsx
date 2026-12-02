@@ -83,7 +83,7 @@ export default function MessageContentBlocks({
   };
   const lastIndex = message.content.length - 1;
   const lastPart = message.content[lastIndex];
-  const liveTextIndex = isStreaming && lastPart?.type === 'text' && !lastPart.content_artifact_id ? lastIndex : -1;
+  const liveTextIndex = isStreaming && lastPart?.type === 'text' && !lastPart.content_artifact_id && !lastPart.content_delivery_id ? lastIndex : -1;
   const liveText = liveTextIndex >= 0 ? displayText((lastPart as { text: string }).text, liveTextIndex) : '';
   const restored = streamingTextDisplayBaseline(message.content, liveTextIndex);
   const liveBaseline = restored ? { ...restored, text: displayText(restored.text, liveTextIndex) } : undefined;
@@ -139,6 +139,13 @@ export default function MessageContentBlocks({
           const rawText = (part as { text: string }).text;
           const text = displayText(rawText, idx);
           if (!text) return null;
+          if (part.content_delivery_id) {
+            const baseline = streamingTextDisplayBaseline(message.content, idx);
+            return <MarkdownRenderer timingBody key={part.content_delivery_id} content={text}
+              isStreaming={isStreaming && part.content_incomplete === true}
+              streamingSegment={`${message.id}:${part.content_delivery_id}`}
+              streamingBaseline={baseline} animateInitial={animateInitialTail} />;
+          }
           if (idx === liveTextIndex) return null;
           return (
             <MarkdownRenderer

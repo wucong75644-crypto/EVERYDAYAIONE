@@ -77,3 +77,24 @@ async def test_websocket_sink_projects_shared_events_and_persists_blocks():
     ]
     assert sink.blocks[-1]["status"] == "completed"
     save_blocks.assert_awaited()
+
+
+async def test_legacy_sink_keeps_same_snapshot_but_sends_only_deltas_and_save_metadata():
+    from services.handlers.chat.content_stream import saved_status
+    websocket = _WebSocket()
+    sink = WebSocketExecutionSink(task_id='task', conversation_id='conv', message_id='message',
+        user_id='user', model_id='model', websocket=websocket,
+        save_content=AsyncMock(), save_blocks=AsyncMock())
+    body = '# 原稿😀\n\n正文。'
+    await sink.on_block({'type': 'content_text_delta', 'content_delivery_id': 'delivery',
+        'chunk': body, 'content_offset': 0})
+    saved = {'type': 'text', 'text': body, 'content_delivery_id': 'delivery',
+        'content_artifact_id': 'artifact', 'content_incomplete': False, 'content_append_only': True}
+    await sink.on_block(saved_status(saved))
+    await sink.flush()
+    assert sink.text == body and sink.blocks == [saved]
+    chunk, commit, end = [row[2] for row in websocket.messages]
+    assert chunk['type'] == 'message_chunk' and chunk['payload']['chunk'] == body
+    assert chunk['payload']['content_offset'] == 0
+    assert commit['payload']['block'] == saved_status(saved) and 'text' not in commit['payload']['block']
+    assert end['type'] == 'stream_end'

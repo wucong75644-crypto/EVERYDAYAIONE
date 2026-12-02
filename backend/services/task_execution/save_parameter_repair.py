@@ -223,7 +223,10 @@ def arm(runtime, request, blocks, parameters):
         structured = bool(document.shared_blocks or any(item.blocks for item in document.items))
         document = document.model_copy(update={'version': 3 if structured else document.version,
                                                'text_format': value.get('text_format')})
-        if co.render(document) == preview['text']:
+        from services.handlers.chat.content_stream import partial_text
+        display = (partial_text(raw, value['text_format']) if value.get('text_format') == 'markdown_complete_v1'
+                   else co.render(document))
+        if display == preview['text']:
             props = _item_properties(parameters) if 'document' in body else {}
             fields = {k: copy.deepcopy(props[k]) for k in ('materials', 'options') if k in props}
             paths = {f'/document/items/{i}/{k}': node for i in range(len(args.get('document', {}).get('items', [])))

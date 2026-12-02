@@ -22,7 +22,10 @@ async def test_incomplete_new_draft_only_appends_missing_arguments_and_commits_s
     r,p,h,q=await prompt_case();full=json.dumps({'document':delivery_document(TEXTS[:2])},ensure_ascii=False)
     cut=full.index('不改变扣带')+3;prefix=full[:cut];rounds=0;events=[]
     class Sink(CollectingExecutionSink):
-        async def on_block(self,b):events.append(copy.deepcopy(b));await super().on_block(b)
+        async def on_block(self,b):
+            await super().on_block(b)
+            visible=next((row for row in self.blocks if row.get('content_delivery_id')==b.get('content_delivery_id')),b)
+            events.append(copy.deepcopy(visible))
     async def model(**kwargs):
         nonlocal rounds
         rounds+=1

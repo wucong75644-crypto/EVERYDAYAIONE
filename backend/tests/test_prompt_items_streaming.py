@@ -18,17 +18,19 @@ async def test_visible_before_generation_finishes_then_same_text_commits_and_com
     texts=[TEXTS[1]+'\n中文🦌引号"反斜线\\',TEXTS[2]]
     authored=delivery_document(texts);raw=json.dumps({'document':authored},ensure_ascii=escaped)
     sink=CollectingExecutionSink();events=[];model_done=False;committed=False
-    original=sink.on_block
+    original=sink.on_block;wire_events=[]
     async def show(block):
-        events.append(copy.deepcopy(block))
+        wire_events.append(copy.deepcopy(block))
+        await original(block)
+        visible=next((b for b in sink.blocks if b.get("content_delivery_id")==block.get("content_delivery_id")), block)
+        events.append(copy.deepcopy(visible))
         if block.get('content_delivery_id'):
             if block.get('content_artifact_id'):
                 assert model_done and committed
                 row,=co.catalog(r.task_execution_state)
                 assert row['artifact_id']==block['content_artifact_id']
             else:
-                assert block['content_incomplete'] and not co.catalog(r.task_execution_state)
-        await original(block)
+                assert block.get('type') in ('content_text_delta','text') and not co.catalog(r.task_execution_state)
     sink.on_block=show
     async def checkpoint(point,payload):
         nonlocal committed
@@ -58,6 +60,9 @@ async def test_visible_before_generation_finishes_then_same_text_commits_and_com
     assert shown['content_incomplete'] is False
     assert len({b['content_delivery_id'] for b in events if b.get('content_delivery_id')})==1
     assert sink.blocks==blocks
+    assert [b['type'] for b in wire_events][-1]=='content_delivery_status'
+    assert 'text' not in wire_events[-1]
+    assert ''.join(b['chunk'] for b in wire_events if b['type']=='content_text_delta')==shown['text']
     for index,text in enumerate(texts,1):
         args,_=compile_all_saved_blocks(r.task_execution_state,'generate_image',{},ref(row,index))
         assert args['prompt']==text and args['aspect_ratio']=='3:4' and args['resolution']=='2K'
@@ -205,3 +210,33 @@ async def test_index_title_never_leaks_as_a_temporary_visible_heading():
     raw=json.dumps({'document':{'title':'检索索引','items':[{'blocks':[{'text':'# 真正标题\n\n正文'}]}]}},ensure_ascii=False)
     await preview.update({0:{'name':co.SAVE,'arguments':raw}},blocks,sink,force=True)
     assert blocks[0]['text']=='# 真正标题\n\n正文' and blocks[0]['content_append_only']
+
+
+async def test_late_shared_blocks_stream_in_model_order_without_changing_saved_block_structure():
+    from services.handlers.chat.content_stream import partial_text
+    r,p,h,q=await prompt_case()
+    document=delivery_document(['# 方案一\n\n正文一。', '# 方案二\n\n正文二。'])
+    document['shared_blocks']=[{'title':'共享索引','text':'## 共用说明\n\n模型最后写的原文。'}]
+    raw=json.dumps({'document':document},ensure_ascii=False)
+    sink=CollectingExecutionSink();events=[]
+    original=sink.on_block
+    async def show(block):
+        events.append(copy.deepcopy(block));await original(block)
+    sink.on_block=show
+    async def model(**kwargs):
+        split=raw.index(', "shared_blocks"')
+        yield StreamChunk(tool_calls=[ToolCallDelta(index=0,id='late-shared',name=co.SAVE,arguments_delta=raw[:split])])
+        assert sink.text=='# 方案一\n\n正文一。\n\n# 方案二\n\n正文二。'
+        await asyncio.sleep(.11)
+        yield StreamChunk(tool_calls=[ToolCallDelta(index=0,arguments_delta=raw[split:])])
+        yield StreamChunk(finish_reason='tool_calls')
+    _,blocks,totals=await run_content_loop(r,p,h,q,model,sink=sink)
+    row,=co.catalog(r.task_execution_state);_,saved,_=co.load(r.task_execution_state,ref(row))
+    display=partial_text(raw,'markdown_complete_v1')
+    assert sink.text==totals.text==blocks[0]['text']==display
+    assert sink.text.endswith(document['shared_blocks'][0]['text'])
+    assert saved.shared_blocks[0].text==document['shared_blocks'][0]['text']
+    assert [i.blocks[0].text for i in saved.items]==[i['blocks'][0]['text'] for i in document['items']]
+    assert co.render(saved).startswith(document['shared_blocks'][0]['text'])
+    assert events[-1]['type']=='content_delivery_status' and 'text' not in events[-1]
+    assert ''.join(b['chunk'] for b in events if b['type']=='content_text_delta')==display

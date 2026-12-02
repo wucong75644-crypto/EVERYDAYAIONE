@@ -1,3 +1,4 @@
+import type { ContentTextPosition, ContentDeliveryStatus } from '../utils/contentDelivery';
 import { appliedChatChunk } from '../utils/chatTiming';
 /** WebSocket 消息处理器的共享类型与基础操作。 */
 
@@ -33,7 +34,8 @@ export interface DeliveryCursor {
 
 export interface MessageStoreActions {
   setStatus: (messageId: string, status: MessageStatus) => void;
-  appendStreamingContent: (conversationId: string, chunk: string) => void;
+  appendStreamingContent: (conversationId: string, chunk: string, position?: ContentTextPosition) => void;
+  commitContentDelivery: (conversationId: string, status: ContentDeliveryStatus) => void;
   appendContent: (messageId: string, chunk: string) => void;
   updateTaskProgress: (taskId: string, progress: number) => void;
   updateMessage: (messageId: string, data: Partial<Message>) => void;

@@ -78,6 +78,7 @@ function createMockStore(): MessageStoreActions {
   return {
     setStatus: vi.fn(),
     appendStreamingContent: vi.fn(),
+    commitContentDelivery: vi.fn(),
     appendContent: vi.fn(),
     updateTaskProgress: vi.fn(),
     updateMessage: vi.fn(),
@@ -338,6 +339,23 @@ describe('wsMessageHandlers', () => {
   // ========================================
 
   describe('message_chunk', () => {
+    it('routes identified model text directly and applies save status without a text replacement', () => {
+      deps.chunkBufferRef.current.set('msg_1', { chunk: '前置说明。', conversationId: 'conv_1' });
+      handlers.message_chunk({ type: 'message_chunk', conversation_id: 'conv_1', message_id: 'msg_1',
+        payload: { chunk: '# 方案一', content_delivery_id: 'body', content_offset: 0 } });
+      expect(store.appendStreamingContent).toHaveBeenNthCalledWith(1, 'conv_1', '前置说明。');
+      expect(store.appendStreamingContent).toHaveBeenNthCalledWith(2, 'conv_1', '# 方案一',
+        { content_delivery_id: 'body', content_offset: 0 });
+      const status = { type: 'content_delivery_status', content_delivery_id: 'body',
+        content_artifact_id: 'artifact', content_incomplete: false, content_bytes: 11 };
+      handlers.content_block_add({ type: 'content_block_add', conversation_id: 'conv_1',
+        message_id: 'msg_1', payload: { block: status } });
+      expect(store.commitContentDelivery).toHaveBeenCalledWith('conv_1', status);
+      expect(store.appendContentBlock).not.toHaveBeenCalled();
+      expect(store.replaceLastTextBlock).not.toHaveBeenCalled();
+      expect(deps.chunkBufferRef.current.size).toBe(0);
+    });
+
     it('should immediately flush first chunk and buffer subsequent ones', () => {
       handlers.message_chunk({
         message_id: 'msg_1',

@@ -27,6 +27,21 @@ def delivery_id(runtime, *, new=False):
 def upsert(blocks, block, text='', offsets=None):
     """Update one host-owned delivery without disturbing unrelated text blocks."""
     key = block.get('content_delivery_id')
+    if key and block.get('type') in ('content_text_delta', 'content_delivery_status'):
+        existing = next((b for b in blocks if b.get('type') == 'text'
+                         and b.get('content_delivery_id') == key), None)
+        previous = existing.get('text', '') if existing else ''
+        if block['type'] == 'content_delivery_status':
+            if existing and len(previous.encode('utf-8')) == block['content_bytes']:
+                existing.update({k: v for k, v in block.items()
+                                 if k not in ('type', 'content_bytes')})
+            return text
+        if (existing and existing.get('content_artifact_id')
+                or len(previous.encode('utf-8')) != block['content_offset']):
+            return text
+        return upsert(blocks, {'type': 'text', 'text': previous + block['chunk'],
+            'content_delivery_id': key, 'content_append_only': True,
+            'content_incomplete': True}, text, offsets)
     if not key or block.get('type') != 'text':
         return None
     index = next((i for i, b in enumerate(blocks) if b.get('content_delivery_id') == key), None)
@@ -74,6 +89,14 @@ def upsert(blocks, block, text='', offsets=None):
     return text[:offset] + block['text'] + text[offset + len(old):] if offset >= 0 else text + block['text']
 
 
+def saved_status(block):
+    """Commit only host metadata; the displayed model text is never republished."""
+    return {'type': 'content_delivery_status',
+            'content_bytes': len(block['text'].encode('utf-8')),
+            **{key: block[key] for key in ('content_delivery_id', 'content_artifact_id',
+                'content_incomplete', 'content_append_only', 'content_delivery_final') if key in block}}
+
+
 def closed_json_tail(raw):
     """A complete operation must end outside strings, even in a partial root."""
     if not raw.rstrip().endswith(('}', ']')):
@@ -101,6 +124,23 @@ def partial_text(raw, text_format):
         document = {'items': [{'blocks': [{'text': value['text']}]}]}
     if not isinstance(document, dict):
         return None
+    if text_format == 'markdown_complete_v1' and not any(isinstance(item, dict) and 'body' in item
+            for item in (document.get('items') if isinstance(document.get('items'), list) else [])):
+        # The source stream owns display order. A shared block may arrive after
+        # items; artifact rendering intentionally puts it first for reuse.
+        texts = []
+        def append_texts(rows):
+            for row in rows if isinstance(rows, list) else []:
+                if isinstance(row, dict) and isinstance(row.get('text'), str) and row['text']:
+                    texts.append(row['text'])
+        for field, value in document.items():
+            if field == 'shared_blocks':
+                append_texts(value)
+            elif field == 'items' and isinstance(value, list):
+                for item in value:
+                    if isinstance(item, dict):
+                        append_texts(item.get('blocks'))
+        return '\n\n'.join(texts) if texts else None
     items = []
     def blocks_view(value):
         return tuple(SimpleNamespace(title=block.get('title', '') if isinstance(block.get('title', ''), str) else '',
@@ -191,6 +231,7 @@ class PromptPreview:
             text.encode('utf-8')
         except UnicodeError:
             return
+        previous = self.text
         self.text = text
         if repair is not None:
             from services.task_execution.reducer import digest
@@ -200,7 +241,11 @@ class PromptPreview:
             block['content_append_only'] = True
             self.runtime.checkpoint_base['_content_preview_v1']['visible_text'] = text
         upsert(blocks, block)
-        await sink.on_block(block)
+        if self.text_format == 'markdown_complete_v1':
+            await sink.on_block({'type': 'content_text_delta', 'content_delivery_id': self.key,
+                'content_offset': len(previous.encode('utf-8')), 'chunk': text[len(previous):]})
+        else:
+            await sink.on_block(block)
 
     async def update_revision(self, raw, *, blocks, sink):
         from services.task_execution.content_update_wire import native_updates

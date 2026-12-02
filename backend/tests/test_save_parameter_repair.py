@@ -76,8 +76,12 @@ async def test_root_string_materials_repair_has_no_second_body_and_saves_first_d
     previews=[(n,b) for n,b in events if b.get('content_delivery_id') and not b.get('content_artifact_id')]
     assert previews and all(n==1 for n,b in previews)
     formal=[b for n,b in events if b.get('content_artifact_id')]
-    assert len(formal)==1 and previews[-1][1]['text']==formal[0]['text']
-    assert totals.text==sink.text==co.render(stored) and '重写全部' not in sink.text
+    assert len(formal)==1 and formal[0]['type']=='content_delivery_status'
+    assert 'text' not in formal[0]
+    from services.handlers.chat.content_stream import partial_text
+    display=partial_text(json.dumps({'document':first},ensure_ascii=False),'markdown_complete_v1')
+    assert display==''.join(b['chunk'] for n,b in previews if b['type']=='content_text_delta')
+    assert totals.text==sink.text==display and '重写全部' not in sink.text
     assert '重新整理' not in totals.thinking
     source=[t['function'] for m in p.messages for t in m.get('tool_calls',[]) if t['function']['name']==co.SAVE]
     assert 'repair' in json.loads(source[-1]['arguments']) and 'document' not in json.loads(source[-1]['arguments'])

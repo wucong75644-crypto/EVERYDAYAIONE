@@ -285,3 +285,38 @@ async def test_native_delivery_without_answer_review(latency_db, private_redis, 
     artifact=Path(os.getenv('CHAT_LATENCY_EVIDENCE_DIR',tmp_path))
     artifact.mkdir(parents=True,exist_ok=True)
     (artifact/f'{scenario}-{uuid4().hex[:8]}.json').write_text(json.dumps(summaries,ensure_ascii=False,indent=2,default=str))
+
+
+def test_model_text_deltas_and_status_survive_delivery_sql_replay(latency_db):
+    """New payloads reuse the existing event kinds and snapshot contract."""
+    from psycopg.types.json import Jsonb
+    from tests.test_skill_composition_postgres import seed, connect
+    from services.handlers.chat.content_stream import saved_status
+    f = seed(latency_db)
+    message = str(uuid4())
+    with psycopg.connect(latency_db) as c:
+        c.execute("INSERT INTO messages(id,conversation_id,role,content) VALUES(%s,%s,'assistant','[]')", (message, f['conv']))
+        c.execute('UPDATE tasks SET assistant_message_id=%s,execution_attempt=1 WHERE id=%s', (message, f['task']))
+        attempt = c.execute('SELECT execution_attempt FROM tasks WHERE id=%s', (f['task'],)).fetchone()[0]
+    body = '# 模型原文😀\n\n正文。'
+    delta = {'chunk': body, 'content_delivery_id': 'delivery', 'content_offset': 0}
+    saved = {'type': 'text', 'text': body, 'content_delivery_id': 'delivery',
+             'content_artifact_id': 'artifact', 'content_incomplete': False, 'content_append_only': True}
+    with connect(f) as c:
+        begin = c.execute('SELECT begin_conversation_delivery_session(%s,%s,%s,%s)',
+                          (f['task'], f['token'], attempt, message)).fetchone()[0]
+        assert begin['outcome'] == 'started'
+        for kind, payload in [('message_chunk', delta), ('content_block_add', {'block': saved_status(saved)})]:
+            appended = c.execute('SELECT append_conversation_delivery_event(%s,%s,%s,%s,%s)',
+                (f['task'], f['token'], kind, Jsonb(payload), str(uuid4()))).fetchone()[0]
+            assert appended['outcome'] == 'appended'
+        replay = c.execute('SELECT read_conversation_delivery_state(%s,%s,0)', (f['task'], f['user'])).fetchone()[0]
+        assert [(row['event_type'], row['payload']) for row in replay['events']] == [
+            ('message_chunk', delta), ('content_block_add', {'block': saved_status(saved)})]
+        assert 'text' not in replay['events'][-1]['payload']['block']
+        snapshot = c.execute('SELECT save_conversation_delivery_snapshot(%s,%s,%s,%s)',
+            (f['task'], f['token'], body, Jsonb([saved]))).fetchone()[0]
+        assert snapshot['outcome'] == 'saved'
+        restored = c.execute('SELECT read_conversation_delivery_state(%s,%s,0)', (f['task'], f['user'])).fetchone()[0]
+        assert restored['snapshot_content'] == body and restored['snapshot_blocks'] == [saved]
+        assert restored['events'] == []

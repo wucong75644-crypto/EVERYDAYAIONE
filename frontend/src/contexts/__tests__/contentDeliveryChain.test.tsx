@@ -403,3 +403,66 @@ it.each(optionalContent)('preserves optional headings and Markdown through previ
     isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />));
   check();
 });
+
+it('streams model deltas once and commits metadata without replacing the Markdown node', async () => {
+  type Store = StreamingSlice & StreamingSliceDeps;
+  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  store.getState().startStreaming('conv', 'assistant');
+  const projection = createMessageStreamProjection({ getStore: () => store.getState(),
+    taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn(),
+  } as unknown as HandlerDeps);
+  let seq = 0;
+  const emit = (type: string, payload: Record<string, unknown>, sequence = ++seq) =>
+    projection.projectReplayEvent('conv', 'assistant', 'task', 'stream', 1,
+      { event_type: type, payload, delivery_seq: sequence });
+  const current = () => store.getState().optimisticMessages.get('conv')![0];
+  const draw = (streaming = true) => <MessageContentBlocks message={current()} imageAssets={[]} fileBlocks={[]}
+    isStreaming={streaming} isRegenerating={false} textContent="" onImageClick={vi.fn()} />;
+  const first = '# 第一个方案😀\n\n## 光线\n\n柔光。';
+  const position = { content_delivery_id: 'model-body', content_offset: 0 };
+  emit('message_chunk', { chunk: first, ...position });
+  const view = await act(async () => render(draw()));
+  const heading = await screen.findByRole('heading', { level: 1, name: '第一个方案😀' });
+  emit('message_chunk', { chunk: first, ...position });
+  const suffix = '\n\n# 第二个方案\n\n夜景。';
+  const bytes = (value: string) => new TextEncoder().encode(value).length;
+  emit('message_chunk', { chunk: suffix, content_delivery_id: 'model-body', content_offset: bytes(first) });
+  const status = { type: 'content_delivery_status', content_delivery_id: 'model-body',
+    content_artifact_id: 'saved-1', content_incomplete: false, content_bytes: bytes(first + suffix) };
+  emit('content_block_add', { block: { ...status, content_bytes: status.content_bytes + 1 } });
+  expect(current().content[0]).not.toHaveProperty('content_artifact_id');
+  emit('content_block_add', { block: status });
+  await act(async () => view.rerender(draw()));
+  expect(screen.getByRole('heading', { level: 1, name: '第一个方案😀' })).toBe(heading);
+  expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(2);
+  expect(current().content).toEqual([{ type: 'text', text: first + suffix, content_delivery_id: 'model-body',
+    content_append_only: true, content_incomplete: false, content_artifact_id: 'saved-1' }]);
+  await act(async () => view.rerender(draw(false)));
+  expect(screen.getByRole('heading', { level: 1, name: '第一个方案😀' })).toBe(heading);
+  emit('message_chunk', { chunk: suffix, content_delivery_id: 'model-body', content_offset: bytes(first) });
+  expect((current().content[0] as { text: string }).text).toBe(first + suffix);
+});
+
+it('waits for matching text and resumes an identified snapshot without appending a second body', () => {
+  type Store = StreamingSlice & StreamingSliceDeps;
+  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  store.getState().startStreaming('conv', 'assistant');
+  const body = '# 已恢复😀\n\n原文。';
+  const suffix = '\n\n继续。';
+  const bytes = (value: string) => new TextEncoder().encode(value).length;
+  const status = { type: 'content_delivery_status' as const, content_delivery_id: 'restore-body',
+    content_artifact_id: 'saved', content_incomplete: false as const, content_bytes: bytes(body + suffix) };
+  store.getState().commitContentDelivery('conv', status);
+  const current = () => store.getState().optimisticMessages.get('conv')![0].content;
+  expect(current().some(part => part.type === 'text' && part.content_artifact_id)).toBe(false);
+  store.getState().restoreStreamingBlocks('conv', [{ type: 'text', text: body,
+    content_delivery_id: 'restore-body', content_append_only: true, content_incomplete: true }], '');
+  store.getState().commitContentDelivery('conv', status);
+  expect(current()[0]).toMatchObject({ content_incomplete: true });
+  // Replayed old prefix is ignored, while the matching remaining suffix is added once.
+  store.getState().appendStreamingContent('conv', body, { content_delivery_id: 'restore-body', content_offset: 0 });
+  store.getState().appendStreamingContent('conv', suffix, { content_delivery_id: 'restore-body', content_offset: bytes(body) });
+  store.getState().commitContentDelivery('conv', status);
+  expect(current()).toEqual([{ type: 'text', text: body + suffix,
+    content_delivery_id: 'restore-body', content_append_only: true, content_incomplete: false, content_artifact_id: 'saved' }]);
+});

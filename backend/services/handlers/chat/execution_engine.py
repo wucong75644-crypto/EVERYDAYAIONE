@@ -2939,7 +2939,16 @@ async def _execute_tools_impl(
 
                         )
                         record = content_objects.ContentRecord.model_validate_json(artifact.inline_text)
-                        save_parameter_repair.verify_display(runtime, request, content_objects.render(document, record.display_gaps))
+                        display_text = content_objects.render(document, record.display_gaps)
+                        preview = runtime.checkpoint_base.get('_content_preview_v1', {})
+                        if (save_value.document is not None and preview.get('visible_text')
+                                and preview.get('text_format') == 'markdown_complete_v1'
+                                and not indexed_gaps):
+                            from .content_stream import partial_text
+                            # Validate the same authored source, not the artifact's
+                            # separate assembly order for shared reusable blocks.
+                            display_text = partial_text(call['arguments'], preview['text_format']) or display_text
+                        save_parameter_repair.verify_display(runtime, request, display_text)
                         candidate = staged_candidate
                         result = {'ok':True,'object':next(row for row in content_objects.catalog(candidate, for_model=True)
                                                          if row['artifact_id']==artifact.id)}
@@ -2949,8 +2958,7 @@ async def _execute_tools_impl(
                         if approval is not None:
                             result['approved_execution'] = approval
                         if not value.continue_execution or value.show_content:
-                            record = content_objects.ContentRecord.model_validate_json(artifact.inline_text)
-                            saved_block = {'type': 'text', 'text': content_objects.render(document, record.display_gaps),
+                            saved_block = {'type': 'text', 'text': display_text,
                                            'content_artifact_id': artifact.id, 'content_delivery_final': value.delivery_complete and not value.continue_execution}
                     except (ValueError,TypeError,KeyError,PermissionError) as error:
                         code = str(error)
@@ -3086,7 +3094,10 @@ async def _execute_tools_impl(
                         totals.text = totals.text[:-len(turn_text)] + saved_block['text'] + turn_text
                     else:
                         totals.text += saved_block['text']
-                await sink.on_block(saved_block)
+                from .content_stream import saved_status
+                streamed = (saved_block.get('content_append_only') and
+                    runtime.checkpoint_base.get('_content_preview_v1', {}).get('visible_text') == saved_block['text'])
+                await sink.on_block(saved_status(saved_block) if streamed else saved_block)
                 chat_phase('content.published', task_id=request.task_id,
                            elapsed_ms=(time.monotonic() - content_save_started) * 1000,
                            metrics={'rendered_bytes': len(saved_block['text'].encode('utf-8'))})

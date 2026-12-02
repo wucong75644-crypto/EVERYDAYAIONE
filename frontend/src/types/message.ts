@@ -37,6 +37,7 @@ export interface TextPart {
   content_incomplete?: boolean;
   content_delivery_id?: string;
   content_append_only?: boolean;
+  content_delivery_final?: boolean;
 }
 
 export interface TaskProgressPart {

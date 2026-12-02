@@ -1,4 +1,5 @@
-import { receiveChatChunk, finishChatTiming } from '../utils/chatTiming';
+import { contentTextPosition, contentDeliveryStatus } from '../utils/contentDelivery';
+import { receiveChatChunk, finishChatTiming, appliedChatChunk } from '../utils/chatTiming';
 /**
  * WebSocket 消息处理器工厂
  *
@@ -111,6 +112,14 @@ const handlerDefinitions: Record<string, HandlerDefinition> = {
       projection.ensureBinding(conversation_id, message_id);
       receiveChatChunk(message_id, task_id, msg.payload?.stream_id as string | undefined, msg.payload?.execution_attempt as number | undefined);
 
+      const position = contentTextPosition(msg.payload);
+      if (msg.payload?.content_delivery_id && !position) return;
+      if (position) {
+        flushChunkBuffer(deps);
+        projection.appendTextChunk(conversation_id, chunk, position);
+        appliedChatChunk(message_id);
+        return;
+      }
       const bufferData = deps.chunkBufferRef.current.get(message_id);
       const prevChunk = bufferData?.chunk || '';
       const accumulated = prevChunk + chunk;
@@ -403,6 +412,14 @@ const handlerDefinitions: Record<string, HandlerDefinition> = {
   content_block_add: (_deps, msg, projection) => {
       const conversation_id = projection.resolveConversationId(msg);
       const messageId = projection.resolveMessageId(msg);
+      if (contentDeliveryStatus(msg.payload?.block)) {
+        if (!conversation_id || !projection.acceptDelivery(msg)) return;
+        if (messageId && !projection.canProjectStreaming(conversation_id, messageId)) return;
+        if (messageId) projection.ensureBinding(conversation_id, messageId);
+        flushChunkBuffer(_deps);
+        projection.projectDeliveryStatus(conversation_id, msg.payload?.block);
+        return;
+      }
       const block = parseContentPart(msg.payload?.block, {
         messageId,
         conversationId: conversation_id,

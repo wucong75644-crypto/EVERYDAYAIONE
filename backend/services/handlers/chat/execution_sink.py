@@ -146,8 +146,9 @@ class WebSocketExecutionSink:
             )
         )
 
-    async def on_text(self, text: str) -> None:
-        self.text += text
+    async def on_text(self, text: str, *, content_delivery_id=None, content_offset=None) -> None:
+        if content_delivery_id is None:
+            self.text += text
         self._chunk_count += 1
         await self._send(
             build_message_chunk(
@@ -155,6 +156,7 @@ class WebSocketExecutionSink:
                 conversation_id=self._conversation_id,
                 message_id=self._message_id,
                 chunk=text,
+                content_delivery_id=content_delivery_id, content_offset=content_offset,
             )
         )
         if self._chunk_count % 20 == 0:
@@ -177,7 +179,11 @@ class WebSocketExecutionSink:
         updated = upsert(self.blocks, block, self.text, self._content_offsets)
         if updated is not None:
             self.text = updated
-            await self._send_block(block)
+            if block.get("type") == "content_text_delta":
+                await self.on_text(block["chunk"], content_delivery_id=block["content_delivery_id"],
+                                   content_offset=block["content_offset"])
+            else:
+                await self._send_block(block)
             await self._save_blocks(self._task_id, self.blocks)
             return
         self.blocks.append(dict(block))

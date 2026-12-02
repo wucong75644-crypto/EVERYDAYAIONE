@@ -87,16 +87,20 @@ class ActorWebSink:
             )
         )
 
-    async def on_text(self, text: str) -> None:
+    async def on_text(self, text: str, *, content_delivery_id=None, content_offset=None) -> None:
         from services.agent.observability.chat_lifecycle import chat_phase
         self._body_events += 1
         if self._body_events == 1:
             chat_phase('sink.first_body', task_id=self._delivery.task_id, attempt=self._delivery.execution_attempt)
         self._diagnostics.on_text(len(text))
-        self._text += text
+        if content_delivery_id is None:
+            self._text += text
+        payload = {"chunk": text}
+        if content_delivery_id is not None:
+            payload.update(content_delivery_id=content_delivery_id, content_offset=content_offset)
         self._chunks_since_persist += 1
         delivery_seq = await self._append_event(
-            "message_chunk", {"chunk": text},
+            "message_chunk", payload,
         )
         if self._body_events == 1 and delivery_seq is not None:
             chat_phase('sink.first_persisted', task_id=self._delivery.task_id, attempt=self._delivery.execution_attempt)
@@ -106,6 +110,7 @@ class ActorWebSink:
                 conversation_id=self._delivery.conversation_id,
                 message_id=self._delivery.message_id,
                 chunk=text,
+                content_delivery_id=content_delivery_id, content_offset=content_offset,
                 delivery_session_id=self._session.session_id if self._session else None,
                 stream_id=self._session.stream_id if self._session else None,
                 execution_attempt=(
@@ -160,6 +165,10 @@ class ActorWebSink:
             self._text = updated
         else:
             self._blocks.append(block)
+        if block.get('type') == 'content_text_delta':
+            await self.on_text(block['chunk'], content_delivery_id=block['content_delivery_id'],
+                               content_offset=block['content_offset'])
+            return
         delivery_seq = await self._append_event(
             "content_block_add", {"block": block},
         )
