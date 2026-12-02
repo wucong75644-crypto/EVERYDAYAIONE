@@ -23,7 +23,7 @@ class ExecutionSink(Protocol):
     async def start(self) -> None:
         """生成开始。"""
 
-    async def on_text(self, text: str) -> None:
+    async def on_text(self, text: str, *, content_delivery_id=None, content_offset=None, from_reply=False) -> None:
         """接收模型文本增量。"""
 
     async def on_thinking(self, text: str) -> None:
@@ -62,17 +62,27 @@ class CollectingExecutionSink:
         self.text = ""
         self.thinking = ""
         self.blocks: list[dict[str, Any]] = []
+        self._content_offsets: dict[str, int] = {}
 
     async def start(self) -> None:
         return None
 
-    async def on_text(self, text: str) -> None:
-        self.text += text
+    async def on_text(self, text: str, *, content_delivery_id=None, content_offset=None, from_reply=False) -> None:
+        if from_reply:
+            from .content_stream import append_reply
+            self.text = append_reply(self.blocks, text, content_delivery_id, self.text, self._content_offsets)
+        else:
+            self.text += text
 
     async def on_thinking(self, text: str) -> None:
         self.thinking += text
 
     async def on_block(self, block: dict[str, Any]) -> None:
+        from .content_stream import upsert
+        updated = upsert(self.blocks, block, self.text, self._content_offsets)
+        if updated is not None:
+            self.text = updated
+            return
         self.blocks.append(block)
 
     async def on_block_update(self, block: dict[str, Any]) -> None:
@@ -125,6 +135,7 @@ class WebSocketExecutionSink:
         self.text = ""
         self.thinking = ""
         self.blocks: list[dict[str, Any]] = []
+        self._content_offsets: dict[str, int] = {}
         self._chunk_count = 0
 
     async def start(self) -> None:
@@ -139,8 +150,12 @@ class WebSocketExecutionSink:
             )
         )
 
-    async def on_text(self, text: str) -> None:
-        self.text += text
+    async def on_text(self, text: str, *, content_delivery_id=None, content_offset=None, from_reply=False) -> None:
+        if content_delivery_id is None:
+            self.text += text
+        elif from_reply:
+            from .content_stream import append_reply
+            self.text = append_reply(self.blocks, text, content_delivery_id, self.text, self._content_offsets)
         self._chunk_count += 1
         await self._send(
             build_message_chunk(
@@ -148,10 +163,13 @@ class WebSocketExecutionSink:
                 conversation_id=self._conversation_id,
                 message_id=self._message_id,
                 chunk=text,
+                content_delivery_id=content_delivery_id, content_offset=content_offset,
             )
         )
         if self._chunk_count % 20 == 0:
             await self._save_content(self._task_id, self.text)
+            if from_reply:
+                await self._save_blocks(self._task_id, self.blocks)
 
     async def on_thinking(self, text: str) -> None:
         self.thinking += text
@@ -166,6 +184,17 @@ class WebSocketExecutionSink:
         )
 
     async def on_block(self, block: dict[str, Any]) -> None:
+        from .content_stream import upsert
+        updated = upsert(self.blocks, block, self.text, self._content_offsets)
+        if updated is not None:
+            self.text = updated
+            if block.get("type") == "content_text_delta":
+                await self.on_text(block["chunk"], content_delivery_id=block["content_delivery_id"],
+                                   content_offset=block["content_offset"])
+            else:
+                await self._send_block(block)
+            await self._save_blocks(self._task_id, self.blocks)
+            return
         self.blocks.append(dict(block))
         await self._send_block(block)
         await self._save_blocks(self._task_id, self.blocks)

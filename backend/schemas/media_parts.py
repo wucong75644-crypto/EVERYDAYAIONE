@@ -12,6 +12,8 @@ class TextPart(BaseModel):
     text: str
     content_artifact_id: Optional[str] = None
     content_incomplete: Optional[bool] = None
+    content_delivery_id: Optional[str] = None
+    content_append_only: Optional[bool] = None
 
 
 class ImagePart(BaseModel):

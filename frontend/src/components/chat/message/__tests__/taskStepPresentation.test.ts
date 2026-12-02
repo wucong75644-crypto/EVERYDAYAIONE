@@ -12,6 +12,10 @@ describe('Model-directed card presentation', () => {
   it('keeps persisted legacy transcripts visible', () => {
     expect(taskStepPresentation(content([step('start_task_execution'), step('complete_task_step')])).hidden.size).toBe(0);
   });
+  it.each(['running', 'completed', 'error', 'cancelled'])('hides internal saving with status %s in old and new messages', status => {
+    expect(taskStepPresentation(content([step('save_task_text', status)])).hidden.has(0)).toBe(true);
+    expect(taskStepPresentation(content([marker, step('save_task_text', status)])).hidden.has(1)).toBe(true);
+  });
   it('removes only internal management cards, keeping business errors and results', () => {
     const view = taskStepPresentation(content([marker, step('start_task_execution'), step('save_task_text'),
       step('web_search'), step('code_execute', 'error'), step('knowledge_search'), step('erp_agent')]));

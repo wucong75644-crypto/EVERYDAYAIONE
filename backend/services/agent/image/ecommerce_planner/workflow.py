@@ -81,6 +81,8 @@ SIZE_SCOPE_GUIDANCE = (
 
 class ImageRequestContext(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
+    content_change: Literal['none', 'options', 'body'] | None = Field(default=None,
+        description='操作已保存稿件时必填：none原样执行，options仅修改输出规格，body修改内容（可同时改规格）。不授予执行权限。')
     # Read newer stored checkpoints after restoring the previous runtime. This
     # advisory field is neither offered to models nor serialized or executed.
     image_completion_scope: SkipJsonSchema[dict | None] = Field(default=None, exclude=True)
@@ -111,6 +113,8 @@ class ImageRequestContext(BaseModel):
     @model_serializer(mode='wrap')
     def compatible_canvas(self,handler):
         value=handler(self)
+        if self.content_change is None:
+            value.pop('content_change', None)
         if not self.size_rules:
             value.pop('size_rules', None)
         if self.canvas_resource is None:
@@ -283,7 +287,7 @@ async def classify_workflow(text, previous=None, *, org_id=None, selected_skill=
     tool['function']['parameters']['properties']['request_context']['required'] = ['size','platform','media','deliveries','materials','image_action']
     if (context or {}).get('request_resolution') is not None:
         tool['function']['parameters']['properties']['request_context']['required'].extend(['target', 'focus'])
-    tool['function']['parameters']['$defs']['MediaDirective']['required'] = ['tool','wait_for','wait_all','approved','confirmation_only']
+    tool['function']['parameters']['$defs']['MediaDirective']['required'] = ['tool','wait_for','wait_all','approved']
     waiting_indices = sorted({item['item_index'] for group in (context or {}).get('saved_groups', ())
         if group.get('confirmation_tool') for item in group.get('items', ()) if item.get('awaiting_confirmation')})
     approval_schema = tool['function']['parameters']['$defs']['MediaDirective']['properties']['approved']
@@ -325,8 +329,8 @@ async def classify_workflow(text, previous=None, *, org_id=None, selected_skill=
     prompt += ("用户本次新增的后续等待条件填写request_context.confirmation，结构只含tool、wait_for、wait_all。"
         "media仅表达已保存等待条目的批准；普通ready方案的approved为空。"
         "wait_for为需要用户后续确认的编号；整组等待用wait_all。只有本轮确实同意当前已保存条目才填写approved，"
-        "引用目录里的artifact_id和revision；仅确认、不含修改/新素材/其他新要求时confirmation_only=true。"
-        "用户明确要求某待确认稿改规格并出图时，approved保留本次明确同意出图的编号，confirmation_only=false；"
+        "引用目录里的artifact_id和revision；content_change=none表示原样使用，options表示仅改输出规格，body表示改内容或素材，可同时改规格。"
+        "用户明确要求某待确认稿改规格并出图时，content_change=options，approved保留本次明确同意出图的编号；不改写正文。"
         "后续后台会将本次批准限定到修订保存成功的对应条目，不批准其他条目。"
         "否定、解释或修改正文不是批准；确认不能授权旧版方案。用户说等我点头、说可以再做等含义一样的要求均属于等待，"
         "按完整条件含义理解，不要求固定说法。用户没设等待条件时不新增确认。已保存等待条件继续有效，且media.tool必须使用原工具。"

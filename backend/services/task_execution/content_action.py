@@ -15,13 +15,28 @@ class ActionView:
     items: tuple = ()
 
 
-def evaluate(runtime, request):
+def evaluate(runtime, request, *, include_delivery=True):
     from .request_resolution import binding, context, current_image_effects
-    from .content_delivery import input_revision, KEY
+    from .content_delivery import input_revision
     from .content_revision import pending_reads, saved_reference
     from .saved_image_revision import pending_execution
     from . import content_objects as co
     from services.handlers.chat.content_tools import semantic_context, semantic_intent
+    from .delivery_evidence import read
+    from .save_parameter_repair import read as read_repair, GUIDANCE, CONTINUATION_GUIDANCE
+    repair = read_repair(runtime, request)
+    if repair is not None:
+        return ActionView(completion={'stage':'save_repair_required', 'next_tool':co.SAVE,
+            'proposal_ref':repair['proposal_ref'],
+            'message':CONTINUATION_GUIDANCE if repair.get('kind') == 'continuation' else GUIDANCE})
+    observed = read(runtime, request)
+    delivery = {**observed.generic, 'state': observed.state}
+    if delivery['state'] == 'unconfirmed':
+        return ActionView(completion={'stage': 'save_unconfirmed', 'next_tool': 'respond_without_execution' if observed.native_unconfirmed else co.SAVE,
+            **delivery, 'message': '保存提案或旧版交付范围尚未核实。保留已有稿件，核验原调用与当前版本；不要重新创作或另存已保存内容。'})
+    if include_delivery and delivery['state'] == 'open':
+        return ActionView(completion={'stage': 'delivery_open', 'next_tool': 'respond_without_execution',
+            **delivery, 'message': '稿件已保存，本轮文字交付尚未关闭。继续保存剩余内容，或用finish_delivery引用全部已存稿件结束；不要重新保存已交付正文。'})
     selected = binding(runtime)
     if not selected:
         return ActionView()
@@ -30,18 +45,17 @@ def evaluate(runtime, request):
         and getattr(runtime, 'task_image_completion', None) is None)
     intent, target = semantic_intent(request, runtime), selected['target']
     frame = semantic_context(request, runtime)
-    if valid and intent == 'write' and target['kind'] != 'content':
-        delivery = runtime.checkpoint_base.get(KEY) or {}
-        artifact = next((a for a in co.objects(getattr(runtime, 'task_execution_state', None))
-                         if a.id == delivery.get('artifact_id')), None)
-        if (artifact and delivery.get('phase') == 'committed'
-                and delivery.get('owner_task_id') == str(runtime.task_id)
-                and delivery.get('input_revision') == input_revision(runtime, request)
-                and delivery.get('delivery_complete') is not False):
-            return ActionView()
+    if valid and intent in {'write', 'write_then_submit_images'} and target['kind'] != 'content':
+        if delivery['state'] in {'complete', 'open'}:
+            from .completion import execution_required
+            return ActionView(completion=execution_required(runtime, request) if intent == 'write_then_submit_images' else None)
         return ActionView(completion={'stage': 'author_required', 'next_tool': co.SAVE,
             'message': '本次要求的新方案尚未完整保存。用document保存整组及confirmation，不填写new_content。'})
     if target['kind'] != 'content':
+        from .completion import execution_required
+        pending = execution_required(runtime, request)
+        if pending:
+            return ActionView(completion=pending)
         return ActionView()
     revised = saved_reference(runtime, request, target)
     reads = [] if revised else pending_reads(runtime, request)

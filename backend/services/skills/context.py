@@ -39,14 +39,6 @@ def instruction_message(active, candidate, *, manual: bool, context_version: int
 
         profile = profile_for(candidate, active)
         if profile and profile[0] == REFERENCE_PROMPTS_PROFILE:
-            from services.task_execution.reference_prompt_format import MODEL_GUIDANCE
-            content += ('\n\n[当前平台文字交付规则] 本方法正文中“不调用工具”指不直接执行生图、联网或外部业务，'
-                        '不禁止使用平台save_task_text保存和展示文字方案。用户要求先看方案时不出图，'
-                        '通过当前工具定义的document交付全部方案及confirmation等待条件。'
-                        + MODEL_GUIDANCE + '用户明确的方案数量及各项规格优先于方法默认六套和统一规格。'
-                        'options逐项记录已确定的比例与清晰度；materials绑定实际执行会用到的原图，usage=input，'
-                        '仅供分析才用analysis。旧稿先读取再用base、updates修订，历史图按真实来源选择。'
-                        '资料齐全时交付方案，不用respond_without_execution的解释代替正文。')
             content += ('\n\n[当前平台执行尺寸规则] 以下只覆盖本方法正文中关于输出画布和像素的要求。'
                         + SIZE_GUIDANCE)
     return {'role': 'system', 'content': content}
@@ -59,10 +51,18 @@ def model_messages(messages, tools, active, instructions):
                + '\n用户最新请求决定当前动作，加载 Skill 不等于用户要求执行其完整流程；历史只补充相关背景，'
                '即使这条消息很简短，也必须结合所选 Skill 正文及其指定方法理解。'
                '先区分策划、写提示词、执行已有提示词、编辑或继续已保存方案；只检查当前阶段需要的输入。自动加载的方法不匹配时先退出再选择合适的方法。'
+               'active_skills 中的方法已由平台加载，正文已提供，直接使用，无需再次调用 activate_skill。'
+               'activate_skill 仅用于当前候选目录及工具参数允许的其他未加载方法。'
                '以上为本次模型请求实际提供的工具，名称以此为准。'
                '只有返回的真实工具结果才表示操作已执行；不能用代码块、XML、'
                '伪调用文字代替工具调用，也不能把打算执行说成已经执行。'
                '向用户直接说明缺少的能力或资料，不复述内部字段名或配置。')
+    if 'save_task_text' in names:
+        from services.task_execution.content_block_contract import guidance
+        function = next(t['function'] for t in tools if t['function']['name'] == 'save_task_text')
+        specific_contract = bool({'repair', 'continuation', 'reply_text'} & function.get('parameters', {}).get('properties', {}).keys())
+        content += ('\n[当前平台成果交付规则] Skill要求的内容完整保留；通过当前保存合同交付只改变承载方式。'
+                    + (function['description'] if specific_contract else guidance()))
     if not names:
         content += ('当前没有可调用工具。输入已满足方法所需资料时直接处理；'
                     '只有确实缺少、需要从外部获取的信息时才说明工具限制并请求资料。'

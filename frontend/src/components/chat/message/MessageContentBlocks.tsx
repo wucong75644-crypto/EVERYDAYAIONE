@@ -62,6 +62,11 @@ export default function MessageContentBlocks({
   animateInitialTail = false,
 }: MessageContentBlocksProps) {
   const presentation = taskStepPresentation(message.content);
+  const saveStatusUnconfirmed = !isStreaming && !isRegenerating
+    && message.content.some(part => part.type === 'tool_step'
+      && part.tool_name === 'save_task_text' && ['error', 'cancelled'].includes(part.status))
+    && !message.content.some(part => part.type === 'text'
+      && (part.content_artifact_id || part.content_incomplete));
   const hasImageTool = message.content.some(part => part.type === 'tool_step' && part.tool_name === 'generate_image');
   const firstScheduledTaskFormIndex = message.content.findIndex((part) => (
     part.type === 'form'
@@ -70,7 +75,7 @@ export default function MessageContentBlocks({
   ));
   const displayText = (rawText: string, index: number) => {
     const part = message.content[index];
-    if (part?.type === 'text' && part.content_artifact_id) return rawText;
+    if (part?.type === 'text' && (part.content_artifact_id || part.content_delivery_id)) return rawText;
     const text = hasImageTool ? imagePlanText(rawText) : rawText;
     // Retain the existing filter for legacy text following scheduled-task forms.
     return index > firstScheduledTaskFormIndex
@@ -78,24 +83,25 @@ export default function MessageContentBlocks({
   };
   const lastIndex = message.content.length - 1;
   const lastPart = message.content[lastIndex];
-  const liveTextIndex = isStreaming && lastPart?.type === 'text' && !lastPart.content_artifact_id ? lastIndex : -1;
+  const liveTextIndex = isStreaming && lastPart?.type === 'text' && !lastPart.content_artifact_id && !lastPart.content_delivery_id ? lastIndex : -1;
   const liveText = liveTextIndex >= 0 ? displayText((lastPart as { text: string }).text, liveTextIndex) : '';
   const restored = streamingTextDisplayBaseline(message.content, liveTextIndex);
   const liveBaseline = restored ? { ...restored, text: displayText(restored.text, liveTextIndex) } : undefined;
 
   return (
     <div className={`${MESSAGE_CONTENT_LAYOUT.fill} space-y-1`}>
+      {/* Skill status describes this reply; its position does not depend on text placeholders or event arrival order. */}
+      {isSkillUiEnabled() && message.content.filter(part => part.type === 'skill_step').map(part => (
+        <div key={part.step_id} role="status" className="py-1 text-xs text-text-tertiary">
+          {part.status === 'completed'
+            ? `已启用 Skill · ${part.name} · ${skillVersion(part.revision ?? '')}`
+            : `Skill 未启用 · ${part.reason ?? '暂时无法启用，请稍后重试。'}`}
+        </div>
+      ))}
       {message.content.map((part, idx) => {
         // Progress remains persisted for recovery; the header owns its display.
         if (part.type === 'task_progress') return null;
-        if (part.type === 'skill_step') {
-          if (!isSkillUiEnabled()) return null;
-          return <div key={part.step_id} role="status" className="py-1 text-xs text-text-tertiary">
-            {part.status === 'completed'
-              ? `已启用 Skill · ${part.name} · ${skillVersion(part.revision ?? '')}`
-              : `Skill 未启用 · ${part.reason ?? '暂时无法启用，请稍后重试。'}`}
-          </div>;
-        }
+        if (part.type === 'skill_step') return null;
         if (part.type === 'thinking') {
           const tp = part as { text?: string; duration_ms?: number };
           if (!tp.text && tp.duration_ms == null) return null;
@@ -133,6 +139,13 @@ export default function MessageContentBlocks({
           const rawText = (part as { text: string }).text;
           const text = displayText(rawText, idx);
           if (!text) return null;
+          if (part.content_delivery_id) {
+            const baseline = streamingTextDisplayBaseline(message.content, idx);
+            return <MarkdownRenderer timingBody key={part.content_delivery_id} content={text}
+              isStreaming={isStreaming && part.content_incomplete === true}
+              streamingSegment={`${message.id}:${part.content_delivery_id}`}
+              streamingBaseline={baseline} animateInitial={animateInitialTail} />;
+          }
           if (idx === liveTextIndex) return null;
           return (
             <MarkdownRenderer
@@ -371,6 +384,17 @@ export default function MessageContentBlocks({
           />
         );
       })()}
+      {!isStreaming && !isRegenerating && message.content.some(part => part.type === 'text'
+        && part.content_delivery_id && part.content_incomplete && !part.content_artifact_id) && (
+        <p role="status" className="text-sm text-text-secondary">
+          已显示的内容尚未完整保存，暂不可用于生图。
+        </p>
+      )}
+      {saveStatusUnconfirmed && (
+        <p role="status" className="text-sm text-text-secondary">
+          内容保存曾出现异常，保存状态尚未确认，请确认后再用于后续生成。
+        </p>
+      )}
       {(isStreaming || isRegenerating) && (
         <LoadingPlaceholder text={agentStepHint || (
           textContent ? 'AI 正在输出' : streamingThinking ? 'AI 正在思考' : 'AI 正在处理'

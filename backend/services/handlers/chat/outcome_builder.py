@@ -81,7 +81,8 @@ def _build_part(block: dict[str, Any]) -> ContentPart | None:
         )
     if block_type == "text":
         return TextPart(text=block["text"], content_artifact_id=block.get("content_artifact_id"),
-                        content_incomplete=block.get("content_incomplete"))
+                        content_incomplete=block.get("content_incomplete"),
+                        content_delivery_id=block.get("content_delivery_id"))
     if block_type == "task_progress":
         from schemas.message import TaskProgressPart
         return TaskProgressPart(**block)

@@ -158,7 +158,7 @@ async def prepare_calls(runtime, request, calls, context=None):
             reference = value.get('base') if call['name'] == co.SAVE else value.get('content_source')
             if not isinstance(reference, dict):
                 continue
-            reference = {k: reference[k] for k in ('artifact_id', 'item_index', 'sha256') if k in reference}
+            reference = {k: reference[k] for k in ('artifact_id', 'item_index', 'sha256', 'revision', 'plan_id') if k in reference}
             # Unknown selectors remain owned by the original tool's argument
             # and source validation, including ordinary inline-image repair.
             identity = reference.get('artifact_id')
@@ -181,7 +181,7 @@ def call_state(runtime, call):
             return getattr(runtime, 'task_execution_state', None)
         ref = value.get('base') if call['name'] == co.SAVE else value.get('content_source')
         if isinstance(ref, dict):
-            return state_for(runtime, {k: ref[k] for k in ('artifact_id', 'item_index', 'sha256') if k in ref})
+            return state_for(runtime, {k: ref[k] for k in ('artifact_id', 'item_index', 'sha256', 'revision', 'plan_id') if k in ref})
     except (ValueError, TypeError, KeyError):
         pass
     return getattr(runtime, 'task_execution_state', None)

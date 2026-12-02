@@ -1,3 +1,4 @@
+import { contentTextPosition, contentDeliveryStatus, type ContentTextPosition } from '../utils/contentDelivery';
 /**
  * 消息流投影层。
  *
@@ -67,7 +68,8 @@ export interface MessageStreamProjection {
   canProjectStreaming: (conversationId: string, messageId: string) => boolean;
   ensureBinding: (conversationId: string, messageId: string) => void;
   ensureMessageBinding: (msg: WSIncomingMessage, conversationId?: string) => string | undefined;
-  appendTextChunk: (conversationId: string, chunk: string) => void;
+  appendTextChunk: (conversationId: string, chunk: string, position?: ContentTextPosition) => void;
+  projectDeliveryStatus: (conversationId: string, value: unknown) => boolean;
   appendThinkingChunk: (conversationId: string, chunk: string) => void;
   restore: (
     conversationId: string,
@@ -215,8 +217,8 @@ export function createMessageStreamProjection(deps: HandlerDeps): MessageStreamP
     return conversationId;
   };
 
-  const appendTextChunk = (conversationId: string, chunk: string): void => {
-    if (chunk) getStore().appendStreamingContent(conversationId, chunk);
+  const appendTextChunk = (conversationId: string, chunk: string, position?: ContentTextPosition): void => {
+    if (chunk) getStore().appendStreamingContent(conversationId, chunk, position);
   };
 
   const appendThinkingChunk = (conversationId: string, chunk: string): void => {
@@ -237,13 +239,20 @@ export function createMessageStreamProjection(deps: HandlerDeps): MessageStreamP
     }
   };
 
+  const projectDeliveryStatus = (conversationId: string, value: unknown): boolean => {
+    const status = contentDeliveryStatus(value);
+    if (!status) return false;
+    getStore().commitContentDelivery(conversationId, status);
+    return true;
+  };
+
   const projectBlock = (conversationId: string, block: ContentPart): void => {
     const store = getStore();
     if (block.type === 'tool_step' && block.tool_call_id && block.status !== 'running') {
       store.updateContentBlock(conversationId, block.tool_call_id, block);
       return;
     }
-    if (block.type === 'text' && !block.content_artifact_id) {
+    if (block.type === 'text' && !block.content_artifact_id && !block.content_delivery_id) {
       store.replaceLastTextBlock(conversationId, block as TextPart);
       return;
     }
@@ -278,9 +287,14 @@ export function createMessageStreamProjection(deps: HandlerDeps): MessageStreamP
     };
     if (!acceptDelivery(replayMessage)) return;
     const chunk = stringValue(eventPayload?.chunk);
-    if (eventType === 'message_chunk' && chunk) appendTextChunk(conversationId, chunk);
+    if (eventType === 'message_chunk' && chunk) {
+      const position = contentTextPosition(eventPayload);
+      if (eventPayload?.content_delivery_id && !position) return;
+      appendTextChunk(conversationId, chunk, position);
+    }
     if (eventType === 'thinking_chunk' && chunk) appendThinkingChunk(conversationId, chunk);
     if (eventType === 'content_block_add' && eventPayload?.block) {
+      if (projectDeliveryStatus(conversationId, eventPayload.block)) return;
       const block = parseContentPart(eventPayload.block, {
         messageId,
         conversationId,
@@ -302,6 +316,7 @@ export function createMessageStreamProjection(deps: HandlerDeps): MessageStreamP
     appendThinkingChunk,
     restore,
     projectBlock,
+    projectDeliveryStatus,
     projectReplayEvent,
   };
 }

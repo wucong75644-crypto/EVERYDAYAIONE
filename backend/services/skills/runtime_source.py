@@ -96,19 +96,31 @@ class ActorSkillSource:
         return [c for c in candidates if self.task_mode in c.catalog_metadata.task_modes
                 and discoverable(c.skill_key, c.scope_kind, 'interactive')]
 
-    @measure_skill("body")
-    async def load(self, candidate, *, restoring: bool = False):
-        # Recheck current identity and business permissions, even on replay.
+    async def _checked_revision(self, candidate, *, restoring=False):
         context = await self._resolution_context([candidate])
         if not SkillResolver().select(context, [candidate], restoring=restoring):
             raise SkillError("SKILL_ACCESS_DENIED")
 
-        def read():
+        def check():
             revision = self.repository.assigned_revision(candidate.package_id, candidate.revision, restoring=restoring)
             package = self.repository.get_package(candidate.package_id)
             if (package.skill_key != candidate.skill_key
                     or revision.catalog_metadata != candidate.catalog_metadata):
                 raise SkillError("SKILL_PINNED_METADATA_MISMATCH")
+            return package, revision
+
+        return await asyncio.to_thread(check)
+
+    async def verify_active(self, candidate, active):
+        # Revalidate the current grant and exact pin without loading the body again.
+        _, revision = await self._checked_revision(candidate)
+        if active.revision != revision.revision or active.body_sha256 != revision.body_sha256:
+            raise SkillError("SKILL_PINNED_METADATA_MISMATCH")
+
+    @measure_skill("body")
+    async def load(self, candidate, *, restoring: bool = False):
+        package, revision = await self._checked_revision(candidate, restoring=restoring)
+        def read():
             storage = SkillStorage(self.settings.skill_storage_root,
                                    workspace_root=self.settings.file_workspace_root)
             return storage.validate(package, PublishRevision(

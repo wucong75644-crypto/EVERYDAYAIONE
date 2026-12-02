@@ -1,0 +1,473 @@
+"""Scoped parameter repair and append-only completion of a visible save proposal.
+
+No second artifact store, business dispatch, or model-authored replacement body.
+The expanded call still goes through the existing save checks and transaction.
+"""
+from __future__ import annotations
+
+import copy
+import json
+
+from . import content_objects as co
+from .contracts import TaskError
+from .reducer import digest
+
+FIELD = 'parameter_repair'
+CONTINUATION_GUIDANCE = ('原始保存参数未闭合，已显示原稿由后台保留。仅调用continuation，复制proposal_ref，'
+    'patches按所附路径append未写完的末段或后续板块/方案；append字符串只填末尾新增部分，append数组只填新增条目。'
+    '已有正文不能替换、重交或重复追加；素材/规格仅用所列set/remove路径修正。'
+    '不用拼JSON续串，不输出保存说明。按Skill和用户完成交付，保存回执成功才表示已保存。')
+GUIDANCE = ('本轮完整原稿已由后台保留。仅用repair引用当前proposal_ref，按所附路径修正参数；'
+            '不提交text/document/base，不重写正文、标题、方案数量或顺序，不输出保存说明。'
+            '素材是数组，reference是对象；错放的非空参数须映射到合法位置，不能丢弃以通过校验。'
+            '后台校验参数后用同一原稿保存；保存回执成功才表示已保存。')
+
+
+def read(runtime, request=None):
+    from .content_delivery import current
+    record = current(runtime, request)
+    repair = record.get(FIELD)
+    if not repair or record.get('phase') == 'committed':
+        return None
+    continuation = repair.get('kind') == 'continuation'
+    source = repair.get('raw_arguments') if continuation else repair.get('arguments')
+    if (continuation and repair.get('parameters_sha256') != digest(repair.get('original_parameters'))
+            or continuation and repair.get('parsed_sha256') != digest(repair.get('arguments'))
+            or repair.get('version') not in (1, 2) or repair.get('source_sha256') != digest(source)
+            or repair.get('status') not in {'ready', 'blocked'}
+            or not continuation and repair.get('status') == 'ready'
+                and repair.get('body_sha256') != digest(_body(repair['arguments']))
+            or repair.get('display_sha256') != digest(repair.get('display_text'))):
+        raise TaskError('CONTENT_REPAIR_PROPOSAL_CHANGED')
+    return repair
+
+
+def _body(args):
+    if 'text' in args and 'document' not in args:
+        co.SaveContent.model_validate({'text': args['text']})
+        return {'text': args['text']}
+    if 'document' not in args or any(k in args for k in ('text', 'base', 'message_source')):
+        raise ValueError('not a complete authoring proposal')
+    document = copy.deepcopy(args['document'])
+    for item in document['items']:
+        item.pop('materials', None)
+        item.pop('options', None)
+    co.ContentDocument.model_validate(document)
+    return {'document': document}
+
+
+def _resolve(parameters, node):
+    from services.tools.argument_validation import _local_schema_reference
+    if '$ref' in node:
+        return _resolve(parameters, _local_schema_reference(parameters, node['$ref']))
+    if 'anyOf' in node:
+        return _resolve(parameters, next(n for n in node['anyOf'] if n.get('type') != 'null'))
+    return node
+
+
+def _item_properties(parameters):
+    document = _resolve(parameters, parameters['properties']['document'])
+    return _resolve(parameters, document['properties']['items']['items'])['properties']
+
+
+def _unfinished_string_path(raw):
+    """Find the JSON value at EOF, without matching any prose or Skill headings."""
+    decoder = json.JSONDecoder()
+    class End(Exception):
+        def __init__(self, path=None): self.path = path
+    def skip(index):
+        while index < len(raw) and raw[index].isspace(): index += 1
+        return index
+    def visit(index, path):
+        index = skip(index)
+        if index >= len(raw): raise End()
+        if raw[index] == '{':
+            index = skip(index+1)
+            while index < len(raw) and raw[index] != '}':
+                try: key, index = decoder.raw_decode(raw,index)
+                except ValueError: raise End()
+                index = skip(index)
+                if index >= len(raw) or raw[index] != ':': raise End()
+                index = skip(visit(index+1,path+'/'+str(key)))
+                if index >= len(raw): raise End()
+                if raw[index] == '}': return index+1
+                if raw[index] != ',': raise End()
+                index = skip(index+1)
+            if index >= len(raw): raise End()
+            return index+1
+        if raw[index] == '[':
+            index, position = skip(index+1), 0
+            while index < len(raw) and raw[index] != ']':
+                index = skip(visit(index,path+'/'+str(position)))
+                if index >= len(raw): raise End()
+                if raw[index] == ']': return index+1
+                if raw[index] != ',': raise End()
+                index, position = skip(index+1), position+1
+            if index >= len(raw): raise End()
+            return index+1
+        try: _, end = decoder.raw_decode(raw,index); return end
+        except ValueError: raise End(path if raw[index] == '"' else None)
+    try: visit(0,'')
+    except End as end: return end.path
+    except (RecursionError,TypeError): return None
+    return None
+
+
+def _append_paths(args, parameters, raw):
+    """Only trailing content can grow. Every final render must retain its prefix."""
+    text = {'type': 'string', 'minLength': 1, 'maxLength': 32000}
+    unfinished = _unfinished_string_path(raw)
+    if isinstance(args.get('text'), str):
+        return {'/text': text} if unfinished == '/text' else {}
+    document = args.get('document', {})
+    if not isinstance(document, dict) or not isinstance(document.get('items', []), list):
+        return {}
+    schema = _resolve(parameters, parameters['properties']['document'])
+    item_schema = schema['properties']['items']['items']
+    result = {'/document/items': {'type':'array','minItems':1,'maxItems':100,'items':copy.deepcopy(item_schema)}}
+    items = document.get('items', [])
+    shared = document.get('shared_blocks')
+    if not items and isinstance(shared,list):
+        result['/document/shared_blocks'] = {**copy.deepcopy(schema['properties']['shared_blocks']), 'minItems':1}
+        if shared and isinstance(shared[-1],dict) and isinstance(shared[-1].get('text'),str):
+            path = f'/document/shared_blocks/{len(shared)-1}/text'
+            if path == unfinished: result[path] = text
+    if items and isinstance(items[-1], dict):
+        item, prefix = items[-1], f'/document/items/{len(items)-1}'
+        props = _item_properties(parameters)
+        if isinstance(item.get('blocks'), list):
+            result[prefix+'/blocks'] = {**copy.deepcopy(props['blocks']), 'minItems':1}
+            blocks = item['blocks']
+            if blocks and isinstance(blocks[-1],dict) and isinstance(blocks[-1].get('text'),str):
+                path = prefix+f'/blocks/{len(blocks)-1}/text'
+                if path == unfinished: result[path] = text
+        elif isinstance(item.get('body'), str):
+            if prefix+'/body' == unfinished: result[prefix+'/body'] = text
+    return result
+
+
+def _apply(repair, patches, *, preview=False):
+    candidate = copy.deepcopy(repair['arguments'])
+    unfinished = _unfinished_string_path(repair.get('raw_arguments',''))
+    if unfinished in repair.get('append_paths', {}) and repair['append_paths'][unfinished].get('type') == 'string':
+        if not any(isinstance(p,dict) and p.get('op') == 'append' and p.get('path') == unfinished
+                   and isinstance(p.get('value'),str) and p['value'] for p in patches):
+            raise TaskError('CONTENT_CONTINUATION_INCOMPLETE')
+    for patch in patches:
+        path, op = patch.get('path'), patch.get('op')
+        if op == 'append' and path in repair.get('append_paths', {}):
+            parts = path.strip('/').split('/')
+            parent = candidate
+            for key in parts[:-1]:
+                parent = parent[int(key)] if isinstance(parent,list) else parent[key]
+            key = int(parts[-1]) if isinstance(parent,list) else parts[-1]
+            current, value = parent.get(key, []) if isinstance(parent,dict) else parent[key], patch.get('value')
+            if isinstance(current,str) and isinstance(value,str) or isinstance(current,list) and isinstance(value,list):
+                parent[key] = current + copy.deepcopy(value)
+            elif not preview:
+                raise TaskError('CONTENT_CONTINUATION_INCOMPLETE')
+        elif not preview and op == 'append':
+            raise TaskError('CONTENT_REPAIR_BODY_CHANGED')
+    return candidate
+
+
+def preview_arguments(repair, wire):
+    if wire.get('proposal_ref') != repair['proposal_ref'] or not isinstance(wire.get('patches'), list):
+        return None
+    try:
+        paths = [patch['path'] for patch in wire['patches'] if isinstance(patch,dict) and 'path' in patch]
+        if len(paths) != len(set(paths)):
+            return None
+        return _apply(repair, wire['patches'], preview=True)
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return None
+
+
+def arm(runtime, request, blocks, parameters):
+    """Freeze a visible new draft before the rejection is committed."""
+    from .content_delivery import current, KEY, checked_size
+    value = current(runtime, request)
+    if read(runtime, request) or value.get('phase') != 'proposed' or value.get('projection_source') != 'tool':
+        return
+    calls = value.get('calls') or []
+    if (not parameters or len(calls) != 1 or calls[0].get('name') != co.SAVE):
+        return
+    raw = calls[0]['arguments']
+    preview = next((b for b in blocks if b.get('content_delivery_id') == value.get('logical_delivery_id')), None)
+    if preview is None or not preview.get('text'):
+        return
+    continuation = False
+    from_reply = value.get('reply_source') is True
+    from services.tools.argument_validation import decode_tool_arguments
+    try:
+        args = decode_tool_arguments(raw)
+    except json.JSONDecodeError:
+        if from_reply:
+            return  # Metadata retries reuse the parsed reply document.
+        from pydantic_core import from_json
+        try:
+            args = from_json(raw, allow_partial='trailing-strings')
+            continuation = True
+        except ValueError:
+            return
+    except ValueError:
+        args = {}  # Duplicate/invalid fields cannot be repaired by appending.
+    if from_reply:
+        from .reply_content_source import materialize
+        try:
+            args = materialize(args, runtime.checkpoint_base.get('_content_preview_v1', {}).get('reply_document'))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return  # No proven block boundaries to freeze.
+    if not isinstance(args, dict) or any(k in args for k in ('base', 'message_source')):
+        return
+    if not args and not continuation:
+        args = {'document': {}}  # Freeze and stop an unsafe visible authoring error.
+    if sum(k in args for k in ('text', 'document')) != 1:
+        return
+    body_hash, paths, removals, definitions, status = None, {}, {}, {}, 'blocked'
+    try:
+        body = _body(args)
+        body_hash = digest(body)
+        document = co.SaveContent.model_validate({'text': body['text']}).document if 'text' in body else co.ContentDocument.model_validate(body['document'])
+        structured = bool(document.shared_blocks or any(item.blocks for item in document.items))
+        document = document.model_copy(update={'version': 3 if structured else document.version,
+                                               'text_format': value.get('text_format')})
+        from services.handlers.chat.content_stream import partial_text
+        display = (value['text'] if from_reply else
+                   partial_text(raw, value['text_format']) if value.get('text_format') == 'markdown_complete_v1'
+                   else co.render(document))
+        if display == preview['text']:
+            props = _item_properties(parameters) if 'document' in body else {}
+            fields = {k: copy.deepcopy(props[k]) for k in ('materials', 'options') if k in props}
+            paths = {f'/document/items/{i}/{k}': node for i in range(len(args.get('document', {}).get('items', [])))
+                     for k, node in fields.items()}
+            removals = {f'/{k}': k for k in args if k not in parameters['properties'] and k in fields}
+            definitions = copy.deepcopy(parameters.get('$defs', {}))
+            if paths or removals:
+                status = 'ready'
+    except (ValueError, TypeError, KeyError, AttributeError, StopIteration):
+        pass  # Preserve the visible text and stop if metadata repair is unsafe.
+    if continuation:
+        props = _item_properties(parameters) if isinstance(args.get('document'), dict) else {}
+        items = args.get('document', {}).get('items', []) if isinstance(args.get('document'), dict) else []
+        if not isinstance(items, list):
+            items = []
+            continuation = False
+        fields = {k: copy.deepcopy(props[k]) for k in ('materials', 'options') if k in props}
+        paths = {f'/document/items/{i}/{k}': node
+                 for i in range(len(items)) for k,node in fields.items()}
+        removals = {f'/{k}': k for k in args if k not in parameters['properties'] and k in fields}
+        definitions = copy.deepcopy(parameters.get('$defs', {}))
+        status = 'ready' if continuation else 'blocked'
+    elif value.get('finish_reason') in {'length', 'incomplete'}:
+        status = 'blocked'  # A closed call without a terminal event isn't a confirmed full response.
+    repair = {'version': 1, 'status': status, 'proposal_ref': 'proposal_' + digest([
+        str(runtime.task_id), value['input_revision'], value['proposal_id'], digest(args)])[:28],
+        'arguments': args, 'source_sha256': digest(args), 'source_call_id': calls[0]['id'],
+        'body_sha256': body_hash, 'display_text': preview['text'], 'display_sha256': digest(preview['text']),
+        'text_format': value.get('text_format'), 'paths': paths, 'removals': removals,
+        'definitions': definitions}
+    if continuation:
+        repair.update(version=2, kind='continuation', raw_arguments=raw, source_sha256=digest(raw),
+                      original_parameters=copy.deepcopy(parameters), parameters_sha256=digest(parameters),
+                      parsed_sha256=digest(args), append_paths=_append_paths(args, parameters, raw))
+    runtime.checkpoint_base[KEY] = checked_size({**value, FIELD: repair})
+
+
+def schema(runtime, request=None):
+    repair = read(runtime, request)
+    if repair is None:
+        return None
+    branches = []
+    for path, value in repair['paths'].items():
+        branches.append({'type': 'object', 'additionalProperties': False,
+            'required': ['op', 'path', 'value'], 'properties': {
+                'op': {'const': 'set'}, 'path': {'const': path}, 'value': copy.deepcopy(value)}})
+    for path, value in repair.get('append_paths', {}).items():
+        branches.append({'type':'object','additionalProperties':False,'required':['op','path','value'],
+            'properties': {'op':{'const':'append'},'path':{'const':path},'value':copy.deepcopy(value)}})
+    for path in repair['removals']:
+        branches.append({'type': 'object', 'additionalProperties': False,
+            'required': ['op', 'path'], 'properties': {'op': {'const': 'remove'}, 'path': {'const': path}}})
+    # A text-only body with no supported metadata has no safe parameter repair.
+    patch = {'oneOf': branches} if branches else {'not': {}}
+    definitions, needed = {}, list(branches)
+    while needed:
+        node = needed.pop()
+        if isinstance(node, dict):
+            ref = node.get('$ref', '')
+            if ref.startswith('#/$defs/') and ref[8:] not in definitions:
+                definitions[ref[8:]] = copy.deepcopy(repair['definitions'][ref[8:]])
+                needed.append(definitions[ref[8:]])
+            needed.extend(node.values())
+        elif isinstance(node, list):
+            needed.extend(node)
+    result = {'type': 'object', 'additionalProperties': False, 'required': ['repair'],
+        '$defs': definitions, 'properties': {'repair': {
+            'type': 'object', 'additionalProperties': False, 'required': ['proposal_ref', 'patches'],
+            'properties': {'proposal_ref': {'type': 'string', 'const': repair['proposal_ref']},
+                'patches': {'type': 'array', 'minItems': 1, 'maxItems': max(1, len(branches)), 'items': patch}}}}}
+    if repair.get('kind') == 'continuation':
+        form = result['properties'].pop('repair')
+        form['required'] = ['proposal_ref', 'patches']
+        unfinished = _unfinished_string_path(repair['raw_arguments'])
+        if unfinished in repair['append_paths'] and repair['append_paths'][unfinished].get('type') == 'string':
+            form['properties']['patches']['contains'] = {'type':'object','required':['op','path'],
+                'properties':{'op':{'const':'append'},'path':{'const':unfinished}}}
+        result['properties']['continuation'] = form
+        result['required'] = ['continuation']
+    return result
+
+
+def offer(runtime, request, tools):
+    parameters = schema(runtime, request)
+    if parameters is None:
+        return tools
+    result = copy.deepcopy(tools)
+    for tool in result:
+        if tool.get('function', {}).get('name') == co.SAVE:
+            tool['function'].update(description=(CONTINUATION_GUIDANCE if read(runtime, request).get('kind') == 'continuation' else GUIDANCE), parameters=parameters)
+    return result
+
+
+def feedback(runtime, request, result):
+    parameters = schema(runtime, request)
+    if parameters is None:
+        return result
+    repair = read(runtime, request)
+    continuation = repair.get('kind') == 'continuation'
+    extra = {}
+    if continuation:
+        args = repair['arguments']
+        items = args.get('document', {}).get('items', [])
+        from jsonschema import Draft202012Validator
+        issues = [{'path': '$' + ''.join(f'[{k}]' if isinstance(k,int) else '.'+k for k in e.absolute_path),
+                   'reason':e.message[:250]}
+                  for e in Draft202012Validator(repair['original_parameters']).iter_errors(args)]
+        extra = {'recovered_issues':issues[:16],
+                 'unfinished_value_path': _unfinished_string_path(repair['raw_arguments']),
+                 'append_paths': list(repair['append_paths']),
+                 'frozen_items': [{'index':i,'title':v.get('title'),
+                    'blocks':len(v.get('blocks',[]))} for i,v in enumerate(items) if isinstance(v,dict)],
+                 'continuation_rules': '未闭合的是正文text时必须先补完该末段，不能跳过并把截断正文当完整稿。append只提交新增内容，不重复原稿。补末段只追加缺少的文字；新增方案用/document/items数组追加。当前方案的错误素材可set对应materials完整数组。不要自行新增原稿没有的说明段落或输出参数。'}
+    return {**{k: v for k, v in result.items() if k not in ('parameters', 'required_fields', 'allowed_forms', 'message')},
+        'message': CONTINUATION_GUIDANCE if continuation else GUIDANCE, 'parameters': parameters, 'proposal_ref': repair['proposal_ref'],
+        'recovery': {'action': 'continue_arguments' if continuation else 'repair_parameters'},
+        'allowed_repairs': list(repair['paths']) + list(repair['removals']), **extra}
+
+
+def _normalized(value):
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except ValueError:
+            pass
+    return value
+
+
+def _preserved(value, targets):
+    value = _normalized(value)
+    if value in (None, '', [], {}):
+        return True
+    if isinstance(value, list):
+        return all(any(item in target for target in targets if isinstance(target, list)) for item in value)
+    return any(value == target for target in targets)
+
+
+def expand(runtime, request, raw):
+    repair = read(runtime, request)
+    if repair is None:
+        if 'repair' in raw or 'continuation' in raw:
+            raise TaskError('CONTENT_REPAIR_PROPOSAL_UNAVAILABLE')
+        return raw
+    if repair['status'] == 'blocked':
+        raise TaskError('CONTENT_REPAIR_UNAVAILABLE')
+    from jsonschema import Draft202012Validator
+    error = next(Draft202012Validator(schema(runtime, request)).iter_errors(raw), None)
+    if error is not None:
+        from .reference_prompt_format import FormatArgumentsError
+        raise FormatArgumentsError([{'path': '$.repair', 'reason': '只接受当前proposal_ref及所列参数路径；不重新提交正文。'}], code=co.INVALID_OBJECT)
+    continuation = repair.get('kind') == 'continuation'
+    candidate = (_apply(repair, raw['continuation']['patches']) if continuation
+                 else copy.deepcopy(repair['arguments']))
+    seen, removed = set(), []
+    for patch in raw['continuation' if continuation else 'repair'].get('patches', []):
+        path = patch['path']
+        if path in seen:
+            raise TaskError('CONTENT_REPAIR_PATH_DUPLICATE')
+        seen.add(path)
+        if patch['op'] == 'append':
+            continue
+        parts = path.split('/')[1:]
+        if patch['op'] == 'remove':
+            removed.append((repair['removals'][path], candidate.pop(parts[0], None)))
+        else:
+            candidate['document']['items'][int(parts[2])][parts[3]] = copy.deepcopy(patch['value'])
+    for field, value in removed:
+        targets = [item.get(field) for item in candidate.get('document', {}).get('items', [])]
+        if not _preserved(value, targets):
+            raise TaskError('CONTENT_REPAIR_MAPPING_REQUIRED')
+    if continuation:
+        error = next(Draft202012Validator(repair['original_parameters']).iter_errors(candidate), None)
+        if error is not None:
+            from .reference_prompt_format import FormatArgumentsError
+            path = '$' + ''.join(f'[{k}]' if isinstance(k,int) else '.'+k for k in error.absolute_path)
+            raise FormatArgumentsError([{'path':path,'reason':error.message[:250]}], code=co.INVALID_OBJECT)
+    if not continuation and digest(_body(candidate)) != repair['body_sha256']:
+        raise TaskError('CONTENT_REPAIR_BODY_CHANGED')
+    return candidate
+
+
+def verify_display(runtime, request, text):
+    repair = read(runtime, request)
+    changed = repair is not None and (not text.startswith(repair['display_text']) if repair.get('kind') == 'continuation'
+        else text != repair['display_text'] or digest(text) != repair['display_sha256'])
+    if repair is None:
+        preview = runtime.checkpoint_base.get('_content_preview_v1', {}) if runtime else {}
+        from services.handlers.chat.content_stream import delivery_id, is_reply_source
+        current_preview = not preview.get('reply_source') or is_reply_source(runtime, request)
+        if current_preview and preview.get('visible_text') and preview.get('id') == delivery_id(runtime):
+            changed = not text.startswith(preview['visible_text'])
+    if changed:
+        raise TaskError('CONTENT_REPAIR_BODY_CHANGED')
+
+
+def note_expansion(runtime, request, call_id, arguments):
+    repair = read(runtime, request)
+    if repair is not None:
+        repair['repair_call_id'] = call_id
+        repair['canonical_sha256'] = digest(arguments)
+
+
+class RepairNoticeSink:
+    """Keep necessary questions/failure notices separate from the frozen draft."""
+    def __init__(self, target, runtime, request):
+        self.target, self.runtime, self.request = target, runtime, request
+
+    def __getattr__(self, name):
+        return getattr(self.target, name)
+
+    def _project(self, block):
+        if (block.get('type') == 'text' and not block.get('content_delivery_id')
+                and not block.get('content_artifact_id') and read(self.runtime, self.request) is not None):
+            from .content_delivery import current
+            identity = current(self.runtime, self.request)['logical_delivery_id']
+            block['content_delivery_id'] = identity + ':save-status:' + digest(block.get('text', ''))[:20]
+
+    async def on_block(self, block):
+        self._project(block)
+        await self.target.on_block(block)
+
+    async def on_block_update(self, block):
+        self._project(block)
+        await self.target.on_block_update(block)
+
+
+def failure_notice(runtime, request):
+    from .content_delivery import current
+    value = current(runtime, request)
+    notice = ('已保留已显示的原稿，但未能安全续完并保存，尚未交付可执行方案。'
+              if (value.get(FIELD) or {}).get('kind') == 'continuation' else co.SAVE_FAILED_TEXT)
+    return {'type': 'text', 'text': notice,
+            'content_delivery_id': value['logical_delivery_id'] + ':save-status:' + digest(notice)[:20],
+            'content_incomplete': True, 'content_delivery_final': True, 'task_status': 'partial'}

@@ -19,17 +19,18 @@ from tests.test_task_execution_followup_reuse_postgres import (followup_db,new_t
 def content_db(dispatch_db):
     root=__import__('pathlib').Path(__file__).parents[1]
     with psycopg.connect(dispatch_db) as c:
-        for migration in ('347_agent_task_image_reconciliation','376_agent_task_image_method_handoff','377_agent_task_content_objects','378_agent_content_followup_groups','381_agent_media_confirmation_slots','382_agent_semantic_media_confirmations','384_agent_request_resolution','385_agent_saved_content_item_options','386_agent_request_execution_windows','387_agent_followup_window_receipts','388_agent_image_provenance'):
+        for migration in ('347_agent_task_image_reconciliation','376_agent_task_image_method_handoff','377_agent_task_content_objects','378_agent_content_followup_groups','381_agent_media_confirmation_slots','382_agent_semantic_media_confirmations','384_agent_request_resolution','385_agent_saved_content_item_options','386_agent_request_execution_windows','387_agent_followup_window_receipts','388_agent_image_provenance','390_agent_content_block_records'):
             c.execute((root/f'migrations/{migration}.sql').read_text())
     yield dispatch_db
     with psycopg.connect(dispatch_db) as c:
         c.execute("DELETE FROM conversation_turn_checkpoints WHERE state ? '_task_execution'")
         c.execute('DELETE FROM agent_task_events');c.execute('DELETE FROM agent_task_states');c.execute('SET CONSTRAINTS ALL IMMEDIATE')
-        for migration in ('388_agent_image_provenance','387_agent_followup_window_receipts','386_agent_request_execution_windows','385_agent_saved_content_item_options','384_agent_request_resolution','382_agent_semantic_media_confirmations','381_agent_media_confirmation_slots','378_agent_content_followup_groups','377_agent_task_content_objects','376_agent_task_image_method_handoff','347_agent_task_image_reconciliation'):
+        for migration in ('390_agent_content_block_records','388_agent_image_provenance','387_agent_followup_window_receipts','386_agent_request_execution_windows','385_agent_saved_content_item_options','384_agent_request_resolution','382_agent_semantic_media_confirmations','381_agent_media_confirmation_slots','378_agent_content_followup_groups','377_agent_task_content_objects','376_agent_task_image_method_handoff','347_agent_task_image_reconciliation'):
             c.execute((root/f'migrations/rollback/{migration}_rollback.sql').read_text())
 
 @pytest.mark.asyncio
-async def test_registered_object_survives_real_new_turn_and_patch_without_new_review(content_db):
+@pytest.mark.parametrize('edit', ['body', 'options', 'titles'])
+async def test_registered_object_survives_real_new_turn_and_patch_without_new_review(content_db,edit):
     from psycopg.types.json import Jsonb
     from services.task_execution.followup import FollowupRestart
     from services.task_execution.user_changes import restore
@@ -80,7 +81,11 @@ async def test_registered_object_survives_real_new_turn_and_patch_without_new_re
     r2.task_followup_candidate=source
     r2.task_followup_adopt=transfer
     selection = {'artifact_id': original['artifact_id'], 'item_index': 2}
-    changes = {'base': selection, 'updates':[{'item_index':2,'item':{'body':'修订正文\n修订后的完整限制'}}]}
+    original_item=co.load(TaskState.model_validate(source['state']),ref(original,2))[2]
+    patch_item = ({'body':'修订正文\n修订后的完整限制'} if edit=='body' else
+                  {'options':{'aspect_ratio':'3:4','resolution':'2K'}} if edit=='options' else
+                  {'clear_title':True})
+    changes = {'base': selection, 'updates':[{'item_index':2,'item':patch_item}]}
     # Read through the real control and persist its receipt before adoption.
     from unittest.mock import patch
     h2.db = None
@@ -109,6 +114,18 @@ async def test_registered_object_survives_real_new_turn_and_patch_without_new_re
     assert displayed['content_delivery_final']
     updated=co.catalog(r2.task_execution_state)[0]
     assert updated['revision']==2
+    revised=co.load(r2.task_execution_state,ref(updated,2))[2]
+    for index in (1,3):
+        assert co.load(r2.task_execution_state,ref(updated,index))[2]==co.load(state,ref(original,index))[2]
+    if edit in {'options','titles'}:
+        assert revised.body==original_item.body and revised.blocks==original_item.blocks
+    if edit=='options':
+        assert revised.options['aspect_ratio']=='3:4' and revised.options['resolution']=='2K'
+        actual,_=co.compile_input(r2.task_execution_state,'generate_image',{},ref(updated,2))
+        assert actual['prompt']==original_item.body
+        assert actual['aspect_ratio']=='3:4' and actual['resolution']=='2K'
+    if edit=='titles':
+        assert revised.title is None and revised.id==original_item.id
     assert co.load(r2.task_execution_state,ref(updated,2))[2].materials==co.load(state,ref(original,2))[2].materials
     with connect(new) as c:
         raw=r2.task_execution_state.model_dump(mode='json')
@@ -660,7 +677,7 @@ async def test_chat_executes_from_registration_to_page_receipt(content_db, monke
         async def register(**kwargs):
             nonlocal registration_rounds
             registration_rounds += 1
-            assert registration_rounds == 1
+            assert registration_rounds == 1, json.loads([m for m in p.messages if m.get('role') == 'tool'][-1]['content'])
             if write_once:
                 assert '服务器目标尺寸预检' not in str(kwargs['messages'])
                 assert 'inherit_reference' not in str(kwargs['messages'])
@@ -678,6 +695,14 @@ async def test_chat_executes_from_registration_to_page_receipt(content_db, monke
             else:
                 yield tool_chunk(co.SAVE, arguments=first_arguments)
 
+        if not history_import:
+            from tests.legacy_content_fixtures import stage_legacy_response
+            if automatic_output:
+                await stage_legacy_response(r,p,q,first_output)
+            else:
+                await stage_legacy_response(r,p,q,calls=[{'id': 'original-save', 'name': co.SAVE,
+                    'arguments': first_arguments}], source='tool')
+            registration_rounds = 1  # The original author round predates the upgrade.
         registered_sink, registered_blocks, _ = await run_content_loop(r, p, h, q, register)
         saved_block, = [block for block in registered_blocks if block['type'] == 'text']
         if history_import:
@@ -750,7 +775,8 @@ async def test_chat_executes_from_registration_to_page_receipt(content_db, monke
                     assert any(m.get('content') == IMAGE_CALL_REPAIR for m in kwargs['messages'])
                 tool = next(tool['function'] for tool in kwargs['tools'] if tool['function']['name'] == 'generate_image')
                 selector = tool['parameters']['properties']['content_source']
-                assert selector['required'] == ['artifact_id','item_index'] and 'sha256' not in selector['properties']
+                assert selector['required'] == ['artifact_id'] and 'sha256' not in selector['properties']
+                assert {'item_index', 'plan_id'} <= selector['properties'].keys()
                 assert 'activate_skill' not in {tool['function']['name'] for tool in kwargs['tools']}
                 if write_once or automatic_output:
                     context = next(m for m in kwargs['messages'] if m['role'] == 'system' and
@@ -917,6 +943,7 @@ async def test_chat_executes_from_registration_to_page_receipt(content_db, monke
                         }})
                 yield tool_chunk(co.SAVE, arguments=json.dumps(arguments))
             elif seen == 3:
+                assert co.catalog(r.task_execution_state), json.loads([m for m in p.messages if m.get('role') == 'tool'][-1]['content'])
                 row, = co.catalog(r.task_execution_state)
                 selection = {'artifact_id': row['artifact_id'], 'item_index': 1}
                 artifact, selected_document, item = co.load(r.task_execution_state, ref(row))
@@ -1004,6 +1031,11 @@ async def test_chat_executes_from_registration_to_page_receipt(content_db, monke
                                 else 'chat_inline_image_enabled', False)
         else:
             restored = {}
+        if not inline and not followup:
+            from tests.legacy_content_fixtures import stage_legacy_response
+            await stage_legacy_response(r,p,q,calls=[{'id': 'save', 'name': co.SAVE,
+                'arguments': json.dumps({'document':copy.deepcopy(doc),'continue_execution':True},ensure_ascii=False)}], source='tool')
+            seen = 1  # Original persisted author call; subsequent rounds remain real.
         sink, blocks, _ = await run_content_loop(r, p, h, q, model, blocks=copy.deepcopy(restored.get('content_blocks', [])))
         expected_rounds = 1 if request_followup else 4 if history_import else 1 if followup else 2 if inline and not repairs_arguments else 3
         assert seen == expected_rounds and len(receipts) == 1, blocks
@@ -1710,7 +1742,7 @@ async def test_confirmed_sibling_has_an_independent_slot_and_preserves_previous_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('writing_method', [False, True], ids=['ordinary', 'reference-method'])
+@pytest.mark.parametrize('writing_method', [False, True, 'untitled'], ids=['ordinary', 'reference-method', 'untitled-method'])
 async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_new_turn(content_db, monkeypatch, tmp_path, writing_method):
     import json
     from pathlib import Path
@@ -1726,10 +1758,21 @@ async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_
     from tests.test_content_objects import run_content_loop
     data = json.loads(Path(__file__).with_name('fixtures').joinpath('chat_skill_failures_20261122.json').read_text())
     if writing_method:
-        from tests.test_skill_delivery_reliability import reference_markdown
-        from services.task_execution.content_groups import index_document
-        data['plan']['response'] = reference_markdown(5)
-        data['plan']['expected_items'] = [{'body': item.body} for item in index_document(data['plan']['response']).document.items]
+        from tests.test_skill_delivery_reliability import reference_document
+        authored = reference_document(2)
+        if writing_method == 'untitled':
+            authored.pop('title')
+            authored['items'][1].pop('title')
+            authored['items'][1]['blocks'][0].pop('title')
+        authored['items'][0]['options'] = {'aspect_ratio': '1:1', 'resolution': '1K'}
+        authored['items'][1]['options'] = {'aspect_ratio': '3:4', 'resolution': '2K'}
+        from services.task_execution.content_blocks import render_plan
+        current = co.ContentDocument.model_validate({**authored, 'version': 3, 'text_format':'markdown_complete_v1'})
+        data['plan']['response'] = co.render(current)
+        expected_prompts = [render_plan(current,item) for item in current.items]
+        data['plan']['expected_items'] = authored['items']
+        data['plan']['selection'] = '按刚才保存的第二个方案生成一张图片，原文、参考图和各项规格保持不变。'
+    selected_indices = (2,) if writing_method else (1, 3)
     first = seed(content_db)
     async def checkpoint(point, payload):
         with connect(first) as c:
@@ -1745,6 +1788,9 @@ async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_
     if writing_method:
         from tests.test_skill_delivery_reliability import attach_writing_method
         await attach_writing_method(r)
+        # Seed the previous authoring contract; the next turn uses current code
+        # to load the persisted numbered draft and prepare the image request.
+        p.legacy_tool_argument_fixture = True
     p.execution_context = replace(p.execution_context, actor_user_id=first['user'], workspace_owner_id=first['user'],
         task_id=first['task'], conversation_id=first['conv'])
     q = replace(q, task_id=first['task'], conversation_id=first['conv'], user_id=first['user'],
@@ -1758,10 +1804,22 @@ async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_
         c.execute("UPDATE messages SET status='completed',context_revision=0,turn_id=%s,content=%s WHERE id=%s",
                   (first['turn'], Jsonb([value.model_dump(mode='json') for value in q.content]), first['message']))
     q.params['_ecom_workflow'] = {'intent':'write', 'request_context':{'reference_usage':'input'}}  # Frozen coordinator output; enters below execute_chat.
+    author_samples = []
     async def model(**kwargs):
-        yield StreamChunk(content=data['plan']['response'])
-        yield StreamChunk(finish_reason='stop')
+        author_samples.append(kwargs)
+        if writing_method:
+            from tests.test_prompt_items_delivery import delivery_chunks
+            for chunk in delivery_chunks(authored):
+                yield chunk
+        else:
+            yield StreamChunk(content=data['plan']['response'])
+            yield StreamChunk(finish_reason='stop')
+    if not writing_method:
+        from tests.legacy_content_fixtures import stage_legacy_response
+        await stage_legacy_response(r,p,q,data['plan']['response'])
+        expected_prompts = [item['body'] for item in data['plan']['expected_items']]
     _, blocks, totals = await run_content_loop(r, p, h, q, model)
+    assert len(author_samples) == (1 if writing_method else 0)
     part, = build_content_parts(blocks, fallback_text=totals.text)
     assert part.text == data['plan']['response']
     before = r.task_execution_state
@@ -1771,15 +1829,21 @@ async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_
     with connect(first) as c:
         assert save(c, first, payload, expected=before.revision)['outcome'] == 'saved'
         stored = c.execute('SELECT state FROM conversation_turn_checkpoints WHERE task_id=%s', (first['task'],)).fetchone()[0]
-        assert stored[KEY]['phase'] == 'committed' and stored[KEY]['projection_source'] == 'visible_text'
+        assert stored[KEY]['phase'] == 'committed'
+        assert stored[KEY]['projection_source'] == ('tool' if writing_method else 'visible_text')
     _, second, source, _, _ = new_turn(content_db, old=first, text=data['plan']['selection'])
     original = TaskState.model_validate(source['state'])
     row, = co.catalog(original)
     assert row['artifact_id'] == part.content_artifact_id
-    assert len(row['items']) == 5
-    for index in (1, 3):
-        arguments, _ = co.compile_input(original, 'generate_image', {}, ref(row, index))
-        assert arguments['prompt'] == data['plan']['expected_items'][index - 1]['body']
+    assert len(row['items']) == len(data['plan']['expected_items'])
+    def selected_source(index):
+        result=ref(row,index)
+        if writing_method:
+            result['block_ids']=[b['block_id'] for b in row['shared_blocks']]+[b['block_id'] for b in row['items'][index-1]['blocks']]
+        return result
+    for index in selected_indices:
+        arguments, _ = co.compile_input(original, 'generate_image', {}, selected_source(index))
+        assert arguments['prompt'] == expected_prompts[index-1]
         assert arguments['references'][0]['message_id'] == first['message']
     # Reading the next-turn catalog must not transfer ownership or spend credits.
     with connect(second) as c:
@@ -1826,7 +1890,7 @@ async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_
         assert 'content_source' in offered['properties']
         assert 'draft' not in offered['properties']
         yield StreamChunk(tool_calls=[ToolCallDelta(index=i,id=f'select-{index}',name='generate_image',
-            arguments_delta=json.dumps({'content_source':ref(row,index)})) for i,index in enumerate((1,3))])
+            arguments_delta=json.dumps({'content_source':selected_source(index)})) for i,index in enumerate(selected_indices)])
         yield StreamChunk(finish_reason='tool_calls')
     with pytest.raises(FollowupRestart):
         await run_content_loop(r2, p2, h2, q2, no_selection_rewrite)
@@ -1858,8 +1922,15 @@ async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_
         for raw in batch:
             native = json.loads(raw['arguments'])
             index = native['source_prompt']['content_object']['source']['item_index']
-            assert native['prompt'] == data['plan']['expected_items'][index - 1]['body']
+            assert native['prompt'] == expected_prompts[index-1]
             assert native['references'][0]['message_id'] == first['message']
+            assert native['references'][0]['content_index'] == 1
+            assert native['mode'] == 'image_to_image'
+            if writing_method:
+                assert native['aspect_ratio'] == '3:4' and native['resolution'] == '2K'
+                assert native['prompt'] != expected_prompts[0]
+                assert '禁止变形、禁止水印' in native['prompt']
+
             selected.append(index)
         raise DispatchBoundary()
     h2._execute_tool_calls.side_effect = submit
@@ -1869,7 +1940,7 @@ async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_
     try:
         with pytest.raises(DispatchBoundary):
             await run_content_loop(r2, p2, h2, q2, no_rewrite)
-        assert sorted(selected) == [1, 3]
+        assert sorted(selected) == list(selected_indices)
     finally:
         database.close()
 
@@ -1904,4 +1975,71 @@ async def test_three_long_chinese_drafts_commit_and_restore_under_original_datab
     assert blocks[-1]['content_delivery_final']
     assert all(item['body'] in blocks[-1]['text'] for item in draft['items'])
     assert not state.operations
+    h._execute_tool_calls.assert_not_awaited()
+
+
+def test_content_blocks_migration_roundtrip_preserves_existing_policy_and_permissions(content_db):
+    """Only the admitted artifact versions change; reverse/forward preserves guards."""
+    from pathlib import Path
+    from psycopg.types.json import Jsonb
+    root = Path(__file__).parents[1] / 'migrations'
+    fixture = {'model_directed': True,
+        'call_bindings': [{'tool_name': 'save_task_text', 'step_id': 'saved'}],
+        'steps': [{'id': 'saved', 'capability': 'task.text.save'}],
+        'artifacts': [{'step_id': 'saved', 'kind': 'text', 'validations': ['content.object.v3']}]}
+    query = """SELECT oid::regprocedure::text,prosrc,proacl::text,proowner,prosecdef,proconfig
+        FROM pg_proc WHERE oid IN (
+        'public.agent_task_content_record_projection(jsonb)'::regprocedure,
+        'public.read_agent_content_followup(uuid,uuid,uuid)'::regprocedure,
+        'public.agent_task_direct_records_valid(jsonb)'::regprocedure,
+        'public.agent_media_decision_items(jsonb,jsonb,text)'::regprocedure,
+        'public.agent_media_slot_proof_valid(jsonb,jsonb,jsonb)'::regprocedure,
+        'public.adopt_agent_task_followup(uuid,uuid,uuid,bigint,text,jsonb,jsonb)'::regprocedure)
+        ORDER BY oid"""
+    with psycopg.connect(content_db) as c:
+        before = c.execute(query).fetchall()
+        def admitted(tag):
+            value = copy.deepcopy(fixture)
+            value['artifacts'][0]['validations'] = [tag]
+            return c.execute('SELECT agent_task_content_record_projection(%s)', (Jsonb(value),)).fetchone()[0]
+        assert admitted('content.object.v3') is not None
+        assert admitted('content.object.v2') is not None
+        assert admitted('content.object.v4') is None
+        c.execute((root / 'rollback/390_agent_content_block_records_rollback.sql').read_text())
+        assert admitted('content.object.v3') is None
+        assert admitted('content.object.v2') is not None
+        c.execute((root / '390_agent_content_block_records.sql').read_text())
+        assert c.execute(query).fetchall() == before
+        assert admitted('content.object.v3') is not None
+
+
+@pytest.mark.asyncio
+async def test_untitled_plain_text_is_atomic_and_executable_after_postgres_restore(content_db):
+    f=seed(content_db)
+    async def checkpoint(point,payload):
+        with connect(f) as c:return save(c,f,payload,expected=payload.get('_task_execution_expected_revision',0))
+    r,p,h,q=case(checkpoint)
+    r.task_bootstrap=replace(r.task_bootstrap,task_id=UUID(f['task']),conversation_id=UUID(f['conv']),
+        actor_user_id=UUID(f['user']),input_message_id=UUID(f['message']),
+        execution_identity=r.task_bootstrap.execution_identity.model_copy(update={'workspace_owner_id':f['user']}))
+    r.task_id,r.conversation_id,r.turn_id=f['task'],f['conv'],f['turn']
+    p.execution_context=replace(p.execution_context,actor_user_id=f['user'],workspace_owner_id=f['user'],
+        conversation_id=f['conv'],task_id=f['task'])
+    q=replace(q,user_id=f['user'],conversation_id=f['conv'],task_id=f['task'])
+    text='  产品30cm，主体占画面三分之二。\r\n- 保留缝线。\r\n- 禁止水印。'
+    blocks=await execute(r,p,h,q,[call(co.SAVE,{'text':text},'plain-untitled')])
+    with connect(f) as c:
+        payload=c.execute('SELECT state FROM conversation_turn_checkpoints WHERE task_id=%s',(f['task'],)).fetchone()[0]
+        assert c.execute('SELECT count(*) FROM credit_transactions WHERE task_id=%s',(f['task'],)).fetchone()[0]==0
+    restored=TaskState.model_validate(payload['_task_execution'])
+    row,=co.catalog(restored)
+    _,doc,item=co.load(restored,{'artifact_id':row['artifact_id'],'plan_id':row['items'][0]['plan_id']})
+    assert doc.title is None and item.title is None and item.blocks[0].title is None
+    assert blocks[-1]['text']==text and blocks[-1]['content_delivery_final']
+    assert payload['_task_execution']['artifacts']
+    assert doc.text_format=='markdown_complete_v1'
+    native,_=co.compile_input(restored,'generate_image',{},
+        {**ref(row),'block_ids':[item.blocks[0].id]})
+    assert native['prompt']==text and native['mode']=='text_to_image' and not native['references']
+    assert not restored.operations
     h._execute_tool_calls.assert_not_awaited()

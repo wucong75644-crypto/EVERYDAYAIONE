@@ -173,7 +173,7 @@ async def test_lost_ownership_never_publishes_manual_activation(execution):
     model.assert_not_awaited()
 
 
-async def test_manual_entry_cannot_be_activated_by_model_even_after_restore():
+async def test_manual_entry_rejects_new_model_activation_but_restored_active_is_idempotent():
     source = Source([item(model_selectable=False)], body="Instructions")
     skills = state(source)
     await skills.initialize(selection=SELECTION)
@@ -181,7 +181,7 @@ async def test_manual_entry_cannot_be_activated_by_model_even_after_restore():
     assert (await skills.activate_manual(SELECTION))["ok"]
     restored = state(source)
     await restored.initialize(skills.checkpoint())
-    assert (await restored.activate(activate()))["code"] == "SKILL_NOT_AVAILABLE"
+    assert (await restored.activate(activate()))["code"] == "SKILL_ALREADY_ACTIVE"
 
 
 async def test_model_activation_feedback_replaces_raw_tool_output():

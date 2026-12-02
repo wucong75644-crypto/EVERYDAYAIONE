@@ -1,0 +1,101 @@
+"""Manual/model entrypoints share exact state, candidates and authority checks."""
+import copy
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+import pytest
+from services.skills.contracts import SkillError
+from services.skills.selection import SkillSelection
+from services.skills.runtime_source import ActorSkillSource
+from tests.test_skill_runtime import Source, state, item, activate
+from tests.test_skill_runtime_actor import actor, prepared, batch, call
+from tests.test_skill_runtime_source import source_context
+from tests.test_skill_resolver import context
+from tests.tool_context_test_utils import parse_json_tool_content
+
+async def manual_runtime():
+    source=Source([item('reference-image-prompts',model_selectable=False),item('other-method')],body='Reviewed method.')
+    runtime=state(source)
+    await runtime.initialize(selection=SkillSelection(skill_id='reference-image-prompts',revision='v1'))
+    assert (await runtime.activate_required())['ok']
+    return runtime,source
+
+async def test_manual_repeat_retains_exact_state_without_reload():
+    runtime,source=await manual_runtime();before=copy.deepcopy(runtime.checkpoint())
+    result=await runtime.activate(activate('reference-image-prompts'))
+    assert result=={'ok':True,'code':'SKILL_ALREADY_ACTIVE','skill_id':'reference-image-prompts','revision':'v1'}
+    assert runtime.checkpoint()==before
+    source.load.assert_awaited_once();source.verify_active.assert_awaited_once()
+
+async def test_catalog_schema_and_execution_share_remaining_candidates():
+    runtime,source=await manual_runtime();schema=runtime.activation_schema()
+    ids=schema['function']['parameters']['properties']['skill_id']['enum'];assert ids==['other-method']
+    host={'role':'system','content':[{'type':'text','text':'Host policy','cache_control':{'type':'ephemeral'}}]}
+    original=[host,*runtime.messages(),{'role':'user','content':'写提示词'}]
+    saved=copy.deepcopy(original)
+    messages=runtime.model_messages(original,[schema])
+    assert messages[0]==host and original==saved
+    catalog,=[m['content'] for m in messages if isinstance(m.get('content'),str) and m['content'].startswith('[Turn Skill catalog]')]
+    assert [c['skill_id'] for c in json.loads(catalog.split('\n',1)[1])]==ids
+    current=next(m['content'] for m in messages if isinstance(m.get('content'),str) and m['content'].startswith('[Current Skill task]'))
+    assert 'reference-image-prompts' in current and '无需再次调用 activate_skill' in current
+    assert (await runtime.activate(activate('other-method')))['ok']
+    assert runtime.activation_schema() is None
+    assert not any(isinstance(m.get('content'),str) and m['content'].startswith('[Turn Skill catalog]') for m in runtime.model_messages(messages,[]))
+
+async def test_model_cannot_newly_activate_manual_only_method():
+    runtime=state(Source([item('manual-only',model_selectable=False)]))
+    await runtime.initialize(selection=SkillSelection(skill_id='manual-only',revision='v1'))
+    assert (await runtime.activate(activate('manual-only')))['code']=='SKILL_NOT_AVAILABLE'
+    assert not runtime.active and runtime.activation_schema() is None
+
+async def test_finished_phase_is_not_reactivated():
+    runtime,_=await manual_runtime()
+    runtime.resident['reference-image-prompts']=runtime.active.pop('reference-image-prompts')
+    before=copy.deepcopy(runtime.checkpoint())
+    assert (await runtime.activate(activate('reference-image-prompts')))['code']=='TASK_METHOD_PHASE_COMPLETED'
+    assert runtime.checkpoint()==before
+    assert runtime.activation_schema()['function']['parameters']['properties']['skill_id']['enum']==['other-method']
+
+async def test_actor_repeat_keeps_receipt_and_checkpoint_without_duplicate_step():
+    skills,source=await manual_runtime();runtime=actor();runtime.skill_runtime=skills;p=prepared()
+    from tests.test_task_execution_reducer import state as task_state
+    runtime.task_execution_state=task_state()
+    before=runtime.task_execution_state.model_dump()
+    _,blocks=await batch(runtime,p,[call(args=activate('reference-image-prompts'))])
+    result=parse_json_tool_content(next(m['content'] for m in p.messages if m.get('role')=='tool'))
+    assert result['code']=='SKILL_ALREADY_ACTIVE'
+    assert not [b for b in blocks if b.get('type')=='skill_step']
+    assert runtime.replay_save_sequence>0
+    assert runtime.task_execution_state.model_dump()==before
+    source.load.assert_awaited_once()
+
+@pytest.mark.parametrize('failure',[None,'access','grant','metadata','hash','revision'])
+async def test_repeat_rechecks_actual_source_access_and_pin_without_storage_read(failure):
+    runtime,source=await manual_runtime();c=runtime.directory['reference-image-prompts'];active=runtime.active[c.skill_key]
+    reader=ActorSkillSource(SimpleNamespace(db=SimpleNamespace(pool=object())),source_context(),SimpleNamespace())
+    reader._resolution_context=AsyncMock(return_value=context())
+    revision=SimpleNamespace(revision=c.revision,catalog_metadata=c.catalog_metadata,body_sha256=active.body_sha256)
+    reader.repository=SimpleNamespace(assigned_revision=Mock(return_value=revision),
+        get_package=Mock(return_value=SimpleNamespace(skill_key=c.skill_key)))
+    if failure=='access':reader._resolution_context.side_effect=SkillError('SKILL_ACCESS_DENIED')
+    if failure=='grant':reader.repository.assigned_revision.side_effect=SkillError('SKILL_PINNED_REVISION_UNAVAILABLE')
+    if failure=='metadata':revision.catalog_metadata=item('changed').catalog_metadata
+    if failure=='hash':revision.body_sha256='0'*64
+    if failure=='revision':revision.revision='different-version'
+    source.verify_active.side_effect=reader.verify_active;before=copy.deepcopy(runtime.checkpoint())
+    with patch('services.skills.runtime_source.SkillStorage',side_effect=AssertionError('must not reload body')):
+        result=await runtime.activate(activate(c.skill_key))
+    assert result['ok'] is (failure is None)
+    if failure:assert result['code'] in {'SKILL_ACCESS_DENIED','SKILL_PINNED_REVISION_UNAVAILABLE','SKILL_PINNED_METADATA_MISMATCH'}
+    assert runtime.checkpoint()==before
+    source.load.assert_awaited_once()
+
+async def test_final_filtered_tools_remove_activation_recommendations_and_catalog():
+    runtime,source=await manual_runtime()
+    # A real candidate catalog exists, but the final tools for this request omit activation.
+    messages=runtime.model_messages(runtime.messages(),[])
+    assert not any(isinstance(m.get('content'),str) and m['content'].startswith('[Turn Skill catalog]') for m in messages)
+    assert not any('Skill suggestions' in m['content'] for m in messages)
+    assert set(runtime.directory)=={'reference-image-prompts','other-method'}
+    source.load.assert_awaited_once()

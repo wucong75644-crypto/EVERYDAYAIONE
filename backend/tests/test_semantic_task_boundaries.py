@@ -64,7 +64,8 @@ async def test_appended_position_labels_use_resolved_identity_and_keep_model_ord
         reference={'resource_ref':ref},role='参考',usage='input')for ref in reversed(refs)))
     class Resolver:
         def resolve(self,selectors):
-            return [{'workspace_path':row['resource_ref']+'.png','content_sha256':str(refs.index(row['resource_ref']))*64}for row in selectors]
+            return [{**row,'workspace_path':row['resource_ref']+'.png','file_version':[1,2,3,4],
+                     'content_sha256':str(refs.index(row['resource_ref']))*64}for row in selectors]
     monkeypatch.setattr('services.task_execution.image_resources.native_resolver',lambda *a:Resolver())
     result=await label_current_inputs(item,None,q,None,runtime=r)
     assert result.body=='输入图片1对应追加图2（用户图2）。\n输入图片2对应追加图1（用户图1）。\n\n'+original
@@ -177,8 +178,8 @@ async def test_semantic_authoring_publishes_commentary_and_exact_document_withou
     from tests.test_content_objects import run_content_loop
     r,p,h,q=case();r.skill_coordination=True
     intro='我先看一下参考资料，下面整理三条方案。\n\n'
-    document={'title':'三条方案','display_prefix':'## 正式方案',
-        'items':[{'title':str(i),'body':f'方案{i}的完整最终原文，保留全部原始限制。'}for i in (1,2,3)]}
+    document={'title':'三条方案',
+        'items':[{'title':str(i),'blocks':[{'title':'完整内容','text':f'方案{i}的完整最终原文，保留全部原始限制。'}]}for i in (1,2,3)]}
     rounds=0
     async def stream(**kwargs):
         nonlocal rounds
@@ -189,13 +190,13 @@ async def test_semantic_authoring_publishes_commentary_and_exact_document_withou
         yield StreamChunk(finish_reason='tool_calls')
     sink,blocks,_=await run_content_loop(r,p,h,q,stream)
     texts=[b['text']for b in blocks if b['type']=='text']
-    assert rounds==1 and texts==[intro,co.render(co.ContentDocument.model_validate(document))]
+    assert rounds==1 and texts==[intro,co.render(co.load(r.task_execution_state,{'artifact_id':co.catalog(r.task_execution_state)[0]['artifact_id'],'item_index':1})[1])]
     row,=co.catalog(r.task_execution_state)
     _,saved,_=co._load_record(r.task_execution_state,{'artifact_id':row['artifact_id'],'item_index':1})
     assert saved.confirmation_items==(1,2,3)
-    assert saved.document==co.ContentDocument.model_validate(document)
-    assert all(item.body in texts[-1] for item in saved.document.items)
-    assert intro not in saved.document.items[0].body
+    assert [it.blocks[0].text for it in saved.document.items]==[it['blocks'][0]['text'] for it in document['items']]
+    assert all(item.blocks[0].text in texts[-1] for item in saved.document.items)
+    assert intro not in saved.document.items[0].blocks[0].text
     h._execute_tool_calls.assert_not_awaited()
 
 
@@ -203,6 +204,7 @@ async def test_semantic_authoring_publishes_commentary_and_exact_document_withou
 @pytest.mark.parametrize('variant',['nullable','ready_selection','known_pending','unrelated_pending'])
 async def test_workflow_wire_normalization_keeps_backend_owned_identity(monkeypatch,variant):
     import json
+    monkeypatch.setattr('core.config.get_settings',lambda:SimpleNamespace(intent_router_enabled=True, dashscope_api_key='offline',intent_router_model='offline',intent_router_timeout=5))
     from services.agent.image.ecommerce_planner.workflow import classify_workflow
     from services.intent_router import IntentRouter
     media=None if variant=='nullable' else {'tool':('generate_video' if variant=='known_pending' else 'generate_image' if variant=='unrelated_pending' else None),

@@ -42,7 +42,7 @@ class ChatSkillCandidate(DraftContent):
     expected_target_draft_version: int | None = Field(default=None, ge=0)
 
     required_capabilities: tuple[CapabilityKey, ...] | None = Field(default=None, max_length=64)
-    workflow_output_profile: Literal['reference-prompts-v1', 'ecommerce-image-plan-v1'] | None = None
+    workflow_output_profile: Literal['reference-prompts-v1', 'content-blocks-v1', 'ecommerce-image-plan-v1'] | None = None
     required_skills: tuple[SkillKey, ...] | None = Field(default=None, max_length=4)
     intended_use: Literal['chat', 'scheduled_task'] | None = None
 
@@ -55,7 +55,7 @@ class ChatSkillCandidate(DraftContent):
         registration = {}
         if 'workflow_output_profile' in self.model_fields_set:
             profile = self.workflow_output_profile
-            claim = ('image.prompting', 'image.prompt') if profile == 'reference-prompts-v1' else (
+            claim = ('image.prompting', 'image.prompt') if profile in {'reference-prompts-v1', 'content-blocks-v1'} else (
                 'image.planning', 'ecommerce.inline')
             registration['coordination'] = CoordinationContract(kind='workflow', claims=(
                 {'scope': claim[0], 'method': claim[1], 'actions': ('plan',)},

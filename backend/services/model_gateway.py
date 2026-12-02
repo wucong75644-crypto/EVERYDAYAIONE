@@ -287,6 +287,11 @@ class ModelGatewaySession:
                             decision = await self._await_retry_routing(policy.route(policy.context))
                             _raise_if_cancelled(self.request.cancel_token, self.task_id)
                             new_model = getattr(decision, "recommended_model", None)
+                            format = kwargs.get('response_format') or {}
+                            if isinstance(format, dict) and format.get('type') == 'json_schema':
+                                from services.adapters.dashscope.chat_adapter import STRICT_JSON_MODELS
+                                if new_model not in STRICT_JSON_MODELS:
+                                    new_model = None
                             if self._valid_retry_model(new_model, policy, thinking_mode=thinking_mode):
                                 previous = self._last_attempt_context
                                 self.request = replace(self.request, model_id=new_model)

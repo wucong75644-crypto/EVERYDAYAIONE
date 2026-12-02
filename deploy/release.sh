@@ -47,6 +47,7 @@ usage() {
   --enable-knowledge     安装知识解析依赖并启用自动整理及历史回填（包含后端发布）
   --enable-agent-task-execution 开启新编排入口，保持新增ERP写适配关闭
   --chat-image-skill-target PATH 从本地清单更新指定个人编排 Skill（包含后端发布）
+  --publish-reference-prompts-skill 发布并启用已确认的参考图提示词 v5（沿用原组织分配）
   --skip-test            复用已完成的定向测试，跳过执行器全量测试；保留构建/迁移/健康检查
   --rollback SHA         从 origin/main 历史中的提交回滚应用版本，不回滚数据库迁移
   -h, --help             显示帮助
@@ -74,6 +75,7 @@ skip_test=false
 enable_knowledge=false
 enable_agent_task_execution=false
 chat_image_skill_target=''
+publish_reference_prompts_skill=false
 declare -a task_files=()
 declare -a source_only_files=()
 declare -a migration_files=()
@@ -126,6 +128,8 @@ while [[ $# -gt 0 ]]; do
             enable_knowledge=true; shift ;;
         --enable-agent-task-execution)
             enable_agent_task_execution=true; shift ;;
+        --publish-reference-prompts-skill)
+            publish_reference_prompts_skill=true; shift ;;
         --publish-chat-image-platform-skill)
             fail "官方聊天图片编排已下线，图片执行使用通用链路"
             ;;
@@ -171,6 +175,11 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ "$publish_reference_prompts_skill" == true ]]; then
+    [[ "$frontend_only" == false && "$accept_and_close" == false && -z "$rollback_sha" && -z "$recover_owner" && -z "$deploy_main_sha" ]] \
+        || fail "--publish-reference-prompts-skill 只用于包含后端的正常任务发布"
+fi
 
 if [[ -n "$chat_image_skill_target" ]]; then
     [[ "$frontend_only" == false && "$accept_and_close" == false && -z "$rollback_sha" && -z "$recover_owner" ]] \
@@ -741,6 +750,22 @@ if [[ -n "$chat_image_skill_target" ]]; then
     ) >>"$release_log" 2>&1; then
         release_executor_state=unconfirmed
         echo "RELEASE_RESULT status=failed stage=chat_image_skill commit=$commit_sha log=$release_log" >&2
+        tail -n 24 "$release_log" >&2
+        exit 1
+    fi
+fi
+
+if [[ "$publish_reference_prompts_skill" == true ]]; then
+    if ! (
+        set -e
+        echo 'DEPLOY_STAGE stage=reference_prompts_skill'
+        ssh -p "$SERVER_PORT" -o ConnectTimeout=10 -o BatchMode=yes "$SERVER_USER@$SERVER_HOST" \
+            /var/www/everydayai/backend/venv/bin/python \
+            /var/www/everydayai/deploy/publish-reference-prompts-skill.py --lock-token "$release_lock_token" \
+            < examples/skills/catalog/platform/reference-image-prompts/v5/SKILL.md
+    ) >>"$release_log" 2>&1; then
+        release_executor_state=unconfirmed
+        echo "RELEASE_RESULT status=failed stage=reference_prompts_skill commit=$commit_sha log=$release_log" >&2
         tail -n 24 "$release_log" >&2
         exit 1
     fi

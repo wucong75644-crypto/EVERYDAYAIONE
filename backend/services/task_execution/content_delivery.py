@@ -1,11 +1,12 @@
 """A bounded, owner-scoped proposal journal, outside model-readable history.
 
-Only pure text registration can resume here. Business effects still use their
+Only text registration and control-only closure can resume here. Business effects still use their
 original operation ledgers, current authorization and input-revision fences.
 """
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import time
 
@@ -14,23 +15,99 @@ from . import content_objects as co
 
 KEY = '_content_response_v1'
 MAX_BYTES = 1024 * 1024
+CONTRACT_VERSION = 1
 
 
 def input_revision(runtime, request):
     from .request_window import input_revision as identity
-    return identity(runtime, request)
+    return identity(runtime, request or getattr(runtime, '_content_delivery_request', None))
+
+
+def current(runtime, request):
+    if runtime is None:
+        return {}
+    value = (getattr(runtime, 'checkpoint_base', {}) or {}).get(KEY) or {}
+    return value if (value.get('owner_task_id') == str(runtime.task_id)
+        and value.get('input_revision') == input_revision(runtime, request)) else {}
+
+
+def checked_size(value):
+    if len(json.dumps(value, ensure_ascii=False).encode()) > MAX_BYTES:
+        from core.exceptions import AppException
+        raise AppException('CONTENT_RESPONSE_TOO_LARGE', '本轮可恢复交付记录已达上限，已提交稿件保留，尚未提交的内容没有保存。', 422)
+    return value
+
+
+def saved_batches(runtime, request, *, state=None):
+    """Verify the current window's index against immutable committed artifacts."""
+    value = current(runtime, request)
+    state = state if state is not None else getattr(runtime, 'task_execution_state', None)
+    artifacts = {a.id: a for a in co.objects(state)}
+    if value.get('contract_version') not in (None, CONTRACT_VERSION):
+        return []
+    entries = value.get('saved_batches', ())
+    if not entries and value.get('phase') == 'committed' and value.get('artifact_id') in artifacts:
+        owned = [a for a in artifacts.values() if str(a.delivery_task_id) == str(runtime.task_id)
+                 and co.is_current(state, a.id)]
+        if value.get('delivery_complete') is True or len(owned) == 1:
+            entries = [{'artifact_id': value['artifact_id']}]  # Proven legacy completion/single batch.
+    latest = {}
+    for entry in entries:
+        artifact = artifacts.get(entry.get('artifact_id'))
+        if artifact is None or str(artifact.delivery_task_id) != str(getattr(runtime, 'task_id', None)):
+            continue
+        record = co.ContentRecord.model_validate_json(artifact.inline_text)
+        if hashlib.sha256(artifact.inline_text.encode()).hexdigest() != artifact.sha256:
+            from .contracts import TaskError
+            raise TaskError('CONTENT_OBJECT_CHANGED')
+        if (entry.get('revision', record.revision) != record.revision
+                or entry.get('sha256', artifact.sha256) != artifact.sha256):
+            from .contracts import TaskError
+            raise TaskError('CONTENT_BASE_VERSION_CHANGED')
+        if not co.is_current(state, artifact.id):
+            continue
+        latest[record.object_key] = {**entry, 'artifact_id': artifact.id, 'object_key': record.object_key,
+            'revision': record.revision, 'sha256': artifact.sha256, 'item_count': len(record.document.items)}
+    return list(latest.values())
+
+
+def receipt(runtime, request, *, state=None):
+    value = current(runtime, request)
+    batches = saved_batches(runtime, request, state=state)
+    complete = bool(batches and value.get('delivery_complete') is True)
+    unconfirmed = (value.get('phase') == 'proposed'
+        or value.get('contract_version') not in (None, CONTRACT_VERSION)
+        or value.get('phase') == 'committed' and value.get('artifact_id') and not batches)
+    status = 'unconfirmed' if unconfirmed else ('complete' if complete else 'open') if batches else 'missing'
+    return {'state': status, 'saved_sources': [
+        {key: row[key] for key in ('artifact_id', 'revision')} for row in batches],
+        'saved_item_count': sum(row['item_count'] for row in batches),
+        'allowed_actions': ['continue_writing', 'finish_delivery'] if status == 'open' else []}
+
+
+def is_open(runtime, request):
+    return receipt(runtime, request)['state'] == 'open'
 
 
 def pending_response(runtime, request):
     value = runtime.checkpoint_base.get(KEY)
-    if not isinstance(value, dict) or value.get('version') != 1 or value.get('phase') != 'proposed':
+    if not isinstance(value, dict) or value.get('version') not in (1, 2) or value.get('phase') != 'proposed':
         return None
     if value.get('input_revision') != input_revision(runtime, request):
         runtime.checkpoint_base[KEY] = {**value, 'phase': 'superseded'}
         return None
+    if value.get('finish_reason') == 'length' and not (value.get('parameter_repair') or value.get('reply_source')):
+        runtime.checkpoint_base[KEY] = {**value, 'phase': 'rejected', 'error_code': 'CONTENT_OUTPUT_INCOMPLETE'}
+        return None
     calls = value.get('calls') or []
-    if (value.get('projection_source') == 'visible_text' and not calls
-            and isinstance(value.get('text'), str) and value.get('finish_reason') != 'length'):
+    if value.get('version') == 2:
+        from .reducer import digest
+        from .contracts import TaskError
+        if value.get('calls_sha256') != digest(calls):
+            raise TaskError('CONTENT_PROPOSAL_CHANGED')
+    if ((value.get('projection_source') == 'visible_text' or value.get('reply_source')) and not calls
+            and isinstance(value.get('text'), str)
+            and (value.get('reply_source') or value.get('finish_reason') != 'length')):
         return copy.deepcopy(value)
     if (isinstance(calls, list) and len(calls) == 1 and isinstance(calls[0], dict)
             and calls[0].get('name') == co.SAVE and isinstance(calls[0].get('arguments'), str)
@@ -39,17 +116,29 @@ def pending_response(runtime, request):
     return None
 
 
-async def stage_response(runtime, request, prepared, blocks, turn, model_round, text, calls, finish, build_checkpoint, *, source='tool', control_pending=False, handoff=None):
-    value = {'version': 1, 'phase': 'proposed', 'input_revision': input_revision(runtime, request),
+async def stage_response(runtime, request, prepared, blocks, turn, model_round, text, calls, finish, build_checkpoint, *, source='tool', control_pending=False, handoff=None, reply_source=False):
+    previous = current(runtime, request)
+    value = {'version': 2, 'contract_version': CONTRACT_VERSION, 'phase': 'proposed',
+             'owner_task_id': str(runtime.task_id), 'input_revision': input_revision(runtime, request),
              'model_round': model_round, 'text': text, 'calls': copy.deepcopy(calls), 'finish_reason': finish,
-             'projection_source': source}
+             'projection_source': source, 'saved_batches': saved_batches(runtime, request)}
+    from services.handlers.chat.content_stream import delivery_id
+    from .reducer import digest
+    value.update(proposal_id=delivery_id(runtime), logical_delivery_id=delivery_id(runtime),
+        calls_sha256=digest(value['calls']))
+    if reply_source:
+        value['reply_source'] = True
+    if previous.get('parameter_repair'):
+        value['parameter_repair'] = copy.deepcopy(previous['parameter_repair'])
+    text_format = runtime.checkpoint_base['_content_preview_v1'].get('text_format')
+    if text_format:
+        value['text_format'] = text_format
     if handoff is not None:
         from .reducer import digest
         value.update(handoff_root_task_id=str(handoff['state']['root_task_id']), owner_task_id=str(runtime.task_id),
             calls_sha256=digest(value['calls']))
     if control_pending:
         value['control_pending']=True
-    previous = runtime.checkpoint_base.get(KEY) or {}
     if previous.get('input_revision') == value['input_revision'] and previous.get('control_rejections'):
         value['control_rejections'] = previous['control_rejections']
     if (previous.get('phase') == 'rejected' and previous.get('error_code') == co.DRAFT_CONFLICT
@@ -60,7 +149,19 @@ async def stage_response(runtime, request, prepared, blocks, turn, model_round, 
         # Explicit refusal; never silently truncate arguments that might be saved.
         from core.exceptions import AppException
         raise AppException('CONTENT_RESPONSE_TOO_LARGE', '本轮方案超出可恢复记录上限，尚未保存，请分批提交。', 422)
-    runtime.checkpoint_base[KEY] = value
+    runtime.checkpoint_base[KEY] = checked_size(value)
+    if source == 'tool' and len(calls) == 1 and calls[0].get('name') == co.SAVE:
+        from services.tools.argument_validation import decode_tool_arguments
+        incomplete = finish in {'length', 'incomplete'}
+        try:
+            decode_tool_arguments(calls[0]['arguments'])
+        except ValueError:
+            incomplete = True
+        if incomplete:
+            from .save_parameter_repair import arm
+            offered = (getattr(prepared, 'model_visible_tools', {}).get(co.SAVE)
+                       or getattr(prepared, 'content_visible_tools', {}).get(co.SAVE) or {})
+            arm(runtime, request, blocks, offered.get('parameters'))
     started = time.monotonic()
     await runtime.safe_point(SafePoint.BEFORE_TOOL, replay_payload=build_checkpoint(
         prepared.messages, blocks, turn, next_model_round=model_round))
@@ -69,17 +170,43 @@ async def stage_response(runtime, request, prepared, blocks, turn, model_round, 
                elapsed_ms=(time.monotonic() - started) * 1000, metrics={'rendered_bytes': len(raw)})
 
 
-def finish_response(runtime, block, result, *, request=None, source='tool', delivery_complete=True):
+def finish_response(runtime, block, result, *, request=None, source='tool', delivery_complete=True, state=None):
     value = runtime.checkpoint_base.get(KEY)
     if not isinstance(value, dict):
-        return
+        if request is None:
+            return
+        value = {'version': 2, 'input_revision': input_revision(runtime, request)}
     if request is not None and value.get('input_revision') != input_revision(runtime, request):
         runtime.checkpoint_base[KEY] = {**value, 'phase': 'superseded'}
         return
     # Included in the same atomic projection checkpoint as the artifact/blocks.
-    runtime.checkpoint_base[KEY] = {**value,
+    updated = {**value,
         'phase': 'committed' if result.get('ok') is True else 'rejected',
         'artifact_id': block.get('content_artifact_id') if block else (result.get('object') or {}).get('artifact_id'),
         'projected': block is not None, 'projection_source': source,
-        'owner_task_id': str(runtime.task_id), 'delivery_complete': delivery_complete,
-        'error_code': result.get('code')}
+        'owner_task_id': str(runtime.task_id),
+        'delivery_complete': delivery_complete if result.get('ok') is True else value.get('delivery_complete', False),
+        'error_code': result.get('code'),
+        'identity_map': [{key: item[key] for key in ('item_index', 'plan_id', 'blocks') if key in item}
+                         for item in (result.get('object') or {}).get('items', ())]}
+    updated['contract_version'] = CONTRACT_VERSION
+    if result.get('ok') is True:
+        repair = updated.pop('parameter_repair', None)
+        if repair:
+            updated['repair_receipt'] = {key: repair[key] for key in (
+                'proposal_ref', 'source_call_id', 'source_sha256', 'body_sha256', 'display_sha256')}
+            updated['repair_receipt'].update({key: repair[key] for key in
+                ('repair_call_id', 'canonical_sha256') if key in repair})
+        obj = result['object']
+        batch = {key: obj[key] for key in ('artifact_id', 'object_key', 'revision')}
+        batch.update(source_call_id=(value.get('calls') or [{}])[0].get('id'),
+                     content_delivery_id=(block or {}).get('content_delivery_id'))
+        artifact = next((a for a in co.objects(state if state is not None else runtime.task_execution_state)
+                         if a.id == batch['artifact_id']), None)
+        if artifact is not None:
+            batch['sha256'] = artifact.sha256
+            batch['source_call_id'] = artifact.source_call_id
+        updated['saved_batches'] = [entry for entry in value.get('saved_batches', ())
+            if entry.get('object_key') != batch['object_key']] + [batch]
+        updated.pop('closure', None)
+    runtime.checkpoint_base[KEY] = checked_size(updated)

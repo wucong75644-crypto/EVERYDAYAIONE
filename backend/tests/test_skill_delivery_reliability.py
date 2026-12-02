@@ -15,6 +15,7 @@ from services.handlers.chat import content_tools
 from services.handlers.chat.execution_sink import CollectingExecutionSink
 from services.prompt_builder.layers.user_layer import UserLayer, UserMessageInput
 from services.task_execution import content_objects as co
+from tests.content_execution_fixtures import compile_all_saved_blocks
 from services.task_execution.content_groups import index_document
 from services.task_execution.contracts import TaskState
 from tests.test_content_objects import case, ref, run_content_loop
@@ -30,15 +31,15 @@ def reference_markdown(count=6):
         for i in range(1, count + 1))
 
 
-async def attach_writing_method(runtime):
-    source = Source([item(tools=(), task_stage={
+async def attach_writing_method(runtime, key='report'):
+    source = Source([item(key, tools=(), task_stage={
         'output_profile': 'reference-prompts-v1', 'restriction_scope': 'phase',
     })], body='按参考图判断和六套原版结构交付完整提示词。')
     skills = skill_state(source, turn_id=runtime.turn_id,
                          platform_tool_names={'generate_image', 'file_search'},
                          authorized_tool_names={'generate_image', 'file_search'})
     await skills.initialize()
-    await skills.activate(activate())
+    await skills.activate(activate(key))
     runtime.skill_runtime = skills
 
 
@@ -50,80 +51,149 @@ async def writing_case(checkpoint=None):
     return runtime, prepared, handler, request
 
 
+def reference_document(count=6):
+    return {'title': '参考图方案', 'shared_blocks': [{'title': '参考图判断', 'text': '真实参考图的材质和构图。'}],
+            'items': [{'title': f'主题{i}', 'blocks': [{'title': '完整要求', 'text':
+                f'主题{i}：保留真实产品材质、结构和标识，沿用原图视角与光影，采用独立设计{i}。\n'
+                '负面限制：禁止变形、禁止水印。'}]} for i in range(1, count + 1)]}
+
+
 @pytest.mark.asyncio
-async def test_verified_writing_phase_streams_before_finish_and_registers_exact_six_items():
+async def test_skill_authors_independent_items_once_and_host_publishes_saved_bodies():
+    from tests.test_prompt_items_delivery import delivery_chunks
     checkpoints = []
     async def save(point, payload):
         checkpoints.append(copy.deepcopy(payload))
         return {'outcome': 'saved'}
     r, p, h, q = await writing_case(save)
-    sink = CollectingExecutionSink()
-    text = reference_markdown()
+    document = reference_document()
+    samples = []
     async def stream(**kwargs):
-        save = next(t for t in kwargs['tools'] if t['function']['name'] == co.SAVE)
-        assert 'confirmation' in save['function']['parameters']['properties']
-        assert any(m.get('content') == content_tools.REFERENCE_TEXT_INSTRUCTION for m in kwargs['messages'])
-        yield StreamChunk(content=text[:30])
-        assert sink.text == text[:30]  # Already visible, before completion/registration.
-        yield StreamChunk(content=text[30:])
-        yield StreamChunk(finish_reason='stop')
-    _, blocks, _ = await run_content_loop(r, p, h, q, stream, sink=sink)
+        samples.append(kwargs)
+        assert co.SAVE in {t['function']['name'] for t in kwargs['tools']}
+        assert any('blocks' in t['function']['parameters']['$defs']['ContentItem']['properties'] for t in kwargs['tools'] if t['function']['name'] == co.SAVE)
+        for chunk in delivery_chunks(document):
+            yield chunk
+    _, blocks, totals = await run_content_loop(r, p, h, q, stream)
+    assert len(samples) == 1
     shown, = [b for b in blocks if b['type'] == 'text']
-    assert shown['text'] == text and not shown.get('content_incomplete')
     restored = TaskState.model_validate(checkpoints[-1]['_task_execution'])
     row, = co.catalog(restored)
     assert len(row['items']) == 6
-    expected = index_document(text)
-    for i, original in enumerate(expected.document.items, 1):
-        assert co.load(restored, ref(row, i))[2].body == original.body
-    assert co.render(expected.document, expected.gaps) == text
+    for i, item in enumerate(document['items'], 1):
+        assert co.load(restored, ref(row, i))[2].blocks[0].text == item['blocks'][0]['text']
+        assert compile_all_saved_blocks(restored, 'generate_image', {}, ref(row, i))[0]['prompt'].endswith(item['blocks'][0]['text'])
+    assert shown['text'] == totals.text == co.render(co.load(restored, ref(row))[1])
+    assert not shown.get('content_incomplete')
     assert r.skill_runtime.resident['report'].body_sha256
     h._execute_tool_calls.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_incomplete_method_is_shown_but_never_registered_or_claimed_complete():
-    r, p, h, q = await writing_case()
-    text = '## 1. 第一套\n\n只有概要，缺少完整提示词和负面提示词。'
+@pytest.mark.parametrize('media,waiting', [
+    (None, ()),
+    ({'tool': 'generate_image', 'wait_for': [2]}, (2,)),
+    ({'tool': 'generate_image', 'wait_all': True}, (1, 2)),
+])
+@pytest.mark.parametrize('context_version', [1, 2])
+async def test_reference_skill_saves_two_independent_bodies_and_keeps_original_wait_indices(media, waiting, context_version):
+    from tests.test_structured_skill_reply import block
+    r, p, h, q = case()
+    p.adapter.provider = "dashscope"
+    p.adapter.model_id = "qwen3.8-flash"
+    await attach_writing_method(r, 'reference-image-prompts')
+    from services.skills.context import instruction_message
+    skills = r.skill_runtime
+    skills.context_version = context_version
+    # A persisted host instruction must not reintroduce the old chapter schema.
+    p.messages.insert(0, instruction_message(skills.active['reference-image-prompts'],
+        skills.directory['reference-image-prompts'], manual=False, context_version=context_version))
+    q = semantic_request(replace(q, content=[TextPart(text='写两个提示词')],
+        context_anchor=SimpleNamespace(input_message_id=str(r.task_bootstrap.input_message_id), base_revision=0)),
+        'write', media=media)
+    authored = reference_document(2)
     async def stream(**kwargs):
-        yield StreamChunk(content=text)
+        assert not kwargs['tools']
+        contract = kwargs['response_format']
+        assert contract['json_schema']['strict'] is True
+        assert 'visual_settings' not in json.dumps(contract)
+        instructions = '\n'.join(m['content'] for m in kwargs['messages']
+            if m.get('role') == 'system' and isinstance(m.get('content'), str))
+        assert '创作一次完整正文' in instructions
+        assert '不要调用保存工具' not in instructions
+        assert '不要提交display_prefix或body' not in instructions
+        assert '整份原文存为一份' not in instructions
+        wire = {
+            'shared_blocks': [block(part['text'], 'display') for part in authored['shared_blocks']],
+            'items': [
+                {'title': plan['title'], 'blocks': [block(part['text']) for part in plan['blocks']]}
+                for plan in authored['items']
+            ],
+        }
+        yield StreamChunk(content=json.dumps(wire, ensure_ascii=False))
         yield StreamChunk(finish_reason='stop')
-    _, blocks, totals = await run_content_loop(r, p, h, q, stream)
-    assert not co.catalog(r.task_execution_state)
-    block, = [b for b in blocks if b['type'] == 'text']
-    assert block['content_incomplete'] is True and block['text'].startswith(text)
-    assert block['text'].count(text) == totals.text.count(text) == 1
-    assert 'report' in r.skill_runtime.active  # Failed presentation cannot retire the phase.
+    _, blocks, _ = await run_content_loop(r, p, h, q, stream)
+    assert not any(b.get('tool_name') == co.SAVE for b in blocks)
+    row, = co.catalog(r.task_execution_state)
+    artifact, document, _ = co.load(r.task_execution_state, ref(row))
+    record = co.ContentRecord.model_validate_json(artifact.inline_text)
+    assert len(document.items) == 2 and record.presentation_profile is None
+    assert record.confirmation_items == waiting
+    for i, item in enumerate(authored['items'], 1):
+        stored = document.items[i - 1]
+        source = dict(ref(row, i), block_ids=[part.id for part in stored.blocks])
+        assert co.compile_input(r.task_execution_state, 'generate_image', {}, source)[0]['prompt'] == item['blocks'][0]['text']
+    assert document.shared_blocks[0].text == authored['shared_blocks'][0]['text']
     h._execute_tool_calls.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_method_text_recovers_from_proposal_without_another_model_call():
+async def test_freeform_skill_item_needs_no_recognized_chapters_to_save():
+    from tests.test_prompt_items_delivery import delivery_chunks, delivery_document
+    r, p, h, q = await writing_case()
+    text = '皮质本子摄影：保留扣带与纹理，背景改为米灰。\n不要水印。'
+    async def stream(**kwargs):
+        for chunk in delivery_chunks(delivery_document([text])):
+            yield chunk
+    _, blocks, totals = await run_content_loop(r, p, h, q, stream)
+    assert len(co.catalog(r.task_execution_state)[0]['items']) == 1
+    block, = [b for b in blocks if b['type'] == 'text']
+    assert not block.get('content_incomplete')
+    assert block['text'].count(text) == totals.text.count(text) == 1
+    assert 'report' in r.skill_runtime.resident
+    h._execute_tool_calls.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_authored_items_recover_from_proposal_without_another_model_call():
     from services.task_execution.content_delivery import KEY, pending_response
+    from tests.test_prompt_items_delivery import delivery_chunks
     async def crash(point, payload):
         if payload.get('_task_execution'):
             raise RuntimeError('simulated projection interruption')
         return {'outcome': 'saved'}
     r, p, h, q = await writing_case(crash)
-    text = reference_markdown()
+    document = reference_document(2)
     async def stream(**kwargs):
-        yield StreamChunk(content=text)
-        yield StreamChunk(finish_reason='stop')
+        for chunk in delivery_chunks(document):
+            yield chunk
     with pytest.raises(RuntimeError, match='simulated projection interruption'):
         await run_content_loop(r, p, h, q, stream)
     assert r.checkpoint_base[KEY]['phase'] == 'proposed'
-    assert pending_response(r, q)['text'] == text
+    assert pending_response(r, q)['calls'] and pending_response(r, q)['projection_source'] == 'tool'
     async def recovered(point, payload):
         return {'outcome': 'saved'}
     r._replay_checkpoint_callback = recovered
     p.messages = copy.deepcopy(r.checkpoint_base['messages'])
     async def no_rewrite(**kwargs):
-        raise AssertionError('A durable complete original must not be regenerated')
+        raise AssertionError('Durable authored items must not be regenerated')
         yield
     _, blocks, _ = await run_content_loop(r, p, h, q, no_rewrite)
-    assert blocks[-1]['text'] == text
     assert r.checkpoint_base[KEY]['phase'] == 'committed'
-    assert len(co.catalog(r.task_execution_state)[0]['items']) == 6
+    row, = co.catalog(r.task_execution_state)
+    assert len(row['items']) == 2
+    for i, item in enumerate(document['items'], 1):
+        assert co.load(r.task_execution_state, ref(row, i))[2].blocks[0].text == item['blocks'][0]['text']
     h._execute_tool_calls.assert_not_awaited()
 
 
@@ -134,7 +204,7 @@ async def test_streaming_preference_does_not_replace_revisions_or_execution_prot
     for media in ({'tool': 'generate_image', 'wait_all': True},
                   {'tool': 'generate_image', 'wait_for': [1, 2, 3]}):
         waiting = semantic_request(q, 'write', media=media)
-        assert not content_tools.prefers_reference_text(waiting, r)
+        assert content_tools.prefers_reference_text(waiting, r)
     assert not content_tools.prefers_reference_text(q, r, saved_source_available=True)
     assert not content_tools.prefers_reference_text(q, r, server_image_plan=True)
     assert not content_tools.prefers_reference_text(semantic_request(replace(q, content=[TextPart(text='生成一张图片')]), 'generate'), r)

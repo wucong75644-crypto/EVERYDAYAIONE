@@ -7,6 +7,39 @@ import { scheduledTaskForm } from '../../../../test/fixtures/scheduledTaskForm';
 
 afterEach(() => vi.unstubAllEnvs());
 
+describe('Internal content saving', () => {
+  it.each([true, false])('keeps a recovered failure card hidden while streaming=%s', isStreaming => {
+    const message = normalizeMessage({
+      id: 'saved', conversation_id: 'c1', role: 'assistant', status: 'completed',
+      content: [{ type: 'tool_step', tool_name: 'save_task_text', status: 'error',
+        tool_call_id: 'first', output: 'CONTENT_PRESENTATION_ARGUMENTS_INVALID' },
+      { type: 'text', text: '方案一与方案二的完整正文', content_artifact_id: 'saved-content' }],
+    });
+    render(<MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
+      isStreaming={isStreaming} isRegenerating={false} textContent="" onImageClick={vi.fn()} />);
+    expect(screen.getByText('方案一与方案二的完整正文')).toBeInTheDocument();
+    expect(screen.queryByText(/保存规划草稿|CONTENT_PRESENTATION_ARGUMENTS_INVALID|保存状态尚未确认/)).not.toBeInTheDocument();
+  });
+
+  it.each([true, false])('preserves a readable final failure with existing notice=%s', hasNotice => {
+    const message = normalizeMessage({
+      id: 'unsaved', conversation_id: 'c1', role: 'assistant', status: 'completed',
+      content: [{ type: 'tool_step', tool_name: 'save_task_text', status: 'error', tool_call_id: 'save' },
+      { type: 'text', text: hasNotice ? '正文已保留，但尚未登记为可执行方案。' : '提示词正文',
+        content_incomplete: hasNotice }],
+    });
+    render(<MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
+      isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />);
+    expect(screen.queryByText(/保存规划草稿/)).not.toBeInTheDocument();
+    if (hasNotice) {
+      expect(screen.getByText('正文已保留，但尚未登记为可执行方案。')).toBeInTheDocument();
+      expect(screen.queryByText(/保存状态尚未确认/)).not.toBeInTheDocument();
+    } else {
+      expect(screen.getByText(/保存状态尚未确认/)).toBeInTheDocument();
+    }
+  });
+});
+
 describe('Skill feedback', () => {
   it.each([true, false])('shows activated name and version while streaming=%s and after persistence', (isStreaming) => {
     vi.stubEnv('VITE_SKILL_UI_ENABLED', 'true');

@@ -1,3 +1,4 @@
+import { textBytes, type ContentTextPosition, type ContentDeliveryStatus } from '../../utils/contentDelivery';
 /**
  * 流式消息 Slice
  *
@@ -34,7 +35,8 @@ export interface StreamingSlice {
   registerStreamingId: (conversationId: string, messageId: string) => void;
   /** 暂停任务继续成功后，开始一轮不携带旧 partial 的新交付投影。 */
   beginResumedStreaming: (conversationId: string, messageId: string) => void;
-  appendStreamingContent: (conversationId: string, chunk: string) => void;
+  appendStreamingContent: (conversationId: string, chunk: string, position?: ContentTextPosition) => void;
+  commitContentDelivery: (conversationId: string, status: ContentDeliveryStatus) => void;
   appendContentBlock: (conversationId: string, block: ContentPart) => void;
   /** text block 去重：替换最后一个 text block（message_chunk 已累积），不追加重复 */
   replaceLastTextBlock: (conversationId: string, block: TextPart) => void;
@@ -122,7 +124,8 @@ export const createStreamingSlice: StateCreator<
   // 流式消息操作
   // ========================================
 
-  appendStreamingContent: (conversationId, chunk) => {
+  appendStreamingContent: (conversationId, chunk, position) => {
+    if (!chunk) return;
     set((state) => {
       const streamingId = state.streamingMessages.get(conversationId);
       if (!streamingId) return state;
@@ -140,7 +143,17 @@ export const createStreamingSlice: StateCreator<
       // 如果最后一个 block 不是 text（如 tool_result），创建新 text block
       const lastIndex = content.length - 1;
       const lastPart = content[lastIndex];
-      if (lastPart?.type === 'text' && !lastPart.content_artifact_id) {
+      if (position) {
+        const index = content.findIndex(part => part.type === 'text'
+          && part.content_delivery_id === position.content_delivery_id);
+        const previous = index >= 0 ? content[index] as TextPart : undefined;
+        if (previous?.content_artifact_id || textBytes(previous?.text || '') !== position.content_offset) return state;
+        const part: TextPart = { type: 'text', text: (previous?.text || '') + chunk,
+          content_delivery_id: position.content_delivery_id, content_append_only: true, content_incomplete: true };
+        if (index >= 0) content[index] = part;
+        else if (lastPart?.type === 'text' && !lastPart.text && !lastPart.content_delivery_id) content[lastIndex] = part;
+        else content.push(part);
+      } else if (lastPart?.type === 'text' && !lastPart.content_artifact_id && !lastPart.content_delivery_id) {
         content[lastIndex] = { type: 'text', text: lastPart.text + chunk };
       } else {
         // 没有 text block 或最后一个不是 text → 创建新 text block
@@ -153,6 +166,27 @@ export const createStreamingSlice: StateCreator<
       const optimisticMessages = new Map(state.optimisticMessages);
       optimisticMessages.set(conversationId, updatedList);
       return { optimisticMessages };
+    });
+  },
+
+  commitContentDelivery: (conversationId, status) => {
+    set(state => {
+      const streamingId = state.streamingMessages.get(conversationId);
+      const list = state.optimisticMessages.get(conversationId);
+      const index = list?.findIndex(message => message.id === streamingId) ?? -1;
+      if (!list || index < 0) return state;
+      const target = list[index];
+      const partIndex = target.content.findIndex(part => part.type === 'text'
+        && part.content_delivery_id === status.content_delivery_id);
+      const part = target.content[partIndex];
+      // Never mark a missing/truncated body as saved; recovery uses the chat snapshot.
+      if (part?.type !== 'text' || textBytes(part.text) !== status.content_bytes) return state;
+      const content = inheritStreamingTextDisplaySnapshot([...target.content], target.content);
+      content[partIndex] = { ...part, content_artifact_id: status.content_artifact_id, content_incomplete: false,
+        ...(status.content_delivery_final !== undefined ? { content_delivery_final: status.content_delivery_final } : {}) };
+      const updated = [...list];
+      updated[index] = { ...target, content };
+      return { optimisticMessages: new Map(state.optimisticMessages).set(conversationId, updated) };
     });
   },
 
@@ -169,7 +203,26 @@ export const createStreamingSlice: StateCreator<
 
       const target = list[targetIndex];
       const content = inheritStreamingTextDisplaySnapshot([...target.content], target.content);
-      if (block.type === 'tool_step' && block.tool_call_id) {
+      if (block.type === 'text' && block.content_delivery_id) {
+        if (block.content_replaces_text && block.text.startsWith(block.content_replaces_text + '\n\n')) {
+          const introIndex = content.map(part => part.type === 'text'
+            && !part.content_delivery_id && !part.content_artifact_id && part.text === block.content_replaces_text).lastIndexOf(true);
+          if (introIndex >= 0) content.splice(introIndex, 1);
+        }
+        const existingIndex = content.findIndex(part => part.type === 'text'
+          && part.content_delivery_id === block.content_delivery_id);
+        const placeholderIndex = content.findIndex(part => part.type === 'text'
+          && !part.text && !part.content_artifact_id && !part.content_delivery_id);
+        if (existingIndex >= 0) {
+          const previous = content[existingIndex];
+          if (previous.type === 'text' && previous.content_append_only && !block.text.startsWith(previous.text)) return state;
+          if (previous.type === 'text' && !block.content_artifact_id
+            && (previous.content_artifact_id || (previous.content_incomplete === false && block.content_incomplete !== false))) return state;
+          content[existingIndex] = block;
+        }
+        else if (placeholderIndex >= 0) content[placeholderIndex] = block;
+        else content.push(block);
+      } else if (block.type === 'tool_step' && block.tool_call_id) {
         const existingIndex = content.findIndex((part) => (
           part.type === 'tool_step' && part.tool_call_id === block.tool_call_id
         ));
@@ -230,7 +283,7 @@ export const createStreamingSlice: StateCreator<
       for (let i = content.length - 1; i >= 0; i--) {
         const part = content[i];
         if (part.type === 'text') {
-          if (part.content_artifact_id) break;
+          if (part.content_artifact_id || (part.content_delivery_id && part.content_incomplete === false)) break;
           content[i] = block;
           replaced = true;
           break;

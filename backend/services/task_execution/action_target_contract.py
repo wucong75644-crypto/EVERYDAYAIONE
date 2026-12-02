@@ -12,6 +12,7 @@ CODE = 'REQUEST_TARGET_ACTION_MISMATCH'
 CONTENT_INTENTS = ('write', 'write_then_submit_images', 'execute_saved', 'repeat', 'explain', 'other')
 GUIDANCE = (
     '动作和目标必须一致：target.kind=content表示已保存稿件，不是实际图片；'
+    '操作已保存稿件时request_context.content_change必填：none原样使用，options只改输出规格，body修改内容（可同时改规格）；读取不授予执行或改写权限。'
     '只修改该稿文字/规格用write，修改后出图或按稿出图用execute_saved，明确重做同稿用repeat。'
     '目标仍是content时不能改成edit或generate，也不能为了通过校验改为current另建稿。'
     'edit用于修改实际图片（target.kind=image，或明确包含目标图片的需求）；generate用于新制作。'
@@ -30,14 +31,16 @@ def validate(intent, target_kind):
 
 
 def schema_rules():
-    # Use the vocabulary supported by native argument validation too. An
-    # invalid action must fail both the model-visible schema and native gate.
-    return [{'not': {'required': ['intent', 'request_context'], 'properties': {
-        'intent': {'enum': ['edit', 'generate']},
-        'request_context': {'required': ['target'], 'properties': {
-            'target': {'type': 'object', 'required': ['kind'],
-                       'properties': {'kind': {'const': 'content'}}}}},
-    }}}]
+    saved_target = {'required': ['target'], 'properties': {
+        'target': {'type': 'object', 'required': ['kind'],
+                   'properties': {'kind': {'const': 'content'}}}}}
+    return [
+        {'if': {'required': ['request_context'], 'properties': {'request_context': saved_target}},
+         'then': {'properties': {'request_context': {'required': ['content_change'],
+            'properties': {'content_change': {'enum': ['none', 'options', 'body']}}}}}},
+        {'not': {'required': ['intent', 'request_context'], 'properties': {
+            'intent': {'enum': ['edit', 'generate']}, 'request_context': saved_target}}},
+    ]
 
 
 def uses_saved_protocol(intent, target_kind):
@@ -48,7 +51,7 @@ def uses_saved_protocol(intent, target_kind):
 
 
 def selection_examples():
-    frame = {'focus': 'selected_target', 'target': {'kind': 'content', 'basis': 'explicit_reference',
+    frame = {'content_change': 'options', 'focus': 'selected_target', 'target': {'kind': 'content', 'basis': 'explicit_reference',
         'artifact_id': 'content-example', 'revision': 1, 'item_indices': [3],
         'source_message_id': '00000000-0000-4000-8000-000000000001'},
         'size_rules': [{'scope': 'items', 'item_indices': [3], 'size': {'aspect_ratio': '1:1', 'resolution': '1K'}}]}

@@ -197,6 +197,11 @@ async def prepare_chat_stream(
             execution_context=execution_context,
         )
         stream_kwargs = {}
+        if model_id in {'qwen3.8-flash', 'qwen3.8-max'} and params.get('max_output_tokens') is not None:
+            limit = params['max_output_tokens']
+            if type(limit) is not int or limit < 1:
+                raise ValueError('MODEL_OUTPUT_LIMIT_INVALID')
+            stream_kwargs['max_tokens'] = limit
         tool_context = _prepare_request_context(
             handler,
             user_id,

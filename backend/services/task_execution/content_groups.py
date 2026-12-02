@@ -208,25 +208,13 @@ def bind_group(document, images, request_text, selected=None, *, infer_materials
             if shared_size.get('mode') == 'auto':
                 shared_options['aspect_ratio'] = 'auto'
         indices = shared
-        materials = item.materials or tuple(image_materials(images, indices or ()))
-        if selected_materials is not None:
-            # Shared reference roles survive per-item styling. An explicit
-            # per-item choice (including analysis-only) overrides the same input.
-            overrides = {material.reference: material for material in item.materials}
-            materials = tuple(overrides.get(material.reference, material) for material in selected_materials)
-            materials += tuple(material for material in item.materials
-                               if material.reference not in [shared.reference for shared in selected_materials])
-        elif unique and not item.materials and selected is None and (analysis_only or shared):
-            # The semantic group role supplements items without explicit materials.
-            usage = 'analysis' if analysis_only else 'input'
-            if not materials:
-                materials = tuple(image_materials(images, (1,)))
-            materials = tuple(material.model_copy(update={'usage': usage})
-                              if material.reference == images[0].reference else material
-                              for material in materials)
-        elif analysis_only and not item.materials and selected is None:
-            materials = tuple(material.model_copy(update={'usage': 'analysis'})
-                              for material in image_materials(images, range(1, len(images) + 1)))
+        from .material_binding import select, execution_inputs
+        defaults = (tuple(selected_materials) if selected_materials is not None
+                    else tuple(image_materials(images, indices or ())))
+        if selected_materials is None and selected is None and analysis_only:
+            defaults = tuple(material.model_copy(update={'usage': 'analysis'})
+                             for material in image_materials(images, range(1, len(images) + 1)))
+        materials = select(item, defaults)
         # The authenticated author's explicit request outranks model-authored
         # suggestions, including structured item options. Execution may still
         # apply a newer user request through the existing size resolver.
@@ -234,7 +222,9 @@ def bind_group(document, images, request_text, selected=None, *, infer_materials
         if semantic_context is not None and (not semantic_context.size_rules or shared_size) and (images or semantic_context.reference_usage is not None
                 or selected_materials is not None or semantic_context.media.tool == 'generate_image'):
             if canvas is not None and not any(key in shared_size for key in ('aspect_ratio','width','orientation')) and shared_size.get('mode') != 'auto':
-                inputs = [material.reference for material in materials if material.usage == 'input']
+                from .content_objects import MaterialReference
+                inputs = [MaterialReference.model_validate({k:v for k,v in row.items() if k != 'role'})
+                          for row in execution_inputs(materials)]
                 if canvas not in inputs:
                     from .contracts import TaskError
                     raise TaskError('CONTENT_ARGUMENT_CONFLICT')
@@ -243,5 +233,8 @@ def bind_group(document, images, request_text, selected=None, *, infer_materials
             elif not any(key in shared_size for key in ('width','height','orientation')) and shared_size.get('mode') not in {'explicit','inherit_reference'}:
                 if 'size_requirement' not in options:
                     options.setdefault('aspect_ratio', 'auto')
-        items.append(item.model_copy(update={'materials': materials, 'options': options}))
+        bound = item.model_copy(update={'materials': materials, 'options': options})
+        if 'materials' not in item.model_fields_set and selected is None:
+            bound.__pydantic_fields_set__.discard('materials')
+        items.append(bound)
     return document.model_copy(update={'items': tuple(items)})

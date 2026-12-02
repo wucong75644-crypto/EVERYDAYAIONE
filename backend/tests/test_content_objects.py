@@ -163,8 +163,9 @@ async def test_explicit_image_override_changes_only_execution_references():
     assert all(arguments[key] == before[key] for key in ('prompt', 'aspect_ratio', 'resolution', 'output_format'))
     assert binding['reference']['image_override'] == [replacement]
     assert co.compile_input(state, 'generate_image', {}, reference)[0] == before
-    with pytest.raises(TaskError, match='CONTENT_IMAGE_SELECTION_CONFLICT'):
-        co.compile_input(state, 'generate_image', {}, {**reference, 'image_override': [replacement, replacement]})
+    repeated, _ = co.compile_input(state, 'generate_image', {}, {**reference, 'image_override': [replacement, replacement]})
+    assert repeated['references'] == arguments['references']
+    assert co.compile_input(state, 'generate_image', {}, reference)[0] == before
 
 
 @pytest.mark.asyncio
@@ -181,7 +182,7 @@ async def test_registration_renders_same_source_and_roundtrips_checkpoint():
     # The model receives an index, not every full plan for each execution.
     assert '完整正文' not in str(facts['content_objects'])
     assert row['artifact_id'] not in {artifact['id'] for artifact in facts['artifacts']}
-    assert all(item['has_bound_inputs'] and 'materials' not in item for item in facts['content_objects'][0]['items'])
+    assert all(item['has_bound_inputs'] and item['materials'][0]['usage']=='input' for item in facts['content_objects'][0]['items'])
 
 @pytest.mark.asyncio
 async def test_patch_only_second_preserves_other_items_and_all_shared_fields():
@@ -489,8 +490,14 @@ async def run_content_loop(r, p, h, q, stream, blocks=None, *, sink=None):
     totals = StreamTotals()
     p.stream_kwargs = {}
     p.adapter.stream_chat = stream
-    await _run_loop(handler=h, request=q, prepared=p, cancellation_event=r.cancellation_event,
-                    sink=sink, totals=totals, blocks=blocks, runtime=r)
+    from contextlib import nullcontext
+    from unittest.mock import patch
+
+    legacy_fixture = getattr(p, 'legacy_tool_argument_fixture', False)
+    contract = patch('services.task_execution.reply_content_source.enabled', return_value=False) if legacy_fixture else nullcontext()
+    with contract:
+        await _run_loop(handler=h, request=q, prepared=p, cancellation_event=r.cancellation_event,
+                        sink=sink, totals=totals, blocks=blocks, runtime=r)
     return sink, blocks, totals
 
 
@@ -720,18 +727,19 @@ async def test_authored_output_commits_before_showing_once_and_recovers_without_
     frame = model_content_output('手稿', [{'title': '第一条', 'body': body, 'display_prefix': '### 一、成品'}])
     if not complete:
         frame = frame.removesuffix(co.OUTPUT_END)
+    from services.task_execution.content_delivery import stage_response, KEY
+    from services.handlers.chat.execution_engine import _build_replay_context
+    await stage_response(runtime, request, prepared, [], 0, 0, frame, [], 'stop', _build_replay_context, source='visible_text')
+    runtime.checkpoint_base[KEY]['version'] = 1
     samples = 0
-
     async def model(**kwargs):
         nonlocal samples
         samples += 1
-        assert co.OUTPUT_START not in str(kwargs['messages'][-1]['content'])
-        for i in range(0, len(frame), 7):
-            yield StreamChunk(content=frame[i:i + 7])
-        yield StreamChunk(finish_reason='stop')
-
+        pytest.fail('Old durable markup must resume without sampling')
+        yield
     sink, blocks, totals = await run_content_loop(runtime, prepared, handler, request, model)
-    assert samples == 1 and not sink.text and len(blocks) == 1
+    assert samples == 0 and len(blocks) == 1
+    assert co.OUTPUT_START not in sink.text
     handler._execute_tool_calls.assert_not_awaited()
     part, = build_content_parts(blocks, fallback_text=totals.text)
     assert co.OUTPUT_START not in part.text
@@ -746,7 +754,7 @@ async def test_authored_output_commits_before_showing_once_and_recovers_without_
     persisted = saved[-1]['content_blocks']
     assert persisted == blocks == sink.blocks
     await run_content_loop(runtime, prepared, handler, request, model, blocks=persisted)
-    assert samples == 1 and len(co.objects(runtime.task_execution_state)) == 1
+    assert samples == 0 and len(co.objects(runtime.task_execution_state)) == 1
 
 
 @pytest.mark.asyncio
@@ -769,7 +777,7 @@ async def test_mixed_draft_preserves_visible_text_without_saving_second_version(
 
     sink, blocks, totals = await run_content_loop(r, p, h, q, stream)
     parts = build_content_parts(blocks, fallback_text=totals.text)
-    assert rounds == 2  # One bounded protocol correction, then explicit failure.
+    assert rounds == 3  # Fresh model body input is rejected by the unified block schema.
     assert parts[0].text == body and sink.text.startswith(body)
     assert all('另一份草稿' not in part.text for part in parts)
     assert parts[-1].content_incomplete is True
@@ -1190,13 +1198,13 @@ async def test_author_contract_keeps_user_format_and_original_when_model_omits_o
                       context_anchor=SimpleNamespace(base_revision=0, input_message_id=source))
     request = semantic_request(request, 'write', reference_usage='input')
     original = '正向\r\n 保留封面。\n负面\n禁止透视变形。'
-    doc = {'title': '设计', 'items': [{'title': '甲', 'body': '第一份原文。'}, {'title': '乙', 'body': original}]}
+    doc = {'title': '设计', 'items': [{'title': '甲', 'blocks': [{'title': '完整要求', 'text': '第一份原文。'}]}, {'title': '乙', 'blocks': [{'title': '完整要求', 'text': original}]}]}
 
     async def model(**kwargs):
         save = next(t for t in kwargs['tools'] if t['function']['name'] == co.SAVE)
         assert 'confirmation' in save['function']['parameters']['properties']
         # The host registers the visible original, including mixed CRLF/LF.
-        yield StreamChunk(content='## 1. 甲\n\n```text\n第一份原文。\n```\n\n## 2. 乙\n\n```text\n'+original+'\n```')
+        yield model_save_chunk(doc)
         yield StreamChunk(finish_reason='stop')
 
     _, blocks, _ = await run_content_loop(runtime, prepared, handler, request, model)
@@ -1204,11 +1212,12 @@ async def test_author_contract_keeps_user_format_and_original_when_model_omits_o
     part, = [b for b in blocks if b['type'] == 'text']
     assert part['text'].count(original) == 1
     row, = co.catalog(runtime.task_execution_state)
-    args, _ = co.compile_input(runtime.task_execution_state, 'generate_image', {}, ref(row, 2))
+    selection = {**ref(row, 2), 'block_ids': [b['block_id'] for b in row['items'][1]['blocks']]}
+    args, _ = co.compile_input(runtime.task_execution_state, 'generate_image', {}, selection)
     assert args['prompt'].encode() == original.encode() and args['mode'] == 'image_to_image'
     assert args['references'] == [{'message_id': source, 'content_index': 1, 'role': '原图参考'}]
     with pytest.raises(TaskError, match='CONTENT_ARGUMENT_CONFLICT'):
-        co.compile_input(runtime.task_execution_state, 'generate_image', {}, {**ref(row, 2), 'without_reference': True})
+        co.compile_input(runtime.task_execution_state, 'generate_image', {}, {**selection, 'without_reference': True})
 
 
 def test_quoted_source_never_omits_an_additional_unscoped_constraint():
@@ -1294,7 +1303,7 @@ async def test_explicit_current_image_binding_survives_different_wording(instruc
 
 
 @pytest.mark.asyncio
-async def test_save_repair_stops_after_three_failures_even_when_invalid_keys_change():
+async def test_unknown_body_fields_stop_without_reauthoring_the_visible_draft():
     from services.adapters.types import StreamChunk
 
     r, p, h, q = case()
@@ -1307,7 +1316,8 @@ async def test_save_repair_stops_after_three_failures_even_when_invalid_keys_cha
         yield StreamChunk(finish_reason='tool_calls')
 
     _, blocks, _ = await run_content_loop(r, p, h, q, stream)
-    assert len(offers) == 3
+    assert len(offers) == 1
+    assert any('完整正文' in b.get('text', '') for b in blocks)
     assert [b['text'] for b in blocks if b.get('content_delivery_final')] == [co.SAVE_FAILED_TEXT]
     assert not co.objects(r.task_execution_state)
     h._execute_tool_calls.assert_not_awaited()
@@ -1376,20 +1386,21 @@ async def test_read_exact_saved_item_then_edit_text_without_generating(monkeypat
     await execute(r, p, h, q, [call(content_tools.READ, {'content_source': ref(row, 2)}, 'inspect')])
     result = json.loads(p.messages[-1]['content'])
     assert result['ok'] and result['content_source'] == ref(row, 2)
-    assert result['item']['body'] == document()['items'][1]['body']
+    assert result['item']['blocks'][0]['text'] == document()['items'][1]['body']
     assert result['item']['materials'] == document()['items'][1]['materials']
     assert r.task_execution_state is before
 
-    edited_body = result['item']['body'] + '\n背景再浅一点。'
+    edited_body = result['item']['blocks'][0]['text'] + '\n背景再浅一点。'
     await execute(r, p, h, q, [call(co.SAVE, {
-        'base': result['content_source'], 'updates': [{'item_index': 2, 'item': {'body': edited_body}}],
+        'base': result['content_source'], 'updates': [{'item_index': 2, 'item': {'block_ops': [
+            {'op': 'replace', 'block_id': result['item']['blocks'][0]['id'], 'text': edited_body}]}}],
     }, 'edit')])
     latest, = co.catalog(r.task_execution_state)
     _, revised, _ = co.load(r.task_execution_state, ref(latest))
     _, original, _ = co.load(before, ref(row))
     assert latest['revision'] == row['revision'] + 1
     assert revised.items[0] == original.items[0] and revised.items[2] == original.items[2]
-    assert revised.items[1].body == edited_body
+    assert revised.items[1].blocks[0].text == edited_body
     assert revised.items[1].materials == original.items[1].materials
     h._execute_tool_calls.assert_not_awaited()
 

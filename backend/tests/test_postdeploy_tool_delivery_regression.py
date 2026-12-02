@@ -156,7 +156,7 @@ async def test_model_loop_can_finish_all_three_text_saves_without_image_authoriz
         assert index <= 3
         yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id=f'save-{index}', name=co.SAVE,
             arguments_delta=json.dumps({'document': {'title': f'方案{index}',
-                'items': [{'title': f'方案{index}', 'body': f'第{index}套完整正文'}]},
+                'items': [{'title': f'方案{index}', 'blocks': [{'title': '完整内容', 'text': f'第{index}套完整正文'}]}]},
                 'delivery_complete': index == 3}, ensure_ascii=False))])
     _, blocks, _ = await run_content_loop(r, p, h, q, stream)
     assert rounds == [1, 2, 3]
@@ -196,9 +196,12 @@ async def test_cross_turn_style_is_available_to_router_and_saved_with_new_subjec
     subject = co.Material(reference=current[0].reference, role='手账主体', usage='input')
     style = co.Material(reference=old.reference, role='波点参考', usage='input')
     context = ImageRequestContext(materials=[subject, style])
-    doc = co.ContentDocument(title='修订三套', items=tuple(co.ContentItem(title=str(i), body=f'新正文{i}', materials=(subject,)) for i in range(3)))
+    doc = co.ContentDocument(title='修订三套', items=tuple(co.ContentItem(title=str(i), body=f'新正文{i}') for i in range(3)))
     bound = bind_group(doc, current, '', semantic_context=context)
     assert all(item.materials == (subject, style) for item in bound.items)
+    # Omission inherits both; an explicit subset does not silently add style.
+    subset = doc.model_copy(update={'items': (doc.items[0].model_copy(update={'materials': (subject,)}),)})
+    assert bind_group(subset, current, '', semantic_context=context).items[0].materials == (subject,)
     # Shared inputs never override an explicit per-item analysis-only choice.
     analysis = style.model_copy(update={'usage': 'analysis'})
     explicit = doc.model_copy(update={'items': (doc.items[0].model_copy(update={'materials': (subject, analysis)}),)})
@@ -227,7 +230,7 @@ async def test_explicitly_unfinished_text_is_partial_when_the_model_stops():
         if len(rounds) == 1:
             yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id='save-first', name=co.SAVE,
                 arguments_delta=json.dumps({'document': {'title': '第一套',
-                    'items': [{'title': '第一套', 'body': '第一套完整稿'}]}, 'delivery_complete': False}))])
+                    'items': [{'title': '第一套', 'blocks': [{'title': '完整内容', 'text': '第一套完整稿'}]}]}, 'delivery_complete': False}))])
         else:
             yield StreamChunk(content='先给你第一套，还有两套尚未写完。')
     _, blocks, _ = await run_content_loop(r, p, h, q, stream)

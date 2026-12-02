@@ -18,6 +18,8 @@ class ContentReferences:
         self.objects = {}
         self.revisions = {}
         self.profiles, self.authored_calls = {}, set()
+        self.plans = {}
+        self.text_formats = {}
 
     def add(self, group, *, current=True):
         from .reference_boundary import require_native
@@ -37,9 +39,12 @@ class ContentReferences:
         elif current:
             self.selectable.add(handle)
         self.objects[handle] = object_key
+        self.text_formats[handle] = (group.get('format_contract') or {}).get('text_format')
         if type(revision) is int:
             self.revisions[handle] = revision
         for item in group.get('items', ()):
+            if item.get('plan_id'):
+                self.plans[(identity, item['plan_id'])] = item['item_index']
             if item.get('title'):
                 self.items[(identity, item['item_index'])] = item['title']
 
@@ -88,12 +93,23 @@ class ContentReferences:
             raise ContentReferenceError('CONTENT_REFERENCE_VERSION_CHANGED', path + '.content_ref', peers)
         result.pop('artifact_id', None)
         result['artifact_id'] = self.references[handle]
+        if result.get('revision') is not None and result['revision'] != self.revisions.get(handle):
+            raise ContentReferenceError('CONTENT_REFERENCE_VERSION_CHANGED', path + '.revision', self.available())
+        if result.get('plan_id'):
+            index = self.plans.get((result['artifact_id'], result['plan_id']))
+            if index is None:
+                raise TaskError('CONTENT_PLAN_UNAVAILABLE')
+            if result.get('item_index', index) != index:
+                raise TaskError('CONTENT_PLAN_SELECTION_CONFLICT')
+            result.pop('plan_id')
+            result['item_index'] = index
         return result
 
     def schema(self, schema):
         """Called on every schema node after child projection."""
         props = schema.get('properties', {})
-        if 'artifact_id' in props and (set(props) & {'item_index', 'kind', 'approved'}):
+        if 'artifact_id' in props and (set(props) & {'item_index', 'kind', 'approved'}
+                or schema.get('title') == 'ContentDeliveryReference'):
             props.pop('artifact_id')
             field = {'type': 'string', **({'enum': self.available()} if self.available() else {}),
                      'description': '从当前稿件目录或读取回执复制content_ref；绑定真实稿件版本，不能猜号、抄示例或沿用其他输入的编号。'}
@@ -103,6 +119,14 @@ class ContentReferences:
             schema['required'] = ['content_ref' if k == 'artifact_id' else k for k in schema.get('required', ())]
             for branch in schema.get('oneOf', ()):
                 branch['required'] = ['content_ref' if k == 'artifact_id' else k for k in branch.get('required', ())]
+            if 'block_ids' in props and 'regenerate' in props:
+                from .content_blocks import MARKDOWN_FORMAT
+                markdown = [handle for handle in self.available() if self.text_formats.get(handle) == MARKDOWN_FORMAT]
+                if markdown:
+                    schema.setdefault('allOf', []).append({
+                        'if': {'required': ['content_ref'], 'properties': {'content_ref': {'enum': markdown}}},
+                        'then': {'required': ['block_ids'], 'properties': {'block_ids': {
+                            'type': 'array', 'minItems': 1, 'maxItems': 200, 'uniqueItems': True}}}})
         return schema
 
     def repair(self, error):

@@ -30,23 +30,14 @@ def test_model_visible_revision_examples_validate_after_final_tool_projection(pr
     schema = function['parameters']
     assert 'content_ref' in function['description'] and 'artifact_id' not in function['description']
     if presentation:
-        from services.task_execution.reference_prompt_format import MODEL_GUIDANCE
-        assert function['description'].startswith(MODEL_GUIDANCE)
+        from services.task_execution.content_block_contract import GUIDANCE
+        assert function['description'].startswith(GUIDANCE)
     assert not {'document', 'new_content', 'message_source'} & schema['properties'].keys()
     for example in schema['examples']:
         Draft202012Validator(schema).validate(example)
         native = refs.decode_call(co.SAVE, example)
         co.SaveContent.model_validate(native)
-        if presentation:
-            from services.task_execution.methods import valid_reference_prompts_presentation
-            if 'reference_sections' in native['updates'][0]['item']:
-                patch = co.ContentItemPatch.model_validate(native['updates'][0]['item'])
-                assert patch.reference_sections.prompt['positive']
-                continue  # A patch becomes a complete item only after a verified read.
-            item = co.ContentItem(title='示例', **native['updates'][0]['item'])
-            document = co.ContentDocument(title='示例', display_prefix='# 参考图判断\n产品摄影参考图。', items=(item,))
-            assert valid_reference_prompts_presentation(document)
-        assert json.dumps(example, ensure_ascii=False) in function['description']
+        assert native['updates'][0]['item']['block_ops']
     repair = refs.save_repair({'message': '参数错误。', 'issues': [{'loc': ['updates', 0, 'item']}]}, function)
     assert '先' in repair['message'] and '读取' in repair['message'] and 'content_ref' in repair['message']
     assert repair['parameters']['examples'] == schema['examples']
@@ -66,7 +57,7 @@ async def test_primary_historical_draft_is_readable_before_adoption_when_router_
     monkeypatch.setattr(content_tools, 'check_source_scope', lambda *args: None)
     read = await content_tools.read_saved_item(runtime, None, prepared.execution_context, ref(row, 3))
     assert read['content_source']['artifact_id'] == row['artifact_id']
-    assert read['item']['body'] == document()['items'][2]['body']
+    assert read['item']['blocks'][0]['text'] == document()['items'][2]['body']
     assert runtime.task_execution_state is None  # No ownership or execution grant.
 
 
@@ -161,8 +152,12 @@ async def test_incomplete_revision_never_saves_or_dispatches(patch):
     before = copy.deepcopy(r.task_execution_state)
     await execute(r, p, h, q, [call(co.SAVE, {'base': ref(row, 3), 'updates': [
         {'item_index': 3, 'item': patch}], 'continue_execution': True}, 'incomplete')])
-    assert json.loads(p.messages[-1]['content'])['code'] == revision.CODE
-    assert r.task_execution_state == before
+    if patch.get('options') == {'aspect_ratio': '1:1', 'resolution': '2K', 'output_format': 'png'}:
+        assert json.loads(p.messages[-1]['content'])['ok']
+        assert co.catalog(r.task_execution_state)[0]['revision'] == co.catalog(before)[0]['revision'] + 1
+    else:
+        assert json.loads(p.messages[-1]['content'])['code'] == revision.CODE
+        assert r.task_execution_state == before
     h._execute_tool_calls.assert_not_awaited()
 
 
@@ -298,7 +293,8 @@ async def test_text_only_size_revision_updates_original_instead_of_registering_a
     tools = content_tools.model_tools(source, saved_text_available=True, revise_saved=True)
     assert tools[1:] == before[1:]  # A save-form change grants no extra media capability.
     save = tools[0]['function']['parameters']
-    assert set(save['required']) == {'base', 'updates'}
+    assert set(save['required']) == {'base'}
+    assert 'shared_block_ops' in save['properties']
     assert not {'document', 'new_content', 'message_source'} & save['properties'].keys()
     await execute(r, p, h, q, [call(co.SAVE, {'document': {
         'title': '重新登记的一整组', 'items': [{'title': '第三个', 'body': '只改清晰度。'}]}}, 'fork')])

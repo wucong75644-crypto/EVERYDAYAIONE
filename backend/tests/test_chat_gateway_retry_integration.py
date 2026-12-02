@@ -271,3 +271,18 @@ async def test_provider_search_cannot_bypass_active_skill_ceiling(environment):
         await p.model_gateway.close()
     adapter.create_google_search_tool.assert_not_called()
     assert adapter.stream_chat.call_args.kwargs["tools"] == []
+
+
+@pytest.mark.parametrize('model,limit,expected',[(B,4096,4096),(A,4096,None),(B,None,None)])
+async def test_actor_setup_forwards_only_supported_explicit_output_limits(environment,model,limit,expected):
+    from services.handlers.chat.stream_setup import prepare_chat_stream
+    adapter=make_adapter(StreamChunk(content='ok'))
+    environment.configure(adapter)
+    p=await prepare_chat_stream(handler=environment.handler,content=[TextPart(text='test')],user_id='user',
+        conversation_id='conv',task_id='task',model_id=model,permission_mode='auto',needs_google_search=False,
+        params={} if limit is None else {'max_output_tokens':limit},context_anchor=object())
+    try:
+        assert p.stream_kwargs.get('max_tokens')==expected
+        async for _ in p.model_gateway.stream_chat(messages=p.messages,tools=[],**p.stream_kwargs):pass
+        assert adapter.stream_chat.call_args.kwargs.get('max_tokens')==expected
+    finally:await p.model_gateway.close()

@@ -58,6 +58,46 @@ describe('streamingSlice - thinking methods', () => {
     ]);
   });
 
+  it('preserves a committed native delivery during later clarification and replay', () => {
+    const state = store.getState();
+    state.startStreaming('conv_1', 'msg_1');
+    const saved = { type: 'text' as const, text: '# 完整正文',
+      content_delivery_id: 'native-plan-delivery:one', content_incomplete: false };
+    state.appendContentBlock('conv_1', saved);
+    state.appendContentBlock('conv_1', { ...saved, text: '迟到的旧预览', content_incomplete: true });
+    state.replaceLastTextBlock('conv_1', { type: 'text', text: '请选择下一步。' });
+    state.appendContentBlock('conv_1', saved);
+    expect(store.getState().optimisticMessages.get('conv_1')?.[0].content
+      .filter(part => part.type === 'text' && part.text)).toEqual([
+      saved, { type: 'text', text: '请选择下一步。' },
+    ]);
+  });
+
+  it('replaces an incomplete preview even when it has a delivery ID', () => {
+    const state = store.getState();
+    state.startStreaming('conv_1', 'msg_1');
+    state.appendContentBlock('conv_1', { type: 'text', text: '尚未完成',
+      content_delivery_id: 'preview', content_incomplete: true });
+    state.replaceLastTextBlock('conv_1', { type: 'text', text: '当前完整预览' });
+    expect(store.getState().optimisticMessages.get('conv_1')?.[0].content
+      .filter(part => part.type === 'text' && part.text)).toEqual([
+      { type: 'text', text: '当前完整预览' },
+    ]);
+  });
+
+  it('promotes the unchanged visible draft after silent parameter repair and ignores late previews', () => {
+    const state = store.getState();
+    state.startStreaming('conv_1', 'msg_1');
+    const draft = { type: 'text' as const, text: '# 原稿\n\n完整正文和限制。',
+      content_delivery_id: 'proposal-one', content_incomplete: true };
+    state.appendContentBlock('conv_1', draft);
+    // Parameter repair emits no replacement text; success adds storage identity.
+    const saved = { ...draft, content_artifact_id: 'content-one', content_incomplete: false };
+    state.appendContentBlock('conv_1', saved);
+    state.appendContentBlock('conv_1', { ...draft, text: '# 迟到的旧片段' });
+    expect(store.getState().optimisticMessages.get('conv_1')?.[0].content).toEqual([saved]);
+  });
+
   describe('appendStreamingThinking', () => {
     it('should append chunk to empty thinking', () => {
       store.getState().appendStreamingThinking('conv_1', '思考');
@@ -370,4 +410,17 @@ describe('streamingSlice - suggestions', () => {
       expect(store.getState().agentStepHint.has('conv_1')).toBe(false);
     });
   });
+});
+
+it('keeps already visible append-only drafts on stale or conflicting preview events', () => {
+  const store = createTestStore();
+  store.getState().startStreaming('c', 'm');
+  const draft = { type: 'text' as const, text: '# 标题\n\n已经显示的正文', content_delivery_id: 'same', content_incomplete: true, content_append_only: true };
+  store.getState().appendContentBlock('c', draft);
+  store.getState().appendContentBlock('c', { ...draft, text: '# 标题' });
+  store.getState().appendContentBlock('c', { ...draft, text: '# 新稿\n\n换掉的正文' });
+  expect(store.getState().optimisticMessages.get('c')?.[0].content).toEqual([draft]);
+  const saved = { ...draft, text: draft.text + '，以及后续内容。', content_incomplete: false, content_artifact_id: 'saved' };
+  store.getState().appendContentBlock('c', saved);
+  expect(store.getState().optimisticMessages.get('c')?.[0].content).toEqual([saved]);
 });

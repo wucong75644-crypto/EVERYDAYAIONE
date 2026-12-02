@@ -192,24 +192,12 @@ class ImageReferences:
             profile = value.get('function', {}).get('parameters', {}).get('x-content-profile')
             if profile is not None:
                 function['parameters']['x-content-profile'] = profile
-            if 'document' in function['parameters'].get('properties', {}):
-                from .content_objects import creation_examples
-                document_schema = function['parameters']['properties']['document']
-                reference = function['parameters'].get('x-content-profile') == 'reference-prompts-v1'
-                already_public = 'reference_analysis' in document_schema.get('properties', {})
-                example = creation_examples(reference)[0]
-                if not reference and not already_public:
-                    function['description'] += (' 新建参数的对象结构示例（内容须按实际要求填写，素材另按目录绑定）：'
-                    + json.dumps(example, ensure_ascii=False)
-                    + '。items每项的标题字段固定为title，执行正文固定为body。'
-                    '如用户要求等待确认，confirmation是JSON对象，例如'
-                    '{"tool":"generate_image","wait_for":[1]}，不是序列化后的字符串；等待条目按实际要求填写。')
             from .reference_prompt_format import project_tool
             result['function'] = function = project_tool(function)
             workflow = function.pop('_content_workflow', None)
             if workflow:
-                from .reference_prompt_format import workflow_examples
-                function['parameters']['examples'] = workflow_examples(function['parameters'].get('examples', []), workflow['state'])
+                from .content_block_contract import workflow_examples
+                function['parameters']['examples'] = workflow_examples(workflow['state'])
                 updates = function['parameters'].get('properties', {}).get('updates', {}).get('items')
                 if updates is not None:
                     for item in workflow['state'].get('items', ()):
@@ -416,26 +404,19 @@ class ImageReferences:
             roots &= result['parameters'].get('properties', {}).keys()
         required = {}
         if 'document' in roots:
-            required.update({'document': ['title', 'items'], 'document.items[]': ['title', 'body'],
+            required.update({'document': ['items'], 'document.items[]': ['blocks'],
                              'document.items[].materials[]': ['reference', 'role', 'usage']})
-            result['message'] += ' document.items每项填写title及body，素材填写reference:{image_ref}、role、usage。'
+            result['message'] += ' document.items每项填写blocks，每块填写完整text；title是可选索引，不为保存补标题。素材填写reference:{image_ref}、role、usage。'
         if 'message_source' in roots:
             required.update({'message_source': ['message_id'],
                              'message_source.items[]': ['title', 'first_line', 'last_line']})
             result['message'] += ' message_source须引用已读取原消息的行范围first_line和last_line，不重新编写原文。'
         if 'confirmation' in roots:
             result['message'] += ' confirmation须为JSON对象，按用户要求填写tool及wait_for或wait_all。'
-        if roots & {'base', 'updates'}:
-            from .content_objects import revision_usage, revision_examples
-            reference = bool(self.reference_format or (offered and
-                offered.get('parameters', {}).get('x-content-profile') == 'reference-prompts-v1'))
-            required.update({'base': ['content_ref', 'item_index'],
-                             'updates[]': ['item_index', 'item']})
-            usage = revision_usage(reference)
-            native = revision_examples(reference)
-            usage = usage.replace(json.dumps(native, ensure_ascii=False), json.dumps(
-                [self.contents.example(v) for v in native], ensure_ascii=False)).replace('artifact_id', 'content_ref')
-            result['message'] += usage
+        if roots & {'base', 'updates', 'shared_block_ops'}:
+            from .content_block_contract import guidance
+            required.update({'base': ['content_ref'], 'updates[]': ['plan_id或item_index', '修改字段']})
+            result['message'] += guidance() + ' base复制读取回执的content_ref，使用真实plan_id与block_id。'
         if required:
             result['required_fields'] = required
         from .reference_prompt_format import MODEL_GUIDANCE, save_recovery_fields
@@ -610,8 +591,8 @@ def for_runtime(runtime):
         from .content_revision import selected_format
         from .direct_loop import active_image_methods
         selected = selected_format(runtime)
-        catalog.reference_format = (selected.get('profile_id') == 'reference-prompts-v1' if selected else
-            any(method[0] == 'reference-prompts-v1' for method in active_image_methods(runtime).values()))
+        catalog.reference_format = False  # Current tools never select a legacy writing format.
+
         # Old immutable versions can be named in history, but never become selectable again.
         from .content_objects import objects, ContentRecord
         from .contracts import TaskState
@@ -628,6 +609,16 @@ def for_runtime(runtime):
             if artifact.id not in catalog.contents.reverse:
                 catalog.contents.add({'artifact_id': artifact.id, 'object_key': record.object_key,
                     'items': [{'item_index': index, 'title': item.title} for index, item in enumerate(record.document.items, 1)]}, current=False)
+        # A legacy checkpoint catalog may predate stable IDs. Enrich only
+        # already-known handles from successfully scoped, read-only sources.
+        from .content_source import _cache
+        from .content_blocks import item_view
+        for source in _cache(runtime).values():
+            for artifact in objects(source.state):
+                if artifact.id in catalog.contents.reverse:
+                    record = ContentRecord.model_validate_json(artifact.inline_text)
+                    for index in range(1, len(record.document.items) + 1):
+                        catalog.contents.plans[(artifact.id, item_view(record, index)['id'])] = index
         from .image_history import recovered
         for image in recovered(runtime):
             handle = catalog.add(image['reference'])

@@ -2,7 +2,7 @@
 import copy
 import json
 
-from .methods import content_format_contract
+from .content_blocks import format_contract
 
 def input_revision(runtime, request):
     from .request_window import input_revision as identity
@@ -25,7 +25,7 @@ def _journal(runtime):
     return value if value.get('owner_task_id') == str(runtime.task_id) else {}
 
 
-def record_read(runtime, request, artifact, record, item_index):
+def record_read(runtime, request, artifact, record, item_index, *, block_ids=None, partial=False):
     revision = input_revision(runtime, request)
     journal = _journal(runtime)
     if journal.get('input_revision') != revision:
@@ -34,11 +34,14 @@ def record_read(runtime, request, artifact, record, item_index):
         journal = copy.deepcopy(journal)
     key = f'{artifact.id}:{item_index}'
     fresh = key not in journal['items']
+    previous = journal['items'].get(key, {})
     journal['items'][key] = {
         'artifact_id': artifact.id, 'item_index': item_index, 'sha256': artifact.sha256,
         'revision': record.revision, 'object_key': record.object_key,
-        'has_presentation': bool(record.document.items[item_index - 1].display_prefix),
-        'format_contract': content_format_contract(record.presentation_profile)}
+        'has_presentation': bool(item_index and record.document.items[item_index - 1].display_prefix),
+        'complete': not partial or previous.get('complete', False),
+        'block_ids': sorted(set(block_ids or ()) | set(previous.get('block_ids', ()))),
+        'format_contract': format_contract(record.document)}
     runtime.checkpoint_base[KEY] = journal
     if fresh:
         _progress(runtime)
@@ -61,8 +64,10 @@ def record_save(runtime, request, value, artifact):
     journal = copy.deepcopy(_journal(runtime))
     if journal.get('input_revision') != revision:
         journal = {'version': 1, 'owner_task_id': str(runtime.task_id), 'input_revision': revision, 'items': {}}
+    from .content_objects import ContentRecord
     proof = {'base_artifact_id': value.base.artifact_id, 'artifact_id': artifact.id,
-             'sha256': artifact.sha256, 'item_indices': [u.item_index for u in value.updates]}
+             'sha256': artifact.sha256, 'item_indices': (list(range(1, len(ContentRecord.model_validate_json(artifact.inline_text).document.items) + 1))
+                 if value.shared_block_ops else [u.item_index for u in value.updates])}
     saved = journal.setdefault('saved', [])
     if proof not in saved:
         saved.append(proof)
@@ -86,7 +91,7 @@ def selected_format(runtime):
         artifact = next((a for a in objects(state) if a.id == artifact_id), None)
         if artifact is not None:
             record = ContentRecord.model_validate_json(artifact.inline_text)
-            return content_format_contract(record.presentation_profile)
+            return format_contract(record.document)
     for proof in _journal(runtime).get('items', {}).values():
         if proof['artifact_id'] == artifact_id:
             return copy.deepcopy(proof['format_contract'])
@@ -95,7 +100,7 @@ def selected_format(runtime):
 
 def check_call(runtime, request, call):
     """Before adoption and before saving; original idempotent results stay replayable."""
-    from .content_objects import SAVE, SaveContent, _load_record, is_current, catalog
+    from .content_objects import SAVE, SaveContent, _load_record, is_current, catalog, resolve_updates
     if call['name'] != SAVE:
         return None
     try:
@@ -106,6 +111,10 @@ def check_call(runtime, request, call):
         return None
     from .content_source import state_for
     state = state_for(runtime, value.base)
+    if state is not None:
+        value = resolve_updates(value, state)
+    if state is None:
+        return None  # Scoped source resolution owns missing sources.
     if state and any(b.call_id == call['id'] for b in state.call_bindings):
         return None  # save() verifies the original call hash, never saves anew.
     if state is not None:
@@ -120,7 +129,39 @@ def check_call(runtime, request, call):
                 'recovery': {'action': 'verify_version_then_read', 'tool': 'read_conversation_text',
                     'available_content_sources': ([{'artifact_id': latest['artifact_id'], 'item_index': u.item_index}
                         for u in value.updates if u.item_index <= len(latest['items'])] if latest else [])}}
-    needed = missing_reads(runtime, request, value.base, [u.item_index for u in value.updates])
+    from services.handlers.chat.content_tools import semantic_context
+    frame = semantic_context(request, runtime)
+    mode = getattr(frame, 'content_change', None)
+    if mode in {'none', 'options'}:
+        if (mode == 'none' or value.shared_block_ops
+                or any(update.item.model_fields_set - {'options'} for update in value.updates)):
+            return {'ok': False, 'accepted': False, 'code': 'CONTENT_CHANGE_SCOPE_MISMATCH',
+                'message': '本次仅允许原样使用或修改输出规格，不保存正文、标题或板块改写。'}
+    if (mode == 'body' and not value.shared_block_ops
+            and not any(update.item.model_fields_set - {'options'} for update in value.updates)):
+        return {'ok': False, 'accepted': False, 'code': 'CONTENT_CHANGE_SCOPE_MISMATCH',
+            'message': '本次要求修改内容，不能只保存规格后声称已改稿；通过block_ops提交实际修改，保留其他内容。'}
+    indices = [u.item_index for u in value.updates]
+    if value.shared_block_ops:
+        indices.append(0)
+    needed = missing_reads(runtime, request, value.base, indices)
+    proofs = _journal(runtime).get('items', {})
+    for update in value.updates:
+        proof = proofs.get(f'{value.base.artifact_id}:{update.item_index}', {})
+        operations = update.item.block_ops
+        if operations:
+            required = {key for op in operations for key in (op.block_id, op.before_id) if key}
+            if not proof.get('complete') and (any(op.op != 'replace' for op in operations)
+                    or not required <= set(proof.get('block_ids', ()))):
+                needed.append({'content_source': {'artifact_id': value.base.artifact_id, 'item_index': update.item_index}})
+        if proof.get('complete') is False and any(key in update.item.model_fields_set for key in ('body', 'display_prefix', 'title', 'clear_title')):
+            needed.append({'content_source': {'artifact_id': value.base.artifact_id, 'item_index': update.item_index}})
+    if value.shared_block_ops:
+        proof = proofs.get(f'{value.base.artifact_id}:0', {})
+        required = {key for op in value.shared_block_ops for key in (op.block_id, op.before_id) if key}
+        if (not proof.get('complete') and any(op.op != 'replace' for op in value.shared_block_ops)
+                or not required <= set(proof.get('block_ids', ()))):
+            needed.append({'content_source': {'artifact_id': value.base.artifact_id, 'all_items': True}})
     if not needed:
         return None
     return {'ok': False, 'accepted': False, 'code': 'CONTENT_READ_REQUIRED',
@@ -144,12 +185,13 @@ def missing_reads(runtime, request, reference, indices):
         if valid and state is not None:
             try:
                 artifact, record, _ = _load_record(state, {
-                    'artifact_id': reference.artifact_id, 'item_index': index})
+                    'artifact_id': reference.artifact_id, 'item_index': index or 1})
                 valid = (artifact.sha256 == proof['sha256'] and record.revision == proof['revision'])
             except ValueError:
                 valid = False
         if not valid:
-            needed.append({'content_source': {'artifact_id': reference.artifact_id, 'item_index': index}})
+            needed.append({'content_source': {'artifact_id': reference.artifact_id,
+                **({'item_index': index} if index else {'all_items': True})}})
     return needed
 
 
@@ -266,6 +308,15 @@ def materialize_sections(runtime, request, call):
         raw = json.loads(call['arguments'])
     except (ValueError, TypeError):
         return call  # Preserve the normal malformed-JSON repair contract.
+    if isinstance(raw, dict) and raw.get('base') and any(update.get('plan_id') for update in raw.get('updates', ())):
+        from .content_source import state_for
+        value = co.SaveContent.model_validate(raw)
+        state = state_for(runtime, value.base)
+        if state is None:
+            raise TaskError('CONTENT_SOURCE_UNAVAILABLE')
+        value = co.resolve_updates(value, state)
+        raw['updates'] = [update.model_dump(mode='json', exclude_unset=True) for update in value.updates]
+        call = NativeToolCall(name=call['name'], arguments=NativeArguments(raw), call_id=call['id'])
     if not isinstance(raw, dict) or not any(isinstance(u, dict) and isinstance(u.get('item'), dict)
             and 'reference_sections' in u['item'] for u in (raw.get('updates') if isinstance(raw.get('updates'), list) else ())):
         return call

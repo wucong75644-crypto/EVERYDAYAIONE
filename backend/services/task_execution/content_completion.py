@@ -11,10 +11,17 @@ def saved_revision(runtime, request, target):
 
 def phase(runtime, request):
     from .content_action import evaluate
-    return evaluate(runtime, request).completion
+    from .completion import execution_required
+    return evaluate(runtime, request).completion or execution_required(runtime, request)
 
 
 def incomplete_text(pending):
+    if pending['stage'] == 'save_repair_required':
+        return '已显示的原稿保留，保存修复尚未完成，不能作为已保存方案执行。'
+    if pending['stage'] == 'save_unconfirmed':
+        return '当前保存或交付范围尚未核实，已有稿件保留；不能将其当作未保存而重复提交。'
+    if pending['stage'] == 'delivery_open':
+        return '稿件已保存，交付收尾尚未全部完成。已保存内容保留，可接续关闭交付。'
     if pending['stage'] == 'execute_required':
         return '本次要求的图片尚未提交，已保存的稿件仍保留。'
     if pending['stage'] == 'author_required':

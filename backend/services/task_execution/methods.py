@@ -13,6 +13,9 @@ from .reducer import missing_requirements
 # compatibility inventory. A name alone never opts a method into phase semantics.
 PROFILES = {
     ('725d179e-a6fe-4282-9e8a-83876c336ff4', 'reference-image-prompts',
+     'v4', 'b08f3c55e18fbe411f2c2980556aacdcd68b17bef65faf19f7b7d40e423699de'):
+        ('reference-prompts-v1', True),
+    ('725d179e-a6fe-4282-9e8a-83876c336ff4', 'reference-image-prompts',
      'vf540a7eb0eff4862b924d9af0f7032bd',
      'dd85988f88e96ae446ff5588866b0d2641113d96b9a73bae332c947606e6e90e'):
         ('reference-prompts-v1', True),
@@ -51,7 +54,7 @@ class ImageMethodDocument(MethodDocumentFact):
 
 
 from .reference_prompt_format import PROFILE as REFERENCE_PROMPTS_PROFILE, DISPLAY_FIELDS, PROMPT_FIELDS, RENDERED_LIMITS
-OUTPUT_PROFILES = frozenset({REFERENCE_PROMPTS_PROFILE, 'ecommerce-image-plan-v1'})
+OUTPUT_PROFILES = frozenset({REFERENCE_PROMPTS_PROFILE, 'content-blocks-v1', 'ecommerce-image-plan-v1'})
 
 
 REFERENCE_PROMPTS_BODY_HEADINGS = tuple(PROMPT_FIELDS.values())

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { create } from 'zustand';
 import wire from '../../../../backend/tests/fixtures/content_delivery_wire.json';
+import optionalContent from '../../../../backend/tests/fixtures/optional_content_display.json';
 import realFailure from '../../../../backend/tests/fixtures/chat_skill_failures_20261122.json';
 import realSupplier from '../../../../backend/tests/fixtures/chat_skill_real_supplier_delivery_20261122.json';
 import formalDelivery from '../../../../backend/tests/fixtures/chat_skill_formal_delivery_20261123.json';
@@ -12,7 +13,81 @@ import type { HandlerDeps } from '../wsMessageHandlerShared';
 import { calcRemainingText, normalizeMessage } from '../../utils/messageUtils';
 import MessageContentBlocks from '../../components/chat/message/MessageContentBlocks';
 
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.unstubAllEnvs(); });
+
+it('renders main and secondary Markdown headings before completion and preserves levels after reload', async () => {
+  type Store = StreamingSlice & StreamingSliceDeps;
+  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  store.getState().startStreaming('conv', 'assistant');
+  const delivery = { type: 'text' as const, content_delivery_id: 'markdown-complete', content_incomplete: true };
+  store.getState().appendContentBlock('conv', { ...delivery, text: '# 方案一\n\n' });
+  const current = () => store.getState().optimisticMessages.get('conv')![0];
+  const draw = (message = current()) => <MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
+    isStreaming={!message.content.some(part => part.type === 'text' && part.content_artifact_id)}
+    isRegenerating={false} textContent="" onImageClick={vi.fn()} />;
+  const view = await act(async () => render(draw()));
+  expect(await screen.findByRole('heading', { name: '方案一', level: 1 })).toBeInTheDocument();
+  const complete = '# 方案一\n\n## 画面要求\n\n柔和侧光，保留产品20cm真实宽度。';
+  store.getState().appendContentBlock('conv', { ...delivery, text: complete });
+  await act(async () => view.rerender(draw()));
+  expect(await screen.findByRole('heading', { name: '画面要求', level: 2 })).toBeInTheDocument();
+  expect(current().content[0]).toMatchObject({ content_incomplete: true });
+  store.getState().appendContentBlock('conv', { ...delivery, text: complete,
+    content_incomplete: false, content_artifact_id: 'markdown-saved', content_delivery_final: true });
+  const restored = normalizeMessage({ ...current(), status: 'completed', content: JSON.stringify(current().content) });
+  await act(async () => view.rerender(draw(restored)));
+  expect(screen.getAllByRole('heading', { name: '方案一', level: 1 })).toHaveLength(1);
+  expect(screen.getAllByRole('heading', { name: '画面要求', level: 2 })).toHaveLength(1);
+  expect(restored.content[0]).toMatchObject({ text: complete, content_incomplete: false });
+});
+
+it.each(['manual', 'automatic'] as const)('keeps %s Skill metadata above streamed headings through commit and reload', async activation => {
+  vi.stubEnv('VITE_SKILL_UI_ENABLED', 'true');
+  type Store = StreamingSlice & StreamingSliceDeps;
+  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  store.getState().startStreaming('conv', 'assistant');
+  const projection = createMessageStreamProjection({
+    getStore: () => store.getState(), taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn(),
+  } as unknown as HandlerDeps);
+  let sequence = 0;
+  const project = (block: unknown) => projection.projectReplayEvent('conv', 'assistant', 'task', 'stream', 1,
+    { event_type: 'content_block_add', payload: { block }, delivery_seq: ++sequence });
+  const skill = { type: 'skill_step', step_id: `${activation}-skill`, status: 'completed', name: '参考图多方案提示词', revision: 'v1' };
+  if (activation === 'automatic') project({ type: 'text', text: '先核对参考图。' });
+  project(skill);
+  project({ type: 'text', text: '# 纸飞机航线\n\n## 画面要求\n\n- 保留本子结构。', content_delivery_id: 'heading-draft', content_incomplete: true });
+  const current = () => store.getState().optimisticMessages.get('conv')![0];
+  // The manual sequence reproduces the real empty-placeholder replacement.
+  if (activation === 'manual') expect(current().content.map(p => p.type)).toEqual(['text', 'skill_step']);
+  const check = () => {
+    const status = screen.getByText('已启用 Skill · 参考图多方案提示词 · v1');
+    const heading = screen.getByRole('heading', { name: '画面要求', level: 2 });
+    expect(status.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getAllByText('已启用 Skill · 参考图多方案提示词 · v1')).toHaveLength(1);
+  };
+  const view = await act(async () => render(<MessageContentBlocks message={current()} imageAssets={[]} fileBlocks={[]}
+    isStreaming={true} isRegenerating={false} textContent="" onImageClick={vi.fn()} />));
+  check();
+  expect(current().content.some(p => p.type === 'text' && p.content_artifact_id)).toBe(false);
+  const text = '# 纸飞机航线\n\n## 画面要求\n\n- 保留本子结构。\n- 柔和光线。';
+  project({ type: 'text', text, content_delivery_id: 'heading-draft', content_artifact_id: 'saved-headings', content_incomplete: false });
+  project(skill); // Deduplicated replay must not move the status or duplicate text.
+  const persisted = normalizeMessage({ ...current(), status: 'completed', content: JSON.stringify(current().content) });
+  await act(async () => view.rerender(<MessageContentBlocks message={persisted} imageAssets={[]} fileBlocks={[]}
+    isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />));
+  check();
+  expect(screen.getAllByRole('listitem')).toHaveLength(2);
+  // The server snapshot orders Skill before text, unlike the local placeholder
+  // sequence. Reconciliation and a fresh mount must retain the same layout.
+  const server = normalizeMessage({ ...persisted, content: [skill, ...persisted.content.filter(p => p.type !== 'skill_step')] });
+  await act(async () => view.rerender(<MessageContentBlocks message={server} imageAssets={[]} fileBlocks={[]}
+    isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />));
+  check();
+  view.unmount();
+  await act(async () => render(<MessageContentBlocks message={server} imageAssets={[]} fileBlocks={[]}
+    isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />));
+  check();
+});
 
 it('keeps commentary separate from the registered original through replay and reload', async () => {
   type Store = StreamingSlice & StreamingSliceDeps;
@@ -226,4 +301,168 @@ it('replays native ready plan text once and preserves its saved number reference
     expect(calcRemainingText(reloaded.content, text)).toBe('');
     expect(screen.queryByRole('button', { name: /确认.*生成/ })).not.toBeInTheDocument();
   } finally { getPlan.mockRestore(); }
+});
+
+it('upserts streamed prompt previews and promotes the same block after save, including replay and reload', async () => {
+  const wire = (await import('../../../../backend/tests/fixtures/prompt_streaming_wire.json')).default;
+  type Store = StreamingSlice & StreamingSliceDeps;
+  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  store.getState().startStreaming('conv', 'assistant');
+  const projection = createMessageStreamProjection({ getStore: () => store.getState(),
+    taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn() } as unknown as HandlerDeps);
+  const events = wire.blocks.map((block, index) => ({ event_type: 'content_block_add',
+    payload: { block }, delivery_seq: index + 1 }));
+  for (const event of events.slice(0, -1)) {
+    projection.projectReplayEvent('conv', 'assistant', 'task', 'stream', 1, event);
+    const content = store.getState().optimisticMessages.get('conv')![0].content;
+    expect(content).toHaveLength(1);
+    expect(content[0]).toMatchObject({ content_incomplete: true, content_delivery_id: event.payload.block.content_delivery_id });
+    expect(content[0]).not.toHaveProperty('content_artifact_id');
+  }
+  const pending = store.getState().optimisticMessages.get('conv')![0];
+  const pendingView = render(<MessageContentBlocks message={pending} imageAssets={[]} fileBlocks={[]}
+    isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />);
+  expect(screen.getByText('已显示的内容尚未完整保存，暂不可用于生图。')).toBeInTheDocument();
+  pendingView.unmount();
+  for (const event of [...events, ...events]) projection.projectReplayEvent('conv', 'assistant', 'task', 'stream', 1, event);
+  const message = store.getState().optimisticMessages.get('conv')![0];
+  expect(message.content).toHaveLength(1);
+  expect(message.content[0]).toMatchObject({ text: wire.text, content_artifact_id: 'saved-plans-v1', content_incomplete: false });
+  const restored = normalizeMessage({ ...message, status: 'completed', content: JSON.stringify(message.content) });
+  expect(restored.content[0]).toMatchObject(message.content[0]);
+  render(<MessageContentBlocks message={restored} imageAssets={[]} fileBlocks={[]}
+    isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />);
+  expect(screen.getAllByRole('heading', { name: '1. 方案一' })).toHaveLength(1);
+  expect(screen.queryByText('已显示的内容尚未完整保存，暂不可用于生图。')).not.toBeInTheDocument();
+});
+
+it('keeps ordinary text separate from a preview and removes a repaired intro exactly once', () => {
+  type Store = StreamingSlice & StreamingSliceDeps;
+  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  store.getState().startStreaming('conv', 'assistant');
+  const draft = { type: 'text' as const, text: '原始预览', content_delivery_id: 'delivery', content_incomplete: true };
+  store.getState().appendContentBlock('conv', draft);
+  store.getState().appendStreamingContent('conv', '前言');
+  const pending = store.getState().optimisticMessages.get('conv')![0];
+  expect(pending.content).toHaveLength(2);
+  expect(pending.content[0]).toMatchObject(draft);
+  const final = { ...draft, text: '前言\n\n完整正文', content_artifact_id: 'saved',
+    content_incomplete: false, content_replaces_text: '前言' };
+  store.getState().appendContentBlock('conv', final);
+  store.getState().appendContentBlock('conv', final);
+  expect(store.getState().optimisticMessages.get('conv')![0].content).toEqual([final]);
+});
+
+it('keeps separate drafts in one turn and never downgrades a committed draft to a preview', () => {
+  type Store = StreamingSlice & StreamingSliceDeps;
+  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  store.getState().startStreaming('conv', 'assistant');
+  const first = { type: 'text' as const, text: '第一份完整稿', content_delivery_id: 'delivery:1',
+    content_artifact_id: 'artifact:1', content_incomplete: false };
+  const second = { type: 'text' as const, text: '第二份预览', content_delivery_id: 'delivery:2', content_incomplete: true };
+  store.getState().appendContentBlock('conv', first);
+  store.getState().appendContentBlock('conv', second);
+  store.getState().appendContentBlock('conv', { type: 'text', text: '过期预览',
+    content_delivery_id: 'delivery:1', content_incomplete: true });
+  expect(store.getState().optimisticMessages.get('conv')![0].content).toEqual([first, second]);
+});
+
+
+it.each(optionalContent)('preserves optional headings and Markdown through preview, commit and reload ($name)', async fixture => {
+  type Store = StreamingSlice & StreamingSliceDeps;
+  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  store.getState().startStreaming('conv', 'assistant');
+  const id = 'optional-content-delivery';
+  store.getState().appendContentBlock('conv', { type: 'text', text: fixture.text.slice(0, 20),
+    content_delivery_id: id, content_incomplete: true });
+  store.getState().appendContentBlock('conv', { type: 'text', text: fixture.text,
+    content_delivery_id: id, content_artifact_id: 'optional-artifact', content_incomplete: false, content_delivery_final: true });
+  store.getState().appendContentBlock('conv', { type: 'text', text: '过期预览', content_delivery_id: id, content_incomplete: true });
+  const message = store.getState().optimisticMessages.get('conv')![0];
+  expect(message.content).toHaveLength(1);
+  expect(message.content[0]).toMatchObject({ text: fixture.text, content_artifact_id: 'optional-artifact', content_incomplete: false });
+  const persisted = normalizeMessage({ ...message, status: 'completed', content: JSON.stringify(message.content) });
+  const view = await act(async () => render(<MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
+    isStreaming={true} isRegenerating={false} textContent="" onImageClick={vi.fn()} />));
+  const check = () => {
+    expect(screen.queryByText('过期预览')).not.toBeInTheDocument();
+    expect(screen.queryByText('仅供索引的名称')).not.toBeInTheDocument();
+    if (fixture.name === 'plain') {
+      expect(screen.queryByRole('heading')).not.toBeInTheDocument();
+      expect(screen.getByText(/窗边的茶还温着/)).toBeInTheDocument();
+    } else {
+      expect(screen.getByRole('heading', { name: '共同原则', level: 1 })).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: '方案1｜针脚情书', level: 1 })).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: '画面要求', level: 2 })).toBeInTheDocument();
+      expect(screen.getAllByRole('listitem')).toHaveLength(4);
+      expect(screen.getAllByRole('table')).toHaveLength(1);
+    }
+  };
+  check();
+  await act(async () => view.rerender(<MessageContentBlocks message={persisted} imageAssets={[]} fileBlocks={[]}
+    isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />));
+  check();
+});
+
+it('streams model deltas once and commits metadata without replacing the Markdown node', async () => {
+  type Store = StreamingSlice & StreamingSliceDeps;
+  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  store.getState().startStreaming('conv', 'assistant');
+  const projection = createMessageStreamProjection({ getStore: () => store.getState(),
+    taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn(),
+  } as unknown as HandlerDeps);
+  let seq = 0;
+  const emit = (type: string, payload: Record<string, unknown>, sequence = ++seq) =>
+    projection.projectReplayEvent('conv', 'assistant', 'task', 'stream', 1,
+      { event_type: type, payload, delivery_seq: sequence });
+  const current = () => store.getState().optimisticMessages.get('conv')![0];
+  const draw = (streaming = true) => <MessageContentBlocks message={current()} imageAssets={[]} fileBlocks={[]}
+    isStreaming={streaming} isRegenerating={false} textContent="" onImageClick={vi.fn()} />;
+  const first = '# 第一个方案😀\n\n## 光线\n\n柔光。';
+  const position = { content_delivery_id: 'model-body', content_offset: 0 };
+  emit('message_chunk', { chunk: first, ...position });
+  const view = await act(async () => render(draw()));
+  const heading = await screen.findByRole('heading', { level: 1, name: '第一个方案😀' });
+  emit('message_chunk', { chunk: first, ...position });
+  const suffix = '\n\n# 第二个方案\n\n夜景。';
+  const bytes = (value: string) => new TextEncoder().encode(value).length;
+  emit('message_chunk', { chunk: suffix, content_delivery_id: 'model-body', content_offset: bytes(first) });
+  const status = { type: 'content_delivery_status', content_delivery_id: 'model-body',
+    content_artifact_id: 'saved-1', content_incomplete: false, content_bytes: bytes(first + suffix) };
+  emit('content_block_add', { block: { ...status, content_bytes: status.content_bytes + 1 } });
+  expect(current().content[0]).not.toHaveProperty('content_artifact_id');
+  emit('content_block_add', { block: status });
+  await act(async () => view.rerender(draw()));
+  expect(screen.getByRole('heading', { level: 1, name: '第一个方案😀' })).toBe(heading);
+  expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(2);
+  expect(current().content).toEqual([{ type: 'text', text: first + suffix, content_delivery_id: 'model-body',
+    content_append_only: true, content_incomplete: false, content_artifact_id: 'saved-1' }]);
+  await act(async () => view.rerender(draw(false)));
+  expect(screen.getByRole('heading', { level: 1, name: '第一个方案😀' })).toBe(heading);
+  emit('message_chunk', { chunk: suffix, content_delivery_id: 'model-body', content_offset: bytes(first) });
+  expect((current().content[0] as { text: string }).text).toBe(first + suffix);
+});
+
+it('waits for matching text and resumes an identified snapshot without appending a second body', () => {
+  type Store = StreamingSlice & StreamingSliceDeps;
+  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  store.getState().startStreaming('conv', 'assistant');
+  const body = '# 已恢复😀\n\n原文。';
+  const suffix = '\n\n继续。';
+  const bytes = (value: string) => new TextEncoder().encode(value).length;
+  const status = { type: 'content_delivery_status' as const, content_delivery_id: 'restore-body',
+    content_artifact_id: 'saved', content_incomplete: false as const, content_bytes: bytes(body + suffix) };
+  store.getState().commitContentDelivery('conv', status);
+  const current = () => store.getState().optimisticMessages.get('conv')![0].content;
+  expect(current().some(part => part.type === 'text' && part.content_artifact_id)).toBe(false);
+  store.getState().restoreStreamingBlocks('conv', [{ type: 'text', text: body,
+    content_delivery_id: 'restore-body', content_append_only: true, content_incomplete: true }], '');
+  store.getState().commitContentDelivery('conv', status);
+  expect(current()[0]).toMatchObject({ content_incomplete: true });
+  // Replayed old prefix is ignored, while the matching remaining suffix is added once.
+  store.getState().appendStreamingContent('conv', body, { content_delivery_id: 'restore-body', content_offset: 0 });
+  store.getState().appendStreamingContent('conv', suffix, { content_delivery_id: 'restore-body', content_offset: bytes(body) });
+  store.getState().commitContentDelivery('conv', status);
+  expect(current()).toEqual([{ type: 'text', text: body + suffix,
+    content_delivery_id: 'restore-body', content_append_only: true, content_incomplete: false, content_artifact_id: 'saved' }]);
 });

@@ -152,15 +152,16 @@ async def test_instructions_survive_compression_without_changing_user_or_tool_pa
         runtime.ensure_messages(messages)
     assert messages[-3:] == tail
     assert messages[0]['content'] == 'Host policy'
-    assert messages[2]['role'] == 'system'
-    assert ('"selection":"user"' if manual else '"selection":"model"') in messages[2]['content']
+    instruction = next(m for m in messages if 'Turn Skill instructions' in m.get('content', ''))
+    assert instruction['role'] == 'system'
+    assert ('"selection":"user"' if manual else '"selection":"model"') in instruction['content']
     assert sum('Turn Skill instructions' in m.get('content', '') for m in messages) == 1
     # Simulate compression removing Skill context but retaining the task.
     messages = [messages[0], *copy.deepcopy(tail)]
     resumed = state(source)
     await resumed.initialize(runtime.checkpoint())
     resumed.ensure_messages(messages)
-    assert messages[1:3] == runtime.messages()
+    assert messages[1:1 + len(runtime.messages())] == runtime.messages()
     assert messages[-3:] == tail
 
 

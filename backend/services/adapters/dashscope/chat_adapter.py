@@ -26,6 +26,8 @@ from ..base import (
 )
 
 
+STRICT_JSON_MODELS = frozenset({"qwen3.8-max", "qwen3.8-flash"})
+
 # ============================================================
 # 模型定价配置（积分/百万 token）
 # ============================================================
@@ -152,11 +154,13 @@ class DashScopeChatAdapter(BaseChatAdapter):
                 if response.status_code != 200:
                     raise DashScopeAPIError.from_http(await response.aread(), response.status_code,
                         getattr(response, "headers", {}).get("x-request-id"))
+                terminal = False
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):
                         continue
                     data = line[5:].strip()
                     if data == "[DONE]":
+                        terminal = True
                         break
                     event = json.loads(data)
                     # Bailian can send an admission error as a data frame with HTTP 200.
@@ -202,12 +206,15 @@ class DashScopeChatAdapter(BaseChatAdapter):
             body["temperature"] = kwargs["temperature"]
         if self._model_id in {"qwen3.8-max", "qwen3.8-flash"} and kwargs.get("max_tokens") is not None:
             body["max_tokens"] = kwargs["max_tokens"]
-        if self._model_id in {"qwen3.8-max", "qwen3.8-flash"}:
-            response_format=kwargs.get("response_format")
+        if self._model_id in STRICT_JSON_MODELS:
+            response_format = kwargs.get("response_format")
             if response_format is not None:
-                if response_format!={"type":"json_object"}:
+                schema = response_format.get("json_schema") if isinstance(response_format, dict) else None
+                strict = (isinstance(schema, dict) and response_format.get("type") == "json_schema"
+                          and schema.get("strict") is True and isinstance(schema.get("schema"), dict))
+                if response_format != {"type": "json_object"} and not strict:
                     raise ValueError("QWEN_RESPONSE_FORMAT_UNSUPPORTED")
-                body["response_format"]=response_format
+                body["response_format"] = response_format
         if self._model_id == "kimi-k3":
             if reasoning_effort is not None:
                 if reasoning_effort not in {"low", "high", "max"}:
@@ -283,18 +290,20 @@ class DashScopeChatAdapter(BaseChatAdapter):
                         getattr(response, "headers", {}).get("x-request-id"),
                     )
 
+                terminal = False
                 async for line in response.aiter_lines():
                     if not line or not line.startswith("data: "):
                         continue
 
                     data = line[6:]  # 去掉 "data: "
                     if data == "[DONE]":
+                        terminal = True
                         break
 
                     try:
                         chunk = json.loads(data)
-                    except json.JSONDecodeError:
-                        continue
+                    except json.JSONDecodeError as error:
+                        raise DashScopeStreamProtocolError("Invalid JSON in SSE frame") from error
 
                     # 检查错误
                     if chunk.get("error"):
@@ -315,6 +324,7 @@ class DashScopeChatAdapter(BaseChatAdapter):
                         content = delta.get("content")
                         thinking_content = delta.get("reasoning_content")
                         finish_reason = choices[0].get("finish_reason")
+                        terminal = terminal or bool(finish_reason)
 
                         # 提取 tool_calls 增量
                         raw_tcs = delta.get("tool_calls")
@@ -367,6 +377,8 @@ class DashScopeChatAdapter(BaseChatAdapter):
                         tool_calls=tc_deltas,
                     )
 
+                if not terminal:
+                    raise DashScopeStreamProtocolError("Stream ended without a terminal event")
         except DashScopeAPIError:
             raise
         except httpx.TimeoutException as e:
@@ -545,3 +557,7 @@ class DashScopeAPIError(Exception):
                 and self.provider_message.strip() in self._DOWNLOAD_MESSAGES
             or self.error_code == "invalid_parameter_error"
                 and self.provider_message.strip() == "<400> InternalError.Algo.InvalidParameter: Download multimodal file timed out")
+
+
+class DashScopeStreamProtocolError(DashScopeAPIError):
+    """A partial response is not a completed model/tool proposal."""

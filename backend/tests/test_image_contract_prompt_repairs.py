@@ -106,7 +106,7 @@ async def test_real_focus_rejection_names_the_field_without_changing_selected_ta
     target = {'kind': 'content', 'basis': 'explicit_reference', 'artifact_id': 'existing',
               'revision': 1, 'item_indices': [1], 'source_message_id': rr.context(r)['input_message_id']}
     await execute(r, p, h, q, [call(rr.SELECT, {'intent': 'execute_saved',
-        'request_context': {'focus': 'current_request', 'target': target}})])
+        'request_context': {'focus': 'current_request', 'target': target, 'content_change': 'none'}})])
     result = json.loads(p.messages[-1]['content'])
     assert result['code'] == 'REQUEST_TARGET_FOCUS_CONFLICT'
     assert result['issues'][0]['path'] == '$.request_context.focus'
@@ -179,4 +179,5 @@ def test_saved_image_tools_explain_revision_without_changing_video_contract():
     for tool in public:
         Draft202012Validator.check_schema(tool['function']['parameters'])
     save = next(t['function'] for t in public if t['function']['name'] == co.SAVE)
-    assert '否则省略以保留原标题' in str(save['parameters'])
+    assert 'block_ops' in str(save['parameters'])
+    assert '省略修改字段保留原值' in save['description']

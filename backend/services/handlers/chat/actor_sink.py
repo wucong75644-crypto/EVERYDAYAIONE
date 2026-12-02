@@ -62,6 +62,7 @@ class ActorWebSink:
         self._text = ""
         self._thinking = ""
         self._blocks: list[dict[str, Any]] = []
+        self._content_offsets: dict[str, int] = {}
         self._chunks_since_persist = 0
         self._diagnostics = ChatStreamDiagnostics()
         self._body_events = 0
@@ -86,16 +87,23 @@ class ActorWebSink:
             )
         )
 
-    async def on_text(self, text: str) -> None:
+    async def on_text(self, text: str, *, content_delivery_id=None, content_offset=None, from_reply=False) -> None:
         from services.agent.observability.chat_lifecycle import chat_phase
         self._body_events += 1
         if self._body_events == 1:
             chat_phase('sink.first_body', task_id=self._delivery.task_id, attempt=self._delivery.execution_attempt)
         self._diagnostics.on_text(len(text))
-        self._text += text
+        if content_delivery_id is None:
+            self._text += text
+        elif from_reply:
+            from .content_stream import append_reply
+            self._text = append_reply(self._blocks, text, content_delivery_id, self._text, self._content_offsets)
+        payload = {"chunk": text}
+        if content_delivery_id is not None:
+            payload.update(content_delivery_id=content_delivery_id, content_offset=content_offset)
         self._chunks_since_persist += 1
         delivery_seq = await self._append_event(
-            "message_chunk", {"chunk": text},
+            "message_chunk", payload,
         )
         if self._body_events == 1 and delivery_seq is not None:
             chat_phase('sink.first_persisted', task_id=self._delivery.task_id, attempt=self._delivery.execution_attempt)
@@ -105,6 +113,7 @@ class ActorWebSink:
                 conversation_id=self._delivery.conversation_id,
                 message_id=self._delivery.message_id,
                 chunk=text,
+                content_delivery_id=content_delivery_id, content_offset=content_offset,
                 delivery_session_id=self._session.session_id if self._session else None,
                 stream_id=self._session.stream_id if self._session else None,
                 execution_attempt=(
@@ -143,17 +152,26 @@ class ActorWebSink:
         replacement = block.get('content_replaces_text')
         text_index = next((i for i in range(len(self._blocks) - 1, -1, -1)
                            if self._blocks[i].get('type') == 'text'), None)
-        if (block.get('content_artifact_id') and replacement and text_index is not None
+        if (not block.get('content_delivery_id') and block.get('content_artifact_id') and replacement and text_index is not None
                 and not self._blocks[text_index].get('content_artifact_id')
                 and self._blocks[text_index].get('text') == replacement
                 and block['text'].startswith(replacement + '\n\n')):
             self._blocks.pop(text_index)
-        if block.get('content_artifact_id'):
+        if block.get('content_artifact_id') and not block.get('content_delivery_id'):
             if replacement and self._text.endswith(replacement):
                 self._text = self._text[:-len(replacement)] + block['text']
             elif not self._text.endswith(block['text']):
                 self._text += block['text']
-        self._blocks.append(block)
+        from .content_stream import upsert
+        updated = upsert(self._blocks, block, self._text, self._content_offsets)
+        if updated is not None:
+            self._text = updated
+        else:
+            self._blocks.append(block)
+        if block.get('type') == 'content_text_delta':
+            await self.on_text(block['chunk'], content_delivery_id=block['content_delivery_id'],
+                               content_offset=block['content_offset'])
+            return
         delivery_seq = await self._append_event(
             "content_block_add", {"block": block},
         )
@@ -249,6 +267,7 @@ class ActorWebSink:
     ) -> None:
         """RESUME 时把 checkpoint 前已确认的 delivery 进度带入新 attempt。"""
         self._text = accumulated_content or ""
+        self._content_offsets.clear()
         self._blocks = [
             dict(block) for block in (accumulated_blocks or [])
             if isinstance(block, dict)

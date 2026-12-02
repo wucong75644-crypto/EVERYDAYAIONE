@@ -69,14 +69,15 @@ async def test_failed_resource_checkpoint_preserves_the_current_argument_repair_
     handler._execute_tool_calls.assert_not_awaited()
 
 
-def test_reviewed_size_rule_and_on_demand_state_coexist_without_rewriting_the_method():
+@pytest.mark.parametrize('published_revision', ['vf540a7eb0eff4862b924d9af0f7032bd', 'v4'])
+def test_reviewed_size_rule_and_on_demand_state_coexist_without_rewriting_the_method(published_revision):
     from services.skills.runtime import ActiveSkill
     from services.skills.renderer import digest, argument_summary
     from services.skills.context import instruction_message
     from services.handlers.image_size_requirements import SIZE_GUIDANCE
     from services.task_execution.methods import PROFILES, REFERENCE_PROMPTS_PROFILE
     (package, key, revision, sha), = [identity for identity, profile in PROFILES.items()
-                                     if profile[0] == REFERENCE_PROMPTS_PROFILE]
+                                     if profile[0] == REFERENCE_PROMPTS_PROFILE and identity[2] == published_revision]
     body = '原版步骤：不得改写。'
     active = ActiveSkill(skill_key=key, revision=revision, body_sha256=sha, rendered=body,
                          rendered_sha256=digest(body), args_summary=argument_summary({}),

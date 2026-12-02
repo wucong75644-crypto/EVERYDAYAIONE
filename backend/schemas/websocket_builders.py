@@ -68,6 +68,8 @@ def build_message_chunk(
     task_id: str, conversation_id: str, message_id: str,
     chunk: str, accumulated: Optional[str] = None,
     *,
+    content_delivery_id: Optional[str] = None,
+    content_offset: Optional[int] = None,
     delivery_session_id: Optional[str] = None,
     stream_id: Optional[str] = None,
     execution_attempt: Optional[int] = None,
@@ -75,6 +77,8 @@ def build_message_chunk(
 ) -> Dict[str, Any]:
     """构建流式内容块消息"""
     payload = {"chunk": chunk}
+    if content_delivery_id is not None:
+        payload.update(content_delivery_id=content_delivery_id, content_offset=content_offset)
     if accumulated is not None:
         payload["accumulated"] = accumulated
     _add_delivery_metadata(

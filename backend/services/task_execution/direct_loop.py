@@ -168,7 +168,8 @@ def image_plan_item(state, skills_profiles, arguments, *, artifact_id=None, serv
         reference = ImageContentReference.model_validate(source['content_object']['source'])
         artifact,_document,item=load(state,reference)
         if artifact_id is not None and artifact.id!=artifact_id:raise TaskError('TASK_IMAGE_ARGUMENTS_NOT_PLANNED')
-        if arguments.get('prompt')!=item.body:raise TaskError('CONTENT_ARGUMENT_CHANGED')
+        from .content_blocks import render_plan
+        if arguments.get('prompt')!=render_plan(_document, item, reference.block_ids):raise TaskError('CONTENT_ARGUMENT_CHANGED')
         return {'artifact_id':artifact.id,'image_item_index':reference.item_index} if artifact.image_method else None
     if artifact_id is None and server_image_plan and arguments.get('plan_source'):
         return None  # The native server workflow verifies its separate plan and receipt.
@@ -221,13 +222,16 @@ def context_message(runtime,*,state=None):
     plan=getattr(runtime,'task_direct_plan',None) or (state.working_plan if state else None)
     facts={'original_goal':state.original_goal if state else bootstrap.original_goal,
         'working_plan':plan.model_dump(mode='json') if plan else None}
+    from .completion import awaiting_user_input
+    if awaiting_user_input(runtime, getattr(runtime, '_content_delivery_request', None)):
+        facts['waiting_for_user_input'] = True
     if state is None and plan is None and runtime.task_plan_candidates:
         facts['editable_working_plans'] = list(runtime.task_plan_candidates.values())
     source=followup_source(runtime)
     if source is not None and state is None:
         facts['previous_task']={k:copy.deepcopy(source['state'].get(k)) for k in ('root_task_id','original_goal','status','operations','artifacts')}
         for artifact in facts['previous_task'].get('artifacts',[]):artifact.pop('inline_text',None)
-    from .content_objects import TAG, catalog, with_item_sources
+    from .content_objects import TAG, BLOCK_TAG, catalog, with_item_sources
     facts['content_objects'] = catalog(state, for_model=True)
     from .request_resolution import native_context
     request_context = native_context(runtime)
@@ -250,7 +254,7 @@ def context_message(runtime,*,state=None):
             facts['content_objects'] = [g for g in request_context['saved_groups'] if g['root_task_id'] == str(state.root_task_id)]
     artifacts = facts['previous_task']['artifacts'] if 'previous_task' in facts else facts.get('artifacts', ())
     if isinstance(artifacts, list):
-        artifacts[:] = [artifact for artifact in artifacts if TAG not in artifact.get('validations', ())]
+        artifacts[:] = [artifact for artifact in artifacts if not {TAG, BLOCK_TAG}.intersection(artifact.get('validations', ()))]
     return {'role':'system','content':PREFIX+INSTRUCTIONS+'\n'+json.dumps(facts,ensure_ascii=False),
             '_host_context_kind': 'task_execution'}
 
@@ -258,13 +262,15 @@ def context_message(runtime,*,state=None):
 def schemas(runtime,controller=None):
     from .content_objects import save_schema
     result=[PLAN_SCHEMA, save_schema(runtime)]
-    from .request_resolution import context, RESPONSE_SCHEMA, selection_schema
-    if context(runtime) is not None:
-        response = copy.deepcopy(RESPONSE_SCHEMA)
+    from .request_resolution import context, response_schema, selection_schema
+    from .content_delivery import is_open
+    if context(runtime) is not None or is_open(runtime, None):
+        response = response_schema(runtime)
         from .text_delivery import GUIDANCE
         response['function']['description'] += GUIDANCE
         result.append(response)
-        result.append(selection_schema(runtime))
+        if context(runtime) is not None:
+            result.append(selection_schema(runtime))
     if runtime.task_execution_state is None and followup_source(runtime):result.append(RESUME_SCHEMA)
     if controller is not None:
         for schema in controller.schemas():
@@ -544,7 +550,7 @@ async def bind_image_recipes(runtime,calls,registry,*,server_image_plan=False):
                 continue
             if prepare is None:raise TaskError('TASK_IMAGE_REUSE_NATIVE_PREPARATION_REQUIRED')
             normalized,resolved,proof=await prepare(args,state,raw['id'],binding_required=False)
-            recipe = {'arguments_sha256':binding.arguments_sha256,'normalized':normalized,
+            recipe = {'material_binding_version':1,'arguments_sha256':binding.arguments_sha256,'normalized':normalized,
                       'resolved':fingerprint(resolved),'source_proof':proof}
             if handoff:
                 recipe['method_handoff'] = handoff
@@ -700,7 +706,7 @@ async def resolve_content_handoff(runtime, calls):
 
 
 def can_resume_content_calls(runtime, calls, request, *, server_image_plan=False, source=None):
-    from services.handlers.chat.content_tools import INPUT_TOOLS, bind_image_selection, validate_model_input
+    from services.handlers.chat.content_tools import INPUT_TOOLS, bind_image_selection, validate_model_input, semantic_context
     from .content_objects import SAVE, SaveContent, compile_input, is_current, load
 
     revision = len(calls) == 1 and calls[0]['name'] == SAVE
@@ -729,7 +735,7 @@ def can_resume_content_calls(runtime, calls, request, *, server_image_plan=False
             if call['name'] == 'generate_image':
                 reference, action = bind_image_selection(runtime, request, state, reference)
                 args.update(action)
-            compile_input(state, call['name'], args, reference)
+            compile_input(state, call['name'], args, reference, request_context=semantic_context(request, runtime))
     except (ValueError, TypeError, KeyError):
         return False
     return True

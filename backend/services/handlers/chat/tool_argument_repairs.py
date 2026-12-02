@@ -62,6 +62,24 @@ def stop_message(runtime):
     return CANVAS_STOP if state and state.reason=='canvas_binding' else STOP
 
 
+def control_failure(runtime, request, call, detail):
+    """Use the same input-scoped repair ledger for invalid delivery controls."""
+    previous = read(runtime)
+    input_id = _input_id(runtime, request, previous)
+    version = _input_version(runtime, input_id)
+    counts = dict(previous.counts) if previous and previous.input_version == version else {}
+    target = digest([call['name'], None, INVALID])
+    batch = Batch(Checkpoint(input_id=input_id, input_version=version, counts=counts, stopped=False),
+                  {call['id']: json.dumps(detail, ensure_ascii=False)}, {call['id']: target})
+    batch.finish([call])
+    runtime.checkpoint_base[KEY] = batch.state.model_dump(mode='json', exclude_none=True)
+    result = json.loads(batch.rejections[call['id']])
+    result['stopped'] = batch.state.stopped
+    if result['stopped']:
+        result['message'] = '本轮收尾校验次数已用完，已保存稿件保留，交付尚未关闭。'
+    return result
+
+
 def _operation(args, parameters):
     # Only a declared enum can select a different operation. Unknown fields,
     # cursors, and arbitrary prose never create another correction budget.
@@ -72,6 +90,12 @@ def _operation(args, parameters):
 
 # These errors come from the host's pre-dispatch source projection.
 _SOURCE_RECOVERY = {
+    'CONTENT_MATERIAL_SELECTION_CONFLICT': ('repair_arguments',
+        '素材参数与当前编辑请求不一致。对照已确认的素材及input/analysis用途修正完整materials；不重写正文，不静默省略图片。'),
+    'CONTENT_IMAGE_INPUT_REQUIRED': ('reload_source',
+        '当前请求需要参考图，但所选稿件未绑定执行输入。读取当前方案材料及source_images，按真实候选选择或修订materials；不重写正文，不自动改为文生图。'),
+    'CONTENT_MATERIAL_ROLE_TOO_LONG': ('reload_source',
+        '同图输入用途合并超过200字。读取所选稿件并精简材料role，保留原图、usage与正文。'),
     'IMAGE_CANVAS_BINDING_INVALID': ('stop', CANVAS_STOP),
     'CONTENT_IMAGE_REGENERATION_UNCONFIRMED': ('repair_arguments',
         'regenerate只用于按原稿再生成。修改图片时填写底图 source_message_id、source_content_index 及 edit_instruction；不重新执行旧提示词。'),

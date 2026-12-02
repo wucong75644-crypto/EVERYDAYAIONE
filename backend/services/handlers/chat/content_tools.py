@@ -221,13 +221,18 @@ def authored_text_request(request, runtime=None):
     return semantic_intent(request, runtime) in {'write', 'write_then_submit_images'}
 
 
+# Historical v1 delivery contracts; current preparation never selects these paths.
 REFERENCE_TEXT_INSTRUCTION = (
     '[Reference prompt delivery]\n'
     '直接按已激活方法要求流式输出完整 Markdown 正文。保留参考图判断、各方案的方案内容、'
     '视觉设定、参考图使用方式，以及完整生图提示词和负面提示词；保留原版编号和全部限制。'
     '后台在正文完成后校验、保存并生成可引用编号，本轮无需调用保存工具，也不要把正文改写成保存参数。'
-    '例外：用户对新稿设置后续确认条件时，用save_task_text的confirmation结构化保存整组及条件，不适用此正文快路径。'
+    '用户对新稿设置的后续确认条件由后台从真实请求绑定到保存稿，不在正文之外提交JSON或调用保存工具。'
 )
+
+from services.task_execution.content_block_contract import guidance as _content_delivery_guidance
+CONTENT_DELIVERY_INSTRUCTION = _content_delivery_guidance()
+
 
 PLAIN_IMAGE_TEXT_INSTRUCTION = (
     '[Image prompt delivery]\n'
@@ -242,15 +247,11 @@ def prefers_reference_text(request, runtime, *, saved_source_available=False, se
     """Only a verified, fresh writing phase may use host text registration."""
     from services.task_execution.direct_loop import active_image_methods
     from services.task_execution.methods import REFERENCE_PROMPTS_PROFILE
-    from services.task_execution import item_confirmation
 
     if (server_image_plan or saved_source_available or image_execution_request(request, runtime)
             or requires_continued_delivery(request, runtime) or getattr(runtime, 'task_image_completion', None) is not None
             or getattr(getattr(runtime, 'task_user_changes', None), 'items', ())
             or getattr(runtime, '_steer_messages', ())):
-        return False
-    media = item_confirmation.directive(request, runtime)
-    if media.wait_for or media.wait_all:
         return False
     methods = active_image_methods(runtime)
     return len(methods) == 1 and next(iter(methods.values()))[0] == REFERENCE_PROMPTS_PROFILE
@@ -359,6 +360,8 @@ READ_MODE_GUIDANCE = (
 )
 
 
+from services.task_execution.content_objects import ContentReadReference
+
 READ_SCHEMA = schema(READ, '在当前会话固定历史中读取资料。修订已保存提示词时用content_source读取指定版本的完整条目及format_contract；'
                  '每个待修改条目均须先成功读取。后台记录当前输入、版本和条目；历史摘要不能代替读取。'
                  '按原图重做用image_task_id读取所选成图的原始输入、实际提示词和规格。查询当前任务内已登记的图片受理或结果用image_task_status。'
@@ -367,10 +370,7 @@ READ_SCHEMA = schema(READ, '在当前会话固定历史中读取资料。修订�
                  '模型需要看图分析时用view_image。用户要看旧图时用show_image交付，两个参数都复制所选图片的reference。view_image只供模型看图，不向用户发图；show_image成功并保存本轮图片内容块才算交付。结构化image_action=analyze时不回显；display_existing时后台可直接交付，收到delivered_existing后不要重复展示。只读动作不会提交生成。'
                  'text_exact/text_exacts读取逐字片段。'
                  '执行已登记稿件时把其content_source交给目标工具。' + READ_MODE_GUIDANCE,
-           {'content_source': {'type': 'object', 'additionalProperties': False,
-                               'required': ['artifact_id', 'item_index'],
-                               'properties': {'artifact_id': {'type': 'string'}, 'item_index': {'type': 'integer'},
-                                              'sha256': {'type': 'string'}}},
+           {'content_source': ContentReadReference.model_json_schema(),
             'view_image': {'type': 'object', 'x-reference-kind': 'image', 'additionalProperties': False,
                            'required': ['message_id', 'content_index'],
                            'properties': {'message_id': {'type': 'string'}, 'content_index': {'type': 'integer'}}},
@@ -418,7 +418,7 @@ def _authoring_schema(value):
     return result
 
 
-def model_tools(tools, *, selected_saved=False, selectable_source_images=False, saved_text_available=False, server_image_plan=False, reuse_source=False, revise_saved=False, first_delivery=False, current_images=(), inline_image=False, generated_image_edit=False, single_image_edit=False, inline_only=False, previous_image_reference=None, planned_image_count=None, image_reference_catalog=None, writing_new=False):
+def model_tools(tools, *, selected_saved=False, selectable_source_images=False, saved_text_available=False, server_image_plan=False, reuse_source=False, revise_saved=False, first_delivery=False, current_images=(), inline_image=False, generated_image_edit=False, single_image_edit=False, inline_only=False, previous_image_reference=None, planned_image_count=None, image_reference_catalog=None, writing_new=False, execution_requested=False):
     """Project the one entry contract selected by the current workflow."""
     from services.task_execution.reference_boundary import ModelReferenceBoundary
     from services.task_execution.content_objects import ContentReference, ImageContentReference, selection_parameters
@@ -444,69 +444,67 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
             # The inline entry already saves its draft atomically.
             continue
         if name == 'save_task_text':
+            from services.task_execution.content_objects import save_schema
+            original = save_schema(None)
             original = copy.deepcopy(original)
             original['function']['parameters'] = _authoring_schema(original['function']['parameters'])
+            from services.task_execution.content_block_contract import examples
+            original['function']['parameters']['examples'] = examples(execution_requested=execution_requested)
         if name == 'save_task_text' and not server_image_plan and (reuse_source or revise_saved or first_delivery or current_images or writing_new):
             # Project the same backend action. The first turn has no historical
             # source to recover; an explicit follow-up already has its source.
             tool = copy.deepcopy(original)
             function = tool['function']
             parameters = function['parameters']
-            saved_revision = reuse_source or revise_saved
-            excluded = {'document', 'new_content'} if saved_revision else {'base', 'updates', 'message_source', 'new_content'}
+            saved_revision = reuse_source or revise_saved or selected_saved
+            excluded = {'document', 'text', 'new_content'} if saved_revision else {'base', 'updates', 'shared_block_ops', 'message_source', 'new_content'}
             if revise_saved or selected_saved:
                 excluded.add('message_source')
-            for key in excluded if saved_revision or first_delivery or writing_new else ():
-                parameters['properties'].pop(key, None)
-            forms = [form for form in parameters.pop('oneOf')
-                     if not (saved_revision or first_delivery or writing_new) or excluded.isdisjoint(form['required'])]
-            parameters['allOf'] = [rule for rule in parameters.get('allOf', ())
-                if not set(rule.get('if', {}).get('required', ())) & excluded]
-            if not parameters['allOf']:
-                parameters.pop('allOf')
-            if len(forms) == 1:
-                parameters['required'] = forms[0]['required']
-            else:
-                parameters['oneOf'] = forms
-            if revise_saved:
-                from services.task_execution.content_objects import revision_usage, revision_examples, SCHEMA
-                reference = parameters.get('x-content-profile') == 'reference-prompts-v1'
-                presentation = function['description'].replace(SCHEMA['function']['description'], '', 1)
-                function['description'] = presentation + ('修订本次已明确选择的保存稿。先读取完整条目，再用base和updates修改原稿；'
-                    '不要重新登记整组document或message_source，不另建一组来代替修订。保留未选择条目、素材及未改规格。'
-                    '只改方案或先看文字时continue_execution=false；仅用户明确要求修改并出图时才设为true。'
-                    + revision_usage(reference))
-                parameters['examples'] = revision_examples(reference)
-            elif reuse_source:
-                from services.task_execution.content_objects import revision_usage, revision_examples, SCHEMA
-                reference = parameters.get('x-content-profile') == 'reference-prompts-v1'
-                parameters['examples'] = revision_examples(reference)
-                presentation = function['description'].replace(SCHEMA['function']['description'], '', 1)
-                recovery = ('仅恢复未登记历史正文时用message_source和continue_execution=true；'
-                            if 'message_source' in parameters['properties'] else '')
-                function['description'] = presentation + ('执行已保存的条目直接调用目标工具。'
-                    + recovery + '修订用base和updates。' + revision_usage(reference))
+            if revise_saved or selected_saved or reuse_source:
+                from services.task_execution.content_block_contract import guidance, revision_examples
+                function['description'] = guidance()
+                parameters['examples'] = revision_examples()
+                for example in parameters['examples']:
+                    example.update(delivery_complete=True, continue_execution=execution_requested)
             elif first_delivery or writing_new:
-                # Preserve authoring Skill presentation requirements in the prefix.
-                from services.task_execution.content_objects import SCHEMA, MIXED_TEXT_GUIDANCE, creation_examples
-                parameters['examples'] = creation_examples(parameters.get('x-content-profile') == 'reference-prompts-v1')
-                description = function['description'].replace(SCHEMA['function']['description'], '', 1)
-                function['description'] = description + MIXED_TEXT_GUIDANCE + (
-                    '普通新写方案、提示词或脚本可直接用编号标题及完整正文回复，由后台登记。'
-                    '用户设置后续确认条件时，必须通过本工具一次交付document和confirmation（tool及wait_for或wait_all），'
-                    '方案说明可放document.display_prefix，整组正文放items，不把等待条件当成批准。'
-                    '结构化保存优先一次document，每条body保留完整原文和限制；分次写稿时前几次delivery_complete=false，最后一次才为true，'
-                    '只交付文字时页面直接展示正文，已明确选定的原图与逐项规格由后台校验并保存；未选的历史图仅作候选。还要求执行时设continue_execution=true，'
-                    '有上传图片则在每条的materials中绑定所用图片，保存后再调用目标工具。')
+                from services.task_execution.content_block_contract import guidance, examples
+                parameters['examples'] = examples(execution_requested=execution_requested)
+                function['description'] = guidance()
             if current_images and not reuse_source:
                 candidates = material_candidates(current_images)
                 refs = json.dumps(ModelReferenceBoundary(image_reference_catalog).value(candidates), ensure_ascii=False)
                 function['description'] += (
-                    ' 本轮上传图的可选 materials[].reference（仅按用户意图选择）：' + refs
+                    ' 本轮上传图可填写在document.items[].materials[].reference（每个方案各自绑定，顶层没有materials，必须为数组而非字符串）：' + refs
                 )
+                # The example follows the same nested location as the schema.
+                # Use actual current catalog references, never fabricated IDs.
+                if not saved_revision and 'document' in parameters['properties']:
+                    sample = next((copy.deepcopy(e) for e in reversed(parameters.get('examples', ()))
+                                   if e.get('document', {}).get('items')), None)
+                    if sample is not None:
+                        for item in sample['document']['items']:
+                            item['materials'] = [{'reference': json.loads(refs)[0],
+                                'role': '产品参考图', 'usage': 'input'}]
+                        if len(json.loads(refs)) > 1:
+                            sample['document']['items'][0]['materials'].append({
+                                'reference': json.loads(refs)[1], 'role': '其他图的风格参考', 'usage': 'input'})
+                        parameters.setdefault('examples', []).append(sample)
+                        function['description'] += ' 结构案例不替用户选图；各方案显式materials为完整集合，按真实用途填写，风格图需用于生图时也是input。'
             if saved_text_available:
                 from services.task_execution.content_objects import IMAGE_REVISION_GUIDANCE
                 function['description'] += IMAGE_REVISION_GUIDANCE
+            for key in excluded:
+                parameters['properties'].pop(key, None)
+            forms = [rule for rule in parameters.pop('oneOf', ())
+                if set(rule.get('required', ())) <= parameters['properties'].keys()]
+            if len(forms) == 1:
+                parameters['required'] = forms[0]['required']
+            else:
+                parameters['oneOf'] = forms
+            parameters['allOf'] = [rule for rule in parameters.get('allOf', ())
+                if not set(rule.get('if', {}).get('required', ())) & excluded]
+            if not parameters.get('allOf'):
+                parameters.pop('allOf', None)
             # Definitions for other forms can include long reference/patch schemas.
             # Only publish definitions reachable from the advertised arguments.
             definitions = parameters.pop('$defs', {})
@@ -718,11 +716,15 @@ def check_source_scope(db, context):
 
 
 async def read_saved_item(runtime, db, context, reference, *, request=None):
-    from services.task_execution.content_objects import ContentReference
+    from services.task_execution import content_objects as co
+    from services.task_execution.content_blocks import item_view, format_contract
+    from services.task_execution.content_revision import record_read
     import asyncio
 
     await asyncio.to_thread(check_source_scope, db, context)
-    target = ContentReference.model_validate(reference)
+    selection = co.ContentReadReference.model_validate(reference)
+    target = co.ContentReference.model_validate({key: value for key, value in selection.model_dump(exclude_none=True).items()
+        if key not in {'all_items', 'plan_ids', 'block_ids'}})
     runtime._content_source_request = request
     from services.task_execution.content_source import resolve, ContentSourceError
     try:
@@ -733,18 +735,52 @@ async def read_saved_item(runtime, db, context, reference, *, request=None):
         if str(error) in {'CONTENT_SOURCE_UNAVAILABLE', 'CONTENT_BASE_VERSION_CHANGED'}:
             raise ValueError('CHAT_CONTENT_VERSION_UNAVAILABLE') from error
         raise
-    state = source.state
-    from services.task_execution.content_objects import _load_record
-    from services.task_execution.content_revision import record_read
-    from services.task_execution.methods import content_format_contract
-    artifact, record, item = _load_record(state, target)
-    document = record.document
-    contract = content_format_contract(record.presentation_profile)
+    artifact, record, selected = co._load_record(source.state, target)
+    views = [item_view(record, index) for index in range(1, len(record.document.items) + 1)]
+    if selection.plan_ids:
+        by_id = {item['id']: item for item in views}
+        if any(key not in by_id for key in selection.plan_ids):
+            raise ValueError('CONTENT_PLAN_UNAVAILABLE')
+        items = [by_id[key] for key in selection.plan_ids]
+    elif selection.block_ids:
+        by_id = {block['id']: (item, block) for item in views for block in item['blocks']}
+        shared = {block.id: block for block in record.document.shared_blocks}
+        if any(key not in by_id and key not in shared for key in selection.block_ids):
+            raise ValueError('CONTENT_BLOCK_UNAVAILABLE')
+        items = []
+        for key in selection.block_ids:
+            if key in by_id:
+                item, block = by_id[key]
+                existing = next((row for row in items if row['id'] == item['id']), None)
+                if existing is None:
+                    items.append({**item, 'blocks': [block], 'partial': True})
+                else:
+                    existing['blocks'].append(block)
+    elif selection.all_items:
+        items = views
+    else:
+        index = next(i for i, item in enumerate(record.document.items, 1) if item is selected)
+        items = [views[index - 1]]
+    result = {'document_title': record.document.title, 'revision': record.revision,
+        'format_contract': format_contract(record.document),
+        'content_source': {**target.model_dump(mode='json', exclude_none=True), 'sha256': artifact.sha256},
+        'shared_blocks': [block.model_dump() for block in record.document.shared_blocks
+            if not selection.block_ids or block.id in selection.block_ids],
+        'items': items, 'partial': bool(selection.block_ids)}
+    if len(items) == 1:
+        result['item'] = items[0]
+    if len(json.dumps(result, ensure_ascii=False).encode()) > 100000:
+        raise ValueError('CHAT_SOURCE_TOO_LARGE_SELECT_FEWER_FRAGMENTS')
     if request is not None:
-        record_read(runtime, request, artifact, record, target.item_index)
-    return {'document_title': document.title, 'format_contract': contract,
-            'content_source': {**target.model_dump(mode='json'), 'sha256': artifact.sha256},
-            'item': item.model_dump(mode='json', exclude_none=True)}
+        for item in items:
+            record_read(runtime, request, artifact, record, item['item_index'],
+                block_ids=[block['id'] for block in item['blocks']], partial=bool(selection.block_ids))
+        if not selection.block_ids or any(key in {b.id for b in record.document.shared_blocks} for key in selection.block_ids):
+            record_read(runtime, request, artifact, record, 0,
+                block_ids=[b.id for b in record.document.shared_blocks if not selection.block_ids or b.id in selection.block_ids],
+                partial=bool(selection.block_ids))
+    return result
+
 
 
 

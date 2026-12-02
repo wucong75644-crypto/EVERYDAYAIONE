@@ -26,7 +26,7 @@ from tests.test_reference_prompt_wire_contract import public_first_tool
 
 
 @pytest.mark.asyncio
-async def test_customer_approval_requires_revision_then_partial_sections_preserve_old_text(monkeypatch):
+async def test_customer_approval_revises_only_options_and_preserves_all_old_text(monkeypatch):
     r, p, h, q = case()
     p.content_controls_available = True
     await execute(r, p, h, q, [call(co.SAVE, {'document': document(),
@@ -36,7 +36,7 @@ async def test_customer_approval_requires_revision_then_partial_sections_preserv
     original = co.load(original_state, ref(old, 3))[1]
     r.checkpoint_base[rr.CONTEXT] = {'input_message_id': str(uuid4()), 'requests': [], 'image_reference_version': 1}
     q = semantic_request(q, 'execute_saved', size={'aspect_ratio': '1:1', 'resolution': '1K'},
-        media={'tool': 'generate_image', 'approved': [3], 'confirmation_only': False,
+        content_change='options', media={'tool': 'generate_image', 'approved': [3], 'confirmation_only': False,
                'artifact_id': old['artifact_id'], 'revision': 1})
     q = replace(q, content=[TextPart(text='第三个做成一张图，正方形，一千就行。')])
     rr.freeze(r, q, {'kind': 'content', 'basis': 'explicit_reference',
@@ -46,11 +46,11 @@ async def test_customer_approval_requires_revision_then_partial_sections_preserv
         {'artifact_id': old['artifact_id'], 'item_index': 3})}, 'premature')])
     result = json.loads(p.messages[-1]['content'])
     assert result['code'] == 'CONTENT_IMAGE_REVISION_REQUIRED'
-    assert '已批准' in result['message'] and '不是等待' in result['message']
+    assert '规格' in result['message'] and 'options' in result['message']
     refs = for_runtime(r)
     refs.reference_format = True
     visible_rejection = json.loads(refs.text(json.dumps(result, ensure_ascii=False)))
-    assert '修订prompt、presentation' in visible_rejection['message']
+    assert 'options' in visible_rejection['message']
     assert '新artifact_id' not in visible_rejection['message']
     assert result['recovery']['steps'] == ['read_saved_item', 'save_revision', 'execute_saved_revision']
     assert r.task_execution_state == original_state
@@ -59,9 +59,7 @@ async def test_customer_approval_requires_revision_then_partial_sections_preserv
     visible = refs.encode(await read(r, p, h, q, old, 3))
     old_sections = encode_item(original.items[2].model_dump(mode='json'))
     delta = {'base': visible['content_source'], 'updates': [{'item_index': 3, 'item': {
-        'options': {**original.items[2].options, 'aspect_ratio': '1:1', 'resolution': '1K'},
-        'presentation': {'visual_settings': '正方形1:1、1K，其他视觉细节保留。'},
-        'prompt': {'positive': old_sections['prompt']['positive'] + '\n输出正方形1:1，1K。'}}}],
+        'options': {**original.items[2].options, 'aspect_ratio': '1:1', 'resolution': '1K'}}}],
         'continue_execution': True}
     p.content_visible_tools = {co.SAVE: content_tools.model_tools([co.save_schema(r)],
         revise_saved=True, saved_text_available=True)[0]['function']}
@@ -79,7 +77,9 @@ async def test_customer_approval_requires_revision_then_partial_sections_preserv
     assert updated.items[:2] == original.items[:2]
     assert sections['presentation']['scheme_content'] == old_sections['presentation']['scheme_content']
     assert sections['presentation']['reference_usage'] == old_sections['presentation']['reference_usage']
-    assert sections['prompt']['negative'] == old_sections['prompt']['negative']
+    assert {k:v for k,v in sections.items() if k != 'options'} == {k:v for k,v in old_sections.items() if k != 'options'}
+    assert updated.items[2].body == original.items[2].body
+    assert updated.items[2].display_prefix == original.items[2].display_prefix
     assert updated.items[2].materials == original.items[2].materials
     approval = item_confirmation.directive(q, r)
     assert approval.confirmation_only and approval.artifact_id == latest['artifact_id']
@@ -112,8 +112,11 @@ def test_fresh_json_error_cannot_teach_unavailable_revision_fields(loc):
     offered = public_first_tool(refs)
     result = refs.save_repair({'message': '参数错误。', 'issues': [{'loc': loc}]}, offered)
     assert set(result['parameters']['properties']).isdisjoint({'base', 'updates'})
-    assert result['allowed_forms'] == [['document']]
-    assert 'document' in result['required_fields']
+    assert result['allowed_forms'] == [['text'], ['document']]
+    if loc == ['document', 'items']:
+        assert 'document' in result['required_fields']
+    else:
+        assert 'document' not in result['required_fields']  # text is also a valid creation form.
     assert 'base' not in result['required_fields'] and 'updates[]' not in result['required_fields']
     for example in result['parameters']['examples']:
         Draft202012Validator(result['parameters']).validate(example)
