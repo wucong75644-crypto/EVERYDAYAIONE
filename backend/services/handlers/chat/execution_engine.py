@@ -1186,9 +1186,13 @@ async def _run_loop(
             from services.task_execution.content_blocks import authoring_format
             current_response = current_delivery(runtime, request)
             from services.task_execution import reply_content_source
+            from services.task_execution.request_resolution import context as request_context
             from .content_stream import is_reply_source
             if ((reply_content_source.enabled() or is_reply_source(runtime, request)) and authoring_format() and not server_image_plan and not reuse_source
                     and selected_context is not None
+                    and (getattr(runtime.skill_runtime, 'has_active_skills', False)
+                         or request_context(runtime) is not None)
+                    and (not current_response or current_response.get('reply_source'))
                     and content_tools.semantic_intent(request, runtime) in {'write', 'write_then_submit_images'}
                     and not content_tools.revises_saved_item(request, runtime)
                     and not (selected_context.target and selected_context.target.kind == 'content')
@@ -1201,7 +1205,9 @@ async def _run_loop(
                             and 'base' not in parameters['properties']
                             and 'ContentBlock' in parameters.get('$defs', {})):
                         prepared.plain_reply_available = not getattr(runtime.skill_runtime, 'has_active_skills', False)
-                        tools[index] = reply_content_source.offer(tool, plain=prepared.plain_reply_available)
+                        tools[index] = reply_content_source.offer(tool, plain=prepared.plain_reply_available,
+                            continue_execution=content_tools.image_execution_request(request, runtime)
+                                or content_tools.requires_continued_delivery(request, runtime))
                         prepared.reply_content_available = True
             prepared.content_output_available = not server_image_plan
             prepared.reference_text_delivery = False

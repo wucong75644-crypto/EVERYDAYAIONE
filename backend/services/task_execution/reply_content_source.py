@@ -102,7 +102,7 @@ class PlainReplyDocument:
             return None
 
 
-def offer(tool, *, plain=False):
+def offer(tool, *, plain=False, continue_execution=False):
     tool = copy.deepcopy(tool)
     fn = tool['function']
     schema = fn['parameters']
@@ -118,7 +118,8 @@ def offer(tool, *, plain=False):
     item['required'] = []
     current_refs = fn['description'].partition(' 本轮上传图可填写在')[2]
     fn['description'] = (PLAIN_GUIDANCE if plain else GUIDANCE) + (' 本轮上传图可填写在' + current_refs if current_refs else '')
-    schema['examples'] = [{'reply_text': True, 'delivery_complete': True}]
+    schema['examples'] = [{'reply_text': True, 'delivery_complete': True,
+                           'continue_execution': continue_execution}]
     return tool
 
 

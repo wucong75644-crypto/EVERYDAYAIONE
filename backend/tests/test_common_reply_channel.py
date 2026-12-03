@@ -301,6 +301,32 @@ def test_unindexed_peer_headings_are_not_silently_registered_as_one_item():
     assert parser.completed() is None
 
 
+@pytest.mark.parametrize(('intent', 'context', 'execute'), [
+    ('write', {}, False), ('write_then_submit_images', {}, True),
+    ('write', {'deliveries': ['code_execute']}, True),
+])
+async def test_reply_metadata_examples_explicitly_preserve_execution_control(intent, context, execute):
+    from jsonschema import Draft202012Validator
+    from tests.semantic_fixtures import semantic_request
+    r, p, h, q, _, _ = await source_case('plain')
+    q = semantic_request(q, intent, **context)
+    class Captured(Exception):
+        pass
+
+    async def model(**kwargs):
+        schema = next(t['function']['parameters'] for t in kwargs['tools'] if t['function']['name'] == co.SAVE)
+        assert 'reply_text' in schema['properties']
+        for example in schema['examples']:
+            Draft202012Validator(schema).validate(example)
+            assert example['continue_execution'] is execute
+        raise Captured()
+        yield
+
+    with pytest.raises(Captured):
+        await run_content_loop(r, p, h, q, model)
+    h._execute_tool_calls.assert_not_awaited()
+
+
 async def test_unindexed_body_with_requested_execution_still_reports_missing_registration():
     from tests.semantic_fixtures import semantic_request
     r, p, h, q, _, _ = await source_case('plain')
