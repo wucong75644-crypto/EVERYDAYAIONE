@@ -182,7 +182,12 @@ export const createStreamingSlice: StateCreator<
       // Never mark a missing/truncated body as saved; recovery uses the chat snapshot.
       if (part?.type !== 'text' || textBytes(part.text) !== status.content_bytes) return state;
       const content = inheritStreamingTextDisplaySnapshot([...target.content], target.content);
-      content[partIndex] = { ...part, content_artifact_id: status.content_artifact_id, content_incomplete: false,
+      if (part.content_artifact_id && status.content_artifact_id !== part.content_artifact_id) return state;
+      content[partIndex] = { ...part,
+        ...(status.content_artifact_id ? { content_artifact_id: status.content_artifact_id } : {}),
+        ...(status.content_incomplete !== undefined ? { content_incomplete: status.content_incomplete } : {}),
+        ...(status.content_body_state ? { content_body_state: status.content_body_state } : {}),
+        ...(status.content_registration_state ? { content_registration_state: status.content_registration_state } : {}),
         ...(status.content_delivery_final !== undefined ? { content_delivery_final: status.content_delivery_final } : {}) };
       const updated = [...list];
       updated[index] = { ...target, content };

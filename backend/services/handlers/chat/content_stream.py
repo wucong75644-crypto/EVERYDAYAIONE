@@ -32,6 +32,8 @@ def upsert(blocks, block, text='', offsets=None):
                          and b.get('content_delivery_id') == key), None)
         previous = existing.get('text', '') if existing else ''
         if block['type'] == 'content_delivery_status':
+            if existing and existing.get('content_artifact_id') and block.get('content_artifact_id') != existing['content_artifact_id']:
+                return text
             if existing and len(previous.encode('utf-8')) == block['content_bytes']:
                 existing.update({k: v for k, v in block.items()
                                  if k not in ('type', 'content_bytes')})
@@ -97,6 +99,38 @@ def append_reply(blocks, text, key, accumulated='', offsets=None):
     return upsert(blocks, block, accumulated, offsets)
 
 
+async def publish_reply(runtime, blocks, sink, totals, text, key):
+    """The common append-only publication point for plain and Skill authoring."""
+    if not text:
+        return
+    preview = runtime.checkpoint_base['_content_preview_v1']
+    offset = len(preview['visible_text'].encode('utf-8'))
+    preview['visible_text'] += text
+    preview['body_state'] = 'streaming'
+    append_reply(blocks, text, key)
+    totals.text += text
+    await sink.on_text(text, content_delivery_id=key, content_offset=offset, from_reply=True)
+
+
+async def publish_reply_state(runtime, request, blocks, sink, *, body=None, registration=None):
+    if not is_reply_source(runtime, request):
+        return
+    preview = runtime.checkpoint_base['_content_preview_v1']
+    block = next((b for b in blocks if b.get('content_delivery_id') == preview['id']), None)
+    if block is None or block.get('content_artifact_id'):
+        return
+    if body:
+        preview['body_state'] = body
+        block['content_body_state'] = body
+        block['content_incomplete'] = body != 'complete'
+    if registration:
+        block['content_registration_state'] = registration
+    status = {'type': 'content_delivery_status', 'content_delivery_id': preview['id'],
+              'content_bytes': len(block['text'].encode('utf-8')),
+              **{key: block[key] for key in ('content_body_state', 'content_registration_state', 'content_incomplete') if key in block}}
+    await sink.on_block(status)
+
+
 def is_reply_source(runtime, request=None):
     preview = runtime.checkpoint_base.get('_content_preview_v1', {}) if runtime else {}
     if not preview.get('reply_source'):
@@ -116,6 +150,8 @@ def reply_text(runtime, request=None):
 def saved_status(block):
     """Commit only host metadata; the displayed model text is never republished."""
     return {'type': 'content_delivery_status',
+            **({'content_body_state': block['content_body_state'], 'content_registration_state': 'committed'}
+               if block.get('content_body_state') else {}),
             'content_bytes': len(block['text'].encode('utf-8')),
             **{key: block[key] for key in ('content_delivery_id', 'content_artifact_id',
                 'content_incomplete', 'content_append_only', 'content_delivery_final') if key in block}}

@@ -204,6 +204,8 @@ async def test_saved_revision_still_needs_actual_image_submission_after_model_st
 @pytest.mark.asyncio
 async def test_previous_drafts_cannot_satisfy_new_unsaved_text_request():
     r, p, h, q, row = await revision_case()
+    # Legacy tool-body protocol still suppresses unverified save narration.
+    p.legacy_tool_argument_fixture = True
     target = {'kind': 'current', 'basis': 'current_input'}
     q = semantic_request(q, 'write', target=target,
                          media={'tool': 'generate_image', 'wait_for': [1, 2, 3]})

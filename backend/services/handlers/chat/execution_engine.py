@@ -636,6 +636,15 @@ async def _run_loop(
             prepared.messages,blocks,prepared.budget.turns_used,next_model_round=model_round,
             repeated_tool_call_guard=repeated_tool_call_guard))
     await deliver_native_plan(runtime,request,blocks,sink,totals,commit=commit_native_delivery)
+    from .content_stream import is_reply_source
+    from services.task_execution.content_delivery import current as current_delivery
+    if (runtime and runtime.task_execution_state is None and is_reply_source(runtime, request)
+            and runtime.checkpoint_base['_content_preview_v1'].get('reply_protocol') == 'plain'
+            and current_delivery(runtime, request).get('error_code') == 'CONTENT_REPLY_BOUNDARY_INVALID'
+            and any(b.get('content_delivery_id') == runtime.checkpoint_base['_content_preview_v1']['id']
+                    and b.get('content_delivery_final') and b.get('content_body_state') == 'complete'
+                    and b.get('content_incomplete') is False for b in blocks)):
+        return None  # Complete unindexed prose also survives a crash before commit_ready.
     from services.task_execution.save_parameter_repair import read as read_save_repair
     blocked_repair = read_save_repair(runtime, request)
     if (runtime and runtime.task_execution_state is not None and runtime.task_execution_state.status != 'active'
@@ -1083,6 +1092,7 @@ async def _run_loop(
         prepared.reference_text_delivery = False
         prepared.content_preview_available = False
         prepared.reply_content_available = False
+        prepared.plain_reply_available = False
         prepared.plain_image_text_delivery = False
         prepared.saved_image_repeat = False
         prepared.allow_image_call_repair = False
@@ -1178,7 +1188,7 @@ async def _run_loop(
             from services.task_execution import reply_content_source
             from .content_stream import is_reply_source
             if ((reply_content_source.enabled() or is_reply_source(runtime, request)) and authoring_format() and not server_image_plan and not reuse_source
-                    and selected_context is not None and getattr(runtime.skill_runtime, 'has_active_skills', False)
+                    and selected_context is not None
                     and content_tools.semantic_intent(request, runtime) in {'write', 'write_then_submit_images'}
                     and not content_tools.revises_saved_item(request, runtime)
                     and not (selected_context.target and selected_context.target.kind == 'content')
@@ -1190,7 +1200,8 @@ async def _run_loop(
                             and 'document' in parameters.get('properties', {})
                             and 'base' not in parameters['properties']
                             and 'ContentBlock' in parameters.get('$defs', {})):
-                        tools[index] = reply_content_source.offer(tool)
+                        prepared.plain_reply_available = not getattr(runtime.skill_runtime, 'has_active_skills', False)
+                        tools[index] = reply_content_source.offer(tool, plain=prepared.plain_reply_available)
                         prepared.reply_content_available = True
             prepared.content_output_available = not server_image_plan
             prepared.reference_text_delivery = False
@@ -1323,13 +1334,22 @@ async def _run_loop(
         from .content_stream import is_reply_source, reply_text
         reply_source = is_reply_source(runtime, request)
         active_reply = reply_source and not (runtime.checkpoint_base.get('_content_response_v1', {}).get('phase') == 'committed')
+        reply_closure = None
+        if len(calls) == 1 and calls[0]['name'] == 'respond_without_execution':
+            try:
+                args = json.loads(calls[0]['arguments'])
+                if isinstance(args, dict) and args.get('purpose') == 'explanation':
+                    reply_closure = calls[0]
+            except (ValueError, TypeError):
+                pass
         if active_reply and turn_text and (getattr(prepared, 'reply_content_available', False)
                 or proposal and proposal.get('reply_source')):
             from services.task_execution.content_delivery import finish_response, stage_response
             incomplete = totals.last_finish_reason in {None, 'length', 'incomplete'}
             document = runtime.checkpoint_base['_content_preview_v1'].get('reply_document')
             if incomplete or not document:
-                strict_draft = runtime.checkpoint_base['_content_preview_v1'].get('reply_protocol') == 'strict_json'
+                protocol = runtime.checkpoint_base['_content_preview_v1'].get('reply_protocol')
+                strict_draft = protocol in {'strict_json', 'plain'}
                 if proposal is None:
                     await stage_response(runtime, request, prepared, blocks, turn, current_model_round,
                         turn_text, [], totals.last_finish_reason, _build_replay_context, reply_source=True)
@@ -1337,19 +1357,30 @@ async def _run_loop(
                 finish_response(runtime, None, {'ok': False, 'code':
                     'CONTENT_REPLY_CONTINUATION_REQUIRED' if incomplete and not strict_draft
                     else 'CONTENT_REPLY_BOUNDARY_INVALID'}, request=request)
-                if strict_draft:
+                from .content_stream import publish_reply_state
+                await publish_reply_state(runtime, request, blocks, sink, registration='failed',
+                    body='interrupted' if protocol != 'plain' and not document else None)
+                if strict_draft and (protocol != 'plain' or incomplete
+                        or content_tools.image_execution_request(request, runtime)
+                        or content_tools.requires_continued_delivery(request, runtime)):
                     notice = {'type': 'text', 'text': '（正文已保留，校验未通过，尚未保存为可执行方案。）',
                               'content_incomplete': True, 'content_delivery_final': True}
                     blocks.append(notice)
                     await sink.on_block(notice)
+                elif protocol == 'plain':
+                    # A complete chat reply remains a readable message even
+                    # when its executable ranges need an explicit later read.
+                    for block in blocks:
+                        if block.get('content_delivery_id') == runtime.checkpoint_base['_content_preview_v1']['id']:
+                            block['content_delivery_final'] = True
                 await runtime.safe_point(SafePoint.AFTER_TOOL if strict_draft else SafePoint.AFTER_MODEL,
                     replay_payload=_build_replay_context(prepared.messages, blocks, turn, next_model_round=model_round))
                 if incomplete and not strict_draft:
                     continue
                 return None
-            if not calls:
+            if not calls or reply_closure:
                 save_arguments = {'reply_text': True}
-                if runtime.checkpoint_base['_content_preview_v1'].get('reply_protocol') == 'strict_json':
+                if runtime.checkpoint_base['_content_preview_v1'].get('reply_protocol') in {'strict_json', 'plain'}:
                     needs_images = content_tools.semantic_intent(request, runtime) == 'write_then_submit_images'
                     if needs_images or content_tools.requires_continued_delivery(request, runtime):
                         save_arguments['continue_execution'] = True
@@ -1362,7 +1393,7 @@ async def _run_loop(
                     # The provider may send valid plan metadata before it sends
                     # any text. Keep that input for the next ordinary reply.
                     arguments = previous['calls'][0]['arguments']
-                calls = [{'id': _stable_actor_tool_call_id(runtime.turn_id, current_model_round, 0,
+                calls = [{'id': _stable_actor_tool_call_id(runtime.turn_id, current_model_round, len(calls),
                          content_objects.SAVE, arguments), 'name': content_objects.SAVE, 'arguments': arguments}]
         if active_reply and not calls and not turn_text and getattr(prepared, 'reply_content_available', False):
             if runtime.checkpoint_base['_content_preview_v1'].get('reply_protocol') == 'strict_json':
@@ -1649,6 +1680,14 @@ async def _run_loop(
         )
         if await stop_parameter_repair(turn, model_round):
             return None
+        if reply_closure and saving_content and runtime.checkpoint_base.get('_content_response_v1', {}).get('phase') == 'committed':
+            # The terminal explanation must see the registered body. Keep its
+            # existing validation and rendering, without another authoring turn.
+            await _execute_tools(
+                handler=handler, request=request, prepared=prepared, turn=turn, turn_text='',
+                calls=[reply_closure], previewed_call_ids=previewed_call_ids, next_model_round=model_round,
+                cancellation_event=cancellation_event, sink=sink, blocks=blocks, runtime=runtime,
+                totals=totals, repeated_tool_call_guard=repeated_tool_call_guard)
         if getattr(handler, '_content_delivery_close_stopped', False):
             handler._content_delivery_close_stopped = False
             return None
@@ -1804,7 +1843,7 @@ async def _read_turn_impl(
     prepared.content_output_references = ""
     totals.last_finish_reason = None
     reply_authoring = not task_review and getattr(prepared, 'reply_content_available', False)
-    from .content_stream import append_reply, delivery_id, reply_text
+    from .content_stream import delivery_id, reply_text
     pending_reply = reply_text(runtime, request) if reply_authoring else ''
     from services.task_execution.content_delivery import current as current_delivery
     response = current_delivery(runtime, request) if reply_authoring else {}
@@ -1812,22 +1851,23 @@ async def _read_turn_impl(
     reply_retry = bool(pending_reply and response.get('phase') == 'rejected' and not reply_continuation)
     reply_key = delivery_id(runtime) if reply_continuation else None
     if reply_authoring and not reply_retry:
-        from services.task_execution.reply_content_source import ReplyDocument
-        reply_document = ReplyDocument()
+        from services.task_execution.reply_content_source import ReplyDocument, PlainReplyDocument
+        plain_reply = (getattr(prepared, 'plain_reply_available', False)
+                       or runtime.checkpoint_base.get('_content_preview_v1', {}).get('reply_protocol') == 'plain')
+        from services.task_execution.request_window import action as resolved_action
+        selected_action = resolved_action(runtime, request)
+        frame = content_tools.semantic_context(request, runtime)
+        expected_count = selected_action.image_count if selected_action else None
+        minimum_count = max((frame.confirmation or frame.media).wait_for, default=1) if frame else 1
+        reply_document = PlainReplyDocument(expected_count, minimum_count) if plain_reply else ReplyDocument()
         previous_markup = runtime.checkpoint_base.get('_content_preview_v1', {}).get('reply_markup', '') if reply_continuation else ''
         if previous_markup:
             reply_document.feed(previous_markup)
         reply_markup = previous_markup
 
         async def publish_reply(visible):
-            if not visible:
-                return
-            preview = runtime.checkpoint_base['_content_preview_v1']
-            offset = len(preview['visible_text'].encode('utf-8'))
-            preview['visible_text'] += visible
-            append_reply(blocks, visible, reply_key)
-            totals.text += visible
-            await sink.on_text(visible, content_delivery_id=reply_key, content_offset=offset, from_reply=True)
+            from .content_stream import publish_reply as publish_body
+            await publish_body(runtime, blocks, sink, totals, visible, reply_key)
     builtin_sources: dict[str, str] = {}
     previewed_indices: set[int] = set()
     preview_ids: dict[int, str] = {}
@@ -1884,7 +1924,7 @@ async def _read_turn_impl(
             )
         messages = [*messages, {'role': 'system', 'content': instruction}]
     strict_request = False
-    if reply_authoring and not (reply_continuation or reply_retry or pending_reply or response.get('phase')):
+    if reply_authoring and not getattr(prepared, 'plain_reply_available', False) and not (reply_continuation or reply_retry or pending_reply or response.get('phase')):
         from services.task_execution import structured_skill_reply
         strict_request = (structured_skill_reply.supported(model_gateway)
                           and not structured_skill_reply.requires_skill_tools(skills))
@@ -1933,7 +1973,8 @@ async def _read_turn_impl(
             '上一份正文被截断，只从断点继续输出缺少的部分，后续方案和板块使用已说明的标记。'
             '不要重写已显示正文，也不要重复已有标记。'})
     elif reply_authoring and strict_reply is None and not reply_retry:
-        from services.task_execution.reply_content_source import GUIDANCE as reply_guidance
+        from services.task_execution.reply_content_source import GUIDANCE, PLAIN_GUIDANCE
+        reply_guidance = PLAIN_GUIDANCE if plain_reply else GUIDANCE
         model_messages.append({'role': 'system', 'content':
             '当前是新稿创作，正文直接写在普通助手回复。以下传输规则适用于全部可见板块。'
             + reply_guidance})
@@ -2109,8 +2150,8 @@ async def _read_turn_impl(
                     reply_key = delivery_id(runtime, new=True, rotate=bool(previous.get('visible_text')))
                     runtime.checkpoint_base['_content_preview_v1'].update(
                         reply_source=True, visible_text='', reply_input_revision=input_revision(runtime, request))
-                    if strict_reply is not None:
-                        runtime.checkpoint_base['_content_preview_v1']['reply_protocol'] = 'strict_json'
+                    runtime.checkpoint_base['_content_preview_v1']['reply_protocol'] = (
+                        'strict_json' if strict_reply is not None else 'plain' if plain_reply else 'marked')
                 if strict_reply is not None:
                     visible = strict_reply.feed(chunk.content)
                 else:
@@ -2231,6 +2272,10 @@ async def _read_turn_impl(
             turn_text = ''
         else:
             turn_text = preview['visible_text']
+        from .content_stream import publish_reply_state
+        await publish_reply_state(runtime, request, blocks, sink,
+            body='complete' if totals.last_finish_reason in {'stop', 'tool_calls'} else 'interrupted',
+            registration='pending')
     if draft_pending and ordered_calls and not reply_authoring:
         turn_text = ''  # Publish the actual saved document/receipt after commit.
     prepared.last_thinking_duration_ms = model_timing.thinking_duration_ms
@@ -3255,6 +3300,8 @@ async def _execute_tools_impl(
                 preview_position = next((i for i,b in enumerate(blocks)
                     if b.get('content_delivery_id') == saved_block['content_delivery_id']), None)
                 blocks[:] = [b for b in blocks if b.get('content_delivery_id') != saved_block['content_delivery_id']]
+            if saved_block is not None and preview.get('body_state'):
+                saved_block.update(content_body_state=preview['body_state'], content_registration_state='committed')
             if saved_block is not None:
                 prefix = save_value.document.display_prefix if save_value.document is not None else None
                 text_index = next((i for i in range(len(blocks) - 1, -1, -1)
@@ -3299,6 +3346,9 @@ async def _execute_tools_impl(
             from services.task_execution.content_delivery import receipt
             completion_decision(runtime, request, status=receipt(runtime, request)['state'],
                 reason='content_saved' if result.get('ok') else 'content_save_rejected')
+            if saved_block is None and not result.get('ok'):
+                from .content_stream import publish_reply_state
+                await publish_reply_state(runtime, request, blocks, sink, registration='failed')
             if saved_block is not None:
                 if not indexed_gaps and not current_proposal(runtime, request).get('reply_source'):
                     if preview_position is not None and turn_text and totals.text.endswith(turn_text):

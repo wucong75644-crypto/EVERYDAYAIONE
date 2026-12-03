@@ -62,6 +62,8 @@ export default function MessageContentBlocks({
   animateInitialTail = false,
 }: MessageContentBlocksProps) {
   const presentation = taskStepPresentation(message.content);
+  const registrationPending = message.content.some(part => part.type === 'text'
+    && part.content_body_state === 'complete' && part.content_registration_state === 'pending');
   const saveStatusUnconfirmed = !isStreaming && !isRegenerating
     && message.content.some(part => part.type === 'tool_step'
       && part.tool_name === 'save_task_text' && ['error', 'cancelled'].includes(part.status))
@@ -142,7 +144,7 @@ export default function MessageContentBlocks({
           if (part.content_delivery_id) {
             const baseline = streamingTextDisplayBaseline(message.content, idx);
             return <MarkdownRenderer timingBody key={part.content_delivery_id} content={text}
-              isStreaming={isStreaming && part.content_incomplete === true}
+              isStreaming={isStreaming && (part.content_body_state ? part.content_body_state === 'streaming' : part.content_incomplete === true)}
               streamingSegment={`${message.id}:${part.content_delivery_id}`}
               streamingBaseline={baseline} animateInitial={animateInitialTail} />;
           }
@@ -385,7 +387,15 @@ export default function MessageContentBlocks({
         );
       })()}
       {!isStreaming && !isRegenerating && message.content.some(part => part.type === 'text'
-        && part.content_delivery_id && part.content_incomplete && !part.content_artifact_id) && (
+        && part.content_body_state === 'complete' && part.content_registration_state === 'failed'
+        && !part.content_artifact_id) && (
+        <p role="status" className="text-sm text-text-secondary">
+          正文已保留，尚未建立可执行条目。
+        </p>
+      )}
+      {!isStreaming && !isRegenerating && message.content.some(part => part.type === 'text'
+        && part.content_delivery_id && part.content_incomplete && !part.content_artifact_id
+        && part.content_registration_state !== 'not_required') && (
         <p role="status" className="text-sm text-text-secondary">
           已显示的内容尚未完整保存，暂不可用于生图。
         </p>
@@ -397,7 +407,7 @@ export default function MessageContentBlocks({
       )}
       {(isStreaming || isRegenerating) && (
         <LoadingPlaceholder text={agentStepHint || (
-          textContent ? 'AI 正在输出' : streamingThinking ? 'AI 正在思考' : 'AI 正在处理'
+          registrationPending ? '正在保存内容' : textContent ? 'AI 正在输出' : streamingThinking ? 'AI 正在思考' : 'AI 正在处理'
         )} />
       )}
     </div>

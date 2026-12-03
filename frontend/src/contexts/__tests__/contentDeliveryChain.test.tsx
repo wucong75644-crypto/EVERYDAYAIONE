@@ -466,3 +466,49 @@ it('waits for matching text and resumes an identified snapshot without appending
   expect(current()).toEqual([{ type: 'text', text: body + suffix,
     content_delivery_id: 'restore-body', content_append_only: true, content_incomplete: false, content_artifact_id: 'saved' }]);
 });
+
+it.each(['ordinary', 'skill'])('%s body finishes before registration and preserves identity through failed/retried save', async source => {
+  type Store = StreamingSlice & StreamingSliceDeps;
+  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  store.getState().startStreaming('conv', 'assistant');
+  const projection = createMessageStreamProjection({ getStore: () => store.getState(),
+    taskToConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn(),
+  } as unknown as HandlerDeps);
+  let seq = 0;
+  const emit = (type: string, payload: Record<string, unknown>) =>
+    projection.projectReplayEvent('conv', 'assistant', 'task', 'stream', 1,
+      { event_type: type, payload, delivery_seq: ++seq });
+  const key = `${source}-body`;
+  const body = '# 原文😀\n\n保留空格  与表格。';
+  emit('message_chunk', { chunk: body, content_delivery_id: key, content_offset: 0 });
+  const current = () => store.getState().optimisticMessages.get('conv')![0];
+  const draw = (streaming = true) => <MessageContentBlocks message={current()} imageAssets={[]} fileBlocks={[]}
+    isStreaming={streaming} isRegenerating={false} textContent="" onImageClick={vi.fn()} />;
+  const view = await act(async () => render(draw()));
+  const heading = await screen.findByRole('heading', { level: 1, name: '原文😀' });
+  const status = { type: 'content_delivery_status', content_delivery_id: key,
+    content_bytes: new TextEncoder().encode(body).length, content_body_state: 'complete', content_incomplete: false };
+  emit('content_block_add', { block: { ...status, content_registration_state: 'pending' } });
+  expect(current().content[0]).toMatchObject({ text: body, content_body_state: 'complete', content_registration_state: 'pending' });
+  expect(current().content[0]).not.toHaveProperty('content_artifact_id');
+  await act(async () => view.rerender(draw()));
+  expect(screen.getByRole('heading', { level: 1, name: '原文😀' })).toBe(heading);
+  expect(screen.getByText('正在保存内容')).toBeInTheDocument();
+  emit('content_block_add', { block: { ...status, content_registration_state: 'failed' } });
+  expect(current().content[0]).toMatchObject({ text: body, content_body_state: 'complete', content_registration_state: 'failed', content_incomplete: false });
+  await act(async () => view.rerender(draw(false)));
+  expect(screen.getByText('正文已保留，尚未建立可执行条目。')).toBeInTheDocument();
+  expect(screen.queryByText('已显示的内容尚未完整保存，暂不可用于生图。')).not.toBeInTheDocument();
+  const restored = normalizeMessage({ ...current(), content: JSON.stringify(current().content) });
+  expect(restored.content[0]).toMatchObject({ text: body, content_body_state: 'complete', content_registration_state: 'failed' });
+  emit('content_block_add', { block: { ...status, content_registration_state: 'committed',
+    content_artifact_id: 'registered', content_incomplete: false } });
+  await act(async () => view.rerender(draw()));
+  expect(screen.getByRole('heading', { level: 1, name: '原文😀' })).toBe(heading);
+  expect(current().content).toHaveLength(1);
+  expect(current().content[0]).toMatchObject({ text: body, content_artifact_id: 'registered', content_registration_state: 'committed' });
+  expect(screen.queryByText('正文已保留，尚未建立可执行条目。')).not.toBeInTheDocument();
+  // A stale unregistered status cannot downgrade a committed body.
+  emit('content_block_add', { block: { ...status, content_registration_state: 'pending' } });
+  expect(current().content[0]).toMatchObject({ content_artifact_id: 'registered', content_registration_state: 'committed' });
+});
