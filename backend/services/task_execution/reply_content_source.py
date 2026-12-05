@@ -35,74 +35,7 @@ def enabled():
     return os.getenv('CHAT_REPLY_CONTENT_SOURCE_ENABLED', 'true').lower() in {'true', '1', 'yes'}
 
 
-PLAIN_GUIDANCE = (
-    '按用户要求在普通助手正文中直接写完整Markdown，不使用PLAN/BLOCK标记或JSON承载正文。'
-    '保留用户要求的格式和编号，单段内容不必补标题。'
-    '后台尝试从这份原文建立可执行条目，会话正文的保存不依赖条目登记成功。无需调用保存工具复制正文。'
-    '未能自动建立条目时原文仍保留在会话；后续执行先用read_conversation_text读取原消息，'
-    '再按save_task_text的message_source JSON案例引用原消息及已核实的行范围，不重新编写原文。'
-    '确需逐方案补充素材或规格时，save_task_text填写reply_text=true及各方案元数据，不复制正文。'
-    '正文输出不表示可执行条目已登记或图片任务已提交，结果以实际回执为准。'
-)
-
-
-class PlainReplyDocument:
-    """Index existing author boundaries, preserving every original byte."""
-
-    def __init__(self, expected_count=None, minimum_count=1):
-        self.minimum_count = minimum_count
-        self.text = ''
-        self.expected_count = expected_count
-
-    def feed(self, delta, *, final=False):
-        self.text += delta
-        return delta
-
-    def completed(self):
-        from .content_groups import index_document, _HEADING, _heading_number
-        from .content_objects import ContentDocument
-        text = self.text
-        if not text.strip():
-            return None
-        try:
-            indexed = index_document(text, allow_plain=True)
-        except ValueError:
-            return None
-        if indexed is None:
-            # An ambiguous numbered group cannot become one executable item.
-            if (self.minimum_count > 1 or self.expected_count and self.expected_count != 1 or
-                    len(list(_HEADING.finditer(text))) > 1 or
-                    any(_heading_number(h[2], allow_chinese=True) is not None for h in _HEADING.finditer(text)) or
-                    re.search(r'^(?:#{1,6}\s+)?(?:方案\s*)?\d+(?=[.、．)）：:\s]|$)', text, re.M)):
-                return None
-            items = [{'blocks': [{'text': text}]}]
-            shared = []
-        else:
-            if (len(indexed.document.items) < self.minimum_count or
-                    self.expected_count and len(indexed.document.items) != self.expected_count):
-                return None
-            starts = []
-            for item, (start, _) in zip(indexed.document.items, indexed.ranges):
-                prefix = item.display_prefix
-                boundary = text.rfind(prefix, starts[-1] + 1 if starts else 0, start) if prefix else -1
-                if boundary < 0:
-                    return None
-                starts.append(boundary)
-            shared = [{'text': text[:starts[0]], 'purpose': 'display'}] if text[:starts[0]].strip() else []
-            # Leading whitespace belongs to the first item when no shared prose exists.
-            if not shared:
-                starts[0] = 0
-            items = [{'title': item.title, 'blocks': [{'text': text[start:end]}]}
-                     for item, start, end in zip(indexed.document.items, starts, [*starts[1:], len(text)])]
-        document = {'version': 3, 'text_format': 'markdown_complete_v1', 'items': items,
-                    'shared_blocks': shared}
-        try:
-            return ContentDocument.model_validate(document).model_dump(mode='json', exclude_none=True)
-        except ValueError:
-            return None
-
-
-def offer(tool, *, plain=False, continue_execution=False):
+def offer(tool):
     tool = copy.deepcopy(tool)
     fn = tool['function']
     schema = fn['parameters']
@@ -117,9 +50,8 @@ def offer(tool, *, plain=False, continue_execution=False):
     item['properties'].pop('blocks', None)
     item['required'] = []
     current_refs = fn['description'].partition(' 本轮上传图可填写在')[2]
-    fn['description'] = (PLAIN_GUIDANCE if plain else GUIDANCE) + (' 本轮上传图可填写在' + current_refs if current_refs else '')
-    schema['examples'] = [{'reply_text': True, 'delivery_complete': True,
-                           'continue_execution': continue_execution}]
+    fn['description'] = GUIDANCE + (' 本轮上传图可填写在' + current_refs if current_refs else '')
+    schema['examples'] = [{'reply_text': True, 'delivery_complete': True}]
     return tool
 
 

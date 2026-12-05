@@ -38,8 +38,6 @@ export interface TextPart {
   content_delivery_id?: string;
   content_append_only?: boolean;
   content_delivery_final?: boolean;
-  content_body_state?: 'streaming' | 'complete' | 'interrupted';
-  content_registration_state?: 'not_required' | 'pending' | 'committed' | 'failed' | 'unconfirmed';
 }
 
 export interface TaskProgressPart {

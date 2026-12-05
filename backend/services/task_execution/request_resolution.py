@@ -673,28 +673,8 @@ def current_image_effects(runtime, request):
     state = getattr(runtime, 'task_execution_state', None)
     steps = {b.step_id for b in state.call_bindings if b.tool_name == 'generate_image'
              and b.input_sha256 == digest(sorted(getattr(runtime, 'task_direct_seen', ())))} if state else set()
-    # The receipt keeps its submitting owner. A verified continuation delivers
-    # that owner's result under a new Actor task, without creating a new effect.
-    incoming = getattr(runtime, 'task_image_completion', None)
-    continued = []
-    if (state and incoming and str(incoming.logical_task_id) == str(state.root_task_id)
-            and value['execution_task_id'] == str(runtime.task_id)):
-        images = [a for a in state.artifacts if a.id in incoming.event_artifact_ids
-                  and a.kind == 'image' and a.image_reuse is None
-                  and str(a.delivery_task_id) == str(runtime.task_id)]
-        recovery = runtime.checkpoint_base.get('_image_continuation_recovery') or {}
-        failed = {'task:' + f['task_id'] for f in recovery.get('failures', ())
-                  if recovery.get('event_id') == str(incoming.event_id)}
-        for op in state.operations:
-            if (op.status == 'completed' and any(a.step_id == op.step_id
-                    and a.source_call_id == op.invocation_id
-                    and op.receipt_ref == 'task:' + str(a.source_task_id) for a in images)
-                    or op.status == 'failed_after_dispatch'
-                    and op.receipt_ref in failed):
-                continued.append(op)
     operations = [op for op in state.operations if op.step_id in steps
-                  and (str(op.owner_task_id) == value['execution_task_id']
-                       or op in continued)] if state else []
+                  and str(op.owner_task_id) == value['execution_task_id']] if state else []
     reused = bool(state and any(a.kind == 'image' and a.image_reuse is not None and a.step_id in steps
                      and str(a.delivery_task_id) == value['execution_task_id'] for a in state.artifacts))
     return operations, reused

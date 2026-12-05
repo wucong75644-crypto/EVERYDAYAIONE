@@ -50,10 +50,8 @@ async def test_stream_builds_legacy_save_without_a_model_save_call():
     assert sink.text == totals.text == VISIBLE
     shown, = [b for b in blocks if b['type']=='text']
     assert shown['text'] == VISIBLE and shown['content_artifact_id'] == row['artifact_id']
-    assert [b['type'] for b in wire] == ['content_delivery_status', 'content_delivery_status']
-    assert wire[0]['content_body_state'] == 'complete' and wire[0]['content_registration_state'] == 'pending'
-    assert wire[1]['content_registration_state'] == 'committed'
-    assert all('text' not in event for event in wire)
+    assert [b['type'] for b in wire] == ['content_delivery_status']
+    assert 'text' not in wire[0]
     compiled, _ = compile_all_saved_blocks(r.task_execution_state, 'generate_image', {}, ref(row, 2))
     assert '夜景。' in compiled['prompt'] and '柔光。' not in compiled['prompt']
     assert compiled['aspect_ratio'] == '3:4' and compiled['resolution'] == '2K'

@@ -14,8 +14,6 @@ class TextPart(BaseModel):
     content_incomplete: Optional[bool] = None
     content_delivery_id: Optional[str] = None
     content_append_only: Optional[bool] = None
-    content_body_state: Optional[Literal['streaming', 'complete', 'interrupted']] = None
-    content_registration_state: Optional[Literal['not_required', 'pending', 'committed', 'failed', 'unconfirmed']] = None
 
 
 class ImagePart(BaseModel):

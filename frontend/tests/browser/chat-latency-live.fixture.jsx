@@ -4,8 +4,6 @@ import {createRoot} from 'react-dom/client';
 import '../../src/index.css';
 import MessageItem from '../../src/components/chat/message/MessageItem';
 import {useMessageStore} from '../../src/stores/useMessageStore';
-// Browser probes must observe the same module instance as this rendered page.
-export {useMessageStore};
 import {createWSMessageHandlers} from '../../src/contexts/wsMessageHandlers';
 import {startChatTiming,readChatTiming} from '../../src/utils/chatTiming';
 const port=Number(new URLSearchParams(location.search).get('port'));

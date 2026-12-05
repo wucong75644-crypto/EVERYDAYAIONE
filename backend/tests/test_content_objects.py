@@ -1186,7 +1186,7 @@ async def test_existing_item_execution_rejects_a_rewritten_new_document_before_d
 
 
 @pytest.mark.asyncio
-async def test_legacy_author_contract_keeps_user_format_and_original_when_model_omits_optional_fields():
+async def test_author_contract_keeps_user_format_and_original_when_model_omits_optional_fields():
     from dataclasses import replace
     from schemas.message import TextPart, ImagePart
     from services.adapters.types import StreamChunk
@@ -1197,8 +1197,6 @@ async def test_legacy_author_contract_keeps_user_format_and_original_when_model_
                                         ImagePart(name='产品.png', workspace_path='product.png')],
                       context_anchor=SimpleNamespace(base_revision=0, input_message_id=source))
     request = semantic_request(request, 'write', reference_usage='input')
-    # This case exercises the retained document tool-body protocol.
-    prepared.legacy_tool_argument_fixture = True
     original = '正向\r\n 保留封面。\n负面\n禁止透视变形。'
     doc = {'title': '设计', 'items': [{'title': '甲', 'blocks': [{'title': '完整要求', 'text': '第一份原文。'}]}, {'title': '乙', 'blocks': [{'title': '完整要求', 'text': original}]}]}
 
