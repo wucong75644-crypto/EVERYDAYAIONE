@@ -1955,6 +1955,9 @@ async def _read_turn_impl(
             '实际执行回执才表示已提交。缺少必要信息时用clarification询问，不以说明代替保存或执行。')
         model_messages.append({'role': 'system', 'content': '[Current saved draft action]\n'
             + json.dumps(content_model_view(runtime, draft_pending), ensure_ascii=False) + '\n' + action_instruction})
+    if stream_narrative:
+        model_messages.append({'role': 'system', 'content': content_tools.ORDINARY_DRAFT_INSTRUCTION})
+        tools = content_tools.ordinary_draft_tools(tools)
     prepared.model_visible_tools = {t['function']['name']: t['function'] for t in tools if 'function' in t}
     stream_kwargs = {
         "messages": model_messages,

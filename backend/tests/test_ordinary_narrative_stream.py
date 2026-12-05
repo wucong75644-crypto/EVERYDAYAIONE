@@ -247,3 +247,47 @@ async def test_analysis_does_not_shift_the_numbered_draft_catalog():
     analysis, draft = [b for b in blocks if b['type'] == 'text']
     assert not analysis.get('content_artifact_id') and draft['content_artifact_id'] == row['artifact_id']
     assert len(row['items']) == 2
+
+@pytest.mark.parametrize('with_skill', [False, True])
+async def test_single_authoring_instruction_only_applies_to_ordinary_new_drafts(with_skill):
+    from services.handlers.chat import content_tools
+    from services.task_execution import request_resolution as rr
+    if with_skill:
+        from tests.test_prompt_items_delivery import prompt_case
+        r, p, h, q = await prompt_case()
+    else:
+        r, p, h, q = case()
+        q = semantic_request(q, 'write')
+    source = str(r.task_bootstrap.input_message_id)
+    r.checkpoint_base[rr.CONTEXT] = {'input_message_id': source, 'requests': []}
+    rr.freeze(r, q, {'kind': 'current', 'basis': 'current_input'})
+    sampled = 0
+    async def model(**kwargs):
+        nonlocal sampled
+        sampled += 1
+        instructions = [m.get('content') for m in kwargs['messages'] if m.get('role') == 'system']
+        assert (content_tools.ORDINARY_DRAFT_INSTRUCTION in instructions) is (not with_skill)
+        tool = next(t['function'] for t in kwargs['tools'] if t['function']['name'] == co.SAVE)
+        assert tool['description'].startswith(content_tools.ORDINARY_DRAFT_INSTRUCTION) is (not with_skill)
+        assert 'tool_choice' not in kwargs
+        yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id='save', name=co.SAVE,
+            arguments_delta=json.dumps({'text': '完整稿件，仅创作一次。', 'delivery_complete': True,
+                                       'continue_execution': False}, ensure_ascii=False))])
+        yield StreamChunk(finish_reason='tool_calls')
+    _, blocks, _ = await run_content_loop(r, p, h, q, model)
+    assert sampled == 1 and len(co.catalog(r.task_execution_state)) == 1
+    assert len([b for b in blocks if b.get('content_artifact_id')]) == 1
+    h._execute_tool_calls.assert_not_awaited()
+
+
+def test_ordinary_guidance_preserves_schema_binding_examples_and_shared_definitions():
+    from services.handlers.chat import content_tools
+    original = content_tools.model_tools([co.SCHEMA], writing_new=True)
+    before = copy.deepcopy(original)
+    projected = content_tools.ordinary_draft_tools(original)
+    assert original == before
+    source = next(t['function'] for t in before if t['function']['name'] == co.SAVE)
+    target = next(t['function'] for t in projected if t['function']['name'] == co.SAVE)
+    assert {k: v for k, v in target['parameters'].items() if k != 'examples'} == {
+        k: v for k, v in source['parameters'].items() if k != 'examples'}
+    assert target['parameters']['examples'][1:] == source['parameters']['examples']
