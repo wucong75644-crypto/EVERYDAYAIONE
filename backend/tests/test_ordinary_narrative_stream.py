@@ -71,7 +71,7 @@ async def test_prose_visible_before_save_then_one_final_block_and_original_refer
         cut = len(raw) // 2
         yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id='save', name=co.SAVE,
                                                    arguments_delta=raw[:cut])])
-        assert sink.text == text if same_body else saved_text.startswith(sink.text)
+        assert text in sink.text  # Analysis is never cleared while distinct parameters arrive.
         await asyncio.sleep(.11)
         yield StreamChunk(tool_calls=[ToolCallDelta(index=0, arguments_delta=raw[cut:])])
         assert sink.text == saved_text and not co.catalog(r.task_execution_state)
@@ -87,12 +87,13 @@ async def test_prose_visible_before_save_then_one_final_block_and_original_refer
     assert native['references'] == [{'message_id': source, 'content_index': 1, 'role': '原图参考'}]
     assert final['content_artifact_id'] == row['artifact_id']
     assert final['content_incomplete'] is False
-    assert len({b['content_delivery_id'] for b in wire if b.get('content_delivery_id')}) == 1
+    assert len({b['content_delivery_id'] for b in wire if b.get('content_delivery_id')}) == 2
     assert wire[-1]['type'] == 'content_delivery_status'
     assert 'text' not in wire[-1]
     h._execute_tool_calls.assert_not_awaited()
 
-async def test_interrupted_save_keeps_visible_prose_and_resumes_original_call_without_resampling():
+@pytest.mark.parametrize('distinct', [False, True])
+async def test_interrupted_save_keeps_visible_prose_and_resumes_original_call_without_resampling(distinct):
     from services.task_execution import request_resolution as rr
     r, p, h, q = case()
     q = semantic_request(q, 'write')
@@ -100,6 +101,7 @@ async def test_interrupted_save_keeps_visible_prose_and_resumes_original_call_wi
                                   'requests': [], 'image_reference_version': 1}
     rr.freeze(r, q, {'kind': 'current', 'basis': 'current_input'})
     text = '原始正文，中文😀与换行\n保存失败也必须保留。'
+    saved_text = '独立提示词正文。' if distinct else text
     rounds = 0
     sink = CollectingExecutionSink()
     blocks = []
@@ -110,7 +112,7 @@ async def test_interrupted_save_keeps_visible_prose_and_resumes_original_call_wi
         yield StreamChunk(content=text)
         assert sink.text == text and not co.catalog(r.task_execution_state)
         yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id='save', name=co.SAVE,
-            arguments_delta=json.dumps({'text': text}, ensure_ascii=False))])
+            arguments_delta=json.dumps({'text': saved_text}, ensure_ascii=False))])
         yield StreamChunk(finish_reason='tool_calls')
     interrupted = False
     async def checkpoint(point, payload):
@@ -122,12 +124,13 @@ async def test_interrupted_save_keeps_visible_prose_and_resumes_original_call_wi
     r._replay_checkpoint_callback = checkpoint
     with pytest.raises(RuntimeError, match='save interrupted'):
         await run_content_loop(r, p, h, q, model, blocks=blocks, sink=sink)
-    assert sink.text == text and not co.catalog(r.task_execution_state)
-    assert len([b for b in blocks if b['type'] == 'text']) == 1
-    assert blocks[0]['content_incomplete'] and not blocks[0].get('content_artifact_id')
+    assert text in sink.text and not co.catalog(r.task_execution_state)
+    assert len([b for b in blocks if b['type'] == 'text']) == (2 if distinct else 1)
+    assert not blocks[0].get('content_artifact_id')
     await run_content_loop(r, p, h, q, model, blocks=blocks, sink=sink)
-    final, = [b for b in blocks if b['type'] == 'text']
-    assert final['text'] == sink.text == text and final['content_artifact_id']
+    final, = [b for b in blocks if b.get('content_artifact_id')]
+    assert final['text'] == saved_text
+    assert sink.text == (text + saved_text if distinct else text)
     assert rounds == 1
     h._execute_tool_calls.assert_not_awaited()
 
@@ -156,11 +159,15 @@ async def test_late_shared_block_keeps_existing_display_order_without_changing_s
         await asyncio.sleep(.11)
         yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id='save', name=co.SAVE,
             arguments_delta=json.dumps(args, ensure_ascii=False))])
-        assert sink.text == expected and not co.catalog(r.task_execution_state)
+        assert sink.text == '我先分析，再给出完整提示词。' + expected and not co.catalog(r.task_execution_state)
         yield StreamChunk(finish_reason='tool_calls')
     _, blocks, totals = await run_content_loop(r, p, h, q, model, sink=sink)
-    final, = [b for b in blocks if b['type'] == 'text']
-    assert final['text'] == sink.text == totals.text == expected
+    analysis, final = [b for b in blocks if b['type'] == 'text']
+    assert analysis['text'] == '我先分析，再给出完整提示词。'
+    assert not analysis.get('content_artifact_id')
+    assert analysis['content_delivery_id'] != final['content_delivery_id']
+    assert final['text'] == expected
+    assert sink.text == totals.text == analysis['text'] + expected
     assert events[-1]['type'] == 'content_delivery_status' and 'text' not in events[-1]
     row, = co.catalog(r.task_execution_state)
     _, document, item = co.load(r.task_execution_state, ref(row))
@@ -170,3 +177,73 @@ async def test_late_shared_block_keeps_existing_display_order_without_changing_s
                                 {**ref(row), 'block_ids': [item.blocks[0].id]})
     assert native['prompt'] == body
     h._execute_tool_calls.assert_not_awaited()
+
+@pytest.mark.parametrize('narrative', ['', '先分析参考图。', '提示词正文。完成说明。', '先说明。提示词正文。完成说明。'])
+async def test_display_sources_do_not_create_an_executable_artifact(narrative):
+    from services.task_execution import request_resolution as rr
+    r, p, h, q = case()
+    q = semantic_request(q, 'write')
+    r.checkpoint_base[rr.CONTEXT] = {'input_message_id': str(r.task_bootstrap.input_message_id), 'requests': []}
+    rr.freeze(r, q, {'kind': 'current', 'basis': 'current_input'})
+    body = '提示词正文。'
+    sink = CollectingExecutionSink()
+    async def model(**kwargs):
+        yield StreamChunk(content=narrative)
+        yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id='save', name=co.SAVE,
+            arguments_delta=json.dumps({'text': body}, ensure_ascii=False))])
+        assert narrative in sink.text
+        yield StreamChunk(finish_reason='tool_calls')
+    _, blocks, totals = await run_content_loop(r, p, h, q, model, sink=sink)
+    row, = co.catalog(r.task_execution_state)
+    native, _ = compile_all_saved_blocks(r.task_execution_state, 'generate_image', {}, ref(row))
+    assert native['prompt'] == body  # Analysis never leaks into executable input.
+    texts = [b for b in blocks if b['type'] == 'text']
+    assert sink.text == totals.text == ''.join(b['text'] for b in texts)
+    assert sink.text.count(body) == 1 and narrative in sink.text
+    assert sum(bool(b.get('content_artifact_id')) for b in texts) == 1
+    for block in texts:
+        if not block.get('content_artifact_id'):
+            with pytest.raises(ValueError):
+                co.load(r.task_execution_state, {**ref(row), 'artifact_id': block['content_delivery_id']})
+    h._execute_tool_calls.assert_not_awaited()
+
+async def test_content_after_save_parameters_stays_after_the_draft():
+    from services.task_execution import request_resolution as rr
+    r, p, h, q = case()
+    q = semantic_request(q, 'write')
+    r.checkpoint_base[rr.CONTEXT] = {'input_message_id': str(r.task_bootstrap.input_message_id), 'requests': []}
+    rr.freeze(r, q, {'kind': 'current', 'basis': 'current_input'})
+    sink = CollectingExecutionSink()
+    async def model(**kwargs):
+        yield StreamChunk(content='开头说明。')
+        yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id='save', name=co.SAVE,
+            arguments_delta=json.dumps({'text': '提示词正文。'}, ensure_ascii=False))])
+        yield StreamChunk(content='结尾说明。')
+        yield StreamChunk(finish_reason='tool_calls')
+    _, blocks, totals = await run_content_loop(r, p, h, q, model, sink=sink)
+    texts = [b for b in blocks if b['type'] == 'text']
+    assert [b['text'] for b in texts] == ['开头说明。', '提示词正文。', '结尾说明。']
+    assert sink.text == totals.text == ''.join(b['text'] for b in texts)
+    assert not texts[0].get('content_artifact_id') and not texts[2].get('content_artifact_id')
+    assert texts[1]['content_artifact_id']
+
+async def test_analysis_does_not_shift_the_numbered_draft_catalog():
+    from services.task_execution import request_resolution as rr
+    r, p, h, q = case()
+    q = semantic_request(q, 'write')
+    r.checkpoint_base[rr.CONTEXT] = {'input_message_id': str(r.task_bootstrap.input_message_id), 'requests': []}
+    rr.freeze(r, q, {'kind': 'current', 'basis': 'current_input'})
+    async def model(**kwargs):
+        yield StreamChunk(content='分析说明，不是一号稿件。')
+        yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id='save', name=co.SAVE,
+            arguments_delta=json.dumps({'document': {'items': [
+                {'title': '第一方案', 'blocks': [{'text': '第一份原文。'}]},
+                {'title': '第二方案', 'blocks': [{'text': '第二份原文。'}]}]}}, ensure_ascii=False))])
+        yield StreamChunk(finish_reason='tool_calls')
+    _, blocks, _ = await run_content_loop(r, p, h, q, model)
+    row, = co.catalog(r.task_execution_state)
+    native, _ = compile_all_saved_blocks(r.task_execution_state, 'generate_image', {}, ref(row, 2))
+    assert native['prompt'] == '第二份原文。'
+    analysis, draft = [b for b in blocks if b['type'] == 'text']
+    assert not analysis.get('content_artifact_id') and draft['content_artifact_id'] == row['artifact_id']
+    assert len(row['items']) == 2

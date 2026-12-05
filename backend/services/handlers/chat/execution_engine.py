@@ -3266,7 +3266,7 @@ async def _execute_tools_impl(
             preview = runtime.checkpoint_base.get('_content_preview_v1', {})
             current_preview = not preview.get('reply_source') or is_reply_source(runtime, request)
             if (saved_block is not None and current_preview and len(calls) == 1
-                    and not preview.get('narrative_text')
+                    and not preview.get('narrative_text') and not preview.get('draft_text')
                     and getattr(prepared, 'content_preview_available', False)):
                 saved_block.update(content_delivery_id=delivery_id(runtime), content_incomplete=False)
                 if preview.get('visible_text'):
@@ -3274,15 +3274,27 @@ async def _execute_tools_impl(
                 preview_position = next((i for i,b in enumerate(blocks)
                     if b.get('content_delivery_id') == saved_block['content_delivery_id']), None)
                 blocks[:] = [b for b in blocks if b.get('content_delivery_id') != saved_block['content_delivery_id']]
-            narrative_published = bool(saved_block is not None and current_preview and preview.get('narrative_text')
-                and any(b.get('content_delivery_id') == preview.get('id') for b in blocks))
+            # If ordinary content already contains the complete registered body,
+            # keep that display intact; execution still loads the saved document.
+            narrative_key = preview.get('id')
+            if (saved_block is not None and current_preview and not preview.get('draft_text')
+                    and saved_block.get('text') and saved_block['text'] in preview.get('narrative_text', '')):
+                narrative_key = str(preview.get('id')) + ':narrative'
+                saved_block['text'] = preview['narrative_text']
+                preview['draft_text'] = saved_block['text']
+            narrative_published = bool(saved_block is not None and current_preview and preview.get('draft_text')
+                and any(b.get('content_delivery_id') == narrative_key for b in blocks))
             if narrative_published:
-                saved_block.update(content_delivery_id=preview['id'], content_incomplete=False)
-                preview_position = next(i for i, b in enumerate(blocks) if b.get('content_delivery_id') == preview['id'])
-                blocks[:] = [b for b in blocks if b.get('content_delivery_id') != preview['id']]
-                offset = preview['narrative_offset']
-                totals.text = (totals.text[:offset] + saved_block['text']
-                               + totals.text[offset + len(preview['narrative_text']):])
+                saved_block.update(content_delivery_id=narrative_key, content_incomplete=False)
+                preview_position = next(i for i, b in enumerate(blocks) if b.get('content_delivery_id') == narrative_key)
+                replacement = blocks[preview_position].get('content_replaces_text')
+                if replacement:
+                    saved_block['content_replaces_text'] = replacement
+                # Use the same block projection as streaming and replay. Analysis
+                # remains a separate display block without artifact metadata.
+                from .content_stream import upsert
+                totals.text = upsert(blocks, saved_block, totals.text, preview.get('display_offsets'))
+                blocks.pop(preview_position)
             if saved_block is not None:
                 prefix = save_value.document.display_prefix if save_value.document is not None else None
                 text_index = next((i for i in range(len(blocks) - 1, -1, -1)
@@ -3334,7 +3346,7 @@ async def _execute_tools_impl(
                     else:
                         totals.text += saved_block['text']
                 from .content_stream import saved_status
-                streamed = (narrative_published and preview['narrative_text'] == saved_block['text'] or
+                streamed = (narrative_published and preview['draft_text'] == saved_block['text'] or
                     saved_block.get('content_append_only') and
                     runtime.checkpoint_base.get('_content_preview_v1', {}).get('visible_text') == saved_block['text'])
                 await sink.on_block(saved_status(saved_block) if streamed else saved_block)

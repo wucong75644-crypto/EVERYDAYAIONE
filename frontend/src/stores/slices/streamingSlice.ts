@@ -204,9 +204,11 @@ export const createStreamingSlice: StateCreator<
       const target = list[targetIndex];
       const content = inheritStreamingTextDisplaySnapshot([...target.content], target.content);
       if (block.type === 'text' && block.content_delivery_id) {
-        if (block.content_replaces_text && block.text.startsWith(block.content_replaces_text + '\n\n')) {
+        if (block.content_replaces_text && block.text.includes(block.content_replaces_text)) {
           const introIndex = content.map(part => part.type === 'text'
-            && !part.content_delivery_id && !part.content_artifact_id && part.text === block.content_replaces_text).lastIndexOf(true);
+            && !part.content_artifact_id && part.text === block.content_replaces_text
+            && ((!part.content_delivery_id && block.text.startsWith(block.content_replaces_text + '\n\n'))
+              || part.content_delivery_id === block.content_delivery_id + ':narrative')).lastIndexOf(true);
           if (introIndex >= 0) content.splice(introIndex, 1);
         }
         const existingIndex = content.findIndex(part => part.type === 'text'

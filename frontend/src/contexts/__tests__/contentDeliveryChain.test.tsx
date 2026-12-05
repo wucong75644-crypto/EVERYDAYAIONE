@@ -497,3 +497,30 @@ it.each([true, false])('updates one ordinary draft after save and replay without
     isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />));
   expect(screen.getAllByText(saved)).toHaveLength(1);
 });
+
+it.each([false, true])('retains streamed analysis and commits only the draft, repeat=%s', repeated => {
+  type Store = StreamingSlice & StreamingSliceDeps;
+  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  store.getState().startStreaming('conv', 'assistant');
+  const projection = createMessageStreamProjection({
+    getStore: () => store.getState(), taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn(),
+  } as unknown as HandlerDeps);
+  const analysis = '先分析参考图。';
+  const draft = repeated ? analysis + '\n\n完整提示词。' : '完整提示词。';
+  const blocks = [
+    { type: 'text', text: analysis, content_delivery_id: 'draft:narrative', content_incomplete: false },
+    { type: 'text', text: draft, content_delivery_id: 'draft', content_incomplete: true,
+      ...(repeated ? { content_replaces_text: analysis } : {}) },
+    { type: 'content_delivery_status', content_delivery_id: 'draft', content_bytes: new TextEncoder().encode(draft).length,
+      content_artifact_id: 'saved-draft', content_incomplete: false, content_delivery_final: true },
+  ];
+  const events = blocks.map((block, index) => ({ event_type: 'content_block_add', payload: { block }, delivery_seq: index + 1 }));
+  for (const event of [...events, ...events]) projection.projectReplayEvent('conv', 'assistant', 'task', 'stream', 1, event);
+  const current = store.getState().optimisticMessages.get('conv')![0];
+  const restored = normalizeMessage({ ...current, status: 'completed', content: JSON.stringify(current.content) });
+  const texts = restored.content.filter(p => p.type === 'text');
+  expect(texts.map(p => p.text)).toEqual(repeated ? [draft] : [analysis, draft]);
+  expect(texts.filter(p => p.content_artifact_id)).toHaveLength(1);
+  expect(texts.at(-1)).toMatchObject({ content_delivery_id: 'draft', content_artifact_id: 'saved-draft' });
+  if (!repeated) expect(texts[0].content_artifact_id).toBeUndefined();
+});
