@@ -1,0 +1,172 @@
+"""Ordinary prose is visible before its unchanged native save completes."""
+import asyncio
+import copy
+import json
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+from schemas.message import TextPart, ImagePart
+from services.adapters.types import StreamChunk, ToolCallDelta
+from services.conversation_commands import SafePoint
+from services.handlers.chat.execution_sink import CollectingExecutionSink
+from services.task_execution import content_objects as co
+from tests.test_content_objects import case, ref, run_content_loop
+from tests.content_execution_fixtures import compile_all_saved_blocks
+from tests.semantic_fixtures import semantic_request
+
+
+@pytest.mark.parametrize('same_body', [True, False])
+@pytest.mark.parametrize('transport', ['collecting', 'websocket'])
+async def test_prose_visible_before_save_then_one_final_block_and_original_reference(same_body, transport):
+    r, p, h, q = case()
+    source = str(r.task_bootstrap.input_message_id)
+    q = replace(q, content=[TextPart(text='参考原图写一条完整提示词，先不生图'),
+                            ImagePart(name='产品.png', workspace_path='original.png')],
+                context_anchor=SimpleNamespace(input_message_id=source, base_revision=0))
+    q = semantic_request(q, 'write', reference_usage='input')
+    from services.task_execution import request_resolution as rr
+    r.checkpoint_base[rr.CONTEXT] = {'input_message_id': source, 'requests': [], 'image_reference_version': 1}
+    rr.freeze(r, q, {'kind': 'current', 'basis': 'current_input'})
+    text = '米白色手账本。\n保留原图结构与扣带，中文😀不改写。'
+    saved_text = text if same_body else '正式原稿：' + text
+    args = {'text': saved_text}
+    wire = []
+    committed = False
+    sink = CollectingExecutionSink()
+    if transport == 'websocket':
+        from unittest.mock import AsyncMock
+        from services.handlers.chat.execution_sink import WebSocketExecutionSink
+        from tests.test_chat_execution_sink import _WebSocket
+        socket = _WebSocket()
+        sink = WebSocketExecutionSink(task_id=r.task_id, conversation_id=r.conversation_id,
+            message_id='assistant', user_id=q.user_id, model_id='test', websocket=socket,
+            save_content=AsyncMock(), save_blocks=AsyncMock())
+    publish = sink.on_block
+    async def show(block):
+        wire.append(copy.deepcopy(block))
+        if block.get('content_artifact_id'):
+            assert committed
+        await publish(block)
+    sink.on_block = show
+    async def checkpoint(point, payload):
+        nonlocal committed
+        if point is SafePoint.AFTER_TOOL and co.catalog(r.task_execution_state):
+            committed = True
+        return {'outcome': 'saved'}
+    r._replay_checkpoint_callback = checkpoint
+    samples = []
+    async def model(**kwargs):
+        samples.append(kwargs)
+        assert len(samples) == 1
+        tool = next(t['function'] for t in kwargs['tools'] if t['function']['name'] == co.SAVE)
+        assert 'reply_text' not in tool['parameters']['properties']
+        yield StreamChunk(content=text[:8])
+        assert sink.text == text[:8] and not co.catalog(r.task_execution_state)
+        if transport == 'websocket':
+            assert socket.messages  # A wire event arrived while the provider is still generating.
+        yield StreamChunk(content=text[8:])
+        await asyncio.sleep(.11)
+        raw = json.dumps(args, ensure_ascii=False)
+        cut = len(raw) // 2
+        yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id='save', name=co.SAVE,
+                                                   arguments_delta=raw[:cut])])
+        assert sink.text == text if same_body else saved_text.startswith(sink.text)
+        await asyncio.sleep(.11)
+        yield StreamChunk(tool_calls=[ToolCallDelta(index=0, arguments_delta=raw[cut:])])
+        assert sink.text == saved_text and not co.catalog(r.task_execution_state)
+        yield StreamChunk(finish_reason='tool_calls')
+    _, blocks, totals = await run_content_loop(r, p, h, q, model, sink=sink)
+    assert len([b for b in blocks if b['type'] == 'text']) == 1, (blocks, r.checkpoint_base.get('_content_preview_v1'))
+    final, = [b for b in blocks if b['type'] == 'text']
+    assert final['text'] == sink.text == totals.text == saved_text
+    assert sink.blocks == blocks
+    row, = co.catalog(r.task_execution_state)
+    native, _ = compile_all_saved_blocks(r.task_execution_state, 'generate_image', {}, ref(row))
+    assert native['prompt'] == saved_text
+    assert native['references'] == [{'message_id': source, 'content_index': 1, 'role': '原图参考'}]
+    assert final['content_artifact_id'] == row['artifact_id']
+    assert final['content_incomplete'] is False
+    assert len({b['content_delivery_id'] for b in wire if b.get('content_delivery_id')}) == 1
+    assert wire[-1]['type'] == 'content_delivery_status'
+    assert 'text' not in wire[-1]
+    h._execute_tool_calls.assert_not_awaited()
+
+async def test_interrupted_save_keeps_visible_prose_and_resumes_original_call_without_resampling():
+    from services.task_execution import request_resolution as rr
+    r, p, h, q = case()
+    q = semantic_request(q, 'write')
+    r.checkpoint_base[rr.CONTEXT] = {'input_message_id': str(r.task_bootstrap.input_message_id),
+                                  'requests': [], 'image_reference_version': 1}
+    rr.freeze(r, q, {'kind': 'current', 'basis': 'current_input'})
+    text = '原始正文，中文😀与换行\n保存失败也必须保留。'
+    rounds = 0
+    sink = CollectingExecutionSink()
+    blocks = []
+    async def model(**kwargs):
+        nonlocal rounds
+        rounds += 1
+        assert rounds == 1
+        yield StreamChunk(content=text)
+        assert sink.text == text and not co.catalog(r.task_execution_state)
+        yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id='save', name=co.SAVE,
+            arguments_delta=json.dumps({'text': text}, ensure_ascii=False))])
+        yield StreamChunk(finish_reason='tool_calls')
+    interrupted = False
+    async def checkpoint(point, payload):
+        nonlocal interrupted
+        if point is SafePoint.BEFORE_TOOL and not interrupted:
+            interrupted = True
+            raise RuntimeError('save interrupted')
+        return {'outcome': 'saved'}
+    r._replay_checkpoint_callback = checkpoint
+    with pytest.raises(RuntimeError, match='save interrupted'):
+        await run_content_loop(r, p, h, q, model, blocks=blocks, sink=sink)
+    assert sink.text == text and not co.catalog(r.task_execution_state)
+    assert len([b for b in blocks if b['type'] == 'text']) == 1
+    assert blocks[0]['content_incomplete'] and not blocks[0].get('content_artifact_id')
+    await run_content_loop(r, p, h, q, model, blocks=blocks, sink=sink)
+    final, = [b for b in blocks if b['type'] == 'text']
+    assert final['text'] == sink.text == text and final['content_artifact_id']
+    assert rounds == 1
+    h._execute_tool_calls.assert_not_awaited()
+
+async def test_late_shared_block_keeps_existing_display_order_without_changing_saved_document():
+    from services.task_execution import request_resolution as rr
+    r, p, h, q = case()
+    q = semantic_request(q, 'write')
+    r.checkpoint_base[rr.CONTEXT] = {'input_message_id': str(r.task_bootstrap.input_message_id),
+                                  'requests': [], 'image_reference_version': 1}
+    rr.freeze(r, q, {'kind': 'current', 'basis': 'current_input'})
+    body = '完整新产品提示词。保留原有结构。'
+    shared = '## 参考说明\n柔和自然光。'
+    args = {'document': {'items': [{'blocks': [{'text': body}]}],
+                         'shared_blocks': [{'text': shared, 'purpose': 'display'}]}}
+    expected = body + '\n\n' + shared
+    sink = CollectingExecutionSink()
+    events = []
+    publish = sink.on_block
+    async def show(block):
+        events.append(copy.deepcopy(block))
+        await publish(block)
+    sink.on_block = show
+    async def model(**kwargs):
+        yield StreamChunk(content='我先分析，再给出完整提示词。')
+        assert sink.text and not co.catalog(r.task_execution_state)
+        await asyncio.sleep(.11)
+        yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id='save', name=co.SAVE,
+            arguments_delta=json.dumps(args, ensure_ascii=False))])
+        assert sink.text == expected and not co.catalog(r.task_execution_state)
+        yield StreamChunk(finish_reason='tool_calls')
+    _, blocks, totals = await run_content_loop(r, p, h, q, model, sink=sink)
+    final, = [b for b in blocks if b['type'] == 'text']
+    assert final['text'] == sink.text == totals.text == expected
+    assert events[-1]['type'] == 'content_delivery_status' and 'text' not in events[-1]
+    row, = co.catalog(r.task_execution_state)
+    _, document, item = co.load(r.task_execution_state, ref(row))
+    assert document.shared_blocks[0].text == shared and item.blocks[0].text == body
+    assert co.render(document) == shared + '\n\n' + body
+    native, _ = co.compile_input(r.task_execution_state, 'generate_image', {},
+                                {**ref(row), 'block_ids': [item.blocks[0].id]})
+    assert native['prompt'] == body
+    h._execute_tool_calls.assert_not_awaited()

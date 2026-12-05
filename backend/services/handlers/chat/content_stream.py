@@ -206,13 +206,42 @@ class PromptPreview:
         self.text = (repair['display_text'] if repair and repair.get('kind') == 'continuation'
                      else runtime.checkpoint_base['_content_preview_v1'].get('visible_text', ''))
 
-    async def update(self, calls, blocks, sink, *, force=False):
+    async def update_narrative(self, text, blocks, sink, totals, *, force=False, from_parameters=False):
+        """Publish held prose only; the existing save call still owns registration."""
+        preview = self.runtime.checkpoint_base['_content_preview_v1']
+        previous = preview.get('narrative_text', '')
+        if from_parameters:
+            preview['visible_text'] = text  # Reuse the existing source-order display projection.
+        if from_parameters and previous.startswith(text):
+            preview['narrative_from_parameters'] = True
+            return  # A partial repeat of the same original must not shrink its display.
+        if (not text or text == previous
+                or not from_parameters and (preview.get('narrative_from_parameters') or not text.startswith(previous))):
+            return
+        now = time.monotonic()
+        if previous and not force and now - self.updated_at < 0.1:
+            return
+        self.updated_at = now
+        preview.setdefault('narrative_offset', len(totals.text))
+        preview['narrative_text'] = text
+        if from_parameters:
+            preview['narrative_from_parameters'] = True
+        block = {'type': 'text', 'text': text, 'content_delivery_id': self.key,
+                 'content_incomplete': True}
+        upsert(blocks, block)
+        offset = preview['narrative_offset']
+        totals.text = totals.text[:offset] + text + totals.text[offset + len(previous):]
+        await sink.on_block(block)
+
+    async def update(self, calls, blocks, sink, *, force=False, narrative_totals=None):
         from services.task_execution.save_parameter_repair import read
         repair = read(self.runtime)
         if repair is not None and repair.get('kind') != 'continuation':
             return  # Metadata repair never authors another visible body.
         now = time.monotonic()
-        if not force and now - self.updated_at < 0.1:
+        first_parameters = (narrative_totals is not None
+            and not self.runtime.checkpoint_base['_content_preview_v1'].get('narrative_from_parameters'))
+        if not force and not first_parameters and now - self.updated_at < 0.1:
             return
         if len(calls) != 1:
             return
@@ -260,6 +289,9 @@ class PromptPreview:
         if repair is not None:
             from services.task_execution.reducer import digest
             repair.update(display_text=text, display_sha256=digest(text))
+        if narrative_totals is not None:
+            await self.update_narrative(text, blocks, sink, narrative_totals, force=True, from_parameters=True)
+            return
         block = {'type': 'text', 'text': text, 'content_delivery_id': self.key, 'content_incomplete': True}
         if self.text_format == 'markdown_complete_v1':
             block['content_append_only'] = True

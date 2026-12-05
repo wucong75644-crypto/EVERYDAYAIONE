@@ -351,7 +351,7 @@ record_local_deployed_candidate() {
 }
 
 sync_task_branch_with_latest_main() {
-    [[ "$release_mode" == preview ]] || return
+    [[ "$release_mode" == preview ]] || return 0
     [[ -n "${branch:-}" ]] || fail "任务候选缺少分支信息，无法同步最新 main"
     [[ -z "$(git status --porcelain --untracked-files=all)" ]] \
         || fail "任务工作树不干净，无法在部署前同步最新 main"
