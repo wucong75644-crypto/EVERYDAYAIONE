@@ -1219,6 +1219,20 @@ async def _run_loop(
         tools = existing_image_delivery.offer(runtime, request, tools)
         from services.tools.model_contracts import project_model_tool
         tools = [project_model_tool(tool) for tool in tools]
+        from services.task_execution import request_resolution
+        prepared.skill_target_pending = bool(
+            getattr(getattr(runtime, 'skill_runtime', None), 'has_active_skills', False)
+            and getattr(getattr(workflow, 'value', None), 'kind', None) == 'ordinary_image'
+            and (request_resolution.context(runtime) or {}).get('catalog_version') == 2
+            and request_resolution.unresolved(runtime, request))
+        if prepared.skill_target_pending:
+            prepared.reply_content_available = False
+            prepared.content_preview_available = False
+            prepared.content_output_available = False
+            from services.task_execution.direct_loop import READ_CONTROLS
+            controls = content_tools.CONTROLS | READ_CONTROLS | {
+                'update_task_plan', 'read_skill_asset', 'activate_skill', 'deactivate_skill'}
+            tools = [tool for tool in tools if tool['function']['name'] in controls]
         prepared.content_visible_tools = {tool['function']['name']: tool['function'] for tool in tools if 'function' in tool}
         prepared.content_visible_tool_names = set(prepared.content_visible_tools)
         current_model_round = model_round
@@ -1268,6 +1282,14 @@ async def _run_loop(
                 prepared.content_preview_available = False
             if proposal:
                 turn_text, turn_thinking, calls, previewed_call_ids = proposal['text'], '', proposal['calls'], set()
+                if proposal.get('control_pending'):
+                    # Keep the original rejection paired; retry the unchanged
+                    # proposal as a new invocation, never a new authored draft.
+                    import copy
+                    calls = copy.deepcopy(calls)
+                    for call in calls:
+                        call['id'] = _stable_actor_tool_call_id(runtime.turn_id, current_model_round, 0,
+                            call['name'], call['arguments'])
                 totals.last_finish_reason = proposal.get('finish_reason')
                 prepared.content_output_references = ''
                 prepared.last_provider_output = None
@@ -1898,6 +1920,12 @@ async def _read_turn_impl(
         strict_request = (structured_skill_reply.supported(model_gateway)
                           and not structured_skill_reply.requires_skill_tools(skills))
     model_messages = skills.model_messages(messages, [] if strict_request else tools) if skills else messages
+    if getattr(prepared, 'skill_target_pending', False):
+        model_messages.append({'role': 'system', 'content':
+            '本轮动作与目标尚未解析，先单独调用 resolve_request_target 核对用户最新请求。'
+            '只要求写方案或提示词时 intent=write；加载 Skill、上传参考图和提示词的未来用途均不表示本轮要求生图。'
+            '目标解析前不编写完整稿件、不调用保存或执行。已有正文提案由后台保留，目标明确后重新校验原提案，不重写或重复展示。'})
+
     visual_input = None
     if runtime is not None and not task_review:
         from services.task_execution.image_visual_input import prepare as prepare_visual_input
@@ -2972,7 +3000,24 @@ async def _execute_tools_impl(
                         message='本次未保存或派发。核对用户选择与expected_target；目标本身有误先纠正选择，否则复制其content_ref及条目编号，不自动换稿。')
                 if call['name'] == content_objects.SAVE:
                     from services.task_execution.content_delivery import finish_response
-                    finish_response(runtime, None, result, request=request)
+                    from services.task_execution.content_delivery import current as current_delivery
+                    proposal = current_delivery(runtime, request)
+                    retain_proposal = (error[0] == 'REQUEST_TARGET_UNRESOLVED' and len(calls) == 1
+                            and getattr(runtime.skill_runtime, 'has_active_skills', False)
+                            and proposal.get('phase') == 'proposed' and len(proposal.get('calls', [])) == 1
+                            and proposal['calls'][0]['id'] == call['id'])
+                    if retain_proposal:
+                        proposed_call = proposal['calls'][0]
+                        # Compare the same native representation as the validated call.
+                        proposed_arguments = (reference_boundary.native_call(proposed_call)
+                            if isinstance(proposed_call, NativeToolCall) else reference_boundary.arguments(
+                                json.loads(proposed_call['arguments']), tool=content_objects.SAVE))
+                        retain_proposal = proposed_arguments == json.loads(call['arguments'])
+                    if retain_proposal:
+                        proposal.update(control_pending=True, error_code=error[0])
+                        result['message'] += ' 原正文提案已保留；先单独解析目标，后台随后重新校验保存，不重写正文。'
+                    else:
+                        finish_response(runtime, None, result, request=request)
                 output = json.dumps(result, ensure_ascii=False)
                 prepared.messages.append({'role': 'tool', 'tool_call_id': call['id'], 'content': output})
                 for block in blocks:

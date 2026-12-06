@@ -99,6 +99,10 @@ def pending_response(runtime, request):
     if value.get('finish_reason') == 'length' and not (value.get('parameter_repair') or value.get('reply_source')):
         runtime.checkpoint_base[KEY] = {**value, 'phase': 'rejected', 'error_code': 'CONTENT_OUTPUT_INCOMPLETE'}
         return None
+    if value.get('control_pending') and value.get('error_code') == 'REQUEST_TARGET_UNRESOLVED':
+        from .request_resolution import unresolved
+        if unresolved(runtime, request):
+            return None  # The same proposal resumes only after its target is resolved.
     calls = value.get('calls') or []
     if value.get('version') == 2:
         from .reducer import digest
