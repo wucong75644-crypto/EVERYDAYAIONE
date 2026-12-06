@@ -539,6 +539,10 @@ ENDSSH
     remote_exec /var/www/everydayai/backend/venv/bin/python \
         /var/www/everydayai/deploy/configure-kie-mcp.py --lock-token "$EVERYDAYAI_RELEASE_LOCK_TOKEN"
     configure_agent_task_execution
+    if [[ "$ENABLE_OSS_INTERNAL" == true ]]; then
+        remote_exec /var/www/everydayai/backend/venv/bin/python \
+            /var/www/everydayai/deploy/enable-oss-internal.py --lock-token "$EVERYDAYAI_RELEASE_LOCK_TOKEN"
+    fi
     remote_exec bash << 'ENDSSH'
         set -e
         cd /var/www/everydayai/backend
@@ -687,6 +691,7 @@ EOF
     SKIP_TEST=false
     ENABLE_KNOWLEDGE=false
     ENABLE_AGENT_TASK_EXECUTION=false
+    ENABLE_OSS_INTERNAL=false
     MIGRATION_FILES=()
 
     while [[ $# -gt 0 ]]; do
@@ -719,6 +724,8 @@ EOF
                 SKIP_BUILD=true
                 shift
                 ;;
+            --enable-oss-internal)
+                ENABLE_OSS_INTERNAL=true; shift ;;
             --enable-knowledge)
                 ENABLE_KNOWLEDGE=true
                 shift
@@ -749,6 +756,7 @@ EOF
         log_error "--enable-agent-task-execution 需要后端发布"
         exit 1
     fi
+    [[ "$ENABLE_OSS_INTERNAL" == false || "$FRONTEND_ONLY" == false ]] || { log_error "内网上传需要后端发布"; exit 1; }
     # 检查配置和依赖
     check_config
     require_controlled_release

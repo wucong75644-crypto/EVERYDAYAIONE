@@ -44,6 +44,7 @@ usage() {
   --deploy-main SHA      从已合并到 origin/main 的确定提交部署
   --frontend-only        仅部署前端
   --backend-only         仅部署后端
+  --enable-oss-internal  启用杭州 OSS 内网上传及精确防火墙返回规则
   --enable-knowledge     安装知识解析依赖并启用自动整理及历史回填（包含后端发布）
   --enable-agent-task-execution 开启新编排入口，保持新增ERP写适配关闭
   --chat-image-skill-target PATH 从本地清单更新指定个人编排 Skill（包含后端发布）
@@ -74,6 +75,7 @@ backend_only=false
 skip_test=false
 enable_knowledge=false
 enable_agent_task_execution=false
+enable_oss_internal=false
 chat_image_skill_target=''
 publish_reference_prompts_skill=false
 declare -a task_files=()
@@ -124,6 +126,8 @@ while [[ $# -gt 0 ]]; do
             backend_only=true
             shift
             ;;
+        --enable-oss-internal)
+            enable_oss_internal=true; shift ;;
         --enable-knowledge)
             enable_knowledge=true; shift ;;
         --enable-agent-task-execution)
@@ -195,6 +199,9 @@ if [[ "$enable_agent_task_execution" == true ]]; then
         || fail "--enable-agent-task-execution 只用于包含后端的正常发布"
 fi
 
+if [[ "$enable_oss_internal" == true ]]; then
+    [[ "$frontend_only" == false && "$accept_and_close" == false && -z "$rollback_sha" && -z "$recover_owner" && -z "$deploy_main_sha" ]] || fail "--enable-oss-internal 只用于包含后端的任务发布"
+fi
 # Configuration stays local; never copy application .env into a release tree.
 if [[ ! -f "$repo_root/deploy/config.env" && -f "$main_repo_root/deploy/config.env" ]]; then
     cp "$main_repo_root/deploy/config.env" "$repo_root/deploy/config.env"
@@ -660,6 +667,7 @@ deploy_status_file="$release_worktree/.deploy-execution-status"
 pushd "$release_worktree" >/dev/null
 chmod +x deploy/deploy.sh
 deploy_args=()
+[[ "$enable_oss_internal" == false ]] || deploy_args+=(--enable-oss-internal)
 if [[ "$enable_knowledge" == true ]]; then
     [[ "$frontend_only" == false ]] || fail "--enable-knowledge 需要后端发布"
     deploy_args+=(--enable-knowledge)
