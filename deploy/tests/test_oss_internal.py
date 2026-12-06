@@ -8,6 +8,17 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
 class OSSInternalTest(unittest.TestCase):
+    def test_activation_patch_matches_environment_writer_contract(self):
+        spec = importlib.util.spec_from_file_location('env_patch', Path(m.__file__).with_name('env-patch.py'))
+        writer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(writer)
+        payload = m.configuration_patch({'NO_PROXY': 'custom.internal'}, {})
+        writer.validate_patch(payload)
+        self.assertIn('custom.internal', payload['NO_PROXY'])
+        self.assertIn(m.HOST, payload['NO_PROXY'])
+        with self.assertRaises(RuntimeError):
+            m.configuration_patch({}, {'no_proxy': 'somewhere'})
+
     def test_only_exact_established_response_is_allowed(self):
         rule = m.rule('100.118.28.45')
         self.assertIn('100.118.28.45/32', rule)

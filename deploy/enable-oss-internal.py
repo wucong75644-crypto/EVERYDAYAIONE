@@ -44,6 +44,19 @@ def refresh():
     print('OSS_INTERNAL_FIREWALL resolved_addresses=' + str(len(ips)))
 
 
+def configuration_patch(values, environ):
+    if values.get('no_proxy') or environ.get('no_proxy'):
+        raise RuntimeError('lowercase proxy override requires explicit reconciliation')
+    patch = {'OSS_INTERNAL_ENDPOINT': ENDPOINT}
+    for name in ('NO_PROXY',):
+        entries = [x.strip() for x in (values.get(name) or environ.get(name) or '').split(',') if x.strip()]
+        for item in ('127.0.0.1', 'localhost', '::1', HOST, 'oss-cn-hangzhou-internal.aliyuncs.com'):
+            if item not in entries:
+                entries.append(item)
+        patch[name] = ','.join(entries)
+    return patch
+
+
 def activate(token):
     from dotenv import dotenv_values
     if not token or (Path(str(ROOT) + '.release-lock') / 'owner').read_text().strip() != token:
@@ -52,6 +65,7 @@ def activate(token):
     values = dotenv_values(env)
     if values.get('OSS_BUCKET_NAME') != 'everydayai-images' or values.get('OSS_ENDPOINT', '').removeprefix('https://').removeprefix('http://').rstrip('/') != 'oss-cn-hangzhou.aliyuncs.com':
         raise RuntimeError('unexpected OSS bucket or region')
+    configuration_patch(values, os.environ)
     refresh()
     # Read-only authenticated check, without inheriting the process proxy.
     import requests
@@ -82,13 +96,7 @@ def activate(token):
     spec = importlib.util.spec_from_file_location('env_patch', Path(__file__).with_name('env-patch.py'))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    patch = {'OSS_INTERNAL_ENDPOINT': ENDPOINT}
-    for name in ('NO_PROXY', 'no_proxy'):
-        entries = [x.strip() for x in (values.get(name) or os.environ.get(name) or '').split(',') if x.strip()]
-        for item in ('127.0.0.1', 'localhost', '::1', HOST, 'oss-cn-hangzhou-internal.aliyuncs.com'):
-            if item not in entries:
-                entries.append(item)
-        patch[name] = ','.join(entries)
+    patch = configuration_patch(values, os.environ)
     module.apply_patch_file(env, patch)
     print('OSS_INTERNAL_CONFIG enabled authenticated_read=passed')
 

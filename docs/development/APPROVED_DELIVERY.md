@@ -75,11 +75,11 @@ bash deploy/release.sh --accept-and-close
 锁内只为 bucket 内网 DNS 返回的 IPv4 /32 放行 eth0 的 TCP 80/443 ESTABLISHED 回包，
 规则置于 Tailscale 防伪造检查之前，不允许新入站连接，也不开放整个 CGNAT 网段。
 先用不继承代理的 OSS 客户端验证 bucket 读取权限，再备份并原子更新
-OSS_INTERNAL_ENDPOINT、NO_PROXY、no_proxy。外网端点/CDN 地址保留。
+OSS_INTERNAL_ENDPOINT、NO_PROXY。外网端点/CDN 地址保留。
 独立 systemd timer 每分钟补齐 DNS 轮换 IP；tailscaled ExecStartPost 同步重建规则。
 重跑只补缺失规则。旧解析 IP 保留以容纳在途连接，均只接受已建立连接的回应。
 
-回退在同一受控维护锁下恢复本次私有 .env 备份中的三个配置键，停用
+回退在同一受控维护锁下恢复本次私有 .env 备份中的两个配置键，停用
 `everydayai-oss-internal.timer`，移除对应 service/timer、
 `tailscaled.service.d/60-everydayai-oss-internal.conf` 和
 `/usr/local/libexec/everydayai-oss-internal.py`；仅删除 comment 为
