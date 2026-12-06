@@ -68,3 +68,20 @@ bash deploy/release.sh --accept-and-close
 用户明确授权新版一起启用时，在本任务正常发布命令追加 `--publish-reference-prompts-skill`。该选项仅用于包含后端的任务发布，不与前端单发、main 发布、回滚、锁恢复或验收关闭混用。应用部署成功后、完整候选建立前，在同一受控锁内校验固定 v5 源文件哈希，经现有 SkillAuthoring 保存、提交、审核和发布不可变版本（平台生成版本号，源文件版本为 v5），仅更新原蓝创组织的已有分配并保留优先级；不新增全局授权、不改其他组织、不删除旧版本。原分配必须仍是已核对旧版本或同一已审核的新正文与协议，否则停止。
 
 发布使用应用数据库角色及原只读 Skill 根对应的运维写入口，保存私有前态。事务内逐个核对原组织活跃成员的目录发现、新版本哈希与旧版本恢复；失败回滚数据库并保留锁和文件证据，不建立成功候选。没有自动模型调用或付费生图。该选项未传入时，不自动发布或切换新版。
+
+### OSS 内网上传
+
+已获准的杭州 bucket 网络修复通过正常任务发布追加 `--enable-oss-internal`。
+锁内只为 bucket 内网 DNS 返回的 IPv4 /32 放行 eth0 的 TCP 80/443 ESTABLISHED 回包，
+规则置于 Tailscale 防伪造检查之前，不允许新入站连接，也不开放整个 CGNAT 网段。
+先用不继承代理的 OSS 客户端验证 bucket 读取权限，再备份并原子更新
+OSS_INTERNAL_ENDPOINT、NO_PROXY、no_proxy。外网端点/CDN 地址保留。
+独立 systemd timer 每分钟补齐 DNS 轮换 IP；tailscaled ExecStartPost 同步重建规则。
+重跑只补缺失规则。旧解析 IP 保留以容纳在途连接，均只接受已建立连接的回应。
+
+回退在同一受控维护锁下恢复本次私有 .env 备份中的三个配置键，停用
+`everydayai-oss-internal.timer`，移除对应 service/timer、
+`tailscaled.service.d/60-everydayai-oss-internal.conf` 和
+`/usr/local/libexec/everydayai-oss-internal.py`；仅删除 comment 为
+`everydayai-oss-internal-replies` 的 INPUT 规则，保留已有 DNS 与 Tailscale 规则。
+恢复配置后通过正常发布入口重启并核验，不运行底层 deploy.sh。
