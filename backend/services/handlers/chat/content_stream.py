@@ -50,10 +50,12 @@ def upsert(blocks, block, text='', offsets=None):
     if index is not None and blocks[index].get('content_artifact_id') and not block.get('content_artifact_id'):
         return text  # A replayed preview cannot downgrade a committed delivery.
     replacement = block.get('content_replaces_text')
-    if replacement and block['text'].startswith(replacement + '\n\n'):
+    if replacement and replacement in block['text']:
         intro = next((i for i in range(len(blocks) - 1, -1, -1)
                       if blocks[i].get('type') == 'text' and blocks[i].get('text') == replacement
-                      and not blocks[i].get('content_artifact_id') and not blocks[i].get('content_delivery_id')), None)
+                      and not blocks[i].get('content_artifact_id')
+                      and (not blocks[i].get('content_delivery_id') and block['text'].startswith(replacement + '\n\n')
+                           or blocks[i].get('content_delivery_id') == key + ':narrative')), None)
         if intro is not None:
             start = offsets.get(key) if offsets is not None else None
             old = blocks[index]['text'] if index is not None else ''
@@ -206,13 +208,51 @@ class PromptPreview:
         self.text = (repair['display_text'] if repair and repair.get('kind') == 'continuation'
                      else runtime.checkpoint_base['_content_preview_v1'].get('visible_text', ''))
 
-    async def update(self, calls, blocks, sink, *, force=False):
+    async def update_narrative(self, text, blocks, sink, totals, *, force=False, from_parameters=False):
+        """Publish held prose only; the existing save call still owns registration."""
+        preview = self.runtime.checkpoint_base['_content_preview_v1']
+        field = 'draft_text' if from_parameters else 'narrative_text'
+        previous = preview.get(field, '')
+        if from_parameters:
+            preview['visible_text'] = text
+            preview['narrative_from_parameters'] = True
+        if not text or text == previous or not from_parameters and not text.startswith(previous):
+            return
+        now = time.monotonic()
+        if previous and not force and now - self.updated_at < 0.1:
+            return
+        self.updated_at = now
+        key = self.key if from_parameters else self.key + ':narrative'
+        # Ordinary content and authored save parameters have different owners.
+        # Suppress a partial repeat until it either completes or becomes distinct.
+        narrative = preview.get('narrative_text', '')
+        if from_parameters and text in narrative and narrative != text:
+            return
+        display_text = text
+        if not from_parameters and preview.get('narrative_from_parameters'):
+            # Content after the tool stream is another visible segment, never a
+            # replacement for the preface or the authored draft.
+            key = self.key + ':after'
+            display_text = preview.get('narrative_tail', '') + text[len(previous):]
+            preview['narrative_tail'] = display_text
+        block = {'type': 'text', 'text': display_text, 'content_delivery_id': key,
+                 'content_incomplete': from_parameters}
+        if from_parameters and narrative and narrative in text:
+            block['content_replaces_text'] = narrative
+        offsets = preview.setdefault('display_offsets', {})
+        totals.text = upsert(blocks, block, totals.text, offsets)
+        preview[field] = text
+        await sink.on_block(block)
+
+    async def update(self, calls, blocks, sink, *, force=False, narrative_totals=None):
         from services.task_execution.save_parameter_repair import read
         repair = read(self.runtime)
         if repair is not None and repair.get('kind') != 'continuation':
             return  # Metadata repair never authors another visible body.
         now = time.monotonic()
-        if not force and now - self.updated_at < 0.1:
+        first_parameters = (narrative_totals is not None
+            and not self.runtime.checkpoint_base['_content_preview_v1'].get('narrative_from_parameters'))
+        if not force and not first_parameters and now - self.updated_at < 0.1:
             return
         if len(calls) != 1:
             return
@@ -260,6 +300,9 @@ class PromptPreview:
         if repair is not None:
             from services.task_execution.reducer import digest
             repair.update(display_text=text, display_sha256=digest(text))
+        if narrative_totals is not None:
+            await self.update_narrative(text, blocks, sink, narrative_totals, force=True, from_parameters=True)
+            return
         block = {'type': 'text', 'text': text, 'content_delivery_id': self.key, 'content_incomplete': True}
         if self.text_format == 'markdown_complete_v1':
             block['content_append_only'] = True

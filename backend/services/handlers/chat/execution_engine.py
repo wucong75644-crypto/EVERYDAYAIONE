@@ -1219,6 +1219,20 @@ async def _run_loop(
         tools = existing_image_delivery.offer(runtime, request, tools)
         from services.tools.model_contracts import project_model_tool
         tools = [project_model_tool(tool) for tool in tools]
+        from services.task_execution import request_resolution
+        prepared.skill_target_pending = bool(
+            getattr(getattr(runtime, 'skill_runtime', None), 'has_active_skills', False)
+            and getattr(getattr(workflow, 'value', None), 'kind', None) == 'ordinary_image'
+            and (request_resolution.context(runtime) or {}).get('catalog_version') == 2
+            and request_resolution.unresolved(runtime, request))
+        if prepared.skill_target_pending:
+            prepared.reply_content_available = False
+            prepared.content_preview_available = False
+            prepared.content_output_available = False
+            from services.task_execution.direct_loop import READ_CONTROLS
+            controls = content_tools.CONTROLS | READ_CONTROLS | {
+                'update_task_plan', 'read_skill_asset', 'activate_skill', 'deactivate_skill'}
+            tools = [tool for tool in tools if tool['function']['name'] in controls]
         prepared.content_visible_tools = {tool['function']['name']: tool['function'] for tool in tools if 'function' in tool}
         prepared.content_visible_tool_names = set(prepared.content_visible_tools)
         current_model_round = model_round
@@ -1268,6 +1282,14 @@ async def _run_loop(
                 prepared.content_preview_available = False
             if proposal:
                 turn_text, turn_thinking, calls, previewed_call_ids = proposal['text'], '', proposal['calls'], set()
+                if proposal.get('control_pending'):
+                    # Keep the original rejection paired; retry the unchanged
+                    # proposal as a new invocation, never a new authored draft.
+                    import copy
+                    calls = copy.deepcopy(calls)
+                    for call in calls:
+                        call['id'] = _stable_actor_tool_call_id(runtime.turn_id, current_model_round, 0,
+                            call['name'], call['arguments'])
                 totals.last_finish_reason = proposal.get('finish_reason')
                 prepared.content_output_references = ''
                 prepared.last_provider_output = None
@@ -1565,7 +1587,9 @@ async def _run_loop(
             thinking=turn_thinking,
             thinking_duration_ms=getattr(prepared, 'last_thinking_duration_ms', None),
             text='' if active_reply and turn_text == reply_text(runtime, request)
-                or saving_content and prepared.defer_ecom_narrative else turn_text,
+                or saving_content and prepared.defer_ecom_narrative
+                or turn_text and runtime and turn_text == runtime.checkpoint_base.get(
+                    '_content_preview_v1', {}).get('narrative_text') else turn_text,
         )
         if not calls:
             if direct_enabled(runtime) and content_objects.retry_pending(prepared.messages):
@@ -1859,6 +1883,13 @@ async def _read_turn_impl(
                        and not existing_image_delivery.complete(runtime, request, blocks))
     from services.task_execution.content_completion import phase as content_phase
     draft_pending = content_phase(runtime, request) if not task_review else None
+    stream_narrative = (not reply_authoring and not defer_narrative and not image_reply
+        and not silent_delivery and not missing_delivery and not video_pending and not display_pending
+        and bool(draft_pending) and draft_pending['stage'] == 'author_required'
+        and content_tools.semantic_intent(request, runtime) == 'write'
+        and not content_objects.catalog(runtime.task_execution_state)
+        and not getattr(getattr(runtime, 'skill_runtime', None), 'has_active_skills', False)
+        and not probing_legacy)
     defer_narrative = defer_narrative or image_reply or silent_delivery or bool(missing_delivery) or video_pending or display_pending or bool(draft_pending)
     from services.handlers.interrupt_anchor import project_interrupt_history
 
@@ -1889,6 +1920,12 @@ async def _read_turn_impl(
         strict_request = (structured_skill_reply.supported(model_gateway)
                           and not structured_skill_reply.requires_skill_tools(skills))
     model_messages = skills.model_messages(messages, [] if strict_request else tools) if skills else messages
+    if getattr(prepared, 'skill_target_pending', False):
+        model_messages.append({'role': 'system', 'content':
+            '本轮动作与目标尚未解析，先单独调用 resolve_request_target 核对用户最新请求。'
+            '只要求写方案或提示词时 intent=write；加载 Skill、上传参考图和提示词的未来用途均不表示本轮要求生图。'
+            '目标解析前不编写完整稿件、不调用保存或执行。已有正文提案由后台保留，目标明确后重新校验原提案，不重写或重复展示。'})
+
     visual_input = None
     if runtime is not None and not task_review:
         from services.task_execution.image_visual_input import prepare as prepare_visual_input
@@ -1946,6 +1983,9 @@ async def _read_turn_impl(
             '实际执行回执才表示已提交。缺少必要信息时用clarification询问，不以说明代替保存或执行。')
         model_messages.append({'role': 'system', 'content': '[Current saved draft action]\n'
             + json.dumps(content_model_view(runtime, draft_pending), ensure_ascii=False) + '\n' + action_instruction})
+    if stream_narrative:
+        model_messages.append({'role': 'system', 'content': content_tools.ORDINARY_DRAFT_INSTRUCTION})
+        tools = content_tools.ordinary_draft_tools(tools)
     prepared.model_visible_tools = {t['function']['name']: t['function'] for t in tools if 'function' in t}
     stream_kwargs = {
         "messages": model_messages,
@@ -1988,6 +2028,7 @@ async def _read_turn_impl(
     prompt_preview = (PromptPreview(runtime) if runtime is not None and not task_review
                       and not reply_authoring and not reply_text(runtime, request)
                       and getattr(prepared, 'content_preview_available', False) else None)
+    narrative_preview = (prompt_preview or PromptPreview(runtime)) if stream_narrative else None
     from services.adapters.dashscope.chat_adapter import DashScopeStreamProtocolError
     from services.model_gateway_retry import ModelGatewayError
     stream_iterator = stream.__aiter__()
@@ -2124,6 +2165,8 @@ async def _read_turn_impl(
                     break
             else:
                 turn_text += chunk.content
+                if narrative_preview is not None:
+                    await narrative_preview.update_narrative(turn_text, blocks, sink, totals)
             if not reply_authoring and not defer_narrative:
                 visible = chunk.content
                 if probing_legacy:
@@ -2138,8 +2181,11 @@ async def _read_turn_impl(
                     await sink.on_text(visible)
         if chunk.tool_calls and strict_reply is None:
             accumulate_tool_call_delta(calls, chunk.tool_calls)
-            if prompt_preview is not None and not turn_text.strip():
-                await prompt_preview.update(calls, blocks, sink)
+            if narrative_preview is not None:
+                await narrative_preview.update_narrative(turn_text, blocks, sink, totals, force=True)
+            if prompt_preview is not None and (not turn_text.strip() or narrative_preview is not None):
+                await prompt_preview.update(calls, blocks, sink,
+                    narrative_totals=totals if narrative_preview is not None else None)
             if runtime is not None and not task_review:
                 for index, call in calls.items():
                     if (index in previewed_indices or not call.get("name")
@@ -2169,8 +2215,11 @@ async def _read_turn_impl(
                         blocks.append(preview_block)
                         await sink.on_block(preview_block)
         _accumulate_usage(totals, chunk)
-    if prompt_preview is not None and not turn_text.strip():
-        await prompt_preview.update(calls, blocks, sink, force=True)
+    if narrative_preview is not None:
+        await narrative_preview.update_narrative(turn_text, blocks, sink, totals, force=True)
+    if prompt_preview is not None and (not turn_text.strip() or narrative_preview is not None):
+        await prompt_preview.update(calls, blocks, sink, force=True,
+            narrative_totals=totals if narrative_preview is not None else None)
     from services.adapters.dashscope.responses import CACHE_MODELS
     prepared.last_reasoning_content = turn_thinking if getattr(model_gateway, "model_id", "") in CACHE_MODELS else ""
     content_output = (not task_review and getattr(prepared, 'legacy_content_replay', False)
@@ -2951,7 +3000,24 @@ async def _execute_tools_impl(
                         message='本次未保存或派发。核对用户选择与expected_target；目标本身有误先纠正选择，否则复制其content_ref及条目编号，不自动换稿。')
                 if call['name'] == content_objects.SAVE:
                     from services.task_execution.content_delivery import finish_response
-                    finish_response(runtime, None, result, request=request)
+                    from services.task_execution.content_delivery import current as current_delivery
+                    proposal = current_delivery(runtime, request)
+                    retain_proposal = (error[0] == 'REQUEST_TARGET_UNRESOLVED' and len(calls) == 1
+                            and getattr(runtime.skill_runtime, 'has_active_skills', False)
+                            and proposal.get('phase') == 'proposed' and len(proposal.get('calls', [])) == 1
+                            and proposal['calls'][0]['id'] == call['id'])
+                    if retain_proposal:
+                        proposed_call = proposal['calls'][0]
+                        # Compare the same native representation as the validated call.
+                        proposed_arguments = (reference_boundary.native_call(proposed_call)
+                            if isinstance(proposed_call, NativeToolCall) else reference_boundary.arguments(
+                                json.loads(proposed_call['arguments']), tool=content_objects.SAVE))
+                        retain_proposal = proposed_arguments == json.loads(call['arguments'])
+                    if retain_proposal:
+                        proposal.update(control_pending=True, error_code=error[0])
+                        result['message'] += ' 原正文提案已保留；先单独解析目标，后台随后重新校验保存，不重写正文。'
+                    else:
+                        finish_response(runtime, None, result, request=request)
                 output = json.dumps(result, ensure_ascii=False)
                 prepared.messages.append({'role': 'tool', 'tool_call_id': call['id'], 'content': output})
                 for block in blocks:
@@ -3248,6 +3314,7 @@ async def _execute_tools_impl(
             preview = runtime.checkpoint_base.get('_content_preview_v1', {})
             current_preview = not preview.get('reply_source') or is_reply_source(runtime, request)
             if (saved_block is not None and current_preview and len(calls) == 1
+                    and not preview.get('narrative_text') and not preview.get('draft_text')
                     and getattr(prepared, 'content_preview_available', False)):
                 saved_block.update(content_delivery_id=delivery_id(runtime), content_incomplete=False)
                 if preview.get('visible_text'):
@@ -3255,6 +3322,27 @@ async def _execute_tools_impl(
                 preview_position = next((i for i,b in enumerate(blocks)
                     if b.get('content_delivery_id') == saved_block['content_delivery_id']), None)
                 blocks[:] = [b for b in blocks if b.get('content_delivery_id') != saved_block['content_delivery_id']]
+            # If ordinary content already contains the complete registered body,
+            # keep that display intact; execution still loads the saved document.
+            narrative_key = preview.get('id')
+            if (saved_block is not None and current_preview and not preview.get('draft_text')
+                    and saved_block.get('text') and saved_block['text'] in preview.get('narrative_text', '')):
+                narrative_key = str(preview.get('id')) + ':narrative'
+                saved_block['text'] = preview['narrative_text']
+                preview['draft_text'] = saved_block['text']
+            narrative_published = bool(saved_block is not None and current_preview and preview.get('draft_text')
+                and any(b.get('content_delivery_id') == narrative_key for b in blocks))
+            if narrative_published:
+                saved_block.update(content_delivery_id=narrative_key, content_incomplete=False)
+                preview_position = next(i for i, b in enumerate(blocks) if b.get('content_delivery_id') == narrative_key)
+                replacement = blocks[preview_position].get('content_replaces_text')
+                if replacement:
+                    saved_block['content_replaces_text'] = replacement
+                # Use the same block projection as streaming and replay. Analysis
+                # remains a separate display block without artifact metadata.
+                from .content_stream import upsert
+                totals.text = upsert(blocks, saved_block, totals.text, preview.get('display_offsets'))
+                blocks.pop(preview_position)
             if saved_block is not None:
                 prefix = save_value.document.display_prefix if save_value.document is not None else None
                 text_index = next((i for i in range(len(blocks) - 1, -1, -1)
@@ -3300,13 +3388,14 @@ async def _execute_tools_impl(
             completion_decision(runtime, request, status=receipt(runtime, request)['state'],
                 reason='content_saved' if result.get('ok') else 'content_save_rejected')
             if saved_block is not None:
-                if not indexed_gaps and not current_proposal(runtime, request).get('reply_source'):
+                if not narrative_published and not indexed_gaps and not current_proposal(runtime, request).get('reply_source'):
                     if preview_position is not None and turn_text and totals.text.endswith(turn_text):
                         totals.text = totals.text[:-len(turn_text)] + saved_block['text'] + turn_text
                     else:
                         totals.text += saved_block['text']
                 from .content_stream import saved_status
-                streamed = (saved_block.get('content_append_only') and
+                streamed = (narrative_published and preview['draft_text'] == saved_block['text'] or
+                    saved_block.get('content_append_only') and
                     runtime.checkpoint_base.get('_content_preview_v1', {}).get('visible_text') == saved_block['text'])
                 await sink.on_block(saved_status(saved_block) if streamed else saved_block)
                 chat_phase('content.published', task_id=request.task_id,

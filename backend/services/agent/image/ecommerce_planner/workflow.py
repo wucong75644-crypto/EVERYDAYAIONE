@@ -945,13 +945,21 @@ class EcommerceWorkflow:
         intent = getattr(self.value, 'intent', None)
         action = ('execute_ready' if getattr(self,'ready_execution',None)
                   else 'plan' if kind == 'main_images' or self.value and self.value.kind == 'main_images'
-                  else 'execute_prompt' if kind == 'ordinary_image'
+                  else {'write': 'plan', 'write_then_submit_images': 'plan',
+                        'execute_saved': 'execute_ready', 'generate': 'execute_prompt',
+                        'repeat': 'execute_prompt', 'edit': 'edit', 'explain': 'explain'}.get(intent, 'other')
+                  if kind == 'ordinary_image'
                   else {'edit':'edit', 'explain':'explain'}.get(intent, 'other'))
         # Validate the complete locked set at the actual action. A temporary
         # default action used while loading cannot conceal a real conflict.
         entering_server_plan = (kind == 'main_images' and action == 'plan'
                                 and skills.action_context.action == 'other' and self.server_skill_key() is not None)
-        if entering_server_plan or (not self.request.replay_context and not getattr(self, '_coordinated', False)):
+        from services.task_execution.request_window import action as window_action
+        selected_action = window_action(self.runtime, self.request)
+        resolved_writing = (kind == 'ordinary_image' and action == 'plan'
+                            and selected_action is not None and selected_action.intent == 'write'
+                            and skills.action_context.action != 'plan')
+        if entering_server_plan or resolved_writing or (not self.request.replay_context and not getattr(self, '_coordinated', False)):
             from services.skills.coordination import CompositionConflict
             try:
                 skills.set_action(ActionContext(action=action, source='workflow',

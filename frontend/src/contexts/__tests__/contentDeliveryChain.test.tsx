@@ -466,3 +466,61 @@ it('waits for matching text and resumes an identified snapshot without appending
   expect(current()).toEqual([{ type: 'text', text: body + suffix,
     content_delivery_id: 'restore-body', content_append_only: true, content_incomplete: false, content_artifact_id: 'saved' }]);
 });
+
+it.each([true, false])('updates one ordinary draft after save and replay without duplicate prose (identical=%s)', async (identical) => {
+  type Store = StreamingSlice & StreamingSliceDeps;
+  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  store.getState().startStreaming('conv', 'assistant');
+  const projection = createMessageStreamProjection({
+    getStore: () => store.getState(), taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn(),
+  } as unknown as HandlerDeps);
+  const draft = { type: 'text', content_delivery_id: 'ordinary-draft', content_incomplete: true };
+  const text = '米白色手账本。保留扣带，中文😀不改写。';
+  const saved = identical ? text : `正式原稿：${text}`;
+  const blocks = [{ ...draft, text: text.slice(0, 8) }, { ...draft, text },
+    identical ? { type: 'content_delivery_status', content_delivery_id: draft.content_delivery_id,
+      content_bytes: new TextEncoder().encode(saved).length, content_artifact_id: 'saved-original',
+      content_incomplete: false, content_delivery_final: true }
+      : { ...draft, text: saved, content_artifact_id: 'saved-original', content_incomplete: false,
+        content_delivery_final: true }];
+  const events = blocks.map((block, index) => ({ event_type: 'content_block_add', payload: { block }, delivery_seq: index + 1 }));
+  for (const event of [...events, ...events]) projection.projectReplayEvent('conv', 'assistant', 'task', 'stream', 1, event);
+  const message = store.getState().optimisticMessages.get('conv')![0];
+  expect(message.content.filter(p => p.type === 'text')).toEqual([expect.objectContaining({
+    text: saved, content_artifact_id: 'saved-original', content_incomplete: false,
+  })]);
+  const view = await act(async () => render(<MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
+    isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />));
+  expect(screen.getAllByText(saved)).toHaveLength(1);
+  const restored = normalizeMessage({ ...message, status: 'completed', content: JSON.stringify(message.content) });
+  await act(async () => view.rerender(<MessageContentBlocks message={restored} imageAssets={[]} fileBlocks={[]}
+    isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />));
+  expect(screen.getAllByText(saved)).toHaveLength(1);
+});
+
+it.each([false, true])('retains streamed analysis and commits only the draft, repeat=%s', repeated => {
+  type Store = StreamingSlice & StreamingSliceDeps;
+  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  store.getState().startStreaming('conv', 'assistant');
+  const projection = createMessageStreamProjection({
+    getStore: () => store.getState(), taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn(),
+  } as unknown as HandlerDeps);
+  const analysis = '先分析参考图。';
+  const draft = repeated ? analysis + '\n\n完整提示词。' : '完整提示词。';
+  const blocks = [
+    { type: 'text', text: analysis, content_delivery_id: 'draft:narrative', content_incomplete: false },
+    { type: 'text', text: draft, content_delivery_id: 'draft', content_incomplete: true,
+      ...(repeated ? { content_replaces_text: analysis } : {}) },
+    { type: 'content_delivery_status', content_delivery_id: 'draft', content_bytes: new TextEncoder().encode(draft).length,
+      content_artifact_id: 'saved-draft', content_incomplete: false, content_delivery_final: true },
+  ];
+  const events = blocks.map((block, index) => ({ event_type: 'content_block_add', payload: { block }, delivery_seq: index + 1 }));
+  for (const event of [...events, ...events]) projection.projectReplayEvent('conv', 'assistant', 'task', 'stream', 1, event);
+  const current = store.getState().optimisticMessages.get('conv')![0];
+  const restored = normalizeMessage({ ...current, status: 'completed', content: JSON.stringify(current.content) });
+  const texts = restored.content.filter(p => p.type === 'text');
+  expect(texts.map(p => p.text)).toEqual(repeated ? [draft] : [analysis, draft]);
+  expect(texts.filter(p => p.content_artifact_id)).toHaveLength(1);
+  expect(texts.at(-1)).toMatchObject({ content_delivery_id: 'draft', content_artifact_id: 'saved-draft' });
+  if (!repeated) expect(texts[0].content_artifact_id).toBeUndefined();
+});

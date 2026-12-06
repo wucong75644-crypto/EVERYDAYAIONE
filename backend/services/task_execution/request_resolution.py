@@ -449,6 +449,13 @@ def freeze(runtime, request, raw, *, focus=None):
     return result
 
 
+def unresolved(runtime, request):
+    from .content_delivery import input_revision
+    value = binding(runtime)
+    return context(runtime) is not None and (value is None or value.get('status') != 'resolved'
+        or value.get('input_revision') != input_revision(runtime, request))
+
+
 def check(runtime, request, call, *, root_task_id=None):
     """Return a correctable rejection before adoption, reuse or dispatch."""
     from .content_delivery import input_revision
@@ -484,7 +491,7 @@ def check(runtime, request, call, *, root_task_id=None):
     if (call['name'] == 'save_task_text' and 'document' in args and not args.get('base')
             and context(runtime).get('catalog_version') != 2):
         return None
-    if value is None or value['status'] != 'resolved' or value['input_revision'] != input_revision(runtime, request):
+    if unresolved(runtime, request):
         return ('REQUEST_TARGET_UNRESOLVED', '本次目标尚未明确或输入已变化。核对最近需求与方案，不派发历史旧稿；有歧义时询问具体目标。')
     target = value['target']
     from services.handlers.chat.content_tools import semantic_intent

@@ -216,6 +216,42 @@ def visual_author_request(request, indexed, runtime=None):
         'write', 'write_then_submit_images', 'generate', 'edit'} else None
 
 
+ORDINARY_DRAFT_INSTRUCTION = (
+    '[Current ordinary draft delivery]\n'
+    '本轮是只创作文字稿件的工具交付分支，不是正文自动登记分支。'
+    '通用的“写作可以直接回复”不表示需要先在普通回复中写出完整稿件。'
+    '独立的分析、构思或说明可以放在普通回复 content，系统会保留；正式稿件只生成一次，'
+    '直接写入 save_task_text 的 text 或 document.items[].blocks[].text。'
+    '这些参数中的正文会在生成时同步展示给用户，不需要先发一份正文再复制到保存参数，'
+    '也不要在工具提交后再复述同一稿件。'
+    '单段完整稿可用 text；多个方案或需要逐方案素材、规格时沿现有 document 结构提交，'
+    '仅填写本轮实际需要的字段。保存成功回执前不能宣称已保存。'
+    '整份文字已交付时 delivery_complete=true；确需分批时前几批为false，最后一批为true。'
+    '本轮只写文字，continue_execution=false，不调用生图工具；保存成功后没有其他要求即可结束。'
+)
+
+
+def ordinary_draft_tools(tools):
+    """Clarify this turn's existing delivery, without changing its schema."""
+    result = []
+    for tool in tools:
+        function = tool.get('function', {})
+        if function.get('name') != 'save_task_text':
+            result.append(tool)
+            continue
+        tool = copy.deepcopy(tool)
+        function = tool['function']
+        function['description'] = ORDINARY_DRAFT_INSTRUCTION + '\n' + function['description']
+        parameters = function['parameters']
+        parameters['examples'] = [
+            {'text': '## 产品静物图提示词\n\n米白色手账本置于窗边，柔和侧光，保留封面真实结构与文字。',
+             'delivery_complete': True, 'continue_execution': False},
+            *parameters.get('examples', []),
+        ]
+        result.append(tool)
+    return result
+
+
 def authored_text_request(request, runtime=None):
     """Ordinary numbered answers are not execution artifacts."""
     return semantic_intent(request, runtime) in {'write', 'write_then_submit_images'}

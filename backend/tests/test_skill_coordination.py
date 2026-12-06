@@ -368,3 +368,21 @@ async def test_absent_planning_owner_keeps_existing_tool_discovery():
     skills, _ = await prepared()
     tools = [{'function': {'name': 'plan_ecommerce_images'}}]
     assert skills.filter_protocol_tools(tools) == tools
+
+@pytest.mark.parametrize('intent,expected', [(None, 'other'), ('write', 'plan'),
+    ('write_then_submit_images', 'plan'), ('generate', 'execute_prompt'),
+    ('execute_saved', 'execute_ready'), ('edit', 'edit'), ('explain', 'explain')])
+async def test_ordinary_route_is_not_itself_an_execution_action(intent, expected):
+    from tests.test_skill_image_routing import flow
+    from services.agent.image.ecommerce_planner.workflow import WorkflowBinding
+    skills, _ = await prepared(item('prompt-method', tools=TOOLS, coordination=workflow('image.prompt', 'image.prompting')),
+                              action='other')
+    await skills.activate(activate('prompt-method'))
+    value = flow()
+    value.runtime = SimpleNamespace(skill_runtime=skills, skill_coordination=True)
+    value.request.replay_context = None
+    value.route = {'kind': 'ordinary_image', 'mode': 'new'}
+    value.value = WorkflowBinding(kind='ordinary_image', root_task_id=value.request.task_id,
+        window_task_id=value.request.task_id, generation_run_id=value.request.task_id, intent=intent)
+    await value.coordinate(skills)
+    assert skills.action_context.action == expected
