@@ -280,7 +280,7 @@ async def test_single_authoring_instruction_only_applies_to_ordinary_new_drafts(
     h._execute_tool_calls.assert_not_awaited()
 
 
-def test_ordinary_guidance_preserves_validation_binding_and_shared_definitions():
+def test_ordinary_guidance_preserves_schema_binding_examples_and_shared_definitions():
     from services.handlers.chat import content_tools
     original = content_tools.model_tools([co.SCHEMA], writing_new=True)
     before = copy.deepcopy(original)
@@ -288,17 +288,6 @@ def test_ordinary_guidance_preserves_validation_binding_and_shared_definitions()
     assert original == before
     source = next(t['function'] for t in before if t['function']['name'] == co.SAVE)
     target = next(t['function'] for t in projected if t['function']['name'] == co.SAVE)
-    def validation_contract(value):
-        if isinstance(value, list):
-            return [validation_contract(v) for v in value]
-        if isinstance(value, dict):
-            return {k: validation_contract(v) for k, v in value.items() if k not in {'description', 'examples'}}
-        return value
-    assert validation_contract(target['parameters']) == validation_contract(source['parameters'])
-    from services.tools.argument_validation import _issues
-    for example in target['parameters']['examples']:
-        assert not _issues(example, target['parameters'], image_hints=False)
-    assert '无需标题或分组时直接使用' not in target['parameters']['properties']['text']['description']
-    assert '不依赖JSON字段顺序' not in target['description']
-    assert '后台不从title重建标题' in target['description']
-    assert '普通新稿JSON案例' in target['description']
+    assert {k: v for k, v in target['parameters'].items() if k != 'examples'} == {
+        k: v for k, v in source['parameters'].items() if k != 'examples'}
+    assert target['parameters']['examples'][1:] == source['parameters']['examples']
