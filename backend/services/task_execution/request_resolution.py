@@ -680,8 +680,18 @@ def current_image_effects(runtime, request):
     state = getattr(runtime, 'task_execution_state', None)
     steps = {b.step_id for b in state.call_bindings if b.tool_name == 'generate_image'
              and b.input_sha256 == digest(sorted(getattr(runtime, 'task_direct_seen', ())))} if state else set()
-    operations = [op for op in state.operations if op.step_id in steps
-                  and str(op.owner_task_id) == value['execution_task_id']] if state else []
+    # A verified image event publishes the result for the new owner while
+    # preserving the submitting owner's receipt and invocation.
+    continuation = getattr(runtime, 'task_image_completion', None)
+    published = set()
+    if state and continuation and continuation.logical_task_id == state.root_task_id:
+        published = {(a.step_id, a.source_call_id, f'task:{a.source_task_id}') for a in state.artifacts
+                     if a.id in continuation.event_artifact_ids and a.kind == 'image'
+                     and a.image_reuse is None and str(a.delivery_task_id) == value['execution_task_id']}
+    operations = [op for op in state.operations if op.step_id in steps and (
+        str(op.owner_task_id) == value['execution_task_id'] or (
+            op.status == 'completed' and str(op.owner_turn_id) == str(runtime.turn_id)
+            and (op.step_id, op.invocation_id, op.receipt_ref) in published))] if state else []
     reused = bool(state and any(a.kind == 'image' and a.image_reuse is not None and a.step_id in steps
                      and str(a.delivery_task_id) == value['execution_task_id'] for a in state.artifacts))
     return operations, reused

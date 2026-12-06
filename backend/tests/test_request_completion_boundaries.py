@@ -3,7 +3,7 @@ import copy
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from services.adapters.types import StreamChunk, ToolCallDelta
@@ -21,18 +21,18 @@ from tests.test_delivery_finish import open_case
 from tests.test_content_objects import run_content_loop
 
 
-def route_case():
+def route_case(image_count=3):
     r, p, h, q = case()
     r.checkpoint_base[rr.CONTEXT] = {'input_message_id': str(uuid4()), 'requests': [], 'catalog_version': 2}
     frame = ImageRequestContext(target=rr.Target(kind='current', basis='current_input'), focus='current_request')
-    bound = rr.freeze_frame(r, q, frame, 'generate', image_count=3)
+    bound = rr.freeze_frame(r, q, frame, 'generate', image_count=image_count)
     p.ecom_workflow = SimpleNamespace(value=WorkflowBinding(kind='ordinary_image', root_task_id=r.task_id,
-        window_task_id=r.task_id, generation_run_id=str(uuid4()), intent='generate', image_count=3,
+        window_task_id=r.task_id, generation_run_id=str(uuid4()), intent='generate', image_count=image_count,
         input_revision=bound['input_revision'], request_context=frame), save=AsyncMock())
     return r, p, h, q, frame
 
 
-def accepted_image(r):
+def accepted_image(r, receipt_ref='native-image:accepted'):
     args = {'mode': 'text_to_image', 'prompt': '实际提示词', 'aspect_ratio': '1:1'}
     state = record_calls(r.task_execution_state, r.task_bootstrap,
         [ToolCall('image-1', 'generate_image', args)], build_capability_catalog(),
@@ -42,10 +42,10 @@ def accepted_image(r):
         capability='platform.generate_image', effect_key='image-1', effect_version=1,
         arguments=args, owner_task_id=r.task_id, invocation_id='image-1')
     state = state.model_copy(update={'operations': tuple(
-        existing.model_copy(update={'tool_name': 'generate_image'}) if existing.id == op.id else existing
+        existing.model_copy(update={'tool_name': 'generate_image', 'owner_turn_id': UUID(r.turn_id)}) if existing.id == op.id else existing
         for existing in state.operations)})
     r.task_execution_state = record_operation(state, op.id, owner_task_id=r.task_id,
-        status='accepted', receipt_ref='native-image:accepted')
+        status='accepted', receipt_ref=receipt_ref)
 
 
 @pytest.mark.asyncio
@@ -58,6 +58,60 @@ async def test_target_only_repair_preserves_count_in_both_action_and_workflow():
     accepted_image(r)
     pending = execution_required(r, q)
     assert pending and pending['remaining_items'] == 2
+
+
+@pytest.mark.asyncio
+async def test_one_published_image_counts_in_its_continuation_without_resubmitting():
+    from dataclasses import replace
+    from services.task_execution.contracts import ContinuationInput
+    from services.task_execution.image_continuation import advance_images
+
+    r, p, h, q, frame = route_case(image_count=1)
+    original_task, child_task = r.task_id, str(uuid4())
+    accepted_image(r, receipt_ref=f'task:{child_task}')
+    source = r.task_execution_state
+    op, = source.operations
+    part = {'type': 'image', 'url': 'https://example.invalid/image.png'}
+    r.task_id = str(uuid4())
+    q = replace(q, task_id=r.task_id)
+    rr.freeze_frame(r, q, frame, 'generate', image_count=1)
+    r.task_execution_state, images, failures = advance_images(source, [{
+        'operation_id': op.id, 'child_task_id': child_task, 'user_id': str(source.actor_user_id),
+        'org_id': None, 'conversation_id': str(source.conversation_id), 'status': 'completed',
+        'origin': {'parent_task_id': original_task, 'tool_call_id': op.invocation_id, 'turn_id': r.turn_id},
+        'part': part, 'part_sha256': digest(part), 'message_id': str(uuid4()),
+        'message_content': [part], 'phase': 'published', 'message_status': 'completed',
+        'generation_task_id': child_task, 'message_revision': 2,
+    }], owner_task_id=r.task_id, base_revision=2)
+    assert len(images) == 1 and not failures
+    assert execution_required(r, q)['remaining_items'] == 1  # No verified event in an ordinary turn.
+    r.task_image_completion = ContinuationInput(
+        logical_task_id=source.root_task_id, event_id=uuid4(), expected_revision=source.revision,
+        conversation_id=source.conversation_id, actor_user_id=source.actor_user_id,
+        execution_identity=source.execution_identity, source_message_ids=source.source_message_ids,
+        base_context_revision=2, event_artifact_ids=(images[0]['artifact_id'],),
+    )
+    orig_turn = r.turn_id
+    r.turn_id = str(uuid4())
+    assert execution_required(r, q)['remaining_items'] == 1  # A different turn cannot claim this receipt.
+    r.turn_id = orig_turn
+    assert execution_required(r, q) is None
+    assert rr.image_status_reply(r, q) == '本次图片任务已完成。'
+
+    p.ecom_workflow = None  # The frozen request supplies the standalone image count.
+    rounds = []
+
+    async def stop(**kwargs):
+        rounds.append(kwargs)
+        yield StreamChunk(finish_reason='stop')
+
+    _, blocks, totals = await run_content_loop(r, p, h, q, stop)
+    assert len(rounds) == 1 and r.task_execution_state.status == 'completed'
+    assert not any(b.get('content_incomplete') for b in blocks)
+    assert '尚未提交' not in totals.text
+    assert len(r.task_execution_state.operations) == 1
+    assert str(r.task_execution_state.operations[0].owner_task_id) == original_task
+    h._execute_tool_calls.assert_not_awaited()
 
 
 @pytest.mark.asyncio
