@@ -224,15 +224,23 @@ ORDINARY_DRAFT_INSTRUCTION = (
     '直接写入 save_task_text 的 text 或 document.items[].blocks[].text。'
     '这些参数中的正文会在生成时同步展示给用户，不需要先发一份正文再复制到保存参数，'
     '也不要在工具提交后再复述同一稿件。'
-    '单段完整稿可用 text；多个方案或需要逐方案素材、规格时沿现有 document 结构提交，'
-    '仅填写本轮实际需要的字段。保存成功回执前不能宣称已保存。'
+    '一份完整成品可用 text，允许包含实际需要的标题、段落和列表，不为保存而拆章节。'
+    '用户要求和内容本身决定格式，JSON字段不是写作模板；没有用户要求或任务必要性时，不额外补创意说明、执行建议或重复标题。'
+    '确有必要的独立说明放普通回复 content；用户要求说明随稿保存时，说明块可用purpose=display，执行正文用input。'
+    '多个方案或需要逐方案素材、规格时沿现有 document 结构提交，'
+    '仅填写本轮实际需要的字段。单个方案不为增加总标题而创建shared_blocks。'
+    '流式显示按正文到达顺序追加；如确有共享内容，先生成shared_blocks，再生成items；标题只出现一次。'
+    'document.shared_blocks和document.items是同级数组；先完整闭合共享数组，再写items；一个独立方案对应一个items对象，每项包含自己的非空blocks。'
+    '每个块都必须有text，实际标题也写在text中；没有type=heading这种块，不用仅含title的对象代替正文。'
+    '同一标题只写一次：输入正文已有标题时，不再另建display标题块；display用于实际说明，不用于复制正文标题。'
+    '保存成功回执前不能宣称已保存。'
     '整份文字已交付时 delivery_complete=true；确需分批时前几批为false，最后一批为true。'
     '本轮只写文字，continue_execution=false，不调用生图工具；保存成功后没有其他要求即可结束。'
 )
 
 
 def ordinary_draft_tools(tools):
-    """Clarify this turn's existing delivery, without changing its schema."""
+    """Clarify ordinary delivery metadata; keep validation and binding intact."""
     result = []
     for tool in tools:
         function = tool.get('function', {})
@@ -241,13 +249,43 @@ def ordinary_draft_tools(tools):
             continue
         tool = copy.deepcopy(tool)
         function = tool['function']
-        function['description'] = ORDINARY_DRAFT_INSTRUCTION + '\n' + function['description']
+        description = function['description'].replace(
+            '单段无分组正文用text；', '一份完整成品可用text，实际标题和段落仍保留；').replace(
+            '方案主标题用首个普通板块的text保存，整组标题用首个shared_blocks保存，没有标题不补。',
+            '方案主标题写入实际正文；只在确有整组共同内容时使用shared_blocks，没有标题不补，不另补重复标题。').replace(
+            '后台不从title重建标题，不依赖JSON字段顺序。',
+            '后台不从title重建标题；本分支流式显示按正文到达顺序，先提交共享内容再提交方案。')
+        function['description'] = ORDINARY_DRAFT_INSTRUCTION + '\n' + description
         parameters = function['parameters']
+        parameters['properties']['text']['description'] = (
+            '一份完整成品的Markdown，允许实际需要的标题、段落、列表；不为保存而拆章节。'
+            '与document/base/message_source互斥；逐方案素材或规格仍使用document。')
+        definitions = parameters.get('$defs', {})
+        if 'ContentBlock' in definitions:
+            definitions['ContentBlock']['properties']['purpose']['description'] = (
+                '仅供阅读的分析说明用display；供后续执行的正文用input。'
+                '独立说明可放普通回复，不为填写此字段新增说明。')
+        if 'ContentDocument' in definitions:
+            definitions['ContentDocument']['properties']['items']['description'] = (
+                '独立方案数组，一个方案一个对象，各自包含非空blocks；与shared_blocks同级，不嵌入共享块。')
+            definitions['ContentDocument']['properties']['shared_blocks']['description'] = (
+                '实际共用内容的板块数组，与items同级；不为单个方案补总标题。'
+                '流式需要先完整生成此数组，再生成items；供执行的共同要求用purpose=input。')
         parameters['examples'] = [
-            {'text': '## 产品静物图提示词\n\n米白色手账本置于窗边，柔和侧光，保留封面真实结构与文字。',
+            {'text': '# 窗边静物提示词\n\n米白色手账本置于窗边，柔和侧光，保留产品真实结构。\n\n## 限制\n\n禁止水印和产品变形。',
              'delivery_complete': True, 'continue_execution': False},
-            *parameters.get('examples', []),
+            {'document': {'items': [{'blocks': [
+                {'text': '依据参考图保留原产品结构。', 'purpose': 'display'},
+                {'text': '# 窗边静物提示词\n\n柔和侧光，产品完整入画，禁止水印及变形。', 'purpose': 'input'}]}]},
+             'delivery_complete': True, 'continue_execution': False},
+            {'document': {'shared_blocks': [{'text': '保留产品真实结构，禁止水印及变形。', 'purpose': 'input'}],
+                'items': [
+                    {'blocks': [{'text': '# 方案一\n\n窗边自然侧光，画面明亮。', 'purpose': 'input'}]},
+                    {'blocks': [{'text': '# 方案二\n\n桌面暖色灯光，背景安静。', 'purpose': 'input'}]}]},
+             'delivery_complete': True, 'continue_execution': False},
         ]
+        function['description'] += (' 普通新稿JSON案例（仅示意结构，不是本轮产品事实、素材或章节要求）：'
+            + json.dumps(parameters['examples'], ensure_ascii=False))
         result.append(tool)
     return result
 
