@@ -236,7 +236,8 @@ async def classify_workflow(text, previous=None, *, org_id=None, selected_skill=
             "mode": {"type": "string", "enum": ["new", "retry", "input", "revise", "regenerate"]},
             "reuse_through_stage": {"type": "integer", "minimum": 0, "maximum": 2},
             "intent": {"type": "string", "enum": list(IMAGE_INTENTS)},
-            "image_count": {"type": ["integer", "null"], "minimum": 1}}}}}
+            "image_count": {"type": ["integer", "null"], "minimum": 1},
+            "image_execution": action_target_contract.IMAGE_EXECUTION_SCHEMA}}}}
     # Route with short local indices; signed file references stay with the host.
     routed_input = routing_input(text)
     route_refs = [part['reference'] for part in routed_input
@@ -269,6 +270,8 @@ async def classify_workflow(text, previous=None, *, org_id=None, selected_skill=
                           for index, image in enumerate(results, 1) if 'source_message_id' in image})
     target_schema = tool['function']['parameters']['$defs']['Target']
     turn_catalog = ((context or {}).get('request_resolution') or {}).get('catalog_version') == 2
+    if turn_catalog:
+        tool['function']['parameters']['required'].append('image_execution')
     if not turn_catalog:  # Complete already-created windows under their original wire contract.
         target_schema['properties'].pop('content_index', None)
         target_schema['properties']['image_reference'] = {'type': 'string', 'minLength': 1,
@@ -314,7 +317,8 @@ async def classify_workflow(text, previous=None, *, org_id=None, selected_skill=
         "已有服务器ready方案且用户要执行其中条目时，kind=main_images、mode=input、reuse=0、intent=execute_saved，"
         "无需用户知道它是服务器方案。修改方案文字仍按规划/修订处理，不能执行旧版。")
     from services.handlers.image_size_requirements import SIZE_INTERPRETATION_GUIDANCE
-    prompt += SIZE_INTERPRETATION_GUIDANCE + SIZE_SCOPE_GUIDANCE + action_target_contract.GUIDANCE
+    prompt += (SIZE_INTERPRETATION_GUIDANCE + SIZE_SCOPE_GUIDANCE + action_target_contract.GUIDANCE
+               + action_target_contract.IMAGE_EXECUTION_GUIDANCE)
     prompt += ("同时在request_context一次解释当前图片要求，后续后台只核验结构和供应商能力，不再解析用户句式。"
         "size只填用户当前真正要求的输出画布/清晰度；商品造型比例、被否定的尺寸、引用与讨论不算输出要求。"
         "填写像素宽高时必须表达精确程度：明确允许接近时approximate_pixels=true，明确要求精确时false；无法判断时为null并先澄清，不把null当作false。未提规格返回空size，不编造像素或默认比例。"
@@ -432,7 +436,7 @@ async def classify_workflow(text, previous=None, *, org_id=None, selected_skill=
                 return {'kind': 'unavailable', 'rejection': {'code': 'IMAGE_WORKFLOW_ARGUMENTS_INVALID',
                     'issues': issues, 'rejected_arguments': args}}
             args = references.arguments(args)
-        if (not isinstance(args, dict) or set(args) - {'kind','mode','reuse_through_stage','intent','image_count','request_context'}
+        if (not isinstance(args, dict) or set(args) - {'kind','mode','reuse_through_stage','intent','image_count','request_context','image_execution','image_execution_request'}
                 or not {'kind','mode','reuse_through_stage','intent','image_count'} <= args.keys()
                 or args.get('kind') not in {'main_images','ordinary_image','needs_input','unrelated'}
                 or args.get('mode') not in {'new','retry','input','revise','regenerate'}
@@ -440,6 +444,19 @@ async def classify_workflow(text, previous=None, *, org_id=None, selected_skill=
                 or type(args.get('reuse_through_stage')) is not int
                 or not 0 <= args['reuse_through_stage'] <= 2):
             return {'kind':'unavailable'}
+        proposed_intent = args['intent']
+        args.pop('image_execution_request', None)  # Older wire responses may contain a quotation.
+        execution = args.pop('image_execution', None)
+        if execution is not None and execution not in action_target_contract.IMAGE_EXECUTION_SCHEMA['enum']:
+            return {'kind': 'unavailable'}
+        args['intent'] = action_target_contract.resolve_intent(
+            proposed_intent, execution, legacy=not turn_catalog)
+        if args['intent'] is None:
+            return {'kind': 'unavailable', 'rejection': {'code': 'IMAGE_EXECUTION_NOT_CONFIRMED',
+                'image_execution': execution,
+                'instruction': '核对本轮是否明确要求生成图片。只要求方案时选write；不明确先询问。'}}
+        if args['intent'] != proposed_intent and 'request_context' in args:
+            args['request_context'] = action_target_contract.without_image_dispatch(args['request_context'])
         if 'request_context' in args:
             pending = [g for g in native_saved_groups
                        if g.get('confirmation_tool') and any(i.get('awaiting_confirmation') for i in g.get('items', ()))]

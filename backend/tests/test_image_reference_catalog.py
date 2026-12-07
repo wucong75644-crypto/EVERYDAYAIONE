@@ -254,7 +254,7 @@ async def test_route_repairs_complete_json_and_action_without_guessing_user_word
         dashscope_api_key='offline', intent_router_model='offline', intent_router_timeout=5))
     source = snapshot(); source['catalog_version'] = 2
     good = {'kind': 'ordinary_image', 'mode': 'new', 'reuse_through_stage': 0,
-        'intent': 'execute_saved', 'image_count': None, 'request_context': {
+        'intent': 'execute_saved', 'image_execution': 'requested', 'image_count': None, 'request_context': {
             'content_change': 'options', 'focus': 'selected_target', 'target': {'kind': 'content', 'basis': 'explicit_reference',
                 'artifact_id': 'recipe', 'revision': 1, 'item_indices': [3], 'source_message_id': source['input_message_id']},
             'size_rules': [{'scope': 'items', 'item_indices': [3], 'size': {'aspect_ratio': '1:1', 'resolution': '1K'}}],
@@ -328,7 +328,8 @@ async def test_short_correction_reaches_existing_identity_guard_and_freezes_real
     p.ecom_workflow = SimpleNamespace(value=WorkflowBinding(kind='ordinary_image', root_task_id=r.task_id,
         window_task_id=r.task_id, generation_run_id=str(uuid4()), intent='other'), save=AsyncMock())
     handle = next(iter(for_runtime(r).references))
-    await execute(r, p, h, q, [call(rr.SELECT, {'intent': 'edit', 'request_context': {'focus': 'current_request',
+    await execute(r, p, h, q, [call(rr.SELECT, {'intent': 'edit', 'image_execution': 'requested',
+        'request_context': {'focus': 'current_request',
         'target': {'kind': 'image', 'basis': 'active_request', 'image_ref': handle}}})])
     assert rr.binding(r)['target']['source_message_id'] == rows[1]['message_id']
     assert 'image_ref' not in rr.binding(r)['target']
@@ -378,7 +379,8 @@ async def test_router_short_reference_is_decoded_before_original_frame_validatio
     monkeypatch.setattr(get_settings(), 'intent_router_enabled', True)
     monkeypatch.setattr(get_settings(), 'dashscope_api_key', 'offline')
     answer = {'kind': 'ordinary_image', 'intent': 'edit', 'mode': 'new', 'reuse_through_stage': 0,
-        'image_count': None, 'request_context': {'target': {'kind': 'image', 'basis': 'current_input', 'image_ref': handle},
+        'image_execution': 'requested', 'image_count': None,
+        'request_context': {'target': {'kind': 'image', 'basis': 'current_input', 'image_ref': handle},
             'focus': 'current_request', 'size': {}, 'materials': [{'reference': {'image_ref': handle}, 'role': '底图', 'usage': 'input'}]}}
     answer['request_context'].update(platform=None, deliveries=[], image_action=None,
         media={'tool': 'generate_image', 'wait_for': [], 'wait_all': False, 'approved': [], 'confirmation_only': False})

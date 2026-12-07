@@ -124,17 +124,44 @@ def selection_schema(runtime=None):
         'description': '核对最近请求或读取来源后，明确选择/纠正本次动作与目标。只单独调用，不执行业务；'
                        'request_context填写所选需求的规格、素材和target，不沿用无关旧方案。intent=explain时用image_action=analyze表示分析，display_existing表示实际向用户展示已有图；改成其他意图时image_action填null。未准备执行稿、未派发且没有接回旧任务时可纠正。'
                        ' 历史图片的名称和模型填写的role不是视觉事实；requires_view_before_selection=true时先单独调用read_conversation_text.view_image核实，再选择该图。重新展示仍引用原图image_ref，不作为新的生成事件。'
-                       + guidance,
+                       + guidance + action_target_contract.IMAGE_EXECUTION_GUIDANCE,
         'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['intent', 'request_context'],
                        'allOf': action_target_contract.schema_rules(), 'examples': examples,
                        '$defs': definitions,
-                       'properties': {'intent': {'type': 'string', 'enum': list(IMAGE_INTENTS)}, 'request_context': frame}}}}
+                       'properties': {'intent': {'type': 'string', 'enum': list(IMAGE_INTENTS)}, 'request_context': frame,
+                           'image_execution': action_target_contract.IMAGE_EXECUTION_SCHEMA}}}}
+
+
+def validate_action_target(runtime, target, focus, intent):
+    if not isinstance(target, dict):
+        return
+    action_target_contract.validate(intent, target.get('kind'))
+    if ((context(runtime) or {}).get('catalog_version') == 2 and target.get('kind') == 'content'
+            and intent in {'execute_saved', 'repeat'} and focus == 'current_request'):
+        raise TaskError('REQUEST_TARGET_FOCUS_CONFLICT')
 
 
 async def select(runtime, request, prepared, args):
     from services.agent.image.ecommerce_planner.workflow import ImageRequestContext
     workflow = getattr(prepared, 'ecom_workflow', None)
     raw_frame = args['request_context']
+    # Preserve specific target errors before checking execution authority.
+    validate_action_target(runtime, raw_frame.get('target'), raw_frame.get('focus'), args['intent'])
+    from .request_window import action as selected_action, input_revision
+    selected = selected_action(runtime, request)
+    revision = input_revision(runtime, request)
+    previous_binding = binding(runtime) or {}
+    previous = selected.intent if selected and previous_binding.get('status') == 'resolved' else None
+    if previous_binding.get('input_revision') == revision and (
+            previous_binding.get('rejection') or {}).get('image_execution') == 'not_requested':
+        previous = 'write'  # Target repair cannot upgrade a negative decision for the same input.
+    execution = args.get('image_execution')
+    if execution is not None and execution not in action_target_contract.IMAGE_EXECUTION_SCHEMA['enum']:
+        raise TaskError('REQUEST_TARGET_IMAGE_EXECUTION_NOT_CONFIRMED')
+    intent = action_target_contract.resolve_intent(args['intent'], execution, previous=previous,
+        legacy=(context(runtime) or {}).get('catalog_version') != 2)
+    if intent is None:
+        raise TaskError('REQUEST_TARGET_IMAGE_EXECUTION_NOT_CONFIRMED')
     if (context(runtime) or {}).get('catalog_version') == 2 and workflow and workflow.value:
         previous = workflow.value.request_context
         merged = previous.model_dump(mode='json', exclude_none=True) if previous else {}
@@ -156,7 +183,9 @@ async def select(runtime, request, prepared, args):
                     or old_source and new_source and old_source != new_source):
                 merged.pop('media', None)
         raw_frame = {**merged, **raw_frame}
-    if args['intent'] != 'explain':
+    if intent != args['intent']:
+        raw_frame = action_target_contract.without_image_dispatch(raw_frame)
+    if intent != 'explain':
         raw_frame = {**raw_frame, 'image_action': None}
     frame = ImageRequestContext.model_validate(raw_frame)
     if frame.target is None or frame.focus is None or workflow is None or workflow.value is None or workflow.value.kind != 'ordinary_image':
@@ -170,16 +199,14 @@ async def select(runtime, request, prepared, args):
     old_value = workflow.value
     # Correcting a target does not change the authenticated input's quantity.
     # Never borrow an old window's count when resolving a new user request.
-    from .content_delivery import input_revision
-    revision = input_revision(runtime, request)
     image_count = None
     if old and old.get('input_revision') == revision:
         image_count = (old.get('action') or {}).get('image_count')
         if image_count is None and old_value.input_revision == revision:
             image_count = old_value.image_count
     try:
-        value = freeze_frame(runtime, request, frame, args['intent'], image_count=image_count)
-        workflow.value = workflow.value.model_copy(update={'intent': args['intent'], 'request_context': frame,
+        value = freeze_frame(runtime, request, frame, intent, image_count=image_count)
+        workflow.value = workflow.value.model_copy(update={'intent': intent, 'request_context': frame,
             'input_revision': value['input_revision'], 'image_count': image_count})
         await workflow.save()
         workflow._coordinated = False
@@ -342,11 +369,8 @@ def model_context(runtime):
 def freeze_frame(runtime, request, frame, intent, *, image_count=None):
     """One admission contract for router choices and later model corrections."""
     raw = frame.target.model_dump(mode='json', exclude_none=True) if frame.target else None
-    if raw:
-        action_target_contract.validate(intent, raw['kind'])
+    validate_action_target(runtime, raw, frame.focus, intent)
     if (context(runtime) or {}).get('catalog_version') == 2 and raw:
-        if raw['kind'] == 'content' and intent in {'execute_saved', 'repeat'} and frame.focus == 'current_request':
-            raise TaskError('REQUEST_TARGET_FOCUS_CONFLICT')
         if raw['kind'] == 'content' and intent in {'execute_saved', 'repeat'}:
             selected = next((g for g in groups(runtime) if g['artifact_id'] == raw['artifact_id'] and g['revision'] == raw['revision']), None)
             if (selected
@@ -456,6 +480,24 @@ def unresolved(runtime, request):
         or value.get('input_revision') != input_revision(runtime, request))
 
 
+def check_image_execution(runtime, request):
+    """Authorize a fresh effect from the active action, never a model tool argument."""
+    from services.handlers.chat.content_tools import semantic_intent
+    intent = semantic_intent(request, runtime)
+    scope = context(runtime) or {}
+    selected = binding(runtime) or {}
+    if scope.get('catalog_version') != 2:
+        if intent in {'write', 'explain'}:
+            return ('IMAGE_GENERATION_NOT_REQUESTED',
+                    '本轮用户只要求文字策划、方案或提示词，未创建图片任务。请交付完整文字，等待用户明确要求出图。')
+        return None
+    if intent in {'write', 'explain'} or (selected.get('action') is not None
+            and (unresolved(runtime, request) or intent not in action_target_contract.IMAGE_EXECUTION_INTENTS)):
+        return ('REQUEST_TARGET_IMAGE_EXECUTION_NOT_CONFIRMED',
+                '本轮未明确授权生成图片。按当前请求交付文字、展示原图或澄清；不提交图片任务。')
+    return None
+
+
 def check(runtime, request, call, *, root_task_id=None):
     """Return a correctable rejection before adoption, reuse or dispatch."""
     from .content_delivery import input_revision
@@ -495,6 +537,10 @@ def check(runtime, request, call, *, root_task_id=None):
         return ('REQUEST_TARGET_UNRESOLVED', '本次目标尚未明确或输入已变化。核对最近需求与方案，不派发历史旧稿；有歧义时询问具体目标。')
     target = value['target']
     from services.handlers.chat.content_tools import semantic_intent
+    intent = semantic_intent(request, runtime)
+    if call['name'] == 'generate_image' and context(runtime).get('catalog_version') == 2:
+        if rejection := check_image_execution(runtime, request):
+            return rejection
     if call['name'] == 'save_task_text' and target['kind'] != 'content' and semantic_intent(request, runtime) == 'write':
         if args.get('base') or args.get('message_source') or args.get('new_content'):
             return ('REQUEST_TARGET_NEW_DRAFT_REQUIRED',
@@ -680,8 +726,18 @@ def current_image_effects(runtime, request):
     state = getattr(runtime, 'task_execution_state', None)
     steps = {b.step_id for b in state.call_bindings if b.tool_name == 'generate_image'
              and b.input_sha256 == digest(sorted(getattr(runtime, 'task_direct_seen', ())))} if state else set()
-    operations = [op for op in state.operations if op.step_id in steps
-                  and str(op.owner_task_id) == value['execution_task_id']] if state else []
+    # A verified image event publishes the result for the new owner while
+    # preserving the submitting owner's receipt and invocation.
+    continuation = getattr(runtime, 'task_image_completion', None)
+    published = set()
+    if state and continuation and continuation.logical_task_id == state.root_task_id:
+        published = {(a.step_id, a.source_call_id, f'task:{a.source_task_id}') for a in state.artifacts
+                     if a.id in continuation.event_artifact_ids and a.kind == 'image'
+                     and a.image_reuse is None and str(a.delivery_task_id) == value['execution_task_id']}
+    operations = [op for op in state.operations if op.step_id in steps and (
+        str(op.owner_task_id) == value['execution_task_id'] or (
+            op.status == 'completed' and str(op.owner_turn_id) == str(runtime.turn_id)
+            and (op.step_id, op.invocation_id, op.receipt_ref) in published))] if state else []
     reused = bool(state and any(a.kind == 'image' and a.image_reuse is not None and a.step_id in steps
                      and str(a.delivery_task_id) == value['execution_task_id'] for a in state.artifacts))
     return operations, reused

@@ -271,3 +271,73 @@ def test_known_new_revision_retires_only_its_own_stale_model_selector(reverse):
     with pytest.raises(ContentReferenceError, match='CONTENT_REFERENCE_VERSION_CHANGED'):
         refs.decode({'content_ref': refs.reverse['old'], 'item_index': 1}, '$.base')
     assert refs.decode({'content_ref': refs.reverse['new'], 'item_index': 1}, '$.base')['artifact_id'] == 'new'
+
+
+@pytest.mark.parametrize(('text', 'decision', 'expected'), [
+    ('写一个提示词', 'not_requested', 'write'),
+    ('先写方案，不要生成一张图', 'not_requested', 'write'),
+    ('帮我重新在写一个方案吧', None, 'write'),
+    ('先写一个方案，再用它生成一张图', 'requested', 'write_then_submit_images'),
+])
+async def test_draft_route_and_target_repair_share_current_user_execution_decision(
+        monkeypatch, text, decision, expected):
+    from unittest.mock import AsyncMock
+    from services.agent.image.ecommerce_planner.workflow import (
+        ImageRequestContext, WorkflowBinding, classify_workflow)
+    from tests.test_model_directed_loop import case
+
+    target = {'kind': 'current', 'basis': 'current_input'}
+    frame = {'focus': 'current_request', 'target': target, 'media': {'tool': 'generate_image'}}
+    choice = {'intent': 'write_then_submit_images', 'request_context': frame}
+    if decision is not None:
+        choice['image_execution'] = decision
+    result = {**choice, 'kind': 'ordinary_image', 'mode': 'new', 'reuse_through_stage': 0, 'image_count': 1}
+    if decision is None:
+        result['image_execution_request'] = text  # A legacy quotation has no authority.
+
+    async def reply(_router, **kwargs):
+        return {'choices': [{'message': {'tool_calls': [{'function': {
+            'name': 'select_image_workflow', 'arguments': json.dumps(result)}}]}}]}
+
+    r, p, _, q = case()
+    monkeypatch.setattr('services.intent_router.IntentRouter.call_tool_model', reply)
+    monkeypatch.setattr('core.config.get_settings', lambda: SimpleNamespace(
+        intent_router_enabled=True, dashscope_api_key='offline', intent_router_model='offline', intent_router_timeout=5))
+    parts = [{'type': 'text', 'text': text}, {'type': 'text', 'text': '帮我做图片', 'origin': 'history'}]
+    routed = await classify_workflow(parts, context={'request_resolution': {'catalog_version': 2}})
+    assert routed['intent'] == expected
+    assert routed['image_count'] == 1
+    assert routed['request_context']['media'].get('tool') == ('generate_image' if expected != 'write' else None)
+    r.checkpoint_base[rr.CONTEXT] = {'input_message_id': str(uuid4()), 'requests': [], 'catalog_version': 2}
+    p.ecom_workflow = SimpleNamespace(save=AsyncMock(),
+        value=WorkflowBinding(kind='ordinary_image', root_task_id=r.task_id, window_task_id=r.task_id,
+            generation_run_id=str(uuid4()), intent='other', request_context=ImageRequestContext.model_validate(frame)))
+    await rr.select(r, q, p, choice)
+    assert window.action(r, q).intent == expected
+    if expected == 'write':
+        with pytest.raises(TaskError, match='IMAGE_EXECUTION_NOT_CONFIRMED'):
+            await rr.select(r, q, p, {**choice, 'intent': 'generate', 'image_execution': 'requested'})
+        assert rr.check(r, q, {'name': 'generate_image', 'arguments': '{}'})[0] == (
+            'REQUEST_TARGET_IMAGE_EXECUTION_NOT_CONFIRMED')
+
+
+async def test_negative_execution_decision_survives_target_repair_on_same_input():
+    from unittest.mock import AsyncMock
+    from services.agent.image.ecommerce_planner.workflow import WorkflowBinding
+    from tests.test_model_directed_loop import case
+
+    r, p, _, q = case()
+    r.checkpoint_base[rr.CONTEXT] = {'input_message_id': str(uuid4()), 'requests': [], 'catalog_version': 2}
+    decision = rr.freeze(r, q, {'kind': 'ambiguous', 'basis': 'ambiguous'})
+    decision['rejection'] = {'code': 'IMAGE_EXECUTION_NOT_CONFIRMED', 'image_execution': 'not_requested'}
+    p.ecom_workflow = SimpleNamespace(save=AsyncMock(), value=WorkflowBinding(
+        kind='ordinary_image', root_task_id=r.task_id, window_task_id=r.task_id, generation_run_id=str(uuid4())))
+    call = {'intent': 'generate', 'image_execution': 'requested', 'request_context': {
+        'target': {'kind': 'current', 'basis': 'current_input'}, 'focus': 'current_request'}}
+    with pytest.raises(TaskError, match='IMAGE_EXECUTION_NOT_CONFIRMED'):
+        await rr.select(r, q, p, call)
+    p.ecom_workflow.save.assert_not_awaited()
+    # A new authenticated message can still explicitly request a picture.
+    r.checkpoint_base[rr.CONTEXT]['input_message_id'] = str(uuid4())
+    await rr.select(r, q, p, call)
+    assert window.action(r, q).intent == 'generate'

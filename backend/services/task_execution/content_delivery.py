@@ -40,21 +40,24 @@ def checked_size(value):
 
 def saved_batches(runtime, request, *, state=None):
     """Verify the current window's index against immutable committed artifacts."""
-    value = current(runtime, request)
+    return _saved_batches(runtime, current(runtime, request), str(getattr(runtime, 'task_id', None)), state=state)
+
+
+def _saved_batches(runtime, value, owner, *, state=None):
     state = state if state is not None else getattr(runtime, 'task_execution_state', None)
     artifacts = {a.id: a for a in co.objects(state)}
     if value.get('contract_version') not in (None, CONTRACT_VERSION):
         return []
     entries = value.get('saved_batches', ())
     if not entries and value.get('phase') == 'committed' and value.get('artifact_id') in artifacts:
-        owned = [a for a in artifacts.values() if str(a.delivery_task_id) == str(runtime.task_id)
+        owned = [a for a in artifacts.values() if str(a.delivery_task_id) == owner
                  and co.is_current(state, a.id)]
         if value.get('delivery_complete') is True or len(owned) == 1:
             entries = [{'artifact_id': value['artifact_id']}]  # Proven legacy completion/single batch.
     latest = {}
     for entry in entries:
         artifact = artifacts.get(entry.get('artifact_id'))
-        if artifact is None or str(artifact.delivery_task_id) != str(getattr(runtime, 'task_id', None)):
+        if artifact is None or str(artifact.delivery_task_id) != owner:
             continue
         record = co.ContentRecord.model_validate_json(artifact.inline_text)
         if hashlib.sha256(artifact.inline_text.encode()).hexdigest() != artifact.sha256:
@@ -73,7 +76,26 @@ def saved_batches(runtime, request, *, state=None):
 
 def receipt(runtime, request, *, state=None):
     value = current(runtime, request)
-    batches = saved_batches(runtime, request, state=state)
+    return _receipt(value, _saved_batches(runtime, value, str(getattr(runtime, 'task_id', None)), state=state))
+
+
+def inherited_receipt(runtime, request):
+    """Read the committed authoring journal without transferring its write ownership."""
+    from .request_resolution import binding
+    selected = binding(runtime) or {}
+    source = selected.get('continuation_source') or {}
+    owner = source.get('owner_task_id')
+    journal = (getattr(runtime, 'checkpoint_base', {}) or {}).get(KEY) or {}
+    if (not owner or getattr(runtime, 'task_image_completion', None) is None
+            or selected.get('input_revision') != input_revision(runtime, request)
+            or selected.get('execution_task_id') != str(runtime.task_id)
+            or journal.get('owner_task_id') != owner
+            or journal.get('input_revision') != source.get('input_revision')):
+        return _receipt({}, [])
+    return _receipt(journal, _saved_batches(runtime, journal, owner))
+
+
+def _receipt(value, batches):
     complete = bool(batches and value.get('delivery_complete') is True)
     unconfirmed = (value.get('phase') == 'proposed'
         or value.get('contract_version') not in (None, CONTRACT_VERSION)

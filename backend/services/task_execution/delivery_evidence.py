@@ -20,9 +20,11 @@ class TextDelivery:
 
 
 def read(runtime, request=None, *, blocks=None):
-    from .content_delivery import receipt
+    from .content_delivery import inherited_receipt, receipt
     from services.handlers.chat.native_plan_delivery import evidence
     generic = receipt(runtime, request)
+    if generic['state'] == 'missing':
+        generic = inherited_receipt(runtime, request)
     native = evidence(runtime, request, blocks=blocks)
     states = {generic['state'], native['state']}
     # No cross-store replacement relation exists. Both complete is not proof

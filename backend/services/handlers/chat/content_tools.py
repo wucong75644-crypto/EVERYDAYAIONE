@@ -146,8 +146,8 @@ def bind_image_selection(runtime, request, state, reference):
 
 def image_execution_request(request, runtime=None):
     """Hold execution narration until a receipt; this never starts a task."""
-    return semantic_intent(request, runtime) in {
-        'write_then_submit_images', 'execute_saved', 'generate', 'edit', 'repeat'}
+    from services.task_execution.action_target_contract import IMAGE_EXECUTION_INTENTS
+    return semantic_intent(request, runtime) in IMAGE_EXECUTION_INTENTS
 
 
 def image_writing_only_request(request, runtime=None):

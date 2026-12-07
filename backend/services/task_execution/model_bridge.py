@@ -62,9 +62,10 @@ async def review_model_completion(*, runtime, prepared, blocks, build_checkpoint
         candidate=end_candidate(current)
         from .delivery_evidence import read
         delivery = read(runtime, getattr(runtime, '_content_delivery_request', None), blocks=blocks)
-        from .completion import execution_required, awaiting_user_input
+        from .completion import awaiting_user_input
+        from .content_completion import phase
         request = getattr(runtime, '_content_delivery_request', None)
-        pending = execution_required(runtime, request, prepared=prepared, blocks=blocks) if request is not None else None
+        pending = phase(runtime, request, prepared=prepared, blocks=blocks) if request is not None else None
         notice = None
         if exhausted:
             candidate = candidate.model_copy(update={'status': 'partial'})

@@ -339,26 +339,31 @@ class ChatGenerationExecutor:
                     from services.tools.catalog import build_capability_catalog
                     runtime.task_operation_store_factory = lambda: TaskOperationStore(self._db, task_id=claim.task_id,
                         execution_token=claim.execution_token, turn_id=claim.turn_id, registry=build_capability_catalog())
+                request = ChatExecutionRequest(
+                    content=content,
+                    user_id=str(task["user_id"]),
+                    conversation_id=claim.conversation_id,
+                    task_id=claim.task_id,
+                    message_id=str(task["assistant_message_id"]),
+                    model_id=_normalize_model_id(task.get("model_id")),
+                    context_anchor=anchor,
+                    params=params,
+                    selected_skill=selected_skill,
+                    permission_mode=str(params.get("permission_mode") or "auto"),
+                    needs_google_search=bool(params.get("_needs_google_search")),
+                    execution_scope=execution_scope,
+                    replay_context=replay_context,
+                    thinking_effort=params.get("thinking_effort"),
+                    thinking_mode=params.get("thinking_mode"),
+                    on_model_retry=on_model_retry,
+                )
+                if runtime.task_image_completion is not None:
+                    from services.task_execution.request_window import resume_image_action
+                    resume_image_action(runtime, request, source_owner_task_id=delivery.get('source_owner_task_id'),
+                                        input_message_id=claim.input_message_id)
                 result = await execute_chat(
                     handler=handler,
-                    request=ChatExecutionRequest(
-                        content=content,
-                        user_id=str(task["user_id"]),
-                        conversation_id=claim.conversation_id,
-                        task_id=claim.task_id,
-                        message_id=str(task["assistant_message_id"]),
-                        model_id=_normalize_model_id(task.get("model_id")),
-                        context_anchor=anchor,
-                        params=params,
-                        selected_skill=selected_skill,
-                        permission_mode=str(params.get("permission_mode") or "auto"),
-                        needs_google_search=bool(params.get("_needs_google_search")),
-                        execution_scope=execution_scope,
-                        replay_context=replay_context,
-                        thinking_effort=params.get("thinking_effort"),
-                        thinking_mode=params.get("thinking_mode"),
-                        on_model_retry=on_model_retry,
-                    ),
+                    request=request,
                     cancellation_event=cancellation_event,
                     sink=sink,
                     runtime=runtime,
