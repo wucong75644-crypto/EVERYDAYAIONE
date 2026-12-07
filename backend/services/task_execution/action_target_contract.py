@@ -25,6 +25,46 @@ GUIDANCE = (
 )
 
 
+IMAGE_EXECUTION_INTENTS = frozenset({'write_then_submit_images', 'execute_saved', 'generate', 'edit', 'repeat'})
+IMAGE_EXECUTION_GUIDANCE = (
+    'image_execution 表示本轮用户是否要求实际提交新的图片任务。结合用户完整原话及其明确指向的'
+    '已保存确认项判断，不能按关键词、片段判断，也不能从附件、Skill、历史生图和提示词用途推导。'
+    '「写一个生图提示词」「重新写一个方案」「先改方案，不要生成」是 not_requested；'
+    '「写好方案，再用它出一张」「按第二条出一张」是 requested。'
+    '否定、转述他人指令、讨论未来可能出图都不是 requested。确实无法判断时用 unclear。'
+)
+IMAGE_EXECUTION_SCHEMA = {'type': 'string', 'enum': ['requested', 'not_requested', 'unclear'],
+                          'description': IMAGE_EXECUTION_GUIDANCE}
+
+
+def resolve_intent(intent, image_execution, *, previous=None, legacy=False):
+    """Keep the action and the model's current-turn execution decision consistent."""
+    if intent not in IMAGE_EXECUTION_INTENTS:
+        return intent
+    if previous in IMAGE_EXECUTION_INTENTS and image_execution is None:
+        return intent if intent == previous else None
+    if previous not in {None, 'other', *IMAGE_EXECUTION_INTENTS}:
+        return previous if intent == 'write_then_submit_images' else None
+    if image_execution == 'requested' or (legacy and image_execution is None):
+        return intent
+    if intent == 'write_then_submit_images' and image_execution in {None, 'not_requested'}:
+        return 'write'
+    return None
+
+
+def without_image_dispatch(frame):
+    """Keep future wait conditions and unrelated deliveries on a draft-only turn."""
+    if not isinstance(frame, dict) or not isinstance(frame.get('media'), dict):
+        return frame
+    media = frame['media']
+    if media.get('tool') not in {None, 'generate_image'}:
+        return frame
+    safe = {key: media[key] for key in ('tool', 'wait_for', 'wait_all') if key in media}
+    if not (safe.get('wait_for') or safe.get('wait_all')):
+        safe = {}
+    return {**frame, 'media': safe}
+
+
 def validate(intent, target_kind):
     if target_kind == 'content' and intent in {'edit', 'generate'}:
         raise TaskError(CODE)

@@ -958,7 +958,7 @@ def registration_source_images(request, runtime, *, semantic_context=None):
 
 def save(runtime, call, registry, *, has_image_attachments=False, source_images=(), checked_message=None,
          display_gaps=(), author_request=None, allow_implicit_execution_materials=False, confirmation_items=(),
-         confirmation_tool=None, request_context=None, waiting_conditions=None):
+         confirmation_tool=None, request_context=None, waiting_conditions=None, execution_override=None):
     from services.tools import ToolCall
     from .model_directed import record_calls, call_binding
     from .direct_loop import active_image_methods
@@ -1011,6 +1011,9 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
         artifact = next((a for a in objects(state) if a.source_call_id == call['id']),None)
         if artifact is None: raise TaskError('CONTENT_SAVE_UNCONFIRMED')
         return state, artifact, ContentRecord.model_validate_json(artifact.inline_text).document, value
+    if execution_override is not None:
+        value = value.model_copy(update={'continue_execution': execution_override,
+            **({} if execution_override else {'new_content': None})})
     journal = runtime.checkpoint_base.get('_content_response_v1') or {}
     legacy_prompt_items = (journal.get('version') == 1 and journal.get('phase') == 'proposed'
         and journal.get('projection_source') == 'prompt_items'

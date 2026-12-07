@@ -4,6 +4,7 @@ This derives mechanical facts only. Native ledgers still own dispatch, waiting,
 authorization and the verification of physical results.
 """
 from .reducer import digest
+from .action_target_contract import IMAGE_EXECUTION_INTENTS
 
 
 def clarification_candidate(state):
@@ -45,53 +46,72 @@ def delivery_blocked(runtime):
         or coverage_blocked(runtime) or inbox and any(not item.delivered for item in inbox.items))
 
 
-def execution_required(runtime, request, *, prepared=None, blocks=()):
+def image_progress(runtime, request):
+    """Count outstanding submissions separately from verified published results."""
     from services.handlers.chat import content_tools
     from .request_resolution import binding, current_image_effects
     from .request_window import action
     from .item_confirmation import directive
-    intent = content_tools.semantic_intent(request, runtime)
     selected = binding(runtime)
-    if intent in {'write_then_submit_images', 'execute_saved', 'generate', 'edit', 'repeat'} and selected:
-        media = directive(request, runtime)
-        target = selected.get('target') or {}
-        indices = set(target.get('item_indices', ()))
-        if media.wait_all:
-            indices &= set(media.approved)
-        elif media.wait_for:
-            indices -= set(media.wait_for) - set(media.approved)
-        frozen = action(runtime, request)
-        expected = len(indices) if target.get('kind') == 'content' else (
-            frozen.image_count if frozen and frozen.image_count else 1)
-        if media.wait_all or media.wait_for:
-            if target.get('kind') == 'content':
-                expected = len(indices)
-            elif media.wait_all:
-                expected = len(media.approved)
-            elif not (frozen and frozen.image_count):
-                from .content_delivery import receipt
-                authored = receipt(runtime, request)['saved_item_count']
-                expected = len(set(range(1, authored + 1)) - set(media.wait_for) | set(media.approved))
-        operations, reused = current_image_effects(runtime, request)
-        steps = {op.step_id for op in operations if op.status != 'failed_before_dispatch'}
-        state = getattr(runtime, 'task_execution_state', None)
-        if state is not None:
-            current_steps = {b.step_id for b in state.call_bindings if b.tool_name == 'generate_image'
-                and b.input_sha256 == digest(sorted(getattr(runtime, 'task_direct_seen', ())))}
-            steps |= {a.step_id for a in state.artifacts if a.kind == 'image' and a.image_reuse is not None
-                and a.step_id in current_steps and str(a.delivery_task_id) == selected['execution_task_id']}
-        covered = len(steps)
-        if state is not None and target.get('kind') == 'content' and indices:
+    if content_tools.semantic_intent(request, runtime) not in IMAGE_EXECUTION_INTENTS or not selected:
+        return None
+    media = directive(request, runtime)
+    target = selected.get('target') or {}
+    indices = set(target.get('item_indices', ()))
+    if media.wait_all:
+        indices &= set(media.approved)
+    elif media.wait_for:
+        indices -= set(media.wait_for) - set(media.approved)
+    frozen = action(runtime, request)
+    if target.get('kind') == 'content':
+        expected = len(indices)
+    elif media.wait_all:
+        expected = len(media.approved)
+    elif media.wait_for and not (frozen and frozen.image_count):
+        from .content_delivery import receipt
+        authored = receipt(runtime, request)['saved_item_count']
+        expected = len(set(range(1, authored + 1)) - set(media.wait_for) | set(media.approved))
+    else:
+        expected = frozen.image_count if frozen and frozen.image_count else 1
+
+    operations, reused = current_image_effects(runtime, request)
+    covered_steps = {op.step_id for op in operations if op.status != 'failed_before_dispatch'}
+    state = getattr(runtime, 'task_execution_state', None)
+    published_steps = set()
+    count_steps = len
+    if state is not None:
+        current_steps = {b.step_id for b in state.call_bindings if b.tool_name == 'generate_image'
+            and b.input_sha256 == digest(sorted(getattr(runtime, 'task_direct_seen', ())))}
+        reused_steps = {a.step_id for a in state.artifacts if a.kind == 'image' and a.image_reuse is not None
+            and a.step_id in current_steps and str(a.delivery_task_id) == selected['execution_task_id']}
+        completed_receipts = {(op.step_id, op.invocation_id, op.receipt_ref)
+                              for op in operations if op.status == 'completed'}
+        published_steps = reused_steps | {a.step_id for a in state.artifacts if a.kind == 'image'
+            and (a.step_id, a.source_call_id, f'task:{a.source_task_id}') in completed_receipts}
+        covered_steps |= reused_steps
+        if target.get('kind') == 'content' and indices:
             from .content_objects import objects, ContentRecord
             artifact = next((a for a in objects(state) if a.id == target.get('artifact_id')), None)
-            slots = {b.media_slot for b in state.call_bindings if b.step_id in steps and b.media_slot}
+            slots = {b.step_id: b.media_slot for b in state.call_bindings if b.step_id in covered_steps and b.media_slot}
             if artifact is not None and slots:
                 record = ContentRecord.model_validate_json(artifact.inline_text)
-                covered = len(slots & {f'{record.object_key}:{index}' for index in indices})
-        if covered < expected and not (reused and expected == 1):
-            return {'stage': 'execute_required', 'next_tool': 'generate_image',
-                'remaining_items': expected - covered,
-                'message': '稿件保存不代替本次实际出图。使用已保存版本和真实块引用完成尚未提交的条目；不重复已受理或结果未知的操作。'}
+                target_slots = {f'{record.object_key}:{index}' for index in indices}
+
+                def count_steps(steps):
+                    return len({slots.get(step) for step in steps} & target_slots)
+
+    covered = expected if reused and expected == 1 else min(expected, count_steps(covered_steps))
+    published = expected if reused and expected == 1 else min(covered, count_steps(published_steps))
+    return {'expected': expected, 'covered': covered, 'published': published}
+
+
+def execution_required(runtime, request, *, prepared=None, blocks=()):
+    from services.handlers.chat import content_tools
+    progress = image_progress(runtime, request)
+    if progress and progress['covered'] < progress['expected']:
+        return {'stage': 'execute_required', 'next_tool': 'generate_image',
+            'remaining_items': progress['expected'] - progress['covered'], 'covered_items': progress['covered'],
+            'message': '稿件保存不代替本次实际出图。使用已保存版本和真实块引用完成尚未提交的条目；不重复已受理或结果未知的操作。'}
     if prepared is not None:
         for tool, label in content_tools.requested_delivery_tools(request, runtime).items():
             if content_tools.delivery_status(runtime, prepared, blocks, tool) is None:

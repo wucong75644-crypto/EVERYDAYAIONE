@@ -684,12 +684,11 @@ async def _run_loop(
 
     async def finish_saved_delivery(turn_index, next_round):
         from services.task_execution.delivery_evidence import read
-        from services.task_execution.completion import execution_required, delivery_blocked
-        from services.task_execution.content_action import evaluate
+        from services.task_execution.completion import delivery_blocked
+        from services.task_execution.content_completion import phase
         delivery = read(runtime, request, blocks=blocks)
         if (delivery.state != 'complete' or delivery.publication != 'committed' or delivery_blocked(runtime)
-                or execution_required(runtime, request, prepared=prepared, blocks=blocks)
-                or evaluate(runtime, request).completion):
+                or phase(runtime, request, prepared=prepared, blocks=blocks)):
             return False
         from services.task_execution.model_bridge import review_model_completion
         if runtime.task_execution_state is not None:
@@ -767,6 +766,27 @@ async def _run_loop(
             return None
         if runtime.task_execution_state is not None and runtime.task_execution_state.status != 'active':
             return None
+        from services.task_execution.request_window import action
+        from services.task_execution.completion import delivery_blocked, image_progress
+        from services.task_execution.content_completion import phase
+        from services.task_execution.delivery_evidence import read
+        # A current action plus verified published results can close without
+        # sending the saved document back through the authoring loop.
+        resolved = action(runtime, request)
+        if (resolved and resolved.intent and _image_delivery_can_finish_silently(runtime)
+                and not delivery_blocked(runtime)
+                and not phase(runtime, request, prepared=prepared, blocks=blocks)):
+            delivery = read(runtime, request, blocks=blocks)
+            text_complete = delivery.state == 'complete' and delivery.publication == 'committed'
+            progress = image_progress(runtime, request)
+            if (progress and progress['published'] == progress['expected'] and (
+                    text_complete or delivery.state == 'missing' and resolved.intent != 'write_then_submit_images')):
+                from services.task_execution.model_bridge import review_model_completion
+                await review_model_completion(runtime=runtime, prepared=prepared, blocks=blocks,
+                    build_checkpoint=_build_replay_context, turn=prepared.budget.turns_used,
+                    next_model_round=model_round, repeated_tool_call_guard=repeated_tool_call_guard,
+                    sink=sink, terminal_result=terminal_task_result)
+                return None
     while not prepared.budget.stop_reason:
         correcting = image_arguments.start_round(model_round)
         prepared.ecom_arguments.before_model()
@@ -1172,7 +1192,7 @@ async def _run_loop(
                 tools = revision_offer(runtime, request, tools)
             from services.task_execution.save_parameter_repair import offer as repair_offer
             tools = repair_offer(runtime, request, tools)
-            from services.task_execution.content_delivery import current as current_delivery
+            from services.task_execution.content_delivery import current as current_delivery, inherited_receipt
             from services.task_execution.content_blocks import authoring_format
             current_response = current_delivery(runtime, request)
             from services.task_execution import reply_content_source
@@ -1183,7 +1203,8 @@ async def _run_loop(
                     and not content_tools.revises_saved_item(request, runtime)
                     and not (selected_context.target and selected_context.target.kind == 'content')
                     and not (current_response.get('phase') == 'committed' and current_response.get('delivery_complete'))
-                    and current_response.get('phase') != 'proposed'):
+                    and current_response.get('phase') != 'proposed'
+                    and inherited_receipt(runtime, request)['state'] != 'complete'):
                 for index, tool in enumerate(tools):
                     parameters = tool['function'].get('parameters', {})
                     if (tool['function']['name'] == content_objects.SAVE
@@ -3143,6 +3164,18 @@ async def _execute_tools_impl(
                         if server_image_plan and not content_output_registration:
                             raise TaskError('ECOM_PLAN_SERVER_AUTHOR_REQUIRED')
                         save_value = content_objects.SaveContent.model_validate_json(call['arguments'])
+                        execution_override = None
+                        from services.task_execution.request_window import action as current_action
+                        action = current_action(runtime, request)
+                        if (not recovery_only and not server_image_plan and save_value.document is not None
+                                and (request_resolution.context(runtime) or {}).get('catalog_version') == 2
+                                and action and action.intent in {'write', 'write_then_submit_images'}
+                                and (action.request_context.get('target') or {}).get('kind') == 'current'):
+                            # Keep the wire parameters for checkpoint recovery and replay.
+                            execution_override = (action.intent == 'write_then_submit_images'
+                                or content_tools.requires_continued_delivery(request, runtime))
+                            save_value = save_value.model_copy(update={'continue_execution': execution_override,
+                                **({} if execution_override else {'new_content': None})})
                         from services.task_execution.saved_image_revision import approves_revision, bind_approval
                         if (media.approved and media.confirmation_only
                                 and not approves_revision(candidate or content_followup_state(runtime), save_value,
@@ -3153,9 +3186,6 @@ async def _execute_tools_impl(
                         conditions = (save_value.confirmation or (requested.confirmation if requested else None)
                             or (MediaDirective() if save_value.base is not None else media))
                         # The content owner expands future conditions after resolving the full document.
-                        save_call = call
-                        # Mixed immediate/waiting delivery is expressed by the same
-                        # structured save (continue_execution), never guessed from prose.
                         from services.task_execution.content_delivery import KEY as delivery_key, input_revision
                         delivery_record = runtime.checkpoint_base.get(delivery_key) or {}
                         visible_draft = (delivery_record.get('visible_draft') if delivery_record.get('input_revision')
@@ -3178,8 +3208,10 @@ async def _execute_tools_impl(
                                 and (content_tools.selects_previous_item(request, runtime)
                                      or content_tools.revises_saved_item(request, runtime))):
                             raise TaskError('CONTENT_EXECUTION_SOURCE_REQUIRED')
+                        new_execution_draft = (action and action.intent == 'write_then_submit_images'
+                            and requested and requested.target and requested.target.kind == 'current')
                         if (save_value.document is not None and save_value.continue_execution
-                                and not save_value.new_content and not server_image_plan):
+                                and not (new_execution_draft or save_value.new_content or server_image_plan)):
                             existing = candidate is None and bool(content_objects.objects(related_state))
                             if (not existing and not current_images
                                     and (getattr(request.context_anchor, 'base_revision', None) or 0) > 0):
@@ -3201,13 +3233,13 @@ async def _execute_tools_impl(
                         registration_images=content_objects.registration_source_images(request,runtime,
                             semantic_context=save_context)
                         staged_candidate, artifact, document, value = content_objects.save(
-                            runtime, save_call, build_capability_catalog(),
+                            runtime, call, build_capability_catalog(),
                             has_image_attachments=bool(registration_images),
                             source_images=registration_images,
                             checked_message=checked_message, display_gaps=indexed_gaps,
                             author_request=content_tools.visual_author_request(request, content_output_registration, runtime),
                             allow_implicit_execution_materials=server_image_plan,
-                            request_context=save_context, waiting_conditions=conditions,
+                            request_context=save_context, waiting_conditions=conditions, execution_override=execution_override,
 
                         )
                         record = content_objects.ContentRecord.model_validate_json(artifact.inline_text)
@@ -3451,11 +3483,12 @@ async def _execute_tools_impl(
         projected_calls = []
         media_slots = {}
         for call in calls:
-            if call['name'] == 'generate_image' and content_tools.image_writing_only_request(request, runtime):
-                direct_errors[call['id']] = ('IMAGE_GENERATION_NOT_REQUESTED',
-                    '本轮用户只要求文字策划、方案或提示词，未创建图片任务。请交付完整文字，等待用户明确要求出图。')
-                projected_calls.append(call)
-                continue
+            if not recovery_only and call['name'] == 'generate_image':
+                from services.task_execution.request_resolution import check_image_execution
+                if rejection := check_image_execution(runtime, request):
+                    direct_errors.setdefault(call['id'], rejection)
+                    projected_calls.append(call)
+                    continue
             if call['id'] in repair_rejections or call['id'] in direct_errors:
                 projected_calls.append(call)
                 continue
@@ -3474,6 +3507,11 @@ async def _execute_tools_impl(
                         if not started:
                             if record.input_sha256 != inline_image_action.input_version(runtime, request):
                                 raise ValueError('CHAT_INLINE_IMAGE_INPUT_CHANGED')
+                            from services.task_execution.request_resolution import check_image_execution
+                            if rejection := check_image_execution(runtime, request):
+                                direct_errors[call['id']] = rejection
+                                projected_calls.append(call)
+                                continue
                             recovery_only = False  # Proven prepared with no native reservation.
                     else:
                         offer = getattr(prepared, 'content_visible_tools', {}).get(call['name'], {})

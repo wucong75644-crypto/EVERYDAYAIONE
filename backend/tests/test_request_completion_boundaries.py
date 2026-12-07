@@ -9,8 +9,8 @@ import pytest
 from services.adapters.types import StreamChunk, ToolCallDelta
 from services.agent.image.ecommerce_planner.workflow import ImageRequestContext, WorkflowBinding
 from services.task_execution import request_resolution as rr, content_delivery as delivery, content_objects as co
-from services.task_execution.completion import execution_required, awaiting_user_input
-from services.task_execution.request_window import action
+from services.task_execution.completion import execution_required, awaiting_user_input, image_progress
+from services.task_execution.request_window import action, resume_image_action
 from services.task_execution.model_directed import record_calls
 from services.task_execution.reducer import digest, reserve_operation, record_operation
 from services.tools import ToolCall
@@ -58,15 +58,27 @@ async def test_target_only_repair_preserves_count_in_both_action_and_workflow():
     accepted_image(r)
     pending = execution_required(r, q)
     assert pending and pending['remaining_items'] == 2
+    assert image_progress(r, q) == {'expected': 3, 'covered': 1, 'published': 0}
+    from services.task_execution.content_completion import incomplete_text
+    assert incomplete_text(pending) == '本次还有 2 张图片未提交，其余任务请查看图片状态。'
 
 
 @pytest.mark.asyncio
-async def test_one_published_image_counts_in_its_continuation_without_resubmitting():
+@pytest.mark.parametrize('intent', ['generate', 'write_then_submit_images'])
+async def test_one_published_image_counts_in_its_continuation_without_resubmitting(intent):
     from dataclasses import replace
     from services.task_execution.contracts import ContinuationInput
     from services.task_execution.image_continuation import advance_images
 
     r, p, h, q, frame = route_case(image_count=1)
+    if intent == 'write_then_submit_images':
+        from services.task_execution.content_delivery import receipt
+        rr.freeze_frame(r, q, frame, intent, image_count=1)
+        p.content_controls_available = True
+        await execute(r, p, h, q, [call(co.SAVE, {'document': {'items': [
+            {'title': '原创方案', 'blocks': [{'title': '提示词', 'text': '深海主题笔记本。'}]}]},
+            'continue_execution': True, 'show_content': True}, 'save-draft')])
+        assert receipt(r, q)['state'] == 'complete'
     original_task, child_task = r.task_id, str(uuid4())
     accepted_image(r, receipt_ref=f'task:{child_task}')
     source = r.task_execution_state
@@ -74,7 +86,7 @@ async def test_one_published_image_counts_in_its_continuation_without_resubmitti
     part = {'type': 'image', 'url': 'https://example.invalid/image.png'}
     r.task_id = str(uuid4())
     q = replace(q, task_id=r.task_id)
-    rr.freeze_frame(r, q, frame, 'generate', image_count=1)
+    original_binding = copy.deepcopy(rr.binding(r))
     r.task_execution_state, images, failures = advance_images(source, [{
         'operation_id': op.id, 'child_task_id': child_task, 'user_id': str(source.actor_user_id),
         'org_id': None, 'conversation_id': str(source.conversation_id), 'status': 'completed',
@@ -84,29 +96,37 @@ async def test_one_published_image_counts_in_its_continuation_without_resubmitti
         'generation_task_id': child_task, 'message_revision': 2,
     }], owner_task_id=r.task_id, base_revision=2)
     assert len(images) == 1 and not failures
-    assert execution_required(r, q)['remaining_items'] == 1  # No verified event in an ordinary turn.
+    assert action(r, q).intent is None  # The new owner cannot use a stale decision.
     r.task_image_completion = ContinuationInput(
         logical_task_id=source.root_task_id, event_id=uuid4(), expected_revision=source.revision,
         conversation_id=source.conversation_id, actor_user_id=source.actor_user_id,
         execution_identity=source.execution_identity, source_message_ids=source.source_message_ids,
         base_context_revision=2, event_artifact_ids=(images[0]['artifact_id'],),
     )
+    resume_image_action(r, q, source_owner_task_id=original_task, input_message_id=str(uuid4()))
+    assert action(r, q).intent is None  # A different input may not inherit the decision.
+    resume_image_action(r, q, source_owner_task_id=original_task,
+                        input_message_id=original_binding['input_message_id'])
+    assert action(r, q).image_count == 1
+    assert rr.binding(r)['action'] == original_binding['action']
+    from services.task_execution.delivery_evidence import read
+    assert read(r, q).state == ('complete' if intent == 'write_then_submit_images' else 'missing')
     orig_turn = r.turn_id
     r.turn_id = str(uuid4())
     assert execution_required(r, q)['remaining_items'] == 1  # A different turn cannot claim this receipt.
     r.turn_id = orig_turn
     assert execution_required(r, q) is None
     assert rr.image_status_reply(r, q) == '本次图片任务已完成。'
+    assert image_progress(r, q) == {'expected': 1, 'covered': 1, 'published': 1}
 
     p.ecom_workflow = None  # The frozen request supplies the standalone image count.
-    rounds = []
 
-    async def stop(**kwargs):
-        rounds.append(kwargs)
-        yield StreamChunk(finish_reason='stop')
+    async def unexpected_model_round(**kwargs):
+        raise AssertionError('A published image must not reopen drafting or execution')
+        yield  # Keep the adapter's async generator contract.
 
-    _, blocks, totals = await run_content_loop(r, p, h, q, stop)
-    assert len(rounds) == 1 and r.task_execution_state.status == 'completed'
+    _, blocks, totals = await run_content_loop(r, p, h, q, unexpected_model_round)
+    assert r.task_execution_state.status == 'completed' and blocks == []
     assert not any(b.get('content_incomplete') for b in blocks)
     assert '尚未提交' not in totals.text
     assert len(r.task_execution_state.operations) == 1
@@ -118,7 +138,7 @@ async def test_one_published_image_counts_in_its_continuation_without_resubmitti
 async def test_target_correction_does_not_inherit_a_previous_inputs_count():
     r, p, h, q, _ = route_case()
     r.checkpoint_base[rr.CONTEXT]['input_message_id'] = str(uuid4())
-    await rr.select(r, q, p, {'intent': 'generate', 'request_context': {
+    await rr.select(r, q, p, {'intent': 'generate', 'image_execution': 'requested', 'request_context': {
         'target': {'kind': 'current', 'basis': 'current_input'}, 'focus': 'current_request'}})
     assert action(r, q).image_count is None
     assert p.ecom_workflow.value.image_count is None

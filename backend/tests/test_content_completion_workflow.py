@@ -217,6 +217,45 @@ async def test_previous_drafts_cannot_satisfy_new_unsaved_text_request():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('intent', ['write', 'write_then_submit_images'])
+async def test_new_draft_after_historical_image_uses_current_action(monkeypatch, intent):
+    from types import SimpleNamespace
+    from services.agent.image.ecommerce_planner.workflow import ImageRequestContext
+    from tests.test_model_directed_loop import case
+
+    r, p, h, q = case()
+    p.content_controls_available = True
+    h.org_id = None
+    h.db = None
+    input_id = str(r.task_bootstrap.input_message_id)
+    r.checkpoint_base[rr.CONTEXT] = {'input_message_id': input_id, 'requests': [], 'image_reference_version': 1, 'catalog_version': 2}
+    text = '重新写一个方案' if intent == 'write' else '重新写一个方案，再生成一张图'
+    q = replace(q, content=[TextPart(text=text)], context_anchor=SimpleNamespace(input_message_id=input_id, base_revision=4))
+    frame = ImageRequestContext(focus='current_request', target=rr.Target(kind='current', basis='current_input'))
+    rr.freeze_frame(r, q, frame, intent, image_count=1)
+    historical = [True]
+    monkeypatch.setattr(content_tools, 'historical_image_source', lambda *_: historical.pop())
+    blocks = await execute(r, p, h, q, [call(co.SAVE, {'document': {
+        'items': [{'title': '全新方案', 'blocks': [{'title': '完整提示词', 'text': '星空主题笔记本。'}]}]},
+        'continue_execution': intent == 'write'}, 'new-draft')])
+    assert json.loads(p.messages[-1]['content'])['ok']
+    assert len(co.catalog(r.task_execution_state)) == 1 and historical
+    # Replaying the original raw arguments must still find this same registered call.
+    from services.tools.catalog import build_capability_catalog
+    raw = json.loads(p.messages[-2]['tool_calls'][0]['function']['arguments'])
+    original_call = {'id': 'new-draft', 'name': co.SAVE, 'arguments': json.dumps(raw)}
+    state, artifact, _doc, _value = co.save(r, original_call, build_capability_catalog())
+    assert state is r.task_execution_state and artifact.source_call_id == 'new-draft'
+    if intent == 'write':
+        assert phase(r, q) is None
+        assert [b['type'] for b in blocks] == ['text'] and blocks[0]['content_delivery_final']
+    else:
+        assert phase(r, q)['remaining_items'] == 1
+    assert not r.task_execution_state.operations
+    h._execute_tool_calls.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_mixed_execute_keeps_unchanged_slot_and_uses_latest_committed_revision(monkeypatch):
     from tests.test_content_revision_contract import read
     r, p, h, q, row = await customer_case(indices=(1, 3), size_rules=[

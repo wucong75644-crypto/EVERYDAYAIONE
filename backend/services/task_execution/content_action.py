@@ -16,7 +16,8 @@ class ActionView:
 
 
 def evaluate(runtime, request, *, include_delivery=True):
-    from .request_resolution import binding, context, current_image_effects
+    from .request_resolution import binding, context
+    from .completion import execution_required
     from .content_delivery import input_revision
     from .content_revision import pending_reads, saved_reference
     from .saved_image_revision import pending_execution
@@ -47,12 +48,10 @@ def evaluate(runtime, request, *, include_delivery=True):
     frame = semantic_context(request, runtime)
     if valid and intent in {'write', 'write_then_submit_images'} and target['kind'] != 'content':
         if delivery['state'] in {'complete', 'open'}:
-            from .completion import execution_required
             return ActionView(completion=execution_required(runtime, request) if intent == 'write_then_submit_images' else None)
         return ActionView(completion={'stage': 'author_required', 'next_tool': co.SAVE,
             'message': '本次要求的新方案尚未完整保存。用document保存整组及confirmation，不填写new_content。'})
     if target['kind'] != 'content':
-        from .completion import execution_required
         pending = execution_required(runtime, request)
         if pending:
             return ActionView(completion=pending)
@@ -86,10 +85,9 @@ def evaluate(runtime, request, *, include_delivery=True):
     if (intent == 'write' or waiting.intersection(target['item_indices']) - approved
             or frame and (frame.media.wait_all or frame.media.wait_for) and not frame.media.approved):
         return ActionView(reads, revisions, items=items)
-    operations, reused = current_image_effects(runtime, request)
-    if operations or reused:
+    pending = execution_required(runtime, request)
+    if pending is None:
         return ActionView(reads, revisions, items=items)
-    return ActionView(reads, revisions, {'stage': 'execute_required', 'next_tool': 'generate_image',
+    return ActionView(reads, revisions, {**pending,
         'content_source': revised or {'artifact_id': target['artifact_id'], 'item_index': target['item_indices'][0]},
-        'target': copy.deepcopy(target),
-        'message': '本次用户要求出图，但尚无本次执行回执；只读取或保存不能结束本次交付。'}, items)
+        'target': copy.deepcopy(target)}, items)

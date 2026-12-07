@@ -30,6 +30,26 @@ def input_revision(runtime, request):
         [(str(item.event_id), item.message_sha256) for item in current if item.event_id != synthetic]])
 
 
+def resume_image_action(runtime, request, *, source_owner_task_id, input_message_id):
+    """A verified image continuation changes the owner, not the user action."""
+    from .request_resolution import KEY, binding, context
+    selected = binding(runtime)
+    snapshot = context(runtime) or {}
+    owner = str(runtime.task_id)
+    changes = getattr(getattr(runtime, 'task_user_changes', None), 'items', ())
+    if (getattr(runtime, 'task_image_completion', None) is None or not selected or not selected.get('action')
+            or selected.get('status') != 'resolved' or not source_owner_task_id or not input_message_id
+            or selected.get('execution_task_id') != str(source_owner_task_id)
+            or selected.get('input_message_id') != str(input_message_id)
+            or snapshot.get('input_message_id') != str(input_message_id)
+            or any(str(item.owner_task_id) == owner for item in changes)):
+        return
+    runtime.checkpoint_base[KEY] = {**selected, 'execution_task_id': owner,
+        'input_revision': input_revision(runtime, request),
+        'continuation_source': {'owner_task_id': str(source_owner_task_id),
+                                'input_revision': selected['input_revision']}}
+
+
 def action(runtime, request=None):
     saved = (getattr(runtime, 'checkpoint_base', {}) or {}).get('_request_resolution_v1') or {}
     raw = saved.get('action')

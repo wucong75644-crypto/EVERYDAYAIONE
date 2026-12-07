@@ -23,8 +23,8 @@ async def execute(*, runtime, request, prepared, handler, calls, blocks, sink, t
                   assistant_already_present=False, repeated_tool_call_guard=None):
     from services.handlers.chat import content_tools
     from .request_resolution import RESPONSE_SCHEMA
-    from .content_action import evaluate
-    from .completion import execution_required, delivery_blocked
+    from .content_completion import phase
+    from .completion import delivery_blocked
     from .model_bridge import commit_projection
     from .reference_boundary import for_runtime
 
@@ -68,8 +68,7 @@ async def execute(*, runtime, request, prepared, handler, calls, blocks, sink, t
                         raise TaskError('CONTENT_DELIVERY_INPUT_REVIEW_REQUIRED')
                     if not delivery.is_open(runtime, request):
                         raise TaskError('CONTENT_DELIVERY_NOT_OPEN')
-                    pending = evaluate(runtime, request, include_delivery=False).completion
-                    pending = pending or execution_required(runtime, request, prepared=prepared, blocks=blocks)
+                    pending = phase(runtime, request, prepared=prepared, blocks=blocks, include_delivery=False)
                     if pending:
                         raise TaskError('CONTENT_DELIVERY_ACTION_REQUIRED')
                     proposal = {'version': 1, 'phase': 'proposed', 'call_id': call['id'],

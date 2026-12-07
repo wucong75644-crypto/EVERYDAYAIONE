@@ -151,7 +151,7 @@ async def test_target_only_correction_preserves_existing_delivery_conditions_and
     p.ecom_workflow = workflow
     schema = rr.selection_schema(r)['function']['parameters']['properties']['request_context']
     assert not {'deliveries', 'media', 'continue_delivery'} & schema['properties'].keys()
-    await rr.select(r, q, p, {'intent': 'edit', 'request_context': {'target': request_target(rows), 'focus': 'selected_target'}})
+    await rr.select(r, q, p, {'intent': 'edit', 'image_execution': 'requested', 'request_context': {'target': request_target(rows), 'focus': 'selected_target'}})
     assert workflow.value.request_context.media.wait_all is True
     assert workflow.value.request_context.deliveries == ['generate_video']
     assert workflow.value.request_context.size.resolution == '1K'
@@ -191,7 +191,7 @@ async def test_correcting_old_recipe_to_new_image_drops_foreign_confirmation(mon
         window_task_id=r.task_id, generation_run_id=str(uuid4()), intent='execute_saved', request_context=frame), save=AsyncMock())
     p.ecom_workflow = workflow
     target = {'kind': 'image', 'basis': 'active_request', 'source_message_id': rows[1]['message_id'], 'content_index': 1}
-    await rr.select(r, q, p, {'intent': 'edit', 'request_context': {'target': target, 'focus': 'current_request'}})
+    await rr.select(r, q, p, {'intent': 'edit', 'image_execution': 'requested', 'request_context': {'target': target, 'focus': 'current_request'}})
     corrected = workflow.value.request_context.media
     assert not corrected.approved and not corrected.wait_for and not corrected.confirmation_only
     assert corrected.artifact_id is None
@@ -238,7 +238,7 @@ async def test_read_only_display_recovers_only_failed_router_and_never_overrides
 async def test_router_and_correction_use_same_image_identity_and_content_owner_contract(monkeypatch):
     r, _, _, _, rows, _ = catalog_case(monkeypatch)
     target = {'kind': 'image', 'basis': 'active_request', 'source_message_id': rows[1]['message_id'], 'content_index': 1}
-    output = {'kind': 'ordinary_image', 'mode': 'new', 'reuse_through_stage': 0, 'intent': 'edit', 'image_count': None,
+    output = {'kind': 'ordinary_image', 'mode': 'new', 'reuse_through_stage': 0, 'intent': 'edit', 'image_execution': 'requested', 'image_count': None,
               'request_context': {'focus': 'selected_target', 'target': target}}
     router = SimpleNamespace(close=AsyncMock(), call_tool_model=AsyncMock(return_value={'choices': [{'message': {'tool_calls': [
         {'function': {'name': 'select_image_workflow', 'arguments': json.dumps(output)}}]}}]}))
@@ -280,7 +280,7 @@ async def test_canvas_material_alias_maps_current_attachment_without_defaulting_
 async def test_ordinary_submission_preserves_target_with_a_proven_redundant_size_reference(monkeypatch):
     r, _, _, _, rows, _ = catalog_case(monkeypatch)
     mid = rows[1]['message_id']
-    raw = {'kind': 'ordinary_image', 'mode': 'revise', 'reuse_through_stage': 0, 'intent': 'write_then_submit_images', 'image_count': 1,
+    raw = {'kind': 'ordinary_image', 'mode': 'revise', 'reuse_through_stage': 0, 'intent': 'write_then_submit_images', 'image_execution': 'requested', 'image_count': 1,
            'request_context': {'focus': 'selected_target', 'size': {'mode': 'inherit_reference', 'reference_index': 0},
                'materials': [{'material_index': 1, 'role': '底图', 'usage': 'input'}],
                'target': {'kind': 'image', 'basis': 'active_request', 'source_message_id': mid, 'content_index': 1}}}
