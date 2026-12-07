@@ -392,6 +392,7 @@ class Settings(BaseSettings):
     ecom_image_planning_output_credits_per_million: float | None = Field(default=None, gt=0)
     chat_image_max_credits: int = Field(default=300, ge=1, le=300)
 
+    chat_image_batch_enabled: bool = True  # Disable new batch offers; persisted batches still recover.
     chat_image_processing_concurrency: int = Field(default=20, ge=1, le=32)
     chat_image_processing_timeout_seconds: int = Field(default=300, ge=60, le=900)
     chat_image_submission_lease_seconds: int = Field(default=60, ge=10, le=300)

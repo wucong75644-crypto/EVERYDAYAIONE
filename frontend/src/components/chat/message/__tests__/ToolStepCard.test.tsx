@@ -17,6 +17,13 @@ describe('ToolStepCard', () => {
     elapsedMs: 1500,
   };
 
+  it('批量受理显示业务名称，沿用原工具卡片状态', () => {
+    render(<ToolStepCard {...baseProps} toolName="generate_images" status="running" />);
+    expect(screen.getByText('提交所选图片')).toBeDefined();
+    expect(screen.getByText('执行中')).toBeDefined();
+    expect(screen.queryByText('generate_images')).toBeNull();
+  });
+
   describe('状态渲染', () => {
     it('running 状态显示"执行中"', () => {
       render(<ToolStepCard {...baseProps} status="running" />);
