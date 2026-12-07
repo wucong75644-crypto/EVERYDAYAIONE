@@ -7,10 +7,10 @@
  * 3. 凭证被明确拒绝 → logoutOnce()；临时网络/服务故障保留登录态
  * 4. 并发 401 → 第一个触发刷新，其余排队等新 token 后重发
  *
- * 429 处理流程（任务限流统一弹 toast）：
- * 1. 后端 task_limit_service 是任务计数单一事实来源,超限返回 429
- * 2. 收到 429 → 解析 ApiErrorResponse.message → toast.error
- * 3. 不重试(限流不是临时错误)
+ * 429 处理流程（状态查询由同步协调器恢复，其他限流弹 toast）：
+ * 1. 任务状态查询由 TaskStatusQuery 共享冷却并尊重 Retry-After
+ * 2. 生成队列等其他 429 解析业务错误并弹 toast
+ * 3. 此拦截器不重发生成操作，避免重复副作用
  */
 
 import axios, { AxiosError, type AxiosInstance, type AxiosRequestConfig, type InternalAxiosRequestConfig } from 'axios';
@@ -126,8 +126,8 @@ api.interceptors.response.use(
       }
     }
 
-    // 429 任务限流:后端 task_limit_service 返回 TASK_QUEUE_FULL,统一弹 toast
-    if (error.response?.status === 429) {
+    // Background status reads share a retry budget; generation queue errors remain visible.
+    if (error.response?.status === 429 && originalRequest?.url?.split('?')[0] !== '/tasks/pending') {
       const message = error.response?.data?.error?.message || '请求过于频繁，请稍后再试';
       toast.error(message);
     }
