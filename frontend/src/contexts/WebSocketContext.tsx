@@ -18,8 +18,8 @@ import { useTaskRestorationStore } from '../stores/useTaskRestorationStore';
 import {
   restoreTaskPlaceholders,
   subscribeRestoredTasks,
-  fetchPendingTasks,
   reconcileChatTaskStates,
+  taskRecoveryContext,
   type RestorationResult,
 } from '../utils/taskRestoration';
 import { getMessages } from '../services/message';
@@ -28,6 +28,7 @@ import { applyFormSubmitResult } from '../utils/messageUtils';
 import { notifyChangeSetUpdated } from '../services/changeSetEvents';
 import { createWSMessageHandlers } from './wsMessageHandlers';
 import type { DeliveryCursor } from './wsMessageHandlerShared';
+import { useTaskStatusSync } from '../hooks/useTaskStatusSync';
 import { useConversationResultSync } from '../hooks/useConversationResultSync';
 import ToolConfirmModal from '../components/chat/modals/ToolConfirmModal';
 
@@ -61,7 +62,10 @@ interface WebSocketProviderProps {
 export function WebSocketProvider({ children }: WebSocketProviderProps) {
   const ws = useWebSocket();
   const currentOrgId = useAuthStore((state) => state.currentOrgId);
-  useConversationResultSync(ws.isConnected, currentOrgId);
+  const userId = useAuthStore((state) => state.user?.id);
+  const hydrationReady = useTaskRestorationStore((state) => state.hydrateComplete);
+  useConversationResultSync(ws.isConnected, `${userId || ''}:${currentOrgId || ''}`);
+  useTaskStatusSync(ws.isConnected, `${userId || ''}:${currentOrgId || ''}`, recoverMissedCompletions, hydrationReady);
   // 注意：不订阅整个 store（会导致每次 state 变化重建 handler）
   // handler 内部通过 useMessageStore.getState() 获取最新状态和方法
 
@@ -164,10 +168,12 @@ export function WebSocketProvider({ children }: WebSocketProviderProps) {
       clearTimeout(flushTimerRef.current);
       flushTimerRef.current = null;
     }
-  }, [currentOrgId]);
+  }, [currentOrgId, userId]);
   // Phase 1：hydrate 完成后立即执行（不等 WS）
   // 使用 zustand subscribe 监听 hydrateComplete，避免空依赖 useEffect 的竞态
   useEffect(() => {
+    let disposed = false;
+    const scope = taskRecoveryContext();
     const runPhase1 = () => {
       if (!useTaskRestorationStore.getState().hydrateComplete) return;
       // 防重复：restorationResultRef 从 null → 非 null 表示已启动
@@ -176,6 +182,8 @@ export function WebSocketProvider({ children }: WebSocketProviderProps) {
 
       logger.info('ws:restore', 'Phase 1: Starting placeholder restoration (HTTP only)');
       restoreTaskPlaceholders().then((result) => {
+        if (disposed || scope !== taskRecoveryContext()) return;
+        if (!result) restorationResultRef.current = null;
         if (result) {
           restorationResultRef.current = result;
           logger.info('ws:restore', 'Phase 1 complete', {
@@ -198,12 +206,11 @@ export function WebSocketProvider({ children }: WebSocketProviderProps) {
     runPhase1();
 
     // 订阅变化（hydrate 可能在挂载后异步完成）
-    const unsub = useTaskRestorationStore.subscribe((state) => {
-      if (state.hydrateComplete) runPhase1();
+    const unsub = useTaskRestorationStore.subscribe((state, previous) => {
+      if (state.hydrateComplete && !previous.hydrateComplete) runPhase1();
     });
-    return unsub;
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    return () => { disposed = true; unsub(); };
+  }, [currentOrgId, userId]);
 
   // Phase 2：WS 就绪后，对 Phase 1 的任务执行 subscribe
   // 幂等：subscribedTasksRef 防止重复订阅
@@ -218,9 +225,20 @@ export function WebSocketProvider({ children }: WebSocketProviderProps) {
 
   // WS 重连恢复：聊天和媒体都以数据库状态为准，补偿可能遗漏的终态事件。
   async function recoverMissedCompletions() {
-    await reconcileChatTaskStates();
+    const scope = taskRecoveryContext();
+    const tasks = await reconcileChatTaskStates();
+    if (!tasks || scope !== taskRecoveryContext()) return;
+    if (restorationResultRef.current === null) {
+      const restored = await restoreTaskPlaceholders(tasks);
+      if (scope !== taskRecoveryContext()) return;
+      if (restored) {
+        restorationResultRef.current = restored;
+        if (wsRef.current.isConnected) subscribeRestoredTasks(restored, subscribeTaskWithMappingRef.current);
+      }
+    }
 
     const store = useMessageStore.getState();
+    const bindings = store.streamingMessages;
 
     // 1. 从 store 中找出有 pending 媒体消息的对话
     const pendingMediaConversations: string[] = [];
@@ -244,8 +262,6 @@ export function WebSocketProvider({ children }: WebSocketProviderProps) {
     });
 
     // 媒体任务仍复用原有占位符检查；聊天任务由 reconcileChatTaskStates 统一处理。
-    const tasks = await fetchPendingTasks();
-    if (!tasks) return;
 
     // 3. 仍在运行的任务对应的对话
     const stillRunningConversations = new Set(
@@ -268,7 +284,11 @@ export function WebSocketProvider({ children }: WebSocketProviderProps) {
     // 5. 重新从 API 加载这些对话的消息，替换 store 中的旧数据
     for (const cid of completedConversations) {
       try {
+        const messagesBeforeRead = useMessageStore.getState().messages[cid];
         const response = await getMessages(cid, 30, 0);
+        if (scope !== taskRecoveryContext()) return;
+        if (useMessageStore.getState().streamingMessages !== bindings
+            || useMessageStore.getState().messages[cid] !== messagesBeforeRead) continue;
         if (response?.messages) {
           const messagesAsc = [...response.messages].map(normalizeMessage).reverse();
           store.setMessagesForConversation(cid, messagesAsc, response.messages.length >= 30);
@@ -280,44 +300,6 @@ export function WebSocketProvider({ children }: WebSocketProviderProps) {
       }
     }
   }
-
-  // Phase 3：WS 重连后，检查断连期间已完成的聊天/媒体任务
-  // 区分首次连接 vs 重连：首次由 Phase 1/2 处理，重连才走此逻辑
-  const wasEverConnectedRef = useRef(false);
-
-  useEffect(() => {
-    if (!ws.isConnected) return;
-
-    // 首次连接由 Phase 1/2 处理，跳过
-    if (!wasEverConnectedRef.current) {
-      wasEverConnectedRef.current = true;
-      return;
-    }
-
-    // 重连：检查是否有遗漏的终态事件
-    recoverMissedCompletions();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ws.isConnected]);
-
-  // Phase 4：首次刷新或继续输出后，即使没有发生 WS 重连，也可能错过
-  // message_done（例如任务在订阅窗口内完成）。用低频任务状态对账兜底，
-  // 不按 token 查库，只在前端仍有 streaming 任务时轮询。
-  useEffect(() => {
-    if (!ws.isConnected) return;
-
-    const reconcile = () => {
-      const store = useMessageStore.getState();
-      if (store.streamingMessages.size === 0) return;
-      reconcileChatTaskStates();
-    };
-
-    const initialCheck = window.setTimeout(reconcile, 1500);
-    const interval = window.setInterval(reconcile, 3000);
-    return () => {
-      window.clearTimeout(initialCheck);
-      window.clearInterval(interval);
-    };
-  }, [ws.isConnected]);
 
   // 注册操作上下文
   const registerOperation = useCallback((taskId: string, context: OperationContext) => {

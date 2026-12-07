@@ -139,7 +139,6 @@ def _current_image_attempts(db, tasks):
 
 
 @router.get("/pending", summary="获取用户活跃任务")
-@limiter.limit("30/minute")
 async def get_pending_tasks(
     request: Request,
     ctx: OrgCtx,
@@ -152,8 +151,10 @@ async def get_pending_tasks(
     - 进行中的任务 (status in ['pending', 'running', 'paused'])
     - 最近 5 分钟内终结的任务 (status in ['completed', 'failed', 'cancelled'])
 
-    速率限制：每分钟最多 30 次请求
+    速率限制：每个已认证用户/企业每分钟最多 60 次，跨进程共享计数
     """
+    from services.task_status_rate_limit import enforce_task_status_limit
+    await enforce_task_status_limit(ctx.user_id, ctx.org_id)
     try:
         cutoff_time = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
 

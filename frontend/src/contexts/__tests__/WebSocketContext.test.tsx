@@ -20,6 +20,9 @@ import {
   type OperationContext,
 } from '../WebSocketContext';
 import { useWebSocket } from '../../hooks/useWebSocket';
+import { useTaskStatusSync } from '../../hooks/useTaskStatusSync';
+import { reconcileChatTaskStates, fetchPendingTasks, restoreTaskPlaceholders, subscribeRestoredTasks } from '../../utils/taskRestoration';
+import { getMessages } from '../../services/message';
 import { useMessageStore } from '../../stores/useMessageStore';
 import { useAuthStore } from '../../stores/useAuthStore';
 import { useTaskRestorationStore } from '../../stores/useTaskRestorationStore';
@@ -30,6 +33,8 @@ import { notifyChangeSetUpdated } from '../../services/changeSetEvents';
 // ============================================================
 
 vi.mock('../../hooks/useWebSocket');
+vi.mock('../../services/message', () => ({ getMessages: vi.fn() }));
+vi.mock('../../hooks/useTaskStatusSync', () => ({ useTaskStatusSync: vi.fn() }));
 vi.mock('../../hooks/useConversationResultSync', () => ({ useConversationResultSync: vi.fn() }));
 vi.mock('../../stores/useAuthStore');
 vi.mock('../../stores/useTaskRestorationStore');
@@ -167,6 +172,7 @@ describe('WebSocketContext - Provider & Hook', () => {
     (useMessageStore as unknown as { getState: Mock }).getState = vi.fn(() => mockMessageStore);
     (useAuthStore as unknown as { getState: Mock }).getState = vi.fn(() => mockAuthStore);
     (useTaskRestorationStore as unknown as { getState: Mock }).getState = vi.fn(() => mockTaskRestorationStore);
+    (useTaskRestorationStore as unknown as { subscribe: Mock }).subscribe = vi.fn(() => vi.fn());
   });
 
   afterEach(() => {
@@ -242,6 +248,40 @@ describe('WebSocketContext - Provider & Hook', () => {
         changeSetId: 'cs-42', source: 'changeset_updated',
       });
     });
+  });
+
+
+  it('reuses one task snapshot for media recovery without a second pending query', async () => {
+    Object.assign(mockMessageStore, {
+      messages: { conv: [{ role: 'assistant', status: 'pending', generation_params: { type: 'image' } }] },
+      streamingMessages: new Map(), setMessagesForConversation: vi.fn(),
+    });
+    vi.mocked(reconcileChatTaskStates).mockResolvedValue([]);
+    vi.mocked(restoreTaskPlaceholders).mockResolvedValue({ chatTasks: [], mediaTasks: [] });
+    vi.mocked(getMessages).mockResolvedValue({ messages: [] } as never);
+    renderHook(() => useWebSocketContext(), { wrapper: createWrapper(mockWs, mockMessageStore) });
+    const sync = vi.mocked(useTaskStatusSync).mock.calls.at(-1)![2];
+    await act(async () => { await sync(); });
+    expect(reconcileChatTaskStates).toHaveBeenCalledTimes(1);
+    expect(fetchPendingTasks).not.toHaveBeenCalled();
+    expect(getMessages).toHaveBeenCalledWith('conv', 30, 0);
+    expect(mockMessageStore.setMessagesForConversation).toHaveBeenCalledTimes(1);
+  });
+
+
+  it('retries failed initial restoration and subscribes the recovered task', async () => {
+    Object.assign(mockMessageStore, { messages: {}, streamingMessages: new Map() });
+    mockTaskRestorationStore.hydrateComplete = true;
+    const restored = { chatTasks: [{ id: 'running-task' }], mediaTasks: [] };
+    vi.mocked(restoreTaskPlaceholders).mockResolvedValueOnce(null).mockResolvedValueOnce(restored as never);
+    vi.mocked(reconcileChatTaskStates).mockResolvedValue([]);
+    renderHook(() => useWebSocketContext(), { wrapper: createWrapper(mockWs, mockMessageStore) });
+    await act(async () => {});
+    expect(mockTaskRestorationStore.setPlaceholdersReady).toHaveBeenCalledTimes(1);
+    const sync = vi.mocked(useTaskStatusSync).mock.calls.at(-1)![2];
+    await act(async () => { await sync(); });
+    expect(restoreTaskPlaceholders).toHaveBeenCalledTimes(2);
+    expect(subscribeRestoredTasks).toHaveBeenCalledWith(restored, expect.any(Function));
   });
 
   // ========================================

@@ -22,6 +22,7 @@ import { staleImageAttempt } from './chatImageAttempt';
 import { useMessageStore, type Message } from '../stores/useMessageStore';
 import { calcRemainingText } from './messageUtils';
 import api from '../services/api';
+import { TaskStatusQuery } from './taskStatusQuery';
 import { toast } from 'react-hot-toast';
 import { logger } from './logger';
 import {
@@ -86,37 +87,16 @@ export interface PendingTask {
  * - 空数组：无进行中任务，可以清理乐观消息
  * - null：请求失败，应保留乐观消息
  */
-export async function fetchPendingTasks(): Promise<PendingTask[] | null> {
-  // 检查是否有有效的 token
-  const token = localStorage.getItem('access_token');
-  if (!token) {
-    logger.info('task:fetch', '未登录，跳过任务恢复');
-    return []; // 返回空数组而不是 null，表示没有任务需要恢复
-  }
+export const taskStatusQuery = new TaskStatusQuery<PendingTask[]>(async (signal) => {
+  const response = await api.get<{ tasks: PendingTask[] }>('/tasks/pending', { signal });
+  return response.data.tasks || [];
+});
 
-  try {
-    const response = await api.get<{ tasks: PendingTask[]; count: number }>('/tasks/pending');
-    logger.debug('task:fetch', '获取进行中任务', { count: response.data.tasks?.length ?? 0 });
-    return response.data.tasks || [];
-  } catch (error) {
-    // 提供更详细的错误信息
-    if (error && typeof error === 'object' && 'response' in error) {
-      const axiosError = error as { response?: { status?: number; data?: unknown } };
-      logger.error('task:fetch', '获取进行中任务失败', error, {
-        status: axiosError.response?.status,
-        data: axiosError.response?.data,
-      });
-      // 401 由 api.ts 拦截器统一处理（silentRefresh → 重发 / logoutOnce）
-      // 这里不再手动清除 token，只返回 null 表示请求失败
-      if (axiosError.response?.status === 401) {
-        logger.warn('task:fetch', 'Token 无效，由拦截器处理刷新/登出');
-        return null;
-      }
-    } else {
-      logger.error('task:fetch', '获取进行中任务失败', error);
-    }
-    return null; // null 表示请求失败，区别于空数组
-  }
+export function taskRecoveryContext() { return taskStatusQuery.contextKey(); }
+
+export async function fetchPendingTasks(): Promise<PendingTask[] | null> {
+  if (!localStorage.getItem('access_token')) return [];
+  return taskStatusQuery.fetch();
 }
 
 /**
@@ -215,12 +195,13 @@ export interface RestorationResult {
  * 2. 创建占位符 / 恢复部分内容
  * 3. 返回需要 WS 订阅的任务列表（交给 Phase 2）
  */
-export async function restoreTaskPlaceholders(): Promise<RestorationResult | null> {
+export async function restoreTaskPlaceholders(providedTasks?: PendingTask[]): Promise<RestorationResult | null> {
+  const scope = taskRecoveryContext();
   try {
     // 1. 获取所有进行中的任务
-    const tasks = await fetchPendingTasks();
+    const tasks = providedTasks ?? await fetchPendingTasks();
 
-    if (tasks === null) {
+    if (tasks === null || scope !== taskRecoveryContext()) {
       logger.warn('task:restore:p1', 'API 请求失败，跳过恢复');
       return null;
     }
@@ -229,6 +210,7 @@ export async function restoreTaskPlaceholders(): Promise<RestorationResult | nul
     //    markForceRefresh 只是标记，不能替代实际加载；这里直接回读 messages，
     //    确保刷新后不会因为错过 message_done 而残留 streaming/thinking。
     await reconcileChatTaskStates(tasks);
+    if (scope !== taskRecoveryContext()) return null;
 
     // 3. 分类任务
     const chatTasks = tasks.filter(
@@ -288,15 +270,25 @@ const RECONCILE_TASK_STATUSES = new Set(['paused', 'completed', 'failed', 'cance
 // All callers share one recovery lane; timer/reconnect overlap joins the same
 // fetch, while explicit restoration snapshots are queued rather than discarded.
 let reconciliationTail: Promise<unknown> = Promise.resolve();
+let reconciliationScope = '';
+let pollingScope = '';
 let pollingReconciliation: Promise<PendingTask[] | null> | undefined;
 const reconciledChats = new Map<string, { signature: string; messages: readonly Message[] }>();
 const reconciledImages = new Map<string, { signature: string; message: Message; messageId: string }>();
 
 export function reconcileChatTaskStates(providedTasks?: PendingTask[] | null): Promise<PendingTask[] | null> {
-  if (providedTasks === undefined && pollingReconciliation) return pollingReconciliation;
-  const result = reconciliationTail.then(() => reconcileChatTaskStatesOnce(providedTasks));
+  const context = taskRecoveryContext();
+  if (context !== reconciliationScope) {
+    reconciledChats.clear();
+    reconciledImages.clear();
+    reconciliationScope = context;
+  }
+  if (providedTasks === undefined && pollingReconciliation && pollingScope === taskRecoveryContext()) return pollingReconciliation;
+  const scope = taskRecoveryContext();
+  const result = reconciliationTail.then(() => scope === taskRecoveryContext() ? reconcileChatTaskStatesOnce(providedTasks) : null);
   reconciliationTail = result.catch(() => undefined);
   if (providedTasks === undefined) {
+    pollingScope = scope;
     pollingReconciliation = result;
     void result.finally(() => { if (pollingReconciliation === result) pollingReconciliation = undefined; }).catch(() => undefined);
   }
@@ -306,10 +298,12 @@ export function reconcileChatTaskStates(providedTasks?: PendingTask[] | null): P
 async function reconcileChatTaskStatesOnce(
   providedTasks?: PendingTask[] | null,
 ): Promise<PendingTask[] | null> {
+  const scope = taskRecoveryContext();
+  const currentScope = () => scope === taskRecoveryContext();
   const bindingsAtStart = useMessageStore.getState().streamingMessages;
   const streamingAtStart = new Map(bindingsAtStart);
   const tasks = providedTasks === undefined ? await fetchPendingTasks() : providedTasks;
-  if (!tasks) return null;
+  if (!tasks || !currentScope()) return null;
 
   const activeConversations = new Set(
     tasks
@@ -340,6 +334,7 @@ async function reconcileChatTaskStatesOnce(
     try {
       const { chatImageService } = await import('../services/chatImage');
       const result = await chatImageService.details(task.id);
+      if (!currentScope()) return;
       if (!result.message_id || result.current_attempt === false || staleImageAttempt(store.getMessage(result.message_id), task.id, {
         context_revision: result.context_revision, generation_params: { origin: 'chat_image', task_id: task.id, source_task_id: result.input.source_task_id },
       })) return;
@@ -375,6 +370,7 @@ async function reconcileChatTaskStatesOnce(
     try {
       const { getMessage } = await import('../services/message');
       const raw = await getMessage(task.conversation_id, messageId);
+      if (!currentScope()) return;
       const result = normalizeMessage(raw);
       if (result.id !== messageId || result.conversation_id !== task.conversation_id
           || result.generation_params?.origin !== 'agent_video'
@@ -385,6 +381,7 @@ async function reconcileChatTaskStatesOnce(
       store.updateMessage(messageId, result);
       store.addMessage(task.conversation_id, result);
     } catch (error) {
+      if (!currentScope()) return;
       store.markForceRefresh(task.conversation_id);
       logger.error('task:reconcile', '视频完成消息读取失败', error, { conversationId: task.conversation_id, taskId: task.id });
     }
@@ -422,7 +419,7 @@ async function reconcileChatTaskStatesOnce(
     const bindingsBeforeRead = useMessageStore.getState().streamingMessages;
     try {
       const response = await getMessages(conversationId, 30, 0);
-      if (!response?.messages) return;
+      if (!currentScope() || !response?.messages) return;
 
       // A new send can start while either task or message reads are in flight.
       // A terminal task may reconcile only the stream it actually belongs to.

@@ -1,6 +1,6 @@
 import type { Message } from '../../stores/useMessageStore';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { reconcileChatTaskStates, type PendingTask } from '../taskRestoration';
+import { reconcileChatTaskStates, taskStatusQuery, type PendingTask } from '../taskRestoration';
 
 const mocks = vi.hoisted(() => ({
   getMessages: vi.fn(),
@@ -156,6 +156,18 @@ describe('reconcileChatTaskStates', () => {
     await vi.waitFor(() => expect(mocks.getMessages).toHaveBeenCalledTimes(1));
     mocks.store.streamingMessages = new Map([['conv-1', 'msg-1']]);
     resolve({ messages: [] });
+    await pending;
+    expect(mocks.store.clearConversationStreaming).not.toHaveBeenCalled();
+    expect(mocks.store.setMessagesForConversation).not.toHaveBeenCalled();
+  });
+
+  it('discards an in-flight history read after resetting the same identity', async () => {
+    let resolve!: (value: { messages: unknown[] }) => void;
+    mocks.getMessages.mockReturnValueOnce(new Promise(r => { resolve = r; }));
+    const pending = reconcileChatTaskStates([task({})]);
+    await vi.waitFor(() => expect(mocks.getMessages).toHaveBeenCalledTimes(1));
+    taskStatusQuery.reset();
+    resolve({ messages: [{ id: 'old', content: [] }] });
     await pending;
     expect(mocks.store.clearConversationStreaming).not.toHaveBeenCalled();
     expect(mocks.store.setMessagesForConversation).not.toHaveBeenCalled();
