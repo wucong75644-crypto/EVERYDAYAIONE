@@ -1,4 +1,4 @@
-"""Strict provider output for first-time Skill drafts and its append-only Markdown projection."""
+"""Strict provider output for first-time structured drafts and its append-only Markdown projection."""
 import io
 import os
 import re
@@ -27,6 +27,13 @@ GUIDANCE = (
     '输出比例、分辨率等执行参数由平台从本轮已确认的规格设置；Markdown 保留必要的商品尺寸与视觉构图。'
     '本轮只返回 JSON 成果正文和素材选择，登记由平台完成。'
 )
+IMAGE_PLAN_GUIDANCE = (
+    '这是图片方案新稿，沿用上面的正文格式并遵循用户要求及适用的 Skill。'
+    '提示词拆解、替换建议和使用说明标为 display。每个方案必须有自己的完整生图提示词，'
+    '实际限制也标为 input。根据内容判断用途，不要求固定标题。'
+    '明确的比例、分辨率和格式填对应 options。确实缺少资料或多个候选无法唯一确定时，'
+    '填 clarification 为一条具体问题，shared_blocks 和 items 都填 []。'
+)
 _PLACEHOLDER = re.compile(r'【[^【】\r\n]+】')
 
 
@@ -49,15 +56,17 @@ def requires_skill_tools(skills):
     return False
 
 
-def inherit_material_selection(context, images):
+def inherit_material_selection(context, images, *, image_plan=False):
     if context is None:
         return False
-    if context.materials is not None or context.reference_usage == 'analysis':
+    if context.reference_usage == 'analysis':
         return True
+    if context.materials is not None:
+        return not image_plan or any(material.usage == 'input' for material in context.materials)
     return context.reference_usage == 'input' and len(images) == 1
 
 
-def response_format(count, *, inherit_materials=False):
+def response_format(count, *, inherit_materials=False, require_materials=False, image_plan=False):
     title = {'type': 'string', 'minLength': 1, 'maxLength': 300}
     block = object_schema({
         'markdown': {'type': 'string', 'minLength': 1, 'maxLength': BODY_LIMIT,
@@ -78,14 +87,23 @@ def response_format(count, *, inherit_materials=False):
         'title': title,
         'materials': {'type': 'array', 'items': material, 'maxItems': 16},
     }
+    if image_plan:
+        from services.handlers.image_size_requirements import image_draft_options_schema
+        native_options = image_draft_options_schema()['properties']
+        properties['options'] = object_schema({
+            field: native_options[field] for field in ('aspect_ratio', 'resolution', 'output_format')})
     if inherit_materials:
         properties.pop('materials')
-    item = object_schema(properties, ('blocks',))
+    item = object_schema(properties, ('blocks', 'materials') if require_materials else ('blocks',))
     schema = object_schema({
         'shared_blocks': {'type': 'array', 'items': block, 'maxItems': 100},
-        'items': {'type': 'array', 'items': item, 'minItems': count or 1, 'maxItems': count or 100},
+        'items': {'type': 'array', 'items': item, 'minItems': 0 if image_plan else count or 1,
+                  'maxItems': count or 100},
     }, ('shared_blocks', 'items'))
-    return {'type': 'json_schema', 'json_schema': {'name': 'skill_draft', 'strict': True, 'schema': schema}}
+    if image_plan:
+        schema['properties']['clarification'] = {'type': 'string', 'minLength': 1, 'maxLength': 1000, 'pattern': r'\S'}
+    return {'type': 'json_schema', 'json_schema': {'name': 'image_plan' if image_plan else 'skill_draft',
+                                                   'strict': True, 'schema': schema}}
 
 
 def ordered_blocks(value):
@@ -113,12 +131,15 @@ def markdown(value):
 
 
 class SkillDraft:
-    def __init__(self, format, instructions):
+    def __init__(self, format, instructions, *, image_count=None):
         self.schema = format['json_schema']['schema']
+        self.image_plan = format['json_schema']['name'] == 'image_plan'
+        self.image_count = image_count
         self.instructions = instructions
         self.source = io.StringIO()
         self.size = 0
         self.visible = ''
+        self.clarification = None
         self.invalid = False
 
     def feed(self, chunk):
@@ -153,6 +174,13 @@ class SkillDraft:
             text.encode('utf-8')
         except (ValueError, RecursionError):
             return None
+        if self.image_plan:
+            if 'clarification' in value:
+                if not value['items'] and not value['shared_blocks']:
+                    self.clarification = value['clarification'].strip()
+                return None
+            if not value['items'] or self.image_count is not None and len(value['items']) != self.image_count:
+                return None
         for block in ordered_blocks(value):
             body = block['markdown'].strip()
             if not body or (block['purpose'] == 'input' and any(
@@ -160,7 +188,7 @@ class SkillDraft:
                     for line in body.splitlines())):
                 return None
         shared_input = any(block['purpose'] == 'input' for block in value['shared_blocks'])
-        if not shared_input and any(not any(block['purpose'] == 'input' for block in item['blocks'])
+        if (not shared_input or self.image_plan) and any(not any(block['purpose'] == 'input' for block in item['blocks'])
                                     for item in value['items']):
             return None
         for block in ordered_blocks(value):

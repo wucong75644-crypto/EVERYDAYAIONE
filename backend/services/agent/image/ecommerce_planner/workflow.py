@@ -99,6 +99,8 @@ class ImageRequestContext(BaseModel):
     deliveries: list[Literal['generate_video', 'code_execute']] = Field(default_factory=list, max_length=2)
     image_action: Literal['analyze', 'display_existing'] | None = Field(default=None,
         description='intent=explain时：analyze表示看图分析并文字回答；display_existing表示把所选已有图片实际展示给用户，不重新生成。其他意图填null；不以模型已看图代表用户已收到。')
+    image_plan: bool | None = Field(default=None,
+        description='本轮新写可在未来出图的方案或提示词时为true，普通文字、纯分析或执行旧稿时为false。与本轮是否出图独立。')
     reference_usage: Literal['input', 'analysis'] | None = Field(default=None,
         description='未来执行稿的原图来源用途，独立于本轮是否立即生图；只写提示词不等于图片仅用于分析。')
     materials: list[Material] | None = Field(default=None, max_length=16,
@@ -351,10 +353,16 @@ async def classify_workflow(text, previous=None, *, org_id=None, selected_skill=
         '最近目录不覆盖全部历史，不能据此断定会话最早图片；用户指定图不在目录或来源无法核实时保留真实动作，'
         'target选ambiguous、basis=ambiguous，让主模型用list_conversation_images分页查找、view_image核实后再纠正目标。'
         '后台只在本轮目标校验通过后交付；只有本轮图片内容块及交付回执才代表完成，历史成功说明和模型看到图片均不代表本轮已交付。')
-    prompt += ("reference_usage说明保存的执行稿是否应关联原图：根据商品图写后续可执行图片提示词时input，明确仅分析且不用于后续生图才analysis。"
+    prompt += ("image_plan与是否立即生成分别判断：创作供以后生图的方案或提示词（含没有上传参考图的新稿）为true；普通文章、纯图片点评、执行旧稿为false。"
+        "reference_usage说明保存的执行稿是否应关联原图：根据商品图写后续可执行图片提示词时input，明确仅分析且不用于后续生图才analysis。"
         "这与本轮是否立即生图独立，纯文字交付也应保留已明确的未来原图来源；不涉及图片创作时null。"
-        "materials记录新稿共同使用的图片角色和用途，用material_index选择当前、已送达追加或origin=history的历史图片；只写提示词也应记录主体和风格参考，不因不立即执行而省略。"
+        "materials记录新稿共同使用的图片角色和用途，从真实候选选择；只写提示词也记录主体和风格参考。"
+        "例如上传一张商品图并要求参考该产品设计新品的生图提示词，image_plan=true、reference_usage=input，选该图为产品参考；参考风格也用input。"
+        "用户明确要求只看图理解、后续不给生图模型才用analysis；无法确认用途则保留未知，不用analysis替代未知。"
         "这不是指定画布，只有用户要求沿用某张图的画布或实际编辑它时才填写canvas_image/canvas_resource。各方案不同的素材选择由主模型在条目materials中表达。")
+    prompt += ('按旧稿出图时，读取所选稿件的原始需求判断原图用途。若旧稿只留了analysis且原话要求参考它，'
+        '把真实原图列入当前materials的input，进入所选条目的素材修订；只有原话明确不送生图或用户本轮取消才给analysis。'
+        '用image_plan判断是否新写执行稿，与出图授权和普通文章区分。')
     prompt += ('request_resolution含最近真实请求，包括未成功提交、未登记执行稿的需求。必须同时解析动作与target，不能只看saved_groups。'
         'focus独立于执行intent：新任务或新设计目标即使只聊思路/暂不生成，也填current_request，后续确认应承接该需求；'
         '继续所选历史对象填selected_target；没有改变工作对象的闲聊才retain_previous。讨论不是执行授权，但不能因此丢失刚讨论的新任务。'

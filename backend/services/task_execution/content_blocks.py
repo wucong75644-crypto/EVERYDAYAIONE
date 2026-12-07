@@ -24,7 +24,7 @@ def format_contract(document):
             'text_format': MARKDOWN_FORMAT if complete else 'legacy',
             'model_input_guidance': (
                 'title仅用于索引，不改变显示。text包含实际标题及完整Markdown；后台不补标题。'
-                '图片执行必须显式选择block_ids，仅拼选中的共享块和方案块；purpose=display的板块只供阅读。'
+                '已标注用途的图片方案执行全部input板块；未标注的旧稿先核对原文。purpose=display的板块只供阅读。'
                 if complete else '旧稿：title仍由后台拼为标题；text保留原正文，不重复添加已有索引标题。'),
             'read_before_revision': True, 'preserve_omitted_fields': True}
 
@@ -78,7 +78,7 @@ class BlockOperation(Fact):
             raise ValueError('CONTENT_BLOCK_ID_REQUIRED')
         if self.clear_title and 'title' in fields:
             raise ValueError('CONTENT_TITLE_CHANGE_CONFLICT')
-        if self.op == 'replace' and not fields.intersection({'title', 'text', 'clear_title'}):
+        if self.op == 'replace' and not fields.intersection({'title', 'text', 'clear_title', 'purpose'}):
             raise ValueError('CONTENT_BLOCK_PATCH_EMPTY')
         if any(getattr(self, key) is None for key in fields - {'before_id'}):
             raise ValueError('CONTENT_BLOCK_PATCH_NULL')
@@ -203,6 +203,34 @@ def assign_document(document, seed):
     return result
 
 
+def needs_image_boundary(document, item):
+    """Only Markdown drafts could have persisted arbitrary prose in one executable block."""
+    return (document.text_format == MARKDOWN_FORMAT and bool(item.blocks)
+            and not any(block.purpose == 'input' for block in item.blocks))
+
+
+def check_image_boundary_repair(document, old, revised, *, preserve_text):
+    """Accept a model-authored partition only if it covers the original in order."""
+    if not needs_image_boundary(document, old):
+        return
+    if (not any(block.purpose == 'input' for block in revised.blocks)
+            or any(block.purpose is None for block in revised.blocks)):
+        raise TaskError('CONTENT_IMAGE_PROMPT_BOUNDARY_REQUIRED')
+    if not preserve_text:
+        return
+    remainder = render_blocks(old.blocks, text_format=MARKDOWN_FORMAT).strip()
+    for block in revised.blocks:
+        text = block.text.strip()
+        if not remainder.startswith(text):
+            raise TaskError('CONTENT_IMAGE_PROMPT_ORIGINAL_CHANGED')
+        remainder = remainder[len(text):]
+        if remainder and not remainder[0].isspace():
+            raise TaskError('CONTENT_IMAGE_PROMPT_ORIGINAL_CHANGED')
+        remainder = remainder.lstrip()
+    if remainder:
+        raise TaskError('CONTENT_IMAGE_PROMPT_ORIGINAL_CHANGED')
+
+
 def item_view(record, index):
     item = record.document.items[index - 1]
     plan_id = item.id or identity(record.object_key, 'p', index - 1)
@@ -235,8 +263,8 @@ def image_prompt_budget(document, item, *, mode=None, block_ids=None):
     limit = IMAGE_MODEL_CONFIGS[model]['max_prompt_length']
     if block_ids is None:
         blocks = selected_blocks(document, item)
-        if any(block.purpose is not None for block in blocks):
-            block_ids = [block.id for block in blocks if block.purpose != 'display']
+        if any(block.purpose == 'input' for block in item.blocks):
+            block_ids = [block.id for block in blocks if block.purpose == 'input']
     length = len(render_plan(document, item, block_ids)) if block_ids != [] else 0
     return {'model': model, 'characters': length, 'max_characters': limit, 'fits': length <= limit,
             **({'code': 'CONTENT_IMAGE_PROMPT_TOO_LONG'} if length > limit else {})}

@@ -124,6 +124,7 @@ def selection_schema(runtime=None):
         'description': '核对最近请求或读取来源后，明确选择/纠正本次动作与目标。只单独调用，不执行业务；'
                        'request_context填写所选需求的规格、素材和target，不沿用无关旧方案。intent=explain时用image_action=analyze表示分析，display_existing表示实际向用户展示已有图；改成其他意图时image_action填null。未准备执行稿、未派发且没有接回旧任务时可纠正。'
                        ' 历史图片的名称和模型填写的role不是视觉事实；requires_view_before_selection=true时先单独调用read_conversation_text.view_image核实，再选择该图。重新展示仍引用原图image_ref，不作为新的生成事件。'
+                       ' image_plan判断新稿是否用于将来出图；reference_usage与本轮是否出图独立。参考用户产品/风格创作可执行提示词时用input，仅明确只供分析时用analysis。'
                        + guidance + action_target_contract.IMAGE_EXECUTION_GUIDANCE,
         'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['intent', 'request_context'],
                        'allOf': action_target_contract.schema_rules(), 'examples': examples,
@@ -168,7 +169,7 @@ async def select(runtime, request, prepared, args):
         old_target = Target.model_validate(merged['target']).model_dump(exclude={'basis'}) if merged.get('target') else None
         new_target = Target.model_validate(raw_frame['target']).model_dump(exclude={'basis'}) if raw_frame.get('target') else None
         if old_target != new_target:
-            for field in ('size', 'size_rules', 'canvas_image', 'canvas_resource', 'materials', 'reference_usage', 'content_change'):
+            for field in ('size', 'size_rules', 'canvas_image', 'canvas_resource', 'materials', 'reference_usage', 'image_plan', 'content_change'):
                 merged.pop(field, None)
             # Approval belongs to an exact saved object, never to a corrected
             # image/request. Waiting conditions may survive an alias change
@@ -382,7 +383,8 @@ def freeze_frame(runtime, request, frame, intent, *, image_count=None):
                 # size conflict at native dispatch. Preserve the recipe or
                 # author a new version; never silently drop user constraints.
                 raise TaskError('REQUEST_TARGET_SAVED_SIZE_CHANGED')
-        if raw['kind'] == 'content' and intent in {'execute_saved', 'repeat'} and frame.materials:
+        if (raw['kind'] == 'content' and intent in {'execute_saved', 'repeat'} and frame.materials
+                and frame.content_change != 'body'):
             selected = next((g for g in groups(runtime) if g['artifact_id'] == raw['artifact_id'] and g['revision'] == raw['revision']), None)
             if selected is not None and 'item_inputs' in selected:
                 inputs = [selected['item_inputs'][i - 1] for i in raw['item_indices'] if i <= len(selected['item_inputs'])]
@@ -393,6 +395,12 @@ def freeze_frame(runtime, request, frame, intent, *, image_count=None):
                     raise TaskError('REQUEST_TARGET_SAVED_INPUTS_CHANGED')
     selected = next((g for g in groups(runtime) if raw and raw['kind'] == 'content'
         and g['artifact_id'] == raw['artifact_id'] and g['revision'] == raw['revision']), None)
+    if (frame.image_plan and intent in {'write', 'write_then_submit_images'}
+            and frame.reference_usage != 'analysis' and frame.materials
+            and all(material.usage == 'analysis' for material in frame.materials)):
+        # The author must verify an unspecified use against the original input.
+        # Keep the candidate identities for registration and ask for per-plan roles.
+        frame.materials = None
     from .request_window import normalize_media
     normalize_media(frame, selected)
     result = freeze(runtime, request, raw, focus=frame.focus)

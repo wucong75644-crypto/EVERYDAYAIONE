@@ -161,3 +161,70 @@ def test_customer_error_audit_includes_both_chat_and_responses_protocols():
     response = {'kind': 'formal_model_request', 'body': {'input': [{'type': 'function_call_output',
         'call_id': 'first', 'output': json.dumps(failed)}]}}
     assert wire_errors([chat, response]) == [{'call_id': 'first', 'result': failed}]
+
+
+async def test_legacy_mixed_draft_is_read_and_partitioned_before_named_image_dispatch(monkeypatch):
+    from types import SimpleNamespace
+
+    from schemas.message import ImagePart
+    from tests.test_content_objects import case
+    from services.agent.image.ecommerce_planner.workflow import ImageRequestContext
+    from services.task_execution.content_completion import phase
+
+    runtime, prepared, handler, request = case()
+    prepared.content_controls_available = True
+    input_id = str(runtime.task_bootstrap.input_message_id)
+    request = replace(request, content=[TextPart(text='按产品原图想新品方案'),
+        ImagePart(name='原图.png', workspace_path='原图.png')],
+        context_anchor=SimpleNamespace(input_message_id=input_id, base_revision=0))
+    material = {'reference': {'message_id': input_id, 'content_index': 1}, 'role': '产品参考'}
+    display = '另一个配色可留到下一版。'
+    instruction = '米色记事簿，侧面柔光，禁止水印。'
+    source = '封面方案\n\n' + instruction + '\n\n' + display
+    await execute(runtime, prepared, handler, request, [call(co.SAVE, {
+        'document': {'items': [{'title': '热气球日出', 'blocks': [{'text': source}],
+                               'materials': [{**material, 'usage': 'analysis'}]},
+                               {'title': '第二套', 'blocks': [{'text': '其他方案'}]}]}}, 'original')])
+    row, = co.catalog(runtime.task_execution_state)
+    immutable_state = runtime.task_execution_state
+    _, document, old = co.load(immutable_state, ref(row))
+    runtime.checkpoint_base[rr.CONTEXT] = {'input_message_id': str(uuid4()), 'requests': [], 'catalog_version': 2}
+    target = rr.Target(kind='content', basis='explicit_reference', artifact_id=row['artifact_id'],
+                       revision=row['revision'], item_indices=(1,))
+    frame = ImageRequestContext(target=target, focus='selected_target', content_change='none',
+                                reference_usage='input', materials=[{**material, 'usage': 'input'}])
+    rr.freeze_frame(runtime, request, frame, 'execute_saved')
+    stage = phase(runtime, request)
+    assert stage['stage'] == 'read_required'
+    changes = stage['items'][0]['required_changes']
+    assert changes['image_prompt_boundary'] == 'required' and changes['materials'][0]['usage'] == 'input'
+    old_call = call('generate_image', {'content_source': {**ref(row), 'block_ids': [old.blocks[0].id]}}, 'old')
+    assert saved_image_revision.check(runtime, request, [old_call], immutable_state)['old']['code'] == saved_image_revision.CODE
+
+    monkeypatch.setattr(content_tools, 'check_source_scope', lambda *args: None)
+    await read(runtime, prepared, handler, request, row, 1)
+    assert phase(runtime, request)['stage'] == 'revision_required'
+    def partition(last):
+        return {'base': ref(row), 'updates': [{'item_index': 1, 'item': {'materials': [{**material, 'usage': 'input'}], 'block_ops': [
+            {'op': 'replace', 'block_id': old.blocks[0].id, 'text': '封面方案', 'purpose': 'display'},
+            {'op': 'add', 'text': instruction, 'purpose': 'input'},
+            {'op': 'add', 'text': last, 'purpose': 'display'},
+        ]}}], 'continue_execution': True}
+
+    await execute(runtime, prepared, handler, request, [call(co.SAVE, partition('被模型改写'), 'invalid')])
+    assert co.catalog(runtime.task_execution_state) == [row]
+    assert 'CONTENT_IMAGE_PROMPT_ORIGINAL_CHANGED' in prepared.messages[-1]['content']
+    await execute(runtime, prepared, handler, request, [call(co.SAVE, partition(display), 'revision')])
+    newer, = co.catalog(runtime.task_execution_state)
+    assert newer['revision'] == row['revision'] + 1
+    _, new_doc, revised = co.load(runtime.task_execution_state, ref(newer))
+    assert new_doc.items[1] == document.items[1] and revised.id == old.id
+    assert revised.blocks[2].text == display
+    followup = phase(runtime, request)
+    assert followup['content_source']['artifact_id'] == newer['artifact_id']
+    request_args, _ = co.compile_input(runtime.task_execution_state, 'generate_image', {}, ref(newer))
+    assert request_args['prompt'] == instruction
+    assert request_args['mode'] == 'image_to_image'
+    assert request_args['references'][0]['message_id'] == input_id
+    assert co.load(immutable_state, ref(row))[2].blocks[0].text == source
+    handler._execute_tool_calls.assert_not_awaited()

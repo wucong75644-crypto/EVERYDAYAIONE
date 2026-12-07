@@ -291,3 +291,46 @@ def test_ordinary_guidance_preserves_schema_binding_examples_and_shared_definiti
     assert {k: v for k, v in target['parameters'].items() if k != 'examples'} == {
         k: v for k, v in source['parameters'].items() if k != 'examples'}
     assert target['parameters']['examples'][1:] == source['parameters']['examples']
+
+
+@pytest.mark.parametrize(('wording', 'context'), [
+    ('看附件写视频脚本，视频等我确认后再做。', {'media': {'tool': 'generate_video', 'wait_all': True}}),
+    ('用附件整理文字报告，再导出成文件。', {'deliveries': ['code_execute']}),
+])
+async def test_analysis_attachment_keeps_video_and_file_drafts_on_the_ordinary_path(wording, context):
+    from services.task_execution import request_resolution as rr
+    from services.tools import build_legacy_catalog
+
+    runtime, prepared, handler, request = case()
+    source = str(runtime.task_bootstrap.input_message_id)
+    request = replace(request, content=[TextPart(text=wording), ImagePart(name='资料.png', workspace_path='资料.png')],
+                      context_anchor=SimpleNamespace(input_message_id=source, base_revision=0))
+    target = {'kind': 'current', 'basis': 'current_input'}
+    request = semantic_request(request, 'write', target=target, reference_usage='analysis', **context)
+    runtime.checkpoint_base[rr.CONTEXT] = {'input_message_id': source, 'requests': []}
+    rr.freeze(runtime, request, target)
+    prepared.adapter.provider = 'dashscope'
+    prepared.adapter.model_id = 'qwen3.8-flash'
+    prepared.core_tools = [build_legacy_catalog().require('generate_video').to_schema()]
+    samples = 0
+
+    async def model(**kwargs):
+        nonlocal samples
+        samples += 1
+        assert 'response_format' not in kwargs
+        tool = next(t['function'] for t in kwargs['tools'] if t['function']['name'] == co.SAVE)
+        assert 'reply_text' not in tool['parameters']['properties']
+        if samples == 1:
+            raw = json.dumps({'text': '根据附件整理的完整文稿。'}, ensure_ascii=False)
+            yield StreamChunk(tool_calls=[ToolCallDelta(index=0, name=co.SAVE, id='plain-save',
+                                                       arguments_delta=raw)], finish_reason='tool_calls')
+        else:
+            yield StreamChunk(finish_reason='stop')
+
+    _, blocks, _ = await run_content_loop(runtime, prepared, handler, request, model)
+    row, = co.catalog(runtime.task_execution_state)
+    _, _, item = co.load(runtime.task_execution_state, ref(row))
+    assert item.blocks[0].purpose is None
+    assert item.materials[0].usage == 'analysis'
+    assert any(block.get('content_artifact_id') == row['artifact_id'] for block in blocks)
+    handler._execute_tool_calls.assert_not_awaited()

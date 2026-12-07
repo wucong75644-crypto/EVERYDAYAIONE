@@ -132,9 +132,18 @@ def check_call(runtime, request, call):
     from services.handlers.chat.content_tools import semantic_context
     frame = semantic_context(request, runtime)
     mode = getattr(frame, 'content_change', None)
-    if mode in {'none', 'options'}:
-        if (mode == 'none' or value.shared_block_ops
-                or any(update.item.model_fields_set - {'options'} for update in value.updates)):
+    if record is not None and mode in {'none', 'options'}:
+        from .saved_image_revision import enforce_boundary
+        from services.handlers.chat.content_tools import semantic_intent
+        execution = semantic_intent(request, runtime) in {'execute_saved', 'repeat'}
+        allowed = {'options'} if mode == 'options' else set()
+        if execution and frame.materials is not None:
+            allowed.add('materials')
+        document = record.document
+        if (value.shared_block_ops or any(update.item.model_fields_set - (
+                allowed | ({'block_ops'} if execution and update.item_index <= len(document.items)
+                    and enforce_boundary(runtime, document, document.items[update.item_index - 1]) else set()))
+                for update in value.updates)):
             return {'ok': False, 'accepted': False, 'code': 'CONTENT_CHANGE_SCOPE_MISMATCH',
                 'message': '本次仅允许原样使用或修改输出规格，不保存正文、标题或板块改写。'}
     if (mode == 'body' and not value.shared_block_ops
@@ -285,7 +294,8 @@ def offer(runtime, request, tools):
                 tool['function']['description'] += (
                     ' 当前已选稿件的修订流程（后台核验状态，不是新的选图建议）：'
                     + json.dumps(public, ensure_ascii=False)
-                    + '。read_calls里的arguments可直接调用；成功读取后按本工具JSON结构修订，'
+                    + '。read_calls里的arguments可直接调用；成功读取后按保存工具结构修订。'
+                    '补齐生图用途时，按原文用block_ops拆分或标记，保留原句；有多段都可用且无法确定时先澄清。'
                     '是否生成仍以本次用户要求为准；要求生成时仅用保存成功的新回执，不调用旧版本。')
             else:
                 tool['function']['description'] += (
@@ -359,13 +369,14 @@ def saved_reference(runtime, request, target):
     artifacts = {a.id: a for a in co.objects(state)}
     if target['artifact_id'] not in artifacts:
         return None
-    from .saved_image_revision import execution_requirement
+    from .saved_image_revision import execution_requirement, enforce_boundary
     _, record, _ = co._load_record(state, {'artifact_id': target['artifact_id'],
                                          'item_index': target['item_indices'][0]})
     required = {i for i in target['item_indices'] if execution_requirement(runtime, request,
         co.ContentReference(artifact_id=target['artifact_id'], item_index=i),
         options=record.document.items[i - 1].options, materials=record.document.items[i - 1].materials,
-        revision=record.revision)}
+        revision=record.revision, boundary_required=enforce_boundary(runtime, record.document,
+            record.document.items[i - 1]))}
     identity, covered = target['artifact_id'], set()
     for proof in journal.get('saved', ()):
         if proof['base_artifact_id'] != identity:

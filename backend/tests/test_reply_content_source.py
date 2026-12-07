@@ -266,3 +266,17 @@ async def test_marked_document_can_be_read_and_revised_via_existing_tools(monkey
     assert revised.items[0] == original.items[0]
     assert updated.id == second.id and updated.blocks[1].id == selected.id
     assert updated.blocks[1].text == '## 光线\n柔和暖光。'
+
+
+def test_image_plan_markers_bind_semantic_roles_without_requiring_any_visible_heading():
+    from services.task_execution.reply_content_source import ReplyDocument
+
+    template = ('[[SHARED:1:input]]\n禁止印水印。\n[[PLAN:1]]\n不固定的标题\n'
+                '[[BLOCK:1:input]]\n一件白色产品，窗边自然光。\n'
+                '[[BLOCK:2:display]]\n别的配色留给下一版。')
+    parser = ReplyDocument(image_plan=True)
+    visible = ''.join(parser.feed(char) for char in template) + parser.feed('', final=True)
+    assert '[[' not in visible and '别的配色留给下一版。' in visible
+    result = parser.completed()
+    assert [b['purpose'] for b in result['items'][0]['blocks']] == ['display', 'input', 'display']
+    assert result['shared_blocks'][0]['purpose'] == 'input'
