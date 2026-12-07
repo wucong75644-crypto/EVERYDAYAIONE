@@ -1616,7 +1616,7 @@ async def _run_loop(
             await sink.on_block(notice)
             return None
         if (not calls and direct_enabled(runtime)
-                and tool_argument_repairs.unresolved_image_batch(runtime, request, prepared.messages, blocks)):
+                and tool_argument_repairs.image_repair_can_resume(runtime, request, prepared.messages, blocks)):
             nudge = {'role': 'system', 'content': tool_argument_repairs.IMAGE_REPAIR_NUDGE}
             from services.task_execution.completion import awaiting_user_input, delivery_blocked
             if (nudge not in prepared.messages and not prepared.budget.stop_reason
@@ -1919,7 +1919,7 @@ async def _read_turn_impl(
                         or getattr(prepared, 'saved_image_repeat', False)))
     silent_delivery = image_completion and _image_delivery_can_finish_silently(runtime)
     image_repair_pending = (not task_review and runtime is not None
-        and tool_argument_repairs.unresolved_image_batch(runtime, request, prepared.messages, blocks))
+        and tool_argument_repairs.image_repair_can_resume(runtime, request, prepared.messages, blocks))
     native_continuation = bool(getattr(runtime, 'checkpoint_base', {}).get('_continuation_input'))
     delivery = (content_tools.requested_delivery_tools(request, runtime)
                 if not task_review and not native_continuation and not image_completion

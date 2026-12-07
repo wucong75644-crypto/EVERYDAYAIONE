@@ -31,6 +31,17 @@ def internal_image_rejection(tool_name, output):
     return bool(detail.get('issues') and detail.get('code') in {INVALID, EXHAUSTED})
 
 
+def image_repair_can_resume(runtime, request, messages, blocks):
+    from services.handlers.chat.content_tools import selects_previous_item
+    from services.task_execution.request_resolution import binding
+
+    # A legacy request to reuse an unspecified saved prompt may need a choice
+    # from the user, even if the previous tool call had a schema error.
+    if selects_previous_item(request, runtime) and binding(runtime) is None:
+        return False
+    return unresolved_image_batch(runtime, request, messages, blocks)
+
+
 class Checkpoint(BaseModel):
     model_config = ConfigDict(extra='forbid')
 

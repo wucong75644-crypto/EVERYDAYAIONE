@@ -82,7 +82,11 @@ async def review_model_completion(*, runtime, prepared, blocks, build_checkpoint
         # submission can proceed while they run, using the original item bindings.
         missing_submission = bool(pending and pending['stage'] == 'execute_required'
                                   and pending.get('remaining_items', 0) > 0)
-        actionable = ready or missing_submission or ((pending or plan_steps) and not failed_dispatch)
+        # File/video delivery has already used its own bounded repair path.
+        delivery_repair_handled = bool(pending and pending.get('next_tool') in {'generate_video', 'code_execute'}
+                                       and getattr(prepared, 'delivery_status_incomplete', False))
+        actionable = (ready or missing_submission
+                      or ((plan_steps or pending and not delivery_repair_handled) and not failed_dispatch))
         can_continue = (
             not exhausted and not completion_notice and not waiting and not blocked and not unconfirmed
             and candidate.status != 'waiting_approval'
