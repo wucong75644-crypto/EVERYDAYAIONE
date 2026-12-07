@@ -257,7 +257,9 @@ async def test_restored_preview_rebuilds_its_text_offset_before_final_promotion(
     sink=ActorWebSink(_DB([]),_delivery(),asyncio.Event(),_WebSocket(),_DeliveryStore())
     draft={'type':'text','text':'原稿','content_delivery_id':'delivery','content_incomplete':True}
     await sink.on_block(draft)
-    sink.seed_progress('前言原稿',[{'type':'text','text':'前言'},draft])
+    repair = {'type': 'tool_step', 'tool_name': 'generate_image', 'tool_call_id': 'invalid',
+              'status': 'error', 'internal_image_repair': True}
+    sink.seed_progress('前言原稿',[{'type':'text','text':'前言'},draft,repair])
     final={**draft,'text':'完整正文','content_artifact_id':'saved','content_incomplete':False}
     await sink.on_block(final)
     assert sink._text=='前言完整正文'

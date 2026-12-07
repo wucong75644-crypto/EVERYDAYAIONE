@@ -90,19 +90,27 @@ class ChatGenerationExecutor:
         replay_context = await self._load_replay_context(task, claim, store=replay_store)
         request_context = (replay_context or {}).get('_request_context_v1')
         from core.config import get_settings
+        settings = get_settings()
+        delivery = task.get('delivery_context') or {}
+        # Older queue rows have no admission stamp. Existing checkpoints still
+        # own their policy, and new queue rows keep the protocol chosen at enqueue.
+        protocol = delivery.get('task_protocol', settings.new_chat_task_protocol)
+        saved_bootstrap = (replay_context or {}).get('_task_bootstrap')
+        is_continuation = delivery.get('input_kind') == 'agent_task_continuation'
+        new_task = (replay_context is None and not is_continuation
+                    and protocol in {'model_directed', 'plan_led'} and admits_new_task(execution_scope))
         if (not (replay_context or {}).get('_task_execution') and not (replay_context or {}).get('_task_followup')
                 and not (replay_context or {}).get('_task_requirement_review') and self._replay_checkpoint_store is not None
-                and getattr(get_settings(),'agent_task_execution_enabled',False)
-                and admits_new_task(execution_scope)
-                and (task.get('delivery_context') or {}).get('input_kind')!='agent_task_continuation'):
+                and (new_task or saved_bootstrap is not None and settings.agent_task_execution_enabled
+                     and admits_new_task(execution_scope))
+                and not is_continuation):
             from services.task_execution.database_scope import task_database
             from types import SimpleNamespace
             followup_db=task_database(self._db,SimpleNamespace(actor_user_id=execution_scope.actor_user_id,org_id=task.get('org_id')))
             args = {'p_task_id': claim.task_id, 'p_execution_token': claim.execution_token}
             followup_read = followup_db.rpc('read_agent_task_followup', args).execute()
-            saved_policy = (replay_context or {}).get('_task_bootstrap')
-            model_directed = (saved_policy['input'].get('model_directed', False) if saved_policy else
-                              getattr(get_settings(), 'agent_task_model_directed_enabled', False))
+            model_directed = (saved_bootstrap['input'].get('model_directed', False) if saved_bootstrap else
+                              protocol == 'model_directed')
             if model_directed and not (replay_context or {}).get('_task_direct_plan'):
                 response, plans, recent = await asyncio.gather(
                     followup_read, followup_db.rpc('read_agent_working_plan_candidates', args).execute(),
@@ -113,7 +121,7 @@ class ChatGenerationExecutor:
                 # A resumed model window keeps its saved image vocabulary and
                 # exact snapshot. Only fresh windows adopt the short surface.
                 if request_context is None:
-                    request_context = {**recent.data, **({'image_reference_version': 1} if not saved_policy else {})}
+                    request_context = {**recent.data, **({'image_reference_version': 1} if not saved_bootstrap else {})}
                 if not plans or plans.data.get('outcome') not in {'found', 'not_found'}:
                     raise RuntimeError('TASK_WORKING_PLAN_CANDIDATES_UNCONFIRMED')
                 runtime.task_plan_candidates = {
@@ -140,8 +148,6 @@ class ChatGenerationExecutor:
                     response=await followup_db.rpc('adopt_agent_task_followup',parameters).execute()
                 return response.data
             runtime.task_followup_adopt=adopt_followup
-        delivery = task.get('delivery_context') or {}
-        is_continuation = delivery.get('input_kind') == 'agent_task_continuation'
         source_kind = delivery.get('source_kind', 'image')
         if replay_context is None and is_continuation:
             if source_kind in {'scheduled','video'}:
@@ -313,15 +319,11 @@ class ChatGenerationExecutor:
         try:
             try:
                 anchor = _build_anchor(claim, task.get('org_id'), task)
-                from core.config import get_settings
-                saved_bootstrap = (replay_context or {}).get('_task_bootstrap')
                 if (runtime.task_execution_state is None and self._replay_checkpoint_store is not None
-                        and ((getattr(get_settings(), 'agent_task_execution_enabled', False) and replay_context is None
-                              and admits_new_task(execution_scope))
-                             or saved_bootstrap is not None)):
+                        and (new_task or saved_bootstrap is not None)):
                     from services.task_execution.bootstrap import TaskBootstrap
                     direct_policy=(saved_bootstrap.get('input',{}).get('model_directed',False)
-                        if saved_bootstrap else getattr(get_settings(),'agent_task_model_directed_enabled',False))
+                        if saved_bootstrap else protocol == 'model_directed')
                     runtime.task_bootstrap = TaskBootstrap.from_input(anchor=anchor, scope=execution_scope,
                         content=content, task_id=claim.task_id, conversation_id=claim.conversation_id,
                         org_id=task.get('org_id'),require_coverage_review=(

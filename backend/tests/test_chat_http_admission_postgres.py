@@ -37,7 +37,8 @@ def admission_db(latency_db):
 
 
 @pytest.mark.asyncio
-async def test_http_auth_tenant_admission_idempotency_and_real_anchored_history(admission_db, private_redis, monkeypatch, tmp_path):
+@pytest.mark.parametrize('unified', [False, True], ids=['actor-only', 'unified'])
+async def test_http_auth_tenant_admission_idempotency_and_real_anchored_history(admission_db, private_redis, monkeypatch, tmp_path, unified):
     from api.routes.message import router
     from core.config import get_settings
     from core.database import get_db
@@ -48,7 +49,9 @@ async def test_http_auth_tenant_admission_idempotency_and_real_anchored_history(
     from services.agent.observability.chat_lifecycle import capture_chat_lifecycle
     from services.handlers.context_snapshot import ContextAnchor, build_context_snapshot
 
-    settings=get_settings().model_copy(update={'conversation_actor_web_enabled':True,
+    settings=get_settings().model_copy(update={'conversation_actor_web_enabled':not unified,
+        'agent_task_execution_enabled':unified, 'agent_task_model_directed_enabled':True,
+        'conversation_actor_worker_enabled':True,
         'skill_catalog_enabled':False,'skill_runtime_enabled':False,
         'knowledge_derivation_enabled':False,'knowledge_default_scope_enabled':False})
     monkeypatch.setattr('core.config.get_settings',lambda:settings)
@@ -90,6 +93,8 @@ async def test_http_auth_tenant_admission_idempotency_and_real_anchored_history(
                 tasks=c.execute('SELECT * FROM tasks WHERE conversation_id=%s',(conv,)).fetchall();assert len(tasks)==1
                 names=[d.name for d in c.execute('SELECT * FROM tasks LIMIT 0').description]
                 task=dict(zip(names,tasks[0]))
+                assert task['delivery_context']['actor'] is True
+                assert task['delivery_context']['task_protocol'] == ('model_directed' if unified else 'legacy')
                 assert c.execute('SELECT count(*) FROM messages WHERE conversation_id=%s',(conv,)).fetchone()[0]==3
                 assert c.execute('SELECT credits FROM users WHERE id=%s',(actor,)).fetchone()[0]==100
             anchor=ContextAnchor(str(task['id']),conv,str(task['turn_id']),str(task['input_message_id']),task['base_context_revision'],str(task['context_through_message_id']) if task['context_through_message_id'] else None,None)

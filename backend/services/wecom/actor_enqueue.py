@@ -140,9 +140,12 @@ def _delivery_context(
     task_id: str,
     stream_context: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
+    from core.config import get_settings
+
     context = {
         "actor": True,
         "channel": "wecom",
+        "task_protocol": get_settings().new_chat_task_protocol,
         "transport": msg.channel,
         "org_id": msg.org_id,
         "corp_id": msg.corp_id,

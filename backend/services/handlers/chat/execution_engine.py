@@ -655,6 +655,21 @@ async def _run_loop(
                 'credits_cost': handler._calculate_credits(totals.usage) if request.calculate_credits else 0,
                 'tool_digest': _build_digest(prepared.messages, request.conversation_id, prepared.budget.turns_used)
                     if parts or getattr(runtime, 'task_image_completion', None) is None else None}
+
+    async def finish_argument_repair(turn_index, next_round, message):
+        state = getattr(runtime, 'task_execution_state', None)
+        if state is not None and state.model_directed and state.status == 'active':
+            from services.task_execution.model_bridge import review_model_completion
+            await review_model_completion(runtime=runtime, prepared=prepared, blocks=blocks,
+                build_checkpoint=_build_replay_context, turn=turn_index, next_model_round=next_round,
+                repeated_tool_call_guard=repeated_tool_call_guard, sink=sink,
+                terminal_result=terminal_task_result, completion_notice=message)
+        else:
+            notice = {'type': 'text', 'text': message, 'content_incomplete': True}
+            blocks.append(notice)
+            totals.text += message
+            await sink.on_block(notice)
+
     async def stop_parameter_repair(turn_index, next_round, *, exhausted=False):
         from services.task_execution.save_parameter_repair import read, failure_notice
         record = read(runtime, request)
@@ -682,14 +697,14 @@ async def _run_loop(
     if await stop_parameter_repair(prepared.budget.turns_used, model_round):
         return None
 
-    async def finish_saved_delivery(turn_index, next_round):
+    async def finish_saved_delivery(turn_index, next_round) -> bool | None:
         from services.task_execution.delivery_evidence import read
         from services.task_execution.completion import delivery_blocked
         from services.task_execution.content_completion import phase
         delivery = read(runtime, request, blocks=blocks)
         if (delivery.state != 'complete' or delivery.publication != 'committed' or delivery_blocked(runtime)
                 or phase(runtime, request, prepared=prepared, blocks=blocks)):
-            return False
+            return None
         from services.task_execution.model_bridge import review_model_completion
         if runtime.task_execution_state is not None:
             again = await review_model_completion(runtime=runtime, prepared=prepared, blocks=blocks,
@@ -730,10 +745,10 @@ async def _run_loop(
                       'image_receipt_status': status_key}
             blocks.append(notice); totals.text += notice['text']
             await sink.on_block(notice)
-        await review_model_completion(runtime=runtime, prepared=prepared, blocks=blocks,
+        again = await review_model_completion(runtime=runtime, prepared=prepared, blocks=blocks,
             build_checkpoint=_build_replay_context, turn=turn_index, next_model_round=next_round,
             repeated_tool_call_guard=repeated_tool_call_guard, sink=sink, terminal_result=terminal_task_result)
-        return True
+        return not again
     thinking_mode = request.thinking_mode
     entry_question = next((b for b in blocks if b.get("ecom_entry_question") is True), None)
     if entry_question:
@@ -902,10 +917,8 @@ async def _run_loop(
                         next_model_round=model_round,repeated_tool_call_guard=repeated_tool_call_guard)
                 runtime.task_native_event_pending=False
         if runtime is not None and tool_argument_repairs.stopped(runtime, request):
-            notice=tool_argument_repairs.stop_message(runtime)
-            blocks.append({'type': 'text', 'text': notice})
-            totals.text += notice
-            await sink.on_block(blocks[-1])
+            await finish_argument_repair(prepared.budget.turns_used, model_round,
+                                         tool_argument_repairs.stop_message(runtime))
             return None
         if direct_enabled(runtime) and content_objects.save_repair_exhausted(prepared.messages):
             break
@@ -1602,6 +1615,19 @@ async def _run_loop(
             blocks.append(notice)
             await sink.on_block(notice)
             return None
+        if (not calls and direct_enabled(runtime)
+                and tool_argument_repairs.unresolved_image_batch(runtime, request, prepared.messages, blocks)):
+            nudge = {'role': 'system', 'content': tool_argument_repairs.IMAGE_REPAIR_NUDGE}
+            from services.task_execution.completion import awaiting_user_input, delivery_blocked
+            if (nudge not in prepared.messages and not prepared.budget.stop_reason
+                    and not awaiting_user_input(runtime, request) and not delivery_blocked(runtime)):
+                prepared.messages.append(nudge)
+                await runtime.safe_point(SafePoint.AFTER_MODEL, replay_payload=_build_replay_context(
+                    prepared.messages, blocks, turn, next_model_round=model_round,
+                    repeated_tool_call_guard=repeated_tool_call_guard))
+                continue
+            await finish_argument_repair(turn, model_round, tool_argument_repairs.IMAGE_REPAIR_STOP)
+            return None
         await _append_turn_blocks(
             blocks,
             sink,
@@ -1694,23 +1720,26 @@ async def _run_loop(
         )
         if await stop_parameter_repair(turn, model_round):
             return None
+        if runtime is not None and tool_argument_repairs.stopped(runtime, request):
+            await finish_argument_repair(turn, model_round, tool_argument_repairs.stop_message(runtime))
+            return None
         if getattr(handler, '_content_delivery_close_stopped', False):
             handler._content_delivery_close_stopped = False
             return None
-        if blocks and blocks[-1].get('content_delivery_final') is True:
-            if await finish_saved_delivery(turn, model_round):
-                return None
+        delivery_closed = bool(getattr(handler, '_content_delivery_closed', False))
+        handler._content_delivery_closed = False
+        delivery_final = bool(blocks and blocks[-1].get('content_delivery_final') is True)
         if saving_content:
             response = runtime.checkpoint_base.get('_content_response_v1') or {}
-            if (response.get('phase') == 'committed' and response.get('delivery_complete')
+            delivery_final = delivery_final or (response.get('phase') == 'committed' and response.get('delivery_complete')
                     and any(b.get('content_artifact_id') == response.get('artifact_id')
-                            and b.get('content_delivery_final') for b in blocks)):
-                if await finish_saved_delivery(turn, model_round):
-                    return None
-        if getattr(handler, '_content_delivery_closed', False):
-            handler._content_delivery_closed = False
-            if await finish_saved_delivery(turn, model_round):
+                            and b.get('content_delivery_final') for b in blocks))
+        if delivery_final or delivery_closed:
+            decision = await finish_saved_delivery(turn, model_round)
+            if decision is True:
                 return None
+            if decision is False:
+                continue
         if saving_content and content_objects.save_repair_exhausted(prepared.messages):
             if await stop_parameter_repair(turn, model_round, exhausted=True):
                 return None
@@ -1760,6 +1789,9 @@ async def _run_loop(
             return form_hint
     if await stop_parameter_repair(prepared.budget.turns_used, model_round, exhausted=True):
         return None
+    if direct_enabled(runtime) and tool_argument_repairs.unresolved_image_batch(runtime, request, prepared.messages, blocks):
+        await finish_argument_repair(prepared.budget.turns_used, model_round, tool_argument_repairs.IMAGE_REPAIR_STOP)
+        return None
     if direct_enabled(runtime) and content_objects.retry_pending(prepared.messages):
         notice = {'type': 'text', 'text': content_objects.SAVE_FAILED_TEXT, 'content_delivery_final': True, 'content_incomplete': True}
         blocks.append(notice)
@@ -1793,9 +1825,6 @@ def _image_delivery_can_finish_silently(runtime):
         return False
     state = runtime.task_execution_state
     if not state.model_directed:
-        return False
-    plan = state.working_plan
-    if plan and any(item.status != 'completed' for item in plan.steps):
         return False
     from services.task_execution.direct_loop import end_candidate
 
@@ -1889,6 +1918,8 @@ async def _read_turn_impl(
                    and (content_tools.image_execution_request(request, runtime)
                         or getattr(prepared, 'saved_image_repeat', False)))
     silent_delivery = image_completion and _image_delivery_can_finish_silently(runtime)
+    image_repair_pending = (not task_review and runtime is not None
+        and tool_argument_repairs.unresolved_image_batch(runtime, request, prepared.messages, blocks))
     native_continuation = bool(getattr(runtime, 'checkpoint_base', {}).get('_continuation_input'))
     delivery = (content_tools.requested_delivery_tools(request, runtime)
                 if not task_review and not native_continuation and not image_completion
@@ -1911,7 +1942,8 @@ async def _read_turn_impl(
         and not content_objects.catalog(runtime.task_execution_state)
         and not getattr(getattr(runtime, 'skill_runtime', None), 'has_active_skills', False)
         and not probing_legacy)
-    defer_narrative = defer_narrative or image_reply or silent_delivery or bool(missing_delivery) or video_pending or display_pending or bool(draft_pending)
+    defer_narrative = (defer_narrative or image_reply or silent_delivery or bool(missing_delivery)
+                       or video_pending or display_pending or bool(draft_pending) or image_repair_pending)
     from services.handlers.interrupt_anchor import project_interrupt_history
 
     skills = runtime.skill_runtime if runtime and not task_review else None
@@ -2361,7 +2393,9 @@ async def _read_turn_impl(
         confirmed_item = media.approved[0] if media and media.confirmation_only and len(media.approved) == 1 else None
         turn_text = content_tools.verified_video_status_text(
             turn_text, fresh=video_receipts == {'new'}, confirmed_item=confirmed_item)
-    if (image_reply or silent_delivery or missing_delivery or video_pending or display_pending) and not content_output and turn_text and not draft_pending and not reply_authoring:
+    if ((image_reply or silent_delivery or missing_delivery or video_pending or display_pending)
+            and not content_output and turn_text and not draft_pending and not reply_authoring
+            and not image_repair_pending):
         totals.text += turn_text
         await sink.on_text(turn_text)
     return turn_text, turn_thinking, ordered_calls, previewed_call_ids
@@ -2520,8 +2554,8 @@ async def _execute_tools_impl(
     model_call_arguments = {}
     repair_wire_arguments = {}
     from services.task_execution import save_parameter_repair
-    repair_chat_images = (getattr(prepared, 'content_controls_available', False)
-                          and not content_tools.uses_server_image_plan(prepared))
+    repair_chat_images = direct_enabled(runtime)
+    offered_tools = getattr(prepared, 'content_visible_tools', {})
     syntax_owners = {*TASK_CONTROL_TOOLS, *SKILL_CONTROL_TOOLS, 'update_task_plan'}
     if getattr(prepared, 'content_controls_available', False) or direct_enabled(runtime):
         syntax_owners.discard(content_objects.SAVE)  # Structured drafts own their strict save contract.
@@ -2616,7 +2650,7 @@ async def _execute_tools_impl(
             syntax_batch = None
             if syntax_errors and runtime is not None:
                 syntax_batch = tool_argument_repairs.Batch.prepare(runtime, request, rejected_calls,
-                    getattr(prepared, 'content_visible_tools', {}), repair_chat_images=True)
+                    offered_tools, repair_chat_images=repair_chat_images)
             if syntax_batch and len(rejected_calls) < len(calls):
                 syntax_batch.state.stopped = False
             if any(call['name'] == content_objects.SAVE for call in rejected_calls):
@@ -2643,17 +2677,21 @@ async def _execute_tools_impl(
                 if syntax_batch and call['id'] in syntax_batch.rejections:
                     syntax_batch.rejections[call['id']] = output
                 prepared.messages.append({'role': 'tool', 'tool_call_id': call['id'], 'content': output})
+                internal = bool(repair_chat_images and syntax_batch and call['id'] in syntax_batch.rejections
+                    and tool_argument_repairs.internal_image_rejection(call['name'], output))
                 block = next((b for b in blocks if b.get('tool_call_id') == call['id']), None)
                 if block is not None:
-                    block.update(status='error', output=output)
-                    await sink.on_block_update(block)
+                    block.update(status='error', output=tool_argument_repairs.display_rejection(output) if internal else output)
+                    if not internal:
+                        await sink.on_block_update(block)
                 elif call['name'] != content_objects.SAVE:
                     block = {'type': 'tool_step', 'tool_call_id': call['id'], 'tool_name': call['name'],
                              'input': call['arguments'], 'status': 'error', 'output': output}
                     blocks.append(block)
-                    await sink.on_block(block)
+                    if not internal:
+                        await sink.on_block(block)
             if syntax_batch:
-                syntax_batch.record(runtime, prepared.messages, blocks)
+                syntax_batch.record(runtime, prepared.messages, blocks, internal_images=repair_chat_images)
                 if syntax_batch.state.stopped:
                     handler._tool_result_stop_reason = tool_argument_repairs.stop_message(runtime)
             if runtime is not None:
@@ -2703,8 +2741,7 @@ async def _execute_tools_impl(
     )
     if use_repair_contract and not recovery_only:
         repair_batch = tool_argument_repairs.Batch.prepare(
-            runtime, request, calls, getattr(prepared, 'content_visible_tools', {}),
-            repair_chat_images=repair_chat_images)
+            runtime, request, calls, offered_tools, repair_chat_images=repair_chat_images)
     repair_rejections = repair_batch.rejections if repair_batch else {}
     direct_reused=[]
     bound_sources = {}
@@ -3467,7 +3504,7 @@ async def _execute_tools_impl(
             planned_marker = plan_marker(blocks, runtime)
             if planned_marker is not None and calls:
                 if repair_batch:
-                    repair_batch.record(runtime, prepared.messages, blocks)
+                    repair_batch.record(runtime, prepared.messages, blocks, internal_images=repair_chat_images)
                 await runtime.safe_point(SafePoint.BEFORE_TOOL, replay_payload=_build_replay_context(
                     prepared.messages, blocks, turn, next_model_round=next_model_round,
                     repeated_tool_call_guard=repeated_tool_call_guard))
@@ -3673,7 +3710,7 @@ async def _execute_tools_impl(
                 if not assistant_already_present:
                     prepared.messages.append(assistant);assistant_already_present=True
                 if repair_batch:
-                    repair_batch.record(runtime, prepared.messages, blocks)
+                    repair_batch.record(runtime, prepared.messages, blocks, internal_images=repair_chat_images)
                 from services.task_execution.model_bridge import commit_projection
                 from services.task_execution.progress import marker
                 progress_marker=marker(blocks,candidate,plan_id=runtime.task_direct_plan_id)
@@ -3765,7 +3802,8 @@ async def _execute_tools_impl(
         if direct_enabled(runtime):
             from services.task_execution.direct_loop import bind_image_recipes
             candidate,recipe_errors=await bind_image_recipes(runtime,
-                [c for c in calls if c['id'] not in direct_errors],catalog,server_image_plan=server_image_plan)
+                [c for c in calls if c['id'] not in direct_errors and c['id'] not in repair_rejections],
+                catalog, server_image_plan=server_image_plan)
             direct_errors.update(recipe_errors)
             if candidate is not runtime.task_execution_state:
                 from services.task_execution.model_bridge import commit_projection
@@ -3774,7 +3812,7 @@ async def _execute_tools_impl(
                     next_model_round=next_model_round,repeated_tool_call_guard=repeated_tool_call_guard)
             from services.task_execution.direct_loop import duplicate_image_plan_items, reuse_images
             candidate,direct_reused,reused_parts,reuse_errors=await reuse_images(runtime,
-                [c for c in calls if c['id'] not in direct_errors])
+                [c for c in calls if c['id'] not in direct_errors and c['id'] not in repair_rejections])
             direct_errors.update(reuse_errors)
             if candidate is not runtime.task_execution_state:
                 blocks.extend(reused_parts)
@@ -3830,7 +3868,7 @@ async def _execute_tools_impl(
             blocks.append(block)
             await sink.on_block(block)
     if repair_batch:
-        repair_batch.record(runtime, prepared.messages, blocks)
+        repair_batch.record(runtime, prepared.messages, blocks, internal_images=repair_chat_images)
     guard = getattr(prepared, "image_arguments", None)
     recorded_recovery_ids = ({op.invocation_id for op in runtime.task_execution_state.operations
         if op.tool_name == 'generate_image' and str(op.owner_task_id) == str(runtime.task_id)}
@@ -4703,6 +4741,6 @@ async def _refresh_knowledge_after_steer(handler, request, prepared):
 def _last_tool_output(blocks: list[dict[str, Any]]) -> str:
     for block in reversed(blocks):
         text = block.get("output") or block.get("text")
-        if block.get("type") in {"tool_result", "tool_step"} and text:
+        if block.get("type") in {"tool_result", "tool_step"} and text and not block.get('internal_image_repair'):
             return str(text)[:2000]
     return ""

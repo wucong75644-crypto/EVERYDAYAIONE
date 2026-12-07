@@ -57,44 +57,101 @@ async def review_model_completion(*, runtime, prepared, blocks, build_checkpoint
     if state.status != 'active':
         return False
     if state.model_directed:
-        from .direct_loop import advance_results,end_candidate
-        current=await advance_results(runtime,prepared)
-        candidate=end_candidate(current)
-        from .delivery_evidence import read
-        delivery = read(runtime, getattr(runtime, '_content_delivery_request', None), blocks=blocks)
-        from .completion import awaiting_user_input
+        from .completion import awaiting_user_input, delivery_blocked
         from .content_completion import phase
+        from .delivery_evidence import read
+        from .direct_loop import advance_results, end_candidate, pending_plan_steps
+        from .reducer import ready_steps
+
+        current = await advance_results(runtime, prepared)
+        candidate = end_candidate(current)
         request = getattr(runtime, '_content_delivery_request', None)
+        delivery = read(runtime, request, blocks=blocks)
         pending = phase(runtime, request, prepared=prepared, blocks=blocks) if request is not None else None
+        waiting = awaiting_user_input(runtime, request)
+        blocked = delivery_blocked(runtime)
+        plan_steps = pending_plan_steps(current)
+        failed_dispatch = any(op.status == 'failed_after_dispatch' and op.step_id not in current.retired_call_steps
+                              for op in current.operations)
+        held = {op.step_id for op in current.operations
+                if op.status in {'reserved', 'accepted', 'uncertain', 'failed_after_dispatch'}}
+        ready = [step for step in ready_steps(current) if step.id not in held]
+        unconfirmed = (delivery.state == 'unconfirmed'
+                       or any(op.status in {'reserved', 'uncertain'} for op in current.operations))
+        # Images already accepted can finish independently. A verified missing
+        # submission can proceed while they run, using the original item bindings.
+        missing_submission = bool(pending and pending['stage'] == 'execute_required'
+                                  and pending.get('remaining_items', 0) > 0)
+        actionable = ready or missing_submission or ((pending or plan_steps) and not failed_dispatch)
+        can_continue = (
+            not exhausted and not completion_notice and not waiting and not blocked and not unconfirmed
+            and candidate.status != 'waiting_approval'
+            and (candidate.status != 'waiting_dependencies' or missing_submission or ready)
+            and actionable
+            and current.budget_corrections_used < current.correction_limit
+            and current.budget_rounds_used < current.model_round_limit
+        )
+        old_messages = list(prepared.messages)
         notice = None
-        if exhausted:
+        if can_continue:
+            window = current.execution_window
+            if window is not None:
+                window = window.model_copy(update={'correction_count': window.correction_count + 1})
+            candidate = candidate.model_copy(update={
+                'status': 'active', 'execution_window': window,
+                'correction_count': current.correction_count + 1,
+            })
+            from .reference_boundary import for_runtime
+            feedback = for_runtime(runtime).value({
+                'pending_action': pending, 'pending_plan_steps': plan_steps,
+                'ready_steps': [step.title for step in ready],
+                'instruction': '对照用户当前要求与已有成果，补齐尚未交付的工作。'
+                               '按本轮工具定义操作，保留已保存的原稿。'
+                               '不重发已受理、派发后失败或结果待核实的操作。'
+                               '计划待办应以真实结果更新。缺少必要条件时明确询问。',
+            })
+            prepared.messages[:] = [message for message in prepared.messages if not (
+                message.get('role') == 'system' and isinstance(message.get('content'), str)
+                and message['content'].startswith('[Task completion check]'))]
+            prepared.messages.append({'role': 'system', 'content': '[Task completion check]\n'
+                + json.dumps(feedback, ensure_ascii=False)})
+        elif waiting or blocked:
+            if candidate.status not in {'waiting_dependencies', 'waiting_approval'}:
+                candidate = candidate.model_copy(update={'status': 'partial' if unconfirmed else 'waiting_input'})
+        elif candidate.status not in {'waiting_dependencies', 'waiting_approval'} and (
+                exhausted or completion_notice or pending or plan_steps or ready or
+                delivery.state in {'open', 'unconfirmed'} or
+                delivery.state == 'complete' and delivery.publication != 'committed'):
             candidate = candidate.model_copy(update={'status': 'partial'})
-            notice = {'type': 'text', 'text': completion_notice or '本次处理达到执行上限，尚未全部完成。已完成的内容和已受理的图片任务均已保留，未提交的操作没有执行；待核实的图片不会重复提交。',
-                      'task_status': 'partial', 'stop_reason': 'max_turns', 'content_incomplete': True}
-            blocks.append(notice)
-        elif awaiting_user_input(runtime, request) and candidate.status == 'completed':
-            candidate = candidate.model_copy(update={'status': 'waiting_input'})
-        elif (delivery.state in {'open', 'unconfirmed'}
-              or delivery.state == 'complete' and delivery.publication != 'committed'
-              or pending) and candidate.status == 'completed':
-            candidate = candidate.model_copy(update={'status': 'partial'})
-            if not (pending and getattr(prepared, 'delivery_status_incomplete', False)):
-                notice = {'type': 'text', 'text': pending['message'] if pending else '文字稿尚未全部交付，已保存的稿件保留，可接续关闭交付。',
-                          'task_status': 'partial', 'content_incomplete': True}
+            if completion_notice or not (pending and getattr(prepared, 'delivery_status_incomplete', False)):
+                text = completion_notice or (pending['message'] if pending else '任务尚未全部完成，已保留当前成果。')
+                if exhausted and not completion_notice:
+                    text = '本次处理达到执行上限，尚未全部完成。已保存的成果和已受理的任务均已保留。'
+                if plan_steps:
+                    text += '\n待完成：' + '、'.join(plan_steps)
+                notice = {'type': 'text', 'text': text, 'task_status': 'partial', 'content_incomplete': True}
+                if exhausted:
+                    notice['stop_reason'] = 'max_turns'
                 blocks.append(notice)
+        if completion_notice and notice is None:
+            notice = {'type': 'text', 'text': completion_notice, 'content_incomplete': True}
+            blocks.append(notice)
         sequence = runtime.replay_save_sequence
         try:
-            await commit_projection(runtime=runtime,candidate=candidate,prepared=prepared,blocks=blocks,
-                point=SafePoint.BEFORE_COMMIT,build_checkpoint=build_checkpoint,turn=turn,
-                next_model_round=next_model_round,repeated_tool_call_guard=repeated_tool_call_guard,
-                checkpoint_overlay=terminal_result)
+            await commit_projection(runtime=runtime, candidate=candidate, prepared=prepared, blocks=blocks,
+                point=SafePoint.AFTER_MODEL if can_continue else SafePoint.BEFORE_COMMIT,
+                build_checkpoint=build_checkpoint, turn=turn,
+                next_model_round=next_model_round, repeated_tool_call_guard=repeated_tool_call_guard,
+                checkpoint_overlay=terminal_result if not can_continue else None)
         except BaseException:
-            if notice is not None and runtime.replay_save_sequence == sequence:
-                blocks.remove(notice)
+            if runtime.replay_save_sequence == sequence:
+                prepared.messages[:] = old_messages
+                if notice is not None:
+                    blocks.remove(notice)
             raise
         if notice is not None and sink is not None:
             await sink.on_block(notice)
-        return False
+        return bool(can_continue)
     from .requirement_changes import blocked as revision_blocked
     if revision_blocked(runtime):
         candidate=TaskState.model_validate({**state.model_dump(),'revision':state.revision+1,'status':'waiting_input'})

@@ -17,6 +17,18 @@ INVALID = 'MODEL_TOOL_ARGUMENTS_INVALID'
 EXHAUSTED = 'MODEL_TOOL_ARGUMENT_REPAIR_EXHAUSTED'
 STOP = '本轮工具参数多次校验失败，相关调用均未发出。请补充或调整要求后再试。'
 CANVAS_STOP = '本轮画布来源与已送达素材的绑定不一致，图片任务尚未提交。请重试本次操作。'
+IMAGE_REPAIR_NUDGE = ('[Image argument repair] 还有图片调用未通过当前参数校验。'
+                      '按上一批工具返回与当前工具定义修正后重试未提交的调用。'
+                      '保留原文、真实图片引用和已确认规格，避免重发已受理的调用。'
+                      '资料不足时请明确询问。')
+IMAGE_REPAIR_STOP = '部分图片请求的参数尚未确认，相关任务未提交。已保存的成果和已受理的任务均已保留。'
+
+
+def internal_image_rejection(tool_name, output):
+    if tool_name != 'generate_image':
+        return False
+    detail = json.loads(output)
+    return bool(detail.get('issues') and detail.get('code') in {INVALID, EXHAUSTED})
 
 
 class Checkpoint(BaseModel):
@@ -146,8 +158,7 @@ class Batch:
             parameters = offers.get(name, {}).get('parameters')
             if parameters is None:
                 continue
-            chat_image = (repair_chat_images and name == 'generate_image'
-                          and not {'content_source', 'draft', 'edit_instruction'}.isdisjoint(parameters.get('properties', {})))
+            chat_image = repair_chat_images and name == 'generate_image'
             if not chat_image and name not in REVIEWED_MODEL_TOOLS and name != 'plan_ecommerce_images':
                 continue
             args = {}
@@ -233,7 +244,7 @@ class Batch:
         if terminal:
             self.state.reason='canvas_binding'
 
-    def record(self, runtime, messages, blocks):
+    def record(self, runtime, messages, blocks, *, internal_images=False):
         # Preserve tool-call/result pairing in the old transcript format. A
         # rollback reader also sees these calls as closed and cannot dispatch them.
         recorded = {message.get('tool_call_id') for message in messages if message.get('role') == 'tool'}
@@ -242,8 +253,28 @@ class Batch:
                 messages.append({'role': 'tool', 'tool_call_id': call_id, 'content': output})
         for block in blocks:
             if block.get('tool_call_id') in self.rejections:
-                block.update(status='error', output=display_rejection(self.rejections[block['tool_call_id']]))
+                output = self.rejections[block['tool_call_id']]
+                block.update(status='error', output=display_rejection(output))
+                if internal_images and internal_image_rejection(block.get('tool_name'), output):
+                    block['internal_image_repair'] = True
         runtime.checkpoint_base[KEY] = self.state.model_dump(mode='json',exclude_none=True)
+
+
+def unresolved_image_batch(runtime, request, messages, blocks):
+    """Only the current input's last image batch can request another sample."""
+    repair = read(runtime)
+    changes = getattr(runtime, 'task_user_changes', None)
+    if (repair is None or repair.input_version != _input_version(runtime, _input_id(runtime, request, repair))
+            or changes and any(not item.delivered for item in changes.items)):
+        return False
+    for message in reversed(messages):
+        if message.get('role') == 'assistant' and message.get('tool_calls'):
+            names = {call['function']['name'] for call in message['tool_calls']}
+            if 'generate_image' in names:
+                call_ids = {call['id'] for call in message['tool_calls']}
+                return any(block.get('internal_image_repair') and block.get('tool_call_id') in call_ids
+                           for block in blocks)
+    return False
 
 
 def display_rejection(raw):

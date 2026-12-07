@@ -473,6 +473,16 @@ class Settings(BaseSettings):
     environment: str = "development"
 
     @property
+    def web_chat_uses_actor(self) -> bool:
+        return self.conversation_actor_web_enabled or self.agent_task_execution_enabled
+
+    @property
+    def new_chat_task_protocol(self) -> Literal["legacy", "plan_led", "model_directed"]:
+        if not self.agent_task_execution_enabled:
+            return "legacy"
+        return "model_directed" if self.agent_task_model_directed_enabled else "plan_led"
+
+    @property
     def is_production(self) -> bool:
         """是否为生产环境"""
         return self.app_env == "production"

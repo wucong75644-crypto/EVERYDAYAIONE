@@ -97,6 +97,9 @@ def _rejection(name, issues, parameters):
     if name == 'generate_image' and 'edit_instruction' in (parameters or {}).get('properties', {}):
         from services.task_execution.inline_image_action import EDIT_GUIDANCE
         guidance += EDIT_GUIDANCE
+    if name == 'generate_image' and any(issue['path'] in {'$.negative_prompt', '$.reference_images'} for issue in issues):
+        guidance += ('若这些字段承载用户要求，使用当前工具支持的已保存方案、完整原文和真实图片引用来保留要求。'
+                     '无法确定原图或保留条件时，请用户确认。')
     if name == 'generate_image' and any(
         issue['path'] in {'$.draft.materials', '$.materials'}
         or issue['path'].startswith(('$.draft.materials.', '$.draft.materials[', '$.materials.', '$.materials['))
