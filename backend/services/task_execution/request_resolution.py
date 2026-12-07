@@ -132,14 +132,21 @@ def selection_schema(runtime=None):
                            'image_execution': action_target_contract.IMAGE_EXECUTION_SCHEMA}}}}
 
 
+def validate_action_target(runtime, target, focus, intent):
+    if not isinstance(target, dict):
+        return
+    action_target_contract.validate(intent, target.get('kind'))
+    if ((context(runtime) or {}).get('catalog_version') == 2 and target.get('kind') == 'content'
+            and intent in {'execute_saved', 'repeat'} and focus == 'current_request'):
+        raise TaskError('REQUEST_TARGET_FOCUS_CONFLICT')
+
+
 async def select(runtime, request, prepared, args):
     from services.agent.image.ecommerce_planner.workflow import ImageRequestContext
     workflow = getattr(prepared, 'ecom_workflow', None)
     raw_frame = args['request_context']
-    raw_target = raw_frame.get('target')
-    if isinstance(raw_target, dict):
-        # Preserve the specific target error before checking execution authority.
-        action_target_contract.validate(args['intent'], raw_target.get('kind'))
+    # Preserve specific target errors before checking execution authority.
+    validate_action_target(runtime, raw_frame.get('target'), raw_frame.get('focus'), args['intent'])
     from .request_window import action as selected_action, input_revision
     selected = selected_action(runtime, request)
     revision = input_revision(runtime, request)
@@ -362,11 +369,8 @@ def model_context(runtime):
 def freeze_frame(runtime, request, frame, intent, *, image_count=None):
     """One admission contract for router choices and later model corrections."""
     raw = frame.target.model_dump(mode='json', exclude_none=True) if frame.target else None
-    if raw:
-        action_target_contract.validate(intent, raw['kind'])
+    validate_action_target(runtime, raw, frame.focus, intent)
     if (context(runtime) or {}).get('catalog_version') == 2 and raw:
-        if raw['kind'] == 'content' and intent in {'execute_saved', 'repeat'} and frame.focus == 'current_request':
-            raise TaskError('REQUEST_TARGET_FOCUS_CONFLICT')
         if raw['kind'] == 'content' and intent in {'execute_saved', 'repeat'}:
             selected = next((g for g in groups(runtime) if g['artifact_id'] == raw['artifact_id'] and g['revision'] == raw['revision']), None)
             if (selected
