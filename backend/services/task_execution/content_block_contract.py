@@ -19,7 +19,8 @@ GUIDANCE = (
     '素材仅填写在document.items[].materials，顶层没有materials；materials是数组，reference是对象，不序列化为字符串；仅在需要显式绑定真实素材时填写；省略时沿用后台已有的原图保留与选择规则，不虚构引用。'
     'options仅填写当前Schema列出的执行参数，没有需要提交的规格则省略；配色、造型、材质、印刷工艺及其他视觉要求写入text，不放options。后台已管理的参数不重填，不在text重复规定输出参数。'
     '产品实际尺寸、比例关系和构图要求完整保留在text。'
-    '已有方案执行直接引用content_source，新格式图片必填真实block_ids，不重新抄写或保存；修订先读指定版本并遵循回执format_contract，旧稿仍保留原标题拼接规则，不能擅自转成新格式。base复制真实引用，'
+    '已标注用途的图片方案执行仅使用input块，可省略block_ids。图片方案中的设计拆解、替换建议和使用说明用display，完整提示词和实际图像限制用input。'
+    '已有方案执行直接引用content_source；未标注用途的旧稿按当前读取或修订指引处理。修订先读指定版本并遵循回执format_contract。base复制真实引用，'
     'updates用plan_id定位，block_ops明确replace/add/delete/move；replace提交该块完整新text。'
     '省略修改字段保留原值；新格式title/clear_title只修改索引，修改可见标题须提交对应text。清除索引显式用clear_title=true，不同时提供title。'
     '仅改规格只提交options并保留未改规格。共享修改用shared_block_ops。'
@@ -125,15 +126,15 @@ def save_schema():
             field.pop('default', None)
     branches = []
     for op, required, allowed in (
-            ('replace', ['block_id'], ['block_id', 'title', 'text', 'clear_title']),
-            ('add', ['text'], ['title', 'text', 'before_id']),
+            ('replace', ['block_id'], ['block_id', 'title', 'text', 'clear_title', 'purpose']),
+            ('add', ['text'], ['title', 'text', 'before_id', 'purpose']),
             ('delete', ['block_id'], ['block_id']),
             ('move', ['block_id'], ['block_id', 'before_id'])):
         branch = {'type': 'object', 'additionalProperties': False,
                   'required': ['op', *required], 'properties': {
                       'op': {'const': op}, **{key: operation['properties'][key] for key in allowed}}}
         if op == 'replace':
-            branch['anyOf'] = [{'required': ['title']}, {'required': ['text']}, {'required': ['clear_title']}]
+            branch['anyOf'] = [{'required': [key]} for key in ('title', 'text', 'clear_title', 'purpose')]
             branch['not'] = {'required': ['title', 'clear_title']}
         branches.append(branch)
     definitions['BlockOperation'] = {'oneOf': branches}
@@ -146,6 +147,8 @@ def save_schema():
         shape['properties']['options'] = copy.deepcopy(options)
     parameters['properties']['updates']['description'] = '仅修改选定方案：plan_id或原item_index定位，block_ops修改板块，options和materials只在变化时提供。省略字段保留，options提供时保留未改规格。'
     parameters['examples'] = examples()
+    block['properties']['purpose'] = {'type': 'string', 'enum': ['input', 'display'],
+        'description': 'input交给生成工具；display只展示给用户。旧稿省略时保留原值。'}
     parameters['x-content-profile'] = 'content-blocks-v1'
     return {'type': 'function', 'function': {'name': SAVE, 'description': guidance(), 'parameters': parameters}}
 
@@ -161,7 +164,7 @@ def workflow_examples(state):
             if 'orientation' in changes:
                 continue  # No fabricated ratio or unknown block identity in examples.
             patch['options'] = options
-        if changes.get('saved_revision') or changes.get('materials'):
+        if changes.get('saved_revision') or changes.get('image_prompt_boundary') or changes.get('materials'):
             continue  # Reads provide real IDs and materials; never invent them.
         if len(patch) > 1:
             result.append({'base': row['content_source'], 'updates': [patch],

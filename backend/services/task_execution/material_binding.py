@@ -48,6 +48,24 @@ def execution_inputs(materials):
     return [{**reference, 'role': roles(names)} for reference, names in grouped.values()]
 
 
+def check_authoring(item, candidates, context, *, requires_choice):
+    """Keep confirmed roles and reject an unresolved image choice at save time."""
+    permitted = {identity(image.reference) for image in candidates}
+    selected = {identity(material.reference) for material in item.materials}
+    if not selected <= permitted:
+        raise TaskError('CONTENT_SOURCE_IMAGE_UNAVAILABLE')
+    shared = (context.materials or ()) if context is not None else ()
+    required = {identity(material.reference) for material in shared if material.usage == 'input'}
+    analysis_only = {identity(material.reference) for material in shared if material.usage == 'analysis'} - required
+    actual = {identity(material.reference) for material in item.materials if material.usage == 'input'}
+    if required - actual or actual & analysis_only or (context is not None and (
+            context.reference_usage == 'input' and not actual or context.reference_usage == 'analysis' and actual)):
+        raise TaskError('CONTENT_AUTHOR_MATERIALS_REQUIRED')
+    if (requires_choice and not selected and 'materials' not in item.model_fields_set
+            and (context is None or context.reference_usage != 'analysis')):
+        raise TaskError('CONTENT_AUTHOR_MATERIALS_REQUIRED')
+
+
 def resolved_identity(reference):
     if all(reference.get(k) is not None for k in ('workspace_path', 'file_version', 'content_sha256')):
         return ('file', reference['workspace_path'], tuple(reference['file_version']), reference['content_sha256'])

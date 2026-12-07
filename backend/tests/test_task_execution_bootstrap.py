@@ -118,7 +118,8 @@ async def test_failed_initial_save_restores_uninitialized_state_and_transcript()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mode', ['new_enabled', 'new_model_directed', 'legacy_enabled', 'resume_disabled', 'tampered',
+@pytest.mark.parametrize('mode', ['new_enabled', 'new_model_directed', 'queued_new_after_rollback', 'queued_legacy_after_cutover',
+                                'legacy_enabled', 'resume_disabled', 'tampered',
                                 'missing_context', 'wrong_context', 'bad_context_version', 'resume_uuid_window', 'resume_short_window'])
 async def test_actual_executor_admission_and_frozen_bootstrap_recovery(monkeypatch, mode):
     from core.config import get_settings
@@ -134,7 +135,7 @@ async def test_actual_executor_admission_and_frozen_bootstrap_recovery(monkeypat
     actor, conversation, task_id = str(s.actor_user_id), str(s.conversation_id), str(s.root_task_id)
     message_id = str(s.source_message_ids[0])
     context_failure = mode in {'missing_context', 'wrong_context', 'bad_context_version'}
-    model_directed = mode == 'new_model_directed' or context_failure or resume_window
+    model_directed = mode in {'new_model_directed', 'queued_new_after_rollback'} or context_failure or resume_window
     db = _DB({'id': message_id, 'conversation_id': conversation, 'turn_id': 'turn', 'role': 'user',
         'content': [{'type': 'text', 'text': source.original_goal}]}, conversation={
         'id': conversation, 'org_id': None, 'user_id': actor, 'source': 'web', 'scope_type': 'user'})
@@ -165,7 +166,8 @@ async def test_actual_executor_admission_and_frozen_bootstrap_recovery(monkeypat
     db.rpc = followup_rpc
     store = _ReplayCheckpointStore()
     store.write = AsyncMock(return_value={'outcome': 'saved'})
-    if mode not in {'new_enabled','new_model_directed'} and not context_failure:
+    queued_protocol = {'queued_new_after_rollback': 'model_directed', 'queued_legacy_after_cutover': 'legacy'}.get(mode)
+    if mode not in {'new_enabled','new_model_directed'} and not queued_protocol and not context_failure:
         payload = {'messages': [], 'content_blocks': [], 'turn_index': 0, 'tool_call_ids': []}
         if mode in {'resume_disabled', 'tampered'} or resume_window:
             payload['_task_bootstrap'] = source.checkpoint()
@@ -177,8 +179,9 @@ async def test_actual_executor_admission_and_frozen_bootstrap_recovery(monkeypat
         if mode == 'tampered':
             payload['_task_bootstrap']['input']['original_goal'] = '替换原始用户目标'
         store.read_result = {'outcome': 'found', 'payload': payload}
-    monkeypatch.setattr(get_settings(), 'agent_task_execution_enabled', mode != 'resume_disabled')
-    monkeypatch.setattr(get_settings(), 'agent_task_model_directed_enabled', model_directed or mode == 'resume_disabled')
+    monkeypatch.setattr(get_settings(), 'agent_task_execution_enabled', mode not in {'resume_disabled', 'queued_new_after_rollback'})
+    monkeypatch.setattr(get_settings(), 'agent_task_model_directed_enabled', mode != 'queued_new_after_rollback'
+        and (model_directed or mode in {'resume_disabled', 'queued_legacy_after_cutover'}))
     captured = []
 
     async def execute_chat(**kwargs):
@@ -186,7 +189,7 @@ async def test_actual_executor_admission_and_frozen_bootstrap_recovery(monkeypat
         assert runtime.task_plan_candidates == ({plan_id: plan} if model_directed else {})
         if resume_window:
             assert runtime.checkpoint_base['_request_context_v1'] == payload['_request_context_v1']
-        elif mode == 'new_model_directed':
+        elif mode in {'new_model_directed', 'queued_new_after_rollback'}:
             assert runtime.checkpoint_base['_request_context_v1']['image_reference_version'] == 1
         captured.append(runtime.task_bootstrap)
         return ChatExecutionResult(parts=[TextPart(text='结果')], content_blocks=[],
@@ -200,6 +203,8 @@ async def test_actual_executor_admission_and_frozen_bootstrap_recovery(monkeypat
         context_through_message_id=None, execution_attempt=1, execution_mode='serial')
     task = {'id': task_id, 'conversation_id': conversation, 'assistant_message_id': str(uuid4()),
         'user_id': actor, 'org_id': None, 'model_id': 'auto', 'request_params': {}}
+    if queued_protocol:
+        task['delivery_context'] = {'actor': True, 'channel': 'web', 'task_protocol': queued_protocol}
     if context_failure:
         with pytest.raises(RuntimeError, match='REQUEST_CONTEXT_READ_UNCONFIRMED'):
             await executor.execute(task, claim, asyncio.Event())
@@ -210,7 +215,7 @@ async def test_actual_executor_admission_and_frozen_bootstrap_recovery(monkeypat
         assert captured == []
     else:
         await executor.execute(task, claim, asyncio.Event())
-        assert (captured[0] is not None) == (mode != 'legacy_enabled')
+        assert (captured[0] is not None) == (mode not in {'legacy_enabled', 'queued_legacy_after_cutover'})
         if captured[0] is not None:
             from dataclasses import replace
             expected=replace(source,require_coverage_review=mode=='new_enabled',model_directed=model_directed).checkpoint()

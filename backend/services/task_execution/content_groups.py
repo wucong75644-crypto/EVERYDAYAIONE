@@ -168,7 +168,8 @@ def index_document(text: str, *, allow_plain=False, fenced_prompts=False) -> Ind
     return IndexedGroup(document, tuple(gaps), tuple(spans))
 
 
-def bind_group(document, images, request_text, selected=None, *, infer_materials=True, semantic_context=None):
+def bind_group(document, images, request_text, selected=None, *, infer_materials=True, semantic_context=None,
+               current_images=(), image_plan=False):
     """Keep unknown/analysis-only provenance available without creating an execution input."""
     from .content_objects import image_materials
     shared_size = semantic_context.size.model_dump(exclude_none=True) if semantic_context is not None else {}
@@ -191,11 +192,19 @@ def bind_group(document, images, request_text, selected=None, *, infer_materials
             from .contracts import TaskError
             raise TaskError('CONTENT_SOURCE_IMAGE_UNAVAILABLE')
 
-    unique = len(images) == 1 and (infer_materials or semantic_context is not None)
     analysis_only = semantic_context is not None and semantic_context.reference_usage == 'analysis'
     shared = selected
-    if semantic_context is not None and shared is None and unique and semantic_context.reference_usage == 'input':
-        shared = (1,)
+    if semantic_context is not None and shared is None and semantic_context.reference_usage == 'input':
+        candidates = images
+        if image_plan:
+            target = semantic_context.target
+            candidates = current_images or images
+            if target is not None and target.kind == 'image':
+                candidates = [image for image in images if image.reference.message_id == target.source_message_id
+                              and image.reference.content_index == target.content_index]
+        if len(candidates) == 1 and selected_materials is None:
+            shared = tuple(index for index, image in enumerate(images, 1)
+                           if image.reference == candidates[0].reference)
     items = []
     if semantic_context is not None and any(index > len(document.items)
             for rule in semantic_context.size_rules for index in rule.item_indices):
@@ -234,7 +243,7 @@ def bind_group(document, images, request_text, selected=None, *, infer_materials
                 if 'size_requirement' not in options:
                     options.setdefault('aspect_ratio', 'auto')
         bound = item.model_copy(update={'materials': materials, 'options': options})
-        if 'materials' not in item.model_fields_set and selected is None:
+        if 'materials' not in item.model_fields_set and (image_plan or selected is None):
             bound.__pydantic_fields_set__.discard('materials')
         items.append(bound)
     return document.model_copy(update={'items': tuple(items)})

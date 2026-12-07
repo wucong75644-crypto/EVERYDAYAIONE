@@ -270,7 +270,7 @@ class ActorWebSink:
         self._content_offsets.clear()
         self._blocks = [
             dict(block) for block in (accumulated_blocks or [])
-            if isinstance(block, dict)
+            if isinstance(block, dict) and not block.get("internal_image_repair")
         ]
 
     async def _persist(self, *, required: bool = False) -> None:

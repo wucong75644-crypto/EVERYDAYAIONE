@@ -45,7 +45,10 @@ def _handler() -> MagicMock:
 
 
 @pytest.mark.asyncio
-async def test_enqueue_is_stable_atomic_and_contains_no_secret():
+async def test_enqueue_is_stable_atomic_and_contains_no_secret(monkeypatch):
+    from core.config import get_settings
+    monkeypatch.setattr(get_settings(), 'agent_task_execution_enabled', True)
+    monkeypatch.setattr(get_settings(), 'agent_task_model_directed_enabled', True)
     handler = _handler()
     wakeup = AsyncMock(return_value=True)
 
@@ -86,6 +89,7 @@ async def test_enqueue_is_stable_atomic_and_contains_no_secret():
     assert handler.db.rpc.call_args.args[0] == "enqueue_wecom_generation_turn_v2"
     delivery = first_params["p_delivery_context"].obj
     assert delivery["channel"] == "wecom"
+    assert delivery["task_protocol"] == "model_directed"
     assert delivery["chatid"] == "chat"
     assert delivery["stream_req_id"] == "req-1"
     assert delivery["stream_id"] == "stream-1"

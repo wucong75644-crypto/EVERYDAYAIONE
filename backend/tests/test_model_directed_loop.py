@@ -617,3 +617,62 @@ async def test_selected_fragments_survive_batch_reads_without_last_item_overwrit
     state=content_tools.checkpoint_state(runtime)
     assert 'selected_sources' not in state and 'bindings' not in state
     assert not seen
+
+
+@pytest.mark.asyncio
+async def test_saved_report_with_pending_image_plan_resumes_then_reports_partial():
+    from services.task_execution.model_bridge import review_model_completion
+    from services.task_execution.model_directed import update_working_plan
+    from services.task_execution.reducer import complete_step, register_artifacts
+    from tests.test_task_execution_reducer import artifact
+
+    runtime, prepared, handler, _ = case()
+    bootstrap = replace(runtime.task_bootstrap, original_goal='保存分析报告，然后生成六张图片')
+    state = record_calls(None, bootstrap, [ToolCall('report', 'save_task_text', {'text': '报告'})],
+                         build_capability_catalog())
+    state = update_working_plan(state, {'steps': [
+        {'step': '保存分析报告', 'status': 'completed'},
+        {'step': '生成六张图片', 'status': 'pending'},
+    ]})
+    step = state.steps[0].id
+    state = register_artifacts(state, [artifact(state, step)])
+    runtime.task_execution_state = complete_step(state, step, [step])
+    blocks = []
+    terminal = AsyncMock(return_value={})
+
+    async def review():
+        return await review_model_completion(runtime=runtime, prepared=prepared, blocks=blocks,
+            build_checkpoint=_build_replay_context, turn=1, next_model_round=2, terminal_result=terminal)
+
+    assert await review()
+    assert runtime.task_execution_state.status == 'active'
+    assert '生成六张图片' in prepared.messages[-1]['content']
+    terminal.assert_not_awaited()
+    for _ in range(state.correction_limit - 1):
+        assert await review()
+    assert not await review()
+    assert runtime.task_execution_state.status == 'partial'
+    assert len(runtime.task_execution_state.artifacts) == 1
+    assert '生成六张图片' in blocks[-1]['text']
+    terminal.assert_awaited_once()
+    handler._execute_tool_calls.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation_status, expected', [
+    ('accepted', 'waiting_dependencies'), ('uncertain', 'partial'), ('failed_after_dispatch', 'partial'),
+])
+async def test_known_image_receipts_prevent_plan_only_automatic_resubmission(operation_status, expected):
+    from services.task_execution.model_bridge import review_model_completion
+    from services.task_execution.model_directed import update_working_plan
+    from tests.test_model_directed_records import operation_state
+
+    runtime, prepared, _, _ = case()
+    bootstrap, state = operation_state(operation_status)
+    runtime.task_bootstrap = bootstrap
+    runtime.task_execution_state = update_working_plan(state, {'steps': [{'step': '制作图片', 'status': 'pending'}]})
+    assert not await review_model_completion(runtime=runtime, prepared=prepared, blocks=[],
+        build_checkpoint=_build_replay_context, turn=1, next_model_round=2)
+    assert runtime.task_execution_state.status == expected
+    assert runtime.task_execution_state.operations == state.operations
+    assert runtime.task_execution_state.correction_count == 0

@@ -252,6 +252,17 @@ def ordinary_draft_tools(tools):
     return result
 
 
+def authors_image_plan(request, runtime, frame=None):
+    """Use the frozen authoring decision, irrespective of how the user phrases it."""
+    intent = semantic_intent(request, runtime)
+    if intent == 'write_then_submit_images':
+        return True
+    if intent != 'write':
+        return False
+    frame = frame if frame is not None else semantic_context(request, runtime)
+    return frame is not None and frame.image_plan is True
+
+
 def authored_text_request(request, runtime=None):
     """Ordinary numbered answers are not execution artifacts."""
     return semantic_intent(request, runtime) in {'write', 'write_then_submit_images'}

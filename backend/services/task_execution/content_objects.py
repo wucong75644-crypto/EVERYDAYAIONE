@@ -74,7 +74,7 @@ class ImageMessageReference(Fact):
 class ImageContentReference(ContentReference):
     block_ids: tuple[Key, ...] | None = Field(default=None, min_length=1, max_length=200,
         json_schema_extra={'uniqueItems': True},
-        description='精确选择本方案及共享内容中实际用于生图的板块ID；新格式必须填写。只拼所选text，按存档顺序，不自动加入分析、标题或共享块。')
+        description='精确选择本方案及共享内容中实际用于生图的板块ID；有用途标记的方案可省略，后台按存档顺序使用所有 input，包括明确标记的共用要求；只供展示的块不执行。')
     regenerate: str | None = Field(
         default=None, min_length=1, max_length=1000,
         description='用户本轮明确要求再生成一张新图时，逐字填写包含该要求的完整本轮文字。查看或继续已有图片时省略。')
@@ -679,6 +679,11 @@ def content_image_receipts(state):
                 if previous and prior.text_format == record.document.text_format == 'markdown_complete_v1':
                     try:
                         selected = previous['selection'].get('block_ids')
+                        if any(block.purpose == 'input' for block in new.blocks):
+                            from .content_blocks import selected_blocks
+                            input_ids = {block.id for block in selected_blocks(record.document, new) if block.purpose == 'input'}
+                            if set(selected or ()) != input_ids:
+                                continue  # The prior receipt remains attached to the historical recipe.
                         unchanged = (old.materials == new.materials and old.options == new.options
                             and render_plan(prior, old, selected) == render_plan(record.document, new, selected))
                     except TaskError:
@@ -927,7 +932,7 @@ def current_source_images(request, runtime=None):
     return tuple(images)
 
 
-def registration_source_images(request, runtime, *, semantic_context=None):
+def registration_source_images(request, runtime, *, semantic_context=None, document=None):
     # Historic candidates are provenance, not current attachment positions.
     images = list(current_source_images(request, runtime))
     for image in historical_source_images(runtime):
@@ -936,7 +941,10 @@ def registration_source_images(request, runtime, *, semantic_context=None):
     # An unfinished prior request may have uploads but no saved document yet.
     # Only add the explicitly selected, server-observed identities; never pick
     # the latest image merely because this turn has no attachment.
-    if semantic_context is not None and semantic_context.materials:
+    materials = list(semantic_context.materials or ()) if semantic_context is not None else []
+    if document is not None:
+        materials.extend(material for item in document.items for material in item.materials)
+    if materials:
         from .request_resolution import context
         from .image_history import recovered
         snapshot = context(runtime) or {}
@@ -945,7 +953,7 @@ def registration_source_images(request, runtime, *, semantic_context=None):
             'message_id': image['source_message_id'], 'content_index': image['content_index']}}
             for image in snapshot.get('image_results', ())]
         known += list(recovered(runtime))
-        for material in semantic_context.materials:
+        for material in materials:
             if material.reference in [image.reference for image in images]:
                 continue
             matched = next((image for image in known
@@ -958,7 +966,8 @@ def registration_source_images(request, runtime, *, semantic_context=None):
 
 def save(runtime, call, registry, *, has_image_attachments=False, source_images=(), checked_message=None,
          display_gaps=(), author_request=None, allow_implicit_execution_materials=False, confirmation_items=(),
-         confirmation_tool=None, request_context=None, waiting_conditions=None, execution_override=None):
+         confirmation_tool=None, request_context=None, waiting_conditions=None, execution_override=None,
+         image_plan=False, repair_image_boundary=False, current_images=()):
     from services.tools import ToolCall
     from .model_directed import record_calls, call_binding
     from .direct_loop import active_image_methods
@@ -1048,9 +1057,17 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
             author_request is not None or explicit_execution or value.message_source is not None)):
         from .content_groups import bind_group
         document = bind_group(document, source_images, author_request or '', infer_materials=not explicit_execution,
-            semantic_context=request_context)
-    if (value.message_source is None and document is not None and value.continue_execution and has_image_attachments
-            and any(not item.materials for item in document.items)):
+            semantic_context=request_context, current_images=current_images, image_plan=image_plan)
+    if image_plan and document is not None and value.base is None and value.message_source is None:
+        from .material_binding import check_authoring
+        if (any(block.purpose is None for block in document.shared_blocks)
+                or any(not any(block.purpose == 'input' for block in item.blocks)
+                    or any(block.purpose is None for block in item.blocks) for item in document.items)):
+            raise TaskError('CONTENT_IMAGE_PROMPT_BOUNDARY_REQUIRED')
+        for item in document.items:
+            check_authoring(item, source_images, request_context, requires_choice=bool(current_images))
+    if (not image_plan and value.message_source is None and document is not None
+            and value.continue_execution and has_image_attachments and any(not item.materials for item in document.items)):
         raise TaskError(ATTACHMENT_USAGE_REQUIRED)
     proposal = runtime.checkpoint_base.get('_content_response_v1') or {}
     proposal_id = (proposal.get('proposal_id') if any(c.get('id') == call['id'] for c in proposal.get('calls', ())) else None)
@@ -1095,7 +1112,11 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
                     f'{runtime.task_id}:{save_seed}:{update.item_index}'), body='', display_prefix=None)
             elif old.blocks and 'body' in patch:
                 raise TaskError('CONTENT_BODY_BLOCKS_CONFLICT')
-            items[update.item_index-1] = ContentItem.model_validate({**old.model_dump(mode='json'), **patch})
+            revised = ContentItem.model_validate({**old.model_dump(mode='json'), **patch})
+            if repair_image_boundary and request_context is not None:
+                from .content_blocks import check_image_boundary_repair
+                check_image_boundary_repair(previous, old, revised, preserve_text=request_context.content_change != 'body')
+            items[update.item_index - 1] = revised
             indices.add(update.item_index)
         document = previous.model_copy(update={'items':tuple(items)})
         if value.shared_block_ops:
@@ -1272,22 +1293,37 @@ def compile_input(state, name, arguments, reference, *, allow_old=False, request
     if not allow_old and not is_current(state, artifact.id):
         raise TaskError('CONTENT_BASE_VERSION_CHANGED')
     block_ids = selection.block_ids if isinstance(selection, ImageContentReference) else None
-    from .content_blocks import MARKDOWN_FORMAT
-    if name == 'generate_image' and record.document.text_format == MARKDOWN_FORMAT and block_ids is None:
-        raise TaskError('CONTENT_BLOCK_SELECTION_REQUIRED')
-    if name == 'generate_image' and block_ids is not None:
-        from .content_blocks import selected_blocks
-        if any(block.purpose == 'display' for block in selected_blocks(record.document, item, block_ids)):
-            raise TaskError('CONTENT_BLOCK_DISPLAY_ONLY')
+    from .content_blocks import MARKDOWN_FORMAT, selected_blocks
+    if name == 'generate_image':
+        execution_ids = (tuple(block.id for block in selected_blocks(record.document, item) if block.purpose == 'input')
+                         if any(block.purpose == 'input' for block in item.blocks) else ())
+        if block_ids is None and execution_ids and not allow_old:
+            block_ids = execution_ids
+        if block_ids is None and record.document.text_format == MARKDOWN_FORMAT:
+            raise TaskError('CONTENT_BLOCK_SELECTION_REQUIRED')
+        if block_ids is not None:
+            if any(block.purpose == 'display' for block in selected_blocks(record.document, item, block_ids)):
+                raise TaskError('CONTENT_BLOCK_DISPLAY_ONLY')
+            if execution_ids and not allow_old and set(block_ids) != set(execution_ids):
+                raise TaskError('CONTENT_IMAGE_PROMPT_SELECTION_INCOMPLETE')
     text = render_plan(record.document, item, block_ids)
     if block_ids is not None:
-        from .content_blocks import selected_blocks
         block_ids = tuple(b.id for b in selected_blocks(record.document, item, block_ids))
         selection = selection.model_copy(update={'block_ids': block_ids})
     from .material_binding import execution_inputs
     inputs = execution_inputs(item.materials)
     result = dict(item.options)
     if name == 'generate_image':
+        if (execution_ids and not allow_old and request_context is not None
+                and (selection.image_override or selection.source_image_indices)):
+            from .material_binding import identity
+            if selection.image_override:
+                selected_images = selection.image_override
+            else:
+                selected_images = _selected_image_inputs(record, selection.source_image_indices, inputs)
+            expected = execution_inputs(request_context.materials or ()) or inputs
+            if [identity(image) for image in selected_images] != [identity(image) for image in expected]:
+                raise TaskError('CONTENT_IMAGE_MATERIAL_SELECTION_CHANGED')
         if selection.image_override:
             inputs = execution_inputs(tuple(Material(reference=image, role='原图参考', usage='input')
                                             for image in selection.image_override))
@@ -1315,8 +1351,9 @@ def compile_input(state, name, arguments, reference, *, allow_old=False, request
                 selection = selection.model_copy(update={'source_image_indices': None})
             inputs = selected
         elif record.source_images and not inputs and not allow_old:
+            confirmed_choice = bool(execution_ids) and 'materials' in item.model_fields_set
             analysis = [material.reference for material in item.materials if material.usage == 'analysis']
-            if not all(image.reference in analysis for image in record.source_images):
+            if not confirmed_choice and not all(image.reference in analysis for image in record.source_images):
                 raise TaskError('CONTENT_SOURCE_IMAGE_SELECTION_REQUIRED')
         if {'width', 'height'}.intersection(item.options):
             result = _legacy_image_options(result, state.original_goal, bool(inputs))

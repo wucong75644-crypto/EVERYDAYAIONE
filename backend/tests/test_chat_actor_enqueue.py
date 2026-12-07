@@ -89,6 +89,7 @@ async def test_enqueue_uses_stable_internal_id_and_jsonb(monkeypatch):
         content=[TextPart(text="你好")],
         params={"permission_mode": "auto"},
         metadata=_metadata(),
+        task_protocol="model_directed",
     )
     await enqueue_web_chat(
         handler=second,
@@ -111,6 +112,7 @@ async def test_enqueue_uses_stable_internal_id_and_jsonb(monkeypatch):
     assert first_params["p_delivery_context"].obj == {
         "actor": True,
         "channel": "web",
+        "task_protocol": "model_directed",
     }
     assert publish.await_count == 2
     publish.assert_awaited_with("conv-1", "org-1")

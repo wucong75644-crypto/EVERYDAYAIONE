@@ -59,7 +59,8 @@ class ChatHandler(ChatGenerateMixin, ChatToolMixin, ChatStreamSupportMixin, Chat
 
         from core.config import get_settings
 
-        if get_settings().conversation_actor_web_enabled:
+        settings = get_settings()
+        if settings.web_chat_uses_actor:
             from services.handlers.chat.actor_enqueue import enqueue_web_chat
 
             return await enqueue_web_chat(
@@ -72,6 +73,7 @@ class ChatHandler(ChatGenerateMixin, ChatToolMixin, ChatStreamSupportMixin, Chat
                 content=content,
                 params=params,
                 metadata=metadata,
+                task_protocol=settings.new_chat_task_protocol,
             )
 
         # 3. 保存任务到数据库

@@ -261,3 +261,96 @@ async def test_missing_planner_count_is_rejected_before_dispatch_and_uses_existi
     await execute(runtime,prepared,handler,request,[corrected])
     handler._execute_tool_calls.assert_awaited_once()
     assert handler._execute_tool_calls.await_args.args[0]==[corrected]
+
+
+@pytest.mark.asyncio
+async def test_direct_image_native_schema_rejects_unknown_fields_before_dispatch():
+    from services.tools.catalog import build_capability_catalog
+
+    runtime, prepared, handler, request = setup()
+    schema = build_capability_catalog().require('generate_image').to_schema()
+    prepared.content_visible_tools = {'generate_image': schema['function']}
+    blocks = await execute(runtime, prepared, handler, request, [call('generate_image', {
+        'mode': 'image_to_image', 'prompt': '原文',
+        'negative_prompt': '请保留手柄', 'reference_images': '[]',
+    }, 'bad-image')])
+    result = next(message for message in prepared.messages if message.get('tool_call_id') == 'bad-image')
+    detail = parse_json_tool_content(result['content'])
+    assert detail['code'] == repairs.INVALID
+    assert {issue['path'] for issue in detail['issues']} == {'$.negative_prompt', '$.reference_images'}
+    from services.handlers.chat.outcome_builder import build_content_parts
+    assert build_content_parts(blocks, fallback_text='') == []
+    assert repairs.unresolved_image_batch(runtime, request, prepared.messages, blocks)
+    updated = replace(request, context_anchor=SimpleNamespace(input_message_id='source-input-2'))
+    assert not repairs.unresolved_image_batch(runtime, updated, prepared.messages, blocks)
+    assert not repairs.stopped(runtime, request)
+    assert runtime.task_execution_state is None
+    handler._execute_tool_calls.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_image_parameter_rejection_can_continue_after_model_returns_early(monkeypatch):
+    from services.tools.catalog import build_capability_catalog
+    from services.handlers.chat.outcome_builder import build_content_parts
+    from services.task_execution import content_objects
+    from services.agent.agent_result import AgentResult
+    from services.task_execution.image_binding import bind_image_call
+    from services.task_execution.reducer import reserve_operation, record_operation
+    from services.tools import ToolCall
+    from uuid import UUID
+    import json
+
+    runtime, prepared, handler, request = setup()
+    catalog = build_capability_catalog()
+    schema = catalog.require('generate_image').to_schema()
+    monkeypatch.setattr('services.handlers.chat.execution_engine.prepare_tool_turn', lambda **_: [schema])
+    prepared.content_controls_available = True
+    await execute(runtime, prepared, handler, request, [call(content_objects.SAVE, {'document': {
+        'title': '已有原稿', 'items': [{'title': '图一', 'body': '完整原文', 'materials': [],
+            'options': {'aspect_ratio': '3:4'}}],
+    }}, 'saved')])
+    row = content_objects.catalog(runtime.task_execution_state)[0]
+    reference = {key: row[key] for key in ('artifact_id', 'sha256')} | {'item_index': 1}
+    bad = call('generate_image', {'content_source': reference, 'negative_prompt': '额外字段'}, 'bad')
+    corrected = call('generate_image', {'content_source': reference}, 'corrected')
+    runtime.task_image_resource_resolver = SimpleNamespace(
+        prepare_request=AsyncMock(return_value=({'mode': 'text_to_image', 'prompt': '完整原文'}, [], None)))
+    runtime.task_operation_store = SimpleNamespace(registry=catalog)
+
+    async def accept(calls, *_args, **_kwargs):
+        raw, = calls
+        args = json.loads(raw['arguments'])
+        assert '完整原文' in args['prompt']
+        state = runtime.task_execution_state
+        call_binding = bind_image_call(state, ToolCall(raw['id'], raw['name'], args), catalog)
+        state, operation, _ = reserve_operation(state, expected_revision=state.revision, step_id=call_binding.step_id,
+            capability='platform.generate_image', effect_key=call_binding.effect_key, effect_version=1,
+            arguments=args, owner_task_id=UUID(runtime.task_id), invocation_id=raw['id'])
+        state = state.model_copy(update={'operations': (operation.model_copy(update={'tool_name': 'generate_image'}),)})
+        child = str(uuid4())
+        runtime.task_execution_state = record_operation(state, operation.id, owner_task_id=UUID(runtime.task_id),
+            status='accepted', receipt_ref='task:' + child)
+        return [(raw, AgentResult('测试回执', metadata={'accepted': True, 'task_id': child}), False, '测试回执')]
+
+    handler._execute_tool_calls.side_effect = accept
+
+    async def sample(current, *_args, model_round, **_kwargs):
+        if model_round == 0:
+            return '', '', [bad], set()
+        if model_round == 1:
+            assert error_code(current.messages, 'bad') == repairs.INVALID
+            return '', '', [], set()
+        if model_round == 2:
+            assert any(message.get('content') == repairs.IMAGE_REPAIR_NUDGE for message in current.messages)
+            return '', '', [corrected], set()
+        return '本地工具已完成。', '', [], set()
+
+    monkeypatch.setattr('services.handlers.chat.execution_engine._read_turn', sample)
+    blocks = []
+    await _run_loop(handler=handler, request=request, prepared=prepared, runtime=runtime,
+        cancellation_event=runtime.cancellation_event, sink=CollectingExecutionSink(), totals=StreamTotals(), blocks=blocks)
+    assert handler._execute_tool_calls.await_count == 1, [block.get('output') for block in blocks]
+    assert [item['id'] for item in handler._execute_tool_calls.await_args.args[0]] == ['corrected']
+    assert not repairs.unresolved_image_batch(runtime, request, prepared.messages, blocks)
+    assert runtime.task_execution_state.status == 'waiting_dependencies'
+    assert all(getattr(part, 'tool_call_id', None) != 'bad' for part in build_content_parts(blocks, fallback_text=''))

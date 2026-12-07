@@ -1,4 +1,4 @@
-"""Pre-dispatch revision barrier for a saved image recipe and new size intent.
+"""Pre-dispatch revision barrier for saved image recipes.
 
 Only structured request fields are compared. The author revises the text; this
 module never rewrites a prompt or substitutes a different historical source.
@@ -9,6 +9,7 @@ import json
 
 from . import content_objects as co
 from .content_delivery import input_revision
+from .content_blocks import needs_image_boundary
 
 KEY = '_saved_image_revision_v1'
 CODE = 'CONTENT_IMAGE_REVISION_REQUIRED'
@@ -25,13 +26,17 @@ def approves_revision(state, draft, frame):
     try:
         draft = co.resolve_updates(draft, state)
         artifact, record, _ = co._load_record(state, draft.base)
+        boundary_repair = any(
+            update.item.block_ops and needs_image_boundary(record.document, record.document.items[update.item_index - 1])
+            for update in draft.updates if update.item_index <= len(record.document.items))
         return (media.artifact_id == artifact.id and media.revision == record.revision
             and record.confirmation_tool == media.tool
             and set(media.approved) <= set(record.confirmation_items)
             and (set(media.approved) == {update.item_index for update in draft.updates}
                  or draft.shared_block_ops and set(media.approved) <= set(range(1, len(record.document.items) + 1)))
-            and (frame.content_change in {'options', 'body'} or not media.confirmation_only or any(size_changes(record.document.items[index - 1].options,
-                frame.size_for(index)) for index in media.approved)))
+            and (frame.content_change in {'options', 'body'} or not media.confirmation_only
+                or boundary_repair or any(size_changes(record.document.items[index - 1].options,
+                    frame.size_for(index)) for index in media.approved)))
     except (ValueError, KeyError, IndexError):
         return False
 
@@ -116,7 +121,7 @@ def size_changes(options, size):
 
 
 
-def execution_requirement(runtime, request, reference, *, options, materials, revision):
+def execution_requirement(runtime, request, reference, *, options, materials, revision, boundary_required=False):
     """One read-only decision for model availability and pre-dispatch validation."""
     from services.handlers.chat.content_tools import semantic_context, semantic_intent
     from .item_confirmation import directive
@@ -126,14 +131,20 @@ def execution_requirement(runtime, request, reference, *, options, materials, re
         return None
     if semantic_intent(request, runtime) == 'generate' and (frame.target is None or frame.target.kind != 'content'):
         return None
+    intent = semantic_intent(request, runtime)
     size = frame.size_for(reference.item_index)
     changes = size_changes(options, size)
     reason = '旧稿规格与本次要求不同，尚未提交图片。'
     target = frame.target
-    if ((frame.content_change == 'body' or frame.content_change is None
-            and semantic_intent(request, runtime) in {'write', 'write_then_submit_images', 'edit'})
-            and target is not None and target.kind == 'content'
-            and target.artifact_id == reference.artifact_id and target.revision == revision):
+    matches_target = (target is not None and target.kind == 'content'
+                      and target.artifact_id == reference.artifact_id and target.revision == revision)
+    if matches_target and boundary_required and intent in {'execute_saved', 'repeat'}:
+        changes['image_prompt_boundary'] = 'required'
+        reason = ('原稿的文字还没有标明用途。读取该条，由模型按内容找到正式生图提示词及全部限制。'
+                  '用block_ops拆分为input和display。未要求改稿时保留原文顺序和文字；'
+                  '有多段都可用且无法确定时先问用户。')
+    elif matches_target and (frame.content_change == 'body' or (
+            frame.content_change is None and intent in {'write', 'write_then_submit_images', 'edit'})):
         changes['saved_revision'] = 'required'
         reason = '当前请求要求修订所选旧稿；先读取并保存修改，不能直接执行未修改的版本。'
     media = directive(request, runtime)
@@ -146,8 +157,9 @@ def execution_requirement(runtime, request, reference, *, options, materials, re
     missing = [m.model_dump(mode='json', exclude_none=True) for m in (frame.materials or ())
         if m.usage == 'input' and m.reference not in [old.reference for old in inputs if old.usage == 'input']]
     if missing:
+        material_reason = '旧稿未绑定本次明确选择的参考图，先读取并修订素材绑定。'
+        reason = reason + ' ' + material_reason if changes else material_reason
         changes['materials'] = missing
-        reason = '旧稿未绑定本次明确选择的参考图，不能降为文生图；先读取并修订素材绑定。'
     return {'required_changes': changes, 'requested_size': size, 'saved_options': dict(options),
         'saved_materials': [m.model_dump(mode='json', exclude_none=True) for m in inputs], 'message': reason} if changes else None
 
@@ -156,14 +168,21 @@ def required_update_fields(changes, *, has_presentation, complete_prompt=False):
     fields = []
     if {'aspect_ratio', 'resolution', 'orientation'} & changes.keys():
         fields = ['options']
-    if changes.get('saved_revision'):
+    if changes.get('saved_revision') or changes.get('image_prompt_boundary'):
         fields.append('block_ops')
     return fields + (['materials'] if changes.get('materials') else [])
+
+
+def enforce_boundary(runtime, document, item):
+    from .request_resolution import context
+    return ((context(runtime) or {}).get('catalog_version') == 2
+            and needs_image_boundary(document, item))
 
 
 def pending_execution(runtime, request):
     """Plan only the resolved saved target; never select or approve another source."""
     from .request_resolution import binding, groups
+    from .content_source import state_for
     selected = binding(runtime) or {}
     target = selected.get('target') or {}
     if selected.get('status') != 'resolved' or target.get('kind') != 'content':
@@ -179,21 +198,23 @@ def pending_execution(runtime, request):
             continue
         reference = co.ContentReference(artifact_id=group['artifact_id'], item_index=index)
         inputs = group.get('item_inputs', ())
+        saved = state_for(runtime, reference)
+        boundary_required = False
+        has_presentation = True
+        complete_prompt = False
+        if saved is not None and any(a.id == reference.artifact_id for a in co.objects(saved)):
+            _, document, saved_item = co.load(saved, reference)
+            boundary_required = enforce_boundary(runtime, document, saved_item)
+            has_presentation = bool(saved_item.display_prefix)
+            complete_prompt = co.has_complete_prompt_bodies(document)
+        else:
+            from .content_revision import _journal
+            proof = _journal(runtime).get('items', {}).get(f'{reference.artifact_id}:{index}', {})
+            has_presentation = proof.get('has_presentation', True)
         requirement = execution_requirement(runtime, request, reference, options=item.get('options', {}),
-            materials=inputs[index - 1] if len(inputs) >= index else (), revision=group['revision'])
+            materials=inputs[index - 1] if len(inputs) >= index else (), revision=group['revision'],
+            boundary_required=boundary_required)
         if requirement:
-            complete_prompt = False
-            from .content_source import state_for
-            saved = state_for(runtime, reference)
-            if saved is None:
-                # Missing source facts cannot mean an absent presentation.
-                from .content_revision import _journal
-                proof = _journal(runtime).get('items', {}).get(f'{reference.artifact_id}:{index}', {})
-                has_presentation = proof.get('has_presentation', True)
-            else:
-                _, document, saved_item = co.load(saved, reference)
-                has_presentation = bool(saved_item.display_prefix)
-                complete_prompt = co.has_complete_prompt_bodies(document)
             result.append({'content_source': reference.model_dump(mode='json', exclude_none=True), **requirement,
                 'required_update_fields': required_update_fields(requirement['required_changes'],
                     has_presentation=has_presentation, complete_prompt=complete_prompt)})
@@ -222,7 +243,8 @@ def check(runtime, request, calls, state):
                 if reference.plan_id:
                     reference = reference.model_copy(update={'item_index': co.plan_index(record.document, reference.plan_id, record.object_key)})
                 requirement = execution_requirement(runtime, request, reference, options=item.options,
-                    materials=item.materials, revision=record.revision)
+                    materials=item.materials, revision=record.revision,
+                    boundary_required=enforce_boundary(runtime, record.document, item))
                 if requirement is None:
                     continue
                 size = requirement['requested_size']
@@ -241,7 +263,7 @@ def check(runtime, request, calls, state):
                     patch = update.item
                     revised_materials = patch.materials if patch.materials is not None else item.materials
                     missing = [material.model_dump(mode='json', exclude_none=True) for material in (frame.materials or ())
-                        if material.usage == 'input' and material.reference not in [m.reference for m in revised_materials]]
+                        if material.usage == 'input' and material.reference not in [m.reference for m in revised_materials if m.usage == 'input']]
                     if missing:
                         changes['materials'] = missing
                         reference = draft.base.model_copy(update={'item_index': update.item_index})

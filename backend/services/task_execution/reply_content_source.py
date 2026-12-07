@@ -23,7 +23,7 @@ GUIDANCE = (
     '填 reply_text=true，只填各方案的元数据，按 PLAN 顺序排列；不复制正文，不通过工具参数代写正文。'
     '后续生图要实际使用的参考图使用 usage=input，只分析才用 analysis。保存本身不提交图片。'
 )
-_MARKER = re.compile(r'\[\[(PLAN|BLOCK|SHARED):([1-9][0-9]{0,2})\]\][ \t]{0,8}\r?\n?')
+_MARKER = re.compile(r'\[\[(PLAN|BLOCK|SHARED):([1-9][0-9]{0,2})(?::(input|display))?\]\][ \t]{0,8}\r?\n?')
 _STARTS = ('[[PLAN:', '[[BLOCK:', '[[SHARED:')
 _FENCES = ('```', '~~~')
 _FENCE = re.compile(r'([~]{3,}|[`]{3,})(.*)')
@@ -35,7 +35,23 @@ def enabled():
     return os.getenv('CHAT_REPLY_CONTENT_SOURCE_ENABLED', 'true').lower() in {'true', '1', 'yes'}
 
 
-def offer(tool):
+def guidance(*, image_plan=False):
+    if not image_plan:
+        return GUIDANCE
+    return (
+        '边写边输出用户可见 Markdown。每组方案用 [[PLAN:1]]、[[PLAN:2]] 依序开始。'
+        '每个方案的各段用 [[BLOCK:1:display]] 或 [[BLOCK:1:input]] 标记，编号逐段递增，每套重从1开始。'
+        '共用段使用 [[SHARED:1:display]] 或 [[SHARED:1:input]]，同样递增。所有标记独占一行，后接原文。'
+        '根据内容判断用途，无需固定标题。只供读者看的分析、拆解、替换建议、使用说明和独立标题用 display。'
+        '只有给图像模型的正式提示词和实际限制用 input，每套至少一个 input。输出规格放各方案 options。'
+        '需要设置逐项材料时，同轮用 save_task_text(reply_text=true) 登记真实图片引用、用途和规格。'
+        '明确供后续生图模型参考的主体、风格、颜色等图片用 input，明确只供理解的资料用 analysis。'
+        '按用户原话判断，无法确定用途时先提一个具体问题。只写方案也要保留出图时会用的素材。'
+        '保存不启动生图，是否立即执行由本轮用户请求决定。'
+    )
+
+
+def offer(tool, *, image_plan=False):
     tool = copy.deepcopy(tool)
     fn = tool['function']
     schema = fn['parameters']
@@ -50,7 +66,7 @@ def offer(tool):
     item['properties'].pop('blocks', None)
     item['required'] = []
     current_refs = fn['description'].partition(' 本轮上传图可填写在')[2]
-    fn['description'] = GUIDANCE + (' 本轮上传图可填写在' + current_refs if current_refs else '')
+    fn['description'] = guidance(image_plan=image_plan) + (' 本轮上传图可填写在' + current_refs if current_refs else '')
     schema['examples'] = [{'reply_text': True, 'delivery_complete': True}]
     return tool
 
@@ -58,7 +74,8 @@ def offer(tool):
 class ReplyDocument:
     """Incrementally route text with a bounded holdback for a split control line."""
 
-    def __init__(self):
+    def __init__(self, *, image_plan=False):
+        self.image_plan = image_plan
         self.items = []
         self.shared = []
         self.pending = ''
@@ -70,14 +87,16 @@ class ReplyDocument:
         self.fence = None
         self.skip_control = False
 
-    def _mark(self, kind, number):
+    def _mark(self, kind, number, purpose):
         if kind == 'PLAN':
+            if purpose:
+                self.invalid = True
             if number != len(self.items) + 1 or number > 100:
                 self.invalid = True
             self.item = {'blocks': []}
             self.items.append(self.item)
             self.block_number = 0
-            self.block = {'text': ''}
+            self.block = {'text': '', **({'purpose': 'display'} if self.image_plan else {})}
             self.item['blocks'].append(self.block)
         elif kind == 'BLOCK':
             if self.item is None or number != self.block_number + 1 or number > 100:
@@ -92,6 +111,11 @@ class ReplyDocument:
             self.item = None
             self.block = {'text': ''}
             self.shared.append(self.block)
+        if kind != 'PLAN':
+            if purpose:
+                self.block['purpose'] = purpose
+            elif self.image_plan:
+                self.invalid = True
 
     def feed(self, delta, *, final=False):
         self.pending += delta
@@ -122,7 +146,7 @@ class ReplyDocument:
                     elif sequence.startswith(self.fence) and not rest.strip():
                         self.fence = None
                 elif self.fence is None and (marker := _MARKER.fullmatch(line)):
-                    self._mark(marker[1], int(marker[2]))
+                    self._mark(marker[1], int(marker[2]), marker[3])
                     self.pending = self.pending[end:]
                     self.at_line_start = True
                     continue
@@ -133,11 +157,12 @@ class ReplyDocument:
                     self.at_line_start = newline >= 0
                     self.skip_control = not self.at_line_start
                     continue
-            visible.append(line)
             if self.block is not None:
                 self.block['text'] += line
             elif line.strip():
                 self.invalid = True
+            if self.block is not None or not self.image_plan:
+                visible.append(line)
             self.pending = self.pending[end:]
             self.at_line_start = newline >= 0
         return ''.join(visible)
@@ -160,7 +185,8 @@ class ReplyDocument:
             has_plan_heading = bool(blocks[0]['text'].strip())
             if not has_plan_heading:
                 blocks.pop(0)  # A standalone heading before BLOCK:1 is optional.
-            if any(not block['text'].strip() for block in blocks):
+            if (any(not block['text'].strip() for block in blocks)
+                    or self.image_plan and not any(block.get('purpose') == 'input' for block in blocks)):
                 return None
             for block in blocks:
                 add_index_title(block)

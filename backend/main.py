@@ -186,6 +186,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     启动时初始化资源，关闭时清理资源。
     """
     settings = get_settings()
+    if settings.web_chat_uses_actor and not settings.conversation_actor_worker_enabled:
+        raise RuntimeError("Web 聊天使用 Actor 入队时必须启用 CONVERSATION_ACTOR_WORKER_ENABLED")
     logger.info(f"Starting EVERYDAYAI API | env={settings.app_env}")
 
     # 初始化 Redis 连接

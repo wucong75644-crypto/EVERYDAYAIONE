@@ -623,6 +623,11 @@ def duplicate_image_plan_items(state, calls):
             errors[call['id']] = ('TASK_IMAGE_PLAN_ITEM_ALREADY_SUBMITTED', '此方案项以相同原文、素材和规格提交过，请复用原结果。')
     return errors
 
+def pending_plan_steps(state):
+    plan = state.working_plan
+    return [item.step for item in plan.steps if item.status != 'completed'] if plan else []
+
+
 def end_candidate(state):
     """Physical outcomes, not an independent judgment of natural-language goals."""
     unfinished=[o for o in state.operations if o.status in {'reserved','accepted','uncertain'}]
@@ -633,7 +638,8 @@ def end_candidate(state):
     elif any(o.status in {'failed_before_dispatch','failed_after_dispatch'} and o.step_id not in state.retired_call_steps for o in state.operations):status='partial'
     else:
         status='completed' if len(state.results)==len(state.steps)-len(state.retired_call_steps) else 'partial'
-        if not state.results:status='partial'
+        if not state.results or pending_plan_steps(state):
+            status = 'partial'
     return TaskState.model_validate({**state.model_dump(),'revision':state.revision+1,'status':status})
 
 

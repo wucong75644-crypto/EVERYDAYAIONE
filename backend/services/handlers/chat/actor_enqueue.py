@@ -8,6 +8,7 @@ from typing import Any
 from loguru import logger
 from psycopg.types.json import Jsonb
 
+from core.config import get_settings
 from services.handlers.base import TaskMetadata
 
 
@@ -25,6 +26,7 @@ async def enqueue_web_chat(
     content: list[Any],
     params: dict[str, Any],
     metadata: TaskMetadata,
+    task_protocol: str | None = None,
 ) -> str:
     """原子 enqueue Web Chat，并以 Redis 进行 best-effort 唤醒。"""
     if not metadata.input_message_id or not metadata.turn_id:
@@ -52,7 +54,10 @@ async def enqueue_web_chat(
     )
     from services.agent.observability.chat_lifecycle import chat_phase
     chat_phase('enqueue.begin', task_id=task_data['id'], turn_id=metadata.turn_id)
-    delivery_context = {"actor": True, "channel": "web"}
+    delivery_context = {
+        "actor": True, "channel": "web",
+        "task_protocol": task_protocol or get_settings().new_chat_task_protocol,
+    }
     response = handler.db.rpc(
         "enqueue_generation_turn",
         {

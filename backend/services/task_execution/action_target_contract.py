@@ -14,6 +14,8 @@ GUIDANCE = (
     '动作和目标必须一致：target.kind=content表示已保存稿件，不是实际图片；'
     '操作已保存稿件时request_context.content_change必填：none原样使用，options只改输出规格，body修改内容（可同时改规格）；读取不授予执行或改写权限。'
     '只修改该稿文字/规格用write，修改后出图或按稿出图用execute_saved，明确重做同稿用repeat。'
+    '按对话语义找对象。说序号、实际方案名称或“排在最前面的设计”，都应从当前指向的已保存组复制真实item_index（从1开始）。'
+    '“第一套不错，先把文案写细点”选同一条但只修改；“就做那个”且没有唯一明确对象时，选择ambiguous并问清楚。'
     '目标仍是content时不能改成edit或generate，也不能为了通过校验改为current另建稿。'
     'edit用于修改实际图片（target.kind=image，或明确包含目标图片的需求）；generate用于新制作。'
     '引用实际图片写新方案仍是write或write_then_submit_images，不因为有图片就改成edit。'
