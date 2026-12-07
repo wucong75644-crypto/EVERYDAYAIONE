@@ -136,6 +136,10 @@ async def select(runtime, request, prepared, args):
     from services.agent.image.ecommerce_planner.workflow import ImageRequestContext
     workflow = getattr(prepared, 'ecom_workflow', None)
     raw_frame = args['request_context']
+    raw_target = raw_frame.get('target')
+    if isinstance(raw_target, dict):
+        # Preserve the specific target error before checking execution authority.
+        action_target_contract.validate(args['intent'], raw_target.get('kind'))
     from .request_window import action as selected_action, input_revision
     selected = selected_action(runtime, request)
     revision = input_revision(runtime, request)
