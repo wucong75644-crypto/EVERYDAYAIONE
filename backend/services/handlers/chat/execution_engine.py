@@ -1346,11 +1346,19 @@ async def _run_loop(
                 prepared.last_provider_output = None
                 prepared.last_reasoning_content = ""
             else:
-                turn_text, turn_thinking, calls, previewed_call_ids = await _read_turn(
-                    prepared, tools, cancellation_event, sink, totals, blocks, runtime,
-                    request.thinking_effort, thinking_mode, request,
-                    model_round=current_model_round,
-                )
+                from services.task_execution.saved_image_dispatch import prepare as prepare_saved_images
+                scheduled = await prepare_saved_images(runtime, request, prepared)
+                if scheduled:
+                    turn_text, turn_thinking, calls, previewed_call_ids = '', '', scheduled, set()
+                    prepared.last_provider_output = None
+                    prepared.last_reasoning_content = ''
+                    totals.last_finish_reason = 'tool_calls'
+                else:
+                    turn_text, turn_thinking, calls, previewed_call_ids = await _read_turn(
+                        prepared, tools, cancellation_event, sink, totals, blocks, runtime,
+                        request.thinking_effort, thinking_mode, request,
+                        model_round=current_model_round,
+                    )
         finally:
             if correcting:
                 image_arguments.record_usage(before_usage, totals.usage, _get_model_gateway(prepared))
