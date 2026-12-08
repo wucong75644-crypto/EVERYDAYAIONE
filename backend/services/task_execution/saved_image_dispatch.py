@@ -36,6 +36,8 @@ async def prepare(runtime, request, prepared, *, server_image_plan=False):
     offered = getattr(prepared, 'content_visible_tools', {}).get('generate_image') or {}
     if set(offered.get('parameters', {}).get('properties', {})) != {'content_source'}:
         return []
+    if content_tools.uses_server_image_plan(prepared):
+        return []
     selected = copy.deepcopy(binding(runtime) or {})
     target = selected.get('target') or {}
     revision = input_revision(runtime, request)
@@ -47,8 +49,9 @@ async def prepare(runtime, request, prepared, *, server_image_plan=False):
             or awaiting_user_input(runtime, request) or delivery_blocked(runtime)
             or pending_calls(prepared.messages)[0]):
         return []
-    previous = runtime.checkpoint_base.get(KEY) or {}
-    if previous.get('owner') == str(runtime.task_id) and previous.get('input') == revision:
+    markers = (runtime.checkpoint_base.get(KEY) or {},
+               (runtime.checkpoint_base.get('_task_followup_input_checkpoint') or {}).get(KEY) or {})
+    if any(previous.get('owner') == str(runtime.task_id) and previous.get('input') == revision for previous in markers):
         return []  # A rejected item is not an invitation to retry a paid batch.
     frame = content_tools.semantic_context(request, runtime)
     if frame is None or frame.content_change not in (None, 'none'):

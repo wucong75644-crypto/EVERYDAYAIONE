@@ -5,8 +5,7 @@ from pydantic import Field
 from .contracts import Fact,TaskState,TaskError
 
 WINDOW_CONTEXT_KEYS = ('_request_context_v1', '_request_resolution_v1', '_request_response_v1',
-                       '_historical_image_catalog_v1', '_content_revision_reads_v1', '_existing_image_recovery_v1',
-                       '_saved_image_dispatch_v1')
+                       '_historical_image_catalog_v1', '_content_revision_reads_v1', '_existing_image_recovery_v1')
 
 class FollowupObservation(Fact):
     relation: Literal['continue','amend','unrelated','uncertain']

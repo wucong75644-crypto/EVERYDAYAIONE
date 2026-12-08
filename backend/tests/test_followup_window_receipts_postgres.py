@@ -65,3 +65,27 @@ def test_python_sql_window_key_contract_agrees(content_db):
         definition = connection.execute("SELECT pg_get_functiondef('adopt_agent_task_followup(uuid,uuid,uuid,bigint,text,jsonb,jsonb)'::regprocedure)").fetchone()[0]
     guard = re.search(r'FOREACH k IN ARRAY ARRAY\[(.*?)\] LOOP', definition, re.S).group(1)
     assert tuple(re.findall(r"'([^']+)'", guard)) == WINDOW_CONTEXT_KEYS
+
+
+def test_saved_dispatch_marker_is_bound_to_the_existing_authenticated_input_checkpoint(content_db):
+    from services.task_execution.saved_image_dispatch import KEY
+    old, new, source, _, _ = new_turn(content_db)
+    marker = {'owner': new['task'], 'input': 'current-input', 'call_ids': ['saved-image:one', 'saved-image:two']}
+    fresh = {'messages': [{'role': 'user', 'content': source['message']}], 'next_model_round': 2, KEY: marker}
+    with connect(new) as connection:
+        connection.execute("SELECT save_generation_checkpoint(%s,%s,'after_tool',%s)",
+            (new['task'], new['token'], Jsonb(fresh)))
+    observation = FollowupObservation(relation='continue', evidence=[source['message']])
+    merged = payload(source, fresh, task_id=new['task'], turn_id=new['turn'], model_round=2,
+        usage={}, observation=observation)
+    import copy
+    forged = copy.deepcopy(merged)
+    forged['_task_followup_input_checkpoint'][KEY]['call_ids'].append('forged')
+    with pytest.raises(psycopg.Error):
+        with connect(new) as connection:
+            adopt(connection, new, source, observation.model_dump(mode='json'), forged)
+    with connect(new) as connection:
+        result = adopt(connection, new, source, observation.model_dump(mode='json'), merged)
+        assert result['outcome'] == 'saved'
+        assert result['payload']['_task_followup_input_checkpoint'][KEY] == marker
+        assert KEY not in result['payload']

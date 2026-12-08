@@ -231,8 +231,8 @@ async def test_existing_uncertain_and_failed_operations_are_not_resubmitted():
     assert [json.loads(c['arguments'])['content_source']['item_index'] for c in later] == [3, 4, 5, 6]
 
 
-async def test_followup_keeps_this_inputs_dispatch_marker_not_the_old_tasks_marker():
-    from services.task_execution.followup import payload, FollowupObservation
+async def test_followup_uses_authenticated_input_marker_without_extending_sql_keys(monkeypatch):
+    from services.task_execution.followup import payload, FollowupObservation, WINDOW_CONTEXT_KEYS
     r, p, h, q, row = await selected_case()
     await dispatch.prepare(r, q, p)
     current = {**copy.deepcopy(r.checkpoint_base), 'messages': copy.deepcopy(p.messages)}
@@ -241,11 +241,18 @@ async def test_followup_keeps_this_inputs_dispatch_marker_not_the_old_tasks_mark
               'input_message_id': q.context_anchor.input_message_id, 'message': '六个方案都生成图片'}
     resumed = payload(source, current, task_id=r.task_id, turn_id=r.turn_id, model_round=1, usage={},
                       observation=FollowupObservation(relation='continue', evidence=(source['message'],)))
-    assert resumed[dispatch.KEY] == current[dispatch.KEY]
+    assert dispatch.KEY not in WINDOW_CONTEXT_KEYS
+    assert resumed['_task_followup_input_checkpoint'][dispatch.KEY] == current[dispatch.KEY]
+    assert resumed[dispatch.KEY]['owner'] == 'previous-owner'
+    r.checkpoint_base = resumed
+    def must_not_reorganize(*args, **kwargs):
+        raise AssertionError('authenticated current input already organized')
+    monkeypatch.setattr('services.task_execution.content_action.evaluate', must_not_reorganize)
+    assert await dispatch.prepare(r, q, p) == []
     current.pop(dispatch.KEY)
     resumed = payload(source, current, task_id=r.task_id, turn_id=r.turn_id, model_round=1, usage={},
                       observation=FollowupObservation(relation='continue', evidence=(source['message'],)))
-    assert dispatch.KEY not in resumed
+    assert dispatch.KEY not in resumed['_task_followup_input_checkpoint']
 
 
 async def test_pending_native_transcript_takes_precedence_over_new_scheduling():
@@ -317,8 +324,10 @@ async def test_historical_source_handoff_carries_all_six_calls_and_current_dispa
     merged = r.task_followup_adopt.call_args.args[2]
     original_calls = merged['_task_followup_input_checkpoint']['_content_response_v1']['calls']
     assert [c['id'] for c in original_calls] == [c['id'] for c in calls]
-    assert merged[dispatch.KEY]['call_ids'] == [c['id'] for c in calls]
-    assert merged[dispatch.KEY]['owner'] == r.task_id
+    marker = merged['_task_followup_input_checkpoint'][dispatch.KEY]
+    assert marker['call_ids'] == [c['id'] for c in calls]
+    assert marker['owner'] == r.task_id
+    assert dispatch.KEY not in merged
     h._execute_tool_calls.assert_not_awaited()
 
 

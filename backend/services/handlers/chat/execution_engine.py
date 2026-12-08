@@ -1347,8 +1347,7 @@ async def _run_loop(
                 prepared.last_reasoning_content = ""
             else:
                 from services.task_execution.saved_image_dispatch import prepare as prepare_saved_images
-                scheduled = await prepare_saved_images(runtime, request, prepared,
-                    server_image_plan=content_tools.uses_server_image_plan(prepared))
+                scheduled = await prepare_saved_images(runtime, request, prepared)
                 if scheduled:
                     turn_text, turn_thinking, calls, previewed_call_ids = '', '', scheduled, set()
                     prepared.last_provider_output = None
