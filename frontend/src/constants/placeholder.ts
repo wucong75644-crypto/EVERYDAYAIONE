@@ -225,7 +225,6 @@ const TOOL_CALL_MAP: Record<string, string> = {
   social_crawler: '正在搜索社交平台',
   code_execute: '正在执行代码',
   generate_image: '正在生成图片',
-  generate_images: '正在提交所选图片',
   generate_video: '正在生成视频',
 };
 

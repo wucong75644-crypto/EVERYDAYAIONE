@@ -1273,8 +1273,6 @@ async def _run_loop(
             controls = content_tools.CONTROLS | READ_CONTROLS | {
                 'update_task_plan', 'read_skill_asset', 'activate_skill', 'deactivate_skill'}
             tools = [tool for tool in tools if tool['function']['name'] in controls]
-        from services.task_execution.image_batch import offer as offer_image_batch
-        tools = offer_image_batch(runtime, request, prepared, tools)
         prepared.content_visible_tools = {tool['function']['name']: tool['function'] for tool in tools if 'function' in tool}
         prepared.content_visible_tool_names = set(prepared.content_visible_tools)
         current_model_round = model_round
@@ -1348,11 +1346,20 @@ async def _run_loop(
                 prepared.last_provider_output = None
                 prepared.last_reasoning_content = ""
             else:
-                turn_text, turn_thinking, calls, previewed_call_ids = await _read_turn(
-                    prepared, tools, cancellation_event, sink, totals, blocks, runtime,
-                    request.thinking_effort, thinking_mode, request,
-                    model_round=current_model_round,
-                )
+                from services.task_execution.saved_image_dispatch import prepare as prepare_saved_images
+                scheduled = await prepare_saved_images(runtime, request, prepared,
+                    server_image_plan=content_tools.uses_server_image_plan(prepared))
+                if scheduled:
+                    turn_text, turn_thinking, calls, previewed_call_ids = '', '', scheduled, set()
+                    prepared.last_provider_output = None
+                    prepared.last_reasoning_content = ''
+                    totals.last_finish_reason = 'tool_calls'
+                else:
+                    turn_text, turn_thinking, calls, previewed_call_ids = await _read_turn(
+                        prepared, tools, cancellation_event, sink, totals, blocks, runtime,
+                        request.thinking_effort, thinking_mode, request,
+                        model_round=current_model_round,
+                    )
         finally:
             if correcting:
                 image_arguments.record_usage(before_usage, totals.usage, _get_model_gateway(prepared))
@@ -2569,16 +2576,6 @@ async def _execute_tools_impl(
     indexed_gaps: tuple[str, ...] = (),
 ) -> str | None:
     totals = totals or StreamTotals()
-    from services.task_execution import image_batch
-    batch_required = (not recovery_only and not isinstance(prepared.messages, image_batch.BatchMessages)
-        and image_batch.NAME in getattr(prepared, 'content_visible_tools', {})
-        and any(call['name'] == 'generate_image' for call in calls))
-    if batch_required or any(call['name'] == image_batch.NAME for call in calls):
-        return await image_batch.execute(handler=handler, request=request, prepared=prepared, runtime=runtime,
-            calls=calls, blocks=blocks, sink=sink, turn=turn, turn_text=turn_text,
-            cancellation_event=cancellation_event, next_model_round=next_model_round, totals=totals,
-            execute_native=_execute_tools_impl, build_checkpoint=_build_replay_context,
-            assistant_message=_assistant_tool_message, recovery_only=recovery_only)
     if runtime is not None:
         runtime._content_delivery_request = request
     from services.task_execution.model_bridge import TASK_CONTROL_TOOLS, execute_control_batch
@@ -3992,14 +3989,6 @@ async def _execute_tools_impl(
             ready_calls = []
             if terminal:
                 handler._tool_result_stop_reason = message
-    if isinstance(prepared.messages, image_batch.BatchMessages) and ready_calls and not recovery_only:
-        reason = await image_batch.native_budget_error(runtime, handler, request, ready_calls)
-        if reason:
-            from services.agent.agent_result import AgentResult
-            rejected.extend((call, AgentResult(reason, status='error', error_message=reason,
-                metadata={'accepted': False, 'completed': False, 'submission_state': 'not_accepted'}),
-                True, reason) for call in ready_calls)
-            ready_calls = []
     if guard:
         guard.reserve_dispatch([c for c in ready_calls if c['id'] not in recorded_recovery_ids])
         if guard.repair and guard.repair.get("dispatch_reserved") and runtime is None:
@@ -4503,8 +4492,7 @@ def _build_replay_context(
         guard_state = repeated_tool_call_guard.replay_state()
         if guard_state:
             payload["repeated_tool_call_guard"] = guard_state
-    from services.task_execution.image_batch import checkpoint as batch_checkpoint
-    return batch_checkpoint(messages, payload)
+    return payload
 
 
 async def _stop_repeated_tool_calls(
