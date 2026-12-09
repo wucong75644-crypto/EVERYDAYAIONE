@@ -1275,9 +1275,6 @@ async def _run_loop(
             tools = [tool for tool in tools if tool['function']['name'] in controls]
         prepared.content_visible_tools = {tool['function']['name']: tool['function'] for tool in tools if 'function' in tool}
         prepared.content_visible_tool_names = set(prepared.content_visible_tools)
-        from services.task_execution.content_output_repair import ready as ready_content_repair
-        if ready_content_repair(runtime, request):
-            prepared.reply_content_available = True
         current_model_round = model_round
         if direct_enabled(runtime):
             from services.task_execution.direct_loop import context_message as direct_context
@@ -1318,15 +1315,8 @@ async def _run_loop(
             if prepared.content_controls_available:
                 from services.task_execution.direct_loop import restored_content_calls
                 restored = restored_content_calls(runtime, prepared.content_visible_tool_names)
-            from services.task_execution.content_output_repair import current as current_content_repair
-            repair_state = current_content_repair(runtime, request)
-            if repair_state and repair_state['status'] in {'running', 'exhausted'}:
-                await display_failure('一次自动纠错未完成或仍未通过，原稿保留，尚未保存；不会重复提交纠错请求。')
-                return None
             from services.task_execution.content_delivery import pending_response
             proposal = pending_response(runtime, request) if runtime and not restored else None
-            if ready_content_repair(runtime, request):
-                proposal = None
             prepared.legacy_content_replay = bool(proposal and proposal.get('version') == 1)
             if prepared.legacy_content_replay:
                 prepared.content_preview_available = False
@@ -1403,7 +1393,7 @@ async def _run_loop(
         from .content_stream import is_reply_source, reply_text
         reply_source = is_reply_source(runtime, request)
         active_reply = reply_source and not (runtime.checkpoint_base.get('_content_response_v1', {}).get('phase') == 'committed')
-        if active_reply and (turn_text or runtime.checkpoint_base['_content_preview_v1'].get('output_failure')) and (getattr(prepared, 'reply_content_available', False)
+        if active_reply and turn_text and (getattr(prepared, 'reply_content_available', False)
                 or proposal and proposal.get('reply_source')):
             from services.task_execution.content_delivery import finish_response, stage_response
             incomplete = totals.last_finish_reason in {None, 'length', 'incomplete'}
@@ -1413,23 +1403,13 @@ async def _run_loop(
                 if proposal is None:
                     await stage_response(runtime, request, prepared, blocks, turn, current_model_round,
                         turn_text, [], totals.last_finish_reason, _build_replay_context, reply_source=True)
-                if turn_text:
-                    prepared.messages.append({'role': 'assistant', 'content': turn_text})
+                prepared.messages.append({'role': 'assistant', 'content': turn_text})
                 finish_response(runtime, None, {'ok': False, 'code':
                     'CONTENT_REPLY_CONTINUATION_REQUIRED' if incomplete and not strict_draft
                     else 'CONTENT_REPLY_BOUNDARY_INVALID'}, request=request)
-                from services.task_execution.content_output_repair import arm as arm_content_repair
-                retry_content = strict_draft and arm_content_repair(runtime, request)
-                if retry_content:
-                    await runtime.safe_point(SafePoint.AFTER_MODEL, replay_payload=_build_replay_context(
-                        prepared.messages, blocks, turn, next_model_round=model_round))
-                    continue
                 if strict_draft or getattr(prepared, 'image_plan_authoring', False) and not incomplete:
                     notice = {'type': 'text', 'text': '（正文已保留，校验未通过，尚未保存为可执行方案。）',
                               'content_incomplete': True, 'content_delivery_final': True}
-                    if output_issues := runtime.checkpoint_base['_content_preview_v1'].get('output_issues'):
-                        notice['text'] = '（输出约定校验未通过，原稿已保留，尚未保存：' + '；'.join(
-                            issue['reason'] for issue in output_issues[:8]) + '。）'
                     blocks.append(notice)
                     await sink.on_block(notice)
                 await runtime.safe_point(SafePoint.AFTER_TOOL if strict_draft else SafePoint.AFTER_MODEL,
@@ -1913,15 +1893,13 @@ async def _read_turn_impl(
     prepared.last_reasoning_content = ""
     prepared.content_output_references = ""
     totals.last_finish_reason = None
-    from services.task_execution import content_output_repair
-    correction = content_output_repair.ready(runtime, request) if not task_review else None
     reply_authoring = not task_review and getattr(prepared, 'reply_content_available', False)
     from .content_stream import append_reply, delivery_id, reply_text
     pending_reply = reply_text(runtime, request) if reply_authoring else ''
     from services.task_execution.content_delivery import current as current_delivery
     response = current_delivery(runtime, request) if reply_authoring else {}
     reply_continuation = bool(pending_reply and response.get('error_code') == 'CONTENT_REPLY_CONTINUATION_REQUIRED')
-    reply_retry = bool(pending_reply and response.get('phase') == 'rejected' and not reply_continuation and not correction)
+    reply_retry = bool(pending_reply and response.get('phase') == 'rejected' and not reply_continuation)
     reply_key = delivery_id(runtime) if reply_continuation else None
     if reply_authoring and not reply_retry:
         from services.task_execution.reply_content_source import ReplyDocument
@@ -1939,8 +1917,6 @@ async def _read_turn_impl(
             preview = runtime.checkpoint_base['_content_preview_v1']
             offset = len(preview['visible_text'].encode('utf-8'))
             preview['visible_text'] += visible
-            if correction:
-                return
             append_reply(blocks, visible, reply_key)
             totals.text += visible
             await sink.on_text(visible, content_delivery_id=reply_key, content_offset=offset, from_reply=True)
@@ -2010,7 +1986,7 @@ async def _read_turn_impl(
             )
         messages = [*messages, {'role': 'system', 'content': instruction}]
     strict_request = False
-    if reply_authoring and (correction or not (reply_continuation or reply_retry or pending_reply or response.get('phase'))):
+    if reply_authoring and not (reply_continuation or reply_retry or pending_reply or response.get('phase')):
         from services.task_execution import structured_skill_reply
         strict_request = (structured_skill_reply.supported(model_gateway)
                           and not structured_skill_reply.requires_skill_tools(skills))
@@ -2045,10 +2021,6 @@ async def _read_turn_impl(
                 '有用户等待条件时仍须遵守，不把这条说明当作批准，也不能执行无关历史稿。'})
     else:
         model_messages, tools = ModelReferenceBoundary(None).model_input(model_messages, tools)
-    from services.task_execution.skill_output_contract import active_bindings, guidance as skill_output_guidance
-    output_bindings = active_bindings(runtime)
-    if output_guidance := skill_output_guidance(output_bindings):
-        model_messages.append({'role': 'system', 'content': output_guidance})
     strict_reply = None
     if strict_request:
         from services.task_execution.request_window import action as resolved_action
@@ -2061,19 +2033,9 @@ async def _read_turn_impl(
         image_count = action.image_count if action else None
         response_format = structured_skill_reply.response_format(image_count,
             inherit_materials=fixed_materials, require_materials=choose_materials, image_plan=image_plan)
-        if correction:
-            from services.task_execution.skill_output_contract import OutputBinding
-            failure = correction['binding']['failure']
-            response_format = failure['response_format']
-            output_bindings = tuple(OutputBinding.model_validate(b) for b in failure['output_bindings'])
-            image_count = failure['image_count']
-            model_messages.append({'role': 'system', 'content': content_output_repair.feedback(correction)})
-            content_output_repair.begin(runtime, request)
-            await runtime.safe_point(SafePoint.BEFORE_MODEL, replay_payload=_build_replay_context(
-                prepared.messages, blocks, prepared.budget.turns_used, next_model_round=model_round))
         strict_reply = structured_skill_reply.SkillDraft(response_format, '\n'.join(
             m['content'] for m in model_messages if m['role'] in {'system', 'developer'} and isinstance(m.get('content'), str)),
-            image_count=image_count, output_bindings=output_bindings)
+            image_count=image_count)
         material_notice = (' 本轮素材用途已确定，由后台绑定；方案中省略 materials。' if fixed_materials else
             ' 阅读用户原话并核对目录，为每项明确选择图片用途。要让生图模型参考产品或风格时用 input；'
             '只理解资料时用 analysis。确认该项无需任何图片时填 []。' if choose_materials else '')
@@ -2265,7 +2227,7 @@ async def _read_turn_impl(
                 if reply_key is None:
                     from services.task_execution.content_delivery import input_revision
                     previous = runtime.checkpoint_base.get('_content_preview_v1', {})
-                    reply_key = delivery_id(runtime, new=True, rotate=bool(previous.get('visible_text') or correction))
+                    reply_key = delivery_id(runtime, new=True, rotate=bool(previous.get('visible_text')))
                     runtime.checkpoint_base['_content_preview_v1'].update(
                         reply_source=True, visible_text='', reply_input_revision=input_revision(runtime, request),
                         image_plan_reply=getattr(prepared, 'image_plan_authoring', False))
@@ -2384,18 +2346,8 @@ async def _read_turn_impl(
         commit_visual_input(runtime, visual_input)
     chat_phase('model.end', task_id=request.task_id if request else None, model_round=model_round)
     strict_document = None
-    if strict_reply is not None:
-        if totals.last_finish_reason == 'stop':
-            strict_document = strict_reply.completed()
-        else:
-            strict_reply.output_issues = [{'path': '$', 'reason': '模型输出未完整结束，请按原规则补齐完整JSON稿件'}]
-        if strict_document is None and not strict_reply.clarification:
-            failure = {'issues': strict_reply.output_issues, 'raw': strict_reply.source.getvalue(),
-                       'repairable': strict_reply.repairable and totals.last_finish_reason in {'stop', 'length', 'incomplete'},
-                       'response_format': strict_reply.format, 'image_count': strict_reply.image_count,
-                       'output_bindings': [b.model_dump(mode='json') for b in strict_reply.output_bindings]}
-            runtime.checkpoint_base['_content_preview_v1'].update(
-                output_issues=strict_reply.output_issues, output_failure=failure)
+    if strict_reply is not None and totals.last_finish_reason == 'stop':
+        strict_document = strict_reply.completed()
         if strict_reply.clarification:
             from services.task_execution.request_resolution import RESPOND
             arguments = json.dumps({'purpose': 'clarification', 'text': strict_reply.clarification}, ensure_ascii=False)
@@ -2405,23 +2357,6 @@ async def _read_turn_impl(
         preview = runtime.checkpoint_base['_content_preview_v1']
         if strict_reply is not None:
             preview['reply_document'] = strict_document
-            if correction:
-                content_output_repair.finish(runtime, request, accepted=strict_document is not None,
-                                            failure=preview.get('output_failure'))
-                preview = runtime.checkpoint_base['_content_preview_v1']
-                if strict_document is not None:
-                    from .content_stream import upsert
-                    original = correction['binding']['original_preview']
-                    replacement = {'type': 'text', 'text': preview['visible_text'],
-                        'content_delivery_id': preview['id'], 'content_replaces_delivery_id': original['id'],
-                        'content_incomplete': True, 'content_append_only': True}
-                    totals.text = upsert(blocks, replacement, totals.text)
-                    preview['content_replaces_delivery_id'] = original['id']
-                    from services.task_execution.content_delivery import stage_response
-                    await stage_response(runtime, request, prepared, blocks, prepared.budget.turns_used,
-                        model_round, preview['visible_text'], [], totals.last_finish_reason,
-                        _build_replay_context, reply_source=True)
-                    await sink.on_block(replacement)
         elif totals.last_finish_reason in {None, 'length', 'incomplete'}:
             preview['reply_markup'] = reply_markup
             preview.pop('reply_document', None)
@@ -3475,11 +3410,6 @@ async def _execute_tools_impl(
                                 '按当前工具定义提交有效 JSON。单段文字用text，多方案用document.items和blocks，标题可省略；'
                                 '修订用 base 和 updates。'
                             )
-                        if result.get('code') == 'CONTENT_SKILL_OUTPUT_INCOMPLETE':
-                            result.update(stage='validate', issues=getattr(error, 'issues', []),
-                                format_contract=getattr(error, 'format_contract', {}),
-                                recovery={'action': 'retain_draft'},
-                                message='正文不符合当前Skill输出约定，原稿已保留但未完成保存，不能用于执行。')
                         if hasattr(error,'errors'):
                             result['issues']=error.errors(include_input=False,include_url=False,include_context=False)[:12]
                             if any('CONTENT_NEW_SOURCE_INVALID' in issue.get('msg', '') for issue in result['issues']):
@@ -3492,8 +3422,7 @@ async def _execute_tools_impl(
                         if references is not None and result['code'] == content_objects.INVALID_OBJECT and not content_output_registration:
                             offered = getattr(prepared, 'content_visible_tools', {}).get(content_objects.SAVE)
                             references.save_repair(result, offered)
-                if (result.get('ok') is not True and call['name'] == content_objects.SAVE
-                        and result.get('code') != 'CONTENT_SKILL_OUTPUT_INCOMPLETE'):
+                if result.get('ok') is not True and call['name'] == content_objects.SAVE:
                     offered = (getattr(prepared, 'model_visible_tools', {}).get(content_objects.SAVE)
                                or getattr(prepared, 'content_visible_tools', {}).get(content_objects.SAVE) or {})
                     save_parameter_repair.arm(runtime, request, blocks, offered.get('parameters'))
@@ -3508,8 +3437,6 @@ async def _execute_tools_impl(
                     and not preview.get('narrative_text') and not preview.get('draft_text')
                     and getattr(prepared, 'content_preview_available', False)):
                 saved_block.update(content_delivery_id=delivery_id(runtime), content_incomplete=False)
-                if preview.get('content_replaces_delivery_id'):
-                    saved_block['content_replaces_delivery_id'] = preview['content_replaces_delivery_id']
                 if preview.get('visible_text'):
                     saved_block['content_append_only'] = True
                 preview_position = next((i for i,b in enumerate(blocks)

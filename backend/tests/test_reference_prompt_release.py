@@ -177,6 +177,7 @@ async def test_released_v5_uses_real_body_and_hands_saved_items_to_existing_imag
     from services.task_execution import content_objects as co
     from tests.test_skill_runtime import Source, item, state, activate
     from tests.test_content_objects import case,ref,run_content_loop
+    from tests.content_execution_fixtures import compile_all_saved_blocks
     from services.adapters.types import StreamChunk
     from tests.test_structured_skill_reply import block
     from tests.semantic_fixtures import semantic_request
@@ -199,22 +200,13 @@ async def test_released_v5_uses_real_body_and_hands_saved_items_to_existing_imag
     assert (await skills.activate_manual(SkillSelection(skill_id=release.KEY,revision=release.REVISION)))['ok']
     r.skill_runtime=skills
     q=semantic_request(replace(q,content=[TextPart(text='写两个方案，不生图')]),'write')
-    texts=['晨林小鹿，保留产品结构。','海岸灯塔，保留扣带与文字。']
-    negatives=['禁止水印。','禁止变形。']
+    texts=['晨林小鹿，保留产品结构，禁止水印。','海岸灯塔，保留扣带与文字，禁止变形。']
     samples=[]
     async def model(**kwargs):
         samples.append(kwargs)
         assert not kwargs['tools']
         assert kwargs['response_format']['json_schema']['strict'] is True
-        # Exercise the compiler with a valid v5 deliverable. Body-only fixture
-        # output used to pass only because the block path skipped Skill rules.
-        wire = {'shared_blocks': [block('# 参考图判断\n\n测试使用固定的产品参考说明。', 'display')],
-            'items': [{'blocks': [
-                block(f'# 方案{index}\n\n## 方案内容\n\n{text}\n\n## 视觉设定\n\n自然光与清晰主体。'
-                      '\n\n## 参考图使用方式\n\n保留原产品结构。', 'display'),
-                block('## 完整生图提示词', 'display'), block(text),
-                block('## 负面提示词', 'display'), block(negative),
-            ]} for index, (text, negative) in enumerate(zip(texts, negatives), 1)]}
+        wire = {'shared_blocks': [], 'items': [{'blocks': [block(text)]} for text in texts]}
         yield StreamChunk(content=json.dumps(wire, ensure_ascii=False))
         yield StreamChunk(finish_reason='stop')
     await run_content_loop(r,p,h,q,model)
@@ -222,6 +214,6 @@ async def test_released_v5_uses_real_body_and_hands_saved_items_to_existing_imag
     artifact,_,_=co.load(r.task_execution_state,ref(row))
     assert len(samples)==1 and artifact.image_method.body_sha256==publication.body_sha256
     assert release.KEY in r.skill_runtime.resident
-    for index,(text,negative) in enumerate(zip(texts,negatives),1):
-        assert co.compile_input(r.task_execution_state,'generate_image',{},ref(row,index))[0]['prompt']==text+'\n\n'+negative
+    for index,text in enumerate(texts,1):
+        assert compile_all_saved_blocks(r.task_execution_state,'generate_image',{},ref(row,index))[0]['prompt']==text
     h._execute_tool_calls.assert_not_awaited()

@@ -144,7 +144,6 @@ export const createStreamingSlice: StateCreator<
       const lastIndex = content.length - 1;
       const lastPart = content[lastIndex];
       if (position) {
-        if (content.some(part => part.type === 'text' && part.content_replaces_delivery_id === position.content_delivery_id)) return state;
         const index = content.findIndex(part => part.type === 'text'
           && part.content_delivery_id === position.content_delivery_id);
         const previous = index >= 0 ? content[index] as TextPart : undefined;
@@ -205,19 +204,6 @@ export const createStreamingSlice: StateCreator<
       const target = list[targetIndex];
       const content = inheritStreamingTextDisplaySnapshot([...target.content], target.content);
       if (block.type === 'text' && block.content_delivery_id) {
-        if (content.some(part => part.type === 'text' && part.content_replaces_delivery_id === block.content_delivery_id)) return state;
-        if (block.content_replaces_delivery_id) {
-          const targetId = block.content_replaces_delivery_id;
-          const oldIndex = content.findIndex(part => part.type === 'text' && part.content_delivery_id === targetId);
-          if (oldIndex >= 0) {
-            const previous = content[oldIndex] as TextPart;
-            const base = targetId.slice(0, targetId.lastIndexOf(':'));
-            const sequence = Number(targetId.slice(targetId.lastIndexOf(':') + 1));
-            if (previous.content_artifact_id || !Number.isInteger(sequence)
-              || block.content_delivery_id !== `${base}:${sequence + 1}`) return state;
-            content[oldIndex] = block;
-          }
-        }
         if (block.content_replaces_text && block.text.includes(block.content_replaces_text)) {
           const introIndex = content.map(part => part.type === 'text'
             && !part.content_artifact_id && part.text === block.content_replaces_text

@@ -18,10 +18,9 @@ def authoring_format():
     return MARKDOWN_FORMAT if os.getenv('CONTENT_MARKDOWN_COMPLETE_ENABLED', 'true').lower() in {'true', '1', 'yes'} else None
 
 
-def format_contract(document, output_requirements=()):
+def format_contract(document):
     complete = getattr(document, 'text_format', None) == MARKDOWN_FORMAT
-    return {**({'skill_output': [b.model_dump(mode='json') for b in output_requirements]} if output_requirements else {}),
-            'version': document.version, 'profile_id': None, 'assembly_version': 2 if complete else 1,
+    return {'version': document.version, 'profile_id': None, 'assembly_version': 2 if complete else 1,
             'text_format': MARKDOWN_FORMAT if complete else 'legacy',
             'model_input_guidance': (
                 'title仅用于索引，不改变显示。text包含实际标题及完整Markdown；后台不补标题。'

@@ -424,32 +424,3 @@ it('keeps already visible append-only drafts on stale or conflicting preview eve
   store.getState().appendContentBlock('c', saved);
   expect(store.getState().optimisticMessages.get('c')?.[0].content).toEqual([saved]);
 });
-
-it('replaces one invalid draft after correction and ignores stale draft replay', () => {
-  const store = createTestStore();
-  store.getState().startStreaming('c', 'm');
-  const old = { type: 'text' as const, text: '缺少章节的原稿', content_delivery_id: 'content-delivery:t:u:1',
-    content_incomplete: true, content_append_only: true };
-  const corrected = { ...old, text: '## 章节\n修正后的原稿', content_delivery_id: 'content-delivery:t:u:2',
-    content_replaces_delivery_id: old.content_delivery_id };
-  store.getState().appendContentBlock('c', old);
-  store.getState().appendContentBlock('c', corrected);
-  store.getState().appendContentBlock('c', old);
-  store.getState().appendStreamingContent('c', '迟到的旧内容', { content_delivery_id: old.content_delivery_id, content_offset: 0 });
-  expect(store.getState().optimisticMessages.get('c')?.[0].content).toEqual([corrected]);
-  const saved = { ...corrected, content_incomplete: false, content_artifact_id: 'saved-new' };
-  store.getState().appendContentBlock('c', saved);
-  store.getState().appendContentBlock('c', corrected);
-  expect(store.getState().optimisticMessages.get('c')?.[0].content).toEqual([saved]);
-});
-
-it('never supersedes committed text or unrelated deliveries with correction metadata', () => {
-  const store = createTestStore();
-  store.getState().startStreaming('c', 'm');
-  const saved = { type: 'text' as const, text: '已保存正文', content_delivery_id: 'content-delivery:t:u:1',
-    content_incomplete: false, content_artifact_id: 'saved-old' };
-  store.getState().appendContentBlock('c', saved);
-  store.getState().appendContentBlock('c', { type: 'text', text: '替换内容', content_delivery_id: 'content-delivery:t:u:2',
-    content_replaces_delivery_id: saved.content_delivery_id });
-  expect(store.getState().optimisticMessages.get('c')?.[0].content).toEqual([saved]);
-});

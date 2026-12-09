@@ -13,7 +13,6 @@ class TextPart(BaseModel):
     content_artifact_id: Optional[str] = None
     content_incomplete: Optional[bool] = None
     content_delivery_id: Optional[str] = None
-    content_replaces_delivery_id: Optional[str] = None
     content_append_only: Optional[bool] = None
 
 

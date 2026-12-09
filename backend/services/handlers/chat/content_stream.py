@@ -27,31 +27,6 @@ def delivery_id(runtime, *, new=False, rotate=False):
 def upsert(blocks, block, text='', offsets=None):
     """Update one host-owned delivery without disturbing unrelated text blocks."""
     key = block.get('content_delivery_id')
-    if key and any(b.get('content_replaces_delivery_id') == key for b in blocks):
-        return text  # Late/replayed chunks of a superseded, uncommitted draft.
-    target = block.get('content_replaces_delivery_id')
-    if key and target and block.get('type') == 'text':
-        old_index = next((i for i, b in enumerate(blocks) if b.get('content_delivery_id') == target), None)
-        if old_index is not None:
-            old = blocks[old_index]
-            if (old.get('content_artifact_id') or key.rsplit(':', 1)[0] != target.rsplit(':', 1)[0]
-                    or not key.rsplit(':', 1)[-1].isdigit() or not target.rsplit(':', 1)[-1].isdigit()
-                    or int(key.rsplit(':', 1)[-1]) != int(target.rsplit(':', 1)[-1]) + 1):
-                return text
-            offset = offsets.get(target) if offsets is not None else None
-            if offset is None:
-                offset = text.rfind(old['text'])
-            if offset < 0:
-                return text
-            delta = len(block['text']) - len(old['text'])
-            blocks[old_index] = dict(block)
-            if offsets is not None:
-                offsets.pop(target, None)
-                for other, start in offsets.items():
-                    if start > offset:
-                        offsets[other] = start + delta
-                offsets[key] = offset
-            return text[:offset] + block['text'] + text[offset + len(old['text']):]
     if key and block.get('type') in ('content_text_delta', 'content_delivery_status'):
         existing = next((b for b in blocks if b.get('type') == 'text'
                          and b.get('content_delivery_id') == key), None)

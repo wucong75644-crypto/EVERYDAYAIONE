@@ -74,31 +74,6 @@ class TaskStageContract(Contract):
     restriction_scope: Literal['phase', 'task'] = 'task'
 
 
-class OutputSection(Contract):
-    heading: Annotated[str, Field(min_length=1, max_length=200, pattern=r'^\S[^\r\n]*$')]
-    scope: Literal['document', 'item'] = 'item'
-    require_body: StrictBool = True
-
-    @model_validator(mode='after')
-    def canonical_heading(self):
-        if self.heading != self.heading.strip():
-            raise ValueError('SKILL_OUTPUT_HEADING_INVALID')
-        return self
-
-
-class SkillOutputContract(Contract):
-    """Versioned content requirements, independent of transport and Skill names."""
-    version: Literal[1] = 1
-    sections: tuple[OutputSection, ...] = Field(min_length=1, max_length=32)
-
-    @model_validator(mode='after')
-    def distinct_sections(self):
-        keys = [(section.scope, section.heading) for section in self.sections]
-        if len(keys) != len(set(keys)):
-            raise ValueError('SKILL_OUTPUT_SECTION_DUPLICATE')
-        return self
-
-
 class SkillCatalogMetadata(Contract):
     """Published frontmatter `catalog`; immutable with its revision.
 
@@ -124,7 +99,6 @@ class SkillCatalogMetadata(Contract):
     coordination: CoordinationContract | None = None
     task_stage: TaskStageContract | None = None
     content_protocol: Literal['content-objects-v2'] | None = None
-    output_contract: SkillOutputContract | None = None
 
     @model_validator(mode='after')
     def unambiguous_tool_policy(self):
@@ -153,8 +127,6 @@ class SkillCatalogMetadata(Contract):
             result.pop('content_protocol', None)
         if self.task_stage is None:
             result.pop('task_stage', None)
-        if self.output_contract is None:
-            result.pop('output_contract', None)
         return result
 
 

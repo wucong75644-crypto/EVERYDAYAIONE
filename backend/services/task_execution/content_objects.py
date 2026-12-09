@@ -11,7 +11,6 @@ from pydantic.json_schema import SkipJsonSchema
 from .reference_prompt_format import ReferenceSectionPatch, RENDERED_LIMITS
 from .contracts import Artifact, Fact, Key, TaskError, MAX_INLINE_TEXT_CHARS
 from .item_confirmation import MediaDirective
-from .skill_output_contract import OutputBinding
 from .content_blocks import ContentBlock, BlockOperation, BODY_LIMIT, render_blocks, render_plan, block_hash
 from .reducer import digest, register_artifacts, complete_step
 
@@ -299,7 +298,9 @@ class ContentRecord(Fact):
     base_artifact_id: str | None = None
     source_images: tuple[SourceImage, ...] = ()
     presentation_profile: str | None = None
-    output_requirements: tuple[OutputBinding, ...] = ()
+    # Read-only rollback compatibility: already committed records keep their bytes/hash.
+    # This opaque historical field grants no validation or execution behavior.
+    output_requirements: SkipJsonSchema[tuple[dict[str, Any], ...]] = Field(default=(), exclude=True)
     confirmation_items: tuple[int, ...] = ()
     confirmation_tool: Literal['generate_image', 'generate_video'] | None = None
 
@@ -765,8 +766,8 @@ def catalog(state, *, for_model=False, include_image_markers=False):
                'revision': record.revision, 'title': record.document.title or '已保存内容', 'items': items}
         if record.document.version == 3:
             from .content_blocks import format_contract
-            row['assembly_version'] = format_contract(record.document, record.output_requirements)['assembly_version']
-            row['format_contract'] = format_contract(record.document, record.output_requirements)
+            row['assembly_version'] = format_contract(record.document)['assembly_version']
+            row['format_contract'] = format_contract(record.document)
             row['shared_blocks'] = [{'block_id': b.id, 'title': b.title,
                 **({'purpose': b.purpose} if b.purpose is not None else {})} for b in record.document.shared_blocks]
         if base:
@@ -1082,9 +1083,6 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
     methods = active_image_methods(runtime) if value.message_source is None else {}
     if len(methods) > 1:
         raise TaskError('CONTENT_METHOD_CONFLICT')
-    from .skill_output_contract import active_bindings, validate as validate_skill_output
-    output_requirements = (active_bindings(runtime, include_legacy=bool(document and any(item.blocks for item in document.items)))
-                           if value.message_source is None else ())
     presentation_profile = next((method[0] for method in methods.values()
                                  if method[0] == REFERENCE_PROMPTS_PROFILE), None)
     if legacy_prompt_items:
@@ -1096,7 +1094,6 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
         confirmation_tool = prior_record.confirmation_tool or confirmation_tool
         source_images = prior_record.source_images
         presentation_profile = prior_record.presentation_profile
-        output_requirements = prior_record.output_requirements
         if not is_current(state, prior_artifact.id):
             raise TaskError('CONTENT_BASE_VERSION_CHANGED')
         object_key, revision = prior_record.object_key, prior_record.revision+1
@@ -1142,7 +1139,6 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
     if conditions is not None and conditions.wait_all:
         confirmation_items = tuple(range(1,len(document.items)+1))
         confirmation_tool = conditions.tool
-    validate_skill_output(document, output_requirements)
     from .methods import presentation_issues, ContentPresentationError
     issues = presentation_issues(document, presentation_profile)
     if issues:
@@ -1182,11 +1178,10 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
         raise TaskError('CONTENT_CONFIRMATION_ITEMS_REQUIRED')
     body = ContentRecord(version=document.version,object_key=object_key,revision=revision,document=document,source_images=source_images,
                          base_artifact_id=value.base.artifact_id if value.base else None,
-                         presentation_profile=presentation_profile, output_requirements=output_requirements, confirmation_items=confirmation_items,
+                         presentation_profile=presentation_profile, confirmation_items=confirmation_items,
                          confirmation_tool=confirmation_tool).model_dump_json(exclude={
                              name for name, present in (
                                  ('source_images', source_images), ('presentation_profile',presentation_profile),
-                                 ('output_requirements', output_requirements),
                                  ('confirmation_items', confirmation_items), ('confirmation_tool', confirmation_tool))
                              if not present})
     # Content records share the Artifact character cap and the existing task

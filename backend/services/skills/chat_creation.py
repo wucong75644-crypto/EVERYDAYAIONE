@@ -53,8 +53,6 @@ class ChatSkillCandidate(DraftContent):
             raise ValueError('SKILL_CANDIDATE_BODY_REQUIRED')
         base_metadata = base_content.catalog_metadata if base_content else self.catalog_metadata
         registration = {}
-        if 'output_contract' in self.catalog_metadata.model_fields_set:
-            registration['output_contract'] = self.catalog_metadata.output_contract
         if 'workflow_output_profile' in self.model_fields_set:
             profile = self.workflow_output_profile
             claim = ('image.prompting', 'image.prompt') if profile in {'reference-prompts-v1', 'content-blocks-v1'} else (
