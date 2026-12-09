@@ -1410,6 +1410,9 @@ async def _run_loop(
                 if strict_draft or getattr(prepared, 'image_plan_authoring', False) and not incomplete:
                     notice = {'type': 'text', 'text': '（正文已保留，校验未通过，尚未保存为可执行方案。）',
                               'content_incomplete': True, 'content_delivery_final': True}
+                    if output_issues := runtime.checkpoint_base['_content_preview_v1'].get('output_issues'):
+                        notice['text'] = '（输出约定校验未通过，原稿已保留，尚未保存：' + '；'.join(
+                            issue['reason'] for issue in output_issues[:8]) + '。）'
                     blocks.append(notice)
                     await sink.on_block(notice)
                 await runtime.safe_point(SafePoint.AFTER_TOOL if strict_draft else SafePoint.AFTER_MODEL,
@@ -2021,6 +2024,10 @@ async def _read_turn_impl(
                 '有用户等待条件时仍须遵守，不把这条说明当作批准，也不能执行无关历史稿。'})
     else:
         model_messages, tools = ModelReferenceBoundary(None).model_input(model_messages, tools)
+    from services.task_execution.skill_output_contract import active_bindings, guidance as skill_output_guidance
+    output_bindings = active_bindings(runtime)
+    if output_guidance := skill_output_guidance(output_bindings):
+        model_messages.append({'role': 'system', 'content': output_guidance})
     strict_reply = None
     if strict_request:
         from services.task_execution.request_window import action as resolved_action
@@ -2035,7 +2042,7 @@ async def _read_turn_impl(
             inherit_materials=fixed_materials, require_materials=choose_materials, image_plan=image_plan)
         strict_reply = structured_skill_reply.SkillDraft(response_format, '\n'.join(
             m['content'] for m in model_messages if m['role'] in {'system', 'developer'} and isinstance(m.get('content'), str)),
-            image_count=image_count)
+            image_count=image_count, output_bindings=output_bindings)
         material_notice = (' 本轮素材用途已确定，由后台绑定；方案中省略 materials。' if fixed_materials else
             ' 阅读用户原话并核对目录，为每项明确选择图片用途。要让生图模型参考产品或风格时用 input；'
             '只理解资料时用 analysis。确认该项无需任何图片时填 []。' if choose_materials else '')
@@ -2348,6 +2355,8 @@ async def _read_turn_impl(
     strict_document = None
     if strict_reply is not None and totals.last_finish_reason == 'stop':
         strict_document = strict_reply.completed()
+        if strict_reply.output_issues:
+            runtime.checkpoint_base['_content_preview_v1']['output_issues'] = strict_reply.output_issues
         if strict_reply.clarification:
             from services.task_execution.request_resolution import RESPOND
             arguments = json.dumps({'purpose': 'clarification', 'text': strict_reply.clarification}, ensure_ascii=False)
@@ -3410,6 +3419,11 @@ async def _execute_tools_impl(
                                 '按当前工具定义提交有效 JSON。单段文字用text，多方案用document.items和blocks，标题可省略；'
                                 '修订用 base 和 updates。'
                             )
+                        if result.get('code') == 'CONTENT_SKILL_OUTPUT_INCOMPLETE':
+                            result.update(stage='validate', issues=getattr(error, 'issues', []),
+                                format_contract=getattr(error, 'format_contract', {}),
+                                recovery={'action': 'retain_draft'},
+                                message='正文不符合当前Skill输出约定，原稿已保留但未完成保存，不能用于执行。')
                         if hasattr(error,'errors'):
                             result['issues']=error.errors(include_input=False,include_url=False,include_context=False)[:12]
                             if any('CONTENT_NEW_SOURCE_INVALID' in issue.get('msg', '') for issue in result['issues']):
@@ -3422,7 +3436,8 @@ async def _execute_tools_impl(
                         if references is not None and result['code'] == content_objects.INVALID_OBJECT and not content_output_registration:
                             offered = getattr(prepared, 'content_visible_tools', {}).get(content_objects.SAVE)
                             references.save_repair(result, offered)
-                if result.get('ok') is not True and call['name'] == content_objects.SAVE:
+                if (result.get('ok') is not True and call['name'] == content_objects.SAVE
+                        and result.get('code') != 'CONTENT_SKILL_OUTPUT_INCOMPLETE'):
                     offered = (getattr(prepared, 'model_visible_tools', {}).get(content_objects.SAVE)
                                or getattr(prepared, 'content_visible_tools', {}).get(content_objects.SAVE) or {})
                     save_parameter_repair.arm(runtime, request, blocks, offered.get('parameters'))

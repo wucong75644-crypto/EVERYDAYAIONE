@@ -41,7 +41,7 @@ def record_read(runtime, request, artifact, record, item_index, *, block_ids=Non
         'has_presentation': bool(item_index and record.document.items[item_index - 1].display_prefix),
         'complete': not partial or previous.get('complete', False),
         'block_ids': sorted(set(block_ids or ()) | set(previous.get('block_ids', ()))),
-        'format_contract': format_contract(record.document)}
+        'format_contract': format_contract(record.document, record.output_requirements)}
     runtime.checkpoint_base[KEY] = journal
     if fresh:
         _progress(runtime)
@@ -91,7 +91,7 @@ def selected_format(runtime):
         artifact = next((a for a in objects(state) if a.id == artifact_id), None)
         if artifact is not None:
             record = ContentRecord.model_validate_json(artifact.inline_text)
-            return format_contract(record.document)
+            return format_contract(record.document, record.output_requirements)
     for proof in _journal(runtime).get('items', {}).values():
         if proof['artifact_id'] == artifact_id:
             return copy.deepcopy(proof['format_contract'])

@@ -30,7 +30,7 @@ GUIDANCE = (
 IMAGE_PLAN_GUIDANCE = (
     '这是图片方案新稿，沿用上面的正文格式并遵循用户要求及适用的 Skill。'
     '提示词拆解、替换建议和使用说明标为 display。每个方案必须有自己的完整生图提示词，'
-    '实际限制也标为 input。根据内容判断用途，不要求固定标题。'
+    '实际限制也标为 input。根据内容判断用途；标题和章节遵循当前Skill与用户要求，不自行取消，也不为JSON字段额外添加。'
     '明确的比例、分辨率和格式填对应 options。确实缺少资料或多个候选无法唯一确定时，'
     '填 clarification 为一条具体问题，shared_blocks 和 items 都填 []。'
 )
@@ -70,7 +70,7 @@ def response_format(count, *, inherit_materials=False, require_materials=False, 
     title = {'type': 'string', 'minLength': 1, 'maxLength': 300}
     block = object_schema({
         'markdown': {'type': 'string', 'minLength': 1, 'maxLength': BODY_LIMIT,
-                     'description': '本轮具体、完整的可见内容，补全示例模板中的空白和占位语。'},
+                     'description': '本轮具体、完整的可见Markdown；保留Skill及用户要求的全部标题、章节和正文，title索引可选不代表可见标题可省略。'},
         'purpose': {'type': 'string', 'enum': ['display', 'input']},
         'title': title,
     }, ('markdown', 'purpose'))
@@ -131,7 +131,7 @@ def markdown(value):
 
 
 class SkillDraft:
-    def __init__(self, format, instructions, *, image_count=None):
+    def __init__(self, format, instructions, *, image_count=None, output_bindings=()):
         self.schema = format['json_schema']['schema']
         self.image_plan = format['json_schema']['name'] == 'image_plan'
         self.image_count = image_count
@@ -141,6 +141,8 @@ class SkillDraft:
         self.visible = ''
         self.clarification = None
         self.invalid = False
+        self.output_bindings = output_bindings
+        self.output_issues = []
 
     def feed(self, chunk):
         if self.invalid:
@@ -187,10 +189,24 @@ class SkillDraft:
                     _PLACEHOLDER.fullmatch(line.strip()) and line.strip() in self.instructions
                     for line in body.splitlines())):
                 return None
-        shared_input = any(block['purpose'] == 'input' for block in value['shared_blocks'])
-        if (not shared_input or self.image_plan) and any(not any(block['purpose'] == 'input' for block in item['blocks'])
-                                    for item in value['items']):
+        # A readable memo/translation is a valid Skill result without executable
+        # input. Only image-plan authoring requires an input body per plan.
+        if self.image_plan and any(not any(block['purpose'] == 'input' for block in item['blocks'])
+                                   for item in value['items']):
             return None
         for block in ordered_blocks(value):
             block['text'] = block.pop('markdown')
+        if self.output_bindings:
+            from .content_objects import ContentDocument
+            from .skill_output_contract import validate, SkillOutputError
+            # Public material selectors/options are normalized later by their
+            # own boundary. Content validation must not reinterpret those fields.
+            document = ContentDocument.model_validate({'version': 3, 'text_format': 'markdown_complete_v1',
+                'shared_blocks': value['shared_blocks'],
+                'items': [{'blocks': item['blocks']} for item in value['items']]})
+            try:
+                validate(document, self.output_bindings)
+            except SkillOutputError as error:
+                self.output_issues = error.issues
+                return None
         return value
