@@ -36,6 +36,7 @@ export interface TextPart {
   content_replaces_text?: string;
   content_incomplete?: boolean;
   content_delivery_id?: string;
+  content_replaces_delivery_id?: string;
   content_append_only?: boolean;
   content_delivery_final?: boolean;
 }

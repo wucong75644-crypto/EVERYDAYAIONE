@@ -143,6 +143,8 @@ class SkillDraft:
         self.invalid = False
         self.output_bindings = output_bindings
         self.output_issues = []
+        self.repairable = True
+        self.format = format
 
     def feed(self, chunk):
         if self.invalid:
@@ -167,32 +169,45 @@ class SkillDraft:
 
     def completed(self):
         if self.invalid:
+            self.repairable = False
+            self.output_issues = [{'path': '$', 'reason': '输出超过允许容量，不能自动重试'}]
             return None
         try:
             value = decode_tool_arguments(self.source.getvalue())
             text = markdown(value)
-            if _issues(value, self.schema, image_hints=False) or text != self.visible:
+            self.output_issues = _issues(value, self.schema, image_hints=False)
+            if self.output_issues:
+                return None
+            if text != self.visible:
+                self.output_issues = [{'path': '$', 'reason': '完整正文与已显示草稿不一致'}]
                 return None
             text.encode('utf-8')
         except (ValueError, RecursionError):
+            self.output_issues = [{'path': '$', 'reason': '输出不是完整、有效的JSON，请保留原稿内容并修正JSON结构'}]
             return None
         if self.image_plan:
             if 'clarification' in value:
                 if not value['items'] and not value['shared_blocks']:
                     self.clarification = value['clarification'].strip()
+                else:
+                    self.output_issues = [{'path': '$.clarification', 'reason': 'clarification仅用于无法写稿时提出具体问题，不能与方案正文同时提交；已有完整方案时删除clarification字段'}]
                 return None
             if not value['items'] or self.image_count is not None and len(value['items']) != self.image_count:
+                self.output_issues = [{'path': '$.items', 'reason': f'条目数量错误：要求{self.image_count or 1}项，实际{len(value["items"])}项'}]
                 return None
         for block in ordered_blocks(value):
             body = block['markdown'].strip()
             if not body or (block['purpose'] == 'input' and any(
                     _PLACEHOLDER.fullmatch(line.strip()) and line.strip() in self.instructions
                     for line in body.splitlines())):
+                self.output_issues = [{'path': '$.items[].blocks[].markdown', 'reason': '正文为空或仍包含Skill模板占位语，须填写实际内容'}]
                 return None
         # A readable memo/translation is a valid Skill result without executable
         # input. Only image-plan authoring requires an input body per plan.
         if self.image_plan and any(not any(block['purpose'] == 'input' for block in item['blocks'])
                                    for item in value['items']):
+            self.output_issues = [{'path': f'$.items[{i}].blocks', 'reason': '图片方案缺少purpose=input的完整执行正文，阅读说明不能代替执行正文'}
+                                  for i, item in enumerate(value['items']) if not any(b['purpose'] == 'input' for b in item['blocks'])]
             return None
         for block in ordered_blocks(value):
             block['text'] = block.pop('markdown')

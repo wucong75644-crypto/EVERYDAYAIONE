@@ -58,7 +58,7 @@ async def test_strict_draft_streams_and_saves_the_same_markdown():
 
 
 @pytest.mark.parametrize('finish', ['length', 'stop'])
-async def test_strict_draft_rejects_unfinished_json_without_resampling(finish):
+async def test_strict_draft_rejects_unfinished_json_after_one_correction(finish):
     runtime, prepared, handler, request = await prompt_case(ordinary_reply=True)
     prepared.adapter.provider = 'dashscope'
     prepared.adapter.model_id = 'qwen3.8-flash'
@@ -72,7 +72,7 @@ async def test_strict_draft_rejects_unfinished_json_without_resampling(finish):
         yield StreamChunk(finish_reason=finish)
 
     sink, blocks, _ = await run_content_loop(runtime, prepared, handler, request, model)
-    assert calls == 1
+    assert calls == 2
     assert sink.text == text
     assert not co.catalog(runtime.task_execution_state)
     assert any('尚未保存' in b.get('text', '') for b in blocks)

@@ -147,7 +147,7 @@ def test_existing_declared_protocol_is_adapted_without_transport_bypass():
 
 
 @pytest.mark.asyncio
-async def test_strict_stream_failure_stays_draft_without_extra_model_call(monkeypatch):
+async def test_strict_stream_failure_stays_draft_after_one_correction(monkeypatch):
     from services.adapters.types import StreamChunk
     from tests.test_prompt_items_delivery import prompt_case
     from tests.test_content_objects import run_content_loop
@@ -168,7 +168,7 @@ async def test_strict_stream_failure_stays_draft_without_extra_model_call(monkey
         yield StreamChunk(finish_reason='stop')
 
     _, blocks, _ = await run_content_loop(r, p, h, q, model)
-    assert count == 1
+    assert count == 2
     assert not co.catalog(r.task_execution_state)
     assert any('缺少必需章节：Findings' in b.get('text', '') for b in blocks)
     assert not any(b.get('content_artifact_id') for b in blocks)
