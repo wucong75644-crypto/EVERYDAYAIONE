@@ -298,6 +298,9 @@ class ContentRecord(Fact):
     base_artifact_id: str | None = None
     source_images: tuple[SourceImage, ...] = ()
     presentation_profile: str | None = None
+    # Read-only rollback compatibility: already committed records keep their bytes/hash.
+    # This opaque historical field grants no validation or execution behavior.
+    output_requirements: SkipJsonSchema[tuple[dict[str, Any], ...]] = Field(default=(), exclude=True)
     confirmation_items: tuple[int, ...] = ()
     confirmation_tool: Literal['generate_image', 'generate_video'] | None = None
 
