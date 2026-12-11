@@ -866,3 +866,11 @@ The no-charge player regression also covers event-stream delivery, query fallbac
 first-load media failure recovering at the same URL, stale snapshot rejection, final
 failure and unchanged card geometry. Run with `KIE_PLAYER_NODE_MODULES` via
 `pytest tests/test_kie_mcp_player_browser.py`; it generates only a local color fixture.
+
+2026-12-12 release verification: the first candidate was safely stopped before remote
+mutation (17,766 backend checks passed, two failures). The upload protocol test still
+assumed synchronous stdout ordering; it now awaits the corresponding JSON-RPC IDs.
+The other failure was the sandbox trace/alarm timeout race outside this change; its
+isolated recheck passed and no sandbox code was modified. The 38-check upload/bridge/
+reported-timeout recheck passed. A new candidate still requires its own full gate;
+these checks do not establish production deployment or native chat acceptance.

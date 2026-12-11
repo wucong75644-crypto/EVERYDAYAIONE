@@ -144,7 +144,27 @@ def test_bridge_protocol_upload_and_image_to_video(monkeypatch, tmp_path, oss):
             yield
 
     app = Starlette(routes=[Mount('/api/kie-mcp', service.BearerAuth(test_mcp.streamable_http_app()))], lifespan=lifespan)
-    output = io.StringIO()
+    # A real stdio client waits for the matching JSON-RPC ID, not for a synchronous
+    # main-loop iteration or the most recently printed response.
+    from queue import Queue
+    replies = Queue()
+    class ProtocolOutput(io.StringIO):
+        pending = ''
+        def write(self, text):
+            written = super().write(text)
+            self.pending += text
+            while '\n' in self.pending:
+                line, self.pending = self.pending.split('\n', 1)
+                if line:
+                    replies.put(json.loads(line))
+            return written
+    output = ProtocolOutput()
+    received = {}
+    def response_for(request_id):
+        while request_id not in received:
+            reply = replies.get(timeout=10)
+            received[reply['id']] = reply
+        return received[request_id]['result']
     uploaded_url = None
 
     def messages():
@@ -152,17 +172,17 @@ def test_bridge_protocol_upload_and_image_to_video(monkeypatch, tmp_path, oss):
         yield json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
             'protocolVersion': '2025-03-26', 'capabilities': {}, 'clientInfo': {'name': 'test', 'version': '1'}}})
         yield json.dumps({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
-        listed = json.loads(output.getvalue().splitlines()[-1])['result']['tools']
+        listed = response_for(2)['tools']
         assert 'upload_local_image' in {tool['name'] for tool in listed}
         yield json.dumps({'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call', 'params': {
             'name': 'upload_local_image', 'arguments': {'local_path': str(path)}}})
-        result = json.loads(output.getvalue().splitlines()[-1])['result']
+        result = response_for(3)
         assert not result.get('isError')
         uploaded_url = json.loads(result['content'][0]['text'])['url']
         yield json.dumps({'jsonrpc': '2.0', 'id': 4, 'method': 'tools/call', 'params': {
             'name': 'create_video', 'arguments': {'request_key': 'local-image-protocol',
                 'prompt': 'A green product slowly rotates', 'model': 'kling-2.6/image-to-video', 'image_url': uploaded_url}}})
-        created = json.loads(output.getvalue().splitlines()[-1])['result']
+        created = response_for(4)
         assert not created.get('isError')
         assert json.loads(created['content'][0]['text'])['task_id'] == 'uploaded-image-task'
         # Simulate the existing background worker's completion, not a real paid job.
@@ -193,6 +213,6 @@ def test_bridge_protocol_upload_and_image_to_video(monkeypatch, tmp_path, oss):
     params = provider.call_args.kwargs['json']['input']
     assert params['image_urls'] == [uploaded_url]
     assert params['sound'] is False
-    final = json.loads(output.getvalue().splitlines()[-1])['result']
+    final = response_for(6)
     assert json.loads(final['content'][0]['text'])['video_urls'] == ['https://cdn.everydayai.com.cn/personal/test/video.mp4']
     assert str(path) not in output.getvalue()
