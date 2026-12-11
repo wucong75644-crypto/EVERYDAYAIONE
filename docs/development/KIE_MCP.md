@@ -659,12 +659,37 @@ or user-credit entry is created for copy, preview, polling or URL replacement.
 
 `show_video` advertises MCP Apps UI metadata and returns preview URLs, fallback
 links, stable local task ID, `archive_recovery`, `storage_next_retry_at` and read-only
-refresh hints. The player calls only `get_video_task` through the host's `tools/call`
-bridge every 5 seconds, backs off query errors up to 30 seconds, avoids overlapping
-requests, and stops on stored/final failure/teardown. No credentials or direct API
-fetches are embedded in HTML (`connectDomains=[]`). `get_video_task` explicitly
-permits app visibility. URL changes retain playback position and paused/playing
-state; identical URLs do not reset playback.
+refresh hints. The player receives task-scoped SSE updates using a short-lived read-only
+capability in tool-result `_meta["kie/task-watch"]` (never in model-visible content).
+The capability authorizes only one stable local task for one hour; it cannot submit,
+retry, upload, list other tasks or spend credits. It is sent in a `text/plain` POST
+body with credentials omitted, not in a URL, cookie or account Authorization header.
+The fixed watch endpoint accepts credentialless CORS; the main MCP account endpoint
+continues rejecting browser origins. CSP `connectDomains` admits only the configured
+public callback origin. Unsupported hosts automatically retain read-only tool queries.
+
+After PostgreSQL commit, task binding/state/retry/archive changes publish an opaque
+Redis wake-up hint. Each SSE reader subscribes **before** reading the current database
+snapshot, re-reads committed rows after hints and checks the database every 10 seconds
+to repair missed hints. Forged callbacks never directly publish their body or URLs.
+SSE sends heartbeat frames and disables proxy buffering; reconnects use a new snapshot.
+There is no claim that every MCP host implements standardized task notifications: this
+is the MCP Apps player’s task event stream. `wait_video_task` uses the same event source
+and returns immediately on authoritative generation success/final failure; bounded
+40-second waits are maximums, not delays. The stdio bridge routes long waits separately
+from ordinary queries/resources so they cannot block the player. It never retries a POST.
+
+The player retains a 30-second repair query while streaming, otherwise queries every
+5 seconds with error backoff up to 30 seconds. It ignores older timestamped snapshots,
+stops after stored **and decoded** media/final generation failure/teardown, and keeps
+retry-wait/submission-unknown states loading. Video loading errors are independent of
+generation failure: the exact same URL reloads up to five attempts with 1/2/4/8-second
+backoff and a 15-second no-frame timeout. This does not create or bill a task. Exhaustion
+shows the compact broken-media icon; clicking it or reconnecting the network retries
+only playback. Successful identical URLs preserve playback, and address changes retain
+position and paused/playing state. Success exposes prior attempt failures only through
+attempt history, rather than advertising an old failure as the current generation.
+
 
 Inline media CSP accepts the owned CDN and the explicitly verified KIE result
 origin `https://tempfile.aiquickdraw.com`. No wildcard or dynamic arbitrary origin
@@ -826,3 +851,18 @@ content within hosts that clamp width. The test host implements responsive ifram
 limits; assertions cover desktop sizes, narrow viewport, host-context changes and
 unchanged failure geometry. Cropped frame screenshots contain no testing header or
 empty surrounding page, making previews representative of the actual media frame.
+
+### Native conversation acceptance
+
+Browser regression is supplemental. For an end-to-end acceptance, call the actual
+installed MCP creation tool in the current conversation with one authorized request,
+record the mounted placeholder before supplier completion, then observe the same
+card update and advance playback. Do not substitute an independent browser host, a
+screenshot, or `show_video` after success for that sequence. If host access, discovery
+refresh or inline rendering prevents observation, retain the saved task and report
+that native acceptance is incomplete; never regenerate to recover a missing player.
+
+The no-charge player regression also covers event-stream delivery, query fallback,
+first-load media failure recovering at the same URL, stale snapshot rejection, final
+failure and unchanged card geometry. Run with `KIE_PLAYER_NODE_MODULES` via
+`pytest tests/test_kie_mcp_player_browser.py`; it generates only a local color fixture.

@@ -1,6 +1,7 @@
 """Personal, bearer-authenticated KIE video tools; no application-user billing."""
 
 import asyncio
+from contextlib import aclosing
 import time
 import json
 import re
@@ -223,7 +224,7 @@ async def create_video(
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def get_video_task(task_id: str) -> dict:
-    """Query an existing KIE task without creating a new one. Poll at intervals of at least 10 seconds; completed tasks include video URLs."""
+    """Read the latest committed state of an existing KIE task without creating a new one. MCP Apps receive task event updates; use this as read-only recovery/fallback. Completed tasks include video URLs."""
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", task_id):
         raise ValueError("Invalid task_id")
     row = await store.get(task_id)
@@ -270,11 +271,23 @@ async def wait_video_task(
     result = {"task_id": task_id, "state": "unknown", "video_urls": [], "failed": False}
     try:
         async with asyncio.timeout(wait_seconds):
-            while True:
-                result = await get_video_task(task_id)
-                if result['state'] in ('success', 'fail'):
-                    return {**result, "continue_waiting": False, "wait_timed_out": False}
-                await asyncio.sleep(2 if result.get('local_task_id') else 10)
+            result = await get_video_task(task_id)
+            if result['state'] in ('success', 'fail'):
+                return {**result, 'continue_waiting': False, 'wait_timed_out': False}
+            local_id = result.get('local_task_id')
+            if local_id:
+                from services.kie_mcp_events import task_updates
+                async with aclosing(task_updates(local_id, store, max_seconds=wait_seconds)) as updates:
+                    async for update in updates:
+                        if update is not None:
+                            result = update
+                        if result['state'] in ('success', 'fail'):
+                            return {**result, "continue_waiting": False, "wait_timed_out": False}
+            else:
+                while result['state'] not in ('success', 'fail'):
+                    await asyncio.sleep(10)
+                    result = await get_video_task(task_id)
+            return {**result, "continue_waiting": result['state'] not in ('success', 'fail'), "wait_timed_out": False}
     except TimeoutError:
         return {**result, "continue_waiting": True, "wait_timed_out": True}
     except Exception:

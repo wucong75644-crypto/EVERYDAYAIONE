@@ -19,11 +19,11 @@ def task_view(row):
               'state': row['state'], 'video_urls': urls, 'failed': row['state'] == 'fail',
               'credits_consumed': float(row['credits_consumed']) if row.get('credits_consumed') is not None else None,
               'storage_state': row['storage_state'], 'model': row['payload']['model'],
-              'created_at': row['created_at'].isoformat(), 'request_key': row['request_key'],
+              'created_at': row['created_at'].isoformat(), 'updated_at': row['updated_at'].isoformat(), 'request_key': row['request_key'],
               'prompt_preview': row['payload']['input'].get('prompt', '')[:120], 'error_code': row.get('error_code'),
               'continue_waiting': row['state'] not in ('success','fail'),
               'provider_task_id': row['provider_task_id'],
-              'failure': row.get('failure') or None, 'recovery': recovery_view(row),
+              'failure': (row.get('failure') or None) if row['state'] in ('fail','retry_wait') else None, 'recovery': recovery_view(row),
               'archive_recovery': row.get('archive_recovery') or {},
               'storage_next_retry_at': row['next_check_at'].isoformat() if row.get('next_check_at') and row['state']=='success' and row['storage_state']!='stored' else None}
     if row['state'] == 'success' and row['storage_state'] != 'stored':

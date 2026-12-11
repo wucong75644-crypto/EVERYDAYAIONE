@@ -50,3 +50,13 @@ def test_actual_chrome_mcp_app_preview_alert_and_automatic_saved_address(kie_pg_
             process.terminate()
             try:process.wait(timeout=5)
             except subprocess.TimeoutExpired:process.kill();process.wait()
+
+
+@pytest.mark.skipif(not os.environ.get('KIE_PLAYER_NODE_MODULES'),reason='Requires isolated Node browser dependencies and Chrome')
+def test_player_push_query_fallback_and_same_url_media_recovery(tmp_path):
+    repo=Path(__file__).parents[2]
+    output=Path(os.environ.get('KIE_PUSH_PROOF_OUTPUT') or tmp_path/'push-proof')
+    result=subprocess.run(['node',str(repo/'scripts/tests/kie-player-push.mjs'),str(output)],capture_output=True,text=True,timeout=90)
+    assert result.returncode==0,result.stderr+'\n'+result.stdout
+    proof=json.loads((output/'result.json').read_text())
+    assert proof['status']=='passed' and proof['paid_calls']==0

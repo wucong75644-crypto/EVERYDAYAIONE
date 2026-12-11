@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Stateless MCP stdio-to-HTTPS bridge; credentials stay in a private local file."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
+import threading
 import json
 from pathlib import Path
 import stat
@@ -81,21 +83,22 @@ def main():
         raise SystemExit('KIE MCP credential is invalid')
     opener = urllib.request.build_opener(NoRedirect)
     protocol = None
-    for line in sys.stdin:
-        try:
-            message = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(message, dict):
-            continue
+    output_lock = threading.Lock()
+
+    def emit(result):
+        with output_lock:
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+
+    def forward(message):
+        nonlocal protocol
         try:
             outgoing = prepare_local_upload(message)
         except (ValueError, OSError):
             # No file paths, bytes or credentials in error responses/logs.
             if 'id' in message:
-                print(json.dumps({'jsonrpc': '2.0', 'id': message['id'], 'result': {
-                    'isError': True, 'content': [{'type': 'text', 'text': 'Local image unavailable or invalid. Provide an existing regular JPEG/PNG/GIF/WebP file, at most 10MB, using an absolute path. Upload stopped; no video was created.'}]}}, ensure_ascii=False), flush=True)
-            continue
+                emit({'jsonrpc': '2.0', 'id': message['id'], 'result': {
+                    'isError': True, 'content': [{'type': 'text', 'text': 'Local image unavailable or invalid. Provide an existing regular JPEG/PNG/GIF/WebP file, at most 10MB, using an absolute path. Upload stopped; no video was created.'}]}})
+            return
         headers = {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json',
                    'Accept': 'application/json, text/event-stream'}
         if protocol:
@@ -112,7 +115,23 @@ def main():
         if message.get('method') == 'initialize' and isinstance(result, dict):
             protocol = result.get('result', {}).get('protocolVersion')
         if 'id' in message and result is not None:
-            print(json.dumps(adapt_tools(message, result), ensure_ascii=False), flush=True)
+            emit(adapt_tools(message, result))
+
+    # Separate pools keep long waits from occupying status/resource/UI request slots.
+    # Requests may finish out of order; JSON-RPC IDs correlate responses. Never retry a POST.
+    with ThreadPoolExecutor(max_workers=4) as quick, ThreadPoolExecutor(max_workers=2) as waits:
+        for line in sys.stdin:
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(message, dict):
+                continue
+            if message.get('method') in ('initialize', 'notifications/initialized'):
+                forward(message)
+            else:
+                slow = (message.get('params') or {}).get('name') == 'wait_video_task'
+                (waits if slow else quick).submit(forward, message)
 
 
 if __name__ == '__main__':

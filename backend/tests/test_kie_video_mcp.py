@@ -53,7 +53,7 @@ def test_auth_and_protocol(settings, monkeypatch, redis):
             "params": {"uri": "ui://kie-video/player-v1.html"}})
         resource = response.json()['result']['contents'][0]
         assert resource['mimeType'] == 'text/html;profile=mcp-app'
-        assert resource['_meta']['ui']['csp']['connectDomains'] == []
+        assert resource['_meta']['ui']['csp']['connectDomains'] == ['https://everydayai.com.cn']
         assert '<video ' in resource['text']
         create = next(t for t in tools if t['name'] == 'create_video')
         assert 'request_key' in create['inputSchema']['required']
@@ -91,7 +91,7 @@ class FakeStore:
         row = dict(id=local_id, request_key=key, fingerprint=fingerprint,
                    payload={**payload, 'callBackUrl': callback_base+'/api/kie-mcp-callback/'+str(local_id)},
                    provider_task_id=None, callback_candidate=None, state='submission_unknown', retry_policy=retry_policy or {},
-                   source_urls=[], archived_urls=[], storage_state='pending', created_at=datetime.now(timezone.utc))
+                   source_urls=[], archived_urls=[], storage_state='pending', created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc))
         self.rows[key] = row
         return row, True
 

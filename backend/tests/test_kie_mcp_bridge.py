@@ -139,3 +139,29 @@ def test_local_tool_discovery_requires_server_support():
     assert tools[0]['inputSchema']['required'] == ['local_path']
     assert 'image_data' not in tools[0]['inputSchema']['properties']
     assert tools[1]['_meta']['ui']['resourceUri'] == 'ui://player'
+
+
+def test_wait_does_not_block_status_and_each_request_is_sent_once(monkeypatch, token_file):
+    import threading
+    released = threading.Event()
+    messages = [{'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'wait_video_task'}},
+                {'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':'get_video_task'}}]
+    output = setup_io(monkeypatch, token_file, messages)
+    sent = []
+    def open_request(request, timeout):
+        message = json.loads(request.data)
+        sent.append(message['id'])
+        if message['id'] == 1:
+            assert released.wait(2), 'Status was blocked behind wait_video_task'
+        else:
+            released.set()
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=None)
+        response.read.return_value = json.dumps({'jsonrpc':'2.0','id':message['id'],'result':{}}).encode()
+        return response
+    opener = Mock();opener.open.side_effect = open_request
+    monkeypatch.setattr(bridge.urllib.request,'build_opener',Mock(return_value=opener))
+    bridge.main()
+    assert sorted(sent)==[1,2]
+    assert {r['id'] for r in map(json.loads, output.getvalue().splitlines())}=={1,2}
