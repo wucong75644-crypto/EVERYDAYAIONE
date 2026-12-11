@@ -45,7 +45,7 @@ def test_auth_and_protocol(settings, monkeypatch, redis):
         response = client.post('/api/kie-mcp/', headers=headers, json={
             "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         tools = response.json()['result']['tools']
-        assert {t['name'] for t in tools} == {'upload_image', 'list_video_models', 'create_video', 'get_video_task', 'wait_video_task', 'list_video_tasks', 'show_video'}
+        assert {t['name'] for t in tools} == {'upload_image', 'list_video_models', 'get_video_model_guide', 'get_video_model_example', 'recommend_video_model', 'estimate_video_cost', 'create_video', 'get_video_task', 'wait_video_task', 'list_video_tasks', 'show_video'}
         player = next(t for t in tools if t['name'] == 'show_video')
         assert player['_meta']['ui']['resourceUri'] == 'ui://kie-video/player-v1.html'
         response = client.post('/api/kie-mcp/', headers=headers, json={
@@ -244,6 +244,9 @@ async def test_model_discovery_exposes_audio_and_capabilities():
     assert set(models) == {
         'kling-2.6/text-to-video', 'kling-2.6/image-to-video', 'kling-3.0/video',
         'wan/3-0-video', 'wan/3-0-video-prime', 'wan/2-6-flash-image-to-video',
+        'kling-4.0/reference-to-video', 'kling-4.0/keyframe-to-video',
+        'kling-4.0/flash-reference-to-video', 'kling-4.0/flash-keyframe-to-video',
+        'happywan/video', 'happywan/video-prime',
     }
     assert not any('grok' in model for model in models)
     assert models['wan/3-0-video']['reference_images'] == 10
@@ -257,9 +260,9 @@ async def test_model_discovery_exposes_audio_and_capabilities():
     published = json.dumps(catalog) + json.dumps(tool.model_dump()) + service.mcp.instructions
     assert 'seedance' not in published.lower()
     assert 'pixverse' not in published.lower()
-    assert properties['reference_image_urls']['anyOf'][0]['maxItems'] == 10
-    assert properties['reference_video_urls']['anyOf'][0]['maxItems'] == 5
-    assert properties['reference_audio_urls']['anyOf'][0]['maxItems'] == 5
+    assert properties['reference_image_urls']['anyOf'][0]['maxItems'] == 50
+    assert properties['reference_video_urls']['anyOf'][0]['maxItems'] == 10
+    assert properties['reference_audio_urls']['anyOf'][0]['maxItems'] == 10
     assert 'sound=true' in tool.description
 
 

@@ -91,6 +91,11 @@ async def test_storage_failure_never_returns_guessed_url(oss, monkeypatch):
     ('wan/3-0-video', 'frames'),
     ('wan/3-0-video-prime', 'references'),
     ('wan/3-0-video', 'references'),
+    ('kling-4.0/keyframe-to-video', 'frames'),
+    ('kling-4.0/reference-to-video', 'references'),
+    ('happywan/video', 'frames'),
+    ('happywan/video-prime', 'frames'),
+    ('happywan/video-prime', 'references'),
 ])
 async def test_uploaded_first_last_and_reference_order_keep_request_deduplication(oss, monkeypatch, model, mode):
     urls = [(await service.upload_image(base64.b64encode(image_bytes()).decode()))['url'] for _ in range(2)]
@@ -100,10 +105,12 @@ async def test_uploaded_first_last_and_reference_order_keep_request_deduplicatio
     provider = AsyncMock(return_value={'taskId': 'ordered-reference-task'})
     monkeypatch.setattr(service, 'kie_request', provider)
     args = {'image_url': urls[0], 'end_image_url': urls[1]} if mode == 'frames' else {'reference_image_urls': urls}
+    if model.startswith('kling-4.0/'):
+        args['sound'] = True
     result = await service.create_video('uploaded-images-order', 'A product rotates slowly', model=model, **args)
     params = provider.call_args.kwargs['json']['input']
     if mode == 'references':
-        assert params['reference_image_urls'] == urls
+        assert params['image_urls' if model == 'kling-4.0/reference-to-video' else 'reference_image_urls'] == urls
     elif model == 'kling-3.0/video':
         assert params['image_urls'] == urls
     else:

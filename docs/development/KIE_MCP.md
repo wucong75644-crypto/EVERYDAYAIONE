@@ -14,15 +14,210 @@ it bypasses application users and application credit billing, and spends the ser
 Tools:
 
 - `upload_image`: upload actual image bytes through existing OSS storage and return a public HTTPS URL; the local stdio bridge exposes this as `upload_local_image(local_path)`.
-- `list_video_models`: six supported model IDs, selection guidance, per-model durations, resolutions, image modes and audio behavior.
-- `create_video`: submit one paid job, returning immediately with its task ID.
+- `list_video_models`: twelve supported model IDs, selection guidance, per-model durations, resolutions, image modes and audio behavior.
+- `get_video_model_guide(model, include_examples=true)`: read-only Chinese tutorial, characteristics, suitable scenarios, supported/unsupported fields, prompt guidance, case index and complete recipes. Set `include_examples=false` for focused reading; the default preserves the existing full response.
+- `get_video_model_example(model, example_id)`: read-only detailed case from the guide index, including the user request, inputs, parameter explanations, ordered calls, synthetic responses, return-value bindings, recovery branches and result checks.
+- `recommend_video_model`: read-only capability matching over the current allowlist, returning selection/exclusion reasons, the actual input contract, guide links and a next call to prepare sources or estimate. Requires explicit operation/structured constraints; no paid LLM routing.
+- `estimate_video_cost(input, reference_video_metadata?)`: read-only validation and versioned public-rate estimate for final inputs. Unknown totals are null, never zero or invented.
+- `create_video`: submit one paid job, returning immediately with its task ID and a fresh estimate. Optional `max_estimated_credits` rejects uncertain/over-budget new submissions before task reservation or paid POST; same-key existing tasks remain recoverable.
 - `get_video_task`: read cached durable progress and retrieve HTTPS output URLs; old provider IDs remain directly queryable.
 - `wait_video_task`: bounded automatic waiting; repeat while `continue_waiting=true`.
 - `list_video_tasks`: recover shared personal-account jobs from any authenticated device.
+- `show_video`: display an existing completed video through the MCP Apps player or return ordinary fallback links.
+
+## Discoverable model guides and executable-input examples
+
+Model documentation is returned through MCP itself; clients do not need to read
+this repository or follow a web link to get the supported usage. Discovery is:
+
+1. Call `list_video_models`. Each entry contains its capabilities and a
+   `guide_tool` object with `name=get_video_model_guide` and its exact `model` argument.
+2. Call that tool for the selected model before creation. It returns characteristics,
+   suitable scenarios, differences, supported/unsupported parameters, limitations,
+   prompt guidance, audio/billing guidance and model-specific examples.
+3. Replace the example placeholders with actual task inputs. Upload local image
+   attachments only through `upload_local_image` on the bridge; direct HTTP clients
+   must supply actual image bytes to `upload_image`. Videos/audio require existing
+   public HTTPS URLs; the local-image uploader cannot upload them.
+4. Call `estimate_video_cost` with final actual inputs; explain any uncertainty, then submit `create_video` once, retain its task IDs and request key, repeat
+   `wait_video_task` while appropriate, then call `show_video` on success. Never
+   regenerate because a bounded wait timed out or a client disconnected.
+
+For example, this is a **read-only** MCP call that retrieves the actual Flash
+first-frame guide; it does not upload, submit to KIE or consume credits:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_video_model_guide","arguments":{"model":"kling-4.0/flash-keyframe-to-video"}}}
+```
+
+The catalog remains compact; full recipes are returned only for the selected
+model. At this version there are 52 scenarios across all 12 model IDs. Each example
+contains discovery calls, local-image preparation steps with exact target argument
+paths, any public-media preparation, complete `create_video` tool arguments, and
+an estimate step and wait/show follow-up calls. `parameter_usage.supported/unsupported` and capability
+limits describe the MCP's actual subset of the provider API.
+
+Examples are **templates**, not pre-approved jobs or live assets. All `example.com`
+URLs, `$USER_SELECTED_IMAGE_*_ABSOLUTE_PATH`, `REPLACE_WITH_NEW_REQUEST_KEY` and
+`$CREATE_RESULT_TASK_ID` must be replaced. Sound-enabled examples have an explicit
+user-audio precondition; a caller must not enable audio simply to copy a recipe.
+Video-reference and edit/HDR examples state their additional billing conditions.
+
+Kling 4.0 reference, standard keyframe and Flash keyframe descriptions are distinct:
+reference endpoints reject first/last/middle-frame fields; Flash keyframe accepts
+only an optional first frame; only standard keyframe supports last/middle frames
+and HDR. The guide does not imply that Flash supports those controls. HappyWan
+Standard/Prime share input capabilities; neither the guide nor example labels
+claim unmeasured account-specific quality, speed or reliability advantages.
+
+Validation exercises every recipe through actual MCP tool argument parsing,
+local bridge image reading, existing server upload validation, `create_video`
+pre-submit validation and wait/show argument handling. External OSS/KIE calls and
+DB/cache are substituted, and completion is simulated. These checks do not prove
+example URL reachability, provider generation success, or visual quality.
+Separate protocol tests retrieve all 12 complete guides through the stdio → HTTP
+path and check that examples and metadata arrive intact without external I/O.
+
+Client refresh/reconnection is required after deployment to discover the new
+tool. Instructions guide the client to read it; the server cannot guarantee that
+every third-party model will follow prose perfectly. Parameter constraints remain
+enforced before paid submission. No new database migration, dependency or bridge
+installation is needed for guide discovery.
+
+## Chinese tutorials and detailed cases
+
+Every model guide includes `tutorial.quick_start`, natural-language `how_to_ask`,
+reading paths for new users and developers, display guidance, and `example_index`.
+For a concise first read:
+
+```json
+{"model":"wan/2-6-flash-image-to-video","include_examples":false}
+```
+
+Pass those arguments to `get_video_model_guide` (use an exact model ID from the
+catalog). Then follow an index entry's exact `detail_tool` call, for example:
+
+```json
+{"model":"wan/2-6-flash-image-to-video","example_id":"first-frame"}
+```
+
+Pass these arguments to `get_video_model_example`. No upload or paid creation
+occurs while reading either tool. Unknown model/case IDs return an error; they
+never select another model or execute a fallback.
+
+Each of the 52 cases has `user_request_example`, `input_checklist`, explanations
+for every supplied creation parameter, ordered `steps`, `response_bindings`,
+`recovery`, and `result_checklist`. Upload responses bind `url` into the exact
+scalar/array image argument. Creation responses bind the returned `task_id` into
+wait and show calls, including when that ID is a local ID after an uncertain POST.
+`steps[].response_example` values are explicitly synthetic, partial structures;
+never use their sample IDs/URLs as real results. Replace all template inputs and
+inspect actual responses. Existing public images can skip the local upload step;
+video/audio references must already have usable public HTTPS URLs.
+
+Recovery covers unreadable/invalid images and OSS failure, invalid create arguments,
+unknown submission outcome, bounded wait timeout, query outage, generation failure,
+archive pending/retry, disconnected-client recovery through `list_video_tasks`,
+and ordinary-link fallback when MCP Apps cannot render. Wait timeout or unknown
+submission never authorizes a second paid creation. Archive retries reuse the
+existing generated video. Persistent query errors are reported, not treated as
+success or a reason to recreate. Keep original request keys and IDs for recovery.
+
+Validation resolves the published bindings with actual upload/create/wait/show
+responses for every case, exercises the real reconciliation code with simulated
+provider results, and tests the nine original recovery scenarios plus estimate uncertainty for every model. Protocol
+checks retrieve all detailed cases via stdio → authenticated HTTP without losing
+content. External OSS/KIE, archive I/O and durable DB/cache are substituted: these
+tests do not prove paid provider success, real-media compatibility, refund behavior
+or rendering in every client. No automatic workflow executor or new UI dependency
+is introduced; instructions guide the client and existing server guards enforce
+submission constraints. Prompt menus remain an optional future enhancement.
+
+## Model recommendation and public-rate estimates
+
+Use `recommend_video_model` when no exact model was chosen, or to validate a named
+model against structured requirements. Supply `task`, an explicit `operation`,
+source roles/counts, desired duration/resolution/aspect/audio and optional
+`requested_model`, `dynamic_range`, `priority` and `max_estimated_credits`.
+`prompt` is the actual generation prompt; if omitted the unchanged task text is
+used. The server does not guess hard requirements from prose or call another LLM.
+
+The result distinguishes `selected`, `needs_info`, `no_match` and
+`incompatible_requested_model`; it lists candidates, exclusions and unverified
+requirements. An explicit incompatible/removed model is never silently replaced.
+Source descriptors can omit URLs while preparing a task; this yields a case link
+and media-to-argument bindings, never invented executable URLs. When actual URLs
+are supplied the returned `next_call` is a validated `estimate_video_cost` call.
+No recommendation executes a paid job. Speed uses the supplier's Flash/high-speed
+positioning only; quality/performance rankings are not fabricated. Cost preference
+requires complete, current prices and a comparable output tier. Unknown prices
+cannot establish a cheapest-model claim.
+
+Example: after uploading the actual product photo, pass these arguments to
+`recommend_video_model` (the URL below is a placeholder):
+
+```json
+{"task":"商品缓慢旋转，保持文字，不添加人物","operation":"image-to-video","sources":[{"type":"image","role":"first_frame","urls":["https://example.com/REPLACE_WITH_UPLOADED_IMAGE.png"]}],"duration_seconds":5,"resolution":"720p","audio_mode":"none","priority":"cost"}
+```
+
+`estimate_video_cost` accepts `{ "input": { ...create_video creation fields... },
+"reference_video_metadata": [...] }`, without request_key. It shares the actual
+request type, `build_video_input`, model defaults and fingerprint with creation.
+Extra/unrecognized fields are rejected. Metadata entries are bound to exact video
+array positions: `{ "index": 0, "url": "<actual reference_video_urls[0]>",
+"duration_seconds": "5", "source": "client_measured" }`. `user_declared` is also
+accepted for a conditional estimate, but cannot pass an estimate budget. Neither
+source means the server independently decoded the clip. A batch total is not a
+per-file duration. No server URL downloading or ffprobe is introduced.
+
+Totals/rates are decimal strings, in **personal KIE credits**, with USD only a
+standard $0.005/credit reference; website user credits, profit markups, top-up
+bonuses and unverified exchange rates are not mixed in. The estimate includes
+normalized upstream inputs, request fingerprint, component breakdown/formula,
+confidence, source links, version, verification/expiry times, missing inputs and
+warnings. Status `complete` means the public formula has all its inputs; it is
+not an exact supplier quote, reservation, locked price or final charge guarantee.
+Actual output duration and supplier rounding may differ.
+
+`partial`, `unavailable` and runtime `invalid_input` return null totals and no
+create next_call. MCP schema/type errors are ordinary tool errors. A missing input
+video duration, an edit with automatic output duration, fractional-second rounding,
+stale price snapshot or missing/conflicting rate is explicitly reported. Do not
+fill missing costs with zero, reuse a lower tier or infer an edit's actual duration.
+Wan Prime 480p's published credit/USD precision conflict is deliberately unavailable.
+Kling reference billing uses output + max(input,output); HDR applies only to output.
+HappyWan Prime input and output have distinct rates; a market starting price is
+not necessarily the output price. Rates, source links and the seven-day
+verification window live in `kie_video_pricing.py`; updating them requires verified
+source changes and tests, not a per-request website scrape. The version is
+`kie-public-2026-12-11-v1`, verified December 11, expiring December 18 (UTC+08:00).
+
+An estimate's create draft deliberately lacks request_key; the client supplies a
+new key for an intended new creation. All 52 detailed cases now publish a
+recommendation template and an estimate step, with upload URL bindings into both
+estimate and creation inputs. Templates and synthetic responses are not real jobs.
+
+For new submissions, creation recomputes with final actual inputs before task
+reservation/KIE POST. `max_estimated_credits`, when set, fails closed on unknown,
+stale, partial, user-declared-duration or over-budget estimates. It limits the local
+estimate only. Budget/metadata are never forwarded to KIE. Existing same-key tasks
+recover without a new estimate budget gate; changed generation inputs still
+conflict. Legacy callers without budgets remain callable with an explicit estimate
+status/warning; an unknown estimate does not become a false historical quote.
+Creation receipts include the new estimate without a second create next_call; no persisted quote history or database
+migration is added. Existing task queries retain actual `credits_consumed`.
+
+Tests exercise public-rate tiers, input-video/HDR formulas, routing exclusions,
+default normalization, shared fingerprints, request changes, budget refusal,
+expiry/conflicts, uncertain submission recovery and all 52 recipes via real MCP.
+Read-only protocol tests confirm both new tools and detailed guides survive
+stdio → authenticated HTTP without uploads, reservations or paid provider calls.
+External KIE/OSS and DB/cache are substituted; actual provider billing and media
+quality have not been established by these tests.
 
 ## Model selection and input mapping
 
-Official model contracts checked 2026-11-20. Two families, six model IDs:
+Existing contracts checked 2026-11-20; six new Kling 4.0/HappyWan request schemas checked 2026-12-11. Twelve model IDs:
 
 | Model | Implemented inputs | Duration | Output resolution | Audio |
 | --- | --- | --- | --- | --- |
@@ -32,51 +227,82 @@ Official model contracts checked 2026-11-20. Two families, six model IDs:
 | `wan/3-0-video` | Text, first/last frames OR up to 10 images/5 videos/5 audios | 2–30 s | 480p/720p/1080p | Optional |
 | `wan/3-0-video-prime` | Wan high-speed variant; same input modes | 2–30 s | 480p/720p/1080p | Optional |
 | `wan/2-6-flash-image-to-video` | Text + one image; single-shot mode | 5/10/15 s | 720p/1080p | Optional |
+| `kling-4.0/reference-to-video` | Text, optional 10 images/5 videos | 3–30 s | 720p/1080p/4K; HDR optional | Native; opt-in required |
+| `kling-4.0/keyframe-to-video` | Text, optional first/last frames and 8 middle frames | 3–30 s | 720p/1080p/4K; HDR optional | Native; opt-in required |
+| `kling-4.0/flash-reference-to-video` | Text, optional 10 images/5 videos | 3–20 s | 720p only | Native; opt-in required |
+| `kling-4.0/flash-keyframe-to-video` | Text, optional single first frame | 3–20 s | 720p only | Native; opt-in required |
+| `happywan/video` | Text, first/last frames OR 50 images/10 videos/10 audios; edit/extend | 2–45 s | 480p/720p/1080p | Optional |
+| `happywan/video-prime` | Same input modes as HappyWan | 2–45 s | 480p/720p/1080p | Optional |
 
 GPT should first call `list_video_models`, honor an explicitly requested model, then
 choose according to input type, requested length/resolution and audio. These are
 capability-based choices, not benchmarked quality or price rankings. No silent model
 fallback and no automatic submission of multiple paid candidates.
 
-Omit `duration_seconds` for 5 seconds on every supported model. Omit
-`resolution` for tool defaults (Kling 3.0: 720p; Wan: 1080p). Explicit
-unsupported durations, resolutions, image modes or ratios fail before reservation or
-provider submission. Kling 2.6 does not expose a resolution parameter here.
+Normal generation defaults to 5 seconds. Default resolution is 720p for Kling
+3.0/4.0 and 1080p for Wan/HappyWan. Kling 2.6 has no resolution parameter. Invalid
+model/duration/resolution/input combinations fail before reservation or paid POST.
 
-The provider-facing video inputs require public HTTPS URLs. Local images can first
-be uploaded automatically through the bridge/tool described below. `image_url` is the first frame;
-`end_image_url` requires it and is supported only by Kling 3.0 and Wan 3.0/Prime.
-For Wan 3.0/Prime, `reference_image_urls`, `reference_video_urls`, and
-`reference_audio_urls` cannot be mixed with first/last frames. Wan supports up to
-10 images, 5 videos and 5 audio references. Reference durations/total durations,
-media sizes and formats are validated by the provider; consult the linked model
-docs before selecting material. Wan reference-video duration plus output duration
-must not exceed 30 seconds. Automatic duration (-1) is not exposed. Provider image
-size and format limits still apply (Kling 2.6: JPEG/PNG, 10 MB). Public URL inputs
-are not downloaded or byte-validated by `create_video`; local uploads are verified
-by the upload tool. Kling image-to-video outputs follow the first image.
+### Image and reference mapping
 
-Native multi-shot/element control for Kling 3.0, Wan Flash multi-shot mode and
-Wan 3.0 file/link inputs are not exposed in this version.
-Local image upload and durable video archival
-are described below; legacy provider-only results may still have temporary URLs.
+All provider-facing URLs must be public HTTPS without credentials. Local images
+use the existing OSS upload tool; its 10 MiB and JPEG/PNG/GIF/WebP limits remain.
+Model-specific format, dimension and media-duration limits still apply. Public URL
+inputs are not downloaded or byte-validated by `create_video`; provider validation
+remains authoritative for those checks.
 
-Sound defaults to `sound=false` for **all six model IDs**. The model catalog, server
-instructions, tool description and parameter schema tell GPT to leave audio off unless
-the user requests it; the server never relies on the provider default. For requested narration, dialogue, music, effects or
-ambient sound, GPT should pass `sound=true` and describe the sound and exact lines in
-`prompt`. Mapping to upstream parameters:
+- `image_url` is a first frame. Kling 4.0 reference endpoints instead take
+  `reference_image_urls`, mapped to upstream `image_urls`.
+- `end_image_url` needs a first/last-frame model and first frame; HappyWan/Prime
+  also accepts a last frame alone. Flash has no last-frame control.
+- `keyframe_urls` contains up to eight ordered middle images, only for non-Flash
+  Kling 4.0 keyframe-to-video. Mention supplied images as `@first_frame`,
+  `@keyframe_1` etc., `@last_frame`. Undeclared mentions are rejected locally.
+- Kling 4.0 reference inputs use `@image_1`/`@video_1`; `reference_video_urls` maps
+  to upstream `video_urls`. This version exposes image/video arrays, not provider
+  `elements` or `voices`. Its generic audio-reference array is not a Kling voice API.
+- HappyWan reference inputs use `Image1`, `Video1`, `Audio1` in array order.
+  First/last/middle frames cannot mix with reference arrays.
+- Wan 3.0 input video duration plus output must not exceed 30 seconds; HappyWan's
+  total must not exceed 90 seconds. Kling reference video limits depend on the
+  endpoint (standard: 2–30 s per clip; Flash: 2–20 s combined).
 
-| Family | Explicit audio flag sent upstream |
-| --- | --- |
-| Kling | `sound` |
-| Wan 3.0 / Prime / 2.6 Flash | `audio` |
+Kling 3.0 element/multi-shot controls, Wan Flash multi-shot controls and Wan 3.0
+file/link inputs remain outside this tool's scope. Existing local upload, durable
+video archival, history and playback flows are shared by all twelve models.
 
-The server sends `false` by default even when the provider defaults to `true`. It sends
-`true` only when the caller explicitly sets `sound=true`. Audio can increase charges;
-consult current provider pricing. Reference audio does not automatically enable output
-audio. The unified `resolution` parameter maps to upper-case
-`resolution` (e.g. `1080P`) on Wan 3.0; incorrect vendor-specific flags are not forwarded.
+### Audio, HDR and explicit editing
+
+The tool's `sound` default remains **false**. Kling 2.6/3.0 send `sound`, and
+Wan/HappyWan send `audio`, explicitly overriding upstream defaults. Reference audio
+alone never enables output sound. For requested audio, pass `sound=true` and describe
+the audio/dialogue in the prompt.
+
+Kling 4.0/Flash have **no upstream mute switch**. They reject `sound=false` before
+reservation/payment and require explicit `sound=true` accepting native audio. The
+tool does not claim silent output, forward an invented sound/audio parameter, strip
+audio afterwards, or automatically opt in for a silent user request. Their catalog
+uses `audio=native_requires_opt_in` and `audio_default=null`. For reference videos,
+`keep_original_sound=false` disables retaining input audio; it is not an off switch
+for generated native audio. An explicit model choice must not be silently replaced
+when its audio capability conflicts with the user's requirement.
+
+`dynamic_range` is only for non-Flash Kling 4.0. Omit for SDR. HDR requires 1080p or
+4K, costs extra and produces HEVC 10-bit HLG, with client-dependent playback. No
+silent downgrade is implemented.
+
+HappyWan/Prime accepts `reference_task_type=reference|edit|extend`. Omission uses
+reference mode when reference arrays exist, auto for text or first/last frames.
+Edit/extend requires reference videos and `aspect_ratio=adaptive`. Edit additionally
+requires **explicit** `duration_seconds=-1`; actual duration is billable. Normal
+creation/extension accepts fixed positive seconds rather than automatic -1.
+Extension returns only the new segment. The tool requests MP4 to keep existing
+archival/player behavior compatible.
+
+Reference-video input duration is also billable. HappyWan Prime has separate input
+and output rates; Kling video-input formulas differ from output-only billing, and
+HDR adds a surcharge. Consult the current price card; no hardcoded price or paid
+fallback is used.
 
 A unique caller-supplied `request_key` identifies each intended creation. Redis reserves
 it before sending the POST and retains the parameter fingerprint and returned task ID.
@@ -116,6 +342,15 @@ Additional model protocol references (checked 2026-11-20):
 - https://docs.kie.ai/market/wan/3-0-video
 - https://docs.kie.ai/market/wan/3-0-video-prime
 - https://docs.kie.ai/market/wan/2-6-flash-image-to-video
+
+New model request schemas (checked 2026-12-11):
+
+- https://docs.kie.ai/market/kling/v4-reference-to-video
+- https://docs.kie.ai/market/kling/v4-keyframe-to-video
+- https://docs.kie.ai/market/kling/v4-flash-reference-to-video
+- https://docs.kie.ai/market/kling/v4-flash-keyframe-to-video
+- https://docs.kie.ai/market/happywan/video
+- https://docs.kie.ai/market/happywan/video-prime
 
 Seedance and PixVerse model creation has been removed from this personal MCP.
 Historical tasks from those models remain listable, queryable and playable; no
