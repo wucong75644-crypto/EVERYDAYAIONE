@@ -3,6 +3,10 @@ import asyncio
 from datetime import datetime, timezone
 import json
 import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
 from uuid import uuid4
 from unittest.mock import AsyncMock
 
@@ -15,13 +19,47 @@ from services import kie_mcp_task_flow as flow
 from services import kie_video_mcp as mcp_service
 
 
-@pytest.fixture
-async def db_store():
+@pytest.fixture(scope='session')
+def kie_pg_root():
+    """Only an isolated socket-only cluster, never an application DSN or production data."""
+    import psycopg
     root = os.environ.get('KIE_FLOW_TEST_PG_ROOT')
-    if not root:
-        pytest.skip('Requires explicitly provisioned isolated PostgreSQL')
-    assert root.startswith('/tmp/kie-flow-pg.'), 'Never use application databases in these tests'
-    async with AsyncConnectionPool(conninfo=f'host={root} dbname=postgres user=everydayai',
+    if root:
+        assert root.startswith('/tmp/kie-flow-pg.')
+        yield root
+        return
+    initdb, pg_ctl = shutil.which('initdb'), shutil.which('pg_ctl')
+    if not initdb or not pg_ctl:
+        pytest.skip('Isolated PostgreSQL binaries unavailable')
+    root = tempfile.mkdtemp(prefix='kie-flow-pg.', dir='/tmp')
+    subprocess.run([initdb, '-D', root+'/data', '-A', 'trust', '-U', 'test_admin'], check=True, capture_output=True)
+    subprocess.run([pg_ctl, '-D', root+'/data', '-l', root+'/server.log', '-o', "-k "+root+" -h ''", '-w', 'start'], check=True, capture_output=True)
+    try:
+        with psycopg.connect(f'host={root} dbname=postgres user=test_admin', autocommit=True) as conn:
+            conn.execute('CREATE ROLE everydayai LOGIN')
+            conn.execute('GRANT ALL ON SCHEMA public TO everydayai')
+        with psycopg.connect(f'host={root} dbname=postgres user=everydayai') as conn:
+            migrations = Path(__file__).parents[1]/'migrations'
+            conn.execute((migrations/'379_kie_mcp_video_tasks.sql').read_text())
+            # Upgrade populated historical states without reviving or submitting any task.
+            for state in ('fail', 'waiting', 'submission_unknown'):
+                legacy_id = uuid4()
+                conn.execute('INSERT INTO public.kie_mcp_video_tasks(id,request_key,fingerprint,payload,state) VALUES (%s,%s,%s,%s::jsonb,%s)',
+                             (legacy_id, 'legacy-'+state, 'legacy', '{}', state))
+            conn.execute((migrations/'391_kie_mcp_safe_retries.sql').read_text())
+            conn.execute((migrations/'392_kie_mcp_archive_recovery.sql').read_text())
+            migrated = conn.execute('SELECT id,active_callback_id,state,retry_policy,attempt_number FROM public.kie_mcp_video_tasks').fetchall()
+            assert {r[2] for r in migrated} == {'fail', 'waiting', 'submission_unknown'}
+            assert all(r[0]==r[1] and r[3]=={} and r[4]==1 for r in migrated)
+        yield root
+    finally:
+        subprocess.run([pg_ctl, '-D', root+'/data', '-m', 'immediate', '-w', 'stop'], check=True, capture_output=True)
+        shutil.rmtree(root)
+
+
+@pytest.fixture
+async def db_store(kie_pg_root):
+    async with AsyncConnectionPool(conninfo=f'host={kie_pg_root} dbname=postgres user=everydayai',
                                    kwargs={'row_factory': dict_row}, open=False) as pool:
         async with pool.connection() as conn:
             await conn.execute('TRUNCATE public.kie_mcp_video_tasks')

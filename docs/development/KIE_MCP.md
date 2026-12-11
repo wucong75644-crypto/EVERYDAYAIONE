@@ -380,7 +380,7 @@ A unique caller-supplied `request_key` identifies each intended creation. Redis 
 it before sending the POST and retains the parameter fingerprint and returned task ID.
 A repeated key with the same parameters returns the existing ID. Changed parameters
 are rejected. An ambiguous outcome remains blocked rather than spending again; inspect
-KIE account task history to reconcile it. Creation is never automatically retried.
+KIE account task history to reconcile it. An uncertain creation is never automatically resubmitted. Confirmed zero-charge transient failures may be retried by the durable server policy below.
 These small records have no expiry; Redis persistence is required to preserve this
 protection across Redis loss/restarts. Do not clear them to retry an uncertain job.
 
@@ -524,8 +524,7 @@ strategy. The callback's caller identity itself is not claimed as authenticated.
 
 Two bounded background workers per backend process claim due rows using PostgreSQL
 `FOR UPDATE SKIP LOCKED`, a 180-second lease and a fencing token. Work is bounded to
-150 seconds; expired/stale workers cannot publish. The workers only query/archive,
-never resubmit provider jobs. Missing callbacks are recovered by polling every ten
+150 seconds; expired/stale workers cannot publish. Workers query/archive existing jobs; only the explicitly gated zero-charge generation recovery policy below may submit another attempt. Missing callbacks are recovered by polling every ten
 seconds. Unknown submissions without a verifiable callback stay unknown rather than
 being automatically billed again. A process restart releases work via lease expiry.
 
@@ -589,3 +588,241 @@ the deployed tool is refreshed and the actual client renders the video. Windows
 also needs its own visual acceptance check. No client setting is changed by server
 installation. Deployment status is tracked by the release result; visual acceptance
 remains pending until tested in each client.
+
+
+## Safe generation recovery (implemented; pending deployment)
+
+One logical task keeps its request key, model, fingerprint and generation inputs.
+The server may perform at most **3 total attempts** (initial + 2 retries), with
+30/60-second exponential backoff plus 0–5 seconds jitter. It retries only an
+allowlisted transient provider failure after authoritative `recordInfo` confirms
+`state=fail`, a matching task ID, and explicit finite **zero credits** on every
+previous attempt. Missing, malformed, negative or non-finite charges are unknown,
+not zero. Charged attempts, unknown failures, input/media errors, moderation and
+account failures stop. No model or prompt substitution occurs.
+
+A complete, non-declared public-rate estimate, matching current pricing version
+and unexpired validity, is also required. Its original amount and optional
+`max_estimated_credits` ceiling are retained separately from upstream payload.
+Unknown/expired prices block retries; the estimate is not a supplier price lock
+and `creditsConsumed` remains the authority. Historical tasks without this
+snapshot are never automatically retried. Already terminal legacy failures are
+not revived by the migration.
+
+The worker checks authoritative failure and billing **again immediately before**
+reserving a retry. An atomic, lease-fenced PostgreSQL update records the previous
+attempt and changes state to `submission_unknown` **before one POST**. A competing
+or stale worker cannot reserve it again. If a worker crashes on either side of
+the POST, the submission remains unknown; it is never blindly replayed. A unique
+callback UUID per attempt and authoritative callback/input verification allow
+recovery. Late callbacks from previous attempts cannot bind a new attempt or
+accelerate its backoff. Previous provider IDs remain aliases for the logical task;
+clients should keep `local_task_id` as the stable identity. Repeating `create_video`
+with the same request key returns that task rather than creating an attempt.
+
+`get_video_task`, `wait_video_task`, creation receipts and task lists expose:
+
+- `failure`: sanitized provider code/message, category, retryability, charge status
+  and the attempt number that failed. It remains the last failure while recovery
+  runs; it does not mean the current attempt failed. URLs/credential-like text
+  are redacted; raw callback messages never establish success, failure or billing.
+- `recovery.status`: `monitoring`, `retry_scheduled`, `submission_unknown`,
+  `query_retry`, `archive_retry`, `stopped`, or `completed`.
+- `attempt_number`, `max_attempts`, `next_retry_at`, `stop_reason`,
+  `automatic_model_switch=false`, and previous attempt records.
+- `total_credits`: known cumulative provider charges, otherwise null;
+  `known_total_credits` is only the known subtotal when billing is incomplete.
+  Existing top-level `credits_consumed` continues to describe the active attempt.
+
+`retry_wait` has `failed=false`, `continue_waiting=true`. Clients continue waiting
+on the same task. Only terminal `fail` stops automatic waiting. Query failures
+retry reads; archive failures retry storage of the same generated bytes, never
+POST generation. A terminal failure reports cause, stop reason and known costs,
+without promising a refund or asking the client to bypass the policy with a new key.
+
+Migration: `391_kie_mcp_safe_retries.sql` adds recovery metadata and the retry-wait
+state to the personal task table. Deploy through the release entry point before
+starting this code. Recovery metadata must be retained if rolling back code;
+do not drop it or recreate an uncertain attempt. No production migration or paid
+failure injection is part of local validation. PostgreSQL integration tests use
+a disposable socket-only cluster and a simulated provider with recorded POSTs
+and charges. They prove our submission controls, not supplier-side exactly-once
+billing or future provider reliability.
+
+
+## Immediate preview and archive recovery (implemented; pending deployment)
+
+Provider success and temporary result URLs are committed before starting OSS copy,
+while retaining the same fenced worker lease. Readers can preview immediately even
+if copy hangs or fails. The success/archival states are independent. No new KIE job
+or user-credit entry is created for copy, preview, polling or URL replacement.
+
+`show_video` advertises MCP Apps UI metadata and returns preview URLs, fallback
+links, stable local task ID, `archive_recovery`, `storage_next_retry_at` and read-only
+refresh hints. The player calls only `get_video_task` through the host's `tools/call`
+bridge every 5 seconds, backs off query errors up to 30 seconds, avoids overlapping
+requests, and stops on stored/final failure/teardown. No credentials or direct API
+fetches are embedded in HTML (`connectDomains=[]`). `get_video_task` explicitly
+permits app visibility. URL changes retain playback position and paused/playing
+state; identical URLs do not reset playback.
+
+Inline media CSP accepts the owned CDN and the explicitly verified KIE result
+origin `https://tempfile.aiquickdraw.com`. No wildcard or dynamic arbitrary origin
+is admitted. Other provider domains remain normal HTTPS fallback links until
+archival produces an owned CDN URL. Clients must implement MCP Apps; unsupported
+hosts receive links, not an assurance that inline playback works. Browser/codec
+support is still required (in particular HEVC/HLG varies by client).
+
+`archive_recovery` records failure count/timestamps, safe stage and error code,
+retryability, historical recovery time, and an alert state. Download, object
+lookup, OSS upload and receipt/content validation are distinguished. Sensitive
+source URLs, prompts and exception strings are never put into these alerts.
+Transient archive failures back off 15/30/60/... seconds with jitter, capped near
+5 minutes. Non-transient failures use a 5-minute retry interval and alert immediately;
+transient failures alert after 3 failures or 5 minutes. Successful copy clears the
+task's active alert and preserves recovery evidence. An alert does not mean that
+video generation failed or authorize generation again.
+
+`KIE_VIDEO_ARCHIVE_ALERT` uses the existing ERROR sink, error-monitor persistence
+and administrator WeCom alert routing with the existing 30-minute fingerprint
+cooldown. Task-level cooldown is also durable. These notifications use the existing
+best-effort monitor, not a new guaranteed-delivery service. `archive_recovery.alert`
+records emission intent and task recovery, not confirmed message delivery; global
+aggregated error-monitor records remain historical until resolved through its own
+workflow. No real administrator message is sent in local tests.
+
+Migration `392_kie_mcp_archive_recovery.sql` adds archive metadata; keep it and the
+391 submission guard metadata on rollback. The optional phase hook in the existing
+native video storage routine adds observability without changing its download,
+no-overwrite, ownership, checksum or receipt behavior.
+
+### Browser verification
+
+The opt-in browser proof uses **official MCP Apps AppBridge 2.0.4**, actual Chrome,
+a sandboxed iframe with the declared CSP, real MCP initialize/discovery/resource
+and MCP creation/status tool calls against a simulated provider, plus an isolated PostgreSQL worker. Existing generated
+MP4s are decoded from temporary and owned CDN addresses; no new generation occurs.
+Injected archive failures exercise alert visibility and automatic URL replacement.
+The test checks real media dimensions, advancing playback, retained position, exactly one simulated creation per valid scenario, zero actual KIE requests, unchanged credits during archive recovery and stopped polling after storage completion.
+This proves interoperability in that host, not inline rendering in every chat app
+or the current production chat before deployment.
+
+Run the browser proof after installing test-only `@modelcontextprotocol/ext-apps`,
+`esbuild` and `playwright` outside the repo. Set `KIE_PLAYER_NODE_MODULES` to that
+installation's node_modules, `KIE_PLAYER_PREVIEW_URL`/`KIE_PLAYER_SAVED_URL` to an
+explicitly authorized existing matching MP4 pair, and optionally
+`KIE_PLAYER_PROOF_OUTPUT` to a private evidence directory. Run
+`pytest tests/test_kie_mcp_player_browser.py` from backend in the project test
+environment (Chrome must be installed). The helper creates only a disposable
+socket-only PostgreSQL cluster and loopback HTTP host, then closes both. Screenshots
+and result JSON are written to the evidence directory. No production credentials,
+production writes, live OSS failure injection, or paid KIE requests are used.
+
+
+### Proportional loading placeholder
+
+The player shows a neutral compact loading placeholder before media metadata is
+available, with no native video controls or empty 0:00 bar. `loadedmetadata` sizes
+the preview container from actual video width/height; `loadeddata`/`canplay` reveal
+the first decoded frame in that same container. Expected tiers and requested ratios
+are never presented as measured metadata. Decode errors keep an error placeholder
+and ordinary links available.
+
+The default shortest edge is 240 CSS pixels, with the longer edge derived from the media ratio; both shrink to fit host container constraints, preserving aspect ratio with `object-fit: contain`. No forced crop, stretch,
+or viewport-height-based feedback loop is introduced. The player continues sending
+MCP Apps size-change notifications to its host, which controls the outer chat card.
+Reduced-motion preferences disable the loading spinner's animation.
+
+The real-Chrome proof also delays media responses to check placeholder visibility
+and hidden video controls, then decodes local test fixtures for 1:1, 16:9 and 9:16
+layouts. It verifies bounds and ratio at desktop and 360px browser widths; these
+fixtures are not new KIE generations. The existing real-video preview, position
+preservation, archive recovery and zero-generation-POST checks still run.
+
+
+### Creation automatically opens the player
+
+`create_video` and `show_video` now advertise the same UI resource. Creation's UI
+visibility is **model-only**, so the app may query `get_video_task` but cannot
+initiate another paid creation. In a supporting MCP Apps host the creation call
+mounts the iframe; tool-input notifications display a creation placeholder even
+before the request returns. Requested aspect ratio can reserve a provisional
+placeholder shape; only decoded media metadata establishes actual video geometry.
+Partial input is never used to submit or construct a task identity.
+
+The creation receipt supplies `local_task_id`/`task_id` to the existing read-only
+refresh flow. No extra `show_video` call is required. Success replaces the same
+placeholder with video; terminal provider failure replaces it with a compact broken-image icon, without visible explanatory text or controls. Safe reasons/codes, known costs or explicit unknown billing and recovery stop reasons remain in the MCP task payload. `retry_wait` remains a recovery state and
+`submission_unknown` explicitly warns against duplicate creation. A rejected create
+tool result displays the error, hides empty controls and does not start polling or
+resubmit. A new creation input on a reused app resets previous media/task polling.
+
+Guides and all recipes describe automatic display; `show_video` is an optional
+redisplay/recovery or compatibility step, not an instruction the user must give.
+Ordinary MCP clients still receive task status/links; hosts that do not implement
+MCP Apps cannot be forced to render an iframe.
+
+The browser proof starts from actual `create_video` MCP discovery/registration,
+not a pre-reserved task or `show_video`. It calls the real create handler and
+PostgreSQL guards against a simulated provider (no KIE network). A delayed simulated
+create verifies the placeholder precedes the receipt. Success, terminal generation
+failure and pre-submission validation rejection are exercised with no `show_video`
+call. Success/failure each submit exactly one simulated request; validation sends
+none. Real existing media is decoded for success, archive failure/recovery and
+position-preserving URL replacement. No live generation or administrator message
+is sent by this test.
+
+
+### Codex host sizing research (2026-12-12)
+
+No public Codex-wide fixed pixel dimensions for native image thumbnails, video
+previews and custom MCP Apps were found in the official guides. These are separate
+surfaces: a screenshot rendered as a native chat image is not the same surface as
+an iframe-based video player. Screenshot pixel measurements are not CSS-size or
+cross-client standards. In particular, **a 240px shortest edge is our chosen fallback, not a claimed Codex standard**.
+
+The public MCP Apps host contract exposes `hostContext.containerDimensions`
+(`width`/`maxWidth`, `height`/`maxHeight`), optional safe-area insets and theme.
+The player now applies these from `ui/initialize` and
+`ui/notifications/host-context-changed`. It preserves the actual video ratio,
+subtracts its own padding/visible content from available bounds and reports content
+size with `ui/notifications/size-changed`; the host owns the final outer-card layout.
+When no stricter host limits exist, compact previews are: 16:9 ≈ 426.67×240,
+9:16 ≈ 240×426.67, 1:1 = 240×240 CSS pixels. Narrower/shorter hosts shrink these
+proportionally. None of these fallback sizes is presented as an official constant.
+
+Loading and video use the same aspect-ratio container. Generation/creation/decode
+failure switches that container to a broken-image icon; no visible reason, fee,
+status paragraph, button or spinner is shown in the failed card. Accessible labels
+and the underlying task failure/billing data remain available, and recovery never
+uses UI code to call create. Archive-only failures can still show the existing
+preview while background storage recovers.
+
+Sources:
+- https://developers.openai.com/plugins/build/chatgpt-ui
+- https://developers.openai.com/plugins/concepts/ui-guidelines
+- https://apps.extensions.modelcontextprotocol.io/api/interfaces/app.McpUiHostContext.html
+
+The browser proof verifies fallback dimensions in three orientations, identical
+failed-card geometry, icon-only failure, dark host theme and live host-context
+updates to a 160×128 container, plus the existing creation/preview/recovery checks.
+
+
+### Final minimal-frame layout
+
+The confirmed UI uses only the aspect-ratio media frame: no visible header,
+explanation, external link row, refresh button or status paragraph in any state.
+Loading shows one small spinner inside the frame; failure shows only a broken-image
+icon; decoded video fills the frame with native playback controls. Failure/billing
+and storage diagnostics remain in MCP responses rather than being expanded in the
+card. The default **shortest** side is 240px, so landscape and portrait are symmetric
+rotations of the same base size (16:9 ≈ 427×240, 9:16 ≈ 240×427). A host-provided
+smaller container or narrow viewport scales both dimensions down together. This
+supersedes the earlier 240×320 bounding-box draft.
+
+The player reports its requested width and actual content height via MCP Apps so
+auto-sized hosts can grow from square to landscape as well as shrink. CSS keeps
+content within hosts that clamp width. The test host implements responsive iframe
+limits; assertions cover desktop sizes, narrow viewport, host-context changes and
+unchanged failure geometry. Cropped frame screenshots contain no testing header or
+empty surrounding page, making previews representative of the actual media frame.

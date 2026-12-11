@@ -1,35 +1,140 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>KIE 视频播放器</title><style>
-:root{color-scheme:light dark;font:14px system-ui}body{margin:0;padding:16px}video{display:block;width:100%;max-height:65vh;background:#111;border-radius:10px}p{line-height:1.6}a{color:inherit}#links a{display:inline-block;margin:8px 16px 0 0}
-</style></head><body><p id="status">正在连接播放器…</p><video id="video" controls playsinline preload="metadata" hidden></video><nav id="links"></nav>
+:root{color-scheme:light dark;font:14px system-ui}body{margin:0;padding:0;width:240px;max-width:100%}#stage{position:relative;width:240px;max-width:100%;aspect-ratio:1;background:light-dark(#f4f5f7,#242629);border-radius:12px;overflow:hidden}video{position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:contain;background:#111}[hidden]{display:none!important}video[hidden]{display:block!important;opacity:0;pointer-events:none}#placeholder{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;color:light-dark(#68717d,#b2bac4)}#placeholder svg{width:36px;height:36px;opacity:.65}.spinner{width:18px;height:18px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin 1s linear infinite}#failure-icon{display:none}#stage[data-state="error"] .spinner,#stage[data-state="error"] .loading-icon,#stage[data-state="error"] #placeholder-label{display:none}#stage[data-state="error"] #failure-icon{display:block}#status,#detail,#links,#refresh,.loading-icon,#placeholder-label{display:none}@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.spinner{animation:none}}p{line-height:1.6}a{color:inherit}#links a{display:inline-block;margin:8px 16px 0 0}#detail{font-size:12px;opacity:.8}#detail:empty{display:none}button{margin-top:8px;padding:6px 12px}
+</style></head><body><p id="status" role="status">正在连接播放器…</p><section id="stage" data-state="loading" aria-busy="true" aria-label="视频预览"><div id="placeholder" role="status"><svg class="loading-icon" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="2" y="5" width="28" height="22" rx="5" stroke="currentColor" stroke-width="1.5"/><path d="m13 11 8 5-8 5V11Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg><svg id="failure-icon" viewBox="0 0 32 32" fill="none" aria-hidden="true"><path d="M13 4H6a2 2 0 0 0-2 2v20a2 2 0 0 0 2 2h7m6-24h7a2 2 0 0 1 2 2v20a2 2 0 0 1-2 2h-7M17 3l-4 7 5 5-5 6 4 8M4 23l6-6 4 4m4 1 4-5 6 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="23" cy="10" r="2" fill="currentColor"/></svg><span class="spinner" aria-hidden="true"></span><span id="placeholder-label">正在准备视频…</span></div><video id="video" controls playsinline preload="auto" hidden></video></section><p id="detail"></p><nav id="links"></nav><button id="refresh" type="button" hidden>刷新状态</button>
 <script>
 'use strict';
-const status=document.getElementById('status'),video=document.getElementById('video'),links=document.getElementById('links');
-let ready=false,hostOrigin;
+const status=document.getElementById('status'),video=document.getElementById('video'),links=document.getElementById('links'),detail=document.getElementById('detail'),refresh=document.getElementById('refresh');
+const stage=document.getElementById('stage'),placeholder=document.getElementById('placeholder'),placeholderLabel=document.getElementById('placeholder-label');
+const origins=__PLAYER_MEDIA_ORIGINS__;
+let mediaReady=false,hostContext={},mediaSize={width:240,height:240};
+function fitMedia(width,height){
+ if(!(width>0&&height>0&&Number.isFinite(width)&&Number.isFinite(height)))return;
+ mediaSize={width,height};
+ const ratio=width/height,limits=hostContext.containerDimensions||{},insets=hostContext.safeAreaInsets||{};
+ const positive=value=>typeof value==='number'&&Number.isFinite(value)&&value>0?value:Infinity;
+ const inset=value=>typeof value==='number'&&Number.isFinite(value)&&value>0?value:0;
+ const maxWidth=Math.max(1,Math.min(positive(limits.width),positive(limits.maxWidth))-inset(insets.left)-inset(insets.right));
+ const maxHeight=Math.max(1,Math.min(positive(limits.height),positive(limits.maxHeight))-inset(insets.top)-inset(insets.bottom));
+ const desiredWidth=240*Math.max(1,ratio),desiredHeight=240*Math.max(1,1/ratio);
+ const scale=Math.min(1,maxWidth/desiredWidth,maxHeight/desiredHeight);
+ stage.style.aspectRatio=String(ratio);
+ stage.style.width=desiredWidth*scale+'px';
+ document.body.style.width=stage.style.width;
+ requestAnimationFrame(notifySize);
+}
+function applyHostContext(context){
+ if(!context||typeof context!=='object')return;
+ hostContext={...hostContext,...context};
+ if(context.theme==='dark'||context.theme==='light')document.documentElement.style.colorScheme=context.theme;
+ fitMedia(mediaSize.width,mediaSize.height);
+}
+
+function loading(label='正在加载视频…'){
+ mediaReady=false;video.hidden=true;video.tabIndex=-1;video.setAttribute('aria-hidden','true');placeholder.hidden=false;placeholderLabel.textContent=label;
+ stage.dataset.state='loading';document.body.dataset.state='loading';stage.setAttribute('aria-busy','true');stage.setAttribute('aria-label',label);
+}
+function failedPreview(label){video.pause();loading(label);stage.dataset.state='error';document.body.dataset.state='error';stage.setAttribute('aria-busy','false');stage.setAttribute('aria-label',label);}
+function reveal(){
+ if(video.readyState<2||!video.videoWidth||!video.videoHeight)return;
+ fitMedia(video.videoWidth,video.videoHeight);mediaReady=true;video.hidden=false;video.tabIndex=0;video.removeAttribute('aria-hidden');placeholder.hidden=true;
+ stage.dataset.state='ready';document.body.dataset.state='ready';stage.setAttribute('aria-busy','false');
+ if(currentData)status.textContent=currentData.storage_state==='stored'?'视频已保存，可播放或下载。':'视频已生成，可立即预览；正在后台保存。';
+}
+
+let ready=false,hostOrigin,taskId,timer,pending,currentData,creationKey,serial=1,disposed=false,queryErrors=0;
 function send(message){window.parent.postMessage({jsonrpc:'2.0',...message},hostOrigin||'*');}
-function safe(value){try{const u=new URL(value);return u.origin==='https://cdn.everydayai.com.cn'&&!u.username&&!u.password&&u.pathname.startsWith('/personal/')&&u.pathname.endsWith('.mp4')&&!u.search&&!u.hash;}catch{return false;}}
+function safeLink(value){try{const u=new URL(value);return u.protocol==='https:'&&!u.username&&!u.password;}catch{return false;}}
+function safe(value){try{const u=new URL(value);return safeLink(value)&&origins.includes(u.origin)&&u.pathname.endsWith('.mp4')&&!u.hash&&(u.origin!==origins[0]||(u.pathname.startsWith('/personal/')&&!u.search));}catch{return false;}}
+function unpack(result){if(result.isError)throw Error('query failed');if(result.structuredContent)return result.structuredContent;return JSON.parse(result.content.find(c=>c.type==='text').text);}
+function stop(){clearTimeout(timer);timer=undefined;}
+function schedule(){stop();if(disposed||!taskId||!currentData||currentData.state==='fail'||currentData.storage_state==='stored')return;timer=setTimeout(query,Math.min(30000,5000*2**Math.min(queryErrors,3)));}
+function query(){
+ if(disposed||!ready||!taskId||pending)return;
+ stop();const id=++serial;
+ const timeout=setTimeout(()=>{if(pending&&pending.id===id){pending=undefined;queryErrors++;detail.textContent='状态查询暂时无响应，视频可继续播放，稍后自动重试。';schedule();}},15000);
+ pending={id,timeout};
+ // Fixed read-only method/tool. No generation, upload or billing operation is callable here.
+ send({id,method:'tools/call',params:{name:'get_video_task',arguments:{task_id:taskId}}});
+}
 function render(data){
- links.replaceChildren();video.pause();video.removeAttribute('src');video.hidden=true;
- const urls=(data.video_urls||[]).filter(safe);
- if(!urls.length){status.textContent=data.state==='success'?'视频已生成，正在准备永久播放地址。请稍后再次展示。':'视频尚未生成完成。';return;}
- video.src=urls[0];video.hidden=false;status.textContent='视频已就绪，点击播放。';
- urls.forEach((url,index)=>{const a=document.createElement('a');a.href=url;a.target='_blank';a.rel='noopener noreferrer';a.textContent='打开 / 保存视频 '+(index+1);links.append(a);});
+ if(disposed)return;currentData=data;
+ taskId=data.local_task_id||data.task_id||taskId;
+ links.replaceChildren();refresh.hidden=!taskId;
+ const urls=(data.video_urls||[]).filter(safe),fallback=(data.fallback_urls||data.video_urls||[]).filter(safeLink);
+ fallback.forEach((url,index)=>{const a=document.createElement('a');a.href=url;a.target='_blank';a.rel='noopener noreferrer';a.textContent=(data.storage_state==='stored'?'打开 / 保存视频 ':'打开临时预览 ')+(index+1);links.append(a);});
+ const archive=data.archive_recovery||{},failure=archive.last_failure;
+ detail.textContent=archive.alert&&archive.alert.active?'归档异常已进入错误监控：'+(failure&&failure.message||'正在重试')+'。后台只恢复存储，不重复生成。':failure&&data.storage_state!=='stored'?(failure.message+'，后台正在恢复；不重复生成。'):'';
+ if(urls.length){
+  const url=urls[0];
+  if(video.getAttribute('src')!==url){
+   const previous=video.getAttribute('src'),position=previous?video.currentTime:0,playing=previous&&!video.paused;
+   video.onloadedmetadata=()=>{if(position&&Number.isFinite(video.duration))video.currentTime=Math.min(position,Math.max(0,video.duration-.05));if(playing)video.play().catch(()=>{});};
+   loading();video.src=url;
+  }
+  status.textContent=mediaReady?(data.storage_state==='stored'?'视频已保存，可播放或下载。':'视频已生成，可立即预览；正在后台保存。'):'视频已生成，正在加载预览…';
+ }else if(data.state==='fail'){
+  status.textContent='视频生成失败';failedPreview('视频生成失败');
+  const failure=data.failure||{},recovery=data.recovery||{};
+  const categories={content_rejected:'内容审核未通过',account_or_balance:'账户权限或余额异常',invalid_input_or_media:'输入参数或素材不符合要求',transient_provider_failure:'生成服务暂时异常',unknown_provider_failure:'生成服务返回未知错误'};
+  const stops={billing_unknown:'尚未确认扣费',previous_attempt_charged:'前次尝试已有扣费',non_retryable_failure:'此类错误不能自动重试',retry_limit_reached:'已达到自动重试上限',retry_price_unknown:'无法确认重试价格',retry_price_stale:'估价已失效',retry_budget_exceeded:'预计费用超过预算'};
+  const reason=(categories[failure.category]?categories[failure.category]+'。':'')+(failure.provider_message||'服务暂未提供具体原因');
+  const known=recovery.total_credits;
+  detail.textContent=reason+(failure.provider_code?'（'+failure.provider_code+'）':'')+'。'+(known===null||known===undefined?'费用尚未确认，不会自动重新生成。':'累计费用：'+known+' 点。')+(recovery.stop_reason?' 自动恢复已停止：'+(stops[recovery.stop_reason]||'请核对任务信息后再决定下一步')+'。':'');
+ }
+ else if(data.state==='success')status.textContent='视频已生成，可使用下方链接预览；正在准备永久地址。';
+ else if(data.state==='submission_unknown'){loading('正在确认提交结果…');status.textContent='提交结果确认中，请勿重复创建。';}
+ else if(data.state==='retry_wait'){loading('正在等待自动恢复…');status.textContent='生成遇到临时故障，后台正在恢复。';const recovery=data.recovery||{};detail.textContent=(data.failure&&data.failure.provider_message||'临时服务故障')+'。当前第 '+(recovery.attempt_number||1)+' 次尝试，共最多 '+(recovery.max_attempts||3)+' 次；不需要重新创建。';}
+ else {loading(data.state==='running'?'视频生成中…':'视频排队中…');status.textContent='视频处理中，将自动更新结果。';}
+ if(data.storage_state==='stored')queryErrors=0;
+ schedule();
 }
 window.addEventListener('message',event=>{
- if(event.source!==window.parent||!event.data||event.data.jsonrpc!=='2.0')return;
+ if(disposed||event.source!==window.parent||!event.data||event.data.jsonrpc!=='2.0')return;
+ if(ready&&hostOrigin&&event.origin!==hostOrigin)return;
  const message=event.data;
- if(message.id===1&&message.result&&!ready){hostOrigin=event.origin==='null'?undefined:event.origin;ready=true;send({method:'ui/notifications/initialized'});status.textContent='等待视频结果…';return;}
- if(!ready)return;
- if(message.method==='ui/notifications/tool-result'){
-  const result=message.params;let data=result.structuredContent;
-  if(!data){try{data=JSON.parse(result.content.find(c=>c.type==='text').text);}catch{status.textContent='无法读取视频结果。';return;}}
-  render(data);
+ if(message.id===1&&!ready){
+  if(message.error){status.textContent='当前客户端未能初始化内嵌播放器。';return;}
+  if(!message.result)return;
+  hostOrigin=event.origin==='null'?undefined:event.origin;ready=true;applyHostContext(message.result.hostContext);send({method:'ui/notifications/initialized'});status.textContent='等待视频结果…';return;
  }
- if(message.method==='ui/resource-teardown'){video.pause();send({id:message.id,result:{}});}
+ if(!ready)return;
+ if(message.method==='ui/notifications/host-context-changed')applyHostContext(message.params);
+ if(pending&&message.id===pending.id){
+  clearTimeout(pending.timeout);pending=undefined;
+  try{if(message.error)throw Error('host query rejected');queryErrors=0;render(unpack(message.result));}
+  catch{queryErrors++;detail.textContent='自动更新暂不可用，可继续预览，或刷新状态重试。';schedule();}
+ }
+ if(message.method==='ui/notifications/tool-input'||message.method==='ui/notifications/tool-input-partial'){
+  const args=message.params&&message.params.arguments||{};
+  if(args.request_key&&args.request_key!==creationKey){
+   creationKey=args.request_key;stop();if(pending)clearTimeout(pending.timeout);pending=undefined;
+   taskId=undefined;currentData=undefined;video.pause();video.removeAttribute('src');loading('正在创建视频…');
+  }
+  // Inputs can reserve the requested shape, never submit or infer a task ID from request_key.
+  const ratio=typeof args.aspect_ratio==='string'&&args.aspect_ratio.match(/^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/);
+  if(ratio&&Number(ratio[1])>0&&Number(ratio[2])>0)fitMedia(720,720*Number(ratio[2])/Number(ratio[1]));
+  if(!currentData){loading('正在创建视频…');status.textContent='正在提交视频任务…';}
+ }
+ if(message.method==='ui/notifications/tool-result'){
+  if(message.params&&message.params.isError){
+   stop();failedPreview('视频任务未能创建');
+   status.textContent='视频任务未能创建';const text=(message.params.content||[]).find(c=>c.type==='text');const raw=text?text.text:'';
+   detail.textContent=raw.includes('Unsupported duration')?'所选模型不支持这个视频时长，请调整时长后再试。':raw.includes('Unsupported resolution')?'所选模型不支持这个分辨率，请调整后再试。':raw.replace(/^Error executing tool \w+:\s*/,'')||'请核对任务参数，未自动重新提交。';
+  }else try{render(unpack(message.params));}catch{stop();failedPreview('无法读取任务结果');status.textContent='无法读取视频结果，请查询原任务，勿重复创建。';}
+ }
+ if(message.method==='ui/resource-teardown'){
+  disposed=true;stop();if(pending)clearTimeout(pending.timeout);pending=undefined;video.pause();send({id:message.id,result:{}});
+ }
 });
-video.addEventListener('error',()=>{status.textContent='当前客户端无法播放，请使用下方链接打开视频。';});
-new ResizeObserver(()=>{if(ready)send({method:'ui/notifications/size-changed',params:{height:document.body.scrollHeight}});}).observe(document.body);
-if(window.parent!==window)send({id:1,method:'ui/initialize',params:{protocolVersion:'2026-01-26',appInfo:{name:'KIE Video Player',version:'1.0.0'},appCapabilities:{availableDisplayModes:['inline']}}});
-else status.textContent='请通过 MCP 的 show_video 工具打开播放器。';
+refresh.addEventListener('click',query);
+video.addEventListener('error',()=>{failedPreview('视频预览不可用');status.textContent='当前视频无法内嵌播放，请使用下方链接打开；后台仍会更新保存状态。';});
+video.addEventListener('loadeddata',reveal);
+video.addEventListener('canplay',reveal);
+video.addEventListener('loadedmetadata',()=>{fitMedia(video.videoWidth,video.videoHeight);if(Number.isFinite(video.duration))video.setAttribute('aria-label',`视频 ${video.videoWidth}×${video.videoHeight}，${video.duration.toFixed(1)}秒`);});
+function notifySize(){if(ready&&!disposed){const width=parseFloat(stage.style.width)||240;send({method:'ui/notifications/size-changed',params:{height:Math.ceil(stage.getBoundingClientRect().height),width:Math.ceil(width)}});}}
+new ResizeObserver(notifySize).observe(document.body);
+if(window.parent!==window)send({id:1,method:'ui/initialize',params:{protocolVersion:'2026-01-26',appInfo:{name:'KIE Video Player',version:'1.1.0'},appCapabilities:{}}});
+else status.textContent='请通过支持 MCP Apps 的客户端打开 show_video。';
 </script></body></html>

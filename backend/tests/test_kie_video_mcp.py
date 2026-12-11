@@ -79,7 +79,7 @@ class FakeStore:
     async def by_key(self, key):
         return self.rows.get(key)
 
-    async def reserve(self, key, fingerprint, payload, callback_base):
+    async def reserve(self, key, fingerprint, payload, callback_base, retry_policy=None):
         from datetime import datetime, timezone
         from uuid import uuid4
         if key in self.rows:
@@ -90,7 +90,7 @@ class FakeStore:
         local_id = uuid4()
         row = dict(id=local_id, request_key=key, fingerprint=fingerprint,
                    payload={**payload, 'callBackUrl': callback_base+'/api/kie-mcp-callback/'+str(local_id)},
-                   provider_task_id=None, callback_candidate=None, state='submission_unknown',
+                   provider_task_id=None, callback_candidate=None, state='submission_unknown', retry_policy=retry_policy or {},
                    source_urls=[], archived_urls=[], storage_state='pending', created_at=datetime.now(timezone.utc))
         self.rows[key] = row
         return row, True

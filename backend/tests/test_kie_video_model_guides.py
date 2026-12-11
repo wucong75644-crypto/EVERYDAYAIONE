@@ -307,7 +307,7 @@ def test_stdio_http_client_receives_all_twelve_guides_without_losing_examples(mo
 
 @pytest.mark.parametrize('model', MODELS)
 @pytest.mark.parametrize('fault', ['upload-failed', 'invalid-arguments', 'submission-unknown',
-                                  'wait-timeout', 'query-error', 'generation-failed',
+                                  'wait-timeout', 'query-error', 'generation-failed', 'generation-retry-scheduled',
                                   'archive-pending', 'client-disconnected', 'no-inline-player'])
 async def test_tutorial_recovery_branches_use_real_tools_without_second_submission(isolated, monkeypatch, model, fault):
     store, _, provider, oss, _, path = isolated
@@ -352,6 +352,7 @@ async def test_tutorial_recovery_branches_use_real_tools_without_second_submissi
         from services import kie_mcp_task_flow as flow
         async def finish(target, **changes):
             target.update(changes)
+            return target
         monkeypatch.setattr(flow, 'store', SimpleNamespace(finish=finish))
         row['callback_candidate'] = 'recovered-provider-task'
         # Reconcile only after provider metadata matches this reserved request.
@@ -384,16 +385,41 @@ async def test_tutorial_recovery_branches_use_real_tools_without_second_submissi
         from services import kie_mcp_task_flow as flow
         async def finish(target, **changes):
             target.update(changes)
+            return target
         monkeypatch.setattr(flow, 'store', SimpleNamespace(finish=finish))
         await flow.advance(row, request=AsyncMock(return_value={'taskId': task_id, 'state': 'fail'}))
         result = content(await service.mcp.call_tool('wait_video_task', {'task_id': task_id}))
         assert result['failed'] and not result['continue_waiting']
         assert result['error_code'] == 'PROVIDER_GENERATION_FAILED'
         assert branch['action'] == 'stop'
+    elif fault == 'generation-retry-scheduled':
+        from datetime import datetime, timedelta, timezone
+        from services import kie_mcp_task_flow as flow
+        async def finish(target, **changes):
+            delay = changes.pop('delay_seconds', 10)
+            target.update(changes, next_check_at=datetime.now(timezone.utc)+timedelta(seconds=delay))
+            return target
+        monkeypatch.setattr(flow, 'store', SimpleNamespace(finish=finish))
+        await flow.advance(row, request=AsyncMock(return_value={'taskId': task_id, 'state': 'fail',
+                           'failCode': '500', 'failMsg': 'InternalError', 'creditsConsumed': 0}))
+        result = content(await service.mcp.call_tool('wait_video_task', {'task_id': task_id, 'wait_seconds': 40}))
+        # Models with unknown/conditional price cannot schedule even a zero-charge retry.
+        if result['state']=='retry_wait':
+            assert result['continue_waiting'] and not result['failed']
+            assert result['recovery']['status']=='retry_scheduled' and result['recovery']['next_retry_at']
+            assert result['recovery']['total_credits']==0 and result['recovery']['max_attempts']==3
+        else:
+            assert result['state']=='fail' and result['recovery']['stop_reason']=='retry_price_unknown'
+        assert result['failure']['provider_message']=='InternalError'
+        assert result['recovery']['automatic_model_switch'] is False
+        reused = content(await service.mcp.call_tool('create_video', args))
+        assert reused['reused'] and reused['state']==result['state']
+        assert branch['action']=='wait_same_task'
     elif fault == 'archive-pending':
         from services import kie_mcp_task_flow as flow
         async def finish(target, **changes):
             target.update(changes)
+            return target
         monkeypatch.setattr(flow, 'store', SimpleNamespace(finish=finish))
         request = AsyncMock(return_value={'taskId': task_id, 'state': 'success',
                                           'resultJson': json.dumps({'resultUrls': [VIDEO_URL]})})

@@ -1,10 +1,14 @@
 """Personal MCP orchestration: callbacks wake reconciliation; provider reads prove results."""
 import asyncio
 import json
+import re
 from uuid import NAMESPACE_URL, uuid5
 
 from loguru import logger
 from services.kie_mcp_task_store import TaskStore
+from services.kie_mcp_recovery import credits, failure_details, retry_delay, retry_stop_reason, recovery_view
+
+from services.kie_mcp_archive import ArchiveFailure, failure_state, recovered_state
 
 store = TaskStore()
 
@@ -17,9 +21,15 @@ def task_view(row):
               'storage_state': row['storage_state'], 'model': row['payload']['model'],
               'created_at': row['created_at'].isoformat(), 'request_key': row['request_key'],
               'prompt_preview': row['payload']['input'].get('prompt', '')[:120], 'error_code': row.get('error_code'),
-              'continue_waiting': row['state'] not in ('success','fail')}
+              'continue_waiting': row['state'] not in ('success','fail'),
+              'provider_task_id': row['provider_task_id'],
+              'failure': row.get('failure') or None, 'recovery': recovery_view(row),
+              'archive_recovery': row.get('archive_recovery') or {},
+              'storage_next_retry_at': row['next_check_at'].isoformat() if row.get('next_check_at') and row['state']=='success' and row['storage_state']!='stored' else None}
     if row['state'] == 'success' and row['storage_state'] != 'stored':
         result['warning'] = 'Video generated; permanent storage pending. Current URLs may be temporary; storage retries do not regenerate video.'
+    if row['state'] == 'retry_wait':
+        result['warning'] = 'Transient generation failure with zero charge confirmed; server retry scheduled. Wait on the same task.'
     if row['state'] == 'submission_unknown':
         result['warning'] = 'Submission outcome unknown; keep waiting by local_task_id. Never submit again with a new request_key.'
     return result
@@ -44,14 +54,33 @@ def verified_unknown(row, record):
 async def archive(row, urls):
     from services.oss_service import get_oss_service
     from services.handlers.native_video_storage import persist
-    oss = get_oss_service()
-    owner = str(uuid5(NAMESPACE_URL, 'everydayai:personal-kie-mcp'))
-    outputs = []
-    for index, url in enumerate(urls):
-        task = {'id': str(uuid5(row['id'], str(index))), 'user_id': owner, 'org_id': None}
-        saved = await persist(oss, task, url)
-        outputs.append(saved['url'])
-    return outputs
+    stage = 'configuration'
+    def report_stage(value):
+        nonlocal stage
+        stage = value
+    try:
+        oss = get_oss_service()
+        owner = str(uuid5(NAMESPACE_URL, 'everydayai:personal-kie-mcp'))
+        outputs = []
+        for index, url in enumerate(urls):
+            task = {'id': str(uuid5(row['id'], str(index))), 'user_id': owner, 'org_id': None}
+            saved = await persist(oss, task, url, stage_hook=report_stage)
+            outputs.append(saved['url'])
+        return outputs
+    except Exception as error:
+        raise ArchiveFailure(stage, error) from error
+
+
+
+async def submit_retry(row, request):
+    """Reservation is durable before this single POST. Any uncertainty waits for verified callback."""
+    try:
+        data = await request('POST', 'createTask', json=row['payload'])
+        provider_id = data.get('taskId')
+        if isinstance(provider_id, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,200}', provider_id):
+            await store.bind(row['id'], provider_id, row['active_callback_id'])
+    except Exception as error:
+        logger.warning('kie_mcp_retry_submission_unknown | task={} error_type={}', str(row['id']), type(error).__name__)
 
 
 async def advance(row, request=None, archiver=None):
@@ -75,8 +104,21 @@ async def advance(row, request=None, archiver=None):
                     return
             state = record.get('state')
             if state == 'fail':
-                await store.finish(row, provider_task_id=provider_id, state='fail', error_code='PROVIDER_GENERATION_FAILED',
-                                   credits_consumed=record.get('creditsConsumed'))
+                failure = {**failure_details(record), 'attempt_number': row.get('attempt_number', 1)}
+                amount = credits(record.get('creditsConsumed'))
+                current = {**row, 'credits_consumed': amount, 'failure': failure}
+                stop = retry_stop_reason(current, failure)
+                if stop is None and row['state'] == 'retry_wait':
+                    # Re-read authoritative failure and billing just before the next POST.
+                    retry = await store.begin_retry(current)
+                    if retry:
+                        await submit_retry(retry, request)
+                else:
+                    await store.finish(row, provider_task_id=provider_id,
+                                       state='fail' if stop else 'retry_wait',
+                                       error_code='PROVIDER_GENERATION_FAILED', failure=failure,
+                                       retry_stop_reason=stop, credits_consumed=amount,
+                                       delay_seconds=retry_delay(row.get('attempt_number', 1)) if not stop else 10)
                 return
             if state != 'success':
                 await store.finish(row, provider_task_id=provider_id, state='running' if state=='generating' else 'waiting', error_code=None)
@@ -89,16 +131,29 @@ async def advance(row, request=None, archiver=None):
                 return
         changes = {'state': 'success', 'provider_task_id': provider_id, 'source_urls': urls}
         if record:
-            changes['credits_consumed'] = record.get('creditsConsumed')
+            changes['credits_consumed'] = credits(record.get('creditsConsumed'))
+            # Publish preview now, retaining the worker lease while copying the same generated bytes.
+            published = await store.finish(row, release_lease=False, **changes)
+            if not published:
+                return
+            row = published
+        emit_alert = False
+        delay = 10
         try:
-            # Leave time for lease release and DB writes before another worker may claim it.
             async with asyncio.timeout(100):
                 changes['archived_urls'] = await archiver(row, urls)
-            changes.update(storage_state='stored', error_code=None)
+            changes.update(storage_state='stored', error_code=None,
+                           archive_recovery=recovered_state(row.get('archive_recovery') or {}))
         except Exception as error:
-            logger.warning('kie_mcp_archive_retry | task={} error_type={}', str(row['id']), type(error).__name__)
-            changes.update(storage_state='retry', error_code='VIDEO_ARCHIVE_PENDING')
-        await store.finish(row, **changes)
+            recovery, delay, emit_alert = failure_state(row.get('archive_recovery') or {}, error)
+            logger.warning('kie_mcp_archive_retry | task={} stage={} code={}', str(row['id']),
+                           recovery['last_failure']['stage'], recovery['last_failure']['code'])
+            changes.update(storage_state='retry', error_code='VIDEO_ARCHIVE_PENDING', archive_recovery=recovery)
+        saved = await store.finish(row, delay_seconds=delay, **changes)
+        if saved and emit_alert:
+            failure = changes['archive_recovery']['last_failure']
+            logger.error('KIE_VIDEO_ARCHIVE_ALERT | stage={} code={} task={} | generated video pending storage; no regeneration',
+                         failure['stage'], failure['code'], str(row['id']))
     except Exception as error:
         logger.warning('kie_mcp_poll_retry | task={} error_type={}', str(row['id']), type(error).__name__)
         await store.finish(row, error_code='PROVIDER_QUERY_RETRY')

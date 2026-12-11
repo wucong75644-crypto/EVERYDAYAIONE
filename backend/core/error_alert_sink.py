@@ -50,6 +50,8 @@ _CRITICAL_PATTERNS = [
     # AI 全挂
     re.compile(r"all (?:models|providers) failed", re.I),
     re.compile(r"circuit.*breaker.*open|Provider.*熔断中", re.I),
+    # 已生成的视频归档异常（复用管理员告警及30分钟去重）
+    re.compile(r"KIE_VIDEO_ARCHIVE_ALERT"),
     # 积分丢失
     re.compile(r"CREDIT_LOSS_RISK"),
     # KIE 平台余额不足

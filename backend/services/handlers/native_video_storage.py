@@ -23,15 +23,22 @@ def receipt(oss,task,key,meta):
 
 
 # OSS get_object_meta returns only basic metadata; HEAD includes our ownership/checksum headers.
-async def persist(oss,task,url):
+async def persist(oss,task,url,*,stage_hook=None):
+    stage_hook = stage_hook or (lambda stage: None)
     key=object_key(task)
+    stage_hook('lookup')
     if await finish_file_io(oss.bucket.object_exists,key):
+        stage_hook('validation')
         return receipt(oss,task,key,await finish_file_io(oss.bucket.head_object,key))
+    stage_hook('download')
     content,content_type=await oss._downloader.download(url,task['user_id'],'video',oss.MAX_VIDEO_SIZE)
+    stage_hook('validation')
     if len(content)<12 or content[4:8]!=b'ftyp':raise ValueError('VIDEO_MP4_BYTES_INVALID')
     checksum=hashlib.sha256(content).hexdigest()
+    stage_hook('upload')
     await finish_file_io(oss.bucket.put_object,key,content,headers={'Content-Type':'video/mp4',
         'x-oss-forbid-overwrite':'true','x-oss-meta-source-task':str(task['id']),'x-oss-meta-content-sha256':checksum})
+    stage_hook('validation')
     result=receipt(oss,task,key,await finish_file_io(oss.bucket.head_object,key))
     if result['content_sha256']!=checksum or result['size']!=len(content):raise ValueError('VIDEO_STORED_BYTES_CHANGED')
     return result

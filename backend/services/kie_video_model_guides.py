@@ -77,9 +77,9 @@ def _example(model, case_id, scenario, **overrides):
             {'tool': 'wait_video_task', 'arguments': {'task_id': '$CREATE_RESULT_TASK_ID', 'wait_seconds': 40},
              'repeat_while': 'continue_waiting=true且没有持续查询故障',
              'on_timeout': '继续等待同一个ID；超时不等于生成失败，不重新创建。',
-             'on_fail': '报告失败并停止，不自动换模型或重建。'},
+             'on_fail': '仅state=fail才是最终失败：报告failure和recovery.stop_reason并停止；retry_wait是后台恢复中，继续等同一ID。费用未知不自动重试，不换模型，不由客户端重建。'},
             {'tool': 'show_video', 'arguments': {'task_id': '$CREATE_RESULT_TASK_ID'},
-             'when': '生成成功；若归档尚未完成，继续查询同一任务后再次展示。',
+             'when': 'create_video在支持MCP Apps的客户端自动显示占位并跟进结果，不需要再调用展示。show_video仅用于用户主动重新查看、跨设备恢复，或客户端需单独展示工具时；助手主动完成必要展示，不等用户再次要求。',
              'fallback': '客户端不显示MCP Apps时，提供返回的视频普通链接，不把MP4作为Markdown图片。'},
         ],
     }
