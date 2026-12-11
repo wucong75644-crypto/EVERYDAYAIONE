@@ -94,7 +94,7 @@ class PlayerMCP(FastMCP):
             return types.ServerResult(types.ReadResourceResult(contents=[types.TextResourceContents(
                 uri=PLAYER_URI, mimeType='text/html;profile=mcp-app',
                 text=player_html(),
-                _meta={'ui': {'prefersBorder': True, 'csp': {
+                _meta={'ui': {'prefersBorder': False, 'csp': {
                     'resourceDomains': [MEDIA_ORIGIN, *PREVIEW_ORIGINS], 'connectDomains': [origin] if origin else []}}},
             )]))
         self._mcp_server.request_handlers[types.ReadResourceRequest] = read

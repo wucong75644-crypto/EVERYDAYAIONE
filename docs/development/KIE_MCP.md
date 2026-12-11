@@ -874,3 +874,14 @@ The other failure was the sandbox trace/alarm timeout race outside this change; 
 isolated recheck passed and no sandbox code was modified. The 38-check upload/bridge/
 reported-timeout recheck passed. A new candidate still requires its own full gate;
 these checks do not establish production deployment or native chat acceptance.
+
+### Compact content and host-owned chrome
+
+The resource requests `_meta.ui.prefersBorder=false` and keeps both `html` and `body`
+at the video stage’s proportional size. It reports that width and height through
+`ui/notifications/size-changed`. The host owns its surrounding title bar, border and
+conversation-column layout: this preference does not guarantee a compact host wrapper.
+In native conversation testing, the 240px square content still appeared inside a
+full-width Codex border when the resource requested `prefersBorder=true`; native
+acceptance of the borderless preference remains pending. Do not claim that editing
+iframe CSS can force the parent Codex container width or hide its title.

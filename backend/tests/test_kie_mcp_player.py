@@ -20,6 +20,7 @@ async def test_player_protocol_and_readonly_result(monkeypatch):
     response = await handler(types.ReadResourceRequest(method='resources/read', params=types.ReadResourceRequestParams(uri=PLAYER_URI)))
     resource = response.root.contents[0]
     assert resource.mimeType == 'text/html;profile=mcp-app'
+    assert resource.meta['ui']['prefersBorder'] is False
     assert resource.meta['ui']['csp']['resourceDomains'] == ['https://cdn.everydayai.com.cn', *PREVIEW_ORIGINS]
     assert '<video ' in resource.text
     assert 'ui/notifications/tool-result' in resource.text
