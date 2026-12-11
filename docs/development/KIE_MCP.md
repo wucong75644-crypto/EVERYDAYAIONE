@@ -13,7 +13,8 @@ it bypasses application users and application credit billing, and spends the ser
 
 Tools:
 
-- `list_video_models`: eleven supported model IDs, selection guidance, per-model durations, resolutions, image modes and audio behavior.
+- `upload_image`: upload actual image bytes through existing OSS storage and return a public HTTPS URL; the local stdio bridge exposes this as `upload_local_image(local_path)`.
+- `list_video_models`: six supported model IDs, selection guidance, per-model durations, resolutions, image modes and audio behavior.
 - `create_video`: submit one paid job, returning immediately with its task ID.
 - `get_video_task`: read cached durable progress and retrieve HTTPS output URLs; old provider IDs remain directly queryable.
 - `wait_video_task`: bounded automatic waiting; repeat while `continue_waiting=true`.
@@ -21,21 +22,16 @@ Tools:
 
 ## Model selection and input mapping
 
-Official model contracts checked 2026-11-20. Four families, eleven model IDs:
+Official model contracts checked 2026-11-20. Two families, six model IDs:
 
 | Model | Implemented inputs | Duration | Output resolution | Audio |
 | --- | --- | --- | --- | --- |
 | `kling-2.6/text-to-video` | Text | 5/10 s | Provider default | Optional |
 | `kling-2.6/image-to-video` | Text + one image | 5/10 s | Provider default | Optional |
 | `kling-3.0/video` | Text, optional first/last frame; single-shot only | 3–15 s | 720p/1080p/4K | Optional |
-| `bytedance/seedance-2` | Text, first/last frames OR up to 9 reference images | 4–15 s | 480p/720p/1080p/4K | Optional |
-| `bytedance/seedance-2-fast` | Same image modes as Seedance 2.0 | 4–15 s | 480p/720p | Optional |
 | `wan/3-0-video` | Text, first/last frames OR up to 10 images/5 videos/5 audios | 2–30 s | 480p/720p/1080p | Optional |
 | `wan/3-0-video-prime` | Wan high-speed variant; same input modes | 2–30 s | 480p/720p/1080p | Optional |
 | `wan/2-6-flash-image-to-video` | Text + one image; single-shot mode | 5/10/15 s | 720p/1080p | Optional |
-| `bytedance/seedance-2-5` | Text, first/last frames OR up to 30 images/10 videos/10 audios | 4–30 s | 480p/720p/1080p/4K | Optional |
-| `pixverse-v6-max/text-to-video` | Text | 1–15 s | 360p/540p/720p/1080p | Optional |
-| `pixverse-v6-max/image-to-video` | Text + one first-frame image | 1–15 s | 360p/540p/720p/1080p | Optional |
 
 GPT should first call `list_video_models`, honor an explicitly requested model, then
 choose according to input type, requested length/resolution and audio. These are
@@ -43,28 +39,29 @@ capability-based choices, not benchmarked quality or price rankings. No silent m
 fallback and no automatic submission of multiple paid candidates.
 
 Omit `duration_seconds` for 5 seconds on every supported model. Omit
-`resolution` for tool defaults (Kling 3.0/Seedance/PixVerse: 720p; Wan: 1080p). Explicit
+`resolution` for tool defaults (Kling 3.0: 720p; Wan: 1080p). Explicit
 unsupported durations, resolutions, image modes or ratios fail before reservation or
 provider submission. Kling 2.6 does not expose a resolution parameter here.
 
-All image inputs currently require public HTTPS URLs. `image_url` is the first frame;
-`end_image_url` requires it and is supported only by Kling 3.0, Seedance and Wan 3.0/Prime. For Seedance and Wan 3.0/Prime,
-`reference_image_urls`, `reference_video_urls`, and `reference_audio_urls` cannot be mixed
-with first/last frames. Seedance 2.0/Fast supports up to 9 images/3 videos/3 audios.
-Limits for Seedance 2.5 and Wan 3.0 are listed above. Reference durations/total durations,
-media sizes and formats are validated by the provider; GPT must consult the linked
-model docs before selecting material. In particular Wan 3.0 reference-video duration
-plus output duration must not exceed 30 seconds. Automatic duration (-1) is not exposed. Provider image size and
-format limits still apply (Kling 2.6: JPEG/PNG, 10 MB;
-Seedance 2.0: JPEG/PNG/WEBP/BMP/TIFF/GIF, under 30 MB; Seedance 2.5 reference images: JPEG/PNG/WEBP, under 30 MB; PixVerse: JPEG/PNG/WEBP, at most 20 MB). Media bytes are not fetched or
-validated by this tool. Kling/PixVerse image-to-video outputs follow the first image; PixVerse image-to-video
-requests never send `aspect_ratio`. Other models expose their allowed aspect ratios. Seedance 4K uses HEVC and needs a compatible player.
+The provider-facing video inputs require public HTTPS URLs. Local images can first
+be uploaded automatically through the bridge/tool described below. `image_url` is the first frame;
+`end_image_url` requires it and is supported only by Kling 3.0 and Wan 3.0/Prime.
+For Wan 3.0/Prime, `reference_image_urls`, `reference_video_urls`, and
+`reference_audio_urls` cannot be mixed with first/last frames. Wan supports up to
+10 images, 5 videos and 5 audio references. Reference durations/total durations,
+media sizes and formats are validated by the provider; consult the linked model
+docs before selecting material. Wan reference-video duration plus output duration
+must not exceed 30 seconds. Automatic duration (-1) is not exposed. Provider image
+size and format limits still apply (Kling 2.6: JPEG/PNG, 10 MB). Public URL inputs
+are not downloaded or byte-validated by `create_video`; local uploads are verified
+by the upload tool. Kling image-to-video outputs follow the first image.
 
-Native multi-shot/element control for Kling 3.0, Wan Flash multi-shot mode, Seedance 2.5
-edit/extend mode selectors and Wan 3.0 file/link inputs are not exposed in this version. This version does not
-upload local images or archive output videos; download completed output promptly.
+Native multi-shot/element control for Kling 3.0, Wan Flash multi-shot mode and
+Wan 3.0 file/link inputs are not exposed in this version.
+Local image upload and durable video archival
+are described below; legacy provider-only results may still have temporary URLs.
 
-Sound defaults to `sound=false` for **all eleven model IDs**. The model catalog, server
+Sound defaults to `sound=false` for **all six model IDs**. The model catalog, server
 instructions, tool description and parameter schema tell GPT to leave audio off unless
 the user requests it; the server never relies on the provider default. For requested narration, dialogue, music, effects or
 ambient sound, GPT should pass `sound=true` and describe the sound and exact lines in
@@ -73,14 +70,12 @@ ambient sound, GPT should pass `sound=true` and describe the sound and exact lin
 | Family | Explicit audio flag sent upstream |
 | --- | --- |
 | Kling | `sound` |
-| Seedance (including 2.5) | `generate_audio` |
 | Wan 3.0 / Prime / 2.6 Flash | `audio` |
-| PixVerse V6 Max | `generate_audio_switch` |
 
 The server sends `false` by default even when the provider defaults to `true`. It sends
 `true` only when the caller explicitly sets `sound=true`. Audio can increase charges;
 consult current provider pricing. Reference audio does not automatically enable output
-audio. The unified `resolution` parameter maps to `quality` on PixVerse and upper-case
+audio. The unified `resolution` parameter maps to upper-case
 `resolution` (e.g. `1080P`) on Wan 3.0; incorrect vendor-specific flags are not forwarded.
 
 A unique caller-supplied `request_key` identifies each intended creation. Redis reserves
@@ -113,8 +108,6 @@ Protocol references (checked 2026-11-20):
 - https://docs.kie.ai/market/kling/text-to-video
 - https://docs.kie.ai/market/kling/image-to-video
 - https://docs.kie.ai/market/kling/kling-3-0
-- https://docs.kie.ai/market/bytedance/seedance-2
-- https://docs.kie.ai/market/bytedance/seedance-2-fast
 - https://docs.kie.ai/market/common/get-task-detail
 - https://developers.openai.com/codex/mcp
 
@@ -123,9 +116,11 @@ Additional model protocol references (checked 2026-11-20):
 - https://docs.kie.ai/market/wan/3-0-video
 - https://docs.kie.ai/market/wan/3-0-video-prime
 - https://docs.kie.ai/market/wan/2-6-flash-image-to-video
-- https://docs.kie.ai/market/bytedance/seedance-2-5
-- https://docs.kie.ai/market/pixverse/v6-max-text-to-video
-- https://docs.kie.ai/market/pixverse/v6-max-image-to-video
+
+Seedance and PixVerse model creation has been removed from this personal MCP.
+Historical tasks from those models remain listable, queryable and playable; no
+saved task records or archived videos are deleted. This restriction applies to
+this personal MCP only, not the website's separate provider/model configuration.
 
 ## Installed desktop connection
 
@@ -145,6 +140,46 @@ codex mcp add kie_video -- /usr/bin/python3 /Users/wucong/.codex/mcp/kie-video/b
 
 After registration verify initialization, tools/list and list_video_models through
 the actual bridge; do not submit a paid generation during deployment checks.
+
+## Local images through existing OSS storage
+
+The updated server provides `upload_image(image_data)`, accepting strict base64 or
+an image data URL. The updated local bridge replaces that tool's descriptor with
+`upload_local_image(local_path)` only when the server advertises upload support.
+Other tool descriptors, player metadata, responses and protocol negotiation remain
+unchanged. Older servers therefore do not advertise a nonfunctional local upload.
+
+For a user-provided attachment, call `upload_local_image` with its **actual absolute
+path on the bridge's machine**. The bridge reads a regular, non-symlink JPEG, PNG,
+GIF or WebP file, at most 10 MiB, and sends its bytes as base64 to `upload_image`.
+The model does not transcribe base64, and client file paths are not sent to the server.
+The server verifies the actual image and reuses `StorageService.upload_image` →
+`OSSService.upload_bytes` → `OSSService.get_url`; it does not create another storage
+implementation, require website login, or insert a website asset/credit record.
+Storage uses the same synthetic personal-MCP owner as video archival. OSS writes
+run in a thread so uploading does not block other backend async work.
+
+The result contains `url`, `content_type`, and `size`. Use that exact returned HTTPS
+URL as `image_url`, `end_image_url`, or an item in `reference_image_urls`, preserving
+reference order and all model-specific format/count/mode restrictions. An upload
+publishes the image at the returned URL and incurs existing storage/traffic costs,
+but never calls KIE or spends KIE credits. Upload errors stop this workflow before
+video creation; no guessed CDN URL is returned. Uploading again may create a new
+OSS object, so retain and reuse a successful upload result. Video creation retains
+its existing `request_key` deduplication and no-retry-on-uncertainty rules.
+
+Already-public HTTPS images need no upload. Direct HTTP MCP clients can send real
+image bytes to `upload_image`; a remote server cannot read the client's filesystem.
+Mac/Windows/Linux stdio users must install the updated bridge on **each device** and
+reconnect MCP after the server update. Never assume a chat image preview exposes
+an original file: the chat client must supply a readable attachment path on the
+bridge host (or actual bytes through its own HTTP integration). If it does not,
+report that limitation instead of inventing paths or claiming attachment support.
+
+Validation must distinguish local protocol tests with mocked OSS/KIE from a real
+attachment → publicly fetchable OSS image → paid KIE task → completed video check.
+Deploy/reconnect alone does not establish client attachment access. No database
+migration or new dependency is required for this image-upload capability.
 
 ## Shared automatic completion flow (implementation, not yet deployed)
 

@@ -4,15 +4,11 @@ from urllib.parse import urlsplit
 
 VideoModel = Literal[
     "kling-2.6/text-to-video", "kling-2.6/image-to-video", "kling-3.0/video",
-    "bytedance/seedance-2", "bytedance/seedance-2-fast", "bytedance/seedance-2-5",
     "wan/3-0-video", "wan/3-0-video-prime", "wan/2-6-flash-image-to-video",
-    "pixverse-v6-max/text-to-video", "pixverse-v6-max/image-to-video",
 ]
 
 _BASE = ["16:9", "9:16", "1:1"]
-_SEEDANCE_RATIOS = _BASE + ["4:3", "3:4", "21:9", "adaptive"]
 _WAN_RATIOS = _BASE + ["4:3", "3:4", "adaptive"]
-_PIXVERSE_RATIOS = _BASE + ["4:3", "3:4", "2:3", "3:2", "21:9"]
 CATALOG = {
     "kling-2.6/text-to-video": dict(
         family="kling26", use_for="文生视频；普通5/10秒任务的默认选择", image="none",
@@ -31,28 +27,6 @@ CATALOG = {
         resolutions=["720p", "1080p", "4k"], default_resolution="720p",
         prompt_min=1, prompt_max=2500, audio="optional",
         docs="https://docs.kie.ai/market/kling/kling-3-0"),
-    "bytedance/seedance-2": dict(
-        family="seedance", use_for="4–15秒文生/首尾帧/最多9张参考图；支持1080p/4K，4K为HEVC编码",
-        image="optional", end_frame=True, reference_images=9, reference_videos=3, reference_audios=3,
-        durations=list(range(4, 16)), default_duration=5, aspect_ratios=_SEEDANCE_RATIOS,
-        resolutions=["480p", "720p", "1080p", "4k"], default_resolution="720p",
-        prompt_min=3, prompt_max=20000, audio="optional",
-        docs="https://docs.kie.ai/market/bytedance/seedance-2"),
-    "bytedance/seedance-2-fast": dict(
-        family="seedance", use_for="Fast变体；4–15秒文生/首尾帧/最多9张参考图；限480p/720p",
-        image="optional", end_frame=True, reference_images=9, reference_videos=3, reference_audios=3,
-        durations=list(range(4, 16)), default_duration=5, aspect_ratios=_SEEDANCE_RATIOS,
-        resolutions=["480p", "720p"], default_resolution="720p",
-        prompt_min=3, prompt_max=20000, audio="optional",
-        docs="https://docs.kie.ai/market/bytedance/seedance-2-fast"),
-
-    "bytedance/seedance-2-5": dict(
-        family="seedance", use_for="4–30秒；首尾帧或最多30图/10视频/10音频参考；最高4K(HEVC)",
-        image="optional", end_frame=True, reference_images=30, reference_videos=10, reference_audios=10,
-        durations=list(range(4, 31)), default_duration=5, aspect_ratios=_SEEDANCE_RATIOS,
-        resolutions=["480p", "720p", "1080p", "4k"], default_resolution="720p",
-        prompt_min=1, prompt_max=20480, audio="optional",
-        docs="https://docs.kie.ai/market/bytedance/seedance-2-5"),
     "wan/3-0-video": dict(
         family="wan3", use_for="Wan标准版；2–30秒；文生/首尾帧或最多10图/5视频/5音频参考",
         image="optional", end_frame=True, reference_images=10, reference_videos=5, reference_audios=5,
@@ -73,19 +47,6 @@ CATALOG = {
         resolutions=["720p", "1080p"], default_resolution="1080p",
         prompt_min=2, prompt_max=1500, audio="optional",
         docs="https://docs.kie.ai/market/wan/2-6-flash-image-to-video"),
-    "pixverse-v6-max/text-to-video": dict(
-        family="pixverse", use_for="1–15秒文生视频；360p/540p/720p/1080p",
-        image="none", durations=list(range(1, 16)), default_duration=5, aspect_ratios=_PIXVERSE_RATIOS,
-        resolutions=["360p", "540p", "720p", "1080p"], default_resolution="720p",
-        prompt_min=1, prompt_max=5000, audio="optional",
-        docs="https://docs.kie.ai/market/pixverse/v6-max-text-to-video"),
-    "pixverse-v6-max/image-to-video": dict(
-        family="pixverse", use_for="1–15秒单张商品图转视频；输出比例跟随图片",
-        image="required", durations=list(range(1, 16)), default_duration=5, aspect_ratios=_PIXVERSE_RATIOS,
-        resolutions=["360p", "540p", "720p", "1080p"], default_resolution="720p",
-        prompt_min=1, prompt_max=5000, audio="optional",
-        docs="https://docs.kie.ai/market/pixverse/v6-max-image-to-video"),
-
 }
 MODELS = tuple(CATALOG)
 
@@ -94,7 +55,7 @@ def public_catalog() -> list[dict]:
     return [{"model": model, **{k: v for k, v in config.items() if k != "family"},
              "audio_default": False,
              "audio_guidance": "默认sound=false；需要旁白/对白/音乐/音效时传sound=true并在prompt写明",
-             "image_ratio": "Kling/PixVerse图生时按首帧比例；其他模型支持比例见aspect_ratios",
+             "image_ratio": "Kling图生时按首帧比例；其他模型支持比例见aspect_ratios",
              "reference_guidance": "首尾帧与reference_*互斥；素材尺寸、格式、时长与总时长约束见docs，由供应商校验。自动时长(-1)未开放。",
              } for model, config in CATALOG.items()]
 
@@ -146,12 +107,11 @@ def build_video_input(model: str, prompt: str, duration_seconds: int | None,
 
     params = {"prompt": prompt, "duration": str(duration)}
     family = c["family"]
-    if family in {"seedance", "wan3"}:
+    if family == "wan3":
         params.update(duration=duration, aspect_ratio=aspect_ratio,
                       resolution=resolution or c["default_resolution"])
-        params["generate_audio" if family == "seedance" else "audio"] = sound
-        if family == "wan3":
-            params["resolution"] = params["resolution"].upper()
+        params["audio"] = sound
+        params["resolution"] = params["resolution"].upper()
         if image_url:
             params["first_frame_url"] = image_url
         if end_image_url:
@@ -162,13 +122,6 @@ def build_video_input(model: str, prompt: str, duration_seconds: int | None,
     elif family == "wanflash":
         params.update(image_urls=[image_url], audio=sound, multi_shots=False,
                       resolution=resolution or c["default_resolution"])
-    elif family == "pixverse":
-        params.update(duration=duration, quality=resolution or c["default_resolution"],
-                      generate_audio_switch=sound)
-        if image_url:
-            params["image_urls"] = [image_url]
-        else:
-            params["aspect_ratio"] = aspect_ratio
     else:
         params["sound"] = sound
         if image_url:

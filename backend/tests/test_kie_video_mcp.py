@@ -45,7 +45,7 @@ def test_auth_and_protocol(settings, monkeypatch, redis):
         response = client.post('/api/kie-mcp/', headers=headers, json={
             "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         tools = response.json()['result']['tools']
-        assert {t['name'] for t in tools} == {'list_video_models', 'create_video', 'get_video_task', 'wait_video_task', 'list_video_tasks', 'show_video'}
+        assert {t['name'] for t in tools} == {'upload_image', 'list_video_models', 'create_video', 'get_video_task', 'wait_video_task', 'list_video_tasks', 'show_video'}
         player = next(t for t in tools if t['name'] == 'show_video')
         assert player['_meta']['ui']['resourceUri'] == 'ui://kie-video/player-v1.html'
         response = client.post('/api/kie-mcp/', headers=headers, json={
@@ -203,13 +203,6 @@ async def test_vendor_error_is_sanitized(monkeypatch):
                          'image_url': 'https://example.com/start.png', 'end_image_url': 'https://example.com/end.png'},
      {'duration': '15', 'sound': True, 'mode': '4K', 'multi_shots': False,
       'image_urls': ['https://example.com/start.png', 'https://example.com/end.png']}),
-    ('bytedance/seedance-2', {'duration_seconds': 12, 'resolution': '1080p', 'sound': True,
-                            'reference_image_urls': ['https://example.com/product.png', 'https://example.com/room.png']},
-     {'duration': 12, 'generate_audio': True, 'resolution': '1080p', 'aspect_ratio': '16:9',
-      'reference_image_urls': ['https://example.com/product.png', 'https://example.com/room.png']}),
-    ('bytedance/seedance-2-fast', {'image_url': 'https://example.com/start.png', 'end_image_url': 'https://example.com/end.png'},
-     {'duration': 5, 'generate_audio': False, 'resolution': '720p', 'aspect_ratio': '16:9',
-      'first_frame_url': 'https://example.com/start.png', 'last_frame_url': 'https://example.com/end.png'}),
 
 ])
 async def test_each_model_provider_contract(monkeypatch, redis, model, kwargs, expected):
@@ -227,10 +220,10 @@ async def test_each_model_provider_contract(monkeypatch, redis, model, kwargs, e
     ('grok-imagine/image-to-video', {'sound': True}, 'Unsupported model'),
     ('kling-2.6/text-to-video', {'duration_seconds': 15}, 'duration'),
     ('kling-2.6/text-to-video', {'resolution': '1080p'}, 'resolution'),
-    ('bytedance/seedance-2-fast', {'resolution': '1080p'}, 'resolution'),
-    ('bytedance/seedance-2', {'duration_seconds': -1}, 'duration'),
-    ('bytedance/seedance-2', {'reference_image_urls': ['https://example.com/a.png'] * 10}, 'at most 9'),
-    ('bytedance/seedance-2', {'image_url': 'https://example.com/start.png', 'reference_image_urls': ['https://example.com/ref.png']}, 'Do not mix'),
+    ('wan/3-0-video-prime', {'resolution': '4k'}, 'resolution'),
+    ('wan/3-0-video', {'duration_seconds': -1}, 'duration'),
+    ('wan/3-0-video', {'reference_image_urls': ['https://example.com/a.png'] * 11}, 'at most 10'),
+    ('wan/3-0-video', {'image_url': 'https://example.com/start.png', 'reference_image_urls': ['https://example.com/ref.png']}, 'Do not mix'),
     ('kling-3.0/video', {'end_image_url': 'https://example.com/end.png'}, 'needs image_url'),
     ('kling-3.0/video', {'aspect_ratio': '21:9'}, 'aspect_ratio'),
     ('kling-3.0/video', {'reference_image_urls': ['https://example.com/ref.png']}, 'unsupported'),
@@ -248,17 +241,56 @@ async def test_invalid_choices_rejected_before_paid_request(monkeypatch, redis, 
 async def test_model_discovery_exposes_audio_and_capabilities():
     catalog = await service.list_video_models()
     models = {entry['model']: entry for entry in catalog['models']}
-    assert len(models) == 11
+    assert set(models) == {
+        'kling-2.6/text-to-video', 'kling-2.6/image-to-video', 'kling-3.0/video',
+        'wan/3-0-video', 'wan/3-0-video-prime', 'wan/2-6-flash-image-to-video',
+    }
     assert not any('grok' in model for model in models)
-    assert models['bytedance/seedance-2']['reference_images'] == 9
-    assert models['bytedance/seedance-2-fast']['resolutions'] == ['480p', '720p']
+    assert models['wan/3-0-video']['reference_images'] == 10
+    assert models['wan/3-0-video-prime']['reference_videos'] == 5
     tool = next(t for t in await service.mcp.list_tools() if t.name == 'create_video')
     properties = tool.inputSchema['properties']
     assert set(properties['model']['enum']) == set(models)
     assert properties['sound']['default'] is False
     assert 'Grok' not in json.dumps(tool.model_dump())
     assert 'grok' not in json.dumps(properties)
+    published = json.dumps(catalog) + json.dumps(tool.model_dump()) + service.mcp.instructions
+    assert 'seedance' not in published.lower()
+    assert 'pixverse' not in published.lower()
+    assert properties['reference_image_urls']['anyOf'][0]['maxItems'] == 10
+    assert properties['reference_video_urls']['anyOf'][0]['maxItems'] == 5
+    assert properties['reference_audio_urls']['anyOf'][0]['maxItems'] == 5
     assert 'sound=true' in tool.description
+
+
+@pytest.mark.parametrize('model', [
+    'bytedance/seedance-2', 'bytedance/seedance-2-fast', 'bytedance/seedance-2-5',
+    'pixverse-v6-max/text-to-video', 'pixverse-v6-max/image-to-video',
+])
+async def test_removed_models_rejected_before_reservation_or_provider_call(monkeypatch, model):
+    provider = AsyncMock()
+    redis_client = AsyncMock()
+    reservation = AsyncMock()
+    monkeypatch.setattr(service, 'kie_request', provider)
+    monkeypatch.setattr(service.RedisClient, 'get_client', redis_client)
+    monkeypatch.setattr(service.store, 'reserve', reservation)
+    with pytest.raises(ValueError, match='Unsupported model'):
+        await service.create_video('removed-model-request', 'A pencil rolls', model=model)
+    provider.assert_not_awaited()
+    redis_client.assert_not_awaited()
+    reservation.assert_not_awaited()
+
+
+@pytest.mark.parametrize('model', ['bytedance/seedance-2-5', 'pixverse-v6-max/text-to-video'])
+async def test_removed_model_history_remains_readable(durable_store, model):
+    row, _ = await durable_store.reserve('historical-task', 'old-fingerprint',
+        {'model': model, 'input': {'prompt': 'An existing video'}}, 'https://example.com')
+    row.update(provider_task_id='historical-provider-task', state='success', storage_state='stored',
+               archived_urls=['https://cdn.everydayai.com.cn/personal/test/history.mp4'])
+    assert (await service.get_video_task('historical-provider-task'))['model'] == model
+    assert (await service.list_video_tasks())['tasks'][0]['model'] == model
+    assert (await service.wait_video_task(str(row['id'])))['state'] == 'success'
+    assert (await service.show_video('historical-provider-task'))['video_urls'] == row['archived_urls']
 
 
 @pytest.mark.asyncio
@@ -277,14 +309,6 @@ async def test_model_discovery_exposes_audio_and_capabilities():
     ('wan/2-6-flash-image-to-video', {'duration_seconds': 15, 'image_url': 'https://example.com/start.png', 'resolution': '720p'},
      {'duration': '15', 'audio': False, 'image_urls': ['https://example.com/start.png'],
       'resolution': '720p', 'multi_shots': False}),
-    ('bytedance/seedance-2-5', {'duration_seconds': 30, 'resolution': '4k',
-                             'reference_image_urls': ['https://example.com/product.png'] * 30},
-     {'duration': 30, 'generate_audio': False, 'aspect_ratio': '16:9', 'resolution': '4k',
-      'reference_image_urls': ['https://example.com/product.png'] * 30}),
-    ('pixverse-v6-max/text-to-video', {'duration_seconds': 1, 'resolution': '360p', 'aspect_ratio': '2:3'},
-     {'duration': 1, 'generate_audio_switch': False, 'quality': '360p', 'aspect_ratio': '2:3'}),
-    ('pixverse-v6-max/image-to-video', {'duration_seconds': 15, 'resolution': '1080p', 'image_url': 'https://example.com/start.png'},
-     {'duration': 15, 'generate_audio_switch': False, 'quality': '1080p', 'image_urls': ['https://example.com/start.png']}),
 ])
 async def test_new_provider_contracts(monkeypatch, redis, model, kwargs, expected):
     upstream = AsyncMock(return_value={'taskId': 'new-model-task'})
@@ -300,14 +324,9 @@ async def test_new_provider_contracts(monkeypatch, redis, model, kwargs, expecte
     ('kling-2.6/text-to-video', 'sound', False),
     ('kling-2.6/image-to-video', 'sound', True),
     ('kling-3.0/video', 'sound', False),
-    ('bytedance/seedance-2', 'generate_audio', False),
-    ('bytedance/seedance-2-fast', 'generate_audio', False),
-    ('bytedance/seedance-2-5', 'generate_audio', False),
     ('wan/3-0-video', 'audio', False),
     ('wan/3-0-video-prime', 'audio', False),
     ('wan/2-6-flash-image-to-video', 'audio', True),
-    ('pixverse-v6-max/text-to-video', 'generate_audio_switch', False),
-    ('pixverse-v6-max/image-to-video', 'generate_audio_switch', True),
 ])
 async def test_every_model_defaults_silent_and_can_enable_audio(monkeypatch, redis, model, audio_field, image):
     upstream = AsyncMock(return_value={'taskId': 'audio-test'})

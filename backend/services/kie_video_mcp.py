@@ -21,13 +21,27 @@ from core.redis import RedisClient
 from services.kie_mcp_task_flow import store, task_view
 from services.kie_video_models import MODELS, VideoModel, build_video_input, public_catalog
 
+LOCAL_UPLOAD_INSTRUCTIONS = " For a user-provided local image, use upload_local_image when available; the local bridge reads it and uploads through this server's existing OSS service. Pass the returned HTTPS url to create_video as image_url, end_image_url or reference_image_urls according to the model. Never invent a local attachment path, send a client path to the server, or transcribe image base64 through the model. If the client does not expose the attachment as a readable local file or actual bytes, explain that limitation. An upload failure must stop video submission; never use a guessed URL. Existing public HTTPS images can be used directly."
+
 mcp = PlayerMCP(
     "KIE Video",
-    instructions="Personal KIE account. create_video spends KIE credits. Submit once, then AUTOMATICALLY call wait_video_task repeatedly until success/failure without asking the user to remind you. On success call show_video with the saved task_id to display the player. Never embed MP4 using Markdown image syntax. If the client does not render MCP Apps, provide its video URL as a normal link and state that inline playback is unavailable. A bounded wait timing out does not mean generation failed. On disconnection use list_video_tasks to resume by saved ID; never resubmit. If repeated wait calls report query errors, report the outage instead of claiming success. Never retry an uncertain submission with a new request_key. Audio is OFF by default (sound=false). When the user requests speech, narration, dialogue, music, sound effects or ambient sound, set sound=true and describe the desired audio and exact spoken lines in prompt. Keep sound=false for silent videos or when audio is not requested. Enabling sound can increase KIE charges. Call list_video_models before choosing a model: each model has different durations, resolutions and image inputs. Respect user model choices; do not silently fall back or generate multiple paid candidates.",
+    instructions=LOCAL_UPLOAD_INSTRUCTIONS + "Personal KIE account. create_video spends KIE credits. Submit once, then AUTOMATICALLY call wait_video_task repeatedly until success/failure without asking the user to remind you. On success call show_video with the saved task_id to display the player. Never embed MP4 using Markdown image syntax. If the client does not render MCP Apps, provide its video URL as a normal link and state that inline playback is unavailable. A bounded wait timing out does not mean generation failed. On disconnection use list_video_tasks to resume by saved ID; never resubmit. If repeated wait calls report query errors, report the outage instead of claiming success. Never retry an uncertain submission with a new request_key. Audio is OFF by default (sound=false). When the user requests speech, narration, dialogue, music, sound effects or ambient sound, set sound=true and describe the desired audio and exact spoken lines in prompt. Keep sound=false for silent videos or when audio is not requested. Enabling sound can increase KIE charges. Call list_video_models before choosing a model: each model has different durations, resolutions and image inputs. Respect user model choices; do not silently fall back or generate multiple paid candidates.",
     stateless_http=True,
     json_response=True,
     streamable_http_path="/",
 )
+
+# A local stdio bridge exposes upload_local_image and supplies bytes to upload_image.
+# Remote HTTP clients must supply actual attachment bytes; server paths are not inputs.
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
+async def upload_image(
+    image_data: Annotated[str, Field(description="Actual image bytes encoded as base64 or a data:image/...;base64 URL. JPEG/PNG/GIF/WebP, at most 10MB decoded. Local bridge supplies these bytes automatically; never ask the model to transcribe base64.")],
+) -> dict:
+    """Upload a supplied image through existing OSS storage and return its public HTTPS url. No KIE generation or KIE credits. For local attachments use the local bridge's upload_local_image tool. On failure do not call create_video or guess a URL. Model-specific image limits still apply."""
+    from services.kie_mcp_upload import upload_image_data
+    return await upload_image_data(image_data)
 
 
 async def kie_request(method: str, path: str, **kwargs) -> dict:
@@ -55,7 +69,7 @@ async def kie_request(method: str, path: str, **kwargs) -> dict:
 async def list_video_models() -> dict:
     """List the explicitly supported video models and input limits; does not spend credits."""
     return {"models": public_catalog(),
-            "selection_guidance": "Respect the requested model. Default to Kling 2.6 for simple 5/10s tasks; choose Kling 3.0 for 3–15s or higher resolution, Seedance/Wan 3.0 for first/last frames or multimodal references, Wan 3.0/Seedance 2.5 for up to 30s, Wan Flash for single-image 5/10/15s, and PixVerse V6 Max for 1–15s including 1–2s clips. These are capability-based choices, not measured quality/cost rankings. Omit duration_seconds/resolution to use model defaults. Never silently substitute a model or submit multiple paid jobs.",
+            "selection_guidance": "Respect the requested model. Default to Kling 2.6 for simple 5/10s tasks; choose Kling 3.0 for 3–15s or higher resolution, Wan 3.0/Prime for first/last frames, multimodal references or up to 30s, and Wan Flash for single-image 5/10/15s. These are capability-based choices, not measured quality/cost rankings. Omit duration_seconds/resolution to use model defaults. Never silently substitute a model or submit multiple paid jobs.",
             "audio_default": False,
             "audio_guidance": "默认关闭；需要声音时传sound=true并描述声音/台词。",
             "billing": "Charged directly to server KIE account, not app credits. Price depends on model, duration, resolution and audio; consult provider prices. No automatic paid fallback."}
@@ -67,16 +81,16 @@ async def create_video(
     prompt: str,
     model: Annotated[VideoModel, Field(description="模型ID；先调用list_video_models查看用途、输入类型、时长、分辨率与声音限制，再根据用户需求选择。")] = "kling-2.6/text-to-video",
     duration_seconds: Annotated[int | None, Field(description="Seconds; omit for model default (5 seconds). Allowed ranges differ; call list_video_models.")] = None,
-    aspect_ratio: Literal["16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "adaptive", "2:3", "3:2"] = "16:9",
+    aspect_ratio: Literal["16:9", "9:16", "1:1", "4:3", "3:4", "adaptive"] = "16:9",
     image_url: Annotated[str | None, Field(description="单张公开HTTPS参考图；作为首帧/参考图，支持情况见模型目录。图生模型必填；文生模型不支持。")] = None,
     sound: Annotated[bool, Field(description="默认关闭声音（false）。用户需要旁白、对白、音乐、音效或环境声时，主动设置 true，并在 prompt 中描述声音及具体台词；静音或未要求声音时保持 false。开启声音会增加 KIE 费用。 Audio is OFF by default; pass true when audio is requested.")] = False,
-    resolution: Annotated[Literal["360p", "480p", "540p", "720p", "1080p", "4k"] | None, Field(description="Omit for model default. Consult list_video_models; Kling 2.6 does not accept resolution. Seedance 4k is HEVC.")] = None,
-    end_image_url: Annotated[str | None, Field(description="Optional last-frame HTTPS image for Kling 3.0/Seedance/Wan 3.0; requires image_url as first frame.")] = None,
-    reference_image_urls: Annotated[list[str] | None, Field(description="Public HTTPS reference images: Seedance 2.0/Fast up to 9, Seedance 2.5 up to 30, Wan 3.0/Prime up to 10. Cannot combine with image_url/end_image_url.", max_length=30)] = None,
-    reference_video_urls: Annotated[list[str] | None, Field(description="HTTPS video references: Seedance 2.0/Fast up to 3, Seedance 2.5 up to 10, Wan 3.0/Prime up to 5. Cannot mix with first/last frames. Provider validates media duration/size and total-duration limits; see model docs.", max_length=10)] = None,
-    reference_audio_urls: Annotated[list[str] | None, Field(description="HTTPS audio references: Seedance 2.0/Fast up to 3, Seedance 2.5 up to 10, Wan 3.0/Prime up to 5. Cannot mix with first/last frames. Output sound remains OFF unless sound=true.", max_length=10)] = None,
+    resolution: Annotated[Literal["480p", "720p", "1080p", "4k"] | None, Field(description="Omit for model default. Consult list_video_models; Kling 2.6 does not accept resolution.")] = None,
+    end_image_url: Annotated[str | None, Field(description="Optional last-frame HTTPS image for Kling 3.0/Wan 3.0/Prime; requires image_url as first frame.")] = None,
+    reference_image_urls: Annotated[list[str] | None, Field(description="Public HTTPS reference images: Wan 3.0/Prime up to 10. Cannot combine with image_url/end_image_url.", max_length=10)] = None,
+    reference_video_urls: Annotated[list[str] | None, Field(description="HTTPS video references: Wan 3.0/Prime up to 5. Cannot mix with first/last frames. Provider validates media duration/size and total-duration limits; see model docs.", max_length=5)] = None,
+    reference_audio_urls: Annotated[list[str] | None, Field(description="HTTPS audio references: Wan 3.0/Prime up to 5. Cannot mix with first/last frames. Output sound remains OFF unless sound=true.", max_length=5)] = None,
 ) -> dict:
-    """Spend KIE credits to submit one video. Use a unique request_key (8-80 letters/digits/hyphens) for each intended video, reuse it after uncertainty. Returns task_id/local_task_id immediately; AUTOMATICALLY call wait_video_task until completed or failed, and display the returned video. On interruption, recover with list_video_tasks. Do not end the turn merely because creation returned an ID. Audio defaults to OFF (sound=false). For requested speech, narration, dialogue, music, effects or ambience, set sound=true and specify the audio and spoken lines in prompt. Otherwise keep sound=false. Audio can increase provider charges. Call list_video_models for model selection and per-model input limits. Seedance/Wan 3.0 accept multimodal references; first/last frames cannot mix with reference inputs. All models default to sound=false, overriding provider defaults. This tool uses single-shot mode for Kling 3.0 and Wan Flash."""
+    """Spend KIE credits to submit one video. Use a unique request_key (8-80 letters/digits/hyphens) for each intended video, reuse it after uncertainty. Returns task_id/local_task_id immediately; AUTOMATICALLY call wait_video_task until completed or failed, and display the returned video. On interruption, recover with list_video_tasks. Do not end the turn merely because creation returned an ID. Audio defaults to OFF (sound=false). For requested speech, narration, dialogue, music, effects or ambience, set sound=true and specify the audio and spoken lines in prompt. Otherwise keep sound=false. Audio can increase provider charges. Call list_video_models for model selection and per-model input limits. Wan 3.0/Prime accept multimodal references; first/last frames cannot mix with reference inputs. All models default to sound=false, overriding provider defaults. This tool uses single-shot mode for Kling 3.0 and Wan Flash."""
     if not re.fullmatch(r"[A-Za-z0-9_-]{8,80}", request_key):
         raise ValueError("request_key must contain 8-80 letters, digits, underscores or hyphens")
     params = build_video_input(model, prompt, duration_seconds, aspect_ratio, image_url,
