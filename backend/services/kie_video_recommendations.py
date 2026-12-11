@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 from services.kie_video_models import CATALOG, validate_video_capabilities, validate_url
+from services.kie_video_output_spec import output_expectation
 from services.kie_video_pricing import estimate_dimensions, estimate_request, validate_video_durations
 from services.kie_video_requests import VideoRequest, input_contract
 
@@ -102,6 +103,9 @@ def recommend(task, operation=None, sources=None, duration_seconds=None, aspect_
     total_input = sum((s.duration_seconds for s in video_sources), Decimal(0)) if all_durations else None
     declared = any(s.duration_source == 'user_declared' for s in video_sources)
     fractional = any(s.duration_seconds is not None and s.duration_seconds != s.duration_seconds.to_integral_value() for s in video_sources)
+    first_source = next((s for s in sources if s.type == 'image' and (s.role == 'first_frame' or
+                         (s.role == 'input' and operation == 'image-to-video'))), None)
+    source_dimensions = [first_source.width, first_source.height] if first_source and first_source.width and first_source.height else None
     ready_arguments = {}
     for model in ([requested_model] if requested_model else CATALOG):
         c = CATALOG[model]
@@ -134,7 +138,10 @@ def recommend(task, operation=None, sources=None, duration_seconds=None, aspect_
             if max_estimated_credits is not None and (quote['status'] != 'complete' or declared or Decimal(quote['estimated_credits']) > Decimal(str(max_estimated_credits))):
                 raise ValueError('估算不完整、素材时长未核验或超过估算预算，无法确定在预算内')
             ready_arguments[model] = args if all_ready else None
-            result['candidates'].append({'model': model, 'reason': c['use_for'], 'estimate': quote})
+            geometry = output_expectation(model, resolution=resolution, aspect_ratio=aspect_ratio,
+                has_first_frame=bool(counts['image_url']), has_last_frame=bool(counts['end_image_url']),
+                keyframe_count=counts['keyframe_urls'], reference_task_type=mode, source_dimensions=source_dimensions)
+            result['candidates'].append({'model': model, 'reason': c['use_for'], 'estimate': quote, 'output_expectation': geometry})
         except ValueError as error:
             result['excluded'].append({'model': model, 'reason': str(error)})
     if not result['candidates']:
@@ -142,6 +149,9 @@ def recommend(task, operation=None, sources=None, duration_seconds=None, aspect_
         return result
     candidates = result['candidates']
     if priority == 'cost':
+        result['cost_comparison_scope'] = {'basis': 'requested_model_tier', 'equal_pixel_dimensions_verified': False,
+            'guidance': '同名分辨率档位的费用比较，不代表像素尺寸、总像素量或画质相同；逐个查看候选output_expectation。'}
+        result['warnings'].append(result['cost_comparison_scope']['guidance'])
         if any(c['estimate']['status'] != 'complete' for c in candidates):
             result.update(decision_status='needs_info', missing_inputs=['候选价格信息不完整，无法确定最低价；可明确模型或补齐价格/素材时长'])
             return result
@@ -159,11 +169,16 @@ def recommend(task, operation=None, sources=None, duration_seconds=None, aspect_
     selected = candidates[0]
     model = selected['model']
     result.update(decision_status='selected', model=model, reason=selected['reason'], input_contract=input_contract(model),
-                  estimate=selected['estimate'], guide_tool={'name': 'get_video_model_guide', 'arguments': {'model': model, 'include_examples': False}})
+                  estimate=selected['estimate'], output_expectation=selected['output_expectation'], guide_tool={'name': 'get_video_model_guide', 'arguments': {'model': model, 'include_examples': False}})
     if selected['estimate']['status'] != 'complete':
         result['warnings'].append('价格尚不确定：请阅读estimate的status、reason、missing_inputs和warnings，未知总价不是零费用。')
+    geometry = selected['output_expectation']
+    if geometry['ratio_conflict']:
+        result['warnings'].append('首帧比例与所填aspect_ratio不一致，当前模式不会强制改比例；请核对output_expectation，不能声称满足所填固定比例。')
+    if geometry['dimension_status'] != 'documented_example':
+        result['unverified_requirements'].append('实际输出宽高未确认：查看output_expectation的unknown/conflict规则，不能按分辨率档位猜像素。')
     if counts['image_url'] or counts['end_image_url']:
-        result['unverified_requirements'].append('首尾帧模式可能跟随素材比例；未解码素材，提交的aspect_ratio不保证改变图片比例。')
+        result['unverified_requirements'].append('客户端素材尺寸尚未由服务端解码核验；实际比例控制方式见该模型output_expectation。')
     from services.kie_video_model_guides import model_guide
     guide = model_guide(model)
     case = mode or ('middle-frames-hdr' if counts['keyframe_urls'] else 'first-last' if counts['image_url'] and counts['end_image_url'] else

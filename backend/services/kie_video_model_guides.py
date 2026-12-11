@@ -173,7 +173,8 @@ def model_guide(model):
         prompt_guidance += ['多参考案例按各类数组顺序描述Image1、Video1、Audio1；不要颠倒素材对应关系。']
     examples = [detailed_example(e, capabilities) for e in examples]
     guide = deepcopy({
-        'model': model, 'guide_version': 3, 'capabilities': capabilities,
+        'model': model, 'guide_version': 4, 'capabilities': capabilities,
+        'output_spec': capabilities['output_spec'],
         'characteristics': c['use_for'], 'suitable_scenarios': scenes, 'differences': differences,
         'prompt_guidance': prompt_guidance,
         'limitations': [capabilities['reference_guidance'], capabilities['audio_guidance'],
@@ -181,6 +182,7 @@ def model_guide(model):
                         '素材可访问性、尺寸、格式和总时长由实际素材及供应商校验决定；不承诺成片质量或速度。'],
         'parameter_usage': {'supported': supported, 'unsupported': unsupported,
                             'media_and_modes': capabilities['reference_guidance'],
+                            'output_geometry': capabilities['output_spec']['ratio_guidance'],
                             'audio': capabilities['audio_guidance'],
                             'estimate': '先用estimate_video_cost(input=最终创作参数)查询；metadata每项绑定reference_video_urls的index/url及duration_seconds/source，不伪造时长。',
                             'max_estimated_credits': '可选本地估算预算；不完整/过期/冲突报价或用户声明时长无法通过。不是KIE最终扣费锁价；同键原任务仍可恢复。',
@@ -211,7 +213,7 @@ def model_example(model, example_id):
     for example in guide['examples']:
         if example['id'] == example_id:
             return {'model': model, 'guide_version': guide['guide_version'],
-                    'capabilities': guide['capabilities'], 'parameter_usage': guide['parameter_usage'],
+                    'capabilities': guide['capabilities'], 'output_spec': guide['output_spec'], 'parameter_usage': guide['parameter_usage'],
                     'examples_are_templates': True, 'example_replacement_rules': guide['example_replacement_rules'],
                     'validation_scope': guide['validation_scope'], 'example': example}
     raise ValueError('Unknown example_id for this model; call get_video_model_guide for example_index')

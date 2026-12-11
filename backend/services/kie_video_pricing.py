@@ -161,6 +161,10 @@ def estimate_request(request, metadata=None, *, now=None):
                                  request.resolution, request.sound, video_count=len(request.reference_video_urls or []),
                                  input_seconds=total, declared=declared, fractional=fractional,
                                  dynamic_range=request.dynamic_range, now=now)
+    from services.kie_video_output_spec import output_expectation
+    result['output_expectation'] = output_expectation(request.model, resolution=request.resolution, aspect_ratio=request.aspect_ratio,
+        has_first_frame=bool(request.image_url), has_last_frame=bool(request.end_image_url),
+        keyframe_count=len(request.keyframe_urls or []), reference_task_type=request.reference_task_type)
     result.update(model=request.model, normalized_input=upstream,
                   request_fingerprint=request_fingerprint(request.model, upstream),
                   reference_video_metadata=[r.model_dump(mode='json') for r in rows])

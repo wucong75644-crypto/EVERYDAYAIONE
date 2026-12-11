@@ -1,6 +1,8 @@
 """Human instructions and explicit data bindings for existing, validated MCP recipes."""
 from copy import deepcopy
 
+from services.kie_video_output_spec import output_expectation
+
 
 def recovery_cases():
     return [
@@ -58,14 +60,11 @@ def detailed_example(example, capabilities):
         'request_key': '本次新创作使用新的8–80位字母、数字、下划线或连字符键；提交结果不确定时保留原键和参数。',
         'prompt': '说明主体、动作、镜头及保留细节；素材编号只能引用实际传入的素材。',
         'duration_seconds': '编辑模式用-1按实际输出时长计费，不能据此猜测固定长度或完整价格。' if args['duration_seconds'] == -1 else '本例使用明确的生成时长；调整时必须在该模型允许范围内。',
-        'aspect_ratio': '编辑/续写跟随源视频，使用adaptive。' if args['aspect_ratio'] == 'adaptive' else '本例选择横屏；按目标平台及模型支持范围调整，Flash首帧模式以图片比例为准。',
         'sound': capabilities['audio_guidance'],
     }
     for field in args:
         if field in roles:
             reasons[field] = roles[field] + '；不得与该模型禁止混用的其他素材模式同时传入。'
-    if 'resolution' in args:
-        reasons['resolution'] = '本例显式选定分辨率；仅使用模型目录允许的值，分辨率可能影响费用。'
     if 'dynamic_range' in args:
         reasons['dynamic_range'] = 'HDR只用于标准版Kling 4.0的1080p/4K；额外费用及HEVC/HLG播放兼容性需确认。'
     if 'reference_task_type' in args:
@@ -73,6 +72,15 @@ def detailed_example(example, capabilities):
     for field in ('reference_video_urls', 'reference_audio_urls'):
         if field in args:
             reasons[field] = '使用真实公网HTTPS素材并保持数组编号；视频输入时长也计费，音频参考不等于自动开启输出声音。'
+    geometry = output_expectation(args['model'], resolution=args.get('resolution'), aspect_ratio=args['aspect_ratio'],
+        has_first_frame=bool(args.get('image_url')), has_last_frame=bool(args.get('end_image_url')),
+        keyframe_count=len(args.get('keyframe_urls') or []), reference_task_type=args.get('reference_task_type'))
+    reasons['aspect_ratio'] = '本例所填值：' + args['aspect_ratio'] + '。' + capabilities['output_spec']['ratio_guidance']
+    if 'resolution' in args:
+        reasons['resolution'] = '本例选择' + args['resolution'] + '档位；' + capabilities['output_spec']['explanation']
+    e['output_expectation'] = geometry
+    e['documented_dimension_examples'] = capabilities['output_spec']['dimension_examples']
+    e['dimension_example_notice'] = '尺寸表仅适用于当前模型和所标比例；示例图片未解码，不假定它为16:9或方形。明确档位、实际比例、文档预测及成片实测的区别。'
     e['parameter_reasons'] = reasons
     bindings = []
     steps = []
@@ -134,7 +142,7 @@ def detailed_example(example, capabilities):
         'response_example_notice': '仅演示返回结构，非真实上传/生成结果；实际可能包含更多字段。所有$EXAMPLE_*、$CREATE_*和占位URL必须用真实返回值替换。',
         'recovery': recovery_cases(),
         'result_checklist': ['核对商品轮廓、颜色、数量及原有文字。', '核对镜头运动、动作连续性、首尾帧与参考素材对应关系。',
-                             '核对实际时长、分辨率、画面比例和声音；不能仅凭提交成功判定成片合格。',
+                             '读取成片width/height、duration、音轨，与output_expectation核对；档位不是固定像素，文档预测不是成片实测。比例由素材控制时不要声称aspect_ratio强制生效。',
                              '需要修改成片时先说明问题；新的付费创作应对应用户的新需求，不自动重做。'],
     })
     return e
@@ -148,7 +156,8 @@ def tutorial(guide):
                         '按案例准备素材，替换全部占位参数，确认每张图的作用及声音要求。',
                         '未指定模型可调用recommend_video_model；上传后以最终参数调用estimate_video_cost。未知价格明确说明，不能猜。',
                         '确认实际素材、声音、估算及已有授权后只创建一次，保存返回的任务ID。',
-                        '等待同一个任务至成功或失败，成功后展示并检查成片。'],
+                        '等待同一个任务至成功或失败，成功后展示并读取实际宽高；明确报告请求档位与实测像素，不能将720p直接写为720×720。'],
+        'output_geometry': guide['output_spec'],
         'how_to_ask': [e['user_request_example'] for e in guide['examples'][:2]],
         'reading_paths': {'beginner': '先看quick_start，再选example_index中的案例，阅读input_checklist和steps。',
                           'developer': '查看parameter_usage、parameter_reasons及response_bindings；步骤中的call使用实际MCP工具参数。'},

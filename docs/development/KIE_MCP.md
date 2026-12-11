@@ -215,6 +215,78 @@ stdio → authenticated HTTP without uploads, reservations or paid provider call
 External KIE/OSS and DB/cache are substituted; actual provider billing and media
 quality have not been established by these tests.
 
+## Resolution tiers, ratio control and actual pixel dimensions
+
+Checked against all twelve endpoint schemas on 2026-12-11. `resolution` is a
+model-specific output tier/mode, not a universal fixed height or cross-model pixel
+size. MCP now returns a shared `output_spec` in catalog entries, model guides,
+per-case guide responses and recommendation input contracts. Guide version is 4.
+Every detailed case and recommendation candidate has an `output_expectation`;
+estimates and new creation receipts also carry it. The actual generation payload,
+pricing arithmetic and request fingerprints remain unchanged.
+
+`output_spec` includes supported/default tiers, upstream versus MCP ratio defaults,
+ratio-control instructions, evidence links/date, documented size examples,
+conflicting claims and explicitly unknown mappings. `output_expectation` separates:
+
+- `resolution_tier`: requested/effective model tier (null for provider-default
+  Kling 2.6, where MCP does not expose resolution).
+- `aspect_ratio_sent_upstream`: whether this MCP mapping sends the field; sending
+  does not prove it applies in that mode.
+- `ratio_control`: requested ratio, source frame, adaptive media/intent, or provider
+  image behavior that has not been established by the KIE schema.
+- `expected_aspect_ratio`, `expected_dimensions`, `dimension_status`: a scoped
+  documented example when there is evidence, otherwise null/unknown or conflict.
+- `actual_dimensions`: always null in a pre-generation expectation. It is never
+  populated from a tier name, invented sample image dimensions or a player size.
+- `source_dimensions_reported` and `source_dimensions_verified_by_server`: source
+  dimensions supplied by a client are not independent server decoding evidence.
+- `ratio_conflict`: a known first-frame ratio differs from the requested fixed
+  ratio in a source-controlled mode. The recommendation explains this explicitly;
+  it does not silently crop, resize or claim the fixed ratio was satisfied.
+
+| Model interfaces | Resolution / pixel evidence | Ratio behavior in this MCP |
+| --- | --- | --- |
+| Kling 2.6 text | No resolution parameter; exact output dimensions unspecified | Sends the requested ratio; no other Kling model's size table is assumed |
+| Kling 2.6 image | No resolution parameter; exact output size and inheritance details not established by the public KIE input schema | Does not send aspect_ratio; cannot promise that its top-level value forces the image into that ratio |
+| Kling 3.0 | 720p→std, 1080p→pro, 4k→4K. std: 1280×720/720×1280/720×720 for 16:9/9:16/1:1; 4K: 3840×2160/2160×3840/2160×2160. Pro square is conflicting, not guessed | Text uses requested ratio; supplied frames auto-adapt; MCP omits aspect_ratio in first-frame mode |
+| Wan 2.6 Flash image | Pixel-budget tier. Common 720p examples: 16:9=1280×720, 9:16=720×1280, 1:1=960×960, 4:3=1088×832, 3:4=832×1088. 1080p square example=1440×1440 | Follows the image approximately, with encoder alignment adjustments; MCP does not send aspect_ratio |
+| Wan 3.0 / Prime | 480p/720p/1080p tiers; a complete exact pixel matrix is not published in the checked KIE schema | MCP sends fixed/default16:9 or explicit adaptive. Adaptive chooses from media and intent; uploading a frame does not by itself mean our default request is adaptive |
+| Kling 4.0 reference | Documented 16:9: 720p=1280×720, 1080p=1920×1080, 4k=3840×2160. Other exact sizes unconfirmed | Sends requested/default16:9; reference images are not first frames. Upstream omission would auto-adapt with references, but MCP sends a value |
+| Kling 4.0 keyframe | Same documented 16:9 examples, without extrapolating all other ratios | Text uses requested ratio; frames follow frame geometry. Standard mapping still sends aspect_ratio with frames, but the documented provider behavior only uses it for text-only |
+| Kling 4.0 Flash reference | Fixed720p tier; exact width/height matrix not explicitly established by checked endpoint docs | Explicit requested/default16:9; auto is available for references. Do not assume it copies the first reference image |
+| Kling 4.0 Flash keyframe | Fixed720p tier; exact dimensions not borrowed from another model | Text uses requested ratio; first-frame mode follows source and MCP omits aspect_ratio |
+| HappyWan / Prime | 480p/720p/1080p tiers, exact pixel combinations unconfirmed | MCP sends fixed/default16:9 unless adaptive is explicit; adaptive recommended with frames, required for edit/extend; editing preserves source ratio approximately |
+
+Important evidence boundaries:
+
+- Wan Flash's rule is supported by [Alibaba's image-to-video guide](https://help.aliyun.com/zh/model-studio/image-to-video-guide)
+  and the [Wan2.6 Flash common-size table](https://runware.ai/docs/models/alibaba-wan2-6-flash).
+  The guide explains approximate total pixel targets and multiples-of-16 alignment;
+  this is not imposed on other models. This account's actual 800×800 source →
+  720p-tier → 960×960 result corroborates one square case, not every generation.
+- [Kling3's official document](https://docs.kie.ai/market/kling/kling-3-0)
+  has a real pro-square conflict: its main Pro table says1440×1440, while its
+  `mode` schema description says1080×1080. `dimension_status` is
+  `conflicting_documentation` and expected size remains null for that combination.
+  Do not silently choose one or apply Wan's square mapping.
+- [Kling4 keyframe](https://docs.kie.ai/market/kling/v4-keyframe-to-video) and
+  [Flash keyframe](https://docs.kie.ai/market/kling/v4-flash-keyframe-to-video)
+  make ratio control conditional on the presence of frames. The KIE schema's
+  missing/default behavior must not be confused with our explicitly sent defaults.
+- [HappyWan](https://docs.kie.ai/market/happywan/video) and
+  [Wan3](https://docs.kie.ai/market/wan/3-0-video) document adaptive choices;
+  neither gives sufficient evidence for us to copy Wan Flash's exact size matrix.
+
+All52 examples now explain the current model's ratio rule in parameter reasons,
+provide its scoped dimension table, and require a post-generation check of actual
+width/height, duration and audio. Sample URLs do not establish the samples' shape.
+For recommendations, optional existing source width/height metadata can identify a
+known standard first-frame ratio; arbitrary ratios or missing dimensions remain
+unknown. The recommender does not download/decode media. Cost-priority recommendations explicitly compare named tiers, not equal decoded
+pixel dimensions or image quality. No exact-size request, automatic scaling/cropping, new dependency or database migration is introduced.
+No new paid generation was needed to verify these metadata/documentation changes.
+
 ## Model selection and input mapping
 
 Existing contracts checked 2026-11-20; six new Kling 4.0/HappyWan request schemas checked 2026-12-11. Twelve model IDs:

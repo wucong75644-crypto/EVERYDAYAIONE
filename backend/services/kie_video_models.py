@@ -104,13 +104,15 @@ MODELS = tuple(CATALOG)
 
 
 def public_catalog() -> list[dict]:
+    from services.kie_video_output_spec import output_spec
     return [{"model": model, **{k: v for k, v in config.items() if k != "family"},
              "guide_tool": {"name": "get_video_model_guide", "arguments": {"model": model}},
              "audio_default": None if config['audio'] == 'native_requires_opt_in' else False,
              "audio_guidance": ("上游原生音频不可关闭；必须显式sound=true接受有声输出，sound=false会在付费前拒绝；不要为静音请求自动启用声音。"
                                 if config['audio'] == 'native_requires_opt_in' else
                                 "默认sound=false；需要旁白/对白/音乐/音效时传sound=true并在prompt写明"),
-             "image_ratio": "首帧模式比例以模型文档为准；参考模式支持比例见aspect_ratios。",
+             "image_ratio": output_spec(model)["ratio_guidance"],
+             "output_spec": output_spec(model),
              "reference_guidance": config.get('reference_guidance', "首尾帧与reference_*互斥；素材尺寸、格式、时长与总时长约束见docs，由供应商校验。自动时长(-1)未开放。"),
              } for model, config in CATALOG.items()]
 
