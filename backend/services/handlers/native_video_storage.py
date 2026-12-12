@@ -3,6 +3,7 @@ import hashlib
 from uuid import UUID
 
 from services.workspace_coordination import finish_file_io
+from services.oss_service import _build_upload_headers
 
 
 def object_key(task):
@@ -36,7 +37,7 @@ async def persist(oss,task,url,*,stage_hook=None):
     if len(content)<12 or content[4:8]!=b'ftyp':raise ValueError('VIDEO_MP4_BYTES_INVALID')
     checksum=hashlib.sha256(content).hexdigest()
     stage_hook('upload')
-    await finish_file_io(oss.bucket.put_object,key,content,headers={'Content-Type':'video/mp4',
+    await finish_file_io(oss.bucket.put_object,key,content,headers={**_build_upload_headers('video/mp4',str(task['id'])+'.mp4'),
         'x-oss-forbid-overwrite':'true','x-oss-meta-source-task':str(task['id']),'x-oss-meta-content-sha256':checksum})
     stage_hook('validation')
     result=receipt(oss,task,key,await finish_file_io(oss.bucket.head_object,key))

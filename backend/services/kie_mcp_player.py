@@ -5,7 +5,8 @@ from urllib.parse import urlsplit
 from mcp.server.fastmcp import FastMCP
 from mcp import types
 
-PLAYER_URI = 'ui://kie-video/player-v2.html'
+PLAYER_URI = 'ui://kie-video/player-v3.html'
+PREVIOUS_PLAYER_URI = 'ui://kie-video/player-v2.html'
 LEGACY_PLAYER_URI = 'ui://kie-video/player-v1.html'
 MEDIA_ORIGIN = 'https://cdn.everydayai.com.cn'
 # Only known KIE result hosts, never arbitrary model-supplied origins or wildcard CSP.
@@ -44,7 +45,7 @@ class PlayerMCP(FastMCP):
     async def list_tools(self):
         tools = await super().list_tools()
         for tool in tools:
-            if tool.name == 'report_video_playback':
+            if tool.name in ('report_video_playback','prepare_video_download'):
                 tool.meta = {'ui': {'visibility': ['app']}}
             if tool.name == 'get_video_task':
                 tool.meta = {'ui': {'visibility': ['model', 'app']}}
@@ -99,7 +100,7 @@ class PlayerMCP(FastMCP):
         original = self._mcp_server.request_handlers[types.ReadResourceRequest]
 
         async def read(request):
-            if str(request.params.uri) not in (PLAYER_URI, LEGACY_PLAYER_URI):
+            if str(request.params.uri) not in (PLAYER_URI, PREVIOUS_PLAYER_URI, LEGACY_PLAYER_URI):
                 return await original(request)
             from services.kie_mcp_events import watch_origin
             origin = watch_origin()

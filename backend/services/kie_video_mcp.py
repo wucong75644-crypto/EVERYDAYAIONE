@@ -250,6 +250,18 @@ async def get_video_task(task_id: str) -> dict:
             "recovery": {"status": "legacy_untracked", "automatic_model_switch": False, "stop_reason": "legacy_task_not_retryable"}}
 
 
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True))
+async def prepare_video_download(task_id: str, video_index: Annotated[int, Field(ge=0)] = 0) -> dict:
+    """App-only, user-click preparation of an existing permanent archive for download. Repairs owned OSS attachment headers while preserving byte ownership/checksums. Never generates or charges KIE. Browser downloads must use the host download capability or local bridge, not a playback-page redirect."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,200}",task_id):
+        raise ValueError("Invalid task_id")
+    row=await store.get(task_id)
+    if not row:
+        raise ValueError("Tracked task unavailable")
+    from services.kie_mcp_download import prepare
+    return await prepare(row,video_index)
+
+
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
 async def report_video_playback(task_id: str, capability: str, report: PlaybackObservation) -> dict:
     """App-only client observation. Never changes generation, storage, retries or billing. Capability is issued only in player metadata. Report real HTMLMediaElement state; do not infer loaded state from a server URL."""

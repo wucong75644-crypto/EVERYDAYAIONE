@@ -61,3 +61,15 @@ def test_player_push_query_fallback_and_same_url_media_recovery(tmp_path):
     assert result.returncode==0,result.stderr+'\n'+result.stdout
     proof=json.loads((output/'result.json').read_text())
     assert proof['status']=='passed' and proof['paid_calls']==0
+
+
+@pytest.mark.skipif(not os.environ.get('KIE_PLAYER_NODE_MODULES'),reason='Requires isolated Node browser dependencies and Chrome')
+def test_player_download_and_file_copy_protocol_without_opening_pages(tmp_path):
+    repo=Path(__file__).parents[2]
+    output=tmp_path/'file-action-proof'
+    result=subprocess.run(['node',str(repo/'scripts/tests/kie-player-files.mjs'),str(output)],capture_output=True,text=True,timeout=90)
+    assert result.returncode==0,result.stderr+'\n'+result.stdout
+    proof=json.loads((output/'result.json').read_text())
+    assert proof['status']=='passed' and proof['actual_generation_calls']==0
+    assert {p['mode'] for p in proof['proofs']}=={'local','host','unsupported','error'}
+    assert all(p['opened']==0 and not p['errors'] for p in proof['proofs'])

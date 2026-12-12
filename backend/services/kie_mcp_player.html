@@ -2,7 +2,8 @@
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>KIE 视频播放器</title><style>
 :root{color-scheme:light dark;font:14px system-ui;width:240px;max-width:100%;background:transparent}body{margin:0;padding:0;width:240px;max-width:100%}#stage{position:relative;width:240px;max-width:100%;aspect-ratio:1;background:light-dark(#f4f5f7,#242629);border-radius:12px;overflow:hidden}video{position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:contain;background:#111}[hidden]{display:none!important}video[hidden]{display:block!important;opacity:0;pointer-events:none}#placeholder{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;color:light-dark(#68717d,#b2bac4)}#placeholder svg{width:36px;height:36px;opacity:.65}.spinner{width:18px;height:18px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin 1s linear infinite}#failure-icon{display:none}#stage[data-state="error"] .spinner,#stage[data-state="error"] .loading-icon,#stage[data-state="error"] #placeholder-label{display:none}#stage[data-state="error"] #failure-icon{display:block}#status,#detail,#links,#refresh,.loading-icon,#placeholder-label{display:none}@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.spinner{animation:none}}p{line-height:1.6}a{color:inherit}#links a{display:inline-block;margin:8px 16px 0 0}#detail{font-size:12px;opacity:.8}#detail:empty{display:none}button{margin-top:8px;padding:6px 12px}
-</style></head><body><p id="status" role="status">正在连接播放器…</p><section id="stage" data-state="loading" aria-busy="true" aria-label="视频预览"><div id="placeholder" role="status"><svg class="loading-icon" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="2" y="5" width="28" height="22" rx="5" stroke="currentColor" stroke-width="1.5"/><path d="m13 11 8 5-8 5V11Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg><svg id="failure-icon" viewBox="0 0 32 32" fill="none" aria-hidden="true"><path d="M13 4H6a2 2 0 0 0-2 2v20a2 2 0 0 0 2 2h7m6-24h7a2 2 0 0 1 2 2v20a2 2 0 0 1-2 2h-7M17 3l-4 7 5 5-5 6 4 8M4 23l6-6 4 4m4 1 4-5 6 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="23" cy="10" r="2" fill="currentColor"/></svg><span class="spinner" aria-hidden="true"></span><span id="placeholder-label">正在准备视频…</span></div><video id="video" controls playsinline preload="auto" hidden></video></section><p id="detail"></p><nav id="links"></nav><button id="refresh" type="button" hidden>刷新状态</button>
+#file-actions{position:absolute;top:8px;right:8px;display:flex;gap:6px;opacity:0;transition:opacity .15s;z-index:2}#stage:hover #file-actions,#stage:focus-within #file-actions{opacity:1}#file-actions button{margin:0;padding:7px;display:grid;place-items:center;border:0;border-radius:8px;background:#171717bb;color:white;cursor:pointer}#file-actions button:disabled{opacity:.45;cursor:default}#file-actions svg{width:18px;height:18px}#file-feedback{position:absolute;left:8px;right:8px;top:49px;z-index:3;pointer-events:none;text-align:center;color:white;font-size:12px;text-shadow:0 1px 4px #000}#file-feedback:empty{display:none}@media(hover:none){#file-actions{opacity:1}}
+</style></head><body><p id="status" role="status">正在连接播放器…</p><section id="stage" data-state="loading" aria-busy="true" aria-label="视频预览"><div id="placeholder" role="status"><svg class="loading-icon" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="2" y="5" width="28" height="22" rx="5" stroke="currentColor" stroke-width="1.5"/><path d="m13 11 8 5-8 5V11Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg><svg id="failure-icon" viewBox="0 0 32 32" fill="none" aria-hidden="true"><path d="M13 4H6a2 2 0 0 0-2 2v20a2 2 0 0 0 2 2h7m6-24h7a2 2 0 0 1 2 2v20a2 2 0 0 1-2 2h-7M17 3l-4 7 5 5-5 6 4 8M4 23l6-6 4 4m4 1 4-5 6 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="23" cy="10" r="2" fill="currentColor"/></svg><span class="spinner" aria-hidden="true"></span><span id="placeholder-label">正在准备视频…</span></div><video id="video" controls playsinline preload="auto" hidden></video><div id="file-actions" hidden><button id="copy-video" type="button" title="复制视频文件" aria-label="复制视频文件" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h3"/></svg></button><button id="download-video" type="button" title="下载视频" aria-label="下载视频" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></svg></button></div><div id="file-feedback" role="status" aria-live="polite"></div></section><p id="detail"></p><nav id="links"></nav><button id="refresh" type="button" hidden>刷新状态</button>
 <script>
 'use strict';
 const status=document.getElementById('status'),video=document.getElementById('video'),links=document.getElementById('links'),detail=document.getElementById('detail'),refresh=document.getElementById('refresh');
@@ -47,6 +48,49 @@ function reveal(){
 
 let ready=false,hostOrigin,taskId,timer,pending,currentData,creationKey,serial=1,disposed=false,queryErrors=0;
 let mediaTimer,mediaTimeout,mediaAttempts=0,mediaTarget,watchController,watchTimer,watchInfo,pushConnected=false,lastRevision=0;
+const fileActions=document.getElementById('file-actions'),copyVideo=document.getElementById('copy-video'),downloadVideo=document.getElementById('download-video'),fileFeedback=document.getElementById('file-feedback');
+let hostCapabilities={},localFileTools=new Set(),fileActionPending,fileFeedbackTimer;
+function feedback(text,persistent=false){clearTimeout(fileFeedbackTimer);fileFeedback.textContent=text;if(!persistent)fileFeedbackTimer=setTimeout(()=>fileFeedback.textContent='',4000);}
+function updateFileActions(){
+ const archived=currentData?.state==='success'&&currentData?.storage_state==='stored'&&(currentData.video_urls||[]).some(safe);
+ fileActions.hidden=currentData?.state!=='success'||!taskId;
+ copyVideo.disabled=!archived||!!fileActionPending||!localFileTools.has('copy_video_file');
+ downloadVideo.disabled=!archived||!!fileActionPending||(!localFileTools.has('download_video_file')&&!hostCapabilities.downloadFile);
+ copyVideo.title=!archived?'永久保存完成后可复制':localFileTools.has('copy_video_file')?'复制视频文件':'复制视频文件需要新版 macOS 本地 MCP 桥';
+ downloadVideo.title=!archived?'永久保存完成后可下载':downloadVideo.disabled?'当前客户端未提供文件下载能力':'下载视频';
+}
+function actionRequest(method,params,timeoutMs=180000){
+ return new Promise((resolve,reject)=>{const id=++serial,timeout=setTimeout(()=>{if(fileActionPending?.id===id){fileActionPending=undefined;updateFileActions();reject(Error('操作响应超时，请检查本地文件；不会重新生成'));}},timeoutMs);
+ fileActionPending={id,timeout,resolve,reject};updateFileActions();send({id,method,params});});
+}
+function fileData(result){if(result.isError)throw Error('文件操作未完成，请检查本地桥、归档或系统权限');return unpack(result);}
+async function runFileAction(kind){
+ if(fileActionPending||!taskId||currentData?.storage_state!=='stored')return;
+ const local=taskId;
+ feedback(kind==='copy'?'正在准备视频文件…':'正在下载视频…',true);
+ try{
+  const prepared=fileData(await actionRequest('tools/call',{name:'prepare_video_download',arguments:{task_id:local,video_index:0}},20000));
+  if(taskId!==local)throw Error('播放器任务已改变，请重新操作');
+  if(!safe(prepared.url)||prepared.url!==(currentData.video_urls||[])[0])throw Error('下载地址与永久视频不一致');
+  const tool=kind==='copy'?'copy_video_file':'download_video_file';
+  if(localFileTools.has(tool)){
+   const result=fileData(await actionRequest('tools/call',{name:tool,arguments:{task_id:local,video_index:0}}));
+   if(kind==='copy'&&!result.copied_file)throw Error('未完成视频文件复制');
+   if(kind==='download'&&!result.downloaded)throw Error('未完成视频下载');
+   if(taskId!==local)return;
+   feedback(kind==='copy'?'视频文件已复制，可粘贴到微信／企微':'已保存到下载目录');
+  }else if(kind==='download'&&hostCapabilities.downloadFile){
+   const result=await actionRequest('ui/download-file',{contents:[prepared.resource]});
+   if(result.isError)throw Error('下载已取消或被客户端拒绝');
+   if(taskId!==local)return;
+   feedback('已交给客户端下载');
+  }else throw Error(kind==='copy'?'复制视频文件需要本地 MCP 桥':'当前客户端不支持直接下载');
+ }catch(error){if(taskId===local)feedback(error.message||'文件操作未完成');}
+ finally{updateFileActions();}
+}
+copyVideo.addEventListener('click',event=>{event.stopPropagation();void runFileAction('copy');});
+downloadVideo.addEventListener('click',event=>{event.stopPropagation();void runFileAction('download');});
+
 // Client observations use a task/instance-scoped capability, never an account key.
 const reportDocumentId=typeof crypto.randomUUID==='function'?crypto.randomUUID():'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g,c=>{const n=crypto.getRandomValues(new Uint8Array(1))[0]&15;return(c==='x'?n:(n&3)|8).toString(16);});
 const reportDocumentStarted=Math.floor(performance.timeOrigin);
@@ -98,6 +142,8 @@ function mediaError(){
 }
 function receiveResult(result){
  const data=unpack(result),watch=result._meta&&result._meta['kie/task-watch'];
+ const localFiles=result._meta&&result._meta['kie/local-file-actions'];
+ if(Array.isArray(localFiles?.tools))localFileTools=new Set(localFiles.tools.filter(name=>['copy_video_file','download_video_file'].includes(name)));
  bindReport(result,data.local_task_id);render(data);
  if(watch&&watch.token&&watch.url){
   try{const u=new URL(watch.url);if(u.protocol!=='https:'||!watchOrigins.includes(u.origin)||u.pathname!=='/api/kie-mcp-watch/'+data.local_task_id||u.search||u.hash)return;}catch{return;}
@@ -173,7 +219,7 @@ function render(data){
  else if(data.state==='retry_wait'){loading('正在等待自动恢复…');status.textContent='生成遇到临时故障，后台正在恢复。';const recovery=data.recovery||{};detail.textContent=(data.failure&&data.failure.provider_message||'临时服务故障')+'。当前第 '+(recovery.attempt_number||1)+' 次尝试，共最多 '+(recovery.max_attempts||3)+' 次；不需要重新创建。';}
  else {loading(data.state==='running'?'视频生成中…':'视频排队中…');status.textContent='视频处理中，将自动更新结果。';}
  if(data.storage_state==='stored')queryErrors=0;
- queueReport('task_update');schedule();
+ updateFileActions();queueReport('task_update');schedule();
 }
 window.addEventListener('message',event=>{
  if(disposed||event.source!==window.parent||!event.data||event.data.jsonrpc!=='2.0')return;
@@ -182,9 +228,10 @@ window.addEventListener('message',event=>{
  if(message.id===1&&!ready){
   if(message.error){status.textContent='当前客户端未能初始化内嵌播放器。';return;}
   if(!message.result)return;
-  hostOrigin=event.origin==='null'?undefined:event.origin;ready=true;applyHostContext(message.result.hostContext);send({method:'ui/notifications/initialized'});status.textContent='等待视频结果…';return;
+  hostOrigin=event.origin==='null'?undefined:event.origin;ready=true;hostCapabilities=message.result.hostCapabilities||{};applyHostContext(message.result.hostContext);send({method:'ui/notifications/initialized'});status.textContent='等待视频结果…';return;
  }
  if(!ready)return;
+ if(fileActionPending&&message.id===fileActionPending.id){const action=fileActionPending;clearTimeout(action.timeout);fileActionPending=undefined;if(message.error)action.reject(Error('客户端文件操作不可用'));else action.resolve(message.result);return;}
  if(reportPending&&message.id===reportPending.id){clearTimeout(reportPending.timeout);reportPending=undefined;if(reportQueued)queueReport(reportQueued);return;}
  if(message.method==='ui/notifications/host-context-changed')applyHostContext(message.params);
  if(pending&&message.id===pending.id){
@@ -195,7 +242,7 @@ window.addEventListener('message',event=>{
  if(message.method==='ui/notifications/tool-input'||message.method==='ui/notifications/tool-input-partial'){
   const args=message.params&&message.params.arguments||{};
   if(args.request_key&&args.request_key!==creationKey){
-   creationKey=args.request_key;clearReport();stop();stopWatch();watchInfo=undefined;lastRevision=0;resetMedia();if(pending)clearTimeout(pending.timeout);pending=undefined;
+   creationKey=args.request_key;fileActions.hidden=true;clearTimeout(fileFeedbackTimer);fileFeedback.textContent='';clearReport();stop();stopWatch();watchInfo=undefined;lastRevision=0;resetMedia();if(pending)clearTimeout(pending.timeout);pending=undefined;
    taskId=undefined;currentData=undefined;video.pause();video.removeAttribute('src');loading('正在创建视频…');
   }
   // Inputs can reserve the requested shape, never submit or infer a task ID from request_key.
@@ -212,7 +259,7 @@ window.addEventListener('message',event=>{
  }
  if(message.method==='ui/resource-teardown'){
   if(reportInfo&&!reportPending){reportQueued='teardown';sendReport();}
-  clearReport();disposed=true;stop();stopWatch();resetMedia();if(pending)clearTimeout(pending.timeout);pending=undefined;video.pause();send({id:message.id,result:{}});
+  clearReport();clearTimeout(fileFeedbackTimer);if(fileActionPending){clearTimeout(fileActionPending.timeout);fileActionPending.reject(Error('播放器已关闭'));fileActionPending=undefined;}disposed=true;stop();stopWatch();resetMedia();if(pending)clearTimeout(pending.timeout);pending=undefined;video.pause();send({id:message.id,result:{}});
  }
 });
 refresh.addEventListener('click',query);
@@ -225,6 +272,6 @@ video.addEventListener('canplay',reveal);
 video.addEventListener('loadedmetadata',()=>{fitMedia(video.videoWidth,video.videoHeight);if(Number.isFinite(video.duration))video.setAttribute('aria-label',`视频 ${video.videoWidth}×${video.videoHeight}，${video.duration.toFixed(1)}秒`);});
 function notifySize(){if(ready&&!disposed){const width=parseFloat(stage.style.width)||240;send({method:'ui/notifications/size-changed',params:{height:Math.ceil(stage.getBoundingClientRect().height),width:Math.ceil(width)}});}}
 new ResizeObserver(notifySize).observe(document.body);
-if(window.parent!==window)send({id:1,method:'ui/initialize',params:{protocolVersion:'2026-01-26',appInfo:{name:'KIE Video Player',version:'1.2.0'},appCapabilities:{}}});
+if(window.parent!==window)send({id:1,method:'ui/initialize',params:{protocolVersion:'2026-01-26',appInfo:{name:'KIE Video Player',version:'1.3.0'},appCapabilities:{}}});
 else status.textContent='请通过支持 MCP Apps 的客户端打开 show_video。';
 </script></body></html>
