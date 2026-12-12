@@ -47,13 +47,46 @@ function reveal(){
 
 let ready=false,hostOrigin,taskId,timer,pending,currentData,creationKey,serial=1,disposed=false,queryErrors=0;
 let mediaTimer,mediaTimeout,mediaAttempts=0,mediaTarget,watchController,watchTimer,watchInfo,pushConnected=false,lastRevision=0;
+// Client observations use a task/instance-scoped capability, never an account key.
+const reportDocumentId=typeof crypto.randomUUID==='function'?crypto.randomUUID():'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g,c=>{const n=crypto.getRandomValues(new Uint8Array(1))[0]&15;return(c==='x'?n:(n&3)|8).toString(16);});
+const reportDocumentStarted=Math.floor(performance.timeOrigin);
+let reportInfo,reportSequence=0,reportHeartbeat,reportTimer,reportPending,reportQueued;
+function clearReport(){
+ clearInterval(reportHeartbeat);clearTimeout(reportTimer);if(reportPending)clearTimeout(reportPending.timeout);
+ reportInfo=undefined;reportPending=undefined;reportQueued=undefined;reportSequence=0;
+}
+function bindReport(result,local){
+ const info=result._meta&&result._meta['kie/player-report'];
+ if(!info||info.task_id!==local||typeof info.capability!=='string'||!info.player_id)return;
+ if(reportInfo&&reportInfo.task_id===local)return;
+ clearReport();reportInfo=info;reportHeartbeat=setInterval(()=>queueReport('heartbeat'),30000);queueReport('attached');
+}
+function queueReport(event){
+ if(disposed||!ready||!reportInfo)return;
+ reportQueued=event;
+ if(reportPending||reportTimer)return;
+ reportTimer=setTimeout(()=>{reportTimer=undefined;sendReport();},100);
+}
+function sendReport(){
+ if(disposed||!reportInfo||reportPending||!reportQueued)return;
+ const event=reportQueued;reportQueued=undefined;
+ const finite=value=>Number.isFinite(value)&&value>=0&&value<=86400?value:null;
+ const report={document_id:reportDocumentId,document_started_at_ms:reportDocumentStarted,sequence:++reportSequence,event,current_src:video.currentSrc||'',assigned_src:video.getAttribute('src')||'',
+  ready_state:video.readyState,network_state:video.networkState,media_error_code:video.error?.code||null,
+  video_width:video.videoWidth,video_height:video.videoHeight,current_time:finite(video.currentTime)||0,
+  duration:finite(video.duration),paused:video.paused,stage_state:stage.dataset.state,
+  visibility:document.visibilityState==='hidden'?'hidden':'visible'};
+ const id=++serial,timeout=setTimeout(()=>{if(reportPending?.id===id){reportPending=undefined;if(reportQueued)queueReport(reportQueued);}},5000);
+ reportPending={id,timeout};
+ send({id,method:'tools/call',params:{name:'report_video_playback',arguments:{task_id:reportInfo.task_id,capability:reportInfo.capability,report}}});
+}
 function stopWatch(){clearTimeout(watchTimer);watchController?.abort();watchController=undefined;pushConnected=false;}
 function resetMedia(){clearTimeout(mediaTimer);clearTimeout(mediaTimeout);mediaAttempts=0;mediaTarget=undefined;}
 function loadMedia(url){
  clearTimeout(mediaTimer);clearTimeout(mediaTimeout);mediaTimer=undefined;mediaTarget=url;mediaAttempts++;
  const position=video.currentTime||0,playing=!!video.getAttribute('src')&&!video.paused;
  video.onloadedmetadata=()=>{if(position&&Number.isFinite(video.duration))video.currentTime=Math.min(position,Math.max(0,video.duration-.05));if(playing)video.play().catch(()=>{});};
- loading('正在加载视频…');video.src=url;video.load();
+ loading('正在加载视频…');video.src=url;video.load();queueReport('address_changed');
  mediaTimeout=setTimeout(mediaError,15000);
 }
 function mediaError(){
@@ -65,7 +98,7 @@ function mediaError(){
 }
 function receiveResult(result){
  const data=unpack(result),watch=result._meta&&result._meta['kie/task-watch'];
- render(data);
+ bindReport(result,data.local_task_id);render(data);
  if(watch&&watch.token&&watch.url){
   try{const u=new URL(watch.url);if(u.protocol!=='https:'||!watchOrigins.includes(u.origin)||u.pathname!=='/api/kie-mcp-watch/'+data.local_task_id||u.search||u.hash)return;}catch{return;}
   if(!watchInfo||watchInfo.url!==watch.url){stopWatch();watchInfo=watch;connectWatch();}
@@ -140,7 +173,7 @@ function render(data){
  else if(data.state==='retry_wait'){loading('正在等待自动恢复…');status.textContent='生成遇到临时故障，后台正在恢复。';const recovery=data.recovery||{};detail.textContent=(data.failure&&data.failure.provider_message||'临时服务故障')+'。当前第 '+(recovery.attempt_number||1)+' 次尝试，共最多 '+(recovery.max_attempts||3)+' 次；不需要重新创建。';}
  else {loading(data.state==='running'?'视频生成中…':'视频排队中…');status.textContent='视频处理中，将自动更新结果。';}
  if(data.storage_state==='stored')queryErrors=0;
- schedule();
+ queueReport('task_update');schedule();
 }
 window.addEventListener('message',event=>{
  if(disposed||event.source!==window.parent||!event.data||event.data.jsonrpc!=='2.0')return;
@@ -152,6 +185,7 @@ window.addEventListener('message',event=>{
   hostOrigin=event.origin==='null'?undefined:event.origin;ready=true;applyHostContext(message.result.hostContext);send({method:'ui/notifications/initialized'});status.textContent='等待视频结果…';return;
  }
  if(!ready)return;
+ if(reportPending&&message.id===reportPending.id){clearTimeout(reportPending.timeout);reportPending=undefined;if(reportQueued)queueReport(reportQueued);return;}
  if(message.method==='ui/notifications/host-context-changed')applyHostContext(message.params);
  if(pending&&message.id===pending.id){
   clearTimeout(pending.timeout);pending=undefined;
@@ -161,7 +195,7 @@ window.addEventListener('message',event=>{
  if(message.method==='ui/notifications/tool-input'||message.method==='ui/notifications/tool-input-partial'){
   const args=message.params&&message.params.arguments||{};
   if(args.request_key&&args.request_key!==creationKey){
-   creationKey=args.request_key;stop();stopWatch();watchInfo=undefined;lastRevision=0;resetMedia();if(pending)clearTimeout(pending.timeout);pending=undefined;
+   creationKey=args.request_key;clearReport();stop();stopWatch();watchInfo=undefined;lastRevision=0;resetMedia();if(pending)clearTimeout(pending.timeout);pending=undefined;
    taskId=undefined;currentData=undefined;video.pause();video.removeAttribute('src');loading('正在创建视频…');
   }
   // Inputs can reserve the requested shape, never submit or infer a task ID from request_key.
@@ -177,11 +211,13 @@ window.addEventListener('message',event=>{
   }else try{receiveResult(message.params);}catch{stop();failedPreview('无法读取任务结果');status.textContent='无法读取视频结果，请查询原任务，勿重复创建。';}
  }
  if(message.method==='ui/resource-teardown'){
-  disposed=true;stop();stopWatch();resetMedia();if(pending)clearTimeout(pending.timeout);pending=undefined;video.pause();send({id:message.id,result:{}});
+  if(reportInfo&&!reportPending){reportQueued='teardown';sendReport();}
+  clearReport();disposed=true;stop();stopWatch();resetMedia();if(pending)clearTimeout(pending.timeout);pending=undefined;video.pause();send({id:message.id,result:{}});
  }
 });
 refresh.addEventListener('click',query);
 video.addEventListener('error',mediaError);
+for(const event of ['loadstart','loadedmetadata','loadeddata','canplay','playing','pause','waiting','stalled','error'])video.addEventListener(event,()=>queueReport(event));
 stage.addEventListener('click',()=>{if(currentData?.state==='success'&&stage.dataset.state==='error'&&mediaTarget){mediaAttempts=0;loadMedia(mediaTarget);}});
 window.addEventListener('online',()=>{if(currentData?.state==='success'&&!mediaReady&&mediaTarget){mediaAttempts=0;loadMedia(mediaTarget);}if(!watchController)connectWatch();});
 video.addEventListener('loadeddata',reveal);
@@ -189,6 +225,6 @@ video.addEventListener('canplay',reveal);
 video.addEventListener('loadedmetadata',()=>{fitMedia(video.videoWidth,video.videoHeight);if(Number.isFinite(video.duration))video.setAttribute('aria-label',`视频 ${video.videoWidth}×${video.videoHeight}，${video.duration.toFixed(1)}秒`);});
 function notifySize(){if(ready&&!disposed){const width=parseFloat(stage.style.width)||240;send({method:'ui/notifications/size-changed',params:{height:Math.ceil(stage.getBoundingClientRect().height),width:Math.ceil(width)}});}}
 new ResizeObserver(notifySize).observe(document.body);
-if(window.parent!==window)send({id:1,method:'ui/initialize',params:{protocolVersion:'2026-01-26',appInfo:{name:'KIE Video Player',version:'1.1.0'},appCapabilities:{}}});
+if(window.parent!==window)send({id:1,method:'ui/initialize',params:{protocolVersion:'2026-01-26',appInfo:{name:'KIE Video Player',version:'1.2.0'},appCapabilities:{}}});
 else status.textContent='请通过支持 MCP Apps 的客户端打开 show_video。';
 </script></body></html>

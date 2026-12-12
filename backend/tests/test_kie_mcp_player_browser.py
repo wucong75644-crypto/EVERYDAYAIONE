@@ -10,11 +10,12 @@ import urllib.request
 
 import pytest
 from tests.test_kie_mcp_task_flow import kie_pg_root
+from tests.test_kie_mcp_playback import playback_redis_socket
 
 
 @pytest.mark.skipif(not all(os.environ.get(k) for k in ('KIE_PLAYER_NODE_MODULES','KIE_PLAYER_PREVIEW_URL','KIE_PLAYER_SAVED_URL')),
                     reason='Requires explicit existing media and isolated browser test dependencies; never generates media')
-def test_actual_chrome_mcp_app_preview_alert_and_automatic_saved_address(kie_pg_root,tmp_path):
+def test_actual_chrome_mcp_app_preview_alert_and_automatic_saved_address(kie_pg_root,playback_redis_socket,tmp_path):
     import psycopg
     with psycopg.connect(f'host={kie_pg_root} dbname=postgres user=everydayai') as conn:
         conn.execute('TRUNCATE public.kie_mcp_video_tasks')
@@ -26,7 +27,7 @@ def test_actual_chrome_mcp_app_preview_alert_and_automatic_saved_address(kie_pg_
     with socket.socket() as sock:
         sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
     env={**os.environ,'KIE_FLOW_TEST_PG_ROOT':kie_pg_root,'KIE_PLAYER_FIXTURE_DIR':str(output),
-         'PYTHONPATH':str(repo/'backend')}
+         'PYTHONPATH':str(repo/'backend'),'KIE_PLAYBACK_REDIS_SOCKET':playback_redis_socket}
     with (output/'server.log').open('w') as log:
         process=subprocess.Popen([sys.executable,str(repo/'backend/tests/kie_player_browser_server.py'),str(port)],env=env,stdout=log,stderr=subprocess.STDOUT)
         try:

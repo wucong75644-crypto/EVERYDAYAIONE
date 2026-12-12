@@ -564,26 +564,28 @@ receipt paths (new upload, existing-object recovery, and verification). The orig
 ownership/hash/size checks remain strict. A retry can recover the existing object
 without downloading again, overwriting it, or generating another video.
 
-### MCP Apps video player (client validation pending)
+### MCP Apps video player
 
-`show_video(task_id)` is read-only and never submits a generation. After a successful
-wait, call it to present `ui://kie-video/player-v1.html`. The tool descriptor binds
+`create_video` mounts the player immediately and the same frame follows the task.
+Success means deliver and finish; do not open another player by default.
+`show_video(task_id)` is read-only and is only for explicit redisplay/recovery or
+clients requiring separate display. New resources use `ui://kie-video/player-v2.html`. The tool descriptor binds
 this resource via `_meta.ui.resourceUri`; resources/read returns
-`text/html;profile=mcp-app` with CSP allowing only the existing CDN media origin.
+`text/html;profile=mcp-app` with CSP allowing only configured CDN/preview media origins and the task-watch origin.
 The SDK 1.12 adapter preserves resource metadata without upgrading shared backend
 dependencies. Existing stdio bridge forwards resource requests unchanged.
 
 The player uses native video controls (play, seek, volume and browser fullscreen
-when permitted by the host), no autoplay, no credentials, no external JS, and no
-paid tool calls. Only archived HTTPS `/personal/*.mp4` CDN URLs are embedded.
-Pending archive and playback errors are explicitly shown. Temporary results remain
-available as `fallback_urls` for an ordinary link; never embed an MP4 as a Markdown
+when permitted by the host), no autoplay, no account credentials, no external JS,
+and no paid tool calls. Known provider previews can load before archived HTTPS
+`/personal/*.mp4` CDN addresses replace them in place. Playback errors keep the compact
+placeholder; diagnostics remain in tool metadata/client observations. Temporary results
+are also available as `fallback_urls` for an ordinary link; never embed an MP4 as a Markdown
 image. Save through the opened video's browser controls; cross-origin links do not
 guarantee a forced download.
 
-Client support is independent of server protocol validation. Local Codex CLI
-0.146.0 reports `enable_mcp_apps` under development and disabled. This alone does
-not establish desktop renderer support. Do not claim conversation playback until
+Client support is independent of server protocol validation. Historical CLI feature
+flags alone do not establish desktop renderer support. Do not claim conversation playback until
 the deployed tool is refreshed and the actual client renders the video. Windows
 also needs its own visual acceptance check. No client setting is changed by server
 installation. Deployment status is tracked by the release result; visual acceptance
@@ -894,3 +896,15 @@ iframe CSS can force the parent Codex container width or hide its title.
 - 修复后再次核实供应商状态及扣费；通过原任务租约持久预留下一次尝试后，只提交一次。原请求指纹/本地 ID 不变。上传可重复但生成 POST 不重放；POST 结果不明等待对应回调核实。不承诺供应商绝不误计费；本端未知费用或已计费均不重试，不重复派发同一次尝试。
 
 实测 Wan Flash 对不可访问的私有图片可能只返回 `500 Internal Error`，不能仅按错误文本识别素材问题。临时错误经过零扣费/预算门禁后，重试前可对全部属于本 MCP 自有 OSS 的图片做匿名、禁止跳转、限时的访问诊断；仅明确的 401/403/404/410 才触发一次原图转存。普通 500、重定向、网络超时不作为素材拒绝证据，外部地址不参与诊断。诊断状态和修复动作进入同一任务的尝试记录；费用复核和派发锁保持不变。
+
+### 播放器客户端回报（不参与生成决策）
+
+新增 `get_video_playback(task_id)` 只读工具，供用户明确要求核验播放时使用；普通生成成功仍立即交付，不等待观测查询。回报来源是播放器本身，不是服务端把归档状态伪装成客户端状态。
+
+- 原创建结果通过 `_meta.kie/player-report` 给首个播放器分配任务/实例/用途绑定的签名能力；`report_video_playback` 仅向 MCP Apps 暴露。播放器只回传实际 `currentSrc`、已设置的 `src`、readyState/networkState、尺寸、进度、暂停状态、媒体错误和可见性，不采集截图、其他页面、账户密钥或设备身份。
+- 媒体事件与 30 秒心跳通过宿主转发回报。只有实际地址属于该任务永久输出、当前地址与设置地址一致、readyState≥2、有有效尺寸且无媒体错误，才报告 `permanent_loaded`。同一实例、同一页面生命周期（document_id）先观察到临时地址解码，再观察到永久地址解码，才记录 `permanent_switch_observed=true`。这证明客户端加载，不等于用户已观看完整视频，也不是宿主的密码学证明。
+- 页面重载会生成新的 document_id 并重置切换证据，不能把刷新后的加载冒充自动切换。Redis 原子比较实例、页面生命周期和序号，迟到/重复回报不能覆盖较新状态；每个任务最多保存原框、最新重新展示、最新未绑定实例的回报及原框登记。记录和能力有效期 24 小时，超过 120 秒未更新或已 teardown 标记 stale，不能当作当前状态。Redis 不可用、无回报均明确返回未知，不认定播放失败，不触发重试生成、归档或扣费。
+- 新增展示和同键重新创建返回的播放器不替换原实例；只能证明自己加载成功。旧版已加载的框不会自动执行新 JavaScript，历史回报无法补造。旧结果重载后若只能从状态查询获得能力，标记 `unbound`，不能冒充原框或证明历史切换；新版本首次创建的实例才有完整原框归属与切换证据。
+- 回传能力只在 `_meta` 中传递，模型侧查询不返回能力。签名有独立用途，不能使用只读 watch 令牌回报，也不能跨任务/跨实例使用。客户端上报始终是观测数据，不能替代供应商核实后的生成/扣费状态。
+
+新版资源地址为 `ui://kie-video/player-v2.html`，避免新框继续复用旧版资源缓存；旧 v1 资源读取仍兼容。已加载的旧页面不能被服务端替换或追溯补造观测。

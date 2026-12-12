@@ -64,3 +64,15 @@ async def test_creation_mounts_player_without_allowing_paid_calls_from_app():
     html=player_html()
     assert 'ui/notifications/tool-input' in html
     assert "name:'get_video_task'" in html and "name:'create_video'" not in html
+
+
+@pytest.mark.asyncio
+async def test_legacy_resource_uri_remains_readable_but_new_tools_use_version_two():
+    from services.kie_mcp_player import LEGACY_PLAYER_URI
+    tools=await service.mcp.list_tools()
+    assert next(t for t in tools if t.name=='create_video').meta['ui']['resourceUri']==PLAYER_URI
+    assert PLAYER_URI!=LEGACY_PLAYER_URI
+    handler=service.mcp._mcp_server.request_handlers[types.ReadResourceRequest]
+    result=await handler(types.ReadResourceRequest(method='resources/read',params=types.ReadResourceRequestParams(uri=LEGACY_PLAYER_URI)))
+    assert str(result.root.contents[0].uri)==LEGACY_PLAYER_URI
+    assert 'report_video_playback' in result.root.contents[0].text

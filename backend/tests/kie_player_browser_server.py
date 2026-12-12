@@ -15,7 +15,7 @@ from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 import uvicorn
 
-from services import kie_video_mcp as service, kie_mcp_task_flow as flow
+from services import kie_video_mcp as service, kie_mcp_task_flow as flow, kie_mcp_playback as playback
 from services.kie_mcp_task_store import TaskStore
 from services.kie_mcp_archive import ArchiveFailure
 
@@ -51,13 +51,18 @@ async def lifespan(app):
         flow.store=service.store=TaskStore(pool)
         service.get_settings=lambda:SimpleNamespace(kie_mcp_token='local-browser-test-only-'+'x'*40,kie_mcp_callback_base_url='https://example.invalid')
         service.kie_request=provider
+        playback.get_settings=service.get_settings
         cache=LocalCache()
+        if os.environ.get('KIE_PLAYBACK_REDIS_SOCKET'):
+            from redis.asyncio import Redis
+            cache=Redis(unix_socket_path=os.environ['KIE_PLAYBACK_REDIS_SOCKET'],decode_responses=True)
         async def get_cache():return cache
         service.RedisClient.get_client=get_cache
         app.state.jobs=[];app.state.preview_decoded=asyncio.Event()
         async with service.mcp.session_manager.run():yield
         for job in app.state.jobs:job.cancel()
         await asyncio.gather(*app.state.jobs,return_exceptions=True)
+        if os.environ.get('KIE_PLAYBACK_REDIS_SOCKET'):await cache.aclose()
 
 async def host(request):return HTMLResponse((fixture_dir/'host.html').read_text())
 async def js(request):return Response((fixture_dir/'host.js').read_bytes(),media_type='text/javascript')
@@ -66,7 +71,7 @@ async def info(request):return JSONResponse(proof[request.query_params.get('scen
 async def rpc(request):
     message=await request.json()
     assert message['method'] in ('initialize','notifications/initialized','tools/list','resources/read','tools/call')
-    if message['method']=='tools/call':assert message['params']['name'] in ('create_video','get_video_task')
+    if message['method']=='tools/call':assert message['params']['name'] in ('create_video','get_video_task','report_video_playback','get_video_playback')
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=service.authenticated_app),base_url='http://local-mcp') as client:
         response=await client.post('/',json=message,headers={'Authorization':'Bearer '+service.get_settings().kie_mcp_token,'Accept':'application/json, text/event-stream'})
     if message['method']=='tools/call' and message['params']['name']=='create_video':

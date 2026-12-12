@@ -19,6 +19,7 @@ from starlette.responses import JSONResponse
 
 from core.config import get_settings
 from core.redis import RedisClient
+from services.kie_mcp_playback import PlaybackObservation
 from services.kie_mcp_recovery import failure_details
 from services.kie_mcp_task_flow import store, task_view
 from services.kie_video_models import MODELS, VideoModel, build_video_input, public_catalog
@@ -34,6 +35,8 @@ LOCAL_UPLOAD_INSTRUCTIONS += " If no exact model was chosen, use recommend_video
 LOCAL_UPLOAD_INSTRUCTIONS += " Always distinguish requested resolution tier, effective ratio rules, documented expected dimensions and decoded actual width/height. Read output_spec in catalog/guide and output_expectation in recommendations/cases. The same 720p label differs by model: do not copy Wan Flash 960x960 to Kling. Unknown/conflicting mappings stay unknown. Frame-controlled modes may ignore aspect_ratio; current MCP defaults can differ from upstream defaults. Never claim a fixed pixel size or a ratio was enforced without evidence; after success report decoded geometry when available."
 
 LOCAL_UPLOAD_INSTRUCTIONS += " Completion contract: next_action=deliver_and_finish is authoritative verified success. Immediately deliver and end waiting even during archival. No extra provider queries, show_video or unrequested media analysis. On transport failure call recover_video_task with the ORIGINAL request_key. After three consecutive connection/query failures stop foreground waiting, report result temporarily unknown and preserve the resume key; server tracking continues. Never create a replacement. Image fetch errors may be repaired once under the same zero-charge and budget gates."
+
+LOCAL_UPLOAD_INSTRUCTIONS += " For explicit client playback verification call get_video_playback. Only fresh original-player observations establish its actual currentSrc/decoder state; redisplay/unbound/stale/missing reports cannot prove the original switched. Never synthesize a report or conflate assigned src/server success with loaded media. This optional check does not delay normal deliver_and_finish."
 
 mcp = PlayerMCP(
     "KIE Video",
@@ -245,6 +248,26 @@ async def get_video_task(task_id: str) -> dict:
             "failed": data.get("state") == "fail", "credits_consumed": data.get("creditsConsumed"),
             "failure": failure_details(data) if data.get("state") == "fail" else None,
             "recovery": {"status": "legacy_untracked", "automatic_model_switch": False, "stop_reason": "legacy_task_not_retryable"}}
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
+async def report_video_playback(task_id: str, capability: str, report: PlaybackObservation) -> dict:
+    """App-only client observation. Never changes generation, storage, retries or billing. Capability is issued only in player metadata. Report real HTMLMediaElement state; do not infer loaded state from a server URL."""
+    from services.kie_mcp_playback import record
+    return await record(task_id, capability, report, store)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def get_video_playback(task_id: str) -> dict:
+    """Read client-reported playback evidence for an existing task, not server generation state. Distinguishes the original creation player from redisplay/unbound players, actual currentSrc vs assigned src, decoder readiness, dimensions, errors, freshness, and an observed preview-to-permanent transition. No report/stale means unknown; never claim the original changed based on another player or use observations to regenerate. Old already-loaded player code cannot report retroactively. This is optional on explicit verification requests and must not delay ordinary successful video delivery."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", task_id):
+        raise ValueError("Invalid task_id")
+    row = await store.get(task_id)
+    if not row:
+        return {"task_id": task_id, "observation_available": False, "reason": "task_not_tracked"}
+    from services.kie_mcp_playback import inspect
+    return {"local_task_id": str(row['id']), "expected_permanent_urls": row['archived_urls'],
+            **await inspect(str(row['id']))}
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))

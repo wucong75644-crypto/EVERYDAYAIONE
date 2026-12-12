@@ -5,7 +5,8 @@ from urllib.parse import urlsplit
 from mcp.server.fastmcp import FastMCP
 from mcp import types
 
-PLAYER_URI = 'ui://kie-video/player-v1.html'
+PLAYER_URI = 'ui://kie-video/player-v2.html'
+LEGACY_PLAYER_URI = 'ui://kie-video/player-v1.html'
 MEDIA_ORIGIN = 'https://cdn.everydayai.com.cn'
 # Only known KIE result hosts, never arbitrary model-supplied origins or wildcard CSP.
 PREVIEW_ORIGINS = ('https://tempfile.aiquickdraw.com',)
@@ -43,6 +44,8 @@ class PlayerMCP(FastMCP):
     async def list_tools(self):
         tools = await super().list_tools()
         for tool in tools:
+            if tool.name == 'report_video_playback':
+                tool.meta = {'ui': {'visibility': ['app']}}
             if tool.name == 'get_video_task':
                 tool.meta = {'ui': {'visibility': ['model', 'app']}}
             if tool.name in ('create_video', 'show_video'):
@@ -82,17 +85,26 @@ class PlayerMCP(FastMCP):
                         watch = None
                     if watch:
                         result.meta = {**(result.meta or {}), 'kie/task-watch': watch}
+                    try:
+                        from services.kie_mcp_playback import descriptor
+                        kind = ('original' if request.params.name=='create_video' and not data.get('reused') else
+                                'redisplay' if request.params.name in ('create_video','show_video') else 'unbound')
+                        playback = await descriptor(data['local_task_id'], kind)
+                        result.meta = {**(result.meta or {}), 'kie/player-report': playback}
+                    except Exception:
+                        # Observation failure must never hide creation receipts or block playback.
+                        pass
             return response
         self._mcp_server.request_handlers[types.CallToolRequest] = call
         original = self._mcp_server.request_handlers[types.ReadResourceRequest]
 
         async def read(request):
-            if str(request.params.uri) != PLAYER_URI:
+            if str(request.params.uri) not in (PLAYER_URI, LEGACY_PLAYER_URI):
                 return await original(request)
             from services.kie_mcp_events import watch_origin
             origin = watch_origin()
             return types.ServerResult(types.ReadResourceResult(contents=[types.TextResourceContents(
-                uri=PLAYER_URI, mimeType='text/html;profile=mcp-app',
+                uri=request.params.uri, mimeType='text/html;profile=mcp-app',
                 text=player_html(),
                 _meta={'ui': {'prefersBorder': False, 'csp': {
                     'resourceDomains': [MEDIA_ORIGIN, *PREVIEW_ORIGINS], 'connectDomains': [origin] if origin else []}}},

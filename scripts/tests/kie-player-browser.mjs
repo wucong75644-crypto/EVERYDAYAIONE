@@ -20,7 +20,7 @@ try {
  const iframe=document.querySelector('iframe');
  bridge.onsizechange=({height,width})=>{if(height)iframe.style.height=Math.ceil(height)+'px';if(width){window.proof.requestedWidth=width;iframe.style.width=Math.min(width,document.body.clientWidth)+'px';}};
  window.addEventListener('resize',()=>{if(window.proof.requestedWidth)iframe.style.width=Math.min(window.proof.requestedWidth,document.body.clientWidth)+'px';});
- bridge.oncalltool=async params=>{window.proof.calls.push(params.name);if(params.name!=='get_video_task')throw Error('Only read-only status permitted');window.proof.polls++;const result=await rpc('tools/call',params);try{window.proof.lastTaskData=result.structuredContent||JSON.parse(result.content[0].text);}catch{}return result;};
+ bridge.oncalltool=async params=>{window.proof.calls.push(params.name);if(!['get_video_task','report_video_playback'].includes(params.name))throw Error('Only status/observation permitted');if(params.name==='get_video_task')window.proof.polls++;const result=await rpc('tools/call',params);if(params.name==='get_video_task')try{window.proof.lastTaskData=result.structuredContent||JSON.parse(result.content[0].text);}catch{}return result;};
  bridge.onerror=e=>window.proof.errors.push(String(e));
  bridge.oninitialized=async()=>{
   window.proof.initialized=true;window.bridge=bridge;
@@ -126,6 +126,17 @@ try{
  await frame.locator('video').evaluate(v=>v.pause());
  const position=await frame.locator('video').evaluate(v=>v.currentTime);
  await page.screenshot({path:path.join(output,'preview.png'),fullPage:true});
+ let previewObservation;
+ async function readObservation(){
+  const info=await(await page.request.get(base+'/info')).json();
+  const response=await page.request.post(base+'/rpc',{data:{jsonrpc:'2.0',id:991,method:'tools/call',params:{name:'get_video_playback',arguments:{task_id:info.local_task_id}}}});
+  const result=(await response.json()).result;if(result.isError)throw Error(JSON.stringify(result));
+  return result.structuredContent||JSON.parse(result.content[0].text);
+ }
+ if(process.env.KIE_PLAYER_REQUIRE_OBSERVATIONS==='1'){
+  for(let i=0;i<40;i++){previewObservation=await readObservation();if(previewObservation.original.status==='preview_loaded')break;await page.waitForTimeout(100);}
+  if(previewObservation.original.status!=='preview_loaded'||previewObservation.original.current_src!==preview.src)throw Error('Preview client report missing '+JSON.stringify(previewObservation));
+ }
  await page.request.post(base+'/preview-decoded');
  await page.waitForFunction(()=>window.proof.lastTaskData?.archive_recovery?.alert?.active,{timeout:20000});
  await page.screenshot({path:path.join(output,'archive-alert.png'),fullPage:true});
@@ -134,6 +145,11 @@ try{
  await page.waitForTimeout(1000);
  const saved=await frame.locator('video').evaluate(v=>({width:v.videoWidth,height:v.videoHeight,src:v.currentSrc,position:v.currentTime,paused:v.paused,readyState:v.readyState}));
  if(!saved.src.startsWith('https://cdn.everydayai.com.cn/')||saved.width!==960||Math.abs(saved.position-position)>.25)throw Error('Saved URL/playback position not preserved: '+JSON.stringify(saved));
+ let savedObservation;
+ if(process.env.KIE_PLAYER_REQUIRE_OBSERVATIONS==='1'){
+  for(let i=0;i<40;i++){savedObservation=await readObservation();if(savedObservation.original.status==='permanent_loaded')break;await page.waitForTimeout(100);}
+  if(savedObservation.original.status!=='permanent_loaded'||!savedObservation.original.permanent_switch_observed||savedObservation.original.current_src!==saved.src||savedObservation.original_player_id!==previewObservation.original_player_id)throw Error('Same original player did not report archived decode '+JSON.stringify(savedObservation));
+ }
  await page.screenshot({path:path.join(output,'saved.png'),fullPage:true});
  const backend=await(await page.request.get(base+'/info')).json();const host=await page.evaluate(()=>window.proof);
  if(backend.provider_posts!==1||backend.actual_kie_network_requests!==0||backend.provider_gets!==1||backend.archive_attempts!==4||host.errors.length||errors.length)throw Error(JSON.stringify({backend,host,errors}));
@@ -173,6 +189,6 @@ try{
  await rejectedPage.screenshot({path:path.join(output,'creation-rejected.png'),fullPage:true});
  const rejectedProof={host:rejectedHost,backend:rejectedBackend,reason:rejectedReason};await rejectedPage.close();
  const layouts=await verifyLayouts(page,frame);
- const result={status:'passed',preview_playback_position:position,host:'Official MCP Apps AppBridge 2.0.4 + actual Chrome iframe',preview,saved,layouts,backend,failureProof,rejectedProof,hostProof:host,errors};
+ const result={status:'passed',previewObservation,savedObservation,preview_playback_position:position,host:'Official MCP Apps AppBridge 2.0.4 + actual Chrome iframe',preview,saved,layouts,backend,failureProof,rejectedProof,hostProof:host,errors};
  await fs.writeFile(path.join(output,'result.json'),JSON.stringify(result,null,2));console.log(JSON.stringify(result));
 }finally{await browser.close();}
