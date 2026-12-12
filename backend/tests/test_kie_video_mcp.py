@@ -45,7 +45,7 @@ def test_auth_and_protocol(settings, monkeypatch, redis):
         response = client.post('/api/kie-mcp/', headers=headers, json={
             "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         tools = response.json()['result']['tools']
-        assert {t['name'] for t in tools} == {'upload_image', 'list_video_models', 'get_video_model_guide', 'get_video_model_example', 'recommend_video_model', 'estimate_video_cost', 'create_video', 'get_video_task', 'wait_video_task', 'list_video_tasks', 'show_video'}
+        assert {t['name'] for t in tools} == {'upload_image', 'list_video_models', 'get_video_model_guide', 'get_video_model_example', 'recommend_video_model', 'estimate_video_cost', 'create_video', 'get_video_task', 'wait_video_task', 'recover_video_task', 'list_video_tasks', 'show_video'}
         player = next(t for t in tools if t['name'] == 'show_video')
         assert player['_meta']['ui']['resourceUri'] == 'ui://kie-video/player-v1.html'
         response = client.post('/api/kie-mcp/', headers=headers, json={

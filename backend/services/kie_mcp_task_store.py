@@ -95,16 +95,16 @@ class TaskStore:
         await self.notify(saved)
         return saved
 
-    async def begin_retry(self, row):
+    async def begin_retry(self, row, repaired_payload=None):
         """One lease holder may cross the POST boundary once; crashes remain unknown, never requeued."""
         from services.kie_mcp_recovery import retry_stop_reason
         if row['state'] != 'retry_wait' or retry_stop_reason(row, row['failure']):
             return None
         callback_id = uuid4()
-        payload = dict(row['payload'])
+        payload = dict(repaired_payload or row['payload'])
         payload['callBackUrl'] = payload['callBackUrl'].rsplit('/', 1)[0]+'/'+str(callback_id)
         snapshot = {'attempt_number': row['attempt_number'], 'provider_task_id': row['provider_task_id'],
-                    'state': 'fail', 'credits_consumed': str(row['credits_consumed']), 'failure': row['failure']}
+                    'payload': row['payload'], 'media_repaired': repaired_payload is not None, 'state': 'fail', 'credits_consumed': str(row['credits_consumed']), 'failure': row['failure']}
         saved = await self.query('''UPDATE public.kie_mcp_video_tasks SET
             attempt_history=attempt_history || %s::jsonb, attempt_number=attempt_number+1,
             active_callback_id=%s,payload=%s::jsonb,failure=%s::jsonb,provider_task_id=NULL,callback_candidate=NULL,

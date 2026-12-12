@@ -33,9 +33,11 @@ LOCAL_UPLOAD_INSTRUCTIONS += " If no exact model was chosen, use recommend_video
 
 LOCAL_UPLOAD_INSTRUCTIONS += " Always distinguish requested resolution tier, effective ratio rules, documented expected dimensions and decoded actual width/height. Read output_spec in catalog/guide and output_expectation in recommendations/cases. The same 720p label differs by model: do not copy Wan Flash 960x960 to Kling. Unknown/conflicting mappings stay unknown. Frame-controlled modes may ignore aspect_ratio; current MCP defaults can differ from upstream defaults. Never claim a fixed pixel size or a ratio was enforced without evidence; after success report decoded geometry when available."
 
+LOCAL_UPLOAD_INSTRUCTIONS += " Completion contract: next_action=deliver_and_finish is authoritative verified success. Immediately deliver and end waiting even during archival. No extra provider queries, show_video or unrequested media analysis. On transport failure call recover_video_task with the ORIGINAL request_key. After three consecutive connection/query failures stop foreground waiting, report result temporarily unknown and preserve the resume key; server tracking continues. Never create a replacement. Image fetch errors may be repaired once under the same zero-charge and budget gates."
+
 mcp = PlayerMCP(
     "KIE Video",
-    instructions=LOCAL_UPLOAD_INSTRUCTIONS + "Personal KIE account. create_video spends KIE credits. Submit once, then AUTOMATICALLY call wait_video_task repeatedly until success/failure without asking the user to remind you. Failed generations expose failure and recovery. Server retries at most twice only for known transient failures with all prior charges confirmed zero and a valid known price; unknown fees stop retries. Never change models or create a replacement request. create_video advertises an inline MCP Apps player: supported clients show its placeholder immediately and it follows the task to success/failure. Do not open a second show_video player for that task by default. Use show_video only for explicit redisplay/recovery or clients that require a separate display tool; never wait for a user to ask for display. Never embed MP4 using Markdown image syntax. If the client does not render MCP Apps, provide its video URL as a normal link and state that inline playback is unavailable. A bounded wait timing out does not mean generation failed. On disconnection use list_video_tasks to resume by saved ID; never resubmit. If repeated wait calls report query errors, report the outage instead of claiming success. Never retry an uncertain submission with a new request_key. sound defaults to false. Kling 4.0/Flash have no upstream mute switch: require explicit sound=true to accept native audio, and never enable it automatically for a silent request. When the user requests speech, narration, dialogue, music, sound effects or ambient sound, set sound=true and describe the desired audio and exact spoken lines in prompt. Keep sound=false for silent videos or when audio is not requested; choose a model supporting audio off in that case. Enabling sound can increase KIE charges. Call list_video_models before choosing a model: each model has different durations, resolutions and image inputs. Respect user model choices; do not silently fall back or generate multiple paid candidates.",
+    instructions=LOCAL_UPLOAD_INSTRUCTIONS + "Personal KIE account. create_video spends KIE credits. Submit once, then AUTOMATICALLY call wait_video_task repeatedly until success/failure or next_action=report_unknown_and_finish without asking the user to remind you. Failed generations expose failure and recovery. Server retries at most twice only for known transient failures or one repairable owned-image fetch failure with all prior charges confirmed zero and a valid known price; unknown fees stop retries. Never change models or create a replacement request. create_video advertises an inline MCP Apps player: supported clients show its placeholder immediately and it follows the task to success/failure. Do not open a second show_video player for that task by default. Use show_video only for explicit redisplay/recovery or clients that require a separate display tool; never wait for a user to ask for display. Never embed MP4 using Markdown image syntax. If the client does not render MCP Apps, provide its video URL as a normal link and state that inline playback is unavailable. A bounded wait timing out does not mean generation failed. On disconnection use recover_video_task with the original request_key, or list_video_tasks to resume by saved ID; never resubmit. If repeated wait calls report query errors, report the outage instead of claiming success. Never retry an uncertain submission with a new request_key. sound defaults to false. Kling 4.0/Flash have no upstream mute switch: require explicit sound=true to accept native audio, and never enable it automatically for a silent request. When the user requests speech, narration, dialogue, music, sound effects or ambient sound, set sound=true and describe the desired audio and exact spoken lines in prompt. Keep sound=false for silent videos or when audio is not requested; choose a model supporting audio off in that case. Enabling sound can increase KIE charges. Call list_video_models before choosing a model: each model has different durations, resolutions and image inputs. Respect user model choices; do not silently fall back or generate multiple paid candidates.",
     stateless_http=True,
     json_response=True,
     streamable_http_path="/",
@@ -79,7 +81,7 @@ async def kie_request(method: str, path: str, **kwargs) -> dict:
 async def list_video_models() -> dict:
     """Read-only model catalog. Use recommend_video_model for structured requirement matching; estimate_video_cost for final-input pricing. Call get_video_model_guide(model) next for scenarios, exact usage and complete examples before create_video. Does not spend credits."""
     return {"models": public_catalog(),
-            "guide_workflow": "list_video_models → get_video_model_guide(model) → upload actual local images if needed → estimate_video_cost(final input) → create_video once → repeat wait_video_task → show_video on success. Examples are templates; replace all sample values and honor audio requirements.",
+            "guide_workflow": "list_video_models → get_video_model_guide(model) → upload actual local images if needed → estimate_video_cost(final input) → create_video once → repeat wait_video_task → deliver_and_finish on success; creation player updates in place. Examples are templates; replace all sample values and honor audio requirements.",
             "selection_guidance": "Respect the requested model. Default to Kling 2.6 for simple 5/10s tasks; choose Kling 3.0 for 3–15s or higher resolution, Wan 3.0/Prime for first/last frames, multimodal references or up to 30s, Wan Flash for single-image 5/10/15s, Kling 4.0 for up to 30s/middle keyframes/HDR, Kling 4.0 Flash for up to 20s at 720p, and HappyWan/Prime for up to 45s or video edit/extend. Kling 4.0/Flash require explicit sound=true because native audio cannot be disabled upstream. These are capability-based choices, not measured quality/cost rankings. Omit duration_seconds/resolution to use model defaults. Never silently substitute a model or submit multiple paid jobs.",
             "audio_default": False,
             "audio_guidance": "默认sound=false；Kling 4.0/Flash无静音开关，需明确接受有声后传true，其余模型保持可选声音。",
@@ -156,7 +158,7 @@ async def create_video(
     reference_video_metadata: list[ReferenceVideoMetadata] | None = None,
     max_estimated_credits: Annotated[Decimal | None, Field(gt=0, allow_inf_nan=False, description="Optional local-estimate ceiling in KIE credits, not a supplier lock or final-charge guarantee. Unknown/stale/partial or user-declared-duration estimates cannot pass it. Existing same-key tasks still recover.")] = None,
 ) -> dict:
-    """Spend KIE credits to submit one video. Use a unique request_key (8-80 letters/digits/hyphens) for each intended video, reuse it after uncertainty. Server may retry a confirmed transient zero-charge failure up to twice with identical inputs/model; uncertain billing or price blocks retries. Read failure/recovery fields and continue waiting on the same task; never create a replacement. Returns task_id/local_task_id immediately; AUTOMATICALLY call wait_video_task until completed or failed, and display the returned video. On interruption, recover with list_video_tasks. Do not end the turn merely because creation returned an ID. The sound argument defaults to false; native-audio-only models reject that default instead of claiming silent output. For requested speech, narration, dialogue, music, effects or ambience, set sound=true and specify the audio and spoken lines in prompt. Otherwise keep sound=false. Audio can increase provider charges. Call estimate_video_cost with final inputs before creating; unknown price is not free. max_estimated_credits is an optional ceiling on a public-rate estimate, not a locked supplier quote. Metadata and budget never go upstream. Call list_video_models for model selection and per-model input limits. Wan 3.0/Prime and HappyWan/Prime accept multimodal references; Kling 4.0 has separate reference and keyframe endpoints; first/last frames cannot mix with reference inputs. sound defaults false. Kling 4.0/Flash reject false because native audio has no upstream off switch; sound=true explicitly accepts native audio. HappyWan edit/extend requires reference videos and adaptive ratio; edit requires explicit duration_seconds=-1. Reference video input duration is also billable. HDR uses HEVC/HLG and may not play on all clients. This tool uses single-shot mode for Kling 3.0 and Wan Flash."""
+    """Spend KIE credits to submit one video. Use a unique request_key (8-80 letters/digits/hyphens) for each intended video, reuse it after uncertainty. Server may retry a confirmed transient zero-charge failure up to twice with identical inputs/model; uncertain billing or price blocks retries. Read failure/recovery fields and continue waiting on the same task; never create a replacement. Returns task_id/local_task_id immediately; AUTOMATICALLY call wait_video_task until completed, failed or report_unknown_and_finish, and display the returned video. On interruption, recover with list_video_tasks. Do not end the turn merely because creation returned an ID. The sound argument defaults to false; native-audio-only models reject that default instead of claiming silent output. For requested speech, narration, dialogue, music, effects or ambience, set sound=true and specify the audio and spoken lines in prompt. Otherwise keep sound=false. Audio can increase provider charges. Call estimate_video_cost with final inputs before creating; unknown price is not free. max_estimated_credits is an optional ceiling on a public-rate estimate, not a locked supplier quote. Metadata and budget never go upstream. Call list_video_models for model selection and per-model input limits. Wan 3.0/Prime and HappyWan/Prime accept multimodal references; Kling 4.0 has separate reference and keyframe endpoints; first/last frames cannot mix with reference inputs. sound defaults false. Kling 4.0/Flash reject false because native audio has no upstream off switch; sound=true explicitly accepts native audio. HappyWan edit/extend requires reference videos and adaptive ratio; edit requires explicit duration_seconds=-1. Reference video input duration is also billable. HDR uses HEVC/HLG and may not play on all clients. This tool uses single-shot mode for Kling 3.0 and Wan Flash."""
     if not re.fullmatch(r"[A-Za-z0-9_-]{8,80}", request_key):
         raise ValueError("request_key must contain 8-80 letters, digits, underscores or hyphens")
     if model not in MODELS:
@@ -246,6 +248,20 @@ async def get_video_task(task_id: str) -> dict:
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def recover_video_task(request_key: str) -> dict:
+    """Read-only recovery after lost create/wait responses or restart using the ORIGINAL request_key. Never creates. Resume local_task_id; on success deliver and finish. Not found is not proof an in-flight creation failed: retry this read, never invent a key. After three consecutive query failures report temporarily unknown and stop foreground waiting."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,80}", request_key):
+        raise ValueError("Invalid request_key")
+    row = await store.by_key(request_key)
+    if row:
+        return task_view(row)
+    return {"request_key": request_key, "state": "unknown", "failed": False,
+            "next_action": "recover_same_request", "continue_waiting": True,
+            "guidance": "No durable receipt yet. Creation may be in flight. Retry this read; never create a replacement.",
+            "resume_call": {"tool": "recover_video_task", "arguments": {"request_key": request_key}}}
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def list_video_tasks(
     before: str | None = None,
     limit: Annotated[int, Field(ge=1, le=50)] = 20,
@@ -263,7 +279,7 @@ async def wait_video_task(
     task_id: str,
     wait_seconds: Annotated[int, Field(ge=1, le=40)] = 40,
 ) -> dict:
-    """AUTOMATIC follow-up after create_video: wait up to 40s per call. If continue_waiting=true, call again yourself without asking the user. Do not interpret wait timeout as generation failure. Never recreate a task. On success show returned video URLs; on fail explain the error. Closing a client does not lose server tasks; recover with list_video_tasks."""
+    """AUTOMATIC follow-up after create_video: wait up to 40s per call. If continue_waiting=true, call again yourself without asking the user, except stop foreground waiting and report temporarily unknown after three consecutive query/connection errors. Do not interpret wait timeout as generation failure. Never recreate a task. On success deliver returned video URLs and finish immediately without extra queries or analysis; on fail explain the error. Closing a client does not lose server tasks; recover with list_video_tasks."""
     if type(wait_seconds) is not int or not 1 <= wait_seconds <= 40:
         raise ValueError("wait_seconds must be 1–40")
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", task_id):
@@ -272,7 +288,7 @@ async def wait_video_task(
     try:
         async with asyncio.timeout(wait_seconds):
             result = await get_video_task(task_id)
-            if result['state'] in ('success', 'fail'):
+            if result['state'] in ('success', 'fail') or result.get('continue_waiting') is False:
                 return {**result, 'continue_waiting': False, 'wait_timed_out': False}
             local_id = result.get('local_task_id')
             if local_id:
@@ -281,7 +297,7 @@ async def wait_video_task(
                     async for update in updates:
                         if update is not None:
                             result = update
-                        if result['state'] in ('success', 'fail'):
+                        if result['state'] in ('success', 'fail') or result.get('continue_waiting') is False:
                             return {**result, "continue_waiting": False, "wait_timed_out": False}
             else:
                 while result['state'] not in ('success', 'fail'):
@@ -292,7 +308,7 @@ async def wait_video_task(
         return {**result, "continue_waiting": True, "wait_timed_out": True}
     except Exception:
         return {**result, "continue_waiting": True, "wait_timed_out": False,
-                "query_error": "TASK_QUERY_UNAVAILABLE", "guidance": "Retry waiting without recreating the task; report persistent query errors."}
+                "query_error": "TASK_QUERY_UNAVAILABLE", "next_action": "recover_same_task", "guidance": "Retry the same task read. After three consecutive errors stop foreground waiting and report temporarily unknown; server tracking continues. Never recreate."}
 
 
 @mcp.resource(PLAYER_URI, name="kie_video_player", mime_type="text/html")
@@ -304,7 +320,7 @@ def player_resource() -> str:
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
 async def show_video(task_id: str) -> dict:
-    """Display an existing completed video using MCP Apps. Read-only, no generation or credits. Call after success. If no player appears, show video_urls as normal links; never embed an MP4 as an image. Generated videos can preview before archive completes. The MCP Apps player refreshes via read-only get_video_task; no create calls. Unsupported clients receive ordinary links."""
+    """Display an existing completed video using MCP Apps. Read-only, no generation or credits. Use only for explicit redisplay or clients requiring separate display. Normal success means deliver and finish. If no player appears, show video_urls as normal links; never embed an MP4 as an image. Generated videos can preview before archive completes. The MCP Apps player refreshes via read-only get_video_task; no create calls. Unsupported clients receive ordinary links."""
     result = await get_video_task(task_id)
     return {"task_id": result['task_id'], "local_task_id": result.get("local_task_id"), "state": result.get('state'),
             "video_urls": playable_urls(result.get('video_urls', []), preview=result.get("state")=="success"),

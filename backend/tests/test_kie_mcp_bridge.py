@@ -165,3 +165,16 @@ def test_wait_does_not_block_status_and_each_request_is_sent_once(monkeypatch, t
     bridge.main()
     assert sorted(sent)==[1,2]
     assert {r['id'] for r in map(json.loads, output.getvalue().splitlines())}=={1,2}
+
+
+def test_lost_create_response_returns_original_resume_key(monkeypatch, token_file):
+    output = setup_io(monkeypatch, token_file, [{'jsonrpc':'2.0', 'id':9, 'method':'tools/call',
+        'params':{'name':'create_video','arguments':{'request_key':'original-request-key'}}}])
+    opener = Mock()
+    opener.open.side_effect = OSError('connection lost')
+    monkeypatch.setattr(bridge.urllib.request, 'build_opener', Mock(return_value=opener))
+    bridge.main()
+    opener.open.assert_called_once()
+    data = json.loads(output.getvalue())['error']['data']
+    assert data['state']=='unknown'
+    assert data['resume_call']=={'tool':'recover_video_task','arguments':{'request_key':'original-request-key'}}

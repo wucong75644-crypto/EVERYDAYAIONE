@@ -885,3 +885,10 @@ In native conversation testing, the 240px square content still appeared inside a
 full-width Codex border when the resource requested `prefersBorder=true`; native
 acceptance of the borderless preference remains pending. Do not claim that editing
 iframe CSS can force the parent Codex container width or hide its title.
+
+### 完成、素材修复与断线闭环
+
+- `next_action=deliver_and_finish` 是服务端核实后的生成成功：立即交付并结束等待，包括永久归档尚未完成时。不额外查询、不另开播放器、不把可选验片作为交付前置条件。创建卡片继续更新永久地址。
+- 创建前保留原 `request_key`。MCP 超时/断线不代表生成失败：调用只读 `recover_video_task(request_key)` 找回本地任务，再等待同一任务。未找到也可能是创建仍在途，不得换 key 创建。连续三次连接/查询失败时，助手结束前台等待，明确“暂时无法确认”，保留恢复标识；后台继续跟踪。客户端离线期间不能保证唤醒对话。
+- 明确的图片抓取失败单独分类；仅全部历史费用确认为零、估价仍有效且预算允许时，允许一次素材修复。只读取本 MCP 上传到自有 OSS 的原图，复用现有 KIE 上传通道，不改变图片字节和创作参数。外部图片不自动下载修复，修复失败明确停止。
+- 修复后再次核实供应商状态及扣费；通过原任务租约持久预留下一次尝试后，只提交一次。原请求指纹/本地 ID 不变。上传可重复但生成 POST 不重放；POST 结果不明等待对应回调核实。不承诺供应商绝不误计费；本端未知费用或已计费均不重试，不重复派发同一次尝试。

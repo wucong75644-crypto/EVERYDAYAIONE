@@ -2,6 +2,7 @@
 import asyncio
 import json
 import re
+from datetime import datetime, timezone
 from uuid import NAMESPACE_URL, uuid5
 
 from loguru import logger
@@ -22,16 +23,21 @@ def task_view(row):
               'created_at': row['created_at'].isoformat(), 'updated_at': row['updated_at'].isoformat(), 'request_key': row['request_key'],
               'prompt_preview': row['payload']['input'].get('prompt', '')[:120], 'error_code': row.get('error_code'),
               'continue_waiting': row['state'] not in ('success','fail'),
+              'next_action': 'deliver_and_finish' if row['state']=='success' else 'report_failure_and_finish' if row['state']=='fail' else 'wait_same_task',
+              'resume_call': {'tool': 'recover_video_task', 'arguments': {'request_key': row['request_key']}},
               'provider_task_id': row['provider_task_id'],
               'failure': (row.get('failure') or None) if row['state'] in ('fail','retry_wait') else None, 'recovery': recovery_view(row),
               'archive_recovery': row.get('archive_recovery') or {},
               'storage_next_retry_at': row['next_check_at'].isoformat() if row.get('next_check_at') and row['state']=='success' and row['storage_state']!='stored' else None}
+    if row['state'] == 'submission_unknown' and (datetime.now(timezone.utc)-row['updated_at']).total_seconds() >= 120:
+        result.update(continue_waiting=False, next_action='report_unknown_and_finish',
+                      warning='Submission remains unconfirmed. Stop foreground waiting, preserve resume_call; server recovery continues. Never resubmit.')
     if row['state'] == 'success' and row['storage_state'] != 'stored':
         result['warning'] = 'Video generated; permanent storage pending. Current URLs may be temporary; storage retries do not regenerate video.'
     if row['state'] == 'retry_wait':
-        result['warning'] = 'Transient generation failure with zero charge confirmed; server retry scheduled. Wait on the same task.'
+        result['warning'] = 'Recoverable generation failure with zero charge confirmed; server retry scheduled. Wait on the same task.'
     if row['state'] == 'submission_unknown':
-        result['warning'] = 'Submission outcome unknown; keep waiting by local_task_id. Never submit again with a new request_key.'
+        result.setdefault('warning', 'Submission outcome unknown; keep waiting by local_task_id. Never submit again with a new request_key.')
     return result
 
 
@@ -110,7 +116,27 @@ async def advance(row, request=None, archiver=None):
                 stop = retry_stop_reason(current, failure)
                 if stop is None and row['state'] == 'retry_wait':
                     # Re-read authoritative failure and billing just before the next POST.
-                    retry = await store.begin_retry(current)
+                    repaired = None
+                    if failure['category'] == 'image_fetch_failure':
+                        from services.kie_mcp_media_repair import repair_payload
+                        try:
+                            repaired = await repair_payload(current)
+                        except Exception:
+                            await store.finish(row, state='fail', failure=failure, credits_consumed=amount,
+                                               retry_stop_reason='media_repair_failed', error_code='MEDIA_REPAIR_FAILED')
+                            return
+                        # Repair can take time: recheck billing and failure before reserving the POST.
+                        latest = await request('GET', 'recordInfo', params={'taskId': provider_id})
+                        if latest.get('taskId') != provider_id or latest.get('state') != 'fail':
+                            await store.finish(row, error_code='RECHECK_PROVIDER_STATE')
+                            return
+                        failure = {**failure_details(latest), 'attempt_number': row.get('attempt_number', 1)}
+                        current = {**current, 'failure': failure, 'credits_consumed': credits(latest.get('creditsConsumed'))}
+                        stop = retry_stop_reason(current, failure)
+                        if stop:
+                            await store.finish(row, state='fail', failure=failure, credits_consumed=current['credits_consumed'], retry_stop_reason=stop)
+                            return
+                    retry = await store.begin_retry(current, repaired_payload=repaired)
                     if retry:
                         await submit_retry(retry, request)
                 else:

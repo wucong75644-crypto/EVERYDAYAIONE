@@ -26,7 +26,7 @@ def output_spec(model):
         'resolution_semantics': 'named_tier',
         'pixel_size_guaranteed': False,
         'explanation': 'resolution是该模型的档位/模式，不是跨模型通用的固定宽高；相同比例和档位在不同模型中可能对应不同尺寸。',
-        'verification': '预测/文档示例不等于成片实测。成功后读取实际视频width、height、duration和音轨；不得用档位、文件名或播放器窗口尺寸冒充元数据。',
+        'verification': '预测/文档示例不等于成片实测。成功后立即交付并结束等待；仅在用户要求验片时另行读取实际视频width、height、duration和音轨。没有实测就明确未知，不得用档位、文件名或播放器窗口尺寸冒充元数据。',
         'exact_size_guidance': '需要精确像素尺寸时先核对该接口是否支持；当前MCP不开放width/height或自动缩放、裁剪、补边。不要承诺仅靠720p或aspect_ratio即可得到720×720。',
     }
     if family == 'kling26':

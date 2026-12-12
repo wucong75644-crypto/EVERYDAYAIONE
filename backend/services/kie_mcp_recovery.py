@@ -35,6 +35,9 @@ def failure_details(record):
         category = 'content_rejected'
     elif any(s in text for s in ('credit', 'balance', 'quota', 'unauthorized', 'api key', '余额', '鉴权')):
         category = 'account_or_balance'
+    elif (any(s in text for s in ('image fetch failed', 'failed to download image', 'image download failed'))
+          and not any(s in text for s in ('invalid', 'unsupported', 'format', 'parameter'))):
+        category = 'image_fetch_failure'
     elif any(s in text for s in ('invalid', 'unsupported', 'download', 'fetch', 'format', 'parameter', '素材', '参数')):
         category = 'invalid_input_or_media'
     elif code in ('500', '502', '503', '504') and any(s in text for s in (
@@ -46,7 +49,7 @@ def failure_details(record):
         category = 'unknown_provider_failure'
     charge = credits(record.get('creditsConsumed'))
     return {'provider_code': code, 'provider_message': message, 'category': category,
-            'retryable': category == 'transient_provider_failure',
+            'retryable': category in ('transient_provider_failure', 'image_fetch_failure'),
             'charge_status': 'unknown' if charge is None else 'zero_confirmed' if charge == 0 else 'charged'}
 
 
@@ -61,6 +64,12 @@ def retry_stop_reason(row, failure):
         return 'non_retryable_failure'
     if row.get('attempt_number', 1) >= MAX_ATTEMPTS:
         return 'retry_limit_reached'
+    if failure.get('category') == 'image_fetch_failure':
+        if any(a.get('media_repaired') for a in row.get('attempt_history', [])):
+            return 'media_repair_exhausted'
+        from services.kie_mcp_media_repair import image_sources
+        if not image_sources(row['payload']):
+            return 'no_repairable_image'
     return pricing_stop_reason(row)
 
 
@@ -103,9 +112,9 @@ def recovery_view(row):
     if status == 'stopped':
         guidance = 'Automatic recovery stopped. Report failure, stop_reason and known costs; do not recreate or switch models without explicit authorization.'
     elif status == 'completed':
-        guidance = 'Generation and storage completed. Display this saved result; do not create again.'
+        guidance = 'Generation completed. Deliver the URL and finish immediately. Do not query, wait, open another player or perform unrequested quality review.'
     elif status == 'archive_retry':
-        guidance = 'Generation succeeded; only permanent storage is retrying. Current URLs may be temporary. Do not regenerate.'
+        guidance = 'Generation succeeded. Deliver the preview and finish immediately; only permanent storage is retrying. Current URLs may be temporary. Do not regenerate.'
     return {'status': status, 'attempt_number': row.get('attempt_number', 1),
             'max_attempts': MAX_ATTEMPTS, 'automatic_model_switch': False,
             'next_retry_at': next_at.isoformat() if next_at and status in ('retry_scheduled', 'query_retry', 'archive_retry') else None,

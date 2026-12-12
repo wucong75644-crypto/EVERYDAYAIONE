@@ -432,7 +432,8 @@ async def test_tutorial_recovery_branches_use_real_tools_without_second_submissi
         shown = content(await service.mcp.call_tool('show_video', {'task_id': task_id}))
         assert shown['storage_state'] == 'stored'
         request.assert_awaited_once()
-        assert branch['action'] == 'query_storage_only'
+        assert branch['action'] == 'deliver_and_finish'
+        assert '立即交付' in branch['instruction']
     elif fault == 'client-disconnected':
         listing = content(await service.mcp.call_tool(branch['tool'], branch['arguments']))
         recovered = next(t for t in listing['tasks'] if t['request_key'] == args['request_key'])

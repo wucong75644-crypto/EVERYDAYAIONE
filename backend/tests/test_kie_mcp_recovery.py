@@ -45,7 +45,7 @@ def test_unknown_or_invalid_billing_is_not_zero(value):
     ('The service is busy. Please try again later.', 'transient_provider_failure'),
     ('Internal error: content rejected by safety policy', 'content_rejected'),
     ('Internal error: invalid parameter', 'invalid_input_or_media'),
-    ('Failed to download image', 'invalid_input_or_media'),
+    ('Failed to download image', 'image_fetch_failure'),
     ('Insufficient credits', 'account_or_balance'),
     ('Something unusual happened', 'unknown_provider_failure')])
 def test_failure_classification(message, category):
@@ -279,3 +279,119 @@ def test_unknown_cumulative_cost_is_never_presented_as_zero_total():
     assert view['total_credits'] is None and view['known_total_credits']==0
     assert view['billing_status']=='unknown' and view['status']=='stopped'
     assert 'Continue waiting' not in view['guidance']
+
+
+@pytest.mark.asyncio
+async def test_media_repair_concurrent_same_task_one_post(db_store, monkeypatch):
+    row = await start(db_store, monkeypatch)
+    original = {**row['payload'], 'input': {**row['payload']['input'], 'image_urls': ['https://oss.example/image.jpg']}}
+    await db_store.query('UPDATE public.kie_mcp_video_tasks SET payload=%s::jsonb WHERE id=%s RETURNING id', (json.dumps(original), row['id']))
+    failure = failed(message='Image fetch failed. Use File Upload API.', code='400')
+    await flow.advance(await db_store.claim(), AsyncMock(return_value=failure))
+    saved = await db_store.get(str(row['id']))
+    assert saved['state'] == 'retry_wait' and not flow.task_view(saved)['failed']
+    repaired = {**original, 'input': {**original['input'], 'image_urls': ['https://tempfile.example/repaired.jpg']}}
+    from services import kie_mcp_media_repair as media
+    monkeypatch.setattr(media, 'repair_payload', AsyncMock(return_value=repaired))
+    request = AsyncMock(side_effect=lambda method, path, **kw: failure if method=='GET' else {'taskId': 'vendor-2'})
+    claimed = await due(db_store, row)
+    await asyncio.gather(*(flow.advance(dict(claimed), request) for _ in range(8)))
+    posts = [c for c in request.await_args_list if c.args[0]=='POST']
+    assert len(posts)==1 and posts[0].kwargs['json']['input']==repaired['input']
+    saved = await db_store.get(str(row['id']))
+    assert saved['id']==row['id'] and saved['fingerprint']==row['fingerprint']
+    assert saved['attempt_history'][0]['media_repaired'] is True
+    await flow.advance(await due(db_store, saved), AsyncMock(return_value=failed('vendor-2', message='Image fetch failed', code='400')))
+    saved = await db_store.get(str(row['id']))
+    assert saved['retry_stop_reason']=='media_repair_exhausted' and saved['attempt_number']==2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('charge', [None, 5])
+async def test_media_repair_never_runs_with_uncertain_or_positive_charge(db_store, monkeypatch, charge):
+    row = await start(db_store, monkeypatch)
+    from services import kie_mcp_media_repair as media
+    repair = AsyncMock()
+    monkeypatch.setattr(media, 'repair_payload', repair)
+    request = AsyncMock(return_value=failed(charge=charge, message='Image fetch failed', code='400'))
+    await flow.advance(await db_store.claim(), request)
+    repair.assert_not_awaited()
+    assert (await db_store.get(str(row['id'])))['state']=='fail'
+    assert all(c.args[0]=='GET' for c in request.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_recovery_by_key_after_lost_receipt_never_posts(db_store, monkeypatch):
+    from services import kie_video_mcp as service
+    row = await start(db_store, monkeypatch)
+    monkeypatch.setattr(service, 'store', db_store)
+    provider = AsyncMock()
+    monkeypatch.setattr(service, 'kie_request', provider)
+    recovered = await service.recover_video_task(row['request_key'])
+    assert recovered['local_task_id']==str(row['id'])
+    missing = await service.recover_video_task('missing-original-key')
+    assert missing['state']=='unknown' and not missing['failed']
+    await db_store.query("UPDATE public.kie_mcp_video_tasks SET state='success',source_urls='[\"https://video.example/done.mp4\"]'::jsonb WHERE id=%s RETURNING id", (row['id'],))
+    complete = await service.recover_video_task(row['request_key'])
+    assert complete['next_action']=='deliver_and_finish' and not complete['continue_waiting']
+    assert complete['video_urls'] and complete['storage_state']!='stored'
+    provider.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unknown_submission_stops_foreground_but_remains_recoverable(db_store, monkeypatch):
+    row = await start(db_store, monkeypatch)
+    await db_store.query("UPDATE public.kie_mcp_video_tasks SET state='submission_unknown',provider_task_id=NULL,updated_at=now()-interval '3 minutes' WHERE id=%s RETURNING id", (row['id'],))
+    from services import kie_video_mcp as service
+    monkeypatch.setattr(service, 'store', db_store)
+    result = await service.wait_video_task(str(row['id']), 1)
+    assert result['next_action']=='report_unknown_and_finish'
+    assert not result['continue_waiting'] and not result['failed']
+    assert result['resume_call']['arguments']['request_key']==row['request_key']
+    assert (await db_store.get(str(row['id'])))['state']=='submission_unknown'
+
+
+@pytest.mark.asyncio
+async def test_media_repair_preserves_actual_bytes_and_creative_inputs(monkeypatch):
+    from io import BytesIO
+    from types import SimpleNamespace
+    from PIL import Image
+    from services import kie_mcp_media_repair as media
+    from services import oss_service
+    from core import config
+    from services.adapters.kie.client import KieClient
+    image = BytesIO()
+    Image.new('RGB',(8,8),'red').save(image,format='PNG')
+    content = image.getvalue()
+    bucket = SimpleNamespace(get_object=lambda key: BytesIO(content))
+    monkeypatch.setattr(oss_service,'get_oss_service',lambda: SimpleNamespace(bucket=bucket))
+    monkeypatch.setattr(oss_service,'is_configured_external_oss_url',lambda url: True)
+    monkeypatch.setattr(config,'get_settings',lambda: SimpleNamespace(kie_api_key='fake-test-key'))
+    upload = AsyncMock(return_value='https://tempfile.example/fixed.png')
+    monkeypatch.setattr(KieClient,'upload_image_bytes',upload)
+    source = 'https://cdn.example/personal/7aaf08f8/images/uploaded/test.png'
+    original = {'model':'wan/3-0-video','input':{'first_frame_url':source,'reference_image_urls':[source], 'prompt':'Magnetic door decoration','duration':16,'audio':False,'resolution':'720P'}}
+    from uuid import uuid4
+    result = await media.repair_payload({'id':uuid4(),'payload':original})
+    assert upload.await_count==1 and upload.await_args.args[1]==content
+    assert upload.await_args.args[2]=='image/png'
+    assert original['input']['first_frame_url']==source
+    for key in ('prompt','duration','audio','resolution'):
+        assert result['input'][key]==original['input'][key]
+    assert result['input']['first_frame_url']==result['input']['reference_image_urls'][0]
+
+
+@pytest.mark.asyncio
+async def test_media_repair_charge_changes_during_upload_blocks_post(db_store, monkeypatch):
+    row = await start(db_store, monkeypatch)
+    original = {**row['payload'], 'input': {**row['payload']['input'], 'image_urls':['https://oss.example/image.jpg']}}
+    await db_store.query('UPDATE public.kie_mcp_video_tasks SET payload=%s::jsonb WHERE id=%s RETURNING id',(json.dumps(original),row['id']))
+    failure = failed(message='Image fetch failed',code='400')
+    await flow.advance(await db_store.claim(), AsyncMock(return_value=failure))
+    from services import kie_mcp_media_repair as media
+    monkeypatch.setattr(media,'repair_payload',AsyncMock(return_value=original))
+    request = AsyncMock(side_effect=[failure,{**failure,'creditsConsumed':9}])
+    await flow.advance(await due(db_store,row),request)
+    assert [c.args[0] for c in request.await_args_list]==['GET','GET']
+    saved = await db_store.get(str(row['id']))
+    assert saved['retry_stop_reason']=='previous_attempt_charged' and saved['attempt_number']==1

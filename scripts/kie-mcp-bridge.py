@@ -110,8 +110,13 @@ def main():
                 result = json.loads(body) if body else None
         except (OSError, ValueError):
             # No retries: a failed creation response can still mean the job was submitted.
+            args = (message.get('params') or {}).get('arguments') or {}
+            resume = ({'tool': 'recover_video_task', 'arguments': {'request_key': args['request_key']}}
+                      if args.get('request_key') else
+                      {'tool': 'get_video_task', 'arguments': {'task_id': args['task_id']}} if args.get('task_id') else None)
             result = {'jsonrpc': '2.0', 'id': message.get('id'), 'error': {
-                'code': -32000, 'message': 'KIE MCP connection failed. Do not retry uncertain video creation with a new request_key.'}}
+                'code': -32000, 'message': 'KIE MCP connection failed; result unknown, not generation failure. Recover the ORIGINAL task; never create a replacement. After three consecutive failures report outage and stop foreground waiting.',
+                'data': {'state': 'unknown', 'next_action': 'recover_same_task', 'resume_call': resume}}}
         if message.get('method') == 'initialize' and isinstance(result, dict):
             protocol = result.get('result', {}).get('protocolVersion')
         if 'id' in message and result is not None:
