@@ -4,6 +4,7 @@
 提供文件上传功能，使用阿里云 OSS + CDN 加速。
 """
 
+import asyncio
 import base64
 from typing import Optional
 
@@ -99,7 +100,8 @@ class StorageService:
         try:
             # 上传到 OSS
             oss_service = get_oss_service()
-            result = oss_service.upload_bytes(
+            result = await asyncio.to_thread(
+                oss_service.upload_bytes,
                 content=file_data,
                 user_id=user_id,
                 ext=extension,

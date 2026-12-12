@@ -1,4 +1,5 @@
 """Bridge preserves MCP messages and never logs or retries credentials."""
+import base64
 import importlib.util
 import io
 import json
@@ -79,3 +80,101 @@ def test_bridge_rejects_public_credential_file(monkeypatch, token_file):
     setup_io(monkeypatch, token_file, [])
     with pytest.raises(SystemExit, match='0600'):
         bridge.main()
+
+
+def local_request(path):
+    return {'jsonrpc': '2.0', 'id': 7, 'method': 'tools/call',
+            'params': {'name': 'upload_local_image', 'arguments': {'local_path': str(path)}}}
+
+
+def test_local_upload_reads_unicode_filename_and_keeps_bytes_out_of_result(tmp_path):
+    path = tmp_path / '商品 图片.PNG'
+    content = b'\x89PNG\r\n\x1a\n' + b'example'
+    path.write_bytes(content)
+    message = local_request(path)
+    outgoing = bridge.prepare_local_upload(message)
+    assert message['params']['name'] == 'upload_local_image'
+    assert outgoing['id'] == 7
+    assert outgoing['params']['name'] == 'upload_image'
+    assert base64.b64decode(outgoing['params']['arguments']['image_data']) == content
+    assert str(path) not in json.dumps(outgoing)
+
+
+@pytest.mark.parametrize('kind', ['missing', 'directory', 'relative', 'symlink', 'empty', 'oversize', 'nonimage', 'wrongextension'])
+def test_invalid_local_image_never_reaches_server(monkeypatch, token_file, tmp_path, kind):
+    path = tmp_path / 'image.png'
+    if kind == 'directory':
+        path.mkdir()
+    elif kind == 'relative':
+        path = Path('relative.png')
+    elif kind == 'symlink':
+        target = tmp_path / 'target.png'
+        target.write_bytes(b'\x89PNG\r\n\x1a\n')
+        path.symlink_to(target)
+    elif kind == 'oversize':
+        with path.open('wb') as file:
+            file.truncate(bridge.MAX_IMAGE_SIZE + 1)
+    elif kind in ('empty', 'nonimage', 'wrongextension'):
+        if kind == 'wrongextension':
+            path = path.with_suffix('.txt')
+        path.write_bytes(b'' if kind == 'empty' else b'sensitive text, not an image')
+    output = setup_io(monkeypatch, token_file, [local_request(path)])
+    opener = Mock()
+    monkeypatch.setattr(bridge.urllib.request, 'build_opener', Mock(return_value=opener))
+    bridge.main()
+    opener.open.assert_not_called()
+    result = json.loads(output.getvalue())
+    assert result['id'] == 7
+    assert result['result']['isError'] is True
+    assert str(path) not in output.getvalue()
+
+
+def test_local_tool_discovery_requires_server_support():
+    message = {'method': 'tools/list'}
+    old = {'result': {'tools': [{'name': 'create_video'}]}}
+    assert bridge.adapt_tools(message, old) == old
+    updated = {'result': {'tools': [{'name': 'upload_image'}, {'name': 'show_video', '_meta': {'ui': {'resourceUri': 'ui://player'}}}]}}
+    tools = bridge.adapt_tools(message, updated)['result']['tools']
+    assert tools[0]['name'] == 'upload_local_image'
+    assert tools[0]['inputSchema']['required'] == ['local_path']
+    assert 'image_data' not in tools[0]['inputSchema']['properties']
+    assert tools[1]['_meta']['ui']['resourceUri'] == 'ui://player'
+
+
+def test_wait_does_not_block_status_and_each_request_is_sent_once(monkeypatch, token_file):
+    import threading
+    released = threading.Event()
+    messages = [{'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'wait_video_task'}},
+                {'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':'get_video_task'}}]
+    output = setup_io(monkeypatch, token_file, messages)
+    sent = []
+    def open_request(request, timeout):
+        message = json.loads(request.data)
+        sent.append(message['id'])
+        if message['id'] == 1:
+            assert released.wait(2), 'Status was blocked behind wait_video_task'
+        else:
+            released.set()
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=None)
+        response.read.return_value = json.dumps({'jsonrpc':'2.0','id':message['id'],'result':{}}).encode()
+        return response
+    opener = Mock();opener.open.side_effect = open_request
+    monkeypatch.setattr(bridge.urllib.request,'build_opener',Mock(return_value=opener))
+    bridge.main()
+    assert sorted(sent)==[1,2]
+    assert {r['id'] for r in map(json.loads, output.getvalue().splitlines())}=={1,2}
+
+
+def test_lost_create_response_returns_original_resume_key(monkeypatch, token_file):
+    output = setup_io(monkeypatch, token_file, [{'jsonrpc':'2.0', 'id':9, 'method':'tools/call',
+        'params':{'name':'create_video','arguments':{'request_key':'original-request-key'}}}])
+    opener = Mock()
+    opener.open.side_effect = OSError('connection lost')
+    monkeypatch.setattr(bridge.urllib.request, 'build_opener', Mock(return_value=opener))
+    bridge.main()
+    opener.open.assert_called_once()
+    data = json.loads(output.getvalue())['error']['data']
+    assert data['state']=='unknown'
+    assert data['resume_call']=={'tool':'recover_video_task','arguments':{'request_key':'original-request-key'}}
