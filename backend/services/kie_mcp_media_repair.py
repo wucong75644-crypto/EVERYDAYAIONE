@@ -25,9 +25,43 @@ def image_sources(payload):
     return list(dict.fromkeys(result))
 
 
+def owned_object_key(source):
+    from services.oss_service import is_configured_external_oss_url
+    parsed = urlsplit(source)
+    owner = str(uuid5(NAMESPACE_URL, 'everydayai:personal-kie-mcp'))
+    short = hashlib.md5(owner.encode(), usedforsecurity=False).hexdigest()[:8]
+    key = unquote(parsed.path).lstrip('/')
+    if (not is_configured_external_oss_url(source) or parsed.username or parsed.password
+            or parsed.port not in (None, 443) or parsed.query or parsed.fragment
+            or not key.startswith('personal/'+short+'/images/') or '..' in key.split('/')):
+        raise ValueError('Image is not an owned MCP upload')
+    return key
+
+
+async def diagnose_image_access(row):
+    """Generic provider 500 is not evidence of image failure; confirm owned URL denial."""
+    sources = image_sources(row['payload'])
+    if not sources:
+        return None
+    try:
+        for source in sources:
+            owned_object_key(source)
+        async with asyncio.timeout(10):
+            # No credentials, redirects, arbitrary hosts or response-body download.
+            async with httpx.AsyncClient(timeout=3, follow_redirects=False) as client:
+                for source in sources:
+                    async with client.stream('GET', source) as response:
+                        if response.status_code in (401, 403, 404, 410):
+                            return {'anonymous_http_status': response.status_code,
+                                    'owned_image_count': len(sources)}
+    except (ValueError, httpx.HTTPError, TimeoutError):
+        pass
+    return None
+
+
 async def repair_payload(row):
     from core.config import get_settings
-    from services.oss_service import get_oss_service, is_configured_external_oss_url
+    from services.oss_service import get_oss_service
     from services.workspace_coordination import finish_file_io
     from services.kie_mcp_upload import decode_image
     from services.adapters.kie.client import KieClient
@@ -41,14 +75,7 @@ async def repair_payload(row):
     async with asyncio.timeout(80):
         async with httpx.AsyncClient(timeout=25, headers={'Authorization': 'Bearer '+get_settings().kie_api_key}) as client:
             for source in sources:
-                parsed = urlsplit(source)
-                owner = str(uuid5(NAMESPACE_URL, 'everydayai:personal-kie-mcp'))
-                short = hashlib.md5(owner.encode(), usedforsecurity=False).hexdigest()[:8]
-                key = unquote(parsed.path).lstrip('/')
-                if (not is_configured_external_oss_url(source) or parsed.username or parsed.password
-                        or parsed.port not in (None, 443) or parsed.query or parsed.fragment
-                        or not key.startswith('personal/'+short+'/images/') or '..' in key.split('/')):
-                    raise ValueError('Image is not an owned MCP upload')
+                key = owned_object_key(source)
                 def read_owned():
                     obj = oss.bucket.get_object(key)
                     try:

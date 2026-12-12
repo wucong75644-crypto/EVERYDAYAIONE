@@ -395,3 +395,47 @@ async def test_media_repair_charge_changes_during_upload_blocks_post(db_store, m
     assert [c.args[0] for c in request.await_args_list]==['GET','GET']
     saved = await db_store.get(str(row['id']))
     assert saved['retry_stop_reason']=='previous_attempt_charged' and saved['attempt_number']==1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status,denied', [(200,False),(403,True),(404,True),(500,False),(302,False)])
+async def test_generic_failure_media_diagnosis_requires_owned_public_denial(monkeypatch,status,denied):
+    import httpx
+    from services import kie_mcp_media_repair as media, oss_service
+    monkeypatch.setattr(oss_service,'is_configured_external_oss_url',lambda url: True)
+    source='https://cdn.example/personal/7aaf08f8/images/uploaded/test.jpg'
+    seen=[]
+    def respond(request):
+        seen.append(request)
+        assert 'authorization' not in request.headers
+        return httpx.Response(status)
+    factory=httpx.AsyncClient
+    monkeypatch.setattr(media.httpx,'AsyncClient',lambda **kw: factory(transport=httpx.MockTransport(respond),**kw))
+    result=await media.diagnose_image_access({'payload':{'input':{'image_urls':[source]}}})
+    assert bool(result)==denied and len(seen)==1
+    if denied:
+        assert result['anonymous_http_status']==status
+    monkeypatch.setattr(oss_service,'is_configured_external_oss_url',lambda url: False)
+    assert await media.diagnose_image_access({'payload':{'input':{'image_urls':[source]}}}) is None
+    assert len(seen)==1
+
+
+@pytest.mark.asyncio
+async def test_generic_provider_error_with_verified_media_denial_repairs_before_retry(db_store,monkeypatch):
+    row=await start(db_store,monkeypatch)
+    original={**row['payload'],'input':{**row['payload']['input'],'image_urls':['https://oss.example/image.jpg']}}
+    await db_store.query('UPDATE public.kie_mcp_video_tasks SET payload=%s::jsonb WHERE id=%s RETURNING id',(json.dumps(original),row['id']))
+    failure=failed()
+    await flow.advance(await db_store.claim(),AsyncMock(return_value=failure))
+    from services import kie_mcp_media_repair as media
+    diagnose=AsyncMock(return_value={'anonymous_http_status':403,'owned_image_count':1})
+    monkeypatch.setattr(media,'diagnose_image_access',diagnose)
+    repaired={**original,'input':{**original['input'],'image_urls':['https://tempfile.example/fixed.jpg']}}
+    monkeypatch.setattr(media,'repair_payload',AsyncMock(return_value=repaired))
+    request=AsyncMock(side_effect=[failure,failure,{'taskId':'vendor-2'}])
+    await flow.advance(await due(db_store,row),request)
+    saved=await db_store.get(str(row['id']))
+    assert saved['attempt_number']==2 and saved['attempt_history'][0]['media_repaired']
+    assert saved['attempt_history'][0]['failure']['transport_diagnosis']['anonymous_http_status']==403
+    assert saved['payload']['input']==repaired['input']
+    assert [c.args[0] for c in request.await_args_list]==['GET','GET','POST']

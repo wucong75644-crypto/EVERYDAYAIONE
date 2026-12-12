@@ -117,8 +117,12 @@ async def advance(row, request=None, archiver=None):
                 if stop is None and row['state'] == 'retry_wait':
                     # Re-read authoritative failure and billing just before the next POST.
                     repaired = None
-                    if failure['category'] == 'image_fetch_failure':
-                        from services.kie_mcp_media_repair import repair_payload
+                    from services.kie_mcp_media_repair import repair_payload, diagnose_image_access
+                    diagnosis = None
+                    if failure['category'] == 'transient_provider_failure' and not any(
+                            attempt.get('media_repaired') for attempt in row.get('attempt_history', [])):
+                        diagnosis = await diagnose_image_access(current)
+                    if failure['category'] == 'image_fetch_failure' or diagnosis:
                         try:
                             repaired = await repair_payload(current)
                         except Exception:
@@ -131,6 +135,8 @@ async def advance(row, request=None, archiver=None):
                             await store.finish(row, error_code='RECHECK_PROVIDER_STATE')
                             return
                         failure = {**failure_details(latest), 'attempt_number': row.get('attempt_number', 1)}
+                        if diagnosis:
+                            failure['transport_diagnosis'] = diagnosis
                         current = {**current, 'failure': failure, 'credits_consumed': credits(latest.get('creditsConsumed'))}
                         stop = retry_stop_reason(current, failure)
                         if stop:
