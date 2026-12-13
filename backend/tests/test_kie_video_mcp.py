@@ -45,12 +45,12 @@ def test_auth_and_protocol(settings, monkeypatch, redis):
         response = client.post('/api/kie-mcp/', headers=headers, json={
             "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         tools = response.json()['result']['tools']
-        assert {t['name'] for t in tools} == {'upload_image', 'list_video_models', 'get_video_model_guide', 'get_video_model_example', 'recommend_video_model', 'estimate_video_cost', 'create_video', 'get_video_task', 'wait_video_task', 'recover_video_task', 'list_video_tasks', 'show_video', 'report_video_playback', 'get_video_playback'}
+        assert {t['name'] for t in tools} == {'upload_image', 'list_video_models', 'get_video_model_guide', 'get_video_model_example', 'recommend_video_model', 'estimate_video_cost', 'create_video', 'get_video_task', 'wait_video_task', 'recover_video_task', 'list_video_tasks', 'show_video', 'report_video_playback', 'get_video_playback', 'prepare_video_download'}
         player = next(t for t in tools if t['name'] == 'show_video')
-        assert player['_meta']['ui']['resourceUri'] == 'ui://kie-video/player-v2.html'
+        assert player['_meta']['ui']['resourceUri'] == 'ui://kie-video/player-v3.html'
         response = client.post('/api/kie-mcp/', headers=headers, json={
             "jsonrpc": "2.0", "id": 20, "method": "resources/read",
-            "params": {"uri": "ui://kie-video/player-v2.html"}})
+            "params": {"uri": "ui://kie-video/player-v3.html"}})
         resource = response.json()['result']['contents'][0]
         assert resource['mimeType'] == 'text/html;profile=mcp-app'
         assert resource['_meta']['ui']['csp']['connectDomains'] == ['https://everydayai.com.cn']

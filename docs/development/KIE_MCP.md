@@ -569,7 +569,7 @@ without downloading again, overwriting it, or generating another video.
 `create_video` mounts the player immediately and the same frame follows the task.
 Success means deliver and finish; do not open another player by default.
 `show_video(task_id)` is read-only and is only for explicit redisplay/recovery or
-clients requiring separate display. New resources use `ui://kie-video/player-v2.html`. The tool descriptor binds
+clients requiring separate display. New resources use `ui://kie-video/player-v3.html`. The tool descriptor binds
 this resource via `_meta.ui.resourceUri`; resources/read returns
 `text/html;profile=mcp-app` with CSP allowing only configured CDN/preview media origins and the task-watch origin.
 The SDK 1.12 adapter preserves resource metadata without upgrading shared backend
@@ -907,4 +907,18 @@ iframe CSS can force the parent Codex container width or hide its title.
 - 新增展示和同键重新创建返回的播放器不替换原实例；只能证明自己加载成功。旧版已加载的框不会自动执行新 JavaScript，历史回报无法补造。旧结果重载后若只能从状态查询获得能力，标记 `unbound`，不能冒充原框或证明历史切换；新版本首次创建的实例才有完整原框归属与切换证据。
 - 回传能力只在 `_meta` 中传递，模型侧查询不返回能力。签名有独立用途，不能使用只读 watch 令牌回报，也不能跨任务/跨实例使用。客户端上报始终是观测数据，不能替代供应商核实后的生成/扣费状态。
 
-新版资源地址为 `ui://kie-video/player-v2.html`，避免新框继续复用旧版资源缓存；旧 v1 资源读取仍兼容。已加载的旧页面不能被服务端替换或追溯补造观测。
+新版资源地址为 `ui://kie-video/player-v3.html`，避免新框继续复用旧版资源缓存；旧 v1/v2 资源读取仍兼容。已加载的旧页面不能被服务端替换或追溯补造观测。
+
+
+### 复制视频文件与直接下载
+
+播放器在视频成功后提供两个悬浮小按钮，不增加外围卡片。归档未完成时按钮不可用；准备完成后动作由用户点击触发，不阻塞正常 `deliver_and_finish`，不调用任何生成接口。
+
+- `prepare_video_download(task_id, video_index=0)` 仅向 Apps 暴露，确认永久归档、确定所属任务的 OSS key，复用 `_build_upload_headers` 补齐 `Content-Disposition: attachment`，保留所有自定义元数据，并再次校验归属、SHA-256、大小及源站下载头。新归档上传也复用同一头部函数。补头不重新编码、不下载重传视频，也不声称 CDN 旧缓存立刻失效。
+- 新版本地桥在 `tools/list` 中增加 app-only `download_video_file` 和 macOS 专用 `copy_video_file`；只在结果 `_meta.kie/local-file-actions` 宣告本地能力。播放器不依赖 iframe 未必支持的 `tools/list` 调用，不假设远程 MCP 能访问客户端系统剪贴板。
+- 本地操作只接受任务 ID/序号，内部只读查询 `get_video_task`，只保存该任务已归档的精确 CDN HTTPS 地址；不接受调用方 URL、输出路径或文件名，不使用供应商临时结果。下载器不携带 MCP 凭据、不跟随跳转，限制大小/时长，流式检查长度与 MP4 文件头，保存 SHA-256 清单，缓存以锁和原子替换共享。既有下载内容不同则拒绝覆盖。
+- 下载到 `~/Downloads/Kie Video/`，不打开播放页。复制将已验证的本地 MP4 写入 macOS 文件剪贴板（文件 URL/NSFilenamesPboardType），不是文本链接，不发送消息。缓存保留在 `~/Library/Caches/KieVideo/files/` 供粘贴读取。Windows/Linux 当前仅提供下载，不能冒称已实现文件剪贴板。
+- 没有本地桥时，下载仅在宿主声明 `downloadFile` 能力后走标准 `ui/download-file`，使用 CDN `resource_link`；不静默改成打开网页。不能复制文件时按钮禁用并说明原因，不降级成复制链接。宿主拒绝/取消/超时均反馈实际状态。
+- 安装仍复制单文件 `scripts/kie-mcp-bridge.py` 到本地配置中的桥路径；已经运行的旧桥进程需重新加载才会宣告新增本地工具。已加载的旧播放器不会凭服务端更新自动变出新按钮。
+
+验证区分：Chrome/官方 AppBridge 验证按钮协议、本地/宿主分支、失败反馈及无页面跳转；本机另用已生成的 25 秒成片通过真实 stdio 桥下载到 Downloads、校验哈希与解码信息、写入系统文件剪贴板，实际粘贴到企微文件传输助手的未发送输入框。所有验证均不提交视频生成。

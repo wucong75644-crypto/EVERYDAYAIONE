@@ -102,6 +102,40 @@ class RecoveryTests(unittest.TestCase):
         with patch.object(r,'database_snapshot',return_value=[['backend/migrations/new.sql','abc']]):
             with self.assertRaisesRegex(RuntimeError,'migration was already applied'):self.run_recovery()
         self.assertTrue(self.lock.exists())
+    def partial_sync(self):
+        (self.lock/'attempt').write_text('commit='+'a'*40+'\nsource=codex/task/canvas\n')
+        self.manifest=dict(recovery_mode='partial_sync',baseline_commit='b'*40,
+            files={'backend/main.py':hashlib.sha256(b'candidate').hexdigest(), 'backend/new.py':hashlib.sha256(b'new').hexdigest()},
+            baseline_files={'backend/main.py':hashlib.sha256(b'verified').hexdigest(), 'backend/new.py':None},
+            local_log=dict(sha256='c'*64,stages=['preflight','tests_and_build','remote_mutation','frontend_sync','backend_sync']))
+    def test_partial_sync_archives_mixed_known_files_without_claiming_deployed(self):
+        self.partial_sync();self.run_recovery()
+        receipt=json.loads((self.app/'.release-recovery').read_text())
+        self.assertEqual(receipt['status'],'recovered_not_deployed')
+        self.assertIsNone(receipt['observed_files']['backend/new.py'])
+        self.assertFalse((self.app/'.release-provenance').exists())
+    def test_frontend_only_interruption_uses_the_same_file_and_owner_guards(self):
+        self.partial_sync();self.manifest['local_log']['stages'].pop()
+        self.run_recovery();self.assertFalse(self.lock.exists())
+    def test_partial_sync_accepts_exact_candidate_files(self):
+        self.partial_sync();(self.app/'backend/main.py').write_text('candidate')
+        (self.app/'backend/new.py').write_text('new');self.run_recovery()
+        self.assertFalse(self.lock.exists())
+    def test_partial_sync_rejects_unknown_bytes_symlinks_and_missing_existing_file(self):
+        self.partial_sync()
+        (self.app/'backend/main.py').write_text('foreign')
+        with self.assertRaisesRegex(RuntimeError,'differs'):self.run_recovery()
+        (self.app/'backend/main.py').unlink()
+        with self.assertRaisesRegex(RuntimeError,'missing'):self.run_recovery()
+        (self.app/'backend/main.py').symlink_to('/etc/passwd')
+        with self.assertRaisesRegex(RuntimeError,'unsafe|missing'):self.run_recovery()
+        self.assertTrue(self.lock.exists())
+    def test_partial_sync_requires_own_attempt_and_exact_stage(self):
+        self.partial_sync();(self.lock/'attempt').unlink()
+        with self.assertRaisesRegex(RuntimeError,'recorded attempt'):self.run_recovery()
+        self.partial_sync();self.manifest['local_log']['stages'].append('migrations')
+        with self.assertRaisesRegex(RuntimeError,'stage evidence'):self.run_recovery()
+        self.assertTrue(self.lock.exists())
     def test_symlink_and_path_escape_rejected(self):
         for path in ('backend/../secret','/etc/passwd'):
             with self.assertRaisesRegex(RuntimeError,'Unsafe'):r.validate_manifest(self.app,{path:'a'*64})

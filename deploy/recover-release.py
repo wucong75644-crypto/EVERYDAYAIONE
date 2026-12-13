@@ -69,6 +69,31 @@ def validate_manifest(app, manifest, *, allow_absent=False):
                 'Production differs from the identified failed candidate: ' + name)
 
 
+def validate_partial_sync(app, proof):
+    require(re.fullmatch(r'[a-f0-9]{40}', proof.get('baseline_commit', '')), 'Partial-sync baseline missing')
+    log = proof.get('local_log', {})
+    require(re.fullmatch(r'[a-f0-9]{64}', log.get('sha256', '')) and log.get('stages') in (
+            ['preflight','tests_and_build','remote_mutation','frontend_sync'],
+            ['preflight','tests_and_build','remote_mutation','frontend_sync','backend_sync']),
+            'Partial-sync stage evidence invalid')
+    files, baseline = proof['files'], proof.get('baseline_files', {})
+    require(bool(files) and files.keys() == baseline.keys(), 'Partial-sync evidence incomplete')
+    observed = {}
+    for name, candidate in files.items():
+        require(isinstance(candidate, str) and re.fullmatch(r'[a-f0-9]{64}', candidate) and
+                (baseline[name] is None or isinstance(baseline[name], str) and re.fullmatch(r'[a-f0-9]{64}', baseline[name])),
+                'Partial-sync file digest invalid')
+        require(not name.startswith('backend/migrations/'), 'Partial-sync migration change prohibited')
+        # Validate path safety before inspecting absence or bytes; no symlink is accepted.
+        try:
+            validate_manifest(app, {name: candidate})
+            observed[name] = candidate
+        except RuntimeError:
+            validate_manifest(app, {name: baseline[name]}, allow_absent=True)
+            observed[name] = baseline[name]
+    return observed
+
+
 def database_snapshot(app):
     import psycopg
     from dotenv import dotenv_values
@@ -106,7 +131,8 @@ def recover(owner, failed_commit, branch, manifest, app=APP):
         require(not active_writers(), 'Deployment writer still active')
         marker = app / '.release-provenance'
         pre_mutation = manifest.get('recovery_mode') == 'pre_mutation'
-        proof = manifest if pre_mutation else None
+        partial_sync = manifest.get('recovery_mode') == 'partial_sync'
+        proof = manifest if pre_mutation or partial_sync else None
         files = proof['files'] if proof else manifest
         if pre_mutation:
             require(attempt.exists(), 'Pre-mutation recovery requires the recorded attempt')
@@ -122,7 +148,11 @@ def recover(owner, failed_commit, branch, manifest, app=APP):
         elif marker.exists():
             fields = dict(line.split('=', 1) for line in marker.read_text().splitlines() if '=' in line)
             require(fields.get('source') == branch, 'Another task has production provenance; do not recover it')
-        validate_manifest(app, files, allow_absent=pre_mutation)
+        if partial_sync:
+            require(attempt.exists(), 'Partial-sync recovery requires the recorded attempt')
+            files = validate_partial_sync(app, proof)
+        else:
+            validate_manifest(app, files, allow_absent=pre_mutation)
         ledger = database_snapshot(app)
         if pre_mutation:
             require(not any(path in files and files[path] is None for path, _ in ledger),
@@ -143,7 +173,7 @@ def recover(owner, failed_commit, branch, manifest, app=APP):
             if (app / 'frontend').is_dir():
                 archive.add(app / 'frontend', arcname='frontend')
         receipt = dict(owner=owner, failed_commit=failed_commit, source=branch,
-                       recovered_at=stamp, manifest=manifest, migrations=ledger,
+                       recovered_at=stamp, manifest=manifest, observed_files=files, migrations=ledger,
                        evidence=str(evidence), status='recovered_not_deployed')
         (evidence / 'recovery.json').write_text(json.dumps(receipt, indent=2))
         for item in evidence.iterdir():
