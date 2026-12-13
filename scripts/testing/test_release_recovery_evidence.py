@@ -46,6 +46,27 @@ class EvidenceTests(unittest.TestCase):
     def test_remote_stage_retains_original_candidate_recovery(self):
         self.log.write_text(self.log.read_text()+'DEPLOY_STAGE stage=remote_mutation\n')
         self.assertNotIn('recovery_mode',self.evidence())
+    def test_partial_backend_sync_accepts_only_known_baseline_or_candidate(self):
+        self.log.write_text(self.log.read_text()+'DEPLOY_STAGE stage=remote_mutation\nDEPLOY_STAGE stage=frontend_sync\nDEPLOY_STAGE stage=backend_sync\n')
+        proof=r.evidence(self.repo,'20261029114642-99999999-11-22',self.failed,'')
+        self.assertEqual(proof['recovery_mode'],'partial_sync')
+        self.assertEqual(proof['baseline_files']['backend/main.py'],hashlib.sha256(b'baseline').hexdigest())
+        self.assertEqual(proof['files']['backend/main.py'],hashlib.sha256(b'candidate').hexdigest())
+        self.assertIsNone(proof['baseline_files']['backend/new.py'])
+        self.log.write_text(self.log.read_text()+'DEPLOY_STAGE stage=migrations\n')
+        self.assertNotIn('recovery_mode',self.evidence())
+    def test_partial_sync_migration_changes_keep_complete_candidate_gate(self):
+        self.log.write_text(self.log.read_text()+'DEPLOY_STAGE stage=remote_mutation\nDEPLOY_STAGE stage=frontend_sync\nDEPLOY_STAGE stage=backend_sync\n')
+        (self.repo/'backend/migrations').mkdir()
+        (self.repo/'backend/migrations/new.sql').write_text('SELECT 1')
+        self.git('add','.');self.git('commit','-qm','migration')
+        old=self.log;self.failed=self.git('rev-parse','HEAD').strip()
+        self.log=old.with_name('20261029T114652Z-'+self.failed+'-99999999.log');old.rename(self.log)
+        self.assertNotIn('recovery_mode',self.evidence())
+    def test_partial_sync_live_publisher_is_rejected(self):
+        self.log.write_text(self.log.read_text()+'DEPLOY_STAGE stage=remote_mutation\nDEPLOY_STAGE stage=frontend_sync\nDEPLOY_STAGE stage=backend_sync\n')
+        with patch.object(r.os,'kill',return_value=None):
+            with self.assertRaisesRegex(RuntimeError,'publisher may still'):self.evidence()
     def test_live_original_publisher_or_public_log_is_rejected(self):
         with patch.object(r.os,'kill',return_value=None):
             with self.assertRaisesRegex(RuntimeError,'publisher may still'):self.evidence()

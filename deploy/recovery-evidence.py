@@ -33,8 +33,14 @@ def evidence(repo, owner, failed, previous):
         raise RuntimeError('Private release log ownership or permissions invalid')
     raw=log.read_bytes()
     stages=re.findall(rb'^DEPLOY_STAGE stage=([^\r\n ]+)',raw,re.M)
-    if stages not in ([b'preflight'],[b'preflight',b'tests_and_build']):
-        return candidate  # A remote mutation or unknown stage requires the old path.
+    partial_sync = stages == [b'preflight', b'tests_and_build', b'remote_mutation', b'frontend_sync', b'backend_sync']
+    if not partial_sync and stages not in ([b'preflight'],[b'preflight',b'tests_and_build']):
+        return candidate  # Later or unknown stages require complete candidate files.
+    if partial_sync:
+        changed=git(repo,'diff','--name-only',base,failed,'--','backend/migrations/').decode().splitlines()
+        deleted=git(repo,'diff','--name-only','--diff-filter=D',base,failed,'--','backend/','deploy/').decode().splitlines()
+        if changed or deleted:
+            return candidate  # No partial-sync recovery for migration or deletion changes.
     try:
         os.kill(int(match[1]),0)
     except ProcessLookupError:
@@ -51,6 +57,13 @@ def evidence(repo, owner, failed, previous):
     if any(pid not in ancestors and ('bash deploy/deploy.sh' in command or 'bash deploy/release.sh' in command)
            for pid,(_,command) in processes.items()):
         raise RuntimeError('Another local publisher may still be running')
+    if partial_sync:
+        alternatives={}
+        for name in paths:
+            exists=subprocess.run(['git','-C',str(repo),'cat-file','-e',base+':'+name],capture_output=True).returncode==0
+            alternatives[name]=hashlib.sha256(git(repo,'show',base+':'+name)).hexdigest() if exists else None
+        return dict(recovery_mode='partial_sync',baseline_commit=base,files=candidate,baseline_files=alternatives,
+                    local_log=dict(name=log.name,sha256=hashlib.sha256(raw).hexdigest(),stages=[v.decode() for v in stages]))
     if not re.fullmatch('[a-f0-9]{40}',previous or ''):
         raise RuntimeError('Pre-mutation recovery requires the unchanged production commit')
     for descendant in ('origin/main',failed):
