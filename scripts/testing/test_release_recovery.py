@@ -114,6 +114,9 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(receipt['status'],'recovered_not_deployed')
         self.assertIsNone(receipt['observed_files']['backend/new.py'])
         self.assertFalse((self.app/'.release-provenance').exists())
+    def test_frontend_only_interruption_uses_the_same_file_and_owner_guards(self):
+        self.partial_sync();self.manifest['local_log']['stages'].pop()
+        self.run_recovery();self.assertFalse(self.lock.exists())
     def test_partial_sync_accepts_exact_candidate_files(self):
         self.partial_sync();(self.app/'backend/main.py').write_text('candidate')
         (self.app/'backend/new.py').write_text('new');self.run_recovery()

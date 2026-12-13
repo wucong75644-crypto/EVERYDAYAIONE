@@ -33,7 +33,8 @@ def evidence(repo, owner, failed, previous):
         raise RuntimeError('Private release log ownership or permissions invalid')
     raw=log.read_bytes()
     stages=re.findall(rb'^DEPLOY_STAGE stage=([^\r\n ]+)',raw,re.M)
-    partial_sync = stages == [b'preflight', b'tests_and_build', b'remote_mutation', b'frontend_sync', b'backend_sync']
+    partial_sync = stages in ([b'preflight', b'tests_and_build', b'remote_mutation', b'frontend_sync'],
+                              [b'preflight', b'tests_and_build', b'remote_mutation', b'frontend_sync', b'backend_sync'])
     if not partial_sync and stages not in ([b'preflight'],[b'preflight',b'tests_and_build']):
         return candidate  # Later or unknown stages require complete candidate files.
     if partial_sync:

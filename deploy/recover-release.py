@@ -72,8 +72,9 @@ def validate_manifest(app, manifest, *, allow_absent=False):
 def validate_partial_sync(app, proof):
     require(re.fullmatch(r'[a-f0-9]{40}', proof.get('baseline_commit', '')), 'Partial-sync baseline missing')
     log = proof.get('local_log', {})
-    require(re.fullmatch(r'[a-f0-9]{64}', log.get('sha256', '')) and log.get('stages') ==
-            ['preflight','tests_and_build','remote_mutation','frontend_sync','backend_sync'],
+    require(re.fullmatch(r'[a-f0-9]{64}', log.get('sha256', '')) and log.get('stages') in (
+            ['preflight','tests_and_build','remote_mutation','frontend_sync'],
+            ['preflight','tests_and_build','remote_mutation','frontend_sync','backend_sync']),
             'Partial-sync stage evidence invalid')
     files, baseline = proof['files'], proof.get('baseline_files', {})
     require(bool(files) and files.keys() == baseline.keys(), 'Partial-sync evidence incomplete')

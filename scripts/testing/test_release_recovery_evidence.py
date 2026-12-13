@@ -63,6 +63,9 @@ class EvidenceTests(unittest.TestCase):
         old=self.log;self.failed=self.git('rev-parse','HEAD').strip()
         self.log=old.with_name('20261029T114652Z-'+self.failed+'-99999999.log');old.rename(self.log)
         self.assertNotIn('recovery_mode',self.evidence())
+    def test_frontend_only_interruption_is_bound_to_partial_sync(self):
+        self.log.write_text(self.log.read_text()+'DEPLOY_STAGE stage=remote_mutation\nDEPLOY_STAGE stage=frontend_sync\n')
+        self.assertEqual(self.evidence()['recovery_mode'],'partial_sync')
     def test_partial_sync_live_publisher_is_rejected(self):
         self.log.write_text(self.log.read_text()+'DEPLOY_STAGE stage=remote_mutation\nDEPLOY_STAGE stage=frontend_sync\nDEPLOY_STAGE stage=backend_sync\n')
         with patch.object(r.os,'kill',return_value=None):
