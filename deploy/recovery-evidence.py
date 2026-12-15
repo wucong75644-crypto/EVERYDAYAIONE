@@ -5,6 +5,7 @@ This helper never writes production and cannot declare a deployment successful.
 """
 import argparse
 import base64
+import datetime
 import hashlib
 import json
 import os
@@ -15,6 +16,74 @@ import subprocess
 
 def git(repo, *args):
     return subprocess.check_output(['git', '-C', str(repo), *args])
+
+
+def check_publishers(pid):
+    try:
+        os.kill(pid,0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise RuntimeError('Original local publisher may still be running')
+    ancestors={os.getpid()}
+    current=os.getppid()
+    # Exclude the current recover command, but never another publisher.
+    rows=subprocess.check_output(['ps','-axo','pid=,ppid=,args='],text=True).splitlines()
+    processes={int(v[0]):(int(v[1]),v[2]) for row in rows if len(v:=row.strip().split(None,2))==3}
+    while current in processes and current not in ancestors:
+        ancestors.add(current);current=processes[current][0]
+    if any(pid not in ancestors and ('bash deploy/deploy.sh' in command or 'bash deploy/release.sh' in command)
+           for pid,(_,command) in processes.items()):
+        raise RuntimeError('Another local publisher may still be running')
+
+
+def before_attempt(repo, owner, failed, previous, previous_source):
+    """Explicit legacy recovery only for a uniquely correlated docs-only push."""
+    match = re.fullmatch(r'(\d{14})-(\d+)-\d+-\d+', owner)
+    if not match or not re.fullmatch('[a-f0-9]{40}', previous):
+        raise RuntimeError('Missing owner or previous production commit')
+    check_publishers(int(match[2]))
+    branch = git(repo, 'symbolic-ref', '--short', 'HEAD').decode().strip()
+    for ref in (branch, previous_source):
+        if not re.fullmatch(r'codex/task/[A-Za-z0-9_.-]+', ref):
+            raise RuntimeError('Missing task identity')
+    common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').decode().strip())
+    if any((common/'release-logs').glob('*-'+failed+'-*.log')):
+        raise RuntimeError('Executor evidence present; use normal recovery')
+
+    def rev(ref):
+        return git(repo, 'rev-parse', '--verify', ref).decode().strip()
+
+    main = rev('refs/remotes/origin/main')
+    if (previous_source == branch or rev('HEAD') != failed
+            or rev('refs/remotes/origin/'+branch) != failed
+            or rev('refs/remotes/origin/'+previous_source) != previous
+            or git(repo, 'show', '-s', '--format=%P', failed).decode().strip() != main
+            or rev(main+'^{tree}') != rev(previous+'^{tree}')):
+        raise RuntimeError('Task or accepted production baseline mismatch')
+    subprocess.run(['git', '-C', str(repo), 'merge-base', '--is-ancestor', previous, main], check=True)
+    paths = git(repo, 'diff', '--name-only', '-z', '--no-renames', main, failed).split(b'\0')[:-1]
+    allowed = rb'(AGENTS\.md|docs/development/[A-Za-z0-9_-]+\.md|\.agents/skills/[a-z0-9-]+/SKILL\.md)'
+    if not paths or any(not re.fullmatch(allowed, name) for name in paths):
+        raise RuntimeError('Only documentation and skill changes may use before-attempt recovery')
+    for name in paths:
+        if not git(repo, 'ls-tree', failed, '--', name.decode()).startswith(b'100644 blob '):
+            raise RuntimeError('Unexpected file type or deletion')
+
+    # Lock id is minted immediately after the push. Never guess a nearby push.
+    stamp = datetime.datetime.strptime(match[1], '%Y%m%d%H%M%S').replace(tzinfo=datetime.timezone.utc)
+    suffix = '@{'+str(int(stamp.timestamp()))+'} update by push'
+    updates = git(repo, 'reflog', 'show', '--all', '--date=unix', '--format=%H %gD %gs').decode().splitlines()
+    pushes = [line for line in updates if line.endswith(suffix)]
+    if pushes != [failed+' refs/remotes/origin/'+branch+suffix]:
+        raise RuntimeError('No unique task push at lock creation')
+    files = {name: hashlib.sha256(git(repo, 'show', previous+':'+name)).hexdigest()
+             for name in ('backend/main.py', 'backend/requirements.txt', 'deploy/release.sh',
+                          'deploy/release-coordination.sh', 'deploy/recovery-evidence.py',
+                          'deploy/recover-release.py')}
+    return dict(recovery_mode='before_attempt_docs', owner=owner, failed_commit=failed,
+                branch=branch, previous_commit=previous, previous_source=previous_source,
+                baseline_commit=main, push=pushes[0], files=files)
 
 
 def evidence(repo, owner, failed, previous):
@@ -42,22 +111,7 @@ def evidence(repo, owner, failed, previous):
         deleted=git(repo,'diff','--name-only','--diff-filter=D',base,failed,'--','backend/','deploy/').decode().splitlines()
         if changed or deleted:
             return candidate  # No partial-sync recovery for migration or deletion changes.
-    try:
-        os.kill(int(match[1]),0)
-    except ProcessLookupError:
-        pass
-    else:
-        raise RuntimeError('Original local publisher may still be running')
-    ancestors={os.getpid()}
-    current=os.getppid()
-    # Exclude the current recover command, but never another publisher.
-    rows=subprocess.check_output(['ps','-axo','pid=,ppid=,args='],text=True).splitlines()
-    processes={int(v[0]):(int(v[1]),v[2]) for row in rows if len(v:=row.strip().split(None,2))==3}
-    while current in processes and current not in ancestors:
-        ancestors.add(current);current=processes[current][0]
-    if any(pid not in ancestors and ('bash deploy/deploy.sh' in command or 'bash deploy/release.sh' in command)
-           for pid,(_,command) in processes.items()):
-        raise RuntimeError('Another local publisher may still be running')
+    check_publishers(int(match[1]))
     if partial_sync:
         alternatives={}
         for name in paths:
@@ -81,6 +135,10 @@ def evidence(repo, owner, failed, previous):
 if __name__=='__main__':
     parser=argparse.ArgumentParser()
     for name in ('repo','owner','failed','previous'):parser.add_argument(name)
+    parser.add_argument('--before-attempt', metavar='PREVIOUS_SOURCE')
     args=parser.parse_args()
-    result=evidence(Path(args.repo),args.owner,args.failed,args.previous)
+    if args.before_attempt is not None:
+        result = before_attempt(Path(args.repo), args.owner, args.failed, args.previous, args.before_attempt)
+    else:
+        result = evidence(Path(args.repo),args.owner,args.failed,args.previous)
     print(base64.b64encode(json.dumps(result).encode()).decode())

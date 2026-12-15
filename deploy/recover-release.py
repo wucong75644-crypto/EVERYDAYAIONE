@@ -111,6 +111,35 @@ def database_snapshot(app):
     return ledger
 
 
+def verify_before_attempt(app, lock, owner, failed, branch, proof):
+    """Recheck the untouched lock, stable marker and deployed files under both guards."""
+    require(proof.get('owner') == owner and proof.get('branch') == branch
+            and proof.get('failed_commit') == failed, 'Recovery identity mismatch')
+    require(re.fullmatch(r'\d{14}-\d+-\d+-\d+', owner), 'Invalid original lock')
+    stamp = datetime.datetime.strptime(owner[:14], '%Y%m%d%H%M%S').replace(tzinfo=datetime.timezone.utc)
+    when = int(stamp.timestamp())
+    expected_push = f'{failed} refs/remotes/origin/{branch}@{{{when}}} update by push'
+    require(proof.get('push') == expected_push, 'Task push does not match original lock')
+    require(list(lock.iterdir()) == [lock/'owner'] and not os.path.lexists(app/'.release-recovery'),
+            'Attempt, prior recovery or unexpected lock metadata present')
+    created = (lock/'owner').stat().st_mtime
+    require(when <= created <= when + 60 and lock.stat().st_mtime_ns == (lock/'owner').stat().st_mtime_ns,
+            'Lock creation time or contents changed')
+    marker = app/'.release-provenance'
+    require(marker.is_file() and not marker.is_symlink() and marker.stat().st_mtime < created,
+            'Missing or changed previous provenance')
+    fields = dict(line.split('=', 1) for line in marker.read_text().splitlines() if '=' in line)
+    require(fields.get('mode') == 'preview' and fields.get('commit') == proof['previous_commit']
+            and fields.get('source') == proof['previous_source'] and fields.get('source') != branch
+            and re.fullmatch('[a-f0-9]{40}', proof['previous_commit'])
+            and re.fullmatch('[a-f0-9]{40}', proof['baseline_commit']),
+            'Previous production identity mismatch')
+    require(set(proof['files']) == {'backend/main.py', 'backend/requirements.txt', 'deploy/release.sh',
+                                   'deploy/release-coordination.sh', 'deploy/recovery-evidence.py',
+                                   'deploy/recover-release.py'}, 'Incomplete production file evidence')
+    validate_manifest(app, proof['files'])
+
+
 def recover(owner, failed_commit, branch, manifest, app=APP):
     require(os.geteuid() == 0, 'Recovery requires the existing management connection')
     require(re.fullmatch(r'[A-Za-z0-9-]+', owner), 'Invalid owner')
@@ -132,9 +161,12 @@ def recover(owner, failed_commit, branch, manifest, app=APP):
         marker = app / '.release-provenance'
         pre_mutation = manifest.get('recovery_mode') == 'pre_mutation'
         partial_sync = manifest.get('recovery_mode') == 'partial_sync'
-        proof = manifest if pre_mutation or partial_sync else None
+        early = manifest.get('recovery_mode') == 'before_attempt_docs'
+        proof = manifest if pre_mutation or partial_sync or early else None
         files = proof['files'] if proof else manifest
-        if pre_mutation:
+        if early:
+            verify_before_attempt(app, lock, owner, failed_commit, branch, proof)
+        elif pre_mutation:
             require(attempt.exists(), 'Pre-mutation recovery requires the recorded attempt')
             require(re.fullmatch(r'[a-f0-9]{40}', proof.get('previous_commit', '')),
                     'Previous production commit missing')
@@ -151,7 +183,7 @@ def recover(owner, failed_commit, branch, manifest, app=APP):
         if partial_sync:
             require(attempt.exists(), 'Partial-sync recovery requires the recorded attempt')
             files = validate_partial_sync(app, proof)
-        else:
+        elif not early:
             validate_manifest(app, files, allow_absent=pre_mutation)
         ledger = database_snapshot(app)
         if pre_mutation:
@@ -182,6 +214,8 @@ def recover(owner, failed_commit, branch, manifest, app=APP):
         require(not active_writers(), 'Writer appeared during recovery')
         # Receipt is written while the original lock still exists. If rename
         # fails, no next publisher can acquire the old lock.
+        if early:
+            verify_before_attempt(app, lock, owner, failed_commit, branch, proof)
         temporary = app / ('.release-recovery.tmp.' + owner)
         temporary.write_text(json.dumps(receipt))
         temporary.chmod(0o600)

@@ -27,7 +27,7 @@ usage() {
   ./deploy/release.sh --message "type: description" --file path/to/file --migration-file backend/migrations/NNN_name.sql
   ./deploy/release.sh --message "type: description" --file-list /tmp/release-files.txt
   ./deploy/release.sh --deploy-task <commit-sha> [--migration-file backend/migrations/NNN_name.sql]
-  ./deploy/release.sh --recover-lock <old-owner> --failed-commit <full-sha>
+  ./deploy/release.sh --recover-lock <old-owner> --failed-commit <full-sha> [--before-attempt-docs]
   ./deploy/release.sh --accept-and-close
   ./deploy/release.sh --deploy-main <commit-sha>
   ./deploy/release.sh --rollback <commit-sha>
@@ -62,6 +62,7 @@ main_repo_root=$(git -C "$repo_root" worktree list --porcelain \
 [[ -n "$main_repo_root" ]] || fail "无法确定仓库主工作树"
 cd "$repo_root"
 
+before_attempt_docs=false
 recover_owner=''
 failed_commit=''
 message=''
@@ -84,6 +85,8 @@ declare -a migration_files=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --before-attempt-docs)
+            before_attempt_docs=true; shift ;;
         --recover-lock)
             [[ $# -ge 2 ]] || fail "--recover-lock 缺少原锁所有者"
             recover_owner=$2; shift 2 ;;
@@ -202,6 +205,9 @@ fi
 if [[ "$enable_oss_internal" == true ]]; then
     [[ "$frontend_only" == false && "$accept_and_close" == false && -z "$rollback_sha" && -z "$recover_owner" && -z "$deploy_main_sha" ]] || fail "--enable-oss-internal 只用于包含后端的任务发布"
 fi
+if [[ "$before_attempt_docs" == true && -z "$recover_owner" ]]; then
+    fail "--before-attempt-docs 仅限显式恢复原锁"
+fi
 # Configuration stays local; never copy application .env into a release tree.
 if [[ ! -f "$repo_root/deploy/config.env" && -f "$main_repo_root/deploy/config.env" ]]; then
     cp "$main_repo_root/deploy/config.env" "$repo_root/deploy/config.env"
@@ -219,9 +225,18 @@ if [[ -n "$recover_owner" ]]; then
     load_release_coordination_config "$repo_root/deploy/config.env" || fail "恢复配置缺失"
     release_lock_token=$recover_owner
     previous_commit=$(release_remote_state read 2>/dev/null || true)
-    manifest=$(python3 "$repo_root/deploy/recovery-evidence.py" "$repo_root" "$recover_owner" "$failed_commit" "$previous_commit") \
+    evidence_args=("$repo_root" "$recover_owner" "$failed_commit" "$previous_commit")
+    if [[ "$before_attempt_docs" == true ]]; then
+        previous_source=$(release_remote_state read-source) || fail "缺少生产来源，保留锁"
+        [[ "$previous_source" =~ ^codex/task/[A-Za-z0-9_.-]+$ ]] || fail "生产来源异常"
+        git fetch origin "refs/heads/main:refs/remotes/origin/main" \
+            "refs/heads/$branch:refs/remotes/origin/$branch" \
+            "refs/heads/$previous_source:refs/remotes/origin/$previous_source" || fail "无法核验远程任务及基座"
+        evidence_args+=(--before-attempt "$previous_source")
+    fi
+    manifest=$(python3 "$repo_root/deploy/recovery-evidence.py" "${evidence_args[@]}") \
         || fail "无法核验失败候选及发布前阶段证据"
-    ssh -p "$SERVER_PORT" -o ConnectTimeout=10 -o BatchMode=yes "$SERVER_USER@$SERVER_HOST" \
+    ssh -p "$SERVER_PORT" -o ConnectTimeout=30 -o BatchMode=yes "$SERVER_USER@$SERVER_HOST" \
         /var/www/everydayai/backend/venv/bin/python - "$recover_owner" "$failed_commit" "$branch" "$manifest" \
         < "$repo_root/deploy/recover-release.py"
     exit $?
@@ -421,13 +436,16 @@ verify_local_production() {
             source=$(release_remote_state read-source) || fail "生产任务来源未知"
             [[ "$source" == "$branch" ]] || fail "其他任务仍待验收，禁止覆盖"
         fi
+        # A recovery receipt may coexist with an unchanged, accepted baseline.
+        recovery=$(release_remote_state read-recovery optional) || fail "无法核对恢复记录"
+        [[ -n "$recovery" ]] || return 0
     else
         recovery=$(release_remote_state read-recovery) || fail "生产状态未知；先显式核查并恢复失败发布"
-        current=$(printf '%s\n' "$recovery" | head -n 1)
-        source=$(printf '%s\n' "$recovery" | tail -n 1)
-        [[ "$current" =~ ^[0-9a-f]{40}$ && "$source" == "$branch" ]] || fail "恢复记录不属于当前任务"
-        git merge-base --is-ancestor "$current" "$commit_sha" || fail "候选未包含已核查的失败版本"
     fi
+    current=$(printf '%s\n' "$recovery" | head -n 1)
+    source=$(printf '%s\n' "$recovery" | tail -n 1)
+    [[ "$current" =~ ^[0-9a-f]{40}$ && "$source" == "$branch" ]] || fail "恢复记录不属于当前任务"
+    git merge-base --is-ancestor "$current" "$commit_sha" || fail "候选未包含已核查的失败版本"
 }
 
 release_worktree=''
@@ -717,7 +735,7 @@ fi
 database_guard=deploy/verify-production-database.py
 [[ -f "$database_guard" ]] || database_guard="$repo_root/deploy/verify-production-database.py"
 [[ -f "$database_guard" ]] || fail '缺少生产数据库核验入口'
-ssh -p "$SERVER_PORT" -o ConnectTimeout=10 -o BatchMode=yes \
+ssh -p "$SERVER_PORT" -o ConnectTimeout=30 -o BatchMode=yes \
     "$SERVER_USER@$SERVER_HOST" /var/www/everydayai/backend/venv/bin/python - \
     < "$database_guard" || fail '生产数据库身份核验失败，保留原生产候选，未启动部署'
 if ! grep -q '^# TASK_DEPLOY_INVALIDATION_PROTOCOL=1$' deploy/deploy.sh; then

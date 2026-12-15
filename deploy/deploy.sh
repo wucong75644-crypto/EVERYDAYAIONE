@@ -166,7 +166,7 @@ check_dependencies() {
 test_ssh_connection() {
     log_info "测试SSH连接: ${SERVER_USER}@${SERVER_HOST}:${SERVER_PORT}..."
 
-    if ssh -p ${SERVER_PORT} -o ConnectTimeout=10 -o BatchMode=yes ${SERVER_USER}@${SERVER_HOST} "echo 'SSH连接成功'" &> /dev/null; then
+    if ssh -p ${SERVER_PORT} -o ConnectTimeout=30 -o BatchMode=yes ${SERVER_USER}@${SERVER_HOST} "echo 'SSH连接成功'" &> /dev/null; then
         log_success "SSH连接测试成功"
     else
         log_error "SSH连接失败，请检查："
