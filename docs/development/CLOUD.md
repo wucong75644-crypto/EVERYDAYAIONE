@@ -1,8 +1,8 @@
 # Codex 云端开发
 
-本仓库支持云端开发、测试；生产发布可使用GitHub的Codex指令发布流水线或既有本地受控入口。配置和隔离演练见 [审批发布](APPROVED_DELIVERY.md)，配置演练时禁用生产执行。共同规则在 `COLLABORATION.md`，项目约束在根目录 `AGENTS.md`；适用技能已经放在 `.agents/skills/`，无需读取 `/Users/...` 或安装个人目录技能。
+云端限开发、测试及已授权的任务分支推送。生产发布、验收和失败恢复统一使用[本地受控入口](APPROVED_DELIVERY.md)。共同规则在 `COLLABORATION.md`，项目约束在根目录 `AGENTS.md`；适用技能已经放在 `.agents/skills/`，无需读取 `/Users/...` 或安装个人目录技能。
 
-日常测试和页面预览在 Codex 云端执行；发布候选提交后，再请求 GitHub 的独立检查。入口、范围、超时和结果核验见 [发布前检查](PRE_RELEASE_CHECKS.md)。这条检查流水线不连接生产、不执行部署，也不改变现有生产验收顺序。
+日常测试和页面预览在本任务开发环境执行。[GitHub CI](PRE_RELEASE_CHECKS.md) 仅作可选补充检查，不连接生产、不执行部署。不要创建 production/accept/verification 请求标签。配置与演练时禁用生产执行。
 
 ## 创建环境
 
@@ -77,11 +77,7 @@ npm run build
 
 测试中的 APP_ENV=testing 不能替代数据库隔离；不要带生产凭据运行测试。启动检查、mock 测试、数据库集成验证和真实外部 API 验证应如实区分。
 
-## Codex指令发布与可选本地接续
-
-已配置 [Codex指令发布与演练](APPROVED_DELIVERY.md)：用户在本任务说“提交部署”即授权，Codex调用task_delivery.py整合最新main、检查最终SHA、请求自动排队发布；无需GitHub点批准。说“清理工作树”授权独立accept，成功后复核并关闭原任务，不重复部署。配置/演练不触发真实发布，Codex不持有生产凭据。
-
-以下为保留的本地接续路径：
+## 本地接续与受控发布
 
 云端开发结果在用户授权后提交、推送到对应 codex/task/* 分支，记录 SHA 及验证结果。未推送的工作不能靠本地 fetch 取回。
 
@@ -95,4 +91,6 @@ git worktree add --track -b codex/task/<任务分支后缀> ../EVERYDAYAIONE-wor
 
 部署配置由本地维护者在本地补充为 deploy/config.env，权限 0600，不通过 Git 传输。确认本地 HEAD 就是云端交付 SHA，检查本地已有修改后再继续。
 
-只有用户另外明确指定本地发布时，才在本地运行 `deploy/release.sh --message ... --file ...`；“清理工作树”经本地 `--accept-and-close`，或走上述Codex指令accept入口。Codex开发环境自身不直接连接生产；不会因为云端测试完成自动合并main。
+“提交部署”授权本次提交、推送及本地生产测试，不授权验收关闭。已有对应授权时，本地核对交付身份、分支和 SHA，按[发布流程](APPROVED_DELIVERY.md) 使用 `bash deploy/release.sh`。有新修改传提交信息与精确文件清单，无新修改使用 `--deploy-task <完整HEAD>`。禁止从云端发布或以可选检查替代本地门禁。
+
+只有明确要求“清理工作树”，才在本地按项目规则执行 `--accept-and-close`。云端测试完成不触发合并、发布或清理。

@@ -30,7 +30,7 @@ release_remote_state() {
     done
     case "$action" in invalidate|record) release_state_write_unconfirmed=true ;; esac
     local command_status=0
-    ssh -p "$SERVER_PORT" -o ConnectTimeout=10 -o BatchMode=yes \
+    ssh -p "$SERVER_PORT" -o ConnectTimeout=30 -o BatchMode=yes \
         -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
         "$SERVER_USER@$SERVER_HOST" "$command" <<'REMOTE_STATE' || command_status=$?
 set -euo pipefail
@@ -64,10 +64,14 @@ case "$action" in
         printf 'commit=%s\nsource=%s\n' "$4" "$5" > "$lock_dir/attempt"
         ;;
     read-recovery)
+        if [[ "${4:-}" == optional && ! -e "$app_dir/.release-recovery" && ! -L "$app_dir/.release-recovery" ]]; then
+            exit 0
+        fi
+        [[ -f "$app_dir/.release-recovery" && ! -L "$app_dir/.release-recovery" ]] || exit 1
         python3 - "$app_dir/.release-recovery" <<'READ_RECOVERY'
 import json, sys
 r=json.load(open(sys.argv[1]))
-assert r['status']=='recovered_not_deployed'
+if r['status'] != 'recovered_not_deployed': sys.exit(1)
 print(r['failed_commit']); print(r['source'])
 READ_RECOVERY
         ;;

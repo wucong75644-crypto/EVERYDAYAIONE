@@ -157,6 +157,18 @@ export PATH="$fake_bin:$PATH"
 export FAKE_PRODUCTION="$fake_production"
 export TEST_DATABASE_GUARD="$source_root/deploy/verify-production-database.py"
 
+# 正常发布需要可核验的旧生产版本。先验证缺少标记时不会运行执行器。
+if (
+    cd "$candidate"
+    DEPLOY_ARGS_FILE="$tmp_root/unsafe-deploy" ./deploy/release.sh --deploy-task "$candidate_sha"
+) > "$tmp_root/unknown-production.log" 2>&1; then
+    fail "生产状态未知时仍允许发布"
+fi
+grep -F "生产状态未知" "$tmp_root/unknown-production.log" >/dev/null || fail "未按未知生产状态拒绝"
+[[ ! -e "$tmp_root/unsafe-deploy" ]] || fail "未核验生产版本就执行部署"
+candidate_sha=$(git -C "$candidate" rev-parse HEAD)
+printf 'commit=%s\nsource=origin/main\n' "$main_before_candidate_deploy" > "$fake_production/.release-provenance"
+
 migration_deploy_args="$tmp_root/migration-deploy-args.txt"
 (
     cd "$candidate"
@@ -290,6 +302,8 @@ grep -F "自动同步最新 main 出现冲突" "$tmp_root/conflict.log" >/dev/nu
 git -C "$conflict" diff --name-only --diff-filter=U | grep -Fx product.txt >/dev/null \
     || fail "自动同步冲突后未保留给任务处理的冲突现场"
 
+# 后续独立用例从已验收版本开始，不继承上面的不一致候选。
+printf 'commit=%s\nsource=origin/main\n' "$stable_main" > "$fake_production/.release-provenance"
 normal="$tmp_root/normal"
 run_in "$root" ./scripts/task-worktree.sh start normal --path "$normal"
 printf 'normal-task\n' > "$normal/normal-task.txt"

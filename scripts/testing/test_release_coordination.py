@@ -374,6 +374,23 @@ class ReleaseCoordinationTests(unittest.TestCase):
         self.assertFalse(receipt.exists())
         self.assertFalse(self.lock.exists())
 
+    def test_accepted_marker_does_not_hide_pending_recovery(self):
+        import json
+        a, b = self.task("early-a"), self.task("early-b")
+        receipt = self.production / '.release-recovery'
+        receipt.write_text(json.dumps({'failed_commit': self.base,
+            'source': self.git('branch','--show-current',cwd=a).stdout.strip(),
+            'status':'recovered_not_deployed'}))
+        initial = self.marker.read_bytes()
+        blocked = self.deploy(b, 'blocked', check=False)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertEqual(self.marker.read_bytes(), initial)
+        self.assertTrue(receipt.exists())
+        self.assertFalse((self.production/'written').exists())
+        self.deploy(a, 'resume')
+        self.assertFalse(receipt.exists())
+        self.assertFalse(self.lock.exists())
+
     def test_current_executor_rejects_uncontrolled_execution(self) -> None:
         result = self.run_command(["bash", str(SOURCE / "deploy/deploy.sh"), "--frontend-only"], check=False)
         self.assertNotEqual(result.returncode, 0)
