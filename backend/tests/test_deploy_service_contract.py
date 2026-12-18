@@ -1,5 +1,7 @@
 """生产部署脚本的服务生命周期契约。"""
 
+import runpy
+import tempfile
 from pathlib import Path
 
 
@@ -86,9 +88,20 @@ def test_deploy_pins_local_python_312_and_remote_python_311() -> None:
     assert '\n        pip install -q -r requirements.txt' not in SCRIPT
 
 
-def test_local_backend_tests_use_safe_configuration_without_real_database() -> None:
-    assert 'DATABASE_URL="postgresql://test"' in SCRIPT
-    assert 'JWT_SECRET_KEY="test"' in SCRIPT
-    assert 'DASHSCOPE_API_KEY="test"' in SCRIPT
-    assert 'FILE_WORKSPACE_ROOT="$test_workspace_root"' in SCRIPT
-    assert '--ignore=tests/test_wecom_concurrent_safety.py' in SCRIPT
+def test_local_backend_tests_use_safe_configuration_without_real_database(monkeypatch) -> None:
+    assert 'python3 scripts/ci/release_tests.py "$scope" "$mode"' in SCRIPT
+    ci = Path(__file__).resolve().parents[2] / "scripts/ci"
+    monkeypatch.syspath_prepend(str(ci))
+    for key in ("DATABASE_URL", "JWT_SECRET_KEY", "DASHSCOPE_API_KEY", "REDIS_URL",
+                "PYTEST_ADDOPTS", "FILE_WORKSPACE_ROOT"):
+        monkeypatch.setenv(key, "untrusted")
+    runner = runpy.run_path(str(ci / "release_tests.py"))
+    env = runner["environment"]("backend")
+    assert env["DATABASE_URL"] == "postgresql://test"
+    assert env["JWT_SECRET_KEY"] == env["DASHSCOPE_API_KEY"] == "test"
+    assert env["APP_ENV"] == "testing"
+    assert "REDIS_URL" not in env and "PYTEST_ADDOPTS" not in env
+    assert Path(env["FILE_WORKSPACE_ROOT"]) == Path(tempfile.gettempdir()) / "everydayai-test-workspace"
+    command = runner["selection"]("full", [])["backend"]
+    assert command[:3] == ["venv/bin/python", "-m", "pytest"]
+    assert "--ignore=tests/test_wecom_concurrent_safety.py" in command

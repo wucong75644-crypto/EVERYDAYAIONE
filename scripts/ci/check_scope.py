@@ -24,13 +24,13 @@ def git(*args, root=ROOT):
     return subprocess.check_output(['git', *args], cwd=root)
 
 
-def policy_digest():
+def policy_digest(extra_paths=()):
     # Changing selection, execution or workflow invalidates cached plans.
     paths = ('scripts/ci/check_scope.py', 'scripts/ci/run.py',
              '.github/workflows/pre-release-checks.yml',
              'frontend/scripts/list-related-tests.mjs')
     digest = hashlib.sha256()
-    for path in paths:
+    for path in (*paths, *extra_paths):
         digest.update(path.encode() + b'\0' + (ROOT / path).read_bytes())
     return digest.hexdigest()
 

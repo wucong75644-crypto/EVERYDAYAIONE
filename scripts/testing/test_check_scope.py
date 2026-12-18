@@ -168,6 +168,7 @@ class RunnerScopeTests(unittest.TestCase):
             def run(self, name, command, **kwargs): self.calls.append((name, command))
         checks = FakeChecks()
         with patch.object(runner, 'ROOT', Path('/workspace/fresh-scoped-ci')), \
+             patch.object(runner.sys, 'platform', 'linux'), \
              patch.object(runner.os, 'geteuid', return_value=1001), \
              patch.dict(os.environ, {}, clear=True):
             runner.backend(checks)

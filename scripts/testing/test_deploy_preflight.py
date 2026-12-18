@@ -15,6 +15,13 @@ class DeployPreflightTests(unittest.TestCase):
         source = source.rsplit('main "$@"', 1)[0]
         stubs = '''
 check_config() { RUN_MIGRATIONS=false; DOMAIN=example.invalid; SERVER_USER=test; SERVER_HOST=test; SERVER_PORT=22; }
+prepare_frontend() { :; }
+prepare_backend() { :; }
+python3() {
+    [[ "$1" == scripts/ci/release_tests.py ]] || return 42
+    if [[ "$3" == reuse ]]; then echo "$2-$3" >> "$TRACE"; fi
+    if [[ "$FAILURE" == tests ]]; then exit 42; fi
+}
 check_dependencies() { :; }
 require_controlled_release() { :; }
 validate_release_python() { :; }
@@ -35,6 +42,15 @@ release_remote_state() { printf '%s\\n' "release_$1" >> "$TRACE"; }
                                      'EVERYDAYAI_DEPLOY_STATUS_FILE': str(status)}, text=True,
                                      capture_output=True, timeout=10)
             return process.returncode, trace.read_text().splitlines(), status.read_text().strip()
+
+    def test_reuse_still_builds_and_runs_remote_gates(self):
+        code, trace, status = self.run_main(options=('--skip-test',))
+        self.assertEqual((code, status), (0, 'completed'))
+        self.assertEqual(trace[:4], ['full-reuse', 'build_frontend', 'build_backend', 'release_invalidate'])
+        self.assertIn('apply_migrations', trace)
+        self.assertIn('deploy_backend', trace)
+        code, trace, status = self.run_main(options=('--skip-test',), failure='tests')
+        self.assertEqual((code, trace, status), (42, ['full-reuse'], 'preflight_failed'))
 
     def test_backend_test_failure_precedes_all_production_writes(self):
         code, trace, status = self.run_main(failure='build_backend')

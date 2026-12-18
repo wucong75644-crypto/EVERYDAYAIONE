@@ -44,6 +44,13 @@ def stop_process(process):
             process.wait(timeout=5)
 
 
+def finish_phase(entry, result, started):
+    entry.update(status='passed' if result == 0 else entry.get('status', 'failed'),
+                 exit_code=result, seconds=round(time.monotonic() - started, 2))
+    if result and entry['status'] == 'running':
+        entry['status'] = 'failed'
+
+
 class Checks:
     def __init__(self, kind):
         STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -76,10 +83,7 @@ class Checks:
             except BaseException:
                 stop_process(child)
                 raise
-        entry.update(status='passed' if result == 0 else entry.get('status', 'failed'),
-                     exit_code=result, seconds=round(time.monotonic() - started, 2))
-        if result and entry['status'] == 'running':
-            entry['status'] = 'failed'
+        finish_phase(entry, result, started)
         # Only allowlisted test totals leave private logs; never publish traces,
         # connection errors, .env, synthetic identities or native data directories.
         text = Path(log.name).read_text(errors='replace')
