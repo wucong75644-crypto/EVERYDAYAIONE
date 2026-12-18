@@ -38,6 +38,17 @@ def environment(side):
     return env
 
 
+def validate_test_name(scope, name):
+    if not safe_path(name) or sensitive(name) or not re.fullmatch(r'[\w./-]+', name):
+        raise ValueError('Expected a relative test file')
+    if scope == 'backend':
+        if (not re.fullmatch(r'tests/(?:[\w.-]+/)*test_[\w.-]+\.py', name)
+                or name.startswith('tests/manual/') or '--ignore=' + name in COMMANDS[scope]):
+            raise ValueError('Test outside release scope')
+    elif not re.search(r'\.(test|spec)\.[jt]sx?$', name):
+        raise ValueError('Expected a Vitest file')
+
+
 def selection(scope, files):
     if not files:
         return {k: v for k, v in COMMANDS.items() if scope in ('full', k)}
@@ -45,17 +56,11 @@ def selection(scope, files):
         raise ValueError('Select a single component for file filters')
     directory = ROOT / scope
     for name in files:
+        validate_test_name(scope, name)
         path = directory / name
-        if (not safe_path(name) or sensitive(name) or not path.is_file()
-                or path.resolve() != path or name != path.relative_to(directory).as_posix()
-                or not re.fullmatch(r'[\w./-]+', name)):
+        if (not path.is_file()
+                or path.resolve() != path or name != path.relative_to(directory).as_posix()):
             raise ValueError('Expected a relative test file')
-        if scope == 'backend':
-            if (not re.fullmatch(r'tests/(?:[\w.-]+/)*test_[\w.-]+\.py', name)
-                    or name.startswith('tests/manual/') or '--ignore=' + name in COMMANDS[scope]):
-                raise ValueError('Test outside release scope')
-        elif not re.search(r'\.(test|spec)\.[jt]sx?$', name):
-            raise ValueError('Expected a Vitest file')
     return {scope: COMMANDS[scope] + sorted(set(files))}
 
 
