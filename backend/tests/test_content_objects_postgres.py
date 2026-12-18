@@ -9,6 +9,7 @@ from services.task_execution.direct_loop import end_candidate
 from services.task_execution.contracts import TaskState
 from tests.test_content_objects import document, ref
 from tests.test_model_directed_loop import case, execute
+from tests.tool_runtime_support import IdentityDB
 from tests.model_update_fixtures import call
 from tests.test_task_execution_postgres import save
 from tests.test_model_directed_dispatch_postgres import dispatch_db, controls_db
@@ -605,6 +606,7 @@ async def test_chat_executes_from_registration_to_page_receipt(content_db, monke
 
     def runtime_case(request_parts, intent=None):
         r, p, h, q = case(checkpoint)
+        h.db = IdentityDB(f["user"], None)
         b = r.task_bootstrap
         r.task_bootstrap = replace(b, task_id=UUID(f['task']), conversation_id=UUID(f['conv']),
             actor_user_id=UUID(f['user']), input_message_id=UUID(f['message']),
@@ -1781,6 +1783,7 @@ async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_
             return c.execute('SELECT save_generation_checkpoint(%s,%s,%s,%s)',
                 (first['task'], first['token'], point.value, Jsonb({**payload, 'safe_point': point.value}))).fetchone()[0]
     r, p, h, q = case(checkpoint)
+    h.db = IdentityDB(first["user"], None)
     r.task_bootstrap = replace(r.task_bootstrap, task_id=UUID(first['task']), conversation_id=UUID(first['conv']),
         actor_user_id=UUID(first['user']), input_message_id=UUID(first['message']), original_goal=data['plan']['user_text'],
         execution_identity=r.task_bootstrap.execution_identity.model_copy(update={'workspace_owner_id': first['user']}))
@@ -1867,6 +1870,7 @@ async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_
             return c.execute('SELECT save_generation_checkpoint(%s,%s,%s,%s)',
                 (second['task'], second['token'], point.value, Jsonb({**payload, 'safe_point': point.value}))).fetchone()[0]
     r2, p2, h2, q2 = case(next_checkpoint)
+    h2.db = IdentityDB(second["user"], None)
     r2.task_bootstrap = replace(r.task_bootstrap, task_id=UUID(second['task']), input_message_id=UUID(second['message']))
     r2.task_id, r2.turn_id, r2.conversation_id = second['task'], second['turn'], second['conv']
     p2.execution_context = replace(p.execution_context, task_id=second['task'])

@@ -180,12 +180,16 @@ async def run_actor(monkeypatch, enabled, corrected, *, auto_skill=False, replay
         yield SimpleNamespace(content=None, thinking_content=None, finish_reason="tool_calls", credits_consumed=None,
             prompt_tokens=10, completion_tokens=4,
             tool_calls=[SimpleNamespace(index=0, id=next_call["id"], name=next_call["name"], arguments_delta=next_call["arguments"])])
-    prepared = SimpleNamespace(execution_context=catalog_context("o1", "auto"),
+    request = _request()
+    context = replace(catalog_context("o1", "auto"), actor_user_id=request.user_id,
+                      workspace_owner_id=request.user_id, conversation_id=request.conversation_id,
+                      task_id=request.task_id)
+    prepared = SimpleNamespace(execution_context=context,
         adapter=SimpleNamespace(stream_chat=stream_chat, estimate_cost_unified=lambda **_: SimpleNamespace(estimated_credits=0.25)),
         core_tools=[enabled.to_schema()], permission=PermissionMode(mode="auto"),
         tool_context=ToolLoopContext(org_id="o1", agent_domain="general"), messages=[], stream_kwargs={},
         budget=ExecutionBudget(max_turns=8, max_wall_time=60))
-    exe = MockHandlerExecutor(user_id="user-1", org_id="o1", conversation_id="conv-1", agent_domain="general", permission_mode="auto", tool_entrypoint="model")
+    exe = MockHandlerExecutor(user_id=request.user_id, org_id="o1", conversation_id=request.conversation_id, agent_domain="general", permission_mode="auto", tool_entrypoint="model")
     exe.handler.return_value = AgentResult(summary="图片任务已接受 task_id=child", metadata={"accepted": True, "task_id": "child"})
     monkeypatch.setattr("services.tool_executor.ToolExecutor", lambda **kwargs: exe)
     async def project(self, tc, result, ctx):
@@ -201,7 +205,7 @@ async def run_actor(monkeypatch, enabled, corrected, *, auto_skill=False, replay
     handler = Handler()
     blocks = deepcopy(replay_blocks) if replay_blocks is not None else []
     totals = StreamTotals()
-    await _run_loop(handler=handler, request=_request(), prepared=prepared,
+    await _run_loop(handler=handler, request=request, prepared=prepared,
         cancellation_event=runtime.cancellation_event, sink=CollectingExecutionSink(), totals=totals,
         blocks=blocks, runtime=runtime, model_round=model_round)
     return exe, prepared, blocks, totals, received, source
