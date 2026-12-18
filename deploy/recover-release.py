@@ -111,11 +111,36 @@ def database_snapshot(app):
     return ledger
 
 
-def verify_before_attempt(app, lock, owner, failed, branch, proof):
-    """Recheck the untouched lock, stable marker and deployed files under both guards."""
+def verify_docs(app, lock, owner, failed, branch, proof):
+    """Check the exact interruption point and deployed files under both guards."""
     require(proof.get('owner') == owner and proof.get('branch') == branch
             and proof.get('failed_commit') == failed, 'Recovery identity mismatch')
     require(re.fullmatch(r'\d{14}-\d+-\d+-\d+', owner), 'Invalid original lock')
+    names = {'backend/main.py', 'backend/requirements.txt', 'deploy/release.sh',
+             'deploy/release-coordination.sh', 'deploy/recovery-evidence.py', 'deploy/recover-release.py'}
+    if proof['recovery_mode'] == 'synced_docs':
+        names.add('deploy/deploy.sh')
+        log = proof.get('local_log', {})
+        pid = owner.split('-')[1]
+        require(re.fullmatch('[a-f0-9]{40}', proof.get('baseline_commit', ''))
+                and re.fullmatch(r'\d{8}T\d{6}Z-' + failed + '-' + pid + r'\.log', log.get('name', ''))
+                and re.fullmatch('[a-f0-9]{64}', log.get('sha256', ''))
+                and log.get('stages') == ['preflight', 'tests_and_build', 'remote_mutation', 'frontend_sync',
+                                          'backend_sync', 'database_migrations', 'services_and_readiness'],
+                'Synced docs stage evidence invalid')
+        attempt = lock/'attempt'
+        require(set(lock.iterdir()) == {lock/'owner', attempt}
+                and attempt.is_file() and not attempt.is_symlink()
+                and attempt.read_bytes() == f'commit={failed}\nsource={branch}\n'.encode()
+                and not os.path.lexists(app/'.release-provenance') and not os.path.lexists(app/'.release-recovery'),
+                'Missing or changed attempt, unexpected lock metadata or production record')
+    else:
+        verify_before_attempt(app, lock, owner, failed, branch, proof)
+    require(set(proof['files']) == names, 'Incomplete production file evidence')
+    validate_manifest(app, proof['files'])
+
+
+def verify_before_attempt(app, lock, owner, failed, branch, proof):
     stamp = datetime.datetime.strptime(owner[:14], '%Y%m%d%H%M%S').replace(tzinfo=datetime.timezone.utc)
     when = int(stamp.timestamp())
     expected_push = f'{failed} refs/remotes/origin/{branch}@{{{when}}} update by push'
@@ -134,10 +159,6 @@ def verify_before_attempt(app, lock, owner, failed, branch, proof):
             and re.fullmatch('[a-f0-9]{40}', proof['previous_commit'])
             and re.fullmatch('[a-f0-9]{40}', proof['baseline_commit']),
             'Previous production identity mismatch')
-    require(set(proof['files']) == {'backend/main.py', 'backend/requirements.txt', 'deploy/release.sh',
-                                   'deploy/release-coordination.sh', 'deploy/recovery-evidence.py',
-                                   'deploy/recover-release.py'}, 'Incomplete production file evidence')
-    validate_manifest(app, proof['files'])
 
 
 def recover(owner, failed_commit, branch, manifest, app=APP):
@@ -149,6 +170,7 @@ def recover(owner, failed_commit, branch, manifest, app=APP):
     check_owner(lock, owner)
     attempt = lock / 'attempt'
     if attempt.exists():
+        require(attempt.is_file() and not attempt.is_symlink(), 'Unsafe recorded attempt')
         fields = dict(line.split('=', 1) for line in attempt.read_text().splitlines() if '=' in line)
         require(fields.get('commit') == failed_commit and fields.get('source') == branch,
                 'Failed candidate does not match the recorded attempt')
@@ -161,11 +183,11 @@ def recover(owner, failed_commit, branch, manifest, app=APP):
         marker = app / '.release-provenance'
         pre_mutation = manifest.get('recovery_mode') == 'pre_mutation'
         partial_sync = manifest.get('recovery_mode') == 'partial_sync'
-        early = manifest.get('recovery_mode') == 'before_attempt_docs'
-        proof = manifest if pre_mutation or partial_sync or early else None
+        docs = manifest.get('recovery_mode') in ('before_attempt_docs', 'synced_docs')
+        proof = manifest if pre_mutation or partial_sync or docs else None
         files = proof['files'] if proof else manifest
-        if early:
-            verify_before_attempt(app, lock, owner, failed_commit, branch, proof)
+        if docs:
+            verify_docs(app, lock, owner, failed_commit, branch, proof)
         elif pre_mutation:
             require(attempt.exists(), 'Pre-mutation recovery requires the recorded attempt')
             require(re.fullmatch(r'[a-f0-9]{40}', proof.get('previous_commit', '')),
@@ -183,7 +205,7 @@ def recover(owner, failed_commit, branch, manifest, app=APP):
         if partial_sync:
             require(attempt.exists(), 'Partial-sync recovery requires the recorded attempt')
             files = validate_partial_sync(app, proof)
-        elif not early:
+        elif not docs:
             validate_manifest(app, files, allow_absent=pre_mutation)
         ledger = database_snapshot(app)
         if pre_mutation:
@@ -214,8 +236,8 @@ def recover(owner, failed_commit, branch, manifest, app=APP):
         require(not active_writers(), 'Writer appeared during recovery')
         # Receipt is written while the original lock still exists. If rename
         # fails, no next publisher can acquire the old lock.
-        if early:
-            verify_before_attempt(app, lock, owner, failed_commit, branch, proof)
+        if docs:
+            verify_docs(app, lock, owner, failed_commit, branch, proof)
         temporary = app / ('.release-recovery.tmp.' + owner)
         temporary.write_text(json.dumps(receipt))
         temporary.chmod(0o600)

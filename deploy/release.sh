@@ -236,8 +236,7 @@ if [[ -n "$recover_owner" ]]; then
     fi
     manifest=$(python3 "$repo_root/deploy/recovery-evidence.py" "${evidence_args[@]}") \
         || fail "无法核验失败候选及发布前阶段证据"
-    ssh -p "$SERVER_PORT" -o ConnectTimeout=30 -o BatchMode=yes "$SERVER_USER@$SERVER_HOST" \
-        /var/www/everydayai/backend/venv/bin/python - "$recover_owner" "$failed_commit" "$branch" "$manifest" \
+    remote_exec /var/www/everydayai/backend/venv/bin/python - "$recover_owner" "$failed_commit" "$branch" "$manifest" \
         < "$repo_root/deploy/recover-release.py"
     exit $?
 fi

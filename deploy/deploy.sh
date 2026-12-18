@@ -446,11 +446,6 @@ ENDSSH
     log_success "数据库迁移完成"
 }
 
-# 在服务器上执行命令
-remote_exec() {
-    ssh -p ${SERVER_PORT} ${SERVER_USER}@${SERVER_HOST} "$@"
-}
-
 require_controlled_release() {
     if [[ "${EVERYDAYAI_RELEASE_CONTEXT:-}" != release.sh || "${EVERYDAYAI_RELEASE_PROTOCOL:-}" != 2 || -z "${EVERYDAYAI_RELEASE_LOCK_TOKEN:-}" ]]; then
         log_error '必须通过具备生产协调保护的 deploy/release.sh 执行部署'

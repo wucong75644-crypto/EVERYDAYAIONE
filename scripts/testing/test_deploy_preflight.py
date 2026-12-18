@@ -54,6 +54,28 @@ release_remote_state() { printf '%s\\n' "release_$1" >> "$TRACE"; }
         self.assertIn('deploy_frontend', trace)
         self.assertEqual(status, 'uncertain')
 
+    def test_readiness_connection_loss_exits_once_with_uncertain_status(self):
+        source = (SOURCE / 'deploy/deploy.sh').read_text().rsplit('main "$@"', 1)[0]
+        with tempfile.TemporaryDirectory() as root:
+            status = Path(root) / 'status'
+            script = source + r'''
+source deploy/release-coordination.sh
+SERVER_USER=test SERVER_HOST=example.invalid SERVER_PORT=22
+ssh() { printf '%s\n' "$@"; return 255; }
+deploy_phase=remote_mutation
+remote_exec bash -s -- check
+deploy_phase=completed
+'''
+            result = subprocess.run(['bash', '-s'], input=script, cwd=SOURCE, text=True,
+                                    env={**os.environ, 'EVERYDAYAI_DEPLOY_STATUS_FILE': str(status)},
+                                    capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 255)
+            self.assertEqual(status.read_text().strip(), 'uncertain')
+            args = result.stdout.splitlines()
+            self.assertEqual(args.count('ServerAliveInterval=10'), 1)
+            self.assertIn('ServerAliveCountMax=3', args)
+            self.assertEqual(args[-5:], ['test@example.invalid', 'bash', '-s', '--', 'check'])
+
     def test_partial_deployment_builds_only_selected_component(self):
         for option, omitted in [('--frontend-only', 'build_backend'), ('--backend-only', 'build_frontend')]:
             with self.subTest(option=option):

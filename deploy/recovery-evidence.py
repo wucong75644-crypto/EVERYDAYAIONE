@@ -1,4 +1,4 @@
-"""Bind a pre-mutation recovery to a private local release log and stable main.
+"""Bind controlled release recovery to Git sources and private execution evidence.
 
 Missing/ambiguous evidence retains the original failed-candidate recovery contract.
 This helper never writes production and cannot declare a deployment successful.
@@ -37,6 +37,24 @@ def check_publishers(pid):
         raise RuntimeError('Another local publisher may still be running')
 
 
+def docs_manifest(repo, main, failed, *, synced=False):
+    """Prove the entire diff is documentation before using unchanged source files."""
+    paths = git(repo, 'diff', '--name-only', '-z', '--no-renames', main, failed).split(b'\0')[:-1]
+    allowed = rb'(AGENTS\.md|docs/development/[A-Za-z0-9_-]+\.md|\.agents/skills/[a-z0-9-]+/SKILL\.md)'
+    if not paths or any(not re.fullmatch(allowed, name) for name in paths):
+        raise RuntimeError('Only documentation and skill changes may use docs recovery')
+    for name in paths:
+        old = git(repo, 'ls-tree', main, '--', name.decode())
+        new = git(repo, 'ls-tree', failed, '--', name.decode())
+        if not new.startswith(b'100644 blob ') or (old and not old.startswith(b'100644 blob ')):
+            raise RuntimeError('Unexpected file type or deletion')
+    names = ('backend/main.py', 'backend/requirements.txt', 'deploy/release.sh',
+             'deploy/release-coordination.sh', 'deploy/recovery-evidence.py', 'deploy/recover-release.py')
+    if synced:
+        names += ('deploy/deploy.sh',)
+    return {name: hashlib.sha256(git(repo, 'show', failed+':'+name)).hexdigest() for name in names}
+
+
 def before_attempt(repo, owner, failed, previous, previous_source):
     """Explicit legacy recovery only for a uniquely correlated docs-only push."""
     match = re.fullmatch(r'(\d{14})-(\d+)-\d+-\d+', owner)
@@ -62,13 +80,7 @@ def before_attempt(repo, owner, failed, previous, previous_source):
             or rev(main+'^{tree}') != rev(previous+'^{tree}')):
         raise RuntimeError('Task or accepted production baseline mismatch')
     subprocess.run(['git', '-C', str(repo), 'merge-base', '--is-ancestor', previous, main], check=True)
-    paths = git(repo, 'diff', '--name-only', '-z', '--no-renames', main, failed).split(b'\0')[:-1]
-    allowed = rb'(AGENTS\.md|docs/development/[A-Za-z0-9_-]+\.md|\.agents/skills/[a-z0-9-]+/SKILL\.md)'
-    if not paths or any(not re.fullmatch(allowed, name) for name in paths):
-        raise RuntimeError('Only documentation and skill changes may use before-attempt recovery')
-    for name in paths:
-        if not git(repo, 'ls-tree', failed, '--', name.decode()).startswith(b'100644 blob '):
-            raise RuntimeError('Unexpected file type or deletion')
+    files = docs_manifest(repo, main, failed)
 
     # Lock id is minted immediately after the push. Never guess a nearby push.
     stamp = datetime.datetime.strptime(match[1], '%Y%m%d%H%M%S').replace(tzinfo=datetime.timezone.utc)
@@ -77,10 +89,6 @@ def before_attempt(repo, owner, failed, previous, previous_source):
     pushes = [line for line in updates if line.endswith(suffix)]
     if pushes != [failed+' refs/remotes/origin/'+branch+suffix]:
         raise RuntimeError('No unique task push at lock creation')
-    files = {name: hashlib.sha256(git(repo, 'show', previous+':'+name)).hexdigest()
-             for name in ('backend/main.py', 'backend/requirements.txt', 'deploy/release.sh',
-                          'deploy/release-coordination.sh', 'deploy/recovery-evidence.py',
-                          'deploy/recover-release.py')}
     return dict(recovery_mode='before_attempt_docs', owner=owner, failed_commit=failed,
                 branch=branch, previous_commit=previous, previous_source=previous_source,
                 baseline_commit=main, push=pushes[0], files=files)
@@ -98,10 +106,28 @@ def evidence(repo, owner, failed, previous):
     if len(logs)!=1:
         return candidate
     log=logs[0]
-    if log.is_symlink() or log.stat().st_uid!=os.getuid() or log.stat().st_mode & 0o077:
+    if not log.is_file() or log.is_symlink() or log.stat().st_uid!=os.getuid() or log.stat().st_mode & 0o077:
         raise RuntimeError('Private release log ownership or permissions invalid')
     raw=log.read_bytes()
     stages=re.findall(rb'^DEPLOY_STAGE stage=([^\r\n ]+)',raw,re.M)
+    if not candidate and stages == [b'preflight', b'tests_and_build', b'remote_mutation', b'frontend_sync',
+                                    b'backend_sync', b'database_migrations', b'services_and_readiness']:
+        check_publishers(int(match[1]))
+        branch = git(repo, 'symbolic-ref', '--short', 'HEAD').decode().strip()
+        if previous or not re.fullmatch(r'codex/task/[A-Za-z0-9_.-]+', branch):
+            raise RuntimeError('Unexpected production marker or missing task identity')
+        if (git(repo, 'rev-parse', 'HEAD', 'refs/remotes/origin/'+branch, 'refs/remotes/origin/main')
+                .decode().splitlines() != [failed, failed, base]
+                or git(repo, 'show', '-s', '--format=%P', failed).decode().strip() != base):
+            raise RuntimeError('Task or main baseline mismatch')
+        files = docs_manifest(repo, base, failed, synced=True)
+        refs = git(repo, 'ls-remote', '--refs', 'origin', 'refs/heads/main', 'refs/heads/'+branch)
+        if set(refs.decode().splitlines()) != {base+'\trefs/heads/main', failed+'\trefs/heads/'+branch}:
+            raise RuntimeError('Remote task or main baseline mismatch')
+        return dict(recovery_mode='synced_docs', owner=owner, failed_commit=failed,
+                    branch=branch, baseline_commit=base, files=files,
+                    local_log=dict(name=log.name, sha256=hashlib.sha256(raw).hexdigest(),
+                                   stages=[v.decode() for v in stages]))
     partial_sync = stages in ([b'preflight', b'tests_and_build', b'remote_mutation', b'frontend_sync'],
                               [b'preflight', b'tests_and_build', b'remote_mutation', b'frontend_sync', b'backend_sync'])
     if not partial_sync and stages not in ([b'preflight'],[b'preflight',b'tests_and_build']):
