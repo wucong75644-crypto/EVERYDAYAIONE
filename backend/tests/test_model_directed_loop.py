@@ -27,7 +27,10 @@ def case(callback=None):
         org_id=None,task_id=r.task_id,conversation_id=r.conversation_id,
         feature_flags={**p.execution_context.feature_flags,'chat_image_async_enabled':True})
     req=replace(_request(),task_id=r.task_id,conversation_id=r.conversation_id,user_id=str(b.actor_user_id))
-    return r,p,handler(),req
+    from tests.tool_runtime_support import IdentityDB
+    h = handler()
+    h.db = IdentityDB(req.user_id, None)
+    return r,p,h,req
 
 
 async def execute(r,p,h,req,calls,blocks=None):

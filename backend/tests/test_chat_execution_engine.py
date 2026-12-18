@@ -408,7 +408,7 @@ async def test_run_loop_nudges_then_stops_repeated_tool_calls(monkeypatch):
         core_tools=[],
         tool_context=SimpleNamespace(discovered_tools=set()),
         messages=[],
-        permission=SimpleNamespace(),
+        permission=SimpleNamespace(mode=SimpleNamespace(value="auto")),
         execution_context=catalog_context("org-1"),
     )
     blocks = []

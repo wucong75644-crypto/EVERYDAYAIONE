@@ -77,13 +77,15 @@ async def test_engine_leaves_retrieval_and_answer_to_model_without_explicit_sour
  async def stream(**kwargs):
   seen.append(kwargs)
   yield SimpleNamespace(content='核对订单照片后免费补寄；食品拆封转人工。',thinking_content=None,tool_calls=None,prompt_tokens=3,completion_tokens=2,credits_consumed=None,finish_reason='stop')
- context=catalog_context(r.scope.org_id)
+ from tests.tool_runtime_support import IdentityDB
+ context=replace(catalog_context(r.scope.org_id), actor_user_id=r.scope.actor_user_id,
+                 workspace_owner_id=r.scope.actor_user_id, conversation_id=cid)
  prepared=SimpleNamespace(execution_context=context,adapter=SimpleNamespace(stream_chat=stream,close=AsyncMock()),permission=SimpleNamespace(mode=SimpleNamespace(value='auto'),need_exit_attachment=False,get_reminder=lambda _:''),core_tools=[],stream_kwargs={},tool_context=SimpleNamespace(discovered_tools=set(),build_context_prompt=lambda:''),messages=[],budget=SimpleNamespace(stop_reason=None,turns_used=0))
  prepared.budget.use_turn=lambda:setattr(prepared.budget,'turns_used',prepared.budget.turns_used+1)
  monkeypatch.setattr('services.handlers.chat.execution_engine.prepare_chat_stream',AsyncMock(return_value=prepared))
  monkeypatch.setattr('services.knowledge_workspace.materialize.cleanup',lambda _:None)
  monkeypatch.setattr('services.knowledge_workspace.answer_plan.collect',lambda *_:pytest.fail('automatic pre-model retrieval'))
- handler=SimpleNamespace(org_id=r.scope.org_id,_knowledge_run=run,_personal_context_allowed=True,_calculate_credits=lambda u:u['completion_tokens'])
+ handler=SimpleNamespace(db=IdentityDB(r.scope.actor_user_id,r.scope.org_id),org_id=r.scope.org_id,_knowledge_run=run,_personal_context_allowed=True,_calculate_credits=lambda u:u['completion_tokens'])
  req=replace(_request(),content=[TextPart(text='拼多多漏发如何处理？食品拆封可以吗？')],user_id=r.scope.actor_user_id,conversation_id=cid)
  result=await execute_chat(handler=handler,request=req,sink=CollectingExecutionSink())
  assert len(seen)==1 and 'knowledge_read' in {t['function']['name'] for t in seen[0]['tools']}

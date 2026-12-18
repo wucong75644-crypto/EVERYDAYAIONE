@@ -670,10 +670,10 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
     return result
 
 
-def discover(context, query, blocked=()):
+def discover(context, query, blocked=(), *, registry=None):
     if not isinstance(query, str) or not 1 <= len(query.strip()) <= 160:
         raise ValueError('CHAT_TOOL_QUERY_INVALID')
-    registry = build_tool_catalog()
+    registry = registry or build_tool_catalog()
     policy = ToolPolicy(registry)
     query = query.casefold().strip()
     words = set(re.findall(r'[a-z0-9]+', query))

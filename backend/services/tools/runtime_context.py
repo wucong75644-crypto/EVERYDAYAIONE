@@ -98,37 +98,49 @@ def executor_context(executor, *, call_id=None) -> ToolContext:
     )
 
 
-async def prepare_initial_context(handler, context: ToolContext) -> ToolContext:
-    """Load the trusted Skill-admin fact before the first model advertisement.
+async def _read_permissions(db, context, registry, snapshot):
+    from services.permissions.checker import PermissionChecker
 
-    The runtime rechecks identity again before dispatch. This initial read only
-    controls whether the model sees the proposal tool in its first turn.
-    """
-    flags = dict(context.feature_flags)
-    if (flags.get("skill_catalog_enabled") is not True
-            or flags.get("skill_chat_creation_enabled") is not True
-            or context.execution_mode != "interactive"):
-        return replace(context, feature_flags={**flags, "skill_org_admin": False})
-    from types import SimpleNamespace
+    codes = {code for spec in registry.specs() for code in spec.policy_rules.required_permissions}
+    codes.update(snapshot.get("required_permissions") or ())
+    checker = PermissionChecker(db)
+    allowed = await checker.check_many(context.actor_user_id, context.org_id, codes)
+    snapshot["permissions"] = {code: code in allowed for code in codes}
+    if any(snapshot["permissions"].get(code) is not True for code in snapshot.get("required_permissions", ())):
+        snapshot["access_denied_reason"] = snapshot.get("access_denied_reason") or "business_permission_required"
+
+
+def _skill_flags(flags, identity):
+    admin, enabled = _identity_flags(identity)
+    return {**flags, "skill_org_admin": admin is True,
+            "skill_chat_creation_enabled": flags.get("skill_chat_creation_enabled") is True and enabled is True}
+
+
+async def prepare_initial_context(handler, context: ToolContext, *, registry=None) -> ToolContext:
+    """Read one advertisement/lookup batch from the unmerged host context."""
     import asyncio
+    from types import SimpleNamespace
 
-    identity_executor = SimpleNamespace(
-        db=handler.db,
-        execution_scope=getattr(handler, "execution_scope", None),
-        channel_scope_id=getattr(handler, "channel_scope_id", None),
-    )
+    flags = context.feature_flags
+    if context.execution_mode != "interactive":
+        return replace(context, feature_flags={**flags, "skill_org_admin": False})
+    if registry is None:
+        # Compatibility for callers requesting only initial Skill metadata.
+        if not (flags.get("skill_catalog_enabled") and flags.get("skill_chat_creation_enabled")):
+            return replace(context, feature_flags={**flags, "skill_org_admin": False})
+        from .catalog import build_tool_catalog
+        registry = build_tool_catalog()
+    snapshot = thaw(context.authorization_snapshot)
     try:
-        identity = await asyncio.to_thread(_check_identity, identity_executor, context)
-        skill_org_admin, org_chat_creation_enabled = _identity_flags(identity)
+        execution_scope = getattr(handler, "execution_scope", None)
+        scope = SimpleNamespace(db=handler.db, execution_scope=execution_scope,
+                                channel_scope_id=getattr(execution_scope, "channel_scope_id", None))
+        identity = await asyncio.to_thread(_check_identity, scope, context)
+        await _read_permissions(scope.db, context, registry, snapshot)
     except Exception:
-        skill_org_admin = False
-        org_chat_creation_enabled = False
-    return replace(context, feature_flags={
-        **flags,
-        "skill_org_admin": skill_org_admin is True,
-        "skill_chat_creation_enabled": flags.get("skill_chat_creation_enabled") is True
-            and org_chat_creation_enabled is True,
-    })
+        identity = False, False
+        snapshot["access_denied_reason"] = snapshot.get("access_denied_reason") or "identity_or_authorization_unavailable"
+    return replace(context, feature_flags=_skill_flags(flags, identity), authorization_snapshot=snapshot)
 
 
 async def refresh_context(executor, context, registry):
@@ -139,17 +151,14 @@ async def refresh_context(executor, context, registry):
     PermissionChecker is used only for existing, explicitly declared codes.
     """
     import asyncio
-    from services.permissions.checker import PermissionChecker
     snapshot = thaw(context.authorization_snapshot)
     flags = dict(context.feature_flags)
     flags["mcp_connector_test_readonly_enabled"] = False
-    skill_org_admin = False
-    org_chat_creation_enabled = False
+    identity = False, False
     try:
         identity = await asyncio.to_thread(_check_identity, executor, context)
         knowledge_run=getattr(executor,'knowledge_run',None)
         if knowledge_run:await asyncio.to_thread(knowledge_run.revalidate)
-        skill_org_admin, org_chat_creation_enabled = _identity_flags(identity)
         from .mcp_org import connector_is_enabled
         flags["mcp_connector_test_readonly_enabled"] = (
             flags.get("mcp_connectors_enabled") is True
@@ -164,27 +173,15 @@ async def refresh_context(executor, context, registry):
             context = replace(context, resource_manifest=tuple(
                 asdict(asset) for asset in executor.resource_manifest.assets
             ))
-        codes = {code for spec in registry.specs() for code in spec.policy_rules.required_permissions}
-        codes.update(snapshot.get("required_permissions") or ())
-        checker = PermissionChecker(executor.db)
-        allowed = await checker.check_many(context.actor_user_id, context.org_id, codes)
-        snapshot["permissions"] = {code: code in allowed for code in codes}
-        if any(snapshot["permissions"].get(code) is not True for code in snapshot.get("required_permissions", ())):
-            snapshot["access_denied_reason"] = "business_permission_required"
+        await _read_permissions(executor.db, context, registry, snapshot)
     except Exception:
         flags["mcp_connector_test_readonly_enabled"] = False
         snapshot["access_denied_reason"] = "identity_or_authorization_unavailable"
-    chat_creation_enabled = (
-        context.feature_flags.get("skill_chat_creation_enabled") is True
-        and org_chat_creation_enabled is True
-    )
     from .resource_access import resource_boundary
     return replace(
         context,
         authorization_snapshot=snapshot,
-        feature_flags={**flags,
-            "skill_org_admin": skill_org_admin is True,
-            "skill_chat_creation_enabled": chat_creation_enabled},
+        feature_flags=_skill_flags(flags, identity),
         resource_access=resource_boundary(executor).as_dict(),
     )
 

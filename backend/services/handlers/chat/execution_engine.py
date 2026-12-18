@@ -25,6 +25,7 @@ from services.handlers.chat.tool_loop import (
     apply_tool_results,
     build_running_step,
     compact_tool_context,
+    current_tool_context,
     prepare_tool_turn,
 )
 from services.handlers.chat_tool_mixin import accumulate_tool_call_delta
@@ -1041,7 +1042,11 @@ async def _run_loop(
                     discovered_names.update(row['confirmation_tool'] for row in content_objects.catalog(state, for_model=True)
                         if row.get('confirmation_tool') and any(item['item_index'] in confirmed_indices and item.get('awaiting_confirmation')
                                                                for item in row['items']))
+        from services.tools import build_legacy_catalog
+        registry = build_legacy_catalog()
+        turn_context = await current_tool_context(handler, prepared, registry)
         tools = prepare_tool_turn(
+            registry=registry,
             core_tools=prepared.core_tools,
             discovered_names=discovered_names,
             org_id=handler.org_id,
@@ -1049,7 +1054,7 @@ async def _run_loop(
             messages=prepared.messages,
             tool_context=prepared.tool_context,
             permission=prepared.permission,
-            execution_context=prepared.execution_context,
+            execution_context=turn_context,
         )
         if (runtime and runtime.skill_runtime is not None and runtime.skill_runtime.allows_dynamic_activation
                 and (activation_schema := runtime.skill_runtime.activation_schema())):
@@ -2813,6 +2818,7 @@ async def _execute_tools_impl(
             from services.tools.model_contracts import offered_argument_error
 
             context = prepared.execution_context
+            lookup_context = None
             visible = getattr(prepared, 'content_visible_tools', {})
             read_parameters = visible.get(content_tools.READ, {}).get('parameters', content_tools.READ_PARAMETERS)
             viewed_images = []
@@ -2898,16 +2904,23 @@ async def _execute_tools_impl(
                             else:
                                 result = await request_resolution.select(runtime, request, prepared, args)
                         elif call['name'] == content_tools.DISCOVER and set(args) == {'query'}:
-                            from services.tools.runtime_context import _check_identity
-                            from types import SimpleNamespace
-                            await asyncio.to_thread(_check_identity, SimpleNamespace(db=handler.db), context)
+                            from services.tools import ToolPolicy, build_legacy_catalog
+                            if lookup_context is None:
+                                registry = build_legacy_catalog()
+                                lookup_context = await current_tool_context(handler, prepared, registry)
+                            if lookup_context.authorization_snapshot.get('access_denied_reason'):
+                                raise PermissionError('CHAT_CONTENT_CONTROL_UNAVAILABLE')
                             from services.task_execution.direct_loop import active_image_profiles, saved_image_plans
                             blocked = {'image_agent'} if (active_image_profiles(runtime)
                                 or saved_image_plans(runtime.task_execution_state)) else set()
                             query = args['query']
                             if not isinstance(query, str) or not 1 <= len(query.strip()) <= 160:
                                 raise ValueError('CHAT_TOOL_QUERY_INVALID')
-                            exact_tool = visible.get(query.strip().casefold())
+                            key = query.strip().casefold()
+                            exact_tool = visible.get(key)
+                            if (exact_tool is not None and registry.get(key) is not None
+                                    and not registry.check_access(key, lookup_context, policy=ToolPolicy(registry)).allowed):
+                                exact_tool = None
                             from services.task_execution.content_revision import pending_reads
                             required_reads = pending_reads(runtime, request) if query == content_objects.SAVE else []
                             from services.task_execution.saved_image_revision import pending_execution
@@ -2927,7 +2940,7 @@ async def _execute_tools_impl(
                             elif exact_tool is not None:
                                 result = {'ok': True, 'tools': [exact_tool], 'status': 'ready'}
                             else:
-                                candidates = content_tools.discover(context, query, blocked)
+                                candidates = content_tools.discover(lookup_context, query, blocked, registry=registry)
                                 names.update(item['name'] for item in candidates)
                                 result = {'ok': True, 'tools': candidates,
                                           'status': 'check_next_turn' if candidates else 'no_match'}
