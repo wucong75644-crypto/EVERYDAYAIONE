@@ -63,6 +63,13 @@ cp "$source_root/scripts/task-worktree.sh" "$seed/scripts/task-worktree.sh"
 printf '%s\n' \
     '#!/usr/bin/env bash' \
     'printf "%s\\n" "$@" > "${DEPLOY_ARGS_FILE:?}"' > "$seed/deploy/deploy.sh"
+# Keep the legacy option surface but exercise current test dispatch with a trace-only Python.
+sed -n '/^run_release_tests() {/,/^}/p' "$source_root/deploy/deploy.sh" >> "$seed/deploy/deploy.sh"
+cat >> "$seed/deploy/deploy.sh" <<'DISPATCH'
+python3() { echo "$*" > "$DEPLOY_ARGS_FILE.tests"; }
+FRONTEND_ONLY=false BACKEND_ONLY=false SKIP_TEST=false
+run_release_tests
+DISPATCH
 chmod +x "$seed/deploy/release.sh" "$seed/deploy/deploy.sh" "$seed/scripts/task-worktree.sh"
 printf 'base\n' > "$seed/product.txt"
 printf 'other-base\n' > "$seed/other-product.txt"
@@ -188,6 +195,7 @@ migration_deploy_args="$tmp_root/migration-deploy-args.txt"
 candidate_sha=$(git -C "$candidate" rev-parse HEAD)
 git -C "$candidate" merge-base --is-ancestor "$main_before_candidate_deploy" "$candidate_sha" \
     || fail "任务部署前未自动同步最新 main"
+grep -Fx "scripts/ci/release_tests.py full run" "$migration_deploy_args.tests"
 rg -Fx -- '--migration-file' "$migration_deploy_args" >/dev/null \
     || fail "任务重试未将显式迁移转发给部署脚本"
 rg -Fx -- 'backend/migrations/242_delivery_outbox.sql' "$migration_deploy_args" >/dev/null \
@@ -195,6 +203,11 @@ rg -Fx -- 'backend/migrations/242_delivery_outbox.sql' "$migration_deploy_args" 
 if rg -Fx -- '--skip-test' "$migration_deploy_args" >/dev/null; then
     fail "默认发布不应跳过测试"
 fi
+(
+    cd "$candidate"
+    DEPLOY_ARGS_FILE="$migration_deploy_args" ./deploy/release.sh --deploy-task "$candidate_sha" --full-test
+) > "$tmp_root/forced.log"
+grep -Fx "scripts/ci/release_tests.py full run" "$migration_deploy_args.tests"
 (
     cd "$candidate"
     DEPLOY_ARGS_FILE="$migration_deploy_args" \
@@ -251,6 +264,7 @@ run git -C "$other" reset -- other-product.txt
         ./deploy/release.sh --message other-task --file other-product.txt --file other-new.txt
 ) > "$tmp_root/other-deploy.log"
 other_deployed_sha=$(git -C "$other" rev-parse HEAD)
+grep -Fx "scripts/ci/release_tests.py full auto --base $stable_main --commit $other_deployed_sha" "$tmp_root/other-deploy-args.txt.tests"
 git -C "$other" merge-base --is-ancestor "$stable_main" "$other_deployed_sha" \
     || fail "B 发布未合入 A 的稳定成果"
 cmp -s "$other/other-product.txt" "$tmp_root/other-product-before" \
@@ -315,7 +329,7 @@ git -C "$conflict" diff --name-only --diff-filter=U | grep -Fx product.txt >/dev
 printf 'commit=%s\nsource=origin/main\n' "$stable_main" > "$fake_production/.release-provenance"
 normal="$tmp_root/normal"
 run_in "$root" ./scripts/task-worktree.sh start normal --path "$normal"
-printf 'normal-task\n' > "$normal/normal-task.txt"
+printf 'normal-task\n' > "$normal/README.md"
 printf 'main-before-normal-deploy\n' > "$root/main-before-normal-deploy.txt"
 run git -C "$root" add main-before-normal-deploy.txt
 run git -C "$root" commit -m main-before-normal-deploy
@@ -324,7 +338,7 @@ main_before_normal_deploy=$(git -C "$root" rev-parse HEAD)
 (
     cd "$normal"
     DEPLOY_ARGS_FILE="$tmp_root/normal-deploy-args.txt" \
-        ./deploy/release.sh --message normal-task --file normal-task.txt
+        ./deploy/release.sh --message normal-task --file README.md
 ) > "$tmp_root/normal-deploy.log"
 normal_sha=$(git -C "$normal" rev-parse HEAD)
 git -C "$normal" merge-base --is-ancestor "$main_before_normal_deploy" "$normal_sha" \
@@ -332,4 +346,12 @@ git -C "$normal" merge-base --is-ancestor "$main_before_normal_deploy" "$normal_
 [[ "$(git -C "$normal" ls-remote origin "refs/heads/$(git -C "$normal" branch --show-current)" | awk '{print $1}')" == "$normal_sha" ]] \
     || fail "常规提交部署未推送同步后的任务提交"
 
+grep -Fx "scripts/ci/release_tests.py full auto --base $main_before_normal_deploy --commit $normal_sha" "$tmp_root/normal-deploy-args.txt.tests"
+for option in --enable-agent-task-execution --enable-knowledge --enable-oss-internal --full-test; do
+    (
+        cd "$normal"
+        DEPLOY_ARGS_FILE="$tmp_root/option" ./deploy/release.sh --deploy-task "$normal_sha" "$option"
+    ) > "$tmp_root/option.log"
+    grep -Fx 'scripts/ci/release_tests.py full run' "$tmp_root/option.tests"
+done
 echo "release acceptance lifecycle tests passed"

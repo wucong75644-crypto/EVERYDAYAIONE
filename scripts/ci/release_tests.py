@@ -1,4 +1,4 @@
-"""Local release test phases. Only a complete run under this policy is reusable."""
+"""Local release test phases. Reuse verified phases under the same candidate and policy."""
 import argparse
 import fcntl
 import json
@@ -18,7 +18,7 @@ COMMANDS = {
     'frontend': ['npm', 'run', 'test:run', '--', '--no-file-parallelism',
                  '--reporter=default', '--reporter=junit', '--outputFile={report}'],
     'backend': ['venv/bin/python', '-m', 'pytest', '--ignore=tests/test_wecom_concurrent_safety.py',
-                '--junitxml={report}'],
+                '-o', 'junit_family=xunit1', '--junitxml={report}'],
 }
 WARM = ('import subprocess,sys; from services.sandbox.functions import build_sandbox_environment; '
         'subprocess.run([sys.executable,"-c","import matplotlib.font_manager"],'
@@ -95,9 +95,14 @@ def identity(commands, targeted, commit):
     if head() != commit:
         raise RuntimeError('Candidate changed during verification')
     return dict(commit=commit, tree=git('rev-parse', commit + '^{tree}').decode().strip(),
-                policy=policy_digest(('scripts/ci/release_tests.py', 'deploy/deploy.sh')),
+                policy=policy_digest(('scripts/ci/release_tests.py', 'scripts/ci/impact.py',
+                                      'deploy/deploy.sh', 'deploy/release.sh')),
                 host=platform.platform(), context=context,
                 commands=commands, dirty=dirty)
+
+
+class SkippedSelection(RuntimeError):
+    """Collected successfully, but at least one selected file had no pass."""
 
 
 def execute(side, args, phase):
@@ -122,8 +127,26 @@ def execute(side, args, phase):
         phase.update(total=len(cases), skipped=sum(c.find('skipped') is not None for c in cases),
                      failed=sum(any(c.find(k) is not None for k in ('failure', 'error')) for c in cases),
                      cases=fingerprint({'ids': [(c.get('classname'), c.get('name')) for c in cases]}))
-        if code or phase['failed'] or phase['total'] <= phase['skipped']:
-            raise RuntimeError(f'{side} tests failed or no tests executed')
+        if code or phase['failed'] or not cases:
+            raise RuntimeError(f'{side} tests failed or no tests collected')
+        collected, covered = set(), set()
+        for suite in xml.iter('testsuite'):
+            for case in suite.findall('testcase'):
+                name = case.get('file') if side == 'backend' else suite.get('name')
+                if name:
+                    path = str(Path(name))
+                    collected.add(path)
+                    if case.find('skipped') is None:
+                        covered.add(path)
+        phase.update(covered=sorted(covered), skipped_files=sorted(collected - covered))
+        selected = set(args[len(COMMANDS[side]):])
+        if selected - collected:
+            raise RuntimeError(f'{side} selected files not collected')
+        if selected - covered:
+            phase['status'] = 'skipped-files'
+            return
+        if phase['total'] <= phase['skipped']:
+            raise RuntimeError(f'{side} no tests executed')
         phase['status'] = 'passed'
 
 
@@ -144,65 +167,177 @@ def matches(record, candidate, scope):
             and all(isinstance(p, dict) and p.get('name') == side and p.get('status') == 'passed'
                     and p.get('exit_code') == p.get('failed') == 0 and re.fullmatch('[0-9a-f]{64}', str(p.get('cases')))
                     and type(p.get('total')) is int and type(p.get('skipped')) is int
+                    and isinstance(p.get('covered'), list)
+                    and all(isinstance(name, str) for name in p['covered'])
+                    and isinstance(p.get('skipped_files'), list)
+                    and all(isinstance(name, str) for name in p['skipped_files'])
+                    and len(p['skipped_files']) <= p['skipped']
+                    and set(p['covered']).isdisjoint(p['skipped_files'])
+                    and set(candidate['commands'][side][len(COMMANDS[side]):]).issubset(p['covered'])
                     and p['total'] > p['skipped'] >= 0 for p, side in zip(phases, candidate['commands'])))
+
+
+def run_record(state, commit, commands, scope, targeted, reuse=False):
+    previous = None
+    key = scope + '-' + fingerprint(commands) if targeted else scope
+    path = state / (key + '.json')
+    if reuse:
+        try:
+            previous = json.loads(path.read_bytes())
+        except (OSError, ValueError, RecursionError):
+            pass
+    record = dict(scope=scope, status='running', phases=[], started=time.time())
+    save(path, record)
+    try:
+        candidate = record['candidate'] = identity(commands, targeted, commit)
+        if matches(previous, candidate, scope) and head() == commit:
+            save(path, previous)
+            print('RELEASE_TESTS reused', candidate['commit'])
+            return
+        for side in commands:
+            phase = dict(name=side, status='running')
+            record['phases'].append(phase)
+            save(path, record)
+            execute(side, commands[side], phase)
+        if identity(commands, targeted, commit) != candidate:
+            raise RuntimeError('Release inputs changed during tests')
+    except BaseException:
+        for phase in record['phases']:
+            if phase['status'] == 'running':
+                phase['status'] = 'failed'
+        record['status'] = 'failed'
+        save(path, record)
+        raise
+    if targeted and phase['status'] == 'skipped-files':
+        record['status'] = 'skipped-files'
+        save(path, record)
+        raise SkippedSelection(f'{side} selected files entirely skipped')
+    record['status'] = 'passed'
+    save(path, record)
+    return record
+
+
+def coverage(state, current, side, required):
+    covered, skipped = set(), set()
+    evidence = []
+    # None requires a whole phase. Prefer complete records before accumulating subsets.
+    for path in sorted(state.glob('*.json')):
+        try:
+            record = json.loads(path.read_bytes())
+            old = record['candidate']
+            scope = record['scope']
+            if scope not in ('full', side, 'targeted-' + side):
+                continue
+            files = old['commands'][side][len(COMMANDS[side]):]
+            if bool(files) != scope.startswith('targeted-'):
+                continue
+            commands = selection('full' if scope == 'full' else side, files)
+            # A full record proves two independent phases. Compare this phase's
+            # installation, while validating both recorded commands and results.
+            context = {k: old['context'][k] for k in commands}
+            context[side] = current['context'][side]
+            expected = dict(current, commands=commands, context=context)
+            if matches(record, expected, scope):
+                phase = record['phases'][list(commands).index(side)]
+                if required is None:
+                    if not files:
+                        return covered, skipped, [record['fingerprint']]
+                    continue
+                remaining = required - covered - skipped
+                contribution = remaining.intersection(files or phase['covered'])
+                # Only a complete phase can satisfy the original whole-suite
+                # standard for collected skips. Never mark those files passed.
+                exempt = set() if files else remaining.intersection(phase['skipped_files'])
+                if contribution or exempt:
+                    evidence.append(record['fingerprint'])
+                    covered.update(contribution)
+                    skipped.update(exempt)
+                    if covered | skipped == required:
+                        break
+        except (KeyError, TypeError, OSError, ValueError, RecursionError):
+            continue
+    return covered, skipped, evidence
+
+
+def automatic(state, commit, base):
+    from impact import analyze
+
+    started = time.monotonic()
+    current = identity(COMMANDS, False, commit)
+    report = analyze(base, commit)
+    if report['tree'] != current['tree'] or report['commit'] != commit:
+        raise RuntimeError('Impact candidate mismatch')
+    print(f"RELEASE_PLAN base={base} commit={commit} plan={report['fingerprint']}")
+    for side in COMMANDS:
+        advice = report['advisory'][side]
+        scope = advice['scope']
+        files = set(advice['suggested_files'])
+        reasons = sorted({r.partition(':')[0] for r in advice['reasons']})
+        evidence = []
+        missing = set()
+        if scope == side:
+            _, _, evidence = coverage(state, current, side, None)
+            required, reused, run = 'full', 'full' if evidence else 0, 0 if evidence else 'full'
+        elif scope == 'targeted-' + side and files and not reasons:
+            covered, skipped, evidence = coverage(state, current, side, files)
+            missing = files - covered - skipped
+            if skipped:
+                reasons.append(f'whole-suite-skips={len(skipped)}')
+            required, reused, run = len(files), len(covered), len(missing)
+        elif scope == 'none' and not files and not reasons:
+            required = reused = run = 0
+        else:
+            raise RuntimeError('Invalid impact advice')
+        print(f"RELEASE_PLAN side={side} required={required} reused={reused} run={run} "
+              f"reasons={','.join(reasons) or '-'} records={','.join(evidence) if evidence else '-'}", flush=True)
+        before = time.monotonic()
+        if run:
+            try:
+                run_record(state, commit, selection(side, missing), scope, bool(missing))
+            except SkippedSelection:
+                # All matching whole phases have already been considered above.
+                print(f'RELEASE_PLAN side={side} run=full reasons=selected-files-skipped', flush=True)
+                result = run_record(state, commit, selection(side, []), side, False)
+                phase = result['phases'][0]
+                if missing.difference(phase['covered'], phase['skipped_files']):
+                    raise RuntimeError(f'{side} full fallback did not collect selected files')
+        print(f'RELEASE_PLAN side={side} seconds={time.monotonic()-before:.2f}')
+    if identity(COMMANDS, False, commit) != current:
+        raise RuntimeError('Release inputs changed during selection')
+    print(f'RELEASE_PLAN total_seconds={time.monotonic()-started:.2f}')
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('scope', choices=['full', *COMMANDS])
-    parser.add_argument('mode', choices=['run', 'reuse'])
+    parser.add_argument('mode', choices=['run', 'reuse', 'auto'])
     parser.add_argument('--file', action='append', default=[])
+    parser.add_argument('--base')
+    parser.add_argument('--commit')
     args = parser.parse_args()
     commands = selection(args.scope, args.file)
     scope = 'targeted-' + args.scope if args.file else args.scope
     commit = head()
+    if args.mode == 'auto' and (args.scope != 'full' or args.commit != commit):
+        parser.error('Automatic selection requires the locked candidate')
     state = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir').decode().strip()) / 'release-tests'
     state.mkdir(mode=0o700, exist_ok=True)
     state = state / commit
     state.mkdir(mode=0o700, exist_ok=True)
-    key = scope + '-' + fingerprint(commands) if args.file else scope
-    path = state / (key + '.json')
     pending = state / 'incomplete'
     with (state / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if head() != commit:
             raise RuntimeError('Candidate changed while waiting for tests')
-        previous = None
         # A failed or interrupted attempt invalidates all older passes.
         if pending.exists():
             for old in state.glob('*.json'):
                 old.unlink()
         pending.touch()
-        if args.mode == 'reuse':
-            try:
-                previous = json.loads(path.read_bytes())
-            except (OSError, ValueError, RecursionError):
-                pass
-        record = dict(scope=scope, status='running', phases=[], started=time.time())
-        save(path, record)
-        try:
-            candidate = record['candidate'] = identity(commands, bool(args.file), commit)
-            if matches(previous, candidate, scope) and head() == commit:
-                save(path, previous)
-                pending.unlink()
-                print('RELEASE_TESTS reused', candidate['commit'])
-                return
-            for side in commands:
-                phase = dict(name=side, status='running')
-                record['phases'].append(phase)
-                save(path, record)
-                execute(side, commands[side], phase)
-            if identity(commands, bool(args.file), commit) != candidate:
-                raise RuntimeError('Release inputs changed during tests')
-        except BaseException:
-            for phase in record['phases']:
-                if phase['status'] == 'running':
-                    phase['status'] = 'failed'
-            record['status'] = 'failed'
-            save(path, record)
-            raise
-        record['status'] = 'passed'
-        save(path, record)
+        if args.mode == 'auto':
+            automatic(state, commit, args.base)
+        else:
+            run_record(state, commit, commands, scope, bool(args.file), args.mode == 'reuse')
         pending.unlink()
 
 

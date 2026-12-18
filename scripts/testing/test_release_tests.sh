@@ -8,7 +8,7 @@ cd "$tmp"
 mkdir repo
 cd repo
 git init -q
-for f in deploy/deploy.sh scripts/ci/{run,check_scope,release_tests}.py .github/workflows/pre-release-checks.yml frontend/scripts/list-related-tests.mjs; do
+for f in deploy/{release,deploy}.sh scripts/ci/{impact,run,check_scope,release_tests}.py .github/workflows/pre-release-checks.yml frontend/scripts/list-related-tests.mjs; do
     mkdir -p "$(dirname "$f")"
     cp "$src/$f" "$f"
 done
@@ -96,3 +96,135 @@ wait "$first"
 wait "$second"
 [[ $(cat "$tmp/a" "$tmp/b" | grep -c 'RELEASE_TESTS reused') == 1 ]]
 echo 'release tests passed'
+
+# Use the executor's actual dispatch without loading deployment config or remote IO.
+eval "$(sed -n '/^run_release_tests() {/,/^}/p' deploy/deploy.sh)"
+FRONTEND_ONLY=false BACKEND_ONLY=false SKIP_TEST=false EVERYDAYAI_RELEASE_MODE=preview
+snapshot() {
+    git add .
+    git -c user.name=test -c user.email=test@example.invalid commit -qm fixture
+    EVERYDAYAI_RELEASE_COMMIT=$(git rev-parse HEAD)
+}
+auto_check() {
+    run_release_tests > "$tmp/out" 2>&1 || { tail -30 "$tmp/out"; return 1; }
+    grep -F "side=backend $1" "$tmp/out"
+    grep -F "side=frontend $2" "$tmp/out"
+}
+none='required=0 reused=0 run=0'
+echo 'import leaf' > backend/tests/test_leaf.py
+echo 'def test_leaf(): pass' >> backend/tests/test_leaf.py
+echo 'def load(n): return __import__(n)' > backend/loader.py
+echo 'from loader import load' > backend/bridge.py
+printf 'import bridge\ndef test_bridge(): pass\n' > backend/tests/test_bridge.py
+printf 'import importlib\ndef test_plugin(): importlib.import_module("os" if True else "sys")\n' > backend/tests/test_plugin.py
+snapshot
+EVERYDAYAI_TEST_BASE=$EVERYDAYAI_RELEASE_COMMIT
+echo 'x=1' > backend/leaf.py
+snapshot
+check backend run --file tests/test_leaf.py
+auto_check 'required=3 reused=1 run=2' "$none"
+grep -F '"tests/test_bridge.py", "tests/test_plugin.py"]' ../repo/.git/release-tests/"$EVERYDAYAI_RELEASE_COMMIT"/targeted-backend-*.json >/dev/null
+auto_check 'required=3 reused=3 run=0' "$none"
+TZ=UTC auto_check 'required=3 reused=0 run=3' "$none"
+EVERYDAYAI_TEST_BASE=$EVERYDAYAI_RELEASE_COMMIT
+echo doc > README.md
+snapshot
+auto_check "$none" "$none"
+EVERYDAYAI_TEST_BASE=$EVERYDAYAI_RELEASE_COMMIT
+mkdir -p frontend/src
+cp frontend/a.test.js frontend/src/palette.test.js
+echo 'x=2' > backend/leaf.py
+snapshot
+auto_check 'required=3 reused=0 run=3' 'required=1 reused=0 run=1'
+check full run
+auto_check 'required=3 reused=3 run=0' 'required=1 reused=1 run=0'
+# Simulate a backend interpreter version change at the same path.
+mv backend/venv/bin/python backend/venv/bin/original
+cat > backend/venv/bin/python <<'PYTHON'
+#!/bin/bash
+if [[ "$1" == -VV ]]; then echo different; else exec venv/bin/original "$@"; fi
+PYTHON
+chmod +x backend/venv/bin/python
+auto_check 'required=3 reused=0 run=3' 'required=1 reused=1 run=0'
+mv -f backend/venv/bin/original backend/venv/bin/python
+echo change > global.txt
+snapshot
+check backend run --file tests/test_leaf.py
+auto_check 'required=full reused=0 run=full' 'required=full reused=0 run=full'
+auto_check 'required=full reused=full run=0' 'required=full reused=full run=0'
+printf 'import pytest\n@pytest.mark.skip\ndef test_skip(): pass\n' > backend/tests/test_skip.py
+if check backend run --file tests/test_leaf.py --file tests/test_skip.py; then exit 1; fi
+grep -F 'selected files entirely skipped' "$tmp/out"
+EVERYDAYAI_TEST_BASE=$EVERYDAYAI_RELEASE_COMMIT
+echo '# mixed' >> backend/tests/test_leaf.py
+snapshot
+auto_check 'required=4 reused=0 run=4' "$none"
+grep -F 'run=full reasons=selected-files-skipped' "$tmp/out"
+auto_check 'required=4 reused=3 run=0 reasons=whole-suite-skips=1' "$none"
+! grep -F 'run=full' "$tmp/out"
+# Whole-suite evidence must not invent collection for an empty module.
+echo '# no cases' > backend/tests/test_empty.py
+snapshot
+check backend run
+if run_release_tests > "$tmp/out" 2>&1; then exit 1; fi
+! grep -F 'run=full' "$tmp/out"
+grep -E 'not collected|tests failed or no tests collected' "$tmp/out"
+if check backend run --file tests/test_leaf.py --file tests/test_empty.py; then exit 1; fi
+grep -F 'selected files not collected' "$tmp/out"
+rm backend/tests/test_empty.py
+echo '# skip-only' >> backend/tests/test_skip.py
+snapshot
+EVERYDAYAI_TEST_BASE=$EVERYDAYAI_RELEASE_COMMIT
+echo '# only' >> backend/tests/test_skip.py
+snapshot
+check backend run --file tests/test_bridge.py --file tests/test_plugin.py
+auto_check 'required=3 reused=2 run=1' "$none"
+grep -F 'run=full reasons=selected-files-skipped' "$tmp/out"
+auto_check 'required=3 reused=2 run=0 reasons=whole-suite-skips=1' "$none"
+rm backend/tests/test_skip.py
+touch backend/tests/__init__.py
+printf 'def get(): return 1\ndef test_get(): assert get() > 0\n' > backend/tests/test_base.py
+cat > backend/tests/test_consumer.py <<'PY'
+import importlib
+def test_consumer():
+    path = "tests.test_base"
+    assert importlib.import_module(path).get() == 1
+PY
+snapshot
+EVERYDAYAI_TEST_BASE=$EVERYDAYAI_RELEASE_COMMIT
+printf 'def get(): return 2\ndef test_get(): assert get() > 0\n' > backend/tests/test_base.py
+snapshot
+check backend run --file tests/test_base.py
+if run_release_tests > "$tmp/out" 2>&1; then exit 1; fi
+grep -F 'side=backend required=4 reused=1 run=3' "$tmp/out"
+if grep -F 'run=full' "$tmp/out"; then exit 1; fi
+grep -F 'FAILED tests/test_consumer.py' "$tmp/out"
+# Keep a passing static consumer: zero hits would otherwise hide a missed loader.
+cat > frontend/src/ab.test.ts <<'TS'
+import {test, expect} from 'vitest'
+import {amount} from './calc.ts'
+test('static', () => expect(amount()).toBeGreaterThan(0))
+TS
+for loader in actual computed; do
+    echo 'export function amount(){return 1}' > frontend/src/calc.ts
+    if [[ "$loader" == actual ]]; then
+        call='const {amount} = await vi.importActual("./calc")'
+        expected='required=2 reused=0 run=2'
+    else
+        call='const name="calc"; const {amount}=require("./"+name+".ts")'
+        expected='required=full reused=0 run=full reasons=uncertain-frontend'
+    fi
+    cat > frontend/src/dynamic.test.ts <<TS
+import {test, expect, vi} from 'vitest'
+test('consumer', async () => { $call; expect(amount()).toBe(1) })
+TS
+    snapshot
+    EVERYDAYAI_TEST_BASE=$EVERYDAYAI_RELEASE_COMMIT
+    check frontend run
+    echo 'export function amount(){return 2}' > frontend/src/calc.ts
+    snapshot
+    if run_release_tests > "$tmp/out" 2>&1; then exit 1; fi
+    grep -F "side=frontend $expected" "$tmp/out"
+    grep -F 'FAIL  src/dynamic.test.ts' "$tmp/out"
+done
+echo 'automatic release tests passed'

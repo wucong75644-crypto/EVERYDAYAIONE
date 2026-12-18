@@ -68,6 +68,16 @@ class ImpactTests(unittest.TestCase):
         self.assertEqual(r['advisory']['backend']['scope'], 'backend')
         self.assertFalse(r['advisory']['backend']['files'])
 
+    def test_dynamic_test_consumer(self):
+        self.base = self.commit({
+            'backend/tests/__init__.py': '',
+            'backend/tests/test_base.py': 'def get(): return 1',
+            'backend/tests/test_consumer.py': 'def test_consumer():\n importlib.import_module(path).get()'})
+        d = self.plan({'backend/tests/test_base.py': 'def get(): return 2'})['advisory']['backend']
+        self.assertEqual(d['scope'], 'targeted-backend')
+        self.assertEqual(d['direct'], ['tests/test_base.py'])
+        self.assertEqual(d['additional_files'], ['tests/test_consumer.py'])
+
     def test_dynamic_and_config(self):
         r = self.plan({'backend/tests/test_x.py': '__import__(name)', 'backend/pytest.ini': ''})
         self.assertIn('dynamic-python-reference', r['advisory']['backend']['reasons'])
@@ -137,6 +147,48 @@ class ImpactTests(unittest.TestCase):
         self.assertEqual(d['scope'], 'frontend')
         self.assertIn('uncertain-frontend:src/b.test.ts', d['reasons'])
 
+    @unittest.skipUnless((impact.policy.ROOT / 'frontend/node_modules/vitest').is_dir(),
+                         'requires installed Vitest')
+    def test_snapshot_loaders(self):
+        self.base = self.commit({
+            'frontend/src/calc.ts': 'export const amount = 1',
+            'frontend/src/ab.test.ts': 'import "./calc.ts"',
+            'frontend/src/actual.test.ts': 'import {vi as v} from "vitest"; v.importActual<T>("@/calc")',
+            'frontend/src/mock.test.ts': 'const {importMock: load} = vi; load<T>("./calc.js")',
+            'frontend/src/require.test.ts': 'require("./calc")',
+            'frontend/src/helper.ts': 'const load = vi.importActual; load("./calc")',
+            'frontend/src/via.test.ts': 'import "./helper"',
+            'frontend/src/other.test.ts': 'vi.importActual("./other")',
+            'frontend/src/other.ts': 'export const value = 1',
+            'frontend/src/unused.ts': 'require(path); import(name)'})
+        d = self.plan({'frontend/src/calc.ts': 'export const amount = 2'})['advisory']['frontend']
+        self.assertEqual(d['scope'], 'targeted-frontend')
+        self.assertEqual(d['direct'], ['src/ab.test.ts', 'src/actual.test.ts',
+                                       'src/mock.test.ts', 'src/require.test.ts'])
+        self.assertEqual(d['files'], d['direct'] + ['src/via.test.ts'])
+        for source in ('require("./"+name)', 'vi.importMock(path)', 'vi.importActual("./missing")'):
+            with self.subTest(source=source):
+                self.base = self.commit({'frontend/src/helper.ts': source,
+                                         'frontend/src/calc.ts': 'export const amount = 2'})
+                d = self.plan({'frontend/src/calc.ts': 'export const amount = 3'})['advisory']['frontend']
+                self.assertEqual(d['scope'], 'frontend')
+                self.assertIn('uncertain-frontend:src/helper.ts', d['reasons'])
+                self.assertIn('src/ab.test.ts', d['files'])
+
+    @unittest.skipUnless((impact.policy.ROOT / 'frontend/node_modules/vitest').is_dir(),
+                         'requires installed Vitest')
+    def test_cross_component_data(self):
+        self.base = self.commit({
+            'frontend/src/utils/data.ts': 'import data from "../../../backend/config/format.json"',
+            'frontend/src/read.test.ts': 'import "./utils/data"',
+            'backend/config/format.json': '{}'})
+        d = self.plan({'backend/config/other.json': '{}'})['advisory']
+        self.assertEqual(d['frontend']['scope'], 'none')
+        d = self.plan({'backend/config/format.json': '{"version":2}'})['advisory']
+        self.assertEqual(d['frontend']['scope'], 'frontend')
+        self.assertIn('shared-frontend-asset:backend/config/format.json', d['frontend']['reasons'])
+        self.assertEqual(d['backend']['scope'], 'backend')
+
     def test_conftest_does_not_fabricate_hits(self):
         self.base = self.commit({'backend/tests/conftest.py': 'import leaf',
                                  'backend/tests/test_indirect.py': 'import other',
@@ -167,6 +219,20 @@ class ImpactTests(unittest.TestCase):
 
 
 class HistoryTests(unittest.TestCase):
+    @unittest.skipUnless((impact.policy.ROOT / 'frontend/node_modules/vitest').is_dir(),
+                         'requires installed Vitest')
+    def test_frontend_history_stays_targeted(self):
+        for rev, count in [('a07366d4', 4), ('e0842590', 1), ('b5fd600b', 3), ('3f9b13f0', 6)]:
+            with self.subTest(rev=rev):
+                try:
+                    base, sha = [impact.policy.git('rev-parse', '--verify', '--quiet', rev + suffix)
+                                 .decode().strip() for suffix in ('^', '^{commit}')]
+                except subprocess.CalledProcessError:
+                    self.skipTest('history not available in shallow checkout')
+                d = impact.analyze(base, sha)['advisory']['frontend']
+                self.assertEqual(d['scope'], 'targeted-frontend', d['reasons'])
+                self.assertEqual(len(d['files']), count)
+
     def test_mapped_module_snapshot(self):
         root = impact.policy.ROOT
         sha = '1465a2fdf47b9d57075808ea3444578fff3aca29'
