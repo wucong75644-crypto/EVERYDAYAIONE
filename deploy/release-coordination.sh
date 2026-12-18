@@ -20,6 +20,14 @@ load_release_coordination_config() {
         || { echo 'REMOTE_APP_DIR 必须是独立应用的绝对目录' >&2; return 1; }
 }
 
+# Keep the same liveness checks for coordination, deployment and recovery.
+# A lost connection propagates the SSH error, never a retry or a successful result.
+remote_exec() {
+    ssh -p "$SERVER_PORT" -o ConnectTimeout=30 -o BatchMode=yes \
+        -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
+        "$SERVER_USER@$SERVER_HOST" "$@"
+}
+
 release_remote_state() {
     local action=$1
     shift
@@ -30,9 +38,7 @@ release_remote_state() {
     done
     case "$action" in invalidate|record) release_state_write_unconfirmed=true ;; esac
     local command_status=0
-    ssh -p "$SERVER_PORT" -o ConnectTimeout=30 -o BatchMode=yes \
-        -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
-        "$SERVER_USER@$SERVER_HOST" "$command" <<'REMOTE_STATE' || command_status=$?
+    remote_exec "$command" <<'REMOTE_STATE' || command_status=$?
 set -euo pipefail
 app_dir=$1
 action=$2
