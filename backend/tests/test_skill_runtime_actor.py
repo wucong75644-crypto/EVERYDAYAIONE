@@ -50,7 +50,8 @@ def call(name="activate_skill", args=None, id="activate-1"):
 
 
 def handler():
-    return SimpleNamespace(org_id="org-1", _execute_tool_calls=AsyncMock(return_value=[]),
+    from tests.tool_runtime_support import IdentityDB
+    return SimpleNamespace(org_id="org-1", db=IdentityDB("catalog", "org-1"), _execute_tool_calls=AsyncMock(return_value=[]),
                            _get_conv_source=lambda _: "web", _pending_emit_payloads=[],
                            _calculate_credits=lambda _: 0)
 

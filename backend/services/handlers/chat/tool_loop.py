@@ -20,6 +20,18 @@ from services.handlers.chat_generate_mixin import unpack_tool_result
 from services.handlers.emit_payloads import build_block_from_payload
 
 
+async def current_tool_context(handler, prepared, registry):
+    """Overlay fresh facts without writing temporary denials back to the host."""
+    from dataclasses import replace
+    from services.tools.runtime_context import prepare_initial_context
+
+    host = prepared.execution_context
+    if host is None or host.execution_mode != "interactive":
+        return host
+    host = replace(host, permission_mode=prepared.permission.mode.value)
+    return await prepare_initial_context(handler, host, registry=registry)
+
+
 def prepare_tool_turn(
     *,
     core_tools: list[dict[str, Any]],
@@ -30,6 +42,7 @@ def prepare_tool_turn(
     tool_context: Any,
     permission: Any,
     execution_context: Any = None,
+    registry=None,
 ) -> list[dict[str, Any]]:
     """构建本轮工具列表并追加退出附件与权限提醒。
 
@@ -41,7 +54,7 @@ def prepare_tool_turn(
         from services.tools.runtime_context import catalog_context
         execution_context = catalog_context(org_id, permission.mode.value)
     context = replace(execution_context, permission_mode=permission.mode.value)
-    registry = build_legacy_catalog()
+    registry = registry or build_legacy_catalog()
     current_tools = registry.resolve(
         context, policy=ToolPolicy(registry),
         advertisement=LegacyAdvertisement(t["function"]["name"] for t in core_tools),

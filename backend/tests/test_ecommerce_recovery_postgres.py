@@ -461,6 +461,9 @@ async def test_real_bound_image_entry_activates_before_model_and_blocks_diy_text
     f=seed(ecom_db)
     content=[TextPart(text='帮我生成5张主图，要求发财风格'),ImagePart(name='存钱本',workspace_path='book.png')]
     with psycopg.connect(ecom_db) as c:
+        # Complete the minimal lifecycle fixture for the chat identity read.
+        c.execute("ALTER TABLE conversations ADD COLUMN IF NOT EXISTS scope_id text, ADD COLUMN IF NOT EXISTS source text DEFAULT 'web'")
+        c.execute("GRANT SELECT (id,user_id,org_id,scope_type,scope_id,source) ON conversations TO everydayai")
         turn=str(c.execute("UPDATE tasks SET request_params='{}' WHERE id=%s RETURNING turn_id",(f['task'],)).fetchone()[0])
         c.execute('UPDATE messages SET content=%s WHERE id=%s',
             (json.dumps([p.model_dump(mode='json') for p in content],ensure_ascii=False),f['message']))
@@ -468,6 +471,7 @@ async def test_real_bound_image_entry_activates_before_model_and_blocks_diy_text
     h=handler();h.db=db;h.org_id=None;h._actor_execution_token=f['token']
     p=prepared();p.stream_kwargs={}
     p.execution_context=replace(p.execution_context,org_id=None,context_scope='user',execution_mode='interactive',
+        actor_user_id=f['user'], workspace_owner_id=f['user'], conversation_id=f['conv'], task_id=f['task'],
         feature_flags={'ecom_image_planning_enabled':True,'chat_image_async_enabled':True})
     tools=('get_conversation_context','plan_ecommerce_images','generate_image')
     from tests.test_skill_coordination import workflow
