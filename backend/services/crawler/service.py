@@ -71,7 +71,7 @@ class CrawlerService:
         Args:
             platform: 平台代码 (xhs/dy/ks/bili/wb/tieba/zhihu)
             keywords: 搜索关键词列表
-            max_notes: 最大抓取条数
+            max_notes: 最大返回条数（不限制外部抓取量）
             crawl_type: 爬取类型 (search/detail)
 
         Returns:
@@ -88,6 +88,8 @@ class CrawlerService:
                 error=f"不支持的平台：{platform}，支持：{', '.join(sorted(SUPPORTED_PLATFORMS))}",
             )
 
+        if type(max_notes) is not int or max_notes < 1 or self._max_notes < 1:
+            return CrawlResult(platform=platform, error="最大返回条数及配置上限必须为正整数")
         max_notes = min(max_notes, self._max_notes)
         start_time = time.monotonic()
         output_dir = tempfile.mkdtemp(prefix="crawl_")
@@ -120,7 +122,7 @@ class CrawlerService:
 
             return CrawlResult(
                 platform=platform,
-                items=items,
+                items=items[:max_notes],
                 total_found=len(items),
                 elapsed_seconds=round(elapsed, 1),
             )

@@ -642,7 +642,7 @@ class ToolLoopExecutor:
         # 通过的工具收集到 ready 列表，待并行执行
         # ============================================================
         from services.tools import ToolCall
-        from services.agent.tool_args_validator import validate_tool_args
+        from services.agent.tool_args_validator import lookup_schema, validate_tool_args
 
         accumulated = turn_text
         from services.tools.model_contracts import REVIEWED_MODEL_TOOLS, decode_model_arguments
@@ -664,8 +664,10 @@ class ToolLoopExecutor:
                 break
 
             # JSON 解析失败 → 错误信息回灌给 LLM
+            schema = lookup_schema(tool_name, selected_tools)
+            strict = tool_name in REVIEWED_MODEL_TOOLS or (schema or {}).get("additionalProperties") is False
             try:
-                if tool_name in REVIEWED_MODEL_TOOLS:
+                if strict:
                     args = decode_model_arguments(tool_name, tc.get("arguments"))
                 else:
                     args = json.loads(tc["arguments"]) if tc["arguments"] else {}
@@ -673,7 +675,7 @@ class ToolLoopExecutor:
                 logger.warning(
                     f"ToolLoop bad JSON | tool={tool_name} | error={e}"
                 )
-                result = str(e) if tool_name in REVIEWED_MODEL_TOOLS else f"工具参数JSON格式错误: {e}，请检查参数格式"
+                result = str(e) if strict else f"工具参数JSON格式错误: {e}，请检查参数格式"
                 messages.append({
                     "role": "tool", "tool_call_id": tc["id"], "content": result,
                 })

@@ -5,9 +5,10 @@ import json
 from .argument_validation import _issues, decode_tool_arguments
 
 
-# Connectors and the image correction path retain their dedicated validators.
+# Protocol validation precedes the dedicated connector and handler checks.
 REVIEWED_MODEL_TOOLS = frozenset({
-    'web_search', 'search_knowledge',
+    'web_search', 'search_knowledge', 'social_crawler', 'agent_reach',
+    'list_personal_skills_for_edit', 'get_personal_skill_for_edit', 'prepare_skill_draft',
     'knowledge_discover', 'knowledge_outline', 'knowledge_search',
     'knowledge_read', 'knowledge_follow_reference',
     'file_search', 'file_analyze', 'file_delete', 'restore_file', 'code_execute',
@@ -24,7 +25,28 @@ REVIEWED_MODEL_TOOLS = frozenset({
 def model_parameters(name, parameters):
     """Close the top-level model input without altering the canonical ToolSpec."""
     projected = {**parameters, 'additionalProperties': False}
-    if name in {'file_delete', 'file_analyze'}:
+
+    # Legacy helpers expose the original definitions. Fill only missing model
+    # constraints, without reopening fields removed or narrowed for this turn.
+    def constrain(key, **constraints):
+        fields = projected.get('properties', {})
+        if key in fields:
+            projected['properties'] = {**fields, key: {**constraints, **fields[key]}}
+
+    if name == 'social_crawler':
+        constrain('keywords', pattern=r'[^,\s]')
+        constrain('max_results', minimum=1, maximum=30, default=10)
+        constrain('crawl_type', default='search')
+    elif name == 'web_search':
+        # The handler measures the trimmed query, including internal newlines.
+        constrain('query', pattern=r'^\s*\S(?:[\s\S]{0,3998}\S)?\s*$')
+    elif name == 'generate_video':
+        constrain('prompt', pattern=r'\S')
+    elif name == 'code_execute':
+        constrain('code', minLength=1)
+    elif name == 'search_knowledge':
+        constrain('query', minLength=1)
+    elif name in {'file_delete', 'file_analyze'}:
         from config.file_call_contract import selector_parameters
         projected = selector_parameters(name, projected)
     elif name in {'erp_agent', 'erp_analyze'}:
@@ -89,7 +111,11 @@ def decode_model_arguments(name, raw, parameters=None):
 def _rejection(name, issues, parameters):
     guidance = '本次未执行。按本轮工具定义修正字段，保留用户明确给出的条件和目标。'
     if name == 'web_search':
-        guidance += '搜索范围等条件请完整保留在 query 中。'
+        guidance += 'query 去除首尾空白后须为 1 至 4000 个字符，请完整保留搜索范围等条件。'
+    if name == 'social_crawler':
+        guidance += 'keywords 至少填写一个非空关键词，多个用英文逗号分隔。'
+    if name == 'agent_reach' and any(issue['path'] == '$.url_ref' for issue in issues):
+        guidance += 'url_ref 只能使用本轮登记的网页链接引用，不能使用工作区附件引用。'
     if name == 'read_conversation_text':
         from services.handlers.chat.content_tools import READ_MODE_GUIDANCE
 

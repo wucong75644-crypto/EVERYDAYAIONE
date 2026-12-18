@@ -883,3 +883,91 @@ async def test_erp_model_contract_accepts_legacy_query_without_changing_argument
     arguments = {"query": "查询上周订单，按店铺分组"}
     await invoke(entry, executor, [tc("erp_agent", arguments)], monkeypatch)
     executor.handler.assert_awaited_once_with("erp_agent", arguments)
+
+
+@pytest.mark.parametrize("entry", ["chat", "loop"])
+@pytest.mark.parametrize("patch,path", [
+    ({"extra": "private-value"}, "$.extra"), ({"platform": "unknown"}, "$.platform"),
+    ({"crawl_type": "other"}, "$.crawl_type"), ({"keywords": " ,\t,"}, "$.keywords"),
+    ({"max_results": 0}, "$.max_results"), ({"max_results": -1}, "$.max_results"),
+    ({"max_results": 31}, "$.max_results"), ({"max_results": "10"}, "$.max_results"),
+    ({"max_results": True}, "$.max_results"), ({"keywords": None}, "$.keywords"),
+])
+async def test_social_repair_before_dispatch(setup, monkeypatch, entry, patch, path):
+    executor = MockHandlerExecutor(agent_domain="general", tool_entrypoint="model")
+    args = dict(platform="dy", keywords="春季, 文具", crawl_type="detail", max_results=30)
+    invalid = {**args, **patch}
+    if invalid["keywords"] is None:
+        del invalid["keywords"]
+    result, = await invoke(entry, executor, [tc("social_crawler", invalid, "bad")], monkeypatch)
+    content = result if isinstance(result, str) else result.model_content("chat")
+    assert "MODEL_TOOL_ARGUMENTS_INVALID" in content and path in content
+    assert "not_dispatched" in content and "repair_arguments" in content
+    assert "allowed_fields" in content and "private-value" not in content
+    executor.handler.assert_not_awaited()
+    await invoke(entry, executor, [tc("social_crawler", args, "fixed")], monkeypatch)
+    executor.handler.assert_awaited_once_with("social_crawler", args)
+
+
+async def test_social_repair_does_not_restore_permission(setup):
+    executor = MockHandlerExecutor(agent_domain="general", tool_entrypoint="model")
+    args = dict(platform="xhs", keywords="文具")
+    bad = await executor.tool_runtime.execute("social_crawler", dict(args, extra=True), call_id="bad")
+    assert "MODEL_TOOL_ARGUMENTS_INVALID" in bad.model_content("chat")
+    executor.db.active = False
+    denied = await executor.tool_runtime.execute("social_crawler", args, call_id="fixed")
+    assert denied.execution.status == "not_started"
+    assert "MODEL_TOOL_ARGUMENTS_INVALID" not in denied.model_content("chat")
+    executor.handler.assert_not_awaited()
+
+
+@pytest.mark.parametrize("options,count,mode", [({}, 10, "search"), ({"max_results": 30, "crawl_type": "detail"}, 30, "detail")])
+async def test_social_service_boundary(setup, monkeypatch, options, count, mode):
+    from services.agent.crawler_tool_mixin import CrawlerToolMixin
+    service = Mock()
+    service.execute = AsyncMock(return_value=SimpleNamespace(error=None, items=[]))
+    service.format_for_brain.return_value = "ok"
+    monkeypatch.setattr("services.crawler.service.CrawlerService", lambda: service)
+    executor = MockHandlerExecutor(agent_domain="general", tool_entrypoint="model")
+    executor._handlers["social_crawler"] = CrawlerToolMixin()._social_crawler
+    await executor.tool_runtime.execute("social_crawler", dict(platform="wb", keywords="春季, 文具", **options), call_id="ok")
+    service.execute.assert_awaited_once_with(platform="wb", keywords=["春季", "文具"], max_notes=count, crawl_type=mode)
+
+
+@pytest.mark.parametrize("entry", ["loop", "chat"])
+@pytest.mark.parametrize("patch", [{"unknown_filter": "opaque-arg"}, {"max_results": "3"}])
+async def test_reach_arguments_are_not_cleaned_before_policy(setup, monkeypatch, entry, patch):
+    from core.config import get_settings
+    from services.agent.agent_reach.contracts import ReachRequest
+    from pydantic import ValidationError
+
+    monkeypatch.setattr(get_settings(), "agent_reach_enabled", True)
+    executor = MockHandlerExecutor(agent_domain="general", tool_entrypoint="model")
+    args = dict(task="查询纸张", platform="auto", action="search", query="纸张", max_results=3)
+    invalid = {**args, **patch}
+    with pytest.raises(ValidationError):
+        ReachRequest.model_validate(invalid)
+    result, = await invoke(entry, executor, [tc("agent_reach", invalid, "bad")], monkeypatch)
+    executor.handler.assert_not_awaited()
+    if entry == "loop":
+        assert "MODEL_TOOL_ARGUMENTS_INVALID" in result and "opaque-arg" not in result
+    await invoke(entry, executor, [tc("agent_reach", args, "fixed")], monkeypatch)
+    executor.handler.assert_awaited_once_with("agent_reach", args)
+
+
+@pytest.mark.parametrize('entry', ['chat', 'loop'])
+async def test_reach_duplicate_rejected_then_original_reference_retained(setup, monkeypatch, entry):
+    from core.config import get_settings
+    monkeypatch.setattr(get_settings(), 'agent_reach_enabled', True)
+    ref = 'wref1_' + 'a' * 64
+    executor = MockHandlerExecutor(agent_domain='general', tool_entrypoint='model',
+                                   web_link_refs={ref: 'https://example.com/original?q=a%2Bb'})
+    raw = '{"query":"original","task":"查询纸张","platform":"auto","action":"search","query":"paper"}'
+    invalid = {'id': 'bad', 'name': 'agent_reach', 'arguments': raw}
+    result, = await invoke(entry, executor, [invalid], monkeypatch)
+    content = result if isinstance(result, str) else result.model_content('chat')
+    assert 'MODEL_TOOL_ARGUMENTS_INVALID' in content and 'not_dispatched' in content
+    executor.handler.assert_not_awaited()
+    args = {'task': '读取纸张信息', 'action': 'read', 'url_ref': ref}
+    await invoke(entry, executor, [tc('agent_reach', args, 'fixed')], monkeypatch)
+    executor.handler.assert_awaited_once_with('agent_reach', args)
