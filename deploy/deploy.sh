@@ -263,7 +263,11 @@ run_release_tests() {
     [ "$FRONTEND_ONLY" != true ] || scope=frontend
     [ "$BACKEND_ONLY" != true ] || scope=backend
     [ "$SKIP_TEST" != true ] || mode=reuse
-    python3 scripts/ci/release_tests.py "$scope" "$mode"
+    if [[ "$scope" == full && "$mode" == run && "${EVERYDAYAI_RELEASE_MODE:-}" == preview && -n "${EVERYDAYAI_TEST_BASE:-}" ]]; then
+        python3 scripts/ci/release_tests.py full auto --base "$EVERYDAYAI_TEST_BASE" --commit "$EVERYDAYAI_RELEASE_COMMIT"
+    else
+        python3 scripts/ci/release_tests.py "$scope" "$mode"
+    fi
 }
 
 build_backend() {

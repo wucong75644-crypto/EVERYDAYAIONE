@@ -49,6 +49,7 @@ usage() {
   --enable-agent-task-execution 开启新编排入口，保持新增ERP写适配关闭
   --chat-image-skill-target PATH 从本地清单更新指定个人编排 Skill（包含后端发布）
   --publish-reference-prompts-skill 发布并启用已确认的参考图提示词 v5（沿用原组织分配）
+  --full-test            强制重新执行发布端全量测试
   --skip-test            请求复用匹配的完整测试，未命中照常测试；保留构建/迁移/健康检查
   --rollback SHA         从 origin/main 历史中的提交回滚应用版本，不回滚数据库迁移
   -h, --help             显示帮助
@@ -73,6 +74,8 @@ reviewed_sha=''
 accept_and_close=false
 frontend_only=false
 backend_only=false
+full_test=false
+release_test_base=
 skip_test=false
 enable_knowledge=false
 enable_agent_task_execution=false
@@ -145,6 +148,10 @@ while [[ $# -gt 0 ]]; do
             chat_image_skill_target=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
             shift 2
             ;;
+        --full-test)
+            full_test=true
+            shift
+            ;;
         --skip-test)
             skip_test=true
             shift
@@ -213,10 +220,12 @@ if [[ ! -f "$repo_root/deploy/config.env" && -f "$main_repo_root/deploy/config.e
     cp "$main_repo_root/deploy/config.env" "$repo_root/deploy/config.env"
     chmod 600 "$repo_root/deploy/config.env"
 fi
+[[ "$full_test" == false || "$skip_test" == false ]] || fail "--full-test 与 --skip-test 互斥"
+
 if [[ -n "$recover_owner" ]]; then
     [[ "$recover_owner" =~ ^[A-Za-z0-9-]+$ && "$failed_commit" =~ ^[0-9a-f]{40}$ ]] || fail "恢复要求原锁所有者和完整失败提交"
     set +u
-    [[ -z "$message$rollback_sha$deploy_task_sha$deploy_main_sha$reviewed_sha" && "$accept_and_close" == false && ${#task_files[@]} -eq 0 && ${#source_only_files[@]} -eq 0 && ${#migration_files[@]} -eq 0 && "$frontend_only" == false && "$backend_only" == false && "$skip_test" == false ]] || fail "恢复必须独立执行，不与部署混用"
+    [[ -z "$message$rollback_sha$deploy_task_sha$deploy_main_sha$reviewed_sha" && "$accept_and_close" == false && ${#task_files[@]} -eq 0 && ${#source_only_files[@]} -eq 0 && ${#migration_files[@]} -eq 0 && "$frontend_only" == false && "$backend_only" == false && "$skip_test" == false && "$full_test" == false ]] || fail "恢复必须独立执行，不与部署混用"
     set -u
     branch=$(git symbolic-ref --quiet --short HEAD) || fail "恢复必须在原任务分支"
     [[ "$branch" =~ ^codex/task/[A-Za-z0-9_.-]+$ ]] || fail "恢复必须在原任务分支"
@@ -264,7 +273,7 @@ target_count=0
 
 set +u
 if [[ "$accept_and_close" == true ]]; then
-    [[ -z "$message" && ${#task_files[@]} -eq 0 && ${#source_only_files[@]} -eq 0 && ${#migration_files[@]} -eq 0 && "$frontend_only" == false && "$backend_only" == false && "$skip_test" == false ]] \
+    [[ -z "$message" && ${#task_files[@]} -eq 0 && ${#source_only_files[@]} -eq 0 && ${#migration_files[@]} -eq 0 && "$frontend_only" == false && "$backend_only" == false && "$skip_test" == false && "$full_test" == false ]] \
         || fail "--accept-and-close 不接受提交文件或部署范围参数"
 elif [[ -n "$deploy_task_sha" || -n "$deploy_main_sha" ]]; then
     [[ -z "$message" && ${#task_files[@]} -eq 0 && ${#source_only_files[@]} -eq 0 ]] \
@@ -381,6 +390,7 @@ sync_task_branch_with_latest_main() {
         || fail "无法同步 origin/main，拒绝部署可能过期的任务代码"
     local latest_main
     latest_main=$(git rev-parse origin/main)
+    release_test_base=$latest_main
     if git merge-base --is-ancestor "$latest_main" "$commit_sha"; then
         info "任务候选已包含最新 main：$latest_main"
         return
@@ -390,7 +400,7 @@ sync_task_branch_with_latest_main() {
         || fail "审批后main已更新；请在原任务合入最新main，重新检查并审批新SHA"
 
     info "部署前同步最新 main：$latest_main"
-    if ! git merge --no-ff --no-edit origin/main; then
+    if ! git merge --no-ff --no-edit "$latest_main"; then
         fail "自动同步最新 main 出现冲突；请在当前任务工作树解决并提交冲突后，再部署最新任务提交"
     fi
     commit_sha=$(git rev-parse HEAD)
@@ -651,6 +661,9 @@ acquire_release_lock "$repo_root/deploy/config.env" \
     || fail "无法取得生产发布/验收锁，已创建的任务提交保留"
 sync_task_branch_with_latest_main
 collect_task_branch_migrations
+if [[ "$release_mode" == preview && "$(git rev-parse origin/main)" != "$release_test_base" ]]; then
+    fail "迁移检查期间 main 已更新，请重新同步候选"
+fi
 ensure_supported_release_tree "$commit_sha"
 verify_reviewed_release
 verify_local_production
@@ -719,6 +732,12 @@ if [[ "$frontend_only" != true ]]; then
     fi
 fi
 set +u
+# Only the ordinary two-component release is described entirely by Git.
+# Options include configuration writes and migrations; skills run after the executor.
+if [[ "$full_test" == true || ${#deploy_args[@]} -gt 0 || -n "$chat_image_skill_target" || "$publish_reference_prompts_skill" == true ]]; then
+    release_test_base=
+    info "显式发布选项或附加操作，沿用发布端完整测试范围"
+fi
 if [[ ${#deploy_args[@]} -gt 0 ]]; then
     deploy_command=(bash deploy/deploy.sh "${deploy_args[@]}")
 else
@@ -748,6 +767,7 @@ if ! EVERYDAYAI_RELEASE_CONTEXT="$executor_context" \
     EVERYDAYAI_RELEASE_PROTOCOL=2 \
     EVERYDAYAI_RELEASE_LOCK_TOKEN="$release_lock_token" \
     EVERYDAYAI_RELEASE_COMMIT="$commit_sha" \
+    EVERYDAYAI_TEST_BASE="$release_test_base" \
     EVERYDAYAI_RELEASE_MODE="$release_mode" \
     EVERYDAYAI_DEPLOY_STATUS_FILE="$deploy_status_file" \
     "${deploy_command[@]}" >"$release_log" 2>&1; then
@@ -800,6 +820,7 @@ if [[ "$publish_reference_prompts_skill" == true ]]; then
 fi
 
 release_executor_state=completed
+grep '^RELEASE_PLAN ' "$release_log" || true
 tail -n 40 "$release_log"
 popd >/dev/null
 

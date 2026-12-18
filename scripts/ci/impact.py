@@ -129,7 +129,6 @@ def trace(seeds, edges, reasons, first=None):
 
 def backend(root, sha, inputs, reasons, precaution=None):
     dynamic_seeds = {}
-    production = any(not eligible('backend', p) for p in inputs)
     modules, reverse = defaultdict(set), defaultdict(set)
     for name, data in sources(root, sha, 'backend', reasons):
         module = name[:-3].replace('/', '.').removesuffix('.__init__')
@@ -148,7 +147,8 @@ def backend(root, sha, inputs, reasons, precaution=None):
                 reverse[ref].add((name, symbol))
         if name in inputs:
             reasons.update(risks)
-        elif production and 'dynamic-python-reference' in risks:
+        # Tests can export helpers loaded dynamically by other tests too.
+        elif 'dynamic-python-reference' in risks:
             dynamic_seeds[name] = dynamic_exports(tree, calls)
     regular = {p for group in modules.values() for p in group}
     edges = defaultdict(set)
@@ -201,7 +201,7 @@ def backend(root, sha, inputs, reasons, precaution=None):
     return hits
 
 
-def frontend(root, sha, inputs, reasons):
+def frontend(root, sha, inputs, reasons, assets=()):
     hits = {p: [p] for p in inputs if eligible('frontend', p)}
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp).resolve()
@@ -213,6 +213,7 @@ def frontend(root, sha, inputs, reasons):
                            input=json.dumps(blobs).encode(), check=True, timeout=120,
                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             result = json.loads(output.read_text())
+            reasons.update('shared-frontend-asset:' + p for p in assets if p in result['externalAssets'])
             reasons.update('uncovered-frontend:' + p for p in result['uncovered'] if p not in hits)
             reasons.update('uncertain-frontend:' + p for p in result['uncertain'])
             for path, related in result['byInput'].items():
@@ -233,6 +234,7 @@ def frontend(root, sha, inputs, reasons):
 def analyze(base, sha, root=policy.ROOT):
     ci, changes, tracked = policy.make_plan(sha, base, mode='shadow', root=root, include_diff=True)
     sides = ('frontend', 'backend')
+    assets = set()
     inputs = {s: set() for s in sides}
     reasons = {s: set() for s in sides}
     for change in changes:
@@ -256,6 +258,8 @@ def analyze(base, sha, root=policy.ROOT):
                     reasons[side].add('frontend-config-or-asset')
                     continue
             elif not name.endswith('.py'):
+                if name.endswith(('.json', '.css', '.svg', '.png')):
+                    assets.add(path)
                 reasons[side].add('backend-config-or-dependency')
                 continue
             if path in tracked:
@@ -266,8 +270,9 @@ def analyze(base, sha, root=policy.ROOT):
                   changes=changes, advisory={})
     for side, discover in zip(sides, (frontend, backend)):
         precaution = {}
-        options = {'precaution': precaution} if side == 'backend' else {}
-        hits = discover(root, sha, inputs[side], reasons[side], **options) if inputs[side] else {}
+        options = {'precaution': precaution} if side == 'backend' else {'assets': assets}
+        needed = inputs[side] or (side == 'frontend' and assets)
+        hits = discover(root, sha, inputs[side], reasons[side], **options) if needed else {}
         extra = {p for tests in precaution.values() for p in tests} - hits.keys()
         if inputs[side] and not hits:
             reasons[side].add('no-associated-tests')
