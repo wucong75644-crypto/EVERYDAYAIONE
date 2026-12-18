@@ -354,3 +354,41 @@ async def test_image_parameter_rejection_can_continue_after_model_returns_early(
     assert not repairs.unresolved_image_batch(runtime, request, prepared.messages, blocks)
     assert runtime.task_execution_state.status == 'waiting_dependencies'
     assert all(getattr(part, 'tool_call_id', None) != 'bad' for part in build_content_parts(blocks, fallback_text=''))
+
+
+@pytest.mark.parametrize('direct', [True, False])
+async def test_social_uses_current_offer_before_dispatch(direct):
+    from services.tools.catalog import build_capability_catalog
+    from services.tools.model_contracts import project_model_tool
+
+    runtime, prepared, handler, request = setup()
+    if not direct:
+        runtime.task_bootstrap = None
+    name = 'social_crawler'
+    offer = project_model_tool(build_capability_catalog().require(name).to_schema())['function']
+    offer['parameters']['properties']['max_results']['maximum'] = 4
+    prepared.content_visible_tools = {name: offer}
+    args = {'platform': 'ks', 'keywords': '春季,文具'}
+    await execute(runtime, prepared, handler, request, [call(name, dict(args, max_results=5), 'bad')])
+    assert error_code(prepared.messages, 'bad') == repairs.INVALID
+    handler._execute_tool_calls.assert_not_awaited()
+    fixed = call(name, dict(args, max_results=4), 'fixed')
+    await execute(runtime, prepared, handler, request, [fixed])
+    assert handler._execute_tool_calls.await_count == 1
+    assert handler._execute_tool_calls.await_args.args[0] == [fixed]
+
+
+@pytest.mark.parametrize('direct', [True, False])
+async def test_reach_duplicate_is_rejected_before_actor_dispatch(direct):
+    from services.tools.catalog import build_capability_catalog
+    from services.tools.model_contracts import project_model_tool
+
+    runtime, prepared, handler, request = setup()
+    if not direct:
+        runtime.task_bootstrap = None
+    name = 'agent_reach'
+    prepared.content_visible_tools = {name: project_model_tool(build_capability_catalog().require(name).to_schema())['function']}
+    raw = '{"query":"original","task":"查询纸张","platform":"auto","action":"search","query":"paper"}'
+    await execute(runtime, prepared, handler, request, [{'name': name, 'arguments': raw, 'id': 'duplicate'}])
+    assert error_code(prepared.messages, 'duplicate') == repairs.INVALID
+    handler._execute_tool_calls.assert_not_awaited()

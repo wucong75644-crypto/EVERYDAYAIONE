@@ -22,9 +22,9 @@ def _schema_list_personal_skills_for_edit():
                 'properties': {
                     'query': {'type': 'string', 'maxLength': 200,
                               'description': '可选关键词，匹配名称、标识或用途。'},
-                    'limit': {'type': 'integer', 'minimum': 1, 'maximum': 50,
+                    'limit': {'type': 'integer', 'minimum': 1, 'maximum': 50, 'default': 20,
                               'description': '每页数量，默认 20。'},
-                    'offset': {'type': 'integer', 'minimum': 0, 'maximum': 10000,
+                    'offset': {'type': 'integer', 'minimum': 0, 'maximum': 10000, 'default': 0,
                                'description': '分页偏移量，默认 0。'},
                 },
             },
@@ -49,6 +49,7 @@ def _schema_get_personal_skill_for_edit():
             ),
             'parameters': {
                 'type': 'object', 'additionalProperties': False,
+                'oneOf': [{'required': ['name']}, {'required': ['skill_key']}],
                 'properties': {
                     'name': {'type': 'string', 'minLength': 1, 'maxLength': 200},
                     'skill_key': {'type': 'string', 'minLength': 1, 'maxLength': 200},
@@ -59,6 +60,7 @@ def _schema_get_personal_skill_for_edit():
 
 
 def _schema_prepare_skill_draft():
+    personal = ['target_package_id', 'expected_target_revision', 'expected_target_draft_version']
     return {
         'type': 'function',
         'function': {
@@ -86,14 +88,16 @@ def _schema_prepare_skill_draft():
             'parameters': {
                 'type': 'object', 'additionalProperties': False,
                 'required': ['name', 'description', 'body'],
+                'dependentRequired': {key: [other for other in personal if other != key] for key in personal},
+                'not': {'required': ['target_skill_name', 'target_package_id']},
                 'properties': {
                     'name': {'type': 'string', 'minLength': 1, 'maxLength': 200},
-                    'description': {'type': 'string', 'minLength': 1, 'maxLength': 2000},
-                    'body': {'type': 'string', 'minLength': 1, 'maxLength': 50000,
+                    'description': {'type': 'string', 'minLength': 1, 'maxLength': 2000, 'pattern': r'\S'},
+                    'body': {'type': 'string', 'minLength': 1, 'maxLength': 50000, 'pattern': r'\S',
                              'description': 'Skill 的可复用正文，使用清晰标题、步骤、约束和缺项处理。'},
                     'intended_use': {'type': 'string', 'enum': ['chat', 'scheduled_task'],
                                      'description': '明确用于持续或定时任务时选 scheduled_task；普通新建默认 chat，修改省略保留原用途。'},
-                    'task_modes': {'type': 'array', 'maxItems': 5, 'uniqueItems': True,
+                    'task_modes': {'type': 'array', 'minItems': 1, 'maxItems': 5, 'uniqueItems': True,
                                    'items': {'type': 'string', 'enum': ['smart', 'image-i2i', 'image-t2i', 'image-ecom', 'video']}},
                     'triggers': {'type': 'array', 'maxItems': 12, 'items': {'type': 'string', 'minLength': 1, 'maxLength': 200}},
                     'required_capabilities': {'type': 'array', 'maxItems': 64,
@@ -106,8 +110,8 @@ def _schema_prepare_skill_draft():
                         'description': '只填写已知且确需共同使用的 Skill 标识。缺少依赖时无法激活该流程。'},
                     'source_message_ids': {'type': 'array', 'maxItems': 40, 'uniqueItems': True,
                                            'items': {'type': 'string', 'format': 'uuid'}},
-                    'input_requirements': {'type': 'array', 'maxItems': 12, 'items': {'type': 'string', 'maxLength': 500}},
-                    'open_questions': {'type': 'array', 'maxItems': 16, 'items': {'type': 'string', 'maxLength': 500}},
+                    'input_requirements': {'type': 'array', 'maxItems': 12, 'items': {'type': 'string', 'minLength': 1, 'maxLength': 500}},
+                    'open_questions': {'type': 'array', 'maxItems': 16, 'items': {'type': 'string', 'minLength': 1, 'maxLength': 500}},
                     'target_skill_name': {'type': 'string', 'minLength': 1, 'maxLength': 200},
                     'supersedes_change_set_id': {'type': 'string', 'format': 'uuid'},
                     'target_package_id': {'type': 'string', 'format': 'uuid'},
