@@ -134,7 +134,7 @@ def classify(changes, tracked, *, sha, base, mode='scoped'):
     return plan
 
 
-def make_plan(sha, base, *, mode='scoped', root=ROOT):
+def candidate_diff(sha, base, *, root=ROOT):
     if not re.fullmatch(SHA, sha) or not re.fullmatch(SHA, base):
         raise RuntimeError('Scope needs complete candidate and base SHAs')
     subprocess.run(['git', 'merge-base', '--is-ancestor', base, sha], cwd=root, check=True)
@@ -143,7 +143,13 @@ def make_plan(sha, base, *, mode='scoped', root=ROOT):
     subprocess.run(['git', 'diff', '--check', base, sha], cwd=root, check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     tracked = set(git('ls-tree', '-r', '--name-only', '-z', sha, root=root).decode().split('\0'))
-    return classify(changes, tracked, sha=sha, base=base, mode=mode)
+    return changes, tracked
+
+
+def make_plan(sha, base, *, mode='scoped', root=ROOT, include_diff=False):
+    changes, tracked = candidate_diff(sha, base, root=root)
+    plan = classify(changes, tracked, sha=sha, base=base, mode=mode)
+    return (plan, changes, tracked) if include_diff else plan
 
 
 def load_plan(path, sha):
