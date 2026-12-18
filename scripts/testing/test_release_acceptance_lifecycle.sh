@@ -157,6 +157,15 @@ export PATH="$fake_bin:$PATH"
 export FAKE_PRODUCTION="$fake_production"
 export TEST_DATABASE_GUARD="$source_root/deploy/verify-production-database.py"
 
+if (
+    cd "$candidate"
+    DEPLOY_ARGS_FILE="$tmp_root/unsafe-deploy" ./deploy/release.sh --deploy-task "$candidate_sha" --skip-test
+) > "$tmp_root/changed.log" 2>&1; then
+    fail "main 合入后不应复用旧测试"
+fi
+grep -F 'main 合入后候选已改变' "$tmp_root/changed.log" >/dev/null || fail "未拒绝旧候选"
+candidate_sha=$(git -C "$candidate" rev-parse HEAD)
+
 # 正常发布需要可核验的旧生产版本。先验证缺少标记时不会运行执行器。
 if (
     cd "$candidate"
@@ -191,8 +200,8 @@ fi
     DEPLOY_ARGS_FILE="$migration_deploy_args" \
         ./deploy/release.sh --deploy-task "$candidate_sha" --skip-test
 ) > "$tmp_root/reused-tests.log"
-rg -Fx -- '--skip-test' "$migration_deploy_args" >/dev/null \
-    || fail "显式复用测试未转发给部署执行器"
+! rg -Fx -- '--skip-test' "$migration_deploy_args" >/dev/null \
+    || fail "旧执行器不应收到跳过参数"
 rg -F 'status_after=DEPLOYED_PENDING_ACCEPTANCE' "$tmp_root/reused-tests.log" >/dev/null \
     || fail "复用测试的完整发布未建立候选"
 

@@ -49,7 +49,7 @@ usage() {
   --enable-agent-task-execution 开启新编排入口，保持新增ERP写适配关闭
   --chat-image-skill-target PATH 从本地清单更新指定个人编排 Skill（包含后端发布）
   --publish-reference-prompts-skill 发布并启用已确认的参考图提示词 v5（沿用原组织分配）
-  --skip-test            复用已完成的定向测试，跳过执行器全量测试；保留构建/迁移/健康检查
+  --skip-test            请求复用匹配的完整测试，未命中照常测试；保留构建/迁移/健康检查
   --rollback SHA         从 origin/main 历史中的提交回滚应用版本，不回滚数据库迁移
   -h, --help             显示帮助
 EOF
@@ -693,8 +693,11 @@ fi
 [[ "$frontend_only" == true ]] && deploy_args+=(--frontend-only)
 [[ "$backend_only" == true ]] && deploy_args+=(--backend-only)
 if [[ "$skip_test" == true ]]; then
-    info "复用已完成的定向测试；保留构建、迁移与服务健康检查"
-    deploy_args+=(--skip-test)
+    if grep -qx '# TASK_TEST_EVIDENCE=1' deploy/deploy.sh && [[ -f scripts/ci/release_tests.py ]]; then
+        deploy_args+=(--skip-test)
+    else
+        info "旧执行器不支持证据校验，照常运行测试"
+    fi
 fi
 if [[ "$frontend_only" != true ]]; then
     if ((${#task_files[@]} > 0)); then

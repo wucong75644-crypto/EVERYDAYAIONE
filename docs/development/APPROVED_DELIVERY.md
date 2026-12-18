@@ -16,6 +16,22 @@ bash deploy/release.sh --deploy-task <完整HEAD>
 
 默认执行本地测试和构建。只有同一最终代码与环境已经完成相关验证时才显式 --skip-test 复用测试；它仍保留构建、身份、迁移和 readiness，合入 main 改变 SHA 后会拒绝复用。GitHub CI 可继续作为补充，但不需要标签审批链或生产凭据。兼容 `task_delivery.py deploy/accept` 命令只转到本地入口，不能把它用于云端部署。
 
+### 本地测试记录
+
+发布仍由本地 release.sh 进入。默认执行测试，显式 `--skip-test` 只请求校验复用。旧执行器或记录不匹配时照常测试，合入 main 改变 SHA 时仍停止。前后端依赖准备完成后统一执行所选测试，再执行构建和语法检查。部分发布只能使用对应单端记录。可选 CI 的 `make_plan` 和阶段报告使用不同命令与环境，包括其 full 模式，不能用于本地放行。
+
+开发和审核可在已安装相应依赖的隔离检出中单独调用同一测试入口。前端需要 node_modules，后端需要 backend/venv 和已安装的 requirements。不要带入应用 .env。命令不安装依赖、不构建、不连接生产。
+
+```bash
+python3 scripts/ci/release_tests.py backend run --file tests/test_ip_location_service.py
+python3 scripts/ci/release_tests.py backend reuse --file tests/test_ip_location_service.py
+python3 scripts/ci/release_tests.py full run
+```
+
+`frontend` 和 `backend` 可重复指定端内相对路径 `--file`，使用 Vitest 文件过滤或 pytest 文件参数。省略文件时运行该端整套测试。只有 `full` 在一次执行中通过两端测试才可供完整发布复用。后端沿用 pytest.ini 和企微并发测试排除项。定向允许工作树有修改，此时只记录结果，不复用。测试命令使用固定参数与受限环境，忽略继承的 PYTEST_ADDOPTS。用例全部跳过、没有结果、命令失败均阻止放行。
+
+Git 公共目录的 `release-tests/<SHA>/` 按范围保存最近记录。同一 SHA 的执行串行，不同 SHA 独立。失败或中断留下 incomplete，下一次执行前废弃该 SHA 的旧结果。记录包含代码树、策略、命令、执行环境与安装版本摘要、JUnit 用例标识摘要及通过判定所用的总数、失败数、跳过数。原始 JUnit 文件临时保存，不写入记录。复用要求范围、输入、记录校验和及阶段结果都匹配，命中输出 `RELEASE_TESTS reused`。校验依赖受信任的本机、测试工具和 Git 私有目录，不防本机主动篡改程序或重造记录。依赖按安装清单和版本识别，未逐字节核验安装目录。
+
 ## 失败与恢复
 
 一次发布的完整私有日志位于 Git 公共目录的 release-logs/，权限仅当前用户可读；日志以时间、完整提交和进程编号区分。DEPLOY_STAGE 标识测试构建、同步、迁移和服务就绪等阶段。不要把原始日志上传到 GitHub 或聊天。

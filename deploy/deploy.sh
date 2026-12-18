@@ -4,6 +4,7 @@
 # 自动部署脚本 - EVERYDAYAIONE
 # 用途：将前后端代码部署到阿里云ECS服务器
 # 使用方法：./deploy/deploy.sh [选项]
+# TASK_TEST_EVIDENCE=1
 # TASK_DEPLOY_PROTOCOL=2
 # TASK_DEPLOY_RESULT_PROTOCOL=1
 # TASK_DEPLOY_INVALIDATION_PROTOCOL=1
@@ -65,7 +66,7 @@ show_help() {
     -b, --backend-only      仅部署后端
     --migration-file PATH   执行本次发布明确列出的正向 SQL 迁移（可重复）
     --skip-build           跳过构建步骤
-    --skip-test            跳过测试
+    --skip-test            请求复用匹配的完整测试
     --enable-agent-task-execution 开启新编排入口，保持新增ERP写适配关闭
 
 示例:
@@ -178,7 +179,7 @@ test_ssh_connection() {
 }
 
 # 构建前端
-build_frontend() {
+prepare_frontend() {
     if [ "$SKIP_BUILD" = true ]; then
         log_warning "跳过前端构建"
         return
@@ -198,12 +199,11 @@ build_frontend() {
         fi
     fi
 
-    # 运行测试（可选）
-    if [ "$SKIP_TEST" != true ]; then
-        log_info "运行前端测试..."
-        npm run test:run -- --no-file-parallelism
-    fi
+    cd ..
+}
 
+build_frontend() {
+    cd frontend
     # 构建
     log_info "执行前端构建..."
     npm run build
@@ -218,7 +218,7 @@ build_frontend() {
 }
 
 # 构建后端（检查语法和依赖）
-build_backend() {
+prepare_backend() {
     if [ "$SKIP_BUILD" = true ]; then
         log_warning "跳过后端构建检查"
         return
@@ -254,27 +254,22 @@ build_backend() {
     log_info "检查后端依赖..."
     "$venv_python" -m pip install -q -r requirements.txt
 
-    # 运行测试（可选）
-    if [ "$SKIP_TEST" != true ]; then
-        log_info "运行后端测试..."
-        # Populate the sandbox font cache before bounded kernel readiness tests.
-        "$venv_python" -c 'import subprocess,sys; from services.sandbox.functions import build_sandbox_environment; subprocess.run([sys.executable,"-c","import matplotlib.font_manager"],env=build_sandbox_environment(),check=True)'
-        # 隔离发布工作树不带生产 .env；使用无副作用的测试配置，且不触发
-        # 需要真实数据库并会写入数据的企微并发集成测试。
-        local test_mpl_config_dir="${TMPDIR:-/tmp}/everydayai-mpl-cache"
-        local test_workspace_root="${TMPDIR:-/tmp}/everydayai-test-workspace"
-        mkdir -p "$test_mpl_config_dir"
-        mkdir -p "$test_workspace_root"
-        DATABASE_URL="postgresql://test" \
-        JWT_SECRET_KEY="test" \
-        APP_ENV="testing" \
-        MPLCONFIGDIR="$test_mpl_config_dir" \
-        DASHSCOPE_API_KEY="test" \
-        FILE_WORKSPACE_ROOT="$test_workspace_root" \
-        "$venv_python" -m pytest \
-            --ignore=tests/test_wecom_concurrent_safety.py
-    fi
+    deactivate
+    cd ..
+}
 
+run_release_tests() {
+    local scope=full mode=run
+    [ "$FRONTEND_ONLY" != true ] || scope=frontend
+    [ "$BACKEND_ONLY" != true ] || scope=backend
+    [ "$SKIP_TEST" != true ] || mode=reuse
+    python3 scripts/ci/release_tests.py "$scope" "$mode"
+}
+
+build_backend() {
+    cd backend
+    local venv_python="${PWD}/venv/bin/python"
+    source venv/bin/activate
     # 语法检查
     log_info "Python语法检查..."
     "$venv_python" -m py_compile main.py || {
@@ -771,6 +766,10 @@ EOF
     fi
 
     echo "DEPLOY_STAGE stage=tests_and_build"
+    [ "$SKIP_BUILD" != true ] || exit 1
+    if [ "$BACKEND_ONLY" != true ]; then prepare_frontend; fi
+    if [ "$FRONTEND_ONLY" != true ]; then prepare_backend; fi
+    run_release_tests
     # Complete all selected local tests/builds before any production mutation.
     if [ "$BACKEND_ONLY" != true ]; then
         build_frontend
