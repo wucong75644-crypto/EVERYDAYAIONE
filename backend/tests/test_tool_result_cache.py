@@ -36,12 +36,24 @@ class TestPutAndGet:
         cache.put("data_query", {"sql": "SELECT 1"}, r)
         assert cache.get("data_query", {"sql": "SELECT 1"}) is r
 
-    def test_agent_result_error_cached(self, cache):
+    def test_agent_result_error_not_cached(self, cache):
         r = AgentResult(summary="SQL错误", status="error", error_message="bad")
         cache.put("data_query", {"sql": "bad"}, r)
         cached = cache.get("data_query", {"sql": "bad"})
-        assert cached is r
-        assert cached.is_failure
+        assert cached is None
+        assert r.is_failure and r.error_message == "bad"
+
+    @pytest.mark.parametrize("status", ["partial", "rejected", "timeout", "plan", "uncertain", "cancelled"])
+    def test_incomplete_result(self, cache, status):
+        cache.put("data_query", {}, AgentResult("result", status=status))
+        assert cache.get("data_query", {}) is None
+
+    def test_mutable_legacy_result(self, cache):
+        raw = AgentResult("none", status="empty")
+        cache.put("data_query", {}, raw)
+        assert cache.get("data_query", {}) is raw
+        raw.status = "error"
+        assert cache.get("data_query", {}) is None
 
     def test_cache_miss_returns_none(self, cache):
         assert cache.get("data_query", {"file": "not_stored"}) is None

@@ -113,8 +113,9 @@ class SandboxToolMixin:
                 summary=f"沙盒执行异常: {e}",
                 status="error",
                 error_message=str(e),
-                metadata={"retryable": False,**(executor._execution_metadata(code) if executor is not None
-                    and getattr(executor,'_managed_task',False) is True else {})},
+                metadata={"retryable": False, **(
+                    executor._execution_metadata(code, failed=True) if executor is not None else {}
+                )},
             )
             return result
         finally:
