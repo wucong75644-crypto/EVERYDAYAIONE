@@ -624,3 +624,33 @@ class TestCrawlerTools:
     def test_social_crawler_in_all_tools(self):
         from config.agent_tools import ALL_TOOLS
         assert "social_crawler" in ALL_TOOLS
+
+
+@pytest.mark.parametrize("requested,configured,expected", [(1, 30, 1), (3, 30, 3), (30, 30, 5), (10, 2, 2)])
+async def test_actual_results_respect_effective_limit(monkeypatch, requested, configured, expected):
+    service = _make_service(crawler_max_notes=configured)
+    monkeypatch.setattr(service, "is_available", lambda: True)
+    monkeypatch.setattr(service, "get_cookie_for_platform", lambda _: None)
+
+    async def emit_results(argv):
+        directory = Path(argv[argv.index("--save_data_path") + 1]) / "xhs" / "json"
+        directory.mkdir(parents=True)
+        data = [{"title": f"结果{i}"} for i in range(5)]
+        (directory / "search_contents_test.json").write_text(json.dumps(data), encoding="utf-8")
+        return "", ""
+
+    monkeypatch.setattr(service, "_run_subprocess", emit_results)
+    result = await service.execute("xhs", ["测试"], max_notes=requested)
+    assert result.total_found == 5
+    assert [item.title for item in result.items] == [f"结果{i}" for i in range(expected)]
+    assert service.format_for_brain(result.items).count("【结果") == expected
+
+
+@pytest.mark.parametrize("requested,configured", [(0, 30), (-1, 30), (1, -1), (1, 0)])
+async def test_no_process_for_invalid_limits(monkeypatch, requested, configured):
+    service = _make_service(crawler_max_notes=configured)
+    monkeypatch.setattr(service, "is_available", lambda: True)
+    run = AsyncMock(side_effect=AssertionError("invalid limit"))
+    monkeypatch.setattr(service, "_run_subprocess", run)
+    assert (await service.execute("xhs", ["测试"], max_notes=requested)).error
+    run.assert_not_awaited()

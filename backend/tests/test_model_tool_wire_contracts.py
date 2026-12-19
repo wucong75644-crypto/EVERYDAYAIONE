@@ -217,26 +217,41 @@ def test_nested_schema_reference_carries_root_and_reports_the_field():
     assert _issues({}, {'$ref': '#'})
 
 
-def test_registry_and_dynamic_tool_definitions_are_closed_over_local_schema_references():
-    specs = build_capability_catalog().specs()
+def catalog_tools(registry, *, exclude_erp=True, activation=None):
+    from services.skills.resource_runtime import READ_SKILL_ASSET_SCHEMA
+    from services.task_execution import image_history, request_resolution
+
+    specs = [s for s in registry.specs() if not exclude_erp or (s.domain != 'erp'
+             and not s.name.startswith(('erp_', 'local_', 'trigger_erp_', 'fetch_all_pages')))]
     registered = [spec.to_schema(variant) for spec in specs if spec.schema is not None
                   for variant in (None, *spec.schema_variants)]
     controls = [{'type': 'function', 'function': {
         'name': name, 'description': controller.CONTROL_DESCRIPTIONS[name], 'parameters': model.model_json_schema(),
     }} for name, model in controller.CONTROL_INPUTS.items()]
     main = [content_objects.SCHEMA, *content_tools.SCHEMAS, direct_loop.PLAN_SCHEMA, direct_loop.RESUME_SCHEMA,
-            ACTIVATE_SKILL_SCHEMA, DEACTIVATE_SKILL_SCHEMA]
+            ACTIVATE_SKILL_SCHEMA, DEACTIVATE_SKILL_SCHEMA, READ_SKILL_ASSET_SCHEMA]
+    if activation:
+        main.append(activation)
     projections = [
         content_tools.model_tools([*registered, *main], **scenario)
         for scenario in (
             {'first_delivery': True, 'inline_image': True}, {'reuse_source': True, 'selectable_source_images': True},
-            {'server_image_plan': True}, {},
+            {'server_image_plan': True}, {'selected_saved': True, 'saved_text_available': True},
+            {'inline_image': True, 'single_image_edit': True, 'inline_only': True},
+            {'planned_image_count': 3, 'execution_requested': True},
+            {'revise_saved': True, 'saved_text_available': True}, {'writing_new': True}, {},
         )
     ]
     legacy = [*controls, bootstrap.START_TASK_SCHEMA, requirement_changes.SCHEMA]
     style = {'type': 'function', 'function': {**content_objects.SCHEMA['function'],
              'parameters': content_objects.save_parameters(require_presentation=True)}}
 
+    return [*registered, *main, *legacy, style, image_history.SCHEMA, request_resolution.RESPONSE_SCHEMA,
+            request_resolution.selection_schema(), request_resolution.response_schema(case()[0]),
+            *(t for group in projections for t in group)]
+
+
+def test_registry_and_dynamic_tool_definitions_are_closed_over_local_schema_references():
     def check_refs(root, node):
         if isinstance(node, dict):
             if '$ref' in node:
@@ -247,7 +262,7 @@ def test_registry_and_dynamic_tool_definitions_are_closed_over_local_schema_refe
             for value in node:
                 check_refs(root, value)
 
-    for tool in [*registered, *main, *legacy, style, *(t for group in projections for t in group)]:
+    for tool in catalog_tools(build_capability_catalog(), exclude_erp=False):
         function = project_model_tool(tool)['function']
         assert function['description'].strip(), function['name']
         parameters = function['parameters']
@@ -340,3 +355,205 @@ def test_frozen_user_count_is_owned_by_server_and_is_not_a_second_model_argument
     assert Draft202012Validator(schema).is_valid({'references':[{'file_id':'original','role':'product'}]})
     assert not Draft202012Validator(schema).is_valid({'references':[{'file_id':'original','role':'product'}],'image_count':10})
     assert native==before
+
+
+def check_catalog(registry, *, activation=None):
+    """Exercise both transports and actual admission. No handler coverage implied."""
+    from services.agent.tool_args_validator import validate_tool_args
+    from services.tools.model_contracts import REVIEWED_MODEL_TOOLS, model_argument_error
+    from services.tools.spec import Exposure
+
+    adapter = DashScopeChatAdapter(api_key='test', model='qwen3.8-flash')
+    seen = set()
+    for definition in catalog_tools(registry, activation=activation):
+        signature = json.dumps(definition, sort_keys=True)
+        if signature in seen:
+            continue
+        seen.add(signature)
+        tool = project_model_tool(definition)
+        body = adapter._request_body([], stream=True, reasoning_effort=None, thinking_mode=None, tools=[tool])
+        chat = body['tools'][0]['function']
+        response, = response_tools([tool], ())
+        name, schema = chat['name'], chat['parameters']
+        assert response['name'] == name and response['parameters'] == schema == tool['function']['parameters']
+        Draft202012Validator.check_schema(schema)
+        fields = schema.get('properties', {})
+        assert set(schema.get('required', ())) <= fields.keys(), name
+        spec = registry.get(name)
+        legacy = spec and spec.to_legacy_validation_schema()
+        if legacy and definition == spec.to_schema():
+            assert legacy['properties'].keys() == fields.keys(), name
+            assert set(legacy['required']) == set(schema.get('required', ())), name
+            for key, field in legacy['properties'].items():
+                forms = fields[key].get('anyOf', [fields[key]])
+                assert any(field.get('type') == form.get('type') for form in forms), (name, key)
+        # Seed simple required fields so a missing-field error cannot hide silent cleaning.
+        seed = {key: fields[key].get('enum', ['sample'])[0] for key in schema.get('required', ())}
+        for missing in seed:
+            incomplete = {key: value for key, value in seed.items() if key != missing}
+            error = offered_argument_error(name, incomplete, schema)
+            assert error and any(i['path'] == '$.' + missing for i in json.loads(error)['issues']), (name, missing)
+        probes = []
+        if schema.get('additionalProperties') is False:
+            probes.append(('unexpected_probe', True))
+        elif spec and spec.exposure == Exposure.PUBLIC:
+            # An omitted additionalProperties also admits extensions. Require a
+            # valid witness so missing required fields cannot mask data loss.
+            validator = Draft202012Validator(schema)
+            extra = 'unexpected_probe'
+            while extra in fields:
+                extra += '_'
+            samples = ({**seed, extra: value} for value in ('paper', 1, True, {}, [], None))
+            witness = next(filter(validator.is_valid, samples), None)
+            assert witness is not None, (name, 'need a valid open-schema sample')
+            assert offered_argument_error(name, witness, schema) is None, name
+            received, rejection = validate_tool_args(name, copy.deepcopy(witness), body['tools'], model_entrypoint=True)
+            assert rejection is None and received == witness, (name, 'open field lost or rejected', extra)
+        for key, field in fields.items():
+            if 'default' in field:
+                assert Draft202012Validator(schema).evolve(schema=field).is_valid(field['default']), (name, key)
+            if field.get('type') in ('string', 'integer', 'number', 'object', 'array'):
+                probes.append((key, True))
+            if 'enum' in field:
+                probes.append((key, '__outside_enum__'))
+            if 'maximum' in field:
+                probes.append((key, field['maximum'] + 1))
+            if 'minimum' in field:
+                probes.append((key, field['minimum'] - 1))
+        for key, value in probes:
+            args = {**seed, key: value}
+            assert not Draft202012Validator(schema).is_valid(args), (name, key)
+            error = offered_argument_error(name, args, schema)
+            assert error and any(i['path'] == '$.' + key for i in json.loads(error)['issues']), (name, key)
+            if name in REVIEWED_MODEL_TOOLS:
+                assert model_argument_error(name, args, schema) == error, (name, key)
+            if spec and schema.get('additionalProperties') is False:
+                original = copy.deepcopy(args)
+                received, rejection = validate_tool_args(name, args, body['tools'], model_entrypoint=True)
+                assert received == original and rejection, (name, key)
+                if name in REVIEWED_MODEL_TOOLS:
+                    assert rejection == error, (name, key)
+
+
+def test_catalog_admission_and_transports():
+    import asyncio
+    from tests.test_skill_activation_consistency import manual_runtime
+    runtime, _ = asyncio.run(manual_runtime())
+    activation = runtime.activation_schema()
+    assert activation['function']['parameters']['properties']['skill_id']['enum'] == ['other-method']
+    check_catalog(build_capability_catalog(), activation=activation)
+
+
+def test_catalog_finds_unlisted_conflicting_spec():
+    from services.tools.registry import ToolRegistry
+    template = build_capability_catalog().require('social_crawler')
+    schema = template.to_schema()
+    schema['function']['name'] = 'isolated_conflict'
+    schema['function']['parameters']['properties']['keywords']['type'] = 'integer'
+    isolated = replace(template, name='isolated_conflict', schema=schema)
+    with pytest.raises(AssertionError, match='isolated_conflict'):
+        check_catalog(ToolRegistry([isolated]))
+
+
+@pytest.mark.parametrize('name,args,valid', [
+    ('web_search', {'query': ' \t'}, False),
+    ('web_search', {'query': '  ' + '文' * 4000 + '\n'}, True),
+    ('web_search', {'query': '文' * 4001}, False),
+    ('generate_video', {'prompt': '  '}, False),
+    ('generate_video', {'prompt': '  保留原文  '}, True),
+    ('generate_video', {'prompt': '夜景', 'model': 'override'}, False),
+    ('code_execute', {'code': '', 'description': '空'}, False),
+    ('search_knowledge', {'query': ''}, False),
+    ('get_personal_skill_for_edit', {}, False),
+    ('get_personal_skill_for_edit', {'name': 'a', 'skill_key': 'a'}, False),
+    ('get_personal_skill_for_edit', {'skill_key': 'a'}, True),
+    ('list_personal_skills_for_edit', {'limit': 51}, False),
+    ('list_personal_skills_for_edit', {'limit': 50, 'offset': 0}, True),
+    ('prepare_skill_draft', {'task_modes': []}, False),
+    ('prepare_skill_draft', {'input_requirements': ['']}, False),
+    ('prepare_skill_draft', {'open_questions': ['']}, False),
+    ('prepare_skill_draft', {'expected_target_revision': 'a'}, False),
+    ('prepare_skill_draft', {'task_modes': ['smart']}, True),
+])
+def test_handler_boundaries(name, args, valid):
+    from services.skills.chat_creation import ChatSkillCandidate, PersonalSkillEditRequest, PersonalSkillQueryRequest
+    from services.tools.model_contracts import model_argument_error
+
+    if name == 'prepare_skill_draft':
+        args = dict(name='测试', description='说明', body='正文', **args)
+    schema = project_model_tool(build_capability_catalog().require(name).to_schema())['function']['parameters']
+    assert Draft202012Validator(schema).is_valid(args) == valid
+    assert (model_argument_error(name, args, schema) is None) == valid
+    request = {'prepare_skill_draft': ChatSkillCandidate, 'get_personal_skill_for_edit': PersonalSkillEditRequest,
+               'list_personal_skills_for_edit': PersonalSkillQueryRequest}.get(name)
+    if request and 'expected_target_revision' not in args:
+        if valid:
+            request.model_validate(args)
+        else:
+            with pytest.raises(ValidationError):
+                request.model_validate(args)
+
+
+def test_social_contract_matches_platforms_and_defaults():
+    from services.crawler.models import SUPPORTED_PLATFORMS
+    schema = project_model_tool(build_capability_catalog().require('social_crawler').to_schema())['function']['parameters']
+    fields = schema['properties']
+    assert set(fields['platform']['enum']) == SUPPORTED_PLATFORMS
+    assert fields['max_results']['default'] == 10
+    assert fields['crawl_type']['default'] == 'search'
+    for platform in SUPPORTED_PLATFORMS:
+        for mode in ('search', 'detail'):
+            args = dict(platform=platform, keywords='文具', max_results=1, crawl_type=mode)
+            assert not offered_argument_error('social_crawler', args, schema)
+
+
+@pytest.mark.parametrize('field', ['body', 'description'])
+def test_skill_draft_preserves_nonblank_and_authority_checks(field):
+    from services.skills.chat_creation import ChatSkillCandidate
+    schema = build_capability_catalog().require('prepare_skill_draft').to_schema()['function']['parameters']
+    draft = dict(name='草稿', body='正文', description='说明')
+    for key in ('catalog_metadata', 'assets', 'template_variables', 'actor_id'):
+        assert offered_argument_error('prepare_skill_draft', {**draft, key: {}}, schema)
+    draft[field] = '  '
+    assert offered_argument_error('prepare_skill_draft', draft, schema)
+    with pytest.raises(ValueError, match='REQUIRED'):
+        ChatSkillCandidate.model_validate(draft).draft_content()
+
+
+def test_unlisted_closed_tool_cannot_silently_clean_model_arguments(monkeypatch):
+    from services.agent import tool_args_validator
+    from services.tools.registry import ToolRegistry
+
+    template = build_capability_catalog().require('social_crawler')
+    schema = template.to_schema()
+    schema['function'].update(name='new_closed_tool', parameters={
+        'type': 'object', 'additionalProperties': False, 'required': ['term'],
+        'properties': {'term': {'type': 'string'}, 'limit': {'type': 'integer'}},
+    })
+    registry = ToolRegistry([replace(template, name='new_closed_tool', schema=schema, legacy_validation_schema=None)])
+    check_catalog(registry)
+    # Demonstrate the audit would catch the historical gateway behaviour.
+    original = tool_args_validator.validate_tool_args
+
+    def legacy(name, args, tools, **kwargs):
+        return original(name, args, tools, model_entrypoint=False)
+
+    monkeypatch.setattr(tool_args_validator, 'validate_tool_args', legacy)
+    with pytest.raises(AssertionError, match='new_closed_tool'):
+        check_catalog(registry)
+
+
+@pytest.mark.parametrize('additional', [None, True, {'type': 'string'}])
+def test_catalog_detects_silent_loss_in_unlisted_open_tool(additional):
+    from services.tools.registry import ToolRegistry
+
+    template = build_capability_catalog().require('social_crawler')
+    schema = template.to_schema()
+    schema['function']['name'] = 'probe_autodiscovery'
+    parameters = schema['function']['parameters']
+    assert 'additionalProperties' not in parameters
+    if additional is not None:
+        parameters['additionalProperties'] = additional
+    isolated = replace(template, name='probe_autodiscovery', schema=schema, legacy_validation_schema=None)
+    with pytest.raises(AssertionError, match='probe_autodiscovery.*open field lost or rejected'):
+        check_catalog(ToolRegistry([isolated]))
