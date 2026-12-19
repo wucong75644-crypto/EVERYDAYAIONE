@@ -11,10 +11,12 @@ from tests.test_tool_production_integration import setup, loop_for, tc
 from tests.tool_runtime_support import MockHandlerExecutor
 
 
-async def test_cached_tool_artifacts_are_collected_once(setup, monkeypatch):
-    executor = MockHandlerExecutor(agent_domain="general", execution_mode="scheduled",
-        task_id="scheduled-fixture", allowed_tool_names={"code_execute"},
-        tool_policy_snapshot={"version": 1, "allowed_tools": ["code_execute"]})
+@pytest.mark.parametrize("name, cached", [("social_crawler", True), ("code_execute", False)])
+async def test_artifacts_and_cost_follow_execution_source(setup, monkeypatch, name, cached):
+    args = {"platform": "dy", "keywords": "report"} if cached else {"code": "print(1)", "description": "生成报告"}
+    executor = MockHandlerExecutor(agent_domain="general", execution_mode="scheduled", tool_entrypoint="model",
+        task_id="scheduled-fixture", allowed_tool_names={name},
+        tool_policy_snapshot={"version": 1, "allowed_tools": [name]})
     raw = AgentResult("report", emit_payloads=[
         {"kind": "file", "name": "report.csv", "url": "https://example.test/report.csv", "workspace_path": "report.csv"},
         {"kind": "image", "url": "https://example.test/chart.png", "workspace_path": "chart.png"},
@@ -27,49 +29,54 @@ async def test_cached_tool_artifacts_are_collected_once(setup, monkeypatch):
     loop.hooks = [ToolAuditHook()]
     trace = []
     for call_id in ("original", "cached"):
-        await loop._execute_tools([tc("code_execute", {"code": "print('report')", "description": "生成报告"}, call_id)], [], "", context)
+        await loop._execute_tools([tc(name, args, call_id)], context.selected_tools, "", context)
         result = loop._turn_tool_outcomes[0][1]
         trace.append({"call_id": call_id, "cached": result.execution.cached,
                       "handler_started": result.execution.handler_started,
                       "chargeable_tokens": result.chargeable_tokens,
                       "collected_payloads": len(loop._emit_payloads)})
     blocks = build_content_blocks_from_payloads(loop._emit_payloads)
-    assert executor.handler.await_count == 1
-    assert trace[1]["cached"] is True
-    assert sum(step["chargeable_tokens"] for step in trace) == 19
-    assert len(blocks) == 2, "Cache reuse must not deliver each original file/image twice"
-    assert [step["collected_payloads"] for step in trace] == [2, 2]
+    assert executor.handler.await_count == (1 if cached else 2)
+    assert trace[1]["cached"] is cached
+    assert trace[1]["handler_started"] is not cached
+    assert sum(step["chargeable_tokens"] for step in trace) == (19 if cached else 38)
+    assert len(blocks) == (2 if cached else 4)
+    assert [step["collected_payloads"] for step in trace] == [2, 2 if cached else 4]
     assert [m["tool_call_id"] for m in context.messages if m["role"] == "tool"] == ["original", "cached"]
     await asyncio.sleep(0)
     assert audit.await_count == 2
-    assert [c.args[1].is_cached for c in audit.await_args_list] == [False, True]
+    assert [c.args[1].is_cached for c in audit.await_args_list] == [False, cached]
 
 
-async def test_scheduled_agent_final_artifacts_are_collected_once(setup, monkeypatch):
+@pytest.mark.parametrize("name, count", [("social_crawler", 1), ("code_execute", 2)])
+async def test_scheduled_agent_final_artifacts_are_collected_once(setup, monkeypatch, name, count):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
     from services.agent.scheduled_task_agent import ScheduledTaskAgent
     from services.agent.tool_executor import ToolExecutor
     from tests.test_scheduled_task_agent_integration import FakeAdapter
     from tests.tool_runtime_support import IdentityDB
+    args = {"platform": "dy", "keywords": "report"} if name == "social_crawler" else {"code": "print(1)", "description": "生成报告"}
     adapter = FakeAdapter([
-        {"tool_calls": [{"id": "original", "name": "code_execute", "args": "{\"code\":\"print(1)\",\"description\":\"生成报告\"}"}]},
-        {"tool_calls": [{"id": "cached", "name": "code_execute", "args": "{\"code\":\"print(1)\",\"description\":\"生成报告\"}"}]},
+        *[{"tool_calls": [{"id": key, "name": name, "args": json.dumps(args)}]} for key in ("first", "next")],
         {"text": "已生成报告"},
     ])
     monkeypatch.setattr("services.model_gateway.get_model_gateway", lambda: SimpleNamespace(open_chat=lambda _: adapter))
-    handler = AsyncMock(return_value=AgentResult("report", emit_payloads=[
-        {"kind": "file", "name": "report.csv", "url": "https://example.test/report.csv", "workspace_path": "report.csv"},
-        {"kind": "image", "url": "https://example.test/chart.png", "workspace_path": "chart.png"},
-    ]))
-    monkeypatch.setattr(ToolExecutor, "_code_execute", handler)
+    handler = AsyncMock(side_effect=[AgentResult("report", emit_payloads=[
+        {"kind": "file", "name": "report.csv", "url": f"https://example.test/{i}/report.csv", "workspace_path": "report.csv"},
+        {"kind": "image", "url": f"https://example.test/{i}/chart.png", "workspace_path": "chart.png"},
+    ], tokens_used=19) for i in range(count)])
+    monkeypatch.setattr(ToolExecutor, f"_{name}", handler)
     monkeypatch.setattr("services.agent.tool_audit.record_tool_audit", AsyncMock())
     task = {"id": "scheduled-fixture", "user_id": "u1", "org_id": "o1", "prompt": "生成报告", "timeout_sec": 60,
-            "execution_policy": {"version": 1, "allowed_tools": ["code_execute"], "required_tools": ["code_execute"]}}
+            "execution_policy": {"version": 1, "allowed_tools": [name], "required_tools": [name]}}
     result = await ScheduledTaskAgent(IdentityDB(), task, execution_mode="scheduled").execute()
-    assert handler.await_count == 1
+    assert handler.await_count == count
     assert result.status == "success"
-    assert len(result.content_blocks) == 2, "Final scheduled result must contain each original artifact once"
+    assert len(result.content_blocks) == 2 * count
+    for i in range(count):
+        for filename in ("report.csv", "chart.png"):
+            assert f"https://example.test/{i}/{filename}" in str(result.content_blocks)
 
 
 def artifact_result(url="https://example.test/report.csv"):
