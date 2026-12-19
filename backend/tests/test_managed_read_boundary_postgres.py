@@ -53,7 +53,7 @@ def request_case(read_db, monkeypatch):
 
 
 @contextmanager
-def managed_case(read_db, monkeypatch, *, sandbox=None):
+def managed_case(read_db, monkeypatch, *, model_call=None):
     f = seed(read_db)
     org = str(uuid4())
     with psycopg.connect(read_db) as c:
@@ -72,7 +72,7 @@ def managed_case(read_db, monkeypatch, *, sandbox=None):
 
     payload = task_payload(f)
     payload["_task_execution"].update(org_id=org, image_binding_version=3)
-    if sandbox:
+    if model_call:
         from dataclasses import replace
         from uuid import UUID
         from services.task_execution.model_directed import record_calls
@@ -81,7 +81,7 @@ def managed_case(read_db, monkeypatch, *, sandbox=None):
         b = replace(b, task_id=UUID(f["task"]), actor_user_id=UUID(f["user"]), org_id=UUID(org),
                     conversation_id=UUID(f["conv"]), input_message_id=UUID(f["message"]),
                     execution_identity=b.execution_identity.model_copy(update={"workspace_owner_id": f["user"]}))
-        payload["_task_execution"] = record_calls(None, b, [sandbox], build_capability_catalog()).model_dump(mode="json")
+        payload["_task_execution"] = record_calls(None, b, [model_call], build_capability_catalog()).model_dump(mode="json")
         payload["_task_direct_seen"] = []
     state = TaskState.model_validate(payload["_task_execution"])
     with connect() as c:
@@ -97,7 +97,7 @@ def managed_case(read_db, monkeypatch, *, sandbox=None):
 
     handlers = []
 
-    async def run(raw=False, resource_db=None, cache=None, allowed=None, sample=None, operations=None):
+    async def run(raw=False, resource_db=None, cache=None, allowed=None, sample=None, operations=None, recovery_only=False):
         h = ChatHarness(resource_db or (client if raw else db), org)
         if resource_db:
             from services.handlers.resource_manifest import build_resource_manifest
@@ -148,7 +148,7 @@ def managed_case(read_db, monkeypatch, *, sandbox=None):
                                                    calls, build_capability_catalog())
             assert candidate == state and not errors
         item, = await h._execute_tool_calls(calls, f["task"], f["conv"], f["message"], f["user"], 1,
-                                            authorized_tool_names=allowed,
+                                            authorized_tool_names=allowed, recovery_only=recovery_only,
                                             budget=budget, cancellation_event=cancel)
         assert item[0]["id"] == "original"
         return item[1]
@@ -834,7 +834,12 @@ async def test_actor_commit_window(request_case, monkeypatch, change, point):
             with pytest.raises(asyncio.CancelledError):
                 await case.run(sample=sample)
         else:
-            assert isinstance((await case.run(sample=sample)).exception, TimeoutError)
+            result = await case.run(sample=sample)
+            if change == "lease" and point != "commit":
+                # The shared revision RPC now observes an already expired lease.
+                assert_membership_denial(result)
+            else:
+                assert isinstance(result.exception, TimeoutError)
     dispatch.assert_not_awaited()
     assert case.status() == []
     case.change("resume")
@@ -852,7 +857,7 @@ async def test_sandbox_reservation_outlives_lease(read_db, monkeypatch, tmp_path
     monkeypatch.setattr(get_settings(), "sandbox_enabled", True)
     monkeypatch.setattr(get_settings(), "file_workspace_root", str(tmp_path))
     call = ToolCall("original", "code_execute", {"code": "print(42)", "description": "test"})
-    with managed_case(read_db, monkeypatch, sandbox=call) as case:
+    with managed_case(read_db, monkeypatch, model_call=call) as case:
         f = case.facts
         db = AsyncLocalDBClient(case.dsn)
         await db.open()
@@ -988,7 +993,12 @@ async def test_reach_final_gate(request_case, monkeypatch, point):
             refusals.append(error.sqlstate)
             raise
         if point == "lease":
-            await asyncio.sleep(.55)
+            # Advance only the dispatch clock after the real RPC grants a deadline.
+            # The event loop and database keep their own clocks.
+            import time
+            from services.tools import execution
+            assert deadline is not None and deadline > time.monotonic()
+            monkeypatch.setattr(execution, "time", SimpleNamespace(monotonic=lambda: deadline))
         else:
             case.change(point)
         return deadline
@@ -997,18 +1007,17 @@ async def test_reach_final_gate(request_case, monkeypatch, point):
     monkeypatch.setattr(requirement_changes, "gate", gate)
     denied_by_db = point in {"expired_before_gate", "expired_after_identity"}
     if point == "lease" or denied_by_db:
-        set_lease(case, .48)
+        set_lease(case, 30)
         assert await original(case.executor) is not None
     if point == "expired_before_gate":
         def reserve(*args):
-            import time
-            time.sleep(.58)
+            set_lease(case, -1)
             return "attempt"
         budget.reserve.side_effect = reserve
     if point == "expired_after_identity":
         async def identify(binary, args, **kwargs):
             traffic.append(args[0])
-            await asyncio.sleep(.58)
+            await asyncio.to_thread(set_lease, case, -1)
             return {"ok": True, "data": {"user": {"id": "example"}}}
 
         store.load.return_value["secret"] = {"auth_token": "fake", "ct0": "fake"}
@@ -1045,3 +1054,181 @@ async def test_reach_final_gate(request_case, monkeypatch, point):
             assert not traffic
             budget.release_not_sent.assert_called_once_with("attempt")
             budget.settle.assert_not_called()
+
+
+@pytest.fixture(params=[
+    ("list_personal_skills_for_edit", {}),
+    ("get_personal_skill_for_edit", {"name": "example"}),
+    ("prepare_skill_draft", {"name": "example", "description": "description", "body": "private instructions"}),
+])
+def skill_sample(request, monkeypatch):
+    from core.config import get_settings
+    for flag in ("skill_catalog_enabled", "skill_chat_creation_enabled"):
+        monkeypatch.setattr(get_settings(), flag, True)
+    return (*request.param, AsyncMock(return_value="private result"))
+
+
+@pytest.fixture
+def skill_case(read_db, monkeypatch, skill_sample):
+    from services.tools import ToolCall
+    name, args, _ = skill_sample
+    with managed_case(read_db, monkeypatch, model_call=ToolCall("original", name, args)) as case:
+        yield case
+
+
+@pytest.mark.parametrize("point", ["lookup", "execute", "replay"])
+@pytest.mark.parametrize("change", ["none", "steer", "revoke", "permission", "feature", "lease"])
+async def test_required_record_boundary(skill_case, monkeypatch, skill_sample, point, change):
+    from core.config import get_settings
+    case = skill_case
+    dispatch = skill_sample[2]
+    waiting, release = asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+    stale = case.store.mark_stale
+
+    def pause(**kwargs):
+        value = stale(**kwargs)
+        if not waiting.is_set():
+            loop.call_soon_threadsafe(waiting.set)
+            asyncio.run_coroutine_threadsafe(release.wait(), loop).result(5)
+        return value
+
+    if point == "replay":
+        monkeypatch.setattr(case.store, "mark_stale", pause)
+        task = asyncio.create_task(case.run(sample=skill_sample))
+        await asyncio.wait_for(waiting.wait(), 5)
+    try:
+        if point != "execute":
+            assert (await case.run(sample=skill_sample)).execution.handler_started
+        method = "lookup" if point == "lookup" else "begin"
+        original = getattr(DatabaseToolInvocationStore, method)
+        seen = []
+
+        def intercept(store, **kwargs):
+            if change == "steer" and point != "lookup":
+                case.change(change)  # begin takes the task lock
+            row = original(store, **kwargs)
+            seen.append(row.get("outcome", row.get("status")))
+            if change == "feature":
+                monkeypatch.setattr(get_settings(), "skill_chat_creation_enabled", False)
+            elif change == "lease":
+                import time
+                time.sleep(.55)
+            elif change != "steer" or point == "lookup":
+                case.change(change)
+            return row
+
+        if change == "lease":
+            set_lease(case, .5)
+        monkeypatch.setattr(DatabaseToolInvocationStore, method, intercept)
+    finally:
+        release.set()
+    result = await (task if point == "replay" else case.run(sample=skill_sample, recovery_only=point == "lookup"))
+    assert seen == ["succeeded" if point == "lookup" else point]
+    assert result.execution.replayed == (point != "execute" and change == "none")
+    assert result.execution.handler_started == (point == "execute" and change == "none")
+    if change != "none":
+        assert result.exception is not None
+        assert "private result" not in result.model_content("chat")
+    recorded = point != "execute" or change == "none"
+    assert dispatch.await_count == int(recorded)
+    assert case.status() == ([("succeeded",)] if recorded else [])
+    assert all(not getattr(h._actor_runtime, "task_read_arguments", None) for h in case.handlers)
+
+
+async def test_required_recovery(request_case, skill_sample):
+    case = request_case
+    name, args, dispatch = skill_sample
+    assert (await case.run(sample=skill_sample, recovery_only=True)).exception
+    assert not case.status()
+    assert (await case.run(sample=skill_sample)).execution.handler_started
+    altered = (name, dict(args, name="changed"), dispatch)
+    assert (await case.run(sample=altered, recovery_only=True)).exception
+    case.change("revoke")
+    assert (await case.run(sample=skill_sample, recovery_only=True)).exception
+    case.change("resume")
+    assert (await case.run(sample=skill_sample, recovery_only=True)).execution.replayed
+    dispatch.assert_awaited_once()
+
+
+async def test_required_record_scope_and_unknown_status(request_case, skill_sample, monkeypatch):
+    from dataclasses import replace
+    from services.task_execution.contracts import TaskError
+    from services.task_execution.native_results import lifecycle_for
+    from services.tools import ToolCall
+
+    case = request_case
+    name, args, dispatch = skill_sample
+    assert (await case.run(sample=skill_sample)).execution.handler_started
+    handler = case.handlers[-1]
+    executor = handler._tool_executor
+    runtime = executor.tool_runtime
+    context = runtime.context("original")
+    call = ToolCall("original", name, args)
+    decision = runtime.policy.decide(name, context, args)
+    user = str(uuid4())
+    for other in (replace(context, actor_user_id=user, workspace_owner_id=user),
+                  replace(context, conversation_id=str(uuid4())), replace(context, task_id=str(uuid4()))):
+        lifecycle = lifecycle_for(handler, other, runtime.registry, name)
+        with pytest.raises(TaskError, match="TASK_READ_ARGUMENT_SCOPE_DENIED"):
+            await lifecycle.lookup(call, other, decision, executor=executor)
+    lookup = case.store.lookup
+    monkeypatch.setattr(case.store, "lookup", lambda **kw: dict(lookup(**kw), status="unknown"))
+    result = await case.run(sample=skill_sample)
+    assert "ACTOR_TOOL_INVOCATION_UNKNOWN" in str(result.exception)
+    assert case.status() == [("succeeded",)]
+    dispatch.assert_awaited_once()
+
+
+async def test_required_record_queries(request_case, skill_sample, monkeypatch):
+    from services.tools import runtime_context
+    from services.task_execution import requirement_changes
+    identity = Mock(wraps=runtime_context._check_identity)
+    permissions = AsyncMock(wraps=runtime_context._read_permissions)
+    gate = AsyncMock(wraps=requirement_changes.gate)
+    monkeypatch.setattr(runtime_context, "_check_identity", identity)
+    monkeypatch.setattr(runtime_context, "_read_permissions", permissions)
+    monkeypatch.setattr(requirement_changes, "gate", gate)
+    for hit in (False, True):
+        result = await request_case.run(sample=skill_sample)
+        assert result.execution.replayed == hit
+        assert identity.call_count == permissions.await_count == 2
+        gate.assert_awaited_once()
+        assert gate.await_args.kwargs["transaction"] is not None
+        for probe in (identity, permissions, gate):
+            probe.reset_mock()
+
+
+@pytest.mark.parametrize("point", ["lookup", "mark_stale"])
+@pytest.mark.parametrize("change", ["revoke", "steer", "lease"])
+async def test_required_record_miss_wait(skill_case, skill_sample, monkeypatch, point, change):
+    case = skill_case
+    original = getattr(case.store, point)
+    observed = []
+
+    def wait(**kwargs):
+        row = original(**kwargs)
+        observed.append(point)
+        if change == "lease":
+            set_lease(case, -1)
+        else:
+            case.change(change)
+        return row
+
+    monkeypatch.setattr(case.store, point, wait)
+    result = await case.run(sample=skill_sample)
+    assert observed == [point]
+    assert result.exception and not result.execution.replayed
+    skill_sample[2].assert_not_awaited()
+    assert not case.status()
+
+
+@pytest.mark.parametrize("version", [None, 1, 2])
+def test_required_record_legacy_route(request_case, skill_sample, version):
+    from services.handlers.chat.tool_lifecycle import ActorToolLifecycle
+    from services.task_execution.native_results import lifecycle_for
+    state = request_case.executor._task_execution_state
+    old = state.model_copy(update={"image_binding_version": version}) if version else None
+    handler = SimpleNamespace(_actor_runtime=SimpleNamespace(task_execution_state=old))
+    lifecycle = lifecycle_for(handler, None, build_capability_catalog(), skill_sample[0])
+    assert type(lifecycle) is ActorToolLifecycle

@@ -43,7 +43,7 @@ class ToolExecutionService:
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("task_lease_expired")
 
-    async def admit_read(self, call, admission):
+    async def admit_invocation(self, call, admission):
         """Decide on the locked facts before resolving any ledger or cache result."""
         try:
             async with admission as (context, resolve):
@@ -57,7 +57,7 @@ class ToolExecutionService:
 
     async def execute(
         self, call: ToolCall, context: ToolContext, *, confirmation: ToolConfirmation | None = None,
-        validate: Callable[[], None] | None = None, before_dispatch=None, on_result=None, read_admission=None,
+        validate: Callable[[], None] | None = None, before_dispatch=None, on_result=None, invocation_admission=None,
     ) -> ToolResult:
         """Policy denial/pending/ordinary exceptions become envelopes; cancellation propagates.
 
@@ -65,7 +65,7 @@ class ToolExecutionService:
         an authenticated response with current context; dispatched IDs cannot be
         resubmitted in this service, even after an exception/cancellation.
         """
-        if read_admission is not None and before_dispatch is not None:
+        if invocation_admission is not None and before_dispatch is not None:
             raise ValueError("Conflicting invocation lifecycles")
         context = replace(context, call_id=call.call_id)
         self._check_cancelled(context)
@@ -109,8 +109,8 @@ class ToolExecutionService:
         # Trusted runtime hooks own the existing cache/invocation lifecycle.
         # They run only after the canonical Policy, never on rejection.
         reused = None
-        if read_admission is not None:
-            context, decision, reused = await self.admit_read(call, read_admission(call, context))
+        if invocation_admission is not None:
+            context, decision, reused = await self.admit_invocation(call, invocation_admission(call, context))
         elif before_dispatch is not None:
             reused = await before_dispatch(call, context, decision)
         self._check_cancelled(context)
