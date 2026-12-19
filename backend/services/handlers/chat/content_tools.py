@@ -1169,3 +1169,74 @@ def semantic_context(request, runtime=None):
         return None
     from services.agent.image.ecommerce_planner.workflow import ImageRequestContext
     return ImageRequestContext.model_validate(raw)
+
+
+def _references_lookup(arguments, sources):
+    # Only a reference to a specific lookup output is a dependency. Search
+    # terms may themselves discuss tool names or template syntax.
+    for value in arguments.values():
+        if not isinstance(value, str):
+            continue
+        for source in sources:
+            # A bare dotted string may be a filename. Only the discovery
+            # receipt's own fields identify a path outside explicit references.
+            root = re.escape(source)
+            suffix = r'(?:\.[\w-]+|\[\d+\])*'
+            field = r'\.(?:ok|status|code|message|tools|recovery)'
+            reference = root + suffix
+            if (re.fullmatch(root + field + suffix, value.strip())
+                    or re.search(r'\$\{\s*' + reference + r'\s*\}', value)
+                    or re.search(r'\{\{\s*' + reference + r'\s*\}\}', value)):
+                return True
+    return False
+
+
+def discovery_read_batch(calls, registry):
+    """Keep the entire barrier for mixed controls and potential effects."""
+    from services.tools.model_contracts import REVIEWED_MODEL_TOOLS
+
+    for call in calls:
+        name = call['name']
+        if name == DISCOVER:
+            continue
+        spec = registry.get(name)
+        if (not spec or not spec.static_safe_read or not spec.parallelizable
+                or not spec.core or not spec.policy_rules.plan_allowed
+                or spec.exposure != Exposure.PUBLIC or name not in REVIEWED_MODEL_TOOLS):
+            return False
+    return True
+
+
+def independent_reads(calls, arguments, prepared, registry, context):
+    """Use the pre-discovery offer and fresh scope. Execution stays in ToolRuntime."""
+    offers = getattr(prepared, 'model_visible_tools', {})
+    if DISCOVER not in offers or context.execution_mode != 'interactive':
+        return []
+    policy = ToolPolicy(registry)
+    sources = {c['id'] for c in calls if c['name'] == DISCOVER}
+    sources.update(getattr(prepared, 'discovery_provider_ids', ()))
+    sources.add(DISCOVER)
+    reads = []
+    for call in calls:
+        name = call['name']
+        if name == DISCOVER:
+            continue
+        if (offers.get(name, {}).get('parameters')
+                and not _references_lookup(arguments.get(call['id'], {}), sources)
+                and registry.check_access(name, context, policy=policy).allowed):
+            reads.append(call)
+    return reads
+
+
+def order_discovery_receipts(messages):
+    """Also works after pending_batch restores only unanswered IDs."""
+    end = len(messages)
+    start = end
+    while start and messages[start - 1].get('role') == 'tool':
+        start -= 1
+    if not start:
+        return
+    calls = messages[start - 1].get('tool_calls') or []
+    if any(c['function']['name'] == DISCOVER for c in calls):
+        order = {c['id']: i for i, c in enumerate(calls)}
+        messages[start:] = sorted(messages[start:], key=lambda m: order[m['tool_call_id']])

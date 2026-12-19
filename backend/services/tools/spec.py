@@ -107,6 +107,12 @@ class ToolSpec:
     legacy_plan_visible: bool = True
     schema_variants: Mapping[str, Any] = field(default_factory=dict)
 
+    @property
+    def static_safe_read(self) -> bool:
+        return (self.executor_type == "legacy" and self.policy_rules.action_rule is None
+                and self.policy_rules.operation == "read" and self.risk_level == "safe"
+                and self.replay_requirement != "record_required")
+
     def __post_init__(self) -> None:
         if type(self.catalog_order) is not int or self.catalog_order < 0:
             raise ValueError("Invalid catalog_order")
