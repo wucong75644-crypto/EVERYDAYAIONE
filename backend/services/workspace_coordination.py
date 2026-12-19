@@ -103,6 +103,7 @@ async def workspace_lock(root, *, write=False, check=lambda: None):
     fd = _open(root)
     token = None
     lease = _Lease(key, write)
+    waited = False
     try:
         while True:
             check()
@@ -110,10 +111,11 @@ async def workspace_lock(root, *, write=False, check=lambda: None):
                 fcntl.flock(fd, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
+                waited = True
                 await asyncio.sleep(0.025)
         check()
         token = _held.set((*_held.get(), lease))
-        yield
+        yield waited
     finally:
         if token is not None:
             lease.active = False

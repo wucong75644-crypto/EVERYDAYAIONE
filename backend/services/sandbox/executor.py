@@ -74,6 +74,48 @@ _PRODUCT_EXTS = frozenset({
     ".docx", ".pptx",
 })
 
+
+def execution_metadata(code, *, managed_task, executor, failed=False):
+    """A missing executor here means construction has not reached kernel dispatch."""
+    import hashlib
+    checksum = hashlib.sha256(code.encode()).hexdigest()
+    submitted = executor is not None and executor._code_submitted
+    reply = (executor._kernel_reply or {}) if submitted else {}
+    finished = (reply.get("code_sha256") == checksum and reply.get("request_id")
+                and reply.get("status") in {"ok", "error"})
+    phase = "not_started" if not submitted else "finished" if finished else "unknown"
+    metadata = {}
+    if phase == "unknown":
+        metadata.update(submission_state="uncertain", retryable=False)
+    elif phase == "not_started":
+        metadata["submission_state"] = "not_dispatched"
+    elif failed:
+        metadata["submission_state"] = "failed"
+    if managed_task:
+        metadata["code_execution"] = {
+            "code_sha256": checksum, "phase": phase,
+            "kernel_status": reply.get("status"), "request_id": reply.get("request_id"),
+        }
+    return metadata
+
+
+def failure_result(metadata, error=None, *, rejection=None):
+    from services.tools.feedback import classify, feedback
+    stage = metadata["submission_state"]
+    if stage == "uncertain":
+        kind = "TOOL_OUTCOME_UNKNOWN"
+    elif stage == "not_dispatched":
+        kind = rejection or (
+            "TOOL_PERMISSION_DENIED" if isinstance(error, PermissionError)
+            else classify(error, handler_started=False)
+        )
+    else:
+        kind = "TOOL_EXECUTION_FAILED"
+    message = feedback(kind, "not_started" if stage == "not_dispatched" else stage)
+    return AgentResult(summary=message, status="error", error_message=message,
+                       metadata={**metadata, "retryable": False, "public_error_code": kind})
+
+
 class SandboxExecutor:
     """通用 Python 代码沙盒执行器"""
 
@@ -104,23 +146,6 @@ class SandboxExecutor:
         self._managed_task = managed_task
         self._kernel_reply = None
         self._code_submitted = False
-
-    def _execution_metadata(self, code, *, failed=False):
-        import hashlib
-        checksum = hashlib.sha256(code.encode()).hexdigest()
-        reply = self._kernel_reply or {}
-        finished = reply.get("code_sha256") == checksum and reply.get("status") in {"ok", "error"}
-        phase = "not_started" if not self._code_submitted else "finished" if finished else "unknown"
-        if not self._managed_task:
-            if phase == "unknown":
-                return {"submission_state": "uncertain", "retryable": False}
-            if phase == "not_started":
-                return {"submission_state": "not_dispatched"}
-            return {"submission_state": "failed"} if failed else {}
-        return {"code_execution": {
-            "code_sha256": checksum, "phase": phase,
-            "kernel_status": reply.get("status"), "request_id": reply.get("request_id"),
-        }}
 
     def _fingerprint_managed_outputs(self,payloads):
         from services.file_executor import FileExecutor
@@ -167,7 +192,8 @@ class SandboxExecutor:
                 summary=f"代码验证失败:\n{error}",
                 status="error",
                 error_message=error,
-                metadata={"retryable": True, **self._execution_metadata(code, failed=True)},
+                metadata={"retryable": True, **execution_metadata(
+                    code, managed_task=self._managed_task, executor=self, failed=True)},
             )
 
         logger.info(
@@ -181,9 +207,9 @@ class SandboxExecutor:
         # 3. 执行代码 → 拿到 stdout(截断后) + emit_payloads(完整)
         status, stdout, payloads = await self._execute_code(code)
 
-        if status == "crashed":
-            from services.tools.feedback import feedback
-            stdout = feedback("TOOL_OUTCOME_UNKNOWN", "uncertain")
+        metadata = execution_metadata(code, managed_task=self._managed_task, executor=self, failed=status != "ok")
+        if metadata.get("submission_state") == "uncertain":
+            return failure_result(metadata)
 
         logger.info(
             f"SandboxExecutor result | desc={description} | "
@@ -192,7 +218,6 @@ class SandboxExecutor:
         )
 
         if status != "ok":
-            metadata = self._execution_metadata(code, failed=True)
             return AgentResult(
                 summary=stdout.lstrip("❌⏱ "),
                 status="timeout" if status == "timeout" else "error",
@@ -226,7 +251,7 @@ class SandboxExecutor:
             summary=summary,
             status="success",
             emit_payloads=payloads,
-            metadata=self._execution_metadata(code),
+            metadata=metadata,
         )
 
     async def _execute_code(self, code: str) -> tuple[str, str, list[dict[str, Any]]]:
@@ -255,7 +280,7 @@ class SandboxExecutor:
             )
         except (KeyError, RuntimeError, OSError) as error:
             logger.warning("Kernel 执行失败 | error={}", error)
-            return "error", f"❌ 沙盒执行失败: {error}", []
+            raise
 
     def _snapshot_output_dir(self) -> dict[str, tuple[float, int]]:
         """快照 output_dir 现有文件 (执行前调用,用于漏 emit 告警)。"""

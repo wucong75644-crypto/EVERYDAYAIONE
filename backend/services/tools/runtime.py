@@ -12,7 +12,7 @@ from .legacy_handler import build_legacy_handlers
 from .policy import ToolCall, ToolConfirmation
 from .result import ToolResult, UncertainToolInvocationError
 from .runtime_context import (
-    executor_context, current_request, request_scope, refresh_context, resolve_resources,
+    executor_context, current_request, request_scope, refresh_context,
     check_result_resources,
 )
 from .spec import thaw
@@ -114,6 +114,7 @@ class ToolRuntime:
     async def execute(self, name, arguments, *, call_id=None, cache=None, lifecycle=None):
         call = ToolCall(call_id or str(uuid4()), name, arguments)
         context = self.context(call.call_id)
+        original = context
         completed = None
         selections = self.resource_selections.snapshot()
         self.check_lifetime(context)
@@ -180,6 +181,7 @@ class ToolRuntime:
                     self.check_lifetime(context)
 
             file_call = receipt = None
+            preparation_waited = False
             if not continuous:
                 decision = self.policy.decide(name, context, call.arguments)
                 if decision.outcome == "deny":
@@ -241,7 +243,8 @@ class ToolRuntime:
                     prepare_resume=getattr(lifecycle,'prepare_file_resume',None)
                     if prepare_resume is not None:
                         await prepare_resume(file_call,call,context)
-                    async with workspace_lock(file_call.resolver.root, check=lambda: self.check_lifetime(context)):
+                    async with workspace_lock(file_call.resolver.root,
+                                              check=lambda: self.check_lifetime(context)) as preparation_waited:
                         await file_call.prepare()
                     context = replace(context, resource_versions=file_call.binding)
                     decision = self.policy.decide(name, context, call.arguments)
@@ -265,11 +268,9 @@ class ToolRuntime:
             async def verify_inputs():
                 await verify_chat_source()
                 if file_call is not None:
-                    # Membership/manifest may have changed while approval waited.
-                    resolve_resources(self.executor, name, call.arguments)
-                    from .resource_access import resource_boundary
-                    file_call.resolver.access = resource_boundary(self.executor)
+                    file_call.recheck_access(force=True)
                     await file_call.verify()
+                    file_call.recheck_access()
 
             from services.agent.tool_result_cache import ToolResultCache, reusable_result
 
@@ -304,10 +305,10 @@ class ToolRuntime:
 
             async def before_dispatch(call, context, service_decision):
                 self.check_lifetime(context)
-                deadline = await user_change_gate(self.executor)
-                if deadline is not None and file_call is not None:
-                    self.check_lifetime(context, deadline)
-                await verify_inputs()
+                deadline = workspace_deadline
+                if file_call is None and name != "code_execute":
+                    deadline = await user_change_gate(self.executor)
+                    await verify_inputs()
                 self.check_lifetime(context, deadline)
                 cached = cached_result(call, context, service_decision)
                 if deadline is not None:
@@ -342,14 +343,43 @@ class ToolRuntime:
                     context.execution_mode, context.agent_domain]
                 if file_call is not None:
                     args["_resource_versions"] = thaw(context.resource_versions)
+                    if not file_call.targets:
+                        args["_resource_access"] = file_call.resolver.access.as_dict()
                 return args
+
+            workspace_deadline = None
+
+            async def prepare_workspace(waited):
+                nonlocal context, workspace_deadline
+                if managed:
+                    return  # Admission owns verification and the final locked refresh.
+                from .runtime_context import refresh_authorization, check_delivery
+                workspace_deadline = await user_change_gate(self.executor)
+                self.check_lifetime(context, workspace_deadline)
+                await verify_inputs()
+                # A fixed target requires asynchronous digest/backup verification.
+                # A directory inventory is synchronous unless either lock queued.
+                if waited or preparation_waited or (file_call is not None and file_call.targets):
+                    context = await refresh_authorization(
+                        self.executor, context, self.registry,
+                        latest_request=lambda: current_request(self.executor, context),
+                    )
+                    if file_call is not None:
+                        file_call.recheck_access()
+                try:
+                    check_delivery(self.executor, original, name)
+                except PermissionError as error:
+                    from .feedback import ArgumentScopeDenied
+                    raise ArgumentScopeDenied() from error
+                self.check_lifetime(context, workspace_deadline)
 
             @asynccontextmanager
             async def execution_guard():
                 if name == "code_execute":
                     from services.file_resources import FileTargetResolver
                     root = FileTargetResolver(self.executor).root
-                    async with workspace_lock(root, write=True, check=lambda: self.check_lifetime(context)):
+                    async with workspace_lock(root, write=True, check=lambda: self.check_lifetime(context)) as waited:
+                        await prepare_workspace(waited)
                         if lifecycle is not None or context.execution_mode not in ("scheduled", "preflight"):
                             yield
                             return
@@ -379,7 +409,8 @@ class ToolRuntime:
                     yield
                 else:
                     async with workspace_lock(file_call.resolver.root, write=file_call.write,
-                                              check=lambda: self.check_lifetime(context)):
+                                              check=lambda: self.check_lifetime(context)) as waited:
+                        await prepare_workspace(waited)
                         with file_call.activate():
                             yield
 

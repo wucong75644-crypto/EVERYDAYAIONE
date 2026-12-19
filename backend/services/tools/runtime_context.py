@@ -391,3 +391,11 @@ def check_result_resources(context, value):
         except ValueError:
             from .feedback import ReplayScopeDenied
             raise ReplayScopeDenied("replay_resource_scope_mismatch: 工具未执行") from None
+
+
+async def check_kernel_submission(executor, original):
+    """Use the revision proof when available, otherwise verify the bound actor."""
+    from functools import partial
+    from services.task_execution.requirement_changes import check_submission
+    await check_submission(executor, fallback_identity=partial(_check_identity, executor, original))
+    check_delivery(executor, original, "code_execute")
