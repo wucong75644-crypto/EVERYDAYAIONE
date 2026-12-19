@@ -1,4 +1,6 @@
 """Offline snapshot regressions. No application imports or production commands."""
+from importlib.util import find_spec
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -50,6 +52,103 @@ class ImpactTests(unittest.TestCase):
         self.assertEqual(r['ci_shadow']['backend_tests'], [])
         self.assertEqual(impact.compare(r, ['backend/tests/test_a.py::test_x',
             'backend/tests/test_other.py'])['missed'], ['backend/tests/test_other.py'])
+
+    def test_api_model_via_service(self):
+        model = 'backend/services/orders/response_contracts.py'
+        self.base = self.commit({
+            model: 'from pydantic import BaseModel\nclass Receipt(BaseModel): id: int',
+            'backend/api/routes/orders.py': 'from services.orders.response_contracts import Receipt as R\n'
+                                            '@router.get("/orders", response_model=R)\ndef orders(): pass',
+            'backend/tests/test_order.py': 'from services.orders.response_contracts import Receipt'})
+        d = self.plan({model: 'from pydantic import BaseModel\nclass Receipt(BaseModel): id: int; amount: int'})
+        self.assertEqual(d['advisory']['frontend']['scope'], 'frontend')
+        self.assertIn('api-signature:api/routes/orders.py', d['advisory']['backend']['reasons'])
+
+    def test_initialization_and_reexports(self):
+        query = 'backend/pkg/query.py'
+        plain = 'def read(): return 1'
+        effect = 'from . import other\nother.constant = 2\n' + plain
+        self.base = self.commit({
+            query: plain, 'backend/pkg/__init__.py': 'from .query import read as get',
+            'backend/pkg/other.py': 'constant = 1',
+            'backend/tests/conftest.py': 'from pkg import other',
+            'backend/tests/test_smoke.py': 'from pkg import get',
+            'backend/tests/test_other.py': 'from pkg.other import constant'})
+        d = self.plan({query: 'def read(): return 2'})['advisory']['backend']
+        self.assertEqual((d['scope'], d['files']), ('targeted-backend', ['tests/test_smoke.py']))
+        for body in (effect, plain):
+            r = self.plan({query: body})
+            self.assertEqual(r['advisory']['backend']['scope'], 'backend')
+            self.base = r['commit']
+        self.base = self.commit({'backend/pkg/__init__.py':
+            'from .query import read as get\nfrom . import other\n@other.register\ndef flag(): return get()'})
+        self.assertEqual(self.plan({query: 'def read(): return 2'})['advisory']['backend']['scope'], 'backend')
+
+    def check_consumer(self, baseline, change, *, package_failure=False):
+        self.base = self.commit(baseline)
+
+        def run(files):
+            return subprocess.run([sys.executable, '-B', '-m', 'pytest', '-q', '-p', 'no:cacheprovider', *files],
+                                  env=dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD='1', PYTEST_ADDOPTS=''),
+                                  cwd=self.root / 'backend', text=True, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT)
+
+        downstream = 'tests/test_downstream.py'
+        execute = find_spec('pytest') is not None
+        if execute:
+            before = run(['tests'])
+            self.assertEqual(before.returncode, 0, before.stdout)
+        report = self.plan(change)['advisory']
+        self.assertEqual(report['frontend']['scope'], 'none')
+        d = report['backend']
+        if package_failure:
+            self.assertIn('package-initialization:pkg/__init__.py', d['reasons'])
+            self.assertEqual(d['scope'], 'backend')
+        else:
+            self.assertEqual(d['scope'], 'targeted-backend')
+            self.assertIn(downstream, d['files'])
+            self.assertNotIn('tests/test_unrelated.py', d['suggested_files'])
+
+        if execute:
+            after = run(['tests'] if d['scope'] == 'backend' else d['suggested_files'])
+            self.assertEqual(after.returncode, 1, after.stdout)
+            self.assertIn('FAILED ' + downstream, after.stdout)
+
+    def test_facade_dynamic_exports(self):
+        binding = 'from pkg.query import read\n'
+        cases = [
+            ('def __getattr__(name):\n    ' + binding + '    return read', 'custom', 'custom()'),
+            (binding + 'def __getattr__(name): return read', 'custom', 'custom()'),
+            (binding + 'registry = {}\ndef save(func):\n    registry["handler"] = func\n    return func\n'
+             '@save\ndef execute(): return read()', 'registry', 'registry["handler"]()'),
+        ]
+        for facade, symbol, call in cases:
+            with self.subTest(facade=facade):
+                self.check_consumer({
+                    'backend/pkg/query.py': 'def read(): return 1',
+                    'backend/pkg/__init__.py': 'from .query import read',
+                    'backend/facade.py': facade,
+                    'backend/tests/test_downstream.py': f'from facade import {symbol}\ndef test_result(): assert {call} == 1',
+                    'backend/tests/test_smoke.py': binding + 'def test_smoke(): assert read() > 0',
+                    'backend/tests/test_unrelated.py': 'def test_unrelated(): pass',
+                }, {'backend/pkg/query.py': 'def read(): return 2'})
+
+    def test_removed_package_import(self):
+        self.check_consumer({
+            'backend/mod.py': 'x = 1\ny = 2',
+            'backend/pkg/__init__.py': 'from mod import x',
+            'backend/pkg/other.py': 'constant = 1',
+            'backend/tests/test_smoke.py': 'from mod import y\ndef test_smoke(): assert y == 2',
+            'backend/tests/test_downstream.py': 'def test_result():\n    from pkg.other import constant\n    assert constant == 1',
+        }, {'backend/mod.py': 'y = 2'}, package_failure=True)
+
+    def test_removed_import_breaks_other_facade_exports(self):
+        self.check_consumer({
+            'backend/mod.py': 'x = 1\ny = 2',
+            'backend/facade.py': 'from mod import x as alias\nconstant = 1',
+            'backend/tests/test_smoke.py': 'from mod import y\ndef test_smoke(): assert y == 2',
+            'backend/tests/test_downstream.py': 'def test_result():\n    from facade import constant\n    assert constant == 1',
+        }, {'backend/mod.py': 'y = 2'})
 
     def test_boundaries(self):
         for path in ('backend/api/orders.py', 'backend/services/permission.py',
@@ -244,6 +343,18 @@ class HistoryTests(unittest.TestCase):
         self.assertIn('tests/test_ip_location_service.py', hits)
         self.assertTrue(precaution)
         self.assertTrue(all(precaution.values()))
+
+    def test_historical_deferred_dictionary_exports(self):
+        for rev, previous in [('8fcba2e7', 27), ('94fd9cc5', 75)]:
+            try:
+                base, sha = [impact.policy.git('rev-parse', '--verify', '--quiet', rev + suffix)
+                             .decode().strip() for suffix in ('^', '^{commit}')]
+            except subprocess.CalledProcessError:
+                self.skipTest('history unavailable')
+            d = impact.analyze(base, sha)['advisory']['backend']
+            self.assertEqual(d['scope'], 'targeted-backend')
+            self.assertLessEqual(len(d['suggested_files']), previous)
+            self.assertEqual(len(d['additional_files']), 4)
 
     def test_direct_coverage_before_followup(self):
         commits = []

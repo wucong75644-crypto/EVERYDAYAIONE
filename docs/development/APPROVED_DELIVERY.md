@@ -26,12 +26,24 @@ bash deploy/release.sh --deploy-task <完整HEAD>
 
 `--full-test` 强制重新运行发布端整套测试。与它互斥的 `--skip-test` 保留原范围精确复用，合入 main 改变 SHA 时仍停止。部分发布、主线和回滚默认仍重新运行所选端整套测试。启用知识库、任务执行、OSS 内网、附加 Skill 发布或携带迁移时，Git 差异不能单独描述发布操作，沿用发布端完整测试范围。可选 CI 的 `make_plan` 和阶段报告使用不同命令与环境，包括其 full 模式，不能用于本地放行。
 
-开发和审核可在已安装相应依赖的隔离检出中单独调用同一测试入口。前端需要 node_modules，后端需要 backend/venv 和已安装的 requirements。不要带入应用 .env。命令不安装依赖、不构建、不连接生产。
+日常开发在完成本轮编辑后、提交之前，用同一个入口运行希望带入发布的定向测试。例如：
 
 ```bash
-python3 scripts/ci/release_tests.py backend run --file tests/test_ip_location_service.py
-python3 scripts/ci/release_tests.py backend reuse --file tests/test_ip_location_service.py
-python3 scripts/ci/release_tests.py full run
+python3.12 scripts/ci/release_tests.py backend develop --file tests/test_ip_location_service.py
+```
+
+`develop` 会核对变更路径，将相对 HEAD 的全部非忽略变更（含新增文件）放到临时 Git 仓库和临时索引，在那里安装依赖并测试。源码索引和分支保持原样。应在只有本任务文件的独立工作树使用，避免夹带无关内容。每次只选一端，可重复传入 `--file`。失败或中断会使该快照已有结果失效。完成后仍按原流程提交部署。仅当最终候选的唯一父提交就是快照基座、完整 Git 树相同，并通过 D1 身份和结果校验，自动模式才将快照一次性绑定到最终 SHA，交给原有差集选择。提交钩子改树、额外提交、合并 main、依赖或环境变化均可能需要重测。普通 pytest 日志、脏检出上的 run、旧 SHA 的通过记录均不能换取发布覆盖。测试应只依赖检出文件，快照不模拟未来提交的 Git 元数据。
+
+准备阶段双端并行。前端按锁文件重新执行 npm ci 并优先使用 npm 内容缓存，后端新建 venv 并从按输入隔离且经 SHA-256 校验的 wheel 目录安装。Git 公共目录下的 release-packages 按端、平台、工具链、配置和依赖文件隔离，每个键加独占锁。首次构建 wheel 需要下载和构建，依赖源须能提供完整依赖。更新间接依赖需刷新依赖输入，旧缓存没有自动淘汰。两端测试可并行，失败等待同批任务退出再返回。构建与生产操作仍按原顺序执行。
+
+当最近完整成功记录中有本次待测的整文件跳过项，先在当前候选实测这部分，再运行其余差集。历史只影响顺序。实际整文件跳过仍要求完整套件，未收集或失败立即阻断。历史缺失时可能先跑完整差集再扩大。
+
+开发和审核可在已安装相应依赖的隔离检出中单独调用同一测试入口。前端需要 node_modules，后端需要 backend/venv 和已安装的 requirements。不要带入应用 .env。以下 run 和 reuse 命令不安装依赖、不构建、不连接生产。
+
+```bash
+python3.12 scripts/ci/release_tests.py backend run --file tests/test_ip_location_service.py
+python3.12 scripts/ci/release_tests.py backend reuse --file tests/test_ip_location_service.py
+python3.12 scripts/ci/release_tests.py full run
 ```
 
 `frontend` 和 `backend` 可重复指定端内相对路径 `--file`，使用 Vitest 文件过滤或 pytest 文件参数。省略文件时运行该端整套测试。显式双端 `--skip-test` 只接受一次完整的 `full` 记录。后端沿用 pytest.ini 和企微并发测试排除项。定向允许工作树有修改，此时只记录结果，不复用。测试命令使用固定参数与受限环境，忽略继承的 PYTEST_ADDOPTS。整端用例全部跳过、没有结果、命令失败均阻止放行。

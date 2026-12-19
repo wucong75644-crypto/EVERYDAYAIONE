@@ -50,13 +50,14 @@ def imports(tree, package, reasons, dynamic):
                for item in stmt.names if item.name == 'import_module' and item.asname}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            yield from ((item.name, '*') for item in node.names)
+            yield from ((item.name, '*', node, item.asname or item.name.split('.')[0]) for item in node.names)
         elif isinstance(node, ast.ImportFrom):
             parts = package.split('.')[:len(package.split('.'))-node.level+1] if node.level else []
             base = '.'.join(filter(None, [*parts, node.module]))
             for item in node.names:
-                yield base, item.name
-                yield base + '.' + item.name, '*'
+                binding = item.asname or item.name
+                yield base, item.name, node, binding
+                yield base + '.' + item.name, '*', node, binding
         elif isinstance(node, ast.Call):
             func = getattr(node.func, 'id', getattr(node.func, 'attr', ''))
             if func in loaders:
@@ -64,12 +65,12 @@ def imports(tree, package, reasons, dynamic):
             if func in ('patch', 'setattr', 'delattr', 'mocker') and node.args:
                 target = node.args[0]
                 if isinstance(target, ast.Constant) and isinstance(target.value, str):
-                    yield target.value, '*'
+                    yield target.value, '*', node, '*'
             if func in ('import_module', '__import__', 'exec', 'eval', 'load_module'):
                 if (func in ('import_module', '__import__') and node.args
                         and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
                         and not node.args[0].value.startswith('.')):
-                    yield node.args[0].value, '*'
+                    yield node.args[0].value, '*', node, '*'
                 else:
                     if func in ('import_module', '__import__'):
                         dynamic.add(node)
@@ -79,7 +80,31 @@ def imports(tree, package, reasons, dynamic):
             reasons.add('pytest-plugins')
             for item in ast.walk(node.value):
                 if isinstance(item, ast.Constant) and isinstance(item.value, str):
-                    yield item.value, '*'
+                    yield item.value, '*', node, '*'
+
+
+def open_exports(tree):
+    # PEP 562 resolves arbitrary missing attributes. A decorator can register
+    # its argument under a different name or in a container at import time.
+    return {'__getattr__'} | {stmt.name for stmt in tree.body if getattr(stmt, 'decorator_list', ())}
+
+
+def module_bindings(tree):
+    """Names bound in the module itself, excluding function and class locals."""
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            yield stmt.name
+        elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            for item in stmt.names:
+                yield item.asname or item.name.split('.')[0]
+        elif isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            if isinstance(stmt, ast.AnnAssign) and stmt.value is None:
+                continue
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            for target in targets:
+                for node in ast.walk(target):
+                    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                        yield node.id
 
 
 def dynamic_exports(tree, calls):
@@ -107,28 +132,124 @@ def dynamic_exports(tree, calls):
             else:
                 return {'*'}
         if len(symbols) == before:
-            return symbols or {'*'}
+            return {'*'} if not symbols or symbols & open_exports(tree) else symbols
 
 
-def trace(seeds, edges, reasons, first=None):
+def export_flow(tree, name):
+    """Index module bindings once. A nested import affects its enclosing API."""
+    owners, users = {}, defaultdict(set)
+    for symbol in open_exports(tree):
+        users[symbol].add('*')
+    for stmt in tree.body:
+        owner = getattr(stmt, 'name', '*')
+        if name.endswith('/__init__.py') and isinstance(stmt, ast.ClassDef):
+            users[owner].add('*')
+        if (isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.decorator_list
+                and (name.startswith('api/') or any(
+                    isinstance(d, ast.Call) and any(k.arg == 'response_model' for k in d.keywords)
+                    for d in stmt.decorator_list))):
+            for expr in [*stmt.decorator_list, stmt.args, stmt.returns]:
+                if expr:
+                    for ref in ast.walk(expr):
+                        if isinstance(ref, ast.Name):
+                            users[ref.id].add('@api')
+        if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name) and isinstance(stmt.value, ast.Name)):
+            owner = stmt.targets[0].id
+        for node in ast.walk(stmt):
+            if isinstance(node, (ast.Import, ast.ImportFrom, ast.Call, ast.Assign)):
+                owners[node] = stmt
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                users[node.id].add(owner)
+            if isinstance(node, ast.Call):
+                func = getattr(node.func, 'id', '')
+                if func in ('globals', 'locals', 'exec', 'eval') or (func == 'vars' and not node.args):
+                    users['*'].add(owner)
+
+    def exports(node, binding):
+        stmt = owners[node]
+        if stmt is node and isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            return binding
+        return getattr(stmt, 'name', '*')
+    return exports, users
+
+
+def propagate(seeds, links, uses, reasons, initial=None):
     paths = {name: [name] for name in sorted(seeds)}
-    queue = deque(paths)
+    seen = defaultdict(set)
+    queue = deque((name, initial or {'*'}) for name in paths)
+    parents = defaultdict(set)
     while queue:
-        name = queue.popleft()
-        if name.endswith('/__init__.py'):
+        name, incoming = queue.popleft()
+        if '*' in seen[name]:
+            continue
+        symbols = set()
+        todo = list(incoming)
+        while todo:
+            sym = todo.pop()
+            if sym in symbols or sym in seen[name]:
+                continue
+            symbols.add(sym)
+            # dynamic_exports already closed the initial set over mutations
+            # and derived bindings, including dictionary entries.
+            if initial is None or name not in seeds:
+                todo.extend(uses[name].get(sym, ()))
+                todo.extend(uses[name].get('*', ()))
+        if not symbols:
+            continue
+        seen[name].update(symbols)
+        if '@api' in symbols:
+            reasons.add('api-signature:' + name)
+        if '*' in symbols and name.endswith('/__init__.py'):
             reasons.add('package-initialization:' + name)
         if PurePosixPath(name).name == 'conftest.py':
-            # Scope fallback is not a static reference from every test.
             reasons.add('pytest-conftest-subtree:' + name)
-        for caller in sorted(first if first is not None and name in seeds else edges[name]):
-            if caller not in paths:
-                paths[caller] = paths[name] + [caller]
-                queue.append(caller)
-    return paths
+        for caller, selector, export in sorted(links[name]):
+            if '*' in symbols or selector == '*' or selector in symbols:
+                parents[caller].add(name)
+                paths.setdefault(caller, paths[name] + [caller])
+                queue.append((caller, {export}))
+    return paths, parents
 
 
-def backend(root, sha, inputs, reasons, precaution=None):
+def initialization(tree):
+    """Compare import-time execution on both sides, including removed effects."""
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for expr in [*stmt.decorator_list, *stmt.args.defaults, *stmt.args.kw_defaults,
+                         stmt.returns, *(arg.annotation for arg in
+                         [*stmt.args.posonlyargs, *stmt.args.args, *stmt.args.kwonlyargs])]:
+                if expr and any(isinstance(n, ast.Call) for n in ast.walk(expr)):
+                    yield ast.dump(expr)
+            if stmt.decorator_list:
+                yield ast.dump(stmt)
+        elif isinstance(stmt, ast.ClassDef):
+            if stmt.decorator_list or stmt.keywords:
+                yield ast.dump(stmt)
+            else:
+                yield tuple(map(ast.dump, stmt.bases))
+                yield from initialization(stmt)
+        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            continue
+        elif isinstance(stmt, ast.Assign) and all(isinstance(t, ast.Name) for t in stmt.targets):
+            value = stmt.value
+            if (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
+                    and value.func.id == 'frozenset' and not value.keywords and len(value.args) == 1
+                    and isinstance(value.args[0], ast.Set)
+                    and all(isinstance(x, ast.Constant) for x in value.args[0].elts)):
+                continue
+            if not isinstance(value, ast.Constant):
+                yield ast.dump(stmt)
+        else:
+            yield ast.dump(stmt)
+
+
+def backend(root, sha, inputs, reasons, precaution=None, base=None):
+    older = set(policy.git('ls-tree', '-r', '--name-only', base, '--', 'backend/',
+                           root=root).decode().splitlines()) if base else set()
     dynamic_seeds = {}
+    added_effects, removed = set(), {}
+    uses = defaultdict(dict)
     modules, reverse = defaultdict(set), defaultdict(set)
     for name, data in sources(root, sha, 'backend', reasons):
         module = name[:-3].replace('/', '.').removesuffix('.__init__')
@@ -141,35 +262,46 @@ def backend(root, sha, inputs, reasons, precaution=None):
             continue
         risks = set()
         calls = set()
-        for ref, symbol in imports(tree, package, risks, calls):
+        exports, uses[name] = export_flow(tree, name)
+        for ref, symbol, node, binding in imports(tree, package, risks, calls):
             ref = ref.removeprefix('backend.')
             if ref:
-                reverse[ref].add((name, symbol))
+                reverse[ref].add((name, symbol, exports(node, binding)))
         if name in inputs:
             reasons.update(risks)
+            if base and not name.startswith('tests/') and 'backend/' + name not in older:
+                if list(initialization(tree)):
+                    added_effects.add(name)
+            if not name.startswith('tests/') and 'backend/' + name in older:
+                try:
+                    old = ast.parse(policy.git('show', base + ':backend/' + name, root=root))
+                    removed[name] = set(module_bindings(old)).difference(module_bindings(tree))
+                    if list(initialization(old)) != list(initialization(tree)):
+                        reasons.add('changed-module-initialization:' + name)
+                except (SyntaxError, ValueError, RecursionError):
+                    reasons.add('unparsed-base:' + name)
         # Tests can export helpers loaded dynamically by other tests too.
         elif 'dynamic-python-reference' in risks:
             dynamic_seeds[name] = dynamic_exports(tree, calls)
     regular = {p for group in modules.values() for p in group}
     edges = defaultdict(set)
-    selectors = defaultdict(lambda: defaultdict(set))
-    # Resolve the longest local module prefix of a dotted attribute.
-    # Implicit parent package initialization is a fallback, not an
-    # explicit import of every module beneath that package.
     for ref, callers in reverse.items():
         original = ref
         while ref and ref not in modules:
             ref = ref.rpartition('.')[0]
         for name in modules.get(ref, ()):
-            for caller, symbol in callers:
-                edges[name].add(caller)
-                if name in dynamic_seeds:
-                    selectors[name][caller].add(original[len(ref)+1:].split('.')[0] if original != ref else symbol)
-    paths = trace(inputs, edges, reasons)
+            for caller, symbol, export in callers:
+                selector = original[len(ref)+1:].split('.')[0] if original != ref else symbol
+                # A missing import can prevent the caller itself loading, even
+                # for users of a different export. Carry that through facades.
+                if selector in removed.get(name, ()):
+                    export = '*'
+                if caller.endswith('/__init__.py') and name in added_effects:
+                    reasons.add('package-initialization:' + caller)
+                edges[name].add((caller, selector, export))
+    paths, parents = propagate(inputs, edges, uses, reasons)
     for seed, symbols in dynamic_seeds.items():
-        callers = {caller for caller, used in selectors[seed].items()
-                   if '*' in symbols or '*' in used or symbols.intersection(used)}
-        possible = trace({seed}, edges, reasons, callers)
+        possible, _ = propagate({seed}, edges, uses, reasons, symbols)
         tests = {p: chain for p, chain in possible.items() if eligible('backend', p)}
         if not tests:
             reasons.add('uncovered-dynamic-caller:' + seed)
@@ -178,10 +310,6 @@ def backend(root, sha, inputs, reasons, precaution=None):
     hits = {p: chain for p, chain in paths.items() if eligible('backend', p)}
     # Mark every seed with a path to a test even when shortest evidence
     # chooses another seed. Avoid conflating unrelated covered changes.
-    parents = defaultdict(set)
-    for dep in paths:
-        for caller in edges[dep]:
-            parents[caller].add(dep)
     covered = set(hits)
     queue = deque(hits)
     while queue:
@@ -242,9 +370,12 @@ def analyze(base, sha, root=policy.ROOT):
             if policy.documentation(path):
                 continue
             side, _, name = path.partition('/')
-            if side not in sides or (not path.startswith('backend/tests/') and re.search(
-                    r'auth|permission|identity|protocol|contract|schema|security|tenant|(?:^|/)(api|types|shared|models|migrations)/',
-                    path, re.I)):
+            internal = path.startswith('backend/services/') and name.endswith('.py')
+            contract = 'contract' in path.lower() and (
+                not internal or re.search(r'(?i)(?:^|/)contracts?(?:/|\.py)|api|wire|public|client|openapi|websocket|shared', path))
+            if side not in sides or (not path.startswith('backend/tests/') and (contract or re.search(
+                    r'auth|permission|identity|protocol|schema|security|tenant|(?:^|/)(api|types|shared|models|migrations)/',
+                    path, re.I))):
                 for values in reasons.values():
                     values.add('shared-security-or-global:' + path)
             if side not in sides:
@@ -270,7 +401,7 @@ def analyze(base, sha, root=policy.ROOT):
                   changes=changes, advisory={})
     for side, discover in zip(sides, (frontend, backend)):
         precaution = {}
-        options = {'precaution': precaution} if side == 'backend' else {'assets': assets}
+        options = {'precaution': precaution, 'base': base} if side == 'backend' else {'assets': assets}
         needed = inputs[side] or (side == 'frontend' and assets)
         hits = discover(root, sha, inputs[side], reasons[side], **options) if needed else {}
         extra = {p for tests in precaution.values() for p in tests} - hits.keys()
@@ -282,6 +413,10 @@ def analyze(base, sha, root=policy.ROOT):
                                         suggested_files=sorted(hits.keys() | extra),
                                         direct=sorted(p for p, chain in hits.items() if len(chain) <= 2 or 'BACKEND_MAP' in chain),
                                         reasons=sorted(reasons[side]))
+    shared = [r for r in reasons['backend'] if r.startswith('api-signature:')]
+    if shared:
+        front = report['advisory']['frontend']
+        front.update(scope='frontend', reasons=sorted(reasons['frontend'].union(shared)))
     report['fingerprint'] = policy.fingerprint(report)
     return report
 

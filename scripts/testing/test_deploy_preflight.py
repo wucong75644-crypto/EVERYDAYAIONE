@@ -15,8 +15,7 @@ class DeployPreflightTests(unittest.TestCase):
         source = source.rsplit('main "$@"', 1)[0]
         stubs = '''
 check_config() { RUN_MIGRATIONS=false; DOMAIN=example.invalid; SERVER_USER=test; SERVER_HOST=test; SERVER_PORT=22; }
-prepare_frontend() { :; }
-prepare_backend() { :; }
+prepare_dependencies() { if [[ "$FAILURE" == prepare ]]; then exit 42; fi; }
 python3() {
     [[ "$1" == scripts/ci/release_tests.py ]] || return 42
     if [[ "$3" == reuse ]]; then echo "$2-$3" >> "$TRACE"; fi
@@ -41,7 +40,10 @@ release_remote_state() { printf '%s\\n' "release_$1" >> "$TRACE"; }
                                      cwd=SOURCE, env={**os.environ, 'TRACE': str(trace), 'FAILURE': failure,
                                      'EVERYDAYAI_DEPLOY_STATUS_FILE': str(status)}, text=True,
                                      capture_output=True, timeout=10)
-            return process.returncode, trace.read_text().splitlines(), status.read_text().strip()
+            return process.returncode, trace.read_text().splitlines() if trace.exists() else [], status.read_text().strip()
+
+    def test_prepare_failure_blocks_writes(self):
+        self.assertEqual(self.run_main(failure='prepare'), (42, [], 'preflight_failed'))
 
     def test_reuse_still_builds_and_runs_remote_gates(self):
         code, trace, status = self.run_main(options=('--skip-test',))

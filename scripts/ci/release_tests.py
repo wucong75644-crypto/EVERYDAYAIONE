@@ -5,7 +5,9 @@ import json
 import os
 import platform
 import re
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
@@ -13,6 +15,7 @@ from pathlib import Path
 
 from check_scope import ROOT, fingerprint, git, policy_digest, safe_path, sensitive
 from run import finish_phase
+from release_environment import parallel, prepare, tool_json
 
 COMMANDS = {
     'frontend': ['npm', 'run', 'test:run', '--', '--no-file-parallelism',
@@ -25,11 +28,11 @@ WARM = ('import subprocess,sys; from services.sandbox.functions import build_san
         'env=build_sandbox_environment(),check=True)')
 
 
-def environment(side):
+def environment(side, workspace='{workspace}'):
     env = {k: os.environ[k] for k in ('HOME', 'PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'TZ', 'CI')
            if k in os.environ}
     if side == 'backend':
-        tmp = Path(tempfile.gettempdir())
+        tmp = Path(workspace)
         env.update(DATABASE_URL='postgresql://test', JWT_SECRET_KEY='test', APP_ENV='testing',
                    DASHSCOPE_API_KEY='test', MPLCONFIGDIR=str(tmp / 'everydayai-mpl-cache'),
                    FILE_WORKSPACE_ROOT=str(tmp / 'everydayai-test-workspace'),
@@ -69,7 +72,15 @@ def head():
 
 
 def identity(commands, targeted, commit):
-    dirty = bool(git('status', '--porcelain', '--untracked-files=all'))
+    tree = git('rev-parse', 'HEAD^{tree}').decode().strip()
+    if commit.startswith('snapshot-'):
+        tree = git('write-tree', root=ROOT).decode().strip()
+        dirty = bool(git('diff-files', '--name-only', root=ROOT)
+                     or git('ls-files', '--others', '--exclude-standard', root=ROOT))
+        if dirty:
+            raise RuntimeError('Development snapshot changed')
+    else:
+        dirty = bool(git('status', '--porcelain', '--untracked-files=all'))
     if dirty and not targeted:
         raise RuntimeError('Release tests require a clean checkout')
     context = {}
@@ -89,14 +100,16 @@ def identity(commands, targeted, commit):
             dependencies = output('venv/bin/python', '-m', 'pip', 'list', '--format=json',
                                   '--disable-pip-version-check')
             versions = [output('venv/bin/python', '-VV')]
-        context[side] = fingerprint(dict(env={k: v.replace(str(ROOT), '{root}') for k, v in env.items()},
-                                         dependencies=dependencies.replace(str(ROOT), '{root}'),
+        artifact = directory / ('venv' if side == 'backend' else 'node_modules') / '.release-input'
+        context[side] = fingerprint(dict(installation=artifact.read_text() if artifact.exists() else None,
+                                         env={k: v.replace(str(ROOT), '{root}') for k, v in env.items()},
+                                         dependencies=tool_json(dependencies, ROOT, package_list=side == 'backend'),
                                          versions=versions))
-    if head() != commit:
+    if head() != commit.removeprefix('snapshot-'):
         raise RuntimeError('Candidate changed during verification')
-    return dict(commit=commit, tree=git('rev-parse', commit + '^{tree}').decode().strip(),
+    return dict(commit=commit, tree=tree,
                 policy=policy_digest(('scripts/ci/release_tests.py', 'scripts/ci/impact.py',
-                                      'deploy/deploy.sh', 'deploy/release.sh')),
+                                      'scripts/ci/release_environment.py', 'deploy/deploy.sh', 'deploy/release.sh')),
                 host=platform.platform(), context=context,
                 commands=commands, dirty=dirty)
 
@@ -107,13 +120,13 @@ class SkippedSelection(RuntimeError):
 
 def execute(side, args, phase):
     directory = ROOT / side
-    env = environment(side)
     started = time.monotonic()
-    if side == 'backend':
-        for key in ('MPLCONFIGDIR', 'FILE_WORKSPACE_ROOT'):
-            Path(env[key]).mkdir(exist_ok=True)
-        subprocess.run(['venv/bin/python', '-c', WARM], cwd=directory, env=env, check=True)
     with tempfile.TemporaryDirectory() as tmp:
+        env = environment(side, tmp)
+        if side == 'backend':
+            for key in ('MPLCONFIGDIR', 'FILE_WORKSPACE_ROOT'):
+                Path(env[key]).mkdir()
+            subprocess.run(['venv/bin/python', '-c', WARM], cwd=directory, env=env, check=True)
         report = Path(tmp) / 'results.xml'
         command = [arg.format(report=report) for arg in args]
         code = subprocess.call(command, cwd=directory, env=env)
@@ -194,11 +207,18 @@ def run_record(state, commit, commands, scope, targeted, reuse=False):
             save(path, previous)
             print('RELEASE_TESTS reused', candidate['commit'])
             return
-        for side in commands:
-            phase = dict(name=side, status='running')
-            record['phases'].append(phase)
-            save(path, record)
+        record['phases'] = [dict(name=side, status='running') for side in commands]
+        save(path, record)
+
+        def run_phase(phase):
+            side = phase['name']
+            print(f'RELEASE_TESTS start side={side}', flush=True)
             execute(side, commands[side], phase)
+            print(f"RELEASE_TESTS end side={side} status={phase['status']}", flush=True)
+
+        parallel(record['phases'], run_phase)
+        phase = record['phases'][-1]
+        side = phase['name']
         if identity(commands, targeted, commit) != candidate:
             raise RuntimeError('Release inputs changed during tests')
     except BaseException:
@@ -259,6 +279,30 @@ def coverage(state, current, side, required):
     return covered, skipped, evidence
 
 
+def likely_skips(state, side, missing):
+    """Previous complete suites can increase work, never grant coverage."""
+    if not missing:
+        return set()
+    candidates = []
+    for scope in (side, 'full'):
+        for path in state.parent.glob('[0-9a-f]' * 40 + '/' + scope + '.json'):
+            try:
+                candidates.append((path.stat().st_mtime_ns, path))
+            except OSError:
+                continue
+    for _, path in sorted(candidates, reverse=True):
+        try:
+            record = json.loads(path.read_bytes())
+            candidate = record['candidate']
+            if (candidate['commit'] == path.parent.name and candidate['commands'] == selection(path.stem, [])
+                    and matches(record, candidate, path.stem)):
+                phase = next(p for p in record['phases'] if p['name'] == side)
+                return missing.intersection(phase['skipped_files'])
+        except (KeyError, ValueError, TypeError, OSError, RecursionError, StopIteration):
+            continue
+    return set()
+
+
 def automatic(state, commit, base):
     from impact import analyze
 
@@ -268,7 +312,7 @@ def automatic(state, commit, base):
     if report['tree'] != current['tree'] or report['commit'] != commit:
         raise RuntimeError('Impact candidate mismatch')
     print(f"RELEASE_PLAN base={base} commit={commit} plan={report['fingerprint']}")
-    for side in COMMANDS:
+    def verify(side):
         advice = report['advisory'][side]
         scope = advice['scope']
         files = set(advice['suggested_files'])
@@ -288,11 +332,17 @@ def automatic(state, commit, base):
             required = reused = run = 0
         else:
             raise RuntimeError('Invalid impact advice')
+        hints = likely_skips(state, side, missing)
+        if hints and hints != missing:
+            reasons.append(f'probe-historical-skips={len(hints)}')
         print(f"RELEASE_PLAN side={side} required={required} reused={reused} run={run} "
               f"reasons={','.join(reasons) or '-'} records={','.join(evidence) if evidence else '-'}", flush=True)
         before = time.monotonic()
         if run:
             try:
+                if hints and hints != missing:
+                    run_record(state, commit, selection(side, hints), scope, True)
+                    missing -= hints
                 run_record(state, commit, selection(side, missing), scope, bool(missing))
             except SkippedSelection:
                 # All matching whole phases have already been considered above.
@@ -302,15 +352,105 @@ def automatic(state, commit, base):
                 if missing.difference(phase['covered'], phase['skipped_files']):
                     raise RuntimeError(f'{side} full fallback did not collect selected files')
         print(f'RELEASE_PLAN side={side} seconds={time.monotonic()-before:.2f}')
+    parallel(COMMANDS, verify)
     if identity(COMMANDS, False, commit) != current:
         raise RuntimeError('Release inputs changed during selection')
     print(f'RELEASE_PLAN total_seconds={time.monotonic()-started:.2f}')
 
 
+def develop(common, state, parent, commands, scope):
+    """Freeze the prospective commit without modifying the developer's index."""
+    global ROOT
+    source = ROOT
+    with tempfile.TemporaryDirectory() as tmp:
+        checkout = Path(tmp).resolve() / 'checkout'
+        changed = set(git('diff', '--name-only', '--no-renames', '-z', parent).decode().split('\0')[:-1])
+        changed.update(git('ls-files', '-z', '--others', '--exclude-standard').decode().split('\0')[:-1])
+        for path in changed:
+            if (not safe_path(path) or sensitive(path.lower())
+                    or path.startswith(('.cursor/', '.codex/', 'worktrees/'))
+                    or any(part.startswith('.env') for part in Path(path).parts)
+                    or (source / path).is_symlink() or (source / path).is_dir()):
+                raise RuntimeError('Unsupported development snapshot path')
+        if not changed:
+            raise RuntimeError('For a clean commit use run')
+        subprocess.run(['git', 'clone', '-q', '--shared', '--no-checkout', source, checkout], check=True)
+        env = dict(os.environ, GIT_INDEX_FILE=str(checkout.parent / 'index'),
+                   GIT_DIR=str(checkout / '.git'), GIT_WORK_TREE=str(source), GIT_LITERAL_PATHSPECS='1')
+
+        def index(*args):
+            return subprocess.check_output(['git', *args], cwd=source, env=env).decode().strip()
+
+        index('read-tree', parent)
+        index('add', '-A', '--', *sorted(changed))
+        tree = index('write-tree')
+        if tree == git('rev-parse', 'HEAD^{tree}').decode().strip():
+            raise RuntimeError('For a clean commit use run')
+        snapshot = state / f'snapshot-{parent}-{tree}'
+        snapshot.mkdir(parents=True, mode=0o700, exist_ok=True)
+        with (snapshot / 'lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            pending = snapshot / 'incomplete'
+            if pending.exists():
+                for old in snapshot.glob('*.json'):
+                    old.unlink()
+            pending.touch()
+            git('read-tree', '--reset', '-u', tree, root=checkout)
+            ROOT = checkout
+            try:
+                side = next(iter(commands))
+                selection(side, commands[side][len(COMMANDS[side]):])
+                prepare(ROOT, common, side, os.environ.get('EVERYDAYAI_PYTHON_BIN', 'python3.12'))
+                record = run_record(snapshot, 'snapshot-' + parent, commands, scope, True)
+                if record['candidate']['tree'] != tree:
+                    raise RuntimeError('Snapshot changed')
+                pending.unlink()
+                print(f'RELEASE_TESTS snapshot parent={parent} tree={tree}')
+            finally:
+                ROOT = source
+
+
+def bind_snapshot(state, commit, interrupted):
+    """Consume once, only for the exact first generation child and complete tree."""
+    parents = git('show', '-s', '--format=%P', commit).decode().split()
+    if len(parents) != 1:
+        return
+    parent = parents[0]
+    tree = git('rev-parse', commit + '^{tree}').decode().strip()
+    snapshot = state.parent / f'snapshot-{parent}-{tree}'
+    if not snapshot.is_dir():
+        return
+    with (snapshot / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        pending = snapshot / 'incomplete'
+        invalid = interrupted or pending.exists()
+        pending.touch()
+        for path in snapshot.glob('targeted-*.json'):
+            if not invalid:
+                try:
+                    record = json.loads(path.read_bytes())
+                    old = record['candidate']
+                    side = record['scope'].removeprefix('targeted-')
+                    files = old['commands'][side][len(COMMANDS[side]):]
+                    expected = identity(selection(side, files), False, commit)
+                    if files and matches(record, dict(expected, commit='snapshot-' + parent),
+                                         'targeted-' + side):
+                        record['snapshot'] = record['fingerprint']
+                        record['candidate'] = expected
+                        save(state / ('bound-' + record['snapshot'] + '.json'), record)
+                except (KeyError, TypeError, ValueError, OSError, RecursionError):
+                    pass
+            path.unlink()
+        pending.unlink()
+
+
 def main():
+    def interrupt(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, interrupt)
     parser = argparse.ArgumentParser()
     parser.add_argument('scope', choices=['full', *COMMANDS])
-    parser.add_argument('mode', choices=['run', 'reuse', 'auto'])
+    parser.add_argument('mode', choices=['run', 'reuse', 'auto', 'develop', 'prepare'])
     parser.add_argument('--file', action='append', default=[])
     parser.add_argument('--base')
     parser.add_argument('--commit')
@@ -320,7 +460,16 @@ def main():
     commit = head()
     if args.mode == 'auto' and (args.scope != 'full' or args.commit != commit):
         parser.error('Automatic selection requires the locked candidate')
-    state = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir').decode().strip()) / 'release-tests'
+    common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir').decode().strip())
+    if args.mode == 'prepare':
+        parallel(commands, lambda side: prepare(ROOT, common, side, sys.executable))
+        return
+    state = common / 'release-tests'
+    if args.mode == 'develop':
+        if not args.file:
+            parser.error('Development evidence requires explicit test files')
+        develop(common, state, commit, commands, scope)
+        return
     state.mkdir(mode=0o700, exist_ok=True)
     state = state / commit
     state.mkdir(mode=0o700, exist_ok=True)
@@ -330,11 +479,13 @@ def main():
         if head() != commit:
             raise RuntimeError('Candidate changed while waiting for tests')
         # A failed or interrupted attempt invalidates all older passes.
-        if pending.exists():
+        interrupted = pending.exists()
+        if interrupted:
             for old in state.glob('*.json'):
                 old.unlink()
         pending.touch()
         if args.mode == 'auto':
+            bind_snapshot(state, commit, interrupted)
             automatic(state, commit, args.base)
         else:
             run_record(state, commit, commands, scope, bool(args.file), args.mode == 'reuse')
