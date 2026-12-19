@@ -103,9 +103,7 @@ class ToolRuntime:
         spec = self.registry.require(call.name)
         if (context.entrypoint != "model" or context.execution_mode != "interactive"
                 or context.scheduled_publish_grant is not None
-                or spec.executor_type != "legacy" or spec.policy_rules.action_rule is not None
-                or spec.policy_rules.operation != "read" or spec.risk_level != "safe"
-                or spec.replay_requirement == "record_required" or call.name in FILE_TOOLS
+                or not spec.static_safe_read or call.name in FILE_TOOLS
                 or getattr(self.executor, "_task_recovery_only", False)
                 or call.call_id in getattr(self.executor, "_chat_source_bindings", {})):
             return False

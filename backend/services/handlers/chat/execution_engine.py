@@ -2330,6 +2330,8 @@ async def _read_turn_impl(
             await sink.on_text(turn_text)
     previewed_call_ids: set[str] = set()
     if runtime:
+        prepared.discovery_provider_ids = {
+            c['id'] for c in ordered_calls if c.get('name') == content_tools.DISCOVER and c.get('id')}
         for index, call in zip(ordered_indices, ordered_calls):
             if index in preview_ids:
                 call["id"] = preview_ids[index]
@@ -2600,6 +2602,17 @@ async def _execute_tools_impl(
     syntax_owners = {*TASK_CONTROL_TOOLS, *SKILL_CONTROL_TOOLS, 'update_task_plan'}
     if getattr(prepared, 'content_controls_available', False) or direct_enabled(runtime):
         syntax_owners.discard(content_objects.SAVE)  # Structured drafts own their strict save contract.
+    discovery_batch = False
+    if (repair_chat_images and not recovery_only and getattr(prepared, 'content_controls_available', False)
+            and any(c['name'] == content_tools.DISCOVER for c in calls)
+            and any(c['name'] not in content_tools.CONTROLS for c in calls)):
+        from services.tools import build_legacy_catalog
+        registry = build_legacy_catalog()
+        discovery_batch = content_tools.discovery_read_batch(calls, registry)
+        if discovery_batch:
+            # Keep malformed reads paired until offer/scope filtering. Batch.prepare
+            # owns their syntax errors, including the pre-dispatch checkpoint.
+            syntax_owners.update(c['name'] for c in calls)
     # Host deliveries use canonical calls and never pass through model decoding.
     for native_call in calls:
         if isinstance(native_call, NativeToolCall):
@@ -2776,14 +2789,22 @@ async def _execute_tools_impl(
                 break
     direct_errors={}
     repair_batch = None
+    lookup_context = None
+    reads = []
+    if discovery_batch:
+        lookup_context = await current_tool_context(handler, prepared, registry)
+        reads = content_tools.independent_reads(calls, model_call_arguments, prepared, registry, lookup_context)
+        if reads:
+            offered_tools = prepared.model_visible_tools
+    repair_calls = reads or calls
     use_repair_contract = runtime is not None and not any(
         call['name'] in {*TASK_CONTROL_TOOLS, *SKILL_CONTROL_TOOLS, *content_tools.CONTROLS,
                         content_objects.SAVE, SAVE_IMAGE_PLAN}
-        for call in calls
+        for call in repair_calls
     )
     if use_repair_contract and not recovery_only:
         repair_batch = tool_argument_repairs.Batch.prepare(
-            runtime, request, calls, offered_tools, repair_chat_images=repair_chat_images)
+            runtime, request, repair_calls, offered_tools, repair_chat_images=repair_chat_images)
     repair_rejections = repair_batch.rejections if repair_batch else {}
     direct_reused=[]
     bound_sources = {}
@@ -2818,8 +2839,10 @@ async def _execute_tools_impl(
             from services.tools.model_contracts import offered_argument_error
 
             context = prepared.execution_context
-            lookup_context = None
             visible = getattr(prepared, 'content_visible_tools', {})
+            # Older callers have no final model view. An empty final offer is authoritative.
+            discovery_offers = getattr(prepared, 'model_visible_tools', visible)
+            read_ids = {c['id'] for c in reads}
             read_parameters = visible.get(content_tools.READ, {}).get('parameters', content_tools.READ_PARAMETERS)
             viewed_images = []
             viewed_references = []
@@ -2828,6 +2851,8 @@ async def _execute_tools_impl(
             response_notice = None
             from . import existing_image_delivery
             for call in calls:
+                if call['id'] in read_ids:
+                    continue
                 result = {'ok': False, 'code': 'CHAT_CONTENT_CONTROL_BARRIER'}
                 if inline_barrier:
                     result.update(code='CHAT_INLINE_IMAGE_BATCH_REQUIRED',
@@ -2836,7 +2861,8 @@ async def _execute_tools_impl(
                     try:
                         if recovery_only or not getattr(prepared, 'content_controls_available', False):
                             raise PermissionError('CHAT_CONTENT_CONTROL_UNAVAILABLE')
-                        args = json.loads(call.get('arguments') or '{}')
+                        args = (model_call_arguments.get(call['id']) if discovery_batch
+                                else json.loads(call.get('arguments') or '{}'))
                         if not isinstance(args, dict):
                             raise ValueError('CHAT_CONTENT_ARGUMENTS_INVALID')
                         if call['name'] == content_tools.LIST_IMAGES:
@@ -2917,7 +2943,7 @@ async def _execute_tools_impl(
                             if not isinstance(query, str) or not 1 <= len(query.strip()) <= 160:
                                 raise ValueError('CHAT_TOOL_QUERY_INVALID')
                             key = query.strip().casefold()
-                            exact_tool = visible.get(key)
+                            exact_tool = discovery_offers.get(key)
                             if (exact_tool is not None and registry.get(key) is not None
                                     and not registry.check_access(key, lookup_context, policy=ToolPolicy(registry)).allowed):
                                 exact_tool = None
@@ -2925,7 +2951,7 @@ async def _execute_tools_impl(
                             required_reads = pending_reads(runtime, request) if query == content_objects.SAVE else []
                             from services.task_execution.saved_image_revision import pending_execution
                             pending_revisions = pending_execution(runtime, request)
-                            if pending_revisions and 'generate_image' not in visible:
+                            if pending_revisions and 'generate_image' not in discovery_offers:
                                 blocked.add('generate_image')
                             if query == 'generate_image' and pending_revisions and exact_tool is None:
                                 from services.task_execution.content_revision import public_fields
@@ -3069,25 +3095,34 @@ async def _execute_tools_impl(
             runtime.checkpoint_base[content_tools.STATE] = {
                 **state, 'names': sorted(names), 'observed_history': dict(list(observed.items())[-32:]),
             }
-            if response_wait_state is not None:
-                from services.task_execution.model_bridge import commit_projection
-                await commit_projection(runtime=runtime, candidate=response_wait_state, prepared=prepared,
-                    blocks=blocks, point=SafePoint.AFTER_TOOL, build_checkpoint=_build_replay_context,
-                    turn=turn, next_model_round=next_model_round,
-                    repeated_tool_call_guard=repeated_tool_call_guard)
+            if reads:
+                # The ordinary BEFORE_TOOL save commits discovery and any
+                # argument rejections together, leaving only real reads pending.
+                assistant_already_present = True
+                calls = reads
+                for block in blocks:
+                    if block.get('tool_call_id') in previewed_call_ids - read_ids:
+                        await sink.on_block_update(block)
             else:
-                await runtime.safe_point(SafePoint.AFTER_TOOL, replay_payload=_build_replay_context(
-                    prepared.messages, blocks, turn, next_model_round=next_model_round,
-                    repeated_tool_call_guard=repeated_tool_call_guard))
-            if response_notice is not None:
-                totals.text += response_notice['text']
-                await sink.on_block(response_notice)
-            for block in blocks:
-                if block.get('tool_call_id') in previewed_call_ids:
-                    await sink.on_block_update(block)
-            for image in delivered_images:
-                await sink.on_block(image)
-            return None
+                if response_wait_state is not None:
+                    from services.task_execution.model_bridge import commit_projection
+                    await commit_projection(runtime=runtime, candidate=response_wait_state, prepared=prepared,
+                        blocks=blocks, point=SafePoint.AFTER_TOOL, build_checkpoint=_build_replay_context,
+                        turn=turn, next_model_round=next_model_round,
+                        repeated_tool_call_guard=repeated_tool_call_guard)
+                else:
+                    await runtime.safe_point(SafePoint.AFTER_TOOL, replay_payload=_build_replay_context(
+                        prepared.messages, blocks, turn, next_model_round=next_model_round,
+                        repeated_tool_call_guard=repeated_tool_call_guard))
+                if response_notice is not None:
+                    totals.text += response_notice['text']
+                    await sink.on_block(response_notice)
+                for block in blocks:
+                    if block.get('tool_call_id') in previewed_call_ids:
+                        await sink.on_block_update(block)
+                for image in delivered_images:
+                    await sink.on_block(image)
+                return None
         from services.task_execution import request_resolution
         target_errors = {call['id']: error for call in calls
                          if (error := request_resolution.check(runtime, request, call)) is not None}
@@ -4185,6 +4220,8 @@ async def _execute_tools_impl(
         tool_context=prepared.tool_context,
         recorded_tool_call_ids=repair_rejections.keys(),
     )
+    if assistant_already_present:
+        content_tools.order_discovery_receipts(prepared.messages)
     append_tool_images(prepared.messages, image_urls)
     if direct_enabled(runtime):
         from services.task_execution.direct_loop import advance_results,retire_not_dispatched
