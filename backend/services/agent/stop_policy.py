@@ -81,7 +81,10 @@ def classify_tool_result(
     if isinstance(result, ToolResult):
         if result.execution.cancelled or result.outcome == "uncertain":
             return ResultClass.FATAL
-        if not result.is_failure:
+        # A persisted resource receipt identifies the failure, never a live
+        # selection. Keep it out of both the success and text fallback paths.
+        resource_receipt = result.error is not None and result.error.kind.startswith("RESOURCE_")
+        if not result.is_failure and not resource_receipt:
             return ResultClass.SUCCESS
         if result.status in {"denied", "confirmation_required"}:
             return ResultClass.FATAL
@@ -91,13 +94,18 @@ def classify_tool_result(
             return ResultClass.FATAL
         from services.file_resources import FileTargetError
         from services.tools.resource_access import ResourceAccessError
-        if isinstance(result.exception, (FileTargetError, ResourceAccessError)):
-            recovery = result.exception.recovery
-            if (recovery == "stop" or result.outcome != "not_started"
-                    or result.execution.cached or result.execution.replayed):
+        live_resource = isinstance(result.exception, (FileTargetError, ResourceAccessError))
+        if resource_receipt or live_resource:
+            if not (resource_receipt and live_resource and result.error.kind == result.exception.code):
                 return ResultClass.FATAL
-            if (not result.error or result.error.kind != result.exception.code
-                    or (result.error.retry_context or {}).get("recovery_action") != recovery):
+            recovery = result.exception.recovery
+            hints = result.error.retry_context
+            if (result.kind != "exception" or result.status != "error" or recovery == "stop"
+                    or result.outcome != "not_started" or result.execution.handler_started or result.execution.attempts
+                    or result.execution.cached or result.execution.replayed or "origin" in result.audit):
+                return ResultClass.FATAL
+            if (not isinstance(hints, dict) or hints.get("recovery_action") != recovery
+                    or hints.get("effective_scope") != result.exception.scope):
                 return ResultClass.FATAL
             # A new model choice still passes normal authorization and budgets.
             if recovery in {"select_scope", "search_again"} or (
@@ -105,6 +113,8 @@ def classify_tool_result(
                 and result.exception.target is not None
             ):
                 return ResultClass.RETRYABLE
+            # Live selectors without a unique target retain the existing
+            # distinction between conflicting inputs and ambiguous matches.
         if result.status == "timeout":
             return ResultClass.RETRYABLE
         return _classify_error_text(result.error.message if result.error else "")
