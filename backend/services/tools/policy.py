@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, replace
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from .action_rules import direct_task_management, resolve_action
 from .context import ToolContext
@@ -169,6 +169,25 @@ class ToolPolicy:
         }
         return ConfirmationBinding(spec.name, context.call_id, arguments_digest, _digest(scope), _digest(definition))
 
+    @staticmethod
+    def _parallelizable(spec: ToolSpec, operation: str, risk: str) -> bool:
+        return bool(
+            spec.parallelizable
+            and (operation in {"read", "analysis"}
+                 or (spec.name == "generate_image" and operation == "generation"))
+            and risk != "dangerous"
+        )
+
+    def uses_child_task(self, call: ToolCall, context_for: Callable[[str], ToolContext]) -> bool:
+        """Single-call task isolation only. Never grants access or groups calls."""
+        spec = self.registry.get(call.name)
+        if not spec or not spec.parallelizable:
+            return False
+        if spec.policy_rules.action_rule is None:
+            return self._parallelizable(spec, spec.policy_rules.operation, spec.risk_level)
+        facts = resolve_action(spec, call.arguments, context=context_for(call.call_id))
+        return not facts.denied_reason and self._parallelizable(spec, facts.operation, facts.risk_level)
+
     def decide(
         self, name: str, context: ToolContext, arguments: Mapping[str, Any], *,
         confirmation: ToolConfirmation | None = None,
@@ -184,12 +203,7 @@ class ToolPolicy:
         risk = spec.risk_level if spec else "unknown"
 
         def result(outcome: str, reason: str, binding: ConfirmationBinding | None = None) -> ToolDecision:
-            parallel = bool(
-                spec and outcome == "allow" and spec.parallelizable
-                and (operation in {"read", "analysis"}
-                     or (name == "generate_image" and operation == "generation"))
-                and risk != "dangerous"
-            )
+            parallel = bool(spec and outcome == "allow" and self._parallelizable(spec, operation, risk))
             return ToolDecision(
                 outcome, reason, risk, operation, parallel,
                 bool(spec and spec.cacheable and not (

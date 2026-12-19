@@ -73,8 +73,16 @@ class ToolRuntime:
         ).advertised_schemas()
         return [project_model_tool(tool) for tool in schemas]
 
-    def batches(self, calls):
-        return self.policy.plan_batches(calls, self.context())
+    def batches(self, calls, *, isolate_single_read=False):
+        """Return scheduling hints and original calls, never execution decisions."""
+        calls = tuple(calls)
+        if len(calls) == 1:
+            use_task = isolate_single_read and self.policy.uses_child_task(calls[0], self.context)
+            return ((use_task, calls),)
+        return tuple(
+            (batch[0].decision.parallelizable, tuple(item.call for item in batch))
+            for batch in self.policy.plan_batches(calls, self.context())
+        )
 
     def check_argument_scope(self, arguments):
         context = self.context()
