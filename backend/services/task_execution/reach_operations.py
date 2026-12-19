@@ -151,7 +151,9 @@ class ReachOperationLifecycle(ActorToolLifecycle):
     async def begin(self,call,context,decision):
         self.verify(call,decision)
         async with self.runtime.task_operation_lock:
+            self.check_task_lifetime(context)
             write=await self.begin_write(call)
+            self.check_task_lifetime(context)
             if write.outcome!='execute':
                 return self.replay_result(write,call,context,decision)
             self.operation_id=write.operation.id;self.call=call

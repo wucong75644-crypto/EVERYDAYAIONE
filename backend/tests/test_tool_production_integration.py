@@ -1035,6 +1035,7 @@ async def test_denied_single_chat_delivery(setup, monkeypatch, cancel):
 
 @pytest.mark.parametrize("name,args,counts", [
     ("web_search", {"query": "x"}, (2, 1, 0, 1)),
+    ("social_crawler", {"platform": "xhs", "keywords": "x"}, (2, 1, 0, 1)),
     ("file_delete", {"files": ["delete.txt"]}, (5, 2, 1, 1)),
 ])
 @pytest.mark.parametrize("entry", ["chat", "loop"])
@@ -1045,6 +1046,9 @@ async def test_single_policy_stages(entry, setup, monkeypatch, name, args, count
     executor = MockHandlerExecutor(
         agent_domain="general", tool_entrypoint="model", task_id="task1",
     )
+    lifetime = Mock(wraps=runtime.ToolExecutionService.check_lifetime)
+    monkeypatch.setattr(runtime.ToolRuntime, "check_lifetime", lifetime)
+    monkeypatch.setattr(runtime.ToolExecutionService, "check_lifetime", lifetime)
     actions = Mock(wraps=policy_module.resolve_action)
     monkeypatch.setattr(policy_module, "resolve_action", actions)
     executor.tool_confirmer = AsyncMock(return_value=True)
@@ -1077,6 +1081,7 @@ async def test_single_policy_stages(entry, setup, monkeypatch, name, args, count
         assert stages[:2] == [(0, 0, False, 0, 0), (1, 0, False, 0, 0)]
         assert stages[2:] == [(1, 1, False, 0, 0), (1, 1, True, 0, 0), (2, 1, True, 1, 1)]
     else:
+        assert lifetime.call_count == 5
         assert stages == [(0, 0, False, 0, 0), (1, 0, False, 0, 1)]
         executor.handler.assert_awaited_once_with(name, args)
         assert executor.db.reads.count("org_members") == 1

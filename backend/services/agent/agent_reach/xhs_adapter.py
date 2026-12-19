@@ -159,8 +159,10 @@ class XHSAdapter:
                         'loaded_count': len(rows), 'platform_has_more': bool(comments.get('hasMore')),
                         'next_page': request.page + 1 if more and request.page < 100 else None})
 
-    async def write(self, request, *, media=None):
+    async def write(self, request, *, media=None, after_identity=None):
         await self.identity()
+        if after_identity is not None:
+            await after_identity()
         if request.action in {'create_post', 'upload_video'}:
             if not media:
                 raise ReachError('MEDIA_REQUIRED', '必须选择已授权的媒体素材')

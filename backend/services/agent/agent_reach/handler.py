@@ -1,5 +1,6 @@
 """Bridge the existing trusted ToolExecutor context to the new adapters."""
 import asyncio
+from functools import partial
 import hashlib
 import json
 import httpx
@@ -146,35 +147,70 @@ async def execute_reach(executor, args):
                     if previous['state'] == 'succeeded':
                         return ReachResult(request.platform, 'receipt-replay', receipt=previous['receipt']).to_agent_result()
                     if previous['state'] == 'failed' and previous['receipt'].get('stage') == 'not_dispatched':
-                        raise ReachError(previous['receipt']['code'], '此调用因账号预算被拒绝，未派发平台写入')
+                        raise ReachError(previous['receipt']['code'], '此调用此前已被拦截，未派发平台写入')
                     raise ReachError('WRITE_UNCERTAIN', '同一操作已执行或结果不确定，不能自动再次提交')
                 write_budget = scheduled_budget
                 access_attempt = scheduled_attempt
                 if grant is None and getattr(settings, "social_ops_enabled", False):
                     from .access_budget import AccessBudgetService
                     write_budget = AccessBudgetService(executor.db.pool, store.scope)
-                async def before_managed_send():
-                    from services.task_execution.requirement_changes import gate
+                blocked = None
+                identity_checked = False
+                recheck = None
+
+                async def before_managed_send(*, after_identity=False):
+                    nonlocal blocked, identity_checked, recheck
+                    from services.task_execution.requirement_changes import check_submission
                     from services.task_execution.contracts import TaskError
-                    try:await gate(executor)
-                    except TaskError as error:
-                        raise ReachError('TASK_USER_CHANGE_REVIEW_REQUIRED','追加要求尚待核验，本次未派发平台写入') from error
+                    identity_checked = after_identity
+                    try:
+                        if recheck is None:
+                            recheck = await check_submission(executor)
+                        else:
+                            recheck()
+                    except asyncio.CancelledError:
+                        blocked = 'TASK_CANCELLED'
+                        raise
+                    except Exception as error:
+                        # Failure inside this callback proves the write was never
+                        # submitted. A database refusal alone does not say why.
+                        blocked = 'TASK_SUBMISSION_BLOCKED'
+                        message = '未通过任务执行检查，本次未派发平台写入'
+                        if isinstance(error, TaskError) and str(error) in {
+                            'TASK_USER_INPUT_CHANGED', 'TASK_USER_CHANGE_REVIEW_REQUIRED',
+                        }:
+                            blocked = 'TASK_USER_CHANGE_REVIEW_REQUIRED'
+                            message = '追加要求尚待核验，本次未派发平台写入'
+                        elif isinstance(error, TimeoutError) and str(error) in {
+                            'task_lease_expired', 'tool_budget_exhausted',
+                        }:
+                            blocked = 'TASK_LEASE_EXPIRED' if str(error) == 'task_lease_expired' else 'BUDGET_EXHAUSTED'
+                            message = '执行时限已到，本次未派发平台写入'
+                        raise ReachError(blocked, message) from error
+
+                guards = {
+                    'before_dispatch': before_managed_send,
+                    'after_identity': partial(before_managed_send, after_identity=True),
+                } if native_options else {}
                 try:
                     access_attempt = access_attempt or (await asyncio.to_thread(write_budget.reserve, connection, request) if write_budget else None)
-                    result = await write(request, connection, ToolRunner(settings.agent_reach_bin_dir), PublicHTTP(), settings, media=media, **({'before_dispatch':before_managed_send} if native_options else {}))
+                    result = await write(request, connection, ToolRunner(settings.agent_reach_bin_dir), PublicHTTP(), settings, media=media, **guards)
                     if write_budget:
                         await asyncio.to_thread(write_budget.settle, connection, access_attempt)
                     await asyncio.to_thread(store.settle, operation_id, 'succeeded', result.receipt)
                     return result.to_agent_result()
                 except BaseException as error:
-                    if isinstance(error,ReachError) and error.code=='TASK_USER_CHANGE_REVIEW_REQUIRED':
+                    if blocked or (write_budget and access_attempt and request.platform == 'xiaohongshu'
+                                   and getattr(error, 'code', '') == 'CONFIG_REQUIRED'):
+                        code = blocked or error.code
                         if write_budget and access_attempt:
-                            await asyncio.shield(asyncio.to_thread(write_budget.release_not_sent,access_attempt))
-                        await asyncio.shield(asyncio.to_thread(store.settle,operation_id,'failed',{'stage':'not_dispatched','code':error.code}))
-                        raise
-                    if write_budget and access_attempt and request.platform == 'xiaohongshu' and getattr(error, 'code', '') == 'CONFIG_REQUIRED':
-                        await asyncio.shield(asyncio.to_thread(write_budget.release_not_sent, access_attempt))
-                        await asyncio.shield(asyncio.to_thread(store.settle, operation_id, 'failed', {'stage': 'not_dispatched', 'code': error.code}))
+                            # Identity traffic counts as access even when the write never started.
+                            if identity_checked:
+                                await asyncio.shield(asyncio.to_thread(write_budget.settle, connection, access_attempt, code))
+                            else:
+                                await asyncio.shield(asyncio.to_thread(write_budget.release_not_sent, access_attempt))
+                        await asyncio.shield(asyncio.to_thread(store.settle, operation_id, 'failed',
+                                                            {'stage': 'not_dispatched', 'code': code}))
                         raise
                     if write_budget and access_attempt:
                         await asyncio.shield(asyncio.to_thread(write_budget.settle, connection, access_attempt, getattr(error, 'code', 'dispatched_or_unknown')))
