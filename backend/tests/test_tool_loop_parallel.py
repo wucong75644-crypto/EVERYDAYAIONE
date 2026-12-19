@@ -233,7 +233,8 @@ class TestPhase2ParallelExecution:
         assert len(tool_msgs) == 2
         contents = [m["content"] for m in tool_msgs]
         # 一个失败、一个成功
-        assert any("DB连接超时" in c for c in contents)
+        assert all("DB连接超时" not in c for c in contents)
+        assert any("TOOL_EXECUTION_FAILED" in c and "不要重复执行" in c for c in contents)
         assert any("库存100件" in c for c in contents)
 
 

@@ -43,7 +43,18 @@ async def execute_reach(executor, args):
     writing = args.get('action') in WRITE_ACTIONS
     deadline = asyncio.get_running_loop().time() + max(0, timeout)
 
+    submission_state = None
+
+    def failure_metadata(code=None):
+        facts = {"retryable": False}
+        if submission_state:
+            facts["submission_state"] = submission_state
+        if code:
+            facts["public_error_code"] = code
+        return facts
+
     async def operation():
+        nonlocal submission_state
         from .web_links import resolve_link_args
         request = ReachRequest.model_validate(resolve_link_args(
             args, getattr(executor, 'web_link_refs', None)))
@@ -147,7 +158,9 @@ async def execute_reach(executor, args):
                     if previous['state'] == 'succeeded':
                         return ReachResult(request.platform, 'receipt-replay', receipt=previous['receipt']).to_agent_result()
                     if previous['state'] == 'failed' and previous['receipt'].get('stage') == 'not_dispatched':
+                        submission_state = 'not_dispatched'
                         raise ReachError(previous['receipt']['code'], '此调用此前已被拦截，未派发平台写入')
+                    submission_state = 'uncertain'
                     raise ReachError('WRITE_UNCERTAIN', '同一操作已执行或结果不确定，不能自动再次提交')
                 write_budget = scheduled_budget
                 access_attempt = scheduled_attempt
@@ -161,7 +174,7 @@ async def execute_reach(executor, args):
                 async def before_managed_send(*, after_identity=False):
                     nonlocal blocked, identity_checked, recheck
                     from services.task_execution.requirement_changes import check_submission
-                    from services.task_execution.contracts import TaskError
+                    from services.tools.feedback import classify
                     identity_checked = after_identity
                     try:
                         if recheck is None:
@@ -176,15 +189,12 @@ async def execute_reach(executor, args):
                         # submitted. A database refusal alone does not say why.
                         blocked = 'TASK_SUBMISSION_BLOCKED'
                         message = '未通过任务执行检查，本次未派发平台写入'
-                        if isinstance(error, TaskError) and str(error) in {
-                            'TASK_USER_INPUT_CHANGED', 'TASK_USER_CHANGE_REVIEW_REQUIRED',
-                        }:
+                        cause = classify(error)
+                        if cause == 'TASK_USER_INPUT_CHANGED':
                             blocked = 'TASK_USER_CHANGE_REVIEW_REQUIRED'
                             message = '追加要求尚待核验，本次未派发平台写入'
-                        elif isinstance(error, TimeoutError) and str(error) in {
-                            'task_lease_expired', 'tool_budget_exhausted',
-                        }:
-                            blocked = 'TASK_LEASE_EXPIRED' if str(error) == 'task_lease_expired' else 'BUDGET_EXHAUSTED'
+                        elif cause in {'TASK_LEASE_EXPIRED', 'BUDGET_EXHAUSTED'}:
+                            blocked = cause
                             message = '执行时限已到，本次未派发平台写入'
                         raise ReachError(blocked, message) from error
 
@@ -202,6 +212,7 @@ async def execute_reach(executor, args):
                 except BaseException as error:
                     if blocked or (write_budget and access_attempt and request.platform == 'xiaohongshu'
                                    and getattr(error, 'code', '') == 'CONFIG_REQUIRED'):
+                        submission_state = 'not_dispatched'
                         code = blocked or error.code
                         if write_budget and access_attempt:
                             # Identity traffic counts as access even when the write never started.
@@ -215,9 +226,11 @@ async def execute_reach(executor, args):
                     if write_budget and access_attempt:
                         await asyncio.shield(asyncio.to_thread(write_budget.settle, connection, access_attempt, getattr(error, 'code', 'dispatched_or_unknown')))
                     if write_budget and access_attempt is None and isinstance(error, ReachError):
+                        submission_state = 'not_dispatched'
                         await asyncio.shield(asyncio.to_thread(store.settle, operation_id, 'failed',
                             {'stage': 'not_dispatched', 'code': error.code}))
                         raise
+                    submission_state = 'uncertain'
                     # Keep a durable uncertain state even when cancellation arrives.
                     # An executing row also prevents replay if this update fails.
                     try:
@@ -233,11 +246,22 @@ async def execute_reach(executor, args):
     except asyncio.TimeoutError:
         return AgentResult(summary=('Agent Reach写入等待超时；若已开始提交，请先核对账号回执，不要重复发送。'
                                     if writing else 'Agent Reach查询等待超时，未取得可核验结果；不能据此判断没有相关资料。'),
-                           status='timeout', error_message='BUDGET_EXHAUSTED', metadata={'retryable': False})
+                           status='timeout', error_message='TOOL_TIMEOUT', metadata=failure_metadata('TOOL_TIMEOUT'))
     except ValidationError:
         return AgentResult(summary='工具参数不完整或不合法，请补齐目标和操作。', status='error',
                            error_message='INVALID_ARGUMENTS', metadata={'retryable': False})
     except ReachError as error:
+        if submission_state == 'not_dispatched':
+            from services.tools.feedback import FEEDBACK
+            code = 'TASK_USER_INPUT_CHANGED' if error.code == 'TASK_USER_CHANGE_REVIEW_REQUIRED' else error.code
+            if code in FEEDBACK:
+                return AgentResult(summary=str(error), status='error', error_message=error.code,
+                                   metadata=failure_metadata(code))
+        if submission_state == 'uncertain':
+            from services.tools.feedback import feedback
+            code = 'TOOL_PREVIOUS_UNCERTAIN' if error.code == 'WRITE_UNCERTAIN' else 'TOOL_OUTCOME_UNKNOWN'
+            return AgentResult(summary=feedback(code, submission_state), status='error',
+                               error_message=error.code, metadata=failure_metadata(code))
         if error.code == 'ACCESS_BUDGET_WAIT':
             next_at = getattr(error, 'next_eligible_at', None)
             reason = getattr(error, 'wait_reason', '')
@@ -265,8 +289,8 @@ async def execute_reach(executor, args):
     except (httpx.HTTPError, OSError):
         return AgentResult(summary=('平台网络或执行环境不可用；已开始的写入请先核对回执，不要重复发送。'
                        if writing else '平台网络或执行环境不可用，未取得查询结果；不能据此判断没有相关资料。'),
-            status='error', error_message='NETWORK_ERROR', metadata={'retryable': False})
+            status='error', error_message='NETWORK_ERROR', metadata=failure_metadata())
     except (ValueError, KeyError, TypeError):
         return AgentResult(summary=('平台返回格式无法核验；请检查执行回执，不要重复写入。'
                        if writing else '平台返回格式无法核验，未取得可靠查询结果；不能据此判断没有相关资料。'),
-            status='error', error_message='UPSTREAM_CHANGED', metadata={'retryable': False})
+            status='error', error_message='UPSTREAM_CHANGED', metadata=failure_metadata())

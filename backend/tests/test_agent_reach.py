@@ -265,8 +265,8 @@ async def test_read_selects_unique_org_account(monkeypatch,platform,count,explic
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('action,exception,code', [
-    ('search', asyncio.TimeoutError(), 'BUDGET_EXHAUSTED'),
-    ('create_post', asyncio.TimeoutError(), 'BUDGET_EXHAUSTED'),
+    ('search', asyncio.TimeoutError(), 'TOOL_TIMEOUT'),
+    ('create_post', asyncio.TimeoutError(), 'TOOL_TIMEOUT'),
     ('search', OSError('offline'), 'NETWORK_ERROR'),
     ('create_post', OSError('offline'), 'NETWORK_ERROR'),
     ('search', ValueError('bad payload'), 'UPSTREAM_CHANGED'),

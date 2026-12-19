@@ -240,7 +240,8 @@ async def test_new_replay_resource_escape_rejected_before_rehydrate_or_handler(s
     decode = Mock(side_effect=AssertionError('rehydrate before resource check'))
     monkeypatch.setattr('services.tools.result_payload.decode_raw',decode)
     out = await host._execute_single_tool(tc('generate_image',{'prompt':'fixture'}),executor,'task1','c1','m1','u1',1)
-    assert out[1].is_failure and 'scope_mismatch' in out[3]
+    assert out[1].is_failure and out[1].error.kind == 'replay_resource_scope_mismatch'
+    assert '工作区范围' in out[3]
     decode.assert_not_called(); executor.handler.assert_not_awaited()
 
 

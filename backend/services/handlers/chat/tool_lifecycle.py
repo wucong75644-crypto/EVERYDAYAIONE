@@ -146,7 +146,7 @@ class ActorToolLifecycle:
                 turn_id=self.handler._actor_turn_id, tool_call_id=self.call.call_id,
                 status="uncertain" if error else "succeeded",
                 result=result,
-                error_message=str(error) if error else "",
+                error_message=result.public_failure(model=True) if error else "",
             )
         except Exception as exc:
             # A failed completion write leaves the existing running/uncertain

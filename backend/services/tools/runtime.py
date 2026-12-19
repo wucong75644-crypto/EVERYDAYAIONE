@@ -89,7 +89,8 @@ class ToolRuntime:
                     "workspace_user_id": context.workspace_owner_id, "org_id": context.org_id,
                     "conversation_id": context.conversation_id}
         if any(key in arguments and arguments[key] != value for key, value in expected.items()):
-            raise PermissionError("tool_scope_mismatch: 工具未执行")
+            from .feedback import ArgumentScopeDenied
+            raise ArgumentScopeDenied("tool_scope_mismatch: 工具未执行")
 
     check_lifetime = ToolExecutionService.check_lifetime
 
@@ -109,6 +110,7 @@ class ToolRuntime:
     async def execute(self, name, arguments, *, call_id=None, cache=None, lifecycle=None):
         call = ToolCall(call_id or str(uuid4()), name, arguments)
         context = self.context(call.call_id)
+        completed = None
         selections = self.resource_selections.snapshot()
         self.check_lifetime(context)
         decision = self.policy.decide(name, context, call.arguments)
@@ -153,7 +155,8 @@ class ToolRuntime:
                 # durable canonical binding. Check the proposed source mapping
                 # against its original arguments, before that native conversion.
                 if current != expected or thaw(original_call.arguments) != expected:
-                    raise PermissionError('CHAT_SOURCE_CHANGED')
+                    from .feedback import SourceChanged
+                    raise SourceChanged('CHAT_SOURCE_CHANGED')
 
             # Replay existing accepted calls first. Fresh model calls must use
             # the same platform contract as advertisement, before approval,
@@ -163,12 +166,12 @@ class ToolRuntime:
                     from .argument_validation import validate_model_image_arguments
                     validate_model_image_arguments(self.registry.get(name), call.arguments)
                 if context.entrypoint == "model" and not getattr(self.executor, "_task_recovery_only", False):
-                    from .model_contracts import REVIEWED_MODEL_TOOLS, model_argument_error
+                    from .model_contracts import REVIEWED_MODEL_TOOLS, model_argument_error, ModelArgumentError
                     if name in REVIEWED_MODEL_TOOLS:
                         parameters = self.registry.require(name).to_schema()["function"]["parameters"]
                         error = model_argument_error(name, original_call.arguments, parameters)
                         if error:
-                            raise ValueError(error)
+                            raise ModelArgumentError(error)
                 if continuous:
                     self.check_lifetime(context)
 
@@ -313,6 +316,8 @@ class ToolRuntime:
                 return await lifecycle.begin(call, context, service_decision)
 
             async def on_result(result):
+                nonlocal completed
+                completed = result
                 # Completion is independent of display/audit delivery. A failure
                 # writing/consuming a completed result never redoes business IO.
                 if lifecycle is not None:
@@ -366,7 +371,7 @@ class ToolRuntime:
             raise
         except Exception as error:
             return self._observe_resource_result(ToolResult.from_exception(error, call=call, context=context,
-                                             decision=decision, handler_started=False), context)
+                decision=decision, handler_started=bool(completed and completed.execution.handler_started)), context)
 
     def _observe_resource_result(self, result, context):
         from .resource_access import ResourceAccessError

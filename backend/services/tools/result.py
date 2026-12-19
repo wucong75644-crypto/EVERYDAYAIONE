@@ -12,6 +12,7 @@ import json
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from .feedback import FEEDBACK, ModelArgumentError, classify, denial_code, feedback
 from .context import ToolContext
 from .policy import ToolCall, ToolDecision
 
@@ -39,6 +40,11 @@ class ToolError:
     retryable: bool | None = None  # original handler hint, not authorization to retry
     safe_to_retry: bool = False
     retry_context: Any = None
+
+    @property
+    def category(self) -> str:
+        """A16 looks up kind with the call context. Category is only for grouping."""
+        return FEEDBACK[self.kind][0] if self.kind in FEEDBACK else "tool"
 
 
 @dataclass(frozen=True)
@@ -101,9 +107,18 @@ class ToolResult:
         if kind == "agent" and raw.is_failure:
             hint = raw.metadata.get("retryable")
             retryable = hint if type(hint) is bool else None
+            # A returned rejection is a completed handler, not a dispatch exception.
+            code = str(status)
+            if raw.metadata.get("accepted") is False and raw.metadata.get("submission_state") == "not_accepted":
+                code = "TOOL_NOT_ACCEPTED"
+            elif raw.metadata.get("submission_state") == "uncertain":
+                code = "TOOL_OUTCOME_UNKNOWN"
+            public_code = raw.metadata.get("public_error_code")
+            if isinstance(public_code, str) and public_code in FEEDBACK:
+                code = public_code
             error = ToolError(
-                raw.error_message, str(status), retryable,
-                retryable is True and decision.effects == ("none",),
+                raw.summary if code in FEEDBACK else raw.error_message, code, retryable,
+                retryable is True and decision.effects == ("none",) and code not in FEEDBACK,
                 raw.metadata.get("retry_context"),
             )
         return cls(
@@ -120,21 +135,33 @@ class ToolResult:
     ) -> ToolResult:
         if not isinstance(error, (Exception, asyncio.CancelledError)):
             raise error
+        from .argument_validation import ToolArgumentValidationError
+        from .mcp_boundary import MCPError, MCPTimeoutError
+        from .resource_access import ResourceAccessError
+        from services.file_resources import FileTargetError
+        from services.agent.image.ecommerce_planner.arguments import PlannerArgumentValidationError
+
+        # Only these domain exceptions own a public receipt contract.
+        receipt = isinstance(error, (
+            MCPError, MCPTimeoutError, ToolArgumentValidationError, PlannerArgumentValidationError,
+            ModelArgumentError, ResourceAccessError, FileTargetError,
+        ))
+        code = error.code if receipt else classify(error, handler_started=handler_started)
         cancelled = isinstance(error, asyncio.CancelledError)
         status = "cancelled" if cancelled else "timeout" if isinstance(error, TimeoutError) else "error"
         execution_status = "not_started" if not handler_started else (
             "failed" if decision.effects == ("none",) else "uncertain"
         )
-        if isinstance(error, UncertainToolInvocationError):
+        if code in {"TOOL_PREVIOUS_UNCERTAIN", "TOOL_ACCEPTANCE_UNKNOWN"}:
             execution_status = "uncertain"
         return cls(
             None, "exception", status, decision,
             ToolExecutionMetadata(execution_status, handler_started, decision.effects,
                                   elapsed_ms, int(handler_started), cancelled),
             cls._audit(call, context, status, elapsed_ms, None),
-            ToolError(str(error), getattr(error, "code", type(error).__name__),
+            ToolError(feedback(code, execution_status) if code in FEEDBACK else str(error), code,
                       retry_context={"recovery_action": error.recovery, "effective_scope": error.scope}
-                      if hasattr(error, "recovery") else None), error,
+                      if isinstance(error, (ResourceAccessError, FileTargetError)) else None), error,
         )
 
     @classmethod
@@ -159,6 +186,11 @@ class ToolResult:
             error = ResourceAccessError(decision.reason,
                 "当前任务没有可验证的该动作文件授权。请先指定获准资源；不要改 scope 或换文件重试。")
         result = cls.from_exception(error, call=call, context=context, decision=decision, handler_started=False)
+        if decision.reason in {"invalid_agent_reach_url", "invalid_web_link_reference"}:
+            result = replace(result, error=ToolError(str(error), "TOOL_ARGUMENTS_INVALID"))
+        elif result.error.kind == "TOOL_EXECUTION_FAILED":
+            code = denial_code(decision)
+            result = replace(result, error=ToolError(feedback(code, "not_started"), code))
         return cls(result.raw, result.kind, status, decision, result.execution,
                    {**result.audit, "status": status}, result.error, error)
 
@@ -185,19 +217,33 @@ class ToolResult:
     def is_failure(self) -> bool:
         return self.exception is not None or (self.kind == "agent" and self.raw.is_failure)
 
+    @property
+    def outcome(self) -> str:
+        """Public business outcome. A returned handler can report a rejected write."""
+        if self.kind == "agent" and self.is_failure:
+            stage = self.metadata.get("submission_state")
+            if stage in ("uncertain", "not_started", "failed", "not_dispatched", "not_accepted"):
+                return stage
+            return "error"
+        return self.execution.status
+
     def model_content(self, consumer: str) -> Any:
         """Original pre-truncation projection; Chat image injection remains separate."""
         if consumer not in {"chat", "tool_loop"}:
             raise ValueError(f"Unknown model consumer: {consumer}")
         if self.execution.cancelled:
             raise self.exception or asyncio.CancelledError()
+        if self.exception is not None:
+            return self.public_failure(model=True)
         if consumer in self.model_overrides:
             return self.model_overrides[consumer]
-        if self.exception is not None:
-            return f"工具执行失败: {self.exception}" + self.uncertainty_notice
         raw = self.raw
         if self.kind == "agent":
-            return raw.to_message_content() if consumer == "chat" else raw.to_tool_content()
+            content = raw.to_message_content() if consumer == "chat" else raw.to_tool_content()
+            if self.error and self.error.kind in FEEDBACK:
+                marker = f"[{self.error.kind} outcome={self.outcome}]"
+                return [*content, {"type": "text", "text": marker}] if isinstance(content, list) else marker + " " + content
+            return content
         if self.kind == "file_read":
             return raw.text
         if self.kind == "form":
@@ -210,6 +256,16 @@ class ToolResult:
         """Staging changes only the model projection, never the original artifacts."""
         audit = self.audit if truncated is None else {**self.audit, "truncated": truncated}
         return replace(self, model_overrides={**self.model_overrides, consumer: content}, audit=audit)
+
+    def public_failure(self, *, model=False):
+        code = self.error.kind
+        if self.kind == "agent":
+            return self.model_content("tool_loop") if model else self.raw.summary
+        if code == "TOOL_ARGUMENTS_INVALID":
+            return ("[TOOL_ARGUMENTS_INVALID] " if model else "") + self.error.message
+        if code in FEEDBACK:
+            return feedback(code, self.execution.status, model=model)
+        return self.error.message + self.uncertainty_notice
 
     @property
     def uncertainty_notice(self) -> str:
@@ -235,7 +291,8 @@ class ToolResult:
         never let the old serializer stringify this in-memory envelope.
         """
         if self.exception is not None:
-            return {"kind": "error", "summary": str(self.exception)[:2000]}
+            return {"kind": "error", "summary": self.public_failure(model=True)[:2000],
+                    "public_error_code": self.error.kind, "execution": self.execution.status}
         return self.raw
 
     def validation_issues(self) -> list[str]:
@@ -256,7 +313,7 @@ class ToolResult:
             return {"text": self.raw.text or "", "image_url": self.raw.image_url, "terminal_form": False}
         if self.kind == "form":
             return {"text": "表单已展示", "form": self.raw.form, "terminal_form": True}
-        return {"text": str(self.exception) if self.exception is not None else self.raw, "terminal_form": False}
+        return {"text": self.public_failure() if self.exception is not None else self.raw, "terminal_form": False}
 
     @property
     def artifacts(self) -> ToolArtifacts:

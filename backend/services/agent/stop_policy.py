@@ -79,13 +79,15 @@ def classify_tool_result(
     """
     from services.tools.result import ToolResult
     if isinstance(result, ToolResult):
-        if result.execution.cancelled or result.execution.status == "uncertain":
+        if result.execution.cancelled or result.outcome == "uncertain":
             return ResultClass.FATAL
         if not result.is_failure:
             return ResultClass.SUCCESS
         if result.status in {"denied", "confirmation_required"}:
             return ResultClass.FATAL
         if result.error and result.error.retryable is False:
+            return ResultClass.FATAL
+        if result.error and result.error.category in {"task", "budget", "verification", "access", "uncertain", "duplicate"}:
             return ResultClass.FATAL
         if result.status == "timeout":
             return ResultClass.RETRYABLE

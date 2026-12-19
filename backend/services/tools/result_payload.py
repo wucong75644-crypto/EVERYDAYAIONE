@@ -134,7 +134,8 @@ def encode_result(result: ToolResult) -> dict:
         "version": VERSION, "kind": result.kind, "status": result.status, "raw": raw,
         "execution": _record(result.execution), "audit": audit,
         "error": _record(result.error) if result.error else None,
-        "model_overrides": result.model_overrides,
+        **({"public_error_code": result.error.kind} if result.exception is not None else {}),
+        "model_overrides": {} if result.exception is not None else result.model_overrides,
         "omitted_metadata": boundary.omitted,
     })
     # The rollback reader cdba58f9 still understands this shell. Its historical
@@ -149,7 +150,7 @@ def encode_result(result: ToolResult) -> dict:
     else:
         shell = {"kind": "agent_result", "summary": result.display["text"],
                  "status": "error" if result.is_failure or result.execution.cancelled else result.status,
-                 "error_message": result.error.message if result.error else "", "emit_payloads": []}
+                 "error_message": result.public_failure(model=True) if result.error else "", "emit_payloads": []}
     payload = {**shell, EXTENSION: extension}
     validate_payload(payload)
     return payload
@@ -169,6 +170,27 @@ def extension_of(payload):
     extension = checked[EXTENSION]
     if not isinstance(extension, dict) or type(extension.get("version")) is not int or extension["version"] != VERSION:
         raise ToolPayloadError("tool_payload_unsupported_version")
+    if extension.get("kind") == "exception":
+        extension["model_overrides"] = {}
+        error = extension.get("error")
+        if not isinstance(error, dict) or not isinstance(error.get("kind"), str):
+            raise ToolPayloadError("tool_payload_invalid_result")
+        if extension.get("public_error_code") != error["kind"]:
+            # No public text contract on old exception payloads. Only trust
+            # execution facts, never exception class names or diagnostic strings.
+            from .feedback import feedback
+            state = extension.get("execution")
+            if not isinstance(state, dict) or "status" not in state:
+                raise ToolPayloadError("tool_payload_invalid_result")
+            if state.get("cancelled"):
+                code = "TASK_CANCELLED"
+            elif extension.get("status") == "timeout":
+                code = "TOOL_TIMEOUT"
+            elif state["status"] == "uncertain":
+                code = "TOOL_OUTCOME_UNKNOWN" if state.get("handler_started") else "TOOL_PREVIOUS_UNCERTAIN"
+            else:
+                code = "TOOL_EXECUTION_FAILED"
+            extension["error"] = _record(ToolError(feedback(code, state["status"]), code))
     return extension
 
 

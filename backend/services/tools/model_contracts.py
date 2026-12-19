@@ -3,6 +3,7 @@
 import json
 
 from .argument_validation import _issues, decode_tool_arguments
+from .feedback import ModelArgumentError
 
 
 # Protocol validation precedes the dedicated connector and handler checks.
@@ -99,11 +100,16 @@ def offered_argument_error(name, arguments, parameters, *, input_type=None):
     return _rejection(name, issues, parameters)
 
 
-def decode_model_arguments(name, raw, parameters=None):
+def decode_model_arguments(name, raw, parameters=None, *, strict=True):
     try:
-        return decode_tool_arguments(raw)
+        if strict:
+            return decode_tool_arguments(raw)
+        decoded = json.loads(raw) if raw else {}
+        if not isinstance(decoded, dict):
+            raise ValueError("Expected object")
+        return decoded
     except (ValueError, TypeError, RecursionError) as exc:
-        raise ValueError(_rejection(name, [{
+        raise ModelArgumentError(_rejection(name, [{
             'path': '$', 'reason': '参数必须是有效 JSON 对象，字段不能重复，数值必须有限',
         }], parameters)) from exc
 

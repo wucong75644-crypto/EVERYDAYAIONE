@@ -176,7 +176,8 @@ class ImageHandler(BaseHandler):
                 "p_snapshot":snapshot,"p_org_id":owner.org_id,
             }).execute().data)
         if not isinstance(result,dict) or result.get("outcome") not in {"accepted","replay"}:
-            raise RuntimeError("CHAT_IMAGE_ACCEPTANCE_NOT_CONFIRMED")
+            from services.tools.feedback import AcceptanceUnknown
+            raise AcceptanceUnknown("CHAT_IMAGE_ACCEPTANCE_NOT_CONFIRMED")
         from services.handlers.media_delivery import send_pending_media
         await send_pending_media(
             scoped, task_id=result["task_id"], message_id=result["message_id"],

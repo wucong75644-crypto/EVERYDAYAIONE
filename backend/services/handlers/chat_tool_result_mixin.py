@@ -60,8 +60,8 @@ class ChatToolResultMixin:
         # Cancellation must never turn into a success block or ordinary error.
         if result.execution.cancelled:
             result.model_content("chat")
-        if result.execution.status == "uncertain":
-            self._tool_result_stop_reason = result.model_content("chat")
+        if result.outcome == "uncertain":
+            self._tool_result_stop_reason = result.display["text"]
         if context.tool_name == "plan_ecommerce_images":
             from services.agent.image.ecommerce_planner.recovery import model_projection
             projection = model_projection(result.metadata)
@@ -233,10 +233,12 @@ class ChatToolResultMixin:
             f"Tool execution error | tool={context.tool_name} "
             f"| task={context.task_id} | error={error}"
         )
-        error_message = f"工具执行失败: {error}"
-        display = str(error)
+        from services.tools.feedback import classify, feedback
+        code = classify(error)
+        error_message = feedback(code, "uncertain", model=True)
+        display = feedback(code, "uncertain")
         await ChatToolResultMixin._send_tool_result(
-            self, context, False, str(error)[:100],
+            self, context, False, display[:100],
         )
         await ChatToolResultMixin._finish_tool_step(
             self, context, False, display,

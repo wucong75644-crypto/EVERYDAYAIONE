@@ -63,6 +63,9 @@ async def invoke_tool_result_with_cache(
     except asyncio.CancelledError:
         raise
     except Exception as error:
+        from services.conversation_state import ConversationPauseRequested
+        if isinstance(error, ConversationPauseRequested):
+            raise
         context = runtime.context(call.call_id)
         decision = runtime.policy.decide(tool_name, context, args)
         cancelled = getattr(error.__cause__, "tool_result", None)
@@ -73,24 +76,14 @@ async def invoke_tool_result_with_cache(
     elapsed_ms = int((time.monotonic() - started) * 1000)
     result = replace(result, execution=replace(result.execution, elapsed_ms=elapsed_ms),
                      audit={**result.audit, "elapsed_ms": elapsed_ms})
-    if result.exception is not None:
-        legacy_error = _legacy_loop_error(result, tool_timeout)
-        result = result.with_model_content(
-            "tool_loop", legacy_error.to_tool_content() + result.uncertainty_notice,
-        )
     status = ("timeout" if result.status == "timeout" else "error") if result.is_failure else "success"
     return result, status, result.execution.cached, elapsed_ms
 
 
-def _legacy_loop_error(result, timeout):
-    if result.status == "timeout":
-        return AgentResult(
-            summary=f"工具执行超时（{int(timeout)}秒），请缩小查询范围",
-            status="timeout", error_message=f"Timeout: {int(timeout)}s",
-        )
+def _legacy_loop_error(result):
     return AgentResult(
-        summary=f"工具执行失败: {result.exception}", status="error",
-        error_message=str(result.exception), metadata={"retryable": False},
+        summary=result.public_failure(model=True), status="timeout" if result.status == "timeout" else "error",
+        error_message=result.error.kind, metadata={"retryable": False},
     )
 
 
@@ -103,6 +96,5 @@ async def invoke_tool_with_cache(
         executor, cache, tool_name, args, budget, default_timeout, call_id=call_id,
     )
     if result.exception is not None:
-        timeout = budget.tool_timeout(default_timeout) if budget else default_timeout
-        return _legacy_loop_error(result, timeout), status, cached, ms
+        return _legacy_loop_error(result), status, cached, ms
     return result.to_legacy(), status, cached, ms

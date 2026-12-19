@@ -257,7 +257,7 @@ class TaskOperationStore:
             raise TaskOperationPersistenceError('TASK_OPERATION_RESULT_ENCODING_FAILED') from None
         value = await self._rpc('complete_agent_task_operation', state, {
             'p_operation_id': operation_id, 'p_status': status, 'p_receipt_ref': receipt_ref,
-            'p_result': Jsonb(payload), 'p_error_message': str(result.exception) if result.exception else '',
+            'p_result': Jsonb(payload), 'p_error_message': result.public_failure(model=True) if result.exception else '',
         })
         updated = next(op for op in candidate.operations if op.id == operation_id)
         return self._confirmed(value, candidate, updated, {'saved'})

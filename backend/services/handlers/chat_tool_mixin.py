@@ -163,7 +163,7 @@ class ChatToolMixin(ChatToolResultMixin):
             try:
                 args = json.loads(tc["arguments"]) if tc.get("arguments") else {}
                 normalized.append(ToolCall(tc["id"], tc["name"], args))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 normalized.append(ToolCall(tc["id"], tc["name"], {}))
         batches = executor.tool_runtime.batches(normalized, isolate_single_read=True)
 
@@ -249,7 +249,7 @@ class ChatToolMixin(ChatToolResultMixin):
         from dataclasses import replace
 
         from services.task_execution.native_results import lifecycle_for
-        from services.tools.model_contracts import REVIEWED_MODEL_TOOLS, decode_model_arguments
+        from services.tools.model_contracts import REVIEWED_MODEL_TOOLS, ModelArgumentError, decode_model_arguments
         started_at = time.monotonic()
         args = {}
         result_ctx = ToolResultContext(
@@ -263,15 +263,9 @@ class ChatToolMixin(ChatToolResultMixin):
             if tc["name"] == "generate_image" and runtime.context(tc["id"]).entrypoint == "model":
                 from services.tools.argument_validation import parse_model_image_arguments
                 args = parse_model_image_arguments(runtime.registry.require(tc["name"]), tc.get("arguments"))
-            elif not recovery_only and tc["name"] in REVIEWED_MODEL_TOOLS:
-                args = decode_model_arguments(tc["name"], tc.get("arguments"))
             else:
-                try:
-                    args = json.loads(tc["arguments"]) if tc.get("arguments") else {}
-                except (ValueError, TypeError) as exc:
-                    raise ValueError("参数解析失败") from exc
-            if not isinstance(args, dict):
-                raise ValueError("工具参数必须是 JSON 对象")
+                args = decode_model_arguments(tc["name"], tc.get("arguments"),
+                                              strict=not recovery_only and tc["name"] in REVIEWED_MODEL_TOOLS)
             result_ctx = replace(result_ctx, args=args)
             lifecycle = (executor._task_image_operations.lifecycle(self, runtime.context(tc['id']), tc['id'],
                     recovery_only=recovery_only)
@@ -303,7 +297,8 @@ class ChatToolMixin(ChatToolResultMixin):
         except Exception as error:
             result_ctx = replace(result_ctx, elapsed_ms=int((time.monotonic() - started_at) * 1000))
             from services.tools.argument_validation import ToolArgumentValidationError
-            if isinstance(error, ToolArgumentValidationError):
+            from services.tools.feedback import BudgetExhausted, LeaseExpired
+            if isinstance(error, (ToolArgumentValidationError, ModelArgumentError, BudgetExhausted, LeaseExpired)):
                 from services.tools import ToolCall
                 from services.tools.result import ToolResult
                 context = runtime.context(tc["id"])

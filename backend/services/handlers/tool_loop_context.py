@@ -139,10 +139,10 @@ class ToolLoopContext:
             for call, result, is_error, _ in self.recent_results:
                 if isinstance(result, ToolResult):
                     status = result.status
-                    detail = f"执行={result.execution.status}"
+                    detail = f"执行={result.outcome}"
                     if result.execution.cancelled:
                         status = "cancelled"
-                    if result.execution.status == "uncertain":
+                    if result.outcome == "uncertain":
                         detail += "；执行效果未知，不要自动重试"
                     if result.error:
                         detail += f"；错误类型={result.error.kind}"
