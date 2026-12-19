@@ -279,8 +279,12 @@ async def gate(executor, *, transaction=None):
     result=await asyncio.to_thread(lambda:db.rpc('check_agent_task_revision_gate',{
         'p_task_id':str(task),'p_execution_token':str(token),'p_logical_task_id':str(state.root_task_id),
         'p_requirements_revision':state.requirements_revision}).execute())
-    if not result or result.data.get('outcome')!='ready':
+    data = getattr(result, 'data', None)
+    outcome = data.get('outcome') if isinstance(data, dict) else None
+    if outcome == 'user_change_pending':
         raise TaskError('TASK_USER_INPUT_CHANGED' if state.model_directed else 'TASK_USER_CHANGE_REVIEW_REQUIRED')
+    if outcome != 'ready':
+        raise TaskError('TASK_REVISION_STALE' if outcome == 'stale' else 'TASK_SUBMISSION_BLOCKED')
     # The per-turn executor owns this immutable facade, never the shared pool's
     # identity. Native prepare/settlement and receipts need the same scope.
     if transaction is None:

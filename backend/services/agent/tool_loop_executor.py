@@ -206,7 +206,10 @@ class ToolLoopExecutor:
                 else:
                     error_text = ""
                     if isinstance(_res, ToolResult):
-                        error_text = _res.error.message if _res.error else ""
+                        if _res.exception is not None or (_res.error and _res.error.category != "tool"):
+                            error_text = _res.model_content("tool_loop")
+                        elif _res.error:
+                            error_text = _res.error.message
                     elif isinstance(_res, AgentResult):
                         error_text = _res.error_message
                     elif isinstance(_res, str):
@@ -645,7 +648,7 @@ class ToolLoopExecutor:
         from services.agent.tool_args_validator import lookup_schema, validate_tool_args
 
         accumulated = turn_text
-        from services.tools.model_contracts import REVIEWED_MODEL_TOOLS, decode_model_arguments
+        from services.tools.model_contracts import REVIEWED_MODEL_TOOLS, ModelArgumentError, decode_model_arguments
 
         ready: List[Tuple[Dict, str, Dict]] = []  # (tc, tool_name, args)
         exit_hit = False
@@ -667,32 +670,21 @@ class ToolLoopExecutor:
             schema = lookup_schema(tool_name, selected_tools)
             strict = tool_name in REVIEWED_MODEL_TOOLS or (schema or {}).get("additionalProperties") is False
             try:
-                if strict:
-                    args = decode_model_arguments(tool_name, tc.get("arguments"))
-                else:
-                    args = json.loads(tc["arguments"]) if tc["arguments"] else {}
-            except (ValueError, TypeError) as e:
-                logger.warning(
-                    f"ToolLoop bad JSON | tool={tool_name} | error={e}"
-                )
-                result = str(e) if strict else f"工具参数JSON格式错误: {e}，请检查参数格式"
-                messages.append({
-                    "role": "tool", "tool_call_id": tc["id"], "content": result,
-                })
-                accumulated = result
-                continue
-
-            if not isinstance(args, dict):
-                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": "工具参数必须是 JSON 对象"})
+                args = decode_model_arguments(tool_name, tc.get("arguments"), strict=strict)
+            except ModelArgumentError as error:
+                accumulated = str(error)
+                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": accumulated})
                 continue
 
             # ── 参数校验网关：过滤幻觉参数 + 必填检查 ──
             try:
                 self.executor.tool_runtime.check_argument_scope(args)
             except PermissionError as error:
-                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": str(error)})
-                self._turn_tool_outcomes.append((tool_name, str(error), "error"))
-                accumulated = str(error)
+                from services.tools.feedback import classify, feedback
+                denial = feedback(classify(error, handler_started=False), "not_started", model=True)
+                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": denial})
+                self._turn_tool_outcomes.append((tool_name, denial, "error"))
+                accumulated = denial
                 continue
             args, validation_error = validate_tool_args(
                 tool_name, args, selected_tools, model_entrypoint=True,
@@ -727,8 +719,12 @@ class ToolLoopExecutor:
                 )
                 return tc, tool_name, args, r, status, cached, ms
             except Exception as e:
+                from services.conversation_state import ConversationPauseRequested
+                if isinstance(e, ConversationPauseRequested):
+                    raise
                 logger.opt(exception=True).error(f"ToolLoop parallel error | tool={tool_name} | error={e}")
-                return tc, tool_name, args, f"工具执行失败: {e}", "error", False, 0
+                from services.tools.feedback import classify, feedback
+                return tc, tool_name, args, feedback(classify(e), "uncertain", model=True), "error", False, 0
 
         by_id = {tc["id"]: (tc, name, args) for tc, name, args in ready}
         planned = self.executor.tool_runtime.batches(

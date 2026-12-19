@@ -277,11 +277,22 @@ def deserialize_tool_result(payload: Any) -> Any:
         # Actor uses restore_result; the legacy API continues to return raw values.
         if extension["kind"] == "exception":
             return AgentResult(summary=extension["error"]["message"], status="error",
-                               error_message=extension["error"]["message"])
+                               error_message=extension["error"]["kind"])
         return decode_raw(extension)
     if not isinstance(payload, dict):
         return str(payload)
     kind = payload.get("kind")
+    # The rollback writer wrapped its error shell as a JSON value. Older
+    # summaries were raw diagnostics and carried no evidence about dispatch.
+    shell = payload.get("value") if kind == "json" else payload
+    if isinstance(shell, dict) and shell.get("kind") == "error" and "summary" in shell:
+        from services.tools.feedback import FEEDBACK, feedback
+        code = shell.get("public_error_code")
+        stage = shell.get("execution")
+        if not isinstance(code, str) or code not in FEEDBACK or stage not in ("not_started", "failed", "uncertain"):
+            code, stage = "TOOL_OUTCOME_UNKNOWN", "uncertain"
+        return AgentResult(summary=feedback(code, stage), status="error", error_message=code,
+                           metadata={"submission_state": stage, "public_error_code": code, "retryable": False})
     if kind == "agent_result":
         return AgentResult(
             summary=str(payload.get("summary") or ""),

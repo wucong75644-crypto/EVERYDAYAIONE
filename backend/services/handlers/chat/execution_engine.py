@@ -4086,8 +4086,11 @@ async def _execute_tools_impl(
     for call, result, is_error, _display in results:
         if not is_error:
             continue
-        code = str(getattr(getattr(result, 'error', None), 'message', None)
-                   or getattr(result, 'error_message', None) or getattr(result, 'exception', ''))
+        failure = getattr(result, 'error', None)
+        if getattr(result, 'exception', None) is not None:
+            code = getattr(failure, 'kind', '')
+        else:
+            code = str(getattr(failure, 'message', None) or getattr(result, 'error_message', None) or '')
         if code.startswith(('CHAT_INPUT_', 'CHAT_SOURCE_')):
             direct_errors.setdefault(call['id'], (code, '执行输入未通过核验，本次停止自动提交：' + code))
     if any(code.startswith(('CHAT_INPUT', 'CHAT_SOURCE', 'CONTENT_', 'IMAGE_SOURCE', 'IMAGE_ORIGINAL', 'IMAGE_REFERENCE',

@@ -212,7 +212,8 @@ def test_exception_envelopes_preserve_cancel_and_never_offer_retry(error, starte
     assert result.exception is error and result.is_failure
     assert result.execution.status == ("uncertain" if started else "not_started")
     assert result.execution.cancelled is isinstance(error, asyncio.CancelledError)
-    assert result.error.message == str(error)
+    assert str(error) not in result.error.message
+    assert result.error.message == result.display["text"]
     assert result.error.retryable is None and not result.error.safe_to_retry
     assert result.status == ("cancelled" if isinstance(error, asyncio.CancelledError) else
                              "timeout" if isinstance(error, TimeoutError) else "error")

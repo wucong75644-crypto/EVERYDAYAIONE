@@ -389,4 +389,5 @@ def check_result_resources(context, value):
         try:
             target.resolve().relative_to(root)
         except ValueError:
-            raise PermissionError("replay_resource_scope_mismatch: 工具未执行") from None
+            from .feedback import ReplayScopeDenied
+            raise ReplayScopeDenied("replay_resource_scope_mismatch: 工具未执行") from None

@@ -755,7 +755,7 @@ def test_lease_migration_roundtrip(request_case):
     ("get_personal_skill_for_edit", {"name": "example"}),
     ("prepare_skill_draft", {"name": "example", "description": "description", "body": "instructions"}),
 ])
-@pytest.mark.parametrize("change", ["normal", "lease", "cancel", "timeout"])
+@pytest.mark.parametrize("change", ["normal", "lease", "cancel", "timeout", "expired", "steer"])
 async def test_task_dispatch(request_case, monkeypatch, name, args, change, tmp_path):
     from core.config import get_settings
     from services.file_executor import FileExecutor
@@ -784,6 +784,10 @@ async def test_task_dispatch(request_case, monkeypatch, name, args, change, tmp_
     monkeypatch.setattr(requirement_changes, "gate", delayed)
     if change == "lease":
         set_lease(case, .5)
+    if change == "expired":
+        set_lease(case, -1)
+    elif change == "steer":
+        case.change(change)
     run = case.run(sample=(name, args, dispatch))
     if change == "cancel":
         with pytest.raises(asyncio.CancelledError):
@@ -798,7 +802,32 @@ async def test_task_dispatch(request_case, monkeypatch, name, args, change, tmp_
         assert case.status() == ([("succeeded",)] if recorded else [])
     else:
         if change != "cancel":
-            assert isinstance(result.exception, TimeoutError)
+            from services.tools.result_payload import encode_result
+            expected = {"lease": "TASK_LEASE_EXPIRED", "timeout": "BUDGET_EXHAUSTED",
+                        "expired": "TASK_SUBMISSION_BLOCKED", "steer": "TASK_USER_INPUT_CHANGED"}[change]
+            if change in {"lease", "timeout"}:
+                assert isinstance(result.exception, TimeoutError)
+            assert result.execution.status == "not_started"
+            assert result.error.kind == expected
+            assert expected in result.model_content("chat") == result.model_content("tool_loop")
+            assert expected not in result.display["text"]
+            from services.handlers.chat.execution_engine import _build_replay_context
+            from services.handlers.chat.tool_loop import apply_tool_results, build_running_step
+            from services.handlers.tool_loop_context import ToolLoopContext
+            from services.handlers.chat_tool_mixin import ws_manager
+            call = tc(name, args, "original")
+            display = result.display["text"]
+            messages, blocks = [], [build_running_step(call)]
+            apply_tool_results(tool_results=[(call, result, True, display)], messages=messages,
+                               content_blocks=blocks, start_times={}, tool_context=ToolLoopContext())
+            checkpoint = _build_replay_context(messages, blocks, 0)
+            assert expected in checkpoint["messages"][0]["content"]
+            assert checkpoint["content_blocks"][0]["output"] == display
+            assert case.handlers[-1]._push_tool_step_update.await_args.kwargs["output"] == display
+            assert ws_manager.send_to_task_or_user.await_args.args[2]["payload"]["summary"] == display[:100]
+            for text in (str(encode_result(result)), str(checkpoint), result.error.message, display):
+                assert "PL/pgSQL" not in text and "identity_or_authorization_unavailable" not in text
+                assert "TASK_REVISION_SCOPE_DENIED" not in text
         dispatch.assert_not_awaited()
         assert not case.status()
 
@@ -1033,6 +1062,19 @@ async def test_reach_final_gate(request_case, monkeypatch, point):
     else:
         result = await run
         assert gate.await_count == 1, result
+        if point != "normal":
+            from tests.test_tool_result_persistence_06 import envelope, restore
+            from services.tools.result_payload import encode_result
+            wrapped, binding = envelope(result)
+            for view in (wrapped, restore(encode_result(wrapped), binding)):
+                assert view.execution.status == "succeeded"
+                assert view.outcome == ("uncertain" if point == "sent" else "not_dispatched")
+                assert view.error.kind == ("TOOL_TIMEOUT" if point == "sent" else result.error_message)
+                assert view.error.kind in view.model_content("tool_loop")
+                assert "succeeded" not in view.model_content("tool_loop")
+                if point == "sent":
+                    assert "BUDGET_EXHAUSTED" not in str(view.model_content("chat"))
+                    assert "不要重复" in view.display["text"]
     assert refusals == (["42501"] if denied_by_db else [])
     if point in {"normal", "sent"}:
         assert traffic == ["GET", "POST"]
