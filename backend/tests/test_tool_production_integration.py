@@ -971,3 +971,83 @@ async def test_reach_duplicate_rejected_then_original_reference_retained(setup, 
     args = {'task': '读取纸张信息', 'action': 'read', 'url_ref': ref}
     await invoke(entry, executor, [tc('agent_reach', args, 'fixed')], monkeypatch)
     executor.handler.assert_awaited_once_with('agent_reach', args)
+
+
+@pytest.mark.parametrize("name,args,counts", [
+    ("web_search", {"query": "x"}, (4, 1, 0, 1)),
+    ("file_delete", {"files": ["delete.txt"]}, (6, 2, 1, 1)),
+])
+async def test_chat_policy_stages(setup, monkeypatch, name, args, counts):
+    from services.tools import runtime
+
+    existing_files(setup[1], "delete.txt")
+    executor = MockHandlerExecutor(
+        agent_domain="general", tool_entrypoint="model", task_id="task1",
+    )
+    executor.tool_confirmer = AsyncMock(return_value=True)
+    policy = executor.tool_runtime.policy
+    decide = Mock(wraps=policy.decide)
+    refresh = AsyncMock(wraps=runtime.refresh_context)
+    monkeypatch.setattr(policy, "decide", decide)
+    monkeypatch.setattr(runtime, "refresh_context", refresh)
+    await invoke("chat", executor, [tc(name, args)], monkeypatch)
+    assert all(call.args[1].entrypoint == "model" for call in decide.call_args_list)
+    assert (decide.call_count, refresh.await_count, executor.tool_confirmer.await_count,
+            executor.handler.await_count) == counts
+
+
+@pytest.mark.parametrize("change", ["revoke", "replace", "cancel"])
+async def test_delete_after_confirmation_refresh(setup, monkeypatch, change):
+    from services.tools import runtime
+
+    existing_files(setup[1], "delete.txt")
+    event = asyncio.Event()
+    executor = MockHandlerExecutor(
+        agent_domain="general", tool_entrypoint="model", task_id="task1", cancellation_event=event,
+    )
+
+    async def approve(*_):
+        if change == "revoke":
+            executor.db.active = False
+        if change == "replace":
+            (setup[1] / "org/o1/u1/delete.txt").write_text("changed during approval")
+        return True
+
+    executor.tool_confirmer = AsyncMock(side_effect=approve)
+    refresh = runtime.refresh_context
+
+    async def refresh_and_cancel(*args):
+        context = await refresh(*args)
+        assert context.entrypoint == "model"
+        if change == "cancel" and executor.tool_confirmer.await_count:
+            event.set()
+        return context
+
+    monkeypatch.setattr(runtime, "refresh_context", refresh_and_cancel)
+    pending = executor.tool_runtime.execute("file_delete", {"files": ["delete.txt"]})
+    if change == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+    else:
+        assert not (await pending).execution.handler_started
+    executor.tool_confirmer.assert_awaited_once()
+    executor.handler.assert_not_awaited()
+
+
+async def test_web_budget_expires_during_replay(setup):
+    budget = SimpleNamespace(remaining=30)
+    executor = MockHandlerExecutor(
+        agent_domain="general", tool_entrypoint="model", execution_budget=budget,
+    )
+    executor.tool_confirmer = AsyncMock()
+
+    async def replay(call, context, decision):
+        assert context.entrypoint == "model"
+        budget.remaining = 0
+
+    result = await executor.tool_runtime.execute(
+        "web_search", {"query": "x"}, lifecycle=SimpleNamespace(replay=replay),
+    )
+    assert isinstance(result.exception, TimeoutError)
+    executor.tool_confirmer.assert_not_awaited()
+    executor.handler.assert_not_awaited()

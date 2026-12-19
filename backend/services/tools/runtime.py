@@ -120,9 +120,10 @@ class ToolRuntime:
                 call = ToolCall(call.call_id, name, file_call.arguments)
                 await resolve_restore_record(file_call)
             self.check_lifetime(context)
-            decision = self.policy.decide(name, context, call.arguments)
-            if decision.outcome == "deny":
-                return self._observe_resource_result(ToolResult.not_executed(call=call, context=context, decision=decision), context)
+            if file_call is not None:
+                decision = self.policy.decide(name, context, call.arguments)
+                if decision.outcome == "deny":
+                    return self._observe_resource_result(ToolResult.not_executed(call=call, context=context, decision=decision), context)
             bind_resolved=getattr(lifecycle,'bind_resolved_arguments',None)
             if file_call is not None and bind_resolved is not None:
                 await bind_resolved(original_call,call,context,decision)
@@ -188,7 +189,6 @@ class ToolRuntime:
                 context = await refresh_context(self.executor, self.context(call.call_id), self.registry)
                 if file_call is not None:
                     context = replace(context, resource_versions=file_call.binding)
-                self.check_lifetime(context)
             self.check_lifetime(context)
             if decision.reason == "resource_notice":
                 from loguru import logger
