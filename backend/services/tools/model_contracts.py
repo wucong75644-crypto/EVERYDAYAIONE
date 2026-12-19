@@ -2,7 +2,7 @@
 
 import json
 
-from .argument_validation import _issues, decode_tool_arguments
+from .argument_validation import _issues, argument_syntax_issue, decode_tool_arguments
 from .feedback import ModelArgumentError
 
 
@@ -109,9 +109,8 @@ def decode_model_arguments(name, raw, parameters=None, *, strict=True):
             raise ValueError("Expected object")
         return decoded
     except (ValueError, TypeError, RecursionError) as exc:
-        raise ModelArgumentError(_rejection(name, [{
-            'path': '$', 'reason': '参数必须是有效 JSON 对象，字段不能重复，数值必须有限',
-        }], parameters)) from exc
+        issue = argument_syntax_issue(raw, exc, include_path=False)
+        raise ModelArgumentError(_rejection(name, [issue], parameters)) from exc
 
 
 def _rejection(name, issues, parameters):

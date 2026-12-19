@@ -297,15 +297,21 @@ def plan_guard_calls(calls):
     return normalized
 
 
-def stage_plan_calls(runtime,prepared,blocks,calls,assistant):
+def plan_siblings(calls):
+    """The business batch both before and after staging independent working notes."""
+    return [call for call in calls if call['name'] != PLAN_SCHEMA['function']['name']]
+
+
+def stage_plan_calls(runtime, prepared, blocks, calls, assistant, *, assistant_already_present=False):
     """Plan notes and independent tool calls may share one model response.
 
     The caller checkpoints the complete assistant/tool pairing before effects.
     A plan update is not a dependency barrier for the paired business calls.
     """
-    plans=[c for c in calls if c['name']=='update_task_plan']
+    plans = [c for c in calls if c['name'] == PLAN_SCHEMA['function']['name']]
     if not plans:return calls,False
-    prepared.messages.append(copy.deepcopy(assistant))
+    if not assistant_already_present:
+        prepared.messages.append(copy.deepcopy(assistant))
     for call in plans:
         try:
             update = WorkingPlanUpdate.model_validate(decode_tool_arguments(call.get('arguments', '')))
@@ -342,7 +348,7 @@ def stage_plan_calls(runtime,prepared,blocks,calls,assistant):
         for i,old in enumerate(blocks):
             if old.get('tool_call_id')==call['id']:blocks[i]=block;break
         else:blocks.append(block)
-    return [c for c in calls if c['name']!='update_task_plan'],True
+    return plan_siblings(calls), True
 
 
 def stage_native_calls(runtime,prepared,calls,registry,*,server_image_plan=False,media_slots=None):

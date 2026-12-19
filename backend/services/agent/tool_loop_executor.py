@@ -12,7 +12,6 @@ Anthropic Claude Code AgentLoop 的"配置 + 策略 + 中间件"模式。
 
 from __future__ import annotations
 
-import hashlib
 import asyncio
 import json
 from datetime import datetime, timezone
@@ -73,6 +72,7 @@ class ToolLoopExecutor:
         self._file_registry = None
         # 停止策略：本轮所有工具的原始结果（供 run() 中 classify 使用）
         # 每项: (tool_name, result, audit_status)
+        self._recent_calls: List[str] = []
         self._turn_tool_outcomes: List[Tuple[str, Any, str]] = []
 
     # ========================================
@@ -112,7 +112,8 @@ class ToolLoopExecutor:
         total_tokens = 0
         is_llm_synthesis = False
         empty_turns = 0
-        recent_calls: List[str] = []
+        self._recent_calls.clear()
+        previous_batch_rejected = False
         context_recovery_used = False
         self._emit_payloads = []
         self._collected_artifact_sources.clear()
@@ -164,7 +165,7 @@ class ToolLoopExecutor:
                 # 没有 tool_calls — 委托给 helper 决定是否中止/继续
                 action, new_text, new_synth, empty_turns = (
                     self._handle_empty_response(
-                        turn_text, tools_called, empty_turns, messages,
+                        turn_text, bool(tools_called or tool_outcomes), empty_turns, messages,
                     )
                 )
                 if action == "break":
@@ -176,13 +177,20 @@ class ToolLoopExecutor:
 
             completed = list(tc_acc.values())
 
-            if self._is_loop_detected(completed, recent_calls):
+            if self._is_loop_detected(completed, self._recent_calls):
+                if previous_batch_rejected and not failure_message:
+                    failure_message = "工具参数连续未通过校验，相关调用未派发，已停止重复尝试。"
                 stop_reason = "loop_detected"
                 break
 
             accumulated_text = await self._execute_tools(
                 completed, selected_tools, turn_text, hook_ctx,
                 turn_prompt_tokens=_pt, turn_completion_tokens=_ct,
+            )
+
+            previous_batch_rejected = (
+                len(self._turn_tool_outcomes) == len(completed)
+                and all(status == "not_dispatched" for _, _, status in self._turn_tool_outcomes)
             )
 
             # 退出信号工具命中
@@ -199,6 +207,8 @@ class ToolLoopExecutor:
             worst_tool_name = ""
             for _tn, _res, _aud in self._turn_tool_outcomes:
                 tool_outcomes.append({"tool_name": _tn, "status": _aud})
+                if _aud == "not_dispatched":
+                    continue
                 rc = classify_tool_result(_res, _aud)
                 turn_classes.append(rc)
                 if rc == ResultClass.SUCCESS:
@@ -273,10 +283,9 @@ class ToolLoopExecutor:
 
         副作用：往 recent_calls 追加本次调用 key。
         """
-        call_key = "|".join(
-            f"{tc['name']}:{hashlib.md5(tc['arguments'].encode()).hexdigest()[:6]}"
-            for tc in completed
-        )
+        from services.tools.argument_validation import batch_fingerprint
+
+        call_key = batch_fingerprint(completed)
         recent_calls.append(call_key)
         if len(recent_calls) >= 3 and len(set(recent_calls[-3:])) == 1:
             logger.warning(f"ToolLoop loop detected | call={call_key}")
@@ -385,7 +394,7 @@ class ToolLoopExecutor:
     def _handle_empty_response(
         self,
         turn_text: str,
-        tools_called: List[str],
+        attempted_tool: bool,
         empty_turns: int,
         messages: List[Dict[str, Any]],
     ) -> Tuple[str, str, bool, int]:
@@ -394,8 +403,8 @@ class ToolLoopExecutor:
         返回 (action, accumulated_text, is_llm_synthesis, empty_turns)
         action: "break" → 应中止循环；"continue" → 应继续下一轮
         """
-        # strategy.force_tool_use_first=True 且未调过工具 → 强制再走一轮
-        if self.strategy.force_tool_use_first and not tools_called and not getattr(self, "_builtin_executed", False):
+        # An argument rejection is an attempt for sampling, never proof of delivery.
+        if self.strategy.force_tool_use_first and not attempted_tool and not getattr(self, "_builtin_executed", False):
             empty_turns += 1
             logger.info(
                 f"ToolLoop skip empty turn #{empty_turns} | "
@@ -657,7 +666,6 @@ class ToolLoopExecutor:
 
         for tc in completed:
             tool_name = tc["name"]
-            tools_called.append(tool_name)
 
             # 退出信号工具：不实际执行，记 OK 后短路
             if tool_name in self.strategy.exit_signals:
@@ -672,8 +680,9 @@ class ToolLoopExecutor:
             schema = lookup_schema(tool_name, selected_tools)
             strict = tool_name in REVIEWED_MODEL_TOOLS or (schema or {}).get("additionalProperties") is False
             try:
-                args = decode_model_arguments(tool_name, tc.get("arguments"), strict=strict)
+                args = decode_model_arguments(tool_name, tc.get("arguments"), schema, strict=strict)
             except ModelArgumentError as error:
+                self._turn_tool_outcomes.append((tool_name, None, "not_dispatched"))
                 accumulated = str(error)
                 messages.append({"role": "tool", "tool_call_id": tc["id"], "content": accumulated})
                 continue
@@ -696,6 +705,7 @@ class ToolLoopExecutor:
                     "role": "tool", "tool_call_id": tc["id"],
                     "content": validation_error,
                 })
+                self._turn_tool_outcomes.append((tool_name, None, "not_dispatched"))
                 accumulated = validation_error
                 continue
 
@@ -736,6 +746,7 @@ class ToolLoopExecutor:
         for _, batch in planned:
             entries = [by_id[call.call_id] for call in batch]
             for tc, tool_name, args in entries:
+                tools_called.append(tool_name)
                 for hook in self.hooks:
                     await hook.on_tool_start(hook_ctx, tool_name, args)
             if len(entries) == 1:
@@ -829,6 +840,7 @@ class ToolLoopExecutor:
                     {"type": "text", "text": "[系统：以下是工具返回的图片]"}, *image_blocks,
                 ]})
             if steer_message:
+                self._recent_calls.clear()
                 messages.append({"role": "user", "content": steer_message})
         except (Exception, asyncio.CancelledError):
             # All business calls in this batch already completed. A display/file

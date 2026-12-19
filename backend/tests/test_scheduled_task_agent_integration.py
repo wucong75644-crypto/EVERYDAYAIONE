@@ -234,7 +234,7 @@ class TestExecuteHappyPath:
             '[EMIT]{"kind":"file","path":"下载/销售日报.xlsx",'
             '"name":"销售日报.xlsx","label":"销售日报.xlsx","size":12345}[/EMIT]'
         )
-        code_args = '{"code": "import pandas"}'
+        code_args = '{"code": "import pandas", "description": "生成日报"}'
         adapter = FakeAdapter([
             {
                 "text": "",
@@ -298,12 +298,10 @@ class TestExecuteSafetyGuards:
     @pytest.mark.asyncio
     async def test_loop_detection_breaks_after_3_same_calls(self):
         """连续 3 次相同工具调用 → 中止循环"""
-        same_call = {"id": "c1", "name": "erp_agent", "args": '{"q":"x"}'}
         adapter = FakeAdapter([
-            {"text": "", "tool_calls": [same_call]},
-            {"text": "", "tool_calls": [same_call]},
-            {"text": "", "tool_calls": [same_call]},
-            {"text": "", "tool_calls": [same_call]},  # 第 4 轮不应该被调
+            {"text": "", "tool_calls": [{"id": f"c{i}", "name": "erp_agent", "args": args}]}
+            for i, args in enumerate(['{"task":"销售"}', '{ "task": "销售" }',
+                                      '{"task": "销售"}', '{"task":"销售"}'])
         ])
         executor = FakeToolExecutor(results={"erp_agent": "结果"})
 
@@ -331,7 +329,7 @@ class TestExecuteSafetyGuards:
                 "tool_calls": [{
                     "id": f"c{i}",
                     "name": "erp_agent",
-                    "args": f'{{"q":"q{i}"}}',
+                    "args": f'{{"task":"q{i}"}}',
                 }],
             }
             for i in range(MAX_SCHEDULED_TURNS - 1)
@@ -356,11 +354,11 @@ class TestExecuteSafetyGuards:
 
     @pytest.mark.asyncio
     async def test_tool_exception_handled(self):
-        """工具抛异常 → 继续循环（用错误结果作为 tool result）"""
+        """实际执行后结果未知，即使模型生成了说明也不能当作成功。"""
         adapter = FakeAdapter([
             {
                 "text": "",
-                "tool_calls": [{"id": "c1", "name": "erp_agent", "args": "{}"}],
+                "tool_calls": [{"id": "c1", "name": "erp_agent", "args": '{"task":"销售"}'}],
             },
             {"text": "已知 ERP 出错，无法生成报告", "tool_calls": []},
         ])
@@ -375,9 +373,10 @@ class TestExecuteSafetyGuards:
             agent = ScheduledTaskAgent(MagicMock(), make_task())
             result = await agent.execute()
 
-        # 工具异常不会让整个 Agent 失败 — Agent 会拿到错误 message 继续合成
-        assert result.status == "success"
-        assert "ERP 出错" in result.text or result.tools_called == ["erp_agent"]
+        assert result.status == "error"
+        assert "execution=uncertain" in result.error_message
+        assert len(executor.calls) == 1
+        assert result.tools_called == ["erp_agent"]
 
     @pytest.mark.asyncio
     async def test_invalid_json_args_handled(self):
@@ -402,6 +401,9 @@ class TestExecuteSafetyGuards:
         assert result.status == "success"
         # executor 不应该被调用（因为 JSON 解析失败）
         assert len(executor.calls) == 0
+        assert result.tools_called == []
+        assert result.text == "参数错误已记录"
+        assert adapter.call_count == 2
 
 
 class TestExecuteErrorPaths:

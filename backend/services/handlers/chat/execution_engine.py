@@ -153,31 +153,20 @@ class _RepeatedToolCallGuard:
 
     @staticmethod
     def _fingerprint(calls: list[dict[str, Any]]) -> str:
-        normalized_calls = []
-        for call in calls:
-            arguments = call.get("arguments", "")
-            try:
-                arguments = json.loads(arguments)
-            except (TypeError, ValueError):
-                arguments = str(arguments)
-            # A concurrency fence is still validated at execution. Refreshing it
-            # is not progress when the model keeps asking for the same results.
-            from services.task_execution.direct_loop import READ_CONTROLS
-            if call.get("name") in READ_CONTROLS and isinstance(arguments, dict):
-                arguments = {k: v for k, v in arguments.items() if k != "expected_revision"}
-            normalized_calls.append({
-                "name": str(call.get("name", "")),
-                "arguments": arguments,
-            })
-        normalized_calls.sort(key=lambda value: json.dumps(value, sort_keys=True, default=str))
-        raw = json.dumps(
-            normalized_calls,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-            default=str,
-        )
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        from services.task_execution.direct_loop import READ_CONTROLS
+        from services.tools.argument_validation import batch_fingerprint
+
+        return batch_fingerprint(calls, revision_fences=READ_CONTROLS)
+
+    def history_changed(self):
+        # This successful read is the first observation of the new source version.
+        if self._last_fingerprint:
+            self._consecutive_count = 1
+
+    def discard_rejected_batch(self):
+        # No dispatch occurred. The checkpointed correction ledger owns this retry.
+        self._last_fingerprint = ""
+        self._consecutive_count = 0
 
 
 async def execute_chat(
@@ -2617,6 +2606,17 @@ async def _execute_tools_impl(
     for native_call in calls:
         if isinstance(native_call, NativeToolCall):
             reference_boundary.native_call(native_call)
+    # Preserve the entire sample for Batch.prepare, including malformed siblings.
+    # Control batches retain their own parser and barrier.
+    repair_barriers = {*TASK_CONTROL_TOOLS, *SKILL_CONTROL_TOOLS, *content_tools.CONTROLS,
+                       content_objects.SAVE, SAVE_IMAGE_PLAN}
+    from services.task_execution.direct_loop import plan_siblings
+    syntax_calls = plan_siblings(calls) if direct_enabled(runtime) else calls
+    if runtime is not None and not recovery_only and not any(c['name'] in repair_barriers for c in syntax_calls):
+        syntax_owners.update(
+            c['name'] for c in syntax_calls
+            if tool_argument_repairs.owns(c['name'], offered_tools.get(c['name'], {}), repair_chat_images)
+        )
     if calls:
         from services.task_execution.contracts import TaskError
         from services.tools.argument_validation import decode_tool_arguments
@@ -2703,7 +2703,7 @@ async def _execute_tools_impl(
         if reference_error or syntax_errors:
             rejected_calls = calls if reference_error else [c for c in calls if c['id'] in syntax_errors]
             syntax_batch = None
-            if syntax_errors and runtime is not None:
+            if syntax_errors and runtime is not None and not recovery_only:
                 syntax_batch = tool_argument_repairs.Batch.prepare(runtime, request, rejected_calls,
                     offered_tools, repair_chat_images=repair_chat_images)
             if syntax_batch and len(rejected_calls) < len(calls):
@@ -2796,11 +2796,10 @@ async def _execute_tools_impl(
         reads = content_tools.independent_reads(calls, model_call_arguments, prepared, registry, lookup_context)
         if reads:
             offered_tools = prepared.model_visible_tools
-    repair_calls = reads or calls
+    # Use decoded calls here. The original assistant retains the full ordered batch.
+    repair_calls = reads or (plan_siblings(calls) if direct_enabled(runtime) else calls)
     use_repair_contract = runtime is not None and not any(
-        call['name'] in {*TASK_CONTROL_TOOLS, *SKILL_CONTROL_TOOLS, *content_tools.CONTROLS,
-                        content_objects.SAVE, SAVE_IMAGE_PLAN}
-        for call in repair_calls
+        call['name'] in repair_barriers for call in repair_calls
     )
     if use_repair_contract and not recovery_only:
         repair_batch = tool_argument_repairs.Batch.prepare(
@@ -3043,9 +3042,11 @@ async def _execute_tools_impl(
                                 handler.db, request.task_id, context, args)}
                             for part in result.get('messages', ()):
                                 if not part.get('requires_explicit_read'):
-                                    observed[f"{part['message_id']}:{part['content_index']}"] = {
-                                        k: part[k] for k in ('sha256', 'context_revision')
-                                    }
+                                    key = f"{part['message_id']}:{part['content_index']}"
+                                    version = {k: part[k] for k in ('sha256', 'context_revision')}
+                                    if key in observed and observed[key] != version and repeated_tool_call_guard:
+                                        repeated_tool_call_guard.history_changed()
+                                    observed[key] = version
                         else:
                             raise ValueError('CHAT_CONTENT_ARGUMENTS_INVALID')
                     except (ValueError, TypeError, PermissionError, KeyError) as error:
@@ -3595,7 +3596,8 @@ async def _execute_tools_impl(
                 if block.get('tool_call_id') in previewed_call_ids:
                     await sink.on_block_update(block)
             return None
-        calls,staged=stage_plan_calls(runtime,prepared,blocks,calls,assistant)
+        calls, staged = stage_plan_calls(runtime, prepared, blocks, calls, assistant,
+                                         assistant_already_present=assistant_already_present)
         assistant_already_present=assistant_already_present or staged
         planned_marker = None
         if staged:
@@ -3955,8 +3957,17 @@ async def _execute_tools_impl(
     for call in calls:
         if call["name"] in SKILL_CONTROL_TOOLS or call["name"] == SAVE_IMAGE_PLAN:
             continue
-        block = build_running_step(call)
-        start_times[call["id"]] = time.monotonic()
+        if call["id"] in repair_rejections:
+            # Rejected input may not even decode to an object. Never present it as running.
+            output = repair_rejections[call["id"]]
+            block = {"type": "tool_step", "tool_call_id": call["id"], "tool_name": call["name"],
+                     "input": call.get("arguments", ""), "status": "error",
+                     "output": tool_argument_repairs.display_rejection(output)}
+            if repair_chat_images and tool_argument_repairs.internal_image_rejection(call["name"], output):
+                block["internal_image_repair"] = True
+        else:
+            block = build_running_step(call)
+            start_times[call["id"]] = time.monotonic()
         if call["id"] in previewed_call_ids:
             for index, existing in enumerate(blocks):
                 if existing.get("tool_call_id") == call["id"]:
@@ -3968,6 +3979,9 @@ async def _execute_tools_impl(
         else:
             blocks.append(block)
             await sink.on_block(block)
+    if repair_batch and len(repair_rejections) == len(calls) and repeated_tool_call_guard:
+        repeated_tool_call_guard.discard_rejected_batch()
+        repeated_tool_call_nudge = None
     if repair_batch:
         repair_batch.record(runtime, prepared.messages, blocks, internal_images=repair_chat_images)
     guard = getattr(prepared, "image_arguments", None)

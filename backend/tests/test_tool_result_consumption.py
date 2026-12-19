@@ -515,10 +515,14 @@ async def test_real_media_handler_with_existing_offline_provider_samples(setup,c
 async def test_tool_loop_rejects_chat_only_image_acceptance(setup):
     executor=MockHandlerExecutor(agent_domain='general')
     loop,ctx=loop_for(executor)
-    await loop._execute_tools([tc('generate_image', {'mode':'text_to_image','prompt':'fixture'})],[],'',ctx)
+    called = []
+    await loop._execute_tools([tc('generate_image', {'mode':'text_to_image','prompt':'fixture'})],called,'',ctx)
     executor.handler.assert_not_awaited()
-    assert not loop._turn_tool_outcomes
-    assert any(message['role']=='tool' for message in ctx.messages)
+    assert not called and not ctx.tools_called
+    assert loop._turn_tool_outcomes == [('generate_image', None, 'not_dispatched')]
+    receipt, = [message for message in ctx.messages if message['role'] == 'tool']
+    assert receipt['tool_call_id'] == 'call'
+    assert receipt['content'].startswith('IMAGE_TOOL_CONTRACT_UNAVAILABLE')
 
 
 async def test_real_chat_image_handler_returns_receipt_without_provider_io(setup,monkeypatch):

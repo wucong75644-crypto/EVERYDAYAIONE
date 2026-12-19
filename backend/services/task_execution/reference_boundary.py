@@ -50,8 +50,9 @@ def require_native(value, *, context=False):
 class ArgumentSyntaxError(TaskError):
     def __init__(self, raw, error, tool):
         from services.tools.argument_validation import argument_syntax_issue
-        self.issues = [argument_syntax_issue(raw, error)]
-        super().__init__('CONTENT_OBJECT_INVALID' if tool == 'save_task_text' else 'MODEL_TOOL_ARGUMENTS_INVALID')
+        saving = tool == 'save_task_text'
+        self.issues = [argument_syntax_issue(raw, error, include_path=saving)]
+        super().__init__('CONTENT_OBJECT_INVALID' if saving else 'MODEL_TOOL_ARGUMENTS_INVALID')
 
 
 class NativeContext(dict):

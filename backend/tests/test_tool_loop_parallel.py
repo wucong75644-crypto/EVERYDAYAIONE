@@ -395,3 +395,57 @@ class TestHooksTiming:
         assert hook.on_tool_start.await_count == 2
         # on_tool_end 被调用 2 次
         assert hook.on_tool_end.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('name', ['web_search', 'generate_image'])
+async def test_loop_stops_invalid_operation_with_paired_failure(monkeypatch, name):
+    tle = _make_executor()
+    ctx = _make_hook_ctx()
+    tools = [{'type': 'function', 'function': {'name': name, 'parameters': {
+        'type': 'object', 'required': ['query'], 'properties': {'query': {'type': 'string'}}}}}]
+    monkeypatch.setattr(tle.executor.tool_runtime, 'advertised', lambda names: tools)
+    monkeypatch.setattr(tle, '_pre_turn_checks', AsyncMock(return_value=True))
+    samples = [({0: _tc(str(i), name, raw)}, '', 1, 1, 0)
+               for i, raw in enumerate(['{"field":false}', '{ "field": false }', '{"field": false}', '{}'])]
+    monkeypatch.setattr(tle, '_stream_one_turn', AsyncMock(side_effect=samples))
+    monkeypatch.setattr('services.agent.stop_policy.synthesize_wrap_up', AsyncMock(return_value=None))
+    result = await tle.run([], tools, [], ctx)
+    assert result.stop_reason == 'loop_detected'
+    assert '未派发' in result.failure_message and 'field' not in result.failure_message
+    assert not ctx.tools_called
+    assert result.tool_outcomes == [{'tool_name': name, 'status': 'not_dispatched'}] * 2
+    assert tle._stream_one_turn.await_count == 3
+    tle.executor.handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_loop_mixed_repair_does_not_hide_success(monkeypatch):
+    from services.scheduler.scheduled_task_workflow import ScheduledExecutionPolicy, completion_gate
+
+    tle = _make_executor()
+    ctx = _make_hook_ctx()
+    tools = [{'type': 'function', 'function': {'name': 'web_search', 'parameters': {
+        'type': 'object', 'required': ['query'], 'properties': {'query': {'type': 'string'}}}}}]
+    monkeypatch.setattr(tle.executor.tool_runtime, 'advertised', lambda *a, **kw: tools)
+    monkeypatch.setattr(tle, '_pre_turn_checks', AsyncMock(return_value=True))
+    bad = [_tc(str(i), 'web_search', raw) for i, raw in enumerate(
+        ['{"query":false}', '{"query":12}', '{"query":null}', '{'])]
+    samples = [({0: bad[0]}, '', 1, 1, 0), ({0: bad[1]}, '', 1, 1, 0),
+               ({0: bad[2]}, '', 1, 1, 0),
+               ({0: bad[3], 1: _tc('fixed', 'web_search', '{"query":"done"}')}, '', 1, 1, 0),
+               ({}, '已完成', 1, 1, 0)]
+    monkeypatch.setattr(tle, '_stream_one_turn', AsyncMock(side_effect=samples))
+    invoke = AsyncMock(return_value=('ok', 'success', False, 1))
+    monkeypatch.setattr('services.agent.tool_loop_helpers.invoke_tool_result_with_cache', invoke)
+    result = await tle.run([], tools, [], ctx)
+    invoke.assert_awaited_once()
+    assert invoke.await_args.kwargs['call_id'] == 'fixed'
+    assert ctx.tools_called == ['web_search']
+    policy = ScheduledExecutionPolicy.from_dict({
+        'allowed_tools': ['web_search'], 'required_tools': ['web_search'],
+    }, timeout_sec=180)
+    assert completion_gate(result=result, policy=policy)['passed']
+    assert [o['status'] for o in result.tool_outcomes] == ['not_dispatched'] * 4 + ['success']
+    syntax = next(m for m in ctx.messages if m.get('tool_call_id') == '3')
+    assert json.loads(syntax['content'])['allowed_fields'] == ['query']
