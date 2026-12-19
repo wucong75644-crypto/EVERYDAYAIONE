@@ -85,12 +85,12 @@ def build_specs():
         ToolSpec(
             name='code_execute', capability='sandbox.code.execute', schema=schemas['code_execute'],
             domain='shared', availability=ToolAvailability(feature_flags=('sandbox_enabled',)),
-            risk_level='confirm', parallelizable=True, cacheable=True,
+            risk_level='confirm', parallelizable=True, cacheable=False,
             effects=('kernel_state', 'workspace_artifacts'), executor_type="legacy", handler_key='code_execute',
             exposure=Exposure.PUBLIC,
             source="services.tools.definitions.file_sandbox.build_specs", definition_kind="explicit",
             catalog_order=23, catalog_groups=('code_tools',), core=True, legacy_plan_visible=True,
-            compatibility_notes=('legacy cache eligibility retained independently; kernel state is not read-only',),
+            compatibility_notes=('Kernel state and workspace artifacts require fresh execution across calls',),
             legacy_validation_schema=code_schemas.CODE_TOOL_SCHEMAS.get('code_execute'),
             policy_rules=ToolPolicyRules(
                 operation='analysis',

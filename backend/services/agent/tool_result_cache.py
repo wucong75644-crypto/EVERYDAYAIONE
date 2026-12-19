@@ -4,7 +4,7 @@
 被 ToolLoopExecutor 内部持有，承载读工具的会话级缓存。
 
 设计：
-- 缓存资格由 ToolSpec.cacheable 单独声明（保留 code_execute 既有资格）
+- 缓存资格由 ToolSpec.cacheable 单独声明，有状态的内核执行不跨调用复用
 - 单条结果 > 8000 字符不缓存（防止内存膨胀）
 - 缓存条目上限 50 条（满了跳过新增，简单策略）
 - TTL 5 分钟，过期条目读取时主动删除

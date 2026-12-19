@@ -444,7 +444,7 @@ def test_risk_parallel_cache_and_effects_are_independent(registry):
         assert spec.parallelizable == is_concurrency_safe(spec.name)
         assert spec.cacheable == ToolResultCache.is_cacheable(spec.name)
     code = registry.require("code_execute")
-    assert code.cacheable and code.parallelizable and "kernel_state" in code.effects
+    assert not code.cacheable and code.parallelizable and "kernel_state" in code.effects
     restore = registry.require("restore_file")
     assert restore.risk_level == "safe" and not restore.parallelizable
     assert "workspace_write" in restore.effects
