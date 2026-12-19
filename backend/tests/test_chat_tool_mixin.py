@@ -202,7 +202,7 @@ class TestExecuteSingleTool:
         assert rejection["stage"] == "validate"
         assert rejection["recovery"]["action"] == "repair_arguments"
         assert rejection["issues"][0]["path"] == "$"
-        assert display in model_text
+        assert display in model_text.model_content("chat")
         executor.handler.assert_not_awaited()
 
     @pytest.mark.asyncio

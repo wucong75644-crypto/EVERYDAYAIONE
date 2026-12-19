@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 
+from .feedback import BudgetExhausted, DuplicateInvocation, LeaseExpired
 from .context import ToolContext
 from .dispatcher import ToolDispatcher
 from .policy import ToolCall, ToolConfirmation, ToolPolicy
@@ -39,9 +40,9 @@ class ToolExecutionService:
     def check_lifetime(cls, context, deadline=None):
         cls._check_cancelled(context)
         if context.budget is not None and context.budget.remaining <= 0:
-            raise TimeoutError("tool_budget_exhausted")
+            raise BudgetExhausted("tool_budget_exhausted")
         if deadline is not None and time.monotonic() >= deadline:
-            raise TimeoutError("task_lease_expired")
+            raise LeaseExpired("task_lease_expired")
 
     async def admit_invocation(self, call, admission):
         """Decide on the locked facts before resolving any ledger or cache result."""
@@ -101,7 +102,7 @@ class ToolExecutionService:
                context.conversation_id, context.task_id, call.call_id)
         if key in self._consumed:
             return ToolResult.from_exception(
-                PermissionError(f"Tool call already dispatched: {call.call_id}"),
+                DuplicateInvocation(f"Tool call already dispatched: {call.call_id}"),
                 call=call, context=context, decision=decision, handler_started=False,
             )
         self._consumed.add(key)  # reserve before the first await, including concurrent submissions
@@ -131,6 +132,9 @@ class ToolExecutionService:
             )
             raise
         except Exception as error:
+            from services.conversation_state import ConversationPauseRequested
+            if isinstance(error, ConversationPauseRequested):
+                raise
             result = ToolResult.from_exception(
                 error, call=call, context=context, decision=decision,
                 handler_started=approved.state.handler_started,

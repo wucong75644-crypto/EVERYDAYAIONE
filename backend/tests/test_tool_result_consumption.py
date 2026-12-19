@@ -402,7 +402,8 @@ async def test_full_tool_loop_uncertain_wraps_up_without_retry(setup,monkeypatch
     monkeypatch.setattr('services.agent.stop_policy.synthesize_wrap_up',synthesis)
     result=await loop.run([],[],[],ctx)
     loop._stream_one_turn.assert_awaited_once();executor.handler.assert_awaited_once();synthesis.assert_awaited_once()
-    assert result.stop_reason=='wrap_up_failure' and result.failure_message=='external response lost'
+    assert result.stop_reason=='wrap_up_failure' and '不要重复执行' in result.failure_message
+    assert 'external response lost' not in result.failure_message
     assert result.total_tokens==5
     assert result.tool_outcomes==[{'tool_name':'generate_video','status':'error'}]
 

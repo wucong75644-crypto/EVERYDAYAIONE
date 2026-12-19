@@ -156,7 +156,7 @@ class TestExceptionHandling:
         assert isinstance(result, AgentResult)
         assert result.status == "timeout"
         assert result.is_failure
-        assert "5" in result.summary
+        assert "TOOL_TIMEOUT" in result.summary and "5" not in result.summary
         assert status == "timeout"
 
     @pytest.mark.asyncio
@@ -173,7 +173,8 @@ class TestExceptionHandling:
         assert isinstance(result, AgentResult)
         assert result.status == "error"
         assert result.is_failure
-        assert "connection refused" in result.summary
+        assert "connection refused" not in result.summary
+        assert "TOOL_EXECUTION_FAILED" in result.summary
         assert status == "error"
 
 
