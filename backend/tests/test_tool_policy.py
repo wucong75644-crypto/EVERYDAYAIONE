@@ -73,6 +73,9 @@ def test_mode_authorization_matrix(registry, name, args, scenario, mode, expecte
 @pytest.mark.parametrize("scenario", ["scheduled", "preflight"])
 @pytest.mark.parametrize("override,reason", [
     ({"task_id": None}, "execution_authorization_required"),
+    ({"task_id": None, "authorization_snapshot": {"allowed_tools": []}}, "outside_execution_authorization"),
+    ({"authorized_tool_names": {"code_execute"}}, "outside_authorized_scope"),
+    ({"authorization_snapshot": {"version": 2, "allowed_tools": []}}, "execution_authorization_version_invalid"),
     ({"authorized_tool_names": None}, "execution_authorization_required"),
     ({"authorized_tool_names": set()}, "outside_authorized_scope"),
     ({"authorization_snapshot": {}}, "execution_authorization_required"),
@@ -480,3 +483,17 @@ def test_independent_images_share_parallel_batch_without_granting_other_writes(r
         denied = policy.plan_batches(calls, context(permission_mode=mode))
         assert len(denied) == 3
         assert all(not item.decision.parallelizable for batch in denied for item in batch)
+
+
+@pytest.mark.parametrize("snapshot,reason", [
+    ({}, "eligible"),
+    ({"allowed_tools": ["file_search"]}, "eligible"),
+    ({"allowed_tools": None}, "execution_authorization_required"),
+    ({"allowed_tools": ["file_search", ""]}, "execution_authorization_required"),
+    ({"allowed_tools": []}, "outside_execution_authorization"),
+    ({"version": 2, "allowed_tools": []}, "execution_authorization_version_invalid"),
+])
+def test_interactive_optional_snapshot(registry, snapshot, reason):
+    ctx = context(authorization_snapshot=snapshot)
+    access = registry.check_access("file_search", ctx, policy=ToolPolicy(registry))
+    assert (access.allowed, access.reason) == (reason == "eligible", reason)
