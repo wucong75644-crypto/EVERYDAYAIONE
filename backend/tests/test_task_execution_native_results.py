@@ -105,7 +105,8 @@ async def test_cache_consumption_is_journaled_with_cached_provenance_and_no_hand
     cached=ToolResult.wrap(AgentResult('缓存数据',status='empty' if empty else 'success',data=data),call=call,context=context,decision=decision)
     cached=cached.reused(call=call,context=context,decision=decision,cached=True)
     await lifecycle.replay(call,context,decision)
-    actual=await lifecycle.consume_cached(call,context,decision,cached)
+    assert await lifecycle.begin(call,context,decision) is None
+    actual=await lifecycle.complete_cached(call,context,cached,lifecycle.store)
     record=handler._actor_invocation_store.rows[call.call_id]
     record['arguments']=dict(call.arguments)
     assert actual.execution.cached and not actual.execution.handler_started

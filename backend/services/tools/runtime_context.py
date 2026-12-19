@@ -4,7 +4,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 from .context import ToolContext
-from .spec import thaw
+from .spec import freeze, thaw
 from services.skills.creation_policy import from_features
 
 
@@ -47,7 +47,20 @@ def chat_context(handler, *, user_id, conversation_id, task_id, permission_mode,
     ))
 
 
-def executor_context(executor, *, call_id=None) -> ToolContext:
+def _request_scope_fields(executor):
+    return dict(
+        actor_user_id=executor.user_id, workspace_owner_id=executor.workspace_user_id,
+        org_id=executor.org_id, conversation_id=executor.conversation_id,
+        task_id=executor.task_id,
+        context_scope=executor.context_scope,
+        personal_context_allowed=executor.personal_context_allowed,
+        permission_mode=executor.permission_mode, agent_domain=executor.agent_domain,
+        execution_mode=executor.execution_mode, entrypoint=executor.tool_entrypoint,
+    )
+
+
+def request_context(executor, *, call_id=None) -> ToolContext:
+    """Request facts only. Connector status is supplied by the scoped reader."""
     from core.config import get_settings
     from services.handlers.chat_image_request import chat_image_acceptance_allowed
     settings = get_settings()
@@ -68,24 +81,9 @@ def executor_context(executor, *, call_id=None) -> ToolContext:
     feature_flags["skill_org_admin"] = False
     feature_flags["chat_image_async_enabled"] = chat_image_acceptance_allowed(settings, executor.user_id)
     feature_flags["ecom_image_planning_enabled"] = settings.ecom_image_planning_enabled is True
-    # Connector access is separately organization-scoped. A missing row,
-    # mismatched database scope, or failed status read always disables it.
-    from .mcp_org import connector_is_enabled
-    database = getattr(executor, "db", None)
-    feature_flags["mcp_connector_test_readonly_enabled"] = (
-        feature_flags["mcp_connectors_enabled"] and database is not None
-        and connector_is_enabled(
-            database, executor.org_id, actor_user_id=executor.user_id,
-        )
-    )
+    feature_flags["mcp_connector_test_readonly_enabled"] = False
     return ToolContext(
-        actor_user_id=executor.user_id, workspace_owner_id=executor.workspace_user_id,
-        org_id=executor.org_id, conversation_id=executor.conversation_id,
-        task_id=executor.task_id, call_id=call_id,
-        context_scope=executor.context_scope,
-        personal_context_allowed=executor.personal_context_allowed,
-        permission_mode=executor.permission_mode, agent_domain=executor.agent_domain,
-        execution_mode=executor.execution_mode, entrypoint=executor.tool_entrypoint,
+        **_request_scope_fields(executor), call_id=call_id,
         authorized_tool_names=executor.allowed_tool_names,
         authorization_snapshot=executor.tool_policy_snapshot,
         feature_flags=feature_flags,
@@ -96,6 +94,49 @@ def executor_context(executor, *, call_id=None) -> ToolContext:
         scheduled_publish_grant=getattr(executor, "scheduled_publish_grant", None),
         confirmation_available=executor.tool_confirmer is not None,
     )
+
+
+def request_scope(context):
+    return (context.actor_user_id, context.workspace_owner_id, context.org_id,
+            context.context_scope, context.conversation_id, context.task_id,
+            context.execution_mode, context.agent_domain)
+
+
+def check_request_binding(executor, original):
+    if (any(getattr(original, key) != value for key, value in _request_scope_fields(executor).items())
+            or executor.execution_budget is not original.budget
+            or executor.cancellation_event is not original.cancellation
+            or getattr(executor, "scheduled_publish_grant", None) is not original.scheduled_publish_grant):
+        raise PermissionError("tool_scope_mismatch")
+
+
+def check_delivery(executor, bound, name):
+    """Only the current call must remain in scope during commit."""
+    from .registry import within_authorized_scope
+    check_request_binding(executor, bound)
+    if (not within_authorized_scope(name, executor.allowed_tool_names)
+            or freeze(executor.tool_policy_snapshot) != bound.authorization_snapshot):
+        raise PermissionError("tool_scope_mismatch")
+
+
+def current_request(executor, original):
+    """Refresh mutable policy inputs while retaining the original call's bounds."""
+    check_request_binding(executor, original)
+    current = request_context(executor, call_id=original.call_id)
+    allowed = current.authorized_tool_names
+    if original.authorized_tool_names is not None:
+        allowed = original.authorized_tool_names if allowed is None else original.authorized_tool_names & allowed
+    return replace(current, authorized_tool_names=allowed, resource_versions=original.resource_versions)
+
+
+def executor_context(executor, *, call_id=None) -> ToolContext:
+    from .mcp_org import connector_is_enabled
+    context = request_context(executor, call_id=call_id)
+    db = getattr(executor, "db", None)
+    if (context.feature_flags["mcp_connectors_enabled"] and db is not None
+            and connector_is_enabled(db, context.org_id, actor_user_id=context.actor_user_id)):
+        return replace(context, feature_flags={**context.feature_flags, "mcp_connector_test_readonly_enabled": True})
+    return context
 
 
 async def _read_permissions(db, context, registry, snapshot):
@@ -150,33 +191,67 @@ async def refresh_context(executor, context, registry):
     org membership are read again after waiting; unknown/failed reads fail closed.
     PermissionChecker is used only for existing, explicitly declared codes.
     """
+    return await refresh_authorization(executor, context, registry, load_resources=refresh_resources)
+
+
+async def refresh_resources(executor, context):
+    """Resource providers own their connections. Run them outside ledger transactions."""
+    import asyncio
+    knowledge_run = getattr(executor, "knowledge_run", None)
+    if knowledge_run:
+        await asyncio.to_thread(knowledge_run.revalidate)
+    if executor.resource_manifest_loader is not None:
+        executor.resource_manifest = await executor.resource_manifest_loader()
+        context = replace(context, resource_manifest=tuple(
+            asdict(asset) for asset in executor.resource_manifest.assets
+        ))
+    return context
+
+
+def unavailable_authorization(context):
+    return replace(context, authorization_snapshot={
+        **context.authorization_snapshot, "access_denied_reason": "identity_or_authorization_unavailable",
+    }, feature_flags={**context.feature_flags, "mcp_connector_test_readonly_enabled": False})
+
+
+async def refresh_authorization(executor, context, registry, *, load_resources=None, db=None, latest_request=None):
+    """Read current access facts using the caller's scoped database."""
     import asyncio
     snapshot = thaw(context.authorization_snapshot)
     flags = dict(context.feature_flags)
     flags["mcp_connector_test_readonly_enabled"] = False
     identity = False, False
+    db = executor.db if db is None else db
     try:
-        identity = await asyncio.to_thread(_check_identity, executor, context)
-        knowledge_run=getattr(executor,'knowledge_run',None)
-        if knowledge_run:await asyncio.to_thread(knowledge_run.revalidate)
+        identity = await asyncio.to_thread(_check_identity, executor, context, db)
         from .mcp_org import connector_is_enabled
         flags["mcp_connector_test_readonly_enabled"] = (
             flags.get("mcp_connectors_enabled") is True
             and await asyncio.to_thread(
-                connector_is_enabled, executor.db, context.org_id,
+                connector_is_enabled, db, context.org_id,
                 actor_user_id=context.actor_user_id,
             )
         )
         context = replace(context, feature_flags=flags)
-        if executor.resource_manifest_loader is not None:
-            executor.resource_manifest = await executor.resource_manifest_loader()
-            context = replace(context, resource_manifest=tuple(
-                asdict(asset) for asset in executor.resource_manifest.assets
-            ))
-        await _read_permissions(executor.db, context, registry, snapshot)
+        if load_resources is not None:
+            context = await load_resources(executor, context)
+        await _read_permissions(db, context, registry, snapshot)
     except Exception:
-        flags["mcp_connector_test_readonly_enabled"] = False
-        snapshot["access_denied_reason"] = "identity_or_authorization_unavailable"
+        return unavailable_authorization(replace(context, feature_flags=_skill_flags(flags, identity)))
+    if latest_request is not None:
+        # Bind host facts after the last SQL wait. A changed policy snapshot
+        # may require other permission codes, so never splice it into old proof.
+        original = context
+        context = latest_request()
+
+        def bounds(value):
+            return {key: item for key, item in value.items() if key != "permissions"}
+
+        if bounds(context.authorization_snapshot) != bounds(original.authorization_snapshot):
+            return unavailable_authorization(context)
+        flags = {**context.feature_flags, "mcp_connector_test_readonly_enabled":
+                 context.feature_flags.get("mcp_connectors_enabled") is True
+                 and flags["mcp_connector_test_readonly_enabled"]}
     from .resource_access import resource_boundary
     return replace(
         context,
@@ -193,9 +268,11 @@ def _identity_flags(value):
     return value, True
 
 
-def _check_identity(executor, context):
+def _check_identity(executor, context, db=None):
+    db = executor.db if db is None else db
+
     def row(table, fields, **filters):
-        query = executor.db.table(table).select(fields)
+        query = db.table(table).select(fields)
         for key, value in filters.items():
             query = query.eq(key, value)
         response = query.maybe_single().execute()
@@ -235,7 +312,7 @@ def _check_identity(executor, context):
         try:
             scope = DatabaseScope(actor_user_id=context.actor_user_id, org_id=context.org_id,
                                   access_kind=DatabaseAccessKind.RUNTIME)
-            with Repository(executor.db.pool, scope).cursor() as cursor:
+            with Repository(db.pool, scope).cursor() as cursor:
                 cursor.execute("SELECT owner_id,org_id,state,approved_by FROM social_publish_intents WHERE id=%s AND org_id=%s",
                                (context.task_id, context.org_id))
                 intent = cursor.fetchone() or {}

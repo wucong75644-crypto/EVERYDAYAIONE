@@ -12,11 +12,11 @@ from .legacy_handler import build_legacy_handlers
 from .policy import ToolCall, ToolConfirmation
 from .result import ToolResult
 from .runtime_context import (
-    executor_context, refresh_context, resolve_resources,
+    executor_context, current_request, request_scope, refresh_context, resolve_resources,
     check_result_resources,
 )
 from .spec import thaw
-from .file_calls import resolve_file_call, resolve_restore_record
+from .file_calls import FILE_TOOLS, resolve_file_call, resolve_restore_record
 from services.workspace_coordination import workspace_lock
 from services.conversation_state import ConversationPauseRequested
 
@@ -53,9 +53,7 @@ class ToolRuntime:
 
     def context(self, call_id=None):
         context = executor_context(self.executor, call_id=call_id)
-        identity = (context.actor_user_id, context.workspace_owner_id, context.org_id,
-                    context.context_scope, context.conversation_id, context.task_id,
-                    context.execution_mode, context.agent_domain)
+        identity = request_scope(context)
         if self._selection_identity is not None and self._selection_identity != identity:
             from .resource_access import ResourceSelections
             self.resource_selections = ResourceSelections()
@@ -93,11 +91,20 @@ class ToolRuntime:
         if any(key in arguments and arguments[key] != value for key, value in expected.items()):
             raise PermissionError("tool_scope_mismatch: 工具未执行")
 
-    @staticmethod
-    def check_lifetime(context):
-        ToolExecutionService._check_cancelled(context)
-        if context.budget is not None and context.budget.remaining <= 0:
-            raise TimeoutError("tool_budget_exhausted")
+    check_lifetime = ToolExecutionService.check_lifetime
+
+    def _static_read(self, call, context):
+        """Only static reads with no preparation before service policy."""
+        spec = self.registry.require(call.name)
+        if (context.entrypoint != "model" or context.execution_mode != "interactive"
+                or context.scheduled_publish_grant is not None
+                or spec.executor_type != "legacy" or spec.policy_rules.action_rule is not None
+                or spec.policy_rules.operation != "read" or spec.risk_level != "safe"
+                or spec.replay_requirement == "record_required" or call.name in FILE_TOOLS
+                or getattr(self.executor, "_task_recovery_only", False)
+                or call.call_id in getattr(self.executor, "_chat_source_bindings", {})):
+            return False
+        return True
 
     async def execute(self, name, arguments, *, call_id=None, cache=None, lifecycle=None):
         call = ToolCall(call_id or str(uuid4()), name, arguments)
@@ -118,23 +125,16 @@ class ToolRuntime:
             self.check_argument_scope(call.arguments)
             context = await refresh_context(self.executor, context, self.registry)
             self.check_lifetime(context)
-            decision = self.policy.decide(name, context, call.arguments)
-            if decision.outcome == "deny":
-                return self._observe_resource_result(ToolResult.not_executed(call=call, context=context, decision=decision), context)
-            file_call = resolve_file_call(self.executor, name, call.arguments, selections=selections,
-                                          check=lambda: self.check_lifetime(context))
-            original_call=call
-            if file_call is not None:
-                call = ToolCall(call.call_id, name, file_call.arguments)
-                await resolve_restore_record(file_call)
-            self.check_lifetime(context)
-            if file_call is not None:
-                decision = self.policy.decide(name, context, call.arguments)
-                if decision.outcome == "deny":
-                    return self._observe_resource_result(ToolResult.not_executed(call=call, context=context, decision=decision), context)
-            bind_resolved=getattr(lifecycle,'bind_resolved_arguments',None)
-            if file_call is not None and bind_resolved is not None:
-                await bind_resolved(original_call,call,context,decision)
+            from services.task_execution.requirement_changes import gate as user_change_gate
+
+            static_read = self._static_read(call, context)
+            needs_replay = getattr(lifecycle, "needs_replay", None)
+            continuous = static_read and decision.outcome == "allow" and (lifecycle is None or (
+                needs_replay is not None and not needs_replay(decision)
+            ))
+            managed = False
+            original_call = call
+
             async def verify_chat_source():
                 binding = getattr(self.executor, '_chat_source_bindings', {}).get(call.call_id)
                 if binding is None:
@@ -155,57 +155,104 @@ class ToolRuntime:
                 if current != expected or thaw(original_call.arguments) != expected:
                     raise PermissionError('CHAT_SOURCE_CHANGED')
 
-            await verify_chat_source()
-            # Read-only peek: completed business calls do not require a second
-            # approval. Current policy/action/resources are checked above.
-            if lifecycle is not None:
-                replay = await lifecycle.replay(call, context, decision)
-                if replay is not None:
-                    self.check_lifetime(context)
-                    return replay
             # Replay existing accepted calls first. Fresh model calls must use
             # the same platform contract as advertisement, before approval,
             # invocation reservation or any generation business IO.
-            if name == "generate_image" and context.entrypoint == "model":
-                from .argument_validation import validate_model_image_arguments
-                validate_model_image_arguments(self.registry.get(name), call.arguments)
-            if context.entrypoint == "model" and not getattr(self.executor, "_task_recovery_only", False):
-                from .model_contracts import REVIEWED_MODEL_TOOLS, model_argument_error
-                if name in REVIEWED_MODEL_TOOLS:
-                    parameters = self.registry.require(name).to_schema()["function"]["parameters"]
-                    error = model_argument_error(name, original_call.arguments, parameters)
-                    if error:
-                        raise ValueError(error)
-            if file_call is not None:
-                prepare_resume=getattr(lifecycle,'prepare_file_resume',None)
-                if prepare_resume is not None:
-                    await prepare_resume(file_call,call,context)
-                async with workspace_lock(file_call.resolver.root, check=lambda: self.check_lifetime(context)):
-                    await file_call.prepare()
-                context = replace(context, resource_versions=file_call.binding)
-                decision = self.policy.decide(name, context, call.arguments)
-            receipt = None
-            if decision.outcome == "require_confirmation":
-                binding = decision.confirmation_binding
-                receipt = self._confirmations.get(binding)
-                if receipt is None:
-                    if binding not in self._pending:
-                        self._pending[binding] = asyncio.create_task(self._confirm(call, context, decision))
-                    receipt = await self._pending[binding]
-                    self._confirmations[binding] = receipt
-                # Fresh identity, flags, mode, authorization and resource facts.
-                context = await refresh_context(self.executor, self.context(call.call_id), self.registry)
-                if file_call is not None:
-                    context = replace(context, resource_versions=file_call.binding)
-            self.check_lifetime(context)
-            if decision.reason == "resource_notice":
-                from loguru import logger
-                logger.info(f"Tool confirm notify | tool={name} | task={context.task_id}")
+            def validate_new_call():
+                if name == "generate_image" and context.entrypoint == "model":
+                    from .argument_validation import validate_model_image_arguments
+                    validate_model_image_arguments(self.registry.get(name), call.arguments)
+                if context.entrypoint == "model" and not getattr(self.executor, "_task_recovery_only", False):
+                    from .model_contracts import REVIEWED_MODEL_TOOLS, model_argument_error
+                    if name in REVIEWED_MODEL_TOOLS:
+                        parameters = self.registry.require(name).to_schema()["function"]["parameters"]
+                        error = model_argument_error(name, original_call.arguments, parameters)
+                        if error:
+                            raise ValueError(error)
+                if continuous:
+                    self.check_lifetime(context)
 
-            async def before_dispatch(call, context, decision):
+            file_call = receipt = None
+            if not continuous:
+                decision = self.policy.decide(name, context, call.arguments)
+                if decision.outcome == "deny":
+                    return self._observe_resource_result(ToolResult.not_executed(call=call, context=context, decision=decision), context)
+                file_call = resolve_file_call(self.executor, name, call.arguments, selections=selections,
+                                              check=lambda: self.check_lifetime(context))
+                if file_call is not None:
+                    call = ToolCall(call.call_id, name, file_call.arguments)
+                    await resolve_restore_record(file_call)
                 self.check_lifetime(context)
-                from services.task_execution.requirement_changes import gate as user_change_gate
-                await user_change_gate(self.executor)
+                if file_call is not None:
+                    decision = self.policy.decide(name, context, call.arguments)
+                    if decision.outcome == "deny":
+                        return self._observe_resource_result(ToolResult.not_executed(call=call, context=context, decision=decision), context)
+                bind_resolved=getattr(lifecycle,'bind_resolved_arguments',None)
+                if file_call is not None and bind_resolved is not None:
+                    await bind_resolved(original_call,call,context,decision)
+                await verify_chat_source()
+                manages_read = getattr(lifecycle, "manages_read", None)
+                managed = manages_read is not None and manages_read(decision) is True
+                if managed:
+                    lifecycle.bind_task(self.executor)
+                    row = await lifecycle.lookup(call, context, decision)
+                    self.check_lifetime(context)
+                    if row and row["status"] == "succeeded":
+                        _, _, result = await self.service.admit_read(call, lifecycle.admission(
+                            self.executor, call, context, row, verify_chat_source, None,
+                        ))
+                        return result
+                    context = await refresh_context(
+                        self.executor, current_request(self.executor, context), self.registry,
+                    )
+                    self.check_lifetime(context)
+                    # Only a genuine miss without further preparation can go straight
+                    # to the service. Recovery and recorded calls need a decision here.
+                    continuous = row is None and not lifecycle.recovery_only and static_read
+                    if not continuous:
+                        decision = self.policy.decide(name, context, call.arguments)
+                        if decision.outcome != "allow":
+                            return ToolResult.not_executed(call=call, context=context, decision=decision)
+                        if row:
+                            await verify_chat_source()
+                            await user_change_gate(self.executor)
+                            self.check_lifetime(context)
+                        replay = await lifecycle.replay_record(row, call, context, decision)
+                        if replay is not None:
+                            return replay
+                elif lifecycle is not None:
+                    replay = await lifecycle.replay(call, context, decision)
+                    if replay is not None:
+                        self.check_lifetime(context)
+                        return replay
+                if not continuous:
+                    validate_new_call()
+                if file_call is not None:
+                    prepare_resume=getattr(lifecycle,'prepare_file_resume',None)
+                    if prepare_resume is not None:
+                        await prepare_resume(file_call,call,context)
+                    async with workspace_lock(file_call.resolver.root, check=lambda: self.check_lifetime(context)):
+                        await file_call.prepare()
+                    context = replace(context, resource_versions=file_call.binding)
+                    decision = self.policy.decide(name, context, call.arguments)
+                if decision.outcome == "require_confirmation":
+                    binding = decision.confirmation_binding
+                    receipt = self._confirmations.get(binding)
+                    if receipt is None:
+                        if binding not in self._pending:
+                            self._pending[binding] = asyncio.create_task(self._confirm(call, context, decision))
+                        receipt = await self._pending[binding]
+                        self._confirmations[binding] = receipt
+                    # Fresh identity, flags, mode, authorization and resource facts.
+                    context = await refresh_context(self.executor, self.context(call.call_id), self.registry)
+                    if file_call is not None:
+                        context = replace(context, resource_versions=file_call.binding)
+                self.check_lifetime(context)
+                if decision.reason == "resource_notice":
+                    from loguru import logger
+                    logger.info(f"Tool confirm notify | tool={name} | task={context.task_id}")
+
+            async def verify_inputs():
                 await verify_chat_source()
                 if file_call is not None:
                     # Membership/manifest may have changed while approval waited.
@@ -213,6 +260,8 @@ class ToolRuntime:
                     from .resource_access import resource_boundary
                     file_call.resolver.access = resource_boundary(self.executor)
                     await file_call.verify()
+
+            def cached_result(call, context, decision):
                 if cache is not None and decision.cacheable and not getattr(lifecycle,'requires_fresh_read',False):
                     try:
                         raw = cache.get(name, cache_arguments(call))
@@ -235,12 +284,22 @@ class ToolRuntime:
                         if result.execution.status != "succeeded":
                             from .result import UncertainToolInvocationError
                             raise UncertainToolInvocationError("CACHED_TOOL_RESULT_NOT_COMPLETED")
-                        result=result.reused(call=call, context=context, decision=decision, cached=True)
-                        consume_cached=(getattr(lifecycle,'consume_cached',None)
-                            if getattr(lifecycle,'records_cache_consumption',False) is True else None)
-                        return await consume_cached(call,context,decision,result) if consume_cached is not None else result
+                        return result.reused(call=call, context=context, decision=decision, cached=True)
+                return None
+
+            def read_admission(call, context):
+                return lifecycle.admission(self.executor, call, context, None, verify_inputs, cached_result)
+
+            async def before_dispatch(call, context, service_decision):
+                self.check_lifetime(context)
+                await user_change_gate(self.executor)
+                await verify_inputs()
+                self.check_lifetime(context)
+                cached = cached_result(call, context, service_decision)
+                if cached is not None:
+                    return cached
                 if lifecycle is not None:
-                    return await lifecycle.begin(call, context, decision)
+                    return await lifecycle.begin(call, context, service_decision)
                 return None
 
             async def on_result(result):
@@ -281,7 +340,10 @@ class ToolRuntime:
 
             async with execution_guard():
                 result = await self.service.execute(call, context, confirmation=receipt,
-                                                    before_dispatch=before_dispatch, on_result=on_result)
+                                                    validate=validate_new_call if continuous else None,
+                                                    read_admission=read_admission if managed else None,
+                                                    before_dispatch=None if managed else before_dispatch,
+                                                    on_result=on_result)
                 if file_call is not None and result.exception is None and result.status in {"success", "empty"}:
                     self.resource_selections.record(file_call)
                     if name == "file_search":

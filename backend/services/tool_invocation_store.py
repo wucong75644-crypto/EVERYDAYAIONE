@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
 import hashlib
+import sys
 import json
 from typing import Any, Protocol
 
@@ -53,6 +56,60 @@ class DatabaseToolInvocationStore:
 
     def __init__(self, db: Any) -> None:
         self._db = db
+        self._reservation = None
+        self._record_insert = False
+
+    def for_task(self, state):
+        """Bind all ledger RPCs to the same task scope without changing the shared store."""
+        from services.task_execution.database_scope import task_database
+        db = task_database(self._db, state)
+        return self if db is self._db else DatabaseToolInvocationStore(db)
+
+    @asynccontextmanager
+    async def transaction(self, check):
+        """Join begin, final checks and optional cache receipt on one scoped connection."""
+        transaction = self._db.transaction()
+        opening = asyncio.create_task(asyncio.to_thread(transaction.__enter__))
+        try:
+            db = await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            await opening
+            await asyncio.to_thread(transaction.__exit__, *sys.exc_info())
+            raise
+        scoped = DatabaseToolInvocationStore(db)
+        scoped._record_insert = True
+        try:
+            yield scoped, db
+            check()
+        except BaseException:
+            await asyncio.to_thread(transaction.__exit__, *sys.exc_info())
+            raise
+        else:
+            # Once COMMIT is in flight, cancellation cannot roll it back. Only
+            # withdraw a proven, still-owned, undispatched insert after success.
+            commit = asyncio.create_task(asyncio.to_thread(transaction.__exit__, None, None, None))
+            try:
+                await asyncio.shield(commit)
+                check()
+            except (asyncio.CancelledError, Exception):
+                # Re-await proves COMMIT succeeded before compensating for any
+                # failed local guard. An unknown outcome propagates untouched.
+                await commit
+                if scoped._reservation is not None:
+                    await asyncio.to_thread(self._withdraw, *scoped._reservation)
+                raise
+
+    def _withdraw(self, task_id, token, row_id):
+        from core.db_scope import _scoped_cursor
+        with _scoped_cursor(self._db.pool, self._db.scope) as cursor:
+            cursor.execute("""
+                WITH owner AS (
+                    SELECT id FROM tasks WHERE id=%s AND execution_token=%s FOR UPDATE
+                )
+                DELETE FROM tool_invocations i USING owner
+                WHERE i.task_id=owner.id AND i.id=%s AND i.execution_token=%s
+                  AND i.status='running' AND i.completed_at IS NULL
+            """, (task_id, token, row_id, token))
 
     def lookup(self, *, task_id, conversation_id, turn_id, tool_call_id):
         """Read an existing record after current access checks; never register IO."""
@@ -92,6 +149,12 @@ class DatabaseToolInvocationStore:
         data = response.data if response else None
         if not isinstance(data, dict):
             raise RuntimeError("ACTOR_TOOL_INVOCATION_BEGIN_RESULT_INVALID")
+        if self._record_insert and data.get("outcome") == "execute":
+            row = (self._db.table("tool_invocations").select("id")
+                   .eq("task_id", task_id).eq("turn_id", turn_id)
+                   .eq("tool_call_id", tool_call_id.strip()).eq("execution_token", execution_token)
+                   .eq("status", "running").single().execute())
+            self._reservation = task_id, execution_token, row.data["id"]
         return data
 
     def mark_stale(

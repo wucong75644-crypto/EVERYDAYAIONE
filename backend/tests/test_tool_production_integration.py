@@ -822,6 +822,10 @@ async def test_actor_skill_candidate_result_does_not_enter_mcp_checkpoint(setup,
 
 @pytest.mark.parametrize("entry", ["chat", "loop"])
 @pytest.mark.parametrize(("tool", "raw", "issue_path"), [
+    ("web_search", '{"query":"x","query":"y"}', "$"),
+    ("web_search", '[]', "$"),
+    ("web_search", '{"query":"x","extra":1}', "$.extra"),
+    ("web_search", '{"query":" "}', "$.query"),
     ("file_search", '{"scope":"current","file_filter":"*.xlsx"}', "$.file_filter"),
     ("file_search", "[]", "$"),
     ("file_search", '{"scope":"current","scope":"workspace"}', "$"),
@@ -1030,7 +1034,7 @@ async def test_denied_single_chat_delivery(setup, monkeypatch, cancel):
 
 
 @pytest.mark.parametrize("name,args,counts", [
-    ("web_search", {"query": "x"}, (3, 1, 0, 1)),
+    ("web_search", {"query": "x"}, (2, 1, 0, 1)),
     ("file_delete", {"files": ["delete.txt"]}, (5, 2, 1, 1)),
 ])
 @pytest.mark.parametrize("entry", ["chat", "loop"])
@@ -1069,11 +1073,13 @@ async def test_single_policy_stages(entry, setup, monkeypatch, name, args, count
     await invoke(entry, executor, [tc(name, args, "original")], monkeypatch)
     plan.assert_not_called()
     assert actions.call_count == counts[0]
-    assert stages[:2] == [(0, 0, False, 0, 0), (1, 0, False, 0, 0)]
     if name == "file_delete":
+        assert stages[:2] == [(0, 0, False, 0, 0), (1, 0, False, 0, 0)]
         assert stages[2:] == [(1, 1, False, 0, 0), (1, 1, True, 0, 0), (2, 1, True, 1, 1)]
     else:
-        assert stages[2:] == [(1, 1, False, 0, 1)]
+        assert stages == [(0, 0, False, 0, 0), (1, 0, False, 0, 1)]
+        executor.handler.assert_awaited_once_with(name, args)
+        assert executor.db.reads.count("org_members") == 1
     assert (len(stages), refresh.await_count, executor.tool_confirmer.await_count,
             executor.handler.await_count) == counts
 
@@ -1150,3 +1156,179 @@ async def test_web_budget_expires_during_replay(setup):
     assert isinstance(result.exception, TimeoutError)
     executor.tool_confirmer.assert_not_awaited()
     executor.handler.assert_not_awaited()
+
+
+async def test_read_denial_then_invalid_arguments_leave_id_available(setup):
+    executor = MockHandlerExecutor(agent_domain="general", tool_entrypoint="model")
+    execute = executor.tool_runtime.execute
+    executor.db.active = False
+    denied = await execute("web_search", {"query": ""}, call_id="same")
+    assert denied.decision.outcome == "deny"
+    executor.db.active = True
+    invalid = await execute("web_search", {"query": ""}, call_id="same")
+    assert isinstance(invalid.exception, ValueError)
+    assert "$.query" in str(invalid.exception)
+    executor.handler.assert_not_awaited()
+    results = await asyncio.gather(*(
+        execute("web_search", {"query": "x"}, call_id="same") for _ in range(2)
+    ))
+    assert sum(r.execution.handler_started for r in results) == 1
+    executor.handler.assert_awaited_once_with("web_search", {"query": "x"})
+
+
+@pytest.fixture
+def managed_read(setup):
+    from uuid import uuid4
+    from services.task_execution.native_results import lifecycle_for
+    from tests.test_task_execution_native_results import case
+
+    state, context, actor, handler, *_ = case()
+    org_id = uuid4()
+    actor.task_execution_state = state.model_copy(update={"org_id": org_id})
+    context = replace(context, org_id=str(org_id))
+    executor = MockHandlerExecutor(
+        user_id=context.actor_user_id, org_id=context.org_id,
+        conversation_id=context.conversation_id, task_id=context.task_id,
+        agent_domain="general", tool_entrypoint="model",
+    )
+    runtime = executor.tool_runtime
+    store = handler._actor_invocation_store
+
+    async def run():
+        lifecycle = lifecycle_for(handler, context, runtime.registry, "web_search")
+        return await runtime.execute("web_search", {"query": "x"}, call_id="original", lifecycle=lifecycle)
+
+    return executor, store, run
+
+
+async def test_managed_read_lookup_miss_and_replay(managed_read, monkeypatch):
+    executor, store, run = managed_read
+    runtime = executor.tool_runtime
+    stages = []
+    decide = runtime.policy.decide
+
+    def decisions(*args, **kwargs):
+        stages.append(("policy", executor.db.reads.count("org_members")))
+        return decide(*args, **kwargs)
+
+    lookup = store.lookup
+
+    def read(**kwargs):
+        stages.append(("lookup", executor.handler.await_count))
+        return lookup(**kwargs)
+
+    monkeypatch.setattr(store, "lookup", read)
+    monkeypatch.setattr(runtime.policy, "decide", decisions)
+
+    first = await run()
+    assert first.execution.handler_started
+    assert stages == [("policy", 0), ("policy", 1), ("lookup", 0), ("policy", 2), ("policy", 3)]
+    stages.clear()
+    replay = await run()
+    assert replay.execution.replayed
+    assert stages == [("policy", 3), ("policy", 4), ("lookup", 1), ("policy", 5)]
+    executor.handler.assert_awaited_once()
+
+
+async def test_read_revision_gate_blocks_dispatch(setup):
+    from tests.test_task_execution_native_results import case
+    from services.task_execution.contracts import TaskError
+
+    state, context, *_ = case()
+    executor = MockHandlerExecutor(
+        user_id=context.actor_user_id, org_id=context.org_id,
+        conversation_id=context.conversation_id, task_id=context.task_id,
+        agent_domain="general", tool_entrypoint="model", image_execution_token="token",
+    )
+    executor._task_execution_state = state
+    executor.db.rpc = Mock()
+    executor.db.rpc.return_value.execute.return_value.data = {"outcome": "changed"}
+    result = await executor.tool_runtime.execute("web_search", {"query": "x"})
+    assert isinstance(result.exception, TaskError)
+    assert executor.db.rpc.call_args.args[0] == "check_agent_task_revision_gate"
+    assert executor.db.rpc.call_args.args[1]["p_requirements_revision"] == state.requirements_revision
+    executor.handler.assert_not_awaited()
+
+
+@pytest.mark.parametrize("hit", [False, True], ids=["miss", "hit"])
+async def test_managed_read_membership_revoked_during_lookup(managed_read, monkeypatch, hit):
+    from services.tools import result_payload
+
+    executor, store, run = managed_read
+    if hit:
+        assert (await run()).execution.handler_started
+        executor.handler.reset_mock()
+    restore = Mock(wraps=result_payload.restore_result)
+    monkeypatch.setattr(result_payload, "restore_result", restore)
+    table = executor.db.table
+    lookup = store.lookup
+    events = []
+    active = True
+
+    def read_table(name):
+        query = table(name)
+        if name == "org_members":
+            def member():
+                events.append("active" if active else "inactive")
+                return SimpleNamespace(data={"status": events[-1]})
+            query.execute = member
+        return query
+
+    def revoke(**kwargs):
+        nonlocal active
+        row = lookup(**kwargs)
+        events.append("hit" if row else "miss")
+        active = False
+        return row
+
+    monkeypatch.setattr(executor.db, "table", read_table)
+    monkeypatch.setattr(store, "lookup", revoke)
+    begin = Mock(wraps=store.begin)
+    monkeypatch.setattr(store, "begin", begin)
+    result = await run()
+    assert result.decision.outcome == "deny"
+    assert result.decision.reason == "identity_or_authorization_unavailable"
+    assert not result.execution.replayed and not result.execution.handler_started
+    assert events == ["active", "hit" if hit else "miss", "inactive"]
+    restore.assert_not_called()
+    begin.assert_not_called()
+    executor.handler.assert_not_awaited()
+
+
+@pytest.mark.parametrize("field", ["task_id", "conversation_id", "tool_entrypoint",
+                                    "execution_budget", "cancellation_event"])
+async def test_managed_read_cannot_rebind_inflight_request(managed_read, monkeypatch, field):
+    executor, store, run = managed_read
+    lookup = store.lookup
+
+    def change(**kwargs):
+        row = lookup(**kwargs)
+        replacement = {"execution_budget": SimpleNamespace(remaining=30),
+                       "cancellation_event": asyncio.Event(), "tool_entrypoint": "legacy_internal"}
+        setattr(executor, field, replacement.get(field, "different"))
+        return row
+
+    monkeypatch.setattr(store, "lookup", change)
+    result = await run()
+    assert isinstance(result.exception, PermissionError)
+    assert not result.execution.handler_started and not store.rows
+    executor.handler.assert_not_awaited()
+
+
+async def test_managed_read_permit_uses_last_policy_facts(managed_read, monkeypatch):
+    executor, store, run = managed_read
+    service = executor.tool_runtime.service
+    decisions = []
+    decide = service.policy.decide
+    approve = Mock(wraps=service.dispatcher._approve)
+
+    def observe(*args, **kwargs):
+        decisions.append(decide(*args, **kwargs))
+        return decisions[-1]
+
+    monkeypatch.setattr(service.policy, "decide", observe)
+    monkeypatch.setattr(service.dispatcher, "_approve", approve)
+    assert (await run()).execution.handler_started
+    assert approve.call_args.args[-1] is decisions[-1]
+    assert (await run()).execution.replayed
+    approve.assert_called_once()

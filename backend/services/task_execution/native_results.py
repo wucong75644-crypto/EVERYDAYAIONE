@@ -4,6 +4,8 @@ New managed tasks journal supported reads through the existing fenced Actor
 ledger. Reach writes use their explicit operation adapter; old tasks retain
 their existing lifecycle.
 """
+import asyncio
+from contextlib import AsyncExitStack, asynccontextmanager
 import hashlib
 from uuid import UUID
 
@@ -40,7 +42,6 @@ def supports_read(spec,decision):
 
 
 class ManagedReadLifecycle(ActorToolLifecycle):
-    records_cache_consumption=True
     def __init__(self,handler,context,*,spec,registry=None,recovery_only=False):
         super().__init__(handler,context,recovery_only=recovery_only)
         self.spec=spec
@@ -65,12 +66,111 @@ class ManagedReadLifecycle(ActorToolLifecycle):
             from .reach_operations import ReachOperationLifecycle
             self.write_lifecycle=ReachOperationLifecycle(self.handler,context,registry=self.registry,recovery_only=self.recovery_only)
             return await self.write_lifecycle.replay(call,context,decision)
-        if supports_read(self.spec,decision):
-            remember_arguments(self.handler,call,context)
+        return await super().replay(call,context,decision)
+
+    def manages_read(self, decision):
+        return supports_read(self.spec, decision)
+
+    def bind_task(self, executor):
+        from .database_scope import task_database
+        self.state = self.handler._actor_runtime.task_execution_state
+        executor.db = task_database(executor.db, self.state)
+
+    async def lookup(self, call, context, decision):
+        if supports_read(self.spec, decision):
+            remember_arguments(self.handler, call, context)
+            from services.tool_invocation_store import DatabaseToolInvocationStore
+            if isinstance(self.store, DatabaseToolInvocationStore):
+                self.store = self.store.for_task(self.handler._actor_runtime.task_execution_state)
             self.requires_fresh_read=(self.spec.name=='erp_product_query' and call.arguments.get('action')=='product_detail'
                 and any(op.tool_name=='erp_execute' and op.status in {'accepted','uncertain'}
                     for op in self.handler._actor_runtime.task_execution_state.operations))
-        return await super().replay(call,context,decision)
+        return await super().lookup(call, context, decision)
+
+    @asynccontextmanager
+    async def admission(self, executor, call, context, row, verify, cached_result):
+        """Keep stale recovery independent. Roll back an unused reservation on rejection."""
+        from services.tool_invocation_store import DatabaseToolInvocationStore
+
+        from psycopg.errors import InsufficientPrivilege
+        from services.tools.execution import ToolExecutionService
+        from services.tools.runtime_context import (
+            check_delivery, current_request, refresh_resources, refresh_authorization, unavailable_authorization,
+        )
+        from .requirement_changes import gate
+
+        deadline = bound = None
+        token = self.handler._actor_execution_token
+
+        def latest_request():
+            nonlocal bound
+            bound = current_request(executor, context)
+            return bound
+
+        def check():
+            if db is not None and (getattr(executor, "_task_execution_state", None) is not self.state
+                    or executor._task_id != context.task_id or not token
+                    or executor.image_execution_token != token or self.handler._actor_execution_token != token):
+                raise PermissionError("TASK_READ_ARGUMENT_SCOPE_DENIED")
+            if bound is not None:
+                check_delivery(executor, bound, call.name)
+            ToolExecutionService.check_lifetime(context, deadline)
+
+        async with AsyncExitStack() as stack:
+            store, db = self.store, None
+
+            async def before_begin():
+                nonlocal store, db, context
+                check()
+                # Resource loaders can borrow the same pool. Finish before taking a connection.
+                context = await refresh_resources(executor, context)
+                await verify()
+                check()
+                if isinstance(store, DatabaseToolInvocationStore):
+                    store, db = await stack.enter_async_context(store.transaction(check))
+                    check()
+                return store
+
+            if row is None:
+                invocation = await self.reserve(call, context, before_begin=before_begin)
+            else:
+                await before_begin()
+                invocation = None
+            check()
+            if db is not None:
+                # begin already locks the task. A lookup hit must also
+                # serialize with steer. The revision RPC checks the user
+                # before waiting on state, so keep that user stable too.
+                def lock_owner():
+                    if row is not None:
+                        db.table("tasks").select("id").eq("id", context.task_id).single().execute()
+                    db.table("users").select("id").eq("id", context.actor_user_id).single().execute()
+                await asyncio.to_thread(lock_owner)
+            try:
+                deadline = await gate(executor, transaction=db)
+            except InsufficientPrivilege:
+                current = unavailable_authorization(context)
+            else:
+                check()
+                current = await refresh_authorization(
+                    executor, context, self.registry, db=db, latest_request=latest_request,
+                )
+            ToolExecutionService.check_lifetime(context, deadline)
+
+            async def resolve(decision):
+                if row is not None:
+                    return await self.replay_record(row, call, current, decision)
+                replay = self.resolve_reservation(invocation, call, current, decision)
+                if replay is not None:
+                    return replay
+                cached = cached_result(call, current, decision)
+                if cached is not None:
+                    return await self.complete_cached(call, current, cached, store)
+                return None
+
+            yield current, resolve
+            if db is None:
+                check()
 
     async def begin(self,call,context,decision):
         if getattr(self,'write_lifecycle',None) is not None:return await self.write_lifecycle.begin(call,context,decision)
@@ -80,15 +180,12 @@ class ManagedReadLifecycle(ActorToolLifecycle):
         if getattr(self,'write_lifecycle',None) is not None:return await self.write_lifecycle.complete(result)
         return await super().complete(result)
 
-    async def consume_cached(self,call,context,decision,result):
-        if not supports_read(self.spec,decision):return result
-        existing=await self.begin(call,context,decision)
-        if existing is not None:return existing
+    async def complete_cached(self, call, context, result, store):
         # The record describes an authorized cache consumption. Preserve its
         # cached/handler_started flags and original provenance; do not pretend
         # that a second query or business handler ran.
         from services.handlers.chat_tool_mixin import ChatToolMixin
-        await ChatToolMixin._complete_actor_tool_invocation(self.handler,store=self.store,task_id=context.task_id,
+        await ChatToolMixin._complete_actor_tool_invocation(self.handler,store=store,task_id=context.task_id,
             turn_id=self.handler._actor_turn_id,tool_call_id=call.call_id,status='succeeded',result=result,error_message='')
         return result
 

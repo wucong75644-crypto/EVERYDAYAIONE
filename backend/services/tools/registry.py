@@ -47,6 +47,10 @@ class ResolvedTools:
         return [spec.to_schema() for spec in self.advertised.values()]
 
 
+def within_authorized_scope(name: str, allowed: frozenset[str] | None) -> bool:
+    return allowed is None or name in allowed
+
+
 class ToolRegistry:
     """Holds definitions only. Every request must supply its own context/policy."""
 
@@ -140,6 +144,6 @@ class ToolRegistry:
         for flag in availability.feature_flags:
             if context.feature_flags.get(flag) is not True:
                 return f"feature_unavailable:{flag}"
-        if context.authorized_tool_names is not None and spec.name not in context.authorized_tool_names:
+        if not within_authorized_scope(spec.name, context.authorized_tool_names):
             return "outside_authorized_scope"
         return None

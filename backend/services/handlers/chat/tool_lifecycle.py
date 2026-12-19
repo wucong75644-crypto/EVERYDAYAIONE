@@ -29,16 +29,25 @@ class ActorToolLifecycle:
                 and bool(getattr(h, "_actor_turn_id", None))
                 and bool(getattr(h, "_actor_execution_token", None)))
 
+    def needs_replay(self, decision):
+        return self.recovery_only or self._enabled(decision)
+
     async def replay(self, call, context, decision):
+        row = await self.lookup(call, context, decision)
+        return await self.replay_record(row, call, context, decision)
+
+    async def lookup(self, call, context, decision):
         if not self._enabled(decision):
             if self.recovery_only and decision.effects != ('none',):
                 raise UncertainToolInvocationError('ACTOR_RECOVERY_UNRECORDED_EFFECT')
             return None
-        from services.tool_invocation_store import hash_tool_arguments
-        row = await asyncio.to_thread(
+        return await asyncio.to_thread(
             self.store.lookup, task_id=context.task_id, conversation_id=context.conversation_id,
             turn_id=self.handler._actor_turn_id, tool_call_id=call.call_id,
         )
+
+    async def replay_record(self, row, call, context, decision):
+        from services.tool_invocation_store import hash_tool_arguments
         if not row:
             if self.recovery_only and decision.effects != ('none',):
                 raise UncertainToolInvocationError('ACTOR_RECOVERY_UNRECORDED_EFFECT')
@@ -75,12 +84,18 @@ class ActorToolLifecycle:
     async def begin(self, call, context, decision):
         if not self._enabled(decision):
             return None
+        invocation = await self.reserve(call, context)
+        return self.resolve_reservation(invocation, call, context, decision)
+
+    async def reserve(self, call, context, *, before_begin=None):
         from services.handlers.chat_tool_mixin import ChatToolMixin
-        invocation = await ChatToolMixin._begin_actor_tool_invocation(
+        return await ChatToolMixin._begin_actor_tool_invocation(
             self.handler, store=self.store, task_id=context.task_id,
             conversation_id=context.conversation_id, tool_call_id=call.call_id,
-            tool_name=call.name, args=thaw(call.arguments),
+            tool_name=call.name, args=thaw(call.arguments), before_begin=before_begin,
         )
+
+    def resolve_reservation(self, invocation, call, context, decision):
         if not invocation:
             raise PermissionError("ACTOR_TOOL_INVOCATION_UNAVAILABLE")
         outcome = invocation.get("outcome")

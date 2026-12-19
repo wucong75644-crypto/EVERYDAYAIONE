@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 import json
 from typing import Any, AsyncIterator
 from uuid import UUID
 
+from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -150,10 +151,27 @@ def _rpc_response(rows: list[dict[str, Any]]) -> Any:
     return value
 
 
+@contextmanager
+def _scoped_cursor(pool, scope, bound=None):
+    if bound is not None:
+        # Keep statement failures local when an existing reader handles them.
+        # psycopg nests a savepoint on the already scoped connection.
+        with bound.connection.transaction():
+            yield bound
+        return
+    with pool.connection() as conn:
+        conn.autocommit = True
+        with conn.transaction():
+            with conn.cursor(row_factory=dict_row) as cursor:
+                cursor.execute(SET_DATABASE_SCOPE_SQL, scope.settings)
+                yield cursor
+
+
 class ScopedQueryBuilder:
     """在单个同步事务内注入 Scope 后执行既有 QueryBuilder。"""
 
-    def __init__(self, builder: Any, scope: DatabaseScope):
+    def __init__(self, builder: Any, scope: DatabaseScope, cursor=None):
+        self._cursor = cursor
         self._builder = builder
         self._scope = scope
 
@@ -186,21 +204,20 @@ class ScopedQueryBuilder:
         sql, params = builders[self._builder._operation]()
         if not sql:
             return QueryResponse(data=[])
+        if self._cursor is not None and self._builder._operation == "select":
+            # A bound read must keep the row it authorized stable until commit.
+            sql += " FOR SHARE"
         total_count = None
-        with self._builder._pool.connection() as connection:
-            connection.autocommit = True
-            with connection.transaction():
-                with connection.cursor(row_factory=dict_row) as cursor:
-                    cursor.execute(SET_DATABASE_SCOPE_SQL, self._scope.settings)
-                    cursor.execute(sql, params)
-                    rows = cursor.fetchall() if cursor.description else []
-                    if (
-                        self._builder._count_mode == "exact"
-                        and self._builder._operation == "select"
-                    ):
-                        count_sql, count_params = self._builder._build_count_query()
-                        cursor.execute(count_sql, count_params)
-                        total_count = cursor.fetchone()["count"]
+        with _scoped_cursor(self._builder._pool, self._scope, self._cursor) as cursor:
+            cursor.execute(sql, params)
+            rows = cursor.fetchall() if cursor.description else []
+            if (
+                self._builder._count_mode == "exact"
+                and self._builder._operation == "select"
+            ):
+                count_sql, count_params = self._builder._build_count_query()
+                cursor.execute(count_sql, count_params)
+                total_count = cursor.fetchone()["count"]
         rows = [_serialize_row(row) for row in rows]
         if self._builder._single:
             if not rows:
@@ -236,7 +253,8 @@ class _ScopedNotProxy:
 class ScopedRpcCaller:
     """在单个同步事务内注入 Scope 后调用 RPC。"""
 
-    def __init__(self, caller: Any, scope: DatabaseScope):
+    def __init__(self, caller: Any, scope: DatabaseScope, cursor=None):
+        self._cursor = cursor
         self._caller = caller
         self._scope = scope
 
@@ -244,13 +262,9 @@ class ScopedRpcCaller:
         from core.local_db import QueryResponse
 
         sql, params = _rpc_sql(self._caller._func_name, self._caller._params)
-        with self._caller._pool.connection() as connection:
-            connection.autocommit = True
-            with connection.transaction():
-                with connection.cursor(row_factory=dict_row) as cursor:
-                    cursor.execute(SET_DATABASE_SCOPE_SQL, self._scope.settings)
-                    cursor.execute(sql, params)
-                    rows = cursor.fetchall() if cursor.description else None
+        with _scoped_cursor(self._caller._pool, self._scope, self._cursor) as cursor:
+            cursor.execute(sql, params)
+            rows = cursor.fetchall() if cursor.description else None
         return QueryResponse(
             data=_rpc_response(rows) if rows is not None else None
         )
@@ -337,18 +351,37 @@ class ScopedDatabaseClient:
             else client
         )
         self.scope = scope
+        self._cursor = None
+        if isinstance(client, ScopedDatabaseClient) and client._cursor is not None:
+            if client.scope != scope:
+                raise PermissionError("Cannot change identity inside a scoped transaction")
+            self._cursor = client._cursor
+
+    @contextmanager
+    def transaction(self):
+        """Bind RPCs and locking table reads (FOR SHARE) to one transaction."""
+        if self._cursor is not None:
+            raise RuntimeError("Nested scoped transaction")
+        with _scoped_cursor(self.pool, self.scope) as cursor:
+            bound = ScopedDatabaseClient(self, self.scope)
+            bound._cursor = cursor
+            yield bound
+            # PostgreSQL accepts COMMIT on an aborted transaction as ROLLBACK.
+            # Never let that look like a successful reservation to the caller.
+            if cursor.connection.info.transaction_status != TransactionStatus.INTRANS:
+                raise RuntimeError("SCOPED_TRANSACTION_NOT_ACTIVE")
 
     @property
     def pool(self) -> Any:
         return self._client.pool
 
     def table(self, name: str) -> ScopedQueryBuilder:
-        return ScopedQueryBuilder(self._client.table(name), self.scope)
+        return ScopedQueryBuilder(self._client.table(name), self.scope, self._cursor)
 
     def rpc(
         self, name: str, params: dict[str, Any] | None = None,
     ) -> ScopedRpcCaller:
-        return ScopedRpcCaller(self._client.rpc(name, params), self.scope)
+        return ScopedRpcCaller(self._client.rpc(name, params), self.scope, self._cursor)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._client, name)

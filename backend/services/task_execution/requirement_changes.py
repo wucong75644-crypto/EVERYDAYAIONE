@@ -263,7 +263,7 @@ async def apply_review(*,runtime,prepared,blocks,text,has_tool_calls,model_round
     if original_skills is not None and skills is not original_skills:original_skills.adopt(skills);runtime.skill_runtime=original_skills
 
 
-async def gate(executor):
+async def gate(executor, *, transaction=None):
     """Recheck durable input at the last native boundary, without approving it."""
     state=getattr(executor,'_task_execution_state',None)
     if state is None or state.image_binding_version<3:return
@@ -273,7 +273,9 @@ async def gate(executor):
     if db is None or task is None or token is None:return  # Unfenced legacy read adapters retain their original path.
     import asyncio
     from .database_scope import task_database
-    db = task_database(db, state)
+    db = task_database(transaction if transaction is not None else db, state)
+    import time
+    started = time.monotonic()
     result=await asyncio.to_thread(lambda:db.rpc('check_agent_task_revision_gate',{
         'p_task_id':str(task),'p_execution_token':str(token),'p_logical_task_id':str(state.root_task_id),
         'p_requirements_revision':state.requirements_revision}).execute())
@@ -281,7 +283,11 @@ async def gate(executor):
         raise TaskError('TASK_USER_INPUT_CHANGED' if state.model_directed else 'TASK_USER_CHANGE_REVIEW_REQUIRED')
     # The per-turn executor owns this immutable facade, never the shared pool's
     # identity. Native prepare/settlement and receipts need the same scope.
-    executor.db = db
+    if transaction is None:
+        executor.db = db
+    seconds = result.data.get("lease_seconds_at_statement")
+    if seconds is not None:
+        return started + float(seconds)
 
 
 def phase_repair(runtime):
