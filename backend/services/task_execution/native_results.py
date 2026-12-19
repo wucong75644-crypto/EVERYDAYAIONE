@@ -41,7 +41,7 @@ def supports_read(spec,decision):
         and (spec.name in PLAIN_READS or spec.policy_rules.action_rule in ACTION_READ_RULES or reviewed_mcp_read(spec)))
 
 
-class ManagedReadLifecycle(ActorToolLifecycle):
+class ManagedInvocationLifecycle(ActorToolLifecycle):
     def __init__(self,handler,context,*,spec,registry=None,recovery_only=False):
         super().__init__(handler,context,recovery_only=recovery_only)
         self.spec=spec
@@ -68,20 +68,24 @@ class ManagedReadLifecycle(ActorToolLifecycle):
             return await self.write_lifecycle.replay(call,context,decision)
         return await super().replay(call,context,decision)
 
-    def manages_read(self, decision):
-        return supports_read(self.spec, decision)
+    def requires_admission(self, decision):
+        return supports_read(self.spec, decision) or decision.replay_requirement == "record_required"
 
-    def bind_task(self, executor):
+    async def lookup(self, call, context, decision, *, executor=None):
         from .database_scope import task_database
-        self.state = self.handler._actor_runtime.task_execution_state
-        executor.db = task_database(executor.db, self.state)
+        from services.tool_invocation_store import DatabaseToolInvocationStore
 
-    async def lookup(self, call, context, decision):
-        if supports_read(self.spec, decision):
+        if not self.requires_admission(decision):
+            return await super().lookup(call, context, decision)
+        self.state = check_task_scope(self.handler, context)
+        if executor is not None:
+            executor.db = task_database(executor.db, self.state)
+        if isinstance(self.store, DatabaseToolInvocationStore):
+            self.store = self.store.for_task(self.state)
+        # Ledger qualification alone never grants argument retention or import.
+        self.importable_read = supports_read(self.spec, decision)
+        if self.importable_read:
             remember_arguments(self.handler, call, context)
-            from services.tool_invocation_store import DatabaseToolInvocationStore
-            if isinstance(self.store, DatabaseToolInvocationStore):
-                self.store = self.store.for_task(self.handler._actor_runtime.task_execution_state)
             self.requires_fresh_read=(self.spec.name=='erp_product_query' and call.arguments.get('action')=='product_detail'
                 and any(op.tool_name=='erp_execute' and op.status in {'accepted','uncertain'}
                     for op in self.handler._actor_runtime.task_execution_state.operations))
@@ -190,15 +194,20 @@ class ManagedReadLifecycle(ActorToolLifecycle):
         return result
 
 
-def remember_arguments(handler,call,context):
-    from services.tools.spec import thaw
-    from services.tool_invocation_store import hash_tool_arguments
-    import json
+def check_task_scope(handler, context):
     runtime=handler._actor_runtime;state=runtime.task_execution_state
     if (context.task_id!=runtime.task_id or context.actor_user_id!=str(state.actor_user_id)
         or context.workspace_owner_id!=state.execution_identity.workspace_owner_id
         or context.org_id!=(str(state.org_id) if state.org_id else None)
         or context.conversation_id!=str(state.conversation_id)):raise TaskError('TASK_READ_ARGUMENT_SCOPE_DENIED')
+    return state
+
+
+def remember_arguments(handler,call,context):
+    from services.tools.spec import thaw
+    from services.tool_invocation_store import hash_tool_arguments
+    import json
+    runtime=handler._actor_runtime
     previous=getattr(runtime,'task_read_arguments',None)
     value=previous or {'version':1,'task_id':runtime.task_id,'turn_id':str(handler._actor_turn_id),'calls':{}}
     if (value['task_id'],value['turn_id'])!=(runtime.task_id,str(handler._actor_turn_id)):
@@ -244,8 +253,9 @@ def lifecycle_for(handler,context,registry,name,*,recovery_only=False):
         from .sandbox_operations import SandboxOperationLifecycle
         return SandboxOperationLifecycle(handler,context,registry=registry,recovery_only=recovery_only)
     if (isinstance(state,TaskState) and state.image_binding_version>=3 and spec is not None
-            and (spec.name in PLAIN_READS or spec.policy_rules.action_rule in ACTION_READ_RULES or reviewed_mcp_read(spec))):
-        return ManagedReadLifecycle(handler,context,spec=spec,registry=registry,recovery_only=recovery_only)
+            and (spec.replay_requirement == "record_required" or spec.name in PLAIN_READS
+                 or spec.policy_rules.action_rule in ACTION_READ_RULES)):
+        return ManagedInvocationLifecycle(handler,context,spec=spec,registry=registry,recovery_only=recovery_only)
     return ActorToolLifecycle(handler,context,recovery_only=recovery_only)
 
 

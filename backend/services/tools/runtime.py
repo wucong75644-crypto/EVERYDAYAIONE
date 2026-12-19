@@ -191,25 +191,28 @@ class ToolRuntime:
                 if file_call is not None and bind_resolved is not None:
                     await bind_resolved(original_call,call,context,decision)
                 await verify_chat_source()
-                manages_read = getattr(lifecycle, "manages_read", None)
-                managed = manages_read is not None and manages_read(decision) is True
+                requires_admission = getattr(lifecycle, "requires_admission", None)
+                managed = requires_admission is not None and requires_admission(decision) is True
                 if managed:
-                    lifecycle.bind_task(self.executor)
-                    row = await lifecycle.lookup(call, context, decision)
+                    row = await lifecycle.lookup(call, context, decision, executor=self.executor)
                     self.check_lifetime(context)
                     if row and row["status"] == "succeeded":
-                        _, _, result = await self.service.admit_read(call, lifecycle.admission(
+                        _, _, result = await self.service.admit_invocation(call, lifecycle.admission(
                             self.executor, call, context, row, verify_chat_source, None,
                         ))
                         return result
-                    context = await refresh_context(
-                        self.executor, current_request(self.executor, context), self.registry,
-                    )
-                    self.check_lifetime(context)
+                    # A fresh forced reservation refreshes authorization inside
+                    # admission. No replay or preparation consumes it here.
+                    fresh_record = row is None and not lifecycle.recovery_only and not lifecycle.importable_read
+                    if not fresh_record:
+                        context = await refresh_context(
+                            self.executor, current_request(self.executor, context), self.registry,
+                        )
+                        self.check_lifetime(context)
                     # Only a genuine miss without further preparation can go straight
                     # to the service. Recovery and recorded calls need a decision here.
                     continuous = row is None and not lifecycle.recovery_only and static_read
-                    if not continuous:
+                    if not continuous and not fresh_record:
                         decision = self.policy.decide(name, context, call.arguments)
                         if decision.outcome != "allow":
                             return ToolResult.not_executed(call=call, context=context, decision=decision)
@@ -287,7 +290,7 @@ class ToolRuntime:
                         return result.reused(call=call, context=context, decision=decision, cached=True)
                 return None
 
-            def read_admission(call, context):
+            def invocation_admission(call, context):
                 return lifecycle.admission(self.executor, call, context, None, verify_inputs, cached_result)
 
             async def before_dispatch(call, context, service_decision):
@@ -348,7 +351,7 @@ class ToolRuntime:
             async with execution_guard():
                 result = await self.service.execute(call, context, confirmation=receipt,
                                                     validate=validate_new_call if continuous else None,
-                                                    read_admission=read_admission if managed else None,
+                                                    invocation_admission=invocation_admission if managed else None,
                                                     before_dispatch=None if managed else before_dispatch,
                                                     on_result=on_result)
                 if file_call is not None and result.exception is None and result.status in {"success", "empty"}:
