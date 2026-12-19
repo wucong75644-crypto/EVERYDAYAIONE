@@ -69,7 +69,7 @@ async def test_original_tool_runtime_returns_knowledge_outcomes_without_owning_t
         if outcome == 'denied':
             raise PermissionError('knowledge access revoked')
         return {'items': [], 'status': 'not_found_in_scope'}
-    run.execute = execute
+    run.execute = Mock(side_effect=execute)
     executor = MockHandlerExecutor(agent_domain='general', knowledge_run=run)
     executor._handlers['knowledge_search'] = executor._knowledge_handler('search')
     result = await executor.tool_runtime.execute('knowledge_search', {'query': '规则'}, call_id='lookup')
@@ -79,6 +79,14 @@ async def test_original_tool_runtime_returns_knowledge_outcomes_without_owning_t
         assert json.loads(content[0]['text'])['items'] == []
     else:
         assert isinstance(content, str)
-        assert '工具执行失败' in content
+        expected = 'TOOL_TIMEOUT' if outcome == 'timeout' else 'TOOL_EXECUTION_FAILED'
+        assert result.error.kind == expected
+        assert result.execution.handler_started and result.execution.status == 'failed'
+        assert expected in content == result.model_content('tool_loop')
+        assert result.display['text'] in content
+        assert str(result.exception) not in content
+        if outcome == 'timeout':
+            assert '超时' in result.display['text']
     # Retrieval cannot settle the conversation, dispatch another tool, or retry.
+    run.execute.assert_called_once()
     executor.handler.assert_not_awaited()
