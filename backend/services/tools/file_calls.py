@@ -72,6 +72,24 @@ class PreparedFileCall:
                 values.append((str(path), None))
         return tuple(values)
 
+    def recheck_access(self, *, force=False):
+        """Re-resolve fixed targets under current grants. Never widen a prepared inventory."""
+        from .resource_access import resource_boundary, ResourceAccessError
+        access = resource_boundary(self.resolver.owner)
+        manifest = getattr(self.resolver.owner, "resource_manifest", None)
+        changed = access != self.resolver.access or manifest != self.resolver.manifest
+        if not (force or changed or access.unavailable_reason):
+            return
+        if not self.targets:
+            if changed:
+                raise ResourceAccessError("RESOURCE_ACTION_DENIED", "文件范围已变化，请重新核对授权。")
+            resolve_file_call(self.resolver.owner, self.name, self.arguments)
+            return
+        self.resolver.access = access
+        self.resolver.manifest = manifest
+        for target in self.targets:
+            self.resolver.guarded(str(target.path))
+
     def target_identity(self, target):
         return (self.resolver.action, self.resolver.scope, str(target.path.relative_to(self.resolver.root)))
 

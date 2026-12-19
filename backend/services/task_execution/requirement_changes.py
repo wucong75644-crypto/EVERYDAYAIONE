@@ -294,7 +294,7 @@ async def gate(executor, *, transaction=None):
         return started + float(seconds)
 
 
-async def check_submission(executor):
+async def check_submission(executor, *, fallback_identity=None):
     """Recheck only request-owned handles if identity verification still has to wait."""
     from functools import partial
     from types import SimpleNamespace
@@ -305,6 +305,12 @@ async def check_submission(executor):
     deadline = await gate(executor)
     check = partial(ToolExecutionService.check_lifetime, handles, deadline)
     check()
+    # Only a successful fenced revision RPC supplies a lease. Unfenced
+    # adapters must prove identity themselves before submitting code.
+    if deadline is None and fallback_identity is not None:
+        import asyncio
+        await asyncio.to_thread(fallback_identity)
+        check()
     return check
 
 

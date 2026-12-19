@@ -118,6 +118,10 @@ class ManagedInvocationLifecycle(ActorToolLifecycle):
                 raise PermissionError("TASK_READ_ARGUMENT_SCOPE_DENIED")
             if bound is not None:
                 check_delivery(executor, bound, call.name)
+                from services.tools.file_calls import active_file_call
+                prepared = active_file_call(call.name)
+                if prepared is not None:
+                    prepared.recheck_access()
             ToolExecutionService.check_lifetime(context, deadline)
 
         async with AsyncExitStack() as stack:

@@ -216,16 +216,29 @@ class KernelManager:
             raise KeyError(f"Kernel 不存在或已死亡: {conversation_id[:8]}")
 
         async with kernel.lock:
-            if before_dispatch is not None:await before_dispatch()
-            kernel.last_active = time.monotonic()
-            pending = asyncio.create_task(self._send_and_recv(kernel, code, timeout,**(
-                {'response_observer':response_observer} if response_observer is not None else {})))
+            submitted = False
+
+            async def send():
+                nonlocal submitted
+                if before_dispatch is not None:
+                    await before_dispatch()
+                # No task switch between the final check and stdin.write.
+                submitted = True
+                kernel.last_active = time.monotonic()
+                return await self._send_and_recv(kernel, code, timeout, response_observer=response_observer)
+
+            pending = asyncio.create_task(send())
             try:
                 return await asyncio.shield(pending)
             except asyncio.CancelledError:
                 # Keep the caller's workspace lease until the worker acknowledges
                 # interruption. Otherwise cancelled code can outlive the lock.
                 from services.workspace_coordination import drain_file_task
+                if not submitted:
+                    pending.cancel()
+                    await drain_file_task(pending)
+                    raise
+
                 async def settle():
                     self.interrupt(conversation_id)
                     try:
@@ -456,7 +469,9 @@ class KernelManager:
         if response_observer is not None:
             if (not isinstance(response,dict) or response.get('id')!=req_id
                 or response.get('status') not in {'ok','error','timeout','interrupted'}
-                or not isinstance(response.get('stdout',''),str) or not isinstance(response.get('emit_payloads',[]),list)):
+                or not isinstance(response.get('stdout'), str)
+                or not isinstance(response.get('emit_payloads', []), list)
+                or any(not isinstance(item, dict) for item in response.get('emit_payloads', []))):
                 return 'error','❌ Kernel 回复无法与原代码调用核对',[]
             import hashlib
             response_observer({'request_id':req_id,'status':response['status'],

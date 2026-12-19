@@ -29,34 +29,29 @@ class SandboxToolMixin:
 
         from core.config import get_settings
         from services.agent.agent_result import AgentResult
-        from services.sandbox.functions import (
-            build_sandbox_executor,
-            compute_code_hash,
-        )
+        from services.sandbox.functions import build_sandbox_executor
+        from services.sandbox.executor import execution_metadata, failure_result
+        from services.task_execution.contracts import TaskState
+
+        state = getattr(self, "_task_execution_state", None)
+        managed = isinstance(state, TaskState) and state.image_binding_version >= 3
+        code = args.get("code") or ""
+        description = args.get("description", "")
+        executor = None
+
+        def failure(error=None, *, rejection=None):
+            metadata = execution_metadata(code, managed_task=managed, executor=executor, failed=True)
+            return failure_result(metadata, error, rejection=rejection)
 
         settings = get_settings()
         if not settings.sandbox_enabled:
-            return AgentResult(
-                summary="代码执行功能已关闭，请联系管理员启用",
-                status="error",
-                error_message="Feature disabled: sandbox_enabled=false",
-                metadata={"retryable": False},
-            )
-
-        code = args.get("code", "")
-        description = args.get("description", "")
+            return failure(rejection="TOOL_POLICY_DENIED")
         if not code:
-            return AgentResult(
-                summary="代码不能为空",
-                status="error",
-                error_message="Validation: code is required",
-                metadata={"retryable": True},
-            )
+            return failure(rejection="TOOL_ARGUMENTS_INVALID")
 
         start_ms = int(_time.monotonic() * 1000)
         status = "success"
         result = ""
-        executor=None
 
         try:
             # sandbox 超时受 budget 约束（防止 sandbox 120s 但 budget 只剩 30s）
@@ -75,9 +70,6 @@ class SandboxToolMixin:
                     _cache.set_staging_dir(_staging)
 
             from services.sandbox.kernel_manager import get_kernel_manager
-            from services.task_execution.contracts import TaskState
-            task_state=getattr(self,'_task_execution_state',None)
-            managed_options={'managed_task':True} if isinstance(task_state,TaskState) and task_state.image_binding_version>=3 else {}
             executor = build_sandbox_executor(
                 timeout=_timeout,
                 max_result_chars=settings.sandbox_max_result_chars,
@@ -85,13 +77,15 @@ class SandboxToolMixin:
                 org_id=self.org_id,
                 conversation_id=self.conversation_id,
                 kernel_manager=get_kernel_manager(),
-                **managed_options,
+                **({"managed_task": True} if managed else {}),
             )
-            if managed_options and getattr(self,'image_execution_token',None) is not None:
-                from services.task_execution.requirement_changes import check_submission
-                executor._before_managed_submit=lambda: check_submission(self)
             from services.tools.dispatcher import current_dispatch_call_id
-            binding = getattr(self, '_chat_source_bindings', {}).get(current_dispatch_call_id())
+            from services.tools.runtime_context import check_kernel_submission, request_context
+            call_id = current_dispatch_call_id()
+            if call_id is not None or managed:
+                bound = request_context(self, call_id=call_id)
+                executor._before_managed_submit = lambda: check_kernel_submission(self, bound)
+            binding = getattr(self, '_chat_source_bindings', {}).get(call_id)
             if binding is not None and binding[1]['mode'] == 'exact':
                 executor._expected_document_text = binding[1]['text']
             result = await executor.execute(code, description)
@@ -108,15 +102,11 @@ class SandboxToolMixin:
 
             return result
         except Exception as e:
+            from services.conversation_state import ConversationPauseRequested
+            if isinstance(e, ConversationPauseRequested):
+                raise
             status = "failed"
-            result = AgentResult(
-                summary=f"沙盒执行异常: {e}",
-                status="error",
-                error_message=str(e),
-                metadata={"retryable": False, **(
-                    executor._execution_metadata(code, failed=True) if executor is not None else {}
-                )},
-            )
+            result = failure(e)
             return result
         finally:
             # Fire-and-forget: 记录执行指标
