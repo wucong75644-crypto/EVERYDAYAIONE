@@ -323,18 +323,18 @@ async def test_cache_failure_state_and_single_audit_per_consumption(setup,monkey
     writes=[]
     async def audit(_db,entry): writes.append(entry)
     monkeypatch.setattr('services.agent.tool_audit.record_tool_audit',audit)
-    for id in ('first','cached'):
+    for id in ('first','second'):
         await loop._execute_tools([tc('social_crawler',{'file':'overview'},id)],[],'',ctx)
         result=loop._turn_tool_outcomes[0][1]
         assert result.status=='error' and result.is_failure
         assert result.raw.summary==raw.summary and result.agent_context['tokens_used']==raw.tokens_used
         assert result.metadata==raw.metadata
-        assert (result.raw is raw)==(id=='first')  # 06 caches an isolated snapshot
-        assert result.execution.cached == (id=='cached')
+        assert result.raw is raw and result.chargeable_tokens == 12
+        assert not result.execution.cached
     await asyncio.sleep(0)
-    assert len(writes)==2 and [w.is_cached for w in writes]==[False,True]
+    assert len(writes)==2 and [w.is_cached for w in writes]==[False,False]
     assert [w.status for w in writes]==['error','error']
-    executor.handler.assert_awaited_once()
+    assert executor.handler.await_count == 2
 
 
 @pytest.mark.parametrize('case',CASES)

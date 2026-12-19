@@ -17,8 +17,30 @@ from uuid import uuid4
 from typing import Any, Dict, Optional, Tuple
 
 
+def reusable_result(result: Any) -> bool:
+    """普通跨调用复用只接受原始、完整的读取或分析结果。"""
+    from services.agent.agent_result import AgentResult
+    from services.tools.result import ToolResult
+
+    if isinstance(result, str):
+        return True
+    if not isinstance(result, (AgentResult, ToolResult)) or result.status not in ("success", "empty"):
+        return False
+    if isinstance(result, ToolResult):
+        execution = result.execution
+        return (
+            result.decision.operation in ("read", "analysis")
+            and execution.status == "succeeded" and execution.handler_started
+            and not (execution.cancelled or execution.cached or execution.replayed)
+            and result.exception is None and result.error is None
+            # AgentResult 可变，快照只应保存与封装时状态一致的业务结果。
+            and (not isinstance(result.raw, AgentResult) or result.raw.status == result.status)
+        )
+    return True
+
+
 class ToolResultCache:
-    """会话级 ERP 工具结果缓存（每个 ToolLoopExecutor 实例独立持有）"""
+    """会话级工具结果缓存（每个 ToolLoopExecutor 实例独立持有）"""
 
     _CACHE_TTL = 300.0  # 5 分钟
     _CACHE_MAX_ENTRIES = 50  # 最多缓存 50 条
@@ -65,41 +87,33 @@ class ToolResultCache:
         if entry is None:
             return None
         if (time.monotonic() - entry[1]) < self._CACHE_TTL:
-            return entry[0]
+            # 兼容入口保留对象身份，写入后其业务状态仍可能变化。
+            from services.agent.agent_result import AgentResult
+            value = entry[0]
+            if isinstance(value, AgentResult) and not reusable_result(value):
+                return None
+            return value
         # 过期条目删除，释放空间
         del self._store[key]
         self._source_ids.pop(key, None)
         return None
 
     def put(self, tool_name: str, args: Dict[str, Any], result: Any) -> None:
-        if not self.is_cacheable(tool_name):
+        if not self.is_cacheable(tool_name) or not reusable_result(result):
             return
-        from services.tools.result import ToolResult
-        if isinstance(result, ToolResult):
-            from services.tools.result_payload import encode_result
-            if result.execution.status != "succeeded" or result.execution.cancelled:
-                return
-            result = encode_result(result)
-            if len(json.dumps(result, ensure_ascii=False)) > self._CACHE_MAX_VALUE_CHARS:
-                return
-            if len(self._store) < self._CACHE_MAX_ENTRIES:
-                self._store_value(self._key(tool_name, args), result)
-            return
-        # 大小判断：兼容直接调用方也按完整安全载荷衡量，保留原对象返回 API
-        from services.agent.agent_result import AgentResult
-        if isinstance(result, AgentResult):
-            from services.tools.result_payload import _JSONBoundary, _agent_value
-            value = _agent_value(result, _JSONBoundary())
-            if len(json.dumps(value, ensure_ascii=False)) > self._CACHE_MAX_VALUE_CHARS:
-                return
-        elif isinstance(result, str):
-            if len(result) > self._CACHE_MAX_VALUE_CHARS:
-                return
-        else:
-            # 未知类型不缓存
-            return
-        # 条目上限，满了跳过（简单策略，单次请求内缓存不会太多）
         if len(self._store) >= self._CACHE_MAX_ENTRIES:
             return
-        key = self._key(tool_name, args)
-        self._store_value(key, result)
+        from services.tools.result import ToolResult
+        from services.tools.result_payload import _JSONBoundary, _agent_value, encode_result
+
+        if isinstance(result, str):
+            size = len(result)
+        else:
+            if isinstance(result, ToolResult):
+                result = value = encode_result(result)
+            else:
+                # 兼容直接调用方按完整安全载荷衡量，保留原对象返回 API。
+                value = _agent_value(result, _JSONBoundary())
+            size = len(json.dumps(value, ensure_ascii=False))
+        if size <= self._CACHE_MAX_VALUE_CHARS:
+            self._store_value(self._key(tool_name, args), result)

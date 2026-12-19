@@ -101,18 +101,26 @@ class SandboxExecutor:
         self._conversation_id = conversation_id
         self._user_id = user_id              # 给 emit_file/image 上传 OSS 用
         self._org_id = org_id                # 给 emit_file/image 上传 OSS 用
-        self._managed_task=managed_task
-        self._kernel_reply=None
-        self._code_submitted=False
+        self._managed_task = managed_task
+        self._kernel_reply = None
+        self._code_submitted = False
 
-    def _execution_metadata(self,code,*,not_started=False):
-        if not self._managed_task:return {}
+    def _execution_metadata(self, code, *, failed=False):
         import hashlib
-        checksum=hashlib.sha256(code.encode()).hexdigest()
-        reply=self._kernel_reply or {}
-        finished=reply.get('code_sha256')==checksum and reply.get('status') in {'ok','error'}
-        return {'code_execution':{'code_sha256':checksum,'phase':'not_started' if not_started or not self._code_submitted else 'finished' if finished else 'unknown',
-            'kernel_status':reply.get('status'),'request_id':reply.get('request_id')}}
+        checksum = hashlib.sha256(code.encode()).hexdigest()
+        reply = self._kernel_reply or {}
+        finished = reply.get("code_sha256") == checksum and reply.get("status") in {"ok", "error"}
+        phase = "not_started" if not self._code_submitted else "finished" if finished else "unknown"
+        if not self._managed_task:
+            if phase == "unknown":
+                return {"submission_state": "uncertain", "retryable": False}
+            if phase == "not_started":
+                return {"submission_state": "not_dispatched"}
+            return {"submission_state": "failed"} if failed else {}
+        return {"code_execution": {
+            "code_sha256": checksum, "phase": phase,
+            "kernel_status": reply.get("status"), "request_id": reply.get("request_id"),
+        }}
 
     def _fingerprint_managed_outputs(self,payloads):
         from services.file_executor import FileExecutor
@@ -152,14 +160,14 @@ class SandboxExecutor:
         """
         # 1. AST 安全验证(主进程,快速拦截)
         error = validate_code(code)
-        self._kernel_reply=None
-        self._code_submitted=False
+        self._kernel_reply = None
+        self._code_submitted = False
         if error:
             return AgentResult(
                 summary=f"代码验证失败:\n{error}",
                 status="error",
                 error_message=error,
-                metadata={"retryable": True,**self._execution_metadata(code,not_started=True)},
+                metadata={"retryable": True, **self._execution_metadata(code, failed=True)},
             )
 
         logger.info(
@@ -171,7 +179,11 @@ class SandboxExecutor:
         snapshot_before = self._snapshot_output_dir()
 
         # 3. 执行代码 → 拿到 stdout(截断后) + emit_payloads(完整)
-        stdout, payloads = await self._execute_code(code)
+        status, stdout, payloads = await self._execute_code(code)
+
+        if status == "crashed":
+            from services.tools.feedback import feedback
+            stdout = feedback("TOOL_OUTCOME_UNKNOWN", "uncertain")
 
         logger.info(
             f"SandboxExecutor result | desc={description} | "
@@ -179,24 +191,14 @@ class SandboxExecutor:
             f"stdout={stdout[:200]}"
         )
 
-        is_error = stdout.startswith("❌")
-        is_timeout = stdout.startswith("⏱")
-
-        if is_error:
+        if status != "ok":
+            metadata = self._execution_metadata(code, failed=True)
             return AgentResult(
-                summary=stdout.lstrip("❌ "),
-                status="error",
-                error_message=stdout,
-                emit_payloads=payloads,  # 半成品产物仍透传
-                metadata={"retryable": True,**self._execution_metadata(code)},
-            )
-        if is_timeout:
-            return AgentResult(
-                summary=stdout.lstrip("⏱ "),
-                status="timeout",
+                summary=stdout.lstrip("❌⏱ "),
+                status="timeout" if status == "timeout" else "error",
                 error_message=stdout,
                 emit_payloads=payloads,
-                metadata=self._execution_metadata(code),
+                metadata={"retryable": True, **metadata},
             )
 
         # 4. file/image 类 payload 上传 OSS(原地写回 url/workspace_path)
@@ -227,68 +229,33 @@ class SandboxExecutor:
             metadata=self._execution_metadata(code),
         )
 
-    async def _execute_code(self, code: str) -> tuple[str, list[dict[str, Any]]]:
-        """Kernel 模式单一执行路径(无 subprocess 降级)。
-
-        返回 (stdout, emit_payloads):
-          - stdout: 文本输出(已截断,进 LLM 上下文)
-          - emit_payloads: 结构化产物 list[dict](独立通道,完整,不计入截断预算)
-
-        Kernel 崩溃 → 销毁 → 重建 → 重试一次 → 仍失败报错。
-        """
+    async def _execute_code(self, code: str) -> tuple[str, str, list[dict[str, Any]]]:
+        """只派发一次。内核退出不能证明代码未执行，后续调用由 get_or_create 清理死内核。"""
         if not (self._kernel_manager and self._conversation_id):
-            return self._format_error(
-                "沙盒服务未就绪,请稍后重试", retryable=True,
-            ), []
+            return "error", "❌ 沙盒服务未就绪,请稍后重试", []
 
-        for attempt in range(2):
-            try:
-                kernel_ok = await self._kernel_manager.get_or_create(
-                    self._conversation_id,
-                    self._workspace_dir or "",
-                    self._staging_dir or "",
-                    self._output_dir or "",
-                    skills_dir=self._skills_dir,
-                )
-                if not kernel_ok:
-                    return self._format_error(
-                        "沙盒内核启动失败,请稍后重试", retryable=True,
-                    ), []
+        async def before_dispatch():
+            before = getattr(self, "_before_managed_submit", None)
+            if before is not None:
+                await before()
+            self._code_submitted = True
 
-                options={'response_observer':lambda value:setattr(self,'_kernel_reply',value)} if self._managed_task else {}
-                before=getattr(self,'_before_managed_submit',None)
-                if self._managed_task and before is not None:
-                    async def authorize():
-                        await before()
-                        self._code_submitted=True
-                    options['before_dispatch']=authorize
-                else:self._code_submitted=True
-                status, stdout, payloads = await self._kernel_manager.execute(
-                    self._conversation_id, code, self._timeout,**options)
+        try:
+            ready = await self._kernel_manager.get_or_create(
+                self._conversation_id, self._workspace_dir or "", self._staging_dir or "",
+                self._output_dir or "", skills_dir=self._skills_dir,
+            )
+            if not ready:
+                return "error", "❌ 沙盒内核启动失败,请稍后重试", []
 
-                if status != "crashed":
-                    return stdout, payloads
-
-                if attempt == 0 and not self._managed_task:
-                    logger.warning("Kernel 崩溃,尝试重建 | conv={}",
-                                   self._conversation_id[:8])
-                    await self._kernel_manager.destroy(self._conversation_id)
-                    continue
-                return self._format_error(
-                    "沙盒执行异常,请稍后重试", retryable=True,
-                ), []
-
-            except (KeyError, RuntimeError, OSError) as e:
-                logger.warning("Kernel 执行失败 | error=%s", e)
-                return self._format_error(
-                    f"沙盒执行失败: {e}", retryable=True,
-                ), []
-
-        return self._format_error("沙盒不可用", retryable=True), []
-
-    @staticmethod
-    def _format_error(msg: str, retryable: bool = True) -> str:
-        return f"❌ {msg}"
+            return await self._kernel_manager.execute(
+                self._conversation_id, code, self._timeout,
+                before_dispatch=before_dispatch,
+                response_observer=lambda reply: setattr(self, "_kernel_reply", reply),
+            )
+        except (KeyError, RuntimeError, OSError) as error:
+            logger.warning("Kernel 执行失败 | error={}", error)
+            return "error", f"❌ 沙盒执行失败: {error}", []
 
     def _snapshot_output_dir(self) -> dict[str, tuple[float, int]]:
         """快照 output_dir 现有文件 (执行前调用,用于漏 emit 告警)。"""

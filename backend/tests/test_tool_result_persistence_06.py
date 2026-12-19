@@ -245,18 +245,22 @@ async def test_new_replay_resource_escape_rejected_before_rehydrate_or_handler(s
     decode.assert_not_called(); executor.handler.assert_not_awaited()
 
 
-@pytest.mark.parametrize('status', ['success','error','timeout'])
-async def test_cache_snapshot_preserves_business_state_and_no_handler_or_tokens(setup,status):
+@pytest.mark.parametrize('status', ['success','empty','error','timeout','partial','rejected'])
+async def test_cache_snapshot_only_for_complete_results(setup,status):
     executor = MockHandlerExecutor(agent_domain='general'); cache = ToolResultCache()
     raw = AgentResult('result',status=status,error_message='bad',tokens_used=12,thinking_text='trace',metadata={'retryable':False})
     executor.handler.return_value = raw
     first = await executor.tool_runtime.execute('social_crawler',{'file':'overview'},call_id='a',cache=cache)
-    raw.summary = 'mutated after caching'
+    reusable = status in ('success', 'empty')
+    if reusable:
+        raw.summary = 'mutated after caching'
     second = await executor.tool_runtime.execute('social_crawler',{'file':'overview'},call_id='b',cache=cache)
     assert second.raw.summary == 'result' and second.status == status
-    assert second.error == first.error and second.execution.cached and second.chargeable_tokens == 0
+    assert second.error == first.error and second.execution.cached == reusable
+    assert second.chargeable_tokens == (0 if reusable else 12)
     assert second.agent_context['tokens_used'] == 12 and second.agent_context['thinking_text'] == 'trace'
-    assert second.audit['tool_call_id'] == 'b'; executor.handler.assert_awaited_once()
+    assert second.audit['tool_call_id'] == 'b'
+    assert executor.handler.await_count == (1 if reusable else 2)
 
 
 async def test_cache_scope_isolation_and_permission_revocation(setup):
@@ -313,8 +317,9 @@ async def test_failures_observable_and_never_redo_business(setup, monkeypatch, f
     finally: logger.remove(sink)
 
 
-async def test_loop_audit_once_per_consumption_and_model_tokens_once_per_turn(setup,monkeypatch):
-    executor=MockHandlerExecutor(agent_domain='general');executor.handler.return_value=AgentResult('error',status='error',error_message='bad',tokens_used=23)
+@pytest.mark.parametrize('status', ['success', 'error'])
+async def test_loop_audit_once_per_consumption_and_model_tokens_once_per_turn(setup,monkeypatch,status):
+    executor=MockHandlerExecutor(agent_domain='general');executor.handler.return_value=AgentResult(status,status=status,error_message='bad',tokens_used=23)
     loop,ctx=loop_for(executor);loop.hooks=[ToolAuditHook()]
     entries=[]
     async def record(db,entry): entries.append(entry)
@@ -323,11 +328,12 @@ async def test_loop_audit_once_per_consumption_and_model_tokens_once_per_turn(se
         await loop._execute_tools([tc('social_crawler',{'query':'overview'},suffix),tc('social_crawler',{'query':'external info'},suffix+'2')],[], '',ctx,
                                   turn_prompt_tokens=7,turn_completion_tokens=3)
     await asyncio.sleep(0)
-    assert len(entries)==4 and executor.handler.await_count==2
-    assert [e.status for e in entries]==['error']*4
-    assert [e.is_cached for e in entries]==[False,False,True,True]
+    hit = status == 'success'
+    assert len(entries)==4 and executor.handler.await_count == (2 if hit else 4)
+    assert [e.status for e in entries]==[status]*4
+    assert [e.is_cached for e in entries]==[False,False,hit,hit]
     assert sum(e.prompt_tokens for e in entries)==14 and sum(e.completion_tokens for e in entries)==6
-    assert sum(e.execution['chargeable_tokens'] for e in entries)==46
+    assert sum(e.execution['chargeable_tokens'] for e in entries) == (46 if hit else 92)
 
 
 async def test_cancellation_payload_remains_cancelled_and_actor_does_not_complete(setup,monkeypatch):
@@ -469,3 +475,98 @@ def test_legacy_shell_of_cancelled_result_is_never_success():
     {'db': object()}, 'x' * (MAX_STRING + 1), {'data': ['x' * MAX_STRING] * 5}])
 def test_legacy_raw_writer_cannot_bypass_payload_safety(value):
     with pytest.raises(ToolPayloadError): serialize_tool_result(value)
+
+
+async def test_scheduled_crawler_recovery(setup, monkeypatch):
+    name = "social_crawler"
+    executor = MockHandlerExecutor(
+        agent_domain="general", task_id="schedule", execution_mode="scheduled", tool_entrypoint="model",
+        allowed_tool_names={name}, tool_policy_snapshot={"version": 1, "allowed_tools": [name]},
+    )
+    executor._handlers[name] = executor._social_crawler
+    monkeypatch.setattr(get_settings(), "crawler_enabled", True)
+    service = Mock()
+    service.execute = AsyncMock(side_effect=[
+        SimpleNamespace(error="temporary"),
+        SimpleNamespace(error=None, items=["ok"]),
+        SimpleNamespace(error=None, items=["fresh"]),
+    ])
+    service.format_for_brain.side_effect = lambda items: items[0]
+    monkeypatch.setattr("services.crawler.service.CrawlerService", lambda: service)
+    loop, ctx = loop_for(executor)
+    loop.hooks = [ToolAuditHook()]
+    entries = []
+
+    async def record(db, entry):
+        entries.append(entry)
+
+    monkeypatch.setattr("services.agent.tool_audit.record_tool_audit", record)
+    results = []
+    for identity in "abcd":
+        if identity == "d":
+            loop._cache = ToolResultCache()
+        call = tc(name, {"platform": "dy", "keywords": "test"}, identity)
+        await loop._execute_tools([call], ctx.selected_tools, "", ctx)
+        results.append(loop._turn_tool_outcomes[0][1])
+    await asyncio.sleep(0)
+    assert [(e.status, e.is_cached) for e in entries] == [
+        (r.status, r.execution.cached) for r in results
+    ]
+    failed, recovered, hit, fresh = results
+    assert failed.error.retryable and failed.execution.status == "succeeded"
+    assert [(r.status, r.execution.cached) for r in results] == [
+        ("error", False), ("success", False), ("success", True), ("success", False),
+    ]
+    assert recovered.raw.summary == hit.raw.summary == "ok" and fresh.raw.summary == "fresh"
+    assert service.execute.await_count == 3
+
+
+@pytest.mark.parametrize("state", ["error", "uncertain", "cancelled"])
+async def test_old_cache_snapshot_respects_execution_state(setup, state):
+    executor = MockHandlerExecutor(agent_domain="general")
+    executor.handler.return_value = AgentResult("temporary", status="error")
+    args = {"platform": "dy", "keywords": "test"}
+    runtime = executor.tool_runtime
+    original = await runtime.execute("social_crawler", args, call_id="old")
+    if state != "error":
+        original = replace(original, execution=replace(
+            original.execution, status="uncertain", cancelled=state == "cancelled",
+        ))
+    cache = Mock(get=Mock(return_value=encode_result(original)))
+    executor.handler.return_value = "fresh"
+    call = runtime.execute("social_crawler", args, call_id="new", cache=cache)
+    if state == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            await call
+    else:
+        result = await call
+        assert not result.execution.cached
+        if state == "error":
+            assert result.raw == "fresh"
+        else:
+            assert result.is_failure and not result.execution.handler_started
+    assert executor.handler.await_count == (2 if state == "error" else 1)
+
+
+@pytest.mark.parametrize("stage", ["uncertain", "not_dispatched"])
+async def test_old_cache_timeout_respects_business_outcome(setup, stage):
+    executor = MockHandlerExecutor(agent_domain="general")
+    executor.handler.return_value = AgentResult(
+        "prior", status="timeout", error_message="TOOL_TIMEOUT",
+        metadata={"submission_state": stage, "public_error_code": "TOOL_TIMEOUT", "retryable": False},
+    )
+    args = {"platform": "dy", "keywords": "test"}
+    runtime = executor.tool_runtime
+    original = await runtime.execute("social_crawler", args, call_id="old")
+    assert original.execution.status == "succeeded" and original.outcome == stage
+    assert original.error.kind == "TOOL_TIMEOUT"
+    cache = Mock(get=Mock(return_value=encode_result(original)))
+    executor.handler.return_value = "fresh"
+    result = await runtime.execute("social_crawler", args, call_id="new", cache=cache)
+    assert not result.execution.cached
+    if stage == "uncertain":
+        assert executor.handler.await_count == 1
+        assert result.error.kind == "TOOL_PREVIOUS_UNCERTAIN"
+        assert not result.execution.handler_started and not result.error.safe_to_retry
+    else:
+        assert executor.handler.await_count == 2 and result.raw == "fresh"

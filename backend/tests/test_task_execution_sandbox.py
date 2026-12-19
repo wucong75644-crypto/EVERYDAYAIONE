@@ -33,6 +33,8 @@ class Kernel:
     def __init__(self,path,*,mode='ok'):self.path=path;self.mode=mode;self.calls=0;self.destroy=AsyncMock()
     async def get_or_create(self,*_,**__):return self.mode!='unavailable'
     async def execute(self,conversation,code,timeout,**options):
+        if 'before_dispatch' in options:
+            await options['before_dispatch']()
         self.calls+=1
         if self.mode=='crashed':return 'crashed','❌ worker crashed',[]
         if 'response_observer' in options:options['response_observer']({'request_id':'local-worker-reply',
