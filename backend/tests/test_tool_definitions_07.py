@@ -120,6 +120,10 @@ def test_full_spec_contract_unchanged(catalog, name):
                 value = PRESENTATION_UPGRADE
             if name == 'web_search' and key == 'schema':
                 value = WEB_SEARCH_UPGRADE
+            if name == 'code_execute' and key == 'compatibility_notes':
+                value = ['Kernel state and workspace artifacts require fresh execution across calls']
+            if name == 'code_execute' and key == 'cacheable':
+                value = False
             if name == 'web_search' and key == 'cacheable':
                 # Search results are time-sensitive and provider calls may bill;
                 # a cache hit must not masquerade as a fresh search.
@@ -181,7 +185,7 @@ def test_risk_concurrency_cache_and_partial_validator_helpers(catalog, name):
     expected = BASELINE['specs'][name]
     assert get_safety_level(name).value == expected['risk_level']
     assert is_concurrency_safe(name) == CHAT_IMAGE_UPGRADE['spec_changes'].get(name, {}).get('parallelizable', expected['parallelizable'])
-    expected_cacheable = False if name == 'web_search' else expected['cacheable']
+    expected_cacheable = False if name in {'web_search', 'code_execute'} else expected['cacheable']
     assert ToolResultCache.is_cacheable(name) == expected_cacheable
     assert TOOL_SCHEMAS.get(name) == expected['legacy_validation_schema']
 
@@ -449,12 +453,12 @@ def test_cache_eligibility_does_not_infer_from_concurrency(catalog, monkeypatch)
     from services.tools import ToolRegistry
     from services.agent.tool_result_cache import ToolResultCache
     from config import chat_tools
-    spec = replace(catalog.require('code_execute'), cacheable=False, parallelizable=True)
+    spec = replace(catalog.require('code_execute'), cacheable=True, parallelizable=False)
     changed = ToolRegistry([spec])
     monkeypatch.setattr('services.tools.catalog.definition_registry', lambda: changed)
     monkeypatch.setattr(chat_tools, 'definition_registry', lambda: changed)
-    assert chat_tools.is_concurrency_safe('code_execute')
-    assert not ToolResultCache.is_cacheable('code_execute')
+    assert not chat_tools.is_concurrency_safe('code_execute')
+    assert ToolResultCache.is_cacheable('code_execute')
 
 
 def test_each_schema_resource_has_exactly_one_spec(catalog):
@@ -474,8 +478,10 @@ def test_each_schema_resource_has_exactly_one_spec(catalog):
 
 def test_legacy_diagnostic_imports_are_compatible_projections(catalog):
     from services.tools.legacy import _COMPATIBILITY, _EFFECTS, _INTERNAL_SOURCES, legacy_policy_rules
-    assert _COMPATIBILITY == {n: tuple(s['compatibility_notes']) for n, s in BASELINE['specs'].items()
+    expected_notes = {n: tuple(s['compatibility_notes']) for n, s in BASELINE['specs'].items()
                               if s['compatibility_notes']}
+    expected_notes['code_execute'] = catalog.require('code_execute').compatibility_notes
+    assert _COMPATIBILITY == expected_notes
     assert set(_EFFECTS) == {'code_execute', 'file_analyze', 'restore_file', 'manage_scheduled_task',
                             'fetch_all_pages', 'get_conversation_context'}
     assert all(value == catalog.require(name).effects for name, value in _EFFECTS.items())

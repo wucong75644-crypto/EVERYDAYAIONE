@@ -378,7 +378,7 @@ def test_cache_effects_replay_are_never_inferred_from_concurrency(registry, para
     assert decision.replay_requirement == "record_required"
     assert registry.require("restore_file").risk_level == "safe"
     assert registry.require("restore_file").replay_requirement == "unspecified"
-    assert registry.require("code_execute").cacheable is True
+    assert registry.require("code_execute").cacheable is False
 
 
 @pytest.mark.parametrize("args", [[], None, "{}", {"x": float("nan")}, {1: "invalid-key"}, {"x": object()}])
