@@ -1022,7 +1022,12 @@ async def test_reach_final_gate(request_case, monkeypatch, point):
             refusals.append(error.sqlstate)
             raise
         if point == "lease":
-            await asyncio.sleep(.55)
+            # Advance only the dispatch clock after the real RPC grants a deadline.
+            # The event loop and database keep their own clocks.
+            import time
+            from services.tools import execution
+            assert deadline is not None and deadline > time.monotonic()
+            monkeypatch.setattr(execution, "time", SimpleNamespace(monotonic=lambda: deadline))
         else:
             case.change(point)
         return deadline
@@ -1031,18 +1036,17 @@ async def test_reach_final_gate(request_case, monkeypatch, point):
     monkeypatch.setattr(requirement_changes, "gate", gate)
     denied_by_db = point in {"expired_before_gate", "expired_after_identity"}
     if point == "lease" or denied_by_db:
-        set_lease(case, .48)
+        set_lease(case, 30)
         assert await original(case.executor) is not None
     if point == "expired_before_gate":
         def reserve(*args):
-            import time
-            time.sleep(.58)
+            set_lease(case, -1)
             return "attempt"
         budget.reserve.side_effect = reserve
     if point == "expired_after_identity":
         async def identify(binary, args, **kwargs):
             traffic.append(args[0])
-            await asyncio.sleep(.58)
+            await asyncio.to_thread(set_lease, case, -1)
             return {"ok": True, "data": {"user": {"id": "example"}}}
 
         store.load.return_value["secret"] = {"auth_token": "fake", "ct0": "fake"}
