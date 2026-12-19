@@ -215,6 +215,8 @@ class ToolLoopExecutor:
                     elif isinstance(_res, str):
                         error_text = _res
                     failure_message = error_text or f"{_tn}:{rc.value}"
+                    if isinstance(_res, ToolResult):
+                        error_text = getattr(_res.exception, "_resource_failure_key", None) or error_text
                     tracker.record_failure(_tn, error_text)
                     worst_tool_name = _tn
             self._turn_tool_outcomes.clear()

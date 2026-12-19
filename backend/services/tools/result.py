@@ -154,12 +154,16 @@ class ToolResult:
         )
         if code in {"TOOL_PREVIOUS_UNCERTAIN", "TOOL_ACCEPTANCE_UNKNOWN"}:
             execution_status = "uncertain"
+        message = feedback(code, execution_status) if code in FEEDBACK else str(error)
+        if isinstance(error, FileTargetError) and error.target:
+            # Persist only the guarded relative label in the public receipt.
+            message += " 目标=" + json.dumps(error.target[2], ensure_ascii=False)
         return cls(
             None, "exception", status, decision,
             ToolExecutionMetadata(execution_status, handler_started, decision.effects,
                                   elapsed_ms, int(handler_started), cancelled),
             cls._audit(call, context, status, elapsed_ms, None),
-            ToolError(feedback(code, execution_status) if code in FEEDBACK else str(error), code,
+            ToolError(message, code,
                       retry_context={"recovery_action": error.recovery, "effective_scope": error.scope}
                       if isinstance(error, (ResourceAccessError, FileTargetError)) else None), error,
         )
@@ -265,6 +269,14 @@ class ToolResult:
             return ("[TOOL_ARGUMENTS_INVALID] " if model else "") + self.error.message
         if code in FEEDBACK:
             return feedback(code, self.execution.status, model=model)
+        # Project the same public receipt on replay. Hints never authorize execution.
+        hints = self.error.retry_context
+        if model and self.kind == "exception" and code.startswith("RESOURCE_") and isinstance(hints, dict):
+            action = hints.get("recovery_action")
+            scope = hints.get("effective_scope")
+            if action in ("stop", "select_scope", "select_resource", "search_again"):
+                label = f"scope={scope} " if scope in ("workspace", "current") else ""
+                return f"[{label}recovery_action={action}] " + self.error.message + self.uncertainty_notice
         return self.error.message + self.uncertainty_notice
 
     @property
