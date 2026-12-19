@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable
 from dataclasses import replace
 
 from .context import ToolContext
@@ -16,6 +17,10 @@ from .dispatcher import ToolDispatcher
 from .policy import ToolCall, ToolConfirmation, ToolPolicy
 from .registry import ToolRegistry
 from .result import ToolResult
+
+
+class _AdmissionDenied(Exception):
+    """Roll back a reservation before delivering a denial."""
 
 
 class ToolExecutionService:
@@ -30,9 +35,29 @@ class ToolExecutionService:
         if context.cancellation is not None and context.cancellation.is_set():
             raise asyncio.CancelledError()
 
+    @classmethod
+    def check_lifetime(cls, context, deadline=None):
+        cls._check_cancelled(context)
+        if context.budget is not None and context.budget.remaining <= 0:
+            raise TimeoutError("tool_budget_exhausted")
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("task_lease_expired")
+
+    async def admit_read(self, call, admission):
+        """Decide on the locked facts before resolving any ledger or cache result."""
+        try:
+            async with admission as (context, resolve):
+                decision = self.policy.decide(call.name, context, call.arguments)
+                if decision.outcome != "allow":
+                    raise _AdmissionDenied
+                result = await resolve(decision)
+        except _AdmissionDenied:
+            result = ToolResult.not_executed(call=call, context=context, decision=decision)
+        return context, decision, result
+
     async def execute(
         self, call: ToolCall, context: ToolContext, *, confirmation: ToolConfirmation | None = None,
-        before_dispatch=None, on_result=None,
+        validate: Callable[[], None] | None = None, before_dispatch=None, on_result=None, read_admission=None,
     ) -> ToolResult:
         """Policy denial/pending/ordinary exceptions become envelopes; cancellation propagates.
 
@@ -40,6 +65,8 @@ class ToolExecutionService:
         an authenticated response with current context; dispatched IDs cannot be
         resubmitted in this service, even after an exception/cancellation.
         """
+        if read_admission is not None and before_dispatch is not None:
+            raise ValueError("Conflicting invocation lifecycles")
         context = replace(context, call_id=call.call_id)
         self._check_cancelled(context)
         decision = self.policy.decide(call.name, context, call.arguments, confirmation=confirmation)
@@ -48,6 +75,14 @@ class ToolExecutionService:
             from .mcp_audit import decorate_result
             return decorate_result(result, self.registry.get(call.name))
         self._check_cancelled(context)
+        # Runtime may defer synchronous model validation until current policy
+        # allows the call. A rejected input must leave its ID available.
+        if validate is not None:
+            try:
+                validate()
+            except Exception as error:
+                return ToolResult.from_exception(error, call=call, context=context,
+                                                 decision=decision, handler_started=False)
         if call.name == "generate_image" and context.entrypoint == "model":
             from .argument_validation import validate_model_image_arguments
             try:
@@ -69,17 +104,20 @@ class ToolExecutionService:
                 PermissionError(f"Tool call already dispatched: {call.call_id}"),
                 call=call, context=context, decision=decision, handler_started=False,
             )
-        approved = self.dispatcher._approve(call, self.registry.require(call.name), decision)
         self._consumed.add(key)  # reserve before the first await, including concurrent submissions
         started = time.monotonic()
         # Trusted runtime hooks own the existing cache/invocation lifecycle.
         # They run only after the canonical Policy, never on rejection.
-        if before_dispatch is not None:
+        reused = None
+        if read_admission is not None:
+            context, decision, reused = await self.admit_read(call, read_admission(call, context))
+        elif before_dispatch is not None:
             reused = await before_dispatch(call, context, decision)
-            if reused is not None:
-                from .mcp_audit import decorate_result
-                return decorate_result(reused, self.registry.get(call.name))
         self._check_cancelled(context)
+        if reused is not None:
+            from .mcp_audit import decorate_result
+            return decorate_result(reused, self.registry.get(call.name))
+        approved = self.dispatcher._approve(call, self.registry.require(call.name), decision)
         try:
             raw = await self.dispatcher.dispatch(approved)
         except asyncio.CancelledError as error:

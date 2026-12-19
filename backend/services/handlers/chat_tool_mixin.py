@@ -329,6 +329,7 @@ class ChatToolMixin(ChatToolResultMixin):
         tool_call_id: str,
         tool_name: str,
         args: Dict[str, Any],
+        before_begin=None,
     ) -> Dict[str, Any] | None:
         if (
             getattr(self, "_actor_enabled", False) is not True
@@ -338,21 +339,24 @@ class ChatToolMixin(ChatToolResultMixin):
         ):
             return None
         from services.tool_invocation_store import hash_tool_arguments
+        turn_id, token = self._actor_turn_id, self._actor_execution_token
         mark_stale = getattr(store, "mark_stale", None)
         if mark_stale is not None:
             await asyncio.to_thread(
                 mark_stale,
                 task_id=task_id,
-                turn_id=self._actor_turn_id,
+                turn_id=turn_id,
                 tool_call_id=tool_call_id,
-                execution_token=self._actor_execution_token,
+                execution_token=token,
             )
+        if before_begin is not None:
+            store = await before_begin()
         return await asyncio.to_thread(
             store.begin,
             task_id=task_id,
             conversation_id=conversation_id,
-            turn_id=self._actor_turn_id,
-            execution_token=self._actor_execution_token,
+            turn_id=turn_id,
+            execution_token=token,
             tool_call_id=tool_call_id,
             tool_name=tool_name,
             args_hash=hash_tool_arguments(args),

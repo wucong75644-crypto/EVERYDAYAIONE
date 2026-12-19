@@ -1,0 +1,720 @@
+"""Managed reads through the real chat adapter, scoped Actor ledger and revision gate."""
+import asyncio
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
+
+import psycopg
+import pytest
+
+from core.db_scope import DatabaseAccessKind, DatabaseScope, ScopedDatabaseClient
+from core.local_db import LocalDBClient
+from services.agent.web_search.contracts import SearchResponse
+from services.task_execution.contracts import TaskState
+from services.task_execution.direct_loop import stage_native_calls
+from services.tool_invocation_store import DatabaseToolInvocationStore
+from services.tools.catalog import build_capability_catalog
+from services.tools.runtime_context import chat_context
+from tests.test_skill_composition_postgres import seed
+from tests.test_task_execution_postgres import save, task_payload
+from tests.test_task_execution_user_changes_postgres import steer
+from tests.test_tool_production_integration import ChatHarness, tc
+
+pytest_plugins = ["tests.test_content_objects_postgres"]
+
+
+@pytest.fixture(scope="module")
+def read_db(content_db):
+    migration = (Path(__file__).parents[1] / "migrations/239_conversation_actor_production_contract_compat.sql").read_text()
+    start = migration.index("CREATE OR REPLACE FUNCTION public.mark_stale_tool_invocation_uncertain(")
+    with psycopg.connect(content_db) as c:
+        c.execute((Path(__file__).parents[1] / "migrations/393_agent_task_revision_lease.sql").read_text())
+        queue = (Path(__file__).parents[1] / "migrations/121_conversation_actor_queue.sql").read_text()
+        renew = queue.index("CREATE OR REPLACE FUNCTION renew_generation_lease(")
+        c.execute(queue[renew:queue.index("$$;", renew) + 3])
+        c.execute(migration[start:migration.index("$$;", start) + 3])
+        c.execute("ALTER TABLE organizations ADD COLUMN IF NOT EXISTS features jsonb DEFAULT '{}'")
+        c.execute("""CREATE TABLE IF NOT EXISTS org_member_assignments(
+            id uuid,user_id uuid,org_id uuid,department_id uuid,position_id uuid,job_title text,
+            data_scope text,data_scope_dept_ids uuid[],perm_version int,is_primary boolean)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS task_attachment_refs(
+            attachment_id uuid,attachment_set_id uuid,turn_id uuid,input_message_id uuid,task_id uuid,org_id uuid)""")
+        c.execute("GRANT SELECT ON org_member_assignments,task_attachment_refs TO everydayai")
+        c.execute("GRANT UPDATE(id) ON org_member_assignments TO everydayai")
+    return content_db
+
+
+@pytest.fixture
+def request_case(read_db, monkeypatch):
+    with managed_case(read_db, monkeypatch) as case:
+        yield case
+
+
+@contextmanager
+def managed_case(read_db, monkeypatch):
+    f = seed(read_db)
+    org = str(uuid4())
+    with psycopg.connect(read_db) as c:
+        c.execute("INSERT INTO organizations(id) VALUES(%s)", (org,))
+        c.execute("INSERT INTO org_members(org_id,user_id) VALUES(%s,%s)", (org, f["user"]))
+        c.execute("UPDATE tasks SET org_id=%s WHERE id=%s", (org, f["task"]))
+        c.execute("UPDATE conversations SET org_id=%s WHERE id=%s", (org, f["conv"]))
+    dsn = psycopg.conninfo.make_conninfo(read_db, user="everydayai")
+    scope = DatabaseScope(f["user"], org, DatabaseAccessKind.RUNTIME)
+
+    def connect():
+        c = psycopg.connect(dsn)
+        c.execute("SELECT set_config('app.actor_user_id',%s,true),set_config('app.org_id',%s,true),"
+                  "set_config('app.access_kind','runtime',true)", (f["user"], org))
+        return c
+
+    payload = task_payload(f)
+    payload["_task_execution"].update(org_id=org, image_binding_version=3)
+    state = TaskState.model_validate(payload["_task_execution"])
+    with connect() as c:
+        assert save(c, f, payload)["outcome"] == "saved"
+    search = AsyncMock(return_value=SearchResponse(answer="private result"))
+    monkeypatch.setattr("services.agent.web_search.service.search_web", search)
+    monkeypatch.setattr("services.handlers.chat_tool_mixin.ws_manager.send_to_task_or_user", AsyncMock())
+    client = LocalDBClient(dsn, min_size=1, max_size=4)
+    db = ScopedDatabaseClient(client, scope)
+    store = DatabaseToolInvocationStore(db)
+    budget = SimpleNamespace(remaining=30)
+    cancel = asyncio.Event()
+
+    handlers = []
+
+    async def run(raw=False, resource_db=None, cache=None, allowed=None):
+        h = ChatHarness(resource_db or (client if raw else db), org)
+        if resource_db:
+            from services.handlers.resource_manifest import build_resource_manifest
+
+            async def load_resources():
+                return await asyncio.to_thread(
+                    build_resource_manifest, h.db, task_id=f["task"], input_message_id=f["message"],
+                    conversation_id=f["conv"], turn_id=f["turn"], org_id=org, input_content=[],
+                )
+
+            h._tool_resource_manifest_loader = load_resources
+        handlers.append(h)
+        h._workspace_user_id = f["user"]
+        h._actor_enabled = True
+        h._actor_turn_id = f["turn"]
+        h._actor_execution_token = f["token"]
+        h._actor_invocation_store = DatabaseToolInvocationStore(h.db) if raw or resource_db else store
+        h._actor_runtime = SimpleNamespace(task_execution_state=state, task_id=f["task"])
+        if cache is not None:
+            from services.agent.tool_executor import ToolExecutor
+            from services.task_execution.native_results import lifecycle_for
+            executor = ToolExecutor(
+                h.db, f["user"], f["conv"], org, task_id=f["task"], tool_entrypoint="model",
+                execution_budget=budget, cancellation_event=cancel, image_execution_token=f["token"],
+            )
+            h._tool_executor = executor
+            executor._task_execution_state = state
+            executor._handlers["file_search"] = AsyncMock(side_effect=AssertionError("cache miss"))
+            runtime = executor.tool_runtime
+            lifecycle = lifecycle_for(h, runtime.context("original"), runtime.registry, "file_search")
+            return await runtime.execute("file_search", {"scope": "workspace"}, call_id="original",
+                                         cache=cache, lifecycle=lifecycle)
+        calls = [tc("web_search", {"query": "x"}, "original")]
+        context = chat_context(h, permission_mode="auto", user_id=f["user"], conversation_id=f["conv"], task_id=f["task"])
+        candidate, errors = stage_native_calls(h._actor_runtime, SimpleNamespace(execution_context=context),
+                                               calls, build_capability_catalog())
+        assert candidate == state and not errors
+        item, = await h._execute_tool_calls(calls, f["task"], f["conv"], f["message"], f["user"], 1,
+                                            authorized_tool_names=allowed,
+                                            budget=budget, cancellation_event=cancel)
+        assert item[0]["id"] == "original"
+        return item[1]
+
+    def change(kind):
+        if kind in {"revoke", "resume"}:
+            with psycopg.connect(read_db) as c:
+                c.execute("UPDATE org_members SET status=%s WHERE org_id=%s",
+                          ("inactive" if kind == "revoke" else "active", org))
+            if kind == "resume":
+                cancel.clear()
+                budget.remaining = 30
+        elif kind == "budget_handle":
+            for h in handlers:
+                h._tool_executor.execution_budget = SimpleNamespace(remaining=30)
+        elif kind == "narrow":
+            for h in handlers:
+                h._tool_executor.allowed_tool_names = frozenset({"web_search"})
+        elif kind == "permission":
+            for h in handlers:
+                h._tool_executor.allowed_tool_names = frozenset()
+        elif kind == "steer":
+            with connect() as c:
+                steer(c, f, "停止检索")
+        elif kind == "cancel":
+            cancel.set()
+        elif kind == "timeout":
+            budget.remaining = 0
+
+    def status():
+        with connect() as c:
+            return c.execute("SELECT status FROM tool_invocations WHERE task_id=%s AND tool_call_id='original'",
+                             (f["task"],)).fetchall()
+
+    try:
+        yield SimpleNamespace(run=run, change=change, status=status, store=store, search=search,
+                              facts=f, connect=connect, dsn=dsn)
+    finally:
+        client.close()
+
+
+def assert_membership_denial(result):
+    assert result.status == "denied"
+    assert result.decision.outcome == "deny"
+    assert result.decision.reason == "identity_or_authorization_unavailable"
+    for text in (result.model_content("chat"), result.display["text"]):
+        assert "PL/pgSQL" not in text and "CONTEXT:" not in text
+        assert "TASK_REVISION_SCOPE_DENIED" not in text and "private result" not in text
+
+
+async def test_normal(request_case):
+    case = request_case
+    result = await case.run()
+    assert result.execution.handler_started, repr(result.exception)
+    assert (await case.run()).execution.replayed
+    assert case.status() == [("succeeded",)]
+    case.search.assert_awaited_once()
+
+
+@pytest.mark.parametrize("point", ["mark_stale", "begin", "lookup"])
+@pytest.mark.parametrize("change", ["revoke", "permission", "steer", "cancel", "timeout"])
+async def test_blocked_read(request_case, monkeypatch, point, change):
+    case = request_case
+    original = getattr(DatabaseToolInvocationStore, point)
+
+    observed = []
+
+    def intercept(store, **kwargs):
+        # Steer and begin serialize on the same task row. Commit the new
+        # instruction before begin takes that lock, never behind our own lock.
+        if point == "begin" and change == "steer":
+            case.change(change)
+        value = original(store, **kwargs)
+        observed.append(point)
+        if point != "begin" or change != "steer":
+            case.change(change)
+        return value
+
+    monkeypatch.setattr(DatabaseToolInvocationStore, point, intercept)
+    if change == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await case.run()
+    else:
+        result = await case.run()
+        assert not result.execution.handler_started and not result.execution.replayed
+        assert result.exception is not None
+        if change == "revoke":
+            assert_membership_denial(result)
+        elif change == "steer":
+            assert "TASK_USER_CHANGE_REVIEW_REQUIRED" in str(result.exception)
+        elif change == "permission":
+            assert result.decision.outcome == "deny"
+    case.search.assert_not_awaited()
+    assert observed == [point]
+    assert case.status() == []
+    if change != "steer":
+        monkeypatch.setattr(DatabaseToolInvocationStore, point, original)
+        case.change("resume")
+        assert (await case.run()).execution.handler_started
+        case.search.assert_awaited_once()
+
+
+@pytest.mark.parametrize("change", ["none", "permission", "revoke", "steer", "cancel", "timeout", "lease"])
+@pytest.mark.parametrize("late", [False, True], ids=["lookup", "begin"])
+async def test_replay_boundary(request_case, monkeypatch, change, late):
+    case = request_case
+    if late:
+        # Pause the first request after its miss until an independent instance commits.
+        waiting = asyncio.Event()
+        release = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        lookup = case.store.lookup
+
+        def pause(**kwargs):
+            value = lookup(**kwargs)
+            if not waiting.is_set():
+                loop.call_soon_threadsafe(waiting.set)
+                asyncio.run_coroutine_threadsafe(release.wait(), loop).result(5)
+            return value
+
+        monkeypatch.setattr(case.store, "lookup", pause)
+        task = asyncio.create_task(case.run())
+        await asyncio.wait_for(waiting.wait(), 5)
+    try:
+        assert (await case.run()).execution.handler_started
+        if change == "lease":
+            delay_delivery(case, monkeypatch)
+        name = "begin" if late else "lookup"
+        original = getattr(DatabaseToolInvocationStore, name)
+        observed = []
+
+        def intercept(store, **kwargs):
+            if late and change == "steer":
+                case.change(change)
+            value = original(store, **kwargs)
+            observed.append(value.get("outcome") if late else value["status"])
+            if not late or change != "steer":
+                case.change(change)
+            return value
+
+        monkeypatch.setattr(DatabaseToolInvocationStore, name, intercept)
+    finally:
+        if late:
+            release.set()
+    pending = task if late else case.run()
+    if change == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+    else:
+        result = await pending
+        if change == "revoke":
+            assert_membership_denial(result)
+        assert result.execution.replayed == (change == "none")
+        assert (result.exception is None) == (change == "none")
+    assert observed == ["replay" if late else "succeeded"]
+    case.search.assert_awaited_once()
+    assert case.status() == [("succeeded",)]
+
+
+async def test_default_client(request_case):
+    case = request_case
+    result = await case.run(raw=True)
+    assert result.execution.handler_started, repr(result.exception)
+    assert (await case.run(raw=True)).execution.replayed
+    case.search.assert_awaited_once()
+
+
+async def test_two_tasks_share_small_manifest_pool(request_case, read_db, monkeypatch):
+    client = LocalDBClient(request_case.dsn, min_size=1, max_size=2)
+    client.pool.timeout = .55
+    try:
+        with managed_case(read_db, monkeypatch) as other:
+            results = await asyncio.gather(request_case.run(resource_db=client),
+                                           other.run(resource_db=client))
+            assert all(r.execution.handler_started for r in results)
+            assert request_case.status() == other.status() == [("succeeded",)]
+            assert other.search.await_count == 2
+    finally:
+        client.close()
+
+
+async def test_manifest_single_connection(request_case):
+    case = request_case
+    client = LocalDBClient(case.dsn, min_size=1, max_size=1)
+    client.pool.timeout = 0.55
+    try:
+        result = await case.run(resource_db=client)
+        assert result.execution.handler_started, repr(result.exception)
+        case.search.assert_awaited_once()
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("change", ["revoke", "steer", "cancel", "timeout"])
+async def test_default_client_blocked_on_stale_check(request_case, change):
+    case = request_case
+    with case.connect() as c:
+        c.execute("SELECT id FROM tasks WHERE id=%s FOR UPDATE", (case.facts["task"],))
+        task = asyncio.create_task(case.run(raw=True))
+        async with asyncio.timeout(5):
+            while not c.execute("""SELECT EXISTS (SELECT FROM pg_stat_activity
+                WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid))
+                AND query LIKE '%mark_stale_tool_invocation_uncertain%')""").fetchone()[0]:
+                c.execute("SELECT pg_stat_clear_snapshot()")
+                if task.done():
+                    pytest.fail(repr(task.result()))
+                await asyncio.sleep(0.01)
+        if change == "steer":
+            steer(c, case.facts, "停止检索")
+        else:
+            case.change(change)
+    if change == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        result = await task
+        assert result.exception and not result.execution.handler_started
+    assert not case.status()
+    case.search.assert_not_awaited()
+
+
+async def test_cancelling_task_during_registration_rolls_back(request_case, monkeypatch):
+    from threading import Event
+
+    case = request_case
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = Event()
+    begin = DatabaseToolInvocationStore.begin
+
+    def hold(store, **kwargs):
+        outcome = begin(store, **kwargs)
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return outcome
+
+    with monkeypatch.context() as patch:
+        patch.setattr(DatabaseToolInvocationStore, "begin", hold)
+        task = asyncio.create_task(case.run())
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            task.cancel()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert case.status() == []
+    case.search.assert_not_awaited()
+    assert (await case.run()).execution.handler_started
+
+
+async def test_started_request_is_not_retried_or_held_under_task_lock(request_case):
+    case = request_case
+    entered = asyncio.Event()
+
+    async def pending(*args, **kwargs):
+        with case.connect() as c:
+            c.execute("SELECT id FROM tasks WHERE id=%s FOR UPDATE NOWAIT", (case.facts["task"],))
+        entered.set()
+        await asyncio.Event().wait()
+
+    case.search.side_effect = pending
+    task = asyncio.create_task(case.run())
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        assert case.status() == [("running",)]
+        assert (await case.run()).execution.status == "uncertain"
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert (await case.run()).execution.status == "uncertain"
+    case.search.assert_awaited_once()
+
+
+@pytest.mark.parametrize("change", ["none", "cancel", "task_cancel", "timeout", "later_revoke", "lease", "permission", "budget_handle", "narrow"])
+async def test_cancel_during_commit(request_case, change):
+    case = request_case
+    dsn = case.facts["dsn"]
+    with psycopg.connect(dsn) as c:
+        c.execute("""
+            CREATE FUNCTION pause_read_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM pg_advisory_xact_lock(70139); RETURN NEW; END $$;
+            CREATE CONSTRAINT TRIGGER pause_read AFTER INSERT ON tool_invocations
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION pause_read_commit();
+        """)
+    if change == "lease":
+        set_lease(case, .65)
+    try:
+        with case.connect() as c:
+            c.execute("SELECT pg_advisory_xact_lock(70139)")
+            names = frozenset({"web_search", "file_search"}) if change in {"permission", "narrow"} else None
+            task = asyncio.create_task(case.run(allowed=names))
+            async with asyncio.timeout(5):
+                while not c.execute("""SELECT EXISTS (SELECT FROM pg_stat_activity
+                    WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid)) AND query LIKE 'COMMIT%')""").fetchone()[0]:
+                    c.execute("SELECT pg_stat_clear_snapshot()")
+                    if task.done():
+                        pytest.fail(repr(task.result()))
+                    await asyncio.sleep(0.01)
+            if change == "later_revoke":
+                # The identity read already holds FOR SHARE through commit.
+                # Prove the writer waits behind that exact admission.
+                revoke = asyncio.create_task(asyncio.to_thread(case.change, "revoke"))
+                async with asyncio.timeout(5):
+                    while not c.execute("""SELECT EXISTS (SELECT FROM pg_stat_activity AS admission
+                        JOIN pg_stat_activity AS writer ON admission.pid=ANY(pg_blocking_pids(writer.pid))
+                        WHERE pg_backend_pid()=ANY(pg_blocking_pids(admission.pid)))""").fetchone()[0]:
+                        c.execute("SELECT pg_stat_clear_snapshot()")
+                        assert not revoke.done()
+                        await asyncio.sleep(0.01)
+            elif change == "lease":
+                await asyncio.sleep(.7)
+            elif change == "task_cancel":
+                task.cancel()
+                await asyncio.sleep(0)
+            else:
+                case.change(change)
+        if change == "later_revoke":
+            await revoke
+        if change in {"cancel", "task_cancel"}:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif change in {"permission", "budget_handle"}:
+            assert not (await task).execution.handler_started
+        elif change in {"timeout", "lease"}:
+            assert isinstance((await task).exception, TimeoutError)
+        else:
+            assert (await task).execution.handler_started
+    finally:
+        with psycopg.connect(dsn) as c:
+            c.execute("DROP FUNCTION pause_read_commit() CASCADE")
+    if change not in {"none", "later_revoke", "narrow"}:
+        case.search.assert_not_awaited()
+        assert case.status() == []
+        set_lease(case, 30)
+        case.change("resume")
+        assert (await case.run()).execution.handler_started
+    assert case.status() == [("succeeded",)]
+    case.search.assert_awaited_once()
+
+
+@pytest.mark.parametrize("change", ["none", "revoke", "steer", "cancel", "timeout"])
+async def test_managed_cache_requires_current_access(request_case, monkeypatch, change, tmp_path):
+    from core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "file_workspace_enabled", True)
+    monkeypatch.setattr(get_settings(), "file_workspace_root", str(tmp_path))
+    case = request_case
+    cache = Mock()
+    cache.get.return_value = "protected answer"
+    stale = DatabaseToolInvocationStore.mark_stale
+
+    def intercept(store, **kwargs):
+        result = stale(store, **kwargs)
+        case.change(change)
+        return result
+
+    monkeypatch.setattr(DatabaseToolInvocationStore, "mark_stale", intercept)
+    if change == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await case.run(cache=cache)
+    else:
+        result = await case.run(cache=cache)
+        assert result.execution.cached == (change == "none"), repr(result.exception)
+        assert not result.execution.handler_started
+    if change == "none":
+        cache.get.assert_called_once()
+        assert case.status() == [("succeeded",)]
+    else:
+        cache.get.assert_not_called()
+        assert case.status() == []
+
+
+@pytest.mark.parametrize("outcome", ["owner_changed", "commit_reply_lost", "completed"])
+async def test_never_withdraw_without_ownership_and_commit_proof(request_case, monkeypatch, outcome):
+
+    case = request_case
+    transaction = ScopedDatabaseClient.transaction
+
+    @contextmanager
+    def commit(db):
+        with transaction(db) as scoped:
+            yield scoped
+        if outcome == "commit_reply_lost":
+            raise ConnectionError("uncertain commit")
+        with psycopg.connect(case.facts["dsn"]) as c:
+            if outcome == "owner_changed":
+                c.execute("UPDATE tasks SET execution_token=%s WHERE id=%s", (uuid4(), case.facts["task"]))
+            else:
+                c.execute("UPDATE tool_invocations SET status='succeeded', completed_at=now() WHERE task_id=%s",
+                          (case.facts["task"],))
+        case.change("timeout")
+
+    monkeypatch.setattr(ScopedDatabaseClient, "transaction", commit)
+    result = await case.run()
+    assert not result.execution.handler_started
+    case.search.assert_not_awaited()
+    assert case.status() == [("succeeded" if outcome == "completed" else "running",)]
+
+
+@pytest.mark.parametrize("hit", [False, True])
+async def test_revoke_while_revision_locked(request_case, hit):
+    case = request_case
+    if hit:
+        assert (await case.run()).execution.handler_started
+        case.search.reset_mock()
+    with case.connect() as c:
+        c.execute("SELECT root_task_id FROM agent_task_states WHERE root_task_id=%s FOR UPDATE",
+                  (case.facts["task"],))
+        task = asyncio.create_task(case.run())
+        async with asyncio.timeout(5):
+            while not c.execute("""SELECT EXISTS (SELECT FROM pg_stat_activity
+                WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid))
+                AND query LIKE '%check_agent_task_revision_gate%')""").fetchone()[0]:
+                c.execute("SELECT pg_stat_clear_snapshot()")
+                if task.done():
+                    pytest.fail(repr(task.result()))
+                await asyncio.sleep(0.01)
+        case.change("revoke")
+    result = await task
+    assert not result.execution.replayed and not result.execution.handler_started
+    assert_membership_denial(result)
+    case.search.assert_not_awaited()
+    assert case.status() == ([("succeeded",)] if hit else [])
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["replay", "cache"])
+@pytest.mark.parametrize("change", ["timeout", "cancel", "lease", "budget_handle", "permission"])
+async def test_no_delivery_when_read_commit_expires(request_case, monkeypatch, cached, change, tmp_path):
+    from core.config import get_settings
+
+    case = request_case
+    cache = None
+    if cached:
+        monkeypatch.setattr(get_settings(), "file_workspace_enabled", True)
+        monkeypatch.setattr(get_settings(), "file_workspace_root", str(tmp_path))
+        cache = Mock()
+        cache.get.return_value = "protected answer"
+    else:
+        assert (await case.run()).execution.handler_started
+        case.search.reset_mock()
+
+    delay_delivery(case, monkeypatch, change)
+    if change == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await case.run(cache=cache)
+    else:
+        result = await case.run(cache=cache)
+        expected = PermissionError if change in {"budget_handle", "permission"} else TimeoutError
+        assert isinstance(result.exception, expected)
+        assert not result.execution.replayed and not result.execution.cached
+    assert case.status() == [("succeeded",)]
+    case.search.assert_not_awaited()
+
+
+def delay_delivery(case, monkeypatch, change="lease"):
+    if change == "lease":
+        set_lease(case, .65)
+    transaction = ScopedDatabaseClient.transaction
+
+    @contextmanager
+    def commit(db):
+        with transaction(db) as scoped:
+            yield scoped
+        if change == "lease":
+            import time
+            time.sleep(.7)
+        else:
+            case.change(change)
+
+    monkeypatch.setattr(ScopedDatabaseClient, "transaction", commit)
+
+
+async def test_optional_rpc_failure_preserves_registration(request_case, monkeypatch):
+    from core.config import get_settings
+
+    case = request_case
+    monkeypatch.setattr(get_settings(), "mcp_connectors_enabled", True)
+    with case.connect() as c:
+        assert not c.execute("""SELECT EXISTS (SELECT FROM pg_proc
+            WHERE proname='api_get_org_mcp_connector_state')""").fetchone()[0]
+    observed = []
+
+    async def search(*args, **kwargs):
+        observed.append(case.status())
+        return SearchResponse(answer="one search")
+
+    case.search.side_effect = search
+    first, second = await case.run(), await case.run()
+    assert observed == [[("running",)]]
+    assert first.execution.handler_started and second.execution.replayed
+    assert case.status() == [("succeeded",)]
+    case.search.assert_awaited_once()
+
+
+async def test_aborted_transaction_never_dispatches(request_case, monkeypatch):
+
+    case = request_case
+    transaction = ScopedDatabaseClient.transaction
+
+    @contextmanager
+    def swallow_sql_error(db):
+        with transaction(db) as scoped:
+            yield scoped
+            # Simulate an adapter which catches an error outside query savepoints.
+            with pytest.raises(psycopg.errors.DivisionByZero):
+                scoped._cursor.execute("SELECT 1/0")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ScopedDatabaseClient, "transaction", swallow_sql_error)
+        for _ in range(2):
+            result = await case.run()
+            assert result.exception and not result.execution.handler_started
+            assert not case.status()
+    case.search.assert_not_awaited()
+    assert (await case.run()).execution.handler_started
+    assert (await case.run()).execution.replayed
+    case.search.assert_awaited_once()
+
+
+def set_lease(case, seconds):
+    with psycopg.connect(case.facts["dsn"]) as c:
+        return c.execute("""UPDATE tasks SET lease_expires_at=clock_timestamp()+%s*interval '1 second'
+            WHERE id=%s RETURNING lease_expires_at""", (seconds, case.facts["task"])).fetchone()[0]
+
+
+@pytest.mark.parametrize("point,change", [
+    (table, change) for table in ("tasks", "agent_task_states", "org_members")
+    for change in ("expire", "valid")
+] + [("org_members", change) for change in ("permission", "budget_handle", "cancel", "narrow")])
+@pytest.mark.parametrize("hit", [False, True])
+async def test_lease_wait(request_case, point, hit, change):
+    expires = change == "expire"
+    case = request_case
+    if hit:
+        assert (await case.run()).execution.handler_started
+        case.search.reset_mock()
+    expiry = set_lease(case, .65 if expires or point == "tasks" else 30)
+    with psycopg.connect(case.facts["dsn"]) as c:
+        sql = {"tasks": "SELECT id FROM tasks WHERE id=%s",
+               "agent_task_states": "SELECT root_task_id FROM agent_task_states WHERE root_task_id=%s",
+               "org_members": "SELECT user_id FROM org_members WHERE user_id=%s"}[point]
+        c.execute(sql + " FOR UPDATE", (case.facts["user" if point == "org_members" else "task"],))
+        names = frozenset({"web_search", "file_search"}) if change in {"permission", "narrow"} else None
+        task = asyncio.create_task(case.run(allowed=names))
+        async with asyncio.timeout(5):
+            while not c.execute("""SELECT EXISTS (SELECT FROM pg_stat_activity
+                WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid)))""").fetchone()[0]:
+                if task.done():
+                    pytest.fail(repr(task.result()))
+                await asyncio.sleep(.01)
+        if point == "org_members":
+            c.execute("SELECT pg_stat_clear_snapshot()")
+            query = c.execute("""SELECT query FROM pg_stat_activity
+                WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid))""").fetchone()[0]
+            assert "org_members" in query and "FOR SHARE" in query
+            case.change(change)
+        if not expires and point == "tasks":
+            renewed = c.execute("SELECT renew_generation_lease(%s,%s,30)",
+                                (case.facts["task"], case.facts["token"])).fetchone()[0]
+            assert renewed["outcome"] == "renewed"
+        if expires or point == "tasks":
+            await asyncio.sleep(max(0, c.execute("SELECT extract(epoch FROM %s-clock_timestamp())::float",
+                                               (expiry,)).fetchone()[0]) + .03)
+    allowed = change in {"valid", "narrow"}
+    if change == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        result = await task
+        assert result.execution.handler_started == (not hit and allowed)
+        assert result.execution.replayed == (hit and allowed)
+        if change == "permission":
+            assert result.decision.outcome == "deny"
+    assert case.search.await_count == int(not hit and allowed)
+    assert case.status() == ([("succeeded",)] if hit or allowed else [])
+
+
+def test_lease_migration_roundtrip(request_case):
+    case = request_case
+    f = case.facts
+    root = Path(__file__).parents[1] / "migrations"
+    for migration, upgraded in [("rollback/393_agent_task_revision_lease_rollback.sql", False),
+                                ("393_agent_task_revision_lease.sql", True)]:
+        with psycopg.connect(f["dsn"]) as c:
+            c.execute((root / migration).read_text())
+        with case.connect() as c:
+            result = c.execute("SELECT check_agent_task_revision_gate(%s,%s,%s,0)",
+                               (f["task"], f["token"], f["task"])).fetchone()[0]
+            assert result["outcome"] == "ready"
+            assert ("lease_seconds_at_statement" in result) == upgraded
