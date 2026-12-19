@@ -391,6 +391,16 @@ class ToolRuntime:
                                                     on_result=on_result)
                 if file_call is not None and result.exception is None and result.status in {"success", "empty"}:
                     self.resource_selections.record(file_call)
+                    if (self._resource_failures and result.status == "success" and result.execution.handler_started
+                            and not result.execution.cached and not result.execution.replayed):
+                        identities = [file_call.target_identity(target) for target in file_call.targets]
+                        if file_call.resolver.name_query:
+                            identities.append(file_call.resolver.name_query)
+                        for identity in identities:
+                            key = self._resource_key(context, "RESOURCE_NOT_FOUND", identity)
+                            self._resource_failures.pop(key, None)
+                            if not self._resource_failures:
+                                break
                     if name == "file_search":
                         text = getattr(result.raw, "summary", None) or getattr(result.raw, "text", "")
                         self.resource_selections.record_image_result(self.executor, text)
@@ -403,14 +413,22 @@ class ToolRuntime:
             return self._observe_resource_result(ToolResult.from_exception(error, call=call, context=context,
                 decision=decision, handler_started=bool(completed and completed.execution.handler_started)), context)
 
+    @staticmethod
+    def _resource_key(context, code, target, version=None):
+        from .policy import _digest
+        return _digest((code, context.resource_access, context.resource_manifest, target, version))
+
     def _observe_resource_result(self, result, context):
         from .resource_access import ResourceAccessError
         from services.file_resources import FileTargetError
-        from .policy import _digest
         error = result.exception
         if isinstance(error, (ResourceAccessError, FileTargetError)):
-            key = _digest((error.code, context.resource_access, context.resource_manifest,
-                           sorted(self.resource_selections.browses)))
+            if isinstance(error, FileTargetError):
+                identity = error.target or error.query or error.scope
+                key = self._resource_key(context, error.code, identity, error.observed_version)
+            else:
+                key = self._resource_key(context, error.code, error.scope)
+            error._resource_failure_key = key
             self._resource_failures[key] = self._resource_failures.get(key, 0) + 1
             if error.recovery == "stop" or self._resource_failures[key] >= 2:
                 self.resource_stop_reason = str(error) + " 已停止无进展的工具调用，请明确资源范围或处理授权后继续。"

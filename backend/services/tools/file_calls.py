@@ -72,6 +72,22 @@ class PreparedFileCall:
                 values.append((str(path), None))
         return tuple(values)
 
+    def target_identity(self, target):
+        return (self.resolver.action, self.resolver.scope, str(target.path.relative_to(self.resolver.root)))
+
+    @contextmanager
+    def _validated_target(self, target):
+        version = None
+        try:
+            version = target.validate()
+            yield version
+        except FileTargetError as error:
+            # Only guarded targets, never unverified selectors or sibling files.
+            error.target = self.target_identity(target)
+            error.scope = self.resolver.scope
+            error.observed_version = error.observed_version or version
+            raise
+
     async def prepare(self):
         if self.name == "restore_file":
             if self.record is None:
@@ -87,10 +103,10 @@ class PreparedFileCall:
         values = []
         for target in self.targets:
             self.check()
-            version = target.validate()
-            if self.name == "file_analyze" and target.path.suffix.lower() not in {".xls", ".xlsx", ".csv", ".tsv"}:
-                raise FileTargetError("RESOURCE_TYPE_UNSUPPORTED", "file_analyze 仅支持 Excel/CSV/TSV")
-            digest = await finish_file_io(content_digest, target.path, self.check)
+            with self._validated_target(target) as version:
+                if self.name == "file_analyze" and target.path.suffix.lower() not in {".xls", ".xlsx", ".csv", ".tsv"}:
+                    raise FileTargetError("RESOURCE_TYPE_UNSUPPORTED", "file_analyze 仅支持 Excel/CSV/TSV")
+                digest = await finish_file_io(content_digest, target.path, self.check)
             values.append((str(target.path), version, digest))
         self.versions = tuple(values)
 
@@ -110,9 +126,9 @@ class PreparedFileCall:
         else:
             for path, version, digest in self.versions:
                 target = FileTarget(self.resolver.guarded(path), tuple(version))
-                target.validate()
-                if await finish_file_io(content_digest, target.path, self.check) != digest:
-                    raise FileTargetError("RESOURCE_CHANGED", "文件内容已变化，请重新确认")
+                with self._validated_target(target):
+                    if await finish_file_io(content_digest, target.path, self.check) != digest:
+                        raise FileTargetError("RESOURCE_CHANGED", "文件内容已变化，请重新确认")
         self.check()
 
     @contextmanager

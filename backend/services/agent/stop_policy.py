@@ -89,6 +89,22 @@ def classify_tool_result(
             return ResultClass.FATAL
         if result.error and result.error.category in {"task", "budget", "verification", "access", "uncertain", "duplicate"}:
             return ResultClass.FATAL
+        from services.file_resources import FileTargetError
+        from services.tools.resource_access import ResourceAccessError
+        if isinstance(result.exception, (FileTargetError, ResourceAccessError)):
+            recovery = result.exception.recovery
+            if (recovery == "stop" or result.outcome != "not_started"
+                    or result.execution.cached or result.execution.replayed):
+                return ResultClass.FATAL
+            if (not result.error or result.error.kind != result.exception.code
+                    or (result.error.retry_context or {}).get("recovery_action") != recovery):
+                return ResultClass.FATAL
+            # A new model choice still passes normal authorization and budgets.
+            if recovery in {"select_scope", "search_again"} or (
+                recovery == "select_resource" and isinstance(result.exception, FileTargetError)
+                and result.exception.target is not None
+            ):
+                return ResultClass.RETRYABLE
         if result.status == "timeout":
             return ResultClass.RETRYABLE
         return _classify_error_text(result.error.message if result.error else "")

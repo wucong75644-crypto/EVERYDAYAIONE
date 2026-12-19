@@ -21,6 +21,9 @@ class FileTargetError(ValueError):
     def __init__(self, code: str, message: str, candidates=()):
         self.code = code
         self.scope = None
+        self.target = None
+        self.query = None
+        self.observed_version = None
         self.recovery = "search_again" if code in {"RESOURCE_CHANGED", "RESOURCE_REFERENCE_INVALID", "RESOURCE_NOT_FOUND"} else "select_resource"
         self.candidates = tuple(candidates)
         detail = "\n".join(f"- {value}" for value in self.candidates)
@@ -127,7 +130,9 @@ class FileTarget:
         except FileNotFoundError as exc:
             raise FileTargetError("RESOURCE_NOT_FOUND", f"文件不存在: {self.path.name}") from exc
         if self.expected_version is not None and current != self.expected_version:
-            raise FileTargetError("RESOURCE_CHANGED", "文件已变化，请重新搜索并确认")
+            error = FileTargetError("RESOURCE_CHANGED", "文件已变化，请重新搜索并确认")
+            error.observed_version = current
+            raise error
         return current
 
 
@@ -179,6 +184,7 @@ class FileTargetResolver:
         from services.tools.resource_access import resource_boundary
         self.access = resource_boundary(owner)
         self.action = action
+        self.name_query = None
         from core.config import get_settings
         from services.file_executor import FileExecutor
         self.owner = owner
@@ -252,10 +258,13 @@ class FileTargetResolver:
         if os.path.dirname(value):
             return FileTarget(self.guarded(value))
         paths = self.candidates()
+        normalized = normalize_filename(value)
+        # Only a name lookup over the filtered inventory. Never a file grant.
+        if self.action == "list":
+            self.name_query = (self.action, self.scope, "name", normalized)
         exact = [p for p in paths if p.name == value]
         if exact:
             return FileTarget(self._unique(exact, missing=value))
-        normalized = normalize_filename(value)
         matches = [p for p in paths if normalize_filename(p.name) == normalized]
         if not matches and not Path(value).suffix:
             stem = os.path.splitext(normalized)[0]
@@ -272,7 +281,9 @@ class FileTargetResolver:
             if len(missing) == 1:
                 return FileTarget(missing.pop())
             return FileTarget(self.guarded(value))
-        raise FileTargetError("RESOURCE_NOT_FOUND", f"未找到文件: {value}")
+        error = FileTargetError("RESOURCE_NOT_FOUND", f"未找到文件: {value}")
+        error.query = self.name_query
+        raise error
 
     def resolve_search(self, value: str) -> FileTarget:
         """Locate names consistently, retaining legacy attachment stem queries."""
@@ -288,6 +299,8 @@ class FileTargetResolver:
             # explicit paths, and never silently consume multiple candidates.
             from services.tools.resource_access import manifest_matches
             matches = manifest_matches(self.manifest, {"path": value}, self.access)
+            if not matches:
+                raise
             return FileTarget(self._unique(
                 [self.guarded(a.workspace_path) for a in matches], missing=value))
 
