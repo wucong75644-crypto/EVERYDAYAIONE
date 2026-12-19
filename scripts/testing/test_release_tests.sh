@@ -8,7 +8,7 @@ cd "$tmp"
 mkdir repo
 cd repo
 git init -q
-for f in deploy/{release,deploy}.sh scripts/ci/{impact,run,check_scope,release_tests}.py .github/workflows/pre-release-checks.yml frontend/scripts/list-related-tests.mjs; do
+for f in deploy/{release,deploy}.sh scripts/ci/{impact,run,release_environment,check_scope,release_tests}.py .github/workflows/pre-release-checks.yml frontend/scripts/list-related-tests.mjs; do
     mkdir -p "$(dirname "$f")"
     cp "$src/$f" "$f"
 done
@@ -162,6 +162,17 @@ auto_check 'required=4 reused=0 run=4' "$none"
 grep -F 'run=full reasons=selected-files-skipped' "$tmp/out"
 auto_check 'required=4 reused=3 run=0 reasons=whole-suite-skips=1' "$none"
 ! grep -F 'run=full' "$tmp/out"
+# Historical skips only affect order. Retry the suspect file on the new tree.
+echo '# still skipped' >> backend/tests/test_skip.py
+snapshot
+auto_check 'required=4 reused=0 run=4 reasons=probe-historical-skips=1' "$none"
+grep -F 'run=full reasons=selected-files-skipped' "$tmp/out"
+[[ $(grep -c 'RELEASE_TESTS start side=backend' "$tmp/out") == 2 ]]
+echo 'def test_skip(): pass' > backend/tests/test_skip.py
+snapshot
+auto_check 'required=4 reused=0 run=4 reasons=probe-historical-skips=1' "$none"
+! grep -F 'run=full' "$tmp/out"
+printf 'import pytest\n@pytest.mark.skip\ndef test_skip(): pass\n' > backend/tests/test_skip.py
 # Whole-suite evidence must not invent collection for an empty module.
 echo '# no cases' > backend/tests/test_empty.py
 snapshot

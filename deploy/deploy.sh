@@ -178,28 +178,12 @@ test_ssh_connection() {
     fi
 }
 
-# 构建前端
-prepare_frontend() {
-    if [ "$SKIP_BUILD" = true ]; then
-        log_warning "跳过前端构建"
-        return
-    fi
-
-    log_info "开始构建前端..."
-
-    cd frontend
-
-    # 检查 node_modules
-    if [ ! -d "node_modules" ]; then
-        log_info "安装前端依赖..."
-        if [ -f "package-lock.json" ]; then
-            npm ci
-        else
-            npm install
-        fi
-    fi
-
-    cd ..
+# 在候选检出内并行安装所选端依赖
+prepare_dependencies() {
+    local scope=full
+    [ "$FRONTEND_ONLY" != true ] || scope=frontend
+    [ "$BACKEND_ONLY" != true ] || scope=backend
+    "$EVERYDAYAI_PYTHON_BIN" scripts/ci/release_tests.py "$scope" prepare
 }
 
 build_frontend() {
@@ -217,56 +201,16 @@ build_frontend() {
     log_success "前端构建完成"
 }
 
-# 构建后端（检查语法和依赖）
-prepare_backend() {
-    if [ "$SKIP_BUILD" = true ]; then
-        log_warning "跳过后端构建检查"
-        return
-    fi
-
-    log_info "开始后端构建检查..."
-
-    cd backend
-
-    # 检查虚拟环境
-    if [ ! -d "venv" ]; then
-        log_info "创建Python虚拟环境..."
-        "$EVERYDAYAI_PYTHON_BIN" -m venv venv
-    fi
-
-    local venv_python="${PWD}/venv/bin/python"
-    if [ ! -x "$venv_python" ]; then
-        log_error "后端虚拟环境缺少解释器: $venv_python"
-        exit 1
-    fi
-    local venv_version
-    venv_version=$("$venv_python" -c \
-        'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
-    if [ "$venv_version" != "$EVERYDAYAI_REQUIRED_PYTHON" ]; then
-        log_error "后端虚拟环境版本不匹配: $venv_version（要求 Python $EVERYDAYAI_REQUIRED_PYTHON）"
-        exit 1
-    fi
-
-    # 激活虚拟环境
-    source venv/bin/activate
-
-    # 安装依赖
-    log_info "检查后端依赖..."
-    "$venv_python" -m pip install -q -r requirements.txt
-
-    deactivate
-    cd ..
-}
-
+# 测试记录和开发快照使用同一发布解释器
 run_release_tests() {
-    local scope=full mode=run
+    local scope=full mode=run runner="${EVERYDAYAI_PYTHON_BIN:-python3}"
     [ "$FRONTEND_ONLY" != true ] || scope=frontend
     [ "$BACKEND_ONLY" != true ] || scope=backend
     [ "$SKIP_TEST" != true ] || mode=reuse
     if [[ "$scope" == full && "$mode" == run && "${EVERYDAYAI_RELEASE_MODE:-}" == preview && -n "${EVERYDAYAI_TEST_BASE:-}" ]]; then
-        python3 scripts/ci/release_tests.py full auto --base "$EVERYDAYAI_TEST_BASE" --commit "$EVERYDAYAI_RELEASE_COMMIT"
+        "$runner" scripts/ci/release_tests.py full auto --base "$EVERYDAYAI_TEST_BASE" --commit "$EVERYDAYAI_RELEASE_COMMIT"
     else
-        python3 scripts/ci/release_tests.py "$scope" "$mode"
+        "$runner" scripts/ci/release_tests.py "$scope" "$mode"
     fi
 }
 
@@ -771,8 +715,7 @@ EOF
 
     echo "DEPLOY_STAGE stage=tests_and_build"
     [ "$SKIP_BUILD" != true ] || exit 1
-    if [ "$BACKEND_ONLY" != true ]; then prepare_frontend; fi
-    if [ "$FRONTEND_ONLY" != true ]; then prepare_backend; fi
+    prepare_dependencies
     run_release_tests
     # Complete all selected local tests/builds before any production mutation.
     if [ "$BACKEND_ONLY" != true ]; then
