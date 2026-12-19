@@ -10,7 +10,7 @@ from .execution import ToolExecutionService
 from .legacy import LegacyAdvertisement, build_legacy_catalog
 from .legacy_handler import build_legacy_handlers
 from .policy import ToolCall, ToolConfirmation
-from .result import ToolResult
+from .result import ToolResult, UncertainToolInvocationError
 from .runtime_context import (
     executor_context, current_request, request_scope, refresh_context, resolve_resources,
     check_result_resources,
@@ -50,6 +50,8 @@ class ToolRuntime:
         self.resource_stop_reason = ""
         self._resource_failures = {}
         self._selection_identity = None
+        self._failed_kernel_codes: set[str] = set()
+        self._kernel_uncertain = False
 
     def context(self, call_id=None):
         context = executor_context(self.executor, call_id=call_id)
@@ -59,6 +61,8 @@ class ToolRuntime:
             self.resource_selections = ResourceSelections()
             self.resource_stop_reason = ""
             self._resource_failures.clear()
+            self._failed_kernel_codes.clear()
+            self._kernel_uncertain = False
         self._selection_identity = identity
         return context
 
@@ -267,6 +271,8 @@ class ToolRuntime:
                     file_call.resolver.access = resource_boundary(self.executor)
                     await file_call.verify()
 
+            from services.agent.tool_result_cache import ToolResultCache, reusable_result
+
             def cached_result(call, context, decision):
                 if cache is not None and decision.cacheable and not getattr(lifecycle,'requires_fresh_read',False):
                     try:
@@ -282,14 +288,14 @@ class ToolRuntime:
                             result = restore_result(raw, call=call, context=context, decision=decision)
                         else:
                             result = ToolResult.wrap(raw, call=call, context=context, decision=decision)
-                            from services.agent.tool_result_cache import ToolResultCache
                             if isinstance(cache, ToolResultCache):
                                 result = replace(result, artifact_cache_source=cache.source_id(name, cache_arguments(call)))
                         if result.execution.cancelled:
                             raise asyncio.CancelledError()
-                        if result.execution.status != "succeeded":
-                            from .result import UncertainToolInvocationError
+                        if result.execution.status != "succeeded" or result.outcome == "uncertain":
                             raise UncertainToolInvocationError("CACHED_TOOL_RESULT_NOT_COMPLETED")
+                        if isinstance(raw, dict) and not reusable_result(result):
+                            return None
                         return result.reused(call=call, context=context, decision=decision, cached=True)
                 return None
 
@@ -344,7 +350,31 @@ class ToolRuntime:
                     from services.file_resources import FileTargetResolver
                     root = FileTargetResolver(self.executor).root
                     async with workspace_lock(root, write=True, check=lambda: self.check_lifetime(context)):
-                        yield
+                        if lifecycle is not None or context.execution_mode not in ("scheduled", "preflight"):
+                            yield
+                            return
+                        # 同轮调用也会排队。只在持有工作区写锁时核对、记录本次任务的执行事实。
+                        from .feedback import DuplicateInvocation
+                        from .policy import _digest
+                        if self._kernel_uncertain:
+                            raise UncertainToolInvocationError("TASK_SANDBOX_PREVIOUS_EXECUTION_UNCERTAIN")
+                        code_key = _digest(call.arguments.get("code"))
+                        if code_key in self._failed_kernel_codes:
+                            raise DuplicateInvocation("Previously failed kernel code")
+                        try:
+                            yield
+                        except asyncio.CancelledError as error:
+                            # ToolExecutionService 在取消异常上保留实际派发状态。
+                            interrupted = getattr(error, "tool_result", None)
+                            if interrupted is not None and interrupted.execution.handler_started:
+                                self._kernel_uncertain = True
+                            raise
+                        if completed is not None:
+                            outcome = completed.outcome
+                            if outcome == "uncertain":
+                                self._kernel_uncertain = True
+                            elif outcome == "failed":
+                                self._failed_kernel_codes.add(code_key)
                 elif file_call is None:
                     yield
                 else:

@@ -46,7 +46,7 @@ async def invoke_tool_result_with_cache(
     executor: Any, cache: Any, tool_name: str, args: Dict[str, Any],
     budget: Any, default_timeout: float, *, call_id: str | None = None,
 ):
-    """The live loop consumes the envelope, including cached failures and effects."""
+    """The live loop consumes the envelope, including failures and cache provenance."""
     from dataclasses import replace
     from uuid import uuid4
     from services.tools import ToolCall, ToolResult

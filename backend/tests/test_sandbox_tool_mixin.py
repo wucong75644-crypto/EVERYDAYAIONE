@@ -2,23 +2,16 @@
 services/agent/sandbox_tool_mixin.py 单元测试
 
 覆盖：_register_files_from_output / _register_staging_files
-沙盒执行 (_code_execute) 的集成测试在 test_sandbox_executor.py 中。
+沙盒执行 (_code_execute) 的集成测试在 test_scheduled_kernel_failure.py 中。
 """
 
 import sys
-import os
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 backend_dir = Path(__file__).parent.parent
 if str(backend_dir) not in sys.path:
     sys.path.insert(0, str(backend_dir))
-
-# Mock pydantic_settings 以避免环境依赖
-if "pydantic_settings" not in sys.modules:
-    sys.modules["pydantic_settings"] = MagicMock()
-
-import pytest
 
 from services.agent.sandbox_tool_mixin import SandboxToolMixin
 
