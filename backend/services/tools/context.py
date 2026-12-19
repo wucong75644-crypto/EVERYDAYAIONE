@@ -38,6 +38,7 @@ class ToolContext:
     call_id: str | None = None
     scheduled_publish_grant: Any = field(default=None, repr=False, compare=False)
     confirmation_available: bool = False
+    task_deadline: float | None = field(default=None, repr=False, compare=False)
     budget: Any = field(default=None, repr=False, compare=False)
     cancellation: Any = field(default=None, repr=False, compare=False)
 

@@ -53,7 +53,7 @@ def request_case(read_db, monkeypatch):
 
 
 @contextmanager
-def managed_case(read_db, monkeypatch):
+def managed_case(read_db, monkeypatch, *, sandbox=None):
     f = seed(read_db)
     org = str(uuid4())
     with psycopg.connect(read_db) as c:
@@ -72,6 +72,17 @@ def managed_case(read_db, monkeypatch):
 
     payload = task_payload(f)
     payload["_task_execution"].update(org_id=org, image_binding_version=3)
+    if sandbox:
+        from dataclasses import replace
+        from uuid import UUID
+        from services.task_execution.model_directed import record_calls
+        from tests.test_model_directed_records import bootstrap
+        b = bootstrap()
+        b = replace(b, task_id=UUID(f["task"]), actor_user_id=UUID(f["user"]), org_id=UUID(org),
+                    conversation_id=UUID(f["conv"]), input_message_id=UUID(f["message"]),
+                    execution_identity=b.execution_identity.model_copy(update={"workspace_owner_id": f["user"]}))
+        payload["_task_execution"] = record_calls(None, b, [sandbox], build_capability_catalog()).model_dump(mode="json")
+        payload["_task_direct_seen"] = []
     state = TaskState.model_validate(payload["_task_execution"])
     with connect() as c:
         assert save(c, f, payload)["outcome"] == "saved"
@@ -86,7 +97,7 @@ def managed_case(read_db, monkeypatch):
 
     handlers = []
 
-    async def run(raw=False, resource_db=None, cache=None, allowed=None):
+    async def run(raw=False, resource_db=None, cache=None, allowed=None, sample=None, operations=None):
         h = ChatHarness(resource_db or (client if raw else db), org)
         if resource_db:
             from services.handlers.resource_manifest import build_resource_manifest
@@ -105,6 +116,15 @@ def managed_case(read_db, monkeypatch):
         h._actor_execution_token = f["token"]
         h._actor_invocation_store = DatabaseToolInvocationStore(h.db) if raw or resource_db else store
         h._actor_runtime = SimpleNamespace(task_execution_state=state, task_id=f["task"])
+        if operations:
+            if len(handlers) > 1:
+                h._actor_runtime.task_execution_state = handlers[-2]._actor_runtime.task_execution_state
+            h._actor_runtime.task_operation_store = operations
+            h._actor_runtime.replay_save_sequence = 0
+        if sample:
+            name, args, dispatch = sample
+            monkeypatch.setattr("services.tools.runtime.build_legacy_handlers",
+                                lambda executor: {("legacy", name): dispatch})
         if cache is not None:
             from services.agent.tool_executor import ToolExecutor
             from services.task_execution.native_results import lifecycle_for
@@ -113,17 +133,20 @@ def managed_case(read_db, monkeypatch):
                 execution_budget=budget, cancellation_event=cancel, image_execution_token=f["token"],
             )
             h._tool_executor = executor
-            executor._task_execution_state = state
+            executor._task_execution_state = h._actor_runtime.task_execution_state
             executor._handlers["file_search"] = AsyncMock(side_effect=AssertionError("cache miss"))
             runtime = executor.tool_runtime
-            lifecycle = lifecycle_for(h, runtime.context("original"), runtime.registry, "file_search")
-            return await runtime.execute("file_search", {"scope": "workspace"}, call_id="original",
+            if not sample:
+                name, args = "file_search", {"scope": "workspace"}
+            lifecycle = lifecycle_for(h, runtime.context("original"), runtime.registry, name)
+            return await runtime.execute(name, args, call_id="original",
                                          cache=cache, lifecycle=lifecycle)
-        calls = [tc("web_search", {"query": "x"}, "original")]
+        calls = [tc(name, args, "original")] if sample else [tc("web_search", {"query": "x"}, "original")]
         context = chat_context(h, permission_mode="auto", user_id=f["user"], conversation_id=f["conv"], task_id=f["task"])
-        candidate, errors = stage_native_calls(h._actor_runtime, SimpleNamespace(execution_context=context),
-                                               calls, build_capability_catalog())
-        assert candidate == state and not errors
+        if not operations:
+            candidate, errors = stage_native_calls(h._actor_runtime, SimpleNamespace(execution_context=context),
+                                                   calls, build_capability_catalog())
+            assert candidate == state and not errors
         item, = await h._execute_tool_calls(calls, f["task"], f["conv"], f["message"], f["user"], 1,
                                             authorized_tool_names=allowed,
                                             budget=budget, cancellation_event=cancel)
@@ -162,7 +185,10 @@ def managed_case(read_db, monkeypatch):
 
     try:
         yield SimpleNamespace(run=run, change=change, status=status, store=store, search=search,
-                              facts=f, connect=connect, dsn=dsn)
+                              facts=f, connect=connect, dsn=dsn, handlers=handlers, org=org,
+                              executor=SimpleNamespace(db=db, user_id=f["user"], org_id=org, _task_id=f["task"],
+                                                       image_execution_token=f["token"], _task_execution_state=state,
+                                                       execution_budget=budget, cancellation_event=cancel))
     finally:
         client.close()
 
@@ -718,3 +744,304 @@ def test_lease_migration_roundtrip(request_case):
                                (f["task"], f["token"], f["task"])).fetchone()[0]
             assert result["outcome"] == "ready"
             assert ("lease_seconds_at_statement" in result) == upgraded
+
+
+@pytest.mark.parametrize("name,args", [
+    ("web_search", {"query": "x"}),
+    ("social_crawler", {"platform": "xhs", "keywords": "x"}),
+    ("file_analyze", {"path": "report.csv"}),
+    ("plan_ecommerce_images", {"continue_plan_id": str(uuid4())}),
+    ("list_personal_skills_for_edit", {}),
+    ("get_personal_skill_for_edit", {"name": "example"}),
+    ("prepare_skill_draft", {"name": "example", "description": "description", "body": "instructions"}),
+])
+@pytest.mark.parametrize("change", ["normal", "lease", "cancel", "timeout"])
+async def test_task_dispatch(request_case, monkeypatch, name, args, change, tmp_path):
+    from core.config import get_settings
+    from services.file_executor import FileExecutor
+    for flag in ("file_workspace_enabled", "crawler_enabled", "skill_catalog_enabled",
+                 "chat_image_async_enabled", "skill_chat_creation_enabled", "ecom_image_planning_enabled"):
+        monkeypatch.setattr(get_settings(), flag, True)
+    monkeypatch.setattr(get_settings(), "file_workspace_root", str(tmp_path))
+    org = request_case.org
+    root = Path(FileExecutor(str(tmp_path), request_case.facts["user"], org).workspace_root)
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "report.csv").write_text("a,b")
+    from services.task_execution import requirement_changes
+    case = request_case
+    gate = requirement_changes.gate
+    dispatch = AsyncMock(return_value="ok")
+
+    async def delayed(*a, **kw):
+        deadline = await gate(*a, **kw)
+        assert deadline is not None
+        if change == "lease":
+            await asyncio.sleep(.55)
+        else:
+            case.change(change)
+        return deadline
+
+    monkeypatch.setattr(requirement_changes, "gate", delayed)
+    if change == "lease":
+        set_lease(case, .5)
+    run = case.run(sample=(name, args, dispatch))
+    if change == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    else:
+        result = await run
+        assert dispatch.await_count == int(change == "normal"), str(result.exception)
+    if change == "normal":
+        assert result.execution.handler_started
+        recorded = name in {"web_search", "prepare_skill_draft", "list_personal_skills_for_edit",
+                            "get_personal_skill_for_edit"}
+        assert case.status() == ([("succeeded",)] if recorded else [])
+    else:
+        if change != "cancel":
+            assert isinstance(result.exception, TimeoutError)
+        dispatch.assert_not_awaited()
+        assert not case.status()
+
+
+@pytest.mark.parametrize("change", ["lease", "cancel", "timeout"])
+@pytest.mark.parametrize("point", ["mark_stale", "begin", "commit"])
+async def test_actor_commit_window(request_case, monkeypatch, change, point):
+    from core.config import get_settings
+    for flag in ("skill_catalog_enabled", "skill_chat_creation_enabled"):
+        monkeypatch.setattr(get_settings(), flag, True)
+    case = request_case
+    dispatch = AsyncMock(return_value="ok")
+    sample = ("prepare_skill_draft", {"name": "example", "description": "description", "body": "instructions"}, dispatch)
+    with monkeypatch.context() as patch:
+        if point == "commit":
+            delay_delivery(case, patch, change)
+        else:
+            original = getattr(DatabaseToolInvocationStore, point)
+
+            def delayed(store, **kwargs):
+                value = original(store, **kwargs)
+                if change == "lease":
+                    import time
+                    time.sleep(.55)
+                else:
+                    case.change(change)
+                return value
+
+            if change == "lease":
+                set_lease(case, .5)
+            patch.setattr(DatabaseToolInvocationStore, point, delayed)
+        if change == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await case.run(sample=sample)
+        else:
+            assert isinstance((await case.run(sample=sample)).exception, TimeoutError)
+    dispatch.assert_not_awaited()
+    assert case.status() == []
+    case.change("resume")
+    set_lease(case, 30)
+    await case.run(sample=sample)
+    dispatch.assert_awaited_once()
+    assert case.status() == [("succeeded",)]
+
+
+async def test_sandbox_reservation_outlives_lease(read_db, monkeypatch, tmp_path):
+    from core.config import get_settings
+    from core.local_db import AsyncLocalDBClient
+    from services.tools import ToolCall
+    from services.task_execution.operation_store import TaskOperationStore
+    monkeypatch.setattr(get_settings(), "sandbox_enabled", True)
+    monkeypatch.setattr(get_settings(), "file_workspace_root", str(tmp_path))
+    call = ToolCall("original", "code_execute", {"code": "print(42)", "description": "test"})
+    with managed_case(read_db, monkeypatch, sandbox=call) as case:
+        f = case.facts
+        db = AsyncLocalDBClient(case.dsn)
+        await db.open()
+        try:
+            operations = TaskOperationStore(db, task_id=f["task"], execution_token=f["token"],
+                                            turn_id=f["turn"], registry=build_capability_catalog())
+            begin = operations.begin
+
+            async def delayed(*args, **kwargs):
+                write = await begin(*args, **kwargs)
+                assert write.operation.status == "reserved"
+                await asyncio.sleep(.65)
+                return write
+
+            monkeypatch.setattr(operations, "begin", delayed)
+            set_lease(case, .5)
+            dispatch = AsyncMock(return_value="ok")
+            result = await case.run(sample=(call.name, dict(call.arguments), dispatch), operations=operations)
+            assert isinstance(result.exception, TimeoutError), str(result.exception)
+            dispatch.assert_not_awaited()
+            assert case.status() == [("running",)]
+            op, = case.handlers[-1]._actor_runtime.task_execution_state.operations
+            assert op.status == "reserved"
+            set_lease(case, 30)
+            monkeypatch.setattr(operations, "begin", begin)
+            recovery = await case.run(sample=(call.name, dict(call.arguments), dispatch), operations=operations)
+            dispatch.assert_not_awaited()
+            assert "RECONCILIATION_REQUIRED" in str(recovery.exception)
+            restored, = case.handlers[-1]._actor_runtime.task_execution_state.operations
+            assert restored.id == op.id
+        finally:
+            await db.close()
+
+
+@pytest.mark.parametrize("expired", [False, True])
+async def test_cache_delivery_deadline(request_case, monkeypatch, expired):
+    from core.config import get_settings
+    import time
+    monkeypatch.setattr(get_settings(), "crawler_enabled", True)
+    case = request_case
+    dispatch = AsyncMock()
+    sample = ("social_crawler", {"platform": "xhs", "keywords": "x"}, dispatch)
+
+    def lookup(*args):
+        if expired:
+            time.sleep(.55)
+        return "cached response"
+
+    cache = Mock()
+    cache.get.side_effect = lookup
+    if expired:
+        set_lease(case, .5)
+    result = await case.run(sample=sample, cache=cache)
+    cache.get.assert_called_once()
+    assert result.execution.cached == (not expired)
+    if expired:
+        assert isinstance(result.exception, TimeoutError)
+    dispatch.assert_not_awaited()
+    assert not case.status()
+
+
+async def test_file_verification_outlives_gate(request_case, monkeypatch, tmp_path):
+    from core.config import get_settings
+    from services.file_executor import FileExecutor
+    from services.tools.file_calls import PreparedFileCall
+
+    case = request_case
+    monkeypatch.setattr(get_settings(), "file_workspace_enabled", True)
+    monkeypatch.setattr(get_settings(), "file_workspace_root", str(tmp_path))
+    root = Path(FileExecutor(str(tmp_path), case.facts["user"], case.org).workspace_root)
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "report.csv").write_text("a,b")
+    verify = PreparedFileCall.verify
+
+    async def delayed(prepared):
+        await verify(prepared)
+        await asyncio.sleep(.55)
+
+    monkeypatch.setattr(PreparedFileCall, "verify", delayed)
+    dispatch = AsyncMock()
+    set_lease(case, .5)
+    result = await case.run(sample=("file_analyze", {"path": "report.csv"}, dispatch))
+    assert str(result.exception) == "task_lease_expired"
+    dispatch.assert_not_awaited()
+    assert not case.status()
+
+
+@pytest.mark.parametrize("point", [
+    "normal", "lease", "expired_before_gate", "expired_after_identity", "timeout", "cancel", "identity", "sent",
+])
+async def test_reach_final_gate(request_case, monkeypatch, point):
+    from core.config import get_settings
+    from services.agent.agent_reach import access_budget, handler, write_adapters
+    from services.task_execution import requirement_changes
+
+    case = request_case
+    for key, value in dict(agent_reach_enabled=True, social_ops_enabled=True, mcp_connectors_enabled=True,
+                           agent_reach_write_actions="xiaohongshu:set_like,twitter:create_post",
+                           agent_reach_platforms="xiaohongshu,twitter").items():
+        monkeypatch.setattr(get_settings(), key, value)
+    store, budget = Mock(), Mock()
+    store.load.return_value = {"account_id": "example", "credential_version": 1}
+    store.reserve.return_value = ("original", None)
+    budget.reserve.return_value = "attempt"
+    monkeypatch.setattr(handler, "Connections", Mock(return_value=store))
+    monkeypatch.setattr(handler, "current_dispatch_call_id", lambda: "original")
+    monkeypatch.setattr(access_budget, "AccessBudgetService", Mock(return_value=budget))
+    monkeypatch.setattr(write_adapters, "xhs_origins", lambda settings: "{}")
+    adapter = write_adapters.XHSAdapter('{"id":"http://127.0.0.1:18060"}',
+        {"id": "id", "account_id": "example", "secret": {"service_token": "dummy"}})
+    monkeypatch.setattr(write_adapters, "XHSAdapter", lambda *a: adapter)
+    traffic = []
+
+    async def call(method, path, body=None):
+        traffic.append(method)
+        if method == "GET":
+            if point == "identity":
+                case.change("timeout")
+            return {"is_logged_in": True, "user_id": "example"}
+        if point == "sent":
+            raise TimeoutError
+        return {"success": True}
+
+    adapter.call = call
+    original = requirement_changes.gate
+
+    refusals = []
+
+    async def delayed(executor):
+        try:
+            deadline = await original(executor)
+        except psycopg.errors.InsufficientPrivilege as error:
+            refusals.append(error.sqlstate)
+            raise
+        if point == "lease":
+            await asyncio.sleep(.55)
+        else:
+            case.change(point)
+        return deadline
+
+    gate = AsyncMock(side_effect=delayed)
+    monkeypatch.setattr(requirement_changes, "gate", gate)
+    denied_by_db = point in {"expired_before_gate", "expired_after_identity"}
+    if point == "lease" or denied_by_db:
+        set_lease(case, .48)
+        assert await original(case.executor) is not None
+    if point == "expired_before_gate":
+        def reserve(*args):
+            import time
+            time.sleep(.58)
+            return "attempt"
+        budget.reserve.side_effect = reserve
+    if point == "expired_after_identity":
+        async def identify(binary, args, **kwargs):
+            traffic.append(args[0])
+            await asyncio.sleep(.58)
+            return {"ok": True, "data": {"user": {"id": "example"}}}
+
+        store.load.return_value["secret"] = {"auth_token": "fake", "ct0": "fake"}
+        monkeypatch.setattr(handler, "ToolRunner", lambda *_: SimpleNamespace(run=identify))
+        args = dict(task="post", platform="twitter", action="create_post", content="example")
+    else:
+        args = dict(task="like", platform="xiaohongshu", action="set_like",
+                    url="https://www.xiaohongshu.com/explore/abc?xsec_token=dummy")
+    run = handler.execute_reach(case.executor, dict(args, connection_id=str(uuid4())))
+    if point == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    else:
+        result = await run
+        assert gate.await_count == 1, result
+    assert refusals == (["42501"] if denied_by_db else [])
+    if point in {"normal", "sent"}:
+        assert traffic == ["GET", "POST"]
+        budget.release_not_sent.assert_not_called()
+        budget.settle.assert_called_once()
+        assert store.settle.call_args.args[1] == ("succeeded" if point == "normal" else "uncertain")
+    else:
+        code = "TASK_SUBMISSION_BLOCKED" if denied_by_db else {
+            "lease": "TASK_LEASE_EXPIRED", "cancel": "TASK_CANCELLED",
+        }.get(point, "BUDGET_EXHAUSTED")
+        if point != "cancel":
+            assert result.error_message == code
+        store.settle.assert_called_once_with("original", "failed", {"stage": "not_dispatched", "code": code})
+        if point in {"identity", "expired_after_identity"}:
+            assert traffic == (["GET"] if point == "identity" else ["whoami"])
+            budget.settle.assert_called_once()
+            budget.release_not_sent.assert_not_called()
+        else:
+            assert not traffic
+            budget.release_not_sent.assert_called_once_with("attempt")
+            budget.settle.assert_not_called()

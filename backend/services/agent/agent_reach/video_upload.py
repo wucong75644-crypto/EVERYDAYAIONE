@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 from .contracts import ReachError, ReachResult, validate_url
 
 
-async def youtube_upload(request, connection, http, media):
+async def youtube_upload(request, connection, http, media, *, after_identity=None):
     if not media or len(media) != 1 or media[0]['role'] != 'video':
         raise ReachError('MEDIA_REQUIRED', 'YouTube上传需选择一个视频文件')
     token = connection['secret'].get('access_token')
@@ -17,6 +17,8 @@ async def youtube_upload(request, connection, http, media):
     identity = json.loads(await http.get('https://www.googleapis.com/youtube/v3/channels?part=id&mine=true', headers=headers))
     if connection['account_id'] not in [row['id'] for row in identity.get('items', [])]:
         raise ReachError('ACCOUNT_MISMATCH', '授权频道与组织连接不一致')
+    if after_identity is not None:
+        await after_identity()
     item = media[0]
     _, response_headers = await http.request('POST',
         'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',

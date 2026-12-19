@@ -290,6 +290,20 @@ async def gate(executor, *, transaction=None):
         return started + float(seconds)
 
 
+async def check_submission(executor):
+    """Recheck only request-owned handles if identity verification still has to wait."""
+    from functools import partial
+    from types import SimpleNamespace
+    from services.tools.execution import ToolExecutionService
+
+    handles = SimpleNamespace(budget=getattr(executor, "execution_budget", None),
+                              cancellation=getattr(executor, "cancellation_event", None))
+    deadline = await gate(executor)
+    check = partial(ToolExecutionService.check_lifetime, handles, deadline)
+    check()
+    return check
+
+
 def phase_repair(runtime):
     book=getattr(runtime,'task_revision_review',None)
     return bool(book and book.attempts and book.attempts[-1].get('phase_repair'))

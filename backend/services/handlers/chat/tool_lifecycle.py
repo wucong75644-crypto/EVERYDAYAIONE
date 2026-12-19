@@ -1,6 +1,7 @@
 """Actor invocation adapter; preserves the existing ledger states and fencing."""
 
 import asyncio
+from contextlib import AsyncExitStack
 
 from services.tools.result import ToolResult, UncertainToolInvocationError
 from services.tools.spec import thaw
@@ -84,8 +85,34 @@ class ActorToolLifecycle:
     async def begin(self, call, context, decision):
         if not self._enabled(decision):
             return None
-        invocation = await self.reserve(call, context)
-        return self.resolve_reservation(invocation, call, context, decision)
+        from services.tool_invocation_store import DatabaseToolInvocationStore
+
+        if getattr(context, "task_deadline", None) is None or not isinstance(self.store, DatabaseToolInvocationStore):
+            invocation = await self.reserve(call, context)
+            self.check_task_lifetime(context)
+            return self.resolve_reservation(invocation, call, context, decision)
+
+        # Keep stale reconciliation independent. Only a new, undispatched
+        # Actor reservation can be withdrawn on a failed commit-window check.
+        self.store = self.store.for_task(self.handler._actor_runtime.task_execution_state)
+        async with AsyncExitStack() as stack:
+            def check():
+                self.check_task_lifetime(context)
+
+            async def before_begin():
+                check()
+                scoped, _ = await stack.enter_async_context(self.store.transaction(check))
+                check()
+                return scoped
+
+            invocation = await self.reserve(call, context, before_begin=before_begin)
+            return self.resolve_reservation(invocation, call, context, decision)
+
+    @staticmethod
+    def check_task_lifetime(context):
+        if getattr(context, "task_deadline", None) is not None:
+            from services.tools.execution import ToolExecutionService
+            ToolExecutionService.check_lifetime(context, context.task_deadline)
 
     async def reserve(self, call, context, *, before_begin=None):
         from services.handlers.chat_tool_mixin import ChatToolMixin

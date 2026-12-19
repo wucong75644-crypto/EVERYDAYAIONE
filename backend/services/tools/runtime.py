@@ -215,8 +215,8 @@ class ToolRuntime:
                             return ToolResult.not_executed(call=call, context=context, decision=decision)
                         if row:
                             await verify_chat_source()
-                            await user_change_gate(self.executor)
-                            self.check_lifetime(context)
+                            deadline = await user_change_gate(self.executor)
+                            self.check_lifetime(context, deadline)
                         replay = await lifecycle.replay_record(row, call, context, decision)
                         if replay is not None:
                             return replay
@@ -292,15 +292,22 @@ class ToolRuntime:
 
             async def before_dispatch(call, context, service_decision):
                 self.check_lifetime(context)
-                await user_change_gate(self.executor)
+                deadline = await user_change_gate(self.executor)
+                if deadline is not None and file_call is not None:
+                    self.check_lifetime(context, deadline)
                 await verify_inputs()
-                self.check_lifetime(context)
+                self.check_lifetime(context, deadline)
                 cached = cached_result(call, context, service_decision)
-                if cached is not None:
+                if deadline is not None:
+                    if cache is not None:
+                        self.check_lifetime(context, deadline)
+                    if cached is None and lifecycle is not None:
+                        context = replace(context, task_deadline=deadline)
+                if cached is not None or lifecycle is None:
                     return cached
-                if lifecycle is not None:
-                    return await lifecycle.begin(call, context, service_decision)
-                return None
+                # Each lifecycle owns its last wait. In particular the Actor
+                # transaction must still be able to withdraw its own insert.
+                return await lifecycle.begin(call, context, service_decision)
 
             async def on_result(result):
                 # Completion is independent of display/audit delivery. A failure

@@ -88,8 +88,8 @@ class SandboxToolMixin:
                 **managed_options,
             )
             if managed_options and getattr(self,'image_execution_token',None) is not None:
-                from services.task_execution.requirement_changes import gate as user_change_gate
-                executor._before_managed_submit=lambda:user_change_gate(self)
+                from services.task_execution.requirement_changes import check_submission
+                executor._before_managed_submit=lambda: check_submission(self)
             from services.tools.dispatcher import current_dispatch_call_id
             binding = getattr(self, '_chat_source_bindings', {}).get(current_dispatch_call_id())
             if binding is not None and binding[1]['mode'] == 'exact':

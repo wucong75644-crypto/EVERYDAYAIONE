@@ -64,9 +64,11 @@ async def begin_resume(lifecycle,call,context,decision):
     for item in lifecycle.resume_binding['items']:
         meta=await finish_file_io(bucket.get_object_meta,item['oss_object_key'])
         if getattr(meta,'etag','').strip('"')!=item['backup_etag']:raise TaskError('TASK_FILE_RESUME_BACKUP_CHANGED')
+    lifecycle.check_task_lifetime(context)
     started=await rpc(lifecycle,'begin_agent_task_file_delete_resume',p_call_id=call.call_id,p_args_hash=hash_tool_arguments(thaw(call.arguments)))
     if started.get('outcome')!='execute':raise UncertainToolInvocationError('TASK_FILE_RESUME_BEGIN_UNCONFIRMED')
     lifecycle.resume_started=True;lifecycle.call=call
+    lifecycle.check_task_lifetime(context)
 
 
 async def execute_remaining(files,prepared,bound):
