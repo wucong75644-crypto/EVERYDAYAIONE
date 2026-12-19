@@ -216,13 +216,20 @@ def parse_model_image_arguments(spec, raw):
     return value
 
 
-def argument_syntax_issue(raw, error):
-    """Diagnostic only: never modify or complete the provider's argument text."""
-    text = raw if isinstance(raw, str) else ''
-    position = getattr(error, 'pos', None)
+def argument_syntax_issue(raw, error, *, include_path=True):
+    """Keep offsets, never echo the input. Only structured drafts need authored paths."""
+    position = getattr(error, 'pos', None) if isinstance(raw, str) else None
+    issue = {'path': '$', 'reason': str(error), 'character_offset': position, 'utf8_byte_offset': None}
     if position is None:
-        return {'path': '$', 'reason': str(error), 'character_offset': None,
-                'utf8_byte_offset': None, 'excerpt': text[:200]}
+        return issue
+    text = raw
+    try:
+        issue['utf8_byte_offset'] = len(text[:position].encode('utf-8'))
+    except UnicodeEncodeError:
+        # A lone surrogate has a character position but no UTF-8 byte offset.
+        return issue
+    if not include_path:
+        return issue
     stack = []
     key = None
     colon = re.compile(r'\s*:')
@@ -252,6 +259,4 @@ def argument_syntax_issue(raw, error):
         if actual != expected:
             diagnostic = {'kind': 'container_not_closed', 'expected_token': expected, 'actual_token': actual,
                 'message': f"{stack[-1]['path']} 的{'数组' if stack[-1]['array'] else '对象'}尚未闭合，遇到了 {actual}；应先核对该容器的 {expected}。"}
-    return {'path': stack[-1]['path'] if stack else '$', 'reason': str(error), **diagnostic,
-            'character_offset': position, 'utf8_byte_offset': len(text[:position].encode('utf-8')),
-            'excerpt': text[max(0, position - 100):position + 100]}
+    return {**issue, 'path': stack[-1]['path'] if stack else '$', **diagnostic}

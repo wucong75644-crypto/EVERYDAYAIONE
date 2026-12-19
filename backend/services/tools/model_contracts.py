@@ -109,7 +109,7 @@ def decode_model_arguments(name, raw, parameters=None, *, strict=True):
             raise ValueError("Expected object")
         return decoded
     except (ValueError, TypeError, RecursionError) as exc:
-        issue = argument_syntax_issue(raw, exc)
+        issue = argument_syntax_issue(raw, exc, include_path=False)
         raise ModelArgumentError(_rejection(name, [issue], parameters)) from exc
 
 

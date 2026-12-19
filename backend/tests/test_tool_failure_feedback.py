@@ -80,7 +80,10 @@ def test_untrusted_legacy_exception(error):
 
 
 @pytest.mark.parametrize("entry", ["chat", "loop"])
-@pytest.mark.parametrize("raw", ['["private_arg"]', 'null', '{"private_arg":'])
+@pytest.mark.parametrize("raw", [
+    '["private_arg"]', 'null', '{"private_arg":',
+    '{"private_arg":{"nested":1]}', '{"note":"private_arg","query":',
+])
 async def test_invalid_object_does_not_break_batch(setup, monkeypatch, entry, raw):
     executor = MockHandlerExecutor(agent_domain="general", tool_entrypoint="model")
     executor.handler.return_value = "done"
@@ -89,9 +92,33 @@ async def test_invalid_object_does_not_break_batch(setup, monkeypatch, entry, ra
     if entry == "chat":
         assert rejected.execution.status == "not_started"
         rejected, ok = rejected.model_content("chat"), ok.model_content("chat")
-    assert json.loads(rejected)["code"] == "MODEL_TOOL_ARGUMENTS_INVALID"
+    detail = json.loads(rejected)
+    assert detail["code"] == "MODEL_TOOL_ARGUMENTS_INVALID"
+    assert detail["submission_state"] == "not_dispatched"
+    issue, = detail["issues"]
+    assert issue["path"] == "$" and "excerpt" not in issue
     assert "private_arg" not in rejected and "done" in ok
     executor.handler.assert_awaited_once()
+
+
+@pytest.mark.parametrize("prefix", ["正文", "\ud800"])
+def test_syntax_issue_preserves_location_without_echoing_input(prefix):
+    from services.task_execution.reference_boundary import ArgumentSyntaxError
+    from services.tools.argument_validation import decode_tool_arguments
+    from services.tools.model_contracts import decode_model_arguments, ModelArgumentError
+
+    raw = '{"private_arg":{"note":"' + prefix + '","query":'
+    with pytest.raises(ValueError) as caught:
+        decode_tool_arguments(raw)
+    boundary = ArgumentSyntaxError(raw, caught.value, "web_search")
+    with pytest.raises(ModelArgumentError) as rejected:
+        decode_model_arguments("web_search", raw)
+    issue, = json.loads(str(rejected.value))["issues"]
+    assert boundary.issues == [issue]
+    assert issue["character_offset"] == len(raw)
+    assert issue["utf8_byte_offset"] == (len(raw.encode()) if prefix == "正文" else None)
+    assert issue["reason"] and issue["path"] == "$"
+    assert "private_arg" not in str(rejected.value) and "excerpt" not in issue
 
 
 @pytest.mark.parametrize("error,code", [
