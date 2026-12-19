@@ -242,6 +242,9 @@ async def test_changed_arguments_get_new_confirmation_and_duplicate_is_single_us
 @pytest.mark.parametrize("entry", ["chat", "loop"])
 async def test_real_read_overlap_and_write_barriers(setup, entry, monkeypatch):
     executor = MockHandlerExecutor(agent_domain="general")
+    policy = executor.tool_runtime.policy
+    plan = Mock(wraps=policy.plan_batches)
+    monkeypatch.setattr(policy, "plan_batches", plan)
     restore_records(executor)
     both = asyncio.Event()
     release = asyncio.Event()
@@ -268,6 +271,7 @@ async def test_real_read_overlap_and_write_barriers(setup, entry, monkeypatch):
     assert trace == [("start", "A"), ("start", "B")] or trace == [("start", "B"), ("start", "A")]
     release.set()
     await task
+    plan.assert_called_once()
     assert trace.index(("start", "C")) > max(trace.index(("end", "A")), trace.index(("end", "B")))
     assert trace.index(("start", "D")) > trace.index(("end", "C"))
     assert trace.index(("start", "E")) > trace.index(("end", "D"))
@@ -819,6 +823,7 @@ async def test_actor_skill_candidate_result_does_not_enter_mcp_checkpoint(setup,
 @pytest.mark.parametrize("entry", ["chat", "loop"])
 @pytest.mark.parametrize(("tool", "raw", "issue_path"), [
     ("file_search", '{"scope":"current","file_filter":"*.xlsx"}', "$.file_filter"),
+    ("file_search", "[]", "$"),
     ("file_search", '{"scope":"current","scope":"workspace"}', "$"),
     ("file_delete", '{"files":["test.txt"],"keep_backup":false}', "$.keep_backup"),
     ("manage_scheduled_task", '{"action":"create","definition":{"notification_policy":{"threshold":"15"}}}',
@@ -973,31 +978,118 @@ async def test_reach_duplicate_rejected_then_original_reference_retained(setup, 
     executor.handler.assert_awaited_once_with('agent_reach', args)
 
 
+@pytest.mark.parametrize("action,child", [("list", True), ("pause", False)])
+async def test_single_action_task_isolation(monkeypatch, setup, action, child):
+    executor = MockHandlerExecutor(agent_domain="general", tool_entrypoint="model")
+    runtime = executor.tool_runtime
+    call = ToolCall("one", "manage_scheduled_task", {"action": action})
+    context = Mock(wraps=runtime.context)
+    monkeypatch.setattr(runtime, "context", context)
+    assert runtime.batches([call]) == ((False, (call,)),)
+    read = ToolCall("read", "web_search", {"query": "x"})
+    assert runtime.batches([read], isolate_single_read=True) == ((True, (read,)),)
+    context.assert_not_called()
+    assert runtime.batches([call], isolate_single_read=True) == ((child, (call,)),)
+    context.assert_called_once_with("one")
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_denied_single_chat_delivery(setup, monkeypatch, cancel):
+    from contextvars import ContextVar
+
+    executor = MockHandlerExecutor(agent_domain="general", tool_entrypoint="model")
+    executor.allowed_tool_names = set()
+    harness = ChatHarness()
+    marker = ContextVar("request")
+    marker.set("request-1")
+    delivered = asyncio.Event()
+    receipts = []
+    original = harness._execute_single_tool
+
+    async def observe(*args):
+        result = await original(*args)
+        receipts.append((result[0]["id"], result[1].decision.outcome, marker.get()))
+        delivered.set()
+        if cancel:
+            await asyncio.Event().wait()
+        return result
+
+    monkeypatch.setattr(harness, "_execute_single_tool", observe)
+    calls = [tc("web_search", {"query": "x"}, "denied")]
+    task = asyncio.create_task(invoke("chat", executor, calls, monkeypatch, harness))
+    if cancel:
+        await asyncio.wait_for(delivered.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        result, = await task
+        assert not result.execution.handler_started
+    assert receipts == [("denied", "deny", "request-1")]
+    executor.handler.assert_not_awaited()
+
+
 @pytest.mark.parametrize("name,args,counts", [
-    ("web_search", {"query": "x"}, (4, 1, 0, 1)),
-    ("file_delete", {"files": ["delete.txt"]}, (6, 2, 1, 1)),
+    ("web_search", {"query": "x"}, (3, 1, 0, 1)),
+    ("file_delete", {"files": ["delete.txt"]}, (5, 2, 1, 1)),
 ])
-async def test_chat_policy_stages(setup, monkeypatch, name, args, counts):
-    from services.tools import runtime
+@pytest.mark.parametrize("entry", ["chat", "loop"])
+async def test_single_policy_stages(entry, setup, monkeypatch, name, args, counts):
+    from services.tools import policy as policy_module, runtime
 
     existing_files(setup[1], "delete.txt")
     executor = MockHandlerExecutor(
         agent_domain="general", tool_entrypoint="model", task_id="task1",
     )
+    actions = Mock(wraps=policy_module.resolve_action)
+    monkeypatch.setattr(policy_module, "resolve_action", actions)
     executor.tool_confirmer = AsyncMock(return_value=True)
     policy = executor.tool_runtime.policy
-    decide = Mock(wraps=policy.decide)
+    service = executor.tool_runtime.service
+    plan = Mock(wraps=policy.plan_batches)
+    execute = AsyncMock(wraps=service.execute)
+    resolve = Mock(wraps=runtime.resolve_file_call)
     refresh = AsyncMock(wraps=runtime.refresh_context)
+    stages = []
+    original = policy.decide
+    parent = asyncio.current_task()
+
+    def decide(tool, context, arguments, **kwargs):
+        stages.append((refresh.await_count, resolve.call_count, bool(context.resource_versions),
+                       executor.tool_confirmer.await_count, execute.await_count))
+        assert context.call_id == "original" and context.entrypoint == "model"
+        assert (asyncio.current_task() is parent) == (entry == "loop" or name == "file_delete")
+        return original(tool, context, arguments, **kwargs)
+
+    monkeypatch.setattr(policy, "plan_batches", plan)
+    monkeypatch.setattr(service, "execute", execute)
+    monkeypatch.setattr(runtime, "resolve_file_call", resolve)
     monkeypatch.setattr(policy, "decide", decide)
     monkeypatch.setattr(runtime, "refresh_context", refresh)
-    await invoke("chat", executor, [tc(name, args)], monkeypatch)
-    assert all(call.args[1].entrypoint == "model" for call in decide.call_args_list)
-    assert (decide.call_count, refresh.await_count, executor.tool_confirmer.await_count,
+    await invoke(entry, executor, [tc(name, args, "original")], monkeypatch)
+    plan.assert_not_called()
+    assert actions.call_count == counts[0]
+    assert stages[:2] == [(0, 0, False, 0, 0), (1, 0, False, 0, 0)]
+    if name == "file_delete":
+        assert stages[2:] == [(1, 1, False, 0, 0), (1, 1, True, 0, 0), (2, 1, True, 1, 1)]
+    else:
+        assert stages[2:] == [(1, 1, False, 0, 1)]
+    assert (len(stages), refresh.await_count, executor.tool_confirmer.await_count,
             executor.handler.await_count) == counts
 
 
-@pytest.mark.parametrize("change", ["revoke", "replace", "cancel"])
-async def test_delete_after_confirmation_refresh(setup, monkeypatch, change):
+@pytest.mark.parametrize("entry", ["chat", "loop"])
+async def test_duplicate_calls_fail_before_dispatch(setup, monkeypatch, entry):
+    executor = MockHandlerExecutor(agent_domain="general", tool_entrypoint="model")
+    calls = [tc("web_search", {"query": query}, "same") for query in ("a", "b")]
+    with pytest.raises(ValueError, match="Duplicate tool call_id"):
+        await invoke(entry, executor, calls, monkeypatch)
+    executor.handler.assert_not_awaited()
+
+
+@pytest.mark.parametrize("entry", ["direct", "chat", "loop"])
+@pytest.mark.parametrize("change", ["revoke", "replace", "reject", "cancel"])
+async def test_delete_after_confirmation_refresh(setup, monkeypatch, change, entry):
     from services.tools import runtime
 
     existing_files(setup[1], "delete.txt")
@@ -1011,7 +1103,7 @@ async def test_delete_after_confirmation_refresh(setup, monkeypatch, change):
             executor.db.active = False
         if change == "replace":
             (setup[1] / "org/o1/u1/delete.txt").write_text("changed during approval")
-        return True
+        return change != "reject"
 
     executor.tool_confirmer = AsyncMock(side_effect=approve)
     refresh = runtime.refresh_context
@@ -1023,14 +1115,21 @@ async def test_delete_after_confirmation_refresh(setup, monkeypatch, change):
             event.set()
         return context
 
-    monkeypatch.setattr(runtime, "refresh_context", refresh_and_cancel)
-    pending = executor.tool_runtime.execute("file_delete", {"files": ["delete.txt"]})
+    tracked = AsyncMock(side_effect=refresh_and_cancel)
+    monkeypatch.setattr(runtime, "refresh_context", tracked)
+    args = {"files": ["delete.txt"]}
+    pending = (executor.tool_runtime.execute("file_delete", args) if entry == "direct"
+               else invoke(entry, executor, [tc("file_delete", args)], monkeypatch))
     if change == "cancel":
         with pytest.raises(asyncio.CancelledError):
             await pending
     else:
-        assert not (await pending).execution.handler_started
+        result = await pending
+        if entry == "direct":
+            assert not result.execution.handler_started
     executor.tool_confirmer.assert_awaited_once()
+    assert executor.tool_confirmer.await_args.args[1].resource_versions
+    assert tracked.await_count == 2
     executor.handler.assert_not_awaited()
 
 

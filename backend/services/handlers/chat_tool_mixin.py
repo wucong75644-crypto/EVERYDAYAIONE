@@ -156,7 +156,7 @@ class ChatToolMixin(ChatToolResultMixin):
         executor._current_message_images = self._extract_user_image_urls(messages)
         results: List[tuple] = []
 
-        # Policy determines real batch barriers; malformed calls remain serial.
+        # Normalize for scheduling only. Execution parses the original model arguments.
         by_id = {tc["id"]: tc for tc in tool_calls}
         normalized = []
         for tc in tool_calls:
@@ -165,9 +165,7 @@ class ChatToolMixin(ChatToolResultMixin):
                 normalized.append(ToolCall(tc["id"], tc["name"], args))
             except (TypeError, ValueError):
                 normalized.append(ToolCall(tc["id"], tc["name"], {}))
-        batches = [(len(batch) > 1 or batch[0].decision.parallelizable,
-                    [by_id[item.call.call_id] for item in batch])
-                   for batch in executor.tool_runtime.batches(normalized)]
+        batches = executor.tool_runtime.batches(normalized, isolate_single_read=True)
 
         # Prepare independent image requests concurrently, but publish their
         # durable placeholders in model call order. Always release a failed
@@ -190,8 +188,9 @@ class ChatToolMixin(ChatToolResultMixin):
                 if tc["id"] in image_predecessors:
                     image_predecessors[tc["id"]][1].set()
 
-        for is_safe, batch in batches:
-            if is_safe:
+        for use_tasks, calls in batches:
+            batch = [by_id[call.call_id] for call in calls]
+            if use_tasks:
                 # 只读工具：并行执行
                 tasks = [
                     execute_call(tc) for tc in batch

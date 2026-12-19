@@ -735,8 +735,8 @@ class ToolLoopExecutor:
             ToolCall(tc["id"], name, args) for tc, name, args in ready
         )
         results = []
-        for batch in planned:
-            entries = [by_id[item.call.call_id] for item in batch]
+        for _, batch in planned:
+            entries = [by_id[call.call_id] for call in batch]
             for tc, tool_name, args in entries:
                 for hook in self.hooks:
                     await hook.on_tool_start(hook_ctx, tool_name, args)
