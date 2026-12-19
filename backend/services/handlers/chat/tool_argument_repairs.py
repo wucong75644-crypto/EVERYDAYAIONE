@@ -15,7 +15,7 @@ KEY = 'tool_argument_repairs'
 LIMIT = 3
 INVALID = 'MODEL_TOOL_ARGUMENTS_INVALID'
 EXHAUSTED = 'MODEL_TOOL_ARGUMENT_REPAIR_EXHAUSTED'
-STOP = '本轮工具参数多次校验失败，相关调用均未发出。请补充或调整要求后再试。'
+STOP = '已停止重试。未通过参数校验的调用没有发出，已完成的结果和已受理的任务均已保留。'
 CANVAS_STOP = '本轮画布来源与已送达素材的绑定不一致，图片任务尚未提交。请重试本次操作。'
 IMAGE_REPAIR_NUDGE = ('[Image argument repair] 还有图片调用未通过当前参数校验。'
                       '按上一批工具返回与当前工具定义修正后重试未提交的调用。'
@@ -146,6 +146,13 @@ def source_rejections(calls, errors):
             and call['name'] in {'generate_image', 'generate_video', 'code_execute'}}
 
 
+def owns(name, offer, repair_chat_images):
+    return offer.get('parameters') is not None and (
+        name in REVIEWED_MODEL_TOOLS or name == 'plan_ecommerce_images'
+        or (repair_chat_images and name == 'generate_image')
+    )
+
+
 @dataclass
 class Batch:
     state: Checkpoint
@@ -166,12 +173,10 @@ class Batch:
             if inline_image_action.has_prepared_call(runtime, call) and inline_image_action.is_inline_call(call):
                 # Restore checks the original call digest, recipe and reservation against the checkpoint.
                 continue
-            parameters = offers.get(name, {}).get('parameters')
-            if parameters is None:
+            if not owns(name, offers.get(name, {}), repair_chat_images):
                 continue
+            parameters = offers[name]['parameters']
             chat_image = repair_chat_images and name == 'generate_image'
-            if not chat_image and name not in REVIEWED_MODEL_TOOLS and name != 'plan_ecommerce_images':
-                continue
             args = {}
             try:
                 args = decode_model_arguments(name, call.get('arguments'), parameters)
@@ -215,13 +220,17 @@ class Batch:
         recoverable = source_rejections(calls, errors)
         if not recoverable:
             return existing
-        previous = read(runtime)
-        input_id = _input_id(runtime, request, previous)
-        version = _input_version(runtime, input_id)
-        counts = dict(previous.counts) if previous and previous.input_version == version else {}
-        batch = cls(Checkpoint(input_id=input_id, input_version=version, counts=counts,
-                               stopped=False), dict(existing.rejections) if existing else {},
-                    dict(existing.targets) if existing else {})
+        # A staged plan may already have checkpointed this sample. Extend the
+        # same batch rather than reading its charges back as a previous round.
+        batch = existing
+        if batch is None:
+            previous = read(runtime)
+            input_id = _input_id(runtime, request, previous)
+            version = _input_version(runtime, input_id)
+            counts = dict(previous.counts) if previous and previous.input_version == version else {}
+            batch = cls(Checkpoint(input_id=input_id, input_version=version, counts=counts,
+                                   stopped=False), {}, {})
+        charged = set(batch.targets.values())
         for call in calls:
             call_id = call['id']
             if call_id not in recoverable or call_id in batch.rejections:
@@ -233,23 +242,24 @@ class Batch:
                 'code': code, 'stage': 'validate', 'submission_state': 'not_dispatched',
                 'recovery': {'action': action}, 'message': guidance,
             }, ensure_ascii=False)
-        batch.finish(calls)
+        batch.finish(calls, charged=charged)
         return batch
 
-    def finish(self, calls):
-        terminal={key for key,raw in self.rejections.items() if json.loads(raw).get('recovery',{}).get('action')=='stop'}
+    def finish(self, calls, *, charged=frozenset()):
+        # with_sources may include an already exhausted schema rejection.
+        terminal = {key for key, raw in self.rejections.items()
+                    if (detail := json.loads(raw)).get('code') != EXHAUSTED
+                    and detail.get('recovery', {}).get('action') == 'stop'}
         # Charge once per target per sampling round, regardless of call IDs.
         counts = self.state.counts
-        for target in set(self.targets.values()):
+        for target in set(self.targets.values()) - charged:
             counts[target] = min(counts.get(target, 0) + 1, LIMIT)
         exhausted = {call_id for call_id, target in self.targets.items() if counts[target] >= LIMIT}
-        for call_id in exhausted:
+        for call_id in exhausted - terminal:
             detail = json.loads(self.rejections[call_id])
-            detail.update(
-                code=EXHAUSTED,
-                recovery={'action': 'request_user_input'},
-                message='此操作的参数纠错次数已用完。本次没有发出调用。请等待用户补充要求。',
-            )
+            if detail.get('code') not in {INVALID, EXHAUSTED}:
+                detail['original_code'] = detail.get('code')
+            detail.update(code=EXHAUSTED, recovery={'action': 'stop'}, message=STOP)
             self.rejections[call_id] = json.dumps(detail, ensure_ascii=False)
         self.state.stopped = len(exhausted | terminal) == len(calls)
         if terminal:
@@ -294,4 +304,6 @@ def display_rejection(raw):
     issues = detail.get('issues') or []
     if issues:
         message += ' ' + '；'.join(f"{item['path']}：{item['reason']}" for item in issues[:4])
+    if detail.get('allowed_fields'):
+        message += ' 可用字段：' + '、'.join(detail['allowed_fields'])
     return f"{message}（{detail['code']}）"

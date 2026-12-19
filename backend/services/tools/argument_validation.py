@@ -5,6 +5,7 @@ Image calls retain their dedicated rejection format and correction policy.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import hashlib
 import json
 import math
 import re
@@ -179,6 +180,27 @@ def decode_tool_arguments(raw):
         raise ValueError("必须是有效 JSON 对象，数值必须有限")
     return value
 
+
+
+def batch_fingerprint(calls, *, revision_fences=()):
+    """Preserve execution order and opaque invalid input, ignoring transport IDs."""
+    normalized = []
+    for call in calls:
+        name = call.get("name", "")
+        raw = call.get("arguments", "")
+        try:
+            arguments = decode_tool_arguments(raw)
+        except (TypeError, ValueError, RecursionError):
+            arguments = str(raw)
+        else:
+            if name in revision_fences:
+                arguments.pop("expected_revision", None)
+        normalized.append({"name": name, "arguments": arguments})
+    # Independent task reads commute. Preserve order for every other batch.
+    if normalized and all(item["name"] in revision_fences for item in normalized):
+        normalized.sort(key=lambda item: json.dumps(item, sort_keys=True))
+    encoded = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 # Existing image callers share the same parser without changing their error contract.

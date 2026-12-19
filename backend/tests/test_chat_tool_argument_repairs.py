@@ -110,11 +110,13 @@ async def test_restart_keeps_the_pre_dispatch_rejection_and_does_not_charge_it_t
     handler._execute_tool_calls.side_effect = ConnectionLost
     valid = call('web_search', {'query': '实际问题'}, 'valid')
     bad = call('web_search', {'query': True}, 'second')
+    broken = dict(name='web_search', id='broken', arguments='{')
     with pytest.raises(ConnectionLost):
-        await execute(runtime, prepared, handler, request, [bad, valid])
+        await execute(runtime, prepared, handler, request, [broken, bad, valid])
 
     boundary, checkpoint = snapshots[-1]
     assert boundary == SafePoint.BEFORE_TOOL
+    assert error_code(checkpoint['messages'], 'broken') == repairs.INVALID
     assert error_code(checkpoint['messages'], 'second') == repairs.INVALID
     assert handler._execute_tool_calls.await_args.args[0] == [valid]
     assert [c['id'] for c in pending_calls(checkpoint['messages'])[0]] == ['valid']
@@ -147,16 +149,17 @@ async def test_restart_keeps_the_pre_dispatch_rejection_and_does_not_charge_it_t
 
 
 @pytest.mark.asyncio
-async def test_main_model_loop_ends_after_three_distinct_invalid_attempts(monkeypatch):
+@pytest.mark.parametrize('fields', [('search_word', 'keyword', 'condition'), ('condition',) * 3])
+async def test_main_model_loop_ends_after_three_invalid_attempts(monkeypatch, fields):
     runtime, prepared, handler, request = setup()
     runtime.task_bootstrap = None
-    unknown_fields = iter(('search_word', 'keyword', 'condition'))
+    unknown_fields = iter(fields)
     sampled = []
 
     async def sample(*_args, **kwargs):
         sampled.append(kwargs['model_round'])
         field = next(unknown_fields)
-        return '', '', [call('web_search', {field: '库存'}, field)], set()
+        return '', '', [call('web_search', {field: '库存'}, str(len(sampled)))], set()
 
     monkeypatch.setattr('services.handlers.chat.execution_engine._read_turn', sample)
     monkeypatch.setattr('services.handlers.chat.execution_engine.prepare_tool_turn', lambda **_: [
@@ -170,7 +173,11 @@ async def test_main_model_loop_ends_after_three_distinct_invalid_attempts(monkey
     )
     assert sampled == [0, 1, 2]
     assert blocks[-1]['text'] == repairs.STOP
-    assert error_code(prepared.messages, 'condition') == repairs.EXHAUSTED
+    detail = parse_json_tool_content(next(m['content'] for m in prepared.messages if m.get('tool_call_id') == '3'))
+    assert detail['code'] == repairs.EXHAUSTED
+    assert detail['recovery'] == {'action': 'stop'}
+    assert detail['issues'] and detail['allowed_fields'] == ['query', 'page']
+    assert detail['submission_state'] == 'not_dispatched'
     handler._execute_tool_calls.assert_not_awaited()
 
 
@@ -232,6 +239,8 @@ def test_saved_source_and_schema_errors_share_one_persisted_correction_budget(so
     stale = call('generate_video', {'content_source': {'item_index': 2}}, 'invalid-source')
     errors = {'invalid-source': (source_code, '来源或尺寸需要核对')}
     first = repairs.Batch.prepare(runtime, request, [schema_error, stale], offer)
+    # Working notes can checkpoint the schema failures before source projection.
+    first.record(runtime, prepared.messages, [])
     combined = repairs.Batch.with_sources(runtime, request, [schema_error, stale], errors, first)
     assert list(combined.state.counts.values()) == [1]
     assert json.loads(combined.rejections['invalid-source'])['submission_state'] == 'not_dispatched'
@@ -392,3 +401,181 @@ async def test_reach_duplicate_is_rejected_before_actor_dispatch(direct):
     await execute(runtime, prepared, handler, request, [{'name': name, 'arguments': raw, 'id': 'duplicate'}])
     assert error_code(prepared.messages, 'duplicate') == repairs.INVALID
     handler._execute_tool_calls.assert_not_awaited()
+
+
+def test_loop_equivalence():
+    from services.agent.tool_loop_executor import ToolLoopExecutor
+    from services.handlers.chat.execution_engine import _RepeatedToolCallGuard
+
+    recent = []
+    guard = _RepeatedToolCallGuard()
+    for i, raw in enumerate(['{"a":1,"b":2}', '{ "b":2,"a":1}', '{"a":1, "b":2}']):
+        batch = [dict(name='read', id=str(i), arguments=raw)]
+        assert guard.observe(batch) == ('continue', 'nudge', 'stop')[i]
+        assert ToolLoopExecutor._is_loop_detected(None, batch, recent) == (i == 2)
+    for raw in ['{"a":0,"a":1,"b":2}', '{"a":1,"b":2}', '{"a":"a b"}', '{"a":"ab"}',
+                '{"a":[1,2]}', '{"a":[2,1]}']:
+        assert guard.observe([dict(name='read', arguments=raw)]) == 'continue'
+    pair = [call('read', {'i': i}, str(i)) for i in range(2)]
+    assert guard.observe(pair) == guard.observe(pair[::-1]) == 'continue'
+
+
+@pytest.mark.parametrize('duplicate', [True, False])
+async def test_corrected_third_sample_dispatches_once(monkeypatch, duplicate):
+    runtime, prepared, handler, request = setup()
+    runtime.task_bootstrap = None
+    invalid = '{"query":"wrong","query":"right"}' if duplicate else '{"query":false}'
+    batches = [[invalid], [invalid] if duplicate else ['{', invalid], ['{"query":"right"}']]
+
+    async def sample(*_args, model_round, **kwargs):
+        if model_round == 3:
+            return '完成', '', [], set()
+        return '', '', [dict(name='web_search', arguments=raw, id=f'{model_round}-{i}')
+                        for i, raw in enumerate(batches[model_round])], set()
+
+    monkeypatch.setattr('services.handlers.chat.execution_engine._read_turn', sample)
+    monkeypatch.setattr('services.handlers.chat.execution_engine.prepare_tool_turn',
+                        lambda **_: [{'type': 'function', 'function': WEB}])
+    await _run_loop(handler=handler, request=request, prepared=prepared, runtime=runtime,
+                    cancellation_event=asyncio.Event(), sink=CollectingExecutionSink(),
+                    totals=StreamTotals(), blocks=[])
+    assert list(repairs.read(runtime).counts.values()) == [2]
+    handler._execute_tool_calls.assert_awaited_once()
+    assert [c['id'] for c in handler._execute_tool_calls.await_args.args[0]] == ['2-0']
+    if not duplicate:
+        assert error_code(prepared.messages, '1-1') == repairs.INVALID
+        syntax = next(m for m in prepared.messages if m.get('tool_call_id') == '1-0')
+        assert parse_json_tool_content(syntax['content'])['issues'][0]['character_offset'] == 1
+
+
+async def test_changed_history_version_starts_a_new_read_streak(monkeypatch):
+    from services.handlers.chat import content_tools
+    from services.handlers.chat.execution_engine import _RepeatedToolCallGuard
+
+    runtime, prepared, handler, request = case()
+    prepared.content_controls_available = True
+    message_id = str(uuid4())
+    prepared.content_visible_tools = {content_tools.READ: {'parameters': {
+        'type': 'object', 'properties': {'message_id': {'type': 'string'}}}}}
+    guard = _RepeatedToolCallGuard()
+    versions = iter([1, 2, 2])
+
+    def read(*args):
+        return {'messages': [{'message_id': message_id, 'content_index': 0,
+                              'sha256': 'a' * 64, 'context_revision': next(versions)}]}
+
+    monkeypatch.setattr(content_tools, 'source_text', read)
+    for i, decision in enumerate(['continue', 'nudge', 'nudge', 'stop']):
+        calls = [call(content_tools.READ, {'message_id': message_id}, str(i))]
+        assert guard.observe(calls) == decision
+        if decision != 'stop':
+            await _execute_tools(runtime=runtime, prepared=prepared, handler=handler, request=request,
+                                 calls=calls, blocks=[], turn=i, turn_text='', next_model_round=i+1,
+                                 previewed_call_ids=set(), cancellation_event=runtime.cancellation_event,
+                                 sink=CollectingExecutionSink(), repeated_tool_call_guard=guard)
+            guard = guard.from_replay_context({'repeated_tool_call_guard': guard.replay_state()})
+
+
+async def test_non_object_is_rejected_before_running_step():
+    runtime, prepared, handler, request = setup()
+    prepared.content_visible_tools = {'code_execute': {'parameters': {
+        'type': 'object', 'properties': {'code': {'type': 'string'}}}}}
+    blocks = await execute(runtime, prepared, handler, request, [
+        dict(name='code_execute', id='non-object', arguments='[]')])
+    handler._execute_tool_calls.assert_not_awaited()
+    step = next(b for b in blocks if b.get('tool_call_id') == 'non-object')
+    assert step['status'] == 'error' and '可用字段：code' in step['output']
+    assert error_code(prepared.messages, 'non-object') == repairs.INVALID
+
+
+@pytest.mark.parametrize('offered', [True, False])
+async def test_plan_syntax_rejection_and_read_keep_one_recoverable_batch(monkeypatch, offered):
+    snapshots = []
+
+    async def save(point, payload):
+        snapshots.append((point, copy.deepcopy(payload)))
+        return {'outcome': 'saved'}
+
+    runtime, prepared, handler, request = setup(save)
+    calls = [call('update_task_plan', {'steps': [{'step': '资料', 'status': 'in_progress'}]}, 'notes'),
+             dict(name='web_search', arguments='{', id='broken'),
+             call('file_search', {'keyword': 'report'}, 'read')]
+    if offered:
+        calls.insert(2, call('web_search', {'query': False}, 'wrong-type'))
+    tools = [{'type': 'function', 'function': WEB}] if offered else []
+    prepared.content_visible_tools = {'web_search': WEB} if offered else {}
+
+    async def sample(*_args, model_round, **kwargs):
+        return ('', '', calls, set()) if not model_round else ('完成', '', [], set())
+
+    monkeypatch.setattr('services.handlers.chat.execution_engine._read_turn', sample)
+    monkeypatch.setattr('services.handlers.chat.execution_engine.prepare_tool_turn', lambda **_: tools)
+    await _run_loop(handler=handler, request=request, prepared=prepared, runtime=runtime,
+                    cancellation_event=runtime.cancellation_event, sink=CollectingExecutionSink(),
+                    totals=StreamTotals(), blocks=[])
+    handler._execute_tool_calls.assert_awaited_once()
+    assert [c['id'] for c in handler._execute_tool_calls.await_args.args[0]] == ['read']
+    for point, snapshot in snapshots:
+        pending_calls(snapshot.get('messages', []))
+    checkpoint = next(payload for point, payload in reversed(snapshots) if point == SafePoint.AFTER_TOOL)
+    messages = checkpoint['messages']
+    assert len([m for m in messages if m.get('tool_calls')]) == 1
+    assert sorted(m['tool_call_id'] for m in messages if m['role'] == 'tool') == sorted(c['id'] for c in calls)
+    assert not pending_calls(messages)[0]
+    if offered:
+        assert list(repairs.read(runtime).counts.values()) == [1]
+    prepared.messages = messages
+    await recover_pending_batch(prepared=prepared, runtime=runtime, request=request, handler=handler,
+                                sink=CollectingExecutionSink(), totals=StreamTotals(), blocks=[],
+                                cancellation_event=runtime.cancellation_event, model_round=1,
+                                execute_tools=_execute_tools, repeated_tool_call_guard=None)
+    handler._execute_tool_calls.assert_awaited_once()
+
+
+@pytest.mark.parametrize('raw', ['{', '{"query":false}'])
+@pytest.mark.parametrize('third', ['invalid', 'corrected', 'independent'])
+async def test_working_note_does_not_extend_argument_repair(monkeypatch, raw, third):
+    snapshots = []
+
+    async def save(point, payload):
+        snapshots.append(copy.deepcopy(payload))
+        return {'outcome': 'saved'}
+
+    runtime, prepared, handler, request = setup(save)
+    rounds = []
+
+    async def sample(*_args, model_round, **kwargs):
+        rounds.append(model_round)
+        if model_round >= (6 if third == 'invalid' else 3):
+            return '完成', '', [], set()
+        calls = [call('update_task_plan', {'steps': [{'step': '核实', 'status': 'in_progress'}]},
+                      f'note-{model_round}'),
+                 dict(name='web_search', arguments=raw, id=f'query-{model_round}')]
+        if model_round == 2 and third == 'corrected':
+            calls[1] = call('web_search', {'query': 'done'}, 'valid')
+        if model_round == 2 and third == 'independent':
+            calls.append(call('file_search', {'keyword': 'report'}, 'valid'))
+        return '', '', calls, set()
+
+    monkeypatch.setattr('services.handlers.chat.execution_engine._read_turn', sample)
+    monkeypatch.setattr('services.handlers.chat.execution_engine.prepare_tool_turn',
+                        lambda **_: [{'type': 'function', 'function': WEB}])
+    await _run_loop(handler=handler, request=request, prepared=prepared, runtime=runtime,
+                    cancellation_event=runtime.cancellation_event, sink=CollectingExecutionSink(),
+                    totals=StreamTotals(), blocks=[])
+    assert not pending_calls(prepared.messages)[0]
+    if third != 'corrected':
+        assert error_code(prepared.messages, 'query-2') == repairs.EXHAUSTED
+    if third == 'invalid':
+        assert rounds == [0, 1, 2]
+        handler._execute_tool_calls.assert_not_awaited()
+        terminal = next(s for s in snapshots if s.get(repairs.KEY, {}).get('stopped'))
+        assert not pending_calls(terminal['messages'])[0]
+        runtime.checkpoint_base = terminal
+        assert repairs.stopped(runtime, request)
+        assert list(repairs.read(runtime).counts.values()) == [3]
+    else:
+        assert rounds == [0, 1, 2, 3]
+        handler._execute_tool_calls.assert_awaited_once()
+        assert [c['id'] for c in handler._execute_tool_calls.await_args.args[0]] == ['valid']
+        assert not repairs.stopped(runtime, request)
