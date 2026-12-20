@@ -1,0 +1,357 @@
+"""Authenticated input -> frozen scope -> real tool loop, no network or business calls."""
+import json
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+
+from services.agent.image.ecommerce_planner.workflow import EcommerceWorkflow
+from services.task_execution import request_resolution as rr, request_window as window
+from services.tools import ToolPolicy, ToolCall, ToolExecutionService, build_legacy_catalog
+from tests.test_request_resolution import setup_case
+from tests.test_model_directed_loop import execute
+from tests.test_task_execution_model_bridge import call
+
+CURRENT = {'kind': 'current', 'basis': 'current_input'}
+WAIT = '先告诉我你准备怎么分析，等我确认后再执行。'
+
+
+async def route(monkeypatch, text, stage, *, error=None):
+    r, p, h, q, rows = setup_case()
+    rows[0]['text_excerpt'] = text
+    r.checkpoint_base[rr.CONTEXT]["catalog_version"] = 2
+    p.messages[-1]['content'] = text
+    w = object.__new__(EcommerceWorkflow)
+    w.runtime, w.request, w.handler = r, q, h
+    w.route = w.previous = None
+    w.save = AsyncMock()
+    w.input = [{'type': 'text', 'text': text}]
+    answer = dict(kind='ordinary_image', mode='new', reuse_through_stage=0, intent='other',
+                  image_count=None, image_execution='not_requested',
+                  action_limit=stage,
+                  request_context=dict(target=CURRENT, focus='current_request',
+                                       deliveries=['code_execute'], continue_delivery=True))
+    if error == 'intent':
+        answer.update(intent='generate', image_execution='not_requested')
+    elif error == 'target':
+        answer['request_context']['target'] = dict(kind='request', basis='active_request',
+                                                  source_message_id=str(uuid4()))
+    elif error == 'schema':
+        answer['request_context']['invalid'] = True
+    router = SimpleNamespace(close=AsyncMock(), call_tool_model=AsyncMock(return_value={'choices': [
+        {'message': {'tool_calls': [{'function': {'name': 'select_image_workflow',
+                                                'arguments': json.dumps(answer)}}]}}]}))
+    from core.config import get_settings
+    settings = get_settings().model_copy(update=dict(intent_router_enabled=True, dashscope_api_key='offline',
+                                                    intent_router_model='offline', intent_router_timeout=5))
+    monkeypatch.setattr('core.config.get_settings', lambda: settings)
+    monkeypatch.setattr('services.intent_router.IntentRouter', lambda: router)
+    await w.identify()
+    if error is None:
+        router.call_tool_model.assert_awaited_once()
+    sent = router.call_tool_model.await_args.kwargs
+    assert json.loads(sent['text'])['raw_user_input'][0]['text'] == text
+    assert 'action_limit' in sent['tools'][0]['function']['parameters']['properties']
+    if error is None:
+        assert window.action(r, q).request_context['continue_delivery']
+    else:
+        assert rr.binding(r)['rejection']['code'] == {
+            'intent':'IMAGE_EXECUTION_NOT_CONFIRMED', 'target':'REQUEST_TARGET_NOT_VISIBLE',
+            'schema':'IMAGE_WORKFLOW_ARGUMENTS_INVALID'}[error]
+    return r, p, h, q, rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['auto', 'ask', 'plan'])
+@pytest.mark.parametrize('text,stage', [(WAIT,'explain'), ('请先讲思路，得到我点头再动附件。','explain'),
+    ('只读资料，不要制作报告。','read'), ('只读列名，别导出。','partial_read'),
+    ('直接分析',None), ('不需要等我确认',None), ('“等确认”是表中的文字，直接分析。',None)])
+async def test_same_calls_despite_wrong_delivery(monkeypatch, mode, text, stage):
+    r, p, h, q, rows = await route(monkeypatch, text, stage)
+    assert window.action_limit(r,q) == stage
+    ctx = replace(p.execution_context, permission_mode=mode, action_limit=window.action_limit(r,q),
+                  feature_flags={'sandbox_enabled':True,'file_workspace_enabled':True})
+    policy = ToolPolicy(build_legacy_catalog())
+    for name, allowed in [('file_search',stage in (None,'read')),
+                          ('file_analyze',stage is None), ('code_execute',stage is None)]:
+        decision = policy.decide(name,ctx,{})
+        assert (decision.outcome == 'allow') == allowed
+    if stage == 'explain':
+        p.execution_context = ctx
+        await execute(r,p,h,q,[call('file_analyze',{'file_id':'fid_8329eaf0'},'a'),
+                               call('code_execute',{'code':'print(1)'},'b')])
+        h._execute_tool_calls.assert_not_awaited()
+        assert [m['tool_call_id'] for m in p.messages[-2:]] == ['a','b']
+        assert all('REQUEST_ACTION_RESTRICTED' in str(m['content']) for m in p.messages[-2:])
+
+
+@pytest.mark.asyncio
+async def test_denied_before_cache_or_dispatch(monkeypatch):
+    r,p,h,q,_ = await route(monkeypatch,WAIT,'explain')
+    dispatcher = AsyncMock()
+    cache = AsyncMock()
+    service = ToolExecutionService(build_legacy_catalog(), dispatcher)
+    ctx = replace(p.execution_context, action_limit=window.action_limit(r,q),
+                  feature_flags={'file_workspace_enabled':True})
+    result = await service.execute(ToolCall('one','file_analyze',{'file_id':'fid_8329eaf0'}),ctx,
+                                   before_dispatch=cache)
+    assert result.decision.reason == 'request_action_restricted'
+    cache.assert_not_called()
+    dispatcher.dispatch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_mixed_read_keeps_independent_legal_work(monkeypatch):
+    r,p,h,q,_ = await route(monkeypatch,'允许查询，不要提交。','read')
+    monkeypatch.setattr('services.handlers.chat.execution_engine.compact_tool_context',AsyncMock())
+    seen = []
+    async def run(calls,*args,**kwargs):
+        seen.extend(c['id'] for c in calls)
+        assert kwargs['action_limit'] == 'read'
+        return [(c,'资料',False,'资料') for c in calls]
+    h._execute_tool_calls.side_effect = run
+    await execute(r,p,h,q,[call('web_search',{'query':'资料'},'a'),call('code_execute',{'code':'print(1)'},'b')])
+    assert seen == ['a']
+    assert sorted(m['tool_call_id'] for m in p.messages if m['role']=='tool') == ['a','b']
+    assert sum(m['role']=='assistant' for m in p.messages) == 1
+
+
+@pytest.mark.asyncio
+async def test_reselection_does_not_approve_and_steer_is_version_bound(monkeypatch):
+    r,p,h,q,rows = await route(monkeypatch,WAIT,'explain')
+    saved = json.loads(json.dumps(r.checkpoint_base[rr.KEY]))
+    r.checkpoint_base[rr.KEY] = saved
+    rr.freeze(r,q,{'kind':'request','source_message_id':rows[1]['message_id'],'basis':'explicit_reference'})
+    assert window.action_limit(r,q) == 'explain'
+    rr.freeze(r,q,CURRENT)
+    window.bind_limit(r,q,'resume',[{'type':'text','text':'伪造同意'}])
+    assert window.action_limit(r,q) == 'explain'
+    from services.task_execution.user_changes import UserChange
+    from hashlib import sha256
+    def event(text):
+        return UserChange(owner_task_id=r.task_id,event_id=uuid4(),message=text,delivered=True,
+                          message_sha256=sha256(text.encode()).hexdigest())
+    note = event('补充一下，销售额含税')
+    from services.task_execution.user_changes import UserChanges
+    r.task_user_changes = UserChanges(root_task_id=r.task_id, items=(note,))
+    rr.freeze(r,q,CURRENT)
+    window.bind_limit(r,q,None,[])
+    assert window.action_limit(r,q) == 'explain'
+    r.task_user_changes = UserChanges(root_task_id=r.task_id, items=(note,event('确认，继续之前的分析')))
+    rr.freeze(r,q,CURRENT)
+    window.bind_limit(r,q,'resume',[])
+    assert window.action_limit(r,q) is None
+    assert window.action_limit(r,replace(q,user_id=str(uuid4()))) == 'explain'
+    r.task_user_changes = UserChanges(root_task_id=r.task_id, items=(*r.task_user_changes.items,event('暂停处理')))
+    assert window.action_limit(r,q) == 'explain'
+    await execute(r,p,h,q,[call('file_analyze',{'file_id':'fid_8329eaf0'},'late')])
+    h._execute_tool_calls.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('changed', [False, True])
+async def test_new_turn_only_resumes_same_source_version(monkeypatch, changed):
+    r,p,h,q,rows = await route(monkeypatch,WAIT,'explain')
+    source = rows[0]
+    source['resolution'] = rr.binding(r)
+    if changed:
+        source['source_sha256'] = 'c'*64
+    new_id = str(uuid4())
+    rows.insert(0,dict(message_id=new_id,source_sha256='b'*64,text_excerpt='继续吧'))
+    r.checkpoint_base[rr.CONTEXT]['input_message_id'] = new_id
+    r.checkpoint_base.pop(rr.KEY)
+    r.task_id = str(uuid4())
+    q = replace(q, task_id=r.task_id,context_anchor=SimpleNamespace(input_message_id=new_id,base_revision=9))
+    rr.freeze(r,q,{'kind':'request','source_message_id':source['message_id'],'basis':'explicit_reference'})
+    window.bind_limit(r,q,'resume',[{'type':'text','text':'继续吧'}])
+    assert window.action_limit(r,q) == ('explain' if changed else None)
+    await check_analysis(monkeypatch,r,p,h,q,expected=0 if changed else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error', ['intent', 'target', 'schema'])
+async def test_invalid_business_route_keeps_user_boundary(monkeypatch,error):
+    r,p,h,q,rows = await route(monkeypatch,WAIT,'explain',error=error)
+    assert window.action_limit(r,q) == 'explain'
+    rr.freeze(r,q,CURRENT)
+    await execute(r,p,h,q,[call('file_analyze',{'file_id':'fid_8329eaf0'},'analyze')])
+    assert 'REQUEST_ACTION_RESTRICTED' in str(p.messages[-1]['content'])
+    h._execute_tool_calls.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stage,text',[('explain',WAIT), ('read','仅阅读材料不要保存')])
+async def test_host_save_cannot_bypass_limit(monkeypatch,stage,text):
+    r,p,h,q,_ = await route(monkeypatch,text,stage)
+    p.content_controls_available = True
+    document = {'title':'摘要','items':[{'title':'第一条','body':'列表说明。'}]}
+    await execute(r,p,h,q,[call('save_task_text',{'document':document},'writer')])
+    assert 'REQUEST_ACTION_RESTRICTED' in str(p.messages[-1]['content'])
+    assert not r.task_execution_state or not r.task_execution_state.artifacts
+    h._execute_tool_calls.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_correction_back_to_waiting_request_recovers_limit(monkeypatch):
+    from services.agent.image.ecommerce_planner.workflow import WorkflowBinding
+    r,p,h,q,rows = await route(monkeypatch,WAIT,'explain')
+    source = rows[0]
+    source['resolution'] = r.checkpoint_base.pop(rr.KEY)
+    now = str(uuid4())
+    rows.insert(0,dict(message_id=now,source_sha256='b'*64,text_excerpt='补充一下，销售额含税。',images=[]))
+    r.checkpoint_base[rr.CONTEXT]['input_message_id'] = now
+    r.task_id = str(uuid4())
+    q = replace(q,task_id=r.task_id,context_anchor=SimpleNamespace(input_message_id=now,base_revision=9))
+    rr.freeze(r,q,CURRENT)
+    window.bind_limit(r,q,None,[{'type':'text','text':rows[0]['text_excerpt']}])
+    assert window.action_limit(r,q) is None
+    w = object.__new__(EcommerceWorkflow)
+    w.runtime, w.request, w.save = r, q, AsyncMock()
+    w.value = WorkflowBinding(kind='ordinary_image', root_task_id=r.task_id, window_task_id=r.task_id,
+                              generation_run_id=str(uuid4()), intent='other')
+    p.ecom_workflow = w
+    result = await rr.select(r,q,p,{'intent':'other','request_context':{
+        'focus':'selected_target','target':dict(kind='request',basis='explicit_reference',
+                                                 source_message_id=source['message_id'])}})
+    assert result['status'] == 'target_selected'
+    assert window.action_limit(r,q) == 'explain'
+    await execute(r,p,h,q,[call('file_analyze',{'file_id':'fid_8329eaf0'},'late')])
+    h._execute_tool_calls.assert_not_awaited()
+    assert 'REQUEST_ACTION_RESTRICTED' in str(p.messages[-1]['content'])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cached',[False,True])
+async def test_new_input_during_parallel_wait_prevents_cache_delivery_and_dispatch(monkeypatch,cached):
+    import asyncio
+    from services.task_execution.contracts import TaskError
+    r,p,h,q,_ = await route(monkeypatch,'只读不导出','read')
+    r._content_delivery_request = q
+    ctx = replace(p.execution_context,action_limit=window.action_limit(r,q),
+                  check_input=window.input_guard(r),feature_flags={'file_workspace_enabled':True})
+    dispatcher = AsyncMock()
+    service = ToolExecutionService(build_legacy_catalog(),dispatcher)
+    both = asyncio.Barrier(3)
+    release = asyncio.Event()
+    async def before(*args):
+        await both.wait()
+        await release.wait()
+        return object() if cached else None
+    running = [asyncio.create_task(service.execute(ToolCall(str(i),'file_search',{}),ctx,
+                          before_dispatch=before)) for i in range(2)]
+    await asyncio.wait_for(both.wait(),3)
+    r.task_user_changes = SimpleNamespace(items=(SimpleNamespace(owner_task_id=r.task_id,
+            event_id=uuid4(),message_sha256='stop',delivered=False),))
+    release.set()
+    results = await asyncio.gather(*running,return_exceptions=True)
+    assert all(isinstance(e,TaskError) and str(e)=='TASK_USER_INPUT_CHANGED' for e in results)
+    dispatcher.dispatch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_discovery_and_mixed_actions_observe_scope_without_new_approval(monkeypatch):
+    from services.handlers.chat.content_tools import discover
+    from tests.test_tool_policy import context
+    from services.handlers.chat.tool_loop import request_rejections
+    r,_,_,q,_ = await route(monkeypatch,'只看已有材料，不提交','read')
+    ctx = context(action_limit=window.action_limit(r,q))
+    registry = build_legacy_catalog()
+    policy = ToolPolicy(registry)
+    assert discover(ctx,'file_search',registry=registry)
+    assert not discover(ctx,'code_execute',registry=registry)
+    assert not discover(replace(ctx,action_limit='explain'),'file_search',registry=registry)
+    assert policy.decide('file_search',ctx,{}).outcome == 'allow'
+    assert policy.decide('file_delete',ctx,{}).outcome == 'deny'
+    assert policy.decide('file_delete',replace(ctx,action_limit=None),{}).outcome == 'require_confirmation'
+    calls = [call('manage_scheduled_task',{'action':'list'},'list'),
+             call('manage_scheduled_task',{'action':'create'},'create')]
+    assert set(request_rejections(calls,ctx)) == {'create'}
+    assert policy.decide('manage_scheduled_task',ctx,{'action':'list'}).outcome == 'allow'
+    assert policy.decide('manage_scheduled_task',ctx,{'action':'create'}).outcome == 'deny'
+
+
+@pytest.mark.asyncio
+async def test_partial_read_no_full_preparation_or_existing_output(monkeypatch):
+    r,p,h,q,_ = await route(monkeypatch,'只看列名，先不要导出','partial_read')
+    prepare = AsyncMock(side_effect=AssertionError('unexpected source preparation'))
+    monkeypatch.setattr('services.task_execution.content_source.prepare_calls',prepare)
+    await execute(r,p,h,q,[call('file_analyze',{'file_id':'fid_8329eaf0'},'f'),
+                           call('code_execute',{'code':'print(42)'},'c'),
+                           call('generate_image',{'prompt':'test'},'i')])
+    assert all('REQUEST_ACTION_RESTRICTED' in str(m['content']) for m in p.messages[-3:])
+    prepare.assert_not_called()
+    h._execute_tool_calls.assert_not_awaited()
+
+
+async def check_analysis(monkeypatch,r,p,h,q,*,expected):
+    monkeypatch.setattr('services.handlers.chat.execution_engine.compact_tool_context',AsyncMock())
+    p.execution_context = replace(p.execution_context,task_id=r.task_id,
+                                  feature_flags={'file_workspace_enabled':True})
+    async def run(calls,*args,**kwargs):
+        assert len(calls)==1 and calls[0]['name']=='file_analyze'
+        return [(calls[0],'分析完成',False,'分析完成')]
+    h._execute_tool_calls.side_effect = run
+    await execute(r,p,h,q,[call('file_analyze',{'file_id':'fid_8329eaf0'},'file')])
+    assert h._execute_tool_calls.await_count == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('text',['直接分析','不需要等我确认','“等我确认”是表格示例，直接分析。'])
+async def test_ordinary_analysis_reaches_handler_once(monkeypatch,text):
+    r,p,h,q,_ = await route(monkeypatch,text,None)
+    await check_analysis(monkeypatch,r,p,h,q,expected=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stage', [None, 'read'])
+async def test_frozen_cache_hit_does_not_rescan_history_or_rehash_input(monkeypatch,stage):
+    from unittest.mock import Mock
+    from services.task_execution.contracts import TaskError
+    from services.tools import ToolResult
+    r,p,h,q,rows = await route(monkeypatch,'可以查询资料' if not stage else '仅允许查阅资料',stage)
+    r._content_delivery_request = q
+    revision = Mock(wraps=window.input_revision)
+    history = Mock(wraps=window.previous_limit)
+    monkeypatch.setattr(window,'input_revision',revision)
+    monkeypatch.setattr(window,'previous_limit',history)
+    limit = window.action_limit(r,q)
+    assert limit == stage
+    assert revision.call_count == int(stage is not None)
+    revision.reset_mock()
+    ctx = replace(p.execution_context,action_limit=limit,check_input=window.input_guard(r),
+                  feature_flags={'file_workspace_enabled':True})
+    dispatcher = AsyncMock()
+    service = ToolExecutionService(build_legacy_catalog(),dispatcher)
+    async def hit(call,context,decision):
+        return ToolResult.wrap('已验证的缓存结果',call=call,context=context,decision=decision)
+    result = await service.execute(ToolCall('cached','file_search',{}),ctx,before_dispatch=hit)
+    assert result.raw == '已验证的缓存结果'
+    dispatcher.dispatch.assert_not_called()
+    revision.assert_not_called()
+    history.assert_not_called()
+    rr.freeze(r,q,dict(kind='request',basis='explicit_reference',source_message_id=rows[1]['message_id']))
+    with pytest.raises(TaskError,match='TASK_USER_INPUT_CHANGED'):
+        ctx.check_input()
+
+
+@pytest.mark.asyncio
+async def test_old_checkpoint_resolves_history_only_at_restore(monkeypatch):
+    from unittest.mock import Mock
+    r,p,h,q,rows = await route(monkeypatch,WAIT,'explain')
+    old = rows[0]
+    old['resolution'] = r.checkpoint_base.pop(rr.KEY)
+    now = str(uuid4())
+    rows.insert(0,dict(message_id=now,source_sha256='b'*64,text_excerpt='补充一点'))
+    r.checkpoint_base[rr.CONTEXT]['input_message_id'] = now
+    r.task_id = str(uuid4())
+    q = replace(q,task_id=r.task_id,context_anchor=SimpleNamespace(input_message_id=now,base_revision=9))
+    record = rr.freeze(r,q,dict(kind='request',basis='explicit_reference',source_message_id=old['message_id']))
+    record.pop('action_limit')
+    history = Mock(wraps=window.previous_limit)
+    monkeypatch.setattr(window,'previous_limit',history)
+    window.restore_limit(r)
+    assert window.action_limit(r,q) == 'explain'
+    await check_analysis(monkeypatch,r,p,h,q,expected=0)
+    history.assert_called_once()

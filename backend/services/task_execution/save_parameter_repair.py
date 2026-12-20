@@ -13,6 +13,7 @@ from .contracts import TaskError
 from .reducer import digest
 
 FIELD = 'parameter_repair'
+ITEM_METADATA = ('materials', 'options')
 CONTINUATION_GUIDANCE = ('原始保存参数未闭合，已显示原稿由后台保留。仅调用continuation，复制proposal_ref，'
     'patches按所附路径append未写完的末段或后续板块/方案；append字符串只填末尾新增部分，append数组只填新增条目。'
     '已有正文不能替换、重交或重复追加；素材/规格仅用所列set/remove路径修正。'
@@ -50,8 +51,8 @@ def _body(args):
         raise ValueError('not a complete authoring proposal')
     document = copy.deepcopy(args['document'])
     for item in document['items']:
-        item.pop('materials', None)
-        item.pop('options', None)
+        for key in ITEM_METADATA:
+            item.pop(key, None)
     co.ContentDocument.model_validate(document)
     return {'document': document}
 
@@ -183,7 +184,28 @@ def preview_arguments(repair, wire):
         return None
 
 
-def arm(runtime, request, blocks, parameters):
+def validate_arguments(arguments, parameters):
+    """Collect one repair location per editable field in the wire validation pass."""
+    from services.tools.argument_validation import _issues
+    affected, blocked = set(), []
+    document = parameters.get('properties', {}).get('document', {})
+    items = document.get('properties', {}).get('items', {})
+
+    def collect(location):
+        if (len(location) >= 4 and location[:2] == ('document', 'items')
+                and isinstance(location[2], int) and location[2] < items.get('maxItems', 0)
+                and location[3] in ITEM_METADATA):
+            affected.add(f'/document/items/{location[2]}/{location[3]}')
+        elif len(location) == 1 and location[0] in ITEM_METADATA:
+            affected.add('/' + location[0])
+        elif len(blocked) < 16:
+            blocked.append(location[0][:80] if len(location) == 1 else '')
+
+    public = _issues(arguments, parameters, image_hints=False, on_issue=collect)
+    return public, (affected, blocked) if public else None
+
+
+def arm(runtime, request, blocks, parameters, *, issues=None):
     """Freeze a visible new draft before the rejection is committed."""
     from .content_delivery import current, KEY, checked_size
     value = current(runtime, request)
@@ -194,6 +216,13 @@ def arm(runtime, request, blocks, parameters):
         return
     raw = calls[0]['arguments']
     preview = next((b for b in blocks if b.get('content_delivery_id') == value.get('logical_delivery_id')), None)
+    plain = preview is None
+    if plain and issues and value.get('text') and blocks:
+        # A plain answer can precede registration in the same model turn.
+        # Only its already published block may serve as the visible source.
+        last = blocks[-1]
+        if last.get('type') == 'text' and last.get('text') == value['text'] and not last.get('content_artifact_id'):
+            preview = last
     if preview is None or not preview.get('text'):
         return
     continuation = False
@@ -220,6 +249,7 @@ def arm(runtime, request, blocks, parameters):
             return  # No proven block boundaries to freeze.
     if not isinstance(args, dict) or any(k in args for k in ('base', 'message_source')):
         return
+    extra = [key for key in args if key not in parameters['properties']]
     if not args and not continuation:
         args = {'document': {}}  # Freeze and stop an unsafe visible authoring error.
     if sum(k in args for k in ('text', 'document')) != 1:
@@ -236,27 +266,34 @@ def arm(runtime, request, blocks, parameters):
         display = (value['text'] if from_reply else
                    partial_text(raw, value['text_format']) if value.get('text_format') == 'markdown_complete_v1'
                    else co.render(document))
+        if plain and display != preview['text'] and not extra:
+            # A different, never published draft still has its normal wire
+            # correction path. Do not register the prose as that draft.
+            return
         if display == preview['text']:
             props = _item_properties(parameters) if 'document' in body else {}
-            fields = {k: copy.deepcopy(props[k]) for k in ('materials', 'options') if k in props}
+            fields = {k: copy.deepcopy(props[k]) for k in ITEM_METADATA if k in props}
             paths = {f'/document/items/{i}/{k}': node for i in range(len(args.get('document', {}).get('items', [])))
                      for k, node in fields.items()}
-            removals = {f'/{k}': k for k in args if k not in parameters['properties'] and k in fields}
+            removals = {f'/{k}': k for k in extra if k in fields}
             definitions = copy.deepcopy(parameters.get('$defs', {}))
             if paths or removals:
                 status = 'ready'
     except (ValueError, TypeError, KeyError, AttributeError, StopIteration):
-        pass  # Preserve the visible text and stop if metadata repair is unsafe.
+        # Unrelated prose cannot stand in for a missing tool body. Leave the
+        # original argument correction available when no draft was previewed.
+        if plain:
+            return
     if continuation:
         props = _item_properties(parameters) if isinstance(args.get('document'), dict) else {}
         items = args.get('document', {}).get('items', []) if isinstance(args.get('document'), dict) else []
         if not isinstance(items, list):
             items = []
             continuation = False
-        fields = {k: copy.deepcopy(props[k]) for k in ('materials', 'options') if k in props}
+        fields = {k: copy.deepcopy(props[k]) for k in ITEM_METADATA if k in props}
         paths = {f'/document/items/{i}/{k}': node
                  for i in range(len(items)) for k,node in fields.items()}
-        removals = {f'/{k}': k for k in args if k not in parameters['properties'] and k in fields}
+        removals = {f'/{k}': k for k in extra if k in fields}
         definitions = copy.deepcopy(parameters.get('$defs', {}))
         status = 'ready' if continuation else 'blocked'
     elif value.get('finish_reason') in {'length', 'incomplete'}:
@@ -271,12 +308,21 @@ def arm(runtime, request, blocks, parameters):
         repair.update(version=2, kind='continuation', raw_arguments=raw, source_sha256=digest(raw),
                       original_parameters=copy.deepcopy(parameters), parameters_sha256=digest(parameters),
                       parsed_sha256=digest(args), append_paths=_append_paths(args, parameters, raw))
+    if issues and not continuation:
+        affected, blocked = issues
+        if blocked or not affected.issubset(paths.keys() | removals.keys()):
+            repair.update(status='blocked', blocked_fields=blocked)
+        elif not removals:
+            # A misplaced field may need several destinations to preserve its value.
+            repair['paths'] = {key: node for key, node in paths.items() if key in affected}
+    if not (paths or removals or repair.get('append_paths')):
+        repair['status'] = 'blocked'
     runtime.checkpoint_base[KEY] = checked_size({**value, FIELD: repair})
 
 
 def schema(runtime, request=None):
     repair = read(runtime, request)
-    if repair is None:
+    if repair is None or repair['status'] == 'blocked':
         return None
     branches = []
     for path, value in repair['paths'].items():
@@ -289,8 +335,9 @@ def schema(runtime, request=None):
     for path in repair['removals']:
         branches.append({'type': 'object', 'additionalProperties': False,
             'required': ['op', 'path'], 'properties': {'op': {'const': 'remove'}, 'path': {'const': path}}})
-    # A text-only body with no supported metadata has no safe parameter repair.
-    patch = {'oneOf': branches} if branches else {'not': {}}
+    if not branches:
+        return None
+    patch = {'oneOf': branches}
     definitions, needed = {}, list(branches)
     while needed:
         node = needed.pop()
@@ -333,7 +380,11 @@ def offer(runtime, request, tools):
 def feedback(runtime, request, result):
     parameters = schema(runtime, request)
     if parameters is None:
-        return result
+        if read(runtime, request) is None:
+            return result
+        return {**{k: v for k, v in result.items() if k not in (
+            'parameters', 'recovery', 'allowed_repairs', 'required_fields', 'allowed_forms')},
+            'ok': False, 'message': failure_notice(runtime, request)['text']}
     repair = read(runtime, request)
     continuation = repair.get('kind') == 'continuation'
     extra = {}
@@ -468,6 +519,9 @@ def failure_notice(runtime, request):
     value = current(runtime, request)
     notice = ('已保留已显示的原稿，但未能安全续完并保存，尚未交付可执行方案。'
               if (value.get(FIELD) or {}).get('kind') == 'continuation' else co.SAVE_FAILED_TEXT)
+    fields = [key for key in (value.get(FIELD) or {}).get('blocked_fields', ()) if key.isidentifier()]
+    if fields:
+        notice = f'已保留正文，保存参数（{"、".join(fields)}）无效，无法在允许的修正范围内保存。'
     return {'type': 'text', 'text': notice,
             'content_delivery_id': value['logical_delivery_id'] + ':save-status:' + digest(notice)[:20],
             'content_incomplete': True, 'content_delivery_final': True, 'task_status': 'partial'}

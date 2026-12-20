@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .spec import freeze
 
@@ -37,6 +37,8 @@ class ToolContext:
     task_id: str | None = None
     call_id: str | None = None
     scheduled_publish_grant: Any = field(default=None, repr=False, compare=False)
+    action_limit: str | None = None
+    check_input: Callable[[], None] | None = field(default=None, repr=False, compare=False)
     confirmation_available: bool = False
     task_deadline: float | None = field(default=None, repr=False, compare=False)
     budget: Any = field(default=None, repr=False, compare=False)

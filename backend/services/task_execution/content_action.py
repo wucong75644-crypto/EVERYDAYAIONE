@@ -15,9 +15,9 @@ class ActionView:
     items: tuple = ()
 
 
-def evaluate(runtime, request, *, include_delivery=True):
+def evaluate(runtime, request, *, include_delivery=True, execution_check=None):
     from .request_resolution import binding, context
-    from .completion import execution_required
+    from .completion import delivery_required, execution_required
     from .content_delivery import input_revision
     from .content_revision import pending_reads, saved_reference
     from .saved_image_revision import pending_execution
@@ -26,7 +26,7 @@ def evaluate(runtime, request, *, include_delivery=True):
     from .delivery_evidence import read
     from .save_parameter_repair import read as read_repair, GUIDANCE, CONTINUATION_GUIDANCE
     repair = read_repair(runtime, request)
-    if repair is not None:
+    if repair is not None and repair['status'] == 'ready':
         return ActionView(completion={'stage':'save_repair_required', 'next_tool':co.SAVE,
             'proposal_ref':repair['proposal_ref'],
             'message':CONTINUATION_GUIDANCE if repair.get('kind') == 'continuation' else GUIDANCE})
@@ -35,27 +35,33 @@ def evaluate(runtime, request, *, include_delivery=True):
     if delivery['state'] == 'unconfirmed':
         return ActionView(completion={'stage': 'save_unconfirmed', 'next_tool': 'respond_without_execution' if observed.native_unconfirmed else co.SAVE,
             **delivery, 'message': '保存提案或旧版交付范围尚未核实。保留已有稿件，核验原调用与当前版本；不要重新创作或另存已保存内容。'})
+    if delivery.get('remaining_items') and delivery['state'] == 'open':
+        return ActionView(completion={'stage': 'author_required', 'next_tool': co.SAVE, **delivery})
     if include_delivery and delivery['state'] == 'open':
         return ActionView(completion={'stage': 'delivery_open', 'next_tool': 'respond_without_execution',
             **delivery, 'message': '稿件已保存，本轮文字交付尚未关闭。继续保存剩余内容，或用finish_delivery引用全部已存稿件结束；不要重新保存已交付正文。'})
+    # Only completion callers check independent deliveries outside the selected action.
+    def execution(*, selected_action=False):
+        if execution_check is not None:
+            return execution_check()
+        if selected_action:
+            return execution_required(runtime, request)
+
     selected = binding(runtime)
     if not selected:
-        return ActionView()
+        return ActionView(completion=execution())
     valid = (context(runtime) is not None and selected.get('status') == 'resolved'
         and selected.get('input_revision') == input_revision(runtime, request)
         and getattr(runtime, 'task_image_completion', None) is None)
-    intent, target = semantic_intent(request, runtime), selected['target']
-    frame = semantic_context(request, runtime)
-    if valid and intent in {'write', 'write_then_submit_images'} and target['kind'] != 'content':
-        if delivery['state'] in {'complete', 'open'}:
-            return ActionView(completion=execution_required(runtime, request) if intent == 'write_then_submit_images' else None)
+    target = selected['target']
+    if (valid and target['kind'] != 'content' and delivery['state'] == 'missing'
+            and delivery_required(runtime, request, co.SAVE, selected_action={'write', 'write_then_submit_images'})):
         return ActionView(completion={'stage': 'author_required', 'next_tool': co.SAVE,
             'message': '本次要求的新方案尚未完整保存。用document保存整组及confirmation，不填写new_content。'})
     if target['kind'] != 'content':
-        pending = execution_required(runtime, request)
-        if pending:
-            return ActionView(completion=pending)
-        return ActionView()
+        return ActionView(completion=execution(selected_action=True))
+    intent = semantic_intent(request, runtime)
+    frame = semantic_context(request, runtime)
     revised = saved_reference(runtime, request, target)
     reads = [] if revised else pending_reads(runtime, request)
     revisions = [] if revised else pending_execution(runtime, request)
@@ -64,7 +70,7 @@ def evaluate(runtime, request, *, include_delivery=True):
     items = tuple({'item_index': index, 'stage': ('read_required' if index in unread and index in affected else
         'revision_required' if index in affected else 'ready')} for index in target['item_indices'])
     if not valid or intent not in {'write', 'write_then_submit_images', 'execute_saved', 'repeat'}:
-        return ActionView(reads, revisions, items=items)
+        return ActionView(reads, revisions, execution(), items)
     if revised is None and (intent in {'write', 'write_then_submit_images'} or revisions):
         return ActionView(reads, revisions, {'stage': 'read_required' if reads else 'revision_required',
             'next_tool': 'read_conversation_text' if reads else co.SAVE,
@@ -84,10 +90,10 @@ def evaluate(runtime, request, *, include_delivery=True):
         and item['item_index'] in waiting - approved else item for item in items)
     if (intent == 'write' or waiting.intersection(target['item_indices']) - approved
             or frame and (frame.media.wait_all or frame.media.wait_for) and not frame.media.approved):
-        return ActionView(reads, revisions, items=items)
-    pending = execution_required(runtime, request)
-    if pending is None:
-        return ActionView(reads, revisions, items=items)
+        return ActionView(reads, revisions, execution(), items)
+    pending = execution(selected_action=True)
+    if not pending or pending['next_tool'] != 'generate_image':
+        return ActionView(reads, revisions, pending, items)
     return ActionView(reads, revisions, {**pending,
         'content_source': revised or {'artifact_id': target['artifact_id'], 'item_index': target['item_indices'][0]},
         'target': copy.deepcopy(target)}, items)

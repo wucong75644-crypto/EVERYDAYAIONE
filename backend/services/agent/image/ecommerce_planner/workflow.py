@@ -96,7 +96,7 @@ class ImageRequestContext(BaseModel):
         description='用户明确选中追加图片作为底图时，复制该追加项真实resource_ref。与canvas_image互斥；历史成图使用成果目录，不填写当前附件序号。')
     media: MediaDirective = Field(default_factory=MediaDirective, description='仅描述已保存条目的执行批准；普通ready执行不填写approved。后续新增等待条件用confirmation。')
     confirmation: WaitingConditions | None = Field(default=None, description='用户本次明确新增的后续等待条件。只允许tool、wait_for、wait_all，不包含批准。旧稿已有条件由后台保留。')
-    deliveries: list[Literal['generate_video', 'code_execute']] = Field(default_factory=list, max_length=2)
+    deliveries: list[Literal['generate_video', 'code_execute', 'save_task_text', 'generate_image']] = Field(default_factory=list, max_length=4)
     image_action: Literal['analyze', 'display_existing'] | None = Field(default=None,
         description='intent=explain时：analyze表示看图分析并文字回答；display_existing表示把所选已有图片实际展示给用户，不重新生成。其他意图填null；不以模型已看图代表用户已收到。')
     image_plan: bool | None = Field(default=None,
@@ -221,6 +221,14 @@ async def store_binding(scope, task_id, token, value):
 
 
 async def classify_workflow(text, previous=None, *, org_id=None, selected_skill=None, context=None, image_references=None):
+    # The business route can fail validation independently of a user restriction.
+    boundary = {}
+    route = await _classify(text, previous, org_id=org_id, selected_skill=selected_skill,
+                            context=context, image_references=image_references, boundary=boundary)
+    return {**route, **boundary}
+
+
+async def _classify(text, previous, *, org_id, selected_skill, context, image_references, boundary):
     """Select specialized planning only on explicit intent; errors are not missing input."""
     from core.config import get_settings
     from services.intent_router import IntentRouter
@@ -273,7 +281,9 @@ async def classify_workflow(text, previous=None, *, org_id=None, selected_skill=
     target_schema = tool['function']['parameters']['$defs']['Target']
     turn_catalog = ((context or {}).get('request_resolution') or {}).get('catalog_version') == 2
     if turn_catalog:
-        tool['function']['parameters']['required'].append('image_execution')
+        parameters = tool['function']['parameters']
+        parameters['required'].extend(['image_execution', 'action_limit'])
+        parameters['properties']['action_limit'] = action_target_contract.ACTION_LIMIT_SCHEMA
     if not turn_catalog:  # Complete already-created windows under their original wire contract.
         target_schema['properties'].pop('content_index', None)
         target_schema['properties']['image_reference'] = {'type': 'string', 'minLength': 1,
@@ -342,7 +352,7 @@ async def classify_workflow(text, previous=None, *, org_id=None, selected_skill=
         "按完整条件含义理解，不要求固定说法。用户没设等待条件时不新增确认。已保存等待条件继续有效，且media.tool必须使用原工具。"
         "target.kind=content时以所选稿件实际等待条目为准；普通ready方案执行approved=[]，不创建wait_for。"
         "本次明确新增后续等待条件填写request_context.confirmation，再由保存工具保存；不把批准执行当作新的等待。")
-    prompt += ("deliveries只列用户本轮明确要求实际交付的视频generate_video或文件code_execute；"
+    prompt += ("deliveries只列用户本轮明确要求实际交付的视频generate_video、文件code_execute、正式保存稿件save_task_text或图片generate_image；"
         "讨论、引用、否定和待后续确认的动作不列入。其他发送/发布等本轮额外交付用continue_delivery=true。"
         "额外交付不改变图片intent；只写方案并导出文件时intent=write、deliveries含code_execute，不创建图片。")
     prompt += ('image_action独立区分看图分析和已有图片交付：用户要求解释、评价、分析图片时intent=explain、image_action=analyze；'
@@ -433,6 +443,9 @@ async def classify_workflow(text, previous=None, *, org_id=None, selected_skill=
         if len(calls) != 1 or calls[0]["function"]["name"] != "select_image_workflow":
             return {"kind": "unavailable"}
         args = json.loads(calls[0]["function"]["arguments"])
+        limit = args.pop('action_limit', None) if turn_catalog else None
+        if limit is not None:
+            boundary['action_limit'] = limit if limit in action_target_contract.ACTION_LIMIT_SCHEMA['enum'] else 'explain'
         if image_references is not None:
             from services.tools.argument_validation import _issues
             # Validate the shared action/resource invariant before decoding.
@@ -590,7 +603,10 @@ async def classify_current_window(text, previous=None, **kwargs):
     if (kwargs.get('image_references') is not None and route.get('kind') == 'unavailable'
             and (route.get('rejection') or {}).get('code') == 'IMAGE_WORKFLOW_ARGUMENTS_INVALID'):
         kwargs['context'] = {**(kwargs.get('context') or {}), 'routing_parameter_correction': route['rejection']}
+        prior_limit = route.get('action_limit')
         route = await classify_workflow(text, previous, **kwargs)
+        if prior_limit and prior_limit != 'resume':
+            route['action_limit'] = prior_limit
     return route
 
 
@@ -822,10 +838,14 @@ class EcommerceWorkflow:
             from services.task_execution.contracts import TaskError
             frame = None
             needs_view = False
+            limit = self.route.pop('action_limit', None)
             try:
                 frame = ImageRequestContext.model_validate(self.route.get('request_context') or {})
-                request_resolution.freeze_frame(self.runtime, self.request, frame, self.route.get('intent'),
-                    image_count=self.route.get('image_count'))
+                decision = request_resolution.freeze_frame(self.runtime, self.request, frame, self.route.get('intent'),
+                    image_count=self.route.get('image_count'), router=self.route['kind'] not in {'main_images', 'unavailable'})
+                if decision.get('proposal'):
+                    self.route.update(intent=decision['action']['intent'], image_count=decision['action']['image_count'],
+                                      request_context=frame.model_dump(mode='json', exclude_none=True))
                 if self.route['kind'] == 'unavailable':
                     request_resolution.binding(self.runtime)['rejection'] = {
                         **self.route.get('rejection', {'code': 'IMAGE_WORKFLOW_UNAVAILABLE'}),
@@ -854,6 +874,8 @@ class EcommerceWorkflow:
                     'focus': 'selected_target', 'image_action': frame.image_action} if readonly or needs_view else {})
                 self.route = {'kind': 'ordinary_image', 'mode': 'new', 'reuse_through_stage': 0,
                               'intent': self.route.get('intent') if readonly or needs_view else 'other', 'request_context': repaired_frame}
+            from services.task_execution.request_window import bind_limit
+            bind_limit(self.runtime, self.request, limit, getattr(self, 'input', ()))
             if request_resolution.binding(self.runtime)['status'] == 'ambiguous':
                 self.route = {**self.route, 'kind': 'ordinary_image', 'mode': 'new',
                               'reuse_through_stage': 0,

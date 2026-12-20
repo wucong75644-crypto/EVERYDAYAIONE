@@ -146,26 +146,27 @@ def bind_image_selection(runtime, request, state, reference):
 
 def image_execution_request(request, runtime=None):
     """Hold execution narration until a receipt; this never starts a task."""
-    from services.task_execution.action_target_contract import IMAGE_EXECUTION_INTENTS
-    return semantic_intent(request, runtime) in IMAGE_EXECUTION_INTENTS
+    from services.task_execution.completion import active_image_effects
+    return active_image_effects(runtime, request) is not None
 
 
 def image_writing_only_request(request, runtime=None):
     return semantic_intent(request, runtime) in {'write', 'explain'}
 
 
+def _delivery_context(request, runtime):
+    return request_projection(runtime, request).get('request_context') or {}
+
+
 def requested_delivery_tools(request, runtime=None):
-    projection = request_projection(runtime, request)
-    context = projection.get('request_context') or {}
+    context = _delivery_context(request, runtime)
     labels = {'generate_video': '视频', 'code_execute': '文件'}
     return {tool: labels[tool] for tool in context.get('deliveries', ()) if tool in labels}
 
 
 def requires_continued_delivery(request, runtime=None):
-    projection = request_projection(runtime, request)
-    context = projection.get('request_context') or {}
-    return bool(context.get('continue_delivery') or requested_delivery_tools(request, runtime))
-
+    context = _delivery_context(request, runtime)
+    return bool(context.get('continue_delivery') or set(context.get('deliveries', ())) - {'save_task_text'})
 
 
 def waits_for_video_confirmation(request, runtime=None):
@@ -175,20 +176,29 @@ def waits_for_video_confirmation(request, runtime=None):
 
 
 def delivery_status(runtime, prepared, blocks, tool):
+    return delivery_evidence(runtime, prepared, blocks, tool)[0]
+
+
+def delivery_evidence(runtime, prepared, blocks, tool):
+    """Return verified status and whether a new submission is already unsafe."""
     artifact_type = {'code_execute': 'file', 'generate_video': 'video'}.get(tool)
     if artifact_type and any(block.get('type') == artifact_type and block.get('url') and not block.get('failed')
                              for block in blocks):
-        return 'published'
-    if tool == 'code_execute':
-        return None
+        return 'published', True
     state = getattr(runtime, 'task_execution_state', None)
-    statuses = {op.status for op in state.operations
-                if op.tool_name == tool and str(op.owner_task_id) == str(runtime.task_id) and op.receipt_ref} if state else set()
-    if 'completed' in statuses:
-        return 'published'
-    if 'accepted' in statuses or tool in getattr(prepared, 'delivery_receipts', ()):
-        return 'accepted'
-    return None
+    operations = [op for op in state.operations
+                  if op.tool_name == tool and str(op.owner_task_id) == str(runtime.task_id)] if state else []
+    if tool == 'generate_video':
+        statuses = {op.status for op in operations if op.receipt_ref}
+        if 'completed' in statuses:
+            return 'published', True
+        if ('accepted' in statuses or tool in getattr(prepared, 'delivery_receipts', ())
+                or getattr(prepared, 'video_acceptance_by_task', None)):
+            return 'accepted', True
+    # A recovered operation may no longer have its original tool-step block.
+    attempted = any(op.status != 'failed_before_dispatch' for op in operations) or any(
+        block.get('type') == 'tool_step' and block.get('tool_name') == tool for block in blocks)
+    return None, attempted
 
 
 def video_receipt_kind(result):
@@ -200,6 +210,34 @@ def video_receipt_kind(result):
     return 'new' if metadata.get('outcome') == 'accepted' else None
 
 
+
+
+def retain_delivery_narrative(runtime, request, model_round, text):
+    """Keep unresolved prose private to this input, outside messages and public blocks."""
+    if runtime is None or not text:
+        return
+    from services.task_execution.content_delivery import input_revision, MAX_BYTES
+    state = checkpoint_state(runtime)
+    revision = input_revision(runtime, request)
+    previous = state.get('unverified_narrative', {})
+    rounds = dict(previous['rounds']) if previous.get('input_revision') == revision else {}
+    rounds[str(model_round)] = text
+    # Bound internal recovery data independently of the public receipt.
+    size = 0
+    for key in sorted(rounds, key=int, reverse=True):
+        size += len(json.dumps(rounds[key], ensure_ascii=False).encode())
+        if size > MAX_BYTES:
+            del rounds[key]
+    runtime.checkpoint_base[STATE] = {**state, 'unverified_narrative': {
+        'input_revision': revision, 'rounds': rounds}}
+
+
+def video_acceptance_notice(receipts):
+    if receipts == {'existing'}:
+        return '视频任务此前已受理。'
+    if receipts == {'new'}:
+        return '视频任务本轮已受理。'
+    return '视频任务已受理。'
 
 
 def delivery_notice(deliveries, attempted):
@@ -1148,20 +1186,6 @@ def inject_source_code(code, text):
     return ''.join(lines)
 
 
-def verified_video_status_text(text, *, fresh=False, confirmed_item=None):
-    if fresh:
-
-        parts = re.split(r'([。！？；\n])', text)
-        for index in range(0, len(parts), 2):
-            mentioned = {int(value) for value in re.findall(r'第\s*([1-9][0-9]?)\s*(?:条|项|个|段)', parts[index])}
-            if not mentioned or confirmed_item is None or mentioned == {confirmed_item}:
-                parts[index] = re.sub(r'(?:此前|先前|之前|早前|早已)\s*(?:就\s*)?(?:已经|已)?\s*受理',
-                                      '本轮已受理', parts[index])
-        text = ''.join(parts)
-    return re.sub(r'(?:视频|短片)(?:任务)?(?:已经|已)(?:成功)?(?:生成(?:完成)?|制作完成|完成|发布)',
-                  '视频任务已受理', text)
-
-
 def semantic_context(request, runtime=None):
     projection = request_projection(runtime, request)
     raw = projection.get('request_context')
@@ -1240,3 +1264,21 @@ def order_discovery_receipts(messages):
     if any(c['function']['name'] == DISCOVER for c in calls):
         order = {c['id']: i for i, c in enumerate(calls)}
         messages[start:] = sorted(messages[start:], key=lambda m: order[m['tool_call_id']])
+
+
+def response_text(runtime, request, blocks, response, effects=None):
+    """Project the same current evidence on a live response or an older checkpoint."""
+    from services.task_execution.completion import image_effects, active_image_effects
+    from services.task_execution.request_resolution import image_status_reply
+    from . import existing_image_delivery
+
+    text = response['text']
+    question = response.get('purpose') == 'clarification'
+    if (existing_image_delivery.action(runtime, request) == 'display_existing'
+            and not existing_image_delivery.complete(runtime, request, blocks)):
+        return text + '\n\n本次尚未展示图片。' if question else existing_image_delivery.MISSING
+    effects = effects if effects is not None else image_effects(runtime, request)
+    if active_image_effects(runtime, request, effects=(effects['effects'], effects['reused'])) is None:
+        return text
+    status = image_status_reply(runtime, request, effects=effects)
+    return text + '\n\n' + status if question or effects['status'] != 'native_effect' else status

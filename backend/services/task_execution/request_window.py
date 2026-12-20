@@ -14,20 +14,27 @@ class Action(Fact):
 
 def input_revision(runtime, request):
     from .reducer import digest
+    return digest(_input_parts(runtime, request))
+
+
+def _input_parts(runtime, request):
+    # The persisted digest and the in-process change guard use identical inputs.
     checkpoint = getattr(runtime, 'checkpoint_base', {})
     anchor = getattr(request, 'context_anchor', None)
     changes = getattr(getattr(runtime, 'task_user_changes', None), 'items', ())
     owner = str(getattr(runtime, 'task_id', None) or getattr(request, 'task_id', ''))
+    snapshot = checkpoint.get('_request_context_v1') or {}
+    parts = [owner, str(getattr(anchor, 'input_message_id', '') or snapshot.get('input_message_id', '')),
+             str(getattr(anchor, 'base_revision', '') or '')]
+    if not changes:
+        return [*parts, []]
     current = [item for item in changes if str(getattr(item, 'owner_task_id', owner)) == owner]
     followup = checkpoint.get('_task_followup') or {}
     original = (checkpoint.get('_task_followup_input_checkpoint') or {}).get('_task_user_changes') or {}
     prior = {item['event_id'] for item in original.get('items', ())}
     synthetic = next((item.event_id for item in current if str(item.event_id) not in prior
         and item.message_sha256 == followup.get('input_sha256')), None)
-    snapshot = checkpoint.get('_request_context_v1') or {}
-    return digest([owner, str(getattr(anchor, 'input_message_id', '') or snapshot.get('input_message_id', '')),
-        str(getattr(anchor, 'base_revision', '') or ''),
-        [(str(item.event_id), item.message_sha256) for item in current if item.event_id != synthetic]])
+    return [*parts, [(str(item.event_id), item.message_sha256) for item in current if item.event_id != synthetic]]
 
 
 def resume_image_action(runtime, request, *, source_owner_task_id, input_message_id):
@@ -50,12 +57,12 @@ def resume_image_action(runtime, request, *, source_owner_task_id, input_message
                                 'input_revision': selected['input_revision']}}
 
 
-def action(runtime, request=None):
+def action(runtime, request=None, *, revision=None):
     saved = (getattr(runtime, 'checkpoint_base', {}) or {}).get('_request_resolution_v1') or {}
     raw = saved.get('action')
     if raw is None:
         return None  # Older checkpoints use their original projection, not a new decision.
-    if request is not None and saved.get('input_revision') != input_revision(runtime, request):
+    if request is not None and saved.get('input_revision') != (revision or input_revision(runtime, request)):
         return Action(request_context={})  # A stale decision cannot fall back to an older workflow.
     value = Action.model_validate(raw)
     from .request_resolution import Target
@@ -73,10 +80,18 @@ def projection(runtime, request=None):
     raw = (getattr(runtime, 'workflow_projection', None)
         or (getattr(request, 'params', None) or {}).get('_ecom_workflow') or {})
     value = copy.deepcopy(raw)
-    selected = action(runtime, request)
+    # A snapshot read has no new request to validate against. A prior save
+    # may belong to a different window and cannot identify this selection.
+    revision = input_revision(runtime, request) if (getattr(runtime, 'checkpoint_base', {}) or {}).get('_request_resolution_v1') else None
+    selected = action(runtime, request, revision=revision)
     if selected is not None:
         value.update(intent=selected.intent, request_context=copy.deepcopy(selected.request_context),
-                     input_revision=input_revision(runtime, request))
+                     input_revision=revision)
+    if action_limit(runtime, request, revision=revision):
+        # Preserve the frozen future target. It is not due in this input.
+        value['intent'] = 'other'
+        value['request_context'] = {**(value.get('request_context') or {}),
+                                    'deliveries': [], 'continue_delivery': False, 'image_plan': None}
     return value
 
 
@@ -133,3 +148,147 @@ def restore_projection(runtime, prepared, request, before):
     if workflow is not None:
         for name, value in fields.items():
             setattr(workflow, name, value)
+
+
+def _subject(target):
+    # "current" becomes "request" on a subsequent turn. The original message
+    # digest, saved revision and item identities must nevertheless be identical.
+    return {k: target[k] for k in ('source_message_id', 'source_sha256', 'artifact_id',
+            'revision', 'item_indices', 'content_index') if target.get(k) is not None}
+
+
+def previous_limit(snapshot, target):
+    """Read only the owner's authenticated history, newest resolution first."""
+    subject = _subject(target)
+    for row in snapshot['requests']:
+        previous = row.get('resolution') or {}
+        known = previous.get('action_limit')
+        if not known or previous.get('input_message_id') != row['message_id']:
+            continue
+        source = subject.get('source_message_id')
+        previous_subject = known.get('subject') or {}
+        if source and source in (row['message_id'], previous_subject.get('source_message_id')):
+            # A previous release is evidence only for its original revision.
+            # Do not search farther back and resurrect a superseded restriction.
+            return known if known.get('stage') or previous_subject != subject else None
+    return None
+
+
+def bind_limit(runtime, request, stage, original):
+    """Only the original input path may change the user's stop point.
+
+    A router classification supplies semantics, never an actor, version, source
+    or approval. A target correction has no access to this transition.
+    """
+    from .request_resolution import binding, context
+    saved = binding(runtime)
+    snapshot = context(runtime)
+    if not saved or not snapshot:
+        return
+    prior = saved.get('action_limit')
+    if not stage and not prior:
+        return
+    owner = str(runtime.task_id)
+    actor = str(request.user_id)
+    thread = str(request.conversation_id)
+    subject = _subject(saved['target'])
+    changes = [item for item in getattr(getattr(runtime, 'task_user_changes', None), 'items', ())
+               if str(item.owner_task_id) == owner]
+    current = next((row for row in snapshot['requests']
+                    if row['message_id'] == saved['input_message_id']), None)
+    event = changes[-1] if changes else None
+    source = str(event.event_id) if event else saved['input_message_id']
+    revision = saved['input_revision']
+    valid = (current and current.get('source_sha256') and owner == str(request.task_id)
+             and str(getattr(request.context_anchor, 'input_message_id', '')) == saved['input_message_id']
+             and current.get('task_id', owner) == owner and revision == input_revision(runtime, request)
+             and all(item.delivered for item in changes))
+    if prior:
+        if (prior.get('actor') != actor or prior.get('thread') != thread
+                or prior.get('subject') != subject or not valid):
+            return
+        # Reprocessing the same source (including after target repair) cannot
+        # turn an ordinary supplement into a release.
+        fresh = source != prior.get('source') and revision != prior.get('input_revision')
+        if stage == 'resume':
+            if (not fresh or not prior.get('stage') or not prior.get('source')
+                    or not prior.get('input_revision') or not subject.get('source_sha256')
+                    or saved['status'] != 'resolved'):
+                return
+            if event:
+                if event.attachments or not event.message.strip():
+                    return
+            else:
+                # The window contains the authenticated excerpt, not a model quote.
+                if not all(isinstance(p, dict) and p.get('type') == 'text' for p in original):
+                    return
+                text = '\n'.join(p.get('text') or '' for p in original)
+                if not text.strip() or text[:4000] != current.get('text_excerpt'):
+                    return
+            stage = None
+        elif not stage or not fresh and prior.get('stage'):
+            stage = prior.get('stage') if not stage or stage == prior.get('stage') else 'explain'
+    elif stage == 'resume':
+        return  # No pending restriction. No grant to carry forward.
+    if not valid:
+        stage = 'explain'
+    saved['action_limit'] = dict(stage=stage, actor=actor, thread=thread, subject=subject,
+                                 source=source, input_revision=revision)
+
+
+def restore_limit(runtime):
+    """Resolve historical restrictions once when loading an older checkpoint."""
+    from .request_resolution import binding, context
+    record = binding(runtime)
+    snapshot = context(runtime)
+    if snapshot and record and record.get('target') and 'action_limit' not in record:
+        previous = previous_limit(snapshot, record['target'])
+        if previous:
+            record['action_limit'] = previous
+
+
+def action_limit(runtime, request, *, revision=None):
+    from .request_resolution import binding
+    record = binding(runtime) or {}
+    limit = record.get('action_limit')
+    changes = getattr(getattr(runtime, 'task_user_changes', None), 'items', ())
+    if not limit and not (record.get('action') and changes):
+        return None
+    if request is None:
+        return 'explain'
+    revision = revision or input_revision(runtime, request)
+    if record.get('input_revision') != revision:
+        return 'explain'
+    if not limit:
+        return None
+    if (limit.get('actor') != str(request.user_id) or limit.get('thread') != str(request.conversation_id)
+            or limit.get('subject') != _subject(record['target'])
+            or record.get('execution_task_id') != str(runtime.task_id)
+            or limit.get('input_revision') != revision
+            or not limit.get('source') or 'stage' not in limit):
+        return 'explain'
+    return limit['stage']
+
+
+def input_guard(runtime):
+    """Detect changes to the authenticated input, never cache a permission decision."""
+    from .request_resolution import binding
+    from .contracts import TaskError
+    request = getattr(runtime, '_content_delivery_request', None)
+    if request is None or not isinstance(binding(runtime), dict):
+        return None
+
+    def sources():
+        record = binding(runtime) or {}
+        return (_input_parts(runtime, request), request.user_id, request.conversation_id,
+                record.get('execution_task_id'), record.get('input_revision'),
+                record.get('target'), record.get('action_limit'))
+
+    # Snapshot mutable target fields once, including item indices. Identical
+    # checkpoint copies are harmless; a same-stage target change is not.
+    original = copy.deepcopy(sources())
+
+    def check():
+        if original != sources():
+            raise TaskError('TASK_USER_INPUT_CHANGED')
+    return check

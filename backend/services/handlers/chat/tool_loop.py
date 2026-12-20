@@ -384,3 +384,52 @@ async def compact_tool_context(
             min(settings.context_web_max_tokens, context_window or settings.context_web_max_tokens),
             settings.context_web_compact_trigger,
         )
+
+
+def control_operation(name):
+    from services.task_execution.direct_loop import READ_CONTROLS, SAVE_IMAGE_PLAN
+    from services.task_execution.controller import CONTROL_INPUTS
+    from . import content_tools
+
+    if name in READ_CONTROLS or name in (content_tools.READ, content_tools.LIST_IMAGES):
+        return 'read'
+    if name in CONTROL_INPUTS or name == SAVE_IMAGE_PLAN:
+        return 'proposal'
+    return None
+
+
+def request_rejections(calls, context, *, registry=None, reads=None):
+    """Check only the user boundary before reference binding or any read/reuse."""
+    from services.tools.action_rules import resolve_action
+    from services.tools.argument_validation import decode_tool_arguments
+    from services.task_execution.direct_loop import plan_siblings
+    from services.tools import ToolCall, ToolPolicy, ToolResult, build_legacy_catalog
+
+    registry = registry or build_legacy_catalog()
+    policy = ToolPolicy(registry)
+    denied = {}
+    for item in plan_siblings(calls):
+        name = item['name']
+        spec = registry.get(name)
+        if spec is not None:
+            operation = spec.policy_rules.operation
+            if spec.policy_rules.action_rule and context.action_limit == 'read':
+                try:
+                    args = decode_tool_arguments(item.get('arguments') or '{}')
+                except (ValueError, TypeError, RecursionError):
+                    continue  # The existing argument parser owns malformed calls.
+                facts = resolve_action(spec, args, context=context)
+                operation = facts.operation
+                if reads is not None and operation == 'read' and not facts.denied_reason:
+                    reads[item['id']] = (item.get('arguments'), ToolCall(item['id'], name, args))
+        else:
+            operation = control_operation(name)
+            if operation is None:
+                continue
+        if policy.within_request(context.action_limit, operation):
+            continue
+        call = ToolCall(item['id'], name, {})
+        decision = policy.request_denial(spec, operation)
+        result = ToolResult.not_executed(call=call, context=context, decision=decision)
+        denied[item['id']] = (item, result, True, result.public_failure())
+    return denied

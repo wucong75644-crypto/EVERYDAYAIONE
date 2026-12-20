@@ -46,14 +46,35 @@ def delivery_blocked(runtime):
         or coverage_blocked(runtime) or inbox and any(not item.delivered for item in inbox.items))
 
 
+def delivery_required(runtime, request, tool, *, selected_action=()):
+    """A correction changes the chosen action, not the user's outstanding outputs."""
+    from .request_window import projection
+    from .request_resolution import binding
+    current = projection(runtime, request)
+    explicit = (current.get('request_context') or {}).get('deliveries', ())
+    return tool in explicit or (current.get('intent') in selected_action
+                                and not (binding(runtime) or {}).get('proposal'))
+
+
+def active_image_effects(runtime, request, *, effects=None):
+    """Real receipts remain visible even when no more submissions are due."""
+    from .request_resolution import binding, current_image_effects
+    required = delivery_required(runtime, request, 'generate_image', selected_action=IMAGE_EXECUTION_INTENTS)
+    if effects is None:
+        if not required and not (binding(runtime) or {}).get('proposal'):
+            return None
+        effects = current_image_effects(runtime, request)
+    return effects if required or any(effects) else None
+
+
 def image_progress(runtime, request):
     """Count outstanding submissions separately from verified published results."""
-    from services.handlers.chat import content_tools
-    from .request_resolution import binding, current_image_effects
+    from .request_resolution import binding
     from .request_window import action
     from .item_confirmation import directive
     selected = binding(runtime)
-    if content_tools.semantic_intent(request, runtime) not in IMAGE_EXECUTION_INTENTS or not selected:
+    effects = active_image_effects(runtime, request) if selected else None
+    if effects is None:
         return None
     media = directive(request, runtime)
     target = selected.get('target') or {}
@@ -74,7 +95,7 @@ def image_progress(runtime, request):
     else:
         expected = frozen.image_count if frozen and frozen.image_count else 1
 
-    operations, reused = current_image_effects(runtime, request)
+    operations, reused = effects
     covered_steps = {op.step_id for op in operations if op.status != 'failed_before_dispatch'}
     state = getattr(runtime, 'task_execution_state', None)
     published_steps = set()
@@ -105,9 +126,13 @@ def image_progress(runtime, request):
     return {'expected': expected, 'covered': covered, 'published': published}
 
 
-def execution_required(runtime, request, *, prepared=None, blocks=()):
+def execution_required(runtime, request, *, prepared=None, blocks=(), closing_text=False):
     from services.handlers.chat import content_tools
-    progress = image_progress(runtime, request)
+    # Explicit image submissions have their own completion ledger after
+    # source closure. Legacy coupled actions and file/video evidence still
+    # participate in the closure check.
+    independent = closing_text and delivery_required(runtime, request, 'generate_image')
+    progress = None if independent else image_progress(runtime, request)
     if progress and progress['covered'] < progress['expected']:
         return {'stage': 'execute_required', 'next_tool': 'generate_image',
             'remaining_items': progress['expected'] - progress['covered'], 'covered_items': progress['covered'],

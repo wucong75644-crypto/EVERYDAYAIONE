@@ -38,11 +38,12 @@ RESPONSE_SCHEMA = {'type': 'function', 'function': {'name': RESPOND,
 
 
 def response_schema(runtime=None):
-    from .content_delivery import is_open, receipt
+    from .content_delivery import receipt
     schema = copy.deepcopy(RESPONSE_SCHEMA)
     parameters = schema['function']['parameters']
     if runtime is not None:
-        if not is_open(runtime, None):
+        delivery = receipt(runtime, None)
+        if 'finish_delivery' not in delivery['allowed_actions']:
             parameters['properties']['purpose']['enum'].remove('finish_delivery')
             parameters['properties'].pop('content_sources')
             parameters['oneOf'] = parameters['oneOf'][:1]
@@ -50,9 +51,9 @@ def response_schema(runtime=None):
             parameters['properties']['purpose']['enum'] = ['finish_delivery']
             parameters['properties'].pop('text')
             parameters['oneOf'] = parameters['oneOf'][1:]
-        if is_open(runtime, None):
+        if 'finish_delivery' in delivery['allowed_actions']:
             parameters['examples'] = [{'purpose': 'finish_delivery',
-                'content_sources': receipt(runtime, None)['saved_sources']}]
+                'content_sources': delivery['saved_sources']}]
     schema['function']['description'] += (
         ' 已保存且交付open时，purpose=finish_delivery只填写全部已提交稿件的content_sources及revision，'
         '不填text、不复制正文，不新增保存。它只关闭文字交付，不授权或替代业务执行。')
@@ -149,13 +150,15 @@ async def select(runtime, request, prepared, args):
     # Preserve specific target errors before checking execution authority.
     validate_action_target(runtime, raw_frame.get('target'), raw_frame.get('focus'), args['intent'])
     from .request_window import action as selected_action, input_revision
-    selected = selected_action(runtime, request)
     revision = input_revision(runtime, request)
+    selected = selected_action(runtime, request, revision=revision)
     previous_binding = binding(runtime) or {}
     previous = selected.intent if selected and previous_binding.get('status') == 'resolved' else None
     if previous_binding.get('input_revision') == revision and (
-            previous_binding.get('rejection') or {}).get('image_execution') == 'not_requested':
+            previous_binding.get('image_execution') == 'not_requested'
+            or (previous_binding.get('rejection') or {}).get('image_execution') == 'not_requested'):
         previous = 'write'  # Target repair cannot upgrade a negative decision for the same input.
+    draft_only = previous in {'write', 'explain'}
     execution = args.get('image_execution')
     if execution is not None and execution not in action_target_contract.IMAGE_EXECUTION_SCHEMA['enum']:
         raise TaskError('REQUEST_TARGET_IMAGE_EXECUTION_NOT_CONFIRMED')
@@ -200,13 +203,33 @@ async def select(runtime, request, prepared, args):
     old_value = workflow.value
     # Correcting a target does not change the authenticated input's quantity.
     # Never borrow an old window's count when resolving a new user request.
-    image_count = None
-    if old and old.get('input_revision') == revision:
-        image_count = (old.get('action') or {}).get('image_count')
-        if image_count is None and old_value.input_revision == revision:
-            image_count = old_value.image_count
+    image_count = proposal = None
     try:
-        value = freeze_frame(runtime, request, frame, intent, image_count=image_count)
+        value = freeze_frame(runtime, request, frame, intent)
+        from .request_window import _subject
+        same_input = old and old.get('input_revision') == revision
+        same = same_input and _subject(value['target']) == _subject(old['target'])
+        proposal = old.get('proposal') if same_input else None
+        executing = intent in action_target_contract.IMAGE_EXECUTION_INTENTS
+        if proposal and executing and (not same or intent != proposal['intent'] or execution != 'requested'):
+            raise TaskError('REQUEST_TARGET_IMAGE_EXECUTION_NOT_CONFIRMED')
+        # Only the frozen, authenticated identity can carry a scoped delivery.
+        # Alternate references to the same user message have the same subject.
+        prior = (old or {}).get('action') or {}
+        if prior:
+            previous_deliveries = prior['request_context'].get('deliveries', ())
+            frame.deliveries = [d for d in previous_deliveries if same or d not in {'save_task_text', 'generate_image'}]
+            value['action']['request_context']['deliveries'] = list(frame.deliveries)
+        if same:
+            if executing or intent == 'write' and frame.image_plan:
+                image_count = (proposal or prior).get('image_count')
+                if image_count is None and old_value.input_revision == revision:
+                    image_count = old_value.image_count
+            elif set(frame.deliveries) & {'save_task_text', 'generate_image'}:
+                image_count = prior.get('image_count')
+            value['action']['image_count'] = image_count
+        if intent == 'other' and (draft_only or execution == 'not_requested' or proposal):
+            value['image_execution'] = 'not_requested'
         workflow.value = workflow.value.model_copy(update={'intent': intent, 'request_context': frame,
             'input_revision': value['input_revision'], 'image_count': image_count})
         await workflow.save()
@@ -367,7 +390,7 @@ def model_context(runtime):
     return projected
 
 
-def freeze_frame(runtime, request, frame, intent, *, image_count=None):
+def freeze_frame(runtime, request, frame, intent, *, image_count=None, router=False):
     """One admission contract for router choices and later model corrections."""
     raw = frame.target.model_dump(mode='json', exclude_none=True) if frame.target else None
     validate_action_target(runtime, raw, frame.focus, intent)
@@ -405,6 +428,26 @@ def freeze_frame(runtime, request, frame, intent, *, image_count=None):
     normalize_media(frame, selected)
     result = freeze(runtime, request, raw, focus=frame.focus)
     if result is not None:
+        # A request reference binds the user's words, not an image draft.
+        # Keep router estimates separate until the model selects the action.
+        # Direct generation remains callable under its original policy.
+        if (router and raw and raw['kind'] in {'current', 'request'}
+                and intent in {'write', 'write_then_submit_images', 'generate'}):
+            result['proposal'] = {'intent': intent, 'image_count': image_count}
+            # The original route has already verified image_execution.
+            # A proposal does not select strict authoring or require registration.
+            images_due = 'generate_image' in frame.deliveries and intent in action_target_contract.IMAGE_EXECUTION_INTENTS
+            if not images_due:
+                frame.deliveries = [tool for tool in frame.deliveries if tool != 'generate_image']
+            if not (images_due or frame.image_plan and 'save_task_text' in frame.deliveries):
+                image_count = None
+            if intent == 'write_then_submit_images':
+                intent = 'generate' if images_due else ('write' if 'save_task_text' in frame.deliveries else 'other')
+            if intent != 'generate':
+                from .item_confirmation import MediaDirective
+                safe = action_target_contract.without_image_dispatch({'media': frame.media.model_dump()})
+                frame.media = MediaDirective.model_validate(safe['media'])
+            frame.image_plan = None
         description = frame.model_dump(mode='json', exclude_none=True, exclude={'target', 'focus'})
         if raw and raw['kind'] != 'content' and frame.confirmation is not None:
             description['media'] = {**description['media'], 'wait_for': [], 'wait_all': False}
@@ -477,6 +520,16 @@ def freeze(runtime, request, raw, *, focus=None):
               'execution_task_id': str(runtime.task_id),
               'input_revision': input_revision(runtime, request), 'target': value,
               'status': 'ambiguous' if target.kind == 'ambiguous' else 'resolved'}
+    # A target correction is not a user event. It can never lift a restriction.
+    from .request_window import previous_limit
+    previous = (binding(runtime) or {}).get('action_limit')
+    # A release closes only its original wait. On another source look up
+    # that source's own history, never transfer the release or a stale veto.
+    if not previous or (previous.get('stage', 'explain') is None
+            and (previous.get('subject') or {}).get('source_message_id') != value.get('source_message_id')):
+        previous = previous_limit(snapshot, value)
+    if previous:
+        result['action_limit'] = previous
     runtime.checkpoint_base[KEY] = result
     return result
 
@@ -751,15 +804,19 @@ def current_image_effects(runtime, request):
     return operations, reused
 
 
-def image_status_reply(runtime, request):
+def image_status_reply(runtime, request, *, effects=None):
     """Describe only this input's effects, or the explicitly selected old slot."""
     from services.handlers.chat.content_tools import IMAGE_STATUS_NOT_SUBMITTED
     from .content_delivery import input_revision
     value = binding(runtime)
     if value is None or value['input_revision'] != input_revision(runtime, request):
         return IMAGE_STATUS_NOT_SUBMITTED
-    operations, reused = current_image_effects(runtime, request)
-    statuses = {op.status for op in operations}
+    if effects is None:
+        operations, reused = current_image_effects(runtime, request)
+        statuses = {op.status for op in operations}
+    else:
+        statuses = {op['status'] for op in effects['effects']}
+        reused = effects['reused']
     if statuses & {'reserved', 'uncertain'}:
         return '图片请求的受理状态尚未确认，本轮不会重复提交。'
     if 'accepted' in statuses:

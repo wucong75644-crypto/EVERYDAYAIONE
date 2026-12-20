@@ -35,6 +35,9 @@ class ToolExecutionService:
     def _check_cancelled(context: ToolContext) -> None:
         if context.cancellation is not None and context.cancellation.is_set():
             raise asyncio.CancelledError()
+        check = getattr(context, 'check_input', None)
+        if check is not None:
+            check()
 
     @classmethod
     def check_lifetime(cls, context, deadline=None):
@@ -48,10 +51,12 @@ class ToolExecutionService:
         """Decide on the locked facts before resolving any ledger or cache result."""
         try:
             async with admission as (context, resolve):
+                self._check_cancelled(context)
                 decision = self.policy.decide(call.name, context, call.arguments)
                 if decision.outcome != "allow":
                     raise _AdmissionDenied
                 result = await resolve(decision)
+                self._check_cancelled(context)
         except _AdmissionDenied:
             result = ToolResult.not_executed(call=call, context=context, decision=decision)
         return context, decision, result

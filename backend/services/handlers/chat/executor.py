@@ -204,6 +204,8 @@ class ChatGenerationExecutor:
         runtime.checkpoint_base=copy.deepcopy(replay_context or {})
         if request_context is not None:
             runtime.checkpoint_base['_request_context_v1'] = copy.deepcopy(request_context)
+            from services.task_execution.request_window import restore_limit
+            restore_limit(runtime)
         from services.task_execution.requirement_changes import restore as restore_revision_review
         runtime.task_revision_review=restore_revision_review((replay_context or {}).get('_task_revision_review'),runtime.task_execution_state)
         async def read_pending_changes():

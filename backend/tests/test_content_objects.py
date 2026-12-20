@@ -917,8 +917,8 @@ async def test_unconfirmed_delivery_uses_one_repair_and_never_claims_submission(
     sink, blocks, _ = await run_content_loop(r, p, h, q, promise)
     assert len(rounds) == 2
     expected = '本轮未提交视频任务。' if tool_name == 'generate_video' else '本轮未交付文件。'
-    assert [b['text'] for b in blocks if b['type'] == 'text'] == [f'{label}已提交，正在排队。\n\n'+expected]
-    assert sink.text.endswith(expected)
+    assert [b['text'] for b in blocks if b['type'] == 'text'] == [expected]
+    assert sink.text == expected
     assert not r.task_execution_state.operations
     h._execute_tool_calls.assert_not_awaited()
 
@@ -1888,8 +1888,8 @@ async def test_inflight_attachment_restarts_real_gateway_with_the_original_task(
 
 
 @pytest.mark.parametrize(('outcome', 'reply'), [
-    ('accepted', '第1条此前已受理。第 2 条「鲸背」的视频生成任务 本轮已受理，正在生成。'),
-    ('replay', '第1条此前已受理。第 2 条「鲸背」的视频生成任务 此前已受理，正在生成。'),
+    ('accepted', '视频任务本轮已受理。'),
+    ('replay', '视频任务此前已受理。'),
 ])
 async def test_confirmed_video_message_uses_actual_receipt_before_streaming(outcome, reply, monkeypatch):
     from dataclasses import replace

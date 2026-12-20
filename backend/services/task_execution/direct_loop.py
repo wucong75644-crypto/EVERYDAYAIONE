@@ -351,7 +351,7 @@ def stage_plan_calls(runtime, prepared, blocks, calls, assistant, *, assistant_a
     return plan_siblings(calls), True
 
 
-def stage_native_calls(runtime,prepared,calls,registry,*,server_image_plan=False,media_slots=None):
+def stage_native_calls(runtime,prepared,calls,registry,*,server_image_plan=False,media_slots=None,checked_reads=None):
     candidate=runtime.task_execution_state
     errors={}
     for call in calls:
@@ -371,6 +371,10 @@ def stage_native_calls(runtime,prepared,calls,registry,*,server_image_plan=False
                     errors[call['id']] = (str(error), '请先保存或读取实际逐图方案，再使用其中的提示词和比例。')
                     continue
             parsed=ToolCall(call['id'],call['name'],args)
+            # A confirmed read has no native effect to reserve. A transformed
+            # call needs fresh action facts. Execution always rechecks access.
+            if checked_reads and checked_reads.get(parsed.call_id) == parsed:
+                continue
             context=replace(prepared.execution_context,call_id=call['id'])
             decision=ToolPolicy(registry).decide(call['name'],context,args)
             if decision.outcome=='deny':continue  # The original runtime returns the real denial.
