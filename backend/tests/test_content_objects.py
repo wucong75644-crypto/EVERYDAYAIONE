@@ -562,8 +562,16 @@ async def test_model_request_assembles_one_current_contract_per_tool(monkeypatch
     assert '目录匹配不等于必须使用' in system
     assert '有匹配的可用图片 Skill 时先激活' not in system
     assert 'repair_arguments' in system
-    assert '步骤依赖本身不要求向用户确认方案' in system
     handler._execute_tool_calls.assert_not_awaited()
+    # Check the actual offer: ordering requires a result, not a new user decision.
+    assert system.count('<workflow>') == system.count('</workflow>') == 1
+    workflow = system.split('<workflow>')[1].split('</workflow>')[0]
+    for reason in ('步骤数量', '依赖关系', '工具选择', '耗时', '积分'):
+        assert any(reason in clause and clause.endswith('不增加确认要求')
+                   for clause in workflow.split('。')), reason
+    assert '依赖前序结果的操作须取得该结果' in system
+    assert '确认前不得执行后续操作' in workflow
+    assert '审批完成前不得执行受影响的操作' in workflow
 
 
 async def test_first_turn_missing_history_is_clarified_by_model_without_dispatch():
@@ -1646,6 +1654,7 @@ async def test_independent_conditions_on_same_media_batch_bind_to_saved_item():
                        for i in range(1, 4)]}
     await execute(runtime, prepared, handler, request, [call(co.SAVE, {'document': draft, 'continue_execution': True}, 'group')])
     state = runtime.task_execution_state
+    handler._execute_tool_calls.assert_not_awaited()
     saved, = co.catalog(state, for_model=True)
     assert [i.get('awaiting_confirmation', False) for i in saved['items']] == [False, True, True]
 

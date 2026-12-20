@@ -2,9 +2,9 @@
 
 模板（templates/*.md）按 XML 包裹后拼接：
   <role>...</role>           角色 + 工作场景
-  <rules>...</rules>         做事原则 + 行动边界
-  <workflow>...</workflow>   直接 / 计划 / 提问 三模式
-  <tool_strategy>...</tool_strategy>  工具触发策略 + 数字 cite 约束 + 业务规则
+  <rules>...</rules>         数据真实性与展示约束
+  <workflow>...</workflow>   行动边界
+  <tool_strategy>...</tool_strategy>  调用依赖、发现与执行状态
   <permission_mode>...</permission_mode>  auto / plan / ask 模式约束
   <skills>...</skills>  已激活 Skill 的任务与资源职责
 

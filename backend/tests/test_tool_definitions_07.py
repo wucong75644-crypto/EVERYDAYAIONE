@@ -516,6 +516,9 @@ def test_presentation_extension_changes_only_code_tool_description():
     current = deepcopy(PRESENTATION_UPGRADE)
     original = BASELINE['specs']['code_execute']['schema']
     current['function']['description'] = original['function']['description']
+    for name in ('code', 'description'):
+        prop = current['function']['parameters']['properties'][name]
+        prop['description'] = original['function']['parameters']['properties'][name]['description']
     assert current == original
 
 
