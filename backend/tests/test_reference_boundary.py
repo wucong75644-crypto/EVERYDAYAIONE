@@ -54,8 +54,10 @@ async def test_real_saved_draft_to_next_turn_router_uses_only_wire_selectors(mon
     assert context['saved_groups'][0]['artifact_id'] == group['artifact_id']
     assert context['request_resolution']['saved_groups'][0]['artifact_id'] == group['artifact_id']
     seen = []
+    answers = []
 
     async def route(self, **kwargs):
+        seen.append(kwargs)
         wire = json.loads(kwargs['text'])['available_context']
         assert 'material_index' not in json.dumps(wire)
         assert '复制reference.message_id' not in json.dumps(wire)
@@ -72,14 +74,13 @@ async def test_real_saved_draft_to_next_turn_router_uses_only_wire_selectors(mon
                   {'kind': 'image', 'basis': 'explicit_reference', 'image_ref': image['image_ref']})
         answer = {'kind': 'ordinary_image', 'mode': 'new', 'reuse_through_stage': 0,
             'intent': 'execute_saved' if target_kind == 'content' else 'edit',
-            'image_execution': 'requested', 'image_count': 1 if target_kind == 'content' else None,
+            'image_execution': 'requested', 'action_limit': None, 'image_count': 1 if target_kind == 'content' else None,
             'request_context': {'content_change': 'options' if target_kind == 'content' else 'none', 'target': target, 'focus': 'selected_target',
                 'size': {'aspect_ratio': '1:1', 'resolution': '1K'}, 'platform': None,
                 'media': {'tool': 'generate_image', 'wait_for': [], 'wait_all': False,
                           'approved': [], 'confirmation_only': False},
                 'deliveries': [], 'materials': None, 'image_action': None}}
-        Draft202012Validator(kwargs['tools'][0]['function']['parameters']).validate(answer)
-        seen.append(answer)
+        answers.append(answer)
         return {'choices': [{'message': {'tool_calls': [{'function': {
             'name': 'select_image_workflow', 'arguments': json.dumps(answer)}}]}}]}
 
@@ -88,6 +89,14 @@ async def test_real_saved_draft_to_next_turn_router_uses_only_wire_selectors(mon
         intent_router_enabled=True, dashscope_api_key='offline', intent_router_model='offline', intent_router_timeout=5))
     result = await classify_workflow(w.action_input(), context=context, image_references=for_runtime(r).catalog)
     assert len(seen) == 1  # The old regression crashed before reaching this model boundary.
+    # Router exceptions are converted to unavailable. Validate outside that boundary.
+    answer, = answers
+    validator = Draft202012Validator(seen[0]['tools'][0]['function']['parameters'])
+    validator.validate(answer)
+    legacy = dict(answer)
+    del legacy['action_limit']
+    issue, = validator.iter_errors(legacy)
+    assert issue.validator == 'required' and 'action_limit' in issue.validator_value
     native = result['request_context']['target']
     assert native['source_message_id'] == old
     if target_kind == 'content':
