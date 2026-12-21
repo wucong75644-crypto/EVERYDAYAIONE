@@ -6,6 +6,7 @@ EVERYDAYAI Sync Worker 独立进程入口
 - ERP 同步健康检查
 - 快麦 Web 数据同步（thinktank / viperp，每天 10:00）
 - OSS 延迟清理（每天 03:00）
+- 工具审计月分区检查（启动时及每 24 小时）
 - 全局错误日志收集（loguru sink → DB）
 
 单实例运行（systemd 保证），无需 leader election。
@@ -119,6 +120,11 @@ async def _run() -> None:
     ))
     tasks.append(asyncio.create_task(
         error_log_cleanup_loop(async_db), name="error_log_cleanup"
+    ))
+
+    from services.scheduler.tool_audit_partitions import tool_audit_partition_loop
+    tasks.append(asyncio.create_task(
+        tool_audit_partition_loop(async_db), name="tool_audit_partitions"
     ))
 
     # 2. ERP 同步编排器 + 健康检查（单实例，无 leader election）
