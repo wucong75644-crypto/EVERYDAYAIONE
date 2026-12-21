@@ -46,25 +46,37 @@ class _InvalidSchemaReference(ValueError):
     pass
 
 
-def _issues(value, schema, *, image_hints=True):
+def _issues(value, schema, *, image_hints=True, on_issue=None):
     try:
-        return _schema_issues(value, schema, schema, "$", 0, image_hints)
+        return _schema_issues(value, schema, schema, "$", 0, image_hints, on_issue)
     except _InvalidSchemaReference as error:
+        if on_issue is not None:
+            on_issue(())
         return [{"path": str(error), "reason": "工具合同引用无效"}]
 
 
-def _schema_issues(value, schema, root, path, depth, image_hints):
-    if depth > 24:
-        return [{"path": path, "reason": "结构层级超过限制"}]
-    if isinstance(schema, bool):
-        return [] if schema else [{"path": path, "reason": "不允许该值"}]
-
-    def nested(child, definition, child_path=path):
-        return _schema_issues(child, definition, root, child_path, depth + 1, image_hints)
+def _schema_issues(value, schema, root, path, depth, image_hints, on_issue=None, location=()):
+    # Report only failing assertions, never speculative branches of a choice.
+    # Consumers can aggregate paths while the public diagnostic list stays bounded.
+    def nested(child, definition, child_path=path, *, key=None, probe=False):
+        report = None if probe else on_issue
+        position = location + (key,) if report is not None and key is not None else location
+        return _schema_issues(child, definition, root, child_path, depth + 1, image_hints, report, position)
 
     issues = []
-    def add(reason):
-        issues.append({"path": path, "reason": reason})
+    def add(reason, field=path, *, key=None):
+        if on_issue is not None:
+            on_issue(location if key is None else location + (key,))
+        if len(issues) < 16:
+            issues.append({"path": field, "reason": reason})
+
+    if depth > 24:
+        add("结构层级超过限制")
+        return issues
+    if isinstance(schema, bool):
+        if not schema:
+            add("不允许该值")
+        return issues
     if "$ref" in schema:
         try:
             target = _local_schema_reference(root, schema["$ref"])
@@ -80,23 +92,23 @@ def _schema_issues(value, schema, root, path, depth, image_hints):
     if expected and not any(matches.get(kind, False) for kind in (expected if isinstance(expected, list) else [expected])):
         add(f"类型必须为 {expected}")
         return issues
-    if "anyOf" in schema and not any(not nested(value, branch) for branch in schema['anyOf']):
+    if "anyOf" in schema and not any(not nested(value, branch, probe=True) for branch in schema['anyOf']):
         add('不符合anyOf参数分支')
     if "if" in schema:
-        branch = schema.get('then') if not nested(value, schema['if']) else schema.get('else')
+        branch = schema.get('then') if not nested(value, schema['if'], probe=True) else schema.get('else')
         if branch is not None:
             issues.extend(nested(value, branch))
     if "allOf" in schema:
         for branch in schema['allOf']:
             issues.extend(nested(value, branch))
-    if "not" in schema and not nested(value, schema['not']):
+    if "not" in schema and not nested(value, schema['not'], probe=True):
         add('命中禁止的参数组合')
     if "const" in schema and value != schema['const']:
         add('值不符合const')
     if "enum" in schema and value not in schema["enum"]:
         add("可选值为 " + json.dumps(schema["enum"], ensure_ascii=False))
     if "oneOf" in schema:
-        count = sum(not nested(value, branch) for branch in schema["oneOf"])
+        count = sum(not nested(value, branch, probe=True) for branch in schema["oneOf"])
         if count != 1:
             add("必须且只能选择一种参数形式")
     if isinstance(value, Mapping):
@@ -107,12 +119,12 @@ def _schema_issues(value, schema, root, path, depth, image_hints):
         properties = schema.get("properties", {})
         for key in schema.get("required", ()):
             if key not in value:
-                issues.append({"path": f"{path}.{key}", "reason": "缺少必填字段"})
+                add("缺少必填字段", f"{path}.{key}", key=key)
         for key, required in schema.get("dependentRequired", {}).items():
             if key in value:
                 for dependency in required:
                     if dependency not in value:
-                        issues.append({"path": path, "reason": f"使用 {key} 时必须填写 {dependency}"})
+                        add(f"使用 {key} 时必须填写 {dependency}")
         for key, child in value.items():
             child_path = f"{path}.{str(key)[:80]}"
             if key not in properties:
@@ -123,9 +135,9 @@ def _schema_issues(value, schema, root, path, depth, image_hints):
                         reason += f"；请使用 {alias}，实际值须符合该字段定义"
                     if image_hints and path == "$" and key in {"model", "model_name"}:
                         reason += "；生图模型由服务器固定，无需选择"
-                    issues.append({"path": child_path, "reason": reason})
+                    add(reason, child_path, key=key)
             else:
-                issues.extend(nested(child, properties[key], child_path))
+                issues.extend(nested(child, properties[key], child_path, key=key))
     if isinstance(value, (list, tuple)):
         for bound, op in (("maxItems", lambda n: len(value) > n), ("minItems", lambda n: len(value) < n)):
             if bound in schema and op(schema[bound]):
@@ -136,7 +148,7 @@ def _schema_issues(value, schema, root, path, depth, image_hints):
                 add('数组元素必须唯一')
         if "items" in schema:
             for index, child in enumerate(value):
-                issues.extend(nested(child, schema["items"], f"{path}[{index}]"))
+                issues.extend(nested(child, schema["items"], f"{path}[{index}]", key=index))
     if isinstance(value, str):
         for bound, op in (("minLength", lambda n: len(value) < n), ("maxLength", lambda n: len(value) > n)):
             if bound in schema and op(schema[bound]):

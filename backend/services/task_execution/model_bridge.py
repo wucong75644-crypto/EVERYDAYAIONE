@@ -83,7 +83,7 @@ async def review_model_completion(*, runtime, prepared, blocks, build_checkpoint
         missing_submission = bool(pending and pending['stage'] == 'execute_required'
                                   and pending.get('remaining_items', 0) > 0)
         # File/video delivery has already used its own bounded repair path.
-        delivery_repair_handled = bool(pending and pending.get('next_tool') in {'generate_video', 'code_execute'}
+        delivery_repair_handled = bool(pending and pending.get('delivery_kind')
                                        and getattr(prepared, 'delivery_status_incomplete', False))
         actionable = (ready or missing_submission
                       or ((plan_steps or pending and not delivery_repair_handled) and not failed_dispatch))

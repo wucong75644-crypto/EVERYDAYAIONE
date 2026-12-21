@@ -74,6 +74,7 @@ class ChatToolMixin(ChatToolResultMixin):
         task_image_operations=None,
         recovery_only=False,
         chat_source_bindings=None,
+        action_limit=None,
     ) -> List[tuple]:
         """执行工具调用：安全检查 → 并行/串行分批 → 返回结果
 
@@ -137,6 +138,9 @@ class ChatToolMixin(ChatToolResultMixin):
             # round facts, retaining consumed IDs and scoped confirmations.
             for key, value in executor_kwargs.items():
                 setattr(executor, key, value)
+        from services.task_execution.request_window import input_guard
+        executor.action_limit = action_limit
+        executor.check_input = input_guard(getattr(self, '_actor_runtime', None))
         executor.knowledge_candidates = knowledge_candidates
         executor._task_image_operations = task_image_operations
         executor._task_execution_state = getattr(getattr(self,'_actor_runtime',None),'task_execution_state',None)

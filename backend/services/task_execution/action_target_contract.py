@@ -105,3 +105,11 @@ SELECTION_GUIDANCE = (GUIDANCE
     + json.dumps(selection_examples(), ensure_ascii=False)
     + '。示例身份仅用于说明结构，须从真实saved_groups复制artifact_id、revision、item_indices和来源消息ID；'
       '原稿已有素材保留，不把其上传原图当作已生成的结果图。')
+
+
+# Extracted only on the authenticated user-input path, never on target repair.
+ACTION_LIMIT_SCHEMA = {
+    'type': ['string', 'null'], 'enum': ['explain', 'read', 'partial_read', 'resume', None],
+    'description': ('当前用户消息的明确动作边界。explain 仅说明或等待，read 允许读取但不生成，'
+                    'partial_read 只允许局部读取，resume 明确解除原目标等待。未限定、引用和否定为 null。'),
+}

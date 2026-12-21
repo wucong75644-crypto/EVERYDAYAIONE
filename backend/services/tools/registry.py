@@ -86,6 +86,11 @@ class ToolRegistry:
             result.update(matches)
         return frozenset(result)
 
+    def delivery_candidates(self, kinds: Iterable[str]) -> dict[str, frozenset[str]]:
+        """Declared output support only. resolve() still owns actual visibility."""
+        return {kind: frozenset(spec.name for spec in self._specs.values() if kind in spec.delivery_kinds)
+                for kind in kinds}
+
     def specs(self) -> tuple[ToolSpec, ...]:
         return tuple(self._specs.values())
 

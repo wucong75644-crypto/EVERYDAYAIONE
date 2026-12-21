@@ -63,8 +63,37 @@ class TestCodeToolsDefinition:
         assert "emit_chart" in desc
         assert "emit_diagram" in desc
         assert "Plotly/Vega-Lite 仅供历史消息读取" in desc
-        assert "同一内容禁止同时生成 chart 和 diagram" in desc
+        assert "emit_chart(option" in desc and "ECharts" in desc
+        assert "emit_diagram(source" in desc and "format='mermaid'" in desc
+        assert "禁止同时生成" not in desc
         assert "plotly.express + fig.show()" not in desc
+
+    @pytest.mark.parametrize("order", [("chart", "diagram"), ("diagram", "chart")])
+    def test_same_data_survives_both_renderers_in_one_message(self, order):
+        from schemas.message import Message
+        from services.handlers.chat.outcome_builder import build_content_parts
+        from services.handlers.emit_payloads import build_content_blocks_from_payloads
+        from services.sandbox.emit_protocol import install_emit_in_globals
+
+        title = "订单流转"
+        option = {"xAxis": {"type": "category", "data": ["下单", "发货"]},
+                  "yAxis": {"type": "value"}, "series": [{"type": "bar", "data": [10, 8]}]}
+        source = "flowchart LR\nA[下单 10] --> B[发货 8]"
+        namespace, payloads = {}, []
+        install_emit_in_globals(namespace, payloads)
+        for kind in order:
+            namespace[f"emit_{kind}"](option if kind == "chart" else source, title=title)
+
+        blocks = build_content_blocks_from_payloads(payloads)
+        message = Message(id="m1", conversation_id="c1", role="assistant",
+                          created_at="2026-12-20T00:00:00Z",
+                          content=build_content_parts(blocks, fallback_text=""))
+        parts = Message.model_validate_json(message.model_dump_json()).content
+        assert tuple(part.type for part in parts) == order
+        assert all(part.title == title for part in parts)
+        chart, diagram = parts[order.index("chart")], parts[order.index("diagram")]
+        assert chart.spec_format == "echarts" and chart.option == option
+        assert diagram.format == "mermaid" and diagram.source == source
 
     def test_routing_prompt_prefers_structured_graphic_protocols(self):
         assert "emit_chart(ECharts option)" in CODE_ROUTING_PROMPT

@@ -562,8 +562,16 @@ async def test_model_request_assembles_one_current_contract_per_tool(monkeypatch
     assert '目录匹配不等于必须使用' in system
     assert '有匹配的可用图片 Skill 时先激活' not in system
     assert 'repair_arguments' in system
-    assert '步骤依赖本身不要求向用户确认方案' in system
     handler._execute_tool_calls.assert_not_awaited()
+    # Check the actual offer: ordering requires a result, not a new user decision.
+    assert system.count('<workflow>') == system.count('</workflow>') == 1
+    workflow = system.split('<workflow>')[1].split('</workflow>')[0]
+    for reason in ('步骤数量', '依赖关系', '工具选择', '耗时', '积分'):
+        assert any(reason in clause and clause.endswith('不增加确认要求')
+                   for clause in workflow.split('。')), reason
+    assert '依赖前序结果的操作须取得该结果' in system
+    assert '确认前不得执行后续操作' in workflow
+    assert '审批完成前不得执行受影响的操作' in workflow
 
 
 async def test_first_turn_missing_history_is_clarified_by_model_without_dispatch():
@@ -909,8 +917,8 @@ async def test_unconfirmed_delivery_uses_one_repair_and_never_claims_submission(
     sink, blocks, _ = await run_content_loop(r, p, h, q, promise)
     assert len(rounds) == 2
     expected = '本轮未提交视频任务。' if tool_name == 'generate_video' else '本轮未交付文件。'
-    assert [b['text'] for b in blocks if b['type'] == 'text'] == [f'{label}已提交，正在排队。\n\n'+expected]
-    assert sink.text.endswith(expected)
+    assert [b['text'] for b in blocks if b['type'] == 'text'] == [expected]
+    assert sink.text == expected
     assert not r.task_execution_state.operations
     h._execute_tool_calls.assert_not_awaited()
 
@@ -1581,20 +1589,20 @@ def test_prompt_authoring_can_be_followed_by_explicit_image_execution():
 
 
 @pytest.mark.parametrize(('text', 'delivery', 'image'), [
-    ('解释怎么算转化率，然后导出 Excel', {'code_execute': '文件'}, False),
-    ('把这份表整理成可下载的 Excel', {'code_execute': '文件'}, False),
+    ('解释怎么算转化率，然后导出 Excel', {'file': '文件'}, False),
+    ('把这份表整理成可下载的 Excel', {'file': '文件'}, False),
     ('查近期的文具趋势，再生成一张图', {}, True),
     ('怎么生成图片？', {}, False),
     ('只写一份视频脚本，不要生成视频', {}, False),
     ('写一份推广方案，只写文字，不生成图片或视频。', {}, False),
-    ('不生成视频，另外把现有讲稿导出为 PDF', {'code_execute': '文件'}, False),
+    ('不生成视频，另外把现有讲稿导出为 PDF', {'file': '文件'}, False),
 ])
 def test_compound_requests_preserve_the_independent_delivery(text, delivery, image):
     from schemas.message import TextPart
     from services.handlers.chat import content_tools
 
     request = semantic_request(SimpleNamespace(content=[TextPart(text=text)]), 'generate' if image else 'other', deliveries=list(delivery))
-    assert content_tools.requested_delivery_tools(request) == delivery
+    assert content_tools.requested_deliveries(request) == delivery
     assert content_tools.image_execution_request(request) is image
 
 
@@ -1615,7 +1623,7 @@ async def test_requested_video_waits_for_later_user_confirmation_even_if_tool_is
     prepared.content_controls_available = True
     prepared.content_visible_tool_names = {'generate_video'}
     assert content_tools.image_execution_request(request)
-    assert 'generate_video' not in content_tools.requested_delivery_tools(request)
+    assert 'video' not in content_tools.requested_deliveries(request)
 
     await execute(runtime, prepared, handler, request, [
         call('generate_video', {'content_source': ref(row)}, 'video-before-confirmation'),
@@ -1646,6 +1654,7 @@ async def test_independent_conditions_on_same_media_batch_bind_to_saved_item():
                        for i in range(1, 4)]}
     await execute(runtime, prepared, handler, request, [call(co.SAVE, {'document': draft, 'continue_execution': True}, 'group')])
     state = runtime.task_execution_state
+    handler._execute_tool_calls.assert_not_awaited()
     saved, = co.catalog(state, for_model=True)
     assert [i.get('awaiting_confirmation', False) for i in saved['items']] == [False, True, True]
 
@@ -1879,8 +1888,8 @@ async def test_inflight_attachment_restarts_real_gateway_with_the_original_task(
 
 
 @pytest.mark.parametrize(('outcome', 'reply'), [
-    ('accepted', '第1条此前已受理。第 2 条「鲸背」的视频生成任务 本轮已受理，正在生成。'),
-    ('replay', '第1条此前已受理。第 2 条「鲸背」的视频生成任务 此前已受理，正在生成。'),
+    ('accepted', '视频任务本轮已受理。'),
+    ('replay', '视频任务此前已受理。'),
 ])
 async def test_confirmed_video_message_uses_actual_receipt_before_streaming(outcome, reply, monkeypatch):
     from dataclasses import replace

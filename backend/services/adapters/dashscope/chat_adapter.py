@@ -292,10 +292,10 @@ class DashScopeChatAdapter(BaseChatAdapter):
 
                 terminal = False
                 async for line in response.aiter_lines():
-                    if not line or not line.startswith("data: "):
+                    if not line.startswith("data:"):
                         continue
 
-                    data = line[6:]  # 去掉 "data: "
+                    data = line[5:].strip()
                     if data == "[DONE]":
                         terminal = True
                         break
