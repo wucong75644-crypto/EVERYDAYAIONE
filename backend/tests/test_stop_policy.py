@@ -499,6 +499,7 @@ class TestSynthesizeWrapUp:
         )
         assert len(calls) == 1
         assert calls[0]["tools"] is None
+        assert calls[0]["enable_builtin_tools"] is False
 
 
 # ============================================================

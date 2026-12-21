@@ -131,7 +131,7 @@ def legacy_source_notice(db, rows, conversation_id, org_id, owner_id=None):
     shown = sources[-20:]
     text = format_image_sources(shown)
     if len(shown) != len(sources):
-        text += "\n旧图片来源较多，本轮只展示最后20个来源；其余请用 get_conversation_context 精确读取。"
+        text += "\n旧图片来源较多，本轮只展示最后20个来源。"
     return text
 
 

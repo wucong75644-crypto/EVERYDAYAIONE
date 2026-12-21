@@ -49,6 +49,9 @@
 
 ## 状态、交付和恢复
 
+- **已实现**　[聊天循环](../../backend/services/handlers/chat/execution_engine.py)在没有工具调用和正文时优先走现有等待、交付和任务核验分支。同一输入的普通空回复在预算内最多整理一次。系统消息随检查点保存输入版本，恢复后仍关闭函数和内置搜索，预算收尾不再二次合成。有工具结果且首次空回复落在预留收尾边界时，只用预留轮整理一次。普通采样和预留合成都在返回结果前通过同一安全点接收补充要求。有预算时按当前授权继续，预算不足时保留待处理输入并明示尚未处理。新检查点标记宿主消息格式。旧版提示仅在模型轮次、调用与回执配对、输入版本及重复调用或参数纠错记录可核实时投影，结合宿主消息边界、已投递变更与采样游标判断补充是否已参与采样。旧普通会话中完全同文且无法区分先后的记录保留用户原话一次，仅整理以防重派。没有正文只报告状态，原工具卡和已交付成果独立保留。
+- **已实现**　[Skill 上下文](../../backend/services/skills/context.py)按本轮提供的工具和附件加载状态展示平台说明。恢复旧快照时更新平台展示，固定正文只保留一份。摘要不证明已读或授权。[定时任务循环](../../backend/services/agent/tool_loop_executor.py)保留原首轮工具策略，主动压缩和超限恢复均在原调用配对内归档旧工具大结果，保留用户任务、短回执与最近两轮。带文件产物、已受理或结果未知的结构化回执保留原模型可见内容，不从输出文字推断受理状态。压缩后仍超预算则停止。
+
 - **已实现**　[轮次安全点](../../backend/services/conversation_turn_runtime.py) 接收控制命令并保存可恢复上下文。[用户控制](../../backend/services/task_execution/user_control.py) 与 [请求变更](../../backend/services/task_execution/requirement_changes.py) 分别处理任务控制和目标更新，排查追加要求后仍按旧目标执行时检查派发前的变更检查。[检查点](../../backend/services/replay_checkpoint_store.py)、[任务回放](../../backend/services/task_execution/replay.py) 和 [未完成批次](../../backend/services/task_execution/pending_batch.py) 配合恢复。先核对身份、执行权、请求版本与授权，再区分未派发、已受理、已完成、失败和结果不明。
 - **部分实现**　[调用记录](../../backend/services/tool_invocation_store.py) 和 [原生调用生命周期](../../backend/services/task_execution/native_results.py) 在适用路径绑定任务、调用和输入，结合 [操作存储](../../backend/services/task_execution/operation_store.py) 核对领域回执。已受理先查原任务，状态不明先对账。不能假定所有外部动作都可自动重放或恰好执行一次。
 - **部分实现**　[文字交付证据](../../backend/services/task_execution/delivery_evidence.py) 对照保存正文与原生稿件发布状态，两边均称完成也可能仍未确认。按 [稿件回执](../../backend/services/task_execution/content_delivery.py) 和 [完成条件](../../backend/services/task_execution/completion.py) 分别查应交付项、已存版本与图片进度。接入 `delivery_required` 的版本从当前请求投影核实交付要求，文字收尾不能代替图片执行。视频和文件还查 [聊天交付证据](../../backend/services/handlers/chat/content_tools.py) 的 `delivery_evidence`，区分受理与产物发布。[渠道送达](../../backend/services/conversation_delivery.py) 单独核实。计划勾选、模型自述和进度块都不能代替成果。

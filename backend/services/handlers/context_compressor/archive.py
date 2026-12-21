@@ -135,6 +135,8 @@ def compact_stale_tool_results(
     for tool_indices in stale_turns:
         for idx in tool_indices:
             msg = messages[idx]
+            if msg.get("_retain_receipt"):
+                continue
             old_content = msg.get("content", "")
             old_text = _extract_text(old_content)
             if old_text.startswith("[已归档"):

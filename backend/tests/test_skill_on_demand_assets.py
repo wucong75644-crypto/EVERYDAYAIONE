@@ -302,3 +302,57 @@ async def test_legacy_context_cannot_acquire_a_new_lazy_checkpoint(storage):
     saved['context_version'] = 1
     with pytest.raises(SkillReplayError, match='ASSET_MISMATCH'):
         await state(source).initialize(saved)
+
+
+@pytest.mark.parametrize('read', [False, True])
+async def test_recovery_assets(storage, read):
+    runtime, source, _ = await loaded(storage, document(
+        attachment(loading='on_demand', content='REAL-BODY'), body='原文 deactivate_skill [[asset:guide]]'))
+    if read:
+        assert (await runtime.read_asset(request()))['ok']
+    messages = runtime.messages()
+    frozen = runtime.checkpoint()
+    for names in (['read_skill_asset', 'deactivate_skill'], []):
+        view = runtime.model_messages(messages, [{'function': {'name': name}} for name in names])
+        text = '\n'.join(m['content'] for m in view)
+        assert text.count('原文 deactivate_skill') == 1
+        assert text.count('REAL-BODY') == int(read)
+        assert ('调用 read_skill_asset' in text) == (bool(names) and not read)
+        assert ('调用 deactivate_skill' in text) == bool(names)
+        assert runtime.checkpoint() == frozen
+        assert source.load_assets.await_count == int(read)
+
+
+async def test_recovery_assets_old_rendered_snapshot_preserves_authored_text(storage):
+    from services.adapters.types import StreamChunk
+    from services.handlers.chat.execution_engine import _read_turn
+    from services.handlers.chat.execution_sink import CollectingExecutionSink
+    from services.handlers.chat.stream_session import StreamTotals
+
+    legacy = ('\n这些附件按需读取，状态以本轮已加载清单为准；当前阶段需要时先调用 read_skill_asset，下一轮从本 Skill 指令中读取加载后的正文。'
+              '无需当前资料时不要读取；附件中的引用不触发递归读取。')
+    skills, source, _ = await loaded(storage, document(attachment(loading='on_demand'),
+                                    body='用户正文' + legacy + ' [[asset:guide]]'))
+    snapshot = skills.checkpoint()
+    row = snapshot['active'][0]
+    row['rendered'] += legacy
+    row['rendered_sha256'] = digest(row['rendered'])
+    restored = state(source)
+    await restored.initialize(snapshot)
+    r, p = actor(), prepared()
+    r.skill_runtime = restored
+    p.empty_output_retried = True
+    p.messages = restored.messages() + [{'role': 'user', 'content': '整理结果'}]
+    before = copy.deepcopy(p.messages)
+    async def stream(**kw):
+        assert kw["tools"] == [] and not kw["enable_builtin_tools"]
+        text = '\n'.join(m['content'] for m in kw['messages'])
+        assert text.count(legacy) == 1 and '用户正文' + legacy in text
+        assert '调用 deactivate_skill' not in text
+        yield StreamChunk(content='完成', finish_reason='stop')
+    p.adapter.stream_chat = stream
+    p.stream_kwargs = {}
+    result = await _read_turn(p, p.core_tools, r.cancellation_event, CollectingExecutionSink(), StreamTotals(), [], r)
+    assert result[0] == '完成'
+    assert p.messages == before and restored.checkpoint() == snapshot
+    source.load_assets.assert_not_awaited()

@@ -132,7 +132,8 @@ async def test_missing_reference_is_known_rejection_with_no_task_or_credit_io(so
         _dispatch_call_id.reset(token)
     assert result.error_message == "IMAGE_SOURCE_MESSAGE_DENIED"
     assert result.metadata["accepted"] is False and result.metadata["submission_state"] == "not_accepted"
-    assert "参考图" in result.summary and "get_conversation_context" in result.summary
+    assert "参考图" in result.summary and "message_id/content_index" in result.summary
+    assert "get_conversation_context" not in result.summary
     assert "不能用 size/format" not in result.summary
     owner.db.rpc.assert_not_called()
     provider.assert_not_called()

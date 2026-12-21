@@ -128,6 +128,23 @@ def asset_manifest_digest(resources) -> str | None:
     return digest(encoded(resources.model_dump(mode='json', exclude_none=True))) if resources.assets or resources.template_variables else None
 
 
+def _deferred_manifest(skill_key, deferred):
+    return '\n\n[Skill on-demand attachments]\n' + encoded({'skill_id': skill_key, 'asset_ids': deferred})
+
+
+def model_rendered(active):
+    """Project the old renderer trailer only at the generated manifest boundary."""
+    if not active.deferred_asset_ids:
+        return active.rendered
+    manifest = _deferred_manifest(active.skill_key, active.deferred_asset_ids)
+    legacy = ('\n这些附件按需读取，状态以本轮已加载清单为准；当前阶段需要时先调用 read_skill_asset，下一轮从本 Skill 指令中读取加载后的正文。'
+                   '无需当前资料时不要读取；附件中的引用不触发递归读取。')
+    body, marker, tail = active.rendered.rpartition(manifest)
+    if marker and (tail == legacy or tail.startswith(legacy + '\n\n[Skill attachment: ')):
+        return body + marker + tail[len(legacy):]
+    return active.rendered
+
+
 def prepare_resources(skill, context: dict, maximum: int, *, maximum_body: int = MAX_BODY_BYTES,
                       maximum_rendered: int = MAX_RENDERED_BYTES, defer_assets: bool = False):
     """Determine reads from the original body, before substitution or asset IO."""
@@ -141,9 +158,7 @@ def prepare_resources(skill, context: dict, maximum: int, *, maximum_body: int =
     if skill.resources.assets:
         base += '\n\n[Skill attachments: summaries]\n' + encoded(public_assets(skill.resources))
     if deferred:
-        base += ('\n\n[Skill on-demand attachments]\n' + encoded({'skill_id': skill.skill_key, 'asset_ids': deferred})
-                 + '\n这些附件按需读取，状态以本轮已加载清单为准；当前阶段需要时先调用 read_skill_asset，下一轮从本 Skill 指令中读取加载后的正文。'
-                   '无需当前资料时不要读取；附件中的引用不触发递归读取。')
+        base += _deferred_manifest(skill.skill_key, deferred)
     entries = {a.id: a for a in skill.resources.assets}
     required = len(base.encode('utf-8')) + sum(
         len(asset_header(entries[asset_id]).encode('utf-8')) + entries[asset_id].bytes for asset_id in ids)

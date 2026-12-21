@@ -32,6 +32,12 @@ from services.agent.tool_result_cache import ToolResultCache
 # 此处只聚合 result.emit_payloads → self._emit_payloads,见 _register_result_files
 
 
+def _model_messages(messages):
+    """Archive eligibility belongs to the host, not the adapter protocol."""
+    return [{k: v for k, v in m.items() if k != '_retain_receipt'} if '_retain_receipt' in m else m
+            for m in messages]
+
+
 class ToolLoopExecutor:
     """通用工具循环执行器
 
@@ -313,7 +319,7 @@ class ToolLoopExecutor:
             from services.agent.stop_policy import synthesize_wrap_up
             synthesis = await synthesize_wrap_up(
                 model_gateway=self.model_gateway,
-                messages=hook_ctx.messages,
+                messages=_model_messages(hook_ctx.messages),
                 emit_payloads=self._emit_payloads,
                 reason=synthesis_reason,
                 **({"skill_context": True} if self.skill_context else {}),
@@ -372,24 +378,28 @@ class ToolLoopExecutor:
         if not is_context_length_error(stream_err) or already_recovered:
             return False
 
-        from services.handlers.context_compressor import enforce_budget
+        from services.handlers.context_compressor import estimate_tokens
 
         logger.warning(
             f"ToolLoop context_length_exceeded | "
             f"turn={turn + 1} | attempting recovery (one-shot)"
         )
-        enforce_budget(
-            messages,
-            int(self.config.context_window * self.config.context_recovery_target),
-        )
-        messages.append({
-            "role": "user",
-            "content": (
-                "上下文过长已自动压缩。请直接继续当前任务，"
-                "不要重复已完成的步骤。"
-            ),
-        })
+        notice = {"role": "system", "content": "上下文已压缩。摘要不代表已读取原文或获得新的授权。"}
+        target = int(self.config.context_window * self.config.context_recovery_target)
+        if not self._compact_context(messages, target - estimate_tokens([notice])):
+            return False
+        messages.append(notice)
         return True
+
+    @staticmethod
+    def _compact_context(messages, target):
+        from services.handlers.context_compressor import compact_stale_tool_results, estimate_tokens
+
+        # A scheduled run has one live request. Archive tool payloads within
+        # their original pairs, never the request or the operation identities.
+        if estimate_tokens(messages) > target:
+            compact_stale_tool_results(messages)
+        return estimate_tokens(messages) <= target
 
     def _handle_empty_response(
         self,
@@ -448,9 +458,7 @@ class ToolLoopExecutor:
 
         返回 True 表示当前 turn 可以继续；False 表示应 break 出循环。
         """
-        from services.handlers.context_compressor import (
-            enforce_budget, estimate_tokens,
-        )
+        from services.handlers.context_compressor import estimate_tokens
 
         # 全局时间预算检查
         if hook_ctx.budget and not hook_ctx.budget.check_or_log(
@@ -468,7 +476,8 @@ class ToolLoopExecutor:
                 f"ToolLoop context compress | tokens={estimated} | "
                 f"threshold={threshold}"
             )
-            enforce_budget(hook_ctx.messages, threshold)
+            if not self._compact_context(hook_ctx.messages, threshold):
+                raise RuntimeError("SCHEDULED_CONTEXT_BUDGET_EXCEEDED")
 
         # Hook 链：每轮开始（进度推送等）
         for hook in self.hooks:
@@ -497,7 +506,7 @@ class ToolLoopExecutor:
         from services.adapters.dashscope.responses import CACHE_MODELS
 
         async for chunk in self.model_gateway.stream_chat(
-            messages=messages, tools=selected_tools, temperature=0.1,
+            messages=_model_messages(messages), tools=selected_tools, temperature=0.1,
             **({"skill_context": True} if self.skill_context else {}),
             thinking_mode=self.config.thinking_mode,
             enable_builtin_tools=True,
@@ -789,8 +798,17 @@ class ToolLoopExecutor:
                     messages.append({"role": "tool", "tool_call_id": tc["id"],
                                      "content": "⚠ 用户发送了新消息，跳过此工具调用。"})
                 else:
-                    messages.append({"role": "tool", "tool_call_id": tc["id"],
-                                     "timestamp": now_iso, "content": content})
+                    message = {"role": "tool", "tool_call_id": tc["id"],
+                               "timestamp": now_iso, "content": content}
+                    if isinstance(result, ToolResult):
+                        # Preserve the original model projection, including any
+                        # recovery locator. Never infer acceptance from stdout.
+                        artifacts = result.artifacts
+                        if (artifacts.emit_payloads or artifacts.file_ref or result.outcome == "uncertain"
+                                or result.metadata.get("accepted") is True
+                                or result.metadata.get("submission_state") in ("accepted", "submitted", "uncertain")):
+                            message["_retain_receipt"] = True
+                    messages.append(message)
                     accumulated = content
                 if isinstance(result, ToolResult):
                     image_blocks.extend(result.model_image_blocks)
