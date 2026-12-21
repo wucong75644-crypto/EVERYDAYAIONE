@@ -497,3 +497,18 @@ def test_interactive_optional_snapshot(registry, snapshot, reason):
     ctx = context(authorization_snapshot=snapshot)
     access = registry.check_access("file_search", ctx, policy=ToolPolicy(registry))
     assert (access.allowed, access.reason) == (reason == "eligible", reason)
+
+
+@pytest.mark.parametrize("name,args,limit,outcome,count", [
+    ("web_search", {"query": "x"}, None, "allow", 1),
+    ("manage_scheduled_task", {"action": "create"}, "read", "deny", 2),
+])
+def test_mode_checks_per_decision(registry, name, args, limit, outcome, count, monkeypatch):
+    policy = ToolPolicy(registry)
+    check = Mock(wraps=policy._mode_reason)
+    monkeypatch.setattr(policy, "_mode_reason", check)
+    decision = policy.decide(name, context(**({"action_limit": limit} if limit else {})), args)
+    if limit:
+        assert decision.reason == "request_action_restricted"
+    assert decision.outcome == outcome
+    assert check.call_count == count

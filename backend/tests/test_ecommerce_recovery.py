@@ -31,7 +31,9 @@ async def invalid_call(args):
     ctx = context(entrypoint='model', feature_flags={'ecom_image_planning_enabled': True,
         'chat_image_async_enabled': True})
     call = ToolCall('invalid', 'plan_ecommerce_images', args)
-    result = await service.execute(call, ctx)
+    before_dispatch = AsyncMock()
+    result = await service.execute(call, ctx, before_dispatch=before_dispatch)
+    before_dispatch.assert_not_awaited()
     io.assert_not_awaited()
     assert not service._consumed
     return result
@@ -350,3 +352,30 @@ def test_network_disconnect_is_explained_without_authorizing_a_blind_retry():
     text=failure_summary('NETWORK_ERROR','uncertain',2,(1,))
     assert '连接中断' in text and '未收到完整结果' in text
     assert '停止自动重发' in text and '已保留有效阶段：1' in text and '未按此方案提交生图' in text
+
+
+@pytest.mark.parametrize('extra', [{}, {'task_type': 'invalid'}])
+async def test_planner_count_has_one_schema_error_before_dispatch(extra):
+    from services.handlers.chat.content_tools import model_tools
+
+    spec = build_legacy_catalog().require('plan_ecommerce_images')
+    offered, = model_tools([spec.to_schema()])
+    assert offered['function']['parameters']['properties']['image_count']['maximum'] == 15
+    fixed, = model_tools([spec.to_schema()], planned_image_count=15)
+    assert 'image_count' not in fixed['function']['parameters']['properties']
+    args = {'references': [{'asset_id': str(uuid4()), 'role': 'product'}]}
+    validate_planner_arguments(spec, dict(args, image_count=15))
+    result = await invalid_call(dict(args, image_count=16, **extra))
+    assert result.execution.status == 'not_started'
+    issues = result.exception.issues
+    assert [i['reason'] for i in issues if i['path'] == '$.image_count'] == ['最大值为 15']
+    assert any(i['path'] == '$.task_type' for i in issues) == bool(extra)
+    assert result.exception.expected is None
+
+
+@pytest.mark.parametrize('field', ['num_images', 'image_count'])
+@pytest.mark.parametrize('value', ['15', '16'])
+async def test_planner_count_format_repair_respects_limit(field, value):
+    args = {'references': [{'asset_id': str(uuid4()), 'role': 'product'}]}
+    result = await invalid_call({**args, field: value})
+    assert result.exception.expected == (dict(args, image_count=15) if value == '15' else None)

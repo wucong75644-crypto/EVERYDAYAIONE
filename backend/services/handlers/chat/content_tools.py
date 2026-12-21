@@ -711,12 +711,21 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
     return result
 
 
-def discover(context, query, blocked=(), *, registry=None):
-    if not isinstance(query, str) or not 1 <= len(query.strip()) <= 160:
+def discovery_key(query: object) -> str:
+    term = query.strip() if isinstance(query, str) else ''
+    if not 1 <= len(term) <= 160:
         raise ValueError('CHAT_TOOL_QUERY_INVALID')
+    return term.casefold()
+
+
+def discover(context, query, blocked=(), *, registry=None):
+    return discover_by_key(context, discovery_key(query), blocked, registry=registry)
+
+
+def discover_by_key(context, query: str, blocked=(), *, registry=None):
+    # Length applies before casefold, which may expand Unicode characters.
     registry = registry or build_tool_catalog()
     policy = ToolPolicy(registry)
-    query = query.casefold().strip()
     words = set(re.findall(r'[a-z0-9]+', query))
     aliases = {
         'generate_video': ('视频', '短片', 'video'),

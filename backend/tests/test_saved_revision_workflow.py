@@ -121,12 +121,13 @@ async def test_history_metadata_before_adoption_uses_same_requirement_as_backend
 
 
 @pytest.mark.asyncio
-async def test_discovery_cannot_offer_generation_before_saved_revision(monkeypatch):
+@pytest.mark.parametrize('query', ['generate_image', '  GENERATE_IMAGE  '])
+async def test_discovery_cannot_offer_generation_before_saved_revision(monkeypatch, query):
     r, p, h, q, row = await customer_case(size={'resolution': '2K'})
     p.content_visible_tools = tools_for(r, q)
     h.db = None
     monkeypatch.setattr('services.tools.runtime_context._check_identity', lambda *args: None)
-    await execute(r, p, h, q, [call('find_available_tools', {'query': 'generate_image'}, 'discover')])
+    await execute(r, p, h, q, [call('find_available_tools', {'query': query}, 'discover')])
     result = json.loads(p.messages[-1]['content'])
     assert result['status'] == 'revision_before_execution' and result['tools'] == []
     h._execute_tool_calls.assert_not_awaited()

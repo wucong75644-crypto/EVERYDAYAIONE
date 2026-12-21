@@ -3116,21 +3116,18 @@ async def _execute_tools_impl(
                             from services.task_execution.direct_loop import active_image_profiles, saved_image_plans
                             blocked = {'image_agent'} if (active_image_profiles(runtime)
                                 or saved_image_plans(runtime.task_execution_state)) else set()
-                            query = args['query']
-                            if not isinstance(query, str) or not 1 <= len(query.strip()) <= 160:
-                                raise ValueError('CHAT_TOOL_QUERY_INVALID')
-                            key = query.strip().casefold()
+                            key = content_tools.discovery_key(args['query'])
                             exact_tool = discovery_offers.get(key)
                             if (exact_tool is not None and registry.get(key) is not None
                                     and not registry.check_access(key, lookup_context, policy=ToolPolicy(registry)).allowed):
                                 exact_tool = None
                             from services.task_execution.content_revision import pending_reads
-                            required_reads = pending_reads(runtime, request) if query == content_objects.SAVE else []
+                            required_reads = pending_reads(runtime, request) if key == content_objects.SAVE else []
                             from services.task_execution.saved_image_revision import pending_execution
                             pending_revisions = pending_execution(runtime, request)
                             if pending_revisions and 'generate_image' not in discovery_offers:
                                 blocked.add('generate_image')
-                            if query == 'generate_image' and pending_revisions and exact_tool is None:
+                            if key == 'generate_image' and pending_revisions and exact_tool is None:
                                 from services.task_execution.content_revision import public_fields
                                 result = {'ok': True, 'tools': [], 'status': 'revision_before_execution',
                                     'message': '当前已选旧稿须先读取并修订保存，再执行成功回执中的新版。',
@@ -3143,7 +3140,7 @@ async def _execute_tools_impl(
                             elif exact_tool is not None:
                                 result = {'ok': True, 'tools': [exact_tool], 'status': 'ready'}
                             else:
-                                candidates = content_tools.discover(lookup_context, query, blocked, registry=registry)
+                                candidates = content_tools.discover_by_key(lookup_context, key, blocked, registry=registry)
                                 names.update(item['name'] for item in candidates)
                                 result = {'ok': True, 'tools': candidates,
                                           'status': 'check_next_turn' if candidates else 'no_match'}

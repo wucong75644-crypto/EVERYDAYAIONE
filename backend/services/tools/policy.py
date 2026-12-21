@@ -109,11 +109,15 @@ class ToolPolicy:
                             spec.replay_requirement if spec else "unspecified")
 
     @staticmethod
+    def _mixed_read(spec: ToolSpec, context: ToolContext) -> bool:
+        return context.action_limit == "read" and bool(spec.policy_rules.action_rule)
+
+    @staticmethod
     def _mode_reason(spec: ToolSpec, context: ToolContext, operation: str, risk: str, *, catalog=False) -> str | None:
         rules = spec.policy_rules
         # A mixed capability can expose reads. Resolve its actual operation
         # from arguments at admission, never infer it from its catalog default.
-        mixed_read = catalog and context.action_limit == "read" and rules.action_rule
+        mixed_read = catalog and ToolPolicy._mixed_read(spec, context)
         if not mixed_read and not ToolPolicy.within_request(context.action_limit, operation):
             return "request_action_restricted"
         if operation == "unknown":
@@ -253,9 +257,13 @@ class ToolPolicy:
                 return result("deny", "unknown_action")
             if choices is None and risk == "dangerous":
                 return result("deny", "unreviewed_dangerous_action")
-        reason = self._mode_reason(spec, context, operation, risk)
-        if reason:
-            return result("deny", reason)
+        # check_access already checked the declared mode, except for the
+        # catalog-only mixed read exemption.
+        if (operation != spec.policy_rules.operation or risk != spec.risk_level
+                or self._mixed_read(spec, context)):
+            reason = self._mode_reason(spec, context, operation, risk)
+            if reason:
+                return result("deny", reason)
         from .resource_access import FILE_ACTIONS, ResourceAccessBoundary
         if name in FILE_ACTIONS and context.resource_access:
             boundary = ResourceAccessBoundary.from_dict(context.resource_access)
