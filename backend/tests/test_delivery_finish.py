@@ -303,7 +303,8 @@ async def test_waiting_images_do_not_bypass_an_immediate_file_obligation():
         media={'tool': 'generate_image', 'wait_all': True}, deliveries=['code_execute'])
     rr.freeze(r, q, q.params['_ecom_workflow']['request_context']['target'])
     pending = execution_required(r, q, prepared=p, blocks=blocks)
-    assert pending and pending['next_tool'] == 'code_execute'
+    assert pending and pending['delivery_kind'] == 'file'
+    assert 'next_tool' not in pending
 
 
 @pytest.mark.asyncio

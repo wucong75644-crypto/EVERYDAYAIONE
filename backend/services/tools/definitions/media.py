@@ -174,6 +174,7 @@ def build_specs():
             ),
         ),
         ToolSpec(
+            delivery_kinds=('video',),
             name='generate_video', capability='platform.generate_video', schema=_schema_generate_video(),
             domain='general', availability=ToolAvailability(),
             risk_level='confirm', parallelizable=False, cacheable=False,

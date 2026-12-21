@@ -83,6 +83,7 @@ def build_specs():
             ),
         ),
         ToolSpec(
+            delivery_kinds=('file',),
             name='code_execute', capability='sandbox.code.execute', schema=schemas['code_execute'],
             domain='shared', availability=ToolAvailability(feature_flags=('sandbox_enabled',)),
             risk_level='confirm', parallelizable=True, cacheable=False,

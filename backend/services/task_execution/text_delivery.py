@@ -16,7 +16,9 @@ def check(runtime, request, arguments):
         return None
     from .content_completion import phase, incomplete_text
     pending = phase(runtime, request)
-    if pending is None and semantic_intent(request, runtime) != 'write':
+    from .request_resolution import binding
+    if pending is None and (semantic_intent(request, runtime) != 'write'
+                            or (binding(runtime) or {}).get('proposal')):
         return None
     from .delivery_evidence import read
     observed = read(runtime, request)
@@ -35,7 +37,7 @@ def check(runtime, request, arguments):
     stopped = count >= 2
     from .content_revision import public_fields
     pending = public_fields(runtime, pending) if pending else None
-    message = ((incomplete_text(pending) if pending else '本次方案尚未完整保存，未提交图片任务。')
+    message = ((incomplete_text(pending) if pending else '本次方案尚未完整保存。')
                if stopped else GUIDANCE)
     if observed.native_unconfirmed and pending:
         message = pending['message']

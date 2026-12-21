@@ -339,6 +339,8 @@ class ToolRuntime:
                 args["_tool_cache_scope"] = [context.actor_user_id, context.workspace_owner_id,
                     context.org_id, context.conversation_id, context.task_id, context.context_scope,
                     context.execution_mode, context.agent_domain]
+                if context.action_limit:
+                    args["_action_limit"] = context.action_limit
                 if file_call is not None:
                     args["_resource_versions"] = thaw(context.resource_versions)
                     if not file_call.targets:

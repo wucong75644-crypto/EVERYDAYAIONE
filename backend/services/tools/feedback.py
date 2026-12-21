@@ -38,6 +38,7 @@ class ModelArgumentError(ValueError):
 
 # Stable lookup key -> public category, reason, conditional recovery.
 FEEDBACK = {
+    "REQUEST_ACTION_RESTRICTED": ("access", "该操作超出用户本轮指定的范围。", "当前范围不支持此次操作。"),
     "replay_resource_scope_mismatch": ("access", "历史结果的文件超出当前工作区范围。", "请核对获准资源。"),
     "TOOL_ARGUMENT_SCOPE_DENIED": ("access", "参数中的身份或任务范围与当前授权不符。", "请使用当前会话的授权范围，不要指定其他身份。"),
     "CHAT_SOURCE_CHANGED": ("verification", "执行输入与已保存的来源不一致。", "请先核对原始内容和目标。"),
@@ -96,6 +97,8 @@ def classify(error, *, handler_started=None):
 
 
 def denial_code(decision):
+    if decision.reason == "request_action_restricted":
+        return "REQUEST_ACTION_RESTRICTED"
     if decision.outcome == "require_confirmation":
         return "TOOL_CONFIRMATION_REQUIRED"
     if decision.reason == "confirmation_rejected":

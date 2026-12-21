@@ -97,8 +97,25 @@ class ToolPolicy:
         self.registry = registry
 
     @staticmethod
-    def _mode_reason(spec: ToolSpec, context: ToolContext, operation: str, risk: str) -> str | None:
+    def within_request(limit, operation):
+        if not limit:
+            return True
+        return limit == "read" and operation == "read"
+
+    @staticmethod
+    def request_denial(spec, operation):
+        return ToolDecision("deny", "request_action_restricted", spec.risk_level if spec else "safe",
+                            operation, False, False, spec.effects if spec else (),
+                            spec.replay_requirement if spec else "unspecified")
+
+    @staticmethod
+    def _mode_reason(spec: ToolSpec, context: ToolContext, operation: str, risk: str, *, catalog=False) -> str | None:
         rules = spec.policy_rules
+        # A mixed capability can expose reads. Resolve its actual operation
+        # from arguments at admission, never infer it from its catalog default.
+        mixed_read = catalog and context.action_limit == "read" and rules.action_rule
+        if not mixed_read and not ToolPolicy.within_request(context.action_limit, operation):
+            return "request_action_restricted"
         if operation == "unknown":
             return "unreviewed_operation"
         if context.permission_mode == "plan" and (
@@ -121,7 +138,7 @@ class ToolPolicy:
         return None
 
     def resolve_access(self, spec: ToolSpec, context: ToolContext) -> ToolAccessDecision:
-        reason = self._mode_reason(spec, context, spec.policy_rules.operation, spec.risk_level)
+        reason = self._mode_reason(spec, context, spec.policy_rules.operation, spec.risk_level, catalog=True)
         if reason is not None:
             return ToolAccessDecision(False, reason)
         snapshot = context.authorization_snapshot
@@ -215,6 +232,8 @@ class ToolPolicy:
         if name == "activate_skill" and context.execution_mode in {"scheduled", "preflight"}:
             return result("deny", "SKILL_SCHEDULED_ACTIVATION_FORBIDDEN")
         if not access.allowed:
+            if access.reason == "request_action_restricted":
+                return self.request_denial(spec, operation)
             return result("deny", access.reason)
         try:
             if not isinstance(arguments, Mapping):

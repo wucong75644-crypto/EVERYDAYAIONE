@@ -337,3 +337,49 @@ def test_selected_image_accepts_both_existing_single_image_forms(form):
     else:
         args['source_message_id'] = rows[2]['message_id']
     assert rr.check(r, q, call('generate_image', args))[0] == 'REQUEST_TARGET_IMAGE_MISMATCH'
+
+
+@pytest.mark.parametrize('kind,basis', [('current','active_request'),('request','current_input'),('request','active_request')])
+async def test_current_only_target_feedback(monkeypatch,kind,basis):
+    r,p,h,q,rows = setup_case()
+    del rows[1:]
+    r.checkpoint_base[rr.CONTEXT]['catalog_version'] = 2
+    p.content_controls_available = True
+    target = dict(kind=kind,basis=basis,source_message_id=rows[0]['message_id'])
+    args = dict(intent='other',request_context=dict(target=target,focus='current_request'))
+    await execute(r,p,h,q,[call(rr.SELECT,args,'bad')])
+    from jsonschema import Draft202012Validator
+    result = str(p.messages[-1]['content'])
+    error = json.loads(result)
+    assert error['submission_state'] == 'not_dispatched'
+    assert error['issues'][0]['path'] == '$.request_context.target.basis'
+    assert 'active_request' not in error['parameters']['$defs']['Target']['properties']['basis']['enum']
+    validator = Draft202012Validator(error['parameters'])
+    assert not validator.is_valid(args)
+    args['request_context']['target'] = dict(kind='current',basis='current_input')
+    validator.validate(args)
+    assert 'CHAT_CONTENT_UNAVAILABLE' not in result
+    assert 'basis' in result and 'current_input' in result
+    assert '继续最近需求用active_request' not in result
+    assert h._execute_tool_calls.await_count == 0
+
+
+async def test_existing_focus_mismatch_returns_real_identity_without_rebinding(monkeypatch):
+    from tests.test_chart_request_route import routed
+    r,p,h,q = await routed(monkeypatch,0,None,'other')
+    snapshot = rr.context(r)
+    original = rr.binding(r)
+    active = str(uuid4())
+    snapshot['requests'].append(dict(message_id=active, root_task_id=str(uuid4()),
+        source_sha256='b'*64,text_excerpt='另一份报告',images=[]))
+    target = dict(kind='request',basis='active_request',source_message_id=snapshot['input_message_id'])
+    args = dict(intent='other',request_context=dict(target=target,focus='selected_target'))
+    await execute(r,p,h,q,[call(rr.SELECT,args,'wrong')])
+    error = json.loads(p.messages[-1]['content'])
+    assert error['code'] == 'REQUEST_TARGET_FOCUS_MISMATCH'
+    assert error['active_request_message_id'] == active
+    assert rr.binding(r) == original
+    args['request_context'] = dict(target=dict(kind='current',basis='current_input'),focus='current_request')
+    await execute(r,p,h,q,[call(rr.SELECT,args,'right')])
+    assert json.loads(p.messages[-1]['content'])['status'] == 'target_selected'
+    h._execute_tool_calls.assert_not_awaited()

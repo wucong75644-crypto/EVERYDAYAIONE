@@ -84,6 +84,8 @@ def request_context(executor, *, call_id=None) -> ToolContext:
     feature_flags["mcp_connector_test_readonly_enabled"] = False
     return ToolContext(
         **_request_scope_fields(executor), call_id=call_id,
+        action_limit=getattr(executor, 'action_limit', None),
+        check_input=getattr(executor, 'check_input', None),
         authorized_tool_names=executor.allowed_tool_names,
         authorization_snapshot=executor.tool_policy_snapshot,
         feature_flags=feature_flags,
@@ -104,6 +106,7 @@ def request_scope(context):
 
 def check_request_binding(executor, original):
     if (any(getattr(original, key) != value for key, value in _request_scope_fields(executor).items())
+            or getattr(executor, 'action_limit', None) != original.action_limit
             or executor.execution_budget is not original.budget
             or executor.cancellation_event is not original.cancellation
             or getattr(executor, "scheduled_publish_grant", None) is not original.scheduled_publish_grant):

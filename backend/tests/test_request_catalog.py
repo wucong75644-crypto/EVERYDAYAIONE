@@ -153,7 +153,7 @@ async def test_target_only_correction_preserves_existing_delivery_conditions_and
     assert not {'deliveries', 'media', 'continue_delivery'} & schema['properties'].keys()
     await rr.select(r, q, p, {'intent': 'edit', 'image_execution': 'requested', 'request_context': {'target': request_target(rows), 'focus': 'selected_target'}})
     assert workflow.value.request_context.media.wait_all is True
-    assert workflow.value.request_context.deliveries == ['generate_video']
+    assert workflow.value.request_context.deliveries == ['video']
     assert workflow.value.request_context.size.resolution == '1K'
     workflow.save.assert_awaited_once()
 

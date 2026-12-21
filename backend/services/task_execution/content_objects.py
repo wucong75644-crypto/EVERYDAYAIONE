@@ -1150,7 +1150,7 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
         raise ContentPresentationError(issues, presentation_profile)
     if (presentation_profile == REFERENCE_PROMPTS_PROFILE or document.version == 2 and has_complete_prompt_bodies(document)
             or document.version == 3 and request_context is not None and request_context.media.tool != 'generate_video'
-                and 'generate_video' not in request_context.deliveries and (request_context.media.tool == 'generate_image'
+                and 'video' not in request_context.deliveries and (request_context.media.tool == 'generate_image'
                 or request_context.reference_usage is not None
                 or bool(request_context.size.model_dump(exclude_none=True)) or request_context.size_rules)) and value.message_source is None:
         from services.handlers.image_size_requirements import image_draft_options_schema

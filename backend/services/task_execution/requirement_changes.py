@@ -301,7 +301,8 @@ async def check_submission(executor, *, fallback_identity=None):
     from services.tools.execution import ToolExecutionService
 
     handles = SimpleNamespace(budget=getattr(executor, "execution_budget", None),
-                              cancellation=getattr(executor, "cancellation_event", None))
+                              cancellation=getattr(executor, "cancellation_event", None),
+                              check_input=getattr(executor, "check_input", None))
     deadline = await gate(executor)
     check = partial(ToolExecutionService.check_lifetime, handles, deadline)
     check()
