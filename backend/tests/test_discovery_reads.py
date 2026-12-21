@@ -72,6 +72,10 @@ def mixed(monkeypatch, save=None):
 
 @pytest.mark.parametrize('query,status', [('搜索网页', 'check_next_turn'), ('zzzqqq', 'no_match')])
 async def test_mixed_feedback(monkeypatch, query, status):
+    from unittest.mock import Mock
+    from services.handlers.chat import content_tools
+    normalize = Mock(wraps=content_tools.discovery_key)
+    monkeypatch.setattr(content_tools, 'discovery_key', normalize)
     from services.handlers.chat import tool_argument_repairs as repairs
     from tests.test_chat_tool_argument_repairs import error_code
     r, p, h, q = mixed(monkeypatch)
@@ -80,6 +84,7 @@ async def test_mixed_feedback(monkeypatch, query, status):
     calls = [a, call(DISCOVER, {'query': query}, 'lookup'),
              call('web_search', {'query': '   '}, 'bad'), b]
     await execute(r, p, h, q, calls)
+    normalize.assert_called_once_with(query)
     assert h._execute_tool_calls.await_args.args[0] == [a, b]
     assert error_code(p.messages, 'bad') == repairs.INVALID
     assert 'query' in p.messages[-2]['content']
@@ -312,3 +317,21 @@ async def test_empty_final_offer_does_not_restore_internal_definition(monkeypatc
     receipt = json.loads(p.messages[-1]['content'])
     assert receipt['status'] != 'ready'
     assert all('parameters' not in tool for tool in receipt['tools'])
+
+
+def test_direct_discovery_query_boundaries():
+    from services.handlers.chat.content_tools import discover
+    from tests.test_tool_policy import context
+
+    ctx = context()
+    for invalid in ('', '   ', None, 1, 'x' * 161):
+        with pytest.raises(ValueError, match='CHAT_TOOL_QUERY_INVALID'):
+            discover(ctx, invalid)
+    registry = build_tool_catalog()
+    web = registry.require('web_search')
+    expected = discover(ctx, 'web_search')
+    assert expected and expected == discover(ctx, ' WEB_search ') == discover(ctx, web.capability.upper())
+    assert discover(ctx, ' WEB_UNKNOWN ') == []
+    assert discover(ctx, ' WEB_SEARCH ', blocked={'web_search'}) == []
+    assert discover(ctx, 'ß' * 160) == []
+    assert isinstance(discover(ctx, 'x'), list)

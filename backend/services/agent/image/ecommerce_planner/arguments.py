@@ -50,9 +50,6 @@ def validate_planner_arguments(spec, arguments):
     parameters = spec.to_schema()["function"]["parameters"]
     arguments = thaw(arguments)
     issues = _issues(arguments, parameters)
-    count = arguments.get("image_count") if isinstance(arguments, dict) else None
-    if type(count) is int and count > 15:
-        issues.append({"path": "$.image_count", "reason": "最大值为15"})
     if issues:
         raise PlannerArgumentValidationError(issues, arguments, parameters)
 

@@ -173,7 +173,8 @@ async def test_stored_generic_format_does_not_gain_an_unrelated_active_image_pro
 
 
 @pytest.mark.asyncio
-async def test_tool_offer_requires_read_without_hiding_execution_or_changing_global_read_schema(monkeypatch):
+@pytest.mark.parametrize('query', ['save_task_text', '  SAVE_TASK_TEXT  '])
+async def test_tool_offer_requires_read_without_hiding_execution_or_changing_global_read_schema(monkeypatch, query):
     from services.handlers.chat.content_tools import READ_SCHEMA
     from services.task_execution import request_resolution as rr
     r, p, h, q, row = await registered()
@@ -189,7 +190,7 @@ async def test_tool_offer_requires_read_without_hiding_execution_or_changing_glo
     # Discovery cannot expose the hidden mutation tool before the source read.
     h.db = None
     monkeypatch.setattr('services.tools.runtime_context._check_identity', lambda *args: None)
-    await execute(r, p, h, q, [call('find_available_tools', {'query': 'save_task_text'}, 'discover-save')])
+    await execute(r, p, h, q, [call('find_available_tools', {'query': query}, 'discover-save')])
     assert json.loads(p.messages[-1]['content'])['status'] == 'read_before_revision'
     await read(r, p, h, q, row, 3)
     assert revision.offer(r, q, tools) == tools

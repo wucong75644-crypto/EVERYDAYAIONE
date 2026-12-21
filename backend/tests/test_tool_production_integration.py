@@ -1337,3 +1337,21 @@ async def test_managed_read_permit_uses_last_policy_facts(managed_read, monkeypa
     assert approve.call_args.args[-1] is decisions[-1]
     assert (await run()).execution.replayed
     approve.assert_called_once()
+
+
+async def test_web_mode_checks_keep_live_refresh(setup, monkeypatch):
+    from unittest.mock import Mock
+    from services.tools import runtime as module
+
+    executor = MockHandlerExecutor(agent_domain="general", tool_entrypoint="model")
+    executor.handler.return_value = AgentResult(summary="ok", status="success")
+    runtime = executor.tool_runtime
+    decide = Mock(wraps=runtime.policy.decide)
+    mode = Mock(wraps=runtime.policy._mode_reason)
+    refresh = AsyncMock(wraps=module.refresh_context)
+    monkeypatch.setattr(runtime.policy, "decide", decide)
+    monkeypatch.setattr(runtime.policy, "_mode_reason", mode)
+    monkeypatch.setattr(module, "refresh_context", refresh)
+    await runtime.execute("web_search", {"query": "x"}, call_id="web")
+    executor.handler.assert_awaited_once()
+    assert (decide.call_count, refresh.await_count, mode.call_count) == (2, 1, 2)
