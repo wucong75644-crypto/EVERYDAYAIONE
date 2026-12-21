@@ -103,10 +103,7 @@ IMAGE_STATUS_NOT_SUBMITTED = '本轮尚未提交图片任务。'
 
 
 IMAGE_CALL_REPAIR = (
-    '[Current image action correction] 用户本轮要求执行已存在的图片方案。'
-    '检查当前目录和原文，目标明确时调用本轮提供的图片工具。'
-    '用户明确要求再生成时填写 regenerate 和原条目引用；如果确有多个候选，询问用户选择。'
-    '仅在实际受理后说明任务已提交。'
+    '[Current image action correction] 尚未核实本轮图片任务已受理。已受理或状态未知时不重复提交。'
 )
 
 

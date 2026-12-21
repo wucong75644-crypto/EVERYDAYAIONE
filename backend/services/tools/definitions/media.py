@@ -15,14 +15,14 @@ def _schema_generate_image_async():
             "name": "generate_image",
             "description": (
                 "持久化接受一个独立图片任务，立即返回 submitted、task_id、message_id、排队阶段和服务器预估积分。"
-                "接受不表示图片完成；结果随后由独立图片消息展示。每次只生成一张；多张独立图片按方案顺序在同一轮并行调用，不等待上一张提交结果。只展示选中的方案名称，图片占位符由系统显示；不输出任务ID、提交汇总、排队解释或技术细节。"
+                "接受不表示图片完成；结果随后由独立图片消息展示。每次只生成一张；只展示选中的方案名称，图片占位符由系统显示；不输出任务ID、提交汇总、排队解释或技术细节。"
                 "模型由服务器使用平台默认模型及其图生图配对，不能由你选择或切换；不要询问模型偏好，不传 model 或 model_name。"
                 "普通图片调用明确指定 text_to_image 或 image_to_image；用于分析的图片不自动成为生成参考图。"
                 "主图策划完成后仅传plan_source中的plan_id/revision/item_id；正文、参考图和画幅从已保存的原稿读取，禁止修改或混传。"
                 "仅使用本次 parameters 定义的字段。比例用 aspect_ratio、分辨率用 resolution、格式用小写 output_format；不传 size 或 format。"
                 '无参考图的调用示例：{"mode":"text_to_image","prompt":"完整原文","aspect_ratio":"1:1","resolution":"1K","output_format":"png"}。'
                 "prompt 是完整最终原文，不再二次改写。只选本次用户指定的原图引用，按用途和顺序传 references。"
-                "历史图片按上下文给出的 message_id/content_index 原样复制；缺少真实定位先调用 get_conversation_context，不能编造 file_id。"
+                "历史图片按上下文给出的 message_id/content_index 原样复制；缺少真实定位时不能编造 file_id。"
                 "先看样张时只提交样张。variant_id 是稳定变体身份，不能扩大服务器预算。"
                 "遇到素材或提示词版本歧义先询问；失败不自动无限重试。"
                 f"每用户跨对话共享最多15个活跃任务（聊天本身也占槽位），满额时图片排队，完成或失败后释放；不是累计生成张数上限。本轮图片累计预算{limits.chat_image_max_credits}积分。"

@@ -154,7 +154,7 @@ async def prepare_chat_stream(
         # 保留工具循环传入的工具列表；Provider 特有搜索工具按每次实际模型添加。
         tools = list(kwargs.get("tools") or [])
         authorized = prepared.execution_context.authorized_tool_names
-        if authorized is None:
+        if authorized is None and kwargs.get("enable_builtin_tools", True):
             _prepare_provider_tools(session, tools, needs_google_search, session.model_id, task_id)
         # Keep the filtered function available for each retry. The adapter decides
         # whether its hosted implementation can replace it for the actual model.

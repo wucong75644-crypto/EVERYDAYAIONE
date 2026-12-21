@@ -1157,7 +1157,7 @@ class EcommerceWorkflow:
             "skill_id": self.server_skill_key() or SKILL, "plan_id": self.value.plan_id, "mode": self.value.mode,
             **({'request_context':context.model_dump(exclude_none=True)} if context is not None else {}),
             "instruction": ("该 Skill 已激活，无需再次调用 activate_skill。" if self.value.skill else "先激活该 Skill。") +
-                "调用 plan_ecommerce_images；缺少素材编号先用 get_conversation_context 读取真实定位。存在 plan_id 时用 continue_plan_id 续接。方案由策划器生成并由后台保存和发布，不调用 save_task_text 重写或重复登记。未获得策划回包不能仅用文字回复，也不能自行编写方案、提示词或生图。"}, ensure_ascii=False)}
+                "调用 plan_ecommerce_images；素材编号须有真实定位。存在 plan_id 时用 continue_plan_id 续接。方案由策划器生成并由后台保存和发布，不调用 save_task_text 重写或重复登记。未获得策划回包不能仅用文字回复，也不能自行编写方案、提示词或生图。"}, ensure_ascii=False)}
 
     def entry_question(self):
         if self.value and self.value.kind == "main_images":

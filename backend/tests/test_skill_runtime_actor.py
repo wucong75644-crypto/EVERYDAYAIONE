@@ -436,3 +436,17 @@ async def test_image_skill_adds_only_currently_allowed_schemas(monkeypatch,enabl
     assert ('generate_image' in names) is (enabled and personal)
     assert 'web_search' not in names
     assert p.execution_context.authorized_tool_names=={'generate_image','get_conversation_context','file_search'}
+
+
+async def test_legacy_context_v2_refresh_without_duplicating_pinned_body():
+    import json
+    from pathlib import Path
+    snapshot, messages = json.loads((Path(__file__).parent / "fixtures/chat_legacy_skill-old.json").read_text())
+    skills = state(Source(body="ZZ-固定方法正文"))
+    await skills.initialize(snapshot)
+    before = skills.checkpoint()
+    skills.ensure_messages(messages)
+    projected = json.dumps(skills.model_messages(messages, []), ensure_ascii=False)
+    assert projected.count("ZZ-固定方法正文") == 1
+    assert "调用 deactivate_skill" not in projected
+    assert skills.checkpoint() == before

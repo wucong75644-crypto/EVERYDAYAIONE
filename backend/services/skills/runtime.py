@@ -500,7 +500,7 @@ class SkillRuntime:
 
     def ensure_messages(self, messages: list[dict[str, Any]]):
         has_retired = any(self._retired(key) for key in self.directory)
-        if self.checkpoint_version == 2 or has_retired:
+        if self.context_version == 2 or self.checkpoint_version == 2 or has_retired:
             current = self.messages()
             prefixes = ('[Turn Skill instructions:', '[Current Skill composition]', '[Turn Skill catalog]')
             messages[:] = [m for m in messages if not (
@@ -604,7 +604,8 @@ class SkillRuntime:
             a, self.directory[a.skill_key], manual=a.skill_key == self.manual_skill_id,
             context_version=self.context_version,
             session=a.skill_key in self.session_skill_ids, scheduled=self.scheduled_snapshot is not None,
-        ) for a in visible_active])
+        ) for a in visible_active], pending_assets=any(
+            set(a.deferred_asset_ids).difference(a.loaded_asset_ids) for a in visible_active))
 
     async def deactivate(self, raw_arguments: str) -> dict:
         self._check_cancelled()

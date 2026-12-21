@@ -18,7 +18,7 @@ EXHAUSTED = 'MODEL_TOOL_ARGUMENT_REPAIR_EXHAUSTED'
 STOP = '已停止重试。未通过参数校验的调用没有发出，已完成的结果和已受理的任务均已保留。'
 CANVAS_STOP = '本轮画布来源与已送达素材的绑定不一致，图片任务尚未提交。请重试本次操作。'
 IMAGE_REPAIR_NUDGE = ('[Image argument repair] 还有图片调用未通过当前参数校验。'
-                      '按上一批工具返回与当前工具定义修正后重试未提交的调用。'
+                      '未通过校验的调用没有派发。'
                       '保留原文、真实图片引用和已确认规格，避免重发已受理的调用。'
                       '资料不足时请明确询问。')
 IMAGE_REPAIR_STOP = '部分图片请求的参数尚未确认，相关任务未提交。已保存的成果和已受理的任务均已保留。'
@@ -71,13 +71,19 @@ def read(runtime) -> Checkpoint | None:
     return Checkpoint.model_validate(data) if data is not None else None
 
 
-def stopped(runtime, request):
+def current(runtime, request):
     state = read(runtime)
     changes = getattr(runtime, 'task_user_changes', None)
     if changes and any(not item.delivered for item in changes.items):
-        return False
-    return bool(state and state.stopped
-                and state.input_version == _input_version(runtime, _input_id(runtime, request, state)))
+        return None
+    if state and state.input_version == _input_version(runtime, _input_id(runtime, request, state)):
+        return state
+    return None
+
+
+def stopped(runtime, request):
+    state = current(runtime, request)
+    return bool(state and state.stopped)
 
 
 def stop_message(runtime):
@@ -283,10 +289,8 @@ class Batch:
 
 def unresolved_image_batch(runtime, request, messages, blocks):
     """Only the current input's last image batch can request another sample."""
-    repair = read(runtime)
-    changes = getattr(runtime, 'task_user_changes', None)
-    if (repair is None or repair.input_version != _input_version(runtime, _input_id(runtime, request, repair))
-            or changes and any(not item.delivered for item in changes.items)):
+    repair = current(runtime, request)
+    if repair is None:
         return False
     for message in reversed(messages):
         if message.get('role') == 'assistant' and message.get('tool_calls'):

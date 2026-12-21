@@ -87,8 +87,7 @@ class ChatExecutionResult:
 
 _REPEATED_TOOL_CALL_NUDGE = (
     "[运行时提示] 你刚刚再次请求了完全相同的工具调用。"
-    "请基于已经返回的工具结果继续推理或直接给出结论；"
-    "只有工具或参数发生变化时才可以继续调用工具。"
+    "已受理或结果未知的操作须核实原单，不能重复提交。"
 )
 _REPEATED_TOOL_CALL_STOP = (
     "检测到模型连续重复相同的工具调用，已停止执行以避免重复副作用。"
@@ -169,6 +168,115 @@ class _RepeatedToolCallGuard:
         self._consecutive_count = 0
 
 
+_EMPTY_NOTICE = "上一轮没有正文。本轮仅整理已有结果，未核实的操作状态仍未知。"
+_LEGACY_EMPTY = "请根据刚才的工具执行结果，直接告诉我结论。"
+_LEGACY_REPEAT = ("[运行时提示] 你刚刚再次请求了完全相同的工具调用。"
+                  "请基于已经返回的工具结果继续推理或直接给出结论；"
+                  "只有工具或参数发生变化时才可以继续调用工具。")
+
+
+def _empty_notice(revision):
+    return {"role": "system", "content": _EMPTY_NOTICE,
+            "_host_context_kind": "empty_reply", "input_revision": revision}
+
+
+def _is_empty_notice(message):
+    return message.get("role") == "system" and message.get("_host_context_kind") == "empty_reply"
+
+
+def _project_legacy_recovery(messages, request, runtime, guard):
+    """Link historical host notices to recorded Actor rounds, never to prose alone."""
+    from services.task_execution.request_window import input_revision
+
+    replay = request.replay_context
+    rows = replay.get('_model_responses_v1')
+    if not runtime or 'host_message_version' in replay or not isinstance(rows, list):
+        return
+    rounds = {r['round']: r for r in rows if isinstance(r, dict) and type(r.get('round')) is int}
+    # A rejected batch deliberately clears the repeat guard. The correction
+    # ledger still binds that attempt to the authenticated input.
+    repair = tool_argument_repairs.current(runtime, request)
+    revision = guard._input_revision or (input_revision(runtime, request) if repair and repair.counts else None)
+    if not revision:
+        return
+    recorded = {_actor_tool_preview_id(runtime.turn_id, n, 0): n for n, row in rounds.items()
+                if isinstance(row.get('calls'), list) and row['calls']}
+    previous = batch = None
+    pending = set()
+    inputs = []
+    for index, message in enumerate(messages):
+        role = message.get('role')
+        if role == 'assistant':
+            previous, batch = batch, None
+            calls = message.get('tool_calls') or []
+            if not calls or not all(isinstance(c, dict) and isinstance(c.get('id'), str)
+                                    and isinstance(c.get('function'), dict) for c in calls):
+                continue
+            first = calls[0].get('id')
+            number = recorded.get(first, recorded.get(first.rpartition(':')[0]))
+            if number is None or len(calls) != len(rounds[number]['calls']):
+                continue
+            functions = [c['function'] for c in calls]
+            if any(not isinstance(row, dict) or row.get('name') != f.get('name')
+                   or row.get('argument_sha256') != hashlib.sha256(
+                       str(f.get('arguments', '')).encode('utf-8', 'surrogatepass')).hexdigest()
+                   for f, row in zip(functions, rounds[number]['calls'])):
+                continue
+            pending = {c['id'] for c in calls}
+            batch = (number, guard._fingerprint(functions))
+        elif role == 'tool':
+            pending.discard(message.get('tool_call_id'))
+        elif role == 'user' and batch and not pending:
+            number, fingerprint = batch
+            if (message == {'role': 'user', 'content': _LEGACY_REPEAT}
+                    and previous == (number - 1, fingerprint)):
+                messages[index] = {'role': 'system', 'content': _REPEATED_TOOL_CALL_NUDGE}
+                previous = None
+                continue
+            if replay.get('next_model_round') == number + 2:
+                inputs.append(index)
+
+    if not inputs:
+        return
+    response = rounds.get(replay['next_model_round'] - 1, {})
+    if response.get('calls') != [] or 'finish_reason' not in response:
+        return
+    # The old host appended its notice between sampling and the following
+    # BEFORE_MODEL delivery. Only inputs on the sampled side belong to this
+    # recovery. A completed stream can also have a later STEER.
+    notices = [i for i in inputs if messages[i] == {'role': 'user', 'content': _LEGACY_EMPTY}]
+    if not notices:
+        return
+    # Identical legacy inputs lack provenance in plain Actor history. Preserve
+    # one authored copy and avoid redispatch unless a later input is evidenced.
+    boundary = notices[0] if response['finish_reason'] is None else notices[-1]
+    changes = runtime.task_user_changes
+    if changes and len(inputs) > 1:
+        from copy import copy
+        count = len(inputs) - 1  # one host message, the rest are directives
+        delivered = changes.items[-count:]
+        # Reconstruct only the prior input identity, never mutate the inbox.
+        prior = copy(runtime)
+        prior.task_user_changes = changes.model_copy(update={'items': changes.items[:-count]})
+        if (len(delivered) == count and input_revision(prior, request) == revision
+                and all(item.delivered and str(item.owner_task_id) == str(runtime.task_id) for item in delivered)):
+            # Delivery alone does not establish sampling. The restored cursor
+            # disambiguates an authored directive identical to the old notice.
+            if len(notices) > 1 and '_task_direct_seen' in replay:
+                seen = runtime.task_direct_seen
+                boundary = inputs[sum(str(item.event_id) in seen for item in delivered)]
+            if (boundary not in notices or [item.message for item in delivered] !=
+                    [messages[i]['content'] for i in inputs if i != boundary]):
+                return
+            revision = input_revision(runtime, request)
+    if any(i > boundary for i in inputs):
+        del messages[boundary]
+        return
+    if response['finish_reason'] is None:
+        return
+    messages[boundary] = _empty_notice(revision)
+
+
 async def execute_chat(
     *,
     handler: Any,
@@ -241,6 +349,8 @@ async def execute_chat(
         request.replay_context,
     )
     try:
+        if request.replay_context:
+            _project_legacy_recovery(prepared.messages, request, runtime, repeated_tool_call_guard)
         # Start the existing delivery stream before Skill/workflow IO. This only
         # acknowledges execution; activation success is reported separately.
         await output.start()
@@ -765,7 +875,10 @@ async def _run_loop(
     if entry_question:
         totals.text += entry_question["text"]
         return None
-    empty_output_retried = False
+    revision = request_input_revision(runtime, request)
+    prepared.messages[:] = [m for m in prepared.messages
+                            if not _is_empty_notice(m) or m.get('input_revision') == revision]
+    prepared.empty_output_retried = any(_is_empty_notice(m) for m in prepared.messages)
     if await restore_response():
         return None
     repeated_tool_call_guard = repeated_tool_call_guard or _RepeatedToolCallGuard()
@@ -844,13 +957,6 @@ async def _run_loop(
                     m.get('role')=='system' and isinstance(m.get('content'),str)
                     and m['content'].startswith('[Model-directed execution]'))]
                 prepared.messages.append(direct_context(runtime))
-            if task_controller is None and runtime.task_bootstrap is not None and not direct_enabled(runtime):
-                instruction = {'role': 'system', 'content': '[Task initialization]\n'
-                    '先理解用户完整目标。需要多阶段或多项交付时先调用start_task_execution整理全部要求，'
-                    '再规划执行；不要因商品词自动切换到另一方法。用户已选择的方法优先完成其适用阶段。'
-                    '单步问答或查询直接处理，无需为使用编排而额外规划。'}
-                if instruction not in prepared.messages:
-                    prepared.messages.append(instruction)
             if task_controller is not None:
                 if runtime.task_execution_state.budget_rounds_used >= runtime.task_execution_state.model_round_limit:
                     from services.task_execution.model_bridge import review_model_completion
@@ -1389,16 +1495,15 @@ async def _run_loop(
         if direct_enabled(runtime):runtime.task_direct_seen=tuple(sorted(set(runtime.task_direct_seen)|set(direct_snapshot)))
         if fast_knowledge and calls:
             raise RuntimeError('KNOWLEDGE_ANSWER_UNEXPECTED_TOOL_CALL')
-        if runtime:
-            await runtime.safe_point(SafePoint.AFTER_MODEL)
-            inbox = runtime.task_user_changes
-            if inbox is not None and any(not item.delivered for item in inbox.items):
-                # The previous answer used the old input. Text and material updates both supersede it.
-                for block in blocks:
-                    if block.get('tool_call_id') in previewed_call_ids:
-                        block.update(status='cancelled', output='已收到补充素材，按更新后的要求继续。')
-                        await sink.on_block_update(block)
-                continue
+        if await _input_changed_after_model(runtime):
+            for block in blocks:
+                if block.get('tool_call_id') in previewed_call_ids:
+                    block.update(status='cancelled', output='已收到补充素材，按更新后的要求继续。')
+                    await sink.on_block_update(block)
+            if prepared.budget.stop_reason:
+                await _report_pending_input(runtime, prepared, totals, blocks, sink)
+                return None
+            continue
         if not calls and read_save_repair(runtime, request) is not None:
             if await stop_parameter_repair(turn, model_round, exhausted=True):
                 return None
@@ -1506,8 +1611,7 @@ async def _run_loop(
                 **state, 'delivery_call_repairs': sorted(set(state.get('delivery_call_repairs', ())) | set(targets)),
             }
             prepared.messages.append({'role': 'system', 'content':
-                '[Delivery check] 当前有明确的交付要求且未取得产物或受理。'
-                '请核对选定来源和可用工具，继续尚未执行的交付。未直接提供目标工具时先查找。已有任务先查询原回执。'})
+                '[Delivery check] ' + content_tools.delivery_notice(targets, ())})
             continue
         if prepared.delivery_call_repair:
             turn_text = content_tools.delivery_notice(prepared.delivery_call_repair, ())
@@ -1688,23 +1792,22 @@ async def _run_loop(
                         exhausted=bool(fast_knowledge), terminal_result=terminal_task_result):
                     continue
                 return None
-            if not turn_text and prepared.budget.turns_used > 1:
-                if not empty_output_retried:
-                    empty_output_retried = True
+            if not turn_text.strip():
+                if not prepared.empty_output_retried and not prepared.budget.stop_reason:
+                    prepared.empty_output_retried = True
                     if thinking_mode != 'disabled':
                         thinking_mode = None
-                    prepared.messages.append({
-                        "role": "user",
-                        "content": "请根据刚才的工具执行结果，直接告诉我结论。",
-                    })
+                    prepared.messages.append(_empty_notice(request_input_revision(runtime, request)))
                     continue
-                fallback = _last_tool_output(blocks)
-                fallback_text = (
-                    "抱歉，我在整理回复时遇到了问题。以下是工具返回的原始结果：\n\n"
-                    + (fallback or "（无工具输出）")
-                )
+                if (not prepared.empty_output_retried and prepared.budget.stop_reason == 'wrap_up_budget'
+                        and prepared.budget.remaining > 0 and any(b.get('type') == 'tool_step' for b in blocks)):
+                    # The reserved synthesis is the first opportunity to summarize.
+                    prepared.messages.append(_empty_notice(request_input_revision(runtime, request)))
+                    return None
+                fallback_text = "本轮未能生成回复。"
                 totals.text += fallback_text
-                blocks.append({"type": "text", "text": fallback_text})
+                blocks.append({"type": "text", "text": fallback_text, "content_delivery_final": True,
+                               "content_incomplete": True})
                 await sink.on_block(blocks[-1])
             return None
         if content_tools.repeats_delivered_image(runtime, request, calls, blocks):
@@ -1995,6 +2098,7 @@ async def _read_turn_impl(
 
     skills = runtime.skill_runtime if runtime and not task_review else None
     messages = project_interrupt_history(prepared.messages)
+    messages = [{"role": "system", "content": _EMPTY_NOTICE} if _is_empty_notice(m) else m for m in messages]
     if image_completion:
         from services.task_execution.image_continuation import model_recovery_facts
 
@@ -2019,8 +2123,11 @@ async def _read_turn_impl(
         from services.task_execution import structured_skill_reply
         strict_request = (structured_skill_reply.supported(model_gateway)
                           and not structured_skill_reply.requires_skill_tools(skills))
+    summary_only = getattr(prepared, 'empty_output_retried', False)
+    if summary_only:
+        tools = []
     model_messages = skills.model_messages(messages, [] if strict_request else tools) if skills else messages
-    if getattr(prepared, 'skill_target_pending', False):
+    if not summary_only and getattr(prepared, 'skill_target_pending', False):
         model_messages.append({'role': 'system', 'content':
             '本轮动作与目标尚未解析，先单独调用 resolve_request_target 核对用户最新请求。'
             '只要求写方案或提示词时 intent=write；加载 Skill、上传参考图和提示词的未来用途均不表示本轮要求生图。'
@@ -2042,12 +2149,6 @@ async def _read_turn_impl(
     if image_references is not None:
         model_messages, tools = ModelReferenceBoundary(image_references).model_input(
             model_messages, tools, plain_text_registration=getattr(prepared, 'plain_image_text_delivery', False))
-        if not silent_save_repair and content_tools.semantic_intent(request, runtime) in {'generate', 'edit', 'write_then_submit_images'}:
-            model_messages.append({'role': 'system', 'content':
-                '当前语义动作包含实际图片交付。先核对所选需求及其等待条件；未要求等待确认时，'
-                '不要只返回提示词正文或只保存后结束。单图可用generate_image的编辑或draft形式；'
-                '需要先保存完整方案再执行时，用save_task_text显式continue_execution=true后按真实保存回执提交。'
-                '有用户等待条件时仍须遵守，不把这条说明当作批准，也不能执行无关历史稿。'})
     else:
         model_messages, tools = ModelReferenceBoundary(None).model_input(model_messages, tools)
     strict_reply = None
@@ -2073,7 +2174,7 @@ async def _read_turn_impl(
             structured_skill_reply.GUIDANCE + image_guidance + material_notice})
     if reply_retry:
         model_messages.append({'role': 'system', 'content':
-            '上一份普通回复已显示，板块已由平台记录。只修正 save_task_text 的登记参数，不再输出正文。'})
+            '上一份普通回复已显示，板块已由平台记录。本轮仅处理登记，不再输出正文。'})
     if reply_continuation:
         model_messages.append({'role': 'system', 'content':
             '上一份正文被截断，只从断点继续输出缺少的部分，后续方案和板块使用已说明的标记。'
@@ -2103,6 +2204,9 @@ async def _read_turn_impl(
         "thinking_mode": thinking_mode,
         **prepared.stream_kwargs,
     }
+    if summary_only:
+        stream_kwargs.update(tools=[], enable_builtin_tools=False)
+        stream_kwargs.pop('tool_choice', None)
     if strict_reply is not None:
         # Keep the application-side save definition for validation and recovery.
         # The provider authors only the structured draft in this sampling round.
@@ -2293,7 +2397,7 @@ async def _read_turn_impl(
                 if visible:
                     totals.text += visible
                     await sink.on_text(visible)
-        if chunk.tool_calls and strict_reply is None:
+        if chunk.tool_calls and strict_reply is None and not summary_only:
             accumulate_tool_call_delta(calls, chunk.tool_calls)
             if narrative_preview is not None:
                 await narrative_preview.update_narrative(turn_text, blocks, sink, totals, force=True)
@@ -4339,7 +4443,7 @@ async def _execute_tools_impl(
             _inject_steer_messages(prepared.messages, [steer_message], prepared=prepared)
     if repeated_tool_call_nudge:
         prepared.messages.append({
-            "role": "user",
+            "role": "system",
             "content": repeated_tool_call_nudge,
         })
     form_hint = await _consume_emit_payloads(handler, blocks, sink)
@@ -4631,6 +4735,7 @@ def _build_replay_context(
         "content_blocks": json.loads(
             json.dumps(blocks, ensure_ascii=False, default=legacy_default),
         ),
+        "host_message_version": 1,
         "turn_index": turn_index,
         "tool_call_ids": list(tool_call_ids or []),
     }
@@ -4747,6 +4852,27 @@ async def _consume_emit_payloads(
     return form_hint
 
 
+async def _input_changed_after_model(runtime):
+    """Reduce commands before publishing either streamed or buffered model results."""
+    if runtime is None:
+        return False
+    await runtime.safe_point(SafePoint.AFTER_MODEL)
+    inbox = runtime.task_user_changes
+    return bool(runtime._steer_messages) or (inbox is not None and any(not item.delivered for item in inbox.items))
+
+
+async def _report_pending_input(runtime, prepared, totals, blocks, sink):
+    # Managed inputs remain undelivered in the durable inbox. Ordinary commands
+    # need their original text in the replay payload before commit_ready.
+    if runtime.task_user_changes is None:
+        _inject_steer_messages(prepared.messages, runtime._steer_messages, prepared=prepared)
+    notice = {'type': 'text', 'text': '已收到补充要求，本轮执行预算已用完，补充要求尚未处理。',
+              'content_delivery_final': True, 'content_incomplete': True}
+    blocks.append(notice)
+    totals.text += notice['text']
+    await sink.on_block(notice)
+
+
 async def _apply_budget_stop(
     prepared: Any,
     totals: StreamTotals,
@@ -4774,24 +4900,36 @@ async def _apply_budget_stop(
         totals.text += notice['text']
         await sink.on_block(notice)
         return
+    if getattr(prepared, "empty_output_retried", False):
+        return
     from services.agent.stop_policy import synthesize_wrap_up
     from services.handlers.chat.stream_finalize import stop_message
 
     skills = getattr(runtime, 'skill_runtime', None)
+    messages = [m for m in prepared.messages if not _is_empty_notice(m)]
+    reserved_recovery = len(messages) != len(prepared.messages)
     synthesis = await synthesize_wrap_up(
         model_gateway=_get_model_gateway(prepared),
-        messages=prepared.messages,
+        messages=skills.model_messages(messages, []) if skills else messages,
         content_blocks=blocks,
         reason=stop_message(prepared.budget.stop_reason),
         **({'skill_context': True} if skills and skills.has_active_skills else {}),
     )
+    if await _input_changed_after_model(runtime):
+        await _report_pending_input(runtime, prepared, totals, blocks, sink)
+        return
     if synthesis:
         totals.text = synthesis
         block = {"type": "text", "text": synthesis}
         blocks.append(block)
         await sink.on_block(block)
     elif not totals.text:
-        raise RuntimeError("CHAT_BUDGET_EXHAUSTED_WITHOUT_OUTPUT")
+        if not reserved_recovery:
+            raise RuntimeError("CHAT_BUDGET_EXHAUSTED_WITHOUT_OUTPUT")
+        totals.text = "本轮未能生成回复。"
+        block = {"type": "text", "text": totals.text, "content_delivery_final": True, "content_incomplete": True}
+        blocks.append(block)
+        await sink.on_block(block)
     else:
         warning = (
             f"\n\n> ⚠️ 已达到执行上限（{stop_message(prepared.budget.stop_reason)}），"
@@ -4905,6 +5043,8 @@ def _inject_steer_messages(
     *, prepared=None,
 ) -> None:
     if prepared is not None and any(steer_messages):
+        prepared.empty_output_retried = False
+        messages[:] = [m for m in messages if not _is_empty_notice(m)]
         prepared.knowledge_steer_pending = True
         prepared.knowledge_pending_directives = [
             *getattr(prepared, 'knowledge_pending_directives', []),
@@ -4940,11 +5080,3 @@ async def _refresh_knowledge_after_steer(handler, request, prepared):
         invalidate_for_steer(prepared, handler._knowledge_run)
     prepared.knowledge_steer_pending = False
     prepared.knowledge_pending_directives = []
-
-
-def _last_tool_output(blocks: list[dict[str, Any]]) -> str:
-    for block in reversed(blocks):
-        text = block.get("output") or block.get("text")
-        if block.get("type") in {"tool_result", "tool_step"} and text and not block.get('internal_image_repair'):
-            return str(text)[:2000]
-    return ""

@@ -34,7 +34,10 @@ async def test_strict_draft_streams_and_saves_the_same_markdown():
         schema = kwargs['response_format']['json_schema']['schema']
         item_properties = schema['properties']['items']['items']['properties']
         assert not {'materials', 'options'} & item_properties.keys()
-        assert not kwargs['tools']
+        assert not kwargs['tools'] and kwargs['enable_builtin_tools'] is False
+        context = json.dumps(kwargs['messages'], ensure_ascii=False)
+        assert '调用 deactivate_skill' not in context and '调用 read_skill_asset' not in context
+        assert '按用户要求写产品提示词' in context
         for char in json.dumps(draft, ensure_ascii=True):
             yield StreamChunk(content=char)
         assert sink.text == expected

@@ -9,6 +9,8 @@ from services.skills.context_budget import assess_context, SkillContextBudgetErr
 from services.model_gateway import ModelCallRequest, ModelGateway
 from core.error_classifier import classify_error, ErrorCategory
 from tests.test_model_gateway import _chunk, _SamplingEvents
+from tests.test_skill_runtime_actor import actor
+from services.conversation_commands import SafePoint
 
 
 def test_context_budget_counts_tools_and_output_without_mutating_inputs():
@@ -117,7 +119,9 @@ async def test_chat_budget_wrap_up_checks_final_skill_request_and_preserves_fall
         assert (await skills.activate(activate()))['ok']
         if kind == 'resident':
             skills.resident, skills.active = skills.active, {}
-    runtime = SimpleNamespace(skill_runtime=skills) if kind != 'no_runtime' else None
+    runtime = actor() if kind != 'no_runtime' else None
+    if runtime:
+        runtime.skill_runtime = skills
     received = []
     async def stream_chat(**kwargs):
         received.append(kwargs)
@@ -133,6 +137,8 @@ async def test_chat_budget_wrap_up_checks_final_skill_request_and_preserves_fall
     sink = SimpleNamespace(on_block=AsyncMock())
     try:
         await _apply_budget_stop(prepared, totals, blocks, sink, runtime=runtime)
+        if runtime:
+            assert runtime.last_safe_point == SafePoint.AFTER_MODEL
         if kind in {'active', 'resident'} and window == 100:
             assert received == []
             assert session._acquire_task is None
@@ -158,12 +164,18 @@ async def test_chat_context_refusal_without_partial_output_keeps_existing_failur
                            event_publisher=_SamplingEvents()).open_chat(ModelCallRequest(model_id='model'))
     prepared = SimpleNamespace(model_gateway=session, budget=SimpleNamespace(stop_reason='max_turns'),
         messages=[{'role': 'system', 'content': 'Skill instructions ' * 1000}])
-    runtime = SimpleNamespace(skill_runtime=SimpleNamespace(has_active_skills=True))
+    from tests.test_skill_runtime import state, Source, activate
+    skills = state(Source(body='Core method'))
+    await skills.initialize()
+    assert (await skills.activate(activate()))['ok']
+    runtime = actor()
+    runtime.skill_runtime = skills
     sink = SimpleNamespace(on_block=AsyncMock())
     blocks = []
     try:
         with pytest.raises(RuntimeError, match='CHAT_BUDGET_EXHAUSTED_WITHOUT_OUTPUT'):
             await _apply_budget_stop(prepared, StreamTotals(), blocks, sink, runtime=runtime)
+        assert runtime.last_safe_point == SafePoint.AFTER_MODEL
         provider.assert_not_called()
         sink.on_block.assert_not_awaited()
         assert blocks == []
