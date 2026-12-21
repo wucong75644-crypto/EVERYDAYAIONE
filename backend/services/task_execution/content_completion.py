@@ -25,10 +25,10 @@ def incomplete_text(pending):
     if pending['stage'] == 'delivery_open':
         return '稿件已保存，交付收尾尚未全部完成。已保存内容保留，可接续关闭交付。'
     if pending['stage'] == 'execute_required':
-        tool = pending.get('next_tool')
-        if tool == 'generate_video':
+        kind = pending.get('delivery_kind')
+        if kind == 'video':
             return '本次要求的视频尚未交付，已保存的稿件仍保留。'
-        if tool == 'code_execute':
+        if kind == 'file':
             return '本次要求的文件尚未交付，已保存的稿件仍保留。'
         covered = pending.get('covered_items', 0)
         if covered:

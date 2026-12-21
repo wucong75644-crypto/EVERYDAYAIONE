@@ -60,9 +60,26 @@ def response_schema(runtime=None):
     return schema
 
 
+TARGET_BASES = {
+    'current': ('current_input',),
+    'request': ('active_request', 'explicit_reference'),
+    'content': ('active_request', 'explicit_reference'),
+    'image': ('current_input', 'active_request', 'explicit_reference'),
+    'ambiguous': ('ambiguous',),
+}
+
+
+def scope_target_schema(definition, active):
+    if not active:
+        for form in [definition, *definition['oneOf']]:
+            basis = form['properties']['basis']
+            basis['enum'] = [value for value in basis['enum'] if value != 'active_request']
+
+
 class Target(Fact):
     model_config = {**Fact.model_config, 'json_schema_extra': {'oneOf': [
-        {'properties': {'kind': {'const': kind}}, 'required': ['kind', 'basis', *required]}
+        {'properties': {'kind': {'const': kind}, 'basis': {'enum': list(TARGET_BASES[kind])}},
+         'required': ['kind', 'basis', *required]}
         for kind, required in (
             ('current', ()), ('request', ('source_message_id',)),
             ('content', ('artifact_id', 'revision', 'item_indices')),
@@ -95,11 +112,7 @@ class Target(Fact):
             raise ValueError('REQUEST_TARGET_ITEMS_INVALID')
         if (self.kind == 'image') != (self.content_index is not None):
             raise ValueError('REQUEST_TARGET_IMAGE_CONFLICT')
-        if (self.kind == 'ambiguous') != (self.basis == 'ambiguous'):
-            raise ValueError('REQUEST_TARGET_BASIS_INVALID')
-        if self.kind == 'current' and self.basis != 'current_input':
-            raise ValueError('REQUEST_TARGET_BASIS_INVALID')
-        if self.kind not in {'current', 'image', 'ambiguous'} and self.basis == 'current_input':
+        if self.basis not in TARGET_BASES[self.kind]:
             raise ValueError('REQUEST_TARGET_BASIS_INVALID')
         return self
 
@@ -109,6 +122,7 @@ def selection_schema(runtime=None):
     frame = ImageRequestContext.model_json_schema()
     definitions = frame.pop('$defs', {})
     if runtime is not None and (context(runtime) or {}).get('catalog_version') == 2:
+        scope_target_schema(definitions['Target'], active_request(context(runtime)))
         for branch in definitions['Target']['oneOf']:
             if branch['properties']['kind']['const'] == 'content':
                 branch['required'].append('source_message_id')
@@ -116,6 +130,9 @@ def selection_schema(runtime=None):
         # Unmentioned validated directives remain with the existing workflow.
         for key in ('media', 'deliveries', 'continue_delivery', 'platform_changed', 'platform'):
             frame['properties'].pop(key, None)
+    # The control cannot select a null target. Expose the required object
+    # directly so a nested validation failure keeps its precise field path.
+    frame['properties']['target'] = {'$ref': '#/$defs/Target'}
     frame['required'] = ['target', 'focus']
     from .image_history import selection_purpose
     purpose = selection_purpose(runtime) if runtime is not None else None
@@ -132,6 +149,24 @@ def selection_schema(runtime=None):
                        '$defs': definitions,
                        'properties': {'intent': {'type': 'string', 'enum': list(IMAGE_INTENTS)}, 'request_context': frame,
                            'image_execution': action_target_contract.IMAGE_EXECUTION_SCHEMA}}}}
+
+
+def selection_contract(parameters, arguments):
+    # Each Target alternative requires a different constant kind. For a known
+    # kind, its branch gives field-level errors in the original validation.
+    frame = arguments.get('request_context')
+    target = frame.get('target') if isinstance(frame, dict) else None
+    if not isinstance(target, dict):
+        return parameters
+    definitions = parameters['$defs']
+    definition = definitions['Target']
+    for branch in definition['oneOf']:
+        if branch['properties']['kind']['const'] == target.get('kind'):
+            selected = dict(definition)
+            selected.pop('oneOf')
+            selected['allOf'] = [*selected.get('allOf', ()), branch]
+            return {**parameters, '$defs': {**definitions, 'Target': selected}}
+    return parameters
 
 
 def validate_action_target(runtime, target, focus, intent):
@@ -206,9 +241,9 @@ async def select(runtime, request, prepared, args):
     image_count = proposal = None
     try:
         value = freeze_frame(runtime, request, frame, intent)
-        from .request_window import _subject
+        from .request_window import same_target
         same_input = old and old.get('input_revision') == revision
-        same = same_input and _subject(value['target']) == _subject(old['target'])
+        same = same_target(old, value)
         proposal = old.get('proposal') if same_input else None
         executing = intent in action_target_contract.IMAGE_EXECUTION_INTENTS
         if proposal and executing and (not same or intent != proposal['intent'] or execution != 'requested'):
@@ -217,15 +252,15 @@ async def select(runtime, request, prepared, args):
         # Alternate references to the same user message have the same subject.
         prior = (old or {}).get('action') or {}
         if prior:
-            previous_deliveries = prior['request_context'].get('deliveries', ())
-            frame.deliveries = [d for d in previous_deliveries if same or d not in {'save_task_text', 'generate_image'}]
+            previous_deliveries = selected.request_context.get('deliveries', ())
+            frame.deliveries = [d for d in previous_deliveries if same or d not in {'document', 'image'}]
             value['action']['request_context']['deliveries'] = list(frame.deliveries)
         if same:
             if executing or intent == 'write' and frame.image_plan:
                 image_count = (proposal or prior).get('image_count')
                 if image_count is None and old_value.input_revision == revision:
                     image_count = old_value.image_count
-            elif set(frame.deliveries) & {'save_task_text', 'generate_image'}:
+            elif set(frame.deliveries) & {'document', 'image'}:
                 image_count = prior.get('image_count')
             value['action']['image_count'] = image_count
         if intent == 'other' and (draft_only or execution == 'not_requested' or proposal):
@@ -436,13 +471,13 @@ def freeze_frame(runtime, request, frame, intent, *, image_count=None, router=Fa
             result['proposal'] = {'intent': intent, 'image_count': image_count}
             # The original route has already verified image_execution.
             # A proposal does not select strict authoring or require registration.
-            images_due = 'generate_image' in frame.deliveries and intent in action_target_contract.IMAGE_EXECUTION_INTENTS
+            images_due = 'image' in frame.deliveries and intent in action_target_contract.IMAGE_EXECUTION_INTENTS
             if not images_due:
-                frame.deliveries = [tool for tool in frame.deliveries if tool != 'generate_image']
-            if not (images_due or frame.image_plan and 'save_task_text' in frame.deliveries):
+                frame.deliveries = [kind for kind in frame.deliveries if kind != 'image']
+            if not (images_due or frame.image_plan and 'document' in frame.deliveries):
                 image_count = None
             if intent == 'write_then_submit_images':
-                intent = 'generate' if images_due else ('write' if 'save_task_text' in frame.deliveries else 'other')
+                intent = 'generate' if images_due else ('write' if 'document' in frame.deliveries else 'other')
             if intent != 'generate':
                 from .item_confirmation import MediaDirective
                 safe = action_target_contract.without_image_dispatch({'media': frame.media.model_dump()})
@@ -521,11 +556,14 @@ def freeze(runtime, request, raw, *, focus=None):
               'input_revision': input_revision(runtime, request), 'target': value,
               'status': 'ambiguous' if target.kind == 'ambiguous' else 'resolved'}
     # A target correction is not a user event. It can never lift a restriction.
-    from .request_window import previous_limit
-    previous = (binding(runtime) or {}).get('action_limit')
+    from .request_window import previous_limit, same_target
+    old = binding(runtime) or {}
+    previous = old.get('action_limit')
+    if old.get('limit_subject') and same_target(old, result):
+        result['limit_subject'] = old['limit_subject']
     # A release closes only its original wait. On another source look up
     # that source's own history, never transfer the release or a stale veto.
-    if not previous or (previous.get('stage', 'explain') is None
+    if not previous or ('limit_subject' not in result and previous.get('stage', 'explain') is None
             and (previous.get('subject') or {}).get('source_message_id') != value.get('source_message_id')):
         previous = previous_limit(snapshot, value)
     if previous:

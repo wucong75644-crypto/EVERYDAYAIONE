@@ -436,32 +436,18 @@ class ImageReferences:
         return self.schema([tool for tool in tools if not (plain_text_registration
             and tool.get('function', {}).get('name') == 'save_task_text')])
 
-    def selection_repair(self, rejection, arguments, parameters):
+    def selection_repair(self, rejection, arguments, parameters, *, projected=False):
         """Explain the offered form; never infer or repair a user's selection."""
-        from services.tools.argument_validation import _issues
-        public = self.schema(parameters)
+        rejection['parameters'] = parameters if projected else self.schema(parameters)
         frame = arguments.get('request_context')
         target = frame.get('target') if isinstance(frame, dict) else None
-        if isinstance(target, dict):
-            definition = public['$defs']['Target']
-            branch = next((b for b in definition['oneOf']
-                           if b['properties']['kind']['const'] == target.get('kind')), None)
-            if branch:
-                selected = {**definition, 'required': branch['required'],
-                            'properties': {**definition['properties'], **branch['properties']}}
-                selected.pop('oneOf')
-                details = _issues(target, selected, image_hints=False)
-                if details:
-                    rejection['issues'] = [{'path': '$.request_context.target' + issue['path'][1:],
-                                             'reason': issue['reason']} for issue in details]
+        if not isinstance(target, dict) or target.get('kind') not in ('image', 'content'):
+            return rejection
         guidance = ('content目标从真实稿件目录复制content_ref、revision、item_indices及来源source_message_id；'
                     '执行或重做保存稿时focus=selected_target。'
-                    if isinstance(target, dict) and target.get('kind') == 'content' else
-                    'image目标填写kind、basis和单个image_ref；basis从枚举复制，不使用image_refs或item_indices代替图片引用。'
-                    if isinstance(target, dict) and target.get('kind') == 'image' else
-                    '按所选target.kind对应的字段定义填写，不混用图片引用和稿件引用。')
-        rejection.update(parameters=public,
-            message='本次未执行。按issues指出的字段修正，保留用户指定的目标与要求。'
+                    if target.get('kind') == 'content' else
+                    'image目标填写kind、basis和单个image_ref；basis从枚举复制，不使用image_refs或item_indices代替图片引用。')
+        rejection.update(message='本次未执行。按issues指出的字段修正，保留用户指定的目标与要求。'
                     + guidance + '不要重新编写或丢弃原稿。')
         return rejection
 

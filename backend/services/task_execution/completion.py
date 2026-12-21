@@ -46,20 +46,20 @@ def delivery_blocked(runtime):
         or coverage_blocked(runtime) or inbox and any(not item.delivered for item in inbox.items))
 
 
-def delivery_required(runtime, request, tool, *, selected_action=()):
+def delivery_required(runtime, request, kind, *, selected_action=()):
     """A correction changes the chosen action, not the user's outstanding outputs."""
     from .request_window import projection
     from .request_resolution import binding
     current = projection(runtime, request)
     explicit = (current.get('request_context') or {}).get('deliveries', ())
-    return tool in explicit or (current.get('intent') in selected_action
+    return kind in explicit or (current.get('intent') in selected_action
                                 and not (binding(runtime) or {}).get('proposal'))
 
 
 def active_image_effects(runtime, request, *, effects=None):
     """Real receipts remain visible even when no more submissions are due."""
     from .request_resolution import binding, current_image_effects
-    required = delivery_required(runtime, request, 'generate_image', selected_action=IMAGE_EXECUTION_INTENTS)
+    required = delivery_required(runtime, request, 'image', selected_action=IMAGE_EXECUTION_INTENTS)
     if effects is None:
         if not required and not (binding(runtime) or {}).get('proposal'):
             return None
@@ -131,16 +131,16 @@ def execution_required(runtime, request, *, prepared=None, blocks=(), closing_te
     # Explicit image submissions have their own completion ledger after
     # source closure. Legacy coupled actions and file/video evidence still
     # participate in the closure check.
-    independent = closing_text and delivery_required(runtime, request, 'generate_image')
+    independent = closing_text and delivery_required(runtime, request, 'image')
     progress = None if independent else image_progress(runtime, request)
     if progress and progress['covered'] < progress['expected']:
         return {'stage': 'execute_required', 'next_tool': 'generate_image',
             'remaining_items': progress['expected'] - progress['covered'], 'covered_items': progress['covered'],
             'message': '稿件保存不代替本次实际出图。使用已保存版本和真实块引用完成尚未提交的条目；不重复已受理或结果未知的操作。'}
     if prepared is not None:
-        for tool, label in content_tools.requested_delivery_tools(request, runtime).items():
-            if content_tools.delivery_status(runtime, prepared, blocks, tool) is None:
-                return {'stage': 'execute_required', 'next_tool': tool,
+        for kind, label in content_tools.requested_deliveries(request, runtime).items():
+            if content_tools.delivery_evidence(runtime, prepared, blocks, kind)[0] is None:
+                return {'stage': 'execute_required', 'delivery_kind': kind,
                     'message': f'本轮要求的{label}尚未交付，已保存文字不能替代实际执行。'}
     return None
 

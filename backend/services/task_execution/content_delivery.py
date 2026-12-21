@@ -97,12 +97,13 @@ def inherited_receipt(runtime, request):
 
 
 def _expected_items(runtime, journal):
+    from .request_window import delivery_kinds
     from .request_resolution import binding
     selected = binding(runtime) or {}
     action = selected.get('action') or {}
     if (selected.get('input_revision') == journal.get('input_revision')
             and (selected.get('target') or {}).get('kind') in {'current', 'request'}
-            and co.SAVE in action.get('request_context', {}).get('deliveries', ())):
+            and 'document' in delivery_kinds(action.get('request_context', {}).get('deliveries', ()))):
         return action.get('image_count')
     return None
 

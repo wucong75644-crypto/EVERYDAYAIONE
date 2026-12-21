@@ -790,7 +790,8 @@ def test_qwen_forwards_explicit_output_limit_without_inventing_default(model,str
     assert 'max_tokens' not in adapter._request_body([],**kwargs)
 
 
-@pytest.mark.parametrize('tail,valid',[('',False),('data: [DONE]\n\n',True),('data: damaged-json\n\ndata: [DONE]\n\n',False)])
+@pytest.mark.parametrize('tail,valid',[('',False),('data: [DONE]\n\n',True),('data: damaged-json\n\ndata: [DONE]\n\n',False),
+    ('data:damaged-json\n\ndata:[DONE]\n\n',False),('data:[DONE]\n\n',True)])
 async def test_actual_http_stream_requires_intact_frames_and_terminal(tail,valid):
     from services.adapters.dashscope.chat_adapter import DashScopeStreamProtocolError
     body='data: '+json.dumps({'choices':[{'delta':{'tool_calls':[{'index':0,'id':'x','function':{'name':'save_task_text','arguments':'{"text":"原稿'}}]}}]})+'\n\n'+tail
@@ -804,3 +805,37 @@ async def test_actual_http_stream_requires_intact_frames_and_terminal(tail,valid
             with pytest.raises(DashScopeStreamProtocolError):
                 _=[c async for c in adapter.stream_chat([])]
     finally:await adapter.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix,tail", [("data: ", True), ("data:", True), ("data:", False)])
+async def test_chat_frame_whitespace(prefix, tail):
+    head = "甲"*235
+    rest = "\n| 净销售额 | 10 |\n"
+    def frame(delta, stop=None):
+        return json.dumps({"choices":[{"delta":delta,"finish_reason":stop}]})
+    lines = ["data: "+frame({"content":head}), prefix+frame({"reasoning_content":"独立通道"})]
+    if tail:
+        lines.append(prefix+frame({"content":rest}))
+    lines.extend(["data: "+frame({}, "stop"), prefix+"[DONE]"])
+    adapter = DashScopeChatAdapter(api_key="test", model="qwen3.8-flash")
+    async with httpx.AsyncClient(base_url="https://example.com", transport=httpx.MockTransport(
+            lambda r: httpx.Response(200, text="\r\n\r\n".join(lines)))) as client:
+        adapter._client = client
+        parts = [c async for c in adapter.stream_chat([{"role":"user","content":"汇总"}])]
+    assert "".join(c.content or "" for c in parts) == head + (rest if tail else "")
+    assert "".join(c.thinking_content or "" for c in parts) == "独立通道"
+    assert parts[-1].finish_reason == "stop"
+
+
+async def test_mixed_sse_spacing_preserves_tool_fragments():
+    args = ['{"text":"原稿', '续文"}']
+    body = ''.join(prefix + json.dumps({'choices':[{'delta':{'tool_calls':[
+        {'index':0,'function':{'arguments':piece}}]}}]}) + '\n\n'
+        for prefix,piece in zip(('data: ','data:'), args)) + 'data:[DONE]\n\n'
+    adapter = DashScopeChatAdapter('offline','qwen3.8-flash')
+    async with httpx.AsyncClient(base_url='https://example.test',transport=httpx.MockTransport(
+            lambda _: httpx.Response(200,content=body))) as client:
+        adapter._client = client
+        chunks = [chunk async for chunk in adapter.stream_chat([])]
+    assert [tc.arguments_delta for chunk in chunks for tc in chunk.tool_calls] == args

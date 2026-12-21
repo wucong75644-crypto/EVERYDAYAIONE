@@ -6,6 +6,17 @@ import copy
 from .contracts import Fact
 
 
+# Only persisted legacy windows used execution names as delivery values.
+# New requests and completion checks use the requested outputs themselves.
+_LEGACY_DELIVERIES = {'code_execute': 'file', 'generate_video': 'video',
+                      'save_task_text': 'document', 'generate_image': 'image'}
+
+
+def delivery_kinds(values):
+    return [_LEGACY_DELIVERIES.get(value, value) if isinstance(value, str) else value
+            for value in values]
+
+
 class Action(Fact):
     intent: str | None = None
     request_context: dict
@@ -67,6 +78,8 @@ def action(runtime, request=None, *, revision=None):
     value = Action.model_validate(raw)
     from .request_resolution import Target
     frame = copy.deepcopy(value.request_context)
+    if 'deliveries' in frame:
+        frame['deliveries'] = delivery_kinds(frame['deliveries'])
     frame.update(target={k: v for k, v in saved['target'].items() if k in Target.model_fields},
                  focus=saved.get('focus'))
     if saved['target']['kind'] != 'content' and frame.get('confirmation'):
@@ -87,6 +100,8 @@ def projection(runtime, request=None):
     if selected is not None:
         value.update(intent=selected.intent, request_context=copy.deepcopy(selected.request_context),
                      input_revision=revision)
+    elif (context := value.get('request_context')) and context.get('deliveries'):
+        context['deliveries'] = delivery_kinds(context['deliveries'])
     if action_limit(runtime, request, revision=revision):
         # Preserve the frozen future target. It is not due in this input.
         value['intent'] = 'other'
@@ -157,6 +172,27 @@ def _subject(target):
             'revision', 'item_indices', 'content_index') if target.get(k) is not None}
 
 
+def same_target(previous, current):
+    return bool(previous and previous.get('input_revision') == current['input_revision']
+                and previous.get('execution_task_id') == current['execution_task_id']
+                and _subject(previous['target']) == _subject(current['target']))
+
+
+def repaired_scope(original, correction, pending):
+    # Schema repair is not a new user event. An unrelated request stays
+    # unrelated, and an unknown relation cannot become a release.
+    related = original.get('same_subject')
+    initial = original.get('action_limit')
+    proposed = correction.get('action_limit')
+    baseline = initial or (pending if related is not False else None)
+    if proposed == 'resume' and initial != 'resume':
+        proposed = None
+    if baseline in ('explain', 'partial_read', 'read'):
+        if proposed != 'explain' and not (baseline == 'read' and proposed == 'partial_read'):
+            proposed = initial
+    return dict(same_subject=related, action_limit=proposed)
+
+
 def previous_limit(snapshot, target):
     """Read only the owner's authenticated history, newest resolution first."""
     subject = _subject(target)
@@ -174,7 +210,16 @@ def previous_limit(snapshot, target):
     return None
 
 
-def bind_limit(runtime, request, stage, original):
+def pending_source(snapshot, row):
+    """Only an unresolved stop on the active request can constrain a new action."""
+    if not row or not (row.get('resolution') or {}).get('action_limit'):
+        return None
+    prior = previous_limit(snapshot, dict(source_message_id=row['message_id'], source_sha256=row.get('source_sha256')))
+    if prior and prior.get('stage'):
+        return prior
+
+
+def bind_limit(runtime, request, stage, original, *, same_subject=False):
     """Only the original input path may change the user's stop point.
 
     A router classification supplies semantics, never an actor, version, source
@@ -186,6 +231,15 @@ def bind_limit(runtime, request, stage, original):
     if not saved or not snapshot:
         return
     prior = saved.get('action_limit')
+    linked = not prior and same_subject is not False and saved['target'].get('kind') in {'current', 'ambiguous'}
+    if linked:
+        from .request_resolution import active_request
+        active = active_request(snapshot)
+        prior = pending_source(snapshot, next((r for r in snapshot['requests'] if r['message_id'] == active), None))
+        if prior:
+            # Linking an action to previous material can only restrict it.
+            # A release still needs a resolved, versioned original target.
+            saved['action_limit'] = prior
     if not stage and not prior:
         return
     owner = str(runtime.task_id)
@@ -204,6 +258,16 @@ def bind_limit(runtime, request, stage, original):
              and current.get('task_id', owner) == owner and revision == input_revision(runtime, request)
              and all(item.delivered for item in changes))
     if prior:
+        if linked:
+            original_subject = prior.get('subject') or {}
+            origin = next((row for row in snapshot['requests']
+                           if row['message_id'] == original_subject.get('source_message_id')), None)
+            origin_target = ((origin or {}).get('resolution') or {}).get('target') or {}
+            if (not origin or not origin.get('source_sha256') or not same_subject
+                    or saved['status'] != 'resolved'
+                    or original_subject != _subject(dict(origin_target, source_sha256=origin['source_sha256']))):
+                return
+            saved['limit_subject'] = subject = copy.deepcopy(original_subject)
         if (prior.get('actor') != actor or prior.get('thread') != thread
                 or prior.get('subject') != subject or not valid):
             return
@@ -262,7 +326,7 @@ def action_limit(runtime, request, *, revision=None):
     if not limit:
         return None
     if (limit.get('actor') != str(request.user_id) or limit.get('thread') != str(request.conversation_id)
-            or limit.get('subject') != _subject(record['target'])
+            or limit.get('subject') != (record.get('limit_subject') or _subject(record['target']))
             or record.get('execution_task_id') != str(runtime.task_id)
             or limit.get('input_revision') != revision
             or not limit.get('source') or 'stage' not in limit):
@@ -282,7 +346,7 @@ def input_guard(runtime):
         record = binding(runtime) or {}
         return (_input_parts(runtime, request), request.user_id, request.conversation_id,
                 record.get('execution_task_id'), record.get('input_revision'),
-                record.get('target'), record.get('action_limit'))
+                record.get('target'), record.get('limit_subject'), record.get('action_limit'))
 
     # Snapshot mutable target fields once, including item indices. Identical
     # checkpoint copies are harmless; a same-stage target change is not.

@@ -1589,20 +1589,20 @@ def test_prompt_authoring_can_be_followed_by_explicit_image_execution():
 
 
 @pytest.mark.parametrize(('text', 'delivery', 'image'), [
-    ('解释怎么算转化率，然后导出 Excel', {'code_execute': '文件'}, False),
-    ('把这份表整理成可下载的 Excel', {'code_execute': '文件'}, False),
+    ('解释怎么算转化率，然后导出 Excel', {'file': '文件'}, False),
+    ('把这份表整理成可下载的 Excel', {'file': '文件'}, False),
     ('查近期的文具趋势，再生成一张图', {}, True),
     ('怎么生成图片？', {}, False),
     ('只写一份视频脚本，不要生成视频', {}, False),
     ('写一份推广方案，只写文字，不生成图片或视频。', {}, False),
-    ('不生成视频，另外把现有讲稿导出为 PDF', {'code_execute': '文件'}, False),
+    ('不生成视频，另外把现有讲稿导出为 PDF', {'file': '文件'}, False),
 ])
 def test_compound_requests_preserve_the_independent_delivery(text, delivery, image):
     from schemas.message import TextPart
     from services.handlers.chat import content_tools
 
     request = semantic_request(SimpleNamespace(content=[TextPart(text=text)]), 'generate' if image else 'other', deliveries=list(delivery))
-    assert content_tools.requested_delivery_tools(request) == delivery
+    assert content_tools.requested_deliveries(request) == delivery
     assert content_tools.image_execution_request(request) is image
 
 
@@ -1623,7 +1623,7 @@ async def test_requested_video_waits_for_later_user_confirmation_even_if_tool_is
     prepared.content_controls_available = True
     prepared.content_visible_tool_names = {'generate_video'}
     assert content_tools.image_execution_request(request)
-    assert 'generate_video' not in content_tools.requested_delivery_tools(request)
+    assert 'video' not in content_tools.requested_deliveries(request)
 
     await execute(runtime, prepared, handler, request, [
         call('generate_video', {'content_source': ref(row)}, 'video-before-confirmation'),

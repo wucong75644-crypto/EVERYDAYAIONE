@@ -298,7 +298,7 @@ def test_future_delivery_uses_waiting_state_instead_of_surface_verbs(text):
     request=SimpleNamespace(content=[TextPart(text=text)],params={})
     runtime=SimpleNamespace(skill_coordination=True,workflow_projection={'request_context':{
         'deliveries':[], 'media':{'tool':'generate_video','wait_all':True}}})
-    assert tools.requested_delivery_tools(request,runtime)=={}
+    assert tools.requested_deliveries(request,runtime)=={}
     assert tools.waits_for_video_confirmation(request,runtime)
 
 

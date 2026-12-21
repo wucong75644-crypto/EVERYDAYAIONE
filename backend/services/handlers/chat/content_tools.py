@@ -158,15 +158,15 @@ def _delivery_context(request, runtime):
     return request_projection(runtime, request).get('request_context') or {}
 
 
-def requested_delivery_tools(request, runtime=None):
+def requested_deliveries(request, runtime=None):
     context = _delivery_context(request, runtime)
-    labels = {'generate_video': '视频', 'code_execute': '文件'}
-    return {tool: labels[tool] for tool in context.get('deliveries', ()) if tool in labels}
+    labels = {'video': '视频', 'file': '文件'}
+    return {kind: labels[kind] for kind in context.get('deliveries', ()) if kind in labels}
 
 
 def requires_continued_delivery(request, runtime=None):
     context = _delivery_context(request, runtime)
-    return bool(context.get('continue_delivery') or set(context.get('deliveries', ())) - {'save_task_text'})
+    return bool(context.get('continue_delivery') or set(context.get('deliveries', ())) - {'document'})
 
 
 def waits_for_video_confirmation(request, runtime=None):
@@ -175,30 +175,36 @@ def waits_for_video_confirmation(request, runtime=None):
     return media.get('tool') == 'generate_video' and bool(media.get('wait_for') or media.get('wait_all'))
 
 
-def delivery_status(runtime, prepared, blocks, tool):
-    return delivery_evidence(runtime, prepared, blocks, tool)[0]
-
-
-def delivery_evidence(runtime, prepared, blocks, tool):
-    """Return verified status and whether a new submission is already unsafe."""
-    artifact_type = {'code_execute': 'file', 'generate_video': 'video'}.get(tool)
-    if artifact_type and any(block.get('type') == artifact_type and block.get('url') and not block.get('failed')
-                             for block in blocks):
+def delivery_evidence(runtime, prepared, blocks, kind):
+    """Publication is an output fact. Provider identity only helps avoid a resubmission."""
+    if any(block.get('type') == kind and block.get('url') and not block.get('failed') for block in blocks):
         return 'published', True
+    candidates = getattr(prepared, 'delivery_candidates', {}).get(kind, ())
     state = getattr(runtime, 'task_execution_state', None)
     operations = [op for op in state.operations
-                  if op.tool_name == tool and str(op.owner_task_id) == str(runtime.task_id)] if state else []
-    if tool == 'generate_video':
-        statuses = {op.status for op in operations if op.receipt_ref}
+                  if str(op.owner_task_id) == str(runtime.task_id)] if state else []
+    if kind == 'video':
+        # Only native video receipts use the accepted/completed task protocol.
+        statuses = {op.status for op in operations if op.tool_name == 'generate_video' and op.receipt_ref}
         if 'completed' in statuses:
             return 'published', True
-        if ('accepted' in statuses or tool in getattr(prepared, 'delivery_receipts', ())
+        if ('accepted' in statuses or 'generate_video' in getattr(prepared, 'delivery_receipts', ())
                 or getattr(prepared, 'video_acceptance_by_task', None)):
             return 'accepted', True
-    # A recovered operation may no longer have its original tool-step block.
-    attempted = any(op.status != 'failed_before_dispatch' for op in operations) or any(
-        block.get('type') == 'tool_step' and block.get('tool_name') == tool for block in blocks)
-    return None, attempted
+    # A completed invocation with a known output inventory can exclude a
+    # delivery. A missing inventory or an unresolved operation cannot.
+    completed = set()
+    for block in blocks:
+        if block.get('type') != 'tool_step' or block.get('tool_name') not in candidates:
+            continue
+        emitted = block.get('emitted_kinds')
+        if block.get('status') != 'completed' or not isinstance(emitted, list) or kind in emitted:
+            return None, True
+        if block.get('tool_call_id'):
+            completed.add((block['tool_name'], block['tool_call_id']))
+    return None, any(op.tool_name in candidates and op.status != 'failed_before_dispatch'
+                     and (op.status != 'completed' or (op.tool_name, op.invocation_id) not in completed)
+                     for op in operations)
 
 
 def video_receipt_kind(result):
@@ -242,9 +248,9 @@ def video_acceptance_notice(receipts):
 
 def delivery_notice(deliveries, attempted):
     return ''.join(
-        f'本轮尚未核实{label}的交付状态。' if tool in attempted
-        else '本轮未提交视频任务。' if tool == 'generate_video' else '本轮未交付文件。'
-        for tool, label in deliveries.items()
+        f'本轮尚未核实{label}的交付状态。' if kind in attempted
+        else '本轮未提交视频任务。' if kind == 'video' else '本轮未交付文件。'
+        for kind, label in deliveries.items()
     )
 
 

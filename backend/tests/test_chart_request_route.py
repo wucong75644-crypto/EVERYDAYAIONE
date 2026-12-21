@@ -21,7 +21,7 @@ TEXT = '某店铺有1000人访问，300人加购，150人提交订单，120人�
 CURRENT = dict(kind='current', basis='current_input')
 
 
-async def routed(monkeypatch, revision, plan, intent, text=TEXT, *, wait=False, deliveries=(), limit=None):
+async def routed(monkeypatch, revision, plan, intent, text=TEXT, *, wait=False, deliveries=(), limit=None, rejected=()):
     r, p, h, q = case()
     anchor = str(r.task_bootstrap.input_message_id)
     q = replace(q, content=[TextPart(text=text)],
@@ -29,6 +29,14 @@ async def routed(monkeypatch, revision, plan, intent, text=TEXT, *, wait=False, 
     r.checkpoint_base[rr.CONTEXT] = dict(input_message_id=anchor, catalog_version=2,
         image_reference_version=1, requests=[dict(message_id=anchor, source_sha256='a'*64,
             root_task_id=r.task_id, images=[], text_excerpt=text)])
+    if revision and rejected:
+        from uuid import uuid4
+        previous = str(uuid4())
+        rr.context(r)['requests'].append(dict(message_id=previous, root_task_id=str(uuid4()),
+            source_sha256='b'*64, text_excerpt='按刚才的结果导出Excel。', images=[],
+            resolution=dict(input_message_id=previous, status='resolved', focus='current_request',
+                target=dict(CURRENT, source_message_id=previous),
+                action=dict(intent='other', request_context=dict(deliveries=['code_execute'])))))
     p.messages[-1]['content'] = text
     p.content_controls_available = True
     p.adapter.provider, p.adapter.model_id = 'dashscope', 'qwen3.8-flash'
@@ -58,14 +66,31 @@ async def routed(monkeypatch, revision, plan, intent, text=TEXT, *, wait=False, 
     router = SimpleNamespace(close=AsyncMock(), call_tool_model=AsyncMock(return_value={'choices': [
         {'message': {'tool_calls': [{'function': {'name': 'select_image_workflow',
                                                 'arguments': json.dumps(answer)}}]}}]}))
+    if rejected:
+        import copy
+        valid = router.call_tool_model.return_value
+        invalid = copy.deepcopy(valid)
+        answer['request_context']['deliveries'] = list(rejected)
+        invalid['choices'][0]['message']['tool_calls'][0]['function']['arguments'] = json.dumps(answer)
+        router.call_tool_model.side_effect = [invalid,valid]
     settings = get_settings().model_copy(update=dict(chat_inline_image_enabled=True, intent_router_enabled=True, dashscope_api_key='offline',
                                                     intent_router_model='offline', intent_router_timeout=5))
     monkeypatch.setattr('core.config.get_settings', lambda: settings)
     monkeypatch.setattr('services.intent_router.IntentRouter', lambda: router)
     await w.identify()
-    router.call_tool_model.assert_awaited_once()
+    if rejected:
+        assert router.call_tool_model.await_count == 2
+        correction = json.loads(router.call_tool_model.await_args.kwargs['text'])['available_context']['routing_parameter_correction']
+        assert correction['rejected_arguments']['request_context']['deliveries'] == list(rejected)
+        assert correction['issues'][0]['path'] == '$.request_context.deliveries[0]'
+    else:
+        router.call_tool_model.assert_awaited_once()
+    schema = router.call_tool_model.await_args.kwargs['tools'][0]['function']['parameters']
+    assert set(schema['properties']['request_context']['properties']['deliveries']['items']['enum']) == {'file','video','document','image'}
     assert json.loads(router.call_tool_model.await_args.kwargs['text'])['raw_user_input'][0]['text'] == text
     assert not rr.binding(r).get('rejection')
+    if deliveries:
+        assert window.action(r, q).request_context['deliveries'] == list(deliveries)
     assert rr.binding(r).get('proposal', {}).get('intent', 'other') == intent
     p.ecom_workflow = w
     return r, p, h, q
@@ -76,8 +101,18 @@ async def routed(monkeypatch, revision, plan, intent, text=TEXT, *, wait=False, 
     ('other', None), ('write_then_submit_images', False), ('write_then_submit_images', True),
     ('write', True), ('generate', False),
 ])
-async def test_chart(monkeypatch, revision, plan, intent):
-    r, p, h, q = await routed(monkeypatch, revision, plan, intent)
+@pytest.mark.parametrize('delivery', [(), ('code_execute',)])
+async def test_chart(monkeypatch, revision, plan, intent, delivery):
+    await run_charts(monkeypatch, revision, plan, intent, delivery, False)
+
+
+async def test_real_chart_call_is_not_an_export(monkeypatch):
+    await run_charts(monkeypatch, 4, None, 'other', (), True)
+
+
+async def run_charts(monkeypatch, revision, plan, intent, delivery, export):
+    r, p, h, q = await routed(monkeypatch, revision, plan, intent, rejected=delivery,
+        text=TEXT + ('同时导出文件。' if export else ''), deliveries=['file'] if export else [])
     from services.adapters.types import ToolCallDelta
     import hashlib
     from uuid import UUID, uuid4
@@ -148,16 +183,29 @@ async def test_chart(monkeypatch, revision, plan, intent):
     totals = StreamTotals()
     await _run_loop(handler=h, request=q, prepared=p, cancellation_event=r.cancellation_event,
                     sink=CollectingExecutionSink(), totals=totals, blocks=blocks, runtime=r)
-    assert totals.text == '转化分析'
+    expected = '本轮未交付文件。' if export else '转化分析'
+    assert totals.text == expected
     assert len(sent) == 2
     h._execute_tool_calls.assert_awaited_once()
     from services.handlers.chat.execution_engine import _build_replay_context, _initial_replay_blocks
     replay = _build_replay_context(p.messages, blocks, 1)
-    assert _initial_replay_blocks(json.loads(json.dumps(replay))) == blocks
+    recovered = _initial_replay_blocks(json.loads(json.dumps(replay)))
+    assert recovered == blocks
+    if export:
+        from services.handlers.chat.content_tools import delivery_evidence
+        assert delivery_evidence(r,p,recovered,'file') == (None,False)
+        operation, = r.task_execution_state.operations
+        step, = [b for b in recovered if b['type']=='tool_step' and b['tool_call_id']==operation.invocation_id]
+        assert step['tool_name'] == operation.tool_name
+        assert step['emitted_kinds'] == ['chart','diagram']
+        step['emitted_kinds'].append('file')
+        assert delivery_evidence(r,p,recovered,'file') == (None,True)
+        step.pop('emitted_kinds')
+        assert delivery_evidence(r,p,recovered,'file') == (None,True)
     message = Message(id='m1', conversation_id=r.conversation_id, role='assistant',
                       created_at='2026-12-20T00:00:00Z', content=build_content_parts(blocks, fallback_text=''))
     parts = Message.model_validate_json(message.model_dump_json()).content
-    assert [part.text for part in parts if part.type == 'text'] == ['转化分析']
+    assert [part.text for part in parts if part.type == 'text'] == [expected]
     charts = [part for part in parts if part.type in order]
     assert [part.type for part in charts] == order
     assert charts[order.index('chart')].option == option
@@ -166,7 +214,7 @@ async def test_chart(monkeypatch, revision, plan, intent):
     assert image_progress(r, q) is None
     assert window.action(r, q).image_count is None
     assert [op.tool_name for op in r.task_execution_state.operations] == ['code_execute']
-    assert r.task_execution_state.status == 'completed'
+    assert r.task_execution_state.status == ('partial' if export else 'completed')
 
 
 @pytest.mark.parametrize('intent', ['write', 'generate', 'write_then_submit_images'])
@@ -269,4 +317,55 @@ async def test_selection_cannot_transfer_proposal_or_cancel_wait(monkeypatch):
     assert directive(q, r).wait_all
     assert window.action_limit(r, q) == 'explain'
     assert rr.check_image_execution(r, q)
+    h._execute_tool_calls.assert_not_awaited()
+
+
+@pytest.mark.parametrize('requested,published', [(False,False), (True,False), (True,True)])
+async def test_chart_and_file_are_independent(monkeypatch,requested,published):
+    from services.handlers.chat.content_tools import requested_deliveries
+    from tests.test_response_evidence import run_content_loop
+    r,p,h,q = await routed(monkeypatch,4,None,'other','展示柱状图' + ('并导出文件' if requested else ''),
+        deliveries=['file'] if requested else [], rejected=['code_execute'])
+    r.checkpoint_base = json.loads(json.dumps(r.checkpoint_base))
+    assert bool(requested_deliveries(q,r)) == requested
+    blocks = [dict(type='chart',option={'series':[{'type':'bar','data':[1,2]}]})]
+    if published:
+        blocks.append(dict(type='file',url='https://example.invalid/report.xlsx'))
+    async def model(**kwargs):
+        yield StreamChunk(content='转化分析',finish_reason='stop')
+    _,result,totals = await run_content_loop(r,p,h,q,model,blocks=blocks)
+    assert result[0]['type'] == 'chart'
+    assert totals.text == ('本轮未交付文件。' if requested and not published else '转化分析')
+
+
+async def test_calculation_with_repeated_invalid_delivery_stays_unresolved(monkeypatch):
+    from services.agent.image.ecommerce_planner.workflow import classify_current_window
+    from services.task_execution.image_reference_catalog import for_runtime
+    r,p,h,q = await routed(monkeypatch,0,None,'other','计算净销售额。')
+    workflow = p.ecom_workflow
+    from services.intent_router import IntentRouter
+    router = IntentRouter()
+    router.call_tool_model.reset_mock()
+    fn = router.call_tool_model.return_value['choices'][0]['message']['tool_calls'][0]['function']
+    args = json.loads(fn['arguments'])
+    args['request_context']['deliveries'] = ['code_execute']
+    fn['arguments'] = json.dumps(args)
+    route = await classify_current_window(workflow.action_input(),context=workflow.action_context(),
+                                          image_references=for_runtime(r))
+    assert router.call_tool_model.await_count == 2
+    assert route['kind'] == 'unavailable'
+    assert route['rejection']['issues'][0]['path'] == '$.request_context.deliveries[0]'
+    assert 'request_context' not in route
+
+
+@pytest.mark.parametrize('wire', [('file',), ('video',), ('document','image','file')])
+async def test_frozen_delivery_is_the_requested_output(monkeypatch,wire):
+    images = 'image' in wire
+    r,p,h,q = await routed(monkeypatch,0,images,'write_then_submit_images' if images else 'other',
+        '保存图稿、生成图片并导出文件' if images else ('导出文件' if 'file' in wire else '生成视频'),
+        deliveries=wire)
+    raw = rr.binding(r)['action']['request_context']
+    assert raw['deliveries'] == list(wire)
+    r.checkpoint_base = json.loads(json.dumps(r.checkpoint_base))
+    assert window.projection(r,q)['request_context']['deliveries'] == list(wire)
     h._execute_tool_calls.assert_not_awaited()

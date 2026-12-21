@@ -55,7 +55,7 @@ def evaluate(runtime, request, *, include_delivery=True, execution_check=None):
         and getattr(runtime, 'task_image_completion', None) is None)
     target = selected['target']
     if (valid and target['kind'] != 'content' and delivery['state'] == 'missing'
-            and delivery_required(runtime, request, co.SAVE, selected_action={'write', 'write_then_submit_images'})):
+            and delivery_required(runtime, request, 'document', selected_action={'write', 'write_then_submit_images'})):
         return ActionView(completion={'stage': 'author_required', 'next_tool': co.SAVE,
             'message': '本次要求的新方案尚未完整保存。用document保存整组及confirmation，不填写new_content。'})
     if target['kind'] != 'content':
@@ -92,7 +92,7 @@ def evaluate(runtime, request, *, include_delivery=True, execution_check=None):
             or frame and (frame.media.wait_all or frame.media.wait_for) and not frame.media.approved):
         return ActionView(reads, revisions, execution(), items)
     pending = execution(selected_action=True)
-    if not pending or pending['next_tool'] != 'generate_image':
+    if not pending or pending.get('next_tool') != 'generate_image':
         return ActionView(reads, revisions, pending, items)
     return ActionView(reads, revisions, {**pending,
         'content_source': revised or {'artifact_id': target['artifact_id'], 'item_index': target['item_indices'][0]},

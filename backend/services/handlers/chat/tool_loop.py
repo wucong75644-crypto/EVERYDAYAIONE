@@ -171,6 +171,7 @@ def apply_tool_results(
     start_times: dict[str, float],
     tool_context: Any,
     recorded_tool_call_ids: Collection[str] = (),
+    delivery_providers: Collection[str] = (),
 ) -> list[str]:
     """把工具结果写回模型消息和 tool_step，返回待注入的图片 URL。"""
     image_urls: list[str] = []
@@ -206,6 +207,9 @@ def apply_tool_results(
             is_error,
             display_text,
             start_times.get(call["id"]),
+            artifacts=(result.artifacts if call['name'] in delivery_providers and isinstance(result, ToolResult)
+                       and result.kind == 'agent' and result.status == 'success'
+                       and result.outcome == 'succeeded' and not result.execution.cancelled else None),
         )
     if tool_results:
         message = messages[-1]
@@ -221,6 +225,7 @@ def _complete_tool_step(
     is_error: bool,
     output: str,
     started_at: float | None,
+    *, artifacts=None,
 ) -> None:
     elapsed_ms = (
         int((time.monotonic() - started_at) * 1000)
@@ -234,6 +239,11 @@ def _complete_tool_step(
             block["status"] = "error" if is_error else "completed"
             block["elapsed_ms"] = elapsed_ms
             block["output"] = output
+            if not is_error and artifacts is not None:
+                # file_ref may be internal staging data. Only emitted outputs
+                # belong to this call's public delivery protocol.
+                block['emitted_kinds'] = sorted({p['kind'] for p in artifacts.emit_payloads or ()
+                    if isinstance(p, dict) and isinstance(p.get('kind'), str)})
             return
 
 

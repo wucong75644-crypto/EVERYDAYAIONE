@@ -107,6 +107,9 @@ class ToolSpec:
     legacy_plan_visible: bool = True
     schema_variants: Mapping[str, Any] = field(default_factory=dict)
 
+    # Potential outputs for discovery and attempt tracking, never proof of publication.
+    delivery_kinds: tuple[str, ...] = ()
+
     @property
     def static_safe_read(self) -> bool:
         return (self.executor_type == "legacy" and self.policy_rules.action_rule is None
@@ -119,6 +122,8 @@ class ToolSpec:
         if type(self.core) is not bool or type(self.legacy_plan_visible) is not bool:
             raise ValueError("Invalid catalog presentation flags")
         object.__setattr__(self, "catalog_groups", tuple(self.catalog_groups))
+        if not isinstance(self.delivery_kinds, tuple) or any(not isinstance(kind, str) or not kind for kind in self.delivery_kinds):
+            raise ValueError("Invalid delivery_kinds")
         for variant in self.schema_variants.values():
             if variant.get("function", {}).get("name") != self.name:
                 raise ValueError("Schema variant must preserve tool name")

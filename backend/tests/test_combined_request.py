@@ -45,7 +45,7 @@ async def test_change_subject(monkeypatch, resume):
 
 
 async def test_natural_explicit_save(monkeypatch):
-    r, p, h, q = await routed(monkeypatch, 0, False, 'write', '保存为正式稿件。', deliveries=['save_task_text'])
+    r, p, h, q = await routed(monkeypatch, 0, False, 'write', '保存为正式稿件。', deliveries=['document'])
     _, text, blocks = await answer(r, p, h, q, '已经保存成功。')
     assert '已经保存成功' not in text and blocks[-1]['content_incomplete']
 
@@ -54,7 +54,7 @@ async def test_natural_explicit_save(monkeypatch):
 @pytest.mark.parametrize('limit,wait', [('explain', True), ('explain', False), ('read', False), ('partial_read', False)])
 async def test_future_obligation(monkeypatch, intent, limit, wait):
     r, p, h, q = await routed(monkeypatch, 0, True, intent, WAIT, wait=wait, limit=limit,
-        deliveries=['generate_video', 'code_execute'])
+        deliveries=['video', 'file'])
     await rr.select(r, q, p, dict(intent=intent, image_execution='requested' if intent=='generate' else 'not_requested',
         request_context=dict(target=CURRENT, focus='current_request', image_plan=True)))
     assert window.action_limit(r, q) == limit
@@ -107,7 +107,7 @@ async def test_uncommitted_narrative(monkeypatch, operation):
 async def test_single_effect_snapshot(monkeypatch, mode):
     from tests.test_request_completion_boundaries import accepted_image
     r, p, h, q = await routed(monkeypatch, 0, False, 'other' if mode == 'other' else 'generate',
-        '请补充信息。' if mode == 'other' else '生成一张图。', deliveries=['generate_image'] if mode == 'required' else [])
+        '请补充信息。' if mode == 'other' else '生成一张图。', deliveries=['image'] if mode == 'required' else [])
     probe = Mock(wraps=rr.current_image_effects)
     monkeypatch.setattr(rr, 'current_image_effects', probe)
     response = dict(text='请补充', purpose='clarification')
@@ -129,7 +129,7 @@ async def test_save_then_submit_without_target_repair(monkeypatch, formal):
 
     r, p, h, q = await routed(monkeypatch, 0, True, 'write_then_submit_images',
         '先保存两套摄影方案再生成两张图。' if formal else '帮我写两套设计方案，然后按方案生成两张图片。',
-        deliveries=['save_task_text', 'generate_image'] if formal else ['generate_image'])
+        deliveries=['document', 'image'] if formal else ['image'])
     args = dict(document=delivery_document(TEXTS[:2]), continue_execution=True, show_content=True)
     rounds = []
     from services.tools.catalog import build_capability_catalog
@@ -219,7 +219,7 @@ async def test_registration_cannot_grant_execution(monkeypatch, intent):
     from tests.test_model_directed_loop import execute, call
     from services.task_execution import content_objects as co
     r, p, h, q = await routed(monkeypatch, 2, True, intent, '只保存两套方案，不要出图。',
-                              deliveries=['save_task_text'])
+                              deliveries=['document'])
     await execute(r, p, h, q, [call(co.SAVE, dict(document=delivery_document(TEXTS[:2]),
         continue_execution=True), 'register')])
     assert len(co.catalog(r.task_execution_state)) == 1
@@ -256,7 +256,7 @@ async def test_delivery_facts_through_gateway(monkeypatch, mode, batches):
     from tests.test_prompt_items_delivery import delivery_document, TEXTS
     images = mode in ('images', 'correct_images', 'close_images')
     formal = mode != 'images'
-    required = (['save_task_text'] if formal else []) + (['generate_image'] if images else [])
+    required = (['document'] if formal else []) + (['image'] if images else [])
     text = '写两套摄影方案，' + ('保存为正式稿件，' if formal else '') + ('按方案生成两张图片。' if images else '不要生图。')
     r, p, h, q = await routed(monkeypatch, 0, True, 'write_then_submit_images' if images else 'write',
                               text, deliveries=required)
@@ -335,7 +335,7 @@ async def test_two_batches_then_images(monkeypatch, explicit_close):
     from services.task_execution.completion import image_progress
 
     r, p, h, q = await routed(monkeypatch, 0, True, 'write_then_submit_images',
-        '分两批保存两套摄影方案，再按方案生成两张图。', deliveries=[co.SAVE, 'generate_image'])
+        '分两批保存两套摄影方案，再按方案生成两张图。', deliveries=['document', 'image'])
     async def prepare(args, state, call_id, **kwargs):
         return args, [], None
     r.task_image_resource_resolver = SimpleNamespace(prepare_request=prepare)
@@ -426,7 +426,7 @@ async def test_stale_close_cannot_finish_one_of_two(monkeypatch):
     from tests.test_prompt_items_delivery import delivery_document, TEXTS
 
     r, p, h, q = await routed(monkeypatch, 0, True, 'write', '写两套摄影方案并保存正式稿。',
-                              deliveries=['save_task_text'])
+                              deliveries=['document'])
     blocks = await execute(r, p, h, q, [call('save_task_text', dict(
         document=delivery_document(TEXTS[:1]), show_content=True, delivery_complete=False), 'first')])
     await execute(r, p, h, q, [finish_call(r, q)], blocks)
@@ -437,7 +437,7 @@ async def test_stale_close_cannot_finish_one_of_two(monkeypatch):
 
 async def test_replaced_source_does_not_inherit_deliveries(monkeypatch):
     r, p, _, q = await routed(monkeypatch, 0, True, 'write', '写两套摄影方案并保存正式稿。',
-                               deliveries=['save_task_text'])
+                               deliveries=['document'])
     assert window.action(r, q).image_count == 2
     rr.context(r)['requests'][0]['source_sha256'] = 'b'*64
     result = await rr.select(r, q, p, dict(intent='other', image_execution='not_requested',
@@ -447,13 +447,13 @@ async def test_replaced_source_does_not_inherit_deliveries(monkeypatch):
     assert not current.request_context.get('deliveries') and current.image_count is None
 
 
-@pytest.mark.parametrize('tool,output', [('code_execute', '导出 Word 文件'), ('generate_video', '制作视频')])
+@pytest.mark.parametrize('kind,output', [('file', '导出 Word 文件'), ('video', '制作视频')])
 @pytest.mark.parametrize('images', [True, False])
-async def test_finish_preserves_other_pending_actions(monkeypatch, tool, output, images):
+async def test_finish_preserves_other_pending_actions(monkeypatch, kind, output, images):
     from tests.test_delivery_finish import finish_call, execute, call, delivery
     from tests.test_prompt_items_delivery import delivery_document, TEXTS
 
-    required = ['save_task_text', *(['generate_image'] if images else []), tool]
+    required = ['document', *(['image'] if images else []), kind]
     r, p, h, q = await routed(monkeypatch, 0, True, 'write_then_submit_images' if images else 'write',
         '保存两套摄影方案为正式稿，' + ('按方案生成两张图片，' if images else '') + '同时' + output,
         deliveries=required)
@@ -465,5 +465,6 @@ async def test_finish_preserves_other_pending_actions(monkeypatch, tool, output,
     await execute(r, p, h, q, [finish_call(r, q)], blocks)
     result = json.loads(p.messages[-1]['content'])
     assert result['code'] == 'CONTENT_DELIVERY_ACTION_REQUIRED'
-    assert result['pending_action']['next_tool'] == tool
+    assert result['pending_action']['delivery_kind'] == kind
+    assert 'next_tool' not in result['pending_action']
     assert delivery.is_open(r, q) and not r.task_execution_state.operations

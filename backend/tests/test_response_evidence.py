@@ -328,7 +328,7 @@ async def test_delivery_claim_never_reaches_public_stream(monkeypatch, tool, not
     from services.handlers.chat.execution_engine import _build_replay_context, _initial_replay_blocks
     from services.handlers.chat.execution_sink import WebSocketExecutionSink
 
-    r, p, h, q = await routed(monkeypatch, 0, False, 'other', '按方案交付成品', deliveries=[tool])
+    r, p, h, q = await routed(monkeypatch, 0, False, 'other', '按方案交付成品', deliveries=['file' if tool == 'code_execute' else 'video'])
     ws = AsyncMock()
     sink = WebSocketExecutionSink(task_id=r.task_id, conversation_id=q.conversation_id,
         message_id=str(uuid4()), user_id=q.user_id, model_id='offline', websocket=ws,
@@ -358,7 +358,7 @@ async def test_delivery_claim_never_reaches_public_stream(monkeypatch, tool, not
 
 @pytest.mark.parametrize('tool,kind', [('code_execute', 'file'), ('generate_video', 'video')])
 async def test_published_delivery_keeps_business_text(monkeypatch, tool, kind):
-    r, p, h, q = await routed(monkeypatch, 0, False, 'other', '交付并说明计算结果', deliveries=[tool])
+    r, p, h, q = await routed(monkeypatch, 0, False, 'other', '交付并说明计算结果', deliveries=[kind])
     if kind == 'video':
         p.video_acceptance_by_task = {'native': 'new'}
     artifact = dict(type=kind, url='https://example.invalid/artifact')
@@ -372,7 +372,7 @@ async def test_published_delivery_keeps_business_text(monkeypatch, tool, kind):
 
 @pytest.mark.parametrize('purpose', ['clarification', 'explanation'])
 async def test_delivery_preserves_independent_control_text(monkeypatch, purpose):
-    r, p, h, q = await routed(monkeypatch, 0, False, 'other', '退款明细导出为文件', deliveries=['code_execute'])
+    r, p, h, q = await routed(monkeypatch, 0, False, 'other', '退款明细导出为文件', deliveries=['file'])
     await execute(r, p, h, q, [call(rr.RESPOND, dict(purpose=purpose, text=QUESTION), 'need-info')])
     assert h._tool_result_stop_reason == QUESTION
     assert r.checkpoint_base['_request_response_v1']['rendered_text'] == QUESTION
@@ -382,7 +382,7 @@ async def test_delivery_preserves_independent_control_text(monkeypatch, purpose)
 @pytest.mark.parametrize('semantic', [True, False])
 async def test_accepted_video_and_missing_file_have_distinct_receipts(monkeypatch, semantic):
     r, p, h, q = await routed(monkeypatch, 0, False, 'other', '制作视频并导出文档',
-                              deliveries=['generate_video', 'code_execute'])
+                              deliveries=['video', 'file'])
     r.skill_coordination = semantic
     p.video_acceptance_by_task = {'id': 'new'}
     p.delivery_receipts = {'generate_video'}
@@ -401,7 +401,7 @@ async def test_saved_body_and_private_narrative_survive_checkpoint(monkeypatch, 
     from services.task_execution.content_delivery import input_revision
 
     r, p, h, q = await routed(monkeypatch, 0, False, 'write', '保存核算结果，另交付成品',
-                               deliveries=[co.SAVE, tool])
+                               deliveries=['document', 'file' if tool == 'code_execute' else 'video'])
     samples = []
     async def save(point, payload):
         samples.append(copy.deepcopy(payload))
@@ -445,17 +445,23 @@ def test_recovered_operation_without_visible_tool_step(tool, status):
     from types import SimpleNamespace
     op = SimpleNamespace(owner_task_id='now', tool_name=tool, status=status, receipt_ref=None)
     runtime = SimpleNamespace(task_id='now', task_execution_state=SimpleNamespace(operations=[op]))
-    prepared = SimpleNamespace()
-    assert content_tools.delivery_evidence(runtime, prepared, [], tool) == (None, True)
+    from services.tools import build_legacy_catalog
+    kind = 'file' if tool == 'code_execute' else 'video'
+    prepared = SimpleNamespace(delivery_candidates=build_legacy_catalog().delivery_candidates([kind]))
+    assert content_tools.delivery_evidence(runtime, prepared, [], kind) == (None, True)
+    step = dict(type='tool_step',tool_name=tool,tool_call_id='chart',status='completed',emitted_kinds=['chart'])
+    assert content_tools.delivery_evidence(runtime, prepared, [step], kind) == (None, True)
+    op.status, op.invocation_id = 'completed', 'different'
+    assert content_tools.delivery_evidence(runtime, prepared, [step], kind) == (None, True)
     op.owner_task_id = 'previous'
-    assert content_tools.delivery_evidence(runtime, prepared, [], tool) == (None, False)
+    assert content_tools.delivery_evidence(runtime, prepared, [], kind) == (None, False)
 
 
 async def test_private_narrative_is_scoped_to_original_input(monkeypatch):
     from dataclasses import replace
     from types import SimpleNamespace
     from uuid import uuid4
-    r, p, h, q = await routed(monkeypatch, 0, False, 'other', '导出报告', deliveries=['code_execute'])
+    r, p, h, q = await routed(monkeypatch, 0, False, 'other', '导出报告', deliveries=['file'])
     await answer(r, p, h, q, TABLE + '报告已导出。')
     first = content_tools.checkpoint_state(r)['unverified_narrative']
     new = replace(q, context_anchor=SimpleNamespace(input_message_id=str(uuid4()), base_revision=1))
@@ -463,3 +469,72 @@ async def test_private_narrative_is_scoped_to_original_input(monkeypatch):
     latest = content_tools.checkpoint_state(r)['unverified_narrative']
     assert first['input_revision'] != latest['input_revision']
     assert latest['rounds'] == {'3': '第二份报告'}
+
+
+@pytest.mark.parametrize('cut,complete', [(1,True),(9,True),(235,True),(236,True),(235,False)])
+async def test_stream_and_replay_keep_exact_provider_body(monkeypatch,cut,complete):
+    from services.handlers.chat.execution_engine import _build_replay_context, _initial_replay_blocks
+    r,p,h,q = await routed(monkeypatch,4,False,'write',REQUEST)
+    body = '甲'*225 + '\n' + TABLE
+    expected = body if complete else body[:cut]
+    async def model(**kwargs):
+        yield StreamChunk(content=expected[:cut])
+        yield StreamChunk(content=expected[cut:],finish_reason='stop')
+    sink,blocks,totals = await run_content_loop(r,p,h,q,model)
+    replay = _initial_replay_blocks(json.loads(json.dumps(_build_replay_context(p.messages,blocks,1))))
+    assert sink.text == totals.text == expected
+    for parts in (blocks,replay):
+        assert ''.join(part['text'] for part in parts if part['type']=='text') == expected
+    h._execute_tool_calls.assert_not_awaited()
+
+
+@pytest.mark.parametrize('declared,enabled', [(True,True), (True,False), (False,True)])
+async def test_second_file_provider_is_only_a_candidate(monkeypatch, declared, enabled):
+    from dataclasses import replace
+    from services import tools
+    from services.tools import ToolAvailability
+
+    r,p,h,q = await routed(monkeypatch,0,None,'other','把结果导出成文件。',deliveries=['file'])
+    registry = tools.build_legacy_catalog()
+    base = registry.require('code_execute')
+    schema = base.to_schema()
+    name = 'alternate_export'
+    schema['function']['name'] = name
+    registry.register(replace(base,name=name,handler_key=name,schema=schema,core=False,
+        legacy_validation_schema=None,capability='offline.export',
+        availability=ToolAvailability(feature_flags=('offline_export',)),
+        delivery_kinds=('file',) if declared else ()))
+    monkeypatch.setattr(tools,'build_legacy_catalog',lambda: registry)
+    p.execution_context = replace(p.execution_context,feature_flags={
+        **p.execution_context.feature_flags,'offline_export':enabled})
+    async def model(**kwargs):
+        offered = {tool['function']['name'] for tool in kwargs['tools']}
+        assert (name in offered) == (declared and enabled)
+        assert 'code_execute' in offered
+        yield StreamChunk(content='已导出。',finish_reason='stop')
+    _,_,totals = await run_content_loop(r,p,h,q,model)
+    assert totals.text == '本轮未交付文件。'
+    h._execute_tool_calls.assert_not_awaited()
+    attempt = {'type':'tool_step','tool_name':name,'status':'completed'}
+    status = content_tools.delivery_evidence(r,p,[attempt], 'file')
+    assert status == (None, declared)
+    assert content_tools.delivery_evidence(r,p,[attempt,{'type':'file','url':'https://example.invalid/result'}],
+                                           'file') == ('published',True)
+
+
+@pytest.mark.parametrize('same_task', [True, False])
+async def test_legacy_window_is_read_only_and_repair_is_not_repeated(same_task):
+    from services.task_execution import request_window
+    from tests.test_content_objects import registered
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from uuid import uuid4
+    r,p,h,q,_ = await registered()
+    q = replace(q,context_anchor=SimpleNamespace(input_message_id=uuid4()),
+                params={'_ecom_workflow':dict(intent='other',request_context=dict(deliveries=['code_execute']))})
+    old = copy.deepcopy(q.params)
+    r.checkpoint_base[content_tools.STATE] = {'task_id':str(r.task_id if same_task else uuid4()), 'delivery_call_repairs':['code_execute']}
+    assert request_window.projection(r,q)['request_context']['deliveries'] == ['file']
+    count,text,_ = await answer(r,p,h,q,'文件已经生成。')
+    assert (count,text) == (1 if same_task else 2,'本轮未交付文件。')
+    assert q.params == old

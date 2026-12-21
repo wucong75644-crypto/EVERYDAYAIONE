@@ -18,8 +18,8 @@ CURRENT = {'kind': 'current', 'basis': 'current_input'}
 WAIT = '先告诉我你准备怎么分析，等我确认后再执行。'
 
 
-async def route(monkeypatch, text, stage, *, error=None):
-    r, p, h, q, rows = setup_case()
+async def route(monkeypatch, text, stage, *, error=None, followup=None, correction=None, corrected_relation=False, chat=False):
+    r, p, h, q, rows = followup[:5] if followup else setup_case()
     rows[0]['text_excerpt'] = text
     r.checkpoint_base[rr.CONTEXT]["catalog_version"] = 2
     p.messages[-1]['content'] = text
@@ -32,7 +32,14 @@ async def route(monkeypatch, text, stage, *, error=None):
                   image_count=None, image_execution='not_requested',
                   action_limit=stage,
                   request_context=dict(target=CURRENT, focus='current_request',
-                                       deliveries=['code_execute'], continue_delivery=True))
+                                       deliveries=['file'], continue_delivery=True))
+    if chat:
+        answer['request_context']['deliveries'] = []
+    if followup:
+        if followup[5] is not None:
+            answer['same_subject'] = followup[5]
+        if stage is None:
+            answer.pop('action_limit')
     if error == 'intent':
         answer.update(intent='generate', image_execution='not_requested')
     elif error == 'target':
@@ -43,16 +50,37 @@ async def route(monkeypatch, text, stage, *, error=None):
     router = SimpleNamespace(close=AsyncMock(), call_tool_model=AsyncMock(return_value={'choices': [
         {'message': {'tool_calls': [{'function': {'name': 'select_image_workflow',
                                                 'arguments': json.dumps(answer)}}]}}]}))
+    if correction:
+        import copy
+        valid = router.call_tool_model.return_value
+        invalid = copy.deepcopy(valid)
+        fn = invalid['choices'][0]['message']['tool_calls'][0]['function']
+        bad = json.loads(fn['arguments'])
+        bad['request_context']['deliveries'] = ['code_execute']
+        fn['arguments'] = json.dumps(bad)
+        if followup[5] is False:
+            answer['same_subject'] = corrected_relation
+        answer['action_limit'] = correction
+        valid['choices'][0]['message']['tool_calls'][0]['function']['arguments'] = json.dumps(answer)
+        router.call_tool_model.side_effect = [invalid, valid]
     from core.config import get_settings
     settings = get_settings().model_copy(update=dict(intent_router_enabled=True, dashscope_api_key='offline',
                                                     intent_router_model='offline', intent_router_timeout=5))
     monkeypatch.setattr('core.config.get_settings', lambda: settings)
     monkeypatch.setattr('services.intent_router.IntentRouter', lambda: router)
     await w.identify()
-    if error is None:
+    if chat:
+        w.prepared, w.activated = p, AsyncMock()
+        p.ecom_workflow = w
+    if correction:
+        assert router.call_tool_model.await_count == 2
+    elif error is None:
         router.call_tool_model.assert_awaited_once()
     sent = router.call_tool_model.await_args.kwargs
     assert json.loads(sent['text'])['raw_user_input'][0]['text'] == text
+    if followup:
+        assert json.loads(sent['text'])['available_context']['pending_action_limit'] == rows[1]['resolution']['action_limit']['stage']
+        assert 'same_subject' in sent['tools'][0]['function']['parameters']['properties']
     assert 'action_limit' in sent['tools'][0]['function']['parameters']['properties']
     if error is None:
         assert window.action(r, q).request_context['continue_delivery']
@@ -355,3 +383,123 @@ async def test_old_checkpoint_resolves_history_only_at_restore(monkeypatch):
     assert window.action_limit(r,q) == 'explain'
     await check_analysis(monkeypatch,r,p,h,q,expected=0)
     history.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('related,stage,expected', [
+    (True, None, 'partial_read'), (False, None, None),
+    (True, 'read', 'read'), (True, 'resume', None), (None, None, 'explain'), ('false', None, 'explain')])
+async def test_current_followup_scope(monkeypatch, related, stage, expected):
+    r,p,h,q,rows = await route(monkeypatch, WAIT, 'partial_read')
+    source = rows[0]
+    source['resolution'] = r.checkpoint_base.pop(rr.KEY)
+    mid = str(uuid4())
+    text = {None:'只帮我设计报告结构，不要生成文件。','read':'可以阅读，不生成。','resume':'确认，继续。'}[stage]
+    if related is False:
+        text = '分析另一份新文件。'
+    rows.insert(0,dict(message_id=mid,source_sha256='b'*64,text_excerpt=text,images=[],root_task_id=str(uuid4())))
+    r.checkpoint_base[rr.CONTEXT]['input_message_id'] = mid
+    r.task_id = str(uuid4())
+    q = replace(q,task_id=r.task_id,context_anchor=SimpleNamespace(input_message_id=mid,base_revision=9))
+    await route(monkeypatch,text,stage,followup=(r,p,h,q,rows,related))
+    assert window.action_limit(r,q) == expected
+    await check_analysis(monkeypatch,r,p,h,q,expected=int(expected is None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error', ['target','intent','schema',None])
+async def test_pending_subject_survives_correction_and_next_turn(monkeypatch,error):
+    r,p,h,q,rows = await route(monkeypatch, WAIT, 'partial_read')
+    for stage,text in [(None,'只设计结构'),('resume','确认可以执行。')]:
+        rows = rr.context(r)['requests']
+        rows[0]['resolution'] = r.checkpoint_base.pop(rr.KEY)
+        mid = str(uuid4())
+        rows.insert(0,dict(message_id=mid,source_sha256='d'*64,text_excerpt=text,images=[],root_task_id=str(uuid4())))
+        r.checkpoint_base[rr.CONTEXT]['input_message_id'] = mid
+        r.task_id = str(uuid4())
+        q = replace(q,task_id=r.task_id,context_anchor=SimpleNamespace(input_message_id=mid,base_revision=10))
+        await route(monkeypatch,text,stage,followup=(r,p,h,q,rows,True),error=error if not stage else None)
+        if not stage and error:
+            rr.freeze(r,q,CURRENT)
+        assert bool(window.action_limit(r,q)) == (not stage)
+        await check_analysis(monkeypatch,r,p,h,q,expected=int(bool(stage)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('related,initial,repaired,expected', [
+    (True,None,'read','explain'), (True,None,'partial_read','explain'), (True,None,'resume','explain'),
+    (True,'read','resume','read'), (True,'read','partial_read','partial_read'), (True,'read','explain','explain'),
+    (False,None,'read','read'), (False,None,'partial_read','partial_read'),
+    (False,'partial_read','read','partial_read'), (False,'read','resume','read')])
+async def test_delivery_correction_cannot_expand_permission(monkeypatch,related,initial,repaired,expected):
+    r,p,h,q,rows = await route(monkeypatch, WAIT, 'explain')
+    rows[0]['resolution'] = r.checkpoint_base.pop(rr.KEY)
+    mid = str(uuid4())
+    text = '允许读取，不要生成文件。' if initial else '只帮我设计报告结构，不要生成文件。'
+    if not related:
+        text = '另一份新材料，只允许读取。' if expected == 'read' else '另一份新材料，只允许查看表头。'
+    rows.insert(0,dict(message_id=mid,source_sha256='b'*64,text_excerpt=text,images=[],root_task_id=str(uuid4())))
+    rr.context(r).update(input_message_id=mid,image_reference_version=1)
+    r.task_id = str(uuid4())
+    q = replace(q,task_id=r.task_id,context_anchor=SimpleNamespace(input_message_id=mid,base_revision=9))
+    await route(monkeypatch,text,initial,followup=(r,p,h,q,rows,related),correction=repaired)
+    stage = window.action_limit(r,q)
+    assert stage == expected
+    ctx = replace(p.execution_context,action_limit=stage,feature_flags={'file_workspace_enabled':True})
+    decision = ToolPolicy(build_legacy_catalog()).decide('file_search',ctx,{})
+    assert (decision.outcome == 'allow') == (expected == 'read')
+    await check_analysis(monkeypatch,r,p,h,q,expected=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('related,stage,corrected', [
+    (True,'read',False), (True,'partial_read',False), (True,'resume',False),
+    (False,'read',True), (False,'read',None)])
+async def test_followup_selection_in_chat(monkeypatch,related,stage,corrected):
+    from services.adapters.types import ToolCallDelta, StreamChunk
+    from tests.test_content_objects import run_content_loop
+    r,p,h,q,rows = await route(monkeypatch,WAIT,'explain')
+    rows[0]['resolution'] = r.checkpoint_base.pop(rr.KEY)
+    mid = str(uuid4())
+    r.task_id = str(uuid4())
+    rows.insert(0,dict(message_id=mid,root_task_id=r.task_id,source_sha256='b'*64,images=[]))
+    rr.context(r)['input_message_id'] = mid
+    q = replace(q,task_id=r.task_id,context_anchor=SimpleNamespace(input_message_id=mid,base_revision=9))
+    p.execution_context = replace(p.execution_context,task_id=r.task_id)
+    rr.context(r)['image_reference_version'] = 1
+    text = ('原材料' if related else '另一份材料') + {
+        'read':'可以读取，不要生成文件。','partial_read':'只看表头。','resume':'确认继续。'}[stage]
+    p.content_controls_available = True
+    p.execution_context = replace(p.execution_context,feature_flags={
+        **p.execution_context.feature_flags,'file_workspace_enabled':True})
+    p.core_tools.append(build_legacy_catalog().require('file_search').to_schema())
+    await route(monkeypatch,text,stage if related else None,followup=(r,p,h,q,rows,related),
+                correction=None if related else stage,corrected_relation=corrected,chat=True)
+    dispatched = []
+    async def read(calls,*args,**kw):
+        dispatched.extend(c['name'] for c in calls)
+        return [(c,'资料',False,'资料') for c in calls]
+    h._execute_tool_calls.side_effect = read
+    seen = []
+    async def model(**kw):
+        names = {tool['function']['name'] for tool in kw['tools']}
+        seen.append((window.action_limit(r,q),'file_search' in names))
+        if len(seen) <= 2:
+            assert rr.SELECT in names
+            if len(seen)==2:
+                assert '$.request_context.target.basis' in str(kw['messages'])
+            target = dict(CURRENT,basis='active_request') if len(seen)==1 else CURRENT
+            args = dict(intent='other',image_execution='not_requested',
+                        request_context=dict(target=target,focus='current_request'))
+            yield StreamChunk(tool_calls=[ToolCallDelta(index=0,id=f'select{len(seen)}',name=rr.SELECT,
+                arguments_delta=json.dumps(args))],finish_reason='tool_calls')
+        elif len(seen)==3:
+            assert 'target_selected' in str(kw['messages'])
+            yield StreamChunk(tool_calls=[ToolCallDelta(index=0,id='read',name='file_search',
+                arguments_delta='{}')],finish_reason='tool_calls')
+        else:
+            yield StreamChunk(content='已核对范围。',finish_reason='stop')
+    await run_content_loop(r,p,h,q,model)
+    expected = None if stage == 'resume' else stage
+    assert seen[:3] == [(expected,stage != 'partial_read')]*3
+    assert dispatched == ([] if stage == 'partial_read' else ['file_search'])
