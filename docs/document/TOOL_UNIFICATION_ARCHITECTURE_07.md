@@ -1,5 +1,7 @@
 # 工具统一：01–07 最终代码架构
 
+> 历史专题，保留该阶段的设计、范围和证据。现行职责与调用入口见 [平台架构与职责边界](TECH_平台架构与职责边界.md)。
+
 更新：2026-09-12。定义统一已包含于 HEAD `75fced912ce1ee30668b1a588043b26120ee1e8d`；当前另含已授权的定时任务升级未提交差异，**本地技术验证通过，未提交部署，用户验收待完成**。当前源码依据见 [升级验收](SCHEDULED_TASK_UPGRADE_ACCEPTANCE.md)，不代表板块 08 已执行。
 
 配套：[完整目录](TOOL_UNIFICATION_CATALOG_07.md)、[逐项验收](TOOL_UNIFICATION_ACCEPTANCE_07.md)、[01–07 交接](TOOL_UNIFICATION_HANDOFF.md)、[源码与入口证据](tool-unification-evidence/07-source-checks.json)。

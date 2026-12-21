@@ -138,10 +138,15 @@ def candidate_diff(sha, base, *, root=ROOT):
     if not re.fullmatch(SHA, sha) or not re.fullmatch(SHA, base):
         raise RuntimeError('Scope needs complete candidate and base SHAs')
     subprocess.run(['git', 'merge-base', '--is-ancestor', base, sha], cwd=root, check=True)
-    # NUL paths and both rename sides ensure spaces/deletions cannot disappear.
-    changes = parse_changes(git('diff', '--name-status', '-z', '--find-renames', base, sha, root=root))
     subprocess.run(['git', 'diff', '--check', base, sha], cwd=root, check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return tree_diff(sha, base, root=root)
+
+
+def tree_diff(sha, base, *, root=ROOT):
+    # Also used on the temporary develop tree before it has a commit.
+    # NUL paths and both rename sides ensure spaces/deletions cannot disappear.
+    changes = parse_changes(git('diff', '--name-status', '-z', '--find-renames', base, sha, root=root))
     tracked = set(git('ls-tree', '-r', '--name-only', '-z', sha, root=root).decode().split('\0'))
     return changes, tracked
 

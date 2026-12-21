@@ -8,7 +8,7 @@ cd "$tmp"
 mkdir repo
 cd repo
 git init -q
-for f in deploy/{release,deploy}.sh scripts/ci/{impact,run,release_environment,check_scope,release_tests}.py .github/workflows/pre-release-checks.yml frontend/scripts/list-related-tests.mjs; do
+for f in deploy/{release,deploy}.sh scripts/ci/{impact,documentation,run,release_environment,check_scope,release_tests}.py .github/workflows/pre-release-checks.yml frontend/scripts/list-related-tests.mjs; do
     mkdir -p "$(dirname "$f")"
     cp "$src/$f" "$f"
 done
@@ -30,6 +30,9 @@ cp "$src"/frontend/package*.json frontend/
 echo "import {test, expect} from 'vitest'; test('ok',()=>expect(1).toBe(1))" > frontend/a.test.js
 printf 'node_modules/\nvenv\n__pycache__/\n.fail\n' > .gitignore
 (cd frontend && npm ci --offline --no-audit --no-fund)
+mkdir -p docs/document
+echo '# Architecture' > docs/document/TECH_平台架构与职责边界.md
+echo '[read](docs/document/TECH_平台架构与职责边界.md)' > AGENTS.md
 git add .
 git -c user.name=test -c user.email=test@example.invalid commit -qm fixture
 git worktree add -q --detach ../second
@@ -127,7 +130,28 @@ grep -F '"tests/test_bridge.py", "tests/test_plugin.py"]' ../repo/.git/release-t
 auto_check 'required=3 reused=3 run=0' "$none"
 TZ=UTC auto_check 'required=3 reused=0 run=3' "$none"
 EVERYDAYAI_TEST_BASE=$EVERYDAYAI_RELEASE_COMMIT
-echo doc > README.md
+echo '[broken](missing.md)' > README.md
+snapshot
+if run_release_tests > "$tmp/out" 2>&1; then exit 1; fi
+grep 'docs=errors.*README.md.*missing.md' "$tmp/out"
+if grep -F 'RELEASE_PLAN side=' "$tmp/out"; then exit 1; fi
+# Explicit preview options use prepare, with no automatic test selection.
+if EVERYDAYAI_DOCUMENT_BASE="$EVERYDAYAI_TEST_BASE" EVERYDAYAI_RELEASE_COMMIT="$EVERYDAYAI_RELEASE_COMMIT" \
+    python3 scripts/ci/release_tests.py full prepare > "$tmp/out" 2>&1; then exit 1; fi
+grep 'docs=errors.*README.md.*missing.md' "$tmp/out"
+if EVERYDAYAI_DOCUMENT_BASE="$EVERYDAYAI_TEST_BASE" EVERYDAYAI_RELEASE_COMMIT="$EVERYDAYAI_TEST_BASE" \
+    python3 scripts/ci/release_tests.py frontend prepare > "$tmp/out" 2>&1; then exit 1; fi
+grep 'Document check requires the locked candidate' "$tmp/out"
+echo 'no direct link' > AGENTS.md
+echo 'valid' > README.md
+snapshot
+if run_release_tests > "$tmp/out" 2>&1; then exit 1; fi
+grep 'docs=errors.*AGENTS.md.*missing-entry' "$tmp/out"
+if EVERYDAYAI_DOCUMENT_BASE="$EVERYDAYAI_TEST_BASE" EVERYDAYAI_RELEASE_COMMIT="$EVERYDAYAI_RELEASE_COMMIT" \
+    python3 scripts/ci/release_tests.py full prepare > "$tmp/out" 2>&1; then exit 1; fi
+grep 'docs=errors.*AGENTS.md.*missing-entry' "$tmp/out"
+git show "$EVERYDAYAI_TEST_BASE:AGENTS.md" > AGENTS.md
+echo '[leaf](backend/leaf.py)' > README.md
 snapshot
 auto_check "$none" "$none"
 EVERYDAYAI_TEST_BASE=$EVERYDAYAI_RELEASE_COMMIT
@@ -138,6 +162,7 @@ snapshot
 auto_check 'required=3 reused=0 run=3' 'required=1 reused=0 run=1'
 check full run
 auto_check 'required=3 reused=3 run=0' 'required=1 reused=1 run=0'
+grep 'docs=review.*README.md.*backend/leaf.py.*"updated": false' "$tmp/out"
 # Simulate a backend interpreter version change at the same path.
 mv backend/venv/bin/python backend/venv/bin/original
 cat > backend/venv/bin/python <<'PYTHON'

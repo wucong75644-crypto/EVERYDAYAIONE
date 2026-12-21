@@ -346,6 +346,98 @@ class ReleaseCoordinationTests(unittest.TestCase):
         self.assertEqual((self.production / "written").read_text().strip(),
                          self.git("rev-parse", "HEAD", cwd=a).stdout.strip())
 
+    def test_synced_plan_is_public_before_mutation_without_leaking_executor_output(self):
+        # Exercise the real lock, sync, dispatch, analysis and diagnostics. Stand in only
+        # for installation and application tests (covered by the offline runner fixture).
+        for name in ('check_scope', 'documentation', 'impact', 'release_tests', 'run', 'release_environment'):
+            target = self.repository / f'scripts/ci/{name}.py'
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(SOURCE / target.relative_to(self.repository), target)
+        for path in ('.github/workflows/pre-release-checks.yml', 'frontend/scripts/list-related-tests.mjs'):
+            target = self.repository / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(SOURCE / path, target)
+        source = 'backend/services/tools/policy.py'
+        architecture = 'docs/document/TECH_平台架构与职责边界.md'
+        for path, content in [(source, 'def decide(): return 1\n'), (architecture, '# 范围\n'),
+                              ('AGENTS.md', f'[开发必读]({architecture})\n')]:
+            target = self.repository / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
+        (self.repository / 'scripts/ci/fixture.py').write_text(
+            'import release_tests as runner\n'
+            'runner.prepare = lambda *a: None\n'
+            'runner.identity = lambda *a: dict(tree=runner.git("rev-parse", "HEAD^{tree}").decode().strip())\n'
+            'runner.run_record = lambda *a: None\n'
+            'runner.main()\n')
+        dispatch = (SOURCE / 'deploy/deploy.sh').read_text()
+        executor = self.repository / 'deploy/deploy.sh'
+        preflight = ''.join(dispatch[dispatch.index(name + '() {'):].split('\n}', 1)[0] + '\n}\n'
+                            for name in ('prepare_dependencies', 'run_release_tests'))
+        preflight += """
+fixture_runner() { shift; "$FAKE_PYTHON" scripts/ci/fixture.py "$@"; }
+EVERYDAYAI_PYTHON_BIN=fixture_runner
+FRONTEND_ONLY=false BACKEND_ONLY=false SKIP_TEST=false
+echo 'RELEASE_PLAN docs=review private-test-noise' >&2
+if ! prepare_dependencies || ! run_release_tests; then
+    echo preflight_failed > "$EVERYDAYAI_DEPLOY_STATUS_FILE"
+    exit 42
+fi
+cp "$PUBLIC" "$FAKE_PRODUCTION/before-mutation"
+"""
+        executor.write_text(executor.read_text().replace('source deploy/config.env\n',
+                                                         'source deploy/config.env\n' + preflight))
+        self.git('add', '.')
+        self.git('commit', '-m', 'release fixture')
+        self.git('push', 'origin', 'main')
+        task = self.task('plan')
+        (task / source).write_text('def decide(): return 2\n')
+        collab = self.repository / 'docs/development/COLLABORATION.md'
+        collab.parent.mkdir(parents=True)
+        collab.write_text(f'[新引用](../../{source})\n')
+        self.git('add', '.')
+        self.git('commit', '-m', 'new guide on main')
+        self.git('push', 'origin', 'main')
+        public = self.root / 'transcript'
+        before = self.production / 'before-mutation'
+
+        def release(*args, failure=False):
+            before.unlink(missing_ok=True)
+            with public.open('w') as output:
+                proc = subprocess.run(['bash', 'deploy/release.sh', *args], cwd=task, stdout=output,
+                                      stderr=subprocess.STDOUT, timeout=35,
+                                      env=dict(self.env, PUBLIC=str(public), FAKE_PYTHON=sys.executable,
+                                               PYTHONDONTWRITEBYTECODE='1'))
+            text = public.read_text()
+            self.assertEqual(proc.returncode, int(failure), text)
+            self.assertNotIn('private-test-noise', text)
+            self.assertEqual(text.count('RELEASE_PLAN docs=review '), 1, text)
+            self.assertIn('docs/development/COLLABORATION.md', text)
+            self.assertFalse(self.lock.exists())
+            if failure:
+                self.assertIn('executor_state=failed_safe', text)
+                self.assertIn('missing-entry', text)
+                self.assertFalse(before.exists())
+            else:
+                self.assertIn('RELEASE_RESULT status=success', text)
+                self.assertIn('RELEASE_PLAN docs=review ', before.read_text())
+                self.assertIn(source, before.read_text())
+            return self.git('rev-parse', 'HEAD', cwd=task).stdout.strip()
+
+        good = release('--message', 'task', '--file', source)
+        release('--deploy-task', good, '--full-test')
+        (task / 'AGENTS.md').write_text('no direct link\n')
+        bad = release('--message', 'broken', '--file', 'AGENTS.md', failure=True)
+        release('--deploy-task', bad, '--full-test', failure=True)
+        self.assertEqual((self.production / 'written').read_text().strip(), good)
+        self.assertIn(f'commit={good}', self.marker.read_text())
+        logs = list((self.repository / '.git/release-logs').glob('*.log'))
+        self.assertEqual(len(logs), 4)
+        for log in logs:
+            self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+            self.assertIn('private-test-noise', log.read_text())
+            self.assertIn('docs/development/COLLABORATION.md', log.read_text())
+
     def test_confirmed_preflight_failure_releases_lock_without_production_write(self) -> None:
         a = self.task("preflight")
         result = self.deploy(a, "failed", extra_env={"FAIL_PREFLIGHT": "true"}, check=False)

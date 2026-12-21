@@ -1,5 +1,7 @@
 # 当前问题 (CURRENT_ISSUES)
 
+> 问题与复盘按原始时间、版本和复现条件阅读。曾经的“当前”“待发布”只对应记录当时。开发入口见 [文档中心](README.md)。
+<!-- docs:history -->
 - 2026-12-12 / KIE MCP 状态更新与预览恢复：已定位本地桥接串行长等待阻塞查询、播放器加载失败后同 URL 不恢复，以及上次验收只覆盖独立浏览器。当前任务补齐任务事件流和数据库查询兜底、分离等待与查询、播放错误有限重载与旧状态防回退；本地135项检查通过、1项条件跳过（含真实隔离 PostgreSQL/Redis 与播放器故障恢复），当前对话原生创建到原位播放尚未验收。见 [机制与验收边界](development/KIE_MCP.md#native-conversation-acceptance)。
 
 - 2026-12-09 / 已保存多方案逐轮创建生图任务（本地修复，未部署）：在已确认多项保存稿选择后，由上游一次组织原有单图调用，复用原生受理、占位符和并行 worker；不新增或修改生图工具合同。单图、失败重试、依赖编辑及未确认输入沿用原流程。见[实现、回归与边界](document/FIX_已保存多图上游派发_20261209.md)。
@@ -725,7 +727,7 @@
 
 **改动文件**（4 + 1 测试）：
 - `backend/core/config.py`：+5 行（3 个 Web 配置项）
-- `backend/services/handlers/context_compressor.py`：+95 行（`_identify_user_turns` + `compact_stale_by_user_turns`）
+- 原 `context_compressor.py` 新增 95 行。`_identify_user_turns` 和 `compact_stale_by_user_turns` 现位于 [归档模块](../backend/services/handlers/context_compressor/archive.py)，从 [上下文压缩入口](../backend/services/handlers/context_compressor/__init__.py) 调用。
 - `backend/services/handlers/chat_generate_mixin.py`：+50 行（`_get_conv_source` 带缓存 + source 分支）
 - `backend/services/handlers/chat_handler.py`：+12 行（source 分支）
 - 新增 `backend/tests/test_context_compressor_web.py`：326 行，17 个用例
@@ -759,7 +761,7 @@
 
 ### 2026-02-01 聊天系统综合重构（阶段0-7完成，97%进度）
 
-**关联文档**：[重构执行清单](docs/document/重构执行清单.md)
+**关联文档**：历史《重构执行清单》已不在仓库，现行入口见 [技术导航](document/TECH_ARCHITECTURE.md)
 
 **完成内容摘要**：
 - 阶段0：短期修复（9个任务）- 缓存写入、去重逻辑、模型切换、日志统一
