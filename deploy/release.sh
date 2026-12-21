@@ -732,9 +732,11 @@ if [[ "$frontend_only" != true ]]; then
     fi
 fi
 set +u
+document_base=
 # Only the ordinary two-component release is described entirely by Git.
 # Options include configuration writes and migrations; skills run after the executor.
 if [[ "$full_test" == true || ${#deploy_args[@]} -gt 0 || -n "$chat_image_skill_target" || "$publish_reference_prompts_skill" == true ]]; then
+    document_base=$release_test_base
     release_test_base=
     info "显式发布选项或附加操作，沿用发布端完整测试范围"
 fi
@@ -762,15 +764,19 @@ ssh -p "$SERVER_PORT" -o ConnectTimeout=30 -o BatchMode=yes \
 if ! grep -q '^# TASK_DEPLOY_INVALIDATION_PROTOCOL=1$' deploy/deploy.sh; then
     release_remote_state invalidate || fail "无法使旧生产候选失效，未启动部署"
 fi
+# FD 3 carries only structured plans from the locked test runner. Keep executor
+# stdout/stderr private, including failures and anything printed by tests.
 release_executor_state=in_flight
-if ! EVERYDAYAI_RELEASE_CONTEXT="$executor_context" \
+if ! EVERYDAYAI_RELEASE_PLAN_FD=3 \
+    EVERYDAYAI_RELEASE_CONTEXT="$executor_context" \
     EVERYDAYAI_RELEASE_PROTOCOL=2 \
     EVERYDAYAI_RELEASE_LOCK_TOKEN="$release_lock_token" \
     EVERYDAYAI_RELEASE_COMMIT="$commit_sha" \
+    EVERYDAYAI_DOCUMENT_BASE="$document_base" \
     EVERYDAYAI_TEST_BASE="$release_test_base" \
     EVERYDAYAI_RELEASE_MODE="$release_mode" \
     EVERYDAYAI_DEPLOY_STATUS_FILE="$deploy_status_file" \
-    "${deploy_command[@]}" >"$release_log" 2>&1; then
+    "${deploy_command[@]}" 3>&1 >"$release_log" 2>&1; then
     release_executor_state=unconfirmed
     if grep -q '^# TASK_DEPLOY_RESULT_PROTOCOL=1$' deploy/deploy.sh \
         && [[ -f "$deploy_status_file" ]] \
@@ -782,7 +788,6 @@ if ! EVERYDAYAI_RELEASE_CONTEXT="$executor_context" \
         || echo 'RELEASE_CANDIDATE_RESULT status=unknown; 无法确认失败部署后的候选已清除，禁止验收' >&2
     fi
     echo "RELEASE_RESULT status=failed executor_state=$release_executor_state commit=$commit_sha log=$release_log" >&2
-    tail -n 160 "$release_log" >&2
     exit 1
 fi
 if [[ -n "$chat_image_skill_target" ]]; then
@@ -798,7 +803,6 @@ if [[ -n "$chat_image_skill_target" ]]; then
     ) >>"$release_log" 2>&1; then
         release_executor_state=unconfirmed
         echo "RELEASE_RESULT status=failed stage=chat_image_skill commit=$commit_sha log=$release_log" >&2
-        tail -n 24 "$release_log" >&2
         exit 1
     fi
 fi
@@ -814,14 +818,11 @@ if [[ "$publish_reference_prompts_skill" == true ]]; then
     ) >>"$release_log" 2>&1; then
         release_executor_state=unconfirmed
         echo "RELEASE_RESULT status=failed stage=reference_prompts_skill commit=$commit_sha log=$release_log" >&2
-        tail -n 24 "$release_log" >&2
         exit 1
     fi
 fi
 
 release_executor_state=completed
-grep '^RELEASE_PLAN ' "$release_log" || true
-tail -n 40 "$release_log"
 popd >/dev/null
 
 acceptance_candidate=false

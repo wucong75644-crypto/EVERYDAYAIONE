@@ -1,5 +1,7 @@
 # 数据库迁移指南
 
+> 历史数据库与迁移记录，仅供追溯。现行 [数据入口](../document/TECH_ARCHITECTURE.md#数据和持久化) 和 [迁移门禁](../development/APPROVED_DELIVERY.md) 已替代下文的操作步骤。
+
 ## 迁移 003：修改 model_id 字段类型 + 添加 last_message_preview 字段
 
 ### 问题

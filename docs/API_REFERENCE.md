@@ -1,5 +1,7 @@
 # API 参考文档 (API_REFERENCE)
 
+> 历史供应商样例，型号、报价和协议不作为当前依据。查 [模型路由](../backend/api/routes/models.py)、[适配器注册](../backend/services/adapters/factory.py) 和 [模型网关](../backend/services/model_gateway.py)。
+
 > **版本**: v1.0 | **最后更新**: 2026-01-21
 
 ---

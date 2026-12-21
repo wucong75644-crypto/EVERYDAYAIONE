@@ -10,7 +10,7 @@ cd "$tmp/repo"
 git init -q
 git config user.name fixture
 git config user.email fixture@example.invalid
-for f in deploy/{release,deploy}.sh scripts/ci/{impact,run,check_scope,release_tests,release_environment}.py .github/workflows/pre-release-checks.yml frontend/scripts/list-related-tests.mjs; do
+for f in deploy/{release,deploy}.sh scripts/ci/{impact,documentation,run,check_scope,release_tests,release_environment}.py .github/workflows/pre-release-checks.yml frontend/scripts/list-related-tests.mjs; do
     mkdir -p "$(dirname "$f")"
     cp "$src/$f" "$f"
 done
@@ -22,6 +22,7 @@ printf 'venv/\n__pycache__/\nnode_modules/\n' > .gitignore
 printf 'import leaf\ndef test_x(): assert leaf.x > 0\n' > backend/tests/test_x.py
 printf 'from leaf import x\ndef test_consumer(): assert x != 5\n' > backend/tests/test_consumer.py
 echo 'x=1' > backend/leaf.py
+echo '[leaf](backend/leaf.py)' > README.md
 cp "$src"/frontend/package*.json frontend/
 # Seed each isolated npm cache from the offline fixture's existing content store.
 export FIXTURE_NPM=$(command -v npm)
@@ -41,6 +42,9 @@ NPM
 ln -s "$FIXTURE_NPM" "$tmp/bin/real-npm"
 chmod +x "$tmp/bin/npm"
 export PATH="$tmp/bin:$PATH" npm_config_ignore_scripts=true npm_config_offline=true npm_config_audit=false
+mkdir -p docs/document
+echo '# Architecture' > docs/document/TECH_平台架构与职责边界.md
+echo '[read](docs/document/TECH_平台架构与职责边界.md)' > AGENTS.md
 git add .
 git commit -qm base
 base=$(git rev-parse HEAD)
@@ -59,8 +63,15 @@ echo 'fixture only' > debug.pem
 oid=$(git hash-object debug.pem)
 if develop || git cat-file -e "$oid"; then exit 1; fi
 rm debug.pem
-develop | grep 'backend cold'
+develop > "$tmp/develop.log"
+grep 'backend cold' "$tmp/develop.log"
+grep 'docs=review.*README.md.*backend/leaf.py' "$tmp/develop.log"
 git diff --cached --quiet
+echo 'link removed' > AGENTS.md
+develop > "$tmp/route.log"
+grep 'docs=errors.*AGENTS.md.*missing-entry' "$tmp/route.log"
+grep 'RELEASE_TESTS snapshot' "$tmp/route.log"
+git show HEAD:AGENTS.md > AGENTS.md
 develop | grep 'backend verified'
 env -u npm_config_offline -u npm_config_audit npm_config_offline=true npm_config_audit=false \
     python3.12 scripts/ci/release_tests.py frontend develop --file src/order.test.js

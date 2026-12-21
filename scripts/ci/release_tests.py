@@ -13,7 +13,8 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from check_scope import ROOT, fingerprint, git, policy_digest, safe_path, sensitive
+import documentation
+from check_scope import ROOT, candidate_diff, fingerprint, git, policy_digest, safe_path, sensitive, tree_diff
 from run import finish_phase
 from release_environment import parallel, prepare, tool_json
 
@@ -109,7 +110,8 @@ def identity(commands, targeted, commit):
         raise RuntimeError('Candidate changed during verification')
     return dict(commit=commit, tree=tree,
                 policy=policy_digest(('scripts/ci/release_tests.py', 'scripts/ci/impact.py',
-                                      'scripts/ci/release_environment.py', 'deploy/deploy.sh', 'deploy/release.sh')),
+                                      'scripts/ci/release_environment.py', 'scripts/ci/documentation.py',
+                                      'deploy/deploy.sh', 'deploy/release.sh')),
                 host=platform.platform(), context=context,
                 commands=commands, dirty=dirty)
 
@@ -303,6 +305,14 @@ def likely_skips(state, side, missing):
     return set()
 
 
+def emit_plan(message):
+    """Publish only the planner's own structured records, without tailing private stdout."""
+    print(message, flush=True)
+    if os.environ.get('EVERYDAYAI_RELEASE_PLAN_FD') == '3':
+        with os.fdopen(3, 'w', encoding='utf-8', closefd=False) as public:
+            print(message, file=public, flush=True)
+
+
 def automatic(state, commit, base):
     from impact import analyze
 
@@ -311,7 +321,9 @@ def automatic(state, commit, base):
     report = analyze(base, commit)
     if report['tree'] != current['tree'] or report['commit'] != commit:
         raise RuntimeError('Impact candidate mismatch')
-    print(f"RELEASE_PLAN base={base} commit={commit} plan={report['fingerprint']}")
+    emit_plan(f"RELEASE_PLAN base={base} commit={commit} plan={report['fingerprint']}")
+    documentation.show(report['documentation'], emit=emit_plan)
+
     def verify(side):
         advice = report['advisory'][side]
         scope = advice['scope']
@@ -335,8 +347,8 @@ def automatic(state, commit, base):
         hints = likely_skips(state, side, missing)
         if hints and hints != missing:
             reasons.append(f'probe-historical-skips={len(hints)}')
-        print(f"RELEASE_PLAN side={side} required={required} reused={reused} run={run} "
-              f"reasons={','.join(reasons) or '-'} records={','.join(evidence) if evidence else '-'}", flush=True)
+        emit_plan(f"RELEASE_PLAN side={side} required={required} reused={reused} run={run} "
+                  f"reasons={','.join(reasons) or '-'} records={','.join(evidence) if evidence else '-'}")
         before = time.monotonic()
         if run:
             try:
@@ -346,16 +358,16 @@ def automatic(state, commit, base):
                 run_record(state, commit, selection(side, missing), scope, bool(missing))
             except SkippedSelection:
                 # All matching whole phases have already been considered above.
-                print(f'RELEASE_PLAN side={side} run=full reasons=selected-files-skipped', flush=True)
+                emit_plan(f'RELEASE_PLAN side={side} run=full reasons=selected-files-skipped')
                 result = run_record(state, commit, selection(side, []), side, False)
                 phase = result['phases'][0]
                 if missing.difference(phase['covered'], phase['skipped_files']):
                     raise RuntimeError(f'{side} full fallback did not collect selected files')
-        print(f'RELEASE_PLAN side={side} seconds={time.monotonic()-before:.2f}')
+        emit_plan(f'RELEASE_PLAN side={side} seconds={time.monotonic()-before:.2f}')
     parallel(COMMANDS, verify)
     if identity(COMMANDS, False, commit) != current:
         raise RuntimeError('Release inputs changed during selection')
-    print(f'RELEASE_PLAN total_seconds={time.monotonic()-started:.2f}')
+    emit_plan(f'RELEASE_PLAN total_seconds={time.monotonic()-started:.2f}')
 
 
 def develop(common, state, parent, commands, scope):
@@ -386,6 +398,9 @@ def develop(common, state, parent, commands, scope):
         tree = index('write-tree')
         if tree == git('rev-parse', 'HEAD^{tree}').decode().strip():
             raise RuntimeError('For a clean commit use run')
+        # Report before commit without turning a documentation warning into test evidence.
+        changes, tracked = tree_diff(tree, parent, root=checkout)
+        documentation.show(documentation.analyze(checkout, parent, tree, changes, tracked), enforce=False)
         snapshot = state / f'snapshot-{parent}-{tree}'
         snapshot.mkdir(parents=True, mode=0o700, exist_ok=True)
         with (snapshot / 'lock').open('a') as lock:
@@ -462,6 +477,14 @@ def main():
         parser.error('Automatic selection requires the locked candidate')
     common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir').decode().strip())
     if args.mode == 'prepare':
+        # Explicit release options keep full tests/reuse instead of calling impact.analyze.
+        base = os.environ.get('EVERYDAYAI_DOCUMENT_BASE')
+        if base:
+            if os.environ.get('EVERYDAYAI_RELEASE_COMMIT') != commit:
+                raise RuntimeError('Document check requires the locked candidate')
+            changes, tracked = candidate_diff(commit, base)
+            emit_plan(f'RELEASE_PLAN base={base} commit={commit} mode=prepare')
+            documentation.show(documentation.analyze(ROOT, base, commit, changes, tracked), emit=emit_plan)
         parallel(commands, lambda side: prepare(ROOT, common, side, sys.executable))
         return
     state = common / 'release-tests'

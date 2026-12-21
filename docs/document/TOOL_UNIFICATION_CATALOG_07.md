@@ -1,5 +1,7 @@
 # 工具统一板块 07：最终目录与兼容映射
 
+> 历史专题，保留该阶段的设计、范围和证据。现行职责与调用入口见 [平台架构与职责边界](TECH_平台架构与职责边界.md)。
+
 更新：2026-09-11。基准 `ca4c3d7e` 加板块 07 未提交差异。完整 schema/顺序/旧校验表基准见 `backend/tests/fixtures/tool_catalog_07_baseline.json`；实际 handler 全限定路径、资格/功能标志及源指纹见 [源码报告](tool-unification-evidence/07-source-checks.json)。
 
 33 个公开工具、2 个 handler-only，共 35 个显式 Spec；未注册、重复注册和缺失 handler 均为 0。权限域计数：general 14（含个人上下文 internal）、erp 20（含 fetch_all_pages）、shared 1。所有 name 与 handler_key 相同，无新增工具名别名注册。

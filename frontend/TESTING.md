@@ -1,98 +1,8 @@
-# 测试指南
+# 前端测试
 
-本项目使用 Vitest 作为测试框架，目标测试覆盖率为 80%+。
+依赖和可用脚本查 [package.json](package.json)。在已安装依赖的 frontend 目录使用 `npm run test:run -- src/hooks/handlers/__tests__/messageHandlers.test.tsx` 可单独运行消息处理测试。最终定向验证优先使用 [项目测试记录入口](../docs/development/APPROVED_DELIVERY.md#本地测试记录)。
 
-## 快速开始
-
-### 安装依赖
-
-```bash
-npm install -D vitest @vitest/ui @testing-library/react @testing-library/jest-dom @testing-library/user-event jsdom
-```
-
-### 运行测试
-
-```bash
-# 运行所有测试
-npm test
-
-# 监听模式
-npm run test:watch
-
-# 生成覆盖率报告
-npm run test:coverage
-
-# UI 模式
-npm run test:ui
-```
-
-## 测试文件组织
-
-```
-src/
-├── hooks/
-│   ├── handlers/
-│   │   ├── __tests__/
-│   │   │   ├── useTextMessageHandler.test.ts
-│   │   │   ├── useImageMessageHandler.test.ts
-│   │   │   └── mediaHandlerUtils.test.ts
-│   │   └── ...
-│   └── ...
-├── utils/
-│   ├── __tests__/
-│   │   └── polling.test.ts
-│   └── ...
-└── test/
-    ├── setup.ts           # 测试环境配置
-    └── testUtils.tsx      # 测试工具函数
-```
-
-## 测试覆盖范围
-
-### ✅ 已测试模块
-
-1. **useTextMessageHandler** (100% 覆盖)
-   - ✅ 文本消息发送
-   - ✅ 带图片的消息
-   - ✅ 错误处理
-   - ✅ Thinking 模式
-
-2. **mediaHandlerUtils** (100% 覆盖)
-   - ✅ 错误消息提取
-   - ✅ 图片 URL 提取
-   - ✅ 视频 URL 提取
-   - ✅ 生成错误处理
-
-3. **PollingManager** (100% 覆盖)
-   - ✅ 轮询启动/停止
-   - ✅ 成功/失败回调
-   - ✅ 超时处理
-   - ✅ 竞态条件防护
-
-### 🚧 待添加测试
-
-1. **useImageMessageHandler**
-   - 图片生成流程
-   - 图片编辑流程
-   - 轮询管理
-
-2. **useVideoMessageHandler**
-   - 文本生视频
-   - 图片生视频
-   - 轮询管理
-
-3. **Scroll Hooks**
-   - useConversationSwitchScroll
-   - useMessageLoadingScroll
-   - useNewMessageScroll
-   - useStreamingScroll
-   - useMediaReplacementScroll
-
-4. **Regenerate Hooks**
-   - useRegenerateFailedMessage
-   - useRegenerateAsNewMessage
-
-## 编写测试的最佳实践
+以下为 Vitest 写法示例，实际装配以 [测试初始化](src/test/setup.ts) 和 [测试工具](src/test/testUtils.tsx) 为准。
 
 ### 1. 使用 describe/it 结构
 
@@ -172,30 +82,6 @@ expect(screen.getByText('Hello')).toBeInTheDocument();
 
 ```typescript
 import { mockMessage, mockChatModel, mockAsyncFn } from '../test/testUtils';
-```
-
-## 覆盖率目标
-
-- **Lines**: 80%+
-- **Functions**: 80%+
-- **Branches**: 80%+
-- **Statements**: 80%+
-
-## CI/CD 集成
-
-在 CI 环境中，测试会自动运行并生成覆盖率报告。如果覆盖率低于阈值，构建将失败。
-
-```yaml
-# .github/workflows/test.yml
-- name: Run tests
-  run: npm run test:coverage
-
-- name: Check coverage
-  run: |
-    if [ $(cat coverage/coverage-summary.json | jq '.total.lines.pct') -lt 80 ]; then
-      echo "Coverage is below 80%"
-      exit 1
-    fi
 ```
 
 ## 故障排查

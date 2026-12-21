@@ -1,5 +1,7 @@
 # 数据库使用指南
 
+> 历史数据库与迁移记录，仅供追溯。现行 [数据入口](../document/TECH_ARCHITECTURE.md#数据和持久化) 和 [迁移门禁](../development/APPROVED_DELIVERY.md) 已替代下文的操作步骤。
+
 ## 一、快速开始
 
 ### 1. Supabase 数据库配置
@@ -491,7 +493,7 @@ print(is_valid)  # True
 
 ### B. 数据字典
 
-完整的数据字典请参考: [TECH_ARCHITECTURE.md](../document/TECH_ARCHITECTURE.md#三数据库设计)
+现行表结构请按 [数据和持久化](../document/TECH_ARCHITECTURE.md#数据和持久化) 追查。
 
 ### C. ER图
 

@@ -66,6 +66,7 @@ printf '%s\n' \
 # Keep the legacy option surface but exercise current test dispatch with a trace-only Python.
 sed -n '/^run_release_tests() {/,/^}/p' "$source_root/deploy/deploy.sh" >> "$seed/deploy/deploy.sh"
 cat >> "$seed/deploy/deploy.sh" <<'DISPATCH'
+echo "$EVERYDAYAI_DOCUMENT_BASE" > "$DEPLOY_ARGS_FILE.docs"
 python3() { echo "$*" > "$DEPLOY_ARGS_FILE.tests"; }
 FRONTEND_ONLY=false BACKEND_ONLY=false SKIP_TEST=false
 run_release_tests
@@ -347,11 +348,13 @@ git -C "$normal" merge-base --is-ancestor "$main_before_normal_deploy" "$normal_
     || fail "常规提交部署未推送同步后的任务提交"
 
 grep -Fx "scripts/ci/release_tests.py full auto --base $main_before_normal_deploy --commit $normal_sha" "$tmp_root/normal-deploy-args.txt.tests"
+grep -Fx '' "$tmp_root/normal-deploy-args.txt.docs"
 for option in --enable-agent-task-execution --enable-knowledge --enable-oss-internal --full-test; do
     (
         cd "$normal"
         DEPLOY_ARGS_FILE="$tmp_root/option" ./deploy/release.sh --deploy-task "$normal_sha" "$option"
     ) > "$tmp_root/option.log"
     grep -Fx 'scripts/ci/release_tests.py full run' "$tmp_root/option.tests"
+    grep -Fx "$main_before_normal_deploy" "$tmp_root/option.docs"
 done
 echo "release acceptance lifecycle tests passed"

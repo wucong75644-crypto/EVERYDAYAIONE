@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 
 import check_scope as policy
+import documentation
 from release_tests import validate_test_name
 
 
@@ -397,8 +398,10 @@ def analyze(base, sha, root=policy.ROOT):
                 inputs[side].add(name)
     report = dict(ci_shadow=ci, commit=sha, base=base,
                   tree=policy.git('rev-parse', sha+'^{tree}', root=root).decode().strip(),
-                  policy=policy.policy_digest(('scripts/ci/impact.py', 'scripts/ci/release_tests.py')),
-                  changes=changes, advisory={})
+                  policy=policy.policy_digest(('scripts/ci/impact.py', 'scripts/ci/release_tests.py',
+                                               'scripts/ci/documentation.py')),
+                  changes=changes, advisory={},
+                  documentation=documentation.analyze(root, base, sha, changes, tracked))
     for side, discover in zip(sides, (frontend, backend)):
         precaution = {}
         options = {'precaution': precaution, 'base': base} if side == 'backend' else {'assets': assets}
