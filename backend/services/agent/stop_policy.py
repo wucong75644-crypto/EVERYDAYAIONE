@@ -380,7 +380,7 @@ async def synthesize_wrap_up(
     async def _collect() -> str | None:
         text = ""
         async for chunk in model_gateway.stream_chat(
-            messages=slim, tools=None, temperature=0.3,
+            messages=slim, tools=None, enable_builtin_tools=False, temperature=0.3,
             **({"skill_context": True} if skill_context else {}),
         ):
             if chunk.content:

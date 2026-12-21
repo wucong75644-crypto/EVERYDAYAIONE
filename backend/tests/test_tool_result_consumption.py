@@ -145,7 +145,14 @@ async def test_live_chat_protocol_matches_main(setup,case,transport,monkeypatch)
         FIXTURES.mkdir(parents=True,exist_ok=True)
         golden.write_text(json.dumps(actual,ensure_ascii=False,indent=2)+'\n')
         return
-    assert actual == json.loads(golden.read_text())
+    # Keep the original 6c0737ab transport and delivery fixtures immutable.
+    # Only the host replay envelope gained a version to distinguish authored
+    # messages from the legacy reminders that used the user role.
+    expected = json.loads(golden.read_text())
+    assert 'host_message_version' not in expected['checkpoint']
+    expected['checkpoint']['host_message_version'] = 1
+    assert type(actual['checkpoint']['host_message_version']) is int
+    assert actual == expected
     assert isinstance(results[0][1],ToolResult)
     assert results[0][1].raw is raw
     executor.handler.assert_awaited_once()

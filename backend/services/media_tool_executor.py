@@ -36,7 +36,7 @@ class MediaToolMixin:
             elif code.startswith('CONTENT_'):
                 guidance = '请核对已保存的成果、版本和原生参数，按同一个content_source继续。'
             elif code.startswith(('CHAT_INPUT_', 'CHAT_SOURCE_')):
-                guidance = ('先用read_conversation_text或get_conversation_context的for_mapping读取完整来源，'
+                guidance = ('完整来源须可核实，'
                             '按本次任务及真实工具参数通过chat_input说明输入、排除与修订。'
                             '不要改写原文、丢弃约束或换成无来源输入重试。')
             elif code.startswith("RESOURCE_") or code in {
@@ -47,7 +47,7 @@ class MediaToolMixin:
                 "IMAGE_QUOTED_SOURCE_CHANGED", "IMAGE_SOURCE_CATALOG_INVALID",
             }:
                 guidance = ("指定参考图无法定位、读取或通过权限/版本校验。"
-                            "请用 get_conversation_context 读取用户选定原图的真实 message_id/content_index，"
+                            "引用须对应用户选定原图的真实 message_id/content_index，"
                             "或使用获准搜索返回的 resource_ref；不要编造 file_id、自动换图或重复提交。")
             elif code in {"IMAGE_REQUEST_FIELDS_INVALID", "IMAGE_MODEL_SELECTION_DISABLED"}:
                 guidance = ("此入口仅使用服务器默认模型，不传 model/model_name；"

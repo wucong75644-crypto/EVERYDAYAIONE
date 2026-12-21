@@ -555,7 +555,7 @@ async def test_actor_tool_preview_is_updated_before_tool_execution(
     assert len(blocks) == 1
     assert prepared.messages[-2]["role"] == "tool"
     assert prepared.messages[-1] == {
-        "role": "user",
+        "role": "system",
         "content": _REPEATED_TOOL_CALL_NUDGE,
     }
 
@@ -928,3 +928,50 @@ async def test_form_result_stops_tool_loop_before_a_second_model_turn(monkeypatc
     )
 
     assert read_turns == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["auto", "ask", "plan"])
+@pytest.mark.parametrize("attempted", [False, True])
+async def test_bounded_empty_reply_is_platform_only(monkeypatch, mode, attempted):
+    from services.adapters.types import StreamChunk, ToolCallDelta
+    from services.handlers.chat.execution_sink import CollectingExecutionSink
+    from services.handlers.chat.stream_session import StreamTotals
+
+    requests = []
+
+    async def stream_chat(**kwargs):
+        requests.append(dict(kwargs, messages=list(kwargs["messages"])))
+        assert len(requests) <= 2
+        if attempted and len(requests) == 2:
+            yield StreamChunk(tool_calls=[ToolCallDelta(0, "again", "generate_image", "{}")])
+        yield StreamChunk(content="", finish_reason="stop")
+
+    dispatch = AsyncMock(side_effect=AssertionError("unexpected dispatch"))
+    monkeypatch.setattr("services.handlers.chat.execution_engine._execute_tools", dispatch)
+    offered = [{"type": "function", "function": {"name": "generate_image"}}] if attempted else []
+    monkeypatch.setattr("services.handlers.chat.execution_engine.prepare_tool_turn", lambda **kw: offered)
+    budget = SimpleNamespace(stop_reason=None, turns_used=int(attempted))
+    budget.use_turn = lambda: setattr(budget, "turns_used", budget.turns_used + 1)
+    original = {"role": "user", "content": "只说明已有结果"}
+    prepared = SimpleNamespace(
+        adapter=SimpleNamespace(stream_chat=stream_chat), stream_kwargs={"enable_builtin_tools": True},
+        budget=budget, core_tools=[], messages=[dict(original)],
+        tool_context=SimpleNamespace(discovered_tools=set()),
+        permission=SimpleNamespace(mode=SimpleNamespace(value=mode)),
+        execution_context=catalog_context("org-1"),
+    )
+    blocks = [{"type": "tool_step", "status": "completed", "output": "private-data"},
+              {"type": "tool_step", "status": "error", "output": "secret-diagnostic"}] if attempted else []
+    totals = StreamTotals()
+    await _run_loop(handler=SimpleNamespace(org_id="org-1"), request=_request(),
+                    prepared=prepared, cancellation_event=asyncio.Event(),
+                    sink=CollectingExecutionSink(), totals=totals, blocks=blocks, runtime=None)
+    dispatch.assert_not_awaited()
+    assert len(requests) == 2
+    assert totals.text == blocks[-1]["text"] and totals.text
+    assert "secret" not in totals.text and "private" not in totals.text
+    retry = requests[-1]
+    assert [m for m in retry["messages"] if m["role"] == "user"] == [original]
+    assert retry["messages"][-1]["role"] == "system"
+    assert retry["tools"] == [] and retry["enable_builtin_tools"] is False
