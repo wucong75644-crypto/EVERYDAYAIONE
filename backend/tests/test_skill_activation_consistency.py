@@ -38,7 +38,16 @@ async def test_catalog_schema_and_execution_share_remaining_candidates():
     catalog,=[m['content'] for m in messages if isinstance(m.get('content'),str) and m['content'].startswith('[Turn Skill catalog]')]
     assert [c['skill_id'] for c in json.loads(catalog.split('\n',1)[1])]==ids
     current=next(m['content'] for m in messages if isinstance(m.get('content'),str) and m['content'].startswith('[Current Skill task]'))
-    assert 'reference-image-prompts' in current and '无需再次调用 activate_skill' in current
+    active = [{'skill_id': 'reference-image-prompts', 'revision': 'v1', 'selection': 'user'}]
+    assert json.loads(current.splitlines()[1]) == {'active_skills': active, 'available_tools': ['activate_skill']}
+    assert 'active_skills 中的方法已由平台加载，正文已提供，无需重复加载。' in current
+    assert 'deactivate_skill' not in current and 'read_skill_asset' not in current
+    without_tools = runtime.model_messages(original, [])
+    plain, = [m['content'] for m in without_tools if isinstance(m.get('content'), str)
+              and m['content'].startswith('[Current Skill task]')]
+    assert json.loads(plain.splitlines()[1]) == {'active_skills': active, 'available_tools': []}
+    assert '当前没有可调用工具' in plain and 'activate_skill' not in plain and 'read_skill_asset' not in plain
+    assert original == saved
     assert (await runtime.activate(activate('other-method')))['ok']
     assert runtime.activation_schema() is None
     assert not any(isinstance(m.get('content'),str) and m['content'].startswith('[Turn Skill catalog]') for m in runtime.model_messages(messages,[]))
