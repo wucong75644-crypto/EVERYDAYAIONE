@@ -252,7 +252,7 @@ class ToolAuditEntry:
     created_at: datetime
 ```
 
-写入 `tool_audit_logs` 表，支持按 conversation_id 查完整调用链。
+现行[审计写入](../../backend/services/agent/tool_audit.py)使用 `tool_audit_log` 表，按 conversation_id 关联已记录的调用。分区维护见[平台架构与职责边界](TECH_平台架构与职责边界.md)。下列文件清单为原设计。
 
 涉及文件：
 - 新建 `services/tool_audit.py`（~50 行）
