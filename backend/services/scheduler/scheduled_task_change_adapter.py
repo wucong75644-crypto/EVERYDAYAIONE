@@ -868,7 +868,7 @@ class ScheduledTaskChangeSetService:
                 ),
             },
         )
-        release = await self._build_release(operation, normalized_snapshot, assessment.as_snapshot())
+        release = await self._build_release(operation, normalized_snapshot, assessment.as_snapshot(), base=base)
         # 工具范围由发布计划决定；对 update 重新比较一次，避免模型在计划阶段
         # 扩大工具白名单却仍沿用低风险标签。
         released_tools = set(release.tool_policy.get("allowed_tools", []))
@@ -993,10 +993,10 @@ class ScheduledTaskChangeSetService:
             candidate = PlanCandidate(
                 target={"resource_type": TASK_RESOURCE_TYPE, "operation": operation},
                 input_contract={"type": "scheduled_task_definition"},
-                output_contract=legacy_plan.get("output_contract") or {},
+                output_contract=legacy_plan["output_contract"],
                 steps=tuple(PlanStep(
                     step_id=str(step.get("id") or f"step-{index}"), intent=str(step.get("intent") or "执行任务"),
-                    tools=tuple(step.get("tools") or []), required=bool(step.get("required", True)),
+                    tools=tuple(step.get("tools") or []), required=step["required"],
                     verification=str(step.get("verify") or ""),
                 ) for index, step in enumerate(legacy_plan.get("steps") or [], start=1)),
                 candidate_tools=tuple(sorted(legacy_policy.allowed_tools)),
@@ -1004,7 +1004,11 @@ class ScheduledTaskChangeSetService:
                 risk_info=dict(risk),
             )
             # legacy_plan 已由 scheduled_task_workflow 的白名单校验过；这里再次经过通用 Registry。
-            return framework.release(candidate, execution_mode="scheduled")
+            release = framework.release(candidate, execution_mode="scheduled")
+            return replace(release, tool_policy={
+                **release.tool_policy,
+                "allow_empty_result": legacy_policy.allow_empty_result,
+            })
         candidate = PlanCandidate(
             target={"resource_type": TASK_RESOURCE_TYPE, "operation": operation},
             input_contract={"type": "scheduled_task_definition"}, output_contract={"result": "change_set"},

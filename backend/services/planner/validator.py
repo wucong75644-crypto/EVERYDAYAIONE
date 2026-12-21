@@ -12,7 +12,7 @@ def required_tools_for_steps(steps: Any) -> set[str]:
     """Compile the completion-gate tool set from required plan steps only."""
     required_tools: set[str] = set()
     for step in steps or ():
-        required = step.required if hasattr(step, "required") else bool(step.get("required", True))
+        required = step.required if hasattr(step, "required") else step.get("required", True)
         if required:
             tools = step.tools if hasattr(step, "tools") else step.get("tools", ())
             required_tools.update(str(name).strip() for name in tools if str(name).strip())

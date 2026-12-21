@@ -11,7 +11,6 @@ from typing import Any, Dict, Iterable, List
 from uuid import uuid4
 
 from services.planner import CapabilityRegistry, PlanCandidate, PlanStep, PlannerFramework
-from services.planner import required_tools_for_steps
 
 
 def __getattr__(name: str):
@@ -87,7 +86,7 @@ class ScheduledExecutionPolicy:
             tool_timeout_sec=max(5.0, tool_timeout),
             erp_step_timeout_sec=max(3.0, erp_timeout),
             final_reserve_sec=max(3.0, min(float(value.get("final_reserve_sec", 15.0)), cap / 3)),
-            allow_empty_result=bool(value.get("allow_empty_result", False)),
+            allow_empty_result=value.get("allow_empty_result") is True,
             version=int(value.get("version", 1)),
         )
 
@@ -132,7 +131,9 @@ def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec
         tools = {str(x).strip() for x in step.get("tools", []) if str(x).strip()}
         if not tools or not tools <= allowed:
             raise ValueError(f"第 {index} 步工具不在允许范围内")
-        required = bool(step.get("required", True))
+        required = step.get("required", True)
+        if not isinstance(required, bool):
+            raise ValueError(f"第 {index} 步 required 必须是布尔值")
         normalized_steps.append({
             "id": str(step.get("id") or f"step-{index}"),
             "intent": str(step.get("intent") or "执行数据查询").strip(),
@@ -141,8 +142,12 @@ def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec
             "verify": str(step.get("verify") or "工具返回可用结果").strip(),
         })
 
-    contract = raw.get("output_contract") if isinstance(raw.get("output_contract"), dict) else {}
-    allow_empty = bool(contract.get("allow_empty_result", False))
+    contract = raw.get("output_contract", {})
+    if not isinstance(contract, dict):
+        raise ValueError("output_contract 必须是对象")
+    allow_empty = contract.get("allow_empty_result", False)
+    if not isinstance(allow_empty, bool):
+        raise ValueError("output_contract.allow_empty_result 必须是布尔值")
     evidence = contract.get("required_evidence")
     if not isinstance(evidence, list):
         evidence = []
@@ -182,14 +187,11 @@ def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec
         "candidate_tools": sorted(allowed),
         "verification_conditions": list(candidate.verification_conditions),
         "risk_info": dict(candidate.risk_info),
-        "output_contract": {
-            "allow_empty_result": allow_empty,
-            "required_evidence": [str(x)[:160] for x in evidence if str(x).strip()][:8],
-        },
+        "output_contract": dict(candidate.output_contract),
     }
     policy = ScheduledExecutionPolicy(
         allowed_tools=frozenset(allowed),
-        required_tools=frozenset(required_tools_for_steps(normalized_steps)),
+        required_tools=frozenset(validation.tool_policy["required_tools"]),
         tool_timeout_sec=min(75.0, max(10.0, timeout_sec - 15.0)),
         erp_step_timeout_sec=min(60.0, max(5.0, timeout_sec - 20.0)),
         final_reserve_sec=min(15.0, max(5.0, timeout_sec / 6)),
@@ -304,7 +306,10 @@ def completion_gate(*, result: Any, policy: ScheduledExecutionPolicy) -> Dict[st
     missing = policy.required_tools - successful_tools
     if missing:
         reasons.append(f"required_tools_missing:{','.join(sorted(missing))}")
-    if not policy.allow_empty_result and "查询结果为空" in text:
+    # 即使所有步骤都可选，空查询也需要已授权工具的成功记录。
+    if "查询结果为空" in text and (
+        not policy.allow_empty_result or not successful_tools.intersection(policy.allowed_tools)
+    ):
         reasons.append("empty_business_result")
     return {
         "passed": not reasons,
