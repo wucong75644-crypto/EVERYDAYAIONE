@@ -80,7 +80,7 @@ async def test_complete_and_incomplete_chat_requests_wait_for_form_confirmation(
 
 
 @pytest.mark.asyncio
-async def test_edit_time_keeps_definition_and_revalidates_saved_plan_without_model():
+async def test_edit_time_keeps_definition_and_revalidates_saved_plan_without_model(monkeypatch):
     framework = PlannerFramework(CapabilityRegistry.from_tool_schemas(get_core_tools(org_id="org")))
     release = framework.release(PlanCandidate(target={},input_contract={},output_contract={"result":"report"},
         steps=(PlanStep("read","读取A店订单",("erp_agent",)),),candidate_tools=("erp_agent",)))
@@ -92,8 +92,23 @@ async def test_edit_time_keeps_definition_and_revalidates_saved_plan_without_mod
     service = ScheduledTaskChangeSetService(_Db(),user_id="u",org_id="org")
     normalized = (await service.adapter.normalize(NormalizeRequest(context=ctx,proposed_snapshot=ctx.proposed_snapshot))).proposed_snapshot
     assert normalized["cron_expr"] == "0 10 * * *" and normalized["prompt"] == base["prompt"]
+    from services.tools import ToolSpec
+    from services.scheduler.scheduled_task_workflow import preflight_allowed_tool_names
+
+    reference = get_core_tools("org")
+    projected = []
+    original = ToolSpec.to_schema
+
+    def project(spec):
+        projected.append(spec.name)
+        return original(spec)
+
+    monkeypatch.setattr(ToolSpec, "to_schema", project)
+    assert "erp_agent" in preflight_allowed_tool_names("org")
+    assert not projected
     with patch("services.scheduler.scheduled_task_workflow.create_plan", AsyncMock(side_effect=AssertionError("must not replan"))):
         revised = await service._build_release("update",normalized,{},base=base)
+    assert projected == [t["function"]["name"] for t in reference]
     assert revised.tool_policy["allowed_tools"] == list(base["execution_policy"]["allowed_tools"])
     assert revised.candidate["steps"] == release.candidate["steps"]
 

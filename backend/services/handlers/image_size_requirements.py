@@ -49,8 +49,8 @@ def check_pixel_precision(intent):
 def image_draft_options_schema(native_properties=None):
     """Image-specific authoring schema, separate from historical ContentItem storage."""
     if native_properties is None:
-        from services.tools.catalog import build_tool_catalog
-        native_properties = build_tool_catalog().require('generate_image').to_schema()['function']['parameters']['properties']
+        from services.tools.definitions.media import image_output_properties
+        native_properties = image_output_properties()
     from services.adapters.kie.configs import IMAGE_MODEL_CONFIGS
     from services.handlers.chat_image_request import default_chat_image_model
     ratios = dict.fromkeys(ratio for mode in ('text_to_image', 'image_to_image')

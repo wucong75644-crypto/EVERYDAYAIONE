@@ -524,3 +524,38 @@ def test_erp_initial_and_dynamic_selection_is_filtered_by_allowed(registry):
     assert set(result.advertised) == {"erp_trade_query", "code_execute"}
     assert "fetch_all_pages" not in result.advertised
     assert "route_to_chat" not in result.advertised
+
+
+def test_custom_advertisement_keeps_two_argument_contract(registry):
+    class Custom:
+        def names(self, context, discovered_names):
+            return discovered_names | {"unknown", "route_to_chat"}
+
+    class Sub(LegacyAdvertisement):
+        def names(self, context, discovered_names):
+            return {"file_search"}
+
+    for selection in (Custom(), Sub(), Sub(registry=registry)):
+        result = resolve(registry, advertisement=selection, discovered={"file_search"})
+        assert list(result.advertised) == ["file_search"]
+    assert not LegacyAdvertisement([]).names(context(), frozenset())
+
+
+def test_startup_domain_coverage_without_schema_projection(monkeypatch):
+    from config.chat_tools import get_chat_specs, get_chat_tools
+    from config.tool_domains import missing_domains, validate_registry
+    from services.tools.catalog import definition_registry
+    from services.tools import ToolSpec
+
+    expected = {tool["function"]["name"] for tool in get_chat_tools("__startup_check__")}
+    registry = definition_registry()
+
+    def unexpected_projection(spec):
+        pytest.fail(f"startup projected {spec.name}")
+
+    monkeypatch.setattr(ToolSpec, "to_schema", unexpected_projection)
+    names = {spec.name for spec in get_chat_specs("__startup_check__", registry)}
+    assert names == expected and "erp_trade_query" in names
+    assert not missing_domains(registry, names)
+    probe = names | {"unknown", "route_to_chat", "get_conversation_context"}
+    assert missing_domains(registry, probe) == validate_registry(probe) == ["get_conversation_context", "unknown"]

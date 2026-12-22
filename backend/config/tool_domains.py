@@ -16,6 +16,7 @@
 """
 
 from services.tools.catalog import definition_registry
+from services.tools.registry import ToolRegistry
 
 from enum import Enum
 from typing import Any, Dict, List, Set
@@ -52,11 +53,15 @@ def can_access(tool_name: str, agent_domain: str) -> bool:
     - ERP 域工具：仅 agent_domain="erp" 可用
     - 未注册工具：拒绝（保守策略）
     """
+    return registry_can_access(definition_registry(), tool_name, agent_domain)
+
+
+def registry_can_access(registry: ToolRegistry, tool_name: str, agent_domain: str) -> bool:
     # Keep the two legacy classification exceptions; neither can add a runtime
     # handler or bypass Registry exposure checks.
     if tool_name == "route_to_chat":
         return agent_domain == "erp"
-    spec = definition_registry().get(tool_name)
+    spec = registry.get(tool_name)
     domain = ToolDomain(spec.domain) if spec is not None and tool_name != "get_conversation_context" else None
     if domain is None:
         return False
@@ -69,9 +74,10 @@ def filter_tools_for_domain(
     tools: List[Dict[str, Any]], agent_domain: str,
 ) -> List[Dict[str, Any]]:
     """过滤工具列表，只返回指定域可访问的工具"""
+    registry = definition_registry()
     return [
         t for t in tools
-        if can_access(t["function"]["name"], agent_domain)
+        if registry_can_access(registry, t["function"]["name"], agent_domain)
     ]
 
 
@@ -80,6 +86,10 @@ def validate_registry(all_tool_names: Set[str]) -> List[str]:
 
     返回未注册的工具名列表。调用方应 log warning。
     """
-    catalog_names = {spec.name for spec in definition_registry().specs()
+    return missing_domains(definition_registry(), all_tool_names)
+
+
+def missing_domains(registry: ToolRegistry, all_tool_names: Set[str]) -> List[str]:
+    catalog_names = {spec.name for spec in registry.specs()
                      if spec.name != "get_conversation_context"} | {"route_to_chat"}
     return sorted(all_tool_names - catalog_names)

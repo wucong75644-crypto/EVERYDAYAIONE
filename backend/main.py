@@ -76,10 +76,12 @@ def _time_arch_sanity_check() -> None:
 
         # 工具域注册完整性校验
         # org_id 传非 None 值触发 ERP 工具加载，确保校验覆盖全量工具
-        from config.chat_tools import get_chat_tools
-        from config.tool_domains import validate_registry
-        _all_names = {t["function"]["name"] for t in get_chat_tools(org_id="__startup_check__")}
-        _missing = validate_registry(_all_names)
+        from config.chat_tools import get_chat_specs
+        from config.tool_domains import missing_domains
+        from services.tools.catalog import definition_registry
+        registry = definition_registry()
+        _all_names = {spec.name for spec in get_chat_specs("__startup_check__", registry)}
+        _missing = missing_domains(registry, _all_names)
         if _missing:
             logger.warning(
                 f"[tool-domains] 未注册域的工具（默认拒绝访问）: {_missing}"

@@ -15,6 +15,8 @@ AI 大脑看到这些工具描述后自主选择调用，无需路由层。
 
 import re
 from services.tools.catalog import definition_registry
+from services.tools.registry import ToolRegistry
+from services.tools.spec import ToolSpec
 
 from enum import Enum
 from typing import Any, Dict, List, Set
@@ -312,10 +314,14 @@ def get_chat_tools(org_id: str | None = None) -> List[Dict[str, Any]]:
     Keep the legacy distinction: only direct ERP schemas require an organization
     here. Runtime Registry.resolve still applies availability, identity and policy.
     """
+    return [spec.to_schema() for spec in get_chat_specs(org_id, definition_registry())]
+
+
+def get_chat_specs(org_id: str | None, registry: ToolRegistry) -> list[ToolSpec]:
     from services.tools.spec import Exposure
     from services.knowledge_workspace import retirement
     return [
-        spec.to_schema() for spec in definition_registry().specs()
+        spec for spec in registry.specs()
         if spec.exposure is Exposure.PUBLIC
         and not (retirement.RETIRED and spec.name in retirement.RETIRED_TOOLS)
         and (org_id is not None or "erp_tools" not in spec.catalog_groups)
@@ -335,17 +341,22 @@ _CORE_TOOLS = {s.name for s in definition_registry().specs() if s.core}
 _PLAN_MODE_BLOCKED = {s.name for s in definition_registry().specs() if s.core and not s.legacy_plan_visible}
 
 
-def get_core_tools(org_id: str | None = None) -> List[Dict[str, Any]]:
-    """获取核心工具列表（ToolSearch 模式下初始传给 LLM 的工具）
+def get_core_specs(
+    org_id: str | None = None, *, mode: str = "auto", registry: ToolRegistry | None = None,
+) -> list[ToolSpec]:
+    """按目录原序选展示候选，当前身份与执行权限仍由 Registry 复核。"""
+    from config.tool_domains import registry_can_access
+    if registry is None:
+        registry = definition_registry()
+    return [
+        spec for spec in get_chat_specs(org_id, registry)
+        if spec.core and (mode != "plan" or spec.legacy_plan_visible)
+        and registry_can_access(registry, spec.name, "general")
+    ]
 
-    双重过滤：_CORE_TOOLS 白名单 + 域隔离层兜底。
-    确保即使 _CORE_TOOLS 误加了 ERP 域工具，域过滤也会拦截。
-    """
-    from config.tool_domains import filter_tools_for_domain
-    all_tools = get_chat_tools(org_id)
-    catalog = definition_registry()
-    core = [t for t in all_tools if catalog.require(t["function"]["name"]).core]
-    return filter_tools_for_domain(core, "general")
+
+def get_core_tools(org_id: str | None = None) -> List[Dict[str, Any]]:
+    return [spec.to_schema() for spec in get_core_specs(org_id)]
 
 
 def _normalize_tools_bytes(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -379,12 +390,7 @@ def get_tools_for_mode(
 
     V2: 出口处用 _normalize_tools_bytes 规范化字节顺序, 保证 prompt cache 命中.
     """
-    core = get_core_tools(org_id)
-    if mode == "plan":
-        catalog = definition_registry()
-        tools = [t for t in core if catalog.require(t["function"]["name"]).legacy_plan_visible]
-    else:
-        tools = core
+    tools = [spec.to_schema() for spec in get_core_specs(org_id, mode=mode)]
     return _normalize_tools_bytes(tools)
 
 
@@ -392,8 +398,7 @@ def get_tools_by_names(
     names: Set[str], org_id: str | None = None,
 ) -> List[Dict[str, Any]]:
     """根据工具名获取完整 schema（用于动态注入已发现的工具）"""
-    all_tools = get_chat_tools(org_id)
-    return [t for t in all_tools if t["function"]["name"] in names]
+    return [s.to_schema() for s in get_chat_specs(org_id, definition_registry()) if s.name in names]
 
 
 # 从 erp_api_search 返回结果中提取工具名的正则
@@ -415,9 +420,10 @@ def extract_tool_names_from_result(
     主 Agent (domain="general") 无法通过此函数获取 ERP 域工具，
     从架构上阻断 ToolSearch 泄漏路径。
     """
-    from config.tool_domains import can_access
+    from config.tool_domains import registry_can_access
     raw = set(_TOOL_NAME_PATTERN.findall(result_text))
     # 白名单：系统中实际存在的工具（排除核心工具，避免重复注入）
-    valid = {t["function"]["name"] for t in get_chat_tools(org_id)} - _CORE_TOOLS
+    registry = definition_registry()
+    valid = {s.name for s in get_chat_specs(org_id, registry) if not s.core}
     # 域过滤：只返回当前 Agent 有权访问的工具
-    return {n for n in raw & valid if can_access(n, agent_domain)}
+    return {n for n in raw & valid if registry_can_access(registry, n, agent_domain)}

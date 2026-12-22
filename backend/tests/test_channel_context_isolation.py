@@ -39,21 +39,12 @@ async def test_channel_prompt_omits_personal_dynamic_context() -> None:
 
 
 def test_channel_tool_catalog_omits_personal_tools() -> None:
-    tools = [
-        {"type": "function", "function": {"name": "file_search"}},
-        {
-            "type": "function",
-            "function": {"name": "get_conversation_context"},
-        },
-        {
-            "type": "function",
-            "function": {"name": "manage_scheduled_task"},
-        },
-    ]
-    with patch(
-        "config.chat_tools.get_tools_for_mode",
-        return_value=tools,
-    ):
+    from services.tools import ToolRegistry, build_legacy_catalog
+    catalog = build_legacy_catalog()
+    registry = ToolRegistry(catalog.require(name) for name in (
+        "file_search", "get_conversation_context", "manage_scheduled_task",
+    ))
+    with patch("services.tools.build_legacy_catalog", return_value=registry):
         _, selected = _prepare_permission_and_tools(
             "auto", "org-1", personal_context_allowed=False,
         )
