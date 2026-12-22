@@ -261,6 +261,26 @@ def test_old_imports_signatures_and_constant_values(module):
         assert actual == digest, (module, name)
 
 
+def test_task_recipient_example_matches_model_contract(catalog):
+    import json
+    from services.agent.tool_args_validator import validate_tool_args
+
+    name = 'manage_scheduled_task'
+    schema = catalog.require(name).to_schema()
+    description = schema['function']['description']
+    example = json.JSONDecoder().raw_decode(description[description.index('{"action":"create"'):])[0]
+    assert example['recipient'] == '我本人（网页端）'
+    for action in ('create', 'update'):
+        args = dict(example, action=action)
+        if action == 'update':
+            args['task_id'] = 'task-a'
+        assert validate_tool_args(name, deepcopy(args), [schema], model_entrypoint=True) == (args, None)
+        misplaced = deepcopy(args)
+        misplaced['definition']['recipient'] = misplaced.pop('recipient')
+        _, error = validate_tool_args(name, misplaced, [schema], model_entrypoint=True)
+        assert '$.definition.recipient' in str(error)
+
+
 def test_task_structured_extension_keeps_every_old_parameter_contract():
     current = deepcopy(TASK_UPGRADE['schema'])
     original = BASELINE['specs']['manage_scheduled_task']['schema']

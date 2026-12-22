@@ -70,12 +70,13 @@ async def test_model_create_has_no_description_fallback(no_parser):
     assert result["success"] is False and "definition" in result["text"]
 
 
-async def test_complete_chat_fields_reach_original_submission_with_actor_target(no_parser, monkeypatch):
+@pytest.mark.parametrize("recipient", ["我", "我本人（网页端）"])
+async def test_complete_chat_fields_reach_original_submission_with_actor_target(no_parser, monkeypatch, recipient):
     from core.config import get_settings
     monkeypatch.setattr(get_settings(), "scheduled_task_direct_enabled", True)
     executor = ToolExecutor(IdentityDB(), "u1", "c1", "o1", tool_entrypoint="model", task_id="turn-a")
     executor._parent_messages = [{"role": "user", "content": "创建一个定时任务。" + DEFINITION["prompt"] + "，每天八点钟发给我看"}]
-    args = {"action": "create", "definition": deepcopy(DEFINITION), "recipient": "我"}
+    args = {"action": "create", "definition": deepcopy(DEFINITION), "recipient": recipient}
     row = {"id": "cs-a", "operation": "create", "status": "applied"}
     with patch("services.scheduler.chat_task_manager._load_push_targets", AsyncMock(return_value=TARGETS)), \
          patch.object(ChatTaskManager, "_begin_request", AsyncMock(return_value={"type": "change_set", "data": row, "text": "任务已创建。"})) as submit:
@@ -86,7 +87,7 @@ async def test_complete_chat_fields_reach_original_submission_with_actor_target(
     import json
     assert {k: fields[k] for k in DEFINITION} == DEFINITION
     assert json.loads(fields['push_target']) == TASK['push_target']
-    assert args == {"action": "create", "definition": DEFINITION, "recipient": "我"}
+    assert args == {"action": "create", "definition": DEFINITION, "recipient": recipient}
 
 
 async def test_incomplete_form_keeps_business_and_completes_without_model(no_parser):
@@ -140,7 +141,7 @@ async def test_missing_update_field_form_contains_only_patch_and_resolved_id(no_
     assert submit.call_args.kwargs["task_id"] == "task-a"
 
 
-@pytest.mark.parametrize("recipient,target", [("我", TASK["push_target"]), ("我（企微）", {"type": "wecom_user", "wecom_userid": "mapped-self"})])
+@pytest.mark.parametrize("recipient,target", [("我", TASK["push_target"]), ("我本人（网页端）", TASK["push_target"]), ("我（企微）", {"type": "wecom_user", "wecom_userid": "mapped-self"})])
 async def test_recipient_is_resolved_from_current_user_options(recipient, target, no_parser):
     import json
     host = manager()

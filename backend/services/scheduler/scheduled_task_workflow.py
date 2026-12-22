@@ -11,7 +11,6 @@ from typing import Any, Dict, Iterable, List
 from uuid import uuid4
 
 from services.planner import CapabilityRegistry, PlanCandidate, PlanStep, PlannerFramework
-from services.planner import required_tools_for_steps
 
 
 def __getattr__(name: str):
@@ -87,7 +86,7 @@ class ScheduledExecutionPolicy:
             tool_timeout_sec=max(5.0, tool_timeout),
             erp_step_timeout_sec=max(3.0, erp_timeout),
             final_reserve_sec=max(3.0, min(float(value.get("final_reserve_sec", 15.0)), cap / 3)),
-            allow_empty_result=bool(value.get("allow_empty_result", False)),
+            allow_empty_result=value.get("allow_empty_result") is True,
             version=int(value.get("version", 1)),
         )
 
@@ -103,36 +102,51 @@ class ScheduledExecutionPolicy:
         }
 
 
+class PlanInputError(ValueError):
+    """可写入变更事件的校验原因。只使用固定文案和步骤序号。"""
+
+
 def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec: int) -> tuple[Dict[str, Any], ScheduledExecutionPolicy]:
     """校验模型规划并编译为系统可执行的 policy，拒绝模型虚构的能力。"""
     if not isinstance(raw, dict):
-        raise ValueError("规划结果不是对象")
+        raise PlanInputError("规划结果不是对象")
 
     objective = str(raw.get("objective") or "").strip()
     if not objective:
-        raise ValueError("规划缺少任务目标")
+        raise PlanInputError("规划缺少任务目标")
 
-    raw_tools = raw.get("allowed_tools")
-    if not isinstance(raw_tools, list):
-        raise ValueError("规划缺少 allowed_tools")
-    allowed = {str(x).strip() for x in raw_tools if str(x).strip()}
-    if not allowed:
-        raise ValueError("规划没有可执行工具")
-    illegal = allowed - available_tools
-    if illegal:
-        raise ValueError(f"规划包含未授权工具: {', '.join(sorted(illegal))}")
+    # 新计划只声明步骤。旧格式显式提供的工具范围仍是额外上限，不能靠步骤扩大。
+    ceiling = available_tools
+    if "allowed_tools" in raw:
+        declared = raw["allowed_tools"]
+        if not isinstance(declared, list) or not declared or not all(
+            isinstance(name, str) and name.strip() for name in declared
+        ):
+            raise PlanInputError("allowed_tools 必须是非空工具名数组")
+        ceiling = {name.strip() for name in declared}
+        if not ceiling <= available_tools:
+            raise PlanInputError("规划包含未授权工具")
 
+    allowed: set[str] = set()
     steps = raw.get("steps")
     if not isinstance(steps, list) or not steps:
-        raise ValueError("规划缺少执行步骤")
+        raise PlanInputError("规划缺少执行步骤")
     normalized_steps: List[Dict[str, Any]] = []
     for index, step in enumerate(steps, start=1):
         if not isinstance(step, dict):
-            raise ValueError("规划步骤格式无效")
-        tools = {str(x).strip() for x in step.get("tools", []) if str(x).strip()}
-        if not tools or not tools <= allowed:
-            raise ValueError(f"第 {index} 步工具不在允许范围内")
-        required = bool(step.get("required", True))
+            raise PlanInputError("规划步骤格式无效")
+        names = step.get("tools")
+        if not isinstance(names, list) or not names:
+            raise PlanInputError(f"第 {index} 步缺少执行工具")
+        if not all(isinstance(name, str) and name.strip() for name in names):
+            raise PlanInputError(f"第 {index} 步工具名无效")
+        tools = {name.strip() for name in names}
+        if not tools <= ceiling:
+            raise PlanInputError(f"第 {index} 步工具不在允许范围内")
+        allowed.update(tools)
+        required = step.get("required", True)
+        if not isinstance(required, bool):
+            raise PlanInputError(f"第 {index} 步 required 必须是布尔值")
         normalized_steps.append({
             "id": str(step.get("id") or f"step-{index}"),
             "intent": str(step.get("intent") or "执行数据查询").strip(),
@@ -141,8 +155,12 @@ def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec
             "verify": str(step.get("verify") or "工具返回可用结果").strip(),
         })
 
-    contract = raw.get("output_contract") if isinstance(raw.get("output_contract"), dict) else {}
-    allow_empty = bool(contract.get("allow_empty_result", False))
+    contract = raw.get("output_contract", {})
+    if not isinstance(contract, dict):
+        raise PlanInputError("output_contract 必须是对象")
+    allow_empty = contract.get("allow_empty_result", False)
+    if not isinstance(allow_empty, bool):
+        raise PlanInputError("output_contract.allow_empty_result 必须是布尔值")
     evidence = contract.get("required_evidence")
     if not isinstance(evidence, list):
         evidence = []
@@ -182,14 +200,11 @@ def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec
         "candidate_tools": sorted(allowed),
         "verification_conditions": list(candidate.verification_conditions),
         "risk_info": dict(candidate.risk_info),
-        "output_contract": {
-            "allow_empty_result": allow_empty,
-            "required_evidence": [str(x)[:160] for x in evidence if str(x).strip()][:8],
-        },
+        "output_contract": dict(candidate.output_contract),
     }
     policy = ScheduledExecutionPolicy(
         allowed_tools=frozenset(allowed),
-        required_tools=frozenset(required_tools_for_steps(normalized_steps)),
+        required_tools=frozenset(validation.tool_policy["required_tools"]),
         tool_timeout_sec=min(75.0, max(10.0, timeout_sec - 15.0)),
         erp_step_timeout_sec=min(60.0, max(5.0, timeout_sec - 20.0)),
         final_reserve_sec=min(15.0, max(5.0, timeout_sec / 6)),
@@ -206,10 +221,10 @@ def parse_json_object(text: str) -> Dict[str, Any]:
     except json.JSONDecodeError:
         match = re.search(r"\{.*\}", cleaned, flags=re.S)
         if not match:
-            raise ValueError("模型未返回 JSON 规划")
+            raise PlanInputError("模型未返回 JSON 规划")
         value = json.loads(match.group(0))
     if not isinstance(value, dict):
-        raise ValueError("模型规划不是 JSON 对象")
+        raise PlanInputError("模型规划不是 JSON 对象")
     return value
 
 
@@ -258,8 +273,7 @@ async def create_plan(*, db: Any, org_id: str, definition: Dict[str, Any]) -> tu
         "available_tools": tool_descriptions,
         "required_output_schema": {
             "objective": "string",
-            "allowed_tools": ["tool name; only from available_tools"],
-            "steps": [{"id": "string", "intent": "string", "tools": ["tool"], "required": "boolean; true only when the step is necessary for the result", "verify": "string"}],
+            "steps": [{"id": "string", "intent": "string", "tools": ["tool name; only from available_tools"], "required": "boolean; true only when the step is necessary for the result", "verify": "string"}],
             "output_contract": {"allow_empty_result": False, "required_evidence": ["string"]},
         },
     }
@@ -304,7 +318,10 @@ def completion_gate(*, result: Any, policy: ScheduledExecutionPolicy) -> Dict[st
     missing = policy.required_tools - successful_tools
     if missing:
         reasons.append(f"required_tools_missing:{','.join(sorted(missing))}")
-    if not policy.allow_empty_result and "查询结果为空" in text:
+    # 即使所有步骤都可选，空查询也需要已授权工具的成功记录。
+    if "查询结果为空" in text and (
+        not policy.allow_empty_result or not successful_tools.intersection(policy.allowed_tools)
+    ):
         reasons.append("empty_business_result")
     return {
         "passed": not reasons,

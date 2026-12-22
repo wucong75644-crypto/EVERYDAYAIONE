@@ -198,7 +198,8 @@ async def test_begin_persists_draft_before_background_planning():
 
 
 @pytest.mark.asyncio
-async def test_complete_enriches_same_changeset_and_notifies_client():
+@pytest.mark.parametrize("recovery", [False, True])
+async def test_complete_enriches_same_changeset_and_notifies_client(recovery):
     repo = _Repo()
     repo.row.update({
         "operation": "create", "status": "draft", "base_snapshot": {},
@@ -209,6 +210,9 @@ async def test_complete_enriches_same_changeset_and_notifies_client():
         },
         "policy_snapshot": {}, "patch": [], "diff": {},
     })
+    if recovery:
+        repo.row["recovery_of_id"] = "failed-create"
+        repo.row["policy_snapshot"] = {"submission": {"mode": "apply_if_allowed"}}
     db = _Db()
     service = ScheduledTaskChangeSetService(db, user_id="u1", org_id="org1")
     service._build_release = AsyncMock(return_value=_release())
@@ -222,6 +226,9 @@ async def test_complete_enriches_same_changeset_and_notifies_client():
 
     assert repo.row["id"] == "cs1"
     assert repo.row["status"] == "awaiting_approval"
+    assert "submission" not in repo.row["policy_snapshot"]
+    service._build_release.assert_awaited_once()
+    service.adapter.preflight.assert_awaited_once()
     assert repo.row["plan_snapshot"]
     notify.assert_awaited_once_with(
         "u1", {"type": "changeset_updated", "payload": {"change_set_id": "cs1", "status": "awaiting_approval"}},
@@ -395,3 +402,39 @@ async def test_missing_frequency_is_rejected_with_user_facing_message(frequency)
             "name": "日报", "prompt": "查询昨天付款订单数", "time_str": "08:00",
             "schedule_type": frequency, "push_target": {"type": "wecom_user", "wecom_userid": "wx1"},
         }))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step,reason", [
+    ({"tools": ["web_search"], "required": "false"}, "第 1 步 required 必须是布尔值"),
+    ({"tools": []}, "第 1 步缺少执行工具"),
+    ({"tools": ["private-input"]}, "第 1 步工具不在允许范围内"),
+])
+async def test_planning_failure_preserves_safe_reason_before_preflight(step, reason):
+    from services.scheduler.scheduled_task_workflow import validate_plan
+
+    repo = _Repo()
+    repo.row.update(operation="create", proposed_snapshot={"prompt": "private-input"})
+    repo.transition = MagicMock(wraps=repo.transition)
+    service = ScheduledTaskChangeSetService(_Db(), user_id="u1", org_id="org1")
+    service.adapter.preflight = AsyncMock()
+
+    async def plan(**kwargs):
+        return validate_plan(
+            {"objective": "private-input", "allowed_tools": ["web_search"], "steps": [step]},
+            available_tools={"web_search"}, timeout_sec=180,
+        )
+
+    with (
+        patch("services.scheduler.scheduled_task_change_adapter.ChangeSetRepository", return_value=repo),
+        patch("services.scheduler.scheduled_task_workflow.create_plan", plan),
+        patch("services.websocket_manager.ws_manager.send_to_user", AsyncMock()),
+    ):
+        await service.complete("cs1")
+
+    failure = repo.transition.call_args.kwargs
+    assert failure["event_type"] == "planning_failed"
+    assert failure["next_status"] == "failed"
+    assert failure["payload"]["error_message"] == reason
+    assert "private-input" not in str(failure["payload"])
+    service.adapter.preflight.assert_not_awaited()

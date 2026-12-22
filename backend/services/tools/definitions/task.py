@@ -11,7 +11,7 @@ def _schema_manage_scheduled_task():
             "name": "manage_scheduled_task",
             "description": (
                 "创建、查看、修改、暂停、恢复、删除定时任务。\n"
-                "create：直接把用户需求整理为 definition 对象，并用 recipient 指定收件对象。"
+                "create 和 update 的收件人 recipient 与 action、definition 同级，不写入 definition。创建示例 {\"action\":\"create\",\"recipient\":\"我本人（网页端）\",\"definition\":{\"prompt\":\"汇总当天的人工智能新闻\"}}。"
                 "prompt 是每次实际执行的完整业务要求，保留数据日期、店铺、指标口径、分组、筛选和输出要求；"
                 "不要包含创建任务、触发时间或发送动作。任务将独立运行，不要依赖当前聊天中的省略指代。"
                 "只填写用户明确给出的安排；缺项就省略相应字段，由表单补齐，不能猜默认时间或频率。"
@@ -63,7 +63,7 @@ def _schema_manage_scheduled_task():
                             "output_format": {"type": "string", "title": "输出格式", "enum": ["表格", "列表", "项目符号", "文字", "Markdown表格", "CSV"], "description": "只修改输出形式时使用；原业务要求保持。"},
                         },
                     },
-                    "recipient": {"type": "string", "description": "用户指定的收件人/渠道原意，如 我、我（企微）、销售群、张三。不知道则省略，不能把指定群改为自己。后端解析真实身份并检查权限。"},
+                    "recipient": {"type": "string", "description": "顶层字段，保留用户指定的收件人/渠道原意，如 我、我（企微）、销售群、张三。不知道则省略，不能把指定群改为自己。后端解析真实身份并检查权限。"},
                     "action": {
                         "type": "string",
                         "enum": ["create", "list", "update", "pause", "resume", "delete"],

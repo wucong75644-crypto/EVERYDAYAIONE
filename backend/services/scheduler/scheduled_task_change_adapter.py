@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from typing import Any, Mapping
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from loguru import logger
+
 from core.exceptions import ValidationError as DomainValidationError
 
 from services.changeset.contracts import (
@@ -723,6 +725,11 @@ class ScheduledTaskChangeSetService:
                 proposed_snapshot=dict(row.get("proposed_snapshot") or {}), patch=tuple(row.get("patch") or ()),
                 diff=dict(row.get("diff") or {}), policy_snapshot=dict(row.get("policy_snapshot") or {}),
             )
+            # 重新规划只生成待确认方案，不沿用失败请求的直提许可。
+            if row.get("recovery_of_id"):
+                policy = dict(context.policy_snapshot)
+                policy.pop("submission", None)
+                context = replace(context, policy_snapshot=policy)
             release = await self._build_release(context.operation, context.proposed_snapshot, context.policy_snapshot,
                                                 base=context.base_snapshot)
             released_tools = set(release.tool_policy.get("allowed_tools", []))
@@ -785,12 +792,25 @@ class ScheduledTaskChangeSetService:
                 await self._transition(service, change_set_id, "preflighting", "awaiting_approval" if preflight.passed else "rejected",
                                        "awaiting_approval" if preflight.passed else "preflight_rejected", {"reasons": list(preflight.reasons)})
         except Exception as exc:
+            from services.scheduler.scheduled_task_workflow import PlanInputError
+
+            # 仅记录受控校验原因。其他异常可能包含请求正文、模型输出或数据库信息。
+            payload = {"error_type": type(exc).__name__}
+            if isinstance(exc, PlanInputError):
+                payload["error_message"] = str(exc)
+            frame = exc.__traceback__
+            while frame.tb_next:
+                frame = frame.tb_next
+            logger.warning(
+                "scheduled_change_failed | change_set={} | source={}:{} | error={}",
+                change_set_id, frame.tb_frame.f_code.co_name, frame.tb_lineno, payload,
+            )
             try:
                 current = repo.get(change_set_id, self.org_id)
                 if owns_planning and current.get("status") in {"resolving", "proposed", "validating", "preflighting"}:
                     repo.transition(change_set_id=change_set_id, org_id=self.org_id, expected_status=current["status"], next_status="failed",
                                     actor_id=self.user_id, actor_type="system", event_type="planning_failed",
-                                    payload={"error_type": type(exc).__name__})
+                                    payload=payload)
             except Exception:
                 pass
         finally:
@@ -868,7 +888,7 @@ class ScheduledTaskChangeSetService:
                 ),
             },
         )
-        release = await self._build_release(operation, normalized_snapshot, assessment.as_snapshot())
+        release = await self._build_release(operation, normalized_snapshot, assessment.as_snapshot(), base=base)
         # 工具范围由发布计划决定；对 update 重新比较一次，避免模型在计划阶段
         # 扩大工具白名单却仍沿用低风险标签。
         released_tools = set(release.tool_policy.get("allowed_tools", []))
@@ -993,10 +1013,10 @@ class ScheduledTaskChangeSetService:
             candidate = PlanCandidate(
                 target={"resource_type": TASK_RESOURCE_TYPE, "operation": operation},
                 input_contract={"type": "scheduled_task_definition"},
-                output_contract=legacy_plan.get("output_contract") or {},
+                output_contract=legacy_plan["output_contract"],
                 steps=tuple(PlanStep(
                     step_id=str(step.get("id") or f"step-{index}"), intent=str(step.get("intent") or "执行任务"),
-                    tools=tuple(step.get("tools") or []), required=bool(step.get("required", True)),
+                    tools=tuple(step.get("tools") or []), required=step["required"],
                     verification=str(step.get("verify") or ""),
                 ) for index, step in enumerate(legacy_plan.get("steps") or [], start=1)),
                 candidate_tools=tuple(sorted(legacy_policy.allowed_tools)),
@@ -1004,7 +1024,11 @@ class ScheduledTaskChangeSetService:
                 risk_info=dict(risk),
             )
             # legacy_plan 已由 scheduled_task_workflow 的白名单校验过；这里再次经过通用 Registry。
-            return framework.release(candidate, execution_mode="scheduled")
+            release = framework.release(candidate, execution_mode="scheduled")
+            return replace(release, tool_policy={
+                **release.tool_policy,
+                "allow_empty_result": legacy_policy.allow_empty_result,
+            })
         candidate = PlanCandidate(
             target={"resource_type": TASK_RESOURCE_TYPE, "operation": operation},
             input_contract={"type": "scheduled_task_definition"}, output_contract={"result": "change_set"},
