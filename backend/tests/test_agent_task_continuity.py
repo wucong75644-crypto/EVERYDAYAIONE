@@ -5,6 +5,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from tests.kernel_fixtures import kernel_dependencies  # noqa: F401
+
 from services.tools import ToolCall, ToolPolicy, build_legacy_catalog
 from services.scheduler.task_definition_input import task_definition_input, TaskDefinitionInputError
 from services.scheduler.chat_task_manager import handle_form_submit
@@ -142,7 +144,7 @@ async def test_real_executor_reuses_org_connection_and_scoped_read_handler(monke
     assert remote.await_count == 1
 
 
-async def test_existing_sandbox_file_survives_kernel_recreation(tmp_path):
+async def test_existing_sandbox_file_survives_kernel_recreation(tmp_path, kernel_dependencies):
     """Capability probe, not a live social/ERP monitoring acceptance test."""
     from services.sandbox.kernel_manager import KernelManager
     from services.sandbox.executor import SandboxExecutor

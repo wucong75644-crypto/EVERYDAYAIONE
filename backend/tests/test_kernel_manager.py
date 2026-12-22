@@ -19,6 +19,8 @@ import tempfile
 
 import pytest
 
+from tests.kernel_fixtures import empty_kernel_manager, kernel_dependencies, km  # noqa: F401
+
 from services.sandbox.kernel_manager import KernelManager
 
 
@@ -40,15 +42,6 @@ def temp_dirs():
         shutil.rmtree(ws, ignore_errors=True)
         shutil.rmtree(st, ignore_errors=True)
         shutil.rmtree(out, ignore_errors=True)
-
-
-@pytest.fixture
-async def km():
-    """创建并启动 KernelManager，测试后关闭"""
-    manager = KernelManager()
-    await manager.start()
-    yield manager
-    await manager.shutdown()
 
 
 # ============================================================
@@ -111,13 +104,13 @@ class TestBasic:
         await km.destroy("conv1")
         assert km.active_count() == 0
 
-    async def test_destroy_nonexistent(self, km):
+    async def test_destroy_nonexistent(self, empty_kernel_manager):
         """销毁不存在的 Kernel 不报错"""
-        await km.destroy("nonexistent")
+        await empty_kernel_manager.destroy("nonexistent")
 
-    async def test_execute_nonexistent_raises(self, km):
+    async def test_execute_nonexistent_raises(self, empty_kernel_manager):
         with pytest.raises(KeyError):
-            await km.execute("nonexistent", "print(1)", 10)
+            await empty_kernel_manager.execute("nonexistent", "print(1)", 10)
 
 
 # ============================================================
@@ -129,9 +122,9 @@ class TestBasic:
 class TestInterrupt:
     """kernel SIGINT 中断机制"""
 
-    async def test_interrupt_nonexistent_returns_false(self, km):
+    async def test_interrupt_nonexistent_returns_false(self, empty_kernel_manager):
         """不存在的 kernel → 返回 False，不报错"""
-        assert km.interrupt("nonexistent") is False
+        assert empty_kernel_manager.interrupt("nonexistent") is False
 
     async def test_interrupt_alive_kernel_returns_true(self, km, temp_dirs):
         """活的 kernel → 成功发送 SIGINT 返回 True"""
@@ -360,7 +353,7 @@ class TestConcurrency:
 
 class TestShutdown:
 
-    async def test_shutdown_destroys_all(self, temp_dirs):
+    async def test_shutdown_destroys_all(self, temp_dirs, kernel_dependencies):
         km = KernelManager()
         await km.start()
 

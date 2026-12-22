@@ -11,8 +11,9 @@ from pathlib import Path
 
 import pytest
 
+from tests.kernel_fixtures import empty_kernel_manager, kernel_dependencies, km  # noqa: F401
+
 from services.sandbox.executor import SandboxExecutor
-from services.sandbox.kernel_manager import KernelManager
 
 
 @pytest.fixture
@@ -27,15 +28,6 @@ def ws(tmp_path):
         "output": str(output),
         "staging": str(staging),
     }
-
-
-@pytest.fixture
-async def km():
-    """创建并启动 KernelManager"""
-    manager = KernelManager()
-    await manager.start()
-    yield manager
-    await manager.shutdown()
 
 
 @pytest.fixture

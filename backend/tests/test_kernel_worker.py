@@ -20,6 +20,8 @@ import tempfile
 
 import pytest
 
+from tests.kernel_fixtures import kernel_dependencies  # noqa: F401
+
 
 @pytest.fixture
 def kernel_dirs():
@@ -34,7 +36,7 @@ def kernel_dirs():
 
 
 @pytest.fixture
-def kernel_proc(kernel_dirs):
+def kernel_proc(kernel_dirs, kernel_dependencies):
     """启动 kernel_worker 子进程，测试后关闭"""
     workspace, staging, output = kernel_dirs
     proc = subprocess.Popen(
