@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from typing import Any, Mapping
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from loguru import logger
+
 from core.exceptions import ValidationError as DomainValidationError
 
 from services.changeset.contracts import (
@@ -785,12 +787,25 @@ class ScheduledTaskChangeSetService:
                 await self._transition(service, change_set_id, "preflighting", "awaiting_approval" if preflight.passed else "rejected",
                                        "awaiting_approval" if preflight.passed else "preflight_rejected", {"reasons": list(preflight.reasons)})
         except Exception as exc:
+            from services.scheduler.scheduled_task_workflow import PlanInputError
+
+            # 仅记录受控校验原因。其他异常可能包含请求正文、模型输出或数据库信息。
+            payload = {"error_type": type(exc).__name__}
+            if isinstance(exc, PlanInputError):
+                payload["error_message"] = str(exc)
+            frame = exc.__traceback__
+            while frame.tb_next:
+                frame = frame.tb_next
+            logger.warning(
+                "scheduled_change_failed | change_set={} | source={}:{} | error={}",
+                change_set_id, frame.tb_frame.f_code.co_name, frame.tb_lineno, payload,
+            )
             try:
                 current = repo.get(change_set_id, self.org_id)
                 if owns_planning and current.get("status") in {"resolving", "proposed", "validating", "preflighting"}:
                     repo.transition(change_set_id=change_set_id, org_id=self.org_id, expected_status=current["status"], next_status="failed",
                                     actor_id=self.user_id, actor_type="system", event_type="planning_failed",
-                                    payload={"error_type": type(exc).__name__})
+                                    payload=payload)
             except Exception:
                 pass
         finally:

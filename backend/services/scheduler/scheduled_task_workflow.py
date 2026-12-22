@@ -102,38 +102,44 @@ class ScheduledExecutionPolicy:
         }
 
 
+class PlanInputError(ValueError):
+    """可写入变更事件的校验原因。只使用固定文案和步骤序号。"""
+
+
 def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec: int) -> tuple[Dict[str, Any], ScheduledExecutionPolicy]:
     """校验模型规划并编译为系统可执行的 policy，拒绝模型虚构的能力。"""
     if not isinstance(raw, dict):
-        raise ValueError("规划结果不是对象")
+        raise PlanInputError("规划结果不是对象")
 
     objective = str(raw.get("objective") or "").strip()
     if not objective:
-        raise ValueError("规划缺少任务目标")
+        raise PlanInputError("规划缺少任务目标")
 
     raw_tools = raw.get("allowed_tools")
     if not isinstance(raw_tools, list):
-        raise ValueError("规划缺少 allowed_tools")
+        raise PlanInputError("规划缺少 allowed_tools")
     allowed = {str(x).strip() for x in raw_tools if str(x).strip()}
     if not allowed:
-        raise ValueError("规划没有可执行工具")
+        raise PlanInputError("规划没有可执行工具")
     illegal = allowed - available_tools
     if illegal:
-        raise ValueError(f"规划包含未授权工具: {', '.join(sorted(illegal))}")
+        raise PlanInputError("规划包含未授权工具")
 
     steps = raw.get("steps")
     if not isinstance(steps, list) or not steps:
-        raise ValueError("规划缺少执行步骤")
+        raise PlanInputError("规划缺少执行步骤")
     normalized_steps: List[Dict[str, Any]] = []
     for index, step in enumerate(steps, start=1):
         if not isinstance(step, dict):
-            raise ValueError("规划步骤格式无效")
+            raise PlanInputError("规划步骤格式无效")
         tools = {str(x).strip() for x in step.get("tools", []) if str(x).strip()}
-        if not tools or not tools <= allowed:
-            raise ValueError(f"第 {index} 步工具不在允许范围内")
+        if not tools:
+            raise PlanInputError(f"第 {index} 步缺少执行工具")
+        if not tools <= allowed:
+            raise PlanInputError(f"第 {index} 步工具不在允许范围内")
         required = step.get("required", True)
         if not isinstance(required, bool):
-            raise ValueError(f"第 {index} 步 required 必须是布尔值")
+            raise PlanInputError(f"第 {index} 步 required 必须是布尔值")
         normalized_steps.append({
             "id": str(step.get("id") or f"step-{index}"),
             "intent": str(step.get("intent") or "执行数据查询").strip(),
@@ -144,10 +150,10 @@ def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec
 
     contract = raw.get("output_contract", {})
     if not isinstance(contract, dict):
-        raise ValueError("output_contract 必须是对象")
+        raise PlanInputError("output_contract 必须是对象")
     allow_empty = contract.get("allow_empty_result", False)
     if not isinstance(allow_empty, bool):
-        raise ValueError("output_contract.allow_empty_result 必须是布尔值")
+        raise PlanInputError("output_contract.allow_empty_result 必须是布尔值")
     evidence = contract.get("required_evidence")
     if not isinstance(evidence, list):
         evidence = []
@@ -208,10 +214,10 @@ def parse_json_object(text: str) -> Dict[str, Any]:
     except json.JSONDecodeError:
         match = re.search(r"\{.*\}", cleaned, flags=re.S)
         if not match:
-            raise ValueError("模型未返回 JSON 规划")
+            raise PlanInputError("模型未返回 JSON 规划")
         value = json.loads(match.group(0))
     if not isinstance(value, dict):
-        raise ValueError("模型规划不是 JSON 对象")
+        raise PlanInputError("模型规划不是 JSON 对象")
     return value
 
 
