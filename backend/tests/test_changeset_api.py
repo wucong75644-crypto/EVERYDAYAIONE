@@ -104,3 +104,35 @@ def test_active_returns_only_recoverable_changesets_for_the_current_actor():
 
     assert response.status_code == 200
     assert [row["id"] for row in response.json()["data"]] == ["cs-1"]
+
+
+def test_recover_failed_scheduled_creation_starts_planning_once():
+    from unittest.mock import AsyncMock, patch
+    from api.deps import get_db
+    from services.scheduler.scheduled_task_change_adapter import ScheduledTaskChangeSetService
+
+    failed = dict(_row(), resource_type="scheduled_task", operation="create", status="failed",
+                  policy_snapshot={"submission": {"mode": "apply_if_allowed"}})
+    db = DB([failed])
+    app = _app(db)
+    app.dependency_overrides[get_db] = lambda: db
+    client = TestClient(app)
+    with (
+        patch("api.routes.change_sets.ChangeSetRepository") as factory,
+        patch.object(ScheduledTaskChangeSetService, "complete", new_callable=AsyncMock) as complete,
+    ):
+        repo = factory.return_value
+        repo.get.return_value = failed
+        repo.list_checks.return_value = []
+        repo.list_events.return_value = [{"event_type": "planning_failed", "from_status": "resolving"}]
+        repo.get_by_idempotency_key.return_value = None
+        repo.create.side_effect = lambda data: dict(failed, **data, id="recovered", status="draft")
+        response = client.post("/api/change-sets/cs-1/recover", json={})
+        assert response.status_code == 200
+        complete.assert_awaited_once_with("recovered")
+        saved = dict(response.json()["data"], status="awaiting_approval", recovery_of_id="cs-1")
+        repo.get_by_idempotency_key.return_value = saved
+        replay = client.post("/api/change-sets/cs-1/recover", json={})
+        assert replay.status_code == 200 and replay.json()["data"]["id"] == "recovered"
+        repo.create.assert_called_once()
+        complete.assert_awaited_once()

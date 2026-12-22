@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import Any, Dict
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Body, HTTPException
 from pydantic import BaseModel, Field
 
 from api.deps import CurrentUserId, Database, OrgCtx, ScopedDB
@@ -22,12 +22,14 @@ from schemas.changeset import (
 )
 from services.changeset.repository import (
     ChangeSetConcurrencyError,
+    ChangeSetIdempotencyConflict,
     ChangeSetNotFound,
     ChangeSetRepository,
 )
 from services.changeset.service import ChangeSetService
 from services.scheduler.scheduled_task_change_adapter import (
     ScheduledTaskChangeAdapter,
+    ScheduledTaskChangeSetService,
     build_change_set_approval_actions,
 )
 from services.skills.chat_creation import commit_draft, content_digest, _org_admin
@@ -301,6 +303,8 @@ async def confirm_change_set(
 async def recover_change_set(
     change_set_id: str,
     payload: RecoverChangeSetRequest,
+    background: BackgroundTasks,
+    db: Database,
     user_id: CurrentUserId,
     org_ctx: OrgCtx,
     scoped_db: ScopedDB,
@@ -310,11 +314,29 @@ async def recover_change_set(
     row = _get_owned(repo, change_set_id, org_id, user_id, org_ctx)
     if str(row.get("created_by")) != str(user_id):
         raise HTTPException(403, "只有变更发起人可以恢复 ChangeSet")
+    # 仅恢复尚未生成计划的定时创建。提交失败不能当成规划失败重新派发。
+    replan = False
+    key = payload.idempotency_key
+    if (row["resource_type"] == "scheduled_task" and row["operation"] == "create"
+            and row["status"] == "failed" and not row.get("plan_snapshot")):
+        events = repo.list_events(change_set_id, org_id)
+        replan = bool(events and events[-1]["event_type"] == "planning_failed"
+                      and events[-1]["from_status"] == "resolving")
+    if replan:
+        key = key or f"scheduled-task:replan:{change_set_id}"
+        existing = repo.get_by_idempotency_key(org_id=org_id, idempotency_key=key)
+        if existing:
+            if str(existing.get("recovery_of_id")) != change_set_id or str(existing.get("created_by")) != user_id:
+                raise HTTPException(409, "请求标识已绑定其他变更")
+            return {"success": True, "data": _to_dto(existing, repo.list_checks(existing["id"], org_id))}
     try:
         recovered = ChangeSetService(repo).recover_failed(
             change_set_id=change_set_id, org_id=org_id,
-            actor_id=user_id, idempotency_key=payload.idempotency_key,
+            actor_id=user_id, idempotency_key=key,
         )
-    except ChangeSetConcurrencyError as exc:
+    except (ChangeSetConcurrencyError, ChangeSetIdempotencyConflict) as exc:
         raise HTTPException(409, str(exc))
+    if replan and recovered["status"] == "draft":
+        service = ScheduledTaskChangeSetService(db, user_id=user_id, org_id=org_id)
+        background.add_task(service.complete, str(recovered["id"]))
     return {"success": True, "data": _to_dto(recovered, repo.list_checks(recovered["id"], org_id))}

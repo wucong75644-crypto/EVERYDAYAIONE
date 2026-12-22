@@ -725,6 +725,11 @@ class ScheduledTaskChangeSetService:
                 proposed_snapshot=dict(row.get("proposed_snapshot") or {}), patch=tuple(row.get("patch") or ()),
                 diff=dict(row.get("diff") or {}), policy_snapshot=dict(row.get("policy_snapshot") or {}),
             )
+            # 重新规划只生成待确认方案，不沿用失败请求的直提许可。
+            if row.get("recovery_of_id"):
+                policy = dict(context.policy_snapshot)
+                policy.pop("submission", None)
+                context = replace(context, policy_snapshot=policy)
             release = await self._build_release(context.operation, context.proposed_snapshot, context.policy_snapshot,
                                                 base=context.base_snapshot)
             released_tools = set(release.tool_policy.get("allowed_tools", []))

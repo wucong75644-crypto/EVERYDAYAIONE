@@ -115,16 +115,19 @@ def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec
     if not objective:
         raise PlanInputError("规划缺少任务目标")
 
-    raw_tools = raw.get("allowed_tools")
-    if not isinstance(raw_tools, list):
-        raise PlanInputError("规划缺少 allowed_tools")
-    allowed = {str(x).strip() for x in raw_tools if str(x).strip()}
-    if not allowed:
-        raise PlanInputError("规划没有可执行工具")
-    illegal = allowed - available_tools
-    if illegal:
-        raise PlanInputError("规划包含未授权工具")
+    # 新计划只声明步骤。旧格式显式提供的工具范围仍是额外上限，不能靠步骤扩大。
+    ceiling = available_tools
+    if "allowed_tools" in raw:
+        declared = raw["allowed_tools"]
+        if not isinstance(declared, list) or not declared or not all(
+            isinstance(name, str) and name.strip() for name in declared
+        ):
+            raise PlanInputError("allowed_tools 必须是非空工具名数组")
+        ceiling = {name.strip() for name in declared}
+        if not ceiling <= available_tools:
+            raise PlanInputError("规划包含未授权工具")
 
+    allowed: set[str] = set()
     steps = raw.get("steps")
     if not isinstance(steps, list) or not steps:
         raise PlanInputError("规划缺少执行步骤")
@@ -132,11 +135,15 @@ def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec
     for index, step in enumerate(steps, start=1):
         if not isinstance(step, dict):
             raise PlanInputError("规划步骤格式无效")
-        tools = {str(x).strip() for x in step.get("tools", []) if str(x).strip()}
-        if not tools:
+        names = step.get("tools")
+        if not isinstance(names, list) or not names:
             raise PlanInputError(f"第 {index} 步缺少执行工具")
-        if not tools <= allowed:
+        if not all(isinstance(name, str) and name.strip() for name in names):
+            raise PlanInputError(f"第 {index} 步工具名无效")
+        tools = {name.strip() for name in names}
+        if not tools <= ceiling:
             raise PlanInputError(f"第 {index} 步工具不在允许范围内")
+        allowed.update(tools)
         required = step.get("required", True)
         if not isinstance(required, bool):
             raise PlanInputError(f"第 {index} 步 required 必须是布尔值")
@@ -266,8 +273,7 @@ async def create_plan(*, db: Any, org_id: str, definition: Dict[str, Any]) -> tu
         "available_tools": tool_descriptions,
         "required_output_schema": {
             "objective": "string",
-            "allowed_tools": ["tool name; only from available_tools"],
-            "steps": [{"id": "string", "intent": "string", "tools": ["tool"], "required": "boolean; true only when the step is necessary for the result", "verify": "string"}],
+            "steps": [{"id": "string", "intent": "string", "tools": ["tool name; only from available_tools"], "required": "boolean; true only when the step is necessary for the result", "verify": "string"}],
             "output_contract": {"allow_empty_result": False, "required_evidence": ["string"]},
         },
     }

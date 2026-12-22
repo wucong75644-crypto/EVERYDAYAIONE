@@ -642,7 +642,9 @@ class ChatTaskManager:
     def _request_target(self, recipient: str, targets) -> Dict[str, Any] | None:
         self_name = re.sub(r"[（）()\s]", "", recipient)
         self_name = re.sub(r"^(?:发送|推送|发)?(?:给|到)", "", self_name)
-        if not recipient or self_name in {"我", "自己", "我自己", "本人", "self", "网页", "我网页"}:
+        if not recipient or self_name in {"self", "网页"} or re.fullmatch(
+            r"(?:我|自己|我自己|本人|我本人)(?:网页端?)?", self_name
+        ):
             return {"type": "web", "user_id": self.user_id}
         matches = []
         for option in targets:

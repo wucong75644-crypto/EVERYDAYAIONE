@@ -198,7 +198,8 @@ async def test_begin_persists_draft_before_background_planning():
 
 
 @pytest.mark.asyncio
-async def test_complete_enriches_same_changeset_and_notifies_client():
+@pytest.mark.parametrize("recovery", [False, True])
+async def test_complete_enriches_same_changeset_and_notifies_client(recovery):
     repo = _Repo()
     repo.row.update({
         "operation": "create", "status": "draft", "base_snapshot": {},
@@ -209,6 +210,9 @@ async def test_complete_enriches_same_changeset_and_notifies_client():
         },
         "policy_snapshot": {}, "patch": [], "diff": {},
     })
+    if recovery:
+        repo.row["recovery_of_id"] = "failed-create"
+        repo.row["policy_snapshot"] = {"submission": {"mode": "apply_if_allowed"}}
     db = _Db()
     service = ScheduledTaskChangeSetService(db, user_id="u1", org_id="org1")
     service._build_release = AsyncMock(return_value=_release())
@@ -222,6 +226,9 @@ async def test_complete_enriches_same_changeset_and_notifies_client():
 
     assert repo.row["id"] == "cs1"
     assert repo.row["status"] == "awaiting_approval"
+    assert "submission" not in repo.row["policy_snapshot"]
+    service._build_release.assert_awaited_once()
+    service.adapter.preflight.assert_awaited_once()
     assert repo.row["plan_snapshot"]
     notify.assert_awaited_once_with(
         "u1", {"type": "changeset_updated", "payload": {"change_set_id": "cs1", "status": "awaiting_approval"}},

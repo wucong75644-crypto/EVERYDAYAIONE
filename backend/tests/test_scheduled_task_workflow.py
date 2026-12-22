@@ -365,3 +365,51 @@ async def test_optional_empty_query_real_loop(mode, args, calls):
     assert result.status == ("success" if calls else "error")
     assert result.completion_gate["successful_tools"] == (["web_search"] if calls else [])
     assert result.completion_gate["reasons"] == ([] if calls else ["empty_business_result"])
+
+
+@pytest.mark.asyncio
+async def test_news_plan_uses_only_step_tools_as_model_input():
+    import json
+
+    raw = _raw_plan()
+    del raw["allowed_tools"]
+    raw["steps"].append({"tools": ["web_search", "code_execute"], "required": True})
+    seen = []
+
+    async def stream_chat(**kwargs):
+        seen.append(json.loads(kwargs["messages"][-1]["content"])["required_output_schema"])
+        yield SimpleNamespace(content=json.dumps(raw), prompt_tokens=1, completion_tokens=1, finish_reason="stop")
+
+    session = SimpleNamespace(stream_chat=stream_chat, close=AsyncMock())
+    with (
+        patch("services.scheduler.scheduled_task_workflow.preflight_allowed_tool_names",
+              return_value={"web_search", "code_execute", "file_search", "file_analyze"}),
+        patch("services.model_gateway.get_model_gateway") as gateway,
+    ):
+        gateway.return_value.open_chat.return_value = session
+        plan, policy = await create_plan(db=Mock(), org_id="org", definition={
+            "name": "新闻", "prompt": "联网搜索一条人工智能新闻，工作区资料可选",
+            "schedule_type": "daily", "timeout_sec": 180,
+        })
+    assert len(seen) == 1 and "allowed_tools" not in seen[0]
+    assert plan["candidate_tools"] == ["code_execute", "file_search", "web_search"]
+    assert policy.allowed_tools == set(plan["candidate_tools"])
+    assert policy.required_tools == {"web_search", "code_execute"}
+    session.close.assert_awaited_once()
+
+
+def test_explicit_tool_limit_cannot_be_widened_by_step():
+    raw = _raw_plan()
+    raw["allowed_tools"] = ["web_search"]
+    raw["steps"][1] = {"tools": ["code_execute"], "required": True}
+    with pytest.raises(ValueError, match="第 2 步工具不在允许范围内"):
+        validate_plan(raw, available_tools={"web_search", "code_execute"}, timeout_sec=180)
+
+
+@pytest.mark.parametrize("tools", [["unknown"], "web_search", None, {}, [], [1], [None]])
+def test_step_only_plan_still_requires_authorized_tool_lists(tools):
+    raw = _raw_plan()
+    del raw["allowed_tools"]
+    raw["steps"][1]["tools"] = tools
+    with pytest.raises(ValueError, match="第 2 步"):
+        _compile(raw)
