@@ -5,6 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID,uuid4
 import pytest
+
+from tests.kernel_fixtures import kernel_dependencies  # noqa: F401
 from services.handlers.chat.execution_engine import _execute_tools,execute_chat,_build_replay_context
 from services.handlers.chat.execution_sink import CollectingExecutionSink
 from services.task_execution.direct_loop import (stage_native_calls,advance_results,end_candidate,bind_image_recipes,schemas,context_message)
@@ -434,7 +436,7 @@ async def test_original_method_saves_before_dispatch_and_reuses_actual_five_item
 
 
 @pytest.mark.asyncio
-async def test_chat_revision_discovery_and_binding_video_and_word(monkeypatch, tmp_path):
+async def test_chat_revision_discovery_and_binding_video_and_word(monkeypatch, tmp_path, kernel_dependencies):
     from docx import Document
     from services.agent.agent_result import AgentResult
     from services.handlers.chat import content_tools

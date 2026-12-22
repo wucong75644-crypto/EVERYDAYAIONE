@@ -1,9 +1,11 @@
 """Real local kernel and tool entry points with isolated identity and handler adapters."""
 from tests.test_tool_production_integration import setup, loop_for, tc, invoke, ChatHarness
 from tests.tool_runtime_support import MockHandlerExecutor
-from tests.test_kernel_manager import km, temp_dirs
+from tests.test_kernel_manager import temp_dirs
 from services.agent.agent_result import AgentResult
 import pytest
+
+from tests.kernel_fixtures import empty_kernel_manager, kernel_dependencies, km  # noqa: F401
 
 
 @pytest.mark.parametrize("entry", ["scheduled", "chat"])
@@ -14,8 +16,6 @@ async def test_kernel_reads_current_state(setup, monkeypatch, km, temp_dirs, ent
     executor = MockHandlerExecutor(agent_domain="general", task_id="task1", permission_mode="auto", **options)
     loop, context = loop_for(executor)
     chat = ChatHarness(executor.db)
-    # Fresh snapshot virtualenvs can take over 10s to import worker dependencies.
-    monkeypatch.setattr(km, "READY_TIMEOUT", 90.0)
     assert await km.get_or_create("c1", *temp_dirs())
 
     async def execute(name, args):

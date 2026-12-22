@@ -5,9 +5,10 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from tests.kernel_fixtures import empty_kernel_manager, kernel_dependencies, km  # noqa: F401
+
 from services.agent.tool_executor import ToolExecutor
 from services.agent.tool_result_cache import ToolResultCache
-from tests.test_kernel_manager import km
 from tests.test_tool_production_integration import setup, loop_for, tc
 from tests.tool_runtime_support import IdentityDB
 
@@ -80,7 +81,6 @@ async def test_cancel_during_kernel_dispatch_blocks_queued_call(scheduled, monke
 
 
 async def test_real_kernel_partial_effect_and_corrected_code(scheduled, km, monkeypatch):
-    monkeypatch.setattr(km, "READY_TIMEOUT", 90.0)
     monkeypatch.setattr("services.sandbox.kernel_manager.get_kernel_manager", lambda: km)
     real_start = km.get_or_create
     monkeypatch.setattr(km, "get_or_create", AsyncMock(return_value=False))
