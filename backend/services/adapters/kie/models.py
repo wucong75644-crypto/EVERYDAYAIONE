@@ -83,6 +83,13 @@ class ThinkingMode(str, Enum):
     DEFAULT = "default"  # 标准模式
     DEEP_THINK = "deep_think"  # Deep Think 超脑模式（PhD 级推理）
 
+    @classmethod
+    def from_host(cls, mode: Optional[str]) -> Optional["ThinkingMode"]:
+        """普通开启使用标准推理，只有显式 deep_think 才选择深度模式。"""
+        if mode == "enabled":
+            return cls.DEFAULT
+        return cls(mode) if mode else None
+
 
 class MessageRole(str, Enum):
     """消息角色"""
@@ -121,6 +128,10 @@ class ToolDefinition(BaseModel):
     """工具定义"""
     type: str = "function"
     function: FunctionDefinition
+
+
+class HostedToolDefinition(ToolDefinition):
+    """Provider-created function with the same wire schema as a local function."""
 
 
 class JsonSchema(BaseModel):

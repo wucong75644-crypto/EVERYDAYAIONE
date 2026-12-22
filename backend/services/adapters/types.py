@@ -7,7 +7,11 @@
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
-from typing import Optional, List, Dict, Any
+from typing import TYPE_CHECKING, Optional, List, Dict, Any
+
+if TYPE_CHECKING:
+    from services.model_gateway import ModelAttemptContext
+    from services.model_tool_offer import ModelToolOffer
 
 
 # ============================================================
@@ -88,6 +92,8 @@ class StreamChunk:
     cached_tokens: int = 0
     cache_creation_input_tokens: int = 0
 
+    attempt_context: Optional["ModelAttemptContext"] = field(default=None, repr=False, compare=False)
+
     @property
     def has_content(self) -> bool:
         return bool(self.content)
@@ -114,6 +120,7 @@ class ChatResponse:
     completion_tokens: int = 0              # 输出 token 数
     cached_tokens: int = 0
     cache_creation_input_tokens: int = 0
+    tool_offer: Optional["ModelToolOffer"] = field(default=None, repr=False, compare=False)
 
 
 @dataclass

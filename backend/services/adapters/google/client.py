@@ -149,8 +149,9 @@ class GoogleClient:
                 max_output_tokens=config.get("max_output_tokens", 8192),
             )
             from services.agent.observability.model_request import record_request
-            record_request({'model': model, 'input': contents,
-                            **generation_config.model_dump(exclude_none=True)}, 'google.generate_content')
+            from services.model_tool_offer import sdk_offer
+            config_data = generation_config.model_dump(exclude_none=True)
+            record_request({'model': model, 'input': contents, **config_data}, 'google.generate_content')
 
             logger.debug(
                 f"Google stream request | model={model} | "
@@ -167,6 +168,8 @@ class GoogleClient:
             # 逐块返回
             chunk_count = 0
             for chunk in response_stream:
+                if not chunk_count:
+                    sdk_offer(config_data, 'google.generate_content')
                 chunk_count += 1
                 yield chunk
 
@@ -215,8 +218,9 @@ class GoogleClient:
                 max_output_tokens=config.get("max_output_tokens", 8192),
             )
             from services.agent.observability.model_request import record_request
-            record_request({'model': model, 'input': contents,
-                            **generation_config.model_dump(exclude_none=True)}, 'google.generate_content')
+            from services.model_tool_offer import sdk_offer
+            config_data = generation_config.model_dump(exclude_none=True)
+            record_request({'model': model, 'input': contents, **config_data}, 'google.generate_content')
 
             logger.debug(
                 f"Google request | model={model} | "
@@ -230,6 +234,7 @@ class GoogleClient:
                 config=generation_config,
             )
 
+            sdk_offer(config_data, 'google.generate_content')
             logger.debug(f"Google request completed | model={model}")
             return response
 

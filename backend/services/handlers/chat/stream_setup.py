@@ -28,6 +28,7 @@ class PreparedChatStream:
     knowledge_question: str | None = None
     knowledge_input_facts: Any = None
     knowledge_candidates: Any = None
+    consumed_attempt: Any = None
 
     @property
     def adapter(self) -> Any:

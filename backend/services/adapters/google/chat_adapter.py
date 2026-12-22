@@ -17,6 +17,7 @@ from decimal import Decimal
 import httpx
 from loguru import logger
 
+from services.model_tool_offer import with_response_offer
 from ..base import (
     BaseChatAdapter,
     ModelProvider,
@@ -331,6 +332,7 @@ class GoogleChatAdapter(BaseChatAdapter):
             logger.error(f"Stream chat failed | error={str(e)}", exc_info=True)
             raise GoogleAPIError(f"流式聊天失败: {str(e)}") from e
 
+    @with_response_offer
     async def chat_sync(
         self,
         messages: List[Dict[str, Any]],

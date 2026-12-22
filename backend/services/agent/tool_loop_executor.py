@@ -64,6 +64,7 @@ class ToolLoopExecutor:
         # 兼容旧的构造参数名；生产调用方传入的是 ModelGatewaySession。
         self.adapter = adapter
         self.model_gateway = adapter
+        self.consumed_attempt = None
         self.skill_context = skill_context
         self.executor = executor
         self.all_tools = all_tools
@@ -499,6 +500,7 @@ class ToolLoopExecutor:
         turn_tokens = 0
         _prompt_tokens = 0
         _completion_tokens = 0
+        self.consumed_attempt = None
         self._last_provider_output = None
         self._last_reasoning_content = ""
         self._builtin_executed = False
@@ -511,6 +513,7 @@ class ToolLoopExecutor:
             thinking_mode=self.config.thinking_mode,
             enable_builtin_tools=True,
         ):
+            self.consumed_attempt = getattr(chunk, "attempt_context", None)
             event = getattr(chunk, "builtin_tool_event", None)
             if isinstance(event, dict) and event.get("status") == "completed":
                 self._builtin_executed = True
