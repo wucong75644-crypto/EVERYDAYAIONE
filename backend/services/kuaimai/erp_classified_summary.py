@@ -129,7 +129,7 @@ async def classified_summary(
     )
 
     try:
-        classifier = OrderClassifier.for_org(db, org_id)
+        classifier = await OrderClassifier.load_for_stats(db, org_id)
     except Exception as e:
         logger.warning(f"分类引擎加载异常，回退原逻辑 | error={e}")
         return None

@@ -78,6 +78,17 @@ async def get_async_db():
     return _async_db_client
 
 
+def active_async_peer(db):
+    """Only pair the application's plain singleton with its already open peer.
+
+    Scoped clients, transaction cursors and injected databases own their identity.
+    Never unwrap them or silently start another pool.
+    """
+    if db is not None and db is _local_db_client:
+        return _async_db_client
+    return None
+
+
 async def close_async_db() -> None:
     """关闭异步数据库连接池（应用关闭时调用）"""
     global _async_db_client

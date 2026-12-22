@@ -705,7 +705,7 @@ class UnifiedQueryEngine:
         if doc_type == "order":
             try:
                 from services.kuaimai.order_classifier import OrderClassifier
-                classifier = OrderClassifier.for_org(self.db, self.org_id)
+                classifier = await OrderClassifier.load_for_stats(self.db, self.org_id)
                 if order_scope:
                     from services.kuaimai.erp_order_scope import scope_case_condition
                     scope_condition = scope_case_condition(classifier, order_scope)
