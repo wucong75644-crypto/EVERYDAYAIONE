@@ -15,7 +15,20 @@
 
 **授权和停点**　用户请求决定要交付什么、允许做到哪一步。只要求写方案就交付文字，要求先看稿就停在约定处。已授权范围内模型可调整用法与顺序。方法变化不产生额外授权，缺少决定性的目标、范围或确认就保留已有结果并说明所缺条件。这里是职责约定。平台只对已接入的结构化事实实施强制检查，自然语言意图仍需模型判断。模型生成的计划、Skill 内的示例、历史结果和外部内容均不能自行授权。
 
-**定位方法**　从一条可复现请求出发，记录入口、身份与范围、任务版本、模型实际可见内容、调用 ID、派发和回执，沿消费方追到用户最终看到的结果。找出第一个与约定不符的值。查定义、调用方、兼容读者和反例测试后决定改哪里。
+## 从用户操作到可见结果
+
+**职责约定**　从一次操作核对入口、身份、授权范围和任务版本，沿受影响的环节找首次偏差，入口见[从界面反查](../FUNCTION_INDEX.md#从界面反查)。界面应保留用户原话、选择及来源，依据原操作的回执说明结果和下一步。没有模型调用时直接对照界面与实际服务。下表以 Web 聊天为例，缺少本次请求或消费证据的环节保留为未知。
+
+| 交接 | 当前路径与局限 |
+| --- | --- |
+| 用户选择 → 前端输入 | [输入提交](../../frontend/src/components/chat/input/useInputSubmission.ts)取出本轮 Skill、分离附件。[文本发送](../../frontend/src/hooks/handlers/useTextMessageHandler.ts)优先按混合附件顺序构造内容。对照选择时的对象与提交值，同址图片不能只凭 URL 区分。普通消息提交失败时，`rejected` 分支尝试恢复原文和附件，`uncertain` 不做这两项恢复。追加要求和录音另查各自入口。 |
+| 前端提交 → 平台接收 | 下节的普通生成请求携带 `client_request_id`，[幂等服务](../../backend/services/message_idempotency_service.py)核对请求键与指纹，可返回旧响应。超时先核对原请求。[请求错误](../../frontend/src/services/api.ts)的原消息优先于兜底文案，[输入控件](../../frontend/src/components/chat/input/InputControls.tsx)用错误样式和发送按钮标题呈现，可能只有“请求超时”，不保证看到勿重复发送的提醒。工具确认另走 WebSocket，弹窗关闭不能证明服务端收到决定。 |
+| 平台 → 本次模型请求 | 对照该轮目标、输入版本、消息和工具定义。[流式准备](../../backend/services/handlers/chat/stream_setup.py)的 `prepare_attempt` 还会按授权调整工具和内置搜索。逐次核对适配器最终发出的请求体。例如 [DashScope](../../backend/services/adapters/dashscope/chat_adapter.py) 在允许且支持内置搜索、本次提供了 `web_search` 函数时转用 [Responses](../../backend/services/adapters/dashscope/responses.py)，以内置搜索替换该函数。 |
+| 模型返回 → 平台派发 | Web 流式与 Actor 路径都进入 [execute_chat](../../backend/services/handlers/chat/execution_engine.py)。`_read_turn_impl` 调用 [accumulate_tool_call_delta](../../backend/services/handlers/chat_tool_helpers.py) 合并增量，名称预览即可标为 `running`，不能证明已执行。按调用 ID 追完整参数、策略决定、确认绑定及处理器是否进入，再查领域受理。 |
+| 平台回执 → 前端恢复 | 分开核对交回模型的工具结果、任务状态、消息分块与事件。[状态同步](../../frontend/src/hooks/useTaskStatusSync.ts)负责调度，[恢复逻辑](../../frontend/src/utils/taskRestoration.ts)对齐任务与消息。重连本身不能证明漏掉的决定或事件已补齐。 |
+| 界面展示 → 用户操作 | 多块回复的可见文字和整条复制各有取值路径。核对重开历史后的正文、复制内容及下一步实际提交的对象。按钮也可能只显示提示，例如[消息操作](../../frontend/src/components/chat/message/MessageActions.tsx)中的朗读。 |
+
+**定位示例**
 
 - 正确工具根本没送到模型，先核对投影、权限和适配。定义齐全却选错，比较真实模型输入、目标歧义和 Skill 方法。参数合法却业务拒绝，查具体处理器。固定回包只能验证消费行为。
 - 删除前文件已换版，即使用户确认过旧目标也要在执行边界停下。模型可以改选仍获授权的资源，不能替用户授权新范围。若多个宿主都会越权，修共用边界，保留领域最后一次校验。

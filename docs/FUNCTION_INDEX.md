@@ -11,3 +11,16 @@ rg -n 'prepare_tool_turn\(|tool_runtime\.execute\(|ToolRuntime\(' backend
 ```
 
 动态分派再查 [定义](../backend/services/tools/definitions/)、[注册](../backend/services/tools/registry.py)、[分派](../backend/services/tools/dispatcher.py) 和 [接入测试](../backend/tests/test_tool_production_integration.py)。搜索命中、文档里的名字和测试替身都不足以证明当前请求实际经过该路径。
+
+## 从界面反查
+
+**点击确认后断线。** 从[弹窗](../frontend/src/components/chat/modals/ToolConfirmModal.tsx)追到 [WebSocketContext](../frontend/src/contexts/WebSocketContext.tsx) 的确认或拒绝回调。[send](../frontend/src/hooks/useWebSocket.ts) 在连接未打开时返回 `false`，这次明确未发，回调仍清弹窗。若发送抛错，后面的清除语句不会执行。发送返回成功后断线，客户端仍无法据此判断服务端是否已记录。
+
+- 按会话、任务和确认请求的 `tool_call_id` 查 [WS 接收](../backend/api/routes/ws.py)。这个值来自 [确认绑定](../backend/services/handlers/chat_tool_mixin.py) 的摘要。Actor 路径查 `APPROVAL_RESULT` 原命令与 `_poll_durable_tool_confirmation` 的消费，冲突响应不能覆盖首次决定。即使客户端没看到结果也可能已入库。legacy 查 `resolve_confirm` 的本地等待方，不能套用持久恢复。见[确认边界测试](../backend/tests/test_tool_confirmation_boundary_08.py)。
+- 从绑定回到原调用，按[架构中的派发路径](document/TECH_平台架构与职责边界.md#从能力到真实调用)查策略、处理器、领域原单和 `ToolResult`。在[聊天引擎](../backend/services/handlers/chat/execution_engine.py)查 `apply_tool_results` 与下一轮实际消息、工具定义，向前追本轮输入和生成请求。决定已存仍需核实执行结果，未知时勿重派。
+
+**追加要求有没有到达。** 从[输入控制](../frontend/src/components/chat/input/useInputTaskControls.ts)按 `request_id` 对照 [WS 回执](../backend/api/routes/ws.py) `steer_result`。Actor 的 `enqueued` 只说明入队。沿原任务和事件查[安全点](../backend/services/conversation_turn_runtime.py)对 `STEER` 的消费，再查聊天引擎的 `_inject_runtime_steers` 和下一次实际模型请求。
+
+**生图后普通说明消失。** 对照同一消息的实时分块与[历史加载](../frontend/src/hooks/useMessageLoader.ts)返回的 `content`。若原块仍有“说明：第二张有误，请勿投放”，查[多块渲染](../frontend/src/components/chat/message/MessageContentBlocks.tsx)。消息含 `generate_image` 工具步时，普通文本经过 [imagePlanText](../frontend/src/components/chat/message/chatImageDisplay.ts)，从匹配的“说明：”行起可能整段截掉。带 `content_artifact_id` 或 `content_delivery_id` 的文本绕过该过滤。[已有用例](../frontend/src/components/chat/message/__tests__/chatImageDisplay.test.ts)覆盖旧回执裁剪。整条复制另从 [MessageItem](../frontend/src/components/chat/message/MessageItem.tsx) 经 [getTextContent](../frontend/src/utils/messageUtils.ts) 读取文本块或旧字符串，再交给 [MessageActions](../frontend/src/components/chat/message/MessageActions.tsx)，复制内容可能仍然完整。
+
+**原块缺失或状态回退。** 对照[任务查询](../backend/api/routes/task.py)、[事件处理](../frontend/src/contexts/wsMessageHandlers.ts)与 WebSocketContext 的 `recoverMissedCompletions`。按会话、消息、任务及生成尝试区分旧事件和新结果。对 `message_chunk` 等调用 [acceptDelivery](../frontend/src/contexts/messageStreamProjection.ts) 的事件，任务、流、执行尝试和游标齐备时可拒绝旧尝试，同流同次按 `delivery_seq` 去重、遇缺口请求重订阅。无序号直接通过这层检查。图片路径有 `staleImageAttempt` 判断，缺会话的文本增量仍可按消息 ID 追加。再查[任务恢复](../frontend/src/utils/taskRestoration.ts)、订阅和历史重载，区分服务端未保存、客户端漏收与展示过滤。
