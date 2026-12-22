@@ -17,7 +17,22 @@ def block(text, purpose='input'):
     return {'markdown': text, 'purpose': purpose}
 
 
-async def test_strict_draft_streams_and_saves_the_same_markdown():
+def track_turn(monkeypatch, prepared, handler):
+    from unittest.mock import Mock
+    from services.tools import catalog
+    from services.adapters.dashscope.chat_adapter import DashScopeChatAdapter
+    from services.handlers.chat.stream_setup import _prepare_permission_and_tools
+
+    prepared.permission, prepared.core_tools = _prepare_permission_and_tools(
+        'auto', handler.org_id, True, execution_context=prepared.execution_context, names_only=True,
+    )
+    build = Mock(wraps=catalog.build_specs)
+    monkeypatch.setattr(catalog, 'build_specs', build)
+    adapter = DashScopeChatAdapter('offline', prepared.adapter.model_id)
+    return adapter, build
+
+
+async def test_strict_draft_streams_and_saves_the_same_markdown(monkeypatch):
     runtime, prepared, handler, request = await prompt_case(ordinary_reply=True, size={'aspect_ratio': '3:4'})
     prepared.adapter.provider = 'dashscope'
     prepared.adapter.model_id = 'qwen3.8-flash'
@@ -28,9 +43,13 @@ async def test_strict_draft_streams_and_saves_the_same_markdown():
         {'blocks': [block(texts[3])]},
     ]}
     expected = '\n\n'.join(texts)
+    adapter, build = track_turn(monkeypatch, prepared, handler)
 
     async def model(**kwargs):
         assert kwargs['response_format']['json_schema']['strict'] is True
+        body = adapter._request_body(stream=True, **kwargs)
+        assert 'tools' not in body and body['response_format'] == kwargs['response_format']
+        assert build.call_count == 1
         schema = kwargs['response_format']['json_schema']['schema']
         item_properties = schema['properties']['items']['items']['properties']
         assert not {'materials', 'options'} & item_properties.keys()
@@ -119,15 +138,18 @@ async def test_strict_save_retries_the_same_checkpoint_after_transaction_rollbac
     assert len(writes) == 2 and writes[0] == writes[1]
 
 
-async def test_supported_model_keeps_json_off_for_skill_followup():
+async def test_supported_model_keeps_json_off_for_skill_followup(monkeypatch):
     from tests.semantic_fixtures import semantic_request
     runtime, prepared, handler, request = await prompt_case(ordinary_reply=True)
     prepared.adapter.provider = 'dashscope'
     prepared.adapter.model_id = 'qwen3.8-flash'
     request = semantic_request(request, 'explain')
+    adapter, build = track_turn(monkeypatch, prepared, handler)
 
     async def model(**kwargs):
         assert 'response_format' not in kwargs
+        assert 'response_format' not in adapter._request_body(stream=True, **kwargs)
+        assert build.call_count == 1
         yield StreamChunk(content='补充说明。')
         yield StreamChunk(finish_reason='stop')
 

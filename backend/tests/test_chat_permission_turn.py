@@ -71,6 +71,8 @@ async def test_turns(monkeypatch, states, platform, counts, files, replay):
         conversation_id=q.conversation_id, task_id=q.task_id, model_id='isolated',
         permission_mode='auto', needs_google_search=False, params={}, context_anchor=None,
         replay_context=checkpoint, cancellation_event=r.cancellation_event)
+    assert "file_search" in p.core_tools
+    assert all(isinstance(name, str) for name in p.core_tools)
     seen = []
 
     async def stream(**kwargs):
@@ -216,3 +218,73 @@ async def test_required_permissions_recover_without_changing_host(monkeypatch):
     assert not allowed.authorization_snapshot.get('access_denied_reason')
     assert not p.execution_context.authorization_snapshot.get('permissions')
     assert checks.await_count == identity.call_count == 2
+
+
+async def test_initial_selection_and_live_projection(monkeypatch):
+    from services.tools import ToolSpec, catalog
+    from services.handlers.chat.tool_loop import prepare_tool_turn
+    from services.adapters.dashscope.chat_adapter import DashScopeChatAdapter
+    import config.chat_tools
+    import config.tool_domains
+
+    _, p, h, _, identity = setup(monkeypatch, [(True, True), (True, False), (True, True)])
+    p.execution_context = replace(p.execution_context, org_id="org")
+    batch = AsyncMock()
+    monkeypatch.setattr(facts, "_read_permissions", batch)
+    build = Mock(wraps=catalog.build_specs)
+    monkeypatch.setattr(catalog, "build_specs", build)
+    projected = []
+    original = ToolSpec.to_schema
+
+    def project(spec):
+        projected.append(spec.name)
+        return original(spec)
+
+    monkeypatch.setattr(ToolSpec, "to_schema", project)
+    p.permission, p.core_tools = stream_setup._prepare_permission_and_tools(
+        "auto", h.org_id, True, execution_context=p.execution_context, names_only=True,
+    )
+    assert build.call_count == 1 and not projected and not identity.called
+    adapter = DashScopeChatAdapter("offline", "qwen3.8-flash")
+    for turn, expected in enumerate((EDIT, set(), EDIT)):
+        projected.clear()
+        registry = build_legacy_catalog()
+        context = await current_tool_context(h, p, registry)
+        tools = prepare_tool_turn(
+            registry=registry, core_tools=p.core_tools, execution_context=context,
+            discovered_names={"generate_video"} if turn else set(), org_id=h.org_id,
+            turn=turn, messages=[], tool_context=None, permission=p.permission,
+        )
+        names = [t["function"]["name"] for t in tools]
+        assert names == sorted(set(names))
+        assert set(names) & EDIT == expected
+        assert "file_search" in names and ("generate_video" in names) == bool(turn)
+        assert batch.await_count == identity.call_count == turn + 1
+        body = adapter._request_body(
+            [{"role": "user", "content": "查询资料"}], stream=True, tools=tools,
+            reasoning_effort=None, thinking_mode="disabled",
+        )
+        assert "response_format" not in body and body["tools"] == tools
+        assert projected == names and build.call_count == turn + 2
+        tools[0]["function"]["name"] = "modified"
+
+
+def test_turn_distinguishes_omitted_empty_and_legacy_selection():
+    from services.handlers.chat.tool_loop import prepare_tool_turn
+    from services.handlers.permission_mode import PermissionMode
+
+    context = facts.catalog_context("org", "auto")
+    context = replace(context, feature_flags={"file_workspace_enabled": True})
+
+    def turn(selection):
+        return prepare_tool_turn(
+            core_tools=selection, execution_context=context, discovered_names=set(),
+            org_id="org", turn=0, messages=[], tool_context=None, permission=PermissionMode("auto"),
+        )
+
+    default = turn(None)
+    file_tool = next(t for t in default if t["function"]["name"] == "file_search")
+    assert turn([]) == []
+    assert turn([file_tool]) == turn(["file_search"]) == [file_tool]
+    file_tool["function"]["parameters"].clear()
+    assert turn(["file_search"])[0]["function"]["parameters"]

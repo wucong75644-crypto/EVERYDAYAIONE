@@ -71,7 +71,7 @@ class ToolRuntime:
 
         schemas = self.registry.resolve(
             self.context(), policy=self.policy,
-            advertisement=LegacyAdvertisement(initial_names), discovered_names=discovered_names,
+            advertisement=LegacyAdvertisement(initial_names, registry=self.registry), discovered_names=discovered_names,
         ).advertised_schemas()
         return [project_model_tool(tool) for tool in schemas]
 

@@ -57,7 +57,7 @@ def preflight_allowed_tool_names(org_id: str) -> set[str]:
         )},
     )
     return set(registry.resolve(context, policy=ToolPolicy(registry),
-                                advertisement=LegacyAdvertisement(names)).advertised)
+                                advertisement=LegacyAdvertisement(names, registry=registry)).advertised)
 
 
 @dataclass(frozen=True)

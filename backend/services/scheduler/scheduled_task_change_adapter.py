@@ -990,8 +990,8 @@ class ScheduledTaskChangeSetService:
     async def _build_release(self, operation: str, snapshot: Mapping[str, Any], risk: Mapping[str, Any], *, base=None) -> PlanRelease:
         if operation in {"create", "update"}:
             from services.scheduler.task_submission import plan_inputs_unchanged
-            from config.chat_tools import get_core_tools
-            framework = PlannerFramework(CapabilityRegistry.from_tool_schemas(get_core_tools(org_id=self.org_id)))
+            from config.chat_tools import get_core_specs
+            framework = PlannerFramework(CapabilityRegistry.from_specs(get_core_specs(org_id=self.org_id)))
             if operation == "update" and base and plan_inputs_unchanged(base, snapshot):
                 saved = (base.get("plan_snapshot") or {}).get("candidate")
                 if isinstance(saved, Mapping) and saved.get("steps"):

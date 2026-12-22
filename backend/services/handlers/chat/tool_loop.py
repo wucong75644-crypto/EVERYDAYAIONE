@@ -34,7 +34,7 @@ async def current_tool_context(handler, prepared, registry):
 
 def prepare_tool_turn(
     *,
-    core_tools: list[dict[str, Any]],
+    core_tools: list[str] | list[dict[str, Any]] | None,
     discovered_names: set[str],
     org_id: str | None,
     turn: int,
@@ -55,9 +55,12 @@ def prepare_tool_turn(
         execution_context = catalog_context(org_id, permission.mode.value)
     context = replace(execution_context, permission_mode=permission.mode.value)
     registry = registry or build_legacy_catalog()
+    initial_names = None if core_tools is None else (
+        tool if isinstance(tool, str) else tool["function"]["name"] for tool in core_tools
+    )
     current_tools = registry.resolve(
         context, policy=ToolPolicy(registry),
-        advertisement=LegacyAdvertisement(t["function"]["name"] for t in core_tools),
+        advertisement=LegacyAdvertisement(initial_names, registry=registry),
         discovered_names=discovered_names,
     ).advertised_schemas()
 

@@ -16,7 +16,7 @@ class PreparedChatStream:
     model_gateway: Any
     permission: Any
     permission_mode: str
-    core_tools: list[dict[str, Any]]
+    core_tools: list[str] | list[dict[str, Any]]
     stream_kwargs: dict[str, Any]
     tool_context: Any
     budget: Any
@@ -195,7 +195,7 @@ async def prepare_chat_stream(
             permission_mode,
             handler.org_id,
             getattr(handler, "_personal_context_allowed", True),
-            execution_context=execution_context,
+            execution_context=execution_context, names_only=True,
         )
         stream_kwargs = {}
         if model_id in {'qwen3.8-flash', 'qwen3.8-max'} and params.get('max_output_tokens') is not None:
@@ -247,9 +247,9 @@ def _prepare_permission_and_tools(
     permission_mode: str,
     org_id: str | None,
     personal_context_allowed: bool,
-    *, execution_context=None,
-) -> tuple[Any, list[dict[str, Any]]]:
-    from services.tools import ToolContext, ToolPolicy, LegacyAdvertisement, build_legacy_catalog
+    *, execution_context=None, names_only: bool = False,
+) -> tuple[Any, list[str] | list[dict[str, Any]]]:
+    from services.tools import ToolPolicy, LegacyAdvertisement, build_legacy_catalog
     from services.handlers.permission_mode import PermissionMode
 
     permission = PermissionMode(mode=permission_mode)
@@ -258,9 +258,10 @@ def _prepare_permission_and_tools(
         from services.tools.runtime_context import catalog_context
         execution_context = catalog_context(org_id, permission.mode.value, personal_context_allowed)
     registry = build_legacy_catalog()
-    tools = registry.resolve(execution_context, policy=ToolPolicy(registry),
-                             advertisement=LegacyAdvertisement()).advertised_schemas()
-    return permission, tools
+    resolved = registry.resolve(
+        execution_context, policy=ToolPolicy(registry), advertisement=LegacyAdvertisement(registry=registry),
+    )
+    return permission, list(resolved.advertised) if names_only else resolved.advertised_schemas()
 
 
 _PERSONAL_TOOLS = {
