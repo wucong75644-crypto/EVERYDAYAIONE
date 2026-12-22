@@ -37,7 +37,7 @@ def inject_tool(
     context = context or catalog_context(org_id)
     names = {t["function"]["name"] for t in selected_tools}
     selected_tools[:] = registry.resolve(
-        context, policy=ToolPolicy(registry), advertisement=LegacyAdvertisement(names),
+        context, policy=ToolPolicy(registry), advertisement=LegacyAdvertisement(names, registry=registry),
         discovered_names=(tool_name,),
     ).advertised_schemas()
 

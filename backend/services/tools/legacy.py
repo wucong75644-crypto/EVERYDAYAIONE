@@ -42,33 +42,40 @@ class LegacyAdvertisement:
     access. Scheduled/preflight callers must supply their frozen display names.
     """
 
-    def __init__(self, initial_names: Iterable[str] | None = None) -> None:
+    def __init__(
+        self, initial_names: Iterable[str] | None = None, *, registry: ToolRegistry | None = None,
+    ) -> None:
+        self.registry = registry
         self.initial_names = None if initial_names is None else frozenset(initial_names)
 
     def names(self, context: ToolContext, discovered_names: frozenset[str]) -> frozenset[str]:
-        from config.chat_tools import get_tools_for_mode
-
-        if self.initial_names is not None:
-            initial = self.initial_names
-        elif context.execution_mode == "interactive" and context.agent_domain == "general":
-            initial = frozenset(
-                tool["function"]["name"]
-                for tool in get_tools_for_mode(context.permission_mode, context.org_id)
-            )
-        else:
-            initial = frozenset()
         flags = context.feature_flags
-        if (context.execution_mode == "interactive" and context.agent_domain == "general"
-                and context.permission_mode in {"ask", "auto"}
-                and flags.get("skill_catalog_enabled") is True
-                and flags.get("skill_chat_creation_enabled") is True):
+        general_chat = context.execution_mode == "interactive" and context.agent_domain == "general"
+        include_core = general_chat and self.initial_names is None
+        include_authoring = (
+            general_chat and context.permission_mode in {"ask", "auto"}
+            and flags.get("skill_catalog_enabled") is True
+            and flags.get("skill_chat_creation_enabled") is True
+        )
+        registry = self.registry
+        if registry is None and (include_core or include_authoring):
+            # Standalone compatibility callers may not own a Registry.
+            registry = build_legacy_catalog()
+        initial = self.initial_names or frozenset()
+        if include_core:
+            from config.chat_tools import get_core_specs
+            initial = frozenset(
+                spec.name for spec in get_core_specs(
+                    context.org_id, mode=context.permission_mode, registry=registry,
+                )
+            )
+        if include_authoring:
             # Chat Skill discovery and proposals are available in interactive
             # personal context only. Organization/platform targets still use
             # the separately authorized proposal flow; keep these tools out
             # of planners and scheduled work.
-            from .catalog import build_tool_catalog
             initial |= frozenset(
-                spec.name for spec in build_tool_catalog().specs()
+                spec.name for spec in registry.specs()
                 if "skill_authoring" in spec.catalog_groups
             )
         # Current scheduled/preflight loops do not dynamically expand tools.
