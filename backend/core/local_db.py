@@ -438,7 +438,8 @@ class QueryBuilder:
 
     # ---- 执行 ----
 
-    def execute(self) -> QueryResponse:
+    def build_statement(self) -> tuple[str, list]:
+        """Compile this operation for execution on a caller-owned transaction cursor."""
         builders = {
             "select": self._build_select,
             "insert": self._build_insert,
@@ -446,7 +447,10 @@ class QueryBuilder:
             "update": self._build_update,
             "delete": self._build_delete,
         }
-        sql, params = builders[self._operation]()
+        return builders[self._operation]()
+
+    def execute(self) -> QueryResponse:
+        sql, params = self.build_statement()
         if not sql:
             return QueryResponse(data=[])
 
@@ -618,14 +622,7 @@ class AsyncQueryBuilder(QueryBuilder):
     """异步版 QueryBuilder — SQL 构建逻辑 100% 复用父类，execute() 改为 async"""
 
     async def execute(self) -> QueryResponse:
-        builders = {
-            "select": self._build_select,
-            "insert": self._build_insert,
-            "upsert": self._build_upsert,
-            "update": self._build_update,
-            "delete": self._build_delete,
-        }
-        sql, params = builders[self._operation]()
+        sql, params = self.build_statement()
         if not sql:
             return QueryResponse(data=[])
 

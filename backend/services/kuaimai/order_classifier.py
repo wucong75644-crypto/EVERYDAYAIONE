@@ -11,12 +11,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
+from weakref import WeakValueDictionary
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
 from loguru import logger
+
+from core.database import active_async_peer
+from core.local_db import LocalDBClient
+
+_RULE_LOCK = "hashtextextended('erp.order.rules:' || %s::text, 0)"
 
 
 @dataclass(frozen=True)
@@ -95,7 +102,16 @@ class OrderClassifier:
         if cached and time.time() < cached[1]:
             return cls(cached[0])
 
-        rules = (
+        rules = cls._rules_query(db, org_id).execute()
+        if not rules.data:
+            cls._init_default_rules(db, org_id)
+            rules = cls._rules_query(db, org_id).execute()
+        cls._cache[org_id] = (rules.data, time.time() + cls.CACHE_TTL)
+        return cls(rules.data)
+
+    @staticmethod
+    def _rules_query(db, org_id):
+        return (
             db.table("erp_classification_rules")
             .select("*")
             .eq("org_id", org_id)
@@ -104,25 +120,51 @@ class OrderClassifier:
             .is_("shop_id", "null")
             .order("priority")
             .order("created_at")
-            .execute()
         )
 
-        if not rules.data:
-            cls._init_default_rules(db, org_id)
-            rules = (
-                db.table("erp_classification_rules")
-                .select("*")
-                .eq("org_id", org_id)
-                .eq("doc_type", "order")
-                .eq("enabled", True)
-                .is_("shop_id", "null")
-                .order("priority")
-                .order("created_at")
-                .execute()
-            )
+    _loads: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
-        cls._cache[org_id] = (rules.data, time.time() + cls.CACHE_TTL)
-        return cls(rules.data)
+    @classmethod
+    async def load_for_stats(cls, db, org_id: str) -> OrderClassifier:
+        """Share one tenant load across summary, comparison, trend and export."""
+        async_db = active_async_peer(db)
+        if async_db is None:
+            return cls.for_org(db, org_id)
+        while True:
+            lock = cls._loads.setdefault(org_id, asyncio.Lock())
+            async with lock:
+                if cls._loads.get(org_id) is not lock:
+                    continue
+                cached = cls._cache.get(org_id)
+                if cached and time.time() < cached[1]:
+                    return cls(cached[0])
+                rules = await cls._rules_query(async_db, org_id).execute()
+                # A rule edit or a synchronous loader may have won during I/O.
+                if cls._loads.get(org_id) is not lock or cls._cache.get(org_id) is not cached:
+                    continue
+                if not rules.data:
+                    await cls._ensure_defaults(async_db, org_id, lock)
+                    rules = await cls._rules_query(async_db, org_id).execute()
+                    if cls._loads.get(org_id) is not lock or cls._cache.get(org_id) is not cached:
+                        continue
+                cls._cache[org_id] = (rules.data, time.time() + cls.CACHE_TTL)
+                return cls(rules.data)
+
+    @classmethod
+    async def _ensure_defaults(cls, db, org_id, lock):
+        # Recheck after acquiring the transaction lock. Cancellation rolls back
+        # the entire seed, including the original tenant-wide delete.
+        async with db.pool.connection() as conn:
+            async with conn.transaction(), conn.cursor() as cursor:
+                await cursor.execute(f"SELECT pg_advisory_xact_lock({_RULE_LOCK})", (str(org_id),))
+                await cursor.execute(*cls._rules_query(db, org_id).build_statement())
+                if await cursor.fetchone() or cls._loads.get(org_id) is not lock:
+                    return
+                for query in cls._default_operations(db, org_id):
+                    await cursor.execute(*query.build_statement())
+                if cls._loads.get(org_id) is not lock:
+                    raise RuntimeError("订单分类规则已失效，取消初始化")
+        logger.info(f"默认分类规则已初始化 | org_id={org_id}")
 
     def classify(self, rows: list[dict]) -> ClassificationResult:
         """对 RPC 返回的分组数据做分类汇总。
@@ -252,8 +294,10 @@ class OrderClassifier:
     def invalidate_cache(cls, org_id: str | None = None) -> None:
         """手动清缓存（管理员改规则后调用）"""
         if org_id:
+            cls._loads.pop(org_id, None)
             cls._cache.pop(org_id, None)
         else:
+            cls._loads.clear()
             cls._cache.clear()
 
     @staticmethod
@@ -294,34 +338,39 @@ class OrderClassifier:
 
     @classmethod
     def _init_default_rules(cls, db: Any, org_id: str) -> None:
-        """懒加载：首次查询时写入默认规则。
+        if type(db) is LocalDBClient:
+            # A synchronous reader on this loop must never wait on an async owner.
+            with db.pool.connection() as conn:
+                with conn.transaction(), conn.cursor() as cursor:
+                    cursor.execute(f"SELECT pg_try_advisory_xact_lock({_RULE_LOCK}) AS acquired",
+                                   (str(org_id),))
+                    if not cursor.fetchone()["acquired"]:
+                        raise RuntimeError("订单分类规则正在初始化")
+                    cursor.execute(*cls._rules_query(db, org_id).build_statement())
+                    if cursor.fetchone():
+                        return
+                    for query in cls._default_operations(db, org_id):
+                        cursor.execute(*query.build_statement())
+        else:
+            # Keep transaction-bound and scoped clients on their original cursor.
+            for query in cls._default_operations(db, org_id):
+                query.execute()
+        logger.info(f"默认分类规则已初始化 | org_id={org_id}")
 
-        先清理可能的残留（部分写入场景），再全量写入，确保规则集完整。
-        同步调用，与查询链路 LocalDBClient 一致。
-        """
+    @staticmethod
+    def _default_operations(db, org_id):
+        """Preserve the existing order-wide cleanup and per-rule insert order."""
         from config.default_classification_rules import DEFAULT_ORDER_RULES
 
-        # 清理残留（防止上次中途失败留下不完整规则集）
-        (
-            db.table("erp_classification_rules")
-            .delete()
-            .eq("org_id", org_id)
-            .eq("doc_type", "order")
-            .execute()
-        )
-
+        yield (db.table("erp_classification_rules").delete()
+               .eq("org_id", org_id).eq("doc_type", "order"))
         for rule in DEFAULT_ORDER_RULES:
-            (
-                db.table("erp_classification_rules")
-                .insert({
-                    "org_id": org_id,
-                    "doc_type": "order",
-                    "rule_name": rule["rule_name"],
-                    "rule_icon": rule.get("rule_icon", "🔸"),
-                    "priority": rule.get("priority", 0),
-                    "conditions": rule["conditions"],
-                    "is_valid_order": rule.get("is_valid_order", False),
-                })
-                .execute()
-            )
-        logger.info(f"默认分类规则已初始化 | org_id={org_id} count={len(DEFAULT_ORDER_RULES)}")
+            yield db.table("erp_classification_rules").insert({
+                "org_id": org_id,
+                "doc_type": "order",
+                "rule_name": rule["rule_name"],
+                "rule_icon": rule.get("rule_icon", "🔸"),
+                "priority": rule.get("priority", 0),
+                "conditions": rule["conditions"],
+                "is_valid_order": rule.get("is_valid_order", False),
+            })

@@ -203,10 +203,11 @@ class TestClassifiedSummary:
         tr = _make_tr()
 
         with patch(
-            "services.kuaimai.order_classifier.OrderClassifier"
-        ) as MockCls:
-            MockCls.for_org.side_effect = RuntimeError("no rules")
+            "services.kuaimai.order_classifier.OrderClassifier.load_for_stats"
+        ) as load_rules:
+            load_rules.side_effect = RuntimeError("no rules")
             result = await classified_summary(db, "org1", [], tr, None)
+            load_rules.assert_awaited_once_with(db, "org1")
 
         assert result is None
 
@@ -222,10 +223,11 @@ class TestClassifiedSummary:
         mock_classifier.classify.return_value = cr
 
         with patch(
-            "services.kuaimai.order_classifier.OrderClassifier"
-        ) as MockCls:
-            MockCls.for_org.return_value = mock_classifier
+            "services.kuaimai.order_classifier.OrderClassifier.load_for_stats"
+        ) as load_rules:
+            load_rules.return_value = mock_classifier
             result = await classified_summary(db, "org1", [], tr, None)
+            load_rules.assert_awaited_once_with(db, "org1")
 
         assert result is not None
         assert result.data[0]["total_orders"] == 100
@@ -249,15 +251,16 @@ class TestClassifiedSummary:
         mock_classifier.classify_grouped.return_value = {"淘宝": cr1, "京东": cr2}
 
         with patch(
-            "services.kuaimai.order_classifier.OrderClassifier"
-        ) as MockCls, patch(
+            "services.kuaimai.order_classifier.OrderClassifier.load_for_stats"
+        ) as load_rules, patch(
             "services.kuaimai.erp_classified_summary.fmt_classified_grouped",
             return_value="分组统计",
         ):
-            MockCls.for_org.return_value = mock_classifier
+            load_rules.return_value = mock_classifier
             result = await classified_summary(
                 db, "org1", [], tr, None, group_by=["platform"],
             )
+            load_rules.assert_awaited_once_with(db, "org1")
 
         assert result is not None
         assert len(result.data) == 2
@@ -286,10 +289,11 @@ class TestClassifiedSummary:
         mock_classifier.classify.return_value = cr
 
         with patch(
-            "services.kuaimai.order_classifier.OrderClassifier"
-        ) as MockCls:
-            MockCls.for_org.return_value = mock_classifier
+            "services.kuaimai.order_classifier.OrderClassifier.load_for_stats"
+        ) as load_rules:
+            load_rules.return_value = mock_classifier
             result = await classified_summary(db, "org1", [], tr, None)
+            load_rules.assert_awaited_once_with(db, "org1")
 
         # 诊断失败不影响结果
         assert result is not None

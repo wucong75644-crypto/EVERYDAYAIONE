@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta
 import json
 
+from core.database import active_async_peer
 from services.agent.tool_output import ColumnMeta, OutputFormat, OutputStatus, ToolOutput
 from services.kuaimai.erp_unified_schema import GROUP_BY_MAP, TIME_COLUMNS
 from services.kuaimai.order_classifier import OrderClassifier
@@ -57,15 +58,25 @@ def _selected(classifier, rows: list[dict], scope: str) -> list[dict]:
     return selected
 
 
-def _rpc(db, org_id, filters, tr, group_by):
+async def _rpc(db, org_id, filters, tr, group_by, *, granularity=None):
+    excluded = {tr.time_col} if granularity else TIME_COLUMNS
     dsl = [{'field': f.field, 'op': f.op, 'value': f.value} for f in filters
-           if f.field not in TIME_COLUMNS and f.field != 'doc_type']
-    response = db.rpc('erp_order_stats_grouped', {
+           if f.field not in excluded and f.field != 'doc_type']
+    async_db = active_async_peer(db)
+    client = async_db if async_db is not None else db
+    params = {
         'p_org_id': org_id, 'p_start': tr.start_iso, 'p_end': tr.end_iso,
         'p_time_col': tr.time_col, 'p_filters': json.dumps(dsl) if dsl else None,
         'p_group_by': GROUP_BY_MAP.get(group_by[0], group_by[0]) if group_by else None,
-    }).execute().data
+    }
+    if granularity:
+        params['p_time_granularity'] = granularity
+    call = client.rpc('erp_order_stats_grouped', params)
+    result = await call.execute() if async_db is not None else call.execute()
+    response = result.data
     if not isinstance(response, list):
+        if granularity:
+            raise ValueError('分类趋势未返回有效数据')
         raise ValueError('分类统计未返回有效数据，无法保证指定口径')
     return response
 
@@ -84,15 +95,16 @@ async def query_order_scope(db, org_id, filters, tr, scope, group_by=None,
         shift_time_range, compute_comparison, format_compare_summary, _build_compare_columns,
     )
     try:
-        classifier = OrderClassifier.for_org(db, org_id)
-        raw = _rpc(db, org_id, filters, tr, group_by)
+        classifier = await OrderClassifier.load_for_stats(db, org_id)
+        raw = await _rpc(db, org_id, filters, tr, group_by)
         values = _metrics(classifier, raw, scope, group_by)
         label = SCOPE_LABELS[scope]
         if query_type == 'compare':
             from dataclasses import replace
             start, end = shift_time_range(datetime.fromisoformat(tr.start_iso), datetime.fromisoformat(tr.end_iso), compare_range)
             previous_tr = replace(tr, start_iso=start.isoformat(), end_iso=end.isoformat())
-            previous = _metrics(classifier, _rpc(db, org_id, filters, previous_tr, group_by), scope, group_by)
+            previous_raw = await _rpc(db, org_id, filters, previous_tr, group_by)
+            previous = _metrics(classifier, previous_raw, scope, group_by)
             data = compute_comparison(values, previous, group_by[0] if group_by else None)
             body = format_compare_summary(data, compare_range, tr.label, f'{start.isoformat()} ~ {end.isoformat()}')
             return ToolOutput(summary=f'[统计口径] {label}\n{body}', source='erp', format=OutputFormat.TABLE,
@@ -144,17 +156,8 @@ async def query_order_scope_trend(db, org_id, filters, tr, scope, group_by=None,
         return scope_error('无效的趋势时间粒度')
     granularity = _auto_adjust_granularity(time_granularity, tr.start_iso, tr.end_iso)
     try:
-        classifier = OrderClassifier.for_org(db, org_id)
-        dsl = [{'field': f.field, 'op': f.op, 'value': f.value} for f in filters
-               if f.field != tr.time_col and f.field != 'doc_type']
-        raw = db.rpc('erp_order_stats_grouped', {
-            'p_org_id': org_id, 'p_start': tr.start_iso, 'p_end': tr.end_iso,
-            'p_time_col': tr.time_col, 'p_filters': json.dumps(dsl) if dsl else None,
-            'p_group_by': dimensions[0] if dimensions else None,
-            'p_time_granularity': granularity,
-        }).execute().data
-        if not isinstance(raw, list):
-            raise ValueError('分类趋势未返回有效数据')
+        classifier = await OrderClassifier.load_for_stats(db, org_id)
+        raw = await _rpc(db, org_id, filters, tr, group_by, granularity=granularity)
         periods = defaultdict(list)
         for row in raw:
             periods[str(row['period'])[:10]].append(row)

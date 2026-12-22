@@ -247,7 +247,7 @@ async def local_compare_stats(
     # ── 3. 双查 ────────────────────────────────────────
     # 订单类型走分类引擎（过滤空包/刷单/补发/已关闭），其他类型走原始汇总
     if doc_type == "order" and rpc_group is None:
-        classified = _classified_compare(
+        classified = await _classified_compare(
             db, org_id, current, baseline, time_col,
             shop_name, platform, supplier_name, warehouse_name,
         )
@@ -311,7 +311,7 @@ def _raw_compare(
     return cur_data, base_data
 
 
-def _classified_compare(
+async def _classified_compare(
     db,
     org_id: Optional[str],
     current: DateRange,
@@ -340,7 +340,7 @@ def _classified_compare(
         dsl.append({"field": "warehouse_name", "op": "like", "value": f"%{warehouse_name}%"})
 
     try:
-        classifier = OrderClassifier.for_org(db, org_id)
+        classifier = await OrderClassifier.load_for_stats(db, org_id)
     except Exception as e:
         logger.warning(f"分类引擎加载异常，回退原逻辑 | error={e}")
         return None
