@@ -672,7 +672,7 @@ class ToolLoopExecutor:
         # ============================================================
         from services.tools import ToolCall
         from services.model_tool_offer import consumed_functions
-        from services.agent.tool_args_validator import validate_tool_args
+        from services.agent.tool_args_validator import missing_contract, validate_tool_args
         offer = consumed_functions(self.consumed_attempt)
 
         accumulated = turn_text
@@ -685,7 +685,7 @@ class ToolLoopExecutor:
             tool_name = tc["name"]
             schema = offer.functions.get(tool_name, {}).get("parameters")
             if schema is None:
-                accumulated = offer.unavailable + "：本轮未提供可用的工具定义，未派发。"
+                accumulated = missing_contract(tool_name, offer.unavailable)
                 messages.append({"role": "tool", "tool_call_id": tc["id"], "content": accumulated})
                 self._turn_tool_outcomes.append((tool_name, None, "not_dispatched"))
                 continue

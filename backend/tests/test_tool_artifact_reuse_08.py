@@ -99,11 +99,11 @@ async def test_first_consumption_from_existing_cache_keeps_artifacts(setup):
     executor = MockHandlerExecutor(agent_domain="general")
     executor.handler.return_value = artifact_result()
     previous, old_context = loop_for(executor)
-    await previous._execute_tools([tc("social_crawler", {"query": "x"}, "one")], [], "", old_context)
+    await previous._execute_tools([tc("social_crawler", {"platform": "dy", "keywords": "x"}, "one")], [], "", old_context)
     current, context = loop_for(executor)
     current._cache = previous._cache
     for call_id in ("two", "three"):
-        await current._execute_tools([tc("social_crawler", {"query": "x"}, call_id)], [], "", context)
+        await current._execute_tools([tc("social_crawler", {"platform": "dy", "keywords": "x"}, call_id)], [], "", context)
         assert current._turn_tool_outcomes[0][1].execution.cached
     assert executor.handler.await_count == 1
     assert len(previous._emit_payloads) == len(current._emit_payloads) == 1
@@ -115,14 +115,14 @@ async def test_legacy_cache_source_survives_hits_but_not_replacement(setup):
     loop, context = loop_for(executor)
     # Seed the old AgentResult cache API under the real runtime scope key.
     ctx = executor.tool_runtime.context()
-    args = {"query": "x", "_tool_cache_scope": [ctx.actor_user_id, ctx.workspace_owner_id,
+    args = {"platform": "dy", "keywords": "x", "_tool_cache_scope": [ctx.actor_user_id, ctx.workspace_owner_id,
             ctx.org_id, ctx.conversation_id, ctx.task_id, ctx.context_scope, ctx.execution_mode, ctx.agent_domain]}
     raw = artifact_result()
     loop._cache.put("social_crawler", args, raw)
     assert loop._cache.get("social_crawler", args) is raw
     sources = []
     for call_id in ("one", "two"):
-        await loop._execute_tools([tc("social_crawler", {"query": "x"}, call_id)], [], "", context)
+        await loop._execute_tools([tc("social_crawler", {"platform": "dy", "keywords": "x"}, call_id)], [], "", context)
         result = loop._turn_tool_outcomes[0][1]
         sources.append(result.artifact_source)
         assert result.execution.cached and result.chargeable_tokens == 0
@@ -135,7 +135,7 @@ async def test_legacy_cache_source_survives_hits_but_not_replacement(setup):
     entry = loop._cache._store[key]
     loop._cache._store[key] = (entry[0], entry[1] - 400)
     executor.handler.return_value = artifact_result()
-    await loop._execute_tools([tc("social_crawler", {"query": "x"}, "three")], [], "", context)
+    await loop._execute_tools([tc("social_crawler", {"platform": "dy", "keywords": "x"}, "three")], [], "", context)
     assert executor.handler.await_count == 1
     assert len(loop._emit_payloads) == 2
     assert loop._turn_tool_outcomes[0][1].artifact_source != sources[0]
@@ -178,11 +178,11 @@ async def test_each_run_resets_collection_together_with_output(setup):
     loop, context = loop_for(executor)
     for call_id in ("first-run", "second-run"):
         adapter = FakeAdapter([
-            {"tool_calls": [{"id": call_id, "name": "social_crawler", "args": '{"query":"x"}'}]},
+            {"tool_calls": [{"id": call_id, "name": "social_crawler", "args": '{"platform":"dy","keywords":"x"}'}]},
             {"text": "完成"},
         ])
         loop.model_gateway = loop.adapter = adapter
-        output = await loop.run([], [], [], context)
+        output = await loop.run([], context.selected_tools, [], context)
         assert len(output.emit_payloads) == 1
     assert executor.handler.await_count == 1
 

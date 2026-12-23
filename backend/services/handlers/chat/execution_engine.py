@@ -2970,6 +2970,17 @@ async def _execute_tools_impl(
                     result.update({key: prior[key] for key in ('code', 'recovery', 'message') if key in prior})
                 if call['name'] == content_objects.SAVE and call['id'] not in contract_errors:
                     result = save_parameter_repair.feedback(runtime, request, result)
+                rejected_activation = call['name'] == ACTIVATE_SKILL and call['id'] in contract_errors
+                if rejected_activation:
+                    skills = getattr(runtime, 'skill_runtime', None)
+                    status = (await skills.rejected_activation_status(call.get('arguments'))
+                              if skills and model_offer.functions and not model_offer.target else None)
+                    if status:
+                        result = {**status, 'submission_state': 'not_dispatched'}
+                    elif offered:
+                        block = skill_step(result, skills, step_id=call['id'])
+                        blocks.append(block)
+                        await sink.on_block(block)
                 output = json.dumps(result, ensure_ascii=False)
                 if syntax_batch and call['id'] in syntax_batch.rejections:
                     syntax_batch.rejections[call['id']] = output
@@ -2981,7 +2992,7 @@ async def _execute_tools_impl(
                     block.update(status='error', output=tool_argument_repairs.display_rejection(output) if internal else output)
                     if not internal:
                         await sink.on_block_update(block)
-                elif call['name'] != content_objects.SAVE and (not model_offer or call['name'] in offered_tools):
+                elif not rejected_activation and call['name'] != content_objects.SAVE and (not model_offer or call['name'] in offered_tools):
                     block = {'type': 'tool_step', 'tool_call_id': call['id'], 'tool_name': call['name'],
                              'input': call['arguments'], 'status': 'error', 'output': output}
                     blocks.append(block)

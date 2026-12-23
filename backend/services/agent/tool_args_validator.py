@@ -35,6 +35,12 @@ def lookup_schema(
     return None
 
 
+def missing_contract(tool_name: str, reason: str = "TOOL_NOT_OFFERED") -> str:
+    if tool_name == "generate_image" and reason == "TOOL_NOT_OFFERED":
+        return "IMAGE_TOOL_CONTRACT_UNAVAILABLE：当前轮未提供此工具，不能执行或猜测参数。"
+    return reason + "：本轮未提供可用的工具定义，未派发。"
+
+
 def validate_tool_args(
     tool_name: str,
     args: Dict[str, Any],
@@ -50,15 +56,13 @@ def validate_tool_args(
         - error_msg=str   → 校验失败，将 error_msg 回传模型重试
     """
     schema = lookup_schema(tool_name, selected_tools)
-    if model_entrypoint and schema is None:
-        return args, "TOOL_NOT_OFFERED：本轮未提供该工具，未派发。"
+    if schema is None and (model_entrypoint or tool_name == "generate_image"):
+        return args, missing_contract(tool_name)
     if model_entrypoint and isinstance(selected_tools, dict):
         from services.tools.model_contracts import offered_argument_error
         return args, offered_argument_error(tool_name, args, schema, public=True)
     if tool_name == "generate_image":
         from services.tools.argument_validation import _issues, ToolArgumentValidationError
-        if schema is None:
-            return args, "IMAGE_TOOL_CONTRACT_UNAVAILABLE：当前轮未提供此工具，不能执行或猜测参数。"
         issues = _issues(args, schema)
         return args, str(ToolArgumentValidationError(issues, schema)) if issues else None
     from services.tools.model_contracts import REVIEWED_MODEL_TOOLS, model_argument_error, offered_argument_error

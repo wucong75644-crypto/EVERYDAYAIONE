@@ -68,14 +68,19 @@ def restore_records(executor):
     executor._find_deleted_record = lookup
 
 
-def loop_for(executor):
+def loop_for(executor, *, names=None):
     loop = ToolLoopExecutor(adapter=Mock(), executor=executor, all_tools=[],
                             config=LoopConfig(max_turns=4, context_window=50000, tool_timeout=3),
                             strategy=LoopStrategy(force_tool_use_first=False), hooks=[])
     loop._emit_payloads = []
+    # Direct batch tests and scripted _stream_one_turn doubles skip the gateway.
+    # Real streaming clears this snapshot and consumes each actual response.
+    if names is None:
+        names = executor.allowed_tool_names
     ctx = HookContext(db=executor.db, user_id=executor.user_id, org_id=executor.org_id,
                       conversation_id=executor.conversation_id, task_id=None,
-                      request_ctx=None, messages=[], tools_called=[], selected_tools=executor.tool_runtime.advertised())
+                      request_ctx=None, messages=[], tools_called=[], selected_tools=executor.tool_runtime.advertised(names))
+    loop.consumed_attempt = sampled_attempt(ctx.selected_tools)
     return loop, ctx
 
 
@@ -93,9 +98,7 @@ async def invoke(entry, executor, calls, monkeypatch, harness=None):
                 output.append(error)
         return output
     if entry == "loop":
-        loop, context = loop_for(executor)
-        context.selected_tools[:] = executor.tool_runtime.advertised(c["name"] for c in calls)
-        loop.consumed_attempt = sampled_attempt(context.selected_tools)
+        loop, context = loop_for(executor, names=[c["name"] for c in calls])
         await loop._execute_tools(calls, context.selected_tools, "", context)
         return [m["content"] for m in context.messages if m["role"] == "tool"]
     harness = harness or ChatHarness(executor.db)

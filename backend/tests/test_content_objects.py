@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
-from tests.tool_runtime_support import sampled_attempt
+from tests.tool_runtime_support import sampled_stream
 import pytest
 from tests.semantic_fixtures import semantic_request, observed_revision
 from services.task_execution import content_objects as co
@@ -490,14 +490,7 @@ async def run_content_loop(r, p, h, q, stream, blocks=None, *, sink=None):
     blocks = [] if blocks is None else blocks
     totals = StreamTotals()
     p.stream_kwargs = {}
-    async def sampled(**kwargs):
-        attempt = sampled_attempt(kwargs.get('tools'), kwargs.get('tool_choice'))
-        async for chunk in stream(**kwargs):
-            if chunk.attempt_context is None:
-                chunk.attempt_context = attempt
-            yield chunk
-
-    p.adapter.stream_chat = sampled
+    p.adapter.stream_chat = sampled_stream(stream)
     from contextlib import nullcontext
     from unittest.mock import patch
 
