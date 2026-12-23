@@ -32,6 +32,7 @@
 
 - `tool_offer` 为空表示缺证。有快照且 `tools` 为空表示本次未提供。按 `protocol` 对照原结构，`functions` 和 `hosted` 分列声明的函数与供应商工具。核对 `tool_choice` 的禁用、必选或指定目标后才能判断模型选择范围。快照仅留内存，不能替代调用权限或执行回执。
 - [聊天循环](../../backend/services/handlers/chat/execution_engine.py)与通用循环从消费的响应读取本次可选择的本地函数。`none`、空表、仅内置、缺证、传输异常和缺少参数定义均不授权本地调用。指定函数时只接受该目标，`required` 不增加可选项。退出信号、计划、预览与保存提案也受该边界约束。严格正文的宿主登记、已核实的内部交接和恢复原单沿用原生合同。
+- 请求范围提前拒绝时，每次调用仍有独立模型回执。公开步骤复用安全失败信息，未启动的请求直接显示未执行。只读时需按参数判断动作的工具等准入后再显示运行。相同输入、权限、版本和操作的连续拒绝可以汇总次数，已有步骤完成或失败后重新计数。内部控制、无权名称和原始参数不进入拒绝卡片。见[拒绝回执与历史对照](../../backend/tests/test_request_denial_projection.py)。
 - 查找入口自身须可用。同批按名和用途查询共享一次新鲜资格检查。`ready` 返回本次公开定义，`hosted` 仅说明供应商形式，`check_next_turn` 表示可尝试下轮加载。旧回执不能恢复授权。模型可直接调用本次提供的工具，按公开参数与短引用校验后仍须通过原生版本、权限、确认和派发检查。见[实调与查询对照](../../backend/tests/test_consumed_dispatch.py)。
 - [KIE](../../backend/services/adapters/kie/chat_adapter.py) 的内置搜索与本地函数使用相同传输结构，按适配器创建的定义来源区分。禁用内置时保留同名本地定义。通用循环默认的 `enabled` 在 KIE Chat Completions 中沿用标准推理 `default`，保留原推理力度。显式 `deep_think` 仍走深度模式，`disabled` 仍由统一校验拒绝。Chat Completions 不映射通用循环的温度提示，拒绝不支持的选择限制，仍校验工具与结构化回复互斥。带 `max_tokens` 的审查请求没有对应字段，继续在发送前失败。
 - 尝试结果的 `evidence` 位于 `context.tool_offer`。HTTP 响应、带请求的传输异常、SDK 返回分别记为 `http_response`、`transport_error`、`sdk_response`。传输异常不能证明供应商收到请求。只有结束标记时可能有 HTTP 响应但没有交给宿主的事件。空事件也会关闭自动重试窗口，首段可见正文、工具增量、实际受理及结算仍须分别核对。见[隔离传输对照](../../backend/tests/test_attempt_tools.py)。

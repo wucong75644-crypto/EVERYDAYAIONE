@@ -164,9 +164,16 @@ async def test_readonly_task_wire_lookup_and_dispatch(monkeypatch, direct, looku
         return [(entry, '09:00', False, '09:00') for entry in batch]
     h._execute_tool_calls = AsyncMock(side_effect=dispatch)
     monkeypatch.setattr('services.handlers.chat.execution_engine.compact_tool_context', AsyncMock())
+    sink = CollectingExecutionSink()
+    events = []
+
+    async def record(block):
+        events.append(dict(block))
+
+    sink.on_block = sink.on_block_update = record
     try:
         await _run_loop(handler=h, request=q, prepared=p, cancellation_event=r.cancellation_event,
-                        sink=CollectingExecutionSink(), totals=StreamTotals(), blocks=[], runtime=r)
+                        sink=sink, totals=StreamTotals(), blocks=[], runtime=r)
     finally:
         await p.model_gateway.close()
     offered = [t['function'] for t in wire[0]['tools'] if t['function']['name'] == TASK]
@@ -174,6 +181,8 @@ async def test_readonly_task_wire_lookup_and_dispatch(monkeypatch, direct, looku
     *lookups, read, edit = [receipts[c["id"]] for m in p.messages for c in m.get("tool_calls", [])]
     assert len(offered) == 1 and set(offered[0]['parameters']['properties']) == {'action'}
     assert 'REQUEST_ACTION_RESTRICTED' in edit
+    edit_id = next(key for key, value in receipts.items() if value == edit)
+    assert [b['status'] for b in events if b.get('tool_call_id') == edit_id] == ['error']
     if lookup_batch:
         assert json.loads(lookups[0])['tools'] == offered
         # Mixed action tools are not static independent reads.
@@ -184,6 +193,7 @@ async def test_readonly_task_wire_lookup_and_dispatch(monkeypatch, direct, looku
     call, = h._execute_tool_calls.await_args.args[0]
     assert json.loads(call['arguments']) == {'action': 'list'}
     assert '09:00' in read
+    assert any(b.get('tool_call_id') == call['id'] and b['status'] == 'running' for b in events)
 
 
 @pytest.mark.parametrize('pin', [None, REACH, 'file_search'])
@@ -399,3 +409,50 @@ def test_schema_projection_uses_resolving_policy_without_trial_or_second_access(
             patch.object(policy, 'offered_actions', wraps=policy.offered_actions) as project:
         assert len(result.advertised_schemas()) == 2
         assert sorted(c.args[0].name for c in project.call_args_list) == sorted(NAMES)
+
+
+@pytest.mark.parametrize('revoked', [False, True])
+async def test_preflight_adapter_respects_frozen_release(monkeypatch, revoked):
+    """Use the full preflight agent, without creating a draft or contacting a platform."""
+    from core.config import get_settings
+    from services.agent.scheduled_task_agent import ScheduledTaskAgent
+    from services.scheduler.scheduled_task_change_adapter import ScheduledTaskChangeAdapter, PreflightRequest
+    from tests.test_scheduled_task_agent_integration import make_task
+
+    monkeypatch.setattr(get_settings(), 'agent_reach_enabled', True)
+    task = make_task(execution_policy={'version': 1, 'allowed_tools': [REACH], 'required_tools': [REACH]})
+    adapter = ScheduledTaskChangeAdapter(Mock(), user_id=task['user_id'], org_id=task['org_id'])
+    ctx = SimpleNamespace(operation='create', resource_id=task['id'], proposed_snapshot=task,
+                          policy_snapshot={}, plan_snapshot={}, tool_policy_snapshot=task['execution_policy'])
+    wire, executors = [], []
+    session = sampling_session([('read', REACH, request('list_connections'))], wire, 'ordinary')
+
+    def executor(db, **kwargs):
+        instance = MockHandlerExecutor(**kwargs)
+        executors.append(instance)
+        if revoked:
+            instance.db.active = False
+        return instance
+
+    with (
+        patch('services.model_gateway.get_model_gateway') as gateway,
+        patch('services.agent.tool_executor.ToolExecutor', side_effect=executor),
+        patch.object(ScheduledTaskAgent, '_prepare_history_directory', AsyncMock()),
+        patch.object(ScheduledTaskAgent, '_prepare_template', AsyncMock()),
+        patch.object(ScheduledTaskAgent, '_generate_summary', AsyncMock(return_value='摘要')),
+        patch('core.workspace.resolve_staging_dir', return_value='/tmp/staging'),
+    ):
+        gateway.return_value.open_chat.return_value = session
+        result = await adapter.preflight(PreflightRequest(context=ctx))
+    exe, = executors
+    assert exe.execution_mode == 'preflight' and set(exe.allowed_tool_names) == {REACH}
+    if revoked:
+        assert not result.passed and not wire
+        exe.handler.assert_not_awaited()
+    else:
+        assert result.passed and result.result['full_run'], result
+        exe.handler.assert_awaited_once()
+        for body in wire:
+            tool, = body['tools']
+            assert tool['function']['name'] == REACH
+            assert set(tool['function']['parameters']['properties']['action']['enum']) == READ_ACTIONS

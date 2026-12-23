@@ -580,3 +580,19 @@ async def test_kie_thinking_contract(stream, mode):
             assert body["thinking_mode"] == ("default" if mode == "enabled" else mode)
     finally:
         await adapter.close()
+
+
+async def test_same_session_hosted_search_hard_disable_then_restore():
+    wire = []
+    session, *_ = setup(dash(wire), models=('qwen3.8-flash', 'deepseek-v4-pro'))
+    try:
+        for enabled in (True, False, True):
+            chunks = [chunk async for chunk in session.stream_chat(
+                messages=MESSAGES, tools=[SEARCH] if enabled else [], enable_builtin_tools=enabled)]
+            offer = consumed_functions(chunks[-1].attempt_context)
+            assert bool(wire[-1].get('tools')) == enabled
+            assert offer.hosted == ({'web_search'} if enabled else set())
+            assert not offer.functions and not any(chunk.tool_calls for chunk in chunks)
+        assert len(wire) == 3
+    finally:
+        await session.close()

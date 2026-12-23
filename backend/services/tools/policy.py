@@ -109,7 +109,7 @@ class ToolPolicy:
                             spec.replay_requirement if spec else "unspecified")
 
     @staticmethod
-    def _mixed_read(spec: ToolSpec, context: ToolContext) -> bool:
+    def requires_read_action_check(spec: ToolSpec, context: ToolContext) -> bool:
         return context.action_limit == "read" and bool(spec.policy_rules.action_rule)
 
     @staticmethod
@@ -117,7 +117,7 @@ class ToolPolicy:
         rules = spec.policy_rules
         # A mixed capability can expose reads. Resolve its actual operation
         # from arguments at admission, never infer it from its catalog default.
-        mixed_read = catalog and ToolPolicy._mixed_read(spec, context)
+        mixed_read = catalog and ToolPolicy.requires_read_action_check(spec, context)
         if not mixed_read and not ToolPolicy.within_request(context.action_limit, operation):
             return "request_action_restricted"
         if operation == "unknown":
@@ -146,7 +146,7 @@ class ToolPolicy:
             return facts.denied_reason
         # Name eligibility already checked the declared mode, except for mixed reads.
         if (facts.operation != spec.policy_rules.operation or facts.risk_level != spec.risk_level
-                or self._mixed_read(spec, context)):
+                or self.requires_read_action_check(spec, context)):
             return self._mode_reason(spec, context, facts.operation, facts.risk_level)
         return None
 

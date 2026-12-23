@@ -27,6 +27,7 @@ from services.handlers.chat.tool_loop import (
     compact_tool_context,
     current_tool_context,
     prepare_tool_turn,
+    public_tool_step,
 )
 from services.handlers.chat_tool_mixin import accumulate_tool_call_delta
 from services.conversation_commands import (
@@ -1137,7 +1138,7 @@ async def _run_loop(
         if not limit and runtime is not None and content_tools.enabled(runtime, prepared.execution_context):
             from services.task_execution.content_source import prepare_selected
             await prepare_selected(runtime, request, prepared.execution_context)
-        from services.tools import build_legacy_catalog
+        from services.tools import ToolPolicy, build_legacy_catalog
         registry = build_legacy_catalog()
         outputs = content_tools.requested_deliveries(request, runtime)
         prepared.delivery_candidates = registry.delivery_candidates(outputs)
@@ -1161,6 +1162,11 @@ async def _run_loop(
             from dataclasses import replace
             prepared.execution_context = replace(prepared.execution_context, action_limit=limit)
         turn_context = await current_tool_context(handler, prepared, registry)
+        # A partial argument stream cannot establish that a mixed call is a read.
+        # Let the normal post-admission running step start these previews.
+        prepared.deferred_previews = frozenset(
+            spec.name for spec in registry.specs() if ToolPolicy.requires_read_action_check(spec, turn_context)
+        ) if limit and turn_context else frozenset()
         tools = prepare_tool_turn(
             registry=registry,
             core_tools=prepared.core_tools,
@@ -1301,7 +1307,6 @@ async def _run_loop(
             ), *content_tools.SCHEMAS]
             if limit:
                 from .tool_loop import control_operation
-                from services.tools import ToolPolicy
                 tools = [tool for tool in tools if (operation := control_operation(tool['function']['name'])) is None
                          or ToolPolicy.within_request(limit, operation)]
             if (content_tools.image_writing_only_request(request, runtime)
@@ -2434,9 +2439,8 @@ async def _read_turn_impl(
             if runtime is not None and not task_review:
                 for index, call in calls.items():
                     if (index in previewed_indices or call.get("name") not in prepared.model_visible_tools
-                            or call["name"] in SKILL_CONTROL_TOOLS
-                            or call["name"] in {SAVE_IMAGE_PLAN, content_objects.SAVE, "get_conversation_context"}
-                            or call["name"] in content_tools.CONTROLS
+                            or call["name"] in getattr(prepared, "deferred_previews", ())
+                            or not public_tool_step(call["name"])
                             or (awaiting_content_owner and call["name"] in content_tools.INPUT_TOOLS)):
                         continue
                     preview_id = _actor_tool_preview_id(
@@ -2761,18 +2765,15 @@ async def _execute_tools_impl(
     if limit and calls:
         from dataclasses import replace
         prepared.execution_context = replace(prepared.execution_context, action_limit=limit)
-        from .tool_loop import request_rejections
+        from .tool_loop import publish_request_denials, request_rejections
         catalog = build_capability_catalog()
         checked_context = prepared.execution_context
         denied = request_rejections(calls, checked_context, registry=catalog, reads=checked_reads)
         if denied:
             if not assistant_already_present:
                 prepared.messages.append(_assistant_tool_message(turn_text, calls))
-            apply_tool_results(tool_results=list(denied.values()), messages=prepared.messages,
-                               content_blocks=blocks, start_times={}, tool_context=prepared.tool_context)
-            for block in blocks:
-                if block.get('tool_call_id') in denied:
-                    await sink.on_block_update(block)
+            await publish_request_denials(denied, prepared=prepared, handler=handler, runtime=runtime,
+                                          request=request, blocks=blocks, sink=sink, registry=catalog, offer=model_offer)
             calls = [c for c in calls if c['id'] not in denied]
             assistant_already_present = True
             if not calls:
