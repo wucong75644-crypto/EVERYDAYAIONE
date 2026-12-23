@@ -4,7 +4,7 @@
 适用于所有工具（local / remote / code），不依赖具体工具实现。
 
 设计原则：
-- Schema 来源 = selected_tools（传给模型的工具定义本身），单一数据源
+- 模型循环以已消费尝试中的公开函数为准，内部调用可传原始工具列表
 - 模型入口遵守当轮封闭定义；旧开放定义保留兼容行为
 - 必填缺失 → 返回错误信息让模型重试
 - generate_image 使用完整当前合同，未知/错误字段拒绝，不清洗；聊天 Actor 限制纠错轮
@@ -19,13 +19,15 @@ from loguru import logger
 
 def lookup_schema(
     tool_name: str,
-    selected_tools: List[Dict[str, Any]],
+    selected_tools: List[Dict[str, Any]] | Dict[str, dict],
 ) -> Optional[Dict[str, Any]]:
     """从 selected_tools 中查找工具的 parameters schema。
 
-    selected_tools 格式（OpenAI function calling）:
+    模型循环传本次公开函数的名称索引，兼容调用仍可传工具列表。
     [{"type": "function", "function": {"name": "xxx", "parameters": {...}}}]
     """
+    if isinstance(selected_tools, dict):
+        return selected_tools.get(tool_name, {}).get("parameters")
     for tool_def in selected_tools:
         func_def = tool_def.get("function", {})
         if func_def.get("name") == tool_name:
@@ -36,7 +38,7 @@ def lookup_schema(
 def validate_tool_args(
     tool_name: str,
     args: Dict[str, Any],
-    selected_tools: List[Dict[str, Any]],
+    selected_tools: List[Dict[str, Any]] | Dict[str, dict],
     *,
     model_entrypoint: bool = False,
 ) -> Tuple[Dict[str, Any], Optional[str]]:
@@ -48,6 +50,11 @@ def validate_tool_args(
         - error_msg=str   → 校验失败，将 error_msg 回传模型重试
     """
     schema = lookup_schema(tool_name, selected_tools)
+    if model_entrypoint and schema is None:
+        return args, "TOOL_NOT_OFFERED：本轮未提供该工具，未派发。"
+    if model_entrypoint and isinstance(selected_tools, dict):
+        from services.tools.model_contracts import offered_argument_error
+        return args, offered_argument_error(tool_name, args, schema, public=True)
     if tool_name == "generate_image":
         from services.tools.argument_validation import _issues, ToolArgumentValidationError
         if schema is None:

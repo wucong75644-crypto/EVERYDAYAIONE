@@ -7,6 +7,7 @@ import pytest
 
 from services.adapters.dashscope.chat_adapter import DashScopeChatAdapter
 from services.model_gateway import _collect_stream_response
+from services.model_tool_offer import consumed_functions
 from tests.test_dashscope_responses import FUNCTION, SEARCH, terminal
 from tests.test_model_gateway_retry import setup
 from tests.test_chat_gateway_retry_integration import environment
@@ -55,6 +56,8 @@ async def test_choice_and_diagnostic_limit(choice, native):
         assert rows[0]["tools_schema"] is None
         assert offer.tools == wire[0]["tools"]
         assert offer.tool_choice == wire[0]["tool_choice"]
+        assert set(consumed_functions(result.attempt_context).functions) == (
+            set() if choice == 'none' else {'lookup'})
         assert bool(offer.hosted) == native
         assert ("web_search" in [f["name"] for f in offer.functions]) != native
         empty = await _collect_stream_response(session, messages=MESSAGES, tools=[])
@@ -91,6 +94,11 @@ async def test_kie_hosted_origin_and_same_named_function():
             assert bool(offer.hosted) == (tool is hosted)
             assert bool(offer.functions) != bool(offer.hosted)
         assert len(wire) == 2
+        local = adapter.create_function_tool('googleSearch', 'local only', {'type': 'object'})
+        result = await _collect_stream_response(session, messages=MESSAGES, tools=[hosted, local])
+        selected = consumed_functions(result.attempt_context)
+        assert selected.functions == {'googleSearch': wire[-1]['tools'][1]['function']}
+        assert not selected.hosted
     finally:
         await session.close()
 
@@ -154,6 +162,9 @@ async def test_parallel_fallback_consumes_only_router_attempt(record_property):
             assert result.attempt_context.attempt_id == success.context.attempt_id != failed.context.attempt_id
             assert failed.context.request_id == result.attempt_context.request_id
             assert result.content == tag and result.attempt_context.tool_offer.functions[1]["description"] == tag
+            selected = consumed_functions(result.attempt_context)
+            assert selected.functions['lookup']['description'] == tag
+            assert 'web_search' in selected.functions and not selected.hosted
             record_property(tag, json.dumps({
                 "request": result.attempt_context.request_id,
                 "attempts": [(a.context.attempt_id, a.context.tool_offer.protocol, a.status, a.usage)
@@ -186,7 +197,8 @@ async def test_strict_host_consumes_empty_offer():
     tools = [{"type": "function", "function": {**FUNCTION["function"], "name": f"probe_{i}"}} for i in range(12)]
     try:
         await _read_turn(prepared, tools, asyncio.Event(), CollectingExecutionSink(), StreamTotals(), [], runtime, request=request)
-        assert set(prepared.model_visible_tools) == {t["function"]["name"] for t in tools}
+        assert prepared.model_visible_tools == {}
+        assert len(tools) == 12
         assert len(wire) == 1 and "tools" not in wire[0] and "response_format" in wire[0]
         assert prepared.consumed_attempt.tool_offer.tools == []
         assert prepared.consumed_attempt.attempt_id == session.last_attempt_context.attempt_id

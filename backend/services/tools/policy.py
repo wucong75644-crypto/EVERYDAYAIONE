@@ -14,7 +14,7 @@ import json
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, Mapping
 
-from .action_rules import direct_task_management, resolve_action
+from .action_rules import action_facts, direct_task_management, resolve_action
 from .context import ToolContext
 from .registry import ToolAccessDecision, ToolRegistry
 from .spec import ToolSpec, freeze, thaw
@@ -141,6 +141,38 @@ class ToolPolicy:
             return "scheduled_dangerous_forbidden"
         return None
 
+    def _action_reason(self, spec, context, facts):
+        if facts.denied_reason:
+            return facts.denied_reason
+        # Name eligibility already checked the declared mode, except for mixed reads.
+        if (facts.operation != spec.policy_rules.operation or facts.risk_level != spec.risk_level
+                or self._mixed_read(spec, context)):
+            return self._mode_reason(spec, context, facts.operation, facts.risk_level)
+        return None
+
+    @staticmethod
+    def _confirmation_scope(context):
+        # The call ID is assigned later, but the owner scope must already exist.
+        return context.conversation_id is not None or context.task_id is not None
+
+    def offered_actions(self, spec, context):
+        """After name eligibility, project only facts known before a call exists."""
+        if spec.policy_rules.action_rule not in ('agent_reach', 'scheduled_task'):
+            return None
+        # The dedicated worker consumes an exact approved payload, never a model choice.
+        if context.entrypoint == 'social_ops_scheduled':
+            return {}
+        actions = {}
+        for action in spec.schema['function']['parameters']['properties']['action']['enum']:
+            facts = action_facts(spec, action, context)
+            if self._action_reason(spec, context, facts):
+                continue
+            if facts.risk_level == 'dangerous' and not (
+                    context.confirmation_available and self._confirmation_scope(context)):
+                continue
+            actions[action] = facts.operation
+        return actions
+
     def resolve_access(self, spec: ToolSpec, context: ToolContext) -> ToolAccessDecision:
         reason = self._mode_reason(spec, context, spec.policy_rules.operation, spec.risk_level, catalog=True)
         if reason is not None:
@@ -168,7 +200,7 @@ class ToolPolicy:
 
     @staticmethod
     def _binding(spec: ToolSpec, context: ToolContext, arguments_digest: str) -> ConfirmationBinding | None:
-        if context.call_id is None or (context.conversation_id is None and context.task_id is None):
+        if context.call_id is None or not ToolPolicy._confirmation_scope(context):
             return None
         scope = {
             name: getattr(context, name) for name in (
@@ -247,8 +279,8 @@ class ToolPolicy:
             return result("deny", "invalid_normalized_arguments")
         facts = resolve_action(spec, arguments, context=context)
         operation, risk = facts.operation, facts.risk_level
-        if facts.denied_reason:
-            return result("deny", facts.denied_reason)
+        if reason := self._action_reason(spec, context, facts):
+            return result("deny", reason)
         # A dangerous action-bearing Spec needs reviewed action facts or an enum.
         props = spec.schema["function"]["parameters"]["properties"] if spec.schema else {}
         if spec.policy_rules.action_rule is None and "action" in props:
@@ -257,13 +289,6 @@ class ToolPolicy:
                 return result("deny", "unknown_action")
             if choices is None and risk == "dangerous":
                 return result("deny", "unreviewed_dangerous_action")
-        # check_access already checked the declared mode, except for the
-        # catalog-only mixed read exemption.
-        if (operation != spec.policy_rules.operation or risk != spec.risk_level
-                or self._mixed_read(spec, context)):
-            reason = self._mode_reason(spec, context, operation, risk)
-            if reason:
-                return result("deny", reason)
         from .resource_access import FILE_ACTIONS, ResourceAccessBoundary
         if name in FILE_ACTIONS and context.resource_access:
             boundary = ResourceAccessBoundary.from_dict(context.resource_access)

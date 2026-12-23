@@ -5,6 +5,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+from tests.tool_runtime_support import sampled_attempt
 import pytest
 
 from services.agent.agent_result import AgentResult
@@ -94,6 +95,7 @@ async def invoke(entry, executor, calls, monkeypatch, harness=None):
     if entry == "loop":
         loop, context = loop_for(executor)
         context.selected_tools[:] = executor.tool_runtime.advertised(c["name"] for c in calls)
+        loop.consumed_attempt = sampled_attempt(context.selected_tools)
         await loop._execute_tools(calls, context.selected_tools, "", context)
         return [m["content"] for m in context.messages if m["role"] == "tool"]
     harness = harness or ChatHarness(executor.db)
@@ -340,6 +342,7 @@ async def test_real_tool_loop_run_uses_model_order(setup):
     executor = MockHandlerExecutor(agent_domain="general")
     restore_records(executor)
     loop, ctx = loop_for(executor)
+    loop.consumed_attempt = sampled_attempt(executor.tool_runtime.advertised(["web_search", "restore_file"]))
     loop._stream_one_turn = AsyncMock(side_effect=[
         ({0: tc("web_search", {"query": "first"}, "z"), 1: tc("restore_file", {"filename": "next"}, "a")}, "", 3, 2, 1),
         ({}, "完成", 3, 2, 1),

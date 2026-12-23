@@ -1401,6 +1401,10 @@ async def _run_loop(
             tools = [tool for tool in tools if tool['function']['name'] in controls]
         prepared.content_visible_tools = {tool['function']['name']: tool['function'] for tool in tools if 'function' in tool}
         prepared.content_visible_tool_names = set(prepared.content_visible_tools)
+        # Authenticated handoffs and recovery do not consume a new model call.
+        prepared.consumed_attempt = None
+        prepared.model_visible_tools = {}
+        prepared.model_offer = None
         current_model_round = model_round
         if direct_enabled(runtime):
             from services.task_execution.direct_loop import context_message as direct_context
@@ -1598,12 +1602,18 @@ async def _run_loop(
                     prepared.messages, blocks, turn, next_model_round=model_round,
                     repeated_tool_call_guard=repeated_tool_call_guard))
                 continue
-        if direct_enabled(runtime) and not proposal and any(c['name'] == content_objects.SAVE for c in calls):
+        save_validation = None
+        if (direct_enabled(runtime) and not proposal
+                and (prepared.model_offer is None or all(c['name'] in prepared.model_visible_tools for c in calls))
+                and any(c['name'] == content_objects.SAVE for c in calls)):
             from services.task_execution.content_delivery import stage_response
-            await stage_response(runtime, request, prepared, blocks, turn, current_model_round,
-                                 reply_text(runtime, request) if active_reply else turn_text, calls,
-                                 totals.last_finish_reason, _build_replay_context, source='tool',
-                                 reply_source=active_reply or getattr(prepared, 'reply_content_available', False))
+            save_validation = await stage_response(
+                runtime, request, prepared, blocks, turn, current_model_round,
+                reply_text(runtime, request) if active_reply else turn_text, calls,
+                totals.last_finish_reason, _build_replay_context, source='tool',
+                reply_source=active_reply or getattr(prepared, 'reply_content_available', False),
+                wire_parameters=(prepared.model_visible_tools[content_objects.SAVE]['parameters']
+                                 if prepared.model_offer else None))
         if prepared.delivery_call_repair and not prepared.budget.stop_reason:
             state = content_tools.checkpoint_state(runtime)
             targets = prepared.delivery_call_repair
@@ -1844,6 +1854,7 @@ async def _run_loop(
             turn=turn,
             turn_text=turn_text,
             calls=calls,
+            model_offer=prepared.model_offer, save_validation=save_validation,
             previewed_call_ids=previewed_call_ids,
             next_model_round=model_round,
             cancellation_event=cancellation_event,
@@ -2013,6 +2024,9 @@ async def _read_turn_impl(
     turn_thinking = ""
     calls: dict[int, dict[str, Any]] = {}
     prepared.consumed_attempt = None
+    prepared.model_offer = None
+    prepared.model_visible_tools = {}
+    response_tools = None
     prepared.last_provider_output = None
     prepared.last_reasoning_content = ""
     prepared.content_output_references = ""
@@ -2197,7 +2211,6 @@ async def _read_turn_impl(
     if stream_narrative:
         model_messages.append({'role': 'system', 'content': content_tools.ORDINARY_DRAFT_INSTRUCTION})
         tools = content_tools.ordinary_draft_tools(tools)
-    prepared.model_visible_tools = {t['function']['name']: t['function'] for t in tools if 'function' in t}
     stream_kwargs = {
         "messages": model_messages,
         "tools": tools,
@@ -2310,7 +2323,16 @@ async def _read_turn_impl(
 
         try:
             chunk = next_chunk.result()
-            prepared.consumed_attempt = getattr(chunk, "attempt_context", None)
+            attempt = getattr(chunk, "attempt_context", None)
+            if response_tools is not None and attempt is not prepared.consumed_attempt:
+                raise RuntimeError("MODEL_TOOL_ATTEMPT_CHANGED")
+            if response_tools is None:
+                from services.model_tool_offer import consumed_functions
+                prepared.consumed_attempt = attempt
+                response_tools = consumed_functions(attempt)
+                prepared.model_visible_tools = response_tools.functions
+                if content_objects.SAVE not in prepared.model_visible_tools:
+                    prompt_preview = None
         except StopAsyncIteration:
             break
         except (DashScopeStreamProtocolError, ModelGatewayError) as error:
@@ -2400,6 +2422,9 @@ async def _read_turn_impl(
                     totals.text += visible
                     await sink.on_text(visible)
         if chunk.tool_calls and strict_reply is None and not summary_only:
+            # Even missing evidence produces a closed offer. Only host-created
+            # calls (e.g. strict draft registration) have no model batch.
+            prepared.model_offer = response_tools
             accumulate_tool_call_delta(calls, chunk.tool_calls)
             if narrative_preview is not None:
                 await narrative_preview.update_narrative(turn_text, blocks, sink, totals, force=True)
@@ -2408,7 +2433,7 @@ async def _read_turn_impl(
                     narrative_totals=totals if narrative_preview is not None else None)
             if runtime is not None and not task_review:
                 for index, call in calls.items():
-                    if (index in previewed_indices or not call.get("name")
+                    if (index in previewed_indices or call.get("name") not in prepared.model_visible_tools
                             or call["name"] in SKILL_CONTROL_TOOLS
                             or call["name"] in {SAVE_IMAGE_PLAN, content_objects.SAVE, "get_conversation_context"}
                             or call["name"] in content_tools.CONTROLS
@@ -2539,12 +2564,12 @@ async def _read_turn_impl(
             if (not ordered_calls
                     and getattr(prepared, 'allow_image_call_repair', False)
                     and totals.last_finish_reason != 'length'
-                    and any(tool['function']['name'] == 'generate_image' for tool in tools)):
+                    and 'generate_image' in prepared.model_visible_tools):
                 prepared.image_call_repair_needed = True
                 turn_text = ''
     if delivery_reply and missing_delivery and not ordered_calls:
         repairs = content_tools.checkpoint_state(runtime).get('delivery_call_repairs', ()) if runtime else ()
-        offered = {tool['function']['name'] for tool in tools if 'function' in tool}
+        offered = set(prepared.model_visible_tools)
         from services.task_execution.request_window import delivery_kinds
         repairs = delivery_kinds(repairs)
         candidates = getattr(prepared, 'delivery_candidates', {})
@@ -2715,6 +2740,7 @@ async def _execute_tools_impl(
     recovery_only: bool = False,
     content_output_registration: bool = False,
     indexed_gaps: tuple[str, ...] = (),
+    model_offer=None, save_validation=None,
 ) -> str | None:
     totals = totals or StreamTotals()
     if runtime is not None:
@@ -2725,6 +2751,7 @@ async def _execute_tools_impl(
     from services.task_execution.plan_facts import pending_review
     from services.task_execution.requirement_changes import refresh as refresh_user_changes,blocked as revision_blocked,phase_repair
     if runtime is not None:await refresh_user_changes(runtime)
+    hosted = {name.casefold() for name in model_offer.hosted} if model_offer else set()
     from services.task_execution.request_window import action_limit
     limit = action_limit(runtime, request)
     from services.tools.catalog import build_capability_catalog
@@ -2760,21 +2787,31 @@ async def _execute_tools_impl(
     repair_wire_arguments = {}
     from services.task_execution import save_parameter_repair
     repair_chat_images = direct_enabled(runtime)
-    offered_tools = getattr(prepared, 'content_visible_tools', {})
+    legacy_image_guard = (model_offer is not None and not repair_chat_images
+                          and getattr(prepared, 'image_arguments', None) is not None)
+    native_tools = getattr(prepared, 'content_visible_tools', {})
+    public_tools = model_offer.functions if model_offer else getattr(prepared, 'model_visible_tools', {})
+    offered_tools = public_tools if model_offer else native_tools
+    contract_errors = {
+        call['id']: {'code': model_offer.unavailable, 'stage': 'validate', 'submission_state': 'not_dispatched',
+                     'message': '本轮未提供可用的工具定义，未执行。'}
+        for call in calls if model_offer and call['name'] not in offered_tools
+    }
+    eligible = [c for c in calls if c['id'] not in contract_errors] if contract_errors else calls
     syntax_owners = {*TASK_CONTROL_TOOLS, *SKILL_CONTROL_TOOLS, 'update_task_plan'}
     if getattr(prepared, 'content_controls_available', False) or direct_enabled(runtime):
         syntax_owners.discard(content_objects.SAVE)  # Structured drafts own their strict save contract.
     discovery_batch = False
     if (repair_chat_images and not recovery_only and getattr(prepared, 'content_controls_available', False)
-            and any(c['name'] == content_tools.DISCOVER for c in calls)
-            and any(c['name'] not in content_tools.CONTROLS for c in calls)):
+            and any(c['name'] == content_tools.DISCOVER for c in eligible)
+            and any(c['name'] not in content_tools.CONTROLS for c in eligible)):
         from services.tools import build_legacy_catalog
         registry = build_legacy_catalog()
-        discovery_batch = content_tools.discovery_read_batch(calls, registry)
+        discovery_batch = content_tools.discovery_read_batch(eligible, registry)
         if discovery_batch:
             # Keep malformed reads paired until offer/scope filtering. Batch.prepare
             # owns their syntax errors, including the pre-dispatch checkpoint.
-            syntax_owners.update(c['name'] for c in calls)
+            syntax_owners.update(c['name'] for c in eligible)
     # Host deliveries use canonical calls and never pass through model decoding.
     for native_call in calls:
         if isinstance(native_call, NativeToolCall):
@@ -2784,12 +2821,16 @@ async def _execute_tools_impl(
     repair_barriers = {*TASK_CONTROL_TOOLS, *SKILL_CONTROL_TOOLS, *content_tools.CONTROLS,
                        content_objects.SAVE, SAVE_IMAGE_PLAN}
     from services.task_execution.direct_loop import plan_siblings
-    syntax_calls = plan_siblings(calls) if direct_enabled(runtime) else calls
-    if runtime is not None and not recovery_only and not any(c['name'] in repair_barriers for c in syntax_calls):
-        syntax_owners.update(
+    syntax_calls = plan_siblings(eligible) if direct_enabled(runtime) else eligible
+    batch_owns_arguments = runtime is not None and not recovery_only and (
+        discovery_batch or not any(c['name'] in repair_barriers for c in syntax_calls))
+    repair_names = set()
+    if batch_owns_arguments:
+        repair_names.update(
             c['name'] for c in syntax_calls
             if tool_argument_repairs.owns(c['name'], offered_tools.get(c['name'], {}), repair_chat_images)
         )
+        syntax_owners.update(repair_names)
     if calls:
         from services.task_execution.contracts import TaskError
         from services.tools.argument_validation import decode_tool_arguments
@@ -2798,7 +2839,11 @@ async def _execute_tools_impl(
         reference_error = None
         save_issues = None
         syntax_errors = {}
+        from services.tools.model_contracts import offered_argument_error
         for call in calls:
+            name = call['name']
+            if call['id'] in contract_errors:
+                continue
             try:
                 try:
                     checked = checked_reads.get(call['id'])
@@ -2810,6 +2855,18 @@ async def _execute_tools_impl(
                 except (ValueError, TypeError, RecursionError) as error:
                     raise ArgumentSyntaxError(call.get('arguments'), error, call['name']) from error
                 model_call_arguments[call['id']] = raw
+                # Only the actual repair batch and specialized save/target parsers own
+                # their wire validation. Ordinary Web has no Actor repair batch.
+                if (model_offer and name not in repair_names and not (legacy_image_guard and name == 'generate_image') and
+                        not (repair_chat_images and name in {content_objects.SAVE, 'resolve_request_target'})):
+                    rejection = offered_argument_error(name, raw, offered_tools[name]['parameters'], public=True)
+                    if rejection:
+                        contract_errors[call['id']] = json.loads(rejection)
+                        continue
+                if name == content_objects.SAVE and save_validation and save_validation[0]:
+                    from services.task_execution.reference_prompt_format import FormatArgumentsError
+                    save_issues = save_validation[1]
+                    raise FormatArgumentsError(save_validation[0], code=content_objects.INVALID_OBJECT)
                 from services.task_execution.content_delivery import current as current_proposal
                 if (call['name'] == content_objects.SAVE and current_proposal(runtime, request).get('finish_reason')
                         in {'length', 'incomplete'} and not ({'repair','continuation'} & raw.keys())):
@@ -2821,14 +2878,14 @@ async def _execute_tools_impl(
                 if from_reply:
                     from services.task_execution.reply_content_source import materialize, offer as reply_offer
                     from services.task_execution.reference_prompt_format import FormatArgumentsError
-                    offered = getattr(prepared, 'model_visible_tools', {}).get(call['name'])
-                    if offered is None or 'reply_text' not in offered['parameters'].get('properties', {}):
-                        native = getattr(prepared, 'content_visible_tools', {}).get(call['name'])
+                    offered = public_tools.get(call['name'])
+                    if model_offer is None and (offered is None or 'reply_text' not in offered['parameters'].get('properties', {})):
+                        native = native_tools.get(call['name'])
                         offered = reference_boundary.schema(reply_offer({'function': native},
                             image_plan=getattr(prepared, 'image_plan_authoring', False)))['function'] if native else None
                     if offered is None:
                         raise TaskError('CONTENT_REPLY_SOURCE_UNAVAILABLE')
-                    issues, save_issues = save_parameter_repair.validate_arguments(raw, offered['parameters'])
+                    issues, save_issues = save_validation or save_parameter_repair.validate_arguments(raw, offered['parameters'])
                     if issues:
                         raise FormatArgumentsError(issues, code=content_objects.INVALID_OBJECT)
                     if not proposal['text'].strip():
@@ -2854,13 +2911,13 @@ async def _execute_tools_impl(
                         and not content_output_registration and not from_reply
                         and not getattr(prepared, 'legacy_content_replay', False)
                         and not isinstance(call, NativeToolCall)):
-                    offered = getattr(prepared, 'model_visible_tools', {}).get(call['name'])
-                    if offered is None:
-                        native_offered = getattr(prepared, 'content_visible_tools', {}).get(call['name'])
+                    offered = public_tools.get(call['name'])
+                    if model_offer is None and offered is None:
+                        native_offered = native_tools.get(call['name'])
                         offered = reference_boundary.schema({'function': native_offered})['function'] if native_offered else None
                     if offered is not None:
                         from services.task_execution.reference_prompt_format import FormatArgumentsError
-                        issues, save_issues = save_parameter_repair.validate_arguments(raw, offered['parameters'])
+                        issues, save_issues = save_validation or save_parameter_repair.validate_arguments(raw, offered['parameters'])
                         if issues:
                             raise FormatArgumentsError(issues, code=content_objects.INVALID_OBJECT)
                 decoded_calls.append(NativeToolCall(name=call['name'], arguments=decoded, call_id=call['id'])
@@ -2877,33 +2934,41 @@ async def _execute_tools_impl(
             except TaskError as error:
                 reference_error = error
                 break
-        if reference_error or syntax_errors:
-            rejected_calls = calls if reference_error else [c for c in calls if c['id'] in syntax_errors]
+        if reference_error or syntax_errors or contract_errors:
+            rejected_calls = calls if reference_error else [
+                c for c in calls if c['id'] in syntax_errors or c['id'] in contract_errors]
             syntax_batch = None
             if syntax_errors and runtime is not None and not recovery_only:
-                syntax_batch = tool_argument_repairs.Batch.prepare(runtime, request, rejected_calls,
+                malformed = [c for c in rejected_calls if c['id'] in syntax_errors]
+                syntax_batch = tool_argument_repairs.Batch.prepare(runtime, request, malformed,
                     offered_tools, repair_chat_images=repair_chat_images)
             if syntax_batch and len(rejected_calls) < len(calls):
                 syntax_batch.state.stopped = False
-            if any(call['name'] == content_objects.SAVE for call in rejected_calls):
+            if any(
+                    call['name'] == content_objects.SAVE and call['id'] not in contract_errors
+                    for call in rejected_calls):
                 from services.task_execution.content_delivery import finish_response
-                offered = (getattr(prepared, 'model_visible_tools', {}).get(content_objects.SAVE)
-                           or getattr(prepared, 'content_visible_tools', {}).get(content_objects.SAVE) or {})
+                offered = (public_tools.get(content_objects.SAVE)
+                           or native_tools.get(content_objects.SAVE) or {})
                 save_parameter_repair.arm(runtime, request, blocks, offered.get('parameters'), issues=save_issues)
                 code = ('CONTENT_REPLY_SOURCE_MISSING' if str(reference_error) == 'CONTENT_REPLY_SOURCE_MISSING'
                         else content_objects.INVALID_OBJECT)
-                finish_response(runtime, None, {'ok': False, 'code': code}, request=request)
+                if not (save_validation and save_validation[0]):
+                    finish_response(runtime, None, {'ok': False, 'code': code}, request=request)
             if not assistant_already_present:
                 prepared.messages.append(_assistant_tool_message(turn_text, calls, original_arguments=repair_wire_arguments))
             for call in rejected_calls:
-                offered = getattr(prepared, 'model_visible_tools', {}).get(call['name'])
-                if offered is None:
-                    offered = getattr(prepared, 'content_visible_tools', {}).get(call['name'])
-                result = reference_boundary.repair(reference_error or syntax_errors[call['id']], offered)
+                offered = public_tools.get(call['name'])
+                if model_offer is None and offered is None:
+                    offered = native_tools.get(call['name'])
+                result = contract_errors.get(call['id'])
+                if result is None:
+                    result = reference_boundary.repair(reference_error or syntax_errors[call['id']], offered,
+                                                       projected=model_offer is not None)
                 if syntax_batch and call['id'] in syntax_batch.rejections:
                     prior = json.loads(syntax_batch.rejections[call['id']])
                     result.update({key: prior[key] for key in ('code', 'recovery', 'message') if key in prior})
-                if call['name'] == content_objects.SAVE:
+                if call['name'] == content_objects.SAVE and call['id'] not in contract_errors:
                     result = save_parameter_repair.feedback(runtime, request, result)
                 output = json.dumps(result, ensure_ascii=False)
                 if syntax_batch and call['id'] in syntax_batch.rejections:
@@ -2916,7 +2981,7 @@ async def _execute_tools_impl(
                     block.update(status='error', output=tool_argument_repairs.display_rejection(output) if internal else output)
                     if not internal:
                         await sink.on_block_update(block)
-                elif call['name'] != content_objects.SAVE:
+                elif call['name'] != content_objects.SAVE and (not model_offer or call['name'] in offered_tools):
                     block = {'type': 'tool_step', 'tool_call_id': call['id'], 'tool_name': call['name'],
                              'input': call['arguments'], 'status': 'error', 'output': output}
                     blocks.append(block)
@@ -2926,7 +2991,7 @@ async def _execute_tools_impl(
                 syntax_batch.record(runtime, prepared.messages, blocks, internal_images=repair_chat_images)
                 if syntax_batch.state.stopped:
                     handler._tool_result_stop_reason = tool_argument_repairs.stop_message(runtime)
-            if runtime is not None:
+            if runtime is not None and (reference_error or not decoded_calls or syntax_errors):
                 await runtime.safe_point(SafePoint.AFTER_TOOL, replay_payload=_build_replay_context(
                     prepared.messages, blocks, turn, next_model_round=next_model_round))
             if reference_error or not decoded_calls:
@@ -2970,9 +3035,10 @@ async def _execute_tools_impl(
     reads = []
     if discovery_batch:
         lookup_context = await current_tool_context(handler, prepared, registry)
-        reads = content_tools.independent_reads(calls, model_call_arguments, prepared, registry, lookup_context)
+        reads = content_tools.independent_reads(calls, model_call_arguments, public_tools, registry, lookup_context,
+                                                getattr(prepared, 'discovery_provider_ids', ()))
         if reads:
-            offered_tools = prepared.model_visible_tools
+            offered_tools = public_tools
     # Use decoded calls here. The original assistant retains the full ordered batch.
     repair_calls = reads or (plan_siblings(calls) if direct_enabled(runtime) else calls)
     use_repair_contract = runtime is not None and not any(
@@ -2980,7 +3046,8 @@ async def _execute_tools_impl(
     )
     if use_repair_contract and not recovery_only:
         repair_batch = tool_argument_repairs.Batch.prepare(
-            runtime, request, repair_calls, offered_tools, repair_chat_images=repair_chat_images)
+            runtime, request, repair_calls, offered_tools, repair_chat_images=repair_chat_images,
+            model_arguments=model_call_arguments if model_offer is not None else None)
     repair_rejections = repair_batch.rejections if repair_batch else {}
     direct_reused=[]
     bound_sources = {}
@@ -3015,11 +3082,9 @@ async def _execute_tools_impl(
             from services.tools.model_contracts import offered_argument_error
 
             context = prepared.execution_context
-            visible = getattr(prepared, 'content_visible_tools', {})
-            # Older callers have no final model view. An empty final offer is authoritative.
-            discovery_offers = getattr(prepared, 'model_visible_tools', visible)
+            discovery_offers = public_tools if model_offer else getattr(prepared, 'model_visible_tools', native_tools)
             read_ids = {c['id'] for c in reads}
-            read_parameters = visible.get(content_tools.READ, {}).get('parameters', content_tools.READ_PARAMETERS)
+            read_parameters = native_tools.get(content_tools.READ, {}).get('parameters', content_tools.READ_PARAMETERS)
             viewed_images = []
             viewed_references = []
             delivered_images = []
@@ -3090,8 +3155,8 @@ async def _execute_tools_impl(
                                     result['task_status'] = status
                         elif call['name'] == 'resolve_request_target':
                             from services.task_execution import request_resolution
-                            offered = getattr(prepared, 'model_visible_tools', {}).get(call['name'])
-                            if offered is None:
+                            offered = public_tools.get(call['name'])
+                            if model_offer is None and offered is None:
                                 offered = reference_boundary.schema(request_resolution.selection_schema(runtime))['function']
                             selection_parameters = offered['parameters']
                             original = model_call_arguments[call['id']]
@@ -3119,6 +3184,7 @@ async def _execute_tools_impl(
                             blocked = {'image_agent'} if (active_image_profiles(runtime)
                                 or saved_image_plans(runtime.task_execution_state)) else set()
                             key = content_tools.discovery_key(args['query'])
+                            blocked.update(hosted)
                             exact_tool = discovery_offers.get(key)
                             if (exact_tool is not None and registry.get(key) is not None
                                     and not registry.check_access(key, lookup_context, policy=ToolPolicy(registry)).allowed):
@@ -3139,10 +3205,14 @@ async def _execute_tools_impl(
                                 result = {'ok': True, 'tools': [], 'status': 'read_before_revision',
                                     'message': '保存工具在成功读取所选旧稿后提供。先调用read_conversation_text。',
                                     'recovery': {'tool': 'read_conversation_text', 'calls': required_reads}}
+                            elif key in hosted and (registry.get(key) is None or
+                                    registry.check_access(key, lookup_context, policy=ToolPolicy(registry)).allowed):
+                                result = {'ok': True, 'tools': [], 'status': 'hosted'}
                             elif exact_tool is not None:
                                 result = {'ok': True, 'tools': [exact_tool], 'status': 'ready'}
                             else:
-                                candidates = content_tools.discover_by_key(lookup_context, key, blocked, registry=registry)
+                                candidates = ([] if model_offer and model_offer.target else
+                                    content_tools.discover_by_key(lookup_context, key, blocked, registry=registry))
                                 names.update(item['name'] for item in candidates)
                                 result = {'ok': True, 'tools': candidates,
                                           'status': 'check_next_turn' if candidates else 'no_match'}
@@ -3361,7 +3431,7 @@ async def _execute_tools_impl(
             for call in calls:
                 if call['id'] in source_errors:
                     read_errors[call['id']] = reference_boundary.repair(source_errors[call['id']],
-                        getattr(prepared, 'model_visible_tools', {}).get(call['name']))
+                        public_tools.get(call['name']), projected=model_offer is not None)
                     continue
                 result = check_revision_read(runtime, request, call)
                 if result is not None:
@@ -3371,7 +3441,7 @@ async def _execute_tools_impl(
                     normalized_calls.append(materialize_sections(runtime, request, call))
                 except (ValueError, TypeError, KeyError) as error:
                     read_errors[call['id']] = reference_boundary.repair(error,
-                        getattr(prepared, 'content_visible_tools', {}).get(call['name']))
+                        native_tools.get(call['name']))
             if not read_errors:
                 calls = normalized_calls
                 assistant = _assistant_tool_message(turn_text, calls, original_arguments=repair_wire_arguments)
@@ -3649,11 +3719,11 @@ async def _execute_tools_impl(
                         from services.task_execution.image_reference_catalog import for_runtime
                         references = for_runtime(runtime)
                         if references is not None and result['code'] == content_objects.INVALID_OBJECT and not content_output_registration:
-                            offered = getattr(prepared, 'content_visible_tools', {}).get(content_objects.SAVE)
+                            offered = native_tools.get(content_objects.SAVE)
                             references.save_repair(result, offered)
                 if result.get('ok') is not True and call['name'] == content_objects.SAVE:
-                    offered = (getattr(prepared, 'model_visible_tools', {}).get(content_objects.SAVE)
-                               or getattr(prepared, 'content_visible_tools', {}).get(content_objects.SAVE) or {})
+                    offered = (public_tools.get(content_objects.SAVE)
+                               or native_tools.get(content_objects.SAVE) or {})
                     save_parameter_repair.arm(runtime, request, blocks, offered.get('parameters'))
                     result = save_parameter_repair.feedback(runtime, request, result)
                 if not content_output_registration:
@@ -3834,7 +3904,7 @@ async def _execute_tools_impl(
                                 continue
                             recovery_only = False  # Proven prepared with no native reservation.
                     else:
-                        offer = getattr(prepared, 'content_visible_tools', {}).get(call['name'], {})
+                        offer = offered_tools.get(call['name'], {})
                         properties = offer.get('parameters', {}).get('properties', {})
                         input_type = inline_image_action.request_type(properties, draft_args)
                         if (not scoped_content or input_type is None
@@ -3912,8 +3982,8 @@ async def _execute_tools_impl(
                     untrusted_proof = args.get('source_prompt')
                     if isinstance(untrusted_proof, dict) and 'content_object' in untrusted_proof:
                         raise ValueError('CONTENT_SOURCE_REQUIRED')
-                if not recovery_only and not use_repair_contract and call['name'] in REVIEWED_MODEL_TOOLS:
-                    offer = getattr(prepared, 'content_visible_tools', {}).get(call['name'])
+                if not model_offer and not recovery_only and not use_repair_contract and call['name'] in REVIEWED_MODEL_TOOLS:
+                    offer = offered_tools.get(call['name'])
                     if offer:
                         error = offered_argument_error(call['name'], args, offer['parameters'])
                         if error:
@@ -4184,7 +4254,9 @@ async def _execute_tools_impl(
             allowed = recorded_recovery_ids | {c['id'] for c in fresh}
             ready_calls = [c for c in calls if c['id'] in allowed]
         else:
-            ready_calls, rejected = guard.filter_calls(calls) if guard else (calls, [])
+            parameters = offered_tools.get('generate_image', {}).get('parameters') if legacy_image_guard else None
+            ready_calls, rejected = guard.filter_calls(calls, parameters=parameters,
+                arguments=model_call_arguments) if guard else (calls, [])
     if repair_rejections:
         rejected = [item for item in rejected if item[0]['id'] not in repair_rejections]
         rejected.extend((call, repair_rejections[call['id']], True, tool_argument_repairs.display_rejection(repair_rejections[call['id']]))

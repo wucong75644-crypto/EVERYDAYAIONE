@@ -93,6 +93,18 @@ def _schema_manage_scheduled_task():
     }
 
 
+def describe_actions(description, actions, params):
+    if set(actions) == {'list'}:
+        if params is not None:
+            action = params['properties']['action']
+            action['description'] = '查看已有任务和 ID。'
+            params['properties'] = {'action': action}
+        return 'list：只查看当前用户的定时任务、时间、状态和 ID。'
+    mode = ('可按原权限申请提交变更，仍须以实际回执为准。' if 'business_write' in actions.values()
+            else '变更仅准备提案或表单，不直接生效。')
+    return mode + description
+
+
 def build_specs():
     return (
         ToolSpec(

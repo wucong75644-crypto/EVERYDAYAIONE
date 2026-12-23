@@ -135,19 +135,26 @@ async def test_actor_auto_activates_skill_then_accepts_two_single_calls(monkeypa
     inputs = [{"mode": "text_to_image", "prompt": prompt, "resolution": "1K",
                "aspect_ratio": "1:1", "output_format": "png"} for prompt in prompts]
     rounds = [
-        [("activate", "activate_skill", activate())],
+        [("activate", "activate_skill", json.dumps({"skill_id": "report"}))],
         [(f"image-{i}", "generate_image", json.dumps(args, ensure_ascii=False)) for i, args in enumerate(inputs)],
         [],
     ]
     received = []
     async def stream_chat(**kwargs):
         received.append(deepcopy(kwargs))
+        from tests.tool_runtime_support import sampled_attempt
         calls = rounds.pop(0)
-        yield SimpleNamespace(content=None if calls else "已接受两个独立图片任务。", thinking_content=None,
+        yield SimpleNamespace(attempt_context=sampled_attempt(kwargs["tools"], kwargs.get("tool_choice")),
+            content=None if calls else "已接受两个独立图片任务。", thinking_content=None,
             finish_reason="tool_calls" if calls else "stop", credits_consumed=None, prompt_tokens=10, completion_tokens=4,
             tool_calls=[SimpleNamespace(index=i, id=id, name=name, arguments_delta=args)
                         for i, (id, name, args) in enumerate(calls)])
-    p = SimpleNamespace(execution_context=catalog_context("o1", "auto"),
+    from dataclasses import replace
+    request = _request()
+    context = replace(catalog_context("o1", "auto"), actor_user_id=request.user_id,
+                      workspace_owner_id=request.user_id, conversation_id=request.conversation_id,
+                      task_id=request.task_id)
+    p = SimpleNamespace(execution_context=context,
         adapter=SimpleNamespace(stream_chat=stream_chat), core_tools=get_core_tools("o1"),
         permission=PermissionMode(mode="auto"), tool_context=ToolLoopContext(org_id="o1", agent_domain="general"),
         messages=[{"role": "system", "content": StaticLayer.render()}], stream_kwargs={}, budget=ExecutionBudget(max_turns=8, max_wall_time=60))
@@ -169,7 +176,7 @@ async def test_actor_auto_activates_skill_then_accepts_two_single_calls(monkeypa
         def _get_conv_source(self, _): return "web"
         def _extract_user_image_urls(self, _): return []
     blocks, totals = [], StreamTotals()
-    await _run_loop(handler=Handler(), request=_request(), prepared=p, cancellation_event=runtime.cancellation_event,
+    await _run_loop(handler=Handler(), request=request, prepared=p, cancellation_event=runtime.cancellation_event,
         sink=CollectingExecutionSink(), totals=totals, blocks=blocks, runtime=runtime)
     assert rounds == [[]] and len(received) == 2
     assert totals.text == ""  # Child placeholders replace the redundant synthesis round.
