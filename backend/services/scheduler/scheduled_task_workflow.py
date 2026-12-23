@@ -39,6 +39,10 @@ def tool_name_set(tools: Iterable[Dict[str, Any]]) -> set[str]:
 
 
 def preflight_allowed_tool_names(org_id: str) -> set[str]:
+    return set(_preflight_tools(org_id).advertised)
+
+
+def _preflight_tools(org_id: str):
     """预检可用工具：只允许读取或隔离沙盒计算，禁止业务副作用。"""
     from services.tools import build_legacy_catalog, ToolPolicy, ToolContext, LegacyAdvertisement
     from core.config import get_settings
@@ -56,8 +60,8 @@ def preflight_allowed_tool_names(org_id: str) -> set[str]:
             "kb_legacy_search_enabled",
         )},
     )
-    return set(registry.resolve(context, policy=ToolPolicy(registry),
-                                advertisement=LegacyAdvertisement(names, registry=registry)).advertised)
+    return registry.resolve(context, policy=ToolPolicy(registry),
+                            advertisement=LegacyAdvertisement(names, registry=registry))
 
 
 @dataclass(frozen=True)
@@ -230,7 +234,6 @@ def parse_json_object(text: str) -> Dict[str, Any]:
 
 async def create_plan(*, db: Any, org_id: str, definition: Dict[str, Any]) -> tuple[Dict[str, Any], ScheduledExecutionPolicy]:
     """由模型选择工具和初始路径；系统随后验证并收敛权限。"""
-    from services.tools import build_legacy_catalog
     from core.config import get_settings
     from services.model_gateway import (
         ModelCallRequest,
@@ -238,15 +241,14 @@ async def create_plan(*, db: Any, org_id: str, definition: Dict[str, Any]) -> tu
         get_model_gateway,
     )
 
-    available = preflight_allowed_tool_names(org_id)
+    resolved = _preflight_tools(org_id)
     from services.skills.scheduled import snapshot_ceiling, EMPTY_SNAPSHOT
-    available = set(snapshot_ceiling(definition.get("skill_revision_snapshot", EMPTY_SNAPSHOT), available))
-    catalog = build_legacy_catalog()
-    schemas = [catalog.require(name).to_schema() for name in sorted(available)]
+    available = snapshot_ceiling(definition.get("skill_revision_snapshot", EMPTY_SNAPSHOT), resolved.advertised)
+    from services.tools.model_contracts import offered_description
     tool_descriptions = [
-        {"name": tool["function"]["name"], "description": tool["function"].get("description", "")[:280]}
-        for tool in schemas
-        if tool["function"]["name"] in available
+        {"name": name, "description": description[:280]}
+        for name in sorted(available)
+        if (description := offered_description(resolved.advertised[name], resolved.context, resolved.policy)) is not None
     ]
     target = definition.get("push_target") or {}
     if isinstance(target, dict) and target.get("type") == "multi":
@@ -294,7 +296,8 @@ async def create_plan(*, db: Any, org_id: str, definition: Dict[str, Any]) -> tu
             ],
         )
         raw = parse_json_object(getattr(response, "content", ""))
-        return validate_plan(raw, available_tools=available, timeout_sec=int(definition["timeout_sec"]))
+        return validate_plan(raw, available_tools={tool["name"] for tool in tool_descriptions},
+                             timeout_sec=int(definition["timeout_sec"]))
     finally:
         await model_gateway.close()
 

@@ -18,6 +18,7 @@ backend_dir = Path(__file__).parent.parent
 if str(backend_dir) not in sys.path:
     sys.path.insert(0, str(backend_dir))
 
+from tests.tool_runtime_support import sampled_attempt
 import pytest
 
 from services.agent.loop_types import (
@@ -66,7 +67,14 @@ def _make_executor(tools_for_parallel: int = 1) -> ToolLoopExecutor:
         strategy=strategy,
         hooks=[],
     )
+    tle.consumed_attempt = sampled_attempt(PARALLEL_TOOLS)
     return tle
+
+
+PARALLEL_TOOLS = [
+    {"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}
+    for name in ("local_data", "local_stock_query", "local_shop_list", "route_to_chat")
+]
 
 
 def _tc(tool_id: str, name: str, args: str = "{}") -> Dict[str, Any]:
@@ -336,6 +344,7 @@ class TestPhase3PostProcess:
             all_tools=all_tools, config=config,
             strategy=strategy, hooks=[],
         )
+        tle.consumed_attempt = sampled_attempt(all_tools)
         hook_ctx = _make_hook_ctx(org_id="o1")
         selected_tools = []  # 空的，模拟核心工具集不含 local_shop_list
 
@@ -378,6 +387,7 @@ class TestHooksTiming:
             all_tools=[], config=config,
             strategy=strategy, hooks=[hook],
         )
+        tle.consumed_attempt = sampled_attempt(PARALLEL_TOOLS)
         hook_ctx = _make_hook_ctx()
 
         with patch(
@@ -408,6 +418,7 @@ async def test_loop_stops_invalid_operation_with_paired_failure(monkeypatch, nam
     monkeypatch.setattr(tle, '_pre_turn_checks', AsyncMock(return_value=True))
     samples = [({0: _tc(str(i), name, raw)}, '', 1, 1, 0)
                for i, raw in enumerate(['{"field":false}', '{ "field": false }', '{"field": false}', '{}'])]
+    tle.consumed_attempt = sampled_attempt(tools)
     monkeypatch.setattr(tle, '_stream_one_turn', AsyncMock(side_effect=samples))
     monkeypatch.setattr('services.agent.stop_policy.synthesize_wrap_up', AsyncMock(return_value=None))
     result = await tle.run([], tools, [], ctx)
@@ -435,6 +446,7 @@ async def test_loop_mixed_repair_does_not_hide_success(monkeypatch):
                ({0: bad[2]}, '', 1, 1, 0),
                ({0: bad[3], 1: _tc('fixed', 'web_search', '{"query":"done"}')}, '', 1, 1, 0),
                ({}, '已完成', 1, 1, 0)]
+    tle.consumed_attempt = sampled_attempt(tools)
     monkeypatch.setattr(tle, '_stream_one_turn', AsyncMock(side_effect=samples))
     invoke = AsyncMock(return_value=('ok', 'success', False, 1))
     monkeypatch.setattr('services.agent.tool_loop_helpers.invoke_tool_result_with_cache', invoke)

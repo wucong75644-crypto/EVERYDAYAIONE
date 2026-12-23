@@ -317,3 +317,40 @@ it.each([true, false])('keeps background source reads out of the message while s
   expect(screen.queryByText(/get_conversation_context/)).not.toBeInTheDocument();
   expect(screen.queryByText(/private source metadata/)).not.toBeInTheDocument();
 });
+
+describe('Legacy receipt filtering requires a matching result', () => {
+  it.each([
+    ['generate_image', 'error', false],
+    ['generate_image', 'error', true],
+    ['generate_image', 'cancelled', false],
+    ['generate_image', 'running', false],
+    ['file_analyze', 'error', false],
+    ['manage_scheduled_task', 'error', false],
+  ] as const)('keeps ordinary text for %s status=%s with search=%s', async (name, status, search) => {
+    const reply = name === 'manage_scheduled_task'
+      ? '任务预览无法获取，未修改配置。'
+      : '说明：当前只查看列名，没有开始生成图片。';
+    const content = [
+      ...(search ? [{ type: 'tool_step', tool_name: 'file_search', tool_call_id: 'search',
+        status: 'completed', output: '已定位文件' }] : []),
+      { type: 'tool_step', tool_name: name, tool_call_id: 'blocked', status, output: '本次未执行。' },
+      { type: 'text', text: reply },
+    ];
+    const renderReply = (streaming: boolean, history = false) => {
+      const message = normalizeMessage({
+        id: 'ordinary', conversation_id: 'c1', role: 'assistant', status: streaming ? 'streaming' : 'completed',
+        content: history ? JSON.stringify(content) : content,
+      });
+      return <MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
+        isStreaming={streaming} isRegenerating={false} textContent="" onImageClick={vi.fn()} />;
+    };
+    const view = render(renderReply(true));
+    expect(await screen.findByText(reply)).toBeInTheDocument();
+    view.rerender(renderReply(false));
+    expect(screen.getByText(reply)).toBeInTheDocument();
+    view.unmount();
+    render(renderReply(false, true));
+    expect(screen.getByText(reply)).toBeInTheDocument();
+    if (status === 'error') expect(screen.getByText('失败')).toBeInTheDocument();
+  });
+});

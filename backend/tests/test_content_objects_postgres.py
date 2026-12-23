@@ -728,9 +728,7 @@ async def test_chat_executes_from_registration_to_page_receipt(content_db, monke
                 assert json.loads(p.messages[-1]['content'])['ok'] is True
             h._execute_tool_calls.assert_not_awaited()
             row, = co.catalog(r.task_execution_state)
-            selection = ref(row, item_index)
-            if retired or write_once or automatic_output:
-                del selection['sha256']
+            selection = {'artifact_id': row['artifact_id'], 'item_index': item_index}
             if write_once or automatic_output:
                 from services.handlers.chat.outcome_builder import build_content_parts
 
@@ -792,7 +790,9 @@ async def test_chat_executes_from_registration_to_page_receipt(content_db, monke
                         assert 'source_image_indices' in selector['properties']
                 selected = {**selection, 'regenerate': later_question} if regeneration else selection
                 if regeneration and selection_rounds == 2:
-                    selected = {**selected, 'sha256': '0' * 64}
+                    with pytest.raises(co.TaskError):
+                        co.load(r.task_execution_state, {**selection, 'sha256': '0' * 64})
+                    selected = {**selected, 'artifact_id': 'old-plan'}
                 if regeneration and selection_rounds == 3:
                     error = next(m['content'] for m in reversed(kwargs['messages']) if m['role'] == 'tool')
                     result = json.loads(error.splitlines()[0])
@@ -993,7 +993,22 @@ async def test_chat_executes_from_registration_to_page_receipt(content_db, monke
                 else:
                     assert 'draft' in offered['properties']
                     assert offered['$defs']
-                yield tool_chunk('generate_image', arguments=json.dumps(model_arguments, ensure_ascii=False))
+                if previous_edit:
+                    # Simulate the old transport contract only for legacy edit/restart cases.
+                    # The current public definition must reject this exact legacy payload.
+                    from services.task_execution.inline_image_action import PreviousResultEdit
+                    from services.tools.model_contracts import offered_argument_error
+                    from tests.tool_runtime_support import sampled_attempt
+                    assert offered_argument_error('generate_image', model_arguments, offered, public=True)
+                    legacy_tools = copy.deepcopy(kwargs['tools'])
+                    image = next(t['function'] for t in legacy_tools if t['function']['name'] == 'generate_image')
+                    image['parameters'] = PreviousResultEdit.model_json_schema()
+                    attempt = sampled_attempt(legacy_tools, kwargs.get('tool_choice'))
+                    chunk = tool_chunk('generate_image', arguments=json.dumps(model_arguments, ensure_ascii=False))
+                    chunk.attempt_context = attempt
+                    yield chunk
+                else:
+                    yield tool_chunk('generate_image', arguments=json.dumps(model_arguments, ensure_ascii=False))
             else:
                 assert receipts and seen == (3 if repairs_arguments else 2), kwargs['messages'][-4:]
                 yield StreamChunk(content='图片任务已受理。')
@@ -1006,7 +1021,7 @@ async def test_chat_executes_from_registration_to_page_receipt(content_db, monke
             assert co.load(r.task_execution_state, ref(row))[2].body == body
             assert any(t['function']['name'] == 'generate_image' for t in kwargs['tools'])
             yield StreamChunk(tool_calls=[ToolCallDelta(index=0,id='run',name='generate_image',
-                                                        arguments_delta=json.dumps({'content_source':ref(row)}))])
+                                                        arguments_delta=json.dumps({'content_source': {'artifact_id': row['artifact_id'], 'item_index': 1}}))])
         else:
             assert receipts and seen == 3, p.messages[-4:]
             yield StreamChunk(content='图片任务已受理。')
@@ -1840,12 +1855,12 @@ async def test_real_failed_plain_reply_is_committed_and_selected_by_number_in_a_
     assert row['artifact_id'] == part.content_artifact_id
     assert len(row['items']) == len(data['plan']['expected_items'])
     def selected_source(index):
-        result=ref(row,index)
+        result={'artifact_id': row['artifact_id'], 'item_index': index}
         if writing_method:
             result['block_ids']=[b['block_id'] for b in row['shared_blocks']]+[b['block_id'] for b in row['items'][index-1]['blocks']]
         return result
     for index in selected_indices:
-        arguments, _ = co.compile_input(original, 'generate_image', {}, selected_source(index))
+        arguments, _ = co.compile_input(original, 'generate_image', {}, {**selected_source(index), 'sha256': row['sha256']})
         assert arguments['prompt'] == expected_prompts[index-1]
         assert arguments['references'][0]['message_id'] == first['message']
     # Reading the next-turn catalog must not transfer ownership or spend credits.

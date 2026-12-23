@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Iterable, Mapping, Protocol
 
@@ -23,6 +23,10 @@ class ToolAccessDecision:
 
 
 class ToolAccessPolicy(Protocol):
+    def offered_actions(self, spec: ToolSpec, context: ToolContext) -> Mapping[str, str] | None:
+        """Operations by action for a mixed tool, or None for an unchanged definition."""
+        ...
+
     def resolve_access(self, spec: ToolSpec, context: ToolContext) -> ToolAccessDecision:
         """Block 02 owns mode, scenario, authorization and business decisions.
 
@@ -42,9 +46,13 @@ class ResolvedTools:
     allowed: Mapping[str, ToolSpec]
     advertised: Mapping[str, ToolSpec]
     denied: Mapping[str, str]
+    context: ToolContext = field(repr=False)
+    policy: ToolAccessPolicy = field(repr=False)
 
     def advertised_schemas(self) -> list[dict]:
-        return [spec.to_schema() for spec in self.advertised.values()]
+        from .model_contracts import offered_schema
+        return [schema for spec in self.advertised.values()
+                if (schema := offered_schema(spec, self.context, self.policy))]
 
 
 def within_authorized_scope(name: str, allowed: frozenset[str] | None) -> bool:
@@ -127,7 +135,7 @@ class ToolRegistry:
             if name in selected and spec.exposure is Exposure.PUBLIC
         }
         return ResolvedTools(
-            MappingProxyType(allowed), MappingProxyType(advertised), MappingProxyType(denied),
+            MappingProxyType(allowed), MappingProxyType(advertised), MappingProxyType(denied), context, policy,
         )
 
     @staticmethod

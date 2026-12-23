@@ -159,7 +159,7 @@ def pending_response(runtime, request):
     return None
 
 
-async def stage_response(runtime, request, prepared, blocks, turn, model_round, text, calls, finish, build_checkpoint, *, source='tool', control_pending=False, handoff=None, reply_source=False):
+async def stage_response(runtime, request, prepared, blocks, turn, model_round, text, calls, finish, build_checkpoint, *, source='tool', control_pending=False, handoff=None, reply_source=False, wire_parameters=None):
     previous = current(runtime, request)
     value = {'version': 2, 'contract_version': CONTRACT_VERSION, 'phase': 'proposed',
              'owner_task_id': str(runtime.task_id), 'input_revision': input_revision(runtime, request),
@@ -193,13 +193,23 @@ async def stage_response(runtime, request, prepared, blocks, turn, model_round, 
         from core.exceptions import AppException
         raise AppException('CONTENT_RESPONSE_TOO_LARGE', '本轮方案超出可恢复记录上限，尚未保存，请分批提交。', 422)
     runtime.checkpoint_base[KEY] = checked_size(value)
+    validation = None
     if source == 'tool' and len(calls) == 1 and calls[0].get('name') == co.SAVE:
         from services.tools.argument_validation import decode_tool_arguments
         incomplete = finish in {'length', 'incomplete'}
         try:
-            decode_tool_arguments(calls[0]['arguments'])
+            arguments = decode_tool_arguments(calls[0]['arguments'])
         except ValueError:
             incomplete = True
+        else:
+            if wire_parameters is not None:
+                # This is the last point before a restart can register the draft
+                # without sampling again. Never publish a wider native fallback.
+                from .save_parameter_repair import validate_arguments
+                validation = validate_arguments(arguments, wire_parameters)
+                if validation[0]:
+                    finish_response(runtime, None, {'ok': False, 'code': co.INVALID_OBJECT}, request=request)
+                    return validation  # The paired rejection owns the next checkpoint.
         if incomplete:
             from .save_parameter_repair import arm
             offered = (getattr(prepared, 'model_visible_tools', {}).get(co.SAVE)
@@ -211,6 +221,7 @@ async def stage_response(runtime, request, prepared, blocks, turn, model_round, 
     from services.agent.observability.chat_lifecycle import chat_phase
     chat_phase('content.proposal_saved', task_id=runtime.task_id, model_round=model_round,
                elapsed_ms=(time.monotonic() - started) * 1000, metrics={'rendered_bytes': len(raw)})
+    return validation
 
 
 def finish_response(runtime, block, result, *, request=None, source='tool', delivery_complete=True, state=None):

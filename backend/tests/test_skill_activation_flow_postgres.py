@@ -85,6 +85,9 @@ async def test_full_published_skill_entrypoints(environment, monkeypatch, scenar
         return await original_load(self,candidate,**kwargs)
     monkeypatch.setattr(ActorSkillSource,'load',tracked_load)
 
+    from tests.tool_runtime_support import sampled_stream
+
+    @sampled_stream
     async def provider(**kwargs):
         captures.append(copy.deepcopy({'messages':kwargs['messages'],'tools':kwargs['tools']}))
         index=len(captures)-1
@@ -163,7 +166,9 @@ async def test_full_published_skill_entrypoints(environment, monkeypatch, scenar
     for _,snapshot in snapshots:
         for message in snapshot.get('messages',[]):
             if message.get('role')=='tool':tool_results.append(parse_json_tool_content(message['content']))
-    if scenario.endswith('repeat'):assert any(r.get('code')=='SKILL_ALREADY_ACTIVE' for r in tool_results)
+    if scenario.endswith('repeat'):
+        repeated = [r for r in tool_results if r.get('code') == 'SKILL_ALREADY_ACTIVE']
+        assert repeated and all(r['submission_state'] == 'not_dispatched' for r in repeated)
     assert runtime.skill_runtime.effective_allowed_tool_names== (set() if reference_body is not None else {'file_search','web_search'})
     h._execute_tool_calls.assert_not_awaited()
     print('FLOW_RESULT',json.dumps({'scenario':scenario,'model_rounds':len(captures),

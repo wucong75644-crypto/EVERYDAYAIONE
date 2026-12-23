@@ -426,7 +426,7 @@ def request_rejections(calls, context, *, registry=None, reads=None):
         spec = registry.get(name)
         if spec is not None:
             operation = spec.policy_rules.operation
-            if spec.policy_rules.action_rule and context.action_limit == 'read':
+            if policy.requires_read_action_check(spec, context):
                 try:
                     args = decode_tool_arguments(item.get('arguments') or '{}')
                 except (ValueError, TypeError, RecursionError):
@@ -446,3 +446,92 @@ def request_rejections(calls, context, *, registry=None, reads=None):
         result = ToolResult.not_executed(call=call, context=context, decision=decision)
         denied[item['id']] = (item, result, True, result.public_failure())
     return denied
+
+
+def public_tool_step(name):
+    """Internal controls have their own presentation, including on early denial."""
+    from services.skills.runtime import SKILL_CONTROL_TOOLS
+    from services.task_execution import content_objects
+    from services.task_execution.model_directed import SAVE_IMAGE_PLAN
+    from . import content_tools
+
+    return (name not in SKILL_CONTROL_TOOLS and name not in content_tools.CONTROLS
+            and name not in {SAVE_IMAGE_PLAN, content_objects.SAVE, "get_conversation_context"})
+
+
+def _denial_groups(runtime, request, scope, offer, blocks, steps):
+    """Checkpoint only presentation identities, never payloads or a reusable grant."""
+    from services.task_execution.request_window import input_revision
+    from services.task_execution.reducer import digest
+    from services.tools.spec import thaw
+    from services.task_execution.request_resolution import binding
+
+    target = (binding(runtime) or {}).get('target')
+    fence = digest([input_revision(runtime, request), target, scope.action_limit, scope.permission_mode,
+                    sorted(scope.authorized_tool_names) if scope.authorized_tool_names is not None else None,
+                    thaw(scope.authorization_snapshot), thaw(scope.feature_flags), thaw(scope.resource_versions),
+                    sorted(offer.functions)])
+    state = runtime.checkpoint_base.get('_request_denials', {})
+    def boundary(anchors):
+        return digest([(b.get('tool_call_id'), b.get('status')) for b in blocks
+                       if b.get('type') not in ('text', 'thinking') and b.get('tool_call_id') not in anchors])
+
+    if state.get('fence') == fence:
+        groups = state['groups']
+        anchors = {ids[0] for ids in groups.values()}
+        # A completed sibling, different outcome or old/missing block ends the series.
+        if (all(steps.get(k, {}).get('status') == 'error' for k in anchors)
+                and boundary(anchors) == state['boundary']):
+            return groups
+    state = {'boundary': boundary(set()), 'fence': fence, 'groups': {}}
+    runtime.checkpoint_base['_request_denials'] = state
+    return state['groups']
+
+
+async def publish_request_denials(denied, *, prepared, handler, runtime, request, blocks, sink, registry, offer):
+    """Keep one model receipt per call. Only the public view folds repeated non-starts."""
+    from dataclasses import replace
+    from services.tools import ToolPolicy
+    from services.tools.argument_validation import batch_fingerprint
+    from services.tools.spec import Exposure
+
+    steps = {b['tool_call_id']: b for b in blocks if b.get('type') == 'tool_step'}
+    # Never overwrite a real terminal outcome with an unstarted attempt.
+    changed = {k: b for k, b in steps.items() if k in denied and b.get('status') == 'running'}
+    for block in changed.values():
+        block.pop('input', None)
+        block.pop('code', None)
+    apply_tool_results(tool_results=list(denied.values()), messages=prepared.messages,
+                       content_blocks=list(changed.values()), start_times={}, tool_context=prepared.tool_context)
+
+    missing = [row for key, row in denied.items() if key not in steps and public_tool_step(row[0]['name'])
+               and (spec := registry.get(row[0]['name'])) and spec.exposure is Exposure.PUBLIC]
+    if missing and offer and offer.functions:
+        # Check name visibility independently of the restriction being explained.
+        # This local view never enters discovery, sampling or execution.
+        scope = await current_tool_context(handler, prepared, registry)
+        visibility = replace(scope, action_limit=None)
+        policy = ToolPolicy(registry)
+        groups = _denial_groups(runtime, request, scope, offer, blocks, steps)
+        visible = {name for name in {row[0]['name'] for row in missing}
+                   if (not offer.target or name == offer.target)
+                   and registry.check_access(name, visibility, policy=policy).allowed}
+        for call, result, _, output in missing:
+            name, key = call['name'], call['id']
+            if name not in visible:
+                continue
+            # Different actions of a mixed tool cannot share one denial.
+            action = batch_fingerprint([call]) if registry.require(name).policy_rules.action_rule else name
+            ids = groups.setdefault(f'{action}:{result.decision.operation}:{result.error.kind}', [])
+            if key in ids:
+                continue
+            ids.append(key)
+            anchor = ids[0]
+            if anchor not in steps:
+                steps[anchor] = {'type': 'tool_step', 'tool_name': name, 'tool_call_id': anchor, 'status': 'error'}
+                blocks.append(steps[anchor])
+            block = steps[anchor]
+            block['output'] = output if len(ids) == 1 else f'{output}（共 {len(ids)} 次请求，均未执行）'
+            changed[anchor] = block
+    for block in changed.values():
+        await sink.on_block_update(block)

@@ -37,3 +37,19 @@ class MockHandlerExecutor(ToolExecutor):
             from services.handlers.chat_tool_mixin import ChatToolMixin
             self.task_id = "task1"
             self.tool_confirmer = lambda call, ctx, decision: ChatToolMixin._confirm_tool_call(mixin, call, ctx, decision, "msg1")
+
+
+def sampled_attempt(tools, choice=None):
+    """Stream doubles need the same per-response evidence as real adapters."""
+    from services.model_tool_offer import _snapshot
+    return SimpleNamespace(tool_offer=_snapshot({'tools': tools, 'tool_choice': choice}, 'fixture', 'sdk_response'))
+
+
+def sampled_stream(stream):
+    async def sampled(**kwargs):
+        attempt = sampled_attempt(kwargs.get('tools'), kwargs.get('tool_choice'))
+        async for chunk in stream(**kwargs):
+            if chunk.attempt_context is None:
+                chunk.attempt_context = attempt
+            yield chunk
+    return sampled

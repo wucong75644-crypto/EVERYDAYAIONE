@@ -49,8 +49,8 @@ def sample(case, root):
         return tc('web_search', {'query':'fixture'}), AgentResult('文件已生成', format=OutputFormat.FILE_REF,
             file_ref=FileRef(path=str(target),filename='data.parquet',format='parquet',columns=[],row_count=1,size_bytes=1024),
             emit_payloads=[file])
-    if case == 'image': return tc('file_search', {'query':'sample.png'}), FileReadResult(type='image', text='图片信息', image_url=image['url'])
-    if case == 'sandbox': return tc('code_execute', {'code':'print(1)'}), AgentResult('沙盒完成', emit_payloads=[file,image,
+    if case == 'image': return tc('file_search', {'keyword':'sample.png'}), FileReadResult(type='image', text='图片信息', image_url=image['url'])
+    if case == 'sandbox': return tc('code_execute', {'code':'print(1)', 'description':'计算示例'}), AgentResult('沙盒完成', emit_payloads=[file,image,
         {'kind':'chart','option':{'title':{'text':'数量'},'series':[{'type':'bar','data':[2]}]}},
         {'kind':'diagram','source':'graph LR; A-->B;','title':'流程'}], tokens_used=17, thinking_text='计算完成')
     if case == 'erp': return tc('erp_agent', {'task':'查询库存'}), AgentResult('库存摘要', format=OutputFormat.TABLE,
@@ -224,7 +224,7 @@ async def test_tool_loop_result_projection_and_artifact_collection(setup,case):
         call = tc('web_search', {'query': 'fixture'})
     executor=MockHandlerExecutor(agent_domain='general')
     executor.handler.return_value=raw
-    loop,ctx=loop_for(executor)
+    loop,ctx=loop_for(executor, names=[call['name']])
     await loop._execute_tools([call],[],'',ctx)
     result=loop._turn_tool_outcomes[0][1]
     assert isinstance(result,ToolResult) and result.raw is raw
@@ -331,7 +331,7 @@ async def test_cache_failure_state_and_single_audit_per_consumption(setup,monkey
     async def audit(_db,entry): writes.append(entry)
     monkeypatch.setattr('services.agent.tool_audit.record_tool_audit',audit)
     for id in ('first','second'):
-        await loop._execute_tools([tc('social_crawler',{'file':'overview'},id)],[],'',ctx)
+        await loop._execute_tools([tc('social_crawler',{'platform':'dy','keywords':'overview'},id)],[],'',ctx)
         result=loop._turn_tool_outcomes[0][1]
         assert result.status=='error' and result.is_failure
         assert result.raw.summary==raw.summary and result.agent_context['tokens_used']==raw.tokens_used
@@ -403,11 +403,11 @@ async def test_full_chat_loop_stops_after_terminal_result(setup,case,monkeypatch
 async def test_full_tool_loop_uncertain_wraps_up_without_retry(setup,monkeypatch):
     executor=MockHandlerExecutor(agent_domain='general')
     executor.handler.side_effect=RuntimeError('external response lost')
-    loop,ctx=loop_for(executor)
+    loop,ctx=loop_for(executor, names=["generate_video"])
     loop._stream_one_turn=AsyncMock(return_value=({0:tc('generate_video',{'prompt':'fixture'})},'',5,3,2))
     synthesis=AsyncMock(return_value='请核验外部执行结果')
     monkeypatch.setattr('services.agent.stop_policy.synthesize_wrap_up',synthesis)
-    result=await loop.run([],[],[],ctx)
+    result=await loop.run([],ctx.selected_tools,[],ctx)
     loop._stream_one_turn.assert_awaited_once();executor.handler.assert_awaited_once();synthesis.assert_awaited_once()
     assert result.stop_reason=='wrap_up_failure' and '不要重复执行' in result.failure_message
     assert 'external response lost' not in result.failure_message
@@ -426,7 +426,7 @@ async def test_steer_keeps_completed_artifacts_and_audits(setup,monkeypatch):
     writes=[]
     async def audit(_db,entry): writes.append(entry)
     monkeypatch.setattr('services.agent.tool_audit.record_tool_audit',audit)
-    await loop._execute_tools([tc('web_search',{'query':'x'},'a'),tc('social_crawler',{'file':'overview'},'b')],[],'',ctx)
+    await loop._execute_tools([tc('web_search',{'query':'x'},'a'),tc('social_crawler',{'platform':'dy','keywords':'overview'},'b')],[],'',ctx)
     await asyncio.sleep(0)
     assert executor.handler.await_count==2 and len(loop._emit_payloads)==2 and len(writes)==2
     assert {w.tool_call_id for w in writes}=={'a','b'}
@@ -501,7 +501,7 @@ async def test_real_media_handler_with_existing_offline_provider_samples(setup,c
         host=ChatHarness(executor.db)
         result=(await host._execute_single_tool(call,executor,'task1','c1','m1','u1',1))[1]
     else:
-        loop,ctx=loop_for(executor)
+        loop,ctx=loop_for(executor, names=[call['name']])
         await loop._execute_tools([call],[],'',ctx)
         result=loop._turn_tool_outcomes[0][1]
     assert isinstance(result,ToolResult) and result.kind=='agent'
@@ -521,7 +521,7 @@ async def test_real_media_handler_with_existing_offline_provider_samples(setup,c
 
 async def test_tool_loop_rejects_chat_only_image_acceptance(setup):
     executor=MockHandlerExecutor(agent_domain='general')
-    loop,ctx=loop_for(executor)
+    loop,ctx=loop_for(executor, names=[])
     called = []
     await loop._execute_tools([tc('generate_image', {'mode':'text_to_image','prompt':'fixture'})],called,'',ctx)
     executor.handler.assert_not_awaited()

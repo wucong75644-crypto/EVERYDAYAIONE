@@ -209,7 +209,11 @@ def arm(runtime, request, blocks, parameters, *, issues=None):
     """Freeze a visible new draft before the rejection is committed."""
     from .content_delivery import current, KEY, checked_size
     value = current(runtime, request)
-    if read(runtime, request) or value.get('phase') != 'proposed' or value.get('projection_source') != 'tool':
+    # Wire validation can reject the save before ordinary streamed text is
+    # appended to blocks. Freeze that same input once its visible block exists.
+    rejected = (issues is not None and value.get('phase') == 'rejected'
+                and value.get('error_code') == co.INVALID_OBJECT)
+    if read(runtime, request) or (value.get('phase') != 'proposed' and not rejected) or value.get('projection_source') != 'tool':
         return
     calls = value.get('calls') or []
     if (not parameters or len(calls) != 1 or calls[0].get('name') != co.SAVE):

@@ -67,7 +67,8 @@ export default function MessageContentBlocks({
       && part.tool_name === 'save_task_text' && ['error', 'cancelled'].includes(part.status))
     && !message.content.some(part => part.type === 'text'
       && (part.content_artifact_id || part.content_incomplete));
-  const hasImageTool = message.content.some(part => part.type === 'tool_step' && part.tool_name === 'generate_image');
+  const hasCompletedImageStep = message.content.some(part => part.type === 'tool_step'
+    && part.tool_name === 'generate_image' && part.status === 'completed');
   const firstScheduledTaskFormIndex = message.content.findIndex((part) => (
     part.type === 'form'
     && (part as import('../../../types/message').FormPart)
@@ -76,9 +77,9 @@ export default function MessageContentBlocks({
   const displayText = (rawText: string, index: number) => {
     const part = message.content[index];
     if (part?.type === 'text' && (part.content_artifact_id || part.content_delivery_id)) return rawText;
-    const text = hasImageTool ? imagePlanText(rawText) : rawText;
+    const text = hasCompletedImageStep ? imagePlanText(rawText) : rawText;
     // Retain the existing filter for legacy text following scheduled-task forms.
-    return index > firstScheduledTaskFormIndex
+    return firstScheduledTaskFormIndex >= 0 && index > firstScheduledTaskFormIndex
       && /配置表单已生成|任务预览|请确认是否创建此定时任务/.test(text) ? '' : text;
   };
   const lastIndex = message.content.length - 1;

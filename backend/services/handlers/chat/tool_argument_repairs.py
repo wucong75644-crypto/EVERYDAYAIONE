@@ -166,7 +166,7 @@ class Batch:
     targets: dict[str, str]
 
     @classmethod
-    def prepare(cls, runtime, request, calls, offers, *, repair_chat_images=False):
+    def prepare(cls, runtime, request, calls, offers, *, repair_chat_images=False, model_arguments=None):
         previous = read(runtime)
         input_id = _input_id(runtime, request, previous)
         version = _input_version(runtime, input_id)
@@ -189,12 +189,13 @@ class Batch:
             except ValueError as error:
                 rejection = str(error)
             else:
+                input_type = None
                 if chat_image:
                     from services.task_execution.content_objects import ImageContentReference
                     input_type = (ImageContentReference if 'content_source' in args
                                   else inline_image_action.request_type(parameters['properties'], args))
                     reference = args.get('content_source')
-                    if (isinstance(reference, dict) and 'sha256' in reference
+                    if (model_arguments is None and isinstance(reference, dict) and 'sha256' in reference
                             and 'content_source' in parameters['properties']):
                         # Old clients may still supply a proof that is no longer
                         # advertised. Validate it and keep it for the version check.
@@ -206,9 +207,12 @@ class Batch:
                                 'sha256': ImageContentReference.model_json_schema()['properties']['sha256'],
                             }},
                         }}
-                    rejection = offered_argument_error(name, args, parameters, input_type=input_type)
-                else:
-                    rejection = offered_argument_error(name, args, parameters)
+                # Validate short references against the wire schema and pass the
+                # already resolved values to the original domain input type.
+                public = model_arguments is not None
+                wire = model_arguments[call['id']] if public else args
+                rejection = offered_argument_error(name, wire, parameters, input_type=input_type,
+                                                   public=public, native_arguments=args)
             if rejection:
                 target = digest([name, _operation(args, parameters), INVALID])
                 targets[call['id']] = target

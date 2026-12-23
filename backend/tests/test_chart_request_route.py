@@ -173,7 +173,9 @@ async def run_charts(monkeypatch, revision, plan, intent, delivery, export):
         assert kwargs['enable_builtin_tools'] and kwargs['tool_choice'] == 'auto'
         assert 'response_format' not in kwargs
         if len(sent) == 1:
-            yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id='draw', name='code_execute',
+            from tests.tool_runtime_support import sampled_attempt
+            yield StreamChunk(attempt_context=sampled_attempt(kwargs['tools'], kwargs['tool_choice']),
+                tool_calls=[ToolCallDelta(index=0, id='draw', name='code_execute',
                 arguments_delta=json.dumps(dict(code=code, description='展示转化过程')))], finish_reason='tool_calls')
             return
         yield StreamChunk(content='转化分析', finish_reason='stop')

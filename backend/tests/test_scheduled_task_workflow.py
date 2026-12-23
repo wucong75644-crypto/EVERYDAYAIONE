@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from core.config import Settings
+from core.config import Settings, get_settings
 import pytest
 
 from services.scheduler.scheduled_task_workflow import (
@@ -104,8 +104,6 @@ async def test_create_plan_uses_gateway_stream_and_closes_session() -> None:
         "push_target": {},
     }
     with (
-        patch("config.chat_tools.get_core_tools", return_value=[{"function": {"name": "erp_agent", "description": "查询"}}]),
-        patch("services.scheduler.scheduled_task_workflow.preflight_allowed_tool_names", return_value={"erp_agent"}),
         patch("core.config.get_settings", return_value=settings),
         patch("services.model_gateway.get_model_gateway", return_value=gateway),
     ):
@@ -244,7 +242,6 @@ async def test_invalid_model_boolean_fails_draft_before_trial():
     table.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = [{}]
     session = SimpleNamespace(stream_chat=stream_chat, close=AsyncMock())
     with (
-        patch("services.scheduler.scheduled_task_workflow.preflight_allowed_tool_names", return_value={"web_search"}),
         patch("services.model_gateway.get_model_gateway") as gateway,
         patch("services.agent.scheduled_task_agent.ScheduledTaskAgent") as agent,
     ):
@@ -300,7 +297,7 @@ async def test_preflight_and_execution_consume_same_release_once(entry, allow, s
         patch("services.scheduler.scheduled_task_change_adapter.ChangeSetRepository", return_value=repo),
         patch("services.permissions.checker.check_permission", AsyncMock(return_value=True)),
         patch("services.websocket_manager.ws_manager.send_to_user", AsyncMock()),
-        patch("services.scheduler.scheduled_task_workflow.preflight_allowed_tool_names", return_value=set(raw["allowed_tools"])),
+        patch.object(get_settings(), "file_workspace_enabled", True),
         patch("services.model_gateway.get_model_gateway") as gateway,
         patch.object(ScheduledTaskAgent, "_prepare_history_directory", AsyncMock()),
         patch.object(ScheduledTaskAgent, "_prepare_template", AsyncMock()),
@@ -382,8 +379,8 @@ async def test_news_plan_uses_only_step_tools_as_model_input():
 
     session = SimpleNamespace(stream_chat=stream_chat, close=AsyncMock())
     with (
-        patch("services.scheduler.scheduled_task_workflow.preflight_allowed_tool_names",
-              return_value={"web_search", "code_execute", "file_search", "file_analyze"}),
+        patch.object(get_settings(), "file_workspace_enabled", True),
+        patch.object(get_settings(), "sandbox_enabled", True),
         patch("services.model_gateway.get_model_gateway") as gateway,
     ):
         gateway.return_value.open_chat.return_value = session

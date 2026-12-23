@@ -21,13 +21,34 @@ def direct_task_management(context) -> bool:
                 and context.feature_flags.get("scheduled_task_direct_enabled") is True)
 
 
+def action_facts(spec, action, context, *, platform=None):
+    """Classify an action name. Only real calls can bind a publish target."""
+    rule = spec.policy_rules.action_rule
+    if rule == 'agent_reach':
+        from services.agent.agent_reach.contracts import READ_ACTIONS, WRITE_ACTIONS
+        if action in READ_ACTIONS:
+            return ActionFacts('read', 'safe')
+        if action in WRITE_ACTIONS:
+            if context is not None and context.execution_mode != 'interactive' and not (
+                context.entrypoint == 'social_ops_scheduled' and platform == 'xiaohongshu'
+                and action == 'create_post' and context.scheduled_publish_grant is not None):
+                return ActionFacts('business_write', 'dangerous', 'agent_reach_background_write_forbidden')
+            return ActionFacts('business_write', 'safe' if action == 'set_like' else 'dangerous')
+    elif rule == 'scheduled_task':
+        if action == 'list':
+            return ActionFacts('read', spec.risk_level)
+        if action in ('create', 'update', 'pause', 'resume', 'delete'):
+            return ActionFacts('business_write' if direct_task_management(context) else 'proposal', spec.risk_level)
+    return ActionFacts(spec.policy_rules.operation, spec.risk_level, 'unknown_action')
+
+
 def resolve_action(spec: ToolSpec, arguments: Mapping[str, Any], *, context=None) -> ActionFacts:
     rule = spec.policy_rules.action_rule
     operation, risk = spec.policy_rules.operation, spec.risk_level
     if rule is None:
         return ActionFacts(operation, risk)
     if rule == 'agent_reach':
-        from services.agent.agent_reach.contracts import ReachRequest, WRITE_ACTIONS, ReachError
+        from services.agent.agent_reach.contracts import ReachRequest, ReachError
         try:
             # ToolCall freezes nested JSON arrays/maps; restore their JSON types
             # before strict domain validation, as the dispatcher does for handlers.
@@ -42,27 +63,12 @@ def resolve_action(spec: ToolSpec, arguments: Mapping[str, Any], *, context=None
             return ActionFacts(operation, risk, reason)
         except Exception:
             return ActionFacts(operation, risk, 'invalid_agent_reach_arguments')
-        if request.action in WRITE_ACTIONS:
-            if context is not None and context.execution_mode != 'interactive' and not (
-                context.entrypoint == 'social_ops_scheduled' and request.platform == 'xiaohongshu'
-                and request.action == 'create_post' and context.scheduled_publish_grant is not None):
-                return ActionFacts('business_write', 'dangerous', 'agent_reach_background_write_forbidden')
-            return ActionFacts('business_write', 'dangerous' if request.action != 'set_like' else 'safe')
-        return ActionFacts('read', 'safe')
+        return action_facts(spec, request.action, context, platform=request.platform)
     action = arguments.get("action")
     if not isinstance(action, str) or not action:
         return ActionFacts(operation, risk, "unknown_action")
     if rule == "scheduled_task":
-        # Compatibility callers keep proposal semantics; trusted chat may submit.
-        operations = {
-            "list": "read", "create": "proposal", "update": "proposal",
-            "pause": "proposal", "resume": "proposal", "delete": "proposal",
-        }
-        if action not in operations:
-            return ActionFacts(operation, risk, "unknown_action")
-        if action != "list" and direct_task_management(context):
-            return ActionFacts("business_write", risk)
-        return ActionFacts(operations[action], risk)
+        return action_facts(spec, action, context)
 
     from services.kuaimai.registry import (
         AFTERSALES_REGISTRY, BASIC_REGISTRY, DISTRIBUTION_REGISTRY, PRODUCT_REGISTRY,

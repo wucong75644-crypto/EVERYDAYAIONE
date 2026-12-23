@@ -149,6 +149,8 @@ async def test_legacy_loop_calls_keep_original_optional_scope(fixture):
     loop, ctx = loop_for(e)
     tools = deepcopy(e.tool_runtime.advertised())
     next(t for t in tools if t["function"]["name"] == "file_search")["function"]["parameters"].pop("required", None)
+    from tests.tool_runtime_support import sampled_attempt
+    loop.consumed_attempt = sampled_attempt(tools)
     await loop._execute_tools([tc("file_search", {"scope": "workspace"}, "root")], tools, "", ctx)
     await loop._execute_tools([tc("file_search", {"path": "uploads/"}, "browse")], tools, "", ctx)
     output = [m["content"] for m in ctx.messages if m["role"] == "tool"][-1]

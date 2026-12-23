@@ -18,6 +18,7 @@ backend_dir = Path(__file__).parent.parent
 if str(backend_dir) not in sys.path:
     sys.path.insert(0, str(backend_dir))
 
+from tests.tool_runtime_support import sampled_attempt
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 from dataclasses import dataclass
@@ -47,6 +48,7 @@ class FakeToolCallDelta:
 
 @dataclass
 class FakeChunk:
+    attempt_context: object = None
     content: Optional[str] = None
     tool_calls: Optional[List[FakeToolCallDelta]] = None
     prompt_tokens: int = 0
@@ -71,19 +73,20 @@ class FakeAdapter:
         self.closed = True
 
     async def stream_chat(self, messages=None, tools=None, temperature=None, **kwargs):
+        attempt = sampled_attempt(tools)
         if self.call_count >= len(self.turns):
             # 默认直接结束
-            yield FakeChunk(content="默认结束", prompt_tokens=10, completion_tokens=5)
+            yield FakeChunk(attempt_context=attempt, content="默认结束", prompt_tokens=10, completion_tokens=5)
             return
 
         turn = self.turns[self.call_count]
         self.call_count += 1
 
         if turn.get("text"):
-            yield FakeChunk(content=turn["text"])
+            yield FakeChunk(attempt_context=attempt, content=turn["text"])
 
         for tc in turn.get("tool_calls", []):
-            yield FakeChunk(tool_calls=[
+            yield FakeChunk(attempt_context=attempt, tool_calls=[
                 FakeToolCallDelta(
                     index=0,
                     id=tc["id"],
@@ -92,7 +95,7 @@ class FakeAdapter:
                 )
             ])
 
-        yield FakeChunk(
+        yield FakeChunk(attempt_context=attempt,
             prompt_tokens=turn.get("prompt_tokens", 100),
             completion_tokens=turn.get("completion_tokens", 50),
         )
@@ -597,6 +600,8 @@ async def test_scheduled_compression_retains_file_receipt_and_goal(active):
             pass
 
         async def stream_chat(self, messages, **kwargs):
+            from services.model_tool_offer import sdk_offer
+            sdk_offer(kwargs, 'fixture')
             i = len(history)
             history.append(deepcopy(messages))
             if i < 10:

@@ -10,7 +10,7 @@ import pytest
 from config.chat_tools import get_chat_tools, get_tools_for_mode
 from services.agent.tool_args_validator import validate_tool_args
 from services.tools import (
-    Exposure, LegacyAdvertisement, ToolAccessDecision, ToolAvailability, ToolContext,
+    Exposure, LegacyAdvertisement, ToolAccessDecision, ToolAvailability, ToolContext, ToolPolicy,
     ToolRegistry, build_legacy_catalog, validate_legacy_coverage,
 )
 
@@ -31,7 +31,7 @@ def context(**changes):
     return ToolContext(**values)
 
 
-class StubPolicy:
+class StubPolicy(ToolPolicy):
     """Test-only decision producer, NOT a second implementation of ToolPolicy."""
 
     def __init__(self, decide=None):
@@ -394,6 +394,24 @@ def test_advertisement_reuses_current_core_rules(registry, mode, image_enabled, 
                 and (schema["function"]["name"] != "plan_ecommerce_images"
                      or schema["function"]["name"] in result.allowed)
                 and (schema["function"]["name"] != "agent_reach" or reach_enabled)]
+    # Keep the full legacy contract comparison, including every shared field.
+    # This host has no confirmer and the direct submission switch is off.
+    expected = deepcopy(expected)
+    for schema in expected:
+        function = schema["function"]
+        if function["name"] == "manage_scheduled_task":
+            function["description"] = "变更仅准备提案或表单，不直接生效。" + function["description"]
+        if function["name"] == "agent_reach":
+            fields = function["parameters"]["properties"]
+            fields["action"]["enum"] = ["auto", "search", "read", "transcript", "read_comments",
+                                         "set_like", "list_connections"]
+            for name in ("content", "title", "media", "visibility", "category_id", "original", "source_url", "tags"):
+                del fields[name]
+            guidance = function["description"].split("禁止发布、上传、评论和点赞。")[1].split("组织账号发布")[0]
+            function["description"] = (
+                "查询或读取GitHub、视频字幕、RSS、指定网页和社交平台资料。可用操作为"
+                "auto、search、read、transcript、read_comments、set_like、list_connections。"
+                "点赞须有权限并明确账号和目标。\n" + guidance)
     assert result.advertised_schemas() == expected
     assert set(result.advertised) <= set(result.allowed)
     assert ("agent_reach" in result.advertised) is (reach_enabled and mode != "plan")
