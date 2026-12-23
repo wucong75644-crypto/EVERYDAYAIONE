@@ -564,7 +564,9 @@ async def test_openrouter_tool_results_reach_the_next_actor_model_round(monkeypa
     runtime, prepared, handler, request = setup()
     runtime.task_bootstrap = None
     adapter = _make_adapter("anthropic/claude-sonnet-4.6")
+    from tests.test_model_gateway_retry import setup as gateway_session
     prepared.adapter = adapter
+    prepared.model_gateway, *_ = gateway_session(adapter, smart=False, models=(adapter.model_id, 'qwen3.8-flash'))
     prepared.stream_kwargs = {"max_tokens": 1200}
     prepared.messages = [{"role": "user", "content": "找报价并报告查询结果"}]
     monkeypatch.setattr("services.handlers.chat.execution_engine.compact_tool_context", AsyncMock())
@@ -608,6 +610,7 @@ async def test_openrouter_tool_results_reach_the_next_actor_model_round(monkeypa
             totals=StreamTotals(), blocks=blocks,
         )
 
+    await prepared.model_gateway.close()
     assert len(requests) == 2
     handler._execute_tool_calls.assert_awaited_once()
     dispatched, = handler._execute_tool_calls.await_args.args[0]

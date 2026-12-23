@@ -62,6 +62,36 @@ def model_parameters(name, parameters):
     return projected
 
 
+def offered_description(spec, context, policy, *, parameters=None):
+    """Describe an eligible candidate, narrowing its fresh parameters only when requested."""
+    actions = policy.offered_actions(spec, context)
+    description = spec.schema['function'].get('description', '')
+    if actions is None:
+        return description
+    if not actions:
+        return None
+    if parameters is not None:
+        parameters['properties']['action']['enum'] = list(actions)
+    if spec.policy_rules.action_rule == 'agent_reach':
+        from .definitions.reach_schema import describe_actions
+    else:
+        from .definitions.task import describe_actions
+    return describe_actions(description, actions, parameters)
+
+
+def offered_schema(spec, context, policy):
+    schema = spec.to_schema()
+    if not spec.policy_rules.action_rule:
+        return schema
+    function = schema['function']
+    description = offered_description(spec, context, policy, parameters=function['parameters'])
+    if description is None:
+        return None
+    if description:
+        function['description'] = description
+    return schema
+
+
 def project_model_tool(tool):
     function = tool.get('function', {})
     name = function.get('name')
@@ -76,15 +106,17 @@ def model_argument_error(name, arguments, parameters):
     return offered_argument_error(name, arguments, model_parameters(name, parameters))
 
 
-def offered_argument_error(name, arguments, parameters, *, input_type=None):
+def offered_argument_error(name, arguments, parameters, *, input_type=None, public=False, native_arguments=None):
     validation_schema = parameters
-    if name == 'generate_image':
+    if name == 'generate_image' and not public:
         from services.task_execution.inline_image_action import validation_parameters, PreviousResultEdit
         validation_schema = validation_parameters(parameters, arguments)
         if validation_schema is not parameters:
             input_type = PreviousResultEdit
     issues = _issues(arguments, validation_schema, image_hints=False)
     if not issues and input_type is not None:
+        if native_arguments is not None:
+            arguments = native_arguments
         from pydantic import ValidationError
 
         try:

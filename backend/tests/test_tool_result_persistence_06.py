@@ -325,7 +325,7 @@ async def test_loop_audit_once_per_consumption_and_model_tokens_once_per_turn(se
     async def record(db,entry): entries.append(entry)
     monkeypatch.setattr('services.agent.tool_audit.record_tool_audit',record)
     for suffix in ('a','b'):
-        await loop._execute_tools([tc('social_crawler',{'query':'overview'},suffix),tc('social_crawler',{'query':'external info'},suffix+'2')],[], '',ctx,
+        await loop._execute_tools([tc('social_crawler',{'platform':'dy','keywords':'overview'},suffix),tc('social_crawler',{'platform':'dy','keywords':'external info'},suffix+'2')],[], '',ctx,
                                   turn_prompt_tokens=7,turn_completion_tokens=3)
     await asyncio.sleep(0)
     hit = status == 'success'
@@ -404,7 +404,7 @@ async def test_loop_delivery_failure_still_audits_completed_calls_once(setup,mon
     monkeypatch.setattr('services.agent.tool_audit.record_tool_audit',record)
     loop._register_result_files=Mock(side_effect=ConnectionError('artifact delivery unavailable'))
     with pytest.raises(ConnectionError):
-        await loop._execute_tools([tc('social_crawler',{'file':'overview'},'a'),tc('web_search',{'query':'x'},'b')],[], '',ctx)
+        await loop._execute_tools([tc('social_crawler',{'platform':'dy','keywords':'overview'},'a'),tc('web_search',{'query':'x'},'b')],[], '',ctx)
     await asyncio.sleep(0)
     assert executor.handler.await_count==2 and len(entries)==2
     assert [entry.status for entry in entries]==['success','success']

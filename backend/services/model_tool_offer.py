@@ -125,3 +125,41 @@ def with_response_offer(method):
         response.tool_offer = target.offer
         return response
     return call
+
+
+@dataclass(frozen=True)
+class ConsumedTools:
+    """Public definitions for one consumed response, never an execution grant."""
+    functions: dict[str, dict] = field(default_factory=dict)
+    hosted: frozenset[str] = frozenset()
+    target: str | None = None
+    unavailable: str = 'TOOL_NOT_OFFERED'
+
+
+def consumed_functions(attempt) -> ConsumedTools:
+    offer = getattr(attempt, 'tool_offer', None)
+    if not isinstance(offer, ModelToolOffer) or offer.evidence not in ('http_response', 'sdk_response'):
+        return ConsumedTools(unavailable='TOOL_OFFER_UNVERIFIED')
+    choice = offer.tool_choice
+    target = None
+    if isinstance(choice, dict) and choice.get('type') == 'function':
+        function = choice.get('function', choice)
+        target = function.get('name') if isinstance(function, dict) else None
+        if not isinstance(target, str) or not target:
+            return ConsumedTools()
+    elif choice not in (None, 'auto', 'required'):
+        return ConsumedTools()
+    functions = {
+        f['name']: f for f in offer.functions
+        if isinstance(f, dict) and isinstance(f.get('name'), str)
+        and (target is None or f['name'] == target) and isinstance(f.get('parameters'), dict)
+    }
+    hosted = set()
+    if offer.hosted_indices and target is None:
+        for tool in offer.hosted:
+            if isinstance(tool, dict):
+                function = tool.get('function') or {}
+                name = function.get('name') if tool.get('type') == 'function' else tool.get('type')
+                if isinstance(name, str) and name not in functions:
+                    hosted.add(name)
+    return ConsumedTools(functions, frozenset(hosted), target)

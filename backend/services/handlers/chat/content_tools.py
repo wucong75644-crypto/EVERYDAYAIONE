@@ -724,6 +724,7 @@ def discover(context, query, blocked=(), *, registry=None):
 
 def discover_by_key(context, query: str, blocked=(), *, registry=None):
     # Length applies before casefold, which may expand Unicode characters.
+    from services.tools.model_contracts import offered_description
     registry = registry or build_tool_catalog()
     policy = ToolPolicy(registry)
     words = set(re.findall(r'[a-z0-9]+', query))
@@ -746,7 +747,10 @@ def discover_by_key(context, query: str, blocked=(), *, registry=None):
                 or spec.name in {'plan_ecommerce_images', 'get_conversation_context', 'image_agent'}
                 or not registry.check_access(spec.name, context, policy=policy).allowed):
             continue
-        description = spec.to_schema()['function'].get('description') or spec.name
+        description = offered_description(spec, context, policy)
+        if description is None:
+            continue
+        description = description or spec.name
         exact = query in (spec.name, spec.capability)
         if exact:
             exact_matches.append({'name': spec.name, 'description': description.splitlines()[0][:240]})
@@ -1243,14 +1247,13 @@ def discovery_read_batch(calls, registry):
     return True
 
 
-def independent_reads(calls, arguments, prepared, registry, context):
-    """Use the pre-discovery offer and fresh scope. Execution stays in ToolRuntime."""
-    offers = getattr(prepared, 'model_visible_tools', {})
+def independent_reads(calls, arguments, offers, registry, context, provider_ids):
+    """Use the consumed offer and fresh scope. Execution stays in ToolRuntime."""
     if DISCOVER not in offers or context.execution_mode != 'interactive':
         return []
     policy = ToolPolicy(registry)
     sources = {c['id'] for c in calls if c['name'] == DISCOVER}
-    sources.update(getattr(prepared, 'discovery_provider_ids', ()))
+    sources.update(provider_ids)
     sources.add(DISCOVER)
     reads = []
     for call in calls:

@@ -346,6 +346,8 @@ def recovery_round(environment, monkeypatch):
         runtime.checkpoint_base = deepcopy(replay or {})
 
         async def stream(**kw):
+            from services.model_tool_offer import sdk_offer
+            sdk_offer(kw, 'fixture')
             seen.append(deepcopy(kw))
             if len(seen) == steer_at and steer:
                 runtime.push(ConversationCommand("change", CommandType.STEER, cid, tid, event_id=str(event),

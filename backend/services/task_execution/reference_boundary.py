@@ -158,7 +158,7 @@ class ModelReferenceBoundary:
             raise TaskError('REFERENCE_NATIVE_CALL_REQUIRED')
         return NativeArguments(json.loads(call['arguments']))
 
-    def repair(self, error, offered=None):
+    def repair(self, error, offered=None, *, projected=False):
         from .content_reference_catalog import ContentReferenceError
         from .reference_prompt_format import FormatArgumentsError
         from .content_block_contract import guidance
@@ -190,7 +190,7 @@ class ModelReferenceBoundary:
                 'submission_state': 'not_dispatched', 'recovery': {'action': 'repair_arguments'},
                 'message': '本次未执行。引用不存在、已过期或类型冲突；保留用户指定的目标，不自动换图或换稿。' + REFERENCE_GUIDANCE}
         if offered is not None:
-            public = self.schema({'function': offered})['function']
+            public = offered if projected else self.schema({'function': offered})['function']
             if not isinstance(error, ArgumentSyntaxError):
                 result['parameters'] = public['parameters']
             if isinstance(error, FormatArgumentsError):

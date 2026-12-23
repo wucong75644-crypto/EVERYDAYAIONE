@@ -191,8 +191,13 @@ class TestGenerateCompleteBasic:
         assert gen_result.tool_digest is None
 
     @pytest.mark.asyncio
-    async def test_explicit_emit_image_is_returned_by_non_streaming_path(self):
+    async def test_explicit_emit_image_is_returned_by_non_streaming_path(self, monkeypatch):
         """非流式工具循环消费 emit payload，不依赖文本 URL 扫描。"""
+        from core.config import get_settings
+        monkeypatch.setattr(get_settings(), "sandbox_enabled", True)
+        monkeypatch.setattr(get_settings(), "file_workspace_enabled", True)
+        monkeypatch.setattr("services.tools.runtime_context._check_identity", lambda *_: (True, False))
+        monkeypatch.setattr("services.tools.runtime_context._read_permissions", AsyncMock())
         handler = _make_handler()
         stream_calls = 0
 
@@ -200,11 +205,15 @@ class TestGenerateCompleteBasic:
             nonlocal stream_calls
             stream_calls += 1
             if stream_calls == 1:
-                yield MockChunk(tool_calls=[SimpleNamespace(
+                from services.adapters.types import StreamChunk
+                from services.model_tool_offer import sdk_offer
+                assert "code_execute" in [t["function"]["name"] for t in kwargs["tools"]]
+                sdk_offer(kwargs, "fixture")
+                yield StreamChunk(tool_calls=[SimpleNamespace(
                     index=0,
                     id="call-1",
                     name="code_execute",
-                    arguments_delta='{"code":"emit_image()"}',
+                    arguments_delta='{"code":"emit_image()","description":"画猫"}',
                 )])
             else:
                 yield MockChunk(content="图片已生成")

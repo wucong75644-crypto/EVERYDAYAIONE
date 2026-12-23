@@ -106,13 +106,27 @@ class ImageArgumentCorrection:
                 # failed business invocation or permission to resubmit.
                 self.repair["estimated_chat_credits"] = None
 
-    def filter_calls(self, calls):
-        if not self.repair or not self.repair.get("used"):
+    def filter_calls(self, calls, *, parameters=None, arguments=None):
+        repairing = self.repair and self.repair.get("used")
+        if not repairing and parameters is None:
             return calls, []
         remaining = list(self.pending)
         ready, rejected = [], []
         for call in calls:
             if call["name"] != "generate_image":
+                ready.append(call)
+                continue
+            if parameters is not None:
+                from services.tools.argument_validation import _issues
+                args = arguments.get(call['id'])
+                issues = (_issues(args, parameters) if args is not None else
+                          [{"path": "$", "reason": "参数必须是有效 JSON 对象；字段不能重复、数值必须有限"}])
+                if issues:
+                    error = ToolArgumentValidationError(issues, parameters)
+                    from .tool_argument_repairs import display_rejection
+                    rejected.append((call, error, True, display_rejection(str(error))))
+                    continue
+            if not repairing:
                 ready.append(call)
                 continue
             values = _protected(_arguments(call))
@@ -150,8 +164,13 @@ class ImageArgumentCorrection:
             block = next((b for b in self.blocks if b.get("tool_call_id") == call["id"]), None)
             if block is None or KEY in block:
                 continue
-            invalid = (isinstance(result, ToolResult) and isinstance(result.exception, ToolArgumentValidationError)
-                       and result.execution.status == "not_started" and not result.execution.handler_started)
+            # A wire rejection never entered ToolRuntime. A native rejection must
+            # additionally prove that the handler did not start.
+            error = result if isinstance(result, ToolArgumentValidationError) else None
+            if (isinstance(result, ToolResult) and result.execution.status == "not_started"
+                    and not result.execution.handler_started):
+                error = result.exception
+            invalid = isinstance(error, ToolArgumentValidationError)
             protected = _protected(_arguments(call)) if invalid else None
             metadata = result.metadata if isinstance(result, ToolResult) else getattr(result, "metadata", {})
             facts = {"initial": not repairing, "invalid": invalid, "accepted": metadata.get("accepted") is True,
@@ -164,7 +183,7 @@ class ImageArgumentCorrection:
                     self.repair = {"used": False, "done": False, "model_round": None}
                     facts["repair"] = self.repair
             elif invalid or metadata.get("accepted") is False:
-                detail = ("参数校验未通过：" + "；".join(f"{i['path']}：{i['reason']}" for i in result.exception.issues[:3])
+                detail = ("参数校验未通过：" + "；".join(f"{i['path']}：{i['reason']}" for i in error.issues[:3])
                           if invalid else str(display))
                 self.stop_message = (_STOP if invalid else _INPUT_STOP) + "\n" + detail
         if repairing:

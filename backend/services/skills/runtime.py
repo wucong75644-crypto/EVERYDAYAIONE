@@ -384,11 +384,47 @@ class SkillRuntime:
         """One candidate set for the model catalog, tool schema and new activation."""
         if not self.allows_dynamic_activation:
             return []
+        excluded = set(self.active) | self._finished_methods()
+        return [c for c in self.model_candidates() if c.skill_key not in excluded]
+
+    def _finished_methods(self):
         from services.task_execution.methods import completed_phase_bindings
         completed = ({b.skill_key for b in completed_phase_bindings(self.task_execution_state)}
                      if self.task_execution_state is not None else set())
-        excluded = set(self.active) | set(self.resident) | completed
-        return [c for c in self.model_candidates() if c.skill_key not in excluded]
+        return set(self.resident) | completed
+
+    async def _active_status(self, candidate):
+        previous = self.active.get(candidate.skill_key)
+        if previous:
+            await self.source.verify_active(candidate, previous)
+            self._check_cancelled()
+            return control_result("SKILL_ALREADY_ACTIVE", ok=True, skill_id=candidate.skill_key,
+                                  revision=previous.revision)
+
+    @staticmethod
+    def _activation_request(raw_arguments):
+        if not isinstance(raw_arguments, str):
+            raise SkillError("SKILL_ACTIVATION_INVALID")
+        bounded(raw_arguments, MAX_ARGS_BYTES + 256, "SKILL_ARGS_BUDGET_EXCEEDED")
+        request = decode_tool_arguments(raw_arguments)
+        if (not isinstance(request, dict) or set(request) - {"skill_id", "args"}
+                or not isinstance(request.get("skill_id"), str)):
+            raise SkillError("SKILL_ACTIVATION_INVALID")
+        return request
+
+    async def rejected_activation_status(self, raw_arguments):
+        # Only read existing state. Do not activate or record recommendation feedback.
+        if not self.allows_dynamic_activation:
+            return None
+        try:
+            request = self._activation_request(raw_arguments)
+            key = request['skill_id']
+            if 'args' in request or key not in self.active or self._retired(key) or key in self._finished_methods():
+                return None
+            return await self._active_status(self.directory[key])
+        except Exception:
+            # A failed revision check must preserve the original rejection.
+            return None
 
     def activation_schema(self):
         candidates = self.activation_candidates()
@@ -679,13 +715,7 @@ class SkillRuntime:
         if not self.allows_dynamic_activation and not (scheduled and self.scheduled_snapshot is not None):
             return control_result("SKILL_SCHEDULED_ACTIVATION_FORBIDDEN")
         try:
-            if not isinstance(raw_arguments, str):
-                raise SkillError("SKILL_ACTIVATION_INVALID")
-            bounded(raw_arguments, MAX_ARGS_BYTES + 256, "SKILL_ARGS_BUDGET_EXCEEDED")
-            request = decode_tool_arguments(raw_arguments)
-            if (not isinstance(request, dict) or set(request) - {"skill_id", "args"}
-                    or not isinstance(request.get("skill_id"), str)):
-                raise SkillError("SKILL_ACTIVATION_INVALID")
+            request = self._activation_request(raw_arguments)
             args = request.get("args", {})
             argument_summary(args)
             if args:
@@ -695,17 +725,11 @@ class SkillRuntime:
                 raise SkillError("SKILL_NOT_AVAILABLE")
             if candidate is None:
                 raise SkillError("SKILL_NOT_AVAILABLE")
-            from services.task_execution.methods import completed_phase_bindings
-            completed = ({b.skill_key for b in completed_phase_bindings(self.task_execution_state)}
-                         if self.task_execution_state is not None else set())
-            if candidate.skill_key in self.resident or candidate.skill_key in completed:
+            if candidate.skill_key in self._finished_methods():
                 raise SkillError('TASK_METHOD_PHASE_COMPLETED')
-            previous = self.active.get(candidate.skill_key)
-            if previous:
-                await self.source.verify_active(candidate, previous)
-                self._check_cancelled()
-                return control_result("SKILL_ALREADY_ACTIVE", ok=True, skill_id=candidate.skill_key,
-                                      revision=previous.revision)
+            status = await self._active_status(candidate)
+            if status:
+                return status
             trusted_selection = (
                 manual and candidate.skill_key == self.manual_skill_id
                 or session and candidate.skill_key in self.session_skill_ids

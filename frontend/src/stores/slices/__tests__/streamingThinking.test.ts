@@ -365,6 +365,26 @@ describe('streamingSlice - suggestions', () => {
       });
     });
 
+    it('keeps one terminal denial on replay without hiding a completed sibling', () => {
+      const state = store.getState();
+      state.startStreaming('conv_1', 'msg_1');
+      const denied = {
+        type: 'tool_step' as const, tool_name: 'file_analyze', tool_call_id: 'blocked',
+        status: 'error' as const, output: '超出本轮范围，本次未执行。',
+      };
+      const completed = {
+        type: 'tool_step' as const, tool_name: 'file_search', tool_call_id: 'ok',
+        status: 'completed' as const, output: '定位成功',
+      };
+      for (const block of [denied, completed, denied]) {
+        state.updateContentBlock('conv_1', block.tool_call_id, block);
+      }
+      const updated = { ...denied, output: '共 13 次请求，均未执行' };
+      state.updateContentBlock('conv_1', 'blocked', updated);
+      const msgs = store.getState().optimisticMessages.get('conv_1')!;
+      expect(msgs[0].content.slice(1)).toEqual([updated, completed]);
+    });
+
     it('should create a streaming placeholder when binding is restored first', () => {
       store.getState().registerStreamingId('conv_1', 'restored_msg');
 

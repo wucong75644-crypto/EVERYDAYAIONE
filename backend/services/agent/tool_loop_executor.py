@@ -98,7 +98,7 @@ class ToolLoopExecutor:
 
         Args:
             messages: 对话消息列表（运行过程中会被 mutate）
-            selected_tools: 当前可见工具集（自动扩展时会被 mutate）
+            selected_tools: 送往网关的候选工具集，扩展对后续请求生效
             tools_called: 已调用工具名列表（运行过程中会被 mutate）
             hook_ctx: Hook 上下文（hook_ctx.messages/tools_called/selected_tools 会同步绑定）
             budget: ExecutionBudget 实例（可选）
@@ -201,7 +201,7 @@ class ToolLoopExecutor:
             )
 
             # 退出信号工具命中
-            if any(tc["name"] in self.strategy.exit_signals for tc in completed):
+            if self._exit_hit:
                 is_llm_synthesis = bool(turn_text)
                 break
 
@@ -513,7 +513,10 @@ class ToolLoopExecutor:
             thinking_mode=self.config.thinking_mode,
             enable_builtin_tools=True,
         ):
-            self.consumed_attempt = getattr(chunk, "attempt_context", None)
+            attempt = getattr(chunk, "attempt_context", None)
+            if tc_acc and attempt is not self.consumed_attempt:
+                raise RuntimeError("MODEL_TOOL_ATTEMPT_CHANGED")
+            self.consumed_attempt = attempt
             event = getattr(chunk, "builtin_tool_event", None)
             if isinstance(event, dict) and event.get("status") == "completed":
                 self._builtin_executed = True
@@ -668,38 +671,33 @@ class ToolLoopExecutor:
         # 通过的工具收集到 ready 列表，待并行执行
         # ============================================================
         from services.tools import ToolCall
-        from services.agent.tool_args_validator import lookup_schema, validate_tool_args
+        from services.model_tool_offer import consumed_functions
+        from services.agent.tool_args_validator import missing_contract, validate_tool_args
+        offer = consumed_functions(self.consumed_attempt)
 
         accumulated = turn_text
-        from services.tools.model_contracts import REVIEWED_MODEL_TOOLS, ModelArgumentError, decode_model_arguments
+        from services.tools.model_contracts import ModelArgumentError, decode_model_arguments
 
         ready: List[Tuple[Dict, str, Dict]] = []  # (tc, tool_name, args)
-        exit_hit = False
+        self._exit_hit = False
 
         for tc in completed:
             tool_name = tc["name"]
-
-            # 退出信号工具：不实际执行，记 OK 后短路
-            if tool_name in self.strategy.exit_signals:
-                accumulated = turn_text if turn_text else ""
-                messages.append({
-                    "role": "tool", "tool_call_id": tc["id"], "content": "OK",
-                })
-                exit_hit = True
-                break
-
-            # JSON 解析失败 → 错误信息回灌给 LLM
-            schema = lookup_schema(tool_name, selected_tools)
-            strict = tool_name in REVIEWED_MODEL_TOOLS or (schema or {}).get("additionalProperties") is False
+            schema = offer.functions.get(tool_name, {}).get("parameters")
+            if schema is None:
+                accumulated = missing_contract(tool_name, offer.unavailable)
+                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": accumulated})
+                self._turn_tool_outcomes.append((tool_name, None, "not_dispatched"))
+                continue
             try:
-                args = decode_model_arguments(tool_name, tc.get("arguments"), schema, strict=strict)
+                args = decode_model_arguments(tool_name, tc.get("arguments"), schema)
             except ModelArgumentError as error:
                 self._turn_tool_outcomes.append((tool_name, None, "not_dispatched"))
                 accumulated = str(error)
                 messages.append({"role": "tool", "tool_call_id": tc["id"], "content": accumulated})
                 continue
 
-            # ── 参数校验网关：过滤幻觉参数 + 必填检查 ──
+            # 保留模型原参数，按当次公开合同校验。
             try:
                 self.executor.tool_runtime.check_argument_scope(args)
             except PermissionError as error:
@@ -710,7 +708,7 @@ class ToolLoopExecutor:
                 accumulated = denial
                 continue
             args, validation_error = validate_tool_args(
-                tool_name, args, selected_tools, model_entrypoint=True,
+                tool_name, args, offer.functions, model_entrypoint=True,
             )
             if validation_error:
                 messages.append({
@@ -721,9 +719,14 @@ class ToolLoopExecutor:
                 accumulated = validation_error
                 continue
 
+            if tool_name in self.strategy.exit_signals:
+                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": "OK"})
+                self._exit_hit = True
+                accumulated = turn_text or ""
+                break
             ready.append((tc, tool_name, args))
 
-        if exit_hit or not ready:
+        if self._exit_hit or not ready:
             return accumulated
 
         # ============================================================
@@ -849,7 +852,7 @@ class ToolLoopExecutor:
                         steer_message = _steer
                         steer_hit = True
 
-                # 自动扩展：模型调了隐藏工具 → 从全量列表动态注入
+                # 仅更新下一轮的候选，不能改变本轮公开合同。
                 if self.strategy.enable_tool_expansion and not steer_hit:
                     selected_tools[:] = self.executor.tool_runtime.advertised(
                         (t["function"]["name"] for t in selected_tools),

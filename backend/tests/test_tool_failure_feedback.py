@@ -87,6 +87,8 @@ def test_untrusted_legacy_exception(error):
 async def test_invalid_object_does_not_break_batch(setup, monkeypatch, entry, raw):
     executor = MockHandlerExecutor(agent_domain="general", tool_entrypoint="model")
     executor.handler.return_value = "done"
+    from core.config import get_settings
+    monkeypatch.setattr(get_settings(), 'ecom_image_planning_enabled', True)
     bad = dict(tc("plan_ecommerce_images"), arguments=raw)
     rejected, ok = await invoke(entry, executor, [bad, tc("web_search", {"query": "x"}, "next")], monkeypatch)
     if entry == "chat":

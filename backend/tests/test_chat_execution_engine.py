@@ -6,6 +6,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from tests.tool_runtime_support import sampled_attempt
 import pytest
 
 from schemas.message import TextPart
@@ -163,8 +164,12 @@ def test_actor_tool_completion_command_id_is_bounded_and_stable():
 
 @pytest.mark.asyncio
 async def test_actor_tool_preview_is_emitted_before_arguments_finish():
+    tools = [{"type": "function", "function": {"name": "erp_agent", "parameters": {"type": "object"}}}]
+
     async def stream_chat(**_kwargs):
+        attempt = sampled_attempt(_kwargs["tools"])
         yield SimpleNamespace(
+            attempt_context=attempt,
             content=None,
             thinking_content=None,
             tool_calls=[SimpleNamespace(
@@ -179,6 +184,7 @@ async def test_actor_tool_preview_is_emitted_before_arguments_finish():
             finish_reason=None,
         )
         yield SimpleNamespace(
+            attempt_context=attempt,
             content=None,
             thinking_content=None,
             tool_calls=[SimpleNamespace(
@@ -227,7 +233,7 @@ async def test_actor_tool_preview_is_emitted_before_arguments_finish():
 
     _, _, calls, previewed_ids = await _read_turn(
         prepared,
-        [],
+        tools,
         asyncio.Event(),
         sink,
         SimpleNamespace(
@@ -255,8 +261,12 @@ async def test_actor_tool_preview_is_emitted_before_arguments_finish():
 
 @pytest.mark.asyncio
 async def test_actor_tool_preview_uses_model_round_for_same_index():
+    tools = [{"type": "function", "function": {"name": "erp_agent", "parameters": {"type": "object"}}}]
+
     async def stream_chat(**_kwargs):
+        attempt = sampled_attempt(_kwargs["tools"])
         yield SimpleNamespace(
+            attempt_context=attempt,
             content=None,
             thinking_content=None,
             tool_calls=[SimpleNamespace(
@@ -295,13 +305,13 @@ async def test_actor_tool_preview_uses_model_round_for_same_index():
 
     first_blocks = []
     _, _, first_calls, _ = await _read_turn(
-        prepared, [], asyncio.Event(), SimpleNamespace(
+        prepared, tools, asyncio.Event(), SimpleNamespace(
             on_thinking=AsyncMock(), on_text=AsyncMock(), on_block=AsyncMock(),
         ), totals(), first_blocks, runtime, model_round=0,
     )
     second_blocks = []
     _, _, second_calls, _ = await _read_turn(
-        prepared, [], asyncio.Event(), SimpleNamespace(
+        prepared, tools, asyncio.Event(), SimpleNamespace(
             on_thinking=AsyncMock(), on_text=AsyncMock(), on_block=AsyncMock(),
         ), totals(), second_blocks, runtime, model_round=1,
     )

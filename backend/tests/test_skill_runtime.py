@@ -108,6 +108,23 @@ async def test_body_is_loaded_only_for_explicit_available_activation():
     assert not other_turn.has_active_skills
 
 
+async def test_rejected_activation_only_reports_a_verified_current_revision():
+    source = Source()
+    runtime = state(source)
+    await runtime.initialize()
+    raw = json.dumps({'skill_id': 'report'})
+    assert await runtime.rejected_activation_status(raw) is None
+    assert (await runtime.activate(raw))['ok']
+    before = runtime.checkpoint()
+    assert await runtime.rejected_activation_status(activate()) is None  # private args
+    source.verify_active.assert_not_awaited()
+    status = await runtime.rejected_activation_status(raw)
+    assert status['code'] == 'SKILL_ALREADY_ACTIVE' and status['revision'] == runtime.active['report'].revision
+    source.verify_active.side_effect = SkillError('SKILL_NOT_AVAILABLE')
+    assert await runtime.rejected_activation_status(raw) is None
+    assert runtime.checkpoint() == before and source.load.await_count == 1
+
+
 async def test_duplicate_activation_and_retry_after_replay_do_not_reinject_or_widen():
     source = Source()
     runtime = state(source)

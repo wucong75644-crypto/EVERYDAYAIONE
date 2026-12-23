@@ -27,7 +27,7 @@ from services.tools.argument_validation import ToolArgumentValidationError, vali
 from services.tools.result import ToolResult
 from services.tools.runtime_context import catalog_context
 from tests.test_chat_execution_engine import _request
-from tests.test_skill_runtime import Source, item, state, activate
+from tests.test_skill_runtime import Source, item, state
 from tests.test_skill_runtime_actor import actor
 from tests.test_tool_execution import context, stack
 from tests.tool_runtime_support import MockHandlerExecutor
@@ -160,14 +160,15 @@ def test_checkpoint_restores_one_allowance_and_siblings_cannot_be_resent(enabled
 
 
 async def run_actor(monkeypatch, enabled, corrected, *, auto_skill=False, replay_blocks=None, model_round=0,
-                    checkpoint=None, first_raw=None):
+                    checkpoint=None, first_raw=None, activation=None):
     source = Source([item(tools=("generate_image",))], body="Prepare one sample and preserve the exact prompt.")
     runtime = actor(checkpoint or AsyncMock(return_value={"outcome": "saved"}))
     runtime.skill_runtime = state(source, platform_tool_names={"generate_image"})
     await runtime.skill_runtime.initialize()
     calls = []
     if auto_skill:
-        calls.append({"id": "activate", "name": "activate_skill", "arguments": activate()})
+        calls.append({"id": "activate", "name": "activate_skill",
+                      "arguments": activation or json.dumps({"skill_id": "report"})})
     if replay_blocks is None:
         calls.append(call({"prompt": "  exact\n", "model_name": "invented", "size": "1K", "format": "PNG"}))
         if first_raw is not None:
@@ -177,7 +178,9 @@ async def run_actor(monkeypatch, enabled, corrected, *, auto_skill=False, replay
     async def stream_chat(**kwargs):
         received.append(deepcopy(kwargs))
         next_call = calls.pop(0)
-        yield SimpleNamespace(content=None, thinking_content=None, finish_reason="tool_calls", credits_consumed=None,
+        from tests.tool_runtime_support import sampled_attempt
+        yield SimpleNamespace(attempt_context=sampled_attempt(kwargs['tools'], kwargs.get('tool_choice')),
+            content=None, thinking_content=None, finish_reason="tool_calls", credits_consumed=None,
             prompt_tokens=10, completion_tokens=4,
             tool_calls=[SimpleNamespace(index=0, id=next_call["id"], name=next_call["name"], arguments_delta=next_call["arguments"])])
     request = _request()
@@ -407,3 +410,38 @@ def test_invalid_cost_estimate_does_not_break_snapshot_or_allow_resubmission(ena
     assert summary["estimated_chat_credits"] is None and summary["prompt_tokens"] == 10
     json.dumps(_build_replay_context([], blocks, 0), allow_nan=False)
     assert summarize_metrics([{"metrics": summary}])["cost_unknown_rounds"] == 1
+
+
+def test_mixed_dynamic_image_rejections_do_not_repeat_catalog_or_policy(monkeypatch):
+    from unittest.mock import Mock
+    from services import tools
+    from services.tools import catalog
+
+    build = Mock(wraps=tools.build_legacy_catalog)
+    decide = Mock()
+    monkeypatch.setattr(tools, 'build_legacy_catalog', build)
+    monkeypatch.setattr(catalog, 'build_capability_catalog', build)
+    monkeypatch.setattr(tools.ToolPolicy, 'decide', decide)
+    parameters = {'type': 'object', 'required': ['prompt'], 'additionalProperties': False,
+                  'properties': {'prompt': {'type': 'string', 'enum': ['valid']}}}
+    arguments = {str(i): {'prompt': text} for i, text in enumerate(('old', 'valid', 'foreign'))}
+    batch = [call(args, key) for key, args in arguments.items()]
+    guard = ImageArgumentCorrection([{'tool_call_id': c['id']} for c in batch])
+    ready, rejected = guard.filter_calls(batch, parameters=parameters, arguments=arguments)
+    assert ready == [batch[1]] and [c['id'] for c, *_ in rejected] == ['0', '2']
+    assert all(isinstance(error, ToolArgumentValidationError) and error.schema == parameters
+               for _, error, *_ in rejected)
+    guard.observe(rejected)
+    assert guard.summary()['invalid_initial_calls'] == 2
+    build.assert_not_called()
+    decide.assert_not_called()
+
+
+async def test_model_activation_cannot_add_internal_args(monkeypatch, enabled):
+    from tests.test_skill_runtime import activate
+    good = {"prompt": "  exact\n", "mode": "text_to_image", "resolution": "1K", "output_format": "png"}
+    exe, _, _, _, requests, source = await run_actor(
+        monkeypatch, enabled, good, auto_skill=True, activation=activate())
+    source.load.assert_not_awaited()
+    assert 'MODEL_TOOL_ARGUMENTS_INVALID' in str(requests[1]['messages'])
+    exe.handler.assert_awaited_once_with("generate_image", good)
