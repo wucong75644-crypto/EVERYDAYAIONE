@@ -10,12 +10,13 @@ from __future__ import annotations
 import asyncio
 import math
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable
 from uuid import uuid4
 from weakref import WeakSet
 
+from services.model_tool_offer import ModelToolOffer, OfferCapture, capture_offer
 from services.model_gateway_concurrency import ModelConcurrencyGate, ModelConcurrencyLease
 
 from services.model_gateway_retry import (
@@ -38,7 +39,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class ModelAttemptContext:
-    """当前协程最近一次 Gateway attempt 的安全关联字段。"""
+    """一次尝试的关联字段。工具快照只供本次消费，不进入采样和持久记录。"""
 
     task_id: str | None
     trace_id: str | None
@@ -48,6 +49,7 @@ class ModelAttemptContext:
     provider: str | None
     request_index: int
     turn_index: int | None = None
+    tool_offer: ModelToolOffer | None = field(default=None, repr=False, compare=False)
 
 
 _attempt_context: ContextVar[ModelAttemptContext | None] = ContextVar(
@@ -348,6 +350,8 @@ class ModelGatewaySession:
         """T3/T4 的单次 Provider 生命周期、deadline 和资源清理边界。"""
         if self._closed:
             raise asyncio.CancelledError
+        from services.adapters.types import StreamChunk
+
         attempt_id = _new_identifier("attempt")
         attempt_context = ModelAttemptContext(
             task_id=self.task_id,
@@ -363,6 +367,7 @@ class ModelGatewaySession:
         # 回传到父 Task，因此同时保存一份会话级只读关联信息给 retry 显式使用。
         self._last_attempt_context = attempt_context
         _set_attempt_context(attempt_context)
+        capture = OfferCapture()
         usage: dict[str, int | float] = {
             "prompt_tokens": 0,
             "completion_tokens": 0,
@@ -388,7 +393,8 @@ class ModelGatewaySession:
                     return
                 terminal_emitted = True
                 self._attempt_results.append(ModelAttemptResult(
-                    context=attempt_context,
+                    context=(attempt_context if first_chunk_emitted else
+                             replace(attempt_context, tool_offer=capture.offer)),
                     status=event_type.value,
                     usage=dict(usage),
                     partial_output=first_chunk_emitted,
@@ -481,7 +487,8 @@ class ModelGatewaySession:
                         "first_chunk" if not first_chunk_emitted else "stream",
                     )
 
-                next_chunk = asyncio.create_task(provider_iterator.__anext__())
+                with capture_offer(capture):
+                    next_chunk = asyncio.create_task(provider_iterator.__anext__())
                 self._next_chunk = next_chunk
                 cancel_waiter = _create_cancel_waiter(
                     self.request.cancel_token,
@@ -531,6 +538,9 @@ class ModelGatewaySession:
 
                     raise ValidationError("模型拒绝了本次请求")
                 if not first_chunk_emitted:
+                    attempt_context = replace(attempt_context, tool_offer=capture.offer)
+                    self._last_attempt_context = attempt_context
+                    _set_attempt_context(attempt_context)
                     first_chunk_emitted = True
                     emit(SamplingEventType.FIRST_CHUNK)
                 if use_idle_timeout and (self.request.idle_timeout is None or any(
@@ -539,6 +549,8 @@ class ModelGatewaySession:
                     # 活跃流不能被普通模型的 60s 总时限截断；整轮预算仍由
                     # _remaining_timeout 约束。排队与首包仍共享初始 deadline。
                     deadline = loop.time() + stream_timeout
+                if isinstance(chunk, StreamChunk):
+                    chunk = replace(chunk, attempt_context=attempt_context)
                 self._output_started = True
                 yield chunk
             emit(SamplingEventType.COMPLETED)
@@ -999,18 +1011,21 @@ async def _collect_stream_response(
         "prompt_tokens": 0,
         "completion_tokens": 0,
     }
+    attempt_context = None
     async for chunk in session.stream_chat(
         messages=messages,
         reasoning_effort=reasoning_effort,
         thinking_mode=thinking_mode,
         **kwargs,
     ):
+        attempt_context = getattr(chunk, "attempt_context", None)
         if getattr(chunk, "content", None):
             content += chunk.content
         _accumulate_usage(usage, chunk)
         if getattr(chunk, "finish_reason", None):
             finish_reason = chunk.finish_reason
     return SimpleNamespace(
+        attempt_context=attempt_context,
         content=content,
         finish_reason=finish_reason,
         prompt_tokens=int(usage["prompt_tokens"]),

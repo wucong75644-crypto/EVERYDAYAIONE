@@ -46,6 +46,7 @@ class StreamTurnResult:
     request_started_at: float
     tool_calls: dict[int, dict[str, Any]]
     cancelled: bool
+    consumed_attempt: Any = None
 
 
 async def read_stream_turn(
@@ -70,6 +71,7 @@ async def read_stream_turn(
     request_started_at = time.monotonic()
     tool_calls: dict[int, dict[str, Any]] = {}
     cancelled = False
+    consumed_attempt = None
 
     async for chunk in model_gateway.stream_chat(
         messages=messages,
@@ -77,6 +79,7 @@ async def read_stream_turn(
         thinking_mode=thinking_mode,
         **stream_kwargs,
     ):
+        consumed_attempt = getattr(chunk, "attempt_context", None)
         if websocket.is_cancelled(delivery.task_id):
             from services.cancel_metrics import record_cancel_latency
 
@@ -155,6 +158,7 @@ async def read_stream_turn(
         request_started_at=request_started_at,
         tool_calls=tool_calls,
         cancelled=cancelled,
+        consumed_attempt=consumed_attempt,
     )
 
 

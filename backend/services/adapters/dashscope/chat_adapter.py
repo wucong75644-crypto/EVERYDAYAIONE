@@ -16,6 +16,7 @@ from loguru import logger
 
 from .responses import BUILTIN_TOOLS, CACHE_MODELS, ResponseProviderError, ResponseStream, chat_messages, response_input, response_tools, stable_tools, usage_fields
 
+from services.model_tool_offer import post_with_offer, stream_with_offer, with_response_offer
 from ..base import (
     BaseChatAdapter,
     ChatResponse,
@@ -150,7 +151,7 @@ class DashScopeChatAdapter(BaseChatAdapter):
         parser = ResponseStream(self._model_id)
         client = await self._get_client()
         try:
-            async with client.stream("POST", "/responses", json=request, headers=headers) as response:
+            async with stream_with_offer(client, "dashscope.responses", "POST", "/responses", json=request, headers=headers) as response:
                 if response.status_code != 200:
                     raise DashScopeAPIError.from_http(await response.aread(), response.status_code,
                         getattr(response, "headers", {}).get("x-request-id"))
@@ -277,7 +278,7 @@ class DashScopeChatAdapter(BaseChatAdapter):
         client = await self._get_client()
 
         try:
-            async with client.stream(
+            async with stream_with_offer(client, "dashscope.chat_completions",
                 "POST",
                 "/chat/completions",
                 json=request_body,
@@ -387,6 +388,7 @@ class DashScopeChatAdapter(BaseChatAdapter):
             logger.error(f"DashScope stream error | model={self._model_id} | error={e}")
             raise DashScopeAPIError(f"Stream failed: {e}") from e
 
+    @with_response_offer
     async def chat_sync(
         self,
         messages: List[Dict[str, Any]],
@@ -401,7 +403,7 @@ class DashScopeChatAdapter(BaseChatAdapter):
         client = await self._get_client()
 
         try:
-            response = await client.post("/chat/completions", json=request_body, **self._transport_options(request_body))
+            response = await post_with_offer(client, "dashscope.chat_completions", "/chat/completions", json=request_body, **self._transport_options(request_body))
 
             if response.status_code != 200:
                 raise DashScopeAPIError.from_http(response.content, response.status_code,

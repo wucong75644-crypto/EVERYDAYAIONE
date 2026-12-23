@@ -17,6 +17,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 import httpx
 from loguru import logger
 
+from services.model_tool_offer import post_with_offer, stream_with_offer, with_response_offer
 from ..base import (
     BaseChatAdapter,
     ChatResponse,
@@ -170,7 +171,7 @@ class OpenRouterChatAdapter(BaseChatAdapter):
         client = await self._get_client()
 
         try:
-            async with client.stream(
+            async with stream_with_offer(client, "openrouter.chat_completions",
                 "POST",
                 "/chat/completions",
                 json=request_body,
@@ -268,6 +269,7 @@ class OpenRouterChatAdapter(BaseChatAdapter):
             logger.error(f"OpenRouter stream error | model={self._model_id} | error={e}")
             raise OpenRouterAPIError(f"Stream failed: {e}") from e
 
+    @with_response_offer
     async def chat_sync(
         self,
         messages: List[Dict[str, Any]],
@@ -294,7 +296,7 @@ class OpenRouterChatAdapter(BaseChatAdapter):
         client = await self._get_client()
 
         try:
-            response = await client.post("/chat/completions", json=request_body)
+            response = await post_with_offer(client, "openrouter.chat_completions", "/chat/completions", json=request_body)
 
             if response.status_code != 200:
                 error_msg = self._parse_error(response.content)

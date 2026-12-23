@@ -2012,6 +2012,7 @@ async def _read_turn_impl(
     turn_text = ""
     turn_thinking = ""
     calls: dict[int, dict[str, Any]] = {}
+    prepared.consumed_attempt = None
     prepared.last_provider_output = None
     prepared.last_reasoning_content = ""
     prepared.content_output_references = ""
@@ -2309,6 +2310,7 @@ async def _read_turn_impl(
 
         try:
             chunk = next_chunk.result()
+            prepared.consumed_attempt = getattr(chunk, "attempt_context", None)
         except StopAsyncIteration:
             break
         except (DashScopeStreamProtocolError, ModelGatewayError) as error:

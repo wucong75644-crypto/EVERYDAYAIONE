@@ -25,7 +25,9 @@ from tenacity import (
 
 from core.config import settings
 
+from services.model_tool_offer import post_with_offer, stream_with_offer
 from .models import (
+    HostedToolDefinition,
     CreateTaskRequest,
     CreateTaskResponse,
     QueryTaskResponse,
@@ -80,6 +82,10 @@ class KieTaskFailedError(KieAPIError):
 class KieTaskTimeoutError(KieAPIError):
     """任务超时"""
     pass
+
+
+def _hosted_indices(request):
+    return tuple(i for i, tool in enumerate(request.tools or ()) if isinstance(tool, HostedToolDefinition))
 
 
 class KieClient:
@@ -250,7 +256,8 @@ class KieClient:
 
         try:
             client = await self._get_client()
-            response = await client.post(endpoint, json=request_data)
+            response = await post_with_offer(client, "kie.chat_completions", endpoint,
+                json=request_data, hosted_indices=_hosted_indices(request))
             response_data = response.json()
 
             # 检查 HTTP 状态码
@@ -297,9 +304,9 @@ class KieClient:
         try:
             client = await self._get_client()
 
-            async with client.stream(
-                "POST",
-                endpoint,
+            async with stream_with_offer(
+                client, "kie.chat_completions", "POST", endpoint,
+                hosted_indices=_hosted_indices(request),
                 json=request_data,
                 timeout=httpx.Timeout(
                     connect=5.0,

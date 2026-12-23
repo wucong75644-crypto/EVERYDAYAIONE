@@ -21,6 +21,7 @@ from .models import (
     ReasoningEffort,
     ThinkingMode,
     ToolDefinition,
+    HostedToolDefinition,
     FunctionDefinition,
     ResponseFormat,
     JsonSchema,
@@ -29,6 +30,7 @@ from .models import (
     UsageRecord,
     KieModelType,
 )
+from services.model_tool_offer import post_with_offer, stream_with_offer, with_response_offer
 from ..base import (
     BaseChatAdapter,
     ModelProvider,
@@ -205,7 +207,7 @@ class KieChatAdapter(BaseChatAdapter):
         if not self.supports_google_search:
             raise ValueError(f"Model {self.model} does not support Google Search")
 
-        return ToolDefinition(
+        return HostedToolDefinition(
             type="function",
             function=FunctionDefinition(name="googleSearch"),
         )
@@ -414,6 +416,22 @@ class KieChatAdapter(BaseChatAdapter):
         """返回提供商标识"""
         return ModelProvider.KIE
 
+    def _provider_options(self, options):
+        if options.pop("tool_choice", None) is not None:
+            raise ValueError("KIE_TOOL_CHOICE_UNSUPPORTED")
+        if self.config.get("api_protocol") == "responses":
+            return options  # Planner rejects tools and structured formats itself.
+
+        # The generic loop's sampling hint is not a KIE ChatCompletionRequest
+        # field. Leave other options (including output limits) to strict chat().
+        options.pop("temperature", None)
+        enabled = options.pop("enable_builtin_tools", True)
+        if not enabled and options.get("tools") and not options.get("response_format"):
+            # Preserve the original tools/response_format conflict check in chat().
+            options["tools"] = [tool for tool in options["tools"]
+                                if not isinstance(tool, HostedToolDefinition)]
+        return options
+
     async def stream_chat(
         self,
         messages: List[Dict[str, Any]],
@@ -430,6 +448,7 @@ class KieChatAdapter(BaseChatAdapter):
         # existing KIE adapter/client/auth/Gateway path.
         from services.model_reasoning import validate_reasoning
         validate_reasoning(self.model, 'kie', thinking_mode)
+        kwargs = self._provider_options(kwargs)
         if self.config.get("api_protocol") == "responses":
             async for chunk in self._stream_responses(messages, reasoning_effort, **kwargs):
                 yield chunk
@@ -440,7 +459,7 @@ class KieChatAdapter(BaseChatAdapter):
 
         # 解析参数
         effort = ReasoningEffort(reasoning_effort) if reasoning_effort else ReasoningEffort.HIGH
-        mode = ThinkingMode(thinking_mode) if thinking_mode else None
+        mode = ThinkingMode.from_host(thinking_mode)
 
         # 调用现有方法
         stream = await self.chat(
@@ -479,6 +498,7 @@ class KieChatAdapter(BaseChatAdapter):
                 tool_calls=tc_deltas,
             )
 
+    @with_response_offer
     async def chat_sync(
         self,
         messages: List[Dict[str, Any]],
@@ -489,11 +509,12 @@ class KieChatAdapter(BaseChatAdapter):
         """非流式聊天（统一接口，避免与现有 chat 方法冲突）"""
         from services.model_reasoning import validate_reasoning
         validate_reasoning(self.model, 'kie', thinking_mode)
+        kwargs = self._provider_options(kwargs)
         if self.config.get("api_protocol") == "responses":
             return await self._responses_sync(messages, reasoning_effort, **kwargs)
         formatted_messages = self.format_messages_from_history(messages)
         effort = ReasoningEffort(reasoning_effort) if reasoning_effort else ReasoningEffort.HIGH
-        mode = ThinkingMode(thinking_mode) if thinking_mode else None
+        mode = ThinkingMode.from_host(thinking_mode)
 
         response = await self.chat(
             messages=formatted_messages,
@@ -592,7 +613,7 @@ class KieChatAdapter(BaseChatAdapter):
         client = await self.client._get_client()
         body = self._responses_body(messages, reasoning_effort, True)
         completed = False
-        async with client.stream("POST", "/codex/v1/responses", json=body,
+        async with stream_with_offer(client, "kie.responses", "POST", "/codex/v1/responses", json=body,
                 timeout=httpx.Timeout(connect=5, read=self.client._stream_timeout, write=30, pool=5)) as response:
             if response.status_code != 200:
                 raw = await response.aread()
@@ -667,7 +688,7 @@ class KieChatAdapter(BaseChatAdapter):
         if kwargs.get("tools") or kwargs.get("response_format"):
             raise ValueError("KIE_RESPONSES_PLANNER_OPTIONS_UNSUPPORTED")
         client = await self.client._get_client()
-        response = await client.post("/codex/v1/responses", json=self._responses_body(messages, reasoning_effort, False))
+        response = await post_with_offer(client, "kie.responses", "/codex/v1/responses", json=self._responses_body(messages, reasoning_effort, False))
         data = response.json()
         if response.status_code != 200:
             self.client._handle_error_response(response.status_code, data, self.model)

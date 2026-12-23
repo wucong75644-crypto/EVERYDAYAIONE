@@ -28,6 +28,12 @@
 | 平台回执 → 前端恢复 | 分开核对交回模型的工具结果、任务状态、消息分块与事件。[状态同步](../../frontend/src/hooks/useTaskStatusSync.ts)负责调度，[恢复逻辑](../../frontend/src/utils/taskRestoration.ts)对齐任务与消息。重连本身不能证明漏掉的决定或事件已补齐。 |
 | 界面展示 → 用户操作 | 多块回复的可见文字和整条复制各有取值路径。核对重开历史后的正文、复制内容及下一步实际提交的对象。按钮也可能只显示提示，例如[消息操作](../../frontend/src/components/chat/message/MessageActions.tsx)中的朗读。 |
 
+**按响应核对当次工具。** [网关](../../backend/services/model_gateway.py)在每个流事件及聚合结果的 `attempt_context` 返回同一尝试的 `request_id`、`attempt_id` 和[工具快照](../../backend/services/model_tool_offer.py)。聊天准备对象、兼容单轮结果和[通用工具循环](../../backend/services/agent/tool_loop_executor.py)用 `consumed_attempt` 保存本轮收到的尝试，开始新一轮时清空。直接调用适配器的 `chat_sync` 只返回 `tool_offer`，不生成网关身份。
+
+- `tool_offer` 为空表示缺证。有快照且 `tools` 为空表示本次未提供。按 `protocol` 对照原结构，`functions` 和 `hosted` 分列声明的函数与供应商工具。核对 `tool_choice` 的禁用、必选或指定目标后才能判断模型选择范围。快照仅留内存，不能替代调用权限或执行回执。
+- [KIE](../../backend/services/adapters/kie/chat_adapter.py) 的内置搜索与本地函数使用相同传输结构，按适配器创建的定义来源区分。禁用内置时保留同名本地定义。通用循环默认的 `enabled` 在 KIE Chat Completions 中沿用标准推理 `default`，保留原推理力度。显式 `deep_think` 仍走深度模式，`disabled` 仍由统一校验拒绝。Chat Completions 不映射通用循环的温度提示，拒绝不支持的选择限制，仍校验工具与结构化回复互斥。带 `max_tokens` 的审查请求没有对应字段，继续在发送前失败。
+- 尝试结果的 `evidence` 位于 `context.tool_offer`。HTTP 响应、带请求的传输异常、SDK 返回分别记为 `http_response`、`transport_error`、`sdk_response`。传输异常不能证明供应商收到请求。只有结束标记时可能有 HTTP 响应但没有交给宿主的事件。空事件也会关闭自动重试窗口，首段可见正文、工具增量、实际受理及结算仍须分别核对。见[隔离传输对照](../../backend/tests/test_attempt_tools.py)。
+
 **定位示例**
 
 - 正确工具根本没送到模型，先核对投影、权限和适配。定义齐全却选错，比较真实模型输入、目标歧义和 Skill 方法。参数合法却业务拒绝，查具体处理器。固定回包只能验证消费行为。
