@@ -311,13 +311,10 @@ class TestKieAdapterFormatMessages:
     """KIE adapter format_messages_from_history 处理 list content 完整链路"""
 
     def _make_adapter(self):
-        from unittest.mock import MagicMock, PropertyMock
         from services.adapters.kie.chat_adapter import KieChatAdapter
-        adapter = KieChatAdapter.__new__(KieChatAdapter)
-        adapter.model = "gemini-3-pro"
-        # supports_google_search 是 property，用 mock 绕过
-        type(adapter).supports_google_search = PropertyMock(return_value=False)
-        return adapter
+        from services.adapters.kie.client import KieClient
+
+        return KieChatAdapter(MagicMock(spec=KieClient), "gemini-3-pro")
 
     def test_str_content_unchanged(self):
         """str content → format_text_message（旧路径不受影响）"""
