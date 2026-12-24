@@ -1,10 +1,10 @@
 # EVERYDAYAIONE 协作入口
 
-先读 [共同协作规则](docs/development/COLLABORATION.md)。每个开发对话开始时必读本树的[架构总纲](docs/document/TECH_平台架构与职责边界.md#架构总纲)，同页详细机制按需查阅，完成前按 [文档复核](docs/development/COLLABORATION.md#文档复核) 同步说明。专业流程按需读本树 [.agents/skills](.agents/skills/)，个人同职责技能仅作兼容。
+新对话和旧任务续接先运行 `./scripts/task-worktree.sh rules`，按同一份远端 main 读项目入口、[共同协作规则](docs/development/COLLABORATION.md)和[架构总纲](docs/document/TECH_平台架构与职责边界.md#架构总纲)。本次已核对过就复用，详细机制按需查。版本不同或读取失败见[调查与上下文](docs/development/COLLABORATION.md#调查与上下文)。专业流程按需读本树 [.agents/skills](.agents/skills/)，个人同职责技能仅作兼容。完成前按[文档复核](docs/development/COLLABORATION.md#文档复核)同步说明。
 
 ## 工作树
 
-只读分析、审查和讨论无需建树。首次修改前核对任务归属、路径、分支和基线。新任务用 `./scripts/task-worktree.sh start <slug>` 从最新 `origin/main` 创建独立 `codex/task/*` 工作树，接续任务复用原树和分支。新建或切换工作树后，从该树的 AGENTS.md 重读共同规则和架构总纲，再按该版本核对实现。禁止改动、暂存、清理或混入主目录及其他任务的工作。禁用 AOCI，不接入其 MCP 或索引，发现废弃 Runtime 平台路径必须停止。
+只读分析、审查和讨论无需建树。首次修改前核对任务归属、路径、分支和基线。新任务用 `./scripts/task-worktree.sh start <slug>` 从最新 `origin/main` 创建独立 `codex/task/*` 工作树，接续任务复用原树和分支。切换工作树后核对该树的规则差异与实际实现。保护主目录和其他任务的工作，禁止改动、暂存、清理或混入本任务。仅受控验收可将干净的主目录快进到已核实的 main。禁用 AOCI，不接入其 MCP 或索引，发现废弃 Runtime 平台路径必须停止。
 
 ## 发布和验收
 

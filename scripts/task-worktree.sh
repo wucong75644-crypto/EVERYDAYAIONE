@@ -22,12 +22,14 @@ info() {
 usage() {
     cat <<'EOF'
 用法：
+  ./scripts/task-worktree.sh rules
   ./scripts/task-worktree.sh start <slug> [--base origin/main] [--path PATH] [--development-only]
   ./scripts/task-worktree.sh sync-stable-base --commit <origin-main-sha> [--exclude-path PATH]
   ./scripts/task-worktree.sh close --current --confirm
   ./scripts/task-worktree.sh close --path PATH --confirm
 
 约束：
+  rules 只读远端 main 指向的项目入口、共同规则和架构总纲，不同步工作文件。
   start 从最新 origin/main 创建 codex/task/* 分支，并记录其稳定基座。
   --development-only 不要求或复制 deploy/config.env，适用于云端纯开发任务。
   sync-stable-base 只更新活跃 codex/task/* 工作树的本地基座元数据，不改代码。
@@ -39,6 +41,23 @@ EOF
 repo_root() {
     git rev-parse --show-toplevel 2>/dev/null || fail "当前目录不在 Git 仓库内"
 }
+
+read_rules() (
+    # 旧任务和主目录可以处于不同版本。只查一次远端，不更新跟踪分支或工作区。
+    export GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0
+    local ref stable checkout entry collaboration overview
+    checkout=$(git rev-parse --verify HEAD) || fail "无法确认当前工作树版本"
+    ref=$(git ls-remote --exit-code origin refs/heads/main) || fail "无法确认远端 main，不能把本地规则视为最新"
+    stable=${ref%%[[:space:]]*}
+    [[ "$stable" =~ ^[0-9a-f]{40}$ ]] || fail "远端 main 版本无效"
+    entry=$(git cat-file blob "$stable:AGENTS.md") || fail "无法读取 $stable 的项目入口，请按此版本核对远端文件"
+    collaboration=$(git cat-file blob "$stable:docs/development/COLLABORATION.md") \
+        || fail "无法读取 $stable 的共同规则"
+    overview=$(git cat-file blob "$stable:docs/document/TECH_平台架构与职责边界.md" \
+        | awk '/^## / { show=($0=="## 架构总纲") } show') || fail "无法读取 $stable 的平台架构"
+    [[ -n "$entry" && -n "$collaboration" && "$overview" == *$'\n'* ]] || fail "$stable 的必读内容不完整"
+    printf 'TASK_RULES stable_main=%s checkout=%s\n\n%s\n\n%s\n\n%s\n' "$stable" "$checkout" "$entry" "$collaboration" "$overview"
+)
 
 main_worktree_root() {
     local root=$1
@@ -273,6 +292,10 @@ close_task() {
 main() {
     [[ $# -gt 0 ]] || { usage; exit 1; }
     case "$1" in
+        rules)
+            [[ $# -eq 1 ]] || fail "rules 不接受额外参数"
+            read_rules
+            ;;
         start)
             shift
             start_task "$@"

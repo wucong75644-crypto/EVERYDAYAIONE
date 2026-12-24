@@ -272,6 +272,103 @@ class ReleaseCoordinationTests(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", f"{final}^{{tree}}").stdout,
                          self.git("rev-parse", f"{candidate}^{{tree}}").stdout)
         self.assertEqual(self.git("config", "--worktree", "--get", "codex.taskStableBase", cwd=b).stdout.strip(), final)
+        self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), final)
+        self.assertEqual((self.repository / "a.txt").read_text(), "a\n")
+
+    def accept_with_local_conflict(self, task: Path) -> str:
+        before = self.git("rev-parse", "HEAD").stdout
+        branch = self.git("symbolic-ref", "HEAD").stdout
+        index = self.git("write-tree").stdout
+        changes = self.git("diff", "--binary").stdout
+        result = self.run_command(["bash", "deploy/release.sh", "--accept-and-close"], cwd=task, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        final = self.git("rev-parse", "origin/main").stdout.strip()
+        self.assertNotEqual(final, self.base)
+        self.assertIn(f"stable_main={final}", result.stdout)
+        self.assertIn("local_main=unconfirmed", result.stdout)
+        self.assertNotIn("TASK_ACCEPTANCE_RESULT status=success", result.stdout)
+        self.assertEqual(self.git("rev-parse", "HEAD").stdout, before)
+        self.assertEqual(self.git("symbolic-ref", "HEAD").stdout, branch)
+        self.assertEqual(self.git("write-tree").stdout, index)
+        self.assertEqual(self.git("diff", "--binary").stdout, changes)
+        self.assertTrue(task.exists())
+        self.assertFalse(self.lock.exists())
+        return final
+
+    def test_dirty_primary_preserves_work_and_retry_reuses_confirmed_main(self):
+        task = self.task("dirty")
+        self.deploy(task, "accepted")
+        self.git("config", "merge.autoStash", "true")
+        file = self.repository / "product.txt"
+        file.write_text("staged\n")
+        self.git("add", "product.txt")
+        file.write_text("unstaged\n")
+        final = self.accept_with_local_conflict(task)
+        self.assertFalse((self.repository / "accepted.txt").exists())
+        self.assertEqual(self.git("stash", "list").stdout, "")
+        # Resolve only the staged and unstaged changes made in this fixture.
+        self.git("restore", "--staged", "--worktree", "product.txt")
+        marker = self.marker.read_bytes()
+        result = self.run_command(["bash", "deploy/release.sh", "--accept-and-close"], cwd=task)
+        self.assertIn("local_main=synced", result.stdout)
+        self.assertFalse(task.exists())
+        self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), final)
+        self.assertEqual(self.git("rev-parse", "origin/main").stdout.strip(), final)
+        self.assertEqual(self.marker.read_bytes(), marker)
+
+    def test_primary_on_another_branch_is_never_switched_or_merged(self):
+        task = self.task("another")
+        self.deploy(task, "accepted")
+        self.git("switch", "-c", "personal")
+        self.accept_with_local_conflict(task)
+
+    def test_divergent_main_keeps_its_own_commits(self):
+        task = self.task("diverged")
+        self.deploy(task, "accepted")
+        self.git("commit", "--allow-empty", "-m", "personal")
+        self.accept_with_local_conflict(task)
+
+    def test_untracked_primary_file_is_preserved(self):
+        task = self.task("untracked")
+        self.deploy(task, "accepted")
+        file = self.repository / "personal.txt"
+        file.write_text("untouched")
+        self.accept_with_local_conflict(task)
+        self.assertEqual(file.read_text(), "untouched")
+
+    def test_clean_status_cannot_hide_skipped_changes(self):
+        task = self.task("hidden")
+        self.deploy(task, "accepted")
+        self.git("update-index", "--assume-unchanged", "product.txt")
+        file = self.repository / "product.txt"
+        file.write_text("hidden")
+        self.assertEqual(self.git("status", "--porcelain").stdout, "")
+        self.accept_with_local_conflict(task)
+        self.assertEqual(file.read_text(), "hidden")
+
+    def test_changes_during_fast_forward_prevent_closure(self):
+        task = self.task("hook")
+        self.deploy(task, "accepted")
+        hook = self.repository / ".git/hooks/post-merge"
+        hook.write_text('#!/bin/sh\nif [ "$(git branch --show-current)" = main ]; then echo changed > product.txt; fi\n')
+        hook.chmod(0o755)
+        result = self.run_command(["bash", "deploy/release.sh", "--accept-and-close"], cwd=task, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("local_main=unconfirmed", result.stdout)
+        self.assertNotIn("TASK_ACCEPTANCE_RESULT status=success", result.stdout)
+        self.assertEqual(self.git("rev-parse", "HEAD").stdout, self.git("rev-parse", "origin/main").stdout)
+        self.assertEqual((self.repository / "product.txt").read_text(), "changed\n")
+        self.assertTrue(task.exists())
+        self.assertFalse(self.lock.exists())
+
+    def test_ignored_local_output_cannot_be_overwritten_by_the_candidate(self):
+        task = self.task("ignored")
+        self.deploy(task, "accepted")
+        (self.repository / ".git/info/exclude").write_text("/accepted.txt\n")
+        file = self.repository / "accepted.txt"
+        file.write_text("private")
+        self.accept_with_local_conflict(task)
+        self.assertEqual(file.read_text(), "private")
 
     def test_unknown_acquisition_and_release_failures_keep_lock(self) -> None:
         a = self.task("a")
@@ -340,6 +437,7 @@ class ReleaseCoordinationTests(unittest.TestCase):
         # The remote ref actually advanced, despite the unconfirmed push result.
         remote_main = self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0]
         self.assertNotEqual(remote_main, self.base)
+        self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), self.base)
         result = self.deploy(b, "blocked", check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("生产发布/验收锁", result.stdout)
