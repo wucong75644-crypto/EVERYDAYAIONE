@@ -123,9 +123,15 @@ git -C "$other" diff --cached --binary > "$tmp_root/other-cached-before"
 cp "$other/other-product.txt" "$tmp_root/other-product-before"
 cp "$other/other-new.txt" "$tmp_root/other-new-before"
 mkdir -p "$candidate/backend/migrations"
+mkdir -p "$candidate/docs/document" "$candidate/docs/development" "$candidate/.agents/skills/implementation"
+rules=(AGENTS.md docs/development/COLLABORATION.md docs/document/TECH_平台架构与职责边界.md .agents/skills/implementation/SKILL.md)
+for rule in "${rules[@]}"; do
+    printf 'accepted %s\n' "$rule" > "$candidate/$rule"
+done
+printf '## 架构总纲\naccepted %s\n## 详细机制（按需查阅）\ndetail only\n' "${rules[2]}" > "$candidate/${rules[2]}"
 printf 'candidate\n' >> "$candidate/product.txt"
 printf '%s\n' 'SELECT 1;' > "$candidate/backend/migrations/242_delivery_outbox.sql"
-run git -C "$candidate" add product.txt backend/migrations/242_delivery_outbox.sql
+run git -C "$candidate" add product.txt backend/migrations/242_delivery_outbox.sql "${rules[@]}"
 run git -C "$candidate" commit -m candidate
 run git -C "$candidate" push origin HEAD
 candidate_sha=$(git -C "$candidate" rev-parse HEAD)
@@ -218,6 +224,8 @@ grep -Fx "scripts/ci/release_tests.py full run" "$migration_deploy_args.tests"
     || fail "旧执行器不应收到跳过参数"
 rg -F 'status_after=DEPLOYED_PENDING_ACCEPTANCE' "$tmp_root/reused-tests.log" >/dev/null \
     || fail "复用测试的完整发布未建立候选"
+[[ "$(git -C "$root" rev-parse HEAD)" == "$main_before_candidate_deploy" && ! -e "$root/AGENTS.md" ]] \
+    || fail "待验收候选提前进入了主目录"
 
 (
     cd "$candidate"
@@ -229,6 +237,29 @@ candidate_tree=$(git -C "$root" rev-parse "${candidate_sha}^{tree}")
 stable_tree=$(git -C "$root" rev-parse "${stable_main}^{tree}")
 [[ "$candidate_tree" == "$stable_tree" ]] \
     || fail "验收合并后的 main 不等于已部署候选树"
+[[ "$(git -C "$root" symbolic-ref HEAD)" == refs/heads/main \
+    && "$(git -C "$root" rev-parse HEAD)" == "$stable_main" \
+    && "$(git -C "$root" rev-parse origin/main)" == "$stable_main" ]] \
+    || fail "远端已验收，主目录 main 仍停留在旧提交"
+for rule in "${rules[@]}"; do
+    grep -Fx "accepted $rule" "$root/$rule" >/dev/null || fail "主目录未更新 $rule"
+done
+[[ ! -e "$other/AGENTS.md" ]] || fail "验收覆盖了旧任务的工作文件"
+(
+    cd "$other"
+    ./scripts/task-worktree.sh rules
+) > "$tmp_root/rules"
+grep -F "stable_main=$stable_main checkout=$other_head" "$tmp_root/rules" >/dev/null || fail "未区分主线与旧任务"
+for rule in "${rules[@]:0:3}"; do
+    grep -Fx "accepted $rule" "$tmp_root/rules" >/dev/null || fail "旧任务没有读到主线 $rule"
+done
+if grep -F 'detail only' "$tmp_root/rules" >/dev/null; then fail "按需查阅的正文不应自动加载"; fi
+# The original clone still has a stale tracking ref and no accepted commit object.
+if (cd "$seed" && ./scripts/task-worktree.sh rules) > "$tmp_root/missing-rules" 2>&1; then
+    fail "缺少远端对象时误用了本地旧规则"
+fi
+grep -F "$stable_main" "$tmp_root/missing-rules" >/dev/null || fail "未给出缺失的远端版本"
+[[ "$(git -C "$seed" rev-parse origin/main)" == "$other_head" ]] || fail "读取规则不应更新跟踪分支"
 [[ ! -e "$candidate" ]] || fail "成功验收后候选工作树未清理"
 [[ "$(git -C "$other" config --worktree --get codex.taskStableBase)" == "$stable_main" ]] \
     || fail "其他活跃任务未同步最新稳定基座"
@@ -277,13 +308,15 @@ cmp -s "$other/other-new.txt" "$tmp_root/other-new-before" \
 [[ -d "$other" ]] || fail "B 发布后被提前清理"
 
 run_in "$root" ./scripts/task-worktree.sh start mismatch --path "$mismatch"
+for rule in "${rules[@]}"; do
+    cmp -s "$root/$rule" "$mismatch/$rule" || fail "新建任务未使用已验收的 $rule"
+done
 printf 'candidate-two\n' >> "$mismatch/product.txt"
 run git -C "$mismatch" add product.txt
 run git -C "$mismatch" commit -m candidate-two
 run git -C "$mismatch" push origin HEAD
 mismatch_sha=$(git -C "$mismatch" rev-parse HEAD)
 
-run git -C "$root" pull --ff-only
 printf 'main-only\n' > "$root/main-only.txt"
 run git -C "$root" add main-only.txt
 run git -C "$root" commit -m main-change

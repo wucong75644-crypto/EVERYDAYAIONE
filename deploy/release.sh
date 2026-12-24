@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # 受控发布入口。
-# 任务候选部署前会同步最新 main；清理工作树只验收、合并、同步基座、关闭，不重复部署。
+# 部署前同步任务分支。验收时核实远端合并，再快进本机主目录、同步基座并关闭任务。
 # TASK_RELEASE_PROTOCOL=2
 
 set -euo pipefail
@@ -40,7 +40,7 @@ usage() {
   --migration-file PATH  明确执行目标提交中已有的正向 SQL 迁移，可重复
   --deploy-task SHA      同步最新 main 后重新部署当前任务分支上的确定提交；可显式补执行该提交内的正向迁移
   --reviewed-sha SHA     CI已检查并审批的精确任务提交；禁止自动合入main，拒绝覆盖其他待验收任务
-  --accept-and-close     已验收任务：核验生产候选、合并 main、同步基座并清理；不部署
+  --accept-and-close     核验生产候选、合入 main、快进本地主目录、同步基座并清理，不部署
   --deploy-main SHA      从已合并到 origin/main 的确定提交部署
   --frontend-only        仅部署前端
   --backend-only         仅部署后端
@@ -494,6 +494,34 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
+require_clean_primary_main() {
+    local git_dir state changes hidden
+    [[ "$(git rev-parse --show-toplevel)" == "$(pwd -P)" ]] || fail "主工作树路径不符"
+    git_dir=$(git rev-parse --absolute-git-dir) || fail "无法定位主工作树 Git 目录"
+    for state in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-apply rebase-merge sequencer index.lock; do
+        [[ ! -e "$git_dir/$state" ]] || fail "主工作树有未完成的 Git 操作：$state"
+    done
+    # status 会漏掉 assume-unchanged 或 skip-worktree 标记下的改动。
+    hidden=$(git ls-files -v | LC_ALL=C awk '/^[a-zS] / { hidden=1 } END { print hidden+0 }') \
+        || fail "无法核实主工作树索引"
+    [[ "$hidden" == 0 ]] || fail "主工作树有跳过检查的文件，无法确认工作区干净"
+    changes=$(git --no-optional-locks status --porcelain --untracked-files=all --ignore-submodules=none) \
+        || fail "无法核实主工作树状态"
+    [[ -z "$changes" ]] || fail "主工作树有本地修改或未跟踪文件，保留现场"
+    [[ "$(git symbolic-ref -q HEAD)" == refs/heads/main ]] || fail "主工作树未检出 main，保留当前分支"
+}
+
+sync_accepted_main() (
+    local target=$1
+    cd "$main_repo_root" || fail "无法进入主工作树"
+    require_clean_primary_main
+    git merge-base --is-ancestor HEAD "$target" || fail "本地 main 有独有提交或分叉，无法快进"
+    git merge --quiet --ff-only --no-autostash --no-overwrite-ignore "$target" \
+        || fail "主目录快进失败，请核对本地文件和 Git 状态"
+    require_clean_primary_main
+    [[ "$(git rev-parse HEAD)" == "$target" ]] || fail "快进后主目录版本不符"
+)
+
 accept_and_close_task() {
     local branch
     branch=$(git symbolic-ref --quiet --short HEAD) \
@@ -539,14 +567,19 @@ accept_and_close_task() {
     git -C "$integration_worktree" push origin HEAD:refs/heads/main \
         || fail "推送 main 失败，任务工作树保留"
     git fetch --prune origin main >/dev/null \
-        || fail "main 已推送但本地无法同步；任务工作树已保留，拒绝继续清理"
+        || fail "main 已推送但无法核实 origin/main，保留任务工作树"
     [[ "$(git rev-parse origin/main)" == "$final_sha" ]] \
         || fail "origin/main 与已验收合并提交不一致，拒绝继续清理"
     acceptance_state_write_unconfirmed=false
 
+    if ! sync_accepted_main "$final_sha"; then
+        echo "TASK_ACCEPTANCE_RESULT status=failed deployed_commit=$candidate_sha stable_main=$final_sha deployment=skipped local_main=unconfirmed" >&2
+        fail "远端 main 已核实，主目录同步未确认。保留任务，解决本地问题并核实候选后再继续验收"
+    fi
     ./scripts/task-worktree.sh sync-stable-base --commit "$final_sha" --exclude-path "$repo_root"
-    ./scripts/task-worktree.sh close --current --confirm
-    echo "TASK_ACCEPTANCE_RESULT status=success deployed_commit=$candidate_sha stable_main=$final_sha deployment=skipped"
+    cd "$main_repo_root"
+    "$repo_root/scripts/task-worktree.sh" close --path "$repo_root" --confirm
+    echo "TASK_ACCEPTANCE_RESULT status=success deployed_commit=$candidate_sha stable_main=$final_sha deployment=skipped local_main=synced"
 }
 
 if [[ "$accept_and_close" == true ]]; then
