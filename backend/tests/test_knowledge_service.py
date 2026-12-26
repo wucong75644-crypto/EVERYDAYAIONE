@@ -207,7 +207,8 @@ class TestRecordMetric:
             )
 
             mock_cursor.execute.assert_called_once()
-            mock_conn.commit.assert_called_once()
+            mock_conn.commit.assert_not_awaited()
+            mock_pg_connection.__aexit__.assert_awaited_once_with(None, None, None)
 
 
 class TestAddKnowledge:

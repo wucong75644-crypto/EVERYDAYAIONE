@@ -180,6 +180,39 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         return response
 
 
+async def _recover_startup_tasks(db):
+    # 恢复孤儿任务：部署重启后，将中断的流式内容从 tasks.accumulated_content 回写到 messages 表
+    # 用 Redis 锁确保多 worker 只执行一次
+    _recovery_lock = await RedisClient.acquire_lock("orphan_task_recovery", timeout=30)
+    if _recovery_lock:
+        try:
+            from services.task_recovery import recover_orphan_tasks
+            recovered = await recover_orphan_tasks(db)
+            if recovered > 0:
+                logger.info(f"Orphan task recovery completed | recovered={recovered}")
+        except Exception as e:
+            logger.error(f"Orphan task recovery failed (non-critical) | error={e}")
+        finally:
+            await RedisClient.release_lock("orphan_task_recovery", _recovery_lock)
+
+    # 落锚自愈：扫描 status='interrupted' 但 tasks 表不一致的项目，以 messages 为准重建
+    # 详见 docs/document/TECH_用户中断与恢复机制.md §17.4
+    _reconcile_lock = await RedisClient.acquire_lock("interrupt_anchor_reconcile", timeout=30)
+    if _reconcile_lock:
+        try:
+            from services.handlers.interrupt_anchor import reconcile_interrupted_messages
+            result = await reconcile_interrupted_messages(db)
+            if result.get("reconciled", 0) > 0:
+                logger.info(
+                    f"Interrupt anchor reconcile completed | "
+                    f"scanned={result.get('scanned')} | reconciled={result.get('reconciled')}"
+                )
+        except Exception as e:
+            logger.error(f"Interrupt anchor reconcile failed (non-critical) | error={e}")
+        finally:
+            await RedisClient.release_lock("interrupt_anchor_reconcile", _reconcile_lock)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """
@@ -238,34 +271,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             f"OrgScopedDB schema reflection failed (non-critical) | error={e}"
         )
 
-    # 恢复孤儿任务：部署重启后，将中断的流式内容从 tasks.accumulated_content 回写到 messages 表
-    # 用 Redis 锁确保多 worker 只执行一次
-    _recovery_lock = await RedisClient.acquire_lock("orphan_task_recovery", timeout=30)
-    if _recovery_lock:
-        try:
-            from services.task_recovery import recover_orphan_tasks
-            recovered = await recover_orphan_tasks(db)
-            if recovered > 0:
-                logger.info(f"Orphan task recovery completed | recovered={recovered}")
-        except Exception as e:
-            logger.error(f"Orphan task recovery failed (non-critical) | error={e}")
-
-    # 落锚自愈：扫描 status='interrupted' 但 tasks 表不一致的项目，以 messages 为准重建
-    # 详见 docs/document/TECH_用户中断与恢复机制.md §17.4
-    _reconcile_lock = await RedisClient.acquire_lock("interrupt_anchor_reconcile", timeout=30)
-    if _reconcile_lock:
-        try:
-            from services.handlers.interrupt_anchor import reconcile_interrupted_messages
-            result = await reconcile_interrupted_messages(db)
-            if result.get("reconciled", 0) > 0:
-                logger.info(
-                    f"Interrupt anchor reconcile completed | "
-                    f"scanned={result.get('scanned')} | reconciled={result.get('reconciled')}"
-                )
-        except Exception as e:
-            logger.error(f"Interrupt anchor reconcile failed (non-critical) | error={e}")
-        finally:
-            await RedisClient.release_lock("orphan_task_recovery", _recovery_lock)
+    await _recover_startup_tasks(db)
 
     # NAS 替代后不再需要 staging 文件清理（NAS 容量充足）
 

@@ -143,7 +143,7 @@ async def test_web_failure_saves_partial_without_retry_or_charge(environment, pa
 def actor_service(environment, monkeypatch, owned=True):
     from services.handlers.chat import executor as executor_module
     monkeypatch.setattr(executor_module, "resolve_execution_scope", AsyncMock(return_value=SimpleNamespace(
-        workspace_owner_id="user", personal_context_allowed=True,
+        actor_user_id="user", workspace_owner_id="user", personal_context_allowed=True,
     )))
     db = MagicMock()
     query = db.table.return_value

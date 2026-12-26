@@ -669,6 +669,31 @@ class WorkflowSkillSource:
         return [candidate, *(row for row in rows if row.skill_key != key)]
 
 
+def previous_chat_plan(scope, conversation_id, task_id, user_id, org_id):
+    """Only advertise the immediately preceding completed chat's own plan."""
+    rows = (scope.table("tasks").select("id,user_id,org_id,status,request_params")
+            .eq("conversation_id", conversation_id).eq("type", "chat").neq("id", task_id)
+            .order("created_at", desc=True).limit(1).execute().data)
+    if not rows:
+        return None
+    task = rows[0]
+    if task.get("status") != "completed" or task.get("user_id") != user_id or task.get("org_id") != org_id:
+        return None
+    try:
+        old = binding((task.get("request_params") or {}).get(KEY))
+    except ValidationError:
+        logger.warning("Invalid previous chat workflow, skipping optional plan")
+        return None
+    if not old or old.kind != "main_images" or not old.plan_id or old.window_task_id != task["id"]:
+        return None
+    plan = (scope.table("ecom_image_plans").select("id,org_id,plan_revision,status,image_count")
+            .eq("id", old.plan_id).eq("parent_task_id", task["id"]).eq("conversation_id", conversation_id)
+            .eq("user_id", user_id).maybe_single().execute().data)
+    if plan and plan.get("org_id") == org_id and plan["status"] in {"ready", "needs_input", "insufficient"}:
+        return {key: plan[key] for key in ("id", "plan_revision", "status", "image_count")}
+    return None
+
+
 class EcommerceWorkflow:
     def __init__(self, handler, request, runtime, prepared):
         self.handler, self.request, self.runtime, self.prepared = handler, request, runtime, prepared
@@ -746,12 +771,24 @@ class EcommerceWorkflow:
             except ValueError:
                 self.input = [{"type": "text", "text": self.input}]
         self.ready_execution = None
+        self.candidate = None
+        if (self._chat_service() and self.allow_server_planning
+                and (not self.value or self.value.mode == "new" and not self.value.plan_id)):
+            self.candidate = await asyncio.to_thread(previous_chat_plan, self.scope,
+                self.request.conversation_id, self.request.task_id, self.request.user_id, self.handler.org_id)
         if self.value:
             frozen_action = (getattr(self.runtime, 'checkpoint_base', {}).get('_skill_composition') or {}).get('action_context', {}).get('action')
             if (self.value.mode == 'input' and self.value.plan_id
                     and (self.value.intent == 'execute_saved' or frozen_action == 'execute_ready')):
                 self.ready_execution = await asyncio.to_thread(lambda: self.scope.table('ecom_image_plans').select(
                     'id,status,plan_revision,items').eq('id', self.value.plan_id).eq('status', 'ready').maybe_single().execute().data)
+            return
+        if self._chat_service():
+            # Chat constructs this workflow only for an explicit method or its
+            # existing binding. A method carries no permission to submit images.
+            if self.allow_server_planning:
+                self.value = WorkflowBinding(kind="main_images", root_task_id=self.request.task_id,
+                    window_task_id=self.request.task_id, generation_run_id=str(uuid4()))
             return
         if self.request.replay_context:
             return  # Resume frozen actions; never classify an old checkpoint again.
@@ -1121,6 +1158,8 @@ class EcommerceWorkflow:
                 return False
         if self.value and self.value.kind == "main_images":
             return True
+        if self._chat_service():
+            return False
         await self.identify()
         return bool(self.value and self.value.kind == "main_images")
 
@@ -1145,6 +1184,14 @@ class EcommerceWorkflow:
             raise PermissionError("ECOM_WORKFLOW_SKILL_CHANGED")
         self.value.skill = identity
         await self.save()
+
+    def method_only(self):
+        """A fresh chat method has no order, routed action or delivery contract."""
+        value = self.value
+        return bool(value and value.kind == 'main_images' and value.mode == 'new'
+                    and not (value.plan_id or value.source_task_id or value.intent or value.request_context)
+                    and not getattr(self, 'route', None)
+                    and getattr(getattr(self, 'runtime', None), 'chat_input_facts', None))
 
     def context_message(self):
         context = getattr(self.value, 'request_context', None)
@@ -1172,10 +1219,14 @@ class EcommerceWorkflow:
                     for item in ready['items']],
                 'instruction':'这是上一轮已经保存的 ready 方案。按用户所选编号直接调用 generate_image，复制对应 plan_source；后台读取并核验原稿、尺寸与素材。无需重新策划、激活或保存。'},ensure_ascii=False)}
         return {"role": "system", "content": "[Server main-image workflow]\n" + json.dumps({
+            **({"optional_previous_plan": self.candidate,
+                "continuation": "仅用户明确续改该方案或补充其资料时传continue_plan_id和continue_revision。新做或换对象传新references。目标不明先询问。候选不授权出图。"}
+                if getattr(self, "candidate", None) and not self.value.plan_id else {}),
             "skill_id": self.server_skill_key() or SKILL, "plan_id": self.value.plan_id, "mode": self.value.mode,
             **({'request_context':context.model_dump(exclude_none=True)} if context is not None else {}),
             "instruction": ("该 Skill 已激活，无需再次调用 activate_skill。" if self.value.skill else "先激活该 Skill。") +
-                "调用 plan_ecommerce_images；素材编号须有真实定位。存在 plan_id 时用 continue_plan_id 续接。方案由策划器生成并由后台保存和发布，不调用 save_task_text 重写或重复登记。未获得策划回包不能仅用文字回复，也不能自行编写方案、提示词或生图。"}, ensure_ascii=False)}
+                ("独立查询可直接回答。仅在本轮需要电商策划时" if self.method_only() else "") +
+                "调用 plan_ecommerce_images；素材编号须有真实定位。存在 plan_id 时用 continue_plan_id 续接。方案由策划器生成并由后台保存和发布，不调用 save_task_text 重写或重复登记。策划任务未获得策划回包不能仅用文字回复，也不能自行编写方案、提示词或生图。"}, ensure_ascii=False)}
 
     def entry_question(self):
         if self.value and self.value.kind == "main_images":
@@ -1191,9 +1242,11 @@ class EcommerceWorkflow:
         # An old plan is not feedback for this turn's new input/retry. Only a
         # completed, server-generated tool receipt in this Actor's checkpoint
         # allows the main model to explain the planner's actual result.
-        return not any(block.get("type") == "tool_step"
-            and block.get("tool_name") == "plan_ecommerce_images"
-            and block.get("status") == "completed" for block in blocks)
+        attempts = [block for block in blocks if block.get("type") == "tool_step"
+                    and block.get("tool_name") == "plan_ecommerce_images"]
+        if not attempts:
+            return not self.method_only()
+        return attempts[-1].get("status") != "completed"
 
     async def barrier(self, calls):
         if self._chat_service() and not any(

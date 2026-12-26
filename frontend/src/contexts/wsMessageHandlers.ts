@@ -430,6 +430,11 @@ const handlerDefinitions: Record<string, HandlerDefinition> = {
       if (messageId && !projection.canProjectStreaming(conversation_id, messageId)) return;
       if (messageId) projection.ensureBinding(conversation_id, messageId);
 
+      // A buffered delta precedes this block, including a final text snapshot.
+      if (messageId && _deps.chunkBufferRef.current.has(messageId)) {
+        if (_deps.flushTimerRef.current) clearTimeout(_deps.flushTimerRef.current);
+        flushChunkBuffer(_deps);
+      }
       // 统一投影：工具 running/terminal、文本完整块和其他结构化 block
       // 都经过同一入口，避免某种事件先到时被 Store 静默丢弃。
       projection.projectBlock(conversation_id, block);

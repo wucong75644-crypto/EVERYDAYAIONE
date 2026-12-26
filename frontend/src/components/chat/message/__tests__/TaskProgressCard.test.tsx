@@ -173,3 +173,21 @@ it('accepts the first real execution after a higher-version plan-only checkpoint
   expect(screen.getByRole('status')).toHaveTextContent('等待任务结果');
 
 });
+
+it('keeps unfinished plan items visible after refresh and remount', async () => {
+  load.mockResolvedValue({ ...base, revision: 4, status: 'partial', presentation: 'model_directed',
+    plan_only: true, working_plan: { explanation: '', steps: [
+      { step: '读取表格', status: 'completed' }, { step: '统计并形成报告', status: 'in_progress' },
+    ] } });
+  const card = <TaskProgressCard rootTaskId={root} messageId="message" />;
+  const first = render(card);
+  await tick();
+  fireEvent.click(screen.getByRole('button', { name: '刷新进度' }));
+  await tick();
+  expect(screen.getByRole('status')).toHaveTextContent('尚有未完成事项');
+  first.unmount();
+  render(card);
+  await tick();
+  expect(screen.getByRole('status')).toHaveTextContent('尚有未完成事项');
+  expect(screen.getByText(/统计并形成报告 · 进行中/)).toBeInTheDocument();
+});

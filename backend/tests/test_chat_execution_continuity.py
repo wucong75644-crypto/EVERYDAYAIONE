@@ -676,7 +676,7 @@ async def run_tools(read_db,monkeypatch,tmp_path,tool,order,point,*,selected=Non
         if not calls:
             return []
         await attach(runtime,task)
-        db = ScopedDatabaseClient(client, DatabaseScope(task['user'],None,DatabaseAccessKind.RUNTIME))
+        db = client  # Default ChatGenerationExecutor starts with an unscoped client.
         h = ChatHarness(db,None)
         h._actor_runtime,h._actor_enabled = runtime,True
         h._actor_execution_token,h._actor_turn_id = task['token'],task['turn']

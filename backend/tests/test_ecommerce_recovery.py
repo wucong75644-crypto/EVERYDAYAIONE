@@ -379,3 +379,20 @@ async def test_planner_count_format_repair_respects_limit(field, value):
     args = {'references': [{'asset_id': str(uuid4()), 'role': 'product'}]}
     result = await invalid_call({**args, field: value})
     assert result.exception.expected == (dict(args, image_count=15) if value == '15' else None)
+
+
+async def test_chat_method_alone_does_not_require_a_plan():
+    flow = object.__new__(EcommerceWorkflow)
+    flow.runtime = SimpleNamespace(chat_input_facts=True)
+    flow.value = WorkflowBinding(kind='main_images', skill={'skill_key': 'ecommerce-main-images'},
+        root_task_id=str(uuid4()), window_task_id=str(uuid4()), generation_run_id=str(uuid4()))
+    flow.activated = AsyncMock()
+    flow.candidate = {'plan_revision': 1}
+    read = dict(type='tool_step', tool_name='file_search', status='completed')
+    assert not await flow.needs_planner([read])
+    assert '仅在' in flow.context_message()['content']
+    failed = dict(type='tool_step', tool_name='plan_ecommerce_images', status='error')
+    assert await flow.needs_planner([failed, read])
+    assert not await flow.needs_planner([{**failed, 'status': 'completed'}])
+    flow.value.intent = 'write'
+    assert await flow.needs_planner([read])

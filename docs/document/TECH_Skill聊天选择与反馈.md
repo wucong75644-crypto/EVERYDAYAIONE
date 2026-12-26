@@ -65,6 +65,10 @@
 
 运行目录仍由 Actor 的服务端 ToolContext 建立。手动候选优先占用既有有界目录预算；`model_selectable=false` 的条目仅在本次明确手动选择时纳入，不向模型目录广告，模型调用也不能激活该条目。首轮模型前使用 `activate_manual → activate → ActorSkillSource.load → SkillResolver` 重新核验身份、范围、权限、开关和固定版本；所见版本已变化则失败，绝不悄悄改用新版本。正文加载与工具交集沿用 P1-3。
 
+聊天中手选或模型激活主图方法只加载方法和可用工具。独立读取不欠交策划，上一轮方案候选也不产生本轮交付义务。已绑定的专业任务和实际策划调用仍核对本轮回执。普通正文不能替代登记、批准或生成。
+
+聊天按消息块顺序展示 Skill 和工具调用。实时追加、重连回放与历史加载保持同一顺序。相同 `step_id` 的 Skill 和相同 `tool_call_id` 的工具在原位更新，不同调用编号分别展示。同一条回复内，已保存方案按 `plan_id` 与 `revision` 共同识别，重复投递只显示一张卡片。
+
 激活成功或失败生成一个安全白名单 `skill_step`，先在 `AFTER_SKILL_ACTIVATION` 保存 checkpoint，再对外投递。恢复时核验原版本和权限，从第 0 个模型回合继续，不重复激活；失去执行权时不发布激活结果。checkpoint 仅在手动选择时增加 `manual_skill_id`；无手动选择不写该字段。原有模型控制调用同样展示安全 `skill_step`，不再把控制调用参数、工具上限或原始内部结果当作普通 tool_step 展示。
 
 公开块仅含 `type/step_id/status/name/revision/reason`；失败不回显未授权 Skill 名称或原始异常。前端协议额外字段会被剥除；WebSocket、持久化消息解析与流式 store 均接纳新类型，并按 step_id 去重。

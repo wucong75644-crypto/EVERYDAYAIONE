@@ -47,7 +47,7 @@ def test_plan_before_tools_has_names_without_creating_operations_or_claiming_del
             c.execute("UPDATE conversation_turn_checkpoints SET status='consumed' WHERE task_id=%s",(f['task'],))
             c.execute("UPDATE tasks SET status='completed' WHERE id=%s",(f['task'],))
         value=read(scoped,root_task_id=f['task'],message_id=f['assistant'],user_id=f['user'],org_id=None)
-        assert value['status']=='completed' and value['working_plan']['steps'][1]['status']=='in_progress'
+        assert value['status']=='partial' and value['working_plan']['steps'][1]['status']=='in_progress'
     finally:db.close()
 
 

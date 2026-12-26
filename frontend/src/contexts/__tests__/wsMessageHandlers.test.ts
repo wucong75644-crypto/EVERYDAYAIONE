@@ -1151,6 +1151,21 @@ describe('wsMessageHandlers', () => {
       expect(store.replaceLastTextBlock).not.toHaveBeenCalled();
     });
 
+    it('drains buffered deltas before closing the segment and ignores duplicate delivery', () => {
+      const base = { conversation_id: 'conv_1', message_id: 'msg_1', task_id: 'task_1' };
+      const seq = (delivery_seq: number) => ({ stream_id: 'stream', execution_attempt: 1, delivery_seq });
+      handlers.message_chunk({ ...base, type: 'message_chunk', payload: { ...seq(1), chunk: '先' } });
+      handlers.message_chunk({ ...base, type: 'message_chunk', payload: { ...seq(2), chunk: '查。' } });
+      const complete = { ...base, type: 'content_block_add',
+        payload: { ...seq(3), block: { type: 'text', text: '先查。' } } };
+      handlers.content_block_add(complete);
+      handlers.content_block_add(complete);
+      expect(store.appendStreamingContent).toHaveBeenLastCalledWith('conv_1', '查。');
+      expect(store.replaceLastTextBlock).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(store.appendStreamingContent).mock.invocationCallOrder[1])
+        .toBeLessThan(vi.mocked(store.replaceLastTextBlock).mock.invocationCallOrder[0]);
+    });
+
     it('should recover structured text before replacing the store block', () => {
       handlers.content_block_add({
         message_id: 'msg_1',

@@ -271,6 +271,12 @@ class ChatGenerationExecutor:
                 handler.db,
             )
         handler.org_id = task.get("org_id")
+        # The Worker constructs ChatHandler directly, outside HandlerFactory.
+        from utils.time_context import RequestContext
+        handler.request_ctx = RequestContext.build(
+            user_id=str(execution_scope.actor_user_id), org_id=handler.org_id,
+            request_id=str(claim.task_id),
+        )
         handler.execution_scope = execution_scope
         handler._workspace_user_id = execution_scope.workspace_owner_id
         handler._personal_context_allowed = (

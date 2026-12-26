@@ -192,6 +192,8 @@ async def test_executor_loads_multimodal_content_from_input_message(monkeypatch)
     assert captured["request"].context_anchor.base_revision == 4
     assert received_db["value"] is handler_db
     assert received_db["handler"].org_id == "org-1"
+    context = received_db["handler"].request_ctx
+    assert (context.user_id, context.org_id, context.request_id) == ("user-1", "org-1", "task-1")
     assert received_db["handler"].execution_scope.context_scope == "user"
     assert received_db["handler"]._workspace_user_id == "user-1"
     assert received_db["handler"]._personal_context_allowed is True
@@ -373,6 +375,8 @@ async def test_executor_consumes_latest_replay_context(monkeypatch):
     captured = {}
 
     async def fake_execute_chat(**kwargs):
+        context = kwargs["handler"].request_ctx
+        assert (context.user_id, context.org_id, context.request_id) == ("user-1", "org-1", "task-1")
         captured["request"] = kwargs["request"]
         return ChatExecutionResult(
             parts=[TextPart(text="继续完成")],

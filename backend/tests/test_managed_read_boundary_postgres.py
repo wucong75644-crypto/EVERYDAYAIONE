@@ -1376,3 +1376,79 @@ async def test_saved_revision_managed_read(read_db, monkeypatch, tmp_path, name,
             read_chain=SimpleNamespace(name=name,execute=execute,verify=verify))
     finally:
         client.close()
+
+
+@pytest.mark.asyncio
+async def test_metric_pool_owns_commit_and_rollback(read_db, monkeypatch):
+    from psycopg_pool import AsyncConnectionPool
+    from services import knowledge_config, knowledge_metrics
+    from core.config import get_settings
+
+    dsn = psycopg.conninfo.make_conninfo(read_db, user='everydayai')
+    settings = get_settings().model_copy(update={'kb_metrics_enabled': True})
+    monkeypatch.setattr('core.config.get_settings', lambda: settings)
+    async with AsyncConnectionPool(dsn, min_size=1, max_size=1, open=False) as pool:
+        monkeypatch.setattr(knowledge_config, '_pg_pool', pool)
+        monkeypatch.setattr(knowledge_config, '_kb_available', True)
+        async with pool.connection() as conn:
+            await conn.execute("""CREATE TEMP TABLE knowledge_metrics(
+                task_type text, model_id text, status text check (status <> 'invalid'),
+                error_code text, cost_time_ms int, prompt_tokens int, completion_tokens int,
+                prompt_category text, params jsonb, retried boolean, retry_from_model text,
+                user_id uuid, org_id uuid, actor text default current_setting('app.actor_user_id',true))""")
+        expected = []
+        for scope in (None, DatabaseScope(str(uuid4()), str(uuid4()), DatabaseAccessKind.RUNTIME),
+                      DatabaseScope(str(uuid4()), None, DatabaseAccessKind.RUNTIME)):
+            for status in ('invalid', 'success'):
+                await knowledge_metrics.record_metric(db_source=scope, task_type='chat',
+                    model_id='offline', status=status)
+            expected.append((scope.actor_user_id if scope else None,))
+        settings.kb_metrics_enabled = False
+        await knowledge_metrics.record_metric(task_type='chat', model_id='disabled', status='success')
+        async with pool.connection() as conn:
+            assert await (await conn.execute("SELECT actor FROM knowledge_metrics ORDER BY ctid")).fetchall() == expected
+
+
+@pytest.mark.asyncio
+async def test_sandbox_metric_producer_commits_and_recovers(read_db, monkeypatch):
+    from loguru import logger
+    from psycopg_pool import AsyncConnectionPool
+    from services import knowledge_config
+    from services.agent.sandbox_tool_mixin import SandboxToolMixin
+    from core.config import get_settings
+
+    migrations = Path(__file__).parents[1] / 'migrations'
+    ddl = (migrations / '023_add_knowledge_base.sql').read_text()
+    start = ddl.index('CREATE TABLE IF NOT EXISTS knowledge_metrics')
+    with psycopg.connect(read_db) as admin:
+        admin.execute(ddl[start:ddl.index(';', start)+1])
+        admin.execute(next(line for line in (migrations / '039_multi_tenant_organizations.sql').read_text().splitlines()
+                           if line.startswith('ALTER TABLE knowledge_metrics ADD COLUMN IF NOT EXISTS org_id')))
+        admin.execute('GRANT INSERT ON knowledge_metrics TO everydayai')
+    settings = get_settings().model_copy(update={'kb_metrics_enabled': True})
+    monkeypatch.setattr('core.config.get_settings', lambda: settings)
+    dsn = psycopg.conninfo.make_conninfo(read_db, user='everydayai')
+    async with AsyncConnectionPool(dsn, min_size=1, max_size=1, open=False) as pool:
+        monkeypatch.setattr(knowledge_config, '_pg_pool', pool)
+        monkeypatch.setattr(knowledge_config, '_kb_available', True)
+        for managed in (False, True):
+            user = str(uuid4())
+            producer = SandboxToolMixin()
+            producer.user_id, producer.org_id = user, None
+            producer.db = DatabaseScope(user, None, DatabaseAccessKind.RUNTIME) if managed else None
+            logs = []
+            sink = logger.add(logs.append, level='WARNING')
+            try:
+                for enabled, duration in ((True, 7), (False, 8), (True, 2**40), (True, 9)):
+                    settings.kb_metrics_enabled = enabled
+                    pending = asyncio.all_tasks()
+                    producer._record_sandbox_metric('sum', 'print(3)', 'success', duration, 1)
+                    job, = asyncio.all_tasks() - pending
+                    await job
+                assert sum('Knowledge metric record failed' in str(line) for line in logs) == 1
+            finally:
+                logger.remove(sink)
+            with psycopg.connect(read_db) as observer:
+                rows = observer.execute("""SELECT model_id,cost_time_ms FROM knowledge_metrics
+                    WHERE user_id=%s ORDER BY cost_time_ms""", (user,)).fetchall()
+                assert rows == [('python_sandbox', 7), ('python_sandbox', 9)]

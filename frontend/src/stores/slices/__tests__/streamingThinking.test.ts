@@ -444,3 +444,23 @@ it('keeps already visible append-only drafts on stale or conflicting preview eve
   store.getState().appendContentBlock('c', saved);
   expect(store.getState().optimisticMessages.get('c')?.[0].content).toEqual([saved]);
 });
+
+it('seals anonymous text at each step and preserves equal independent segments after replay', () => {
+  const store = createTestStore();
+  const state = store.getState();
+  state.startStreaming('conv', 'msg');
+  const text = { type: 'text' as const, text: '继续。' };
+  const step = { type: 'tool_step' as const, tool_name: 'file_search', tool_call_id: 'one', status: 'running' as const };
+  state.appendStreamingContent('conv', '继');
+  state.appendStreamingContent('conv', '续。');
+  state.replaceLastTextBlock('conv', text);
+  state.appendContentBlock('conv', step);
+  state.replaceLastTextBlock('conv', { ...text });
+  const current = () => store.getState().optimisticMessages.get('conv')![0].content;
+  expect(current()).toEqual([text, step, text]);
+  state.restoreStreamingBlocks('conv', [text, step], '继');
+  state.replaceLastTextBlock('conv', { ...text });
+  state.appendStreamingContent('conv', '继续。');
+  state.replaceLastTextBlock('conv', { ...text });
+  expect(current()).toEqual([text, step, text, text]);
+});

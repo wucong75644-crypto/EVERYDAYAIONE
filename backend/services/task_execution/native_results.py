@@ -77,11 +77,11 @@ class ManagedInvocationLifecycle(ActorToolLifecycle):
 
         if not self.requires_admission(decision):
             return await super().lookup(call, context, decision)
-        self.state = check_task_scope(self.handler, context)
-        if executor is not None and self.state is not None:
-            executor.db = task_database(executor.db, self.state)
-        if self.state is not None and isinstance(self.store, DatabaseToolInvocationStore):
-            self.store = self.store.for_task(self.state)
+        identity, self.state = check_task_scope(self.handler, context)
+        if executor is not None:
+            executor.db = task_database(executor.db, identity)
+        if isinstance(self.store, DatabaseToolInvocationStore):
+            self.store = self.store.for_task(identity)
         # Ledger qualification alone never grants argument retention or import.
         self.importable_read = supports_read(self.spec, decision)
         if self.importable_read:
@@ -219,7 +219,7 @@ def check_task_scope(handler, context):
         or context.workspace_owner_id!=identity.execution_identity.workspace_owner_id
         or context.org_id!=(str(identity.org_id) if identity.org_id else None)
         or context.conversation_id!=str(identity.conversation_id)):raise TaskError('TASK_READ_ARGUMENT_SCOPE_DENIED')
-    return state
+    return identity, state
 
 
 def remember_arguments(handler,call,context):
@@ -273,8 +273,12 @@ def lifecycle_for(handler,context,registry,name,*,recovery_only=False):
         return SandboxOperationLifecycle(handler,context,registry=registry,recovery_only=recovery_only)
     runtime = getattr(handler,'_actor_runtime',None)
     from .request_resolution import ordinary_chat
+    # A planner projection changes the method, not the identity or replay
+    # requirements of independently authorized reads in the same chat.
+    chat_read = (getattr(runtime, 'chat_input_facts', None) and spec is not None
+                 and spec.name in PLAIN_READS)
     managed = (isinstance(state,TaskState) and state.image_binding_version>=3 or
-               state is None and getattr(runtime,'task_bootstrap',None) and ordinary_chat(runtime))
+               state is None and getattr(runtime,'task_bootstrap',None) and (chat_read or ordinary_chat(runtime)))
     if (managed and spec is not None
             and (spec.replay_requirement == "record_required" or spec.name in PLAIN_READS
                  or spec.policy_rules.action_rule in ACTION_READ_RULES)):

@@ -320,7 +320,7 @@ async def test_legacy_reader_at_adapter(monkeypatch, legacy):
 
     prepared.adapter.stream_chat = model
     await engine.execute_chat(handler=handler, request=request, runtime=runtime)
-    router.call_tool_model.assert_awaited_once()
+    router.call_tool_model.assert_not_awaited()
     current, names = observed[0]
     assert current['current_turn']['text_excerpt'] == request.content[0].text
     assert 'legacy_action_limit' not in current
@@ -401,7 +401,7 @@ async def test_target_control_remains_available_after_deferred_entry(monkeypatch
     await engine.execute_chat(handler=handler, request=request, runtime=runtime)
     handler._execute_tool_calls.assert_not_awaited()
     if route == 'timeout':
-        router.call_tool_model.assert_awaited_once()
+        router.call_tool_model.assert_not_awaited()
     assert len(rounds) == 2 + int(discover) and 'REQUEST_TARGET_ACTION_REQUIRED' in str(rounds[-1])
 
 
@@ -1024,7 +1024,7 @@ def fresh_host(text):
                                   'draw_edit', 'draw_edit_selected', 'draw_edit_wrong', 'draw_edit_wait',
                                   'draw_edit_other', 'draw_edit_denied', 'draw_edit_conflict',
                                   'full_revoked', 'full_limited', 'full_workspace_off', 'full_interactive', 'full_scoped', 'full_expired',
-                                  'draw_edit_revoked', 'probe_success', 'bad_continue_image'])
+                                  'draw_edit_revoked', 'probe_success', 'probe_manual', 'probe_unselected', 'probe_read_first', 'probe_read_last', 'bad_continue_image'])
 async def test_fresh_chat(monkeypatch, case):
     from services.adapters.types import StreamChunk, ToolCallDelta
     from services.tools import build_legacy_catalog
@@ -1036,6 +1036,8 @@ async def test_fresh_chat(monkeypatch, case):
     from unittest.mock import Mock
 
     draw = case.startswith('draw')
+    ordered_read = case in ('probe_read_first', 'probe_read_last')
+    planning = ordered_read or case in ('probe_success', 'probe_manual', 'probe_unselected')
     probe = case.startswith('probe')
     edit = case.startswith('draw_edit')
     full = 'full' in case
@@ -1047,8 +1049,10 @@ async def test_fresh_chat(monkeypatch, case):
         text = '把刚上传的图片改成傍晚的湖景色调'
     if 'continue' in case:
         text = '保存以下文字，然后查询本地数据'
+    if planning:
+        text = '用上传的商品图做五套主图方案，先不要生成。'
     r, p, h, q, row = fresh_host(text)
-    if case.endswith('_image') or edit:
+    if case.endswith('_image') or edit or planning:
         q = replace(q, content=[*q.content, ImagePart(url='https://invalid/photo.png', workspace_path='images/photo.png')])
         row['images'] = [dict(name='photo.png', reference=dict(message_id=row['message_id'], content_index=1))]
         assert content_objects.current_source_images(q)
@@ -1059,9 +1063,12 @@ async def test_fresh_chat(monkeypatch, case):
             row['images'].append(dict(name='other.png', reference=dict(message_id=row['message_id'], content_index=2)))
             ref, other = [for_runtime(r).encode(image['reference']) for image in row['images']]
     assert not rr.binding(r) and not r.task_execution_state and not q.replay_context
-    server = item('ecommerce-main-images', tools=('plan_ecommerce_images',), coordination={
+    server = item('ecommerce-main-images', tools=('plan_ecommerce_images', 'web_search') if ordered_read else ('plan_ecommerce_images',), coordination={
         'kind': 'workflow', 'claims': [
             {'scope': 'image.planning', 'method': 'ecommerce.server_plan', 'actions': ['plan']}]})
+    if case == 'probe_manual':
+        from services.skills.selection import SkillSelection
+        q = replace(q, selected_skill=SkillSelection(skill_id=server.skill_key, revision=server.revision))
     source = Source([server], body='按用户要求准备商品主图方案。')
     monkeypatch.setattr('services.skills.runtime_source.ActorSkillSource', lambda *_: source)
     settings = get_settings().model_copy(update=dict(chat_inline_image_enabled=draw, intent_router_enabled=draw or probe,
@@ -1085,15 +1092,15 @@ async def test_fresh_chat(monkeypatch, case):
             route.update(intent='other', image_execution='not_requested')
         if case == 'draw_edit_wait':
             route['request_context']['media'] = dict(tool='generate_image', wait_all=True)
-    if case == 'probe_success':
-        route.update(kind='main_images', intent='write')
+    # Explicit planning must not require the old classifier to agree.
     if case == 'draw_limit':
         route.update(action_limit='explain')
     if case == 'draw_wait':
         route['request_context']['media'] = dict(tool='generate_image', wait_all=True)
     classify = AsyncMock(return_value=route)
     if case in ('probe_cancel', 'probe_failure'):
-        classify.side_effect = asyncio.CancelledError if case == 'probe_cancel' else RuntimeError('isolated')
+        monkeypatch.setattr('services.agent.image.ecommerce_planner.workflow.EcommerceWorkflow.initialize',
+            AsyncMock(side_effect=asyncio.CancelledError if case == 'probe_cancel' else RuntimeError('isolated')))
     monkeypatch.setattr('services.agent.image.ecommerce_planner.workflow.classify_current_window', classify)
     if case.startswith('missing'):
         without_planner(monkeypatch)
@@ -1101,7 +1108,7 @@ async def test_fresh_chat(monkeypatch, case):
     monkeypatch.setattr(image_resources, 'native_resolver', resolver)
     p.stream_kwargs = {}
     p.execution_context = replace(p.execution_context, feature_flags={**p.execution_context.feature_flags,
-        'sandbox_enabled': True, 'ecom_image_planning_enabled': kernel, 'chat_image_async_enabled': draw or case == 'probe_success'})
+        'sandbox_enabled': True, 'ecom_image_planning_enabled': kernel, 'chat_image_async_enabled': draw or planning})
     steps = []
     if full:
         from services.tools.resource_access import resource_boundary
@@ -1121,11 +1128,16 @@ async def test_fresh_chat(monkeypatch, case):
     if case == 'full_workspace_off':
         p.execution_context = replace(p.execution_context,
             feature_flags={**p.execution_context.feature_flags, 'file_workspace_enabled': False})
+    if planning:
+        p.core_tools.append(build_legacy_catalog().require('plan_ecommerce_images').to_schema())
     if case in ('draw_current','draw_edit_selected','draw_selected_image'):
         steps.append(('find_available_tools',dict(query='generate_image')))
-    if probe:
+    if probe and case not in ('probe_manual', 'probe_unselected'):
         steps.append(('activate_skill', dict(skill_id=server.skill_key)))
-    if case == 'probe_success':
+    if ordered_read:
+        p.core_tools.append(build_legacy_catalog().require('web_search').to_schema())
+        steps.insert(0 if case == 'probe_read_first' else 1, ('web_search', dict(query='材质')))
+    if planning:
         pass
     elif case.endswith('query'):
         p.core_tools.append(build_legacy_catalog().require('web_search').to_schema())
@@ -1162,6 +1174,10 @@ async def test_fresh_chat(monkeypatch, case):
             yield StreamChunk(attempt_context=attempt, finish_reason='tool_calls', tool_calls=[
                 ToolCallDelta(index=0, id=str(len(sent)), name=name, arguments_delta=json.dumps(args))])
         else:
+            if ordered_read or case in ('probe_success', 'probe_manual'):
+                assert '按用户要求准备商品主图方案' in str(kwargs['messages'])
+                assert 'plan_ecommerce_images' in {t['function']['name'] for t in kwargs['tools']}
+                assert 'generate_image' not in {t['function']['name'] for t in kwargs['tools']}
             yield StreamChunk(attempt_context=attempt, content='本次结束。', finish_reason='stop')
 
     p.adapter.stream_chat = model
@@ -1187,19 +1203,26 @@ async def test_fresh_chat(monkeypatch, case):
         assert not p.ecom_workflow and '_ecom_workflow' not in q.params
         source.load.assert_not_awaited()
         return
-    if case.endswith('query'):
+    if ordered_read or case.endswith('query'):
         async def query(calls, *args, **kwargs):
             raw, = calls
             assert raw['name'] == 'web_search'
+            if ordered_read:
+                return [(raw, '外部查询服务不可用', True, '外部查询服务不可用')]
             return [(raw, '隔离结果', False, '隔离结果')]
         h._execute_tool_calls.side_effect = query
     await engine.execute_chat(handler=h, request=q, runtime=r)
-    assert sent and not steps
-    if case == 'probe_success':
+    assert not steps
+    assert bool(sent) == (case not in ('probe_manual', 'probe_unselected'))
+    if case == 'probe_unselected':
+        source.load.assert_not_awaited()
+        assert not r.skill_runtime.active and not p.ecom_workflow
+    elif ordered_read or case in ('probe_success', 'probe_manual'):
         source.load.assert_awaited_once()
-        assert server.skill_key in r.skill_runtime.active and r.workflow_projection and rr.binding(r)
+        assert server.skill_key in r.skill_runtime.active and r.workflow_projection and not rr.binding(r)
+        assert '按用户要求准备商品主图方案' in str(p.messages)
     elif probe:
-        assert 'SKILL_NOT_APPLICABLE' in str(p.messages)
+        assert 'SKILL_PLANNING_UNAVAILABLE' in str(p.messages)
         assert not rr.binding(r) and not getattr(r, 'workflow_projection', None) and not r.skill_runtime.active
         source.load.assert_not_awaited()
     if not kernel and not draw:
@@ -1209,7 +1232,7 @@ async def test_fresh_chat(monkeypatch, case):
         # Old route hints are never read. Only a real reference conflict
         # or revocation stops these proposals. Different live references go through the resolver.
         assert resolver.call_count == int(draw and case not in ('draw_accept', 'draw_independent_image', 'draw_selected_image', 'draw_edit_revoked'))
-    assert classify.await_count == int(probe)
+    classify.assert_not_awaited()
     if draw:
         assert not p.ecom_workflow and not getattr(r, "workflow_projection", None)
     if case in ('draw_accept', 'draw_independent_image', 'draw_selected_image', 'draw_edit', 'draw_edit_selected'):
@@ -1218,6 +1241,14 @@ async def test_fresh_chat(monkeypatch, case):
         from services.task_execution.completion import image_progress
         assert image_progress(r, q) == dict(expected=1, covered=1, published=0)
         assert '已受理' in rr.image_status_reply(r, q)
+    elif ordered_read:
+        assert sent == (['web_search', 'activate_skill'] if case == 'probe_read_first' else ['activate_skill', 'web_search'])
+        h._execute_tool_calls.assert_awaited_once()
+        if case == 'probe_read_last':
+            writer = h._execute_tool_calls.await_args.kwargs['image_binding_writer']
+            # Exercise the Actor checkpoint callback with the existing verified binding.
+            saved = await writer(p.ecom_workflow.value)
+            assert saved == p.ecom_workflow.value and saved.skill['revision'] == server.revision
     elif case in ('full', 'full_csv', 'probe_full', 'probe_full_csv', 'full_interactive') or case.endswith('query'):
         h._execute_tool_calls.assert_awaited_once()
     else:
@@ -1445,7 +1476,7 @@ async def test_fresh_workspace_scope(monkeypatch, method, scope, export):
         assert key in r.skill_runtime.active
         source.load.assert_awaited_once()
     elif method == 'rejected':
-        assert 'SKILL_NOT_APPLICABLE' in str(p.messages) and not rr.binding(r)
+        assert 'SKILL_PLANNING_UNAVAILABLE' in str(p.messages) and not rr.binding(r)
     assert p.execution_context.resource_access == original_access
     assert dispatched == ([args] if scope == 'workspace' else [])
 

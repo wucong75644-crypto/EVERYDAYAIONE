@@ -1,3 +1,4 @@
+import type { ContentPart } from '../../types/message';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { create } from 'zustand';
@@ -58,7 +59,7 @@ it.each(['manual', 'automatic'] as const)('keeps %s Skill metadata above streame
   project({ type: 'text', text: '# 纸飞机航线\n\n## 画面要求\n\n- 保留本子结构。', content_delivery_id: 'heading-draft', content_incomplete: true });
   const current = () => store.getState().optimisticMessages.get('conv')![0];
   // The manual sequence reproduces the real empty-placeholder replacement.
-  if (activation === 'manual') expect(current().content.map(p => p.type)).toEqual(['text', 'skill_step']);
+  if (activation === 'manual') expect(current().content.map(p => p.type)).toEqual(['skill_step', 'text']);
   const check = () => {
     const status = screen.getByText('已启用 Skill · 参考图多方案提示词 · v1');
     const heading = screen.getByRole('heading', { name: '画面要求', level: 2 });
@@ -77,8 +78,7 @@ it.each(['manual', 'automatic'] as const)('keeps %s Skill metadata above streame
     isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />));
   check();
   expect(screen.getAllByRole('listitem')).toHaveLength(2);
-  // The server snapshot orders Skill before text, unlike the local placeholder
-  // sequence. Reconciliation and a fresh mount must retain the same layout.
+  // Reconcile with the server snapshot and mount it again after reload.
   const server = normalizeMessage({ ...persisted, content: [skill, ...persisted.content.filter(p => p.type !== 'skill_step')] });
   await act(async () => view.rerender(<MessageContentBlocks message={server} imageAssets={[]} fileBlocks={[]}
     isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />));
@@ -523,4 +523,50 @@ it.each([false, true])('retains streamed analysis and commits only the draft, re
   expect(texts.filter(p => p.content_artifact_id)).toHaveLength(1);
   expect(texts.at(-1)).toMatchObject({ content_delivery_id: 'draft', content_artifact_id: 'saved-draft' });
   if (!repeated) expect(texts[0].content_artifact_id).toBeUndefined();
+});
+
+it.each([true, false])('preserves event order across updates, replay and reload (Skill first=%s)', skillFirst => {
+  vi.stubEnv('VITE_SKILL_UI_ENABLED', 'true');
+  type Store = StreamingSlice & StreamingSliceDeps;
+  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  store.getState().startStreaming('conv', 'assistant');
+  const projection = createMessageStreamProjection({
+    getStore: () => store.getState(), taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn(),
+  } as unknown as HandlerDeps);
+  let seq = 0;
+  const push = (block: ContentPart) => projection.projectBlock('conv', block);
+  const replay = (block: ContentPart) => projection.projectReplayEvent('conv', 'assistant', 'task', 'stream', 1,
+    { event_type: 'content_block_add', payload: { block }, delivery_seq: ++seq });
+  const skill: ContentPart = { type: 'skill_step', step_id: 'activation', status: 'completed', name: '主图联验', revision: 'v1' };
+  const search: ContentPart = { type: 'tool_step', tool_name: 'file_search', tool_call_id: 'search', status: 'running' };
+  const plan: ContentPart = { ...search, tool_name: 'plan_ecommerce_images', tool_call_id: 'plan1', status: 'completed' };
+  const card: ContentPart = { type: 'ecom_plan', plan_id: 'saved', revision: 2, product_insight: '', visual_strategy: '', images: [] };
+  const current = () => store.getState().optimisticMessages.get('conv')![0];
+  const draw = (message = current(), live = true) => <MessageContentBlocks message={message} imageAssets={[]}
+    fileBlocks={[]} isStreaming={live} isRegenerating={false} textContent="" onImageClick={vi.fn()} />;
+  const label = '已启用 Skill · 主图联验 · v1';
+  const read = '执行 file_search';
+  const order = skillFirst ? [label, read] : [read, label];
+  const labels = () => screen.getAllByText(/已启用 Skill|执行 file_search|执行 plan_ecommerce_images|方案已保存/).map(el => el.textContent);
+  push(skillFirst ? skill : search);
+  const view = render(draw());
+  expect(labels()).toEqual(order.slice(0, 1));
+  push(skillFirst ? search : skill);
+  view.rerender(draw());
+  expect(labels()).toEqual(order);
+  const completed: ContentPart = { ...search, status: 'completed' };
+  const events: ContentPart[] = [completed, skill, plan, card, { ...plan, tool_call_id: 'plan2' }];
+  events.forEach(push);
+  const expected = [...order, '执行 plan_ecommerce_images', '方案已保存', '执行 plan_ecommerce_images'];
+  view.rerender(draw());
+  expect(labels()).toEqual(expected);
+  projection.restore('conv', 'assistant', skillFirst ? [skill, completed, plan, card] : [completed, skill, plan, card], '');
+  events.forEach(replay);
+  view.rerender(draw());
+  expect(labels()).toEqual(expected);
+  view.rerender(draw(current(), false));
+  expect(labels()).toEqual(expected);
+  view.unmount();
+  render(draw(normalizeMessage({ ...current(), status: 'completed', content: JSON.stringify(current().content) }), false));
+  expect(labels()).toEqual(expected);
 });

@@ -118,6 +118,9 @@ def read(db, *, root_task_id, message_id, user_id, org_id):
             raise TaskError('TASK_PROGRESS_SCOPE_MISMATCH')
         status = ('paused' if data['checkpoint_status'] == 'paused' else
                   {'completed': 'completed', 'failed': 'failed', 'cancelled': 'cancelled'}.get(data['task_status'], 'active'))
+        # A completed Actor turn does not finish the remaining plan steps.
+        if status == 'completed' and any(step.status != 'completed' for step in plan.steps):
+            status = 'partial'
         return dict(root_task_id=str(root_task_id), revision=data['revision'], status=status,
             presentation='model_directed', plan_only=True, working_plan=plan.model_dump(mode='json'),
             completed_steps=0, total_steps=0, completed_requirements=0, total_requirements=0,

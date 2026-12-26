@@ -294,7 +294,9 @@ async def _prepare_planner(handler, request, runtime, prepared, *, recover_previ
     from services.agent.image.ecommerce_planner.workflow import EcommerceWorkflow
     workflow = EcommerceWorkflow(handler, request, runtime, prepared)
     workflow.allow_server_planning = (context.feature_flags.get('ecom_image_planning_enabled') is True
-                                      and context.context_scope == 'user')
+                                      and context.context_scope == 'user'
+                                      and (not getattr(runtime, 'chat_input_facts', None)
+                                           or context.feature_flags.get('chat_image_async_enabled') is True))
     await workflow.initialize(recover_previous=recover_previous)
     return workflow
 
@@ -1101,6 +1103,7 @@ async def _run_loop(
             await sink.on_block(blocks[-1])
             return None
         workflow = getattr(prepared, "ecom_workflow", None)
+        prepared.sealed_narrative = ""
         prepared.defer_ecom_narrative = False
         if workflow:
             if (runtime is not None and runtime.skill_runtime is not None and hasattr(workflow, 'coordinate')
@@ -1872,7 +1875,7 @@ async def _run_loop(
                 if block.get('tool_call_id') in previewed_call_ids:
                     block.update(status='error', output='本轮输出未写完，工具未执行。')
                     await sink.on_block_update(block)
-            notice = {'type': 'text', 'text': turn_text + '\n\n（本轮输出未写完。）',
+            notice = {'type': 'text', 'text': turn_text.removeprefix(prepared.sealed_narrative) + '\n\n（本轮输出未写完。）',
                       'content_incomplete': True, 'content_delivery_final': True}
             blocks.append(notice)
             await sink.on_block(notice)
@@ -1898,7 +1901,7 @@ async def _run_loop(
             text='' if active_reply and turn_text == reply_text(runtime, request)
                 or saving_content and prepared.defer_ecom_narrative
                 or turn_text and runtime and turn_text == runtime.checkpoint_base.get(
-                    '_content_preview_v1', {}).get('narrative_text') else turn_text,
+                    '_content_preview_v1', {}).get('narrative_text') else turn_text.removeprefix(prepared.sealed_narrative),
         )
         if not calls:
             if direct_enabled(runtime) and content_objects.retry_pending(prepared.messages):
@@ -2224,6 +2227,31 @@ async def _read_turn_impl(
         and not probing_legacy)
     defer_narrative = (defer_narrative or image_reply or silent_delivery or bool(missing_delivery)
                        or video_pending or display_pending or bool(draft_pending) or image_repair_pending)
+    # An optional planning method may still produce a protected planner batch.
+    # Hold its prose until the calls are known, retaining each preview position.
+    workflow = getattr(prepared, 'ecom_workflow', None)
+    method_pending = (not defer_narrative and not reply_authoring and not task_review
+                      and not probing_legacy and getattr(workflow, "method_only", None)
+                      and workflow.method_only())
+    pending_previews: list[tuple[dict[str, Any], int]] = []
+    sealed = 0
+
+    async def publish_preview(block: dict[str, Any], offset: int) -> None:
+        nonlocal sealed
+        if offset > sealed:
+            # Close only the public prefix. The assistant tool message still needs
+            # the whole model turn, including any suffix following this preview.
+            segment = {"type": "text", "text": turn_text[sealed:offset]}
+            if method_pending:
+                totals.text += segment["text"]
+                await sink.on_text(segment["text"])
+            blocks.append(segment)
+            await sink.on_block(segment)
+            sealed = offset
+            prepared.sealed_narrative = turn_text[:offset]
+        blocks.append(block)
+        await sink.on_block(block)
+
     from services.handlers.interrupt_anchor import project_interrupt_history
 
     skills = runtime.skill_runtime if runtime and not task_review else None
@@ -2486,7 +2514,7 @@ async def _read_turn_impl(
         if chunk.thinking_content and not silent_save_repair:
             model_timing.on_thinking()
             turn_thinking += chunk.thinking_content
-            if not defer_narrative:
+            if not defer_narrative and not method_pending:
                 totals.thinking += chunk.thinking_content
                 await sink.on_thinking(chunk.thinking_content)
         if chunk.content and not silent_save_repair and not reply_retry:
@@ -2518,7 +2546,7 @@ async def _read_turn_impl(
                 turn_text += chunk.content
                 if narrative_preview is not None:
                     await narrative_preview.update_narrative(turn_text, blocks, sink, totals)
-            if not reply_authoring and not defer_narrative:
+            if not reply_authoring and not defer_narrative and not method_pending:
                 visible = chunk.content
                 if probing_legacy:
                     prefix = turn_text.lstrip()
@@ -2565,8 +2593,11 @@ async def _read_turn_impl(
                         block.get("tool_call_id") == preview_id
                         for block in blocks
                     ):
-                        blocks.append(preview_block)
-                        await sink.on_block(preview_block)
+                        if method_pending:
+                            pending_previews.append((preview_block, len(turn_text)))
+                        else:
+                            public = not (reply_authoring or defer_narrative or probing_legacy)
+                            await publish_preview(preview_block, len(turn_text) if public else 0)
         _accumulate_usage(totals, chunk)
     if narrative_preview is not None:
         await narrative_preview.update_narrative(turn_text, blocks, sink, totals, force=True)
@@ -2584,12 +2615,22 @@ async def _read_turn_impl(
             prepared.content_output_references = references
         else:
             turn_text += references
-            if not defer_narrative and not probing_legacy:
+            if not defer_narrative and not method_pending and not probing_legacy:
                 totals.text += references
                 await sink.on_text(references)
     ordered_indices = sorted(calls)
     ordered_calls = [calls[index] for index in ordered_indices]
-    if probing_legacy and not content_output and not defer_narrative and turn_text:
+    if method_pending:
+        turn_thinking = ""
+        if any(c["name"] in {"plan_ecommerce_images", content_objects.SAVE, "generate_image"}
+               for c in ordered_calls):
+            turn_text = ""
+        for block, offset in pending_previews:
+            await publish_preview(block, min(offset, len(turn_text)))
+        if turn_text[sealed:]:
+            totals.text += turn_text[sealed:]
+            await sink.on_text(turn_text[sealed:])
+    if probing_legacy and not method_pending and not content_output and not defer_narrative and turn_text:
         if turn_text.lstrip().startswith('<content-'):
             turn_text = turn_text[:len(turn_text)-len(turn_text.lstrip())]
         if turn_text:
@@ -4724,10 +4765,11 @@ async def _execute_tools_impl(
         workflow = getattr(prepared, 'ecom_workflow', None)
         if workflow is None or runtime is None:
             raise RuntimeError('SKILL_COMPOSITION_OWNER_UNAVAILABLE')
-        await workflow.commit_binding(value)
+        saved = await workflow.commit_binding(value)
         await runtime.safe_point(SafePoint.BEFORE_TOOL, replay_payload=_build_replay_context(
             prepared.messages, blocks, turn, next_model_round=next_model_round,
             repeated_tool_call_guard=repeated_tool_call_guard))
+        return saved
 
     if sampled_input and ready_calls:
         from services.task_execution.contracts import TaskError
@@ -5105,10 +5147,12 @@ async def _execute_skill_batch_impl(
             elif isinstance(key, str) and key in rejected_candidates:
                 result = control_result('SKILL_CANDIDATE_ALREADY_REJECTED', state_unchanged=True,
                     message='当前候选已拒绝，请继续使用现有方法或选择不同的候选。')
+            elif (key == "ecommerce-main-images" and getattr(runtime, "chat_input_facts", None)
+                    and (not workflow or not workflow.allow_server_planning)):
+                result = control_result("SKILL_PLANNING_UNAVAILABLE", message="当前会话未启用主图策划服务。")
             elif (key == "ecommerce-main-images" and workflow
                     and not await workflow.allows_planning()):
-                result = control_result("SKILL_ROUTING_UNAVAILABLE" if workflow.route and workflow.route["kind"] == "unavailable" else "SKILL_NOT_APPLICABLE",
-                    message="电商策划路由暂不可用。" if workflow.route and workflow.route["kind"] == "unavailable" else "已有提示词使用通用图片工具。")
+                result = control_result("SKILL_NOT_APPLICABLE", message="当前方法与已绑定的策划协议不兼容。")
             else:
                 from services.task_execution.methods import completed_phase_bindings
                 retired = ({b.skill_key for b in completed_phase_bindings(runtime.task_execution_state)}
@@ -5324,6 +5368,12 @@ async def _consume_emit_payloads(
 
     for payload in handler._pending_emit_payloads:
         block = build_block_from_payload(payload)
+        # A replay has its own tool receipt, but the same saved version
+        # appears only once in this assistant message and its live stream.
+        if (block and block.get("type") == "ecom_plan" and block.get("plan_id") and block.get("revision")
+                and any(b.get("type") == "ecom_plan" and b.get("plan_id") == block["plan_id"]
+                        and b.get("revision") == block["revision"] for b in blocks)):
+            continue
         if block:
             blocks.append(block)
             await sink.on_block(block)

@@ -191,6 +191,9 @@ async def test_actual_executor_admission_and_frozen_bootstrap_recovery(monkeypat
 
     async def execute_chat(**kwargs):
         runtime = kwargs['runtime']
+        handler = kwargs['handler']
+        ctx = handler.request_ctx
+        assert (ctx.user_id, ctx.org_id, ctx.request_id) == (handler.execution_scope.actor_user_id, handler.org_id, task_id)
         assert runtime.task_plan_candidates == ({plan_id: plan} if model_directed else {})
         if resume_window:
             assert runtime.checkpoint_base['_request_context_v1'] == payload['_request_context_v1']

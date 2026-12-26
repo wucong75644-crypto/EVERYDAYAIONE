@@ -240,3 +240,17 @@ async def test_registered_local_and_knowledge_reads_keep_native_scope_results_an
     with pytest.raises(TaskError,match='READ_REQUIRED'):
         import_result(state,value,record,owner_task_id=state.root_task_id,
             context=replace(context,authorized_tool_names=frozenset()),registry=registry)
+
+
+@pytest.mark.parametrize('projection', [None, {'kind':'main_images'}])
+def test_chat_read_ledger_is_independent_of_planner_activation(projection):
+    from services.task_execution.native_results import ManagedInvocationLifecycle
+
+    runtime = SimpleNamespace(task_execution_state=None, task_bootstrap=object(),
+                              chat_input_facts=True, workflow_projection=projection)
+    handler = SimpleNamespace(_actor_runtime=runtime)
+    registry = build_capability_catalog()
+    assert isinstance(lifecycle_for(handler, None, registry, 'file_search'), ManagedInvocationLifecycle)
+    assert not isinstance(lifecycle_for(handler, None, registry, 'plan_ecommerce_images'), ManagedInvocationLifecycle)
+    runtime.task_bootstrap = None
+    assert not isinstance(lifecycle_for(handler, None, registry, 'file_search'), ManagedInvocationLifecycle)
