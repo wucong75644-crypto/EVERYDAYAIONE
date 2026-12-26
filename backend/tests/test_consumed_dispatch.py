@@ -295,3 +295,36 @@ async def test_only_valid_wire_save_can_resume_without_sampling(mode):
     assert fresh.checkpoint_base[KEY]['phase'] == 'committed'
     assert len(co.objects(fresh.task_execution_state)) == 1 and blocks[-1]['content_artifact_id']
     fh._execute_tool_calls.assert_not_awaited()
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('host', ['web', 'actor', 'managed'])
+@pytest.mark.parametrize('source', ['', '查询原件'])
+async def test_same_sample_result_requires_receipt(monkeypatch, host, source, reverse):
+    import asyncio
+    from services.handlers.chat.execution_engine import _run_loop
+    from services.handlers.chat.stream_session import StreamTotals
+
+    r, p, h, q = mixed(monkeypatch)
+    r.wait_for_command = asyncio.Event().wait
+    if host == 'actor':
+        r.task_bootstrap = None
+    items = [('source', source), ('child', '${source.path}'), ('leaf', '{{child.body}}'),
+             ('free', 'source.path')]
+    if reverse:
+        items.reverse()
+    calls = [(key, 'web_search', {'query': query}) for key, query in items]
+    session = sampling_session(calls, [], 'default')
+    try:
+        p.model_gateway, p.stream_kwargs = session, {}
+        await _run_loop(handler=h, request=q, prepared=p, cancellation_event=r.cancellation_event,
+                        sink=CollectingExecutionSink(), totals=StreamTotals(), blocks=[],
+                        runtime=None if host == 'web' else r)
+        sent = [json.loads(c['arguments'])['query']
+                for batch in h._execute_tool_calls.await_args_list for c in batch.args[0]]
+        assert sorted(sent) == sorted(['source.path'] + ([source] if source else []))
+        receipts = paired(p.messages)
+        assert len(receipts) == 4
+        assert sum('TOOL_INPUT_DEPENDENCY_UNAVAILABLE' in str(v) for v in receipts.values()) == 2
+    finally:
+        await session.close()

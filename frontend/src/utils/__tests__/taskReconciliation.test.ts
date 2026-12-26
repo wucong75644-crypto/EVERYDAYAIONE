@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   getMessages: vi.fn(),
   fetchTasks: vi.fn(),
   store: {
+    currentConversationId: 'conv-1',
     streamingMessages: new Map<string, string>(),
     messages: {} as Record<string, Message[]>,
     clearConversationStreaming: vi.fn(),
@@ -70,10 +71,11 @@ describe('reconcileChatTaskStates', () => {
   });
 
   it('reloads messages and clears transient UI for completed tasks', async () => {
+    mocks.store.streamingMessages.set('conv-1', 'msg-1');
     await reconcileChatTaskStates([task({ status: 'completed' })]);
 
     expect(mocks.store.clearConversationStreaming).toHaveBeenCalledWith('conv-1');
-    expect(mocks.store.markForceRefresh).toHaveBeenCalledWith('conv-1');
+    expect(mocks.store.markForceRefresh).not.toHaveBeenCalled();
     expect(mocks.getMessages).toHaveBeenCalledWith('conv-1', 30, 0);
     expect(mocks.store.setMessagesForConversation).toHaveBeenCalledWith(
       'conv-1',
@@ -83,6 +85,7 @@ describe('reconcileChatTaskStates', () => {
   });
 
   it('reconciles paused tasks without restoring them as streaming', async () => {
+    mocks.store.streamingMessages.set('conv-1', 'msg-1');
     await reconcileChatTaskStates([task({ status: 'paused' })]);
 
     expect(mocks.store.clearConversationStreaming).toHaveBeenCalledWith('conv-1');

@@ -86,3 +86,70 @@ describe('durable conversation result reconciliation', () => {
   });
 
 });
+
+describe('online recovery with an outstanding cursor', () => {
+  async function startRecovery() {
+    const view = renderHook(({ connected, identity }) => useConversationResultSync(connected, identity),
+      { initialProps: { connected: false, identity: 'user:org' } });
+    await act(async () => {});
+    const head = Array.from({ length: 30 }, (_, i) => message('gap-' + (31 - i)));
+    let release!: (value: ReturnType<typeof reply>) => void;
+    let fail!: (error: Error) => void;
+    const cursor = new Promise<ReturnType<typeof reply>>((resolve, reject) => {
+      release = resolve;
+      fail = reject;
+    });
+    vi.mocked(getMessages).mockClear().mockResolvedValueOnce(reply(...head)).mockReturnValueOnce(cursor);
+    await act(async () => { window.dispatchEvent(new Event('online')); });
+    expect(getMessages).toHaveBeenCalledTimes(2);
+    const signal = vi.mocked(getMessages).mock.calls[1][4]!;
+    const finish = () => act(async () => { release(reply(message('gap-1'), message('old'))); });
+    return { ...view, signal, finish, fail };
+  }
+
+  it('keeps online pagination through socket transitions and rechecks a later terminal receipt', async () => {
+    const { rerender, signal, finish, unmount } = await startRecovery();
+    for (const connected of [true, false, true]) rerender({ connected, identity: 'user:org' });
+    expect(signal.aborted).toBe(false);
+    await finish();
+    expect(vi.mocked(getMessages).mock.calls.map(call => call[3])).toEqual([undefined, 'gap-2']);
+    expect(useMessageStore.getState().messages.chat).toHaveLength(32);
+    vi.mocked(getMessages).mockResolvedValueOnce(reply(message('terminal')));
+    await act(async () => { useMessageStore.getState().markForceRefresh('chat'); });
+    expect(getMessages).toHaveBeenCalledTimes(3);
+    expect(useMessageStore.getState().messages.chat.some(m => m.id === 'terminal')).toBe(true);
+    unmount();
+  });
+
+  it('retains an invalidation received while the reconnect cursor is pending', async () => {
+    const { rerender, finish, unmount } = await startRecovery();
+    rerender({ connected: true, identity: 'user:org' });
+    vi.mocked(getMessages).mockResolvedValueOnce(reply(message('terminal')));
+    act(() => { useMessageStore.getState().markForceRefresh('chat'); });
+    await finish();
+    expect(getMessages).toHaveBeenCalledTimes(3);
+    expect(useMessageStore.getState().messages.chat).toHaveLength(33);
+    unmount();
+  });
+
+  it('retries a failed online read once on the recovered socket', async () => {
+    const { rerender, fail, unmount } = await startRecovery();
+    rerender({ connected: true, identity: 'user:org' });
+    expect(getMessages).toHaveBeenCalledTimes(2);
+    vi.mocked(getMessages).mockResolvedValueOnce(reply(message('recovered')));
+    await act(async () => { fail(new Error('offline')); });
+    expect(getMessages).toHaveBeenCalledTimes(3);
+    expect(useMessageStore.getState().messages.chat.some(m => m.id === 'recovered')).toBe(true);
+    unmount();
+  });
+
+  it.each(['unmount', 'identity'])('cancels the cursor on %s', async reason => {
+    const { rerender, signal, finish, unmount } = await startRecovery();
+    if (reason === 'unmount') unmount();
+    else rerender({ connected: true, identity: 'other:org' });
+    expect(signal.aborted).toBe(true);
+    await finish();
+    expect(useMessageStore.getState().messages.chat.map(m => m.id)).toEqual(['old']);
+    if (reason !== 'unmount') unmount();
+  });
+});

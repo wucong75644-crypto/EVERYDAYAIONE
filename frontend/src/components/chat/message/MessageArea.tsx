@@ -209,7 +209,7 @@ export default function MessageArea({
   taskStatusAnchor,
 }: MessageAreaProps) {
   // 使用消息加载 Hook（负责从后端加载并写入缓存）
-  const { loading, hasMore, loadMessages, loadMore, loadingMore } = useMessageLoader({ conversationId });
+  const { loading, failed, hasMore, loadMessages, loadMore, loadingMore } = useMessageLoader({ conversationId });
   const { subscribeTaskWithMapping } = useWebSocketContext();
 
   // Phase 1 占位符是否就绪（刷新后需要等 pending tasks API 返回才能渲染）
@@ -219,6 +219,11 @@ export default function MessageArea({
   const hasLoadedMessages = useMessageStore((state) =>
     conversationId ? (state.messages[conversationId]?.length ?? 0) > 0 : false
   );
+
+  const historyMissing = useMessageStore(state => !!conversationId &&
+    !state.messages[conversationId]?.length && !state.cacheMetadata[conversationId]);
+  const confirmedEmpty = useMessageStore(state => !!conversationId &&
+    state.messages[conversationId]?.length === 0 && !!state.cacheMetadata[conversationId]);
 
   // Agent Loop 步骤提示（"正在搜索..." 等动态文字）
   const agentStepHint = useMessageStore((state) =>
@@ -314,7 +319,7 @@ export default function MessageArea({
     return () => {
       abortController.abort();
     };
-  }, [loadMessages, placeholdersReady]);
+  }, [loadMessages, placeholdersReady, historyMissing]);
 
   // 处理删除消息
   const handleDelete = useCallback(async (messageId: string) => {
@@ -426,7 +431,12 @@ export default function MessageArea({
   }
 
   // 综合加载状态：消息加载中 OR 占位符未就绪
-  const isLoading = loading || !placeholdersReady;
+  if (conversationId && failed && !mergedMessages.length) {
+    return <div role="alert" className="flex-1 flex items-center justify-center gap-2">
+      消息加载失败<button type="button" onClick={() => void loadMessages()}>重试</button>
+    </div>;
+  }
+  const isLoading = loading || !placeholdersReady || historyMissing;
 
   // 加载中骨架屏（基于持久化消息判断，不受占位符影响）
   if (conversationId && !hasLoadedMessages && isLoading) {
@@ -434,7 +444,7 @@ export default function MessageArea({
   }
 
   // 对话已选择但无消息
-  if (conversationId && mergedMessages.length === 0 && !isLoading) {
+  if (conversationId && confirmedEmpty && mergedMessages.length === 0 && !isLoading) {
     return (
       <div className="flex-1 flex items-center justify-center bg-surface-card">
         <div className="text-center max-w-md px-4">
@@ -451,6 +461,10 @@ export default function MessageArea({
   return (
     <div className="flex-1 overflow-hidden relative">
       {taskStatusAnchor && createPortal(<ConversationTasks key={conversationId} messages={mergedMessages} onResume={handleResume} />, taskStatusAnchor)}
+      {failed && (
+        <button type="button" className="absolute top-2 right-4 z-10 bg-surface-card p-2 rounded shadow"
+          onClick={() => void loadMessages()}>消息更新失败，重试</button>
+      )}
       {/* use-stick-to-bottom 核心容器 */}
       <StickToBottom
         key={conversationId}  // 切换对话时重新挂载，避免加载历史消息时触发初始滚动

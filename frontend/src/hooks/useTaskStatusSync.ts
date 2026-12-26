@@ -78,5 +78,14 @@ export function useTaskStatusSync(connected: boolean, identity: string, sync: ()
     };
   }, [identity]);
 
-  useEffect(() => { wakeRef.current(); }, [connected, identity, ready]);
+  const previous = useRef({ connected, identity, ready });
+  useEffect(() => {
+    const last = previous.current;
+    previous.current = { connected, identity, ready };
+    // An idle socket closing has no task to settle. Reconnect, identity and
+    // hydration changes still wake the existing recovery path.
+    if (last.connected && !connected && last.identity === identity && last.ready === ready
+        && !hasTrackedTasks() && !taskStatusQuery.failures) return;
+    wakeRef.current();
+  }, [connected, identity, ready]);
 }

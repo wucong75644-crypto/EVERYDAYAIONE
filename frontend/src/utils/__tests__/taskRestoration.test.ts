@@ -36,6 +36,8 @@ vi.mock('../../stores/useMessageStore', () => ({
   normalizeMessage: (message: unknown) => message,
   useMessageStore: {
     getState: () => ({
+      currentConversationId: 'conv-1',
+      markConversationUnread: vi.fn(),
       streamingMessages,
       setMessagesForConversation: mockSetMessages,
       addMessage: mockAddMessage,

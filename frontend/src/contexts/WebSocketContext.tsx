@@ -22,7 +22,7 @@ import {
   taskRecoveryContext,
   type RestorationResult,
 } from '../utils/taskRestoration';
-import { getMessages } from '../services/message';
+import { readLatestMessages, mergeLatest } from '../utils/messageHistory';
 import { logger } from '../utils/logger';
 import { applyFormSubmitResult } from '../utils/messageUtils';
 import { notifyChangeSetUpdated } from '../services/changeSetEvents';
@@ -285,13 +285,15 @@ export function WebSocketProvider({ children }: WebSocketProviderProps) {
     for (const cid of completedConversations) {
       try {
         const messagesBeforeRead = useMessageStore.getState().messages[cid];
-        const response = await getMessages(cid, 30, 0);
+        const response = await readLatestMessages(cid, scope, () => scope === taskRecoveryContext());
         if (scope !== taskRecoveryContext()) return;
         if (useMessageStore.getState().streamingMessages !== bindings
             || useMessageStore.getState().messages[cid] !== messagesBeforeRead) continue;
         if (response?.messages) {
           const messagesAsc = [...response.messages].map(normalizeMessage).reverse();
-          store.setMessagesForConversation(cid, messagesAsc, response.messages.length >= 30);
+          store.setMessagesForConversation(cid, mergeLatest(messagesBeforeRead, messagesAsc, bindings.get(cid)),
+            store.cacheMetadata?.[cid]?.hasMore ?? response.messages.length >= 30);
+          if (store.currentConversationId !== cid && messagesAsc.length) store.markConversationUnread(cid);
         }
       } catch (error) {
         logger.error('ws:reconnect', 'Failed to refresh messages', error, {

@@ -2579,7 +2579,6 @@ async def _read_turn_impl(
                     preview_id = _actor_tool_preview_id(
                         runtime.turn_id, model_round, index,
                     )
-                    call["id"] = preview_id
                     preview_ids[index] = preview_id
                     previewed_indices.add(index)
                     preview_block = {
@@ -2640,6 +2639,10 @@ async def _read_turn_impl(
             await sink.on_text(turn_text)
     previewed_call_ids: set[str] = set()
     if runtime:
+        # Provider references in arguments survive the switch to stable actor IDs.
+        # Discovery has its own receipt barrier and field-path syntax.
+        prepared.result_provider_ids = {
+            c['id'] for c in ordered_calls if c.get('id') and c.get('name') != content_tools.DISCOVER}
         prepared.discovery_provider_ids = {
             c['id'] for c in ordered_calls if c.get('name') == content_tools.DISCOVER and c.get('id')}
         for index, call in zip(ordered_indices, ordered_calls):
@@ -2957,6 +2960,7 @@ async def _execute_tools_impl(
     from services.task_execution.request_window import input_revision
     proposal_revision = input_revision(runtime, request) if getattr(runtime, 'chat_input_facts', None) else None
     prepared_inline_ids = set()
+    restored_unstarted = set()
     sampled_input = input_guard(runtime, input_only=True) if (
         getattr(runtime, 'chat_input_facts', None) and not recovery_only) else None
     from services.task_execution.model_bridge import TASK_CONTROL_TOOLS, execute_control_batch
@@ -3063,6 +3067,12 @@ async def _execute_tools_impl(
         save_issues = None
         syntax_errors = {}
         from services.tools.model_contracts import offered_argument_error
+        # No same-sample result has been materialized into model arguments.
+        sources = set()
+        if not recovery_only:
+            if runtime is not None:
+                sources.update(getattr(prepared, 'result_provider_ids', ()))
+            sources.update(c['id'] for c in calls if c['name'] != content_tools.DISCOVER)
         for call in calls:
             name = call['name']
             if call['id'] in contract_errors:
@@ -3077,6 +3087,9 @@ async def _execute_tools_impl(
                         raw = decode_tool_arguments(call.get('arguments') or '{}')
                 except (ValueError, TypeError, RecursionError) as error:
                     raise ArgumentSyntaxError(call.get('arguments'), error, call['name']) from error
+                if sources and not isinstance(call, NativeToolCall) and content_tools.references_lookup(raw, sources):
+                    contract_errors[call['id']] = content_tools.dependency_rejection()
+                    continue
                 model_call_arguments[call['id']] = raw
                 # Only the actual repair batch and specialized save/target parsers own
                 # their wire validation. Ordinary Web has no Actor repair batch.
@@ -4314,6 +4327,7 @@ async def _execute_tools_impl(
                                 projected_calls.append(call)
                                 continue
                             # Only this binding proved it never reached reservation.
+                            restored_unstarted.add(call['id'])
                             recover_call = False
                             prepared_inline_ids.add(call['id'])
                     else:
@@ -4573,7 +4587,7 @@ async def _execute_tools_impl(
             from services.task_execution.direct_loop import bind_image_recipes
             candidate,recipe_errors=await bind_image_recipes(runtime,
                 [c for c in calls if c['id'] not in direct_errors and c['id'] not in repair_rejections],
-                catalog, server_image_plan=server_image_plan)
+                catalog, server_image_plan=server_image_plan, revalidate=restored_unstarted)
             direct_errors.update(recipe_errors)
             if candidate is not runtime.task_execution_state:
                 from services.task_execution.model_bridge import commit_projection

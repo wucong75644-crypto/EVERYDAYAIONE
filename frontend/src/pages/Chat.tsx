@@ -199,15 +199,15 @@ export default function Chat() {
     // 其他标签页完成聊天任务：刷新当前对话的消息列表
     const unsubscribeCompleted = tabSync.on('chat_completed', (data) => {
       if (data.conversationId === currentConversationId) {
-        // 清除缓存，触发 MessageArea 重新加载
-        useMessageStore.getState().clearConversationCache(data.conversationId);
+        // 保留可见历史，通过结果同步补齐缺失的消息
+        useMessageStore.getState().markForceRefresh(data.conversationId);
       }
     });
 
     // 其他标签页聊天失败：同上
     const unsubscribeFailed = tabSync.on('chat_failed', (data) => {
       if (data.conversationId === currentConversationId) {
-        useMessageStore.getState().clearConversationCache(data.conversationId);
+        useMessageStore.getState().markForceRefresh(data.conversationId);
       }
     });
 

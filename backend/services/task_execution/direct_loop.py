@@ -555,7 +555,7 @@ async def verify_image_method(runtime, state, artifact_id):
         raise TaskError('TASK_IMAGE_METHOD_UNAVAILABLE') from None
 
 
-async def bind_image_recipes(runtime,calls,registry,*,server_image_plan=False):
+async def bind_image_recipes(runtime,calls,registry,*,server_image_plan=False, revalidate=()):
     """Freeze actual resolved inputs, without interpreting or approving prose."""
     state=runtime.task_execution_state
     if state is None:return state,{}
@@ -575,12 +575,19 @@ async def bind_image_recipes(runtime,calls,registry,*,server_image_plan=False):
             args=parse_model_image_arguments(registry.require('generate_image'),raw.get('arguments'))
             binding=bind_image_call(state,ToolCall(raw['id'],'generate_image',args),registry)
             existing = next((a for a in state.artifacts if a.id == binding.planning_artifact_id), None)
-            handoff = (json.loads(existing.inline_text).get('method_handoff') if existing
+            recipe = json.loads(existing.inline_text) if existing else None
+            handoff = (recipe.get('method_handoff') if existing
                        else image_plan_item(state, active_image_profiles(runtime), args, server_image_plan=server_image_plan))
             if handoff and handoff['artifact_id'] not in verified:
                 await verify_image_method(runtime, state, handoff['artifact_id'])
                 verified.add(handoff['artifact_id'])
             if existing:
+                # The checkpoint proves what was prepared, not that its original
+                # files are still available. Never rebind or replay an operation.
+                if raw['id'] in revalidate and recipe.get('resolved') != []:
+                    if prepare is None:
+                        raise TaskError('TASK_IMAGE_REUSE_NATIVE_PREPARATION_REQUIRED')
+                    await prepare(args, state, raw['id'], binding_required=True)
                 continue
             if prepare is None:raise TaskError('TASK_IMAGE_REUSE_NATIVE_PREPARATION_REQUIRED')
             normalized,resolved,proof=await prepare(args,state,raw['id'],binding_required=False)

@@ -1243,7 +1243,7 @@ def semantic_context(request, runtime=None):
     return ImageRequestContext.model_validate(raw)
 
 
-def _references_lookup(arguments, sources, *, discovery=False):
+def references_lookup(arguments, sources, *, discovery=False):
     # Only a reference to a specific lookup output is a dependency. Search
     # terms may themselves discuss tool names or template syntax.
     values = list(arguments.values())
@@ -1254,6 +1254,8 @@ def _references_lookup(arguments, sources, *, discovery=False):
         elif isinstance(value, list):
             values.extend(value)
         if not isinstance(value, str):
+            continue
+        if not discovery and '${' not in value and '{{' not in value:
             continue
         for source in sources:
             # A bare dotted string may be a filename. Only the discovery
@@ -1320,7 +1322,7 @@ def dependent_ids(calls, failed):
             if group & blocked:
                 blocked.update(group)
         blocked.update({key for key, args in arguments.items()
-                        if key not in blocked and _references_lookup(args, blocked)})
+                        if key not in blocked and references_lookup(args, blocked)})
         if blocked == previous:
             return blocked
 
@@ -1353,7 +1355,7 @@ def independent_calls(calls, arguments, provider_ids):
     sources = blocked | set(provider_ids)
     if any(c['name'] == DISCOVER for c in calls):
         sources.add(DISCOVER)
-    blocked.update(c['id'] for c in calls if _references_lookup(
+    blocked.update(c['id'] for c in calls if references_lookup(
         arguments.get(c['id'], {}), sources, discovery=True))
     blocked = dependent_ids(calls, blocked)
     return [c for c in calls if c['id'] not in blocked]

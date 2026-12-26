@@ -96,12 +96,23 @@ function completeConversation(
   tabSync.broadcast('message_completed', { conversationId, messageId });
 }
 
-function notifyMessageDone(messageData: Record<string, unknown> | undefined, enabled: boolean): void {
-  if (!enabled) return;
-  const isFailed = messageData?.status === 'failed';
-  if (isFailed) toast.error('生成失败');
-  else if (!(messageData?.role === 'assistant'
-    && Array.isArray(messageData.content) && messageData.content.length === 0)) {
+function notifyMessageDone(message: Record<string, unknown> | undefined): void {
+  if (message?.status === 'failed') {
+    toast.error('生成失败');
+    return;
+  }
+  // message_done closes a chat turn even when its tools never ran.
+  // A media batch can also be marked completed with failed output slots.
+  if (message?.status !== 'completed' || !Array.isArray(message.content)) return;
+  const params = message.generation_params as Message['generation_params'];
+  const generationType = params?.type ?? (params?.origin === 'chat_image' ? 'image'
+    : params?.origin === 'agent_video' ? 'video' : undefined);
+  const type = generationType === 'image_ecom' ? 'image' : generationType;
+  if (type !== 'image' && type !== 'video' && type !== 'audio') return;
+  const outputs = message.content.filter(part => part?.type === type);
+  const expected = type === 'image' ? params?.num_images : 1;
+  if (outputs.length > 0 && (expected == null || outputs.length === expected)
+    && outputs.every(part => !part.failed && typeof part.url === 'string' && part.url.trim())) {
     toast.success('生成完成');
   }
 }
@@ -136,10 +147,10 @@ export function handleMessageDone(deps: HandlerDeps, msg: WSIncomingMessage): vo
   const effectiveMessageId = message_id
     || (typeof messageData?.id === 'string' ? messageData.id : undefined);
   const params = messageData?.generation_params as Record<string, unknown> | undefined;
+  const existing = effectiveMessageId ? deps.getStore().getMessage(effectiveMessageId) : undefined;
   const childMedia = isIndependentMediaChild(params?.origin)
-    || isIndependentMediaChild(effectiveMessageId
-      ? deps.getStore().getMessage(effectiveMessageId)?.generation_params?.origin : undefined);
-  if (staleImageAttempt(effectiveMessageId ? deps.getStore().getMessage(effectiveMessageId) : undefined, task_id, messageData)) {
+    || isIndependentMediaChild(existing?.generation_params?.origin);
+  if (staleImageAttempt(existing, task_id, messageData)) {
     if (task_id) cleanupTaskSubscription(deps, task_id);
     return;
   }
@@ -176,7 +187,9 @@ export function handleMessageDone(deps: HandlerDeps, msg: WSIncomingMessage): vo
   if (!childMedia) completeConversation(deps, effectiveConversationId, effectiveMessageId, isNewlyCompleted);
   // Child tasks have no input-operation callback to refresh their settled balance.
   if (childMedia && isNewlyCompleted) void useAuthStore.getState().refreshUser();
-  notifyMessageDone(messageData, isNewlyCompleted);
+  const replay = existing?.status === messageData?.status
+    && (!task_id || !existing?.generation_params?.task_id || existing.generation_params.task_id === task_id);
+  if (isNewlyCompleted && !replay) notifyMessageDone(messageData);
   notifyWorkspaceChanged(messageData);
 }
 

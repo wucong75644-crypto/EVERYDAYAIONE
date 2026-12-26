@@ -73,9 +73,11 @@ async def first_turn(db, monkeypatch, chain, order, point):
     mutated=[]
     text = ('先保存原版湖景，再读稿改为新版湖景，同时' if order.startswith('local') else
             '保存第一幕，同时' if order not in ('alone','standalone') else '') + chain.instruction
+    parts = [dict(type='text', text=text)]
+    if point.startswith('edit_second'):
+        parts.extend(chain.upload(task))
     with psycopg.connect(db) as c:
-        c.execute('UPDATE messages SET content=%s WHERE id=%s',
-                  (Jsonb([dict(type='text', text=text)]), task['message']))
+        c.execute('UPDATE messages SET content=%s WHERE id=%s', (Jsonb(parts), task['message']))
     with connect(task) as c:
         catalog = c.execute('SELECT read_agent_request_context(%s,%s)',
                             (task['task'], task['token'])).fetchone()[0]
@@ -159,6 +161,13 @@ async def first_turn(db, monkeypatch, chain, order, point):
             return
         definitions = {t['function']['name']: t['function']['parameters'] for t in kwargs['tools']}
         batch = list(chain.batch)
+        if point.startswith('edit_second'):
+            from services.task_execution.image_reference_catalog import for_runtime
+            handles = for_runtime(active).candidates
+            assert len(handles) == 4
+            material = dict(reference=dict(image_ref=handles[1]['image_ref']), role='编辑底图', usage='input')
+            batch[0] = ('generate_image', dict(draft=dict(title='修改背景', body='只改背景为蓝色',
+                                                          materials=[material])))
         if control:
             ctl, idx, invalid = control
             args={'list_conversation_images':dict(limit=2),'read_conversation_text':dict(message_id=task['message']),
@@ -203,6 +212,9 @@ async def first_turn(db, monkeypatch, chain, order, point):
         q = replace(q, user_id=task['user'], conversation_id=task['conv'], task_id=task['task'],
             context_anchor=SimpleNamespace(input_message_id=task['message'],base_revision=catalog['context_revision']),
             replay_context=saved)
+        if point.startswith('edit_second'):
+            from schemas.message import ImagePart
+            q = replace(q, content=[*q.content, *(ImagePart(**part) for part in parts[1:])])
         ctx = replace(p.execution_context, actor_user_id=task['user'], workspace_owner_id=task['user'],
             conversation_id=task['conv'], task_id=task['task'], confirmation_available=True, permission_mode='auto')
         p.execution_context = replace(ctx, resource_access=resource_boundary(ctx).as_dict(),
@@ -473,6 +485,10 @@ async def first_turn(db, monkeypatch, chain, order, point):
                     assert c.execute('SELECT status FROM tool_invocations WHERE task_id=%s',(task['task'],)).fetchone()[0]=='uncertain'
             print('RESTORING',point,chain.name)
             continue
+        if point == 'edit_second_changed':
+            chain.second.write_bytes(chain.other.read_bytes())
+        elif point == 'edit_second_missing':
+            chain.second.rename(chain.second.with_suffix('.moved'))
         if decision or change or standalone or point.startswith('fault'): continue
         assert [tc['name'] for tc in pending_calls(saved['messages'])[0]] == [name for name,_ in chain.batch]
         assert bool(saved['_task_execution']['operations']) == (point=='reserved')
@@ -533,6 +549,7 @@ async def first_turn(db, monkeypatch, chain, order, point):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('tool,order,point', [
+    *(('generate_image', 'alone', point) for point in ('edit_second', 'edit_second_changed', 'edit_second_missing')),
     ('code_execute','first','narrow'),('generate_image','alone','stop'),
     *((tool,'first','stop') for tool in ARGUMENTS),
     *((tool,'first','reserved') for tool in ('code_execute','generate_image')),
@@ -790,6 +807,23 @@ async def run_tools(read_db,monkeypatch,tmp_path,tool,order,point,*,selected=Non
         if point in ('prepared_revoked','prepared_bad_digest') or (point.startswith('fault') and point.split('-')[1]!='0'):
             active_names.remove('generate_image')
             assert [op['status'] for op in operations]==['completed']
+        if point in ('edit_second_changed', 'edit_second_missing'):
+            code = 'RESOURCE_NOT_FOUND' if point.endswith('missing') else 'TASK_IMAGE_ORIGINAL_RESOURCE_CHANGED'
+            assert sum(code in str(m['content']) for m in messages if m.get('role') == 'tool') == 1
+            assert not children and not fees and entered == ['file_search']
+            assert rows == [('file_search', 'succeeded')]
+            return
+        if point == 'edit_second':
+            (child,), = children
+            with connect(task) as c:
+                params, = c.execute('SELECT request_params FROM tasks WHERE id=%s', (child,)).fetchone()
+            media = params['_media_request_v1']
+            ref, = media['references']
+            assert media['prompt'] == '只改背景为蓝色'
+            assert (ref['message_id'], ref['content_index']) == (task['message'], 2)
+            assert ref['workspace_path'] == 'photo2.png'
+            assert ref['content_sha256'] == hashlib.sha256(chain.second.read_bytes()).hexdigest()
+            assert any(child in str(m['content']) for m in messages if m.get('role') == 'tool')
         assert sorted(rows)==sorted((n,'succeeded') for n in active_names)
         if 'generate_image' in active_names:
             assert sorted(op['status'] for op in operations)==(['accepted','completed'] if len(names)>1 else ['accepted'])
@@ -809,6 +843,25 @@ async def run_tools(read_db,monkeypatch,tmp_path,tool,order,point,*,selected=Non
         batch=[(n,ALL_ARGUMENTS[n]) for n in names],
         db=lambda t:ScopedDatabaseClient(client,DatabaseScope(t['user'],None,DatabaseAccessKind.RUNTIME)),attach=attach,execute=execute,verify=verify)
     try:
+        if point.startswith('edit_second'):
+            from PIL import Image
+            def upload(task):
+                files = FileExecutor(str(tmp_path), task['user'], None)
+                for index in range(1, 5):
+                    name = f'photo{index}.png'
+                    path = files.resolve_safe_path(name)
+                    Image.new('RGB', (300 + index, 400), 'navy').save(path)
+                    if index == 2:
+                        chain.second = path
+                    elif index == 3:
+                        chain.other = path
+                    yield dict(type='image', name=name, workspace_path=name, url='https://local.invalid/' + name)
+            monkeypatch.setattr(FileExecutor, 'get_cdn_url', lambda _, path: 'https://local.invalid/' + path)
+            monkeypatch.setattr('services.assets.asset_identity.configured_asset_hosts', lambda: frozenset({'local.invalid'}))
+            if point != 'edit_second':
+                chain.batch.append(('file_search', ARGUMENTS['file_search']))
+            chain.upload = upload
+            chain.instruction = '只将第二张图片的背景改成蓝色。' + ('同时查找合同。' if len(chain.batch) > 1 else '')
         if order=='retain':
             await exercise_transfer(read_db,monkeypatch,'retain/'+point,read_chain=chain)
             assert entered==['file_search']
@@ -878,6 +931,15 @@ async def test_migration_round_trip(read_db,monkeypatch):
             return db.execute("""SELECT tgname,tgenabled,pg_get_triggerdef(t.oid),proacl,pg_get_functiondef(p.oid)
                 FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
                 WHERE tgname IN ('task_evidence_guard','task_image_evidence_guard') ORDER BY tgname""").fetchall()
+        def signatures():
+            return db.execute('''SELECT oid::regprocedure::text, pronargdefaults, proacl, pg_get_functiondef(oid)
+                FROM pg_proc WHERE pronamespace='public'::regnamespace AND proname=ANY(%s)
+                ORDER BY proname''', ([f'agent_task_direct_{kind}_valid{suffix}'
+                    for kind in ('extension', 'records') for suffix in ('', '_before376', '_before377')]
+                    + ['agent_task_call_shape', 'guard_agent_call_evidence'],)).fetchall()
+        functions = signatures()
+        assert len(functions) == 8 and all(row[1] == 0 for row in functions)
+        print('FUNCTIONS', [row[0] for row in functions])
         expected=guards()
         assert len(expected)==2 and all(row[1]=='O' for row in expected)
         contract=snapshot()
@@ -888,6 +950,7 @@ async def test_migration_round_trip(read_db,monkeypatch):
         assert len(snapshot())==8 and records()==facts and not guards()
         for name in migrations:
             db.execute((root/f'{name}.sql').read_text())
+        assert signatures() == functions
         assert snapshot()==contract and records()==facts and guards()==expected
         print('395+396 rollback/reinstall',facts)
 

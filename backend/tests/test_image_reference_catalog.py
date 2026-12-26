@@ -403,3 +403,30 @@ async def test_router_short_reference_is_decoded_before_original_frame_validatio
     expected = refs.references[handle]
     assert target['source_message_id'] == expected['message_id'] and target['content_index'] == expected['content_index']
     assert result['request_context']['materials'][0]['reference']['message_id'] == expected['message_id']
+
+
+@pytest.mark.parametrize('change', ['revision', 'missing', 'different_block'])
+def test_second_of_four_images_uses_original_block_and_version(change):
+    source = snapshot()
+    row = source['requests'][0]
+    row.update(source_sha256='a' * 64, images=[
+        dict(name='同名', url='https://offline.invalid/shared',
+             reference=dict(message_id=row['message_id'], content_index=index))
+        for index in (1, 4, 5, 8)])
+    refs = ImageReferences(source)
+    projected = refs.encode(source)['requests'][0]['images']
+    image = projected[1]['reference']
+    edit = dict(**image, edit_instruction='仅替换背景')
+    native = SingleImageEdit.model_validate(refs.decode_call('generate_image', edit))
+    assert str(native.source_message_id) == row['message_id']
+    assert native.source_content_index == 4
+    assert native.edit_instruction == '仅替换背景'
+    assert refs.decode(image) == row['images'][1]['reference']
+    if change == 'revision':
+        row['source_sha256'] = 'b' * 64
+    elif change == 'missing':
+        row['images'].pop(1)
+    else:
+        row['images'][1]['reference']['content_index'] = 3
+    with pytest.raises(TaskError, match='IMAGE_REFERENCE_UNKNOWN_OR_STALE'):
+        ImageReferences(source).decode_call('generate_image', edit)
