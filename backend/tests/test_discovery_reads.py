@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -6,12 +7,21 @@ import pytest
 
 from services.handlers.chat.content_tools import DISCOVER
 from services.tools import ToolPolicy
+from services.tools.runtime_context import chat_context
 from services.tools.catalog import build_tool_catalog
 from services.tools.spec import thaw
 from tests.test_tool_production_integration import ChatHarness, setup
 from services.agent.web_search.contracts import SearchResponse
 from services.file_executor import FileExecutor
 from tests.test_model_directed_loop import call, case, execute
+
+
+def bind_workspace(prepared, harness, request):
+    # Use the same authenticated interactive scope for execution and disclosure.
+    ctx = prepared.execution_context
+    actual = chat_context(harness, user_id=request.user_id, conversation_id=request.conversation_id,
+                          task_id=request.task_id, permission_mode=ctx.permission_mode)
+    prepared.execution_context = replace(ctx, resource_access=actual.resource_access)
 
 
 @pytest.mark.parametrize('reverse', [False, True])
@@ -41,6 +51,7 @@ async def test_discovery_read(setup, monkeypatch, reverse, name, args):
     (root / '报告.csv').write_text('test')
     harness = ChatHarness(h.db, org_id=None)
     harness._workspace_user_id = q.user_id
+    bind_workspace(p, harness, q)
     h._execute_tool_calls = AsyncMock(wraps=harness._execute_tool_calls)
     await execute(r, p, h, q, calls)
     receipts = {m['tool_call_id']: m['content'] for m in p.messages if m['role'] == 'tool'}
@@ -252,6 +263,7 @@ async def test_literal_files_and_lookup_paths(setup, monkeypatch, provider):
         (root / filename).write_text('test')
     harness = ChatHarness(h.db, org_id=None)
     harness._workspace_user_id = q.user_id
+    bind_workspace(p, harness, q)
     h._execute_tool_calls = AsyncMock(wraps=harness._execute_tool_calls)
     paths = [provider + '.tools[0].name', DISCOVER + '.tools[0].name']
 

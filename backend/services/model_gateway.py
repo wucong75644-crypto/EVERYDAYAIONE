@@ -437,13 +437,8 @@ class ModelGatewaySession:
             if self._adapter is None:
                 self._adapter = self._adapter_factory(self.model_id)
             policy = self.request.retry_policy
-            if isinstance(policy, ModelRetryPolicy) and policy.prepare_stream is not None:
-                kwargs = policy.prepare_stream(self, kwargs)
             from services.model_reasoning import validate_reasoning
             validate_reasoning(self.model_id, self._provider, thinking_mode)
-            if skill_context:
-                from services.skills.context_budget import assess_context
-                assess_context(messages, kwargs.get('tools'), self.effective_context_window, kwargs.get('max_tokens'))
             stream_timeout = self._stream_timeout
             if stream_timeout is None:
                 stream_timeout = _resolve_request_timeout(self.request)
@@ -466,11 +461,20 @@ class ModelGatewaySession:
             if self._closed:
                 raise asyncio.CancelledError
             self._check_provider_available()
+            # The lease wait can outlive a grant. Prepare the entire outgoing
+            # request from the original turn on each attempt, including fallback.
+            _raise_if_cancelled(self.request.cancel_token, self.task_id)
+            outgoing = {**kwargs, "messages": messages}
+            if isinstance(policy, ModelRetryPolicy) and policy.prepare_stream is not None:
+                outgoing = policy.prepare_stream(self, outgoing)
+            if skill_context:
+                from services.skills.context_budget import assess_context
+                assess_context(outgoing["messages"], outgoing.get("tools"),
+                               self.effective_context_window, outgoing.get("max_tokens"))
             provider_stream = self._adapter.stream_chat(
-                messages=messages,
                 reasoning_effort=reasoning_effort,
                 thinking_mode=thinking_mode,
-                **kwargs,
+                **outgoing,
             )
             provider_iterator = provider_stream.__aiter__()
             self._provider_iterator = provider_iterator

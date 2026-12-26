@@ -50,6 +50,161 @@ class MediaDirective(BaseModel):
         return self
 
 
+def _proposal_source(runtime, request):
+    """Opaque reference to the latest delivered input, never a grant."""
+    from .request_resolution import ordinary_chat, context, current_source
+    from .request_window import input_revision
+    from .reducer import digest
+    if not ordinary_chat(runtime):
+        return None
+    facts = runtime.chat_input_facts
+    bounds = facts.get('host_bounds') or {}
+    revision = input_revision(runtime, request)
+    if (bounds.get('input_revision') != revision or bounds.get('subject') != digest(
+            [request.user_id, request.conversation_id, request.task_id])):
+        return None
+    row = current_source(runtime, request, context(runtime))
+    from .user_changes import turn_events
+    changes = turn_events(runtime)
+    if any(not item.delivered for item in changes) or getattr(runtime, '_steer_messages', ()):
+        return None
+    from .user_changes import followup_event
+    # The adoption RPC registers the same authenticated turn as a delivered event.
+    if not changes or changes[-1].event_id == followup_event(runtime.checkpoint_base, changes, runtime.task_id):
+        if not changes and runtime.task_execution_state is not None:
+            return None
+        source = [row['message_id'], row['source_sha256']]
+    else:
+        source = [str(changes[-1].event_id), changes[-1].message_sha256]
+        if changes[-1].attachments:
+            source.append(changes[-1].model_dump(mode='json')['attachments'])
+    return 'input_' + digest([bounds['subject'], revision, source])[:24]
+
+
+def confirmation_rows(runtime, state=None):
+    from .content_objects import catalog
+    from .request_resolution import groups
+    active = getattr(runtime, 'task_execution_state', None)
+    if active is not None:
+        return catalog(active, for_model=True)
+    return groups(runtime) or (catalog(state, for_model=True) if state else [])
+
+
+def offer_proposal(tools, runtime, request, state):
+    """Only an existing waiting image item needs a confirmation proposal."""
+    rows = confirmation_rows(runtime, state)
+    if not any(row.get('confirmation_tool') == 'generate_image'
+            and any(i.get('awaiting_confirmation') for i in row['items'])
+            for row in rows):
+        return
+    tool = next((t['function'] for t in tools if t['function']['name'] == 'generate_image'), None)
+    if not tool or 'content_source' not in tool['parameters']['properties']:
+        return
+    source = _proposal_source(runtime, request)
+    if source:
+        tool['parameters']['properties']['confirmation_proposal'] = {
+            'type': 'string', 'enum': [source],
+            'description': '仅在最新用户消息明确确认已有等待项时引用该消息，配合对应版本的content_source逐项提议。同一消息确认多项时在同一批逐项调用，不重复询问。'}
+
+
+def check_proposal(runtime, request, call, gate):
+    """Consume proposal metadata here. Never copy it to native image arguments."""
+    if call['name'] != 'generate_image':
+        return gate
+    try:
+        args = json.loads(call['arguments'])
+    except (KeyError, TypeError, ValueError):
+        return gate
+    if not isinstance(args, dict) or 'confirmation_proposal' not in args:
+        return gate
+    if gate and gate[0] != 'CHAT_MEDIA_AWAITING_USER':
+        return gate
+    source = _proposal_source(runtime, request)
+    if (not source or args['confirmation_proposal'] != source or not gate
+            or set(args) != {'content_source', 'confirmation_proposal'}):
+        return ('CONTENT_CONFIRMATION_PROPOSAL_INVALID', '确认提议须引用当前消息和对应的待确认稿件条目。未派发。')
+    from .request_window import input_guard
+    from .contracts import TaskError
+    from .content_source import call_state
+    from .content_objects import is_current, _load_record
+    reference = args['content_source']
+    state = call_state(runtime, call)
+    if not state or not isinstance(reference, dict) or not is_current(state, reference.get('artifact_id')):
+        return ('CONTENT_BASE_VERSION_CHANGED', '稿件已变化，未派发。')
+    guard = input_guard(runtime)
+    if guard is None:
+        return ('CONTENT_CONFIRMATION_PROPOSAL_INVALID', '无法核实输入，未派发。')
+    try:
+        guard()
+        artifact, _, _ = _load_record(state, {k:reference[k] for k in (
+            'artifact_id', 'sha256', 'item_index', 'revision', 'plan_id') if k in reference})
+    except (ValueError, TaskError) as error:
+        return (str(error), '当前输入已变化或尚未处理，未派发。')
+    from .reducer import digest
+    saved = next((b for b in state.call_bindings if b.call_id == artifact.source_call_id), None)
+    seen = sorted(getattr(runtime, 'task_direct_seen', ()))
+    if runtime.task_execution_state is None:
+        return None  # Handoff only. No decision until adoption supplies the event.
+    from .user_changes import turn_events
+    latest = turn_events(runtime)[-1]
+    if (not saved or str(latest.event_id) not in seen or saved.input_sha256 == digest(seen)):
+        return ('CONTENT_CONFIRMATION_PROPOSAL_INVALID', '确认须来自该版本保存后送达的消息。')
+    return None
+
+
+def resolve_proposals(runtime, request, calls, gates):
+    """Bind one model-selected set of waiting slots to one delivered user event."""
+    from .content_source import call_state
+    from .content_objects import _load_record
+    from .contracts import TaskError
+    proposals = {}
+    for call in calls:
+        if call['name'] != 'generate_image':
+            continue
+        try:
+            args = json.loads(call['arguments'])
+        except (ValueError, TypeError):
+            continue
+        if isinstance(args, dict) and 'confirmation_proposal' in args:
+            proposals[call['id']] = (call, args)
+    if not proposals:
+        return calls
+    invalid = ('CONTENT_CONFIRMATION_PROPOSAL_INVALID', '确认须对应同一版本的不同待确认条目。')
+    selected = []
+    identity = None
+    cleaned = {}
+    for key, (call, args) in proposals.items():
+        error = check_proposal(runtime, request, call, gates.get(key))
+        if error:
+            gates[key] = error
+            break
+        ref = args['content_source']
+        state = call_state(runtime, call)
+        artifact, record, _ = _load_record(state, {k: ref[k] for k in ('artifact_id', 'item_index')})
+        if (identity and identity != (artifact.id, record.revision)) or ref['item_index'] in selected:
+            break
+        identity = (artifact.id, record.revision)
+        selected.append(ref['item_index'])
+        cleaned[key] = dict(call, arguments=json.dumps({'content_source': ref}, ensure_ascii=False))
+    else:
+        decision = MediaDirective(tool='generate_image', approved=selected, confirmation_only=True,
+                                  artifact_id=artifact.id, revision=record.revision)
+        if not any(_check_directive(c, state, decision) for c in cleaned.values()):
+            try:
+                if runtime.task_execution_state is not None:
+                    record_decision(runtime, request, state, decision)
+            except TaskError as error:
+                invalid = (str(error), '本次确认与已记录的条目不一致。')
+            else:
+                for key in cleaned:
+                    gates.pop(key, None)
+                return [cleaned.get(c['id'], c) for c in calls]
+    for key in proposals:
+        if not gates.get(key) or gates[key][0] == 'CHAT_MEDIA_AWAITING_USER':
+            gates[key] = invalid
+    return calls
+
+
 def directive(request, runtime):
     projection = request_projection(runtime, request)
     raw = (projection.get('request_context') or {}).get('media')
@@ -67,9 +222,10 @@ def record_decision(runtime, request, state, value):
     from .contracts import TaskError
     if not value.confirmation_only or not value.approved:
         return
-    changes = getattr(getattr(runtime, 'task_user_changes', None), 'items', ())
+    from .user_changes import turn_events
+    changes = turn_events(runtime)
     source = next((c for c in reversed(changes) if c.delivered and str(c.owner_task_id)==str(runtime.task_id)), None)
-    if source is None or source.attachments:
+    if source is None or str(source.event_id) not in getattr(runtime, 'task_direct_seen', ()):
         return
     pending = [row for row in content.catalog(state, for_model=True)
                if row.get('confirmation_tool')==value.tool
@@ -83,6 +239,8 @@ def record_decision(runtime, request, state, value):
     proof = {'event_id':str(source.event_id), 'owner_task_id':str(source.owner_task_id),
         'message_sha256':source.message_sha256, 'artifact_id':artifact.id, 'object_key':record.object_key,
         'revision':record.revision, 'tool':value.tool, 'approved_items':sorted(value.approved)}
+    if source.attachments:
+        proof['attachments'] = source.model_dump(mode='json')['attachments']
     if record.version == 3:
         from .content_blocks import recipe_identity
         proof['recipes'] = recipe_identity(record, sorted(value.approved))
@@ -131,7 +289,8 @@ def _check_directive(call, state, value, *, allow_new=False):
         if not isinstance(reference, dict):
             if call['name']=='generate_image' and isinstance(arguments.get('plan_source'),dict) and not pending:
                 return None  # Native plan identity and its item conditions are checked at preparation.
-            if pending and not allow_new or current_wait or approval:
+            independent = isinstance(arguments.get('draft'), dict) and 'content_source' not in arguments
+            if (pending and not (allow_new or independent)) or current_wait or approval:
                 return ('CONTENT_CONFIRMATION_REFERENCE_REQUIRED', '确认必须绑定真实已保存条目。')
             return None
         artifact, record, _ = content._load_record(state, {k: reference[k] for k in ('artifact_id','item_index','sha256') if k in reference})

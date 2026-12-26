@@ -73,6 +73,7 @@ class ChatToolMixin(ChatToolResultMixin):
         image_binding_writer=None,
         task_image_operations=None,
         recovery_only=False,
+        prepared_inline_ids=frozenset(),
         chat_source_bindings=None,
         action_limit=None,
     ) -> List[tuple]:
@@ -142,10 +143,13 @@ class ChatToolMixin(ChatToolResultMixin):
         executor.action_limit = action_limit
         executor.check_input = input_guard(getattr(self, '_actor_runtime', None))
         executor.knowledge_candidates = knowledge_candidates
+        executor._chat_input_facts = getattr(getattr(self, '_actor_runtime', None), 'chat_input_facts', None)
         executor._task_image_operations = task_image_operations
         executor._task_execution_state = getattr(getattr(self,'_actor_runtime',None),'task_execution_state',None)
         executor._task_user_changes = getattr(getattr(self,'_actor_runtime',None),'task_user_changes',None)
-        executor._task_recovery_only = recovery_only
+        executor._task_recovery_ids = frozenset(
+            call['id'] for call in tool_calls if recovery_only and call['id'] not in prepared_inline_ids
+        )
         executor._chat_source_bindings = chat_source_bindings or {}
         executor.tool_runtime.context()  # clear any previous execution identity before restore
         if getattr(self, "_tool_selection_history_task_id", None) == task_id:
@@ -263,7 +267,7 @@ class ChatToolMixin(ChatToolResultMixin):
         )
         try:
             runtime = executor.tool_runtime
-            recovery_only = getattr(executor, '_task_recovery_only', False)
+            recovery_only = tc['id'] in getattr(executor, '_task_recovery_ids', ())
             if tc["name"] == "generate_image" and runtime.context(tc["id"]).entrypoint == "model":
                 from services.tools.argument_validation import parse_model_image_arguments
                 args = parse_model_image_arguments(runtime.registry.require(tc["name"]), tc.get("arguments"))
@@ -312,6 +316,9 @@ class ChatToolMixin(ChatToolResultMixin):
                 return await ChatToolResultMixin._process_tool_result(self, tc, result, result_ctx)
             return await ChatToolResultMixin._process_tool_exception(self, tc, error, result_ctx)
         result_ctx = replace(result_ctx, elapsed_ms=int((time.monotonic() - started_at) * 1000))
+        from services.tools.resource_access import workspace_result
+        if workspace_result(tc['name']):
+            result_ctx = replace(result_ctx, execution_context=runtime.context(tc['id']))
         # Delivery errors are outside the business/ledger completion boundary.
         try:
             return await ChatToolResultMixin._process_tool_result(self, tc, result, result_ctx)

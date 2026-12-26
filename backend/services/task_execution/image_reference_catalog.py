@@ -268,12 +268,13 @@ class ImageReferences:
                 example = {'view_image': {'image_ref': message_handle}}
                 function['description'] += (' 当前可用核图参数示例（只说明字段，不替用户选图）：'
                     + json.dumps(example, ensure_ascii=False)
-                    + '。核图不等于展示，需展示时核对后单独选择目标。')
+                    + '。核图不会向用户展示图片。')
         selection_handle = next((handle for handle in self.references if 'message_id' in self.references[handle]
             and (self.ready_image_refs is None or handle in self.ready_image_refs)), None)
         if self.ready_image_refs is not None:
             selection_handle = self.example_image_ref if self.example_image_ref in self.ready_image_refs else None
-        if isinstance(function, dict) and function.get('name') == 'resolve_request_target' and selection_handle:
+        if (isinstance(function, dict) and function.get('name') == 'resolve_request_target' and selection_handle
+                and 'intent' in function['parameters']['properties']):
             from .image_history import selection_arguments
             purposes = ([self.selection_action] if self.selection_action else
                 [('edit', None), ('explain', 'display_existing'), ('explain', 'analyze'), ('write', None)])

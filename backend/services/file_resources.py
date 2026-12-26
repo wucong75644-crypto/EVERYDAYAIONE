@@ -197,7 +197,7 @@ class FileTargetResolver:
     @property
     def codec(self):
         return FileReferenceCodec(org_id=getattr(self.owner, "org_id", None),
-            owner_id=getattr(self.owner, "workspace_user_id", self.owner.user_id),
+            owner_id=self.owner.workspace_user_id if hasattr(self.owner, "workspace_user_id") else self.owner.user_id,
             scope=getattr(self.owner, "context_scope", "user"))
 
     def guarded(self, value: str) -> Path:
@@ -307,3 +307,99 @@ class FileTargetResolver:
     def reference(self, path: Path) -> str:
         path = self.guarded(str(path))
         return self.codec.issue(str(path.relative_to(self.root)), file_version(path))
+
+
+def directory_version(path):
+    info = path.stat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("Expected workspace directory")
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _visible_sources(context, sources):
+    from core.config import get_settings
+    from services.file_executor import FileExecutor, FileOperationError
+    from services.tools.resource_access import ResourceAccessBoundary
+
+    if context is None or not isinstance(sources, dict):
+        return [], False
+    visible = []
+    complete = bool(sources)
+    files = None
+    codec = FileReferenceCodec(org_id=context.org_id, owner_id=context.workspace_owner_id, scope=context.context_scope)
+    for action, refs in sources.items():
+        if action not in ('browse', 'list', 'read') or not isinstance(refs, list) or not refs:
+            complete = False
+            continue
+        for ref in refs:
+            if not isinstance(ref, str):
+                complete = False
+                continue
+            try:
+                boundary = ResourceAccessBoundary.from_dict(context.resource_access)
+                path, version = codec.decode(ref)
+                directory = action == 'browse'
+                boundary.require('list' if directory else action, path, browse=directory)
+                if files is None:
+                    files = FileExecutor(get_settings().file_workspace_root, context.workspace_owner_id,
+                                         context.org_id, create_root=False)
+                target = files.resolve_safe_path(path)
+                if (directory_version(target) if directory else file_version(target)) != version:
+                    complete = False
+                    continue
+                visible.append((action, path, ref))
+            except (KeyError, TypeError, ValueError, OSError, FileOperationError):
+                complete = False
+    return visible, complete
+
+
+@dataclass(frozen=True)
+class WorkspaceView:
+    replacement: str | None
+    image_refs: frozenset[str]
+
+
+def empty_search_sources(boundary):
+    """Bind a negative observation to its original search scope without storing paths."""
+    scope = json.dumps(boundary.as_dict(), sort_keys=True).encode()
+    return {"search_status": "empty", "scope_digest": hashlib.sha256(scope).hexdigest()}
+
+
+def result_sources(raw):
+    """Only the native empty search result can attest absence of matches."""
+    from services.agent.agent_result import AgentResult
+    if not isinstance(raw, AgentResult):
+        return None
+    metadata = raw.metadata
+    sources = metadata.get('workspace_sources')
+    if isinstance(sources, dict) and 'search_status' in sources:
+        if (raw.status != 'empty' or metadata.get('resource_scope') != 'workspace'
+                or raw.data or raw.file_ref or raw.error_message):
+            return {}
+    return sources
+
+
+def workspace_view(context, sources, *, legacy=False):
+    """Check the individual objects once. Never reuse a partially authorized summary."""
+    if isinstance(sources, dict) and 'search_status' in sources:
+        from services.tools.resource_access import ResourceAccessBoundary
+        try:
+            boundary = ResourceAccessBoundary.from_dict(context.resource_access)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            boundary = None
+        if not legacy and boundary and boundary.permits("list") and sources == empty_search_sources(boundary):
+            # Never reuse free text or any attachment from an empty receipt.
+            return WorkspaceView("工作区获准搜索范围内未找到匹配文件", frozenset())
+        sources = {}
+    visible, complete = _visible_sources(context, sources)
+    images = frozenset(ref for action, _, ref in visible if action == 'list')
+    if complete and not legacy:
+        return WorkspaceView(None, images)
+    lines = ['操作已结束。仅显示当前可核实的工作区条目。']
+    for action, path, ref in visible:
+        name = json.dumps(path, ensure_ascii=False)
+        if action == 'browse':
+            lines.append(f'  [目录] {name}')
+        elif action == 'list':
+            lines.append(f'  [文件] {name}\n    resource_ref: {ref}')
+    return WorkspaceView('\n'.join(lines), images)

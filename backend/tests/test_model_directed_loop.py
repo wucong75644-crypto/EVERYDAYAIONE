@@ -138,6 +138,22 @@ async def test_invalid_resume_is_correctable_without_transferring_or_dispatching
     h._execute_tool_calls.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_missing_resume_source_preserves_independent_read(monkeypatch):
+    r,p,h,req=case()
+    seen=[]
+    async def run(calls,*args,**kwargs):
+        seen.extend(calls)
+        return [(c,'查询结果',False,'查询结果') for c in calls]
+    h._execute_tool_calls.side_effect=run
+    monkeypatch.setattr('services.handlers.chat.execution_engine.compact_tool_context',AsyncMock())
+    await execute(r,p,h,req,[call('resume_task_execution',{'relation':'continue'},'resume'),
+                             call('web_search',{'query':'商品资料'},'search')])
+    assert [c['id'] for c in seen]==['search']
+    assert sum(bool(m.get('tool_calls')) for m in p.messages)==1
+    assert {m['tool_call_id'] for m in p.messages if m.get('role')=='tool'}=={'resume','search'}
+
+
 def test_rejected_unstarted_job_is_retired_but_accepted_job_is_never_discarded():
     from services.task_execution.direct_loop import retire_not_dispatched
     from tests.test_model_directed_records import operation_state

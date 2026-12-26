@@ -139,13 +139,15 @@ class ToolResult:
         from .mcp_boundary import MCPError, MCPTimeoutError
         from .resource_access import ResourceAccessError
         from services.file_resources import FileTargetError
-        from services.agent.image.ecommerce_planner.arguments import PlannerArgumentValidationError
 
         # Only these domain exceptions own a public receipt contract.
         receipt = isinstance(error, (
-            MCPError, MCPTimeoutError, ToolArgumentValidationError, PlannerArgumentValidationError,
+            MCPError, MCPTimeoutError, ToolArgumentValidationError,
             ModelArgumentError, ResourceAccessError, FileTargetError,
         ))
+        if call.name == 'plan_ecommerce_images' and isinstance(error, ValueError):
+            from services.agent.image.ecommerce_planner.arguments import PlannerArgumentValidationError
+            receipt = receipt or isinstance(error, PlannerArgumentValidationError)
         code = error.code if receipt else classify(error, handler_started=handler_started)
         cancelled = isinstance(error, asyncio.CancelledError)
         status = "cancelled" if cancelled else "timeout" if isinstance(error, TimeoutError) else "error"
@@ -309,6 +311,13 @@ class ToolResult:
 
     def validation_issues(self) -> list[str]:
         return self.raw.validate() if self.kind == "agent" else []
+
+    @property
+    def workspace_sources(self):
+        if self.kind == "file_read" and self.raw._resource_ref:
+            return {"list": [self.raw._resource_ref]}
+        from services.file_resources import result_sources
+        return result_sources(self.raw)
 
     @property
     def model_image_blocks(self) -> list[dict[str, Any]]:

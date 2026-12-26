@@ -29,6 +29,8 @@ class PreparedChatStream:
     knowledge_input_facts: Any = None
     knowledge_candidates: Any = None
     consumed_attempt: Any = None
+    turn_action_limit: str | None = None
+    turn_authorization: Any = None
 
     @property
     def adapter(self) -> Any:
@@ -154,15 +156,49 @@ async def prepare_chat_stream(
     def prepare_attempt(session, kwargs):
         # 保留工具循环传入的工具列表；Provider 特有搜索工具按每次实际模型添加。
         tools = list(kwargs.get("tools") or [])
-        authorized = prepared.execution_context.authorized_tool_names
-        if authorized is None and kwargs.get("enable_builtin_tools", True):
+        from dataclasses import replace
+        from services.task_execution.request_window import effective_limit
+        from services.tools.resource_access import FILE_ACTIONS, ResourceAccessBoundary, project_workspace_receipts
+        from services.tools import ToolPolicy, build_legacy_catalog
+
+        context = prepared.execution_context
+        authorized = context.authorized_tool_names
+        issued = getattr(prepared, 'turn_authorization', None)
+        context = replace(context, action_limit=effective_limit(
+            context.action_limit, getattr(prepared, 'turn_action_limit', None)))
+        if issued is not None:
+            context = replace(context, authorization_snapshot={
+                **issued.authorization_snapshot, **context.authorization_snapshot})
+        if kwargs.get('messages'):
+            messages, _ = project_workspace_receipts(context, kwargs['messages'], [], wire=True)
+            kwargs = {**kwargs, 'messages': messages}
+        registry = build_legacy_catalog()
+        policy = ToolPolicy(registry)
+
+        def permitted(tool):
+            if not isinstance(tool, dict):
+                return True
+            name = tool.get('function', {}).get('name')
+            if not name or registry.get(name) is None:
+                return True
+            if name in FILE_ACTIONS and context.resource_access:
+                if not ResourceAccessBoundary.from_dict(context.resource_access).permits(FILE_ACTIONS[name]):
+                    return False
+            return ((authorized is None or name in authorized)
+                    and registry.check_access(name, context, policy=policy).allowed)
+
+        tools = [tool for tool in tools if permitted(tool)]
+        choice = kwargs.get('tool_choice')
+        if (isinstance(choice, dict) and not permitted(choice)) or (not tools and choice == 'required'):
+            kwargs = {**kwargs, 'tool_choice': 'auto' if tools else None}
+        search_allowed = (kwargs.get("enable_builtin_tools", True)
+                          and ToolPolicy.within_request(context.action_limit, "read")
+                          and (authorized is None or "web_search" in authorized))
+        if authorized is None and search_allowed:
             _prepare_provider_tools(session, tools, needs_google_search, session.model_id, task_id)
         # Keep the filtered function available for each retry. The adapter decides
         # whether its hosted implementation can replace it for the actual model.
-        builtin_allowed = kwargs.get("enable_builtin_tools", True) and (
-            authorized is None or "web_search" in authorized
-        )
-        return {**kwargs, "tools": tools, "enable_builtin_tools": builtin_allowed}
+        return {**kwargs, "tools": tools, "enable_builtin_tools": search_allowed}
 
     retry_policy.prepare_stream = prepare_attempt
 

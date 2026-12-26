@@ -195,6 +195,16 @@ def record_calls(state, bootstrap, calls, registry,*,input_sha256=None,media_slo
                     and prior.split(':', 1)[0] == slot.split(':', 1)[0]}
         same_slot = [v for v in previous_operations if slot and prior_slots.get(v.step_id) == slot
                      and v.status != 'failed_before_dispatch']
+        if same_slot and content_item_identity(thaw(call.arguments)):
+            from .content_objects import is_regeneration_variant
+            args = thaw(call.arguments)
+            variant = args.get('variant_id')
+            proof = (args.get('source_prompt') or {}).get('content_object') or {}
+            if is_regeneration_variant(variant) and proof.get('arguments', {}).get('variant_id') == variant:
+                # Only a completed, earlier input can be superseded. Pending,
+                # unknown and same-input operations still own their slots.
+                same_slot = [op for op in same_slot if op.status != 'completed' or any(
+                    b.step_id == op.step_id and b.input_sha256 in (None, input_sha256) for b in bindings)]
         if any(v.arguments_sha256 != checksum or v.status in {'completed', 'failed_after_dispatch'} for v in same_slot):
             raise TaskError('TASK_DIRECT_RESULT_REUSE_REQUIRED')
         matches = [v for v in previous_operations

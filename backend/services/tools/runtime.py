@@ -104,7 +104,7 @@ class ToolRuntime:
         if (context.entrypoint != "model" or context.execution_mode != "interactive"
                 or context.scheduled_publish_grant is not None
                 or not spec.static_safe_read or call.name in FILE_TOOLS
-                or getattr(self.executor, "_task_recovery_only", False)
+                or call.call_id in getattr(self.executor, "_task_recovery_ids", ())
                 or call.call_id in getattr(self.executor, "_chat_source_bindings", {})):
             return False
         return True
@@ -148,7 +148,7 @@ class ToolRuntime:
                 if source.get('kind')=='content_object':
                     from services.task_execution.content_objects import compile_input
                     current,_=compile_input(self.executor._task_execution_state,call.name,original,source['reference'],allow_old=source.get('allow_old',False))
-                elif getattr(self.executor, '_task_recovery_only', False):
+                elif call.call_id in getattr(self.executor, '_task_recovery_ids', ()):
                     from services.handlers.chat_input_handoff import rebind_call
                     current = await asyncio.to_thread(rebind_call, self.executor.db, context.task_id,
                         context, call.name, original, source)
@@ -168,7 +168,7 @@ class ToolRuntime:
                 if name == "generate_image" and context.entrypoint == "model":
                     from .argument_validation import validate_model_image_arguments
                     validate_model_image_arguments(self.registry.get(name), call.arguments)
-                if context.entrypoint == "model" and not getattr(self.executor, "_task_recovery_only", False):
+                if context.entrypoint == "model" and not getattr(lifecycle, "recovery_only", False):
                     from .model_contracts import REVIEWED_MODEL_TOOLS, model_argument_error, ModelArgumentError
                     if name in REVIEWED_MODEL_TOOLS:
                         parameters = self.registry.require(name).to_schema()["function"]["parameters"]
@@ -201,7 +201,7 @@ class ToolRuntime:
                 requires_admission = getattr(lifecycle, "requires_admission", None)
                 managed = requires_admission is not None and requires_admission(decision) is True
                 if managed:
-                    row = await lifecycle.lookup(call, context, decision, executor=self.executor)
+                    row = await lifecycle.lookup(call, context, decision, executor=self.executor, original_call=original_call)
                     self.check_lifetime(context)
                     if row and row["status"] == "succeeded":
                         _, _, result = await self.service.admit_invocation(call, lifecycle.admission(

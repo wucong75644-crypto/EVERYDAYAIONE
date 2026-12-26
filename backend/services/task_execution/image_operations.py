@@ -114,6 +114,21 @@ class ImageOperationLifecycle(ActorToolLifecycle):
                         and existing.invocation_id == call.call_id):
                     return await super().replay(call, context, decision)
                 return None  # Fresh/repaired calls still need current approval.
+            store = self.coordinator.store
+            if self.recovery_only and callable(getattr(store, 'effect_result', None)):
+                # Recovery is a read under the current lease, never a fresh
+                # reservation with the earlier input's authority.
+                state = runtime.task_execution_state
+                if existing.arguments_sha256 != binding.arguments_sha256 or existing.step_id != binding.step_id:
+                    raise TaskError('TASK_IMAGE_ARGUMENTS_CHANGED')
+                if existing.status in {'reserved', 'uncertain'}:
+                    write = await store.reconcile_image(state, operation_id=identity)
+                    self.coordinator.adopt(write)
+                    return self.replay_result(write, call, context, decision)
+                record = await store.effect_result(state, identity)
+                if not isinstance(record.get('result'), dict):
+                    raise UncertainToolInvocationError('TASK_OPERATION_RECONCILIATION_REQUIRED')
+                return self._replayed(record['result'], call, context, decision)
             write = await self._begin(call)
             return self.replay_result(write, call, context, decision)
 

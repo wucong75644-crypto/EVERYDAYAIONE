@@ -32,22 +32,8 @@ async def current_tool_context(handler, prepared, registry):
     return await prepare_initial_context(handler, host, registry=registry)
 
 
-def prepare_tool_turn(
-    *,
-    core_tools: list[str] | list[dict[str, Any]] | None,
-    discovered_names: set[str],
-    org_id: str | None,
-    turn: int,
-    messages: list[dict[str, Any]],
-    tool_context: Any,
-    permission: Any,
-    execution_context: Any = None,
-    registry=None,
-) -> list[dict[str, Any]]:
-    """构建本轮工具列表并追加退出附件与权限提醒。
-
-    工具状态随结果一次性追加；此处不能重写已发送的历史前缀。
-    """
+def visible_schemas(registry, execution_context, permission, org_id, core_tools, discovered_names):
+    """Resolve the host offer without appending model reminders."""
     from dataclasses import replace
     from services.tools import ToolPolicy, LegacyAdvertisement, build_legacy_catalog
     if execution_context is None:
@@ -64,6 +50,26 @@ def prepare_tool_turn(
         discovered_names=discovered_names,
     ).advertised_schemas()
 
+    return current_tools
+
+
+def prepare_tool_turn(
+    *,
+    core_tools: list[str] | list[dict[str, Any]] | None,
+    discovered_names: set[str],
+    org_id: str | None,
+    turn: int,
+    messages: list[dict[str, Any]],
+    tool_context: Any,
+    permission: Any,
+    execution_context: Any = None,
+    registry=None,
+) -> list[dict[str, Any]]:
+    """构建本轮工具列表并追加退出附件与权限提醒。
+
+    工具状态随结果一次性追加；此处不能重写已发送的历史前缀。
+    """
+    current_tools = visible_schemas(registry, execution_context, permission, org_id, core_tools, discovered_names)
     if permission.need_exit_attachment:
         messages.append(
             {
@@ -175,15 +181,18 @@ def apply_tool_results(
     tool_context: Any,
     recorded_tool_call_ids: Collection[str] = (),
     delivery_providers: Collection[str] = (),
+    image_sources=None,
 ) -> list[str]:
     """把工具结果写回模型消息和 tool_step，返回待注入的图片 URL。"""
     image_urls: list[str] = []
     from services.tools.result import ToolResult
+    from services.tools.resource_access import workspace_result
     from services.handlers.chat.content_tools import video_receipt_kind
     from services.handlers.tool_loop_context import append_context_metadata
 
     tool_context.update_from_batch(tool_results)
     for call, result, is_error, display_text in tool_results:
+        previous = len(image_urls)
         if isinstance(result, ToolResult):
             image_urls.extend(block["image_url"]["url"] for block in result.model_image_blocks)
         elif (
@@ -192,6 +201,18 @@ def apply_tool_results(
             and result.image_url
         ):
             image_urls.append(result.image_url)
+        raw = result.raw if isinstance(result, ToolResult) else result
+        from services.file_resources import result_sources
+        sources = result_sources(raw)
+        if isinstance(raw, FileReadResult) and (raw._resource_ref or workspace_result(call['name'])):
+            sources = {'list': [raw._resource_ref]}
+            if image_sources is not None:
+                for index in range(previous, len(image_urls)):
+                    image_sources[index] = (call['id'], raw._resource_ref)
+        if is_error:
+            sources = None
+        elif workspace_result(call['name']) and not sources:
+            sources = {}
         if call["id"] not in recorded_tool_call_ids:
             content = unpack_tool_result(result)
             receipt = video_receipt_kind(result) if call['name'] == 'generate_video' and not is_error else None
@@ -203,6 +224,7 @@ def apply_tool_results(
                 "role": "tool",
                 "tool_call_id": call["id"],
                 "content": content,
+                **({'_workspace_sources': sources} if sources is not None else {}),
             })
         _complete_tool_step(
             content_blocks,
@@ -210,6 +232,7 @@ def apply_tool_results(
             is_error,
             display_text,
             start_times.get(call["id"]),
+            sources=sources,
             artifacts=(result.artifacts if call['name'] in delivery_providers and isinstance(result, ToolResult)
                        and result.kind == 'agent' and result.status == 'success'
                        and result.outcome == 'succeeded' and not result.execution.cancelled else None),
@@ -228,7 +251,7 @@ def _complete_tool_step(
     is_error: bool,
     output: str,
     started_at: float | None,
-    *, artifacts=None,
+    *, artifacts=None, sources=None,
 ) -> None:
     elapsed_ms = (
         int((time.monotonic() - started_at) * 1000)
@@ -242,6 +265,8 @@ def _complete_tool_step(
             block["status"] = "error" if is_error else "completed"
             block["elapsed_ms"] = elapsed_ms
             block["output"] = output
+            if sources is not None:
+                block["_workspace_sources"] = sources
             if not is_error and artifacts is not None:
                 # file_ref may be internal staging data. Only emitted outputs
                 # belong to this call's public delivery protocol.
@@ -253,7 +278,7 @@ def _complete_tool_step(
 def append_tool_images(
     messages: list[dict[str, Any]],
     image_urls: list[str],
-    *, references: list[dict[str, Any]] | None = None,
+    *, references: list[dict[str, Any]] | None = None, image_sources=None,
 ) -> None:
     if not image_urls:
         return
@@ -267,6 +292,8 @@ def append_tool_images(
         }
         for image_url in image_urls
     )
+    for index, source in (image_sources or {}).items():
+        parts[index + 1]['_workspace_image'] = list(source)
     message = {"role": "user", "content": parts}
     if references:
         from services.task_execution.image_visual_input import SOURCES

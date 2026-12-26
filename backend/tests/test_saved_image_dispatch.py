@@ -306,6 +306,8 @@ async def test_historical_source_handoff_carries_all_six_calls_and_current_dispa
     source = {'state': r.task_execution_state.model_dump(mode='json'),
               'checkpoint': {**copy.deepcopy(r.checkpoint_base), 'messages': copy.deepcopy(p.messages)},
               'input_message_id': q.context_anchor.input_message_id, 'message': '六个方案全部生成图片'}
+    from services.task_execution.reducer import digest
+    source['source_sha256']=digest(source['checkpoint'])
     frame = content_tools.semantic_context(q, r)
     r.task_execution_state = None
     r.task_id = str(uuid4())

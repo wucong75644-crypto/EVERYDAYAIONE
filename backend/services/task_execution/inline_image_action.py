@@ -407,7 +407,10 @@ async def prepare(runtime, handler, request, prepared, call, args, registry, *, 
     save_id = 'inline-save-' + digest([turn_id, call['id']])[:32]
     save = content.SaveContent(document=content.ContentDocument(title=item.title, items=(item,)),
                                continue_execution=True, new_content=True)
-    registration_sources=content.registration_source_images(request,runtime)
+    registration_sources = content.registration_source_images(request, runtime)
+    if getattr(runtime, 'chat_input_facts', None) and not semantic_context(request, runtime):
+        selected = [material.reference for material in item.materials]
+        registration_sources = tuple(image for image in registration_sources if image.reference in selected)
     candidate, artifact, saved_document, _ = content.save(runtime, {
         'id': save_id, 'name': content.SAVE, 'arguments': save.model_dump_json(),
     }, registry, has_image_attachments=bool(registration_sources),

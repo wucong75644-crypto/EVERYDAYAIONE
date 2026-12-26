@@ -165,6 +165,7 @@ class NativeWriteLifecycle(ScheduledOperationLifecycle):
 
     async def bind_resolved_arguments(self,original,call,context,decision):
         if not self.runtime.task_execution_state.model_directed:return
+        self._original_call = original
         from .model_directed import resolve_call
         from services.conversation_commands import SafePoint
         import copy
@@ -199,6 +200,15 @@ class NativeWriteLifecycle(ScheduledOperationLifecycle):
         _,key,version=self.binding
         existing=next((op for op in self.runtime.task_execution_state.operations if op.effect_key==key and op.effect_version==version),None)
         if call.name=='erp_execute' and existing is None:require_erp_write_dispatch()
+        if existing is None and self.recovery_only and decision.outcome=='require_confirmation':
+            # Native bindings and operation verification above identify the
+            # slot. Only its fenced begin can reserve it, after fresh approval.
+            from .pending_batch import matches_proposal
+            from services.tools.spec import thaw
+            original = getattr(self, '_original_call', call)
+            if (str(self.handler._actor_turn_id)==str(self.runtime.turn_id)
+                    and matches_proposal(self.runtime, original.call_id, original.name, thaw(original.arguments))):
+                self.recovery_only = False
         if existing is not None and existing.status=='failed_before_dispatch':
             if existing.invocation_id==call.call_id and str(existing.owner_task_id)==str(context.task_id):
                 record=await self.operation_store().effect_result(self.runtime.task_execution_state,existing.id)

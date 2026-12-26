@@ -268,8 +268,9 @@ class ActorWebSink:
         """RESUME 时把 checkpoint 前已确认的 delivery 进度带入新 attempt。"""
         self._text = accumulated_content or ""
         self._content_offsets.clear()
+        from services.tools.resource_access import public_receipt
         self._blocks = [
-            dict(block) for block in (accumulated_blocks or [])
+            public_receipt(block) for block in (accumulated_blocks or [])
             if isinstance(block, dict) and not block.get("internal_image_repair")
         ]
 

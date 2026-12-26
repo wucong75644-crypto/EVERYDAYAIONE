@@ -164,3 +164,28 @@ async def test_full_name_miss_reports_effective_scope(fixture, scope):
     result = await e.tool_runtime.execute("file_search", {"path": NAME, "scope": scope})
     assert not result.execution.handler_started
     assert result.error.retry_context["effective_scope"] == scope
+
+
+async def test_workspace_no_match_requires_native_evidence_and_current_scope(fixture):
+    from types import SimpleNamespace
+    from services.file_resources import result_sources, workspace_view
+    from services.tools.resource_access import resource_boundary
+
+    owner, _, create = fixture
+    create("private/" + NAME)
+    result = await owner.execute("file_search", {"keyword": "no-match-test", "scope": "workspace"})
+    assert result.status == "empty"
+    context = SimpleNamespace(resource_access=resource_boundary(owner).as_dict(),
+                              org_id=None, workspace_owner_id=owner.user_id, context_scope="workspace")
+    result.summary = "private/" + NAME
+    proof = result_sources(result)
+    safe = workspace_view(context, proof).replacement
+    assert "未找到" in safe and NAME not in safe
+    result.status = "success"
+    assert "未找到" not in workspace_view(context, result_sources(result)).replacement
+    for invalid in ({}, {**proof, "read": []}, {**proof, "scope_digest": "wrong"}):
+        assert "未找到" not in workspace_view(context, invalid).replacement
+    for boundary in (ResourceAccessBoundary(), ResourceAccessBoundary(
+            (ResourceRule(("list",), paths=("another.txt",)),), "selection", True)):
+        context.resource_access = boundary.as_dict()
+        assert "未找到" not in workspace_view(context, proof).replacement

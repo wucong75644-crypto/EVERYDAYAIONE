@@ -302,7 +302,11 @@ class ConversationTurnRuntime:
                     root = self.task_execution_state.root_task_id if self.task_execution_state is not None else self.task_bootstrap.task_id
                     prior = {i.event_id for i in self.task_user_changes.items} if self.task_user_changes else set()
                     inbox = await self.task_user_change_capture(command.event_id)
-                    self.task_user_changes = merge(self.task_user_changes, inbox, root_task_id=root)
+                    merged = merge(self.task_user_changes, inbox, root_task_id=root)
+                    if not any(str(item.event_id) == str(command.event_id)
+                               and str(item.owner_task_id) == str(self.task_id) for item in merged.items):
+                        raise RuntimeError('TASK_USER_CHANGE_CAPTURE_UNCONFIRMED')
+                    self.task_user_changes = merged
                     self._steer_messages.extend(i.message for i in self.task_user_changes.items if i.event_id not in prior and not i.delivered)
                     captured_steer = True  # Same transaction saved the source and acknowledged it.
                 else:

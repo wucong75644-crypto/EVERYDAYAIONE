@@ -24,6 +24,10 @@ async def prepare(runtime, request, prepared, *, server_image_plan=False):
     from .reference_boundary import NativeArguments, NativeToolCall
     from .request_resolution import binding, current_image_effects, unresolved
 
+    # Restored native calls are handled by the pending batch reader.
+    # A new chat selection is never a request to synthesize paid calls.
+    if getattr(runtime, 'chat_input_facts', None):
+        return []
     if (runtime is None or not enabled(runtime) or server_image_plan
             or os.getenv('CHAT_SAVED_IMAGE_DISPATCH_ENABLED', 'true').lower() not in {'true', '1', 'yes'}
             or not getattr(prepared, 'content_controls_available', False)

@@ -190,24 +190,27 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
 
         cache = get_file_cache(self.conversation_id)
         lines = [f"当前任务资源 | 共 {len(assets)} 项", "─" * 50]
+        sources = {}
         for asset in assets:
             target = executor.resolve_safe_path(asset.workspace_path)
             if not target.is_file():
                 lines.append(f"  [不可用] {asset.workspace_path}（文件不存在）")
                 continue
-            lines.append(self._file_reference_line(executor, target))
+            lines.append(self._file_reference_line(executor, target, sources=sources))
         return AgentResult(
             summary="\n".join(lines),
             status="success",
             metadata={
                 "resource_scope": "current",
+                "workspace_sources": sources,
                 "asset_ids": [asset.asset_id for asset in assets],
             },
         )
 
-    def _resource_query_options(self, executor, *, content=False):
+    def _resource_query_options(self, executor, *, content=False, access=None):
         from services.tools.resource_access import resource_boundary
-        access = resource_boundary(self)
+        if access is None:
+            access = resource_boundary(self)
         # Preserve old direct FileExecutor callers. Filtering precedes result
         # limits and content search, so unauthorized hits never enter outputs.
         if any({"list", "read"} <= set(r.actions) and "." in r.directories for r in access.rules):
@@ -217,6 +220,16 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
             "list", str(executor.resolve_safe_path(str(path)).relative_to(root)), browse=True,
         ) and (not content or access.permits("read", str(
             executor.resolve_safe_path(str(path)).relative_to(root)) ))}
+
+    def _directory_sources(self, executor, paths):
+        from services.file_resources import FileTargetResolver, directory_version
+        if not paths:
+            return {}
+        resolver = FileTargetResolver(self, executor, action="list")
+        return {"browse": [
+            resolver.codec.issue(str(path.relative_to(resolver.root)), directory_version(path))
+            for path in paths
+        ]}
 
     async def _list_directory(
         self, executor: Any, args: Dict[str, Any],
@@ -234,8 +247,12 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
                 summary=data["error"], status="error",
                 error_message=data["error"], metadata={"retryable": False},
             )
+        paths = [Path(d["abs_path"]) for d in data["dirs"]]
+        if data["path"] not in ("", "."):
+            paths.append(executor.resolve_safe_path(data["path"]))
+        sources = self._directory_sources(executor, paths)
         if not data["dirs"] and not data["files"]:
-            return AgentResult(summary=f"目录为空: {data['path']}", status="empty")
+            return AgentResult(summary=f"目录为空: {data['path']}", status="empty", metadata={"workspace_sources": sources})
 
         total = len(data["dirs"]) + len(data["files"])
         lines = [f"目录: {data['path']} | 共 {total} 项"]
@@ -249,34 +266,44 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
             lines.append(f"  [目录] {d['name']}/")
 
         for f in data["files"]:
-            lines.append(self._file_reference_line(executor, Path(f["abs_path"])))
+            lines.append(self._file_reference_line(executor, Path(f["abs_path"]), sources=sources))
 
         if data["truncated"]:
             lines.append("结果不完整，请缩小搜索范围；不能据此断言目标唯一。")
-        return AgentResult(summary="\n".join(lines), status="success")
+        return AgentResult(summary="\n".join(lines), status="success", metadata={"workspace_sources": sources})
 
     async def _search_files(self, executor: Any, args: Dict[str, Any]) -> Any:
         from services.agent.agent_result import AgentResult
-        data = await executor.file_search_entries(**self._resource_query_options(executor, content=bool(args.get("search_content"))), **{
+        from services.tools.resource_access import resource_boundary
+        access = resource_boundary(self)
+        options = self._resource_query_options(executor, access=access, content=bool(args.get("search_content")))
+        data = await executor.file_search_entries(**options, **{
             k: v for k, v in args.items()
             if k in ("keyword", "path", "search_content", "file_pattern")
         })
         if data["error"]:
             return AgentResult(summary=data["error"], status="error", error_message=data["error"])
         if not data["entries"]:
-            return AgentResult(summary="工作区获准搜索范围内未找到匹配文件", status="empty",
-                               metadata={"resource_scope": "workspace"})
+            from services.file_resources import empty_search_sources
+            return AgentResult(
+                summary="工作区获准搜索范围内未找到匹配文件", status="empty",
+                metadata={"resource_scope": "workspace", "workspace_sources": empty_search_sources(access)},
+            )
         lines = [f"搜索结果 | 共 {len(data['entries'])} 项"]
+        sources = self._directory_sources(executor, [
+            Path(hit["abs_path"]) for hit in data["entries"] if hit["is_dir"]
+        ])
         for hit in data["entries"]:
             if hit["is_dir"]:
                 lines.append(f"  [目录] {hit['path']}")
             else:
-                lines.append(self._file_reference_line(executor, Path(hit["abs_path"])))
+                lines.append(self._file_reference_line(executor, Path(hit["abs_path"]), sources=sources))
                 if hit["preview"] is not None:
+                    sources.setdefault("read", []).append(sources["list"][-1])
                     lines.append(f"    行 {hit['line']}: {hit['preview']}")
         if data["truncated"]:
             lines.append("结果不完整，请缩小搜索范围；不能据此断言目标唯一。")
-        return AgentResult(summary="\n".join(lines), status="success")
+        return AgentResult(summary="\n".join(lines), status="success", metadata={"workspace_sources": sources})
 
     # ================================================================
     # file_analyze：数据文件结构读取（Excel/CSV → prescan → Parquet）

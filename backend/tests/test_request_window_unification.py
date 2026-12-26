@@ -125,6 +125,18 @@ async def test_waiting_approval_must_match_selected_object_and_indices():
         window.normalize_media(frame, row)
 
 
+def paired_attempt(initial, calls, *, owner, root, revision, source_sha256, relation='continue'):
+    from services.task_execution.direct_loop import content_references
+    from services.task_execution.reducer import digest
+    from services.handlers.chat.execution_engine import _assistant_tool_message
+    initial['_task_resume_attempt'] = dict(call_id=None, call_ids=[c['id'] for c in calls],
+        calls_sha256=digest(calls), references=content_references(calls), owner=str(owner),
+        root=str(root), input_revision=revision, source_sha256=source_sha256, relation=relation)
+    initial.setdefault('messages', []).append(_assistant_tool_message('', calls))
+    initial['messages'].extend(dict(role='tool',tool_call_id=c['id'],
+        content=json.dumps(dict(ok=False,status='pending_handoff'))) for c in calls)
+
+
 def test_handoff_call_recovery_uses_durable_proposal_not_chat_transcript():
     from services.task_execution.direct_loop import restored_content_calls
     root, owner = str(uuid4()), str(uuid4())
@@ -138,6 +150,9 @@ def test_handoff_call_recovery_uses_durable_proposal_not_chat_transcript():
             owner_task_id=owner, message_sha256='new-message')]), task_direct_seen=set(),
         checkpoint_base={'_task_followup': {'source_root_task_id': root, 'input_sha256': 'new-message'},
             '_task_followup_input_checkpoint': initial})
+    assert restored_content_calls(runtime, {'generate_video'}) == []  # Delivery alone cannot dispatch.
+    from services.task_execution.request_window import input_revision
+    paired_attempt(initial, [chosen],owner=owner,root=root,revision=input_revision(runtime,None),source_sha256='a'*64)
     resumed, = restored_content_calls(runtime, {'generate_video'})
     assert resumed['name'] == 'generate_video' and resumed['id'] == 'saved-choice:continued'
     assert restored_content_calls(runtime, {'generate_image'}) == []
@@ -308,7 +323,8 @@ async def test_draft_route_and_target_repair_share_current_user_execution_decisi
     assert routed['intent'] == expected
     assert routed['image_count'] == 1
     assert routed['request_context']['media'].get('tool') == ('generate_image' if expected != 'write' else None)
-    r.checkpoint_base[rr.CONTEXT] = {'input_message_id': str(uuid4()), 'requests': [], 'catalog_version': 2}
+    from tests.test_request_resolution import anchored_catalog
+    q = anchored_catalog(r, q)
     p.ecom_workflow = SimpleNamespace(save=AsyncMock(),
         value=WorkflowBinding(kind='ordinary_image', root_task_id=r.task_id, window_task_id=r.task_id,
             generation_run_id=str(uuid4()), intent='other', request_context=ImageRequestContext.model_validate(frame)))
@@ -327,7 +343,8 @@ async def test_negative_execution_decision_survives_target_repair_on_same_input(
     from tests.test_model_directed_loop import case
 
     r, p, _, q = case()
-    r.checkpoint_base[rr.CONTEXT] = {'input_message_id': str(uuid4()), 'requests': [], 'catalog_version': 2}
+    from tests.test_request_resolution import anchored_catalog
+    q = anchored_catalog(r, q)
     decision = rr.freeze(r, q, {'kind': 'ambiguous', 'basis': 'ambiguous'})
     decision['rejection'] = {'code': 'IMAGE_EXECUTION_NOT_CONFIRMED', 'image_execution': 'not_requested'}
     p.ecom_workflow = SimpleNamespace(save=AsyncMock(), value=WorkflowBinding(
@@ -338,6 +355,6 @@ async def test_negative_execution_decision_survives_target_repair_on_same_input(
         await rr.select(r, q, p, call)
     p.ecom_workflow.save.assert_not_awaited()
     # A new authenticated message can still explicitly request a picture.
-    r.checkpoint_base[rr.CONTEXT]['input_message_id'] = str(uuid4())
+    q = anchored_catalog(r, q, str(uuid4()))
     await rr.select(r, q, p, call)
     assert window.action(r, q).intent == 'generate'
