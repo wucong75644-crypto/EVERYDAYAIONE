@@ -364,4 +364,3 @@ BEGIN
  EXECUTE definition;
 END $roots$;
 RESET ROLE;
-
