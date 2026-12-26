@@ -2,7 +2,7 @@
 import hashlib
 import re
 import uuid
-from services.handlers.chat_image_request import ChatImageNotAcceptedError, verified_chat_input
+from services.handlers.chat_image_request import ChatImageNotAcceptedError
 
 
 def _adapt_legacy_canvas(prompt, legacy, aspect_ratio):
@@ -18,19 +18,6 @@ def _adapt_legacy_canvas(prompt, legacy, aspect_ratio):
             rf'((?:画布比例|输出比例|宽高比)\s*[:：为是约]?\s*){re.escape(old_ratio)}(?!\d)',
             r'\1以平台输出规格为准', prompt)
     return prompt
-
-
-def parent_binding(parent, owner):
-    """Read the same persisted service binding before reservation and submission."""
-    raw = (parent.get('request_params') or {}).get('_ecom_workflow')
-    if raw is None:
-        return None
-    from services.agent.image.ecommerce_planner.workflow import binding
-    value = binding(raw)
-    if (value and value.kind == 'ordinary_image'
-            and verified_chat_input(owner)):
-        return None
-    return value
 
 
 def prepare_input(resolver,args,*,scoped,workflow,settings,composition=None,entry_checked=False,reference_cache=None,deduplicate_materials=None):
@@ -159,7 +146,7 @@ def prepare_input(resolver,args,*,scoped,workflow,settings,composition=None,entr
         # A fresh inline draft has no prior user-approved output settings.
         fresh_draft = (artifact.source_call_id.startswith('inline-save-')
                        and str(artifact.source_task_id) == owner.task_id)
-        if fresh_draft and not verified_chat_input(owner):
+        if fresh_draft:
             # A frozen semantic frame owns user overrides. Keep valid model
             # options when the frame has no replacement; legacy calls without
             # a frame retain their established native defaults.
@@ -169,7 +156,7 @@ def prepare_input(resolver,args,*,scoped,workflow,settings,composition=None,entr
                     ('aspect_ratio','width','height','orientation','mode','canvas_reference')))
                     and not intent.get('orientation') and normalized.get('aspect_ratio') != 'auto'):
                 normalized.pop('aspect_ratio', None)
-        spec_fields = ('output_format',) if fresh_draft and not verified_chat_input(owner) else ('aspect_ratio', 'resolution', 'output_format')
+        spec_fields = ('output_format',) if fresh_draft else ('aspect_ratio', 'resolution', 'output_format')
         bound_specs = {key: normalized[key] for key in spec_fields if key in normalized}
     else:
         intent, previous = resolver.size_context(**({'semantic_context': semantic_context,

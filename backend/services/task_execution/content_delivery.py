@@ -132,9 +132,6 @@ def pending_response(runtime, request):
     value = runtime.checkpoint_base.get(KEY)
     if not isinstance(value, dict) or value.get('version') not in (1, 2) or value.get('phase') != 'proposed':
         return None
-    if value.get('handoff_root_task_id'):
-        # Delivery evidence cannot submit a call. The fenced attempt owns recovery.
-        return None
     if value.get('input_revision') != input_revision(runtime, request):
         runtime.checkpoint_base[KEY] = {**value, 'phase': 'superseded'}
         return None
@@ -218,11 +215,6 @@ async def stage_response(runtime, request, prepared, blocks, turn, model_round, 
             offered = (getattr(prepared, 'model_visible_tools', {}).get(co.SAVE)
                        or getattr(prepared, 'content_visible_tools', {}).get(co.SAVE) or {})
             arm(runtime, request, blocks, offered.get('parameters'))
-    if handoff is None and source == 'tool' and len(calls) > 1:
-        # Mixed wire arguments are not a replayable save. The first durable
-        # projection pairs the validated batch with its handoff attempt or
-        # the committed document and the still-pending sibling calls.
-        return validation
     started = time.monotonic()
     await runtime.safe_point(SafePoint.BEFORE_TOOL, replay_payload=build_checkpoint(
         prepared.messages, blocks, turn, next_model_round=model_round))

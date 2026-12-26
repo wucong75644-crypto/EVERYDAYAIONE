@@ -10,15 +10,13 @@ from loguru import logger
 
 
 class FileDescribeMixin:
-    def _file_reference_line(self, executor, path: Path, *, sources=None, reference=None) -> str:
+    def _file_reference_line(self, executor, path: Path) -> str:
         import json
         from services.file_resources import FileTargetResolver
         from services.agent.file_id import compute_fid
         from services.agent.file_path_cache import get_file_cache
-        if reference is None:
-            reference = FileTargetResolver(self, executor, action="list").reference(path)
-        if sources is not None:
-            sources.setdefault('list', []).append(reference)
+        resolver = FileTargetResolver(self, executor, action="list")
+        reference = resolver.reference(path)
         relative = str(path.relative_to(Path(executor.workspace_root)))
         cache = get_file_cache(self.conversation_id)
         cache.register(relative, workspace=str(path))
@@ -40,9 +38,7 @@ class FileDescribeMixin:
         from services.agent.file_path_cache import get_file_cache
 
         name = Path(abs_path).name
-        from services.file_resources import FileTargetResolver
-        reference = FileTargetResolver(self, executor, action="list").reference(Path(abs_path))
-        reference_line = self._file_reference_line(executor, Path(abs_path), reference=reference)
+        reference_line = self._file_reference_line(executor, Path(abs_path))
         size_text = self._fmt_size(os.path.getsize(abs_path))
         try:
             relative_path = str(
@@ -71,7 +67,6 @@ class FileDescribeMixin:
                     type="image",
                     text=f"{name} ({size_text}) — 图片已注入视觉，可直接观察。\n{reference_line}",
                     image_url=cdn_url,
-                    _resource_ref=reference,
                 )
             logger.warning(f"file_search image | no CDN URL for {abs_path}")
         if extension in self._ANALYZE_EXTENSIONS:
@@ -86,7 +81,7 @@ class FileDescribeMixin:
             )
         return AgentResult(
             summary="\n".join([f"{name} ({size_text})", reference_line, "", hint]),
-            status="success", metadata={"workspace_sources": {"list": [reference]}},
+            status="success",
         )
 
     @staticmethod

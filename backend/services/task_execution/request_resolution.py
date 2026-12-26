@@ -117,12 +117,6 @@ class Target(Fact):
         return self
 
 
-def ordinary_chat(runtime):
-    projection = getattr(runtime, 'workflow_projection', None) or {}
-    return bool(getattr(runtime, 'chat_input_facts', None)
-                and not (isinstance(projection, dict) and projection.get('kind') == 'main_images'))
-
-
 def selection_schema(runtime=None):
     from services.agent.image.ecommerce_planner.workflow import IMAGE_INTENTS, ImageRequestContext
     frame = ImageRequestContext.model_json_schema()
@@ -185,8 +179,6 @@ def validate_action_target(runtime, target, focus, intent):
 
 
 async def select(runtime, request, prepared, args):
-    if ordinary_chat(runtime):
-        raise TaskError('CHAT_CONTENT_CONTROL_UNAVAILABLE')
     from services.agent.image.ecommerce_planner.workflow import ImageRequestContext
     workflow = getattr(prepared, 'ecom_workflow', None)
     raw_frame = args['request_context']
@@ -235,33 +227,13 @@ async def select(runtime, request, prepared, args):
     if intent != 'explain':
         raw_frame = {**raw_frame, 'image_action': None}
     frame = ImageRequestContext.model_validate(raw_frame)
-    if frame.target is None or frame.focus is None:
+    if frame.target is None or frame.focus is None or workflow is None or workflow.value is None or workflow.value.kind != 'ordinary_image':
         raise TaskError('REQUEST_TARGET_CONTROL_UNAVAILABLE')
     state = getattr(runtime, 'task_execution_state', None)
     if state is not None:
-        if str(state.root_task_id) != str(runtime.task_id) or state.operations:
+        from .content_objects import objects
+        if str(state.root_task_id) != str(runtime.task_id) or state.operations or objects(state):
             raise TaskError('REQUEST_TARGET_EXECUTION_ALREADY_BOUND')
-    recovering_display = False
-    snapshot = context(runtime)
-    if input_only(runtime) and previous_binding.get('input_message_id') == snapshot.get('input_message_id'):
-        # Selecting a catalog object cannot supply an execution decision. This
-        # path is the same before and after a checkpoint, without workflow IO.
-        if (previous_binding.get('input_revision') != revision
-                or previous_binding.get('execution_task_id') != str(runtime.task_id)):
-            raise TaskError('REQUEST_TARGET_UNRESOLVED')
-        current_source(runtime, request, snapshot)
-        if execution == 'requested' or intent in action_target_contract.IMAGE_EXECUTION_INTENTS:
-            raise TaskError('REQUEST_TARGET_IMAGE_EXECUTION_NOT_CONFIRMED')
-        # An exact old image can still use the existing read-only display
-        # recovery. Persist its projection without manufacturing an action.
-        recovering_display = (workflow is not None and intent == 'explain' and frame.target.kind == 'image'
-                              and (previous_binding.get('rejection') or {}).get('code') == 'IMAGE_WORKFLOW_UNAVAILABLE')
-        if not recovering_display:
-            freeze(runtime, request, frame.target.model_dump(mode='json', exclude_none=True), focus=frame.focus)
-            return {'ok': True, 'accepted': False, 'status': 'target_selected',
-                    'resolution': model_context(runtime)['resolution']}
-    if workflow is None or workflow.value is None or workflow.value.kind != 'ordinary_image':
-        raise TaskError('REQUEST_TARGET_CONTROL_UNAVAILABLE')
     old = copy.deepcopy(binding(runtime))
     old_value = workflow.value
     # Correcting a target does not change the authenticated input's quantity.
@@ -293,8 +265,6 @@ async def select(runtime, request, prepared, args):
             value['action']['image_count'] = image_count
         if intent == 'other' and (draft_only or execution == 'not_requested' or proposal):
             value['image_execution'] = 'not_requested'
-        if recovering_display:
-            value.pop('action')
         workflow.value = workflow.value.model_copy(update={'intent': intent, 'request_context': frame,
             'input_revision': value['input_revision'], 'image_count': image_count})
         await workflow.save()
@@ -314,46 +284,7 @@ def context(runtime):
     return (getattr(runtime, 'checkpoint_base', {}) or {}).get(CONTEXT)
 
 
-def requires_catalog(checkpoint):
-    """Only a fresh user window may establish its input catalog."""
-    if checkpoint is None:
-        return False
-    bootstrap = (checkpoint.get('_task_bootstrap') or {}).get('input') or {}
-    execution = checkpoint.get('_task_execution') or {}
-    return bool(bootstrap.get('model_directed')
-                or execution.get('model_directed') or '_task_direct_plan' in checkpoint)
-
-
-def missing_catalog(checkpoint, *, protocol=None, scope=None):
-    if checkpoint is None or checkpoint.get(CONTEXT):
-        return False
-    # Saved admission survives rollout changes. The enqueue stamp alone
-    # cannot enroll a conversation outside the original task scope.
-    from .bootstrap import admits_new_task
-    return requires_catalog(checkpoint) or (
-        protocol == 'model_directed' and scope is not None and admits_new_task(scope))
-
-
-def receipt_resume(runtime):
-    return (getattr(runtime, 'task_image_completion', None) is not None
-            or getattr(runtime, 'task_native_event_pending', False))
-
-
-def lost_input(runtime, request):
-    if receipt_resume(runtime):
-        return False
-    return (bool(getattr(runtime, 'chat_input_facts', None)) and not context(runtime)
-            or missing_catalog(getattr(request, 'replay_context', None)))
-
-
 def binding(runtime):
-    # Dedicated workflow and pre-catalog protocol only.
-    if ordinary_chat(runtime):
-        return None
-    return planner_binding(runtime)
-
-
-def planner_binding(runtime):
     return (getattr(runtime, 'checkpoint_base', {}) or {}).get(KEY)
 
 
@@ -411,28 +342,6 @@ def native_context(runtime):
     snapshot = context(runtime)
     if snapshot is None:
         return None
-    if ordinary_chat(runtime):
-        from .request_catalog import project
-        from .reference_boundary import NativeContext
-        from .image_history import selection_metadata
-        requests = [{k: copy.deepcopy(v) for k,v in row.items()
-                     if k not in {'source_sha256','resolution','focus','selected_images','intent'}}
-                    for row in snapshot['requests']]
-        images = [{k: copy.deepcopy(v) for k,v in image.items() if k not in {'source_sha256','root_task_id'}}
-                  for image in snapshot.get('image_results', [])]
-        if snapshot.get('image_reference_version') == 1:
-            selection_metadata(runtime, images, model_view=True)
-            for row in requests:
-                selection_metadata(runtime, row.get('images', []), model_view=True)
-        result = project({**snapshot,'requests':requests,'image_results':images}, groups(runtime), None, planner_fields=False)
-        for row in result['recent_requests']:
-            row.pop('selected_images', None)
-            excerpt = row.get('text_excerpt') or ''
-            row['text_requires_read'] = bool(row.get('text_requires_read') or len(excerpt)>200)
-            row['text_excerpt'] = excerpt[:200]
-        result.update(input_message_id=snapshot['input_message_id'], catalog_version=2, image_results=images,
-            instruction='按每次调用的实际来源填写引用。摘要不完整时先读取原文。查看图片不等于展示，缺少资料时向用户询问。')
-        return NativeContext(result)
     def public_resolution(value):
         if not value:
             return None
@@ -454,7 +363,7 @@ def native_context(runtime):
                 '先核对本次目标，再使用content_source。历史完成项不是当前任务的默认答案。'
                 'text_requires_read=true的摘要不含完整要求，准备执行前用read_conversation_text读取原消息。'
                 '目标不明确或缺少资料时，用respond_without_execution提交具体问题；该工具不执行业务。'
-                '已有完整有效的引用时直接使用。需要纠正已选目标时，可单独调用resolve_request_target。'
+                '已读来源后需要纠正选择时，先单独调用resolve_request_target，不能直接换content_source。'
                 '目标缺稿时依据真实需求准备新稿，不执行无关旧稿。'}
     if snapshot.get('image_reference_version') == 1:
         from .image_history import selection_metadata
@@ -581,71 +490,6 @@ def freeze_frame(runtime, request, frame, intent, *, image_count=None, router=Fa
     return result
 
 
-def current_source(runtime, request, snapshot):
-    """Match the catalog row used by project() to the Actor's input anchor."""
-    if not isinstance(snapshot, dict):
-        raise TaskError('REQUEST_CONTEXT_READ_UNCONFIRMED')
-    message_id = snapshot.get('input_message_id')
-    rows = snapshot.get('requests')
-    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-        raise TaskError('REQUEST_CONTEXT_READ_UNCONFIRMED')
-    matches = [row for row in rows if row.get('message_id') == message_id]
-    if not matches or matches[0].get('task_id') != request.task_id or any(
-            row.get('task_id') == request.task_id for row in matches[1:]):
-        raise TaskError('REQUEST_CONTEXT_READ_UNCONFIRMED')
-    digest = matches[0].get('source_sha256')
-    anchor = request.context_anchor
-    owner = runtime.task_execution_state or runtime.task_bootstrap
-    if (not message_id or message_id != getattr(anchor, 'input_message_id', None)
-            or type(snapshot.get('context_revision')) is not int
-            or snapshot['context_revision'] != getattr(anchor, 'base_revision', None)
-            or str(runtime.conversation_id) != request.conversation_id
-            or owner is None or str(owner.actor_user_id) != request.user_id
-            or str(owner.conversation_id) != request.conversation_id
-            or not isinstance(digest, str) or len(digest) != 64
-            or any(c not in '0123456789abcdef' for c in digest)
-            or str(runtime.task_id) != request.task_id):
-        raise TaskError('REQUEST_CONTEXT_READ_UNCONFIRMED')
-    parts = getattr(runtime, 'request_source_parts', None)
-    if parts is not None:
-        verify_source_parts(matches[0], parts)
-    return matches[0]
-
-
-def verify_source_parts(row, parts):
-    """384 hashes JSONB text before schema defaults and URL adaptation."""
-    import hashlib
-    import json
-    from decimal import Decimal
-
-    def pg_text(value):
-        if isinstance(value, dict):
-            # jsonb orders keys by UTF-8 byte length then binary order.
-            keys = sorted(value, key=lambda k: (len(k.encode()), k.encode()))
-            return '{' + ', '.join(pg_text(k) + ': ' + pg_text(value[k]) for k in keys) + '}'
-        if isinstance(value, list):
-            return '[' + ', '.join(map(pg_text, value)) + ']'
-        if isinstance(value, float):
-            return format(Decimal(str(value)), 'f')
-        return json.dumps(value, ensure_ascii=False, allow_nan=False)
-
-    text_indices = [i for i, part in enumerate(parts) if part.get('type') == 'text']
-    strings = [parts[i]['text'] for i in text_indices if parts[i].get('text') is not None]
-    text = chr(10).join(strings) if strings else None
-    images = []
-    for index, part in enumerate(parts):
-        if (part.get('type') in ('image','image_url','input_image') or
-                part.get('type') == 'file' and (part.get('mime_type') or '').startswith('image/')):
-            images.append(dict(name=part.get('name'), reference=dict(message_id=row['message_id'],content_index=index),
-                client_reference=dict(message_id=part['source_message_id'],content_index=part.get('source_content_index'))
-                    if part.get('source_message_id') is not None else None))
-    expected = dict(source_sha256=hashlib.sha256(pg_text(parts).encode()).hexdigest(),
-                    text_excerpt=text[:4000] if text is not None else None, text_part_indices=text_indices,
-                    text_requires_read=len(text)>4000 if text is not None else None, images=images)
-    if any(key not in row or row[key] != value for key,value in expected.items()):
-        raise TaskError('REQUEST_CONTEXT_READ_UNCONFIRMED')
-
-
 def freeze(runtime, request, raw, *, focus=None):
     """Validate a router selection and freeze it to this authenticated input."""
     from .content_delivery import input_revision
@@ -654,14 +498,11 @@ def freeze(runtime, request, raw, *, focus=None):
         return None  # Old checkpoints finish under their original contracts.
     target = Target.model_validate(raw or {'kind': 'ambiguous', 'basis': 'ambiguous'})
     value = target.model_dump(mode='json', exclude_none=True)
-    if target.kind == 'current' and snapshot.get('catalog_version') == 2:
-        source = current_source(runtime, request, snapshot)
-        value['source_message_id'] = source['message_id']
-    else:
-        if target.kind == 'current':
-            value['source_message_id'] = snapshot['input_message_id']
-        source = next((r for r in snapshot['requests'] if r['message_id'] == value.get('source_message_id')), None)
-    if target.kind in {'request', 'image'}:
+    source = next((r for r in snapshot['requests'] if r['message_id'] == target.source_message_id), None)
+    if target.kind == 'current':
+        value['source_message_id'] = snapshot['input_message_id']
+        source = next((r for r in snapshot['requests'] if r['message_id'] == value['source_message_id']), None)
+    elif target.kind in {'request', 'image'}:
         if target.kind == 'request' and source is None:
             raise TaskError('REQUEST_TARGET_NOT_VISIBLE')
         if target.kind == 'image':
@@ -715,15 +556,9 @@ def freeze(runtime, request, raw, *, focus=None):
               'input_revision': input_revision(runtime, request), 'target': value,
               'status': 'ambiguous' if target.kind == 'ambiguous' else 'resolved'}
     # A target correction is not a user event. It can never lift a restriction.
-    if getattr(runtime, 'chat_input_facts', None):
-        runtime.checkpoint_base[KEY] = result
-        return result
-    from .request_window import action_limit, damaged_limit, previous_limit, same_target
+    from .request_window import previous_limit, same_target
     old = binding(runtime) or {}
     previous = old.get('action_limit')
-    if damaged_limit(old) or (previous and previous['stage'] is None
-            and old.get('input_revision') == result['input_revision'] and action_limit(runtime, request)):
-        raise TaskError('REQUEST_TARGET_LIMIT_UNCONFIRMED')
     if old.get('limit_subject') and same_target(old, result):
         result['limit_subject'] = old['limit_subject']
     # A release closes only its original wait. On another source look up
@@ -744,61 +579,18 @@ def unresolved(runtime, request):
         or value.get('input_revision') != input_revision(runtime, request))
 
 
-def input_only(runtime):
-    selected = binding(runtime) or {}
-    snapshot = context(runtime) or {}
-    if snapshot.get('catalog_version') != 2 or not selected:
-        return False
-    # An unresolved target is still correctable. Neither a failed route
-    # nor the empty action used by its fallback establishes an operation.
-    # freeze_frame records a full frame, including its count (possibly null)
-    # and media directive. A delivery list alone is not that decision.
-    action = selected.get('action')
-    return (not isinstance(action, dict) or not action.get('intent') or 'image_count' not in action
-            or not isinstance(action.get('request_context'), dict)
-            or not isinstance(action['request_context'].get('media'), dict)
-            or not action['request_context']['media']
-            or not isinstance(action['request_context'].get('continue_delivery'), bool)
-            or (selected.get('rejection') or {}).get('code') == 'IMAGE_WORKFLOW_UNAVAILABLE')
-
-
-def _registered_source(runtime, reference):
-    # Only the current, restored execution owns these records. A followup
-    # candidate or an entry in the visible catalog is not an adopted state.
-    from .content_objects import objects
-    state = runtime.task_execution_state
-    if not state:
-        return False
-    from .content_source import owner_matches
-    if not owner_matches(runtime, state):
-        return False
-    return any(a.id == reference.get('artifact_id') for a in objects(state))
-
-
-def check_image_execution(runtime, request, call=None):
-    """Check target prerequisites only. A selection alone never initiates execution."""
-    from .request_window import input_revision
+def check_image_execution(runtime, request):
+    """Authorize a fresh effect from the active action, never a model tool argument."""
     from services.handlers.chat.content_tools import semantic_intent
     intent = semantic_intent(request, runtime)
     scope = context(runtime) or {}
     selected = binding(runtime) or {}
-    if lost_input(runtime, request):
-        return ('REQUEST_CONTEXT_READ_UNCONFIRMED', '原请求目录缺失，无法核实本次输入。')
-    if ordinary_chat(runtime):
-        return None  # Native schema, material and item gates own this call.
     if scope.get('catalog_version') != 2:
         if intent in {'write', 'explain'}:
             return ('IMAGE_GENERATION_NOT_REQUESTED',
                     '本轮用户只要求文字策划、方案或提示词，未创建图片任务。请交付完整文字，等待用户明确要求出图。')
         return None
-    if (selected.get('target') or {}).get('kind') in {'current', 'image'}:
-        # New draft waits live on confirmation; media tracks saved items only.
-        from services.handlers.chat.content_tools import semantic_context
-        frame = semantic_context(request, runtime)
-        wait = frame.confirmation if frame else None
-        if wait and wait.tool == 'generate_image' and (wait.wait_all or wait.wait_for):
-            return ('CONTENT_CONFIRMATION_REFERENCE_REQUIRED', '先登记待确认的图片稿，确认对应条目后再执行。')
-    if not selected or input_only(runtime) or intent in {'write', 'explain'} or (selected.get('action') is not None
+    if intent in {'write', 'explain'} or (selected.get('action') is not None
             and (unresolved(runtime, request) or intent not in action_target_contract.IMAGE_EXECUTION_INTENTS)):
         return ('REQUEST_TARGET_IMAGE_EXECUTION_NOT_CONFIRMED',
                 '本轮未明确授权生成图片。按当前请求交付文字、展示原图或澄清；不提交图片任务。')
@@ -809,26 +601,10 @@ def check(runtime, request, call, *, root_task_id=None):
     """Return a correctable rejection before adoption, reuse or dispatch."""
     from .content_delivery import input_revision
     value = binding(runtime)
-    if lost_input(runtime, request):
-        return ('REQUEST_CONTEXT_READ_UNCONFIRMED', '原请求目录缺失，无法核实本次输入。')
     if context(runtime) is None:
         return None
-    # Preserve the existing stateful kernel boundary across catalog aliases.
-    # An unrelated operation does not acquire a media target dependency just
-    # because its host exposes the same function name.
-    stateful = False
-    if call['name'] not in {
-            'generate_image', 'generate_video', 'save_task_text', 'resume_task_execution', 'read_task_result'}:
-        if getattr(runtime, 'chat_input_facts', None):
-            return None  # This call does not consume a selected object.
-        registry = getattr(runtime, '_chat_turn_registry', None)
-        if registry is None:
-            from services.tools import build_legacy_catalog
-            registry = build_legacy_catalog()
-        spec = registry.get(call['name'])
-        stateful = spec is not None and 'kernel_state' in spec.effects
-        if not stateful:
-            return None
+    if call['name'] not in {'generate_image', 'generate_video', 'code_execute', 'save_task_text', 'resume_task_execution', 'read_task_result'}:
+        return None
     # Registering a freshly authored document is preparation, not an effect.
     try:
         args = json.loads(call.get('arguments') or '{}')
@@ -839,23 +615,6 @@ def check(runtime, request, call, *, root_task_id=None):
     if call['name'] == 'generate_image' and 'previous_result_edit' in args and not {
             'source_message_id', 'source_content_index'} <= args.keys():
         return ('REQUEST_TARGET_IMAGE_REFERENCE_REQUIRED', '本次已绑定明确目标。请填写该图的 source_message_id、source_content_index 和 edit_instruction，不以旧的上一轮默认选图代替。')
-    ordinary = ordinary_chat(runtime)
-    state = getattr(runtime, 'task_execution_state', None)
-    reference = args.get('base') if call['name'] == 'save_task_text' else args.get('content_source')
-    if ordinary and isinstance(reference, dict) and state:
-        from .content_source import owner_matches
-        if not owner_matches(runtime, state):
-            return ('REQUEST_TARGET_OWNER_MISMATCH', '稿件归属与接回记录不一致。')
-    if ordinary:
-        # No task or object can be acquired by pointing at an unrelated row.
-        # Authenticated candidate calls still cross the fenced handoff RPC.
-        if isinstance(reference, dict):
-            if state and not _registered_source(runtime, reference):
-                return ('CONTENT_SOURCE_UNAVAILABLE', '当前任务没有登记该稿件。')
-            if state is None and not any(row['artifact_id'] == reference.get('artifact_id')
-                    and row['revision'] == reference.get('revision', row['revision']) for row in groups(runtime)):
-                return ('CONTENT_SOURCE_UNAVAILABLE', '请核对实际稿件及版本。')
-        return None
     if call['name'] == 'read_task_result':
         state = getattr(runtime, 'task_execution_state', None)
         image = next((a for a in state.artifacts if a.id == args.get('artifact_id') and a.kind == 'image'), None) if state else None
@@ -870,23 +629,17 @@ def check(runtime, request, call, *, root_task_id=None):
             return None  # Delivery of this input's verified result is legitimate.
         if semantic_intent(request, runtime) != 'explain':
             return ('REQUEST_TARGET_EXISTING_RESULT_NOT_REQUESTED', '本次要求实际执行，不能用读取旧图片替代本次交付。查看输入用图片查看接口，执行仍需真实回执。')
-    if call['name'] == 'save_task_text' and not args.get('base'):
-        # New registrations have no revision target. The native save path
-        # resolves message sources and validates every material separately.
-        if getattr(runtime, 'chat_input_facts', None) or (
-                'document' in args and context(runtime).get('catalog_version') != 2):
-            return None
+    if (call['name'] == 'save_task_text' and 'document' in args and not args.get('base')
+            and context(runtime).get('catalog_version') != 2):
+        return None
     if unresolved(runtime, request):
         return ('REQUEST_TARGET_UNRESOLVED', '本次目标尚未明确或输入已变化。核对最近需求与方案，不派发历史旧稿；有歧义时询问具体目标。')
     target = value['target']
     from services.handlers.chat.content_tools import semantic_intent
     intent = semantic_intent(request, runtime)
     if call['name'] == 'generate_image' and context(runtime).get('catalog_version') == 2:
-        if rejection := check_image_execution(runtime, request, call):
+        if rejection := check_image_execution(runtime, request):
             return rejection
-    if (input_only(runtime) and not getattr(runtime, 'chat_input_facts', None)
-            and not (call['name'] == 'save_task_text' and target['kind'] == 'content')):
-        return ('REQUEST_TARGET_ACTION_REQUIRED', '未能核实原操作，未执行。')
     if call['name'] == 'save_task_text' and target['kind'] != 'content' and semantic_intent(request, runtime) == 'write':
         if args.get('base') or args.get('message_source') or args.get('new_content'):
             return ('REQUEST_TARGET_NEW_DRAFT_REQUIRED',
@@ -945,7 +698,7 @@ def check(runtime, request, call, *, root_task_id=None):
         elif target['kind'] != 'current':
             return ('REQUEST_TARGET_IMAGE_MISMATCH', '请读取本次明确指定的图片结果。')
         return None
-    if target['kind'] == 'request' and (stateful or call['name'] in {'generate_image', 'generate_video'}):
+    if target['kind'] == 'request' and call['name'] in {'generate_image', 'generate_video', 'code_execute'}:
         row = next((r for r in context(runtime)['requests'] if r['message_id'] == target['source_message_id']), None)
         observed = runtime.checkpoint_base.get('_chat_content_tools', {}).get('observed_history', {})
         if row and row.get('text_requires_read') and not all(
@@ -960,17 +713,18 @@ def check(runtime, request, call, *, root_task_id=None):
     if ref is not None:
         if not isinstance(ref, dict):
             return None
-        registered = _registered_source(runtime, ref)
-        if registered and target['kind'] != 'content':
+        state = getattr(runtime, 'task_execution_state', None)
+        from .content_objects import objects
+        fresh = state and any(a.id == ref.get('artifact_id') and str(a.source_task_id) == value['execution_task_id'] for a in objects(state))
+        if fresh and target['kind'] != 'content':
             return None
-        if registered and ref.get('artifact_id') != target.get('artifact_id'):
+        if fresh and ref.get('artifact_id') != target.get('artifact_id'):
             from .content_revision import saved_reference
             saved = saved_reference(runtime, request, target)
             if (saved and saved['artifact_id'] == ref.get('artifact_id')
                     and ref.get('item_index') in target.get('item_indices', ())):
                 return None
         if (target['kind'] != 'content' or ref.get('artifact_id') != target.get('artifact_id')
-                or (ref.get('revision') is not None and ref['revision'] != target.get('revision'))
                 or ref.get('item_index') not in target.get('item_indices', ())):
             return ('REQUEST_TARGET_CONTENT_MISMATCH', '调用引用的方案与本次目标不一致。本次未执行，请使用目标版本，不能改用旧成品。')
     elif call['name'] == 'resume_task_execution':
@@ -1014,9 +768,7 @@ def check_display(runtime, request, reference):
     from .content_delivery import input_revision
     value = binding(runtime)
     from services.handlers.chat.existing_image_delivery import action
-    if ordinary_chat(runtime):
-        return  # show_image checks its own reference.
-    elif semantic_intent(request, runtime) != 'explain':
+    if semantic_intent(request, runtime) != 'explain':
         raise TaskError('REQUEST_TARGET_EXISTING_RESULT_NOT_REQUESTED')
     if (value is None or value['status'] != 'resolved'
             or value['input_revision'] != input_revision(runtime, request)):
@@ -1036,8 +788,7 @@ def check_display(runtime, request, reference):
 
     if target['kind'] == 'content':
         selected = next((g for g in groups(runtime) if g['artifact_id'] == target['artifact_id']), None)
-        if ((ordinary_chat(runtime) or action(runtime, request) == 'display_existing')
-                and (selected or {}).get('revision') != target['revision']):
+        if action(runtime, request) == 'display_existing' and (selected or {}).get('revision') != target['revision']:
             raise TaskError('REQUEST_TARGET_CONTENT_CHANGED')
         task_ids = {i.get('image_task_id') for i in (selected or {}).get('items', ()) if i['item_index'] in target['item_indices']}
         if not any(i.get('task_id') in task_ids and i.get('task_id') is not None
@@ -1055,7 +806,7 @@ async def recover_display_selection(runtime, request, prepared, reference):
     """
     from .content_delivery import input_revision
     value = binding(runtime)
-    if (ordinary_chat(runtime) or not value or value['status'] != 'ambiguous'
+    if (not value or value['status'] != 'ambiguous'
             or value.get('rejection', {}).get('code') != 'IMAGE_WORKFLOW_UNAVAILABLE'
             or value['input_revision'] != input_revision(runtime, request)):
         return
@@ -1069,13 +820,7 @@ def current_image_effects(runtime, request):
     from .content_delivery import input_revision
     from .reducer import digest
     value = binding(runtime)
-    if ordinary_chat(runtime):
-        # Current native invocations are scoped to the executor and the
-        # processed input set, independent of optional target selection.
-        owner = str(runtime.task_id)
-    elif value and value['input_revision'] == input_revision(runtime, request):
-        owner = value['execution_task_id']
-    else:
+    if value is None or value['input_revision'] != input_revision(runtime, request):
         return [], False
     state = getattr(runtime, 'task_execution_state', None)
     steps = {b.step_id for b in state.call_bindings if b.tool_name == 'generate_image'
@@ -1087,13 +832,13 @@ def current_image_effects(runtime, request):
     if state and continuation and continuation.logical_task_id == state.root_task_id:
         published = {(a.step_id, a.source_call_id, f'task:{a.source_task_id}') for a in state.artifacts
                      if a.id in continuation.event_artifact_ids and a.kind == 'image'
-                     and a.image_reuse is None and str(a.delivery_task_id) == owner}
+                     and a.image_reuse is None and str(a.delivery_task_id) == value['execution_task_id']}
     operations = [op for op in state.operations if op.step_id in steps and (
-        str(op.owner_task_id) == owner or (
+        str(op.owner_task_id) == value['execution_task_id'] or (
             op.status == 'completed' and str(op.owner_turn_id) == str(runtime.turn_id)
             and (op.step_id, op.invocation_id, op.receipt_ref) in published))] if state else []
     reused = bool(state and any(a.kind == 'image' and a.image_reuse is not None and a.step_id in steps
-                     and str(a.delivery_task_id) == owner for a in state.artifacts))
+                     and str(a.delivery_task_id) == value['execution_task_id'] for a in state.artifacts))
     return operations, reused
 
 
@@ -1103,9 +848,7 @@ def image_status_reply(runtime, request, *, effects=None):
     from .content_delivery import input_revision
     value = binding(runtime)
     if value is None or value['input_revision'] != input_revision(runtime, request):
-        if not ordinary_chat(runtime):
-            return IMAGE_STATUS_NOT_SUBMITTED
-        value = None
+        return IMAGE_STATUS_NOT_SUBMITTED
     if effects is None:
         operations, reused = current_image_effects(runtime, request)
         statuses = {op.status for op in operations}
@@ -1123,8 +866,8 @@ def image_status_reply(runtime, request, *, effects=None):
     if reused:
         return '已复用所选方案的已有图片，本轮没有新增生成。'
     state = getattr(runtime, 'task_execution_state', None)
-    target = (value or {}).get('target', {})
-    if target.get('kind') == 'content':
+    target = value['target']
+    if target['kind'] == 'content':
         from .content_objects import content_image_receipts
         receipts = content_image_receipts(state)
         selected = [receipts.get((target['artifact_id'], index), {}) for index in target['item_indices']]

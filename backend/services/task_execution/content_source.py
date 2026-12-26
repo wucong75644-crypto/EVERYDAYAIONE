@@ -17,7 +17,7 @@ class ContentSourceError(TaskError):
         }.get(code, ('verify_source_then_read', '指定稿件来源尚无法核实，核对当前目录并读取所选原稿。'))
         return {'ok': False, 'accepted': False, 'code': code, 'submission_state': 'not_dispatched',
             'recovery': {'action': action, **({'tool': 'read_conversation_text'} if action != 'request_user_input' else {})},
-            'message': message + '本次未保存、未接管、未派发。限制只涉及该来源。'}
+            'message': message + '本次未保存、未接管、未派发；不要修改有效编号、重建另一组或自动改选其他任务。'}
 
 
 
@@ -28,33 +28,16 @@ class Source:
 
 
 def _scope(runtime):
-    from .request_resolution import binding
     from .reducer import digest
     from .content_revision import input_revision
     request = getattr(runtime, '_content_source_request', None)
     return digest([str(runtime.task_id), input_revision(runtime, request),
-                   binding(runtime)])
+                   runtime.checkpoint_base.get('_request_resolution_v1')])
 
 
 def _cache(runtime):
     cached = getattr(runtime, '_resolved_content_sources', None)
     return cached['items'] if cached and cached['scope'] == _scope(runtime) else {}
-
-
-def owner_matches(runtime, state):
-    """A local reference cannot repair a missing or contradictory transfer."""
-    root = str(state.root_task_id)
-    checkpoint = runtime.checkpoint_base
-    turn = checkpoint.get('_task_followup') or {}
-    if not isinstance(turn, dict):
-        return False
-    if root == str(runtime.task_id):
-        return turn.get('source_root_task_id', root) == root
-    snapshot = checkpoint.get('_request_context_v1') or {}
-    original = checkpoint.get('_task_followup_input_checkpoint') or {}
-    return (turn.get('source_root_task_id') == root
-            and turn.get('input_message_id') == snapshot.get('input_message_id')
-            and original.get('_request_context_v1') == snapshot)
 
 
 def state_for(runtime, reference):
@@ -124,12 +107,9 @@ async def resolve(runtime, reference, *, context=None, refresh=False):
                 raise ContentSourceError('CONTENT_SOURCE_UNAVAILABLE')
             if str(state.root_task_id) != root:
                 raise ContentSourceError('CONTENT_SOURCE_SCOPE_DENIED')
-    if current is not None and getattr(runtime, 'chat_input_facts', None) and not owner_matches(runtime, current):
-        raise ContentSourceError('CONTENT_SOURCE_SCOPE_DENIED')
     _check_identity(state, context)
     artifact, record, _ = co._load_record(state, reference)
-    from .request_resolution import binding
-    selected = binding(runtime) or {}
+    selected = runtime.checkpoint_base.get('_request_resolution_v1') or {}
     target = selected.get('target') or {}
     if selected.get('status') == 'resolved' and target.get('artifact_id') == artifact.id:
         if target.get('root_task_id') and str(state.root_task_id) != str(target['root_task_id']):
@@ -169,7 +149,7 @@ async def prepare_calls(runtime, request, calls, context=None):
     runtime._resolved_content_sources = None
     errors = {}
     for call in calls:
-        if call['name'] not in {co.SAVE, 'generate_image'} and not getattr(runtime, 'chat_input_facts', None):
+        if call['name'] not in {co.SAVE, 'generate_image'}:
             continue
         try:
             value = json.loads(call['arguments'])

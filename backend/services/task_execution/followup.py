@@ -4,8 +4,7 @@ from typing import Literal
 from pydantic import Field
 from .contracts import Fact,TaskState,TaskError
 
-RESUME_ATTEMPT = '_task_resume_attempt'
-WINDOW_CONTEXT_KEYS = ('_request_context_v1', '_request_response_v1',
+WINDOW_CONTEXT_KEYS = ('_request_context_v1', '_request_resolution_v1', '_request_response_v1',
                        '_historical_image_catalog_v1', '_content_revision_reads_v1', '_existing_image_recovery_v1')
 
 class FollowupObservation(Fact):
@@ -31,48 +30,18 @@ def review_messages(source):
 
 def payload(source,current,*,task_id,turn_id,model_round,usage,observation):
     previous=source['checkpoint'];old=TaskState.model_validate(source['state'])
-    snapshot = current.get('_request_context_v1') or {}
-    if snapshot.get('catalog_version') == 2:
-        anchor = source['input_message_id']
-        bootstrap = (current.get('_task_bootstrap') or {}).get('input')
-        if bootstrap is not None:
-            expected = old.model_dump(mode='json')
-            if (bootstrap.get('task_id') != str(task_id) or bootstrap.get('input_message_id') != anchor
-                    or any(bootstrap.get(k) != expected[k] for k in (
-                        'conversation_id', 'actor_user_id', 'execution_identity', 'org_id', 'branch_id'))):
-                raise TaskError('REQUEST_CONTEXT_READ_UNCONFIRMED')
-        rows = [row for row in snapshot.get('requests', ()) if row.get('message_id') == anchor]
-        if (not anchor or snapshot.get('input_message_id') != anchor or not rows
-                or rows[0].get('task_id') != str(task_id)
-                or type(snapshot.get('context_revision')) is not int
-                or any(row.get('task_id') == str(task_id) for row in rows[1:])):
-            raise TaskError('REQUEST_CONTEXT_READ_UNCONFIRMED')
     spent = max(1, int(current.get('next_model_round', 1)))
     changes = {'revision': old.revision + 1, 'status': 'active', 'model_rounds_used': old.model_rounds_used + spent}
     changes['execution_window'] = {'input_message_id': source['input_message_id'],
                                   'model_rounds_used': spent, 'correction_count': 0}
     updated = TaskState.model_validate({**old.model_dump(), **changes})
     result=copy.deepcopy(previous)
-    result.pop(RESUME_ATTEMPT, None)
     for key in ('checkpoint_kind','result_content','usage','credits_cost','tool_digest','_task_bootstrap','_task_read_arguments','_task_usage','_continuation_input','_inline_media_action'):
         result.pop(key,None)
     if '_task_followup_input_checkpoint' in result:
         result['_task_followup_window_history']=[*result.get('_task_followup_window_history',[]),
             {'owner_task_id':source['source_owner_task_id'],'checkpoint':copy.deepcopy(result['_task_followup_input_checkpoint'])}]
     result['_task_followup_input_checkpoint']=copy.deepcopy(current)
-    # Transfer the exact two locked prefixes. The RPC checks the same order
-    # before the existing trigger verifies every event against its source.
-    if current.get('_task_user_changes') is not None:
-        from .user_changes import restore, UserChanges
-        fresh = restore(current, root_task_id=task_id, owner_task_id=task_id)
-        prior = restore(previous, root_task_id=old.root_task_id, owner_task_id=source['source_owner_task_id'])
-        seen = current.get('_task_direct_seen', [])
-        if any(str(i.owner_task_id) != str(task_id) or not i.delivered or str(i.event_id) not in seen
-               for i in fresh.items):
-            raise TaskError('TASK_DIRECT_INPUT_CURSOR_INVALID')
-        box = UserChanges(root_task_id=old.root_task_id, items=(*(prior.items if prior else ()), *fresh.items))
-        result['_task_user_changes'] = box.model_dump(mode='json')
-        result['_task_direct_seen'] = [*previous.get('_task_direct_seen', []), *seen]
     for key in WINDOW_CONTEXT_KEYS:
         if key in current:
             result[key] = copy.deepcopy(current[key])
@@ -104,60 +73,7 @@ def payload(source,current,*,task_id,turn_id,model_round,usage,observation):
     return result
 
 
-def interrupted(runtime):
-    """Only the captured, ordered, undelivered suffix can interrupt a handoff."""
-    box = getattr(runtime, 'task_user_changes', None)
-    if not box:
-        return False
-    pending = [i for i in box.items if not i.delivered]
-    if not pending:
-        return False
-    if (str(box.root_task_id) != str(runtime.task_id)
-            or tuple(pending) != box.items[-len(pending):]
-            or any(str(i.owner_task_id) != str(runtime.task_id) for i in box.items)
-            or [i.message for i in pending] != list(runtime._steer_messages)
-            or {str(i.event_id) for i in box.items if i.delivered} != set(runtime.task_direct_seen)):
-        raise TaskError('TASK_DIRECT_INPUT_CURSOR_INVALID')
-    return True
-
-
-def verify_resume_batch(messages, calls, resume_id, revision):
-    """Match the host's own decisions by call ID, independent of receipt order."""
-    from .reducer import digest
-    expected = {c['id']: c for c in calls}
-    if (len(expected) != len(calls) or not all(expected)
-            or {key for key, c in expected.items() if c['name']=='resume_task_execution'}
-               != ({resume_id} if resume_id is not None else set())):
-        raise TaskError('TASK_FOLLOWUP_RECEIPT_INVALID')
-    pending = set(expected)
-    declared = set(expected)
-    for message in messages:
-        if message.get('role') == 'assistant':
-            for call in message.get('tool_calls') or ():
-                key = call.get('id')
-                if key not in expected:
-                    continue
-                if (key not in declared or call['function']['name'] != expected[key]['name']
-                        or call['function']['arguments'] != expected[key]['arguments']):
-                    raise TaskError('TASK_FOLLOWUP_RECEIPT_INVALID')
-                declared.remove(key)
-        key = message.get('tool_call_id')
-        if message.get('role') != 'tool' or key not in expected:
-            continue
-        result = json.loads(message['content'])
-        active = key == resume_id
-        if (key not in pending or result.get('ok') is not active
-                or result.get('status') != ('resuming' if active else 'pending_handoff')):
-            raise TaskError('TASK_FOLLOWUP_RECEIPT_INVALID')
-        if active and (result.get('input_revision') != revision or result.get('calls_sha256') != digest(calls)
-                or result.get('pending_ids') != list(expected)):
-            raise TaskError('TASK_FOLLOWUP_RECEIPT_INVALID')
-        pending.remove(key)
-    if pending or declared:
-        raise TaskError('TASK_FOLLOWUP_RECEIPT_INVALID')
-
-
-async def apply(runtime,prepared,blocks,text,has_tool_calls,*,model_round,turn,build_checkpoint,source=None,resume_batch=None):
+async def apply(runtime,prepared,blocks,text,has_tool_calls,*,model_round,turn,build_checkpoint,source=None):
     source=source or runtime.task_followup_candidate
     try:
         observation=FollowupObservation.model_validate_json(text)
@@ -183,27 +99,9 @@ async def apply(runtime,prepared,blocks,text,has_tool_calls,*,model_round,turn,b
     # Include the boundary here so the runtime and the store see the same data.
     current['safe_point'] = SafePoint.AFTER_TOOL.value
     await runtime.safe_point(SafePoint.AFTER_TOOL,replay_payload=current)
-    if interrupted(runtime):
-        return
-    if resume_batch is not None:
-        try:
-            verify_resume_batch(runtime.checkpoint_base['messages'], *resume_batch)
-        except (TypeError, KeyError, AttributeError, json.JSONDecodeError) as error:
-            raise TaskError('TASK_FOLLOWUP_RECEIPT_INVALID') from error
     merged=payload(source,runtime.checkpoint_base,task_id=runtime.task_id,turn_id=runtime.turn_id,
         model_round=model_round,usage=runtime.task_usage or {},observation=observation)
     value=await runtime.task_followup_adopt(source,observation.model_dump(mode='json'),merged)
-    if isinstance(value, dict) and value.get('outcome') == 'input_changed':
-        from .user_changes import merge
-        prior = runtime.task_user_changes
-        inbox = merge(prior, value['inbox'], root_task_id=runtime.task_id)
-        suffix = inbox.items[len(prior.items) if prior else 0:]
-        if not suffix or any(i.delivered for i in suffix):
-            raise TaskError('TASK_DIRECT_INPUT_CURSOR_INVALID')
-        runtime.task_user_changes = inbox
-        runtime._steer_messages.extend(i.message for i in suffix)
-        interrupted(runtime)
-        return
     if not isinstance(value,dict) or value.get('outcome')!='saved':raise TaskError('TASK_FOLLOWUP_UNCONFIRMED')
     raise FollowupRestart(value['delivery_context'])
 

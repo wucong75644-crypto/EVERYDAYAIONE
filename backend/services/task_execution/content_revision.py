@@ -241,21 +241,17 @@ def model_view(runtime, value):
 
 
 def offer(runtime, request, tools):
-    """Offer independent actions. The explicit revision is checked by check_call."""
+    """Expose saved-text actions only after their actual prerequisites are met."""
     from .content_objects import SAVE
     from .content_action import evaluate
     view = evaluate(runtime, request)
     needed = view.reads
     source_error = getattr(runtime, '_content_source_error', None)
     if source_error is not None:
-        from .request_resolution import ordinary_chat
-        # An expired selection is not a failure of every draft in the catalog.
-        # prepare_calls and check_call still validate each explicit reference.
-        scoped = ordinary_chat(runtime)
         result = []
         for original in tools:
             name = original.get('function', {}).get('name')
-            if not scoped and name in {SAVE, 'generate_image'}:
+            if name in {SAVE, 'generate_image'}:
                 continue
             tool = copy.deepcopy(original)
             if name == 'read_conversation_text':
@@ -281,7 +277,7 @@ def offer(runtime, request, tools):
     for original in tools:
         function = original.get('function', {})
         name = function.get('name')
-        if needed and name == SAVE and not getattr(runtime, 'chat_input_facts', None):
+        if needed and name == SAVE:
             continue
         if revisions and name == 'generate_image' and selected_indices <= blocked_indices:
             continue

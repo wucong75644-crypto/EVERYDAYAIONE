@@ -383,14 +383,3 @@ async def test_existing_focus_mismatch_returns_real_identity_without_rebinding(m
     await execute(r,p,h,q,[call(rr.SELECT,args,'right')])
     assert json.loads(p.messages[-1]['content'])['status'] == 'target_selected'
     h._execute_tool_calls.assert_not_awaited()
-
-
-def anchored_catalog(runtime, request, message_id=None, revision=8):
-    """A fresh RPC window with an actual current row, for target selection tests."""
-    mid = message_id or str(runtime.task_bootstrap.input_message_id)
-    anchor = SimpleNamespace(input_message_id=mid, base_revision=revision)
-    runtime.checkpoint_base[rr.CONTEXT] = dict(
-        version=1, catalog_version=2, input_message_id=mid, context_revision=revision,
-        requests=[dict(message_id=mid, task_id=runtime.task_id, root_task_id=runtime.task_id,
-                       source_sha256='a' * 64, images=[], text_excerpt=runtime.task_bootstrap.original_goal)])
-    return replace(request, context_anchor=anchor)

@@ -555,37 +555,18 @@ async def test_openrouter_does_not_complete_a_cut_off_tool_stream():
 
 
 @pytest.mark.asyncio
-async def test_openrouter_tool_results_reach_the_next_actor_model_round(monkeypatch, tmp_path):
+async def test_openrouter_tool_results_reach_the_next_actor_model_round(monkeypatch):
     from services.handlers.chat.execution_engine import _run_loop
     from services.handlers.chat.execution_sink import CollectingExecutionSink
     from services.handlers.chat.stream_session import StreamTotals
     from tests.test_chat_tool_argument_repairs import setup
 
     runtime, prepared, handler, request = setup()
-    from tests.test_chat_tool_loop import workspace_search_fixture
-    search = await workspace_search_fixture(prepared, tmp_path, monkeypatch, "报价")
-
-    async def dispatch(calls, *_args, **_kwargs):
-        entry, = calls
-        return [(entry, search, False, search.summary)]
-
-    handler._execute_tool_calls.side_effect = dispatch
     runtime.task_bootstrap = None
     adapter = _make_adapter("anthropic/claude-sonnet-4.6")
     from tests.test_model_gateway_retry import setup as gateway_session
     prepared.adapter = adapter
     prepared.model_gateway, *_ = gateway_session(adapter, smart=False, models=(adapter.model_id, 'qwen3.8-flash'))
-
-    # The adapter fixture constructs a bare gateway without prepare_chat_stream.
-    from services.tools.resource_access import project_workspace_receipts
-
-    def prepare_wire(_session, kwargs):
-        messages, _ = project_workspace_receipts(
-            prepared.execution_context, kwargs["messages"], [], wire=True,
-        )
-        return {**kwargs, "messages": messages}
-
-    prepared.model_gateway.request.retry_policy.prepare_stream = prepare_wire
     prepared.stream_kwargs = {"max_tokens": 1200}
     prepared.messages = [{"role": "user", "content": "找报价并报告查询结果"}]
     monkeypatch.setattr("services.handlers.chat.execution_engine.compact_tool_context", AsyncMock())
@@ -614,9 +595,7 @@ async def test_openrouter_tool_results_reach_the_next_actor_model_round(monkeypa
             assert json.loads(tool["function"]["arguments"]) == {"keyword": "报价"}
             assert result["tool_call_id"] == tool["id"]
             assert tool["id"].startswith("call_") and tool["id"][5:].isalnum()
-            assert "报价.txt" in str(result["content"])
-            assert search.metadata["workspace_sources"]["list"][0] in str(result["content"])
-            assert "_workspace_sources" not in result
+            assert result["content"].startswith("查询结果")
             frames.append(_make_chunk(content="已找到报价。", finish_reason="stop"))
         frames.append({"choices": [], "usage": {"prompt_tokens": 8, "completion_tokens": 5, "cost": 0.001}})
         data = "\n\n".join([*map(_sse_line, frames), "data: [DONE]"]) + "\n\n"

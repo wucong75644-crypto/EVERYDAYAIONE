@@ -76,8 +76,8 @@ class ImageHandler(BaseHandler):
                 or parent.get("base_context_revision") is None):
             raise PermissionError("CHAT_IMAGE_PARENT_DENIED")
         scoped=ScopedDatabaseClient(self.db,DatabaseScope(owner.user_id,owner.org_id,DatabaseAccessKind.RUNTIME))
-        from services.handlers.chat_image_preparation import parent_binding
-        workflow = parent_binding(parent, owner)
+        from services.agent.image.ecommerce_planner.workflow import binding, KEY
+        workflow = binding((parent.get("request_params") or {}).get(KEY))
         composition = (parent.get('request_params') or {}).get('_skill_composition')
         if composition is not None:
             from services.skills.coordination import Composition

@@ -59,40 +59,6 @@ class TaskOperationStore:
         self.turn_id = UUID(str(turn_id))
         self.registry = registry
 
-    async def interrupted_declarations(self, owner):
-        """Serialize with capture, handoff and native reservations on the Actor fence."""
-        from core.db_scope import AsyncScopedConnectionPool
-        db = task_database(self.db, owner)
-        pool = AsyncScopedConnectionPool(db.pool, db.scope)
-        async with pool.connection() as connection:
-            async with connection.cursor() as cursor:
-                await cursor.execute("""
-                    SELECT id FROM tasks WHERE id=%s AND user_id=%s AND conversation_id=%s
-                      AND execution_token=%s AND status='running' AND lease_expires_at>clock_timestamp()
-                    FOR UPDATE""", (self.task_id, owner.actor_user_id, owner.conversation_id, self.execution_token))
-                if not await cursor.fetchone():
-                    raise ConversationStopRequested('ownership_lost')
-                await cursor.execute("""
-                    SELECT state FROM conversation_turn_checkpoints
-                    WHERE task_id=%s AND turn_id=%s FOR UPDATE""", (self.task_id, self.turn_id))
-                checkpoint = await cursor.fetchone()
-                if not checkpoint:
-                    return None, set()
-                await cursor.execute("""
-                    SELECT tool_call_id FROM tool_invocations WHERE task_id=%s AND turn_id=%s
-                    """, (self.task_id, self.turn_id))
-                started = {row['tool_call_id'] for row in await cursor.fetchall()}
-                await cursor.execute("SELECT state FROM agent_task_states WHERE owner_task_id=%s", (self.task_id,))
-                active = await cursor.fetchone()
-                state = active['state'] if active else None
-                if state != checkpoint['state'].get('_task_execution'):
-                    return None, set()
-                if state:
-                    steps = {op['step_id'] for op in state.get('operations', ())}
-                    steps.update(result['step_id'] for result in state.get('results', ()))
-                    started.update(b['call_id'] for b in state.get('call_bindings', ()) if b['step_id'] in steps)
-                return checkpoint['state'], started
-
     async def reach_receipt(self,state,operation_id):
         value=await self._rpc('read_agent_task_reach_receipt',state,{'p_operation_id':operation_id})
         if value.get('outcome')!='found' or not isinstance(value.get('proof'),dict):

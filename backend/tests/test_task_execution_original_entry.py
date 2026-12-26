@@ -140,8 +140,8 @@ async def test_original_entry_reaches_model_and_recovers_bad_arguments(
     with pytest.raises(LoopObserved):
         await execute_chat(handler=h, request=request, runtime=runtime)
     assert len(main_rounds) == 3 and len(review_rounds) == 1
-    assert p.ecom_workflow is None
-    assert runtime.task_execution_state.original_goal == goal
+    assert p.ecom_workflow is not None and p.ecom_workflow.value is None
+    assert p.ecom_workflow.input == [{"type": "text", "text": goal}]
     semantic_router.assert_not_awaited()
     h._execute_tool_calls.assert_not_awaited()
     p.adapter.close.assert_awaited_once()

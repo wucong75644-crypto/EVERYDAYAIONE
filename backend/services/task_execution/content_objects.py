@@ -77,7 +77,7 @@ class ImageContentReference(ContentReference):
         description='精确选择本方案及共享内容中实际用于生图的板块ID；有用途标记的方案可省略，后台按存档顺序使用所有 input，包括明确标记的共用要求；只供展示的块不执行。')
     regenerate: str | None = Field(
         default=None, min_length=1, max_length=1000,
-        description='仅当用户明确要求重做已完成的条目时填写重做要求。查看、等待或恢复原单时省略。')
+        description='用户本轮明确要求再生成一张新图时，逐字填写包含该要求的完整本轮文字。查看或继续已有图片时省略。')
     source_image_indices: tuple[Annotated[int, Field(strict=True, ge=1)], ...] | None = Field(
         default=None, min_length=1, max_length=16,
         description='使用所选成果里尚未绑定的原图时，填写 source_images 序号。')
@@ -978,10 +978,7 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
     value = resolve_updates(SaveContent.model_validate_json(call['arguments']), runtime.task_execution_state)
     if any(update.item.reference_sections is not None for update in value.updates):
         raise TaskError('CONTENT_SECTION_PATCH_REQUIRES_READ')
-    if (request_context is None and not getattr(runtime, 'chat_input_facts', None) and '_media_decisions_v1' in getattr(runtime, 'checkpoint_base', {})
-            and (image_plan or repair_image_boundary
-                 or value.confirmation
-                 or waiting_conditions and waiting_conditions.tool)):
+    if request_context is None and '_media_decisions_v1' in getattr(runtime,'checkpoint_base',{}):
         from services.agent.image.ecommerce_planner.workflow import ImageRequestContext
         request_context = ImageRequestContext()
     conditions = value.confirmation or waiting_conditions
@@ -1199,9 +1196,7 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
     for artifact in objects(state):
         if artifact.sha256 == checksum: return state, artifact, document, value
     parsed = ToolCall(call['id'], SAVE, arguments)
-    from .reducer import digest as input_digest
-    state = record_calls(runtime.task_execution_state, runtime.task_bootstrap, [parsed], registry,
-                         input_sha256=input_digest(sorted(getattr(runtime, 'task_direct_seen', ()))))
+    state = record_calls(runtime.task_execution_state, runtime.task_bootstrap, [parsed], registry)
     step, requirement = call_binding(state, parsed)
     from .contracts import MethodBinding
     method=None
@@ -1213,9 +1208,7 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
             requirement_ids=(requirement.id,),image_count=len(document.items),retire_on_complete=retire)
     elif base_record and base_record[0].image_method is not None:
         method = base_record[0].image_method.model_copy(update={'requirement_ids': (requirement.id,)})
-    # Providers may reuse a call ID in a different task in the same conversation.
-    artifact_id = 'content-' + digest([str(state.root_task_id), step.id])[:32]
-    artifact = Artifact(id=artifact_id, kind='text', reference=f'task-text:{state.root_task_id}:{artifact_id}',
+    artifact = Artifact(id='content-'+digest(step.id)[:32], kind='text', reference='task-text:'+str(state.root_task_id)+':content-'+digest(step.id)[:32],
         sha256=checksum, inline_text=body, source_task_id=UUID(str(runtime.task_id)), delivery_task_id=UUID(str(runtime.task_id)),
         source_call_id=call['id'], step_id=step.id, validations=('artifact.exists', BLOCK_TAG if document.version == 3 else TAG),image_method=method)
     state = register_artifacts(state,[artifact])

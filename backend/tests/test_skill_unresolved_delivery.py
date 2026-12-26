@@ -15,9 +15,10 @@ from tests.test_content_objects import run_content_loop
 async def unresolved_case():
     r, p, h, q = await prompt_case(ordinary_reply=True)
     r.skill_coordination = True
-    from tests.test_request_resolution import anchored_catalog
-    q = anchored_catalog(r, q)
-    rr.context(r)['requests'][0].update(turn_number=1, text_excerpt='写一个提示词')
+    source = str(r.task_bootstrap.input_message_id)
+    r.checkpoint_base[rr.CONTEXT] = {'version': 1, 'catalog_version': 2, 'input_message_id': source,
+        'requests': [{'message_id': source, 'root_task_id': r.task_id, 'turn_number': 1,
+                      'text_excerpt': '写一个提示词', 'source_sha256': 'a'*64, 'images': []}]}
     w = flow()
     w.request, w.runtime, w.handler = q, r, h
     w.route = {'kind': 'ordinary_image', 'mode': 'new'}
@@ -28,42 +29,37 @@ async def unresolved_case():
 
 
 @pytest.mark.parametrize('replay', [False, True])
-@pytest.mark.parametrize('ordinary', [False, True])
-async def test_unresolved_skill_can_author_without_forced_target_then_saves_once(replay, ordinary):
+async def test_unresolved_skill_selects_write_before_authoring_then_saves_once(replay):
     r, p, h, q = await unresolved_case()
     if replay:
-        q = replace(q, replay_context={**r.checkpoint_base, 'skill_runtime': r.skill_runtime.checkpoint()})
+        q = replace(q, replay_context={'skill_runtime': r.skill_runtime.checkpoint()})
         p.ecom_workflow.request = q
-    from services.task_execution.request_window import chat_input
-    if ordinary:
-        r.chat_input_facts = chat_input(r, q, p.execution_context)
-        assert r.chat_input_facts
-    else:
-        from services.agent.image.ecommerce_planner.workflow import ImageRequestContext
-        frame = ImageRequestContext(target={'kind': 'current', 'basis': 'current_input'},
-            focus='current_request', reference_usage='input')
-        rr.freeze_frame(r, q, frame, 'write', image_count=1)
     p.adapter.provider = 'dashscope'
     p.adapter.model_id = 'qwen3.8-flash'
     calls = 0
     async def model(**kwargs):
         nonlocal calls
         calls += 1
-        assert calls == 1 and '本轮动作与目标尚未解析' not in str(kwargs['messages'])
-        if ordinary:
-            # A prior write projection cannot force the author's output format.
-            assert co.SAVE in {tool['function']['name'] for tool in kwargs['tools']}
-            args = {'document': {'items': [{'blocks': [{'text': '完整提示词原文。'}]}]}}
-            yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id='draft', name=co.SAVE,
-                arguments_delta=json.dumps(args))], finish_reason='tool_calls')
-            return
-        assert kwargs['response_format']['type'] == 'json_schema'
-        yield StreamChunk(content=json.dumps({'shared_blocks': [], 'items': [{'blocks': [{'markdown': '完整提示词原文。',
-            'purpose': 'input'}]}]}, ensure_ascii=False))
-        yield StreamChunk(finish_reason='stop')
+        names = {t['function']['name'] for t in kwargs['tools']}
+        if calls == 1:
+            assert 'resolve_request_target' in names
+            assert not names & {co.SAVE, 'generate_image', 'code_execute'}
+            assert r.skill_runtime.action_context.action == 'other'
+            assert 'response_format' not in kwargs
+            yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id='resolve', name='resolve_request_target',
+                arguments_delta=json.dumps({'intent': 'write', 'request_context': {
+                    'focus': 'current_request', 'target': {'kind': 'current', 'basis': 'current_input'}}}))])
+            yield StreamChunk(finish_reason='tool_calls')
+        else:
+            assert calls == 2 and not rr.unresolved(r, q)
+            assert r.skill_runtime.action_context.action == 'plan'
+            assert kwargs['response_format']['type'] == 'json_schema'
+            yield StreamChunk(content=json.dumps({'shared_blocks': [], 'items': [{'blocks': [{'markdown': '完整提示词原文。',
+                'purpose': 'input'}]}]}, ensure_ascii=False))
+            yield StreamChunk(finish_reason='stop')
     sink = CollectingExecutionSink()
     _, blocks, totals = await run_content_loop(r, p, h, q, model, sink=sink)
-    assert calls == 1 and len(co.catalog(r.task_execution_state)) == 1, (blocks, r.checkpoint_base.get('_content_response_v1'), r.checkpoint_base.get('_content_preview_v1'))
+    assert calls == 2 and len(co.catalog(r.task_execution_state)) == 1, (blocks, r.checkpoint_base.get('_content_response_v1'), r.checkpoint_base.get('_content_preview_v1'))
     assert [b['text'] for b in blocks if b['type'] == 'text'] == ['完整提示词原文。']
     assert sink.text == totals.text == '完整提示词原文。'
     assert not r.task_execution_state.operations
@@ -107,7 +103,7 @@ async def test_rejected_visible_proposal_resumes_after_selection_without_reautho
         nonlocal sampled
         sampled += 1
         assert sampled == 1, 'The retained body must resume without another model generation'
-        assert co.SAVE in {t['function']['name'] for t in kwargs['tools']}
+        assert co.SAVE not in {t['function']['name'] for t in kwargs['tools']}
         yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id='resolve', name='resolve_request_target',
             arguments_delta=json.dumps({'intent': 'write', 'request_context': {
                 'focus': 'current_request', 'target': {'kind': 'current', 'basis': 'current_input'}}}))])

@@ -147,11 +147,12 @@ def create_resolver(handler,request,context):
         def read():
             from core.config import get_settings
             from core.db_scope import DatabaseScope,DatabaseAccessKind,ScopedDatabaseClient
-            from services.handlers.chat_image_preparation import parent_binding, prepare_input
+            from services.agent.image.ecommerce_planner.workflow import binding,KEY
+            from services.handlers.chat_image_preparation import prepare_input
             from services.handlers.chat_image_request import validate_single_image_request
             native=native_resolver(handler,request,context)
             parent=handler.db.table('tasks').select('request_params').eq('id',request.task_id).single().execute().data
-            workflow=parent_binding(parent, native.owner)
+            workflow=binding((parent.get('request_params') or {}).get(KEY))
             scoped=ScopedDatabaseClient(handler.db,DatabaseScope(context.actor_user_id,context.org_id,DatabaseAccessKind.RUNTIME))
             from services.skills.coordination import Composition
             composition=(parent.get('request_params') or {}).get('_skill_composition')

@@ -679,9 +679,6 @@ class EcommerceWorkflow:
         self.input = []
         self.allow_server_planning = True
 
-    def _chat_service(self):
-        return bool(getattr(self.runtime, 'chat_input_facts', None))
-
     async def initialize(self, *, recover_previous=True):
         from services.task_execution.request_window import input_revision
         task = await asyncio.to_thread(lambda: self.scope.table("tasks").select(
@@ -694,9 +691,6 @@ class EcommerceWorkflow:
         self.value = binding((task.get("request_params") or {}).get(KEY))
         if decided is not None and self.value is None:
             self.value = binding(self.runtime.checkpoint_base.get(KEY))
-        if self._chat_service() and self.value and self.value.kind != 'main_images':
-            self.value = None
-            decided = None
         if self.value and decided is not None:
             if decided.intent is not None:
                 self.value = self.value.model_copy(update={'intent': decided.intent,
@@ -730,7 +724,7 @@ class EcommerceWorkflow:
                     # Adoption adds the same authenticated message as a delivered
                     # event. Rebind only that proven representation change.
                     from services.task_execution import request_resolution
-                    resolved = request_resolution.planner_binding(self.runtime)
+                    resolved = request_resolution.binding(self.runtime)
                     if resolved and resolved['input_message_id'] == followup.get('input_message_id'):
                         self.runtime.checkpoint_base[request_resolution.KEY] = {
                             **resolved, 'input_revision': input_revision(self.runtime, self.request)}
@@ -803,7 +797,7 @@ class EcommerceWorkflow:
             result['saved_groups'] = recent['saved_groups'] if 'saved_groups' in recent else request_resolution.groups(self.runtime)
             snapshot = request_resolution.context(self.runtime)
             focused = next((row for row in snapshot['requests']
-                            if row['message_id'] == recent.get('active_request_message_id')), None)
+                            if row['message_id'] == recent['active_request_message_id']), None)
             if focused is not None:
                 from services.task_execution.request_window import pending_source
                 pending = pending_source(snapshot, focused)
@@ -860,10 +854,6 @@ class EcommerceWorkflow:
             self.route = await classify_current_window(self.action_input(), prior, org_id=self.handler.org_id,
                 selected_skill=selection.skill_id if selection else None, context=context if context is not None else self.action_context(),
                 image_references=for_runtime(self.runtime))
-        # A declined Skill probe has no authority to freeze an ordinary
-        # target, publish a composition or replace a previous plan.
-        if self._chat_service() and (self.route['kind'] != 'main_images' or not self.allow_server_planning):
-            return
         from services.task_execution import request_resolution
         if request_resolution.context(self.runtime) is not None:
             from services.task_execution.contracts import TaskError
@@ -879,7 +869,7 @@ class EcommerceWorkflow:
                     self.route.update(intent=decision['action']['intent'], image_count=decision['action']['image_count'],
                                       request_context=frame.model_dump(mode='json', exclude_none=True))
                 if self.route['kind'] == 'unavailable':
-                    request_resolution.planner_binding(self.runtime)['rejection'] = {
+                    request_resolution.binding(self.runtime)['rejection'] = {
                         **self.route.get('rejection', {'code': 'IMAGE_WORKFLOW_UNAVAILABLE'}),
                         'instruction': '路由未完成或参数不合法，不代表用户目标不明确。核对真实轮次和需求，单独用resolve_request_target纠正，再准备执行稿。'}
             except ValueError as error:
@@ -909,13 +899,11 @@ class EcommerceWorkflow:
             from services.task_execution.request_window import bind_limit
             bind_limit(self.runtime, self.request, limit, getattr(self, 'input', ()),
                        same_subject=same_subject)
-            if request_resolution.planner_binding(self.runtime)['status'] == 'ambiguous':
+            if request_resolution.binding(self.runtime)['status'] == 'ambiguous':
                 self.route = {**self.route, 'kind': 'ordinary_image', 'mode': 'new',
                               'reuse_through_stage': 0,
                               'intent': (self.route['intent'] if self.route.get('intent') in {'explain', 'edit'} or needs_view else 'other')}
         kind = self.route["kind"]
-        if self._chat_service() and kind != 'main_images':
-            return
         intent = self.route.get('intent')
         if kind == 'unavailable':
             return
@@ -952,8 +940,6 @@ class EcommerceWorkflow:
             await self.save()
 
     async def refresh_action(self):
-        if self._chat_service() and not self.requires_server_binding():
-            return
         from services.task_execution.content_delivery import input_revision
         changes = getattr(getattr(self.runtime, 'task_user_changes', None), 'items', ())
         if self.value is None:
@@ -989,7 +975,7 @@ class EcommerceWorkflow:
         journal=self.runtime.checkpoint_base.get(delivery_key,{}) if hasattr(self.runtime,'checkpoint_base') else {}
         resuming_control=(journal.get('control_pending') is True
             and journal.get('input_revision')==input_revision(self.runtime,self.request))
-        if (self._chat_service() or self.value is not None or (self.request.replay_context and not resuming_control) or image_context(self.input)
+        if (self.value is not None or (self.request.replay_context and not resuming_control) or image_context(self.input)
                 or not getattr(self.runtime,'skill_coordination',False)):
             return False
         route=await classify_workflow(self.action_input(),context={'authored_item_count':count},org_id=self.handler.org_id)
@@ -1002,8 +988,6 @@ class EcommerceWorkflow:
         return self.value is not None
 
     async def save(self):
-        if self._chat_service() and (not self.value or self.value.kind != 'main_images'):
-            return
         from services.task_execution.request_window import input_revision, action as window_action
         selected = window_action(self.runtime, self.request)
         if selected is not None and selected.intent is not None:
@@ -1028,8 +1012,6 @@ class EcommerceWorkflow:
         if not getattr(self.runtime, 'skill_coordination', False):
             return
         kind = (self.route or {}).get('kind')
-        if self._chat_service() and not self.value and kind != 'main_images':
-            return
         intent = getattr(self.value, 'intent', None)
         action = ('execute_ready' if getattr(self,'ready_execution',None)
                   else 'plan' if kind == 'main_images' or self.value and self.value.kind == 'main_images'
@@ -1196,11 +1178,8 @@ class EcommerceWorkflow:
             and block.get("status") == "completed" for block in blocks)
 
     async def barrier(self, calls):
-        if self._chat_service() and not any(
-                call['name'] in {'plan_ecommerce_images', 'generate_image'} for call in calls):
-            return None
         await self.activated()
-        if (not self._chat_service() and not getattr(self.runtime, 'skill_coordination', False) and self.value is None
+        if (not getattr(self.runtime, 'skill_coordination', False) and self.value is None
                 and any(c["name"] == "generate_image" for c in calls)):
             await self.identify()
         if (self.value and self.value.kind == "main_images"

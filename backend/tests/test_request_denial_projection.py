@@ -138,27 +138,24 @@ async def test_controls_and_revoked_access_never_expose_private_calls(monkeypatc
 
 
 @pytest.mark.parametrize('failed', [True, False])
-async def test_preview_terminal_and_mixed_dispatch(monkeypatch, failed, tmp_path):
+async def test_preview_terminal_and_mixed_dispatch(monkeypatch, failed):
     case = await setup(monkeypatch)
     r, p, h, q = case
     sink = CollectingExecutionSink()
     blocks = [dict(type='tool_step', tool_name='code_execute', tool_call_id='bad',
                    status='running', input='secret', code='secret')]
-    from tests.test_chat_tool_loop import workspace_search_fixture
-    search = await workspace_search_fixture(p, tmp_path, monkeypatch, 'sample')
-
     async def run(calls, *args, **kwargs):
         ok, = calls
         assert ok['id'] == 'good'
-        output = '定位失败' if failed else search.summary
-        return [(ok, output if failed else search, failed, output)]
+        output = '定位失败' if failed else '定位成功'
+        return [(ok, output, failed, output)]
     h._execute_tool_calls.side_effect = run
     await batch(case, [call('code_execute', {'code':'secret'}, 'bad'),
                       call('file_search', {'keyword':'sample'}, 'good')], blocks, sink)
     assert len(paired(p.messages)) == 2
     h._execute_tool_calls.assert_awaited_once()
     assert [(b['tool_call_id'], b['status']) for b in blocks] == [('bad', 'error'), ('good', 'error' if failed else 'completed')]
-    assert blocks[1]['output'] == ('定位失败' if failed else search.summary)
+    assert blocks[1]['output'] == ('定位失败' if failed else '定位成功')
     assert '未执行' in blocks[0]['output'] and 'secret' not in str(sink.blocks)
 
 

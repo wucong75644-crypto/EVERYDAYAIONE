@@ -16,7 +16,6 @@ class ContentReferences:
         self.references, self.reverse, self.items = {}, {}, {}
         self.selectable = set()
         self.objects = {}
-        self.origins = {}
         self.revisions = {}
         self.profiles, self.authored_calls = {}, set()
         self.plans = {}
@@ -40,7 +39,6 @@ class ContentReferences:
         elif current:
             self.selectable.add(handle)
         self.objects[handle] = object_key
-        self.origins[handle] = [group.get(k) for k in ('root_task_id', 'creation_task_id', 'sha256')]
         self.text_formats[handle] = (group.get('format_contract') or {}).get('text_format')
         if type(revision) is int:
             self.revisions[handle] = revision

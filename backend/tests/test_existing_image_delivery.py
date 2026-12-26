@@ -241,5 +241,5 @@ async def test_display_rejection_gives_the_model_the_matching_correction(monkeyp
     blocks = await execute(r, p, h, q, [call(content_tools.READ, {'show_image': ref})])
     result = json.loads(p.messages[-1]['content'])
     assert result['code'] == code
-    assert 'resolve_request_target' not in result['message'] and 'view_image' in result['message']
+    assert 'resolve_request_target' in result['message'] and 'image_action' in result['message']
     assert not any(b.get('type') == 'image' for b in blocks)

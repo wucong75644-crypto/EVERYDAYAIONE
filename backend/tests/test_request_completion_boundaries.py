@@ -23,8 +23,7 @@ from tests.test_content_objects import run_content_loop
 
 def route_case(image_count=3):
     r, p, h, q = case()
-    from tests.test_request_resolution import anchored_catalog
-    q = anchored_catalog(r, q)
+    r.checkpoint_base[rr.CONTEXT] = {'input_message_id': str(uuid4()), 'requests': [], 'catalog_version': 2}
     frame = ImageRequestContext(target=rr.Target(kind='current', basis='current_input'), focus='current_request')
     bound = rr.freeze_frame(r, q, frame, 'generate', image_count=image_count)
     p.ecom_workflow = SimpleNamespace(value=WorkflowBinding(kind='ordinary_image', root_task_id=r.task_id,
@@ -138,8 +137,7 @@ async def test_one_published_image_counts_in_its_continuation_without_resubmitti
 @pytest.mark.asyncio
 async def test_target_correction_does_not_inherit_a_previous_inputs_count():
     r, p, h, q, _ = route_case()
-    from tests.test_request_resolution import anchored_catalog
-    q = anchored_catalog(r, q, str(uuid4()))
+    r.checkpoint_base[rr.CONTEXT]['input_message_id'] = str(uuid4())
     await rr.select(r, q, p, {'intent': 'generate', 'image_execution': 'requested', 'request_context': {
         'target': {'kind': 'current', 'basis': 'current_input'}, 'focus': 'current_request'}})
     assert action(r, q).image_count is None

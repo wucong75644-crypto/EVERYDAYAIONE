@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import hashlib
 import json
 import re
@@ -279,56 +278,6 @@ def _project_legacy_recovery(messages, request, runtime, guard):
     messages[boundary] = _empty_notice(revision)
 
 
-def _planner_entry(request, runtime):
-    if request.selected_skill and request.selected_skill.skill_id == 'ecommerce-main-images':
-        return True
-    return any(record and (not getattr(runtime, 'chat_input_facts', None)
-                           or isinstance(record, dict) and record.get('kind') == 'main_images')
-               for record in (request.params.get('_ecom_workflow'), runtime.checkpoint_base.get('_ecom_workflow')))
-
-
-async def _prepare_planner(handler, request, runtime, prepared, *, recover_previous):
-    context = prepared.execution_context
-    if runtime is None or not hasattr(handler, 'db') or not context or context.execution_mode != 'interactive':
-        return
-    from services.agent.image.ecommerce_planner.workflow import EcommerceWorkflow
-    workflow = EcommerceWorkflow(handler, request, runtime, prepared)
-    workflow.allow_server_planning = (context.feature_flags.get('ecom_image_planning_enabled') is True
-                                      and context.context_scope == 'user')
-    await workflow.initialize(recover_previous=recover_previous)
-    return workflow
-
-
-async def _load_planner(handler, request, runtime, prepared, *, recover_previous):
-    workflow = await _prepare_planner(handler, request, runtime, prepared, recover_previous=recover_previous)
-    if workflow is None:
-        return
-    prepared.ecom_workflow = workflow
-    handler._ecom_workflow_pin = workflow.value.skill if workflow.requires_server_binding() else None
-
-
-async def _planner_candidate(handler, request, runtime, prepared):
-    # Identification writes a binding, projection and composition. Keep them
-    # private until Skill activation succeeds.
-    trial = copy.copy(runtime)
-    trial.checkpoint_base = copy.deepcopy(runtime.checkpoint_base)
-    if runtime.skill_runtime:
-        trial.skill_runtime = runtime.skill_runtime.staged()
-    trial_request = replace(request, params=copy.deepcopy(request.params))
-    return await _prepare_planner(handler, trial_request, trial, prepared, recover_previous=False)
-
-
-def _adopt_planner(workflow, request, runtime, prepared):
-    trial, trial_request = workflow.runtime, workflow.request
-    runtime.checkpoint_base = trial.checkpoint_base
-    runtime.workflow_projection = getattr(trial, 'workflow_projection', None)
-    request.params.update(trial_request.params)
-    workflow.runtime, workflow.request = runtime, request
-    prepared.ecom_workflow = workflow
-    if runtime.skill_runtime:
-        runtime.skill_runtime.bind_workflow(runtime.workflow_projection)
-
-
 async def execute_chat(
     *,
     handler: Any,
@@ -408,27 +357,37 @@ async def execute_chat(
         await output.start()
         skills = None
         selection_error = None
-        if runtime is not None and prepared.execution_context is None:
-            from services.task_execution.request_resolution import lost_input
-            if lost_input(runtime, request):
-                from services.task_execution.contracts import TaskError
-                raise TaskError('REQUEST_CONTEXT_READ_UNCONFIRMED')
-        if prepared.execution_context is not None:
-            if request.replay_context:
-                from services.tools.resource_access import project_workspace_receipts
-                prepared.messages[:], blocks[:] = project_workspace_receipts(prepared.execution_context, prepared.messages, blocks)
-            prepared.initial_request_limit = prepared.execution_context.action_limit
-            if runtime is not None:
-                from services.task_execution.request_window import chat_input
-                runtime.chat_input_facts = chat_input(runtime, request, prepared.execution_context)
+        from services.agent.image.ecommerce_planner.workflow import EcommerceWorkflow
         prepared.ecom_workflow = None
         if runtime is not None:
             saved_skill_state = (request.replay_context or {}).get('skill_runtime')
             runtime.skill_coordination = not request.replay_context or (
                 isinstance(saved_skill_state, dict) and saved_skill_state.get('version') == 2)
             runtime.committed_composition_revision = ((saved_skill_state or {}).get('composition') or {}).get('revision', 0)
-        if runtime is not None and _planner_entry(request, runtime):
-            await _load_planner(handler, request, runtime, prepared, recover_previous=True)
+        planning_entry = (prepared.execution_context is not None and prepared.execution_context.feature_flags.get("ecom_image_planning_enabled") is True
+                          and prepared.execution_context.context_scope == 'user')
+        pending_media = False
+        if runtime is not None:
+            from services.task_execution.direct_loop import content_followup_state
+            pending_state = runtime.task_execution_state or content_followup_state(runtime)
+            groups = content_objects.catalog(pending_state,for_model=True) if pending_state else getattr(runtime,'task_content_groups',())
+            pending_media = any(g.get('confirmation_tool') and any(i.get('awaiting_confirmation') for i in g.get('items',())) for g in groups)
+        from services.task_execution.request_resolution import context as request_context
+        if (runtime is not None and hasattr(handler, "db") and prepared.execution_context is not None
+                and (planning_entry or pending_media or request_context(runtime) is not None)
+                and prepared.execution_context.execution_mode == "interactive"):
+            from services.agent.image.ecommerce_planner.workflow import KEY as ECOM_WORKFLOW_KEY, SKILL as SERVER_PLANNER
+            workflow = EcommerceWorkflow(handler, request, runtime, prepared)
+            workflow.allow_server_planning = planning_entry
+            if (runtime.skill_coordination or (runtime.task_bootstrap is None and runtime.task_execution_state is None)
+                    or request.params.get(ECOM_WORKFLOW_KEY)
+                    or (request.selected_skill and request.selected_skill.skill_id == SERVER_PLANNER)
+                    or (not request.replay_context and content_tools.selects_previous_item(request, runtime))):
+                prepared.ecom_workflow = workflow
+                await workflow.initialize()
+                handler._ecom_workflow_pin = workflow.value.skill if workflow.requires_server_binding() else None
+            else:
+                prepared.ecom_workflow_candidate = workflow
         if runtime is None and '_skill_intent' in request.params:
             from services.skills.retry import parse_intent
             from services.skills.runtime import SkillBindingError
@@ -484,9 +443,6 @@ async def execute_chat(
             completed_phase_ids = {binding.skill_key for binding in completed_phase_bindings(runtime.task_execution_state)}
             if skills is not None:
                 completed_phase_ids.update(skills.resident)
-        if (skills and not prepared.ecom_workflow and
-                ('ecommerce-main-images' in skills.session_skill_ids or 'ecommerce-main-images' in skills.resident)):
-            await _load_planner(handler, request, runtime, prepared, recover_previous=False)
         workflow = getattr(prepared, "ecom_workflow", None)
         if workflow and not (skills and (skills.manual_skill_id == "ecommerce-main-images"
                 or "ecommerce-main-images" in skills.session_skill_ids)):
@@ -700,9 +656,6 @@ async def _finalize_output_parts(*, handler, prepared, totals, blocks, sink,
     if isinstance(knowledge_run, KnowledgeRun):
         # Budget synthesis also receives retained source messages.
         await asyncio.to_thread(knowledge_run.revalidate)
-    if prepared is not None:
-        from services.tools.resource_access import project_workspace_receipts
-        prepared.messages[:], blocks[:] = project_workspace_receipts(prepared.execution_context, prepared.messages, blocks)
     # New tasks already saved an explicit bounded partial result; do not invoke
     # an extra uncounted synthesis model after their task budget is exhausted.
     if not any(block.get('content_delivery_final') is True for block in blocks) and (
@@ -739,122 +692,6 @@ async def _finalize_output_parts(*, handler, prepared, totals, blocks, sink,
     return parts
 
 
-def _superseded_input_failure(runtime, reason):
-    # This checkpoint field records a rejected input, never a reservation,
-    # resource stop, approval, or supplier result. Re-enter the model only.
-    if not reason or not getattr(runtime, 'chat_input_facts', None):
-        return False
-    state = content_tools.checkpoint_state(runtime)
-    if state.get('stop_message') != reason:
-        return False
-    seen = runtime.task_direct_seen
-    if not any(str(item.owner_task_id) == str(runtime.task_id) and str(item.event_id) not in seen
-               for item in getattr(getattr(runtime, 'task_user_changes', None), 'items', ())):
-        return False
-    state.pop('stop_message')
-    return True
-
-
-def _turn_registry(prepared, runtime, request):
-    """Resolve discovery and delivery facts afresh, including during pending replay."""
-    from services.tools import build_legacy_catalog
-    registry = build_legacy_catalog()
-    if runtime is not None:
-        runtime._chat_turn_registry = registry
-    outputs = content_tools.requested_deliveries(request, runtime)
-    prepared.delivery_candidates = registry.delivery_candidates(outputs)
-    discovered_names = set(prepared.tool_context.discovered_tools)
-    if runtime:
-        discovered_names.update(content_tools.checkpoint_state(runtime).get("names", ()))
-        if (content_tools.enabled(runtime, prepared.execution_context)
-                and not runtime.checkpoint_base.get('_continuation_input')):
-            for names in prepared.delivery_candidates.values():
-                discovered_names.update(names)
-            from services.task_execution import item_confirmation
-            media = item_confirmation.directive(request, runtime)
-            confirmed_indices = media.approved if media.confirmation_only else []
-            if any(index is not None for index in confirmed_indices):
-                discovered_names.update(row['confirmation_tool'] for row in item_confirmation.confirmation_rows(runtime)
-                    if row.get('confirmation_tool') and any(item['item_index'] in confirmed_indices and item.get('awaiting_confirmation')
-                                                           for item in row['items']))
-    return registry, outputs, discovered_names
-
-
-async def _content_offer(tools, prepared, runtime, request, handler, outputs, limit):
-    """Project the current model contract without appending any chat messages."""
-    from services.tools import ToolPolicy
-    workflow = getattr(prepared, 'ecom_workflow', None)
-    from services.task_execution.direct_loop import content_followup_state
-    from services.task_execution.inline_image_action import allowed_for_offer
-    content_state = runtime.task_execution_state or content_followup_state(runtime)
-    server_image_plan = content_tools.uses_server_image_plan(prepared)
-    from services.task_execution.request_resolution import groups as content_groups, ordinary_chat
-    saved_source_available = bool(content_groups(runtime)) if ordinary_chat(runtime) else bool(
-        content_objects.objects(content_state) or getattr(runtime, 'task_content_groups', ()))
-    prepared.saved_image_repeat = (saved_source_available and not server_image_plan
-                                   and content_tools.repeats_saved_image(request, runtime))
-    reuse_source = content_tools.selects_previous_item(request, runtime) or prepared.saved_image_repeat
-    first_delivery = (getattr(request.context_anchor, 'base_revision', None) == 0
-                      and not content_objects.objects(content_state)
-                      and not getattr(runtime, 'task_content_groups', ()))
-    inline_image = allowed_for_offer(runtime, server_image_plan=server_image_plan, reuse_source=reuse_source)
-    from core.config import get_settings
-    single_image_edit = (inline_image and get_settings().chat_single_image_edit_enabled
-                         and not content_tools.has_newer_image_input(runtime)
-                         and content_tools.is_single_generated_image_edit(request, runtime))
-    explicit_edit = (content_tools.semantic_intent(request, runtime) == 'edit'
-        and len(content_objects.current_source_images(request)) == 1)
-    single_image_edit = single_image_edit or (inline_image and explicit_edit
-        and get_settings().chat_single_image_edit_enabled and not content_tools.has_newer_image_input(runtime))
-    previous_image_reference = None
-    if inline_image and content_tools.requests_generated_image_edit(request, runtime=runtime):
-        from services.task_execution.inline_image_action import previous_result_reference
-        previous_image_reference = await asyncio.to_thread(previous_result_reference,
-            content_state, handler, request, prepared.execution_context)
-    from services.task_execution.image_reference_catalog import for_runtime
-    selected_context = content_tools.semantic_context(request, runtime)
-    prepared.image_plan_authoring = (not server_image_plan and not reuse_source
-        and content_tools.authors_image_plan(request, runtime, selected_context)
-        and not (selected_context and selected_context.target
-                 and selected_context.target.kind in {'content', 'ambiguous'}))
-    tools = [*content_tools.model_tools(
-        tools, selectable_source_images=content_objects.has_selectable_source_images(content_state),
-        saved_text_available=saved_source_available,
-        server_image_plan=server_image_plan, reuse_source=reuse_source,
-        revise_saved=content_tools.revises_saved_item(request, runtime),
-        selected_saved=bool(selected_context and selected_context.target and selected_context.target.kind == 'content'),
-        planned_image_count=getattr(getattr(workflow,'value',None),'image_count',None),
-        inline_image=inline_image, single_image_edit=single_image_edit,
-        inline_only=(inline_image and (single_image_edit or explicit_edit)
-                     and not content_tools.authored_text_request(request, runtime)
-                     and not outputs),
-        generated_image_edit=(content_tools.requests_generated_image_edit(request, runtime=runtime)
-            and not any(str(a.source_task_id) == str(runtime.task_id) for a in content_objects.objects(content_state))),
-        previous_image_reference=previous_image_reference,
-        current_images=content_objects.current_source_images(request),
-        first_delivery=first_delivery,
-        image_reference_catalog=for_runtime(runtime),
-        execution_requested=content_tools.requires_continued_delivery(request, runtime)
-            or content_tools.image_execution_request(request, runtime),
-        writing_new=(not ordinary_chat(runtime)
-                     and content_tools.semantic_intent(request, runtime) == 'write'
-                     and not content_tools.revises_saved_item(request, runtime)),
-    ), *content_tools.SCHEMAS]
-    if limit:
-        from .tool_loop import control_operation
-        tools = [tool for tool in tools if (operation := control_operation(tool['function']['name'])) is None
-                 or ToolPolicy.within_request(limit, operation)]
-    if (not getattr(runtime, "chat_input_facts", None) and content_tools.image_writing_only_request(request, runtime)
-            and not content_tools.requires_continued_delivery(request, runtime)):
-        for tool in tools:
-            if tool['function']['name'] == content_objects.SAVE:
-                tool['function']['parameters']['properties']['continue_execution']['const'] = False
-    from services.task_execution import item_confirmation
-    item_confirmation.offer_proposal(tools, runtime, request, content_state)
-    return (tools, content_state, server_image_plan, reuse_source, selected_context,
-            saved_source_available, single_image_edit)
-
-
 async def _run_loop(
     *,
     handler: Any,
@@ -875,12 +712,10 @@ async def _run_loop(
         from services.task_execution.save_parameter_repair import RepairNoticeSink
         sink = RepairNoticeSink(sink, runtime, request)
     if direct_enabled(runtime):
-        from services.task_execution.request_resolution import ordinary_chat
-        if not ordinary_chat(runtime):
-            from services.task_execution.inline_image_action import read_record
-            read_record(runtime)
+        from services.task_execution.inline_image_action import read_record
+        read_record(runtime)
         stopped = content_tools.checkpoint_state(runtime).get('stop_message')
-        if stopped and not _superseded_input_failure(runtime, stopped):
+        if stopped:
             blocks.append({'type': 'text', 'text': stopped})
             totals.text += stopped
             await sink.on_block(blocks[-1])
@@ -985,9 +820,6 @@ async def _run_loop(
         return None
 
     async def finish_saved_delivery(turn_index, next_round) -> bool | None:
-        from services.task_execution.user_changes import has_unprocessed_input
-        if has_unprocessed_input(runtime):
-            return None
         from services.task_execution.delivery_evidence import read
         from services.task_execution.completion import delivery_blocked
         from services.task_execution.content_completion import phase
@@ -1003,6 +835,10 @@ async def _run_loop(
             return not again
         return True
 
+    if any(block.get('content_delivery_final') is True for block in blocks):
+        if await finish_saved_delivery(prepared.budget.turns_used, model_round):
+            return None
+
     async def finish_inline_receipt(turn_index, next_round):
         from services.task_execution import request_resolution, inline_image_action
         from services.task_execution.content_delivery import input_revision
@@ -1012,11 +848,11 @@ async def _run_loop(
             return False
         target = request_resolution.binding(runtime)
         state = runtime.task_execution_state
+        record = inline_image_action.read_record(runtime)
         if (not target or target['input_revision'] != input_revision(runtime, request)
                 or state is None):
             return False
         from services.task_execution.reducer import digest
-        record = inline_image_action.read_record(runtime)
         single_saved = target['target']['kind'] == 'content' and len(target['target']['item_indices']) == 1
         calls = [b for b in state.call_bindings if b.tool_name == 'generate_image'
                  and b.input_sha256 == digest(sorted(getattr(runtime, 'task_direct_seen', ())))
@@ -1050,22 +886,14 @@ async def _run_loop(
     from services.handlers.chat.image_argument_correction import ImageArgumentCorrection
     image_arguments = ImageArgumentCorrection(blocks)
     prepared.image_arguments = image_arguments
-    prepared.ecom_arguments = None
-    if any(isinstance(b.get('ecom_argument_correction'), dict) for b in blocks):
-        from services.agent.image.ecommerce_planner.arguments import PlannerArgumentCorrection
-        prepared.ecom_arguments = PlannerArgumentCorrection(blocks)
+    from services.agent.image.ecommerce_planner.arguments import PlannerArgumentCorrection
+    prepared.ecom_arguments = PlannerArgumentCorrection(blocks)
     repair_checkpoint = tool_argument_repairs.read(runtime) if runtime is not None else None
-    if runtime and (runtime.task_execution_state is not None or repair_checkpoint or getattr(runtime,"chat_input_facts",None)):
+    if runtime and (runtime.task_execution_state is not None or repair_checkpoint):
         from services.task_execution.pending_batch import recover_pending_batch
         await recover_pending_batch(prepared=prepared, runtime=runtime, request=request, handler=handler,
             sink=sink, totals=totals, blocks=blocks, cancellation_event=cancellation_event,
             model_round=model_round, execute_tools=_execute_tools, repeated_tool_call_guard=repeated_tool_call_guard)
-    # A saved document closes its own publication only. Recover any calls
-    # still pending in that same assistant message before accepting completion.
-    if any(block.get('content_delivery_final') is True for block in blocks):
-        if await finish_saved_delivery(prepared.budget.turns_used, model_round):
-            return None
-    if runtime and (runtime.task_execution_state is not None or repair_checkpoint):
         if await finish_inline_receipt(prepared.budget.turns_used, model_round):
             return None
         if runtime.task_execution_state is not None and runtime.task_execution_state.status != 'active':
@@ -1093,9 +921,8 @@ async def _run_loop(
                 return None
     while not prepared.budget.stop_reason:
         correcting = image_arguments.start_round(model_round)
-        if prepared.ecom_arguments:
-            prepared.ecom_arguments.before_model()
-        if prepared.ecom_arguments and prepared.ecom_arguments.stop_message:
+        prepared.ecom_arguments.before_model()
+        if prepared.ecom_arguments.stop_message:
             blocks.append({"type": "text", "text": prepared.ecom_arguments.stop_message})
             totals.text += prepared.ecom_arguments.stop_message
             await sink.on_block(blocks[-1])
@@ -1173,9 +1000,6 @@ async def _run_loop(
                 prepared.messages,
                 runtime.consume_subtask_completions(),
             )
-            from services.task_execution.direct_loop import recover_handoff
-            await recover_handoff(runtime, prepared, request, blocks, prepared.budget.turns_used,
-                                  model_round, _build_replay_context)
             had_steers = bool(getattr(runtime, '_steer_messages', ()))
             await _inject_runtime_steers(runtime, prepared)
             if had_steers:
@@ -1309,21 +1133,35 @@ async def _run_loop(
             from dataclasses import replace
             prepared.execution_context = replace(prepared.execution_context, feature_flags={
                 **prepared.execution_context.feature_flags, 'knowledge_refs_present': True})
-        _flush_visual_receipt(runtime, prepared.messages)
-        from services.task_execution.request_window import chat_action_limit
-        limit = chat_action_limit(runtime, request, prepared)
+        from services.task_execution.request_window import action_limit
+        limit = action_limit(runtime, request)
         if not limit and runtime is not None and content_tools.enabled(runtime, prepared.execution_context):
             from services.task_execution.content_source import prepare_selected
-            if not getattr(runtime, 'chat_input_facts', None):
-                await prepare_selected(runtime, request, prepared.execution_context)
-        from services.tools import ToolPolicy
-        registry, outputs, discovered_names = _turn_registry(prepared, runtime, request)
-        prepared.turn_action_limit = limit
-        turn_context = await current_tool_context(handler, prepared, registry)
-        if turn_context and turn_context.action_limit != limit:
+            await prepare_selected(runtime, request, prepared.execution_context)
+        from services.tools import ToolPolicy, build_legacy_catalog
+        registry = build_legacy_catalog()
+        outputs = content_tools.requested_deliveries(request, runtime)
+        prepared.delivery_candidates = registry.delivery_candidates(outputs)
+        discovered_names = set(prepared.tool_context.discovered_tools)
+        if runtime:
+            discovered_names.update(content_tools.checkpoint_state(runtime).get("names", ()))
+            if (content_tools.enabled(runtime, prepared.execution_context)
+                    and not runtime.checkpoint_base.get('_continuation_input')):
+                for names in prepared.delivery_candidates.values():
+                    discovered_names.update(names)
+                from services.task_execution import item_confirmation
+                media = item_confirmation.directive(request, runtime)
+                confirmed_indices = media.approved if media.confirmation_only else []
+                if any(index is not None for index in confirmed_indices):
+                    from services.task_execution.direct_loop import content_followup_state
+                    state = runtime.task_execution_state or content_followup_state(runtime)
+                    discovered_names.update(row['confirmation_tool'] for row in content_objects.catalog(state, for_model=True)
+                        if row.get('confirmation_tool') and any(item['item_index'] in confirmed_indices and item.get('awaiting_confirmation')
+                                                               for item in row['items']))
+        if prepared.execution_context and prepared.execution_context.action_limit != limit:
             from dataclasses import replace
-            turn_context = replace(turn_context, action_limit=limit)
-        prepared.turn_authorization = turn_context
+            prepared.execution_context = replace(prepared.execution_context, action_limit=limit)
+        turn_context = await current_tool_context(handler, prepared, registry)
         # A partial argument stream cannot establish that a mixed call is a read.
         # Let the normal post-admission running step start these previews.
         prepared.deferred_previews = frozenset(
@@ -1413,9 +1251,69 @@ async def _run_loop(
         prepared.delivery_call_repair = ()
         prepared.saved_delivery_available = False
         if prepared.content_controls_available:
-            (tools, content_state, server_image_plan, reuse_source, selected_context,
-             saved_source_available, single_image_edit) = await _content_offer(
-                tools, prepared, runtime, request, handler, outputs, limit)
+            from services.task_execution.direct_loop import content_followup_state
+            from services.task_execution.inline_image_action import allowed_for_offer
+            content_state = runtime.task_execution_state or content_followup_state(runtime)
+            server_image_plan = content_tools.uses_server_image_plan(prepared)
+            saved_source_available = bool(
+                content_objects.objects(content_state) or getattr(runtime, 'task_content_groups', ()))
+            prepared.saved_image_repeat = (saved_source_available and not server_image_plan
+                                           and content_tools.repeats_saved_image(request, runtime))
+            reuse_source = content_tools.selects_previous_item(request, runtime) or prepared.saved_image_repeat
+            first_delivery = (getattr(request.context_anchor, 'base_revision', None) == 0
+                              and not content_objects.objects(content_state)
+                              and not getattr(runtime, 'task_content_groups', ()))
+            inline_image = allowed_for_offer(runtime, server_image_plan=server_image_plan, reuse_source=reuse_source)
+            from core.config import get_settings
+            single_image_edit = (inline_image and get_settings().chat_single_image_edit_enabled
+                                 and not content_tools.has_newer_image_input(runtime)
+                                 and content_tools.is_single_generated_image_edit(request, runtime))
+            explicit_edit = (content_tools.semantic_intent(request, runtime) == 'edit'
+                and len(content_objects.current_source_images(request)) == 1)
+            single_image_edit = single_image_edit or (inline_image and explicit_edit
+                and get_settings().chat_single_image_edit_enabled and not content_tools.has_newer_image_input(runtime))
+            previous_image_reference = None
+            if inline_image and content_tools.requests_generated_image_edit(request, runtime=runtime):
+                from services.task_execution.inline_image_action import previous_result_reference
+                previous_image_reference = await asyncio.to_thread(previous_result_reference,
+                    content_state, handler, request, prepared.execution_context)
+            from services.task_execution.image_reference_catalog import for_runtime
+            selected_context = content_tools.semantic_context(request, runtime)
+            prepared.image_plan_authoring = (not server_image_plan and not reuse_source
+                and content_tools.authors_image_plan(request, runtime, selected_context)
+                and not (selected_context and selected_context.target
+                         and selected_context.target.kind in {'content', 'ambiguous'}))
+            tools = [*content_tools.model_tools(
+                tools, selectable_source_images=content_objects.has_selectable_source_images(content_state),
+                saved_text_available=saved_source_available,
+                server_image_plan=server_image_plan, reuse_source=reuse_source,
+                revise_saved=content_tools.revises_saved_item(request, runtime),
+                selected_saved=bool(selected_context and selected_context.target and selected_context.target.kind == 'content'),
+                planned_image_count=getattr(getattr(workflow,'value',None),'image_count',None),
+                inline_image=inline_image, single_image_edit=single_image_edit,
+                inline_only=(inline_image and (single_image_edit or explicit_edit)
+                             and not content_tools.authored_text_request(request, runtime)
+                             and not outputs),
+                generated_image_edit=(content_tools.requests_generated_image_edit(request, runtime=runtime)
+                    and not any(str(a.source_task_id) == str(runtime.task_id) for a in content_objects.objects(content_state))),
+                previous_image_reference=previous_image_reference,
+                current_images=content_objects.current_source_images(request),
+                first_delivery=first_delivery,
+                image_reference_catalog=for_runtime(runtime),
+                execution_requested=content_tools.requires_continued_delivery(request, runtime)
+                    or content_tools.image_execution_request(request, runtime),
+                writing_new=(content_tools.semantic_intent(request, runtime) == 'write'
+                             and not content_tools.revises_saved_item(request, runtime)),
+            ), *content_tools.SCHEMAS]
+            if limit:
+                from .tool_loop import control_operation
+                tools = [tool for tool in tools if (operation := control_operation(tool['function']['name'])) is None
+                         or ToolPolicy.within_request(limit, operation)]
+            if (content_tools.image_writing_only_request(request, runtime)
+                    and not content_tools.requires_continued_delivery(request, runtime)):
+                for tool in tools:
+                    if tool['function']['name'] == content_objects.SAVE:
+                        tool['function']['parameters']['properties']['continue_execution']['const'] = False
             from services.task_execution import item_confirmation
             media = item_confirmation.directive(request, runtime)
             waits = tuple(media.wait_for)
@@ -1486,24 +1384,32 @@ async def _run_loop(
                 and content_tools.checkpoint_state(runtime).get('image_call_repair_input') != input_id
                 and (saved_source_available and reuse_source or single_image_edit)
                 and not (media.wait_for or media.wait_all)
-                and not any(block.get('type') == 'tool_step' and block.get('tool_name') not in content_tools.controls(runtime)
+                and not any(block.get('type') == 'tool_step' and block.get('tool_name') not in content_tools.CONTROLS
                             for block in blocks))
         from . import existing_image_delivery
         tools = existing_image_delivery.offer(runtime, request, tools)
         from services.tools.model_contracts import project_model_tool
         tools = [project_model_tool(tool) for tool in tools]
         from services.task_execution import request_resolution
+        prepared.skill_target_pending = bool(
+            getattr(getattr(runtime, 'skill_runtime', None), 'has_active_skills', False)
+            and getattr(getattr(workflow, 'value', None), 'kind', None) == 'ordinary_image'
+            and (request_resolution.context(runtime) or {}).get('catalog_version') == 2
+            and request_resolution.unresolved(runtime, request))
+        if prepared.skill_target_pending:
+            prepared.reply_content_available = False
+            prepared.content_preview_available = False
+            prepared.content_output_available = False
+            from services.task_execution.direct_loop import READ_CONTROLS
+            controls = content_tools.CONTROLS | READ_CONTROLS | {
+                'update_task_plan', 'read_skill_asset', 'activate_skill', 'deactivate_skill'}
+            tools = [tool for tool in tools if tool['function']['name'] in controls]
         prepared.content_visible_tools = {tool['function']['name']: tool['function'] for tool in tools if 'function' in tool}
         prepared.content_visible_tool_names = set(prepared.content_visible_tools)
         # Authenticated handoffs and recovery do not consume a new model call.
         prepared.consumed_attempt = None
         prepared.model_visible_tools = {}
         prepared.model_offer = None
-        from services.task_execution import pending_batch
-        from services.task_execution.request_window import input_revision
-        sampled_revision = input_revision(runtime, request) if getattr(runtime, 'chat_input_facts', None) else None
-        choices = pending_batch.revision_offer(runtime, request, tools, prepared.execution_context, prepared.messages) if sampled_revision else {}
-        sampled = False
         current_model_round = model_round
         if direct_enabled(runtime):
             from services.task_execution.direct_loop import context_message as direct_context
@@ -1543,8 +1449,7 @@ async def _run_loop(
             restored = []
             if prepared.content_controls_available:
                 from services.task_execution.direct_loop import restored_content_calls
-                restored = restored_content_calls(runtime, prepared.content_visible_tool_names, request,
-                                                  messages=prepared.messages)
+                restored = restored_content_calls(runtime, prepared.content_visible_tool_names)
             from services.task_execution.content_delivery import pending_response
             proposal = pending_response(runtime, request) if runtime and not restored else None
             prepared.legacy_content_replay = bool(proposal and proposal.get('version') == 1)
@@ -1584,7 +1489,6 @@ async def _run_loop(
                     prepared.last_reasoning_content = ''
                     totals.last_finish_reason = 'tool_calls'
                 else:
-                    sampled = True
                     turn_text, turn_thinking, calls, previewed_call_ids = await _read_turn(
                         prepared, tools, cancellation_event, sink, totals, blocks, runtime,
                         request.thinking_effort, thinking_mode, request,
@@ -1601,10 +1505,6 @@ async def _run_loop(
         if fast_knowledge and calls:
             raise RuntimeError('KNOWLEDGE_ANSWER_UNEXPECTED_TOOL_CALL')
         if await _input_changed_after_model(runtime):
-            if sampled and sampled_revision and calls:
-                withdrawn = pending_batch.sampled_proposals(runtime, request, calls, sampled_revision, prepared.model_visible_tools)
-                if withdrawn:
-                    runtime.checkpoint_base.setdefault(pending_batch.WITHDRAWN, {}).update(withdrawn)
             for block in blocks:
                 if block.get('tool_call_id') in previewed_call_ids:
                     block.update(status='cancelled', output='已收到补充素材，按更新后的要求继续。')
@@ -1613,12 +1513,6 @@ async def _run_loop(
                 await _report_pending_input(runtime, prepared, totals, blocks, sink)
                 return None
             continue
-        if sampled and sampled_revision:
-            if any(c.get('name') == pending_batch.REVISE for c in calls):
-                prepared.last_provider_output = None
-            pending_batch.resolve_revisions(runtime, calls, choices, prepared.model_visible_tools, sampled_revision)
-            runtime._sampled_proposals = pending_batch.sampled_proposals(
-                runtime, request, calls, sampled_revision, prepared.model_visible_tools) or {}
         if not calls and read_save_repair(runtime, request) is not None:
             if await stop_parameter_repair(turn, model_round, exhausted=True):
                 return None
@@ -1772,8 +1666,7 @@ async def _run_loop(
                     # Existing numbered/quoted drafts retain their exact boundaries.
                     # A format variation cannot silently lose next-turn references.
                     indexed = index_document(turn_text, allow_plain=True)
-                if (indexed is None and not calls and not getattr(runtime, 'chat_input_facts', None)
-                        and content_tools.semantic_runtime(runtime)
+                if (indexed is None and not calls and content_tools.semantic_runtime(runtime)
                         and content_tools.semantic_intent(request,runtime) is None):
                     candidate=index_document(turn_text,allow_plain=True)
                     workflow=getattr(prepared,'ecom_workflow',None)
@@ -2033,9 +1926,6 @@ async def _run_loop(
                 return None  # Question and waiting state were committed together.
         if getattr(handler, "_terminal_image_pending", False) and not resource_stop and not direct_enabled(runtime):
             return None
-        if not resource_stop and _superseded_input_failure(runtime, result_stop):
-            handler._tool_result_stop_reason = ''
-            continue
         stop_message = resource_stop or result_stop
         if isinstance(stop_message, str) and stop_message:
             blocks.append({"type": "text", "text": stop_message})
@@ -2257,6 +2147,12 @@ async def _read_turn_impl(
     if summary_only:
         tools = []
     model_messages = skills.model_messages(messages, [] if strict_request else tools) if skills else messages
+    if not summary_only and getattr(prepared, 'skill_target_pending', False):
+        model_messages.append({'role': 'system', 'content':
+            '本轮动作与目标尚未解析，先单独调用 resolve_request_target 核对用户最新请求。'
+            '只要求写方案或提示词时 intent=write；加载 Skill、上传参考图和提示词的未来用途均不表示本轮要求生图。'
+            '目标解析前不编写完整稿件、不调用保存或执行。已有正文提案由后台保留，目标明确后重新校验原提案，不重写或重复展示。'})
+
     visual_input = None
     if runtime is not None and not task_review:
         from services.task_execution.image_visual_input import prepare as prepare_visual_input
@@ -2806,7 +2702,6 @@ async def _execute_tools(**kwargs):
     original_skills=runtime.skill_runtime
     original_checkpoint=copy.deepcopy(runtime.checkpoint_base)
     from services.task_execution.request_window import capture_projection, restore_projection
-    original_workflow = getattr(kwargs['prepared'], 'ecom_workflow', None)
     window_projection = capture_projection(runtime, kwargs['prepared'], kwargs['request'])
     original_plan=runtime.task_direct_plan
     original_plan_owner=runtime.task_direct_plan_owner
@@ -2819,8 +2714,6 @@ async def _execute_tools(**kwargs):
             runtime.task_execution_state=original_state
             runtime.skill_runtime=original_skills
             runtime.checkpoint_base=original_checkpoint
-            if original_workflow is None and getattr(kwargs['prepared'], 'ecom_workflow', None) is not None:
-                kwargs['prepared'].ecom_workflow = None
             restore_projection(runtime, kwargs['prepared'], kwargs['request'], window_projection)
             runtime.task_direct_plan=original_plan
             runtime.task_direct_plan_owner=original_plan_owner
@@ -2828,60 +2721,6 @@ async def _execute_tools(**kwargs):
             kwargs['prepared'].messages[:]=messages
             kwargs['blocks'][:]=blocks
         raise
-
-
-def _flush_visual_receipt(runtime, messages):
-    marker = getattr(runtime, 'checkpoint_base', {}).get('_pending_visual_receipt')
-    if not marker:
-        return
-    from services.task_execution.pending_batch import pending_calls
-    pending, index = pending_calls(messages)
-    if pending or index is None:
-        return
-    replies = {m.get('tool_call_id') for m in messages[index+1:] if m.get('role') == 'tool'}
-    if set(marker['ids']) <= replies:
-        append_tool_images(messages, marker['urls'], references=marker['references'])
-        runtime.checkpoint_base.pop('_pending_visual_receipt')
-
-
-def _kernel_scope_error(runtime, context, call):
-    # A stateful workspace executor cannot enforce a narrower file scope.
-    # A successful precheck still goes through native approval and dispatch.
-    registry = getattr(runtime, '_chat_turn_registry', None)
-    if registry is None:
-        from services.tools import build_legacy_catalog
-        registry = build_legacy_catalog()
-    spec = registry.get(call['name'])
-    if not spec or 'kernel_state' not in spec.effects:
-        return None
-    from services.tools import ToolPolicy
-    from services.tools.resource_access import ResourceAccessBoundary
-    unavailable = ('REQUEST_TARGET_ACTION_REQUIRED', '当前环境未核实完整执行范围，改选目标不能扩大权限。')
-    if 'workspace_artifacts' in spec.effects:
-        if not context.feature_flags.get('file_workspace_enabled'):
-            return unavailable
-        # Skill activation changes the tool ceiling, never the workspace.
-        # An exact path rule for '.' does not cover its descendants.
-        try:
-            # from_dict materializes iterables. A scalar "." must not turn
-            # into a one-element directory grant during that conversion.
-            if any(not isinstance(rule['directories'], (tuple, list))
-                   for rule in context.resource_access['rules']):
-                return unavailable
-            boundary = ResourceAccessBoundary.from_dict(context.resource_access)
-        except (ValueError, TypeError, KeyError):
-            return unavailable
-        if boundary.unavailable_reason or not any(
-                'read' in rule.actions and '.' in rule.directories for rule in boundary.rules):
-            return unavailable
-    try:
-        args = json.loads(call.get('arguments') or '{}')
-    except (ValueError, TypeError):
-        return unavailable
-    decision = ToolPolicy(registry).decide(call['name'], context, args)
-    if decision.outcome == 'deny':
-        return unavailable
-    return None
 
 
 async def _execute_tools_impl(
@@ -2910,12 +2749,6 @@ async def _execute_tools_impl(
     totals = totals or StreamTotals()
     if runtime is not None:
         runtime._content_delivery_request = request
-    from services.task_execution.request_window import input_guard
-    from services.task_execution.request_window import input_revision
-    proposal_revision = input_revision(runtime, request) if getattr(runtime, 'chat_input_facts', None) else None
-    prepared_inline_ids = set()
-    sampled_input = input_guard(runtime, input_only=True) if (
-        getattr(runtime, 'chat_input_facts', None) and not recovery_only) else None
     from services.task_execution.model_bridge import TASK_CONTROL_TOOLS, execute_control_batch
     from services.task_execution.model_directed import enabled as direct_enabled
     from services.task_execution.requirement_review import coverage_blocked
@@ -2923,25 +2756,24 @@ async def _execute_tools_impl(
     from services.task_execution.requirement_changes import refresh as refresh_user_changes,blocked as revision_blocked,phase_repair
     if runtime is not None:await refresh_user_changes(runtime)
     hosted = {name.casefold() for name in model_offer.hosted} if model_offer else set()
-    from services.task_execution.request_window import chat_action_limit
-    limit = chat_action_limit(runtime, request, prepared)
+    from services.task_execution.request_window import action_limit
+    limit = action_limit(runtime, request)
     from services.tools.catalog import build_capability_catalog
     catalog = None
     checked_reads = {}
     checked_context = None
-    denied_dependents = set()
     if limit and calls:
         from dataclasses import replace
+        prepared.execution_context = replace(prepared.execution_context, action_limit=limit)
         from .tool_loop import publish_request_denials, request_rejections
         catalog = build_capability_catalog()
-        checked_context = replace(prepared.execution_context, action_limit=limit)
+        checked_context = prepared.execution_context
         denied = request_rejections(calls, checked_context, registry=catalog, reads=checked_reads)
         if denied:
             if not assistant_already_present:
                 prepared.messages.append(_assistant_tool_message(turn_text, calls))
             await publish_request_denials(denied, prepared=prepared, handler=handler, runtime=runtime,
                                           request=request, blocks=blocks, sink=sink, registry=catalog, offer=model_offer)
-            denied_dependents = content_tools.dependent_ids(calls, denied) - denied.keys()
             calls = [c for c in calls if c['id'] not in denied]
             assistant_already_present = True
             if not calls:
@@ -2953,7 +2785,6 @@ async def _execute_tools_impl(
     from services.task_execution.reference_boundary import ModelReferenceBoundary, NativeToolCall, NativeContext
     reference_boundary = ModelReferenceBoundary(image_references)
     model_call_arguments = {}
-    control_errors = {}
     repair_wire_arguments = {}
     from services.task_execution import save_parameter_repair
     repair_chat_images = direct_enabled(runtime)
@@ -2967,43 +2798,33 @@ async def _execute_tools_impl(
                      'message': '本轮未提供可用的工具定义，未执行。'}
         for call in calls if model_offer and call['name'] not in offered_tools
     }
-    for key in denied_dependents:
-        contract_errors.setdefault(key, content_tools.dependency_rejection())
-    for call in calls:
-        if call.get('_withdrawal'):
-            cancelled = call['_withdrawal'] == 'cancelled'
-            contract_errors[call['id']] = dict(ok=cancelled, status=call['_withdrawal'],
-                submission_state='not_dispatched',code='PROPOSAL_CANCELLED' if cancelled else 'INVALID_PROPOSAL_REFERENCE')
     eligible = [c for c in calls if c['id'] not in contract_errors] if contract_errors else calls
     syntax_owners = {*TASK_CONTROL_TOOLS, *SKILL_CONTROL_TOOLS, 'update_task_plan'}
     if getattr(prepared, 'content_controls_available', False) or direct_enabled(runtime):
         syntax_owners.discard(content_objects.SAVE)  # Structured drafts own their strict save contract.
-    from services.task_execution.request_resolution import ordinary_chat
-    observation_batch = (repair_chat_images and content_tools.observation_batch(eligible)
-        and (ordinary_chat(runtime) or getattr(prepared, 'content_controls_available', False)))
-    if observation_batch and not ordinary_chat(runtime):
-        # Without an authenticated chat window, keep the original paired
-        # discovery protocol. No newly discovered name is usable in this sample.
+    discovery_batch = False
+    if (repair_chat_images and not recovery_only and getattr(prepared, 'content_controls_available', False)
+            and any(c['name'] == content_tools.DISCOVER for c in eligible)
+            and any(c['name'] not in content_tools.CONTROLS for c in eligible)):
         from services.tools import build_legacy_catalog
         registry = build_legacy_catalog()
-        observation_batch = not recovery_only and all(
-            c['name'] == content_tools.DISCOVER or (c['name'] in public_tools
-                and registry.get(c['name']) and registry.get(c['name']).static_safe_read)
-            for c in eligible)
-    if observation_batch:
-        syntax_owners.update(c['name'] for c in eligible)
+        discovery_batch = content_tools.discovery_read_batch(eligible, registry)
+        if discovery_batch:
+            # Keep malformed reads paired until offer/scope filtering. Batch.prepare
+            # owns their syntax errors, including the pre-dispatch checkpoint.
+            syntax_owners.update(c['name'] for c in eligible)
     # Host deliveries use canonical calls and never pass through model decoding.
     for native_call in calls:
         if isinstance(native_call, NativeToolCall):
             reference_boundary.native_call(native_call)
     # Preserve the entire sample for Batch.prepare, including malformed siblings.
     # Control batches retain their own parser and barrier.
-    repair_barriers = {*TASK_CONTROL_TOOLS, *SKILL_CONTROL_TOOLS, *content_tools.controls(runtime),
+    repair_barriers = {*TASK_CONTROL_TOOLS, *SKILL_CONTROL_TOOLS, *content_tools.CONTROLS,
                        content_objects.SAVE, SAVE_IMAGE_PLAN}
     from services.task_execution.direct_loop import plan_siblings
     syntax_calls = plan_siblings(eligible) if direct_enabled(runtime) else eligible
     batch_owns_arguments = runtime is not None and not recovery_only and (
-        observation_batch or not any(c['name'] in repair_barriers for c in syntax_calls))
+        discovery_batch or not any(c['name'] in repair_barriers for c in syntax_calls))
     repair_names = set()
     if batch_owns_arguments:
         repair_names.update(
@@ -3016,7 +2837,7 @@ async def _execute_tools_impl(
         from services.tools.argument_validation import decode_tool_arguments
         from services.task_execution.reference_boundary import ArgumentSyntaxError
         decoded_calls = []
-        reference_errors = {}
+        reference_error = None
         save_issues = None
         syntax_errors = {}
         from services.tools.model_contracts import offered_argument_error
@@ -3038,16 +2859,10 @@ async def _execute_tools_impl(
                 # Only the actual repair batch and specialized save/target parsers own
                 # their wire validation. Ordinary Web has no Actor repair batch.
                 if (model_offer and name not in repair_names and not (legacy_image_guard and name == 'generate_image') and
-                        not (repair_chat_images and (name == content_objects.SAVE or name in content_tools.planner_controls(runtime)))):
+                        not (repair_chat_images and name in {content_objects.SAVE, 'resolve_request_target'})):
                     rejection = offered_argument_error(name, raw, offered_tools[name]['parameters'], public=True)
                     if rejection:
-                        # Preserve the complete observation declaration at BEFORE_TOOL.
-                        # Its controls close at the same fence, including invalid ones.
-                        if observation_batch and name in content_tools.CONTROLS:
-                            control_errors[call['id']] = json.loads(rejection)
-                            decoded_calls.append(call)
-                        else:
-                            contract_errors[call['id']] = json.loads(rejection)
+                        contract_errors[call['id']] = json.loads(rejection)
                         continue
                 if name == content_objects.SAVE and save_validation and save_validation[0]:
                     from services.task_execution.reference_prompt_format import FormatArgumentsError
@@ -3118,21 +2933,11 @@ async def _execute_tools_impl(
                 else:
                     syntax_errors[call['id']] = error
             except TaskError as error:
-                reference_errors[call['id']] = error
-        if reference_errors or syntax_errors or contract_errors:
-            failed = set(reference_errors) | set(syntax_errors) | set(contract_errors)
-            from services.task_execution.request_resolution import ordinary_chat
-            if reference_errors and not ordinary_chat(runtime):
-                # Legacy/professional requests have no authenticated per-call window.
-                # A source may be shared across the entire operation.
-                for call in decoded_calls:
-                    contract_errors[call['id']] = content_tools.dependency_rejection()
-                decoded_calls = []
-            if direct_enabled(runtime):
-                for key in content_tools.dependent_ids(calls, failed) - failed:
-                    contract_errors[key] = content_tools.dependency_rejection()
-                decoded_calls = [c for c in decoded_calls if c['id'] not in contract_errors]
-            rejected_calls = [c for c in calls if c['id'] in failed or c['id'] in contract_errors]
+                reference_error = error
+                break
+        if reference_error or syntax_errors or contract_errors:
+            rejected_calls = calls if reference_error else [
+                c for c in calls if c['id'] in syntax_errors or c['id'] in contract_errors]
             syntax_batch = None
             if syntax_errors and runtime is not None and not recovery_only:
                 malformed = [c for c in rejected_calls if c['id'] in syntax_errors]
@@ -3147,7 +2952,7 @@ async def _execute_tools_impl(
                 offered = (public_tools.get(content_objects.SAVE)
                            or native_tools.get(content_objects.SAVE) or {})
                 save_parameter_repair.arm(runtime, request, blocks, offered.get('parameters'), issues=save_issues)
-                code = ('CONTENT_REPLY_SOURCE_MISSING' if any(str(e) == 'CONTENT_REPLY_SOURCE_MISSING' for e in reference_errors.values())
+                code = ('CONTENT_REPLY_SOURCE_MISSING' if str(reference_error) == 'CONTENT_REPLY_SOURCE_MISSING'
                         else content_objects.INVALID_OBJECT)
                 if not (save_validation and save_validation[0]):
                     finish_response(runtime, None, {'ok': False, 'code': code}, request=request)
@@ -3159,7 +2964,7 @@ async def _execute_tools_impl(
                     offered = native_tools.get(call['name'])
                 result = contract_errors.get(call['id'])
                 if result is None:
-                    result = reference_boundary.repair(reference_errors.get(call['id']) or syntax_errors[call['id']], offered,
+                    result = reference_boundary.repair(reference_error or syntax_errors[call['id']], offered,
                                                        projected=model_offer is not None)
                 if syntax_batch and call['id'] in syntax_batch.rejections:
                     prior = json.loads(syntax_batch.rejections[call['id']])
@@ -3198,10 +3003,10 @@ async def _execute_tools_impl(
                 syntax_batch.record(runtime, prepared.messages, blocks, internal_images=repair_chat_images)
                 if syntax_batch.state.stopped:
                     handler._tool_result_stop_reason = tool_argument_repairs.stop_message(runtime)
-            if runtime is not None and not decoded_calls:
+            if runtime is not None and (reference_error or not decoded_calls or syntax_errors):
                 await runtime.safe_point(SafePoint.AFTER_TOOL, replay_payload=_build_replay_context(
                     prepared.messages, blocks, turn, next_model_round=next_model_round))
-            if not decoded_calls:
+            if reference_error or not decoded_calls:
                 return None
             assistant_already_present = True
         calls = decoded_calls
@@ -3219,21 +3024,32 @@ async def _execute_tools_impl(
             assistant_already_present=assistant_already_present,
             repeated_tool_call_guard=repeated_tool_call_guard)
         return None
+    candidate_workflow = getattr(prepared, 'ecom_workflow_candidate', None)
+    if candidate_workflow is not None and prepared.ecom_workflow is None:
+        from services.agent.image.ecommerce_planner.workflow import SKILL as SERVER_PLANNER
+        for call in calls:
+            if call['name'] != ACTIVATE_SKILL:
+                continue
+            try:
+                key = json.loads(call.get('arguments') or '{}').get('skill_id')
+            except (ValueError, TypeError, AttributeError):
+                continue
+            skills = runtime.skill_runtime
+            candidate = skills.directory.get(key) if skills is not None and isinstance(key, str) else None
+            if (key == SERVER_PLANNER and candidate is not None and candidate.catalog_metadata.model_selectable
+                    and not any(b.get('candidate_skill_id') == key for b in blocks)):
+                await candidate_workflow.initialize(recover_previous=False)
+                prepared.ecom_workflow = candidate_workflow
+                break
     direct_errors={}
     repair_batch = None
     lookup_context = None
     reads = []
-    if observation_batch:
-        reads = content_tools.independent_calls(calls, model_call_arguments,
+    if discovery_batch:
+        lookup_context = await current_tool_context(handler, prepared, registry)
+        reads = content_tools.independent_reads(calls, model_call_arguments, public_tools, registry, lookup_context,
                                                 getattr(prepared, 'discovery_provider_ids', ()))
-        if reads and not recovery_only:
-            from services.tools import build_legacy_catalog
-            registry = build_legacy_catalog()
-            lookup_context = await current_tool_context(handler, prepared, registry)
-            from services.tools.policy import ToolPolicy
-            policy = ToolPolicy(registry)
-            reads = [c for c in reads if c['name'] in public_tools and (
-                not registry.get(c['name']) or registry.check_access(c['name'], lookup_context, policy=policy).allowed)]
+        if reads:
             offered_tools = public_tools
     # Use decoded calls here. The original assistant retains the full ordered batch.
     repair_calls = reads or (plan_siblings(calls) if direct_enabled(runtime) else calls)
@@ -3254,7 +3070,6 @@ async def _execute_tools_impl(
         )
         assistant=_assistant_tool_message(turn_text, calls, original_arguments=repair_wire_arguments)
         scoped_content = content_tools.enabled(runtime, prepared.execution_context)
-        from services.task_execution import request_resolution
         from services.task_execution import item_confirmation
         media = item_confirmation.directive(request, runtime)
         confirmation_items = tuple(media.wait_for)
@@ -3265,39 +3080,14 @@ async def _execute_tools_impl(
         if getattr(prepared,'last_provider_output',None):assistant['_dashscope_output']=prepared.last_provider_output
         if getattr(prepared,'last_reasoning_content',''):assistant['reasoning_content']=prepared.last_reasoning_content
         from services.task_execution import inline_image_action
-        ordinary = request_resolution.ordinary_chat(runtime)
-        if ordinary and not recovery_only:
-            from services.task_execution.pending_batch import record_proposals
-            record_proposals(runtime, request, calls, public_tools)
-        inline_ids = {c['id'] for c in calls if c['id'] not in repair_rejections
-                      and inline_image_action.is_inline_call(c)}
-        inline_barrier = bool(inline_ids and len(calls) != 1 and not ordinary)
+        inline_calls = [call for call in calls if call['id'] not in repair_rejections
+                        and inline_image_action.is_inline_call(call)]
+        inline_barrier = bool(inline_calls and len(calls) != 1)
         if inline_barrier and recovery_only:
             raise ConversationStopRequested('inline_image_batch_checkpoint_invalid')
-        if inline_barrier or any(c['name'] in content_tools.controls(runtime) for c in calls):
+        if inline_barrier or any(c['name'] in content_tools.CONTROLS for c in calls):
             if not assistant_already_present:
                 prepared.messages.append(assistant)
-            if ordinary and observation_batch and not recovery_only:
-                await runtime.safe_point(SafePoint.BEFORE_TOOL,replay_payload=_build_replay_context(
-                    prepared.messages,blocks,turn,next_model_round=next_model_round,
-                    repeated_tool_call_guard=repeated_tool_call_guard))
-                # This entire observation batch is still before its first operation.
-                # Close the old declarations before any read or disclosure.
-                from services.task_execution.user_changes import has_unprocessed_input
-                if has_unprocessed_input(runtime):
-                    from services.task_execution.pending_batch import withdraw_recorded
-                    withdraw_recorded(runtime, calls, proposal_revision)
-                    result = json.dumps(dict(ok=False, code='TASK_USER_INPUT_CHANGED',
-                                             status='superseded', submission_state='not_dispatched'))
-                    for call in calls:
-                        prepared.messages.append(dict(role='tool', tool_call_id=call['id'], content=result))
-                    for block in blocks:
-                        if block.get('tool_call_id') in {call['id'] for call in calls}:
-                            block.update(status='cancelled', output=result)
-                    await runtime.safe_point(SafePoint.AFTER_TOOL, replay_payload=_build_replay_context(
-                        prepared.messages, blocks, turn, next_model_round=next_model_round,
-                        repeated_tool_call_guard=repeated_tool_call_guard))
-                    return None
             state = content_tools.checkpoint_state(runtime)
             names = set(state.get('names', ()))
             observed = dict(state.get('observed_history', {}))
@@ -3320,25 +3110,19 @@ async def _execute_tools_impl(
                 if inline_barrier:
                     result.update(code='CHAT_INLINE_IMAGE_BATCH_REQUIRED',
                                   message='单张即时生成必须单独提交 draft。多张图使用已保存的分条方案。')
-                elif call['id'] in control_errors:
-                    result = {**control_errors[call['id']], 'ok': False}
-                elif call['name'] in content_tools.controls(runtime):
+                elif call['name'] in content_tools.CONTROLS:
                     selection_parameters = None
                     try:
-                        if recovery_only:
-                            from services.task_execution.pending_batch import matches_proposal
-                            if (not ordinary or not observation_batch or not scoped_content
-                                    or not matches_proposal(runtime, call['id'], call['name'], model_call_arguments.get(call['id']))):
-                                raise PermissionError('CHAT_CONTENT_CONTROL_UNAVAILABLE')
-                        elif not getattr(prepared, 'content_controls_available', False):
+                        if recovery_only or not getattr(prepared, 'content_controls_available', False):
                             raise PermissionError('CHAT_CONTENT_CONTROL_UNAVAILABLE')
-                        # The public declaration was checked before reference decoding.
-                        # Internal controls use the same native arguments in every batch.
-                        args = json.loads(call.get('arguments') or '{}')
+                        args = (model_call_arguments.get(call['id']) if discovery_batch
+                                else json.loads(call.get('arguments') or '{}'))
                         if not isinstance(args, dict):
                             raise ValueError('CHAT_CONTENT_ARGUMENTS_INVALID')
                         if call['name'] == content_tools.LIST_IMAGES:
                             from services.task_execution.image_history import page, SCHEMA as history_schema
+                            if len(calls) != 1:
+                                raise ValueError('CHAT_IMAGE_HISTORY_SINGLE_CALL_REQUIRED')
                             rejection = offered_argument_error(call['name'], args, history_schema['function']['parameters'])
                             if rejection:
                                 result = {'ok': False, **json.loads(rejection)}
@@ -3381,7 +3165,8 @@ async def _execute_tools_impl(
                                         'request_response_final': True, 'task_status': status}
                                     blocks.append(response_notice)
                                     result['task_status'] = status
-                        elif call['name'] == request_resolution.SELECT:
+                        elif call['name'] == 'resolve_request_target':
+                            from services.task_execution import request_resolution
                             offered = public_tools.get(call['name'])
                             if model_offer is None and offered is None:
                                 offered = reference_boundary.schema(request_resolution.selection_schema(runtime))['function']
@@ -3428,7 +3213,7 @@ async def _execute_tools_impl(
                                     'message': '当前已选旧稿须先读取并修订保存，再执行成功回执中的新版。',
                                     'recovery': {'steps': ['read_saved_item', 'save_revision', 'execute_saved_revision'],
                                                  'items': public_fields(runtime, {'items': pending_revisions})['items']}}
-                            elif required_reads and not getattr(runtime, 'chat_input_facts', None):
+                            elif required_reads:
                                 result = {'ok': True, 'tools': [], 'status': 'read_before_revision',
                                     'message': '保存工具在成功读取所选旧稿后提供。先调用read_conversation_text。',
                                     'recovery': {'tool': 'read_conversation_text', 'calls': required_reads}}
@@ -3463,7 +3248,7 @@ async def _execute_tools_impl(
                             from services.task_execution.image_history import mark_viewed
                             mark_viewed(runtime, args['view_image'])
                             result = {'ok': True, **image}
-                            if not request_resolution.ordinary_chat(runtime) and ((runtime.checkpoint_base.get('_request_context_v1') or {}).get('image_reference_version') == 1):
+                            if ((runtime.checkpoint_base.get('_request_context_v1') or {}).get('image_reference_version') == 1):
                                 from services.task_execution.image_history import selection_recovery, selection_purpose
                                 from services.task_execution.request_resolution import binding
                                 if (binding(runtime) or {}).get('status') != 'resolved':
@@ -3542,28 +3327,40 @@ async def _execute_tools_impl(
                             result['message'] = '本次未修改动作、目标或保存稿，尚未执行。' + GUIDANCE
                         elif result['code'] == 'CHAT_IMAGE_VISUAL_BUDGET_EXHAUSTED':
                             result['message'] = '本轮视觉预算已用完。现有定位仍可用，但不要声称看到了未加载的图。'
+                        elif result['code'] == 'REQUEST_TARGET_IMAGE_SELECTION_REQUIRED':
+                            result['message'] = ('本轮尚未展示图片。所选请求包含多张图片；先单独用resolve_request_target选择具体image目标，'
+                                                 '保留image_action=display_existing，再展示。不默认选择第一张或最近一张。')
+                        elif result['code'] == 'REQUEST_TARGET_CONTENT_CHANGED':
+                            result['message'] = ('所选保存稿版本已变化，本轮尚未展示。先读取并核对用户指定版本，'
+                                                 '用resolve_request_target纠正目标；不自动用新版本代替旧版本。')
+                        elif result['code'] == 'REQUEST_TARGET_IMAGE_REQUIRES_VIEW':
+                            result['message'] = ('该历史图片尚未看图核实，本次没有选择或执行。先用read_conversation_text的'
+                                '{"view_image":{"image_ref":"查询返回的真实引用"}}读取图片，再单独调用resolve_request_target。'
+                                'view_image仅供模型核图，不代表已向用户展示；不要换成其他候选。')
                         elif result['code'] == 'CHAT_CONTENT_VERSION_UNAVAILABLE':
-                            result['message'] = '请核对实际稿件和版本。旧版内容可读取对应原消息，不自动替换成新版。'
+                            result['message'] = ('该保存稿版本当前不可读取，尚未修改或执行。核对本次saved_groups中的真实稿件及版本，'
+                                '保留用户指定的对象；需要纠正目标时先单独调用resolve_request_target，再复制其content_source读取。'
+                                '用户明确要旧版本时读取对应历史原消息，不自动换成最新版本或其他组。')
+                        elif (result['code'] == 'REQUEST_TARGET_EXISTING_RESULT_NOT_REQUESTED'
+                              and existing_image_delivery.action(runtime, request) == 'analyze'):
+                            result['message'] = ('本轮仅分析图片，不向用户回显。模型需要看图时用view_image；'
+                                                 '用户实际要求展示时先用resolve_request_target纠正image_action与目标。')
                         elif call['name'] in {content_tools.READ, content_tools.LIST_IMAGES}:
                             result['message'] = ('无法核对所选来源，本次没有展示或生成。旧图不在最近目录时用list_conversation_images查询；'
-                                '游标无效时从第一页重查，不沿用其他输入的游标或image_ref。找到候选后可用view_image核图。'
+                                '游标无效时从第一页重查，不沿用其他输入的游标或image_ref。找到候选后view_image核图，再选择目标。'
                                 'has_more=true可复制next_cursor继续；没有更多结果或多个候选仍无法核实时请用户说明。')
                 output = json.dumps(result, ensure_ascii=False)
                 prepared.messages.append({'role': 'tool', 'tool_call_id': call['id'], 'content': output})
                 for block in blocks:
                     if block.get('tool_call_id') == call['id']:
                         block.update(status='completed' if result['ok'] else 'error', output=output)
-            if viewed_images and reads:
-                # Keep the visual payload outside the transcript until siblings close.
-                runtime.checkpoint_base['_pending_visual_receipt'] = dict(
-                    urls=viewed_images, references=viewed_references, ids=sorted(read_ids))
-            else:
-                append_tool_images(prepared.messages, viewed_images, references=viewed_references)
+            append_tool_images(prepared.messages, viewed_images, references=viewed_references)
             runtime.checkpoint_base[content_tools.STATE] = {
                 **state, 'names': sorted(names), 'observed_history': dict(list(observed.items())[-32:]),
             }
             if reads:
-                # Keep the original declaration. Only unresolved siblings continue.
+                # The ordinary BEFORE_TOOL save commits discovery and any
+                # argument rejections together, leaving only real reads pending.
                 assistant_already_present = True
                 calls = reads
                 for block in blocks:
@@ -3589,145 +3386,13 @@ async def _execute_tools_impl(
                 for image in delivered_images:
                     await sink.on_block(image)
                 return None
-        pending = set()
-        changed = False
-        ceiling = None
-        recovery_offer = None
-        if recovery_only and ordinary:
-            from services.task_execution.pending_batch import unreserved_calls
-            from services.task_execution.user_changes import has_unprocessed_input
-            pending = unreserved_calls(runtime, calls)
-            changed = has_unprocessed_input(runtime)
-            ceiling = prepared.execution_context.authorized_tool_names
-            if pending:
-                from .tool_loop import visible_schemas
-                registry, outputs, names = _turn_registry(prepared, runtime, request)
-                live = await current_tool_context(handler, prepared, registry)
-                schemas = visible_schemas(registry, live, prepared.permission, handler.org_id, prepared.core_tools, names)
-                if runtime.skill_runtime is not None:
-                    schemas = runtime.skill_runtime.filter_protocol_tools(schemas)
-                schemas, *_ = await _content_offer(schemas, prepared, runtime, request, handler, outputs, limit)
-                recovery_offer = {t['function']['name']: t['function'] for t in schemas}
-
-        async def close_rejected(batch, errors, *, legacy_code=None, retained=None):
-            """Close just the failed declarations, keeping one transcript through adoption."""
-            nonlocal assistant_already_present
-            if not errors:
-                return batch
-            if not assistant_already_present:
-                prepared.messages.append(assistant)
-                assistant_already_present = True
-            if ordinary:
-                failed = content_tools.dependent_ids(batch, errors)
-                if recovery_only:
-                    failed.intersection_update(pending)
-            elif legacy_code:
-                failed = {c['id'] for c in batch}
-            else:
-                reads = content_tools.unaffected_reads(batch, errors, prepared.execution_context)
-                failed = {c['id'] for c in batch if c not in reads}
-            for call in batch:
-                key = call['id']
-                if key not in failed:
-                    continue
-                result = errors.get(key)
-                if result is None:
-                    result = content_tools.dependency_rejection()
-                    if legacy_code:
-                        result['code'] = legacy_code
-                if call['name'] == content_objects.SAVE and key != retained:
-                    from services.task_execution.content_delivery import finish_response
-                    finish_response(runtime, None, result, request=request)
-                if result.get('code') == 'CONTENT_IMAGE_REVISION_STOPPED':
-                    handler._tool_result_stop_reason = result['message']
-                output = json.dumps(result, ensure_ascii=False)
-                prepared.messages.append({'role': 'tool', 'tool_call_id': key, 'content': output})
-                block = next((b for b in blocks if b.get('tool_call_id') == key), None)
-                repair = key in repair_rejections
-                if block is None and repair:
-                    block = dict(type='tool_step', tool_call_id=key, tool_name=call['name'],
-                                 input=call.get('arguments',''))
-                    blocks.append(block)
-                if block is not None:
-                    block.update(status='error', output=tool_argument_repairs.display_rejection(output) if repair else output)
-                    if repair and tool_argument_repairs.internal_image_rejection(call['name'], output):
-                        block['internal_image_repair'] = True
-                    elif key in previewed_call_ids:
-                        await sink.on_block_update(block)
-                    elif repair:
-                        await sink.on_block(block)
-            if repair_batch and repair_rejections.keys() <= failed:
-                repair_batch.record(runtime, prepared.messages, blocks, internal_images=repair_chat_images)
-            remaining = [c for c in batch if c['id'] not in failed]
-            if not remaining:
-                await runtime.safe_point(SafePoint.AFTER_TOOL, replay_payload=_build_replay_context(
-                    prepared.messages, blocks, turn, next_model_round=next_model_round,
-                    repeated_tool_call_guard=repeated_tool_call_guard))
-            return remaining
-
-        if ordinary and repair_rejections and len(repair_rejections) < len(calls):
-            # Capture argument failures before considering any handoff. The
-            # successful siblings still run their own native checks below.
-            errors = {key: json.loads(raw) for key, raw in repair_rejections.items()}
-            calls = await close_rejected(calls, errors)
-            if not calls:
-                return None
-            repair_batch, repair_rejections = None, {}
-        target_errors = {}
-        for call in calls:
-            if recovery_only and call['id'] not in pending:
-                continue  # Reconcile an existing binding using its original lifecycle.
-            if recovery_only and changed:
-                target_errors[call['id']] = ('TASK_USER_INPUT_CHANGED', '输入已更新，本次不续派旧提议。')
-                continue
-            if recovery_offer is not None and registry.get(call['name']):
-                current = recovery_offer.get(call['name'])
-                if not current:
-                    target_errors[call['id']] = ('CHAT_TOOL_UNAVAILABLE', '当前工具目录已不包含该调用。')
-                    continue
-                # Content references have already been expanded to native IDs.
-                # Their versioned input is checked by the content compiler below.
-                from services.task_execution.direct_loop import content_reference
-                raw = json.loads(call['arguments'])
-                # Prepared drafts already contain expanded material IDs. Their
-                # binding, recipe and original arguments are checked by restore.
-                try:
-                    record = inline_image_action.read_record(runtime) if inline_image_action.is_inline_call(call) else None
-                    if record and record.call_id == call['id']:
-                        inline_image_action.restore(runtime, record, call, raw)
-                except ValueError:
-                    # An invalid pending marker must not be advertised as a
-                    # completed preparation on the next sibling checkpoint.
-                    # Keep its evidence, binding and rejection. Reserved calls
-                    # have already been routed to reconciliation above.
-                    base = runtime.checkpoint_base
-                    if inline_image_action.KEY in base:
-                        base.setdefault('_invalid_inline_actions', {})[call['id']] = base.pop(inline_image_action.KEY)
-                    target_errors[call['id']] = ('CHAT_INLINE_IMAGE_CHECKPOINT_INVALID','无法核实本图的准备记录。')
-                    continue
-                prepared_draft = record is not None and record.call_id == call['id']
-                if not prepared_draft and content_reference(call['name'], raw) is None and offered_argument_error(
-                        call['name'], raw, current['parameters']):
-                    target_errors[call['id']] = ('CHAT_TOOL_ARGUMENTS_CHANGED', '原参数不符合当前工具定义。')
-                    continue
-            if recovery_only and (str(prepared.execution_context.actor_user_id) != str(request.user_id)
-                                  or ceiling is not None and call['name'] not in ceiling):
-                target_errors[call['id']] = ('CHAT_TOOL_UNAVAILABLE', '当前范围已不包含该调用。')
-                continue
-            error = request_resolution.check(runtime, request, call)
-            if not error and getattr(runtime, 'chat_input_facts', None):
-                error = _kernel_scope_error(runtime, prepared.execution_context, call)
-            if not error and call['id'] in inline_ids and len(inline_ids) > 1:
-                error = ('CHAT_INLINE_IMAGE_BATCH_REQUIRED', '多张独立草图请先保存为分条稿件。')
-            if error:
-                target_errors[call['id']] = error
-        if target_errors and not content_output_registration:
-            target_results = {}
-            retained = None
+        from services.task_execution import request_resolution
+        target_errors = {call['id']: error for call in calls
+                         if (error := request_resolution.check(runtime, request, call)) is not None}
+        if target_errors and not recovery_only and not content_output_registration:
+            prepared.messages.append(assistant)
             for call in calls:
-                error = target_errors.get(call['id'])
-                if not error:
-                    continue
+                error = target_errors.get(call['id'], ('REQUEST_TARGET_BATCH_BLOCKED', '本批目标未核实，未派发任何业务操作。'))
                 result = {'ok': False, 'accepted': False, 'code': error[0], 'message': error[1]}
                 if image_references is not None and error[0] == 'REQUEST_TARGET_CONTENT_MISMATCH':
                     target = (request_resolution.binding(runtime) or {}).get('target') or {}
@@ -3740,6 +3405,7 @@ async def _execute_tools_impl(
                             NativeContext(target))},
                         message='本次未保存或派发。核对用户选择与expected_target；目标本身有误先纠正选择，否则复制其content_ref及条目编号，不自动换稿。')
                 if call['name'] == content_objects.SAVE:
+                    from services.task_execution.content_delivery import finish_response
                     from services.task_execution.content_delivery import current as current_delivery
                     proposal = current_delivery(runtime, request)
                     retain_proposal = (error[0] == 'REQUEST_TARGET_UNRESOLVED' and len(calls) == 1
@@ -3756,11 +3422,19 @@ async def _execute_tools_impl(
                     if retain_proposal:
                         proposal.update(control_pending=True, error_code=error[0])
                         result['message'] += ' 原正文提案已保留；先单独解析目标，后台随后重新校验保存，不重写正文。'
-                        retained = call['id']
-                target_results[call['id']] = result
-            calls = await close_rejected(calls, target_results, retained=retained)
-            if not calls:
-                return None
+                    else:
+                        finish_response(runtime, None, result, request=request)
+                output = json.dumps(result, ensure_ascii=False)
+                prepared.messages.append({'role': 'tool', 'tool_call_id': call['id'], 'content': output})
+                for block in blocks:
+                    if block.get('tool_call_id') == call['id']:
+                        block.update(status='error', output=output)
+            await runtime.safe_point(SafePoint.AFTER_TOOL, replay_payload=_build_replay_context(
+                prepared.messages, blocks, turn, next_model_round=next_model_round))
+            for block in blocks:
+                if block.get('tool_call_id') in previewed_call_ids:
+                    await sink.on_block_update(block)
+            return None
         if scoped_content and not recovery_only and not content_output_registration:
             from services.task_execution.content_revision import check_call as check_revision_read, materialize_sections
             from services.task_execution.content_source import prepare_calls, call_state
@@ -3780,56 +3454,39 @@ async def _execute_tools_impl(
                 except (ValueError, TypeError, KeyError) as error:
                     read_errors[call['id']] = reference_boundary.repair(error,
                         native_tools.get(call['name']))
-            if read_errors:
-                remaining = await close_rejected(calls, read_errors)
-                if not remaining:
-                    return None
-                keep = {call['id'] for call in remaining}
-                normalized_calls = [c for c in normalized_calls if c['id'] in keep]
-            calls = normalized_calls
-            if not assistant_already_present:
+            if not read_errors:
+                calls = normalized_calls
                 assistant = _assistant_tool_message(turn_text, calls, original_arguments=repair_wire_arguments)
-        # Only a real shared document/confirmation or an explicit result
-        # reference conflicts with a save. A separate lookup is still pending.
-        saves = {c['id'] for c in calls if c['name'] == content_objects.SAVE}
-        if saves and len(calls) > 1:
-            conflicts = content_tools.dependent_ids(calls, saves) - saves
-            if len(saves) > 1 or content_tools.dependent_ids(calls, {c['id'] for c in calls} - saves) & saves:
-                conflicts.update(saves)
-            if not ordinary:
-                conflicts.update(c['id'] for c in calls)
-            if conflicts:
-                calls = await close_rejected(calls, {key: dict(ok=False, accepted=False,
-                    code='CONTENT_SAVE_DEPENDENCY_CONFLICT', submission_state='not_dispatched',
-                    message='本项需要先取得保存回执，或与同一次登记的版本冲突。') for key in conflicts})
-                if not calls:
-                    return None
-        handoff_proposals = None
+            if read_errors:
+                prepared.messages.append(assistant)
+                for call in calls:
+                    result = read_errors.get(call['id'], {'ok': False, 'accepted': False,
+                        'code': 'CONTENT_REVISION_BATCH_BLOCKED', 'message': '本批未执行，先读取待修改的原稿。'})
+                    if call['name'] == content_objects.SAVE:
+                        from services.task_execution.content_delivery import finish_response
+                        finish_response(runtime, None, result, request=request)
+                    output = json.dumps(result, ensure_ascii=False)
+                    prepared.messages.append({'role': 'tool', 'tool_call_id': call['id'], 'content': output})
+                    for block in blocks:
+                        if block.get('tool_call_id') == call['id']:
+                            block.update(status='error', output=output)
+                await runtime.safe_point(SafePoint.AFTER_TOOL, replay_payload=_build_replay_context(
+                    prepared.messages, blocks, turn, next_model_round=next_model_round))
+                for block in blocks:
+                    if block.get('tool_call_id') in previewed_call_ids:
+                        await sink.on_block_update(block)
+                return None
         if scoped_content and not recovery_only and not content_output_registration:
             from services.task_execution.content_source import call_state
-            confirmation_gates = {}
             for call in calls:
                 confirmation_state = call_state(runtime, call)
                 gate = item_confirmation.check(call, confirmation_state, '', semantic=media,
                     allow_new=(content_tools.semantic_intent(request,runtime) in {'generate','edit','write_then_submit_images'}
                         or (call['name'] == 'generate_video' and 'video' in content_tools.requested_deliveries(request,runtime))))
                 if gate is not None:
-                    confirmation_gates[call['id']] = gate
+                    direct_errors[call['id']] = gate
                 elif media is not None and call['name'] in item_confirmation.MEDIA:
                     item_confirmation.record_decision(runtime, request, confirmation_state, media)
-            if not direct_errors and not repair_rejections:
-                checked_calls = item_confirmation.resolve_proposals(runtime, request, calls, confirmation_gates)
-                if checked_calls is not calls and runtime.task_execution_state is None:
-                    handoff_proposals = calls
-                calls = checked_calls
-            if ordinary and confirmation_gates and len(confirmation_gates) < len(calls):
-                calls = await close_rejected(calls, {key: dict(ok=False, accepted=False, code=code,
-                    message=message, submission_state='not_dispatched')
-                    for key, (code, message) in confirmation_gates.items()})
-                if not calls:
-                    return None
-            else:
-                direct_errors.update(confirmation_gates)
         if scoped_content and not recovery_only and not content_output_registration and not direct_errors and not repair_rejections:
             from services.task_execution import saved_image_revision
             from services.task_execution.content_source import call_state
@@ -3837,247 +3494,253 @@ async def _execute_tools_impl(
             for call in calls:
                 revision_errors.update(saved_image_revision.check(runtime, request, [call], call_state(runtime, call)))
             if revision_errors:
-                calls = await close_rejected(calls, revision_errors, legacy_code='CONTENT_IMAGE_REVISION_BATCH_BLOCKED')
-                if not calls:
-                    return None
-        if handoff_proposals:
-            keep = {c['id'] for c in calls}
-            handoff_proposals = [c for c in handoff_proposals if c['id'] in keep]
+                prepared.messages.append(assistant)
+                for call in calls:
+                    result = revision_errors.get(call['id'], {'ok': False, 'accepted': False,
+                        'code': 'CONTENT_IMAGE_REVISION_BATCH_BLOCKED',
+                        'message': '本批包含尚未修订的旧稿，未派发任何业务操作。请先单独修订保存。'})
+                    if call['name'] == content_objects.SAVE:
+                        from services.task_execution.content_delivery import finish_response
+                        finish_response(runtime, None, result, request=request)
+                    output = json.dumps(result, ensure_ascii=False)
+                    prepared.messages.append({'role': 'tool', 'tool_call_id': call['id'], 'content': output})
+                    for block in blocks:
+                        if block.get('tool_call_id') == call['id']:
+                            block.update(status='error', output=output)
+                    if result['code'] == 'CONTENT_IMAGE_REVISION_STOPPED':
+                        handler._tool_result_stop_reason = result['message']
+                await runtime.safe_point(SafePoint.AFTER_TOOL, replay_payload=_build_replay_context(
+                    prepared.messages, blocks, turn, next_model_round=next_model_round))
+                for block in blocks:
+                    if block.get('tool_call_id') in previewed_call_ids:
+                        await sink.on_block_update(block)
+                return None
         handoff = None
         if scoped_content and not recovery_only and not content_output_registration:
             from services.task_execution.direct_loop import resolve_content_handoff
             handoff = await resolve_content_handoff(runtime, calls)
-        references_verified = (
+        selected_content = (
             not recovery_only and getattr(prepared, 'content_controls_available', False)
             and scoped_content and not direct_errors and not repair_rejections
+            and not (turn_text.strip() and any(c['name'] == content_objects.SAVE for c in calls))
             and can_resume_content_calls(runtime, calls, request, server_image_plan=server_image_plan, source=handoff)
         )
-        explicit = any(c['name'] == 'resume_task_execution' for c in calls)
-        if references_verified or explicit:
-            calls = await resume_from_model(
-                runtime, prepared, blocks, handoff_proposals or calls, assistant, turn=turn,
-                model_round=next_model_round, build_checkpoint=_build_replay_context,
-                source=handoff, request=request, assistant_present=assistant_already_present,
-                references_verified=references_verified)
-            if not calls:
-                return None
-            # Only independent reads after a definitive local rejection.
-            assistant_already_present = True
-            handoff_proposals = None
-        if handoff_proposals:
-            for call in handoff_proposals:
-                if call['name'] == 'generate_image':
-                    direct_errors.setdefault(call['id'], ('CONTENT_CONFIRMATION_REFERENCE_REQUIRED',
-                        '未接回对应稿件，未派发。'))
-        save_call = next((c for c in calls if c['name'] == content_objects.SAVE), None)
-        if save_call is not None:
+        if selected_content or any(c['name']=='resume_task_execution' for c in calls):
+            await resume_from_model(runtime,prepared,blocks,calls,assistant,turn=turn,
+                model_round=next_model_round,build_checkpoint=_build_replay_context,
+                selected_content=selected_content,source=handoff,request=request)
+            return None
+        if any(c['name'] == content_objects.SAVE for c in calls):
             content_save_started = time.monotonic()
             from services.task_execution.model_bridge import commit_projection
             from services.tools.catalog import build_capability_catalog
             from services.task_execution.contracts import TaskError
             candidate = runtime.task_execution_state
-            if not content_output_registration and not assistant_already_present:
+            if not content_output_registration:
                 prepared.messages.append(assistant)
-                assistant_already_present = True
             saved_block = None
             preview_position = None
-            call = save_call
-            try:
-                if recovery_only or not scoped_content:
-                    raise TaskError('CONTENT_SAVE_UNAVAILABLE')
-                if server_image_plan and not content_output_registration:
-                    raise TaskError('ECOM_PLAN_SERVER_AUTHOR_REQUIRED')
-                save_value = content_objects.SaveContent.model_validate_json(call['arguments'])
-                execution_override = None
-                from services.task_execution.request_window import action as current_action
-                action = current_action(runtime, request)
-                if (not request_resolution.ordinary_chat(runtime) and not recovery_only and not server_image_plan and save_value.document is not None
-                        and (request_resolution.context(runtime) or {}).get('catalog_version') == 2
-                        and action and action.intent in {'write', 'write_then_submit_images'}
-                        and ((action.request_context.get('target') or {}).get('kind') == 'current'
-                             or getattr(prepared, 'image_plan_authoring', False))):
-                    # Keep the wire parameters for checkpoint recovery and replay.
-                    execution_override = (action.intent == 'write_then_submit_images'
-                        or content_tools.requires_continued_delivery(request, runtime))
-                    save_value = save_value.model_copy(update={'continue_execution': execution_override,
-                        **({} if execution_override else {'new_content': None})})
-                from services.task_execution.saved_image_revision import approves_revision, bind_approval
-                if (media.approved and media.confirmation_only
-                        and not approves_revision(candidate or content_followup_state(runtime), save_value,
-                            content_tools.semantic_context(request, runtime))):
-                    raise TaskError('CONTENT_CONFIRMATION_EXISTING_ITEM_REQUIRED')
-                from services.task_execution.item_confirmation import MediaDirective
-                requested = content_tools.semantic_context(request, runtime)
-                conditions = (save_value.confirmation or (requested.confirmation if requested else None)
-                    or (MediaDirective() if save_value.base is not None else media))
-                # The content owner expands future conditions after resolving the full document.
-                from services.task_execution.content_delivery import KEY as delivery_key, input_revision
-                delivery_record = runtime.checkpoint_base.get(delivery_key) or {}
-                visible_draft = (delivery_record.get('visible_draft') if delivery_record.get('input_revision')
-                                 == input_revision(runtime, request) else None)
-                structured_draft = bool(save_value.document and any(item.blocks for item in save_value.document.items))
-                if not structured_draft and not content_tools.semantic_runtime(runtime) and visible_draft and (save_value.document is None
-                        or visible_draft not in content_objects.render(save_value.document)):
-                    raise TaskError(content_objects.DRAFT_CONFLICT)
-                visible_prefix = content_objects.matches_visible_prefix(save_value, turn_text)
-                # New turns keep assistant commentary and the published
-                # document as separate visible blocks. Only the document
-                # is registered as executable text; neither is replaced.
-                # Old replay proposals retain their original contract.
-                if (not structured_draft and not content_tools.semantic_runtime(runtime) and turn_text.strip() and not visible_prefix
-                        and (not save_value.continue_execution or save_value.show_content)):
-                    raise TaskError(content_objects.DRAFT_CONFLICT)
-                from services.task_execution.content_source import call_state
-                related_state = candidate or call_state(runtime, call)
-                # Old saved-item proposals cannot replace the selected
-                # original with newly authored text on replay.
-                if (not getattr(runtime, 'chat_input_facts', None) and save_value.document is not None
-                        and not server_image_plan and (content_tools.selects_previous_item(request, runtime)
-                            or content_tools.revises_saved_item(request, runtime))):
-                    raise TaskError('CONTENT_EXECUTION_SOURCE_REQUIRED')
-                checked_message = None
-                if save_value.message_source is not None:
-                    if not getattr(prepared, 'content_controls_available', False) or server_image_plan:
-                        raise TaskError('CONTENT_MESSAGE_SOURCE_UNAVAILABLE')
-                    checked_message = await asyncio.to_thread(content_tools.prepare_message_content, handler.db,
-                        request.task_id, prepared.execution_context, save_value.message_source,
-                        content_tools.checkpoint_state(runtime).get('observed_history', {}))
-                    if candidate is None and content_objects.message_artifact(related_state, checked_message[2]):
-                        raise TaskError('CONTENT_MESSAGE_SOURCE_ALREADY_REGISTERED')
-                save_context = requested
-                if not request_resolution.ordinary_chat(runtime):
-                    workflow_value = getattr(getattr(prepared, 'ecom_workflow', None), 'value', None)
-                    save_context = getattr(workflow_value, 'request_context', None) or requested
-                # An unrelated upload is not a material of a standalone
-                # document. Explicit references still use native validation.
-                registration_images = ()
-                if (not getattr(runtime, 'chat_input_facts', None) or save_context or server_image_plan
-                        or getattr(prepared, 'image_plan_authoring', False) or not save_value.document
-                        or any(item.materials for item in save_value.document.items)):
-                    registration_images = content_objects.registration_source_images(request, runtime,
-                        semantic_context=save_context,
-                        document=save_value.document if getattr(prepared, 'image_plan_authoring', False) else None)
-                staged_candidate, artifact, document, value = content_objects.save(
-                    runtime, call, build_capability_catalog(),
-                    has_image_attachments=bool(registration_images),
-                    source_images=registration_images, current_images=content_objects.current_source_images(request, runtime),
-                    checked_message=checked_message, display_gaps=indexed_gaps,
-                    author_request=content_tools.visual_author_request(request, content_output_registration, runtime),
-                    allow_implicit_execution_materials=server_image_plan,
-                    request_context=save_context, waiting_conditions=conditions, execution_override=execution_override,
-                    image_plan=getattr(prepared, 'image_plan_authoring', False) and (
-                        prepared.reply_content_available or delivery_record.get('reply_source')
-                        or action is not None and action.request_context.get('image_plan') is True),
-                    repair_image_boundary=((request_resolution.context(runtime) or {}).get('catalog_version') == 2
-                        and action is not None and action.intent in {'execute_saved', 'repeat'}),
+            for call in calls:
+                result = {'ok':False,'code':'CONTENT_SAVE_BATCH_BARRIER'}
+                if call['name'] == content_objects.SAVE and len(calls) == 1:
+                    try:
+                        if recovery_only or not scoped_content:
+                            raise TaskError('CONTENT_SAVE_UNAVAILABLE')
+                        if server_image_plan and not content_output_registration:
+                            raise TaskError('ECOM_PLAN_SERVER_AUTHOR_REQUIRED')
+                        save_value = content_objects.SaveContent.model_validate_json(call['arguments'])
+                        execution_override = None
+                        from services.task_execution.request_window import action as current_action
+                        action = current_action(runtime, request)
+                        if (not recovery_only and not server_image_plan and save_value.document is not None
+                                and (request_resolution.context(runtime) or {}).get('catalog_version') == 2
+                                and action and action.intent in {'write', 'write_then_submit_images'}
+                                and ((action.request_context.get('target') or {}).get('kind') == 'current'
+                                     or getattr(prepared, 'image_plan_authoring', False))):
+                            # Keep the wire parameters for checkpoint recovery and replay.
+                            execution_override = (action.intent == 'write_then_submit_images'
+                                or content_tools.requires_continued_delivery(request, runtime))
+                            save_value = save_value.model_copy(update={'continue_execution': execution_override,
+                                **({} if execution_override else {'new_content': None})})
+                        from services.task_execution.saved_image_revision import approves_revision, bind_approval
+                        if (media.approved and media.confirmation_only
+                                and not approves_revision(candidate or content_followup_state(runtime), save_value,
+                                    content_tools.semantic_context(request, runtime))):
+                            raise TaskError('CONTENT_CONFIRMATION_EXISTING_ITEM_REQUIRED')
+                        from services.task_execution.item_confirmation import MediaDirective
+                        requested = content_tools.semantic_context(request, runtime)
+                        conditions = (save_value.confirmation or (requested.confirmation if requested else None)
+                            or (MediaDirective() if save_value.base is not None else media))
+                        # The content owner expands future conditions after resolving the full document.
+                        from services.task_execution.content_delivery import KEY as delivery_key, input_revision
+                        delivery_record = runtime.checkpoint_base.get(delivery_key) or {}
+                        visible_draft = (delivery_record.get('visible_draft') if delivery_record.get('input_revision')
+                                         == input_revision(runtime, request) else None)
+                        structured_draft = bool(save_value.document and any(item.blocks for item in save_value.document.items))
+                        if not structured_draft and not content_tools.semantic_runtime(runtime) and visible_draft and (save_value.document is None
+                                or visible_draft not in content_objects.render(save_value.document)):
+                            raise TaskError(content_objects.DRAFT_CONFLICT)
+                        visible_prefix = content_objects.matches_visible_prefix(save_value, turn_text)
+                        # New turns keep assistant commentary and the published
+                        # document as separate visible blocks. Only the document
+                        # is registered as executable text; neither is replaced.
+                        # Old replay proposals retain their original contract.
+                        if (not structured_draft and not content_tools.semantic_runtime(runtime) and turn_text.strip() and not visible_prefix
+                                and (not save_value.continue_execution or save_value.show_content)):
+                            raise TaskError(content_objects.DRAFT_CONFLICT)
+                        from services.task_execution.content_source import call_state
+                        related_state = candidate or call_state(runtime, call)
+                        if (save_value.document is not None and not server_image_plan
+                                and (content_tools.selects_previous_item(request, runtime)
+                                     or content_tools.revises_saved_item(request, runtime))):
+                            raise TaskError('CONTENT_EXECUTION_SOURCE_REQUIRED')
+                        new_execution_draft = (action and action.intent == 'write_then_submit_images'
+                            and (getattr(prepared, 'image_plan_authoring', False)
+                                 or requested and requested.target and requested.target.kind == 'current'))
+                        if (save_value.document is not None and save_value.continue_execution
+                                and not (new_execution_draft or save_value.new_content or server_image_plan)):
+                            existing = candidate is None and bool(content_objects.objects(related_state))
+                            if (not existing and not current_images
+                                    and (getattr(request.context_anchor, 'base_revision', None) or 0) > 0):
+                                existing = await asyncio.to_thread(content_tools.historical_image_source,
+                                    handler.db, request, prepared.execution_context)
+                            if existing:
+                                raise TaskError('CONTENT_EXECUTION_SOURCE_REQUIRED')
+                        checked_message = None
+                        if save_value.message_source is not None:
+                            if not getattr(prepared, 'content_controls_available', False) or server_image_plan:
+                                raise TaskError('CONTENT_MESSAGE_SOURCE_UNAVAILABLE')
+                            checked_message = await asyncio.to_thread(content_tools.prepare_message_content, handler.db,
+                                request.task_id, prepared.execution_context, save_value.message_source,
+                                content_tools.checkpoint_state(runtime).get('observed_history', {}))
+                            if candidate is None and content_objects.message_artifact(related_state, checked_message[2]):
+                                raise TaskError('CONTENT_MESSAGE_SOURCE_ALREADY_REGISTERED')
+                        save_context = (getattr(getattr(getattr(prepared,'ecom_workflow',None),'value',None),'request_context',None)
+                            or content_tools.semantic_context(request, runtime))
+                        registration_images=content_objects.registration_source_images(request,runtime,
+                            semantic_context=save_context,
+                            document=save_value.document if getattr(prepared, 'image_plan_authoring', False) else None)
+                        staged_candidate, artifact, document, value = content_objects.save(
+                            runtime, call, build_capability_catalog(),
+                            has_image_attachments=bool(registration_images),
+                            source_images=registration_images, current_images=content_objects.current_source_images(request, runtime),
+                            checked_message=checked_message, display_gaps=indexed_gaps,
+                            author_request=content_tools.visual_author_request(request, content_output_registration, runtime),
+                            allow_implicit_execution_materials=server_image_plan,
+                            request_context=save_context, waiting_conditions=conditions, execution_override=execution_override,
+                            image_plan=getattr(prepared, 'image_plan_authoring', False) and (
+                                prepared.reply_content_available or delivery_record.get('reply_source')
+                                or action is not None and action.request_context.get('image_plan') is True),
+                            repair_image_boundary=((request_resolution.context(runtime) or {}).get('catalog_version') == 2
+                                and action is not None and action.intent in {'execute_saved', 'repeat'}),
 
-                )
-                record = content_objects.ContentRecord.model_validate_json(artifact.inline_text)
-                from .content_stream import reply_text
-                proposal = current_proposal(runtime, request)
-                original_reply = reply_text(runtime, request) if proposal.get('reply_source') else ''
-                display_text = original_reply or content_objects.render(document, record.display_gaps)
-                preview = runtime.checkpoint_base.get('_content_preview_v1', {})
-                if (not original_reply and save_value.document is not None and preview.get('visible_text')
-                        and preview.get('text_format') == 'markdown_complete_v1'
-                        and not indexed_gaps):
-                    from .content_stream import partial_text
-                    # Validate the same authored source, not the artifact's
-                    # separate assembly order for shared reusable blocks.
-                    display_text = partial_text(call['arguments'], preview['text_format']) or display_text
-                save_parameter_repair.verify_display(runtime, request, display_text)
-                candidate = staged_candidate
-                result = {'ok':True,'object':next(row for row in content_objects.catalog(candidate, for_model=True)
-                                                 if row['artifact_id']==artifact.id)}
-                from services.task_execution.content_revision import record_save
-                record_save(runtime, request, value, artifact)
-                approval = bind_approval(runtime, request, related_state, save_value, artifact, candidate)
-                if approval is not None:
-                    result['approved_execution'] = approval
-                if original_reply or not value.continue_execution or value.show_content:
-                    saved_block = {'type': 'text', 'text': display_text,
-                                   'content_artifact_id': artifact.id}
-            except (ValueError,TypeError,KeyError,PermissionError) as error:
-                code = str(error)
-                result = {'ok':False,'code':code if isinstance(error,TaskError) or code.startswith(
-                    ('CONTENT_MESSAGE_SOURCE_', 'CHAT_SOURCE_', 'CHAT_INPUT_RANGE_')) else content_objects.INVALID_OBJECT}
-                if result['code'] == 'CONTENT_CONFIRMATION_EXISTING_ITEM_REQUIRED':
-                    result['message'] = '用户确认的是已保存的条目。请读取该条目并按原内容执行。'
-                if result['code'] == 'ECOM_PLAN_SERVER_AUTHOR_REQUIRED':
-                    result['message'] = ('当前电商工作流由 plan_ecommerce_images 生成并保存方案；'
-                        '请调用该工具，完整正文与可执行编号由后台交付，无需另行登记普通文本。')
-                if result['code'] == 'CONTENT_CONFIRMATION_ITEMS_REQUIRED':
-                    result['message'] = '请按用户编号保存整组内容，包括尚未确认的条目，保留每条实际编号和顺序。'
-                if result['code'] == content_objects.DRAFT_CONFLICT:
-                    result['message'] = (
-                        '上一条回复同时含聊天草稿和登记内容，尚未保存。请重新独立登记，'
-                        '按当前工具定义保留原版Markdown，每个方案的完整正文和限制放进blocks[].text，'
-                        '按原条目保留素材和规格。不要再输出聊天正文。'
-                    )
-                if result['code'] == 'CONTENT_AUTHOR_MATERIALS_REQUIRED':
-                    result.update(stage='validate', recovery={'action': 'repair_arguments', 'preserve_original': True},
-                        message='请核对用户原话和素材目录，按方案只补正 materials。未来要送给生图模型的图用input，仅供理解用analysis；用途确实不明确时问用户。')
-                if result['code'] in {'CONTENT_IMAGE_PROMPT_BOUNDARY_REQUIRED', 'CONTENT_IMAGE_PROMPT_ORIGINAL_CHANGED'}:
-                    result['message'] = ('为选中方案明确标记完整提示词和限制为input，说明为display。'
-                        '按原文顺序拆分，保留全部原句。无法确定执行哪段时向用户澄清。')
-                if result['code'] == content_objects.ATTACHMENT_USAGE_REQUIRED:
-                    result.update(
-                        stage='validate', recovery={'action': 'repair_arguments'},
-                        issues=[{'path': f'$.document.items[{index}].materials', 'reason': '缺少素材用途'}
-                                for index, item in enumerate(save_value.document.items) if not item.materials][:16],
-                        references=content_tools.material_candidates(current_images),
-                        message='请补全缺失条目的 materials。' + content_objects.MATERIAL_GUIDANCE
-                                + '保留完整正文和规格。素材用途不明确时先询问。',
-                    )
-                    if result['references']:
-                        result['material_example'] = {
-                            'reference': result['references'][0], 'role': '编辑底图', 'usage': 'input',
-                        }
-                if result['code'] == 'CONTENT_IMAGE_OPTIONS_INVALID':
-                    from services.handlers.image_size_requirements import SIZE_GUIDANCE
-                    result.update(stage='validate', recovery={'action': 'repair_arguments'}, message=SIZE_GUIDANCE)
-                if result['code'] == content_objects.PRESENTATION_INCOMPLETE:
-                    from services.task_execution.methods import REFERENCE_PROMPTS_PRESENTATION
-                    result['message'] = REFERENCE_PROMPTS_PRESENTATION
-                    result.update(issues=getattr(error, 'issues', []),
-                        format_contract=getattr(error, 'format_contract', {}),
-                        recovery={'action': 'repair_arguments', 'preserve_original': True})
-                if result['code'] in {'CONTENT_EXECUTION_SOURCE_REQUIRED', 'CONTENT_MESSAGE_SOURCE_ALREADY_REGISTERED'}:
-                    result['message'] = (
-                        '执行已有方案请从成果目录选择；尚无成果时，读取并登记原消息整组。'
-                        '只有本轮明确独立制作才用 document 和 new_content=true。'
-                    )
-                if result['code'] in {'CONTENT_OBJECT_TOO_LARGE', 'TASK_INLINE_ARTIFACT_BUDGET'}:
-                    result.update(stage='save', recovery={'action': 'retain_draft'},
-                        message='完整原稿已保留在本轮记录中。保留各条原文，按容量分次保存，'
-                                '前几次delivery_complete=false，全部写完最后一次才为true。'
-                                '不要把继续写稿改为continue_execution=true；任务总预算不足时明确说明未完成。')
-                if result['code'] == content_objects.INVALID_OBJECT:
-                    result.update(stage='validate', recovery={'action': 'repair_arguments'})
-                    result['message'] = (
-                        '按当前工具定义提交有效 JSON。单段文字用text，多方案用document.items和blocks，标题可省略；'
-                        '修订用 base 和 updates。'
-                    )
-                if hasattr(error,'errors'):
-                    result['issues']=error.errors(include_input=False,include_url=False,include_context=False)[:12]
-                    if any('CONTENT_NEW_SOURCE_INVALID' in issue.get('msg', '') for issue in result['issues']):
-                        result['message'] = ('本轮仅交付文字时必须删除 new_content 字段；它只用于明确获准的后续执行。'
-                                             '保持 document 的全部原文不变，重新登记；不要改成 continue_execution=true。')
-                    if any('materials' in issue['loc'] for issue in result['issues']):
-                        result['message'] += content_objects.MATERIAL_GUIDANCE
-                from services.task_execution.image_reference_catalog import for_runtime
-                references = for_runtime(runtime)
-                if references is not None and result['code'] == content_objects.INVALID_OBJECT and not content_output_registration:
-                    offered = native_tools.get(content_objects.SAVE)
-                    references.save_repair(result, offered)
-            if result.get('ok') is not True:
-                offered = (public_tools.get(content_objects.SAVE)
-                           or native_tools.get(content_objects.SAVE) or {})
-                save_parameter_repair.arm(runtime, request, blocks, offered.get('parameters'))
-                result = save_parameter_repair.feedback(runtime, request, result)
-            if not content_output_registration:
-                prepared.messages.append({'role':'tool','tool_call_id':call['id'],'content':json.dumps(result,ensure_ascii=False)})
-            blocks[:] = [b for b in blocks if b.get('tool_call_id') != call['id']]
+                        )
+                        record = content_objects.ContentRecord.model_validate_json(artifact.inline_text)
+                        from .content_stream import reply_text
+                        proposal = current_proposal(runtime, request)
+                        original_reply = reply_text(runtime, request) if proposal.get('reply_source') else ''
+                        display_text = original_reply or content_objects.render(document, record.display_gaps)
+                        preview = runtime.checkpoint_base.get('_content_preview_v1', {})
+                        if (not original_reply and save_value.document is not None and preview.get('visible_text')
+                                and preview.get('text_format') == 'markdown_complete_v1'
+                                and not indexed_gaps):
+                            from .content_stream import partial_text
+                            # Validate the same authored source, not the artifact's
+                            # separate assembly order for shared reusable blocks.
+                            display_text = partial_text(call['arguments'], preview['text_format']) or display_text
+                        save_parameter_repair.verify_display(runtime, request, display_text)
+                        candidate = staged_candidate
+                        result = {'ok':True,'object':next(row for row in content_objects.catalog(candidate, for_model=True)
+                                                         if row['artifact_id']==artifact.id)}
+                        from services.task_execution.content_revision import record_save
+                        record_save(runtime, request, value, artifact)
+                        approval = bind_approval(runtime, request, related_state, save_value, artifact, candidate)
+                        if approval is not None:
+                            result['approved_execution'] = approval
+                        if original_reply or not value.continue_execution or value.show_content:
+                            saved_block = {'type': 'text', 'text': display_text,
+                                           'content_artifact_id': artifact.id}
+                    except (ValueError,TypeError,KeyError,PermissionError) as error:
+                        code = str(error)
+                        result = {'ok':False,'code':code if isinstance(error,TaskError) or code.startswith(
+                            ('CONTENT_MESSAGE_SOURCE_', 'CHAT_SOURCE_', 'CHAT_INPUT_RANGE_')) else content_objects.INVALID_OBJECT}
+                        if result['code'] == 'CONTENT_CONFIRMATION_EXISTING_ITEM_REQUIRED':
+                            result['message'] = '用户确认的是已保存的条目。请读取该条目并按原内容执行。'
+                        if result['code'] == 'ECOM_PLAN_SERVER_AUTHOR_REQUIRED':
+                            result['message'] = ('当前电商工作流由 plan_ecommerce_images 生成并保存方案；'
+                                '请调用该工具，完整正文与可执行编号由后台交付，无需另行登记普通文本。')
+                        if result['code'] == 'CONTENT_CONFIRMATION_ITEMS_REQUIRED':
+                            result['message'] = '请按用户编号保存整组内容，包括尚未确认的条目，保留每条实际编号和顺序。'
+                        if result['code'] == content_objects.DRAFT_CONFLICT:
+                            result['message'] = (
+                                '上一条回复同时含聊天草稿和登记内容，尚未保存。请重新独立登记，'
+                                '按当前工具定义保留原版Markdown，每个方案的完整正文和限制放进blocks[].text，'
+                                '按原条目保留素材和规格。不要再输出聊天正文。'
+                            )
+                        if result['code'] == 'CONTENT_AUTHOR_MATERIALS_REQUIRED':
+                            result.update(stage='validate', recovery={'action': 'repair_arguments', 'preserve_original': True},
+                                message='请核对用户原话和素材目录，按方案只补正 materials。未来要送给生图模型的图用input，仅供理解用analysis；用途确实不明确时问用户。')
+                        if result['code'] in {'CONTENT_IMAGE_PROMPT_BOUNDARY_REQUIRED', 'CONTENT_IMAGE_PROMPT_ORIGINAL_CHANGED'}:
+                            result['message'] = ('为选中方案明确标记完整提示词和限制为input，说明为display。'
+                                '按原文顺序拆分，保留全部原句。无法确定执行哪段时向用户澄清。')
+                        if result['code'] == content_objects.ATTACHMENT_USAGE_REQUIRED:
+                            result.update(
+                                stage='validate', recovery={'action': 'repair_arguments'},
+                                issues=[{'path': f'$.document.items[{index}].materials', 'reason': '缺少素材用途'}
+                                        for index, item in enumerate(save_value.document.items) if not item.materials][:16],
+                                references=content_tools.material_candidates(current_images),
+                                message='请补全缺失条目的 materials。' + content_objects.MATERIAL_GUIDANCE
+                                        + '保留完整正文和规格。素材用途不明确时先询问。',
+                            )
+                            if result['references']:
+                                result['material_example'] = {
+                                    'reference': result['references'][0], 'role': '编辑底图', 'usage': 'input',
+                                }
+                        if result['code'] == 'CONTENT_IMAGE_OPTIONS_INVALID':
+                            from services.handlers.image_size_requirements import SIZE_GUIDANCE
+                            result.update(stage='validate', recovery={'action': 'repair_arguments'}, message=SIZE_GUIDANCE)
+                        if result['code'] == content_objects.PRESENTATION_INCOMPLETE:
+                            from services.task_execution.methods import REFERENCE_PROMPTS_PRESENTATION
+                            result['message'] = REFERENCE_PROMPTS_PRESENTATION
+                            result.update(issues=getattr(error, 'issues', []),
+                                format_contract=getattr(error, 'format_contract', {}),
+                                recovery={'action': 'repair_arguments', 'preserve_original': True})
+                        if result['code'] in {'CONTENT_EXECUTION_SOURCE_REQUIRED', 'CONTENT_MESSAGE_SOURCE_ALREADY_REGISTERED'}:
+                            result['message'] = (
+                                '执行已有方案请从成果目录选择；尚无成果时，读取并登记原消息整组。'
+                                '只有本轮明确独立制作才用 document 和 new_content=true。'
+                            )
+                        if result['code'] in {'CONTENT_OBJECT_TOO_LARGE', 'TASK_INLINE_ARTIFACT_BUDGET'}:
+                            result.update(stage='save', recovery={'action': 'retain_draft'},
+                                message='完整原稿已保留在本轮记录中。保留各条原文，按容量分次保存，'
+                                        '前几次delivery_complete=false，全部写完最后一次才为true。'
+                                        '不要把继续写稿改为continue_execution=true；任务总预算不足时明确说明未完成。')
+                        if result['code'] == content_objects.INVALID_OBJECT:
+                            result.update(stage='validate', recovery={'action': 'repair_arguments'})
+                            result['message'] = (
+                                '按当前工具定义提交有效 JSON。单段文字用text，多方案用document.items和blocks，标题可省略；'
+                                '修订用 base 和 updates。'
+                            )
+                        if hasattr(error,'errors'):
+                            result['issues']=error.errors(include_input=False,include_url=False,include_context=False)[:12]
+                            if any('CONTENT_NEW_SOURCE_INVALID' in issue.get('msg', '') for issue in result['issues']):
+                                result['message'] = ('本轮仅交付文字时必须删除 new_content 字段；它只用于明确获准的后续执行。'
+                                                     '保持 document 的全部原文不变，重新登记；不要改成 continue_execution=true。')
+                            if any('materials' in issue['loc'] for issue in result['issues']):
+                                result['message'] += content_objects.MATERIAL_GUIDANCE
+                        from services.task_execution.image_reference_catalog import for_runtime
+                        references = for_runtime(runtime)
+                        if references is not None and result['code'] == content_objects.INVALID_OBJECT and not content_output_registration:
+                            offered = native_tools.get(content_objects.SAVE)
+                            references.save_repair(result, offered)
+                if result.get('ok') is not True and call['name'] == content_objects.SAVE:
+                    offered = (public_tools.get(content_objects.SAVE)
+                               or native_tools.get(content_objects.SAVE) or {})
+                    save_parameter_repair.arm(runtime, request, blocks, offered.get('parameters'))
+                    result = save_parameter_repair.feedback(runtime, request, result)
+                if not content_output_registration:
+                    prepared.messages.append({'role':'tool','tool_call_id':call['id'],'content':json.dumps(result,ensure_ascii=False)})
+                blocks[:] = [b for b in blocks if b.get('tool_call_id') != call['id']]
             from .content_stream import delivery_id, is_reply_source
             preview = runtime.checkpoint_base.get('_content_preview_v1', {})
             current_preview = not preview.get('reply_source') or is_reply_source(runtime, request)
@@ -4171,9 +3834,7 @@ async def _execute_tools_impl(
                 chat_phase('content.published', task_id=request.task_id,
                            elapsed_ms=(time.monotonic() - content_save_started) * 1000,
                            metrics={'rendered_bytes': len(saved_block['text'].encode('utf-8'))})
-            calls = [c for c in calls if c['id'] != save_call['id']]
-            if not calls:
-                return None
+            return None
         if (any(c['name'] == SAVE_IMAGE_PLAN for c in calls)
                 and not any(c['name'] in SKILL_CONTROL_TOOLS for c in calls)):
             from services.task_execution.model_bridge import commit_projection
@@ -4224,38 +3885,21 @@ async def _execute_tools_impl(
         projected_calls = []
         media_slots = {}
         for call in calls:
-            recover_call = recovery_only
-            if not recover_call and call['name'] == 'generate_image':
+            if not recovery_only and call['name'] == 'generate_image':
                 from services.task_execution.request_resolution import check_image_execution
-                if rejection := check_image_execution(runtime, request, call):
+                if rejection := check_image_execution(runtime, request):
                     direct_errors.setdefault(call['id'], rejection)
                     projected_calls.append(call)
                     continue
             if call['id'] in repair_rejections or call['id'] in direct_errors:
                 projected_calls.append(call)
                 continue
-            is_inline = call['id'] in inline_ids
-            if is_inline:
+            if inline_calls:
                 from services.tools.argument_validation import decode_tool_arguments
                 from services.tools.catalog import build_capability_catalog
 
                 record = inline_image_action.read_record(runtime)
-                if recover_call and call['id'] in pending:
-                    from services.task_execution.pending_batch import matches_proposal
-                    if not matches_proposal(runtime, call['id'], call['name'], json.loads(call['arguments'])):
-                        direct_errors[call['id']] = ('CHAT_INLINE_IMAGE_CHECKPOINT_INVALID', '无法核实原生图提议。')
-                        projected_calls.append(call)
-                        continue
-                    if record is None or record.call_id != call['id']:
-                        # A saved sibling can precede preparation. Never rebuild a missing recipe.
-                        state = runtime.task_execution_state
-                        if any(b.call_id == call['id'] for b in getattr(state, 'call_bindings', ())):
-                            direct_errors[call['id']] = ('CHAT_INLINE_IMAGE_CHECKPOINT_INVALID', '缺少已准备的绘图记录。')
-                            projected_calls.append(call)
-                            continue
-                        recover_call = False
-                        prepared_inline_ids.add(call['id'])
-                if recover_call and (record is None or record.call_id != call['id']):
+                if recovery_only and (record is None or record.call_id != call['id']):
                     raise ConversationStopRequested('inline_image_checkpoint_unconfirmed')
                 inline_candidate = None
                 try:
@@ -4266,15 +3910,13 @@ async def _execute_tools_impl(
                             if record.input_sha256 != inline_image_action.input_version(runtime, request):
                                 raise ValueError('CHAT_INLINE_IMAGE_INPUT_CHANGED')
                             from services.task_execution.request_resolution import check_image_execution
-                            if rejection := check_image_execution(runtime, request, call):
+                            if rejection := check_image_execution(runtime, request):
                                 direct_errors[call['id']] = rejection
                                 projected_calls.append(call)
                                 continue
-                            # Only this binding proved it never reached reservation.
-                            recover_call = False
-                            prepared_inline_ids.add(call['id'])
+                            recovery_only = False  # Proven prepared with no native reservation.
                     else:
-                        offer = (recovery_offer if recovery_offer is not None else offered_tools).get(call['name'], {})
+                        offer = offered_tools.get(call['name'], {})
                         properties = offer.get('parameters', {}).get('properties', {})
                         input_type = inline_image_action.request_type(properties, draft_args)
                         if (not scoped_content or input_type is None
@@ -4288,7 +3930,7 @@ async def _execute_tools_impl(
                             runtime, handler, request, prepared, call, draft_args, build_capability_catalog(), version=version)
                         reference = record.reference.model_dump(mode='json', exclude_none=True)
                 except (ValueError, TypeError, PermissionError, KeyError, OSError, RecursionError) as error:
-                    if recover_call and call['id'] not in pending:
+                    if recovery_only:
                         raise ConversationStopRequested('inline_image_checkpoint_unconfirmed') from None
                     code = str(error)
                     from services.handlers.image_size_requirements import ImageSizeError
@@ -4319,13 +3961,13 @@ async def _execute_tools_impl(
             check_format = (call['name'] in REVIEWED_MODEL_TOOLS
                             or (scoped_content and not server_image_plan and call['name'] == 'generate_image'))
             try:
-                if not is_inline:
-                    if not recover_call and check_format:
+                if not inline_calls:
+                    if not recovery_only and check_format:
                         args = decode_model_arguments(call['name'], call.get('arguments'))
                     else:
                         args = json.loads(call.get('arguments') or '{}')
             except (ValueError, TypeError) as error:
-                if not recover_call and check_format:
+                if not recovery_only and check_format:
                     direct_errors[call['id']] = ('MODEL_TOOL_ARGUMENTS_INVALID', str(error))
                     projected_calls.append(call)
                     continue
@@ -4336,7 +3978,7 @@ async def _execute_tools_impl(
                 from services.task_execution.reducer import digest
                 if digest(args) == saved_binding.get('arguments_sha256'):
                     args = {**saved_binding['input_arguments'], 'content_source':saved_binding['reference']}
-            if (recover_call and saved_binding.get('kind')=='input_mapping'
+            if (recovery_only and saved_binding.get('kind')=='input_mapping'
                     and isinstance(args,dict)):
                 from services.task_execution.reducer import digest
                 if digest(args)==saved_binding.get('arguments_sha256'):
@@ -4348,11 +3990,11 @@ async def _execute_tools_impl(
                     projected_calls.append({**call,'arguments':json.dumps(resolved,ensure_ascii=False)})
                     continue
             try:
-                if not recover_call and isinstance(args, dict):
+                if not recovery_only and isinstance(args, dict):
                     untrusted_proof = args.get('source_prompt')
                     if isinstance(untrusted_proof, dict) and 'content_object' in untrusted_proof:
                         raise ValueError('CONTENT_SOURCE_REQUIRED')
-                if not model_offer and not recover_call and not use_repair_contract and call['name'] in REVIEWED_MODEL_TOOLS:
+                if not model_offer and not recovery_only and not use_repair_contract and call['name'] in REVIEWED_MODEL_TOOLS:
                     offer = offered_tools.get(call['name'])
                     if offer:
                         error = offered_argument_error(call['name'], args, offer['parameters'])
@@ -4360,14 +4002,14 @@ async def _execute_tools_impl(
                             direct_errors[call['id']] = ('MODEL_TOOL_ARGUMENTS_INVALID', error)
                             projected_calls.append(call)
                             continue
-                if scoped_content and (not recover_call or call['name'] == 'image_agent'):
+                if scoped_content and (not recovery_only or call['name'] == 'image_agent'):
                     content_tools.validate_model_input(call['name'], args, server_image_plan=server_image_plan)
                 if isinstance(args,dict) and 'content_source' in args:
-                    if not scoped_content or not (recover_call or is_inline or getattr(prepared, 'content_controls_available', False)):
+                    if not scoped_content or not (recovery_only or inline_calls or getattr(prepared, 'content_controls_available', False)):
                         raise PermissionError('CONTENT_SOURCE_DENIED')
                     original = dict(args); reference = original.pop('content_source')
-                    if call['name'] == 'generate_image' and not is_inline:
-                        if recover_call:
+                    if call['name'] == 'generate_image' and not inline_calls:
+                        if recovery_only:
                             variant = saved_binding.get('input_arguments', {}).get('variant_id')
                             if variant is not None:
                                 original['variant_id'] = variant
@@ -4377,7 +4019,7 @@ async def _execute_tools_impl(
                             original.update(action)
                     resolved, source = content_objects.compile_input(
                         runtime.task_execution_state, call['name'], original, reference,
-                        allow_old=recover_call and not is_inline,
+                        allow_old=recovery_only and not inline_calls,
                         request_context=content_tools.semantic_context(request, runtime))
                     bound_sources[call['id']] = (original,source,resolved)
                     slot = item_confirmation.slot(runtime.task_execution_state, call['name'], source['reference'])
@@ -4430,7 +4072,7 @@ async def _execute_tools_impl(
             candidate, native_errors = stage_native_calls(runtime, prepared,
                 [call for call in calls if call['id'] not in direct_errors and call['id'] not in repair_rejections], catalog,
                 checked_reads={key: value for key, (_, value) in checked_reads.items()}
-                if checked_context == prepared.execution_context else None,
+                if checked_context is prepared.execution_context else None,
                 server_image_plan=server_image_plan, media_slots=media_slots)
             direct_errors.update(native_errors)
             if candidate is not runtime.task_execution_state:
@@ -4508,7 +4150,7 @@ async def _execute_tools_impl(
             if call['name'] not in SKILL_CONTROL_TOOLS:
                 blocks.append(build_running_step(call))
         try:
-            await _execute_skill_batch(handler=handler, request=request, prepared=prepared, calls=calls, runtime=runtime,
+            await _execute_skill_batch(prepared=prepared, calls=calls, runtime=runtime,
                 blocks=blocks, sink=sink, start_times={}, turn=turn,
                 next_model_round=next_model_round, repeated_tool_call_guard=repeated_tool_call_guard)
         except BaseException:
@@ -4659,9 +4301,6 @@ async def _execute_tools_impl(
     if direct_reused:
         ready_calls=[c for c in ready_calls if c['id'] not in {r[0]['id'] for r in direct_reused}]
     ecom_arguments = getattr(prepared, "ecom_arguments", None)
-    if not ecom_arguments and any(c['name'] == 'plan_ecommerce_images' for c in ready_calls):
-        from services.agent.image.ecommerce_planner.arguments import PlannerArgumentCorrection
-        prepared.ecom_arguments = ecom_arguments = PlannerArgumentCorrection(blocks)
     if ecom_arguments:
         ready_calls, ecom_rejected = ecom_arguments.filter_calls(ready_calls)
         rejected.extend(ecom_rejected)
@@ -4703,7 +4342,7 @@ async def _execute_tools_impl(
     )
     if any(call["name"] in SKILL_CONTROL_TOOLS for call in calls):
         await _execute_skill_batch(
-            handler=handler, request=request, prepared=prepared, calls=calls, runtime=runtime, blocks=blocks,
+            prepared=prepared, calls=calls, runtime=runtime, blocks=blocks,
             sink=sink, start_times=start_times, turn=turn,
             next_model_round=next_model_round, repeated_tool_call_guard=repeated_tool_call_guard,
         )
@@ -4729,39 +4368,6 @@ async def _execute_tools_impl(
             prepared.messages, blocks, turn, next_model_round=next_model_round,
             repeated_tool_call_guard=repeated_tool_call_guard))
 
-    if sampled_input and ready_calls:
-        from services.task_execution.contracts import TaskError
-        try:
-            sampled_input()
-        except TaskError as error:
-            if str(error) != 'TASK_USER_INPUT_CHANGED':
-                raise
-            from services.agent.agent_result import AgentResult
-            from services.task_execution.pending_batch import withdraw_recorded
-            withdraw_recorded(runtime, ready_calls, proposal_revision)
-            notice = '输入已更新，本次调用未派发。请按最新要求重新核对。'
-            rejected.extend((call, AgentResult(notice, status='error', error_message=str(error)), True, notice)
-                            for call in ready_calls)
-            ready_calls = []
-    # A successful save or preparation may have awaited a durable write.
-    # Recheck the declaration after this boundary, before a fresh reservation.
-    # Existing operations and replay-only lookups retain their own reconciliation.
-    if ready_calls and ordinary_chat(runtime) and (model_offer or recovery_only):
-        from services.task_execution.pending_batch import changed_declarations, unreserved_calls
-        candidates = unreserved_calls(runtime, ready_calls)
-        if recovery_only:
-            candidates.intersection_update(prepared_inline_ids)
-        check = [c for c in ready_calls if c['id'] in candidates]
-        if check:
-            invalid = changed_declarations(runtime, request, prepared.execution_context, prepared.messages, check)
-            if invalid:
-                from services.agent.agent_result import AgentResult
-                notice = '原提议或执行身份已变化，本项未派发。'
-                rejected.extend((c, AgentResult(notice, status='error', error_message='CHAT_PROPOSAL_CHANGED'), True, notice)
-                                for c in check if c['id'] in invalid)
-                ready_calls = [c for c in ready_calls if c['id'] not in invalid]
-    replay_batch = recovery_only and any(c['id'] not in prepared_inline_ids for c in ready_calls)
-    limit = chat_action_limit(runtime, request, prepared)
     results = await handler._execute_tool_calls(
         ready_calls,
         request.task_id,
@@ -4776,11 +4382,10 @@ async def _execute_tools_impl(
         agent_domain=prepared.execution_context.agent_domain,
         **({'action_limit': limit} if limit else {}),
         **({'task_image_operations': image_operations} if image_operations is not None else {}),
-        **({'recovery_only': True} if replay_batch else {}),
-        **({'prepared_inline_ids': frozenset(prepared_inline_ids)} if replay_batch and prepared_inline_ids else {}),
+        **({'recovery_only': True} if recovery_only else {}),
         **({'chat_source_bindings': bound_sources} if direct_enabled(runtime) and bound_sources else {}),
-        authorized_tool_names=prepared.execution_context.authorized_tool_names,
-        **({"image_skill_snapshot": tuple({"skill_key": active.skill_key, "revision": active.revision,
+        **({"authorized_tool_names": prepared.execution_context.authorized_tool_names,
+            "image_skill_snapshot": tuple({"skill_key": active.skill_key, "revision": active.revision,
                 "body_sha256": active.body_sha256, "rendered_sha256": active.rendered_sha256}
                 for active in runtime.skill_runtime.active.values())}
            if runtime and runtime.skill_runtime is not None and runtime.skill_runtime.has_active_skills
@@ -4890,9 +4495,7 @@ async def _execute_tools_impl(
     )
     from .native_plan_delivery import stage as stage_native_plan
     stage_native_plan(runtime,request,results)
-    image_sources = {}
     image_urls = apply_tool_results(
-        image_sources=image_sources,
         tool_results=results,
         messages=prepared.messages,
         content_blocks=blocks,
@@ -4904,10 +4507,7 @@ async def _execute_tools_impl(
     )
     if assistant_already_present:
         content_tools.order_discovery_receipts(prepared.messages)
-    from services.tools.resource_access import project_workspace_receipts
-    _flush_visual_receipt(runtime, prepared.messages)
-    append_tool_images(prepared.messages, image_urls, image_sources=image_sources)
-    prepared.messages[:], blocks[:] = project_workspace_receipts(prepared.execution_context, prepared.messages, blocks)
+    append_tool_images(prepared.messages, image_urls)
     if direct_enabled(runtime):
         from services.task_execution.direct_loop import advance_results,retire_not_dispatched
         runtime.task_execution_state=retire_not_dispatched(runtime.task_execution_state,{r[0]['id'] for r in rejected})
@@ -5010,8 +4610,7 @@ async def _execute_skill_batch(**kwargs) -> None:
     workflow = getattr(prepared, 'ecom_workflow', None)
     old_workflow = {name: copy.deepcopy(getattr(workflow, name))
                     for name in ('value', 'route', '_coordinated', 'ready_execution') if hasattr(workflow, name)}
-    request_params = getattr(getattr(workflow, 'request', None) or kwargs.get('request'), 'params', None)
-    old_base = runtime.checkpoint_base if runtime else None
+    request_params = getattr(getattr(workflow, 'request', None), 'params', None)
     old_params = copy.deepcopy(request_params) if request_params is not None else None
     context_flags = {name: getattr(prepared, name) for name in (
         'skill_host_scope_captured', 'skill_host_authorized_tool_names', 'skill_context_applied')
@@ -5028,8 +4627,6 @@ async def _execute_skill_batch(**kwargs) -> None:
             runtime.skill_runtime = original
             runtime.task_execution_state = original_task
             runtime.workflow_projection = projection
-            runtime.checkpoint_base = old_base
-            prepared.ecom_workflow = workflow
         prepared.messages[:] = messages
         kwargs['blocks'][:] = blocks
         prepared.execution_context = context
@@ -5054,7 +4651,7 @@ async def _execute_skill_batch(**kwargs) -> None:
 
 async def _execute_skill_batch_impl(
     *, prepared, calls, runtime, blocks, sink, start_times, turn,
-    next_model_round, repeated_tool_call_guard, handler=None, request=None,
+    next_model_round, repeated_tool_call_guard,
 ) -> None:
     """Whole model batch barrier, including invalid/disabled activations."""
     skills = runtime.skill_runtime if runtime else None
@@ -5081,12 +4678,6 @@ async def _execute_skill_batch_impl(
                 key = json.loads(call.get("arguments", ""))["skill_id"]
             except (ValueError, TypeError, KeyError):
                 key = None
-            candidate = None
-            if (handler is not None and workflow is None and call["name"] == ACTIVATE_SKILL
-                    and key == 'ecommerce-main-images' and key not in rejected_candidates
-                    and key in skills.directory and skills.directory[key].catalog_metadata.model_selectable
-                    and runtime.skill_coordination):
-                candidate = workflow = await _planner_candidate(handler, request, runtime, prepared)
             if call["name"] == READ_SKILL_ASSET:
                 result = await skills.read_asset(call.get('arguments', ''))
             elif call["name"] == DEACTIVATE_SKILL:
@@ -5123,8 +4714,6 @@ async def _execute_skill_batch_impl(
                         from services.skills.coordination import ActionContext
                         activation_options['action'] = ActionContext(action='plan', source='workflow')
                     result = await skills.activate(call.get("arguments", ""), **activation_options)
-                    if candidate and result.get('ok') and result.get('code') != 'SKILL_ALREADY_ACTIVE':
-                        _adopt_planner(candidate, request, runtime, prepared)
                     if (result.get('ok') and result.get('code') != 'SKILL_ALREADY_ACTIVE'
                             and runtime.task_execution_state is not None):
                         from services.task_execution.methods import append_active_methods
@@ -5499,68 +5088,36 @@ async def _sink_tool_calls(
 
 
 async def _inject_runtime_steers(runtime, prepared):
-    from services.task_execution import request_resolution
-    from services.task_execution.request_window import refresh_chat_input
-    def refresh(owner):
-        if not getattr(owner, 'chat_input_facts', None):
-            return
-        refresh_chat_input(owner, prepared.execution_context)
-
     inbox = getattr(runtime, 'task_user_changes', None)
     pending = [item for item in inbox.items if not item.delivered] if inbox else []
-    steers = list(runtime._steer_messages)
-    if inbox is not None and steers != [item.message for item in pending]:
+    steers = runtime.consume_steer_messages()
+    if not any(item.attachments for item in pending):
+        _inject_steer_messages(prepared.messages, steers, prepared=prepared)
+        workflow = getattr(prepared, 'ecom_workflow', None)
+        if workflow is not None and hasattr(workflow, 'refresh_action'):
+            await workflow.refresh_action()
+        return
+    if steers != [item.message for item in pending]:
         raise ConversationStopRequested('steer_attachment_checkpoint_mismatch')
-    if steers:
-        # Project the whole ordered batch before touching Actor state. A failed
-        # attachment must not turn its message into a delivered text-only order.
-        staged = copy.copy(prepared)
-        staged.messages = list(prepared.messages)
-        # The transfer already copied the user turn into messages. Consume
-        # its receipt for replay, without appending it after a newer update.
-        from services.task_execution.user_changes import followup_event
-        receipt = followup_event(runtime.checkpoint_base, inbox.items, runtime.task_id) if pending else None
-        for index, message in enumerate(steers):
-            if receipt and pending[index].event_id == receipt:
-                continue
-            _inject_steer_messages(staged.messages, [message], prepared=staged)
-            if not pending or not pending[index].attachments:
-                continue
-            from types import SimpleNamespace
-            from services.task_execution.steer_attachments import project
-            context = prepared.execution_context
-            if context.context_scope != 'user' or context.execution_mode != 'interactive':
-                raise ConversationStopRequested('steer_attachment_scope_mismatch')
-            owner = SimpleNamespace(user_id=context.actor_user_id, workspace_user_id=context.workspace_owner_id,
-                org_id=context.org_id, conversation_id=context.conversation_id, context_scope=context.context_scope)
-            notice, images = await asyncio.to_thread(project, owner, pending[index].attachments,
-                visual_budget=content_tools.visual_budget_remaining(staged.messages))
-            text = message + notice
-            staged.messages[-1]['content'] = [{'type': 'text', 'text': text}, *images] if images else text
+    from types import SimpleNamespace
+    from services.task_execution.steer_attachments import project
 
-        if runtime.task_user_changes is not inbox or runtime._steer_messages != steers:
-            raise ConversationStopRequested('steer_attachment_checkpoint_mismatch')
-        cancellation = getattr(runtime, 'cancellation_event', None)
-        if cancellation is not None and cancellation.is_set():
-            raise ConversationStopRequested('steer_delivery_cancelled')
-        trial = copy.copy(runtime)
-        trial.consume_steer_messages()
-        refresh(trial)
-        # No await between installing the complete batch and acknowledging it.
-        prepared.messages[:] = staged.messages
-        for field in ('empty_output_retried', 'knowledge_steer_pending', 'knowledge_pending_directives'):
-            if hasattr(staged, field):
-                setattr(prepared, field, getattr(staged, field))
-        runtime.consume_steer_messages()
-        if getattr(runtime, 'chat_input_facts', None):
-            runtime.chat_input_facts = trial.chat_input_facts
-    else:
-        refresh(runtime)
+    context = prepared.execution_context
+    if context.context_scope != 'user' or context.execution_mode != 'interactive':
+        raise ConversationStopRequested('steer_attachment_scope_mismatch')
+    owner = SimpleNamespace(user_id=context.actor_user_id, workspace_user_id=context.workspace_owner_id,
+        org_id=context.org_id, conversation_id=context.conversation_id, context_scope=context.context_scope)
+    for item in pending:
+        _inject_steer_messages(prepared.messages, [item.message], prepared=prepared)
+        if item.attachments:
+            notice, images = await asyncio.to_thread(project, owner, item.attachments,
+                visual_budget=content_tools.visual_budget_remaining(prepared.messages))
+            text = item.message + notice
+            prepared.messages[-1]['content'] = [{'type': 'text', 'text': text}, *images] if images else text
+
     workflow = getattr(prepared, 'ecom_workflow', None)
     if workflow is not None and hasattr(workflow, 'refresh_action'):
-        value = getattr(workflow, 'value', None)
-        if not getattr(runtime, 'chat_input_facts', None) or getattr(value, 'kind', None) == 'main_images':
-            await workflow.refresh_action()
+        await workflow.refresh_action()
 
 
 def _inject_steer_messages(

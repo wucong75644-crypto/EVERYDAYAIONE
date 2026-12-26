@@ -16,19 +16,7 @@ from services.tools.runtime_context import _check_identity
 DISCOVER = 'find_available_tools'
 READ = 'read_conversation_text'
 from services.task_execution.image_history import TOOL as LIST_IMAGES, SCHEMA as LIST_IMAGES_SCHEMA
-CONTROLS = frozenset({DISCOVER, READ, LIST_IMAGES, 'respond_without_execution'})
-
-
-def planner_controls(runtime):
-    from services.task_execution.request_resolution import ordinary_chat, SELECT
-    return () if ordinary_chat(runtime) else (SELECT,)
-
-
-def controls(runtime):
-    return CONTROLS.union(planner_controls(runtime))
-
-
-
+CONTROLS = frozenset({DISCOVER, READ, LIST_IMAGES, 'respond_without_execution', 'resolve_request_target'})
 INPUT_TOOLS = frozenset({'generate_video', 'generate_image', 'code_execute'})
 MEDIA_TOOLS = frozenset({'generate_video', 'generate_image'})
 STATE = '_chat_content_tools'
@@ -93,24 +81,6 @@ def repeats_saved_image(request, runtime=None):
     return semantic_intent(request, runtime) == 'repeat'
 
 
-def regeneration_input(runtime, message_id):
-    """Derive a repeat identity only from the delivered and consumed user window."""
-    from services.task_execution.user_changes import turn_events
-    from services.task_execution.request_window import input_guard
-    from services.task_execution.contracts import TaskError
-    guard = input_guard(runtime, input_only=True)
-    if not guard or not message_id:
-        return None
-    try:
-        guard()
-    except TaskError:
-        return None
-    changes = turn_events(runtime, include_receipt=False)
-    if changes:
-        return str(changes[-1].event_id)
-    return str(message_id)
-
-
 def image_regeneration_variant(request, evidence=None, runtime=None):
     """Bind a semantic repeat to the authenticated input, never to matching words."""
     text = ' '.join(part.text for part in request.content if part.type == 'text').strip()
@@ -156,27 +126,6 @@ def bind_image_selection(runtime, request, state, reference):
 
     selection = content_objects.ImageContentReference.model_validate(reference)
     evidence = selection.regenerate
-    from services.task_execution.request_resolution import ordinary_chat
-    if ordinary_chat(runtime):
-        if evidence is None:
-            return reference, {}
-        receipt = content_objects.content_image_receipts(state).get((selection.artifact_id, selection.item_index))
-        event = regeneration_input(runtime, image_input_id(request))
-        if (not event or not receipt or receipt['status'] != 'completed'
-                or getattr(runtime, 'task_image_completion', None) is not None):
-            raise ValueError('CONTENT_IMAGE_REGENERATION_UNCONFIRMED')
-        previous = [op for op in state.operations if op.status == 'completed'
-                    and op.receipt_ref == 'task:' + receipt.get('image_task_id', '')]
-        if len(previous) != 1:
-            raise ValueError('CONTENT_IMAGE_REGENERATION_UNCONFIRMED')
-        operation, = previous
-        if str(operation.owner_task_id) == str(runtime.task_id):
-            from services.task_execution.reducer import digest
-            inputs = {b.input_sha256 for b in state.call_bindings if b.step_id == operation.step_id}
-            if not inputs or None in inputs or digest(sorted(runtime.task_direct_seen)) in inputs:
-                raise ValueError('CONTENT_IMAGE_REGENERATION_UNCONFIRMED')
-        selected = selection.model_dump(mode='json', exclude={'regenerate'}, exclude_none=True)
-        return content_objects.repeat_image_reference(state, selected), {'variant_id': f'regenerate:{event}'}
     if getattr(runtime, 'task_image_completion', None) is not None or has_newer_image_input(runtime):
         if evidence is not None:
             raise ValueError('CONTENT_IMAGE_REGENERATION_UNCONFIRMED')
@@ -506,7 +455,7 @@ READ_SCHEMA = schema(READ, '在当前会话固定历史中读取资料。修订�
                  '按原图重做用image_task_id读取所选成图的原始输入、实际提示词和规格。查询当前任务内已登记的图片受理或结果用image_task_status。'
                  '用message_id查看指定消息。定位历史图时设list_images=true，仅返回图片分组和定位。图片序号只在所属消息或成果组内有效，仍有多个候选时请用户选择。'
                  '最近目录不是全部历史；找更早图片或未知消息时先用list_conversation_images分页查询，核图后选择其image_ref。'
-                 '模型需要看图分析时用view_image。用户要看旧图时用show_image交付，两个参数都复制所选图片的reference。view_image只供模型看图，不向用户发图；show_image成功并保存本轮图片内容块才算交付。只读动作不会提交生成。'
+                 '模型需要看图分析时用view_image。用户要看旧图时用show_image交付，两个参数都复制所选图片的reference。view_image只供模型看图，不向用户发图；show_image成功并保存本轮图片内容块才算交付。结构化image_action=analyze时不回显；display_existing时后台可直接交付，收到delivered_existing后不要重复展示。只读动作不会提交生成。'
                  'text_exact/text_exacts读取逐字片段。'
                  '执行已登记稿件时把其content_source交给目标工具。' + READ_MODE_GUIDANCE,
            {'content_source': ContentReadReference.model_json_schema(),
@@ -589,9 +538,7 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
             original['function']['parameters'] = _authoring_schema(original['function']['parameters'])
             from services.task_execution.content_block_contract import examples
             original['function']['parameters']['examples'] = examples(execution_requested=execution_requested)
-        if name == 'save_task_text' and not server_image_plan and (
-                reuse_source or revise_saved or first_delivery
-                or writing_new or (current_images and not saved_text_available)):
+        if name == 'save_task_text' and not server_image_plan and (reuse_source or revise_saved or first_delivery or current_images or writing_new):
             # Project the same backend action. The first turn has no historical
             # source to recover; an explicit follow-up already has its source.
             tool = copy.deepcopy(original)
@@ -700,7 +647,7 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
                 '直接把该条的content_source作为同名参数提交，无需重新保存。'
                 '后台逐字读取选中条目的原文及已确定的执行规格；受理后由页面展示进度和结果。'
                 + (' 已绑定的图自动复用。继续其余条目时跳过已有受理或结果的项；用户明确换图时只替换此次参考图。'
-                   '用户明确要求重做已完成项时，使用同一 content_source 并在 regenerate 填写重做要求。查询或重试原单时省略。'
+                   '用户明确要求按同一方案再生成时，使用同一 content_source，并填写 regenerate 为本轮完整原话。'
                    '每次调用处理一张图。多张已选且相互独立的图片按条目顺序在同一轮提交各自的调用。' + SIZE_GUIDANCE
                    if name == 'generate_image' else ' 仅接受文字脚本，不传图片素材；不支持视频剪辑。')
             )
@@ -747,7 +694,7 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
                 if definitions:
                     projected['$defs'] = definitions
                 tool['function']['description'] += (
-                    ' 创作单张新图时用 draft 提供创作要求。'
+                    ' 用户要求创作单张新图时，单独调用本工具传draft。'
                     '用户指定已有提示词时先定位原稿，找不到就请用户补充。'
                     '填写完整创作要求body，并按draft.materials的字段说明绑定所用图片。'
                     '画布与分辨率由后台依据用户明确要求、编辑底图和默认规则确定；'
@@ -1144,6 +1091,27 @@ def source_text(db, task_id, context, args):
     return result
 
 
+def historical_image_source(db, request, context):
+    from types import SimpleNamespace
+    from services.task_execution.content_objects import source_images_from_message
+    from services.task_execution.image_resources import native_resolver
+
+    native = native_resolver(SimpleNamespace(db=db), request, context)
+    query = db.table('messages').select('id,role,content').eq(
+        'conversation_id', context.conversation_id).eq('message_kind', 'conversation').eq(
+        'status', 'completed').in_('role', ['assistant', 'user']).lte(
+        'context_revision', native.base_revision).neq('id', native.input_message_id)
+    query = query.eq('org_id', context.org_id) if context.org_id else query.is_('org_id', 'null')
+    history = query.order('context_revision', desc=True).limit(8).execute().data or []
+    has_reply = False
+    for row in history:
+        if row['role'] == 'assistant':
+            has_reply = True
+        elif has_reply and source_images_from_message(row):
+            return True
+    return False
+
+
 def _author_input(db, task_id, context, message_id):
     from types import SimpleNamespace
     from services.task_execution.image_resources import native_resolver
@@ -1243,16 +1211,10 @@ def semantic_context(request, runtime=None):
     return ImageRequestContext.model_validate(raw)
 
 
-def _references_lookup(arguments, sources, *, discovery=False):
+def _references_lookup(arguments, sources):
     # Only a reference to a specific lookup output is a dependency. Search
     # terms may themselves discuss tool names or template syntax.
-    values = list(arguments.values())
-    while values:
-        value = values.pop()
-        if isinstance(value, dict):
-            values.extend(value.values())
-        elif isinstance(value, list):
-            values.extend(value)
+    for value in arguments.values():
         if not isinstance(value, str):
             continue
         for source in sources:
@@ -1260,103 +1222,49 @@ def _references_lookup(arguments, sources, *, discovery=False):
             # receipt's own fields identify a path outside explicit references.
             root = re.escape(source)
             suffix = r'(?:\.[\w-]+|\[\d+\])*'
-            field = r'\.(?:ok|status|code|message|tools(?:\[\d+\](?:\.\w+)*)?|recovery)'
+            field = r'\.(?:ok|status|code|message|tools|recovery)'
             reference = root + suffix
-            if ((discovery and re.fullmatch(root + field, value.strip()))
+            if (re.fullmatch(root + field + suffix, value.strip())
                     or re.search(r'\$\{\s*' + reference + r'\s*\}', value)
                     or re.search(r'\{\{\s*' + reference + r'\s*\}\}', value)):
                 return True
     return False
 
 
-def observation_batch(calls):
-    controls = {c['name'] for c in calls} & CONTROLS
-    return bool(controls and controls <= {LIST_IMAGES, READ, DISCOVER}
-                and any(c['name'] not in controls for c in calls))
+def discovery_read_batch(calls, registry):
+    """Keep the entire barrier for mixed controls and potential effects."""
+    from services.tools.model_contracts import REVIEWED_MODEL_TOOLS
 
-
-def dependency_rejection():
-    return dict(ok=False, accepted=False, code='TOOL_INPUT_DEPENDENCY_UNAVAILABLE',
-                submission_state='not_dispatched', message='本项依赖的输入或同一次确认未通过核验。')
-
-
-def dependent_ids(calls, failed):
-    """Trace actual input dependencies, including one decision covering several items."""
-    from services.task_execution.content_objects import SAVE
-    from services.task_execution.direct_loop import content_reference
-
-    blocked = set(failed)
-    if not blocked or len(calls) == 1:
-        return blocked
-    arguments = {}
-    documents = {}
-    confirmations = set()
-    writes = set()
     for call in calls:
-        key = call['id']
-        try:
-            args = json.loads(call['arguments'])
-        except (ValueError, TypeError, RecursionError):
+        name = call['name']
+        if name == DISCOVER:
             continue
-        if not isinstance(args, dict):
-            continue
-        arguments[key] = args
-        if call['name'] == 'generate_image' and 'confirmation_proposal' in args:
-            confirmations.add(key)
-        if call['name'] == SAVE:
-            writes.add(key)
-        ref = content_reference(call['name'], args)
-        if isinstance(ref, dict):
-            identity = ref.get('artifact_id') or ref.get('content_ref')
-            if isinstance(identity, str) and identity:
-                documents.setdefault(identity, set()).add(key)
-
-    # One confirmation is recorded atomically. A revision and a consumer of
-    # that same document also cannot silently switch versions on failure.
-    groups = [confirmations, *(ids for ids in documents.values() if ids & writes)]
-    while True:
-        previous = blocked.copy()
-        for group in groups:
-            if group & blocked:
-                blocked.update(group)
-        blocked.update({key for key, args in arguments.items()
-                        if key not in blocked and _references_lookup(args, blocked)})
-        if blocked == previous:
-            return blocked
+        spec = registry.get(name)
+        if (not spec or not spec.static_safe_read or not spec.parallelizable
+                or not spec.core or not spec.policy_rules.plan_allowed
+                or spec.exposure != Exposure.PUBLIC or name not in REVIEWED_MODEL_TOOLS):
+            return False
+    return True
 
 
-def unaffected_reads(calls, blocked, context):
-    """Keep authorized reads independent of a failed handoff or target."""
-    from services.tools.catalog import build_capability_catalog
-    policy = ToolPolicy(build_capability_catalog())
-    blocked = dependent_ids(calls, blocked)
+def independent_reads(calls, arguments, offers, registry, context, provider_ids):
+    """Use the consumed offer and fresh scope. Execution stays in ToolRuntime."""
+    if DISCOVER not in offers or context.execution_mode != 'interactive':
+        return []
+    policy = ToolPolicy(registry)
+    sources = {c['id'] for c in calls if c['name'] == DISCOVER}
+    sources.update(provider_ids)
+    sources.add(DISCOVER)
     reads = []
     for call in calls:
-        if call['id'] in blocked or policy.registry.get(call['name']) is None:
+        name = call['name']
+        if name == DISCOVER:
             continue
-        try:
-            args = json.loads(call['arguments'])
-        except (TypeError, ValueError):
-            continue
-        if not isinstance(args, dict):
-            continue
-        decision = policy.decide(call['name'], context, args)
-        if decision.operation == 'read' and decision.outcome == 'allow':
+        if (offers.get(name, {}).get('parameters')
+                and not _references_lookup(arguments.get(call['id'], {}), sources)
+                and registry.check_access(name, context, policy=policy).allowed):
             reads.append(call)
     return reads
-
-
-def independent_calls(calls, arguments, provider_ids):
-    # A control result can only be consumed after it exists. Independence
-    # does not imply permission or parallelism. Native admission follows.
-    blocked = {c['id'] for c in calls if c['name'] in CONTROLS}
-    sources = blocked | set(provider_ids)
-    if any(c['name'] == DISCOVER for c in calls):
-        sources.add(DISCOVER)
-    blocked.update(c['id'] for c in calls if _references_lookup(
-        arguments.get(c['id'], {}), sources, discovery=True))
-    blocked = dependent_ids(calls, blocked)
-    return [c for c in calls if c['id'] not in blocked]
 
 
 def order_discovery_receipts(messages):

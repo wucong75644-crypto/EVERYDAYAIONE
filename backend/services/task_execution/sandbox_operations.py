@@ -73,13 +73,8 @@ class SandboxOperationLifecycle(ReachOperationLifecycle):
         existing=next((op for op in self.runtime.task_execution_state.operations if op.effect_key==key and op.effect_version==version),None)
         if existing is None:
             if self.recovery_only:
-                from .pending_batch import matches_proposal
                 from services.tools.result import UncertainToolInvocationError
-                if (str(self.handler._actor_turn_id) != str(self.runtime.turn_id)
-                        or not matches_proposal(self.runtime, call.call_id, call.name, thaw(call.arguments))):
-                    raise UncertainToolInvocationError('ACTOR_RECOVERY_UNRECORDED_EFFECT')
-                # The normal begin still fences the owner and reserves the effect.
-                self.recovery_only = False
+                raise UncertainToolInvocationError('ACTOR_RECOVERY_UNRECORDED_EFFECT')
             return None
         async with self.runtime.task_operation_lock:
             if existing.status=='failed_before_dispatch':

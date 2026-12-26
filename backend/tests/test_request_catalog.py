@@ -18,8 +18,7 @@ def catalog_case(monkeypatch):
     rr.context(r)['catalog_version'] = 2
     for number, row in zip([3, 2, 1], rows):
         row.update(turn_number=number, task_id=row['root_task_id'], task_status='completed', selected_images=[])
-    rr.context(r)['context_revision'] = q.context_anchor.base_revision
-    rows[0].update(task_status='running', task_id=r.task_id)
+    rows[0]['task_status'] = 'running'
     groups = [{'artifact_id': 'old-a', 'revision': 1, 'root_task_id': rows[2]['root_task_id'],
                'creation_task_id': rows[2]['root_task_id'], 'title': '编辑本轮指定图片',
                'items': [{'item_index': 1, 'title': '旧条目'}],
@@ -93,13 +92,7 @@ def test_historical_content_requires_its_true_request_and_still_accepts_explicit
         rr.freeze(r, q, {**raw, 'source_message_id': rows[1]['message_id']})
     value = rr.freeze(r, q, {**raw, 'source_message_id': rows[2]['message_id']}, focus='selected_target')
     assert value['target']['source_message_id'] == rows[2]['message_id']
-    from services.agent.image.ecommerce_planner.workflow import ImageRequestContext
-    generate = call('generate_image', {'content_source': {'artifact_id': 'old-a', 'item_index': 1}})
-    assert rr.check(r, q, generate)[0] == 'REQUEST_TARGET_IMAGE_EXECUTION_NOT_CONFIRMED'
-    frame = ImageRequestContext(target={**raw, 'source_message_id': rows[2]['message_id']},
-                                focus='selected_target', content_change='none')
-    rr.freeze_frame(r, q, frame, 'execute_saved')
-    assert rr.check(r, q, generate) is None
+    assert rr.check(r, q, call('generate_image', {'content_source': {'artifact_id': 'old-a', 'item_index': 1}})) is None
 
 
 def test_mixed_saved_recipe_and_new_input_is_not_an_unchanged_repeat(monkeypatch):

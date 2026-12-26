@@ -138,9 +138,6 @@ def encode_result(result: ToolResult) -> dict:
         "model_overrides": {} if result.exception is not None else result.model_overrides,
         "omitted_metadata": boundary.omitted,
     })
-    if result.kind == "file_read" and result.raw._resource_ref:
-        # Keep raw compatible with readers that construct FileReadResult(**raw).
-        extension["workspace_image_ref"] = result.raw._resource_ref
     # The rollback reader cdba58f9 still understands this shell. Its historical
     # projection is deliberately lossy; it is not a full-fidelity rollback.
     if result.kind == "agent":
@@ -215,7 +212,7 @@ def decode_raw(extension):
             raw["file_ref"] = FileRef(**ref)
         return AgentResult(**raw)
     if kind == "file_read":
-        return FileReadResult(**raw, _resource_ref=extension.get("workspace_image_ref"))
+        return FileReadResult(**raw)
     if kind == "form":
         return FormBlockResult(**raw)
     if kind == "string" and type(raw) is str:

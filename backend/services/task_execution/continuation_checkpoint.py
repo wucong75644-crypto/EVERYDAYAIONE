@@ -5,11 +5,6 @@ from .contracts import ContinuationInput,TaskError
 
 
 def build_context(checkpoint,source,candidate,*,task,claim,message,content_blocks,event_artifact_ids=()):
-    identity = ('root_task_id', 'actor_user_id', 'conversation_id', 'execution_identity',
-                'org_id', 'branch_id', 'source_message_ids')
-    if (message.get('role') != 'system' or str(task['id']) != str(claim.task_id)
-            or any(getattr(source, key) != getattr(candidate, key) for key in identity)):
-        raise TaskError('REQUEST_CONTEXT_READ_UNCONFIRMED')
     payload = copy.deepcopy(checkpoint)
     payload.pop('_inline_media_action', None)
     from .user_changes import restore

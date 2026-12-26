@@ -538,18 +538,13 @@ async def test_real_bound_image_entry_activates_before_model_and_blocks_diy_text
                            for _,payload in checkpoints)
             elif kind in {'ordinary_image','needs_input'}:
                 assert 'ecommerce-main-images' not in skills.active
-                # No session binding and no image call: neither route output
-                # may manufacture a submission status or a planner checkpoint.
-                assert not any(payload.get('_ecom_workflow') for _, payload in checkpoints)
-                assert [part.text for part in result.parts if part.type == 'text'] == ['我自行编写五张主图方案']
+                assert '本轮没有提交图片任务' in serialized
+                assert '我自行编写五张主图方案' in serialized
                 assert not any(b.get('content_artifact_id') for b in result.content_blocks)
             else:
                 assert '图片用途尚未确认' in serialized and '我自行编写' not in serialized
         assert len(seen)==model_calls and source.load.await_count==skill_loads
-        if kind == 'main_images':
-            route.assert_awaited_once()
-        else:
-            route.assert_not_awaited()
+        route.assert_awaited_once()
         h._execute_tool_calls.assert_not_awaited()
         p.adapter.close.assert_awaited_once()
     finally:

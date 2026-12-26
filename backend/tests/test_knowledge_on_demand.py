@@ -124,10 +124,7 @@ async def test_budget_wrap_up_is_not_sent_to_answer_reviewer(monkeypatch):
     actual.evidence_footer=lambda:''
     actual.grounding_sources=lambda:pytest.fail('wrap-up must not start answer verification')
     h=SimpleNamespace(_knowledge_run=actual,_pending_emit_payloads=[])
-    from services.handlers.chat.stream_setup import PreparedChatStream
-    p = PreparedChatStream(text_content='任务', messages=[], model_gateway=object(),
-                           permission=None, permission_mode='ask', core_tools=[], stream_kwargs={},
-                           tool_context=None, budget=SimpleNamespace(stop_reason='max_turns'))
+    p=SimpleNamespace(budget=SimpleNamespace(stop_reason='max_turns'),adapter=object(),messages=[],text_content='任务')
     sink=CollectingExecutionSink();blocks=[]
     synthesis=AsyncMock(return_value='已完成查询，剩余工作尚未完成。')
     monkeypatch.setattr('services.agent.stop_policy.synthesize_wrap_up',synthesis)

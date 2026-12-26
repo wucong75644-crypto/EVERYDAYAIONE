@@ -27,8 +27,15 @@ GUIDANCE = (
     '例如最早灯塔成图：{"order":"oldest_first","source":"generated","limit":10}。'
     'has_more=true时原样复制next_cursor继续，例如{"order":"oldest_first","source":"generated","limit":10,"cursor":"复制next_cursor"}。'
     '也可仅传{"cursor":"复制next_cursor","limit":10}，后台沿用游标绑定的排序和来源；显式填写order/source时必须与原查询一致。空页仍可能有下一页。'
-    '回执request_excerpt仅是消息摘要。用read_conversation_text的view_image核图；用户要求展示时用show_image。'
-    '例如{"show_image":{"image_ref":"复制核实后的image_ref"}}。编辑时将真实引用放入调用的素材。'
+    '回执request_excerpt仅是原消息摘要，不能作为图片视觉事实。每个候选的next_step是当前下一步；'
+    'requires_view_before_selection=true时先核图，false时可按selection_arguments选择。核图参数为read_conversation_text的'
+    '{"view_image":{"image_ref":"复制候选image_ref"}}核图，再用resolve_request_target明确本次目标：'
+    '{"intent":"explain","request_context":{"focus":"selected_target","image_action":"display_existing",'
+    '"target":{"kind":"image","basis":"explicit_reference","image_ref":"复制核实后的image_ref"}}}。'
+    '用户只要看旧图时保持intent=explain、image_action=display_existing；使用show_image或已选目标自动交付，'
+    '例如read_conversation_text参数{"show_image":{"image_ref":"复制核实后的image_ref"}}，不是重新生成。'
+    '编辑先把intent纠正为edit、image_action=null并保持同一target，再用generate_image参数'
+    '{"image_ref":"复制核实后的image_ref","edit_instruction":"只把桌布换成浅蓝色，封面图案和文字别动"}。'
     '示例中的复制文字是占位说明，必须替换为真实回执。多个候选无法核实时询问用户，不默认第一张或最近图。'
     '查询及看图不代表已经给用户展示，不新增执行授权。'
 )
@@ -101,33 +108,23 @@ def requires_view(runtime, reference, *, model_view=False):
 
 
 def selection_purpose(runtime):
-    from .request_resolution import ordinary_chat
-    if ordinary_chat(runtime):
-        return None
     from .request_window import projection as request_projection
     projection = request_projection(runtime) or (getattr(runtime, 'checkpoint_base', {}) or {}).get('_ecom_workflow') or {}
     return (projection['intent'], (projection.get('request_context') or {}).get('image_action')) if projection.get('intent') else None
 
 
-def selection_arguments(reference, *, runtime=None, intent='explain', image_action='display_existing'):
+def selection_arguments(reference, *, intent='explain', image_action='display_existing'):
     frame = {'focus': 'current_request' if intent in {'write', 'write_then_submit_images'} else 'selected_target', 'target': {'kind': 'image', 'basis': 'explicit_reference',
         'source_message_id': reference['message_id'], 'content_index': reference['content_index']}}
-    from .request_resolution import ordinary_chat
-    if ordinary_chat(runtime):
-        return {'request_context': frame}
     frame['image_action'] = image_action if intent == 'explain' else None
     return {'intent': intent, 'request_context': frame}
 
 
 def selection_recovery(runtime, reference, *, intent='explain', image_action='display_existing', model_view=False):
     needed = requires_view(runtime, reference, model_view=model_view)
-    from .request_resolution import ordinary_chat
-    if ordinary_chat(runtime):
-        return ({'tool':'read_conversation_text','arguments':{'view_image':reference}} if needed
-                else {'reference':reference})
     return {'action': 'view_before_selection' if needed else 'select_target',
         'tool': 'read_conversation_text' if needed else 'resolve_request_target',
-        'arguments': {'view_image': reference} if needed else selection_arguments(reference, runtime=runtime, intent=intent, image_action=image_action)}
+        'arguments': {'view_image': reference} if needed else selection_arguments(reference, intent=intent, image_action=image_action)}
 
 
 def selection_metadata(runtime, images, *, model_view=False):
@@ -136,18 +133,11 @@ def selection_metadata(runtime, images, *, model_view=False):
         ref = image.get('reference') or {'message_id': image['source_message_id'], 'content_index': image['content_index']}
         image['reference'] = ref
         needed = requires_view(runtime, ref, model_view=model_view)
-        from .request_resolution import ordinary_chat
-        if ordinary_chat(runtime):
-            image.pop('next_step', None)
-            image.pop('selection_arguments', None)
-            image.pop('requires_view_before_selection', None)
-            image['requires_view'] = needed
-            continue
         image['requires_view_before_selection'] = needed
         image['next_step'] = selection_recovery(runtime, ref, intent=intent, image_action=action, model_view=model_view)
         image.pop('selection_arguments', None)
         if not needed:
-            image['selection_arguments'] = selection_arguments(ref, runtime=runtime, intent=intent, image_action=action)
+            image['selection_arguments'] = selection_arguments(ref, intent=intent, image_action=action)
             if intent not in {'explain', 'edit', 'generate', 'write', 'write_then_submit_images'}:
                 image.pop('selection_arguments')
                 image['next_step'] = {'action': 'retain_current_action',
@@ -227,9 +217,6 @@ def page(handler, request, context, runtime, arguments):
     if cache_key in journal['pages']:
         from .reference_boundary import for_runtime, NativeContext
         reply = copy.deepcopy(journal['pages'][cache_key])
-        from .request_resolution import ordinary_chat
-        if ordinary_chat(runtime):
-            reply.pop('next_step', None)
         selection_metadata(runtime, reply['images'])
         return for_runtime(runtime).context(NativeContext(reply))
     native = native_resolver(handler, request, context)
@@ -307,11 +294,11 @@ def page(handler, request, context, runtime, arguments):
     runtime.checkpoint_base[KEY] = journal
     selection_metadata(runtime, results)
     reply = {'ok': True, 'images': results, 'has_more': bool(token), 'next_cursor': token,
-             'scope': 'authenticated_frozen_conversation_history', 'metadata_is_visual_confirmation': False}
-    from .request_resolution import ordinary_chat
-    if not ordinary_chat(runtime):
-        reply['next_step'] = {'action': 'follow_candidate_next_step',
-                              'instruction': '按实际指向核对候选，不默认第一张。'}
+             'scope': 'authenticated_frozen_conversation_history', 'metadata_is_visual_confirmation': False,
+             'next_step': {'action': 'follow_candidate_next_step',
+                 'instruction': '按用户指向核对候选，执行该候选next_step中的tool和arguments，不默认第一张。需要核图时先view_image，'
+                                '再单独选择具体目标，保持explain和display_existing。查询成功尚未展示，目标绑定后后台可自动交付。'
+                                '无候选且has_more=true继续翻页；无法确定时用respond_without_execution澄清。'}}
     journal['pages'][cache_key] = reply
     runtime.checkpoint_base[KEY] = journal
     from .reference_boundary import for_runtime, NativeContext

@@ -13,7 +13,7 @@ def source_for(group, requests):
     return next((row for row in requests if row.get('task_id', row['root_task_id']) == creator), None)
 
 
-def project(snapshot, groups, resolution, *, planner_fields=True):
+def project(snapshot, groups, resolution):
     requests = []
     source_rows = snapshot['requests']
     by_message = {row['message_id']: row for row in source_rows}
@@ -21,8 +21,6 @@ def project(snapshot, groups, resolution, *, planner_fields=True):
                 for image in snapshot.get('image_results', ())}
 
     def image_entry(image):
-        if not planner_fields:
-            return copy.deepcopy(image)
         reference = image['reference']
         return {**copy.deepcopy(image), 'target_fields': {'kind': 'image',
                 'source_message_id': reference['message_id'], 'content_index': reference['content_index']}}

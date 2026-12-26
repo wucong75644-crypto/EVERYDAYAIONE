@@ -513,8 +513,7 @@ def test_new_followup_preserves_the_original_tool_repair_checkpoint(current_foll
     assert not tool_argument_repairs.stopped(runtime, request)
 
 
-@pytest.mark.asyncio
-async def test_followup_restores_current_video_discovery_for_selected_call(current_followup_db):
+def test_followup_restores_current_video_discovery_for_selected_call(current_followup_db):
     from types import SimpleNamespace
     from services.handlers.chat import content_tools
     from services.handlers.chat.tool_loop import prepare_tool_turn
@@ -522,15 +521,10 @@ async def test_followup_restores_current_video_discovery_for_selected_call(curre
     from services.task_execution.contracts import TaskState
     from tests.test_model_directed_loop import case
 
-    from tests.test_content_objects_postgres import _saved_turn
-    from tests.test_request_window_unification import paired_attempt
-    from services.task_execution.reducer import digest
-    draft={'title':'脚本','items':[dict(title=f'视频{i}',body=f'完整的第{i}条视频脚本') for i in range(1,6)]}
-    old,new,_,doc,*_=await _saved_turn(current_followup_db,draft=draft,request_text='继续原任务，用第四条脚本生成视频')
-    obs={'relation':'continue'}
+    old, new, _, obs, _ = new_turn(current_followup_db, text='继续原任务，用第四条脚本生成视频')
     previous_tools = {'task_id': old['task'], 'names': ['knowledge_discover']}
     selected_call = {'name': 'generate_video', 'arguments': json.dumps({
-        'content_source': {'artifact_id': doc['artifact_id'], 'revision': doc['revision'], 'item_index': 4},
+        'content_source': {'artifact_id': str(uuid4()), 'sha256': 'a' * 64, 'item_index': 4},
     })}
     with psycopg.connect(current_followup_db) as connection:
         connection.execute(
@@ -541,15 +535,18 @@ async def test_followup_restores_current_video_discovery_for_selected_call(curre
         fresh = connection.execute('SELECT state FROM conversation_turn_checkpoints WHERE task_id=%s',
             (new['task'],)).fetchone()[0]
         fresh[content_tools.STATE] = {'task_id': new['task'], 'names': ['generate_video']}
-        source = connection.execute('SELECT read_agent_task_followup(%s,%s)',
-            (new['task'], new['token'])).fetchone()[0]['source']
-        snap=connection.execute('SELECT read_agent_request_context(%s,%s)',(new['task'],new['token'])).fetchone()[0]
-        fresh['_request_context_v1']=snap
-        rev=digest([new['task'],new['message'],str(snap['context_revision'] or ''),[]])
-        calls=[dict(id='video-selection',**selected_call)]
-        fresh['_content_response_v1']=dict(version=2,phase='proposed',owner_task_id=new['task'],
-            handoff_root_task_id=old['task'],calls=calls,calls_sha256=digest(calls),input_revision=rev)
-        paired_attempt(fresh,calls,owner=new['task'],root=old['task'],revision=rev,source_sha256=source['source_sha256'])
+        fresh['_content_response_v1'] = {'version': 1, 'phase': 'proposed',
+            'owner_task_id': new['task'], 'handoff_root_task_id': old['task'],
+            'calls': [{'id': 'video-selection', **selected_call}],
+            'calls_sha256': __import__('services.task_execution.reducer', fromlist=['digest']).digest([{'id': 'video-selection', **selected_call}])}
+        fresh['messages'].extend([
+            {'role': 'assistant', 'content': None, 'tool_calls': [
+                {'id': 'video-selection', 'type': 'function', 'function': selected_call},
+            ]},
+            {'role': 'tool', 'tool_call_id': 'video-selection', 'content': json.dumps({
+                'content_followup': True, 'status': 'resuming', 'accepted': False,
+            })},
+        ])
         written = connection.execute("SELECT save_generation_checkpoint(%s,%s,'before_model',%s)",
             (new['task'], new['token'], Jsonb(fresh))).fetchone()[0]
         assert written['outcome'] == 'saved'
@@ -578,9 +575,8 @@ async def test_followup_restores_current_video_discovery_for_selected_call(curre
         execution_context=prepared.execution_context,
     )
     visible = {tool['function']['name'] for tool in content_tools.model_tools(offered)}
-    request=SimpleNamespace(context_anchor=SimpleNamespace(input_message_id=new['message'],base_revision=snap['context_revision']))
-    assert restored_content_calls(runtime, visible,request) == [{**selected_call, 'id': 'video-selection:continued'}]
-    assert restored_content_calls(runtime, visible - {'generate_video'},request) == []
+    assert restored_content_calls(runtime, visible) == [{**selected_call, 'id': 'video-selection:continued'}]
+    assert restored_content_calls(runtime, visible - {'generate_video'}) == []
 
     # A newer checkpoint for the current owner supersedes the original window.
     current_tools = {'task_id': new['task'], 'names': []}

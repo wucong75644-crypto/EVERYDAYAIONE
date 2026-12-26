@@ -260,8 +260,7 @@ async def test_image_plan_can_ask_for_a_specific_reference_before_saving():
     request = replace(request, content=[TextPart(text='参考图片写一套出图方案。'),
         ImagePart(name='甲.png', workspace_path='甲.png'), ImagePart(name='乙.png', workspace_path='乙.png')],
         context_anchor=SimpleNamespace(input_message_id=anchor, base_revision=0))
-    from tests.test_request_resolution import anchored_catalog
-    request = anchored_catalog(runtime, request, revision=0)
+    runtime.checkpoint_base[rr.CONTEXT] = {'input_message_id': anchor, 'requests': [], 'catalog_version': 2}
     frame = ImageRequestContext(image_plan=True, target=rr.Target(kind='current', basis='current_input'), focus='current_request')
     rr.freeze_frame(runtime, request, frame, 'write')
     prepared.adapter.provider = 'dashscope'

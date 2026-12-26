@@ -570,17 +570,3 @@ async def test_old_cache_timeout_respects_business_outcome(setup, stage):
         assert not result.execution.handler_started and not result.error.safe_to_retry
     else:
         assert executor.handler.await_count == 2 and result.raw == "fresh"
-
-
-def test_workspace_image_binding_stays_private_and_old_payload_readable():
-    from schemas.multimodal import FileReadResult
-    from services.tools.result_payload import EXTENSION
-    raw = FileReadResult(type='image', text='原图片', image_url='https://invalid/image', _resource_ref='binding')
-    result, binding = envelope(raw)
-    payload = encode_result(result)
-    assert restore(payload, binding).raw._resource_ref == 'binding'
-    assert 'binding' not in str(result.model_content('chat'))
-    # Pre-extension readers still construct the original three-field record.
-    assert FileReadResult(**payload[EXTENSION]['raw']).image_url == raw.image_url
-    payload[EXTENSION].pop('workspace_image_ref')
-    assert restore(payload, binding).raw._resource_ref is None

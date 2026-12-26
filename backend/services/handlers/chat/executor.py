@@ -66,7 +66,7 @@ class ChatGenerationExecutor:
         from services.agent.observability.chat_lifecycle import chat_phase
         chat_phase('executor.begin', task_id=claim.task_id, turn_id=claim.turn_id, attempt=claim.execution_attempt)
         _validate_task(task, claim)
-        (content, source_parts), execution_scope = await asyncio.gather(
+        content, execution_scope = await asyncio.gather(
             self._load_input_content(claim),
             resolve_execution_scope(self._db, task, claim.conversation_id),
         )
@@ -86,27 +86,20 @@ class ChatGenerationExecutor:
                 if self._replay_checkpoint_store is not None else None
             ),
         )
-        runtime.request_source_parts = source_parts
         chat_phase('executor.inputs', task_id=claim.task_id, turn_id=claim.turn_id, attempt=claim.execution_attempt)
         replay_context = await self._load_replay_context(task, claim, store=replay_store)
-        from services.task_execution.request_resolution import missing_catalog
-        delivery = task.get('delivery_context') or {}
-        is_continuation = delivery.get('input_kind') == 'agent_task_continuation'
-        orphaned = not is_continuation and missing_catalog(
-            replay_context, protocol=delivery.get('task_protocol'), scope=execution_scope)
-        if orphaned and replay_context.get('checkpoint_kind') != 'commit_ready':
-            # Never splice today's directory into an earlier Actor decision.
-            raise RuntimeError('REQUEST_CONTEXT_READ_UNCONFIRMED')
         request_context = (replay_context or {}).get('_request_context_v1')
         from core.config import get_settings
         settings = get_settings()
+        delivery = task.get('delivery_context') or {}
         # Older queue rows have no admission stamp. Existing checkpoints still
         # own their policy, and new queue rows keep the protocol chosen at enqueue.
         protocol = delivery.get('task_protocol', settings.new_chat_task_protocol)
         saved_bootstrap = (replay_context or {}).get('_task_bootstrap')
+        is_continuation = delivery.get('input_kind') == 'agent_task_continuation'
         new_task = (replay_context is None and not is_continuation
                     and protocol in {'model_directed', 'plan_led'} and admits_new_task(execution_scope))
-        if (not orphaned and not (replay_context or {}).get('_task_execution') and not (replay_context or {}).get('_task_followup')
+        if (not (replay_context or {}).get('_task_execution') and not (replay_context or {}).get('_task_followup')
                 and not (replay_context or {}).get('_task_requirement_review') and self._replay_checkpoint_store is not None
                 and (new_task or saved_bootstrap is not None and settings.agent_task_execution_enabled
                      and admits_new_task(execution_scope))
@@ -119,15 +112,16 @@ class ChatGenerationExecutor:
             model_directed = (saved_bootstrap['input'].get('model_directed', False) if saved_bootstrap else
                               protocol == 'model_directed')
             if model_directed and not (replay_context or {}).get('_task_direct_plan'):
-                reads = [followup_read, followup_db.rpc('read_agent_working_plan_candidates', args).execute()]
-                if new_task:
-                    reads.append(followup_db.rpc('read_agent_request_context', args).execute())
-                response, plans, *catalogs = await asyncio.gather(*reads)
-                if new_task:
-                    recent, = catalogs
-                    if not recent or recent.data.get('version') != 1 or recent.data.get('input_message_id') != claim.input_message_id:
-                        raise RuntimeError('REQUEST_CONTEXT_READ_UNCONFIRMED')
-                    request_context = {**recent.data, 'image_reference_version': 1}
+                response, plans, recent = await asyncio.gather(
+                    followup_read, followup_db.rpc('read_agent_working_plan_candidates', args).execute(),
+                    followup_db.rpc('read_agent_request_context', args).execute(),
+                )
+                if not recent or recent.data.get('version') != 1 or recent.data.get('input_message_id') != claim.input_message_id:
+                    raise RuntimeError('REQUEST_CONTEXT_READ_UNCONFIRMED')
+                # A resumed model window keeps its saved image vocabulary and
+                # exact snapshot. Only fresh windows adopt the short surface.
+                if request_context is None:
+                    request_context = {**recent.data, **({'image_reference_version': 1} if not saved_bootstrap else {})}
                 if not plans or plans.data.get('outcome') not in {'found', 'not_found'}:
                     raise RuntimeError('TASK_WORKING_PLAN_CANDIDATES_UNCONFIRMED')
                 runtime.task_plan_candidates = {
@@ -210,9 +204,8 @@ class ChatGenerationExecutor:
         runtime.checkpoint_base=copy.deepcopy(replay_context or {})
         if request_context is not None:
             runtime.checkpoint_base['_request_context_v1'] = copy.deepcopy(request_context)
-            if request_context.get('catalog_version') != 2:
-                from services.task_execution.request_window import restore_limit
-                restore_limit(runtime)
+            from services.task_execution.request_window import restore_limit
+            restore_limit(runtime)
         from services.task_execution.requirement_changes import restore as restore_revision_review
         runtime.task_revision_review=restore_revision_review((replay_context or {}).get('_task_revision_review'),runtime.task_execution_state)
         async def read_pending_changes():
@@ -244,17 +237,8 @@ class ChatGenerationExecutor:
             runtime.task_read_arguments=restore_arguments(replay_context['_task_read_arguments'],task_id=claim.task_id,turn_id=claim.turn_id)
         from services.task_execution.requirement_changes import refresh as refresh_user_changes
         await refresh_user_changes(runtime)
-        # A delivered steer can still be waiting for its first model round.
-        cursor = (replay_context or {}).get('_task_direct_seen')
-        pending_user_delivery = bool(runtime.task_unreviewed_changes or runtime.task_user_changes and any(
-            not i.delivered or (cursor is not None and str(i.owner_task_id) == str(claim.task_id)
-                                and str(i.event_id) not in cursor)
-            for i in runtime.task_user_changes.items))
-        if pending_user_delivery and orphaned:
-            raise RuntimeError('REQUEST_CONTEXT_READ_UNCONFIRMED')
-        accumulated = task.get("accumulated_content")
-        protected_results = _receipt_evidence(replay_context, accumulated)
-        if (not protected_results and not pending_user_delivery and replay_context and replay_context.get("checkpoint_kind") == "commit_ready"
+        pending_user_delivery = bool(runtime.task_unreviewed_changes or runtime.task_user_changes and any(not i.delivered for i in runtime.task_user_changes.items))
+        if (not pending_user_delivery and replay_context and replay_context.get("checkpoint_kind") == "commit_ready"
                 and replay_context.get("skill_runtime") is None):
             return _generation_outcome_from_replay(replay_context)
         handler = self._handler_factory(self._handler_db_factory())
@@ -276,8 +260,6 @@ class ChatGenerationExecutor:
         handler._personal_context_allowed = (
             execution_scope.personal_context_allowed
         )
-        if protected_results and replay_context and (pending_user_delivery or replay_context.get("checkpoint_kind") != "commit_ready"):
-            replay_context, accumulated = _delivery_copy(handler, replay_context, accumulated)
         params = _parse_params(task.get("request_params"))
         from services.skills.selection import SkillSelection
         raw_selection = params.pop("_selected_skill", None)
@@ -297,8 +279,6 @@ class ChatGenerationExecutor:
                 if runtime.task_execution_state is not None:
                     from services.task_execution.methods import validate_method_replay
                     await validate_method_replay(runtime.task_execution_state, runtime.skill_runtime)
-            if protected_results:
-                replay_context, _ = _delivery_copy(handler, replay_context, accumulated)
             return _generation_outcome_from_replay(replay_context)
         sink = (
             self._sink_factory(task, claim, cancellation_event)
@@ -311,7 +291,7 @@ class ChatGenerationExecutor:
             seed_progress = getattr(sink, "seed_progress", None)
             if seed_progress is not None:
                 seed_progress(
-                    accumulated,
+                    task.get("accumulated_content"),
                     replay_context.get("content_blocks"),
                 )
         runtime.start_command_watcher()
@@ -419,8 +399,12 @@ class ChatGenerationExecutor:
                 diagnostic_outcome = 'steer_before_commit'
                 return await self.execute(task, claim, cancellation_event)
             diagnostic_outcome = "generated"
-            delivery, _ = _delivery_copy(handler, replay_payload, accumulated)
-            return _generation_outcome_from_replay(delivery)
+            return GenerationOutcome(
+                result_content=serialize_content_parts(result.parts),
+                usage=result.usage,
+                credits_cost=result.credits_cost,
+                tool_digest=result.tool_digest,
+            )
         except FollowupRestart as restart:
             diagnostic_outcome='followup'
             return await self.execute({**task,'delivery_context':restart.delivery_context},claim,cancellation_event)
@@ -553,7 +537,7 @@ class ChatGenerationExecutor:
     async def _load_input_content(
         self,
         claim: GenerationClaim,
-    ) -> tuple[list[ContentPart], list[dict]]:
+    ) -> list[ContentPart]:
         response = await (
             self._db.table("messages")
             .select("id,conversation_id,turn_id,role,content")
@@ -573,39 +557,7 @@ class ChatGenerationExecutor:
         raw = row.get("content")
         if isinstance(raw, str):
             raw = json.loads(raw)
-        return ContentPartsAdapter.validate_python(raw), raw
-
-
-def _receipt_evidence(payload, accumulated):
-    from services.tools.resource_access import WorkspaceReceipts
-    payload = payload or {}
-    return WorkspaceReceipts(payload.get("messages") or [], payload.get("content_blocks"),
-                             payload.get("result_content"), accumulated)
-
-
-def _delivery_copy(handler, payload, accumulated):
-    from types import SimpleNamespace
-    from services.tools.resource_access import resource_boundary, receipt_copy, ResourceAccessBoundary
-
-    evidence = _receipt_evidence(payload, accumulated)
-    if not evidence:
-        return payload, accumulated
-    try:
-        boundary = resource_boundary(SimpleNamespace(
-            resource_access_boundary=getattr(handler, "_resource_access_boundary", None)))
-    except (ValueError, PermissionError):
-        boundary = ResourceAccessBoundary()
-    scope = SimpleNamespace(org_id=handler.org_id, workspace_owner_id=handler._workspace_user_id,
-                            context_scope=handler.execution_scope.context_scope,
-                            resource_access=boundary.as_dict())
-    views = evidence.evaluate(scope)
-    delivery = dict(payload)
-    for field in ("messages", "content_blocks", "result_content"):
-        if isinstance(payload.get(field), list):
-            delivery[field] = receipt_copy(payload[field], views, public=field == "result_content")
-    if isinstance(accumulated, list):
-        accumulated = receipt_copy(accumulated, views, public=True)
-    return delivery, accumulated
+        return ContentPartsAdapter.validate_python(raw)
 
 
 def _generation_outcome_from_replay(

@@ -58,10 +58,10 @@ def delivery_required(runtime, request, kind, *, selected_action=()):
 
 def active_image_effects(runtime, request, *, effects=None):
     """Real receipts remain visible even when no more submissions are due."""
-    from .request_resolution import binding, current_image_effects, ordinary_chat
+    from .request_resolution import binding, current_image_effects
     required = delivery_required(runtime, request, 'image', selected_action=IMAGE_EXECUTION_INTENTS)
     if effects is None:
-        if not required and not ordinary_chat(runtime) and not (binding(runtime) or {}).get('proposal'):
+        if not required and not (binding(runtime) or {}).get('proposal'):
             return None
         effects = current_image_effects(runtime, request)
     return effects if required or any(effects) else None
@@ -69,42 +69,34 @@ def active_image_effects(runtime, request, *, effects=None):
 
 def image_progress(runtime, request):
     """Count outstanding submissions separately from verified published results."""
-    from .request_resolution import binding, ordinary_chat
-    effects = active_image_effects(runtime, request)
+    from .request_resolution import binding
+    from .request_window import action
+    from .item_confirmation import directive
+    selected = binding(runtime)
+    effects = active_image_effects(runtime, request) if selected else None
     if effects is None:
         return None
+    media = directive(request, runtime)
+    target = selected.get('target') or {}
+    indices = set(target.get('item_indices', ()))
+    if media.wait_all:
+        indices &= set(media.approved)
+    elif media.wait_for:
+        indices -= set(media.wait_for) - set(media.approved)
+    frozen = action(runtime, request)
+    if target.get('kind') == 'content':
+        expected = len(indices)
+    elif media.wait_all:
+        expected = len(media.approved)
+    elif media.wait_for and not (frozen and frozen.image_count):
+        from .content_delivery import receipt
+        authored = receipt(runtime, request)['saved_item_count']
+        expected = len(set(range(1, authored + 1)) - set(media.wait_for) | set(media.approved))
+    else:
+        expected = frozen.image_count if frozen and frozen.image_count else 1
+
     operations, reused = effects
     covered_steps = {op.step_id for op in operations if op.status != 'failed_before_dispatch'}
-    ordinary = ordinary_chat(runtime)
-    if ordinary:
-        # An ordinary selection is not a batch order. Count only native slots.
-        owner = str(runtime.task_id)
-        target = {}
-    else:
-        from .request_window import action
-        from .item_confirmation import directive
-        selected = binding(runtime)
-        if not selected:
-            return None
-        owner = selected['execution_task_id']
-        media = directive(request, runtime)
-        target = selected.get('target') or {}
-        indices = set(target.get('item_indices', ()))
-        if media.wait_all:
-            indices &= set(media.approved)
-        elif media.wait_for:
-            indices -= set(media.wait_for) - set(media.approved)
-        frozen = action(runtime, request)
-        if target.get('kind') == 'content':
-            expected = len(indices)
-        elif media.wait_all:
-            expected = len(media.approved)
-        elif media.wait_for and not (frozen and frozen.image_count):
-            from .content_delivery import receipt
-            authored = receipt(runtime, request)['saved_item_count']
-            expected = len(set(range(1, authored + 1)) - set(media.wait_for) | set(media.approved))
-        else:
-            expected = frozen.image_count if frozen and frozen.image_count else 1
     state = getattr(runtime, 'task_execution_state', None)
     published_steps = set()
     count_steps = len
@@ -112,7 +104,7 @@ def image_progress(runtime, request):
         current_steps = {b.step_id for b in state.call_bindings if b.tool_name == 'generate_image'
             and b.input_sha256 == digest(sorted(getattr(runtime, 'task_direct_seen', ())))}
         reused_steps = {a.step_id for a in state.artifacts if a.kind == 'image' and a.image_reuse is not None
-            and a.step_id in current_steps and str(a.delivery_task_id) == owner}
+            and a.step_id in current_steps and str(a.delivery_task_id) == selected['execution_task_id']}
         completed_receipts = {(op.step_id, op.invocation_id, op.receipt_ref)
                               for op in operations if op.status == 'completed'}
         published_steps = reused_steps | {a.step_id for a in state.artifacts if a.kind == 'image'
@@ -129,10 +121,6 @@ def image_progress(runtime, request):
                 def count_steps(steps):
                     return len({slots.get(step) for step in steps} & target_slots)
 
-    if ordinary:
-        if not covered_steps:
-            return None
-        return {'expected': len(covered_steps), 'covered': len(covered_steps), 'published': len(published_steps)}
     covered = expected if reused and expected == 1 else min(expected, count_steps(covered_steps))
     published = expected if reused and expected == 1 else min(covered, count_steps(published_steps))
     return {'expected': expected, 'covered': covered, 'published': published}

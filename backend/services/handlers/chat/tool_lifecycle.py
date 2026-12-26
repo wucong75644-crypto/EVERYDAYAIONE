@@ -39,7 +39,7 @@ class ActorToolLifecycle:
 
     async def lookup(self, call, context, decision):
         if not self._enabled(decision):
-            if self.recovery_only:
+            if self.recovery_only and decision.effects != ('none',):
                 raise UncertainToolInvocationError('ACTOR_RECOVERY_UNRECORDED_EFFECT')
             return None
         return await asyncio.to_thread(
@@ -50,7 +50,7 @@ class ActorToolLifecycle:
     async def replay_record(self, row, call, context, decision):
         from services.tool_invocation_store import hash_tool_arguments
         if not row:
-            if self.recovery_only:
+            if self.recovery_only and decision.effects != ('none',):
                 raise UncertainToolInvocationError('ACTOR_RECOVERY_UNRECORDED_EFFECT')
             return None
         if row["tool_name"] != call.name or row["args_hash"] != hash_tool_arguments(thaw(call.arguments)):

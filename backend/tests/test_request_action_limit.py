@@ -21,8 +21,7 @@ WAIT = '先告诉我你准备怎么分析，等我确认后再执行。'
 async def route(monkeypatch, text, stage, *, error=None, followup=None, correction=None, corrected_relation=False, chat=False):
     r, p, h, q, rows = followup[:5] if followup else setup_case()
     rows[0]['text_excerpt'] = text
-    r.checkpoint_base[rr.CONTEXT].update(catalog_version=2, context_revision=q.context_anchor.base_revision)
-    rows[0]['task_id'] = r.task_id
+    r.checkpoint_base[rr.CONTEXT]["catalog_version"] = 2
     p.messages[-1]['content'] = text
     w = object.__new__(EcommerceWorkflow)
     w.runtime, w.request, w.handler = r, q, h
@@ -233,8 +232,6 @@ async def test_correction_back_to_waiting_request_recovers_limit(monkeypatch):
     r.checkpoint_base[rr.CONTEXT]['input_message_id'] = now
     r.task_id = str(uuid4())
     q = replace(q,task_id=r.task_id,context_anchor=SimpleNamespace(input_message_id=now,base_revision=9))
-    rows[0]['task_id'] = r.task_id
-    rr.context(r)['context_revision'] = q.context_anchor.base_revision
     rr.freeze(r,q,CURRENT)
     window.bind_limit(r,q,None,[{'type':'text','text':rows[0]['text_excerpt']}])
     assert window.action_limit(r,q) is None

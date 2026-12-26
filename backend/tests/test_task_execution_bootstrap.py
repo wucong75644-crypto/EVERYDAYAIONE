@@ -120,7 +120,7 @@ async def test_failed_initial_save_restores_uninitialized_state_and_transcript()
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode', ['new_enabled', 'new_model_directed', 'queued_new_after_rollback', 'queued_legacy_after_cutover',
                                 'legacy_enabled', 'resume_disabled', 'tampered',
-                                'missing_context', 'wrong_context', 'bad_context_version', 'resume_uuid_window', 'resume_short_window','lost_plan','lost_window'])
+                                'missing_context', 'wrong_context', 'bad_context_version', 'resume_uuid_window', 'resume_short_window'])
 async def test_actual_executor_admission_and_frozen_bootstrap_recovery(monkeypatch, mode):
     from core.config import get_settings
     from services.conversation_execution import GenerationClaim
@@ -129,8 +129,7 @@ async def test_actual_executor_admission_and_frozen_bootstrap_recovery(monkeypat
     from tests.test_chat_generation_executor import _DB, _ReplayCheckpointStore
     from dataclasses import replace
     source, s, anchor, scope = bootstrap()
-    lost = mode in ('lost_plan','lost_window')
-    resume_window = lost or mode in {'resume_uuid_window', 'resume_short_window'}
+    resume_window = mode in {'resume_uuid_window', 'resume_short_window'}
     if resume_window:
         source = replace(source, model_directed=True)
     actor, conversation, task_id = str(s.actor_user_id), str(s.conversation_id), str(s.root_task_id)
@@ -149,7 +148,7 @@ async def test_actual_executor_admission_and_frozen_bootstrap_recovery(monkeypat
             assert model_directed
             data = {'outcome': 'found', 'candidates': [plan]}
         elif name == 'read_agent_request_context':
-            assert model_directed and not resume_window
+            assert model_directed
             data = {'version': 1, 'catalog_version': 2, 'input_message_id': message_id,
                     'requests': [{'message_id': message_id, 'root_task_id': task_id,
                                   'source_sha256': 'a' * 64, 'text_excerpt': source.original_goal, 'images': []}],
@@ -177,10 +176,6 @@ async def test_actual_executor_admission_and_frozen_bootstrap_recovery(monkeypat
                 'input_message_id': message_id, 'requests': [], 'saved_snapshot': 'must-not-be-rebuilt'}
             if mode == 'resume_short_window':
                 payload['_request_context_v1']['image_reference_version'] = 1
-        if lost:
-            del payload['_request_context_v1']
-            if mode=='lost_plan':
-                payload['_task_direct_plan']={'steps':[{'step':'保存','status':'in_progress'}]}
         if mode == 'tampered':
             payload['_task_bootstrap']['input']['original_goal'] = '替换原始用户目标'
         store.read_result = {'outcome': 'found', 'payload': payload}
@@ -210,7 +205,7 @@ async def test_actual_executor_admission_and_frozen_bootstrap_recovery(monkeypat
         'user_id': actor, 'org_id': None, 'model_id': 'auto', 'request_params': {}}
     if queued_protocol:
         task['delivery_context'] = {'actor': True, 'channel': 'web', 'task_protocol': queued_protocol}
-    if context_failure or lost:
+    if context_failure:
         with pytest.raises(RuntimeError, match='REQUEST_CONTEXT_READ_UNCONFIRMED'):
             await executor.execute(task, claim, asyncio.Event())
         assert captured == []

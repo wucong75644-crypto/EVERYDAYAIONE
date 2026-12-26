@@ -71,16 +71,16 @@ class ManagedInvocationLifecycle(ActorToolLifecycle):
     def requires_admission(self, decision):
         return supports_read(self.spec, decision) or decision.replay_requirement == "record_required"
 
-    async def lookup(self, call, context, decision, *, executor=None, original_call=None):
+    async def lookup(self, call, context, decision, *, executor=None):
         from .database_scope import task_database
         from services.tool_invocation_store import DatabaseToolInvocationStore
 
         if not self.requires_admission(decision):
             return await super().lookup(call, context, decision)
         self.state = check_task_scope(self.handler, context)
-        if executor is not None and self.state is not None:
+        if executor is not None:
             executor.db = task_database(executor.db, self.state)
-        if self.state is not None and isinstance(self.store, DatabaseToolInvocationStore):
+        if isinstance(self.store, DatabaseToolInvocationStore):
             self.store = self.store.for_task(self.state)
         # Ledger qualification alone never grants argument retention or import.
         self.importable_read = supports_read(self.spec, decision)
@@ -89,20 +89,7 @@ class ManagedInvocationLifecycle(ActorToolLifecycle):
             self.requires_fresh_read=(self.spec.name=='erp_product_query' and call.arguments.get('action')=='product_detail'
                 and any(op.tool_name=='erp_execute' and op.status in {'accepted','uncertain'}
                     for op in self.handler._actor_runtime.task_execution_state.operations))
-        row = await super().lookup(call, context, decision)
-        if (self.recovery_only and row is None and self.importable_read
-                and isinstance(self.store, DatabaseToolInvocationStore)):
-            # Only this lifecycle may resume. A database-backed managed read
-            # cannot reach its handler until begin commits the unique invocation.
-            # The same reservation arbitrates a concurrent start after lookup.
-            from .pending_batch import matches_proposal
-            from services.tools.spec import thaw
-            proposed = original_call or call
-            runtime = self.handler._actor_runtime
-            if (str(self.handler._actor_turn_id) == str(runtime.turn_id)
-                    and matches_proposal(runtime, proposed.call_id, proposed.name, thaw(proposed.arguments))):
-                self.recovery_only = False
-        return row
+        return await super().lookup(call, context, decision)
 
     @asynccontextmanager
     async def admission(self, executor, call, context, row, verify, cached_result):
@@ -213,12 +200,10 @@ class ManagedInvocationLifecycle(ActorToolLifecycle):
 
 def check_task_scope(handler, context):
     runtime=handler._actor_runtime;state=runtime.task_execution_state
-    identity = state or runtime.task_bootstrap
-    if (identity is None or (state is None and str(identity.task_id)!=str(runtime.task_id))
-        or context.task_id!=runtime.task_id or context.actor_user_id!=str(identity.actor_user_id)
-        or context.workspace_owner_id!=identity.execution_identity.workspace_owner_id
-        or context.org_id!=(str(identity.org_id) if identity.org_id else None)
-        or context.conversation_id!=str(identity.conversation_id)):raise TaskError('TASK_READ_ARGUMENT_SCOPE_DENIED')
+    if (context.task_id!=runtime.task_id or context.actor_user_id!=str(state.actor_user_id)
+        or context.workspace_owner_id!=state.execution_identity.workspace_owner_id
+        or context.org_id!=(str(state.org_id) if state.org_id else None)
+        or context.conversation_id!=str(state.conversation_id)):raise TaskError('TASK_READ_ARGUMENT_SCOPE_DENIED')
     return state
 
 
@@ -271,11 +256,7 @@ def lifecycle_for(handler,context,registry,name,*,recovery_only=False):
     if isinstance(state,TaskState) and state.image_binding_version>=3 and name=='code_execute':
         from .sandbox_operations import SandboxOperationLifecycle
         return SandboxOperationLifecycle(handler,context,registry=registry,recovery_only=recovery_only)
-    runtime = getattr(handler,'_actor_runtime',None)
-    from .request_resolution import ordinary_chat
-    managed = (isinstance(state,TaskState) and state.image_binding_version>=3 or
-               state is None and getattr(runtime,'task_bootstrap',None) and ordinary_chat(runtime))
-    if (managed and spec is not None
+    if (isinstance(state,TaskState) and state.image_binding_version>=3 and spec is not None
             and (spec.replay_requirement == "record_required" or spec.name in PLAIN_READS
                  or spec.policy_rules.action_rule in ACTION_READ_RULES)):
         return ManagedInvocationLifecycle(handler,context,spec=spec,registry=registry,recovery_only=recovery_only)

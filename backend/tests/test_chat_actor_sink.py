@@ -289,13 +289,3 @@ async def test_content_deltas_use_durable_text_channel_and_commit_never_republis
     assert sink._text == before == body and sink._blocks == [saved]
     assert [kind for kind, _ in store.events] == ['message_start', *['message_chunk'] * 3, 'content_block_add']
     assert store.snapshots[-1] == (body, [saved])
-
-
-@pytest.mark.asyncio
-async def test_progress_seed_omits_private_evidence_and_keeps_the_step():
-    sink = ActorWebSink(_DB([]), _delivery(), asyncio.Event(), _WebSocket(), _DeliveryStore())
-    step = dict(type="tool_step", tool_name="file_search", tool_call_id="id", status="completed", output="可见项")
-    internal = dict(step, _workspace_sources={"list": ["internal"]}, _workspace_requires_boundary=True)
-    sink.seed_progress("", [internal])
-    assert sink._blocks == [step]
-    assert internal["_workspace_sources"] == {"list": ["internal"]}
