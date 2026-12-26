@@ -255,6 +255,7 @@ async def test_workspace_results_project_per_item_without_touching_upload(monkey
     for name in ('hit-public.csv', 'hit-private.csv', 'photo.png'):
         (root / name).write_bytes(b'data')
     owner = FileToolMixin()
+    owner.conversation_id = "fixture-session"
     owner.user_id = owner.workspace_user_id = 'u'
     owner.org_id = None
     owner.conversation_id = 'local'
@@ -365,3 +366,26 @@ def test_handoff_without_a_result_keeps_the_control_receipt():
                      output="未核实内容", status="completed")
     _, public = project_workspace_receipts(None, [], [completed], wire=True)
     assert "未核实内容" not in public[0]["output"]
+
+
+async def workspace_search_fixture(prepared, tmp_path, monkeypatch, keyword):
+    """Use the same signed file and workspace identity at search and delivery."""
+    from dataclasses import replace
+    from pathlib import Path
+    from core.config import get_settings
+    from services.agent.file_tool_mixin import FileToolMixin
+    from services.file_executor import FileExecutor
+    from services.tools.resource_access import resource_boundary
+
+    monkeypatch.setattr(get_settings(), "file_workspace_root", str(tmp_path))
+    ctx = prepared.execution_context
+    owner = FileToolMixin()
+    owner.conversation_id = "fixture-session"
+    owner.user_id, owner.workspace_user_id = ctx.actor_user_id, ctx.workspace_owner_id
+    owner.org_id, owner.context_scope = ctx.org_id, ctx.context_scope
+    files = FileExecutor(str(tmp_path), owner.workspace_user_id, owner.org_id)
+    (Path(files.workspace_root) / f"{keyword}.txt").write_text("fixture")
+    prepared.execution_context = replace(ctx, resource_access=resource_boundary(owner).as_dict())
+    result = await owner._search_files(files, {"keyword": keyword})
+    assert result.status == "success" and result.metadata["workspace_sources"]["list"]
+    return result

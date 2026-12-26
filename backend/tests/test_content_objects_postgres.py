@@ -2443,10 +2443,10 @@ async def exercise_transfer(content_db,monkeypatch,route, *, read_chain=None):
         context_anchor=SimpleNamespace(input_message_id=new['message'],base_revision=snap['context_revision']))
     p.stream_kwargs={}
     p.core_tools.append(build_legacy_catalog().require('generate_image').to_schema())
+    from services.tools.resource_access import resource_boundary
+    p.execution_context = replace(p.execution_context, resource_access=resource_boundary(h).as_dict())
     if order in ('sum','limited') or scenario.startswith('combo') or 'code_execute' in sibling_names:
-        from services.tools.resource_access import resource_boundary
         p.execution_context=replace(p.execution_context,permission_mode='auto',
-            resource_access=resource_boundary(p.execution_context).as_dict(),
             feature_flags={**p.execution_context.feature_flags,'sandbox_enabled':True,'file_workspace_enabled':True})
         p.core_tools.append(build_legacy_catalog().require('code_execute').to_schema())
     if joined:

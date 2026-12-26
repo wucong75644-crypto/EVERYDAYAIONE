@@ -1,11 +1,11 @@
 """Real scoped candidate reads and fenced target adoption, including no-op turns."""
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import psycopg
 from psycopg.types.json import Jsonb
 import pytest
 
-from services.task_execution import request_resolution as rr, content_objects as co
+from services.task_execution import request_resolution as rr
 from services.task_execution.followup import payload, FollowupObservation
 from tests.test_content_objects_postgres import (
     content_db, dispatch_db, controls_db, followup_db, continuation_db, native_result_db,
@@ -14,7 +14,7 @@ from tests.test_content_objects_postgres import (
 from tests.test_task_execution_followup_reuse_postgres import new_turn, adopt
 from tests.test_task_execution_user_changes_postgres import prepared
 from tests.test_skill_composition_postgres import connect
-from tests.test_task_execution_postgres import save
+from tests.test_content_objects_postgres import _saved_turn
 
 @pytest.fixture(scope='module')
 def resolution_db(content_db):
@@ -117,76 +117,78 @@ def test_request_catalog_keeps_identity_lease_and_conversation_scope(resolution_
                           (current['task'], str(uuid4()) if fault == 'wrong_token' else current['token']))
 
 
-def test_generic_confirmation_cannot_adopt_older_task_at_sql_boundary(resolution_db):
-    a, b, current, source, snapshot = chain(resolution_db)
-    fresh = {'messages': [{'role': 'user', 'content': '没问题，开始生成吧'}], rr.CONTEXT: snapshot,
-             rr.KEY: {'version': 1, 'input_message_id': current['message'], 'input_revision': 'a' * 64,
-                      'status': 'resolved', 'execution_task_id': current['task'],
-                      'target': {'kind': 'request', 'basis': 'active_request', 'source_message_id': b['message']}}}
+@pytest.mark.asyncio
+async def test_generic_confirmation_cannot_adopt_older_task_at_sql_boundary(resolution_db):
+    a, b, *_ = await _saved_turn(resolution_db)
+    _, current, source, *_ = await _saved_turn(resolution_db, current=b, request_text='没问题，开始生成吧')
     with connect(current) as c:
+        snapshot = c.execute('SELECT read_agent_request_context(%s,%s)', (current['task'], current['token'])).fetchone()[0]
+        fresh = {'messages': [{'role': 'user', 'content': source['message']}], rr.CONTEXT: snapshot}
         c.execute("SELECT save_generation_checkpoint(%s,%s,'after_tool',%s)", (current['task'], current['token'], Jsonb(fresh)))
-    observation = FollowupObservation(relation='continue', evidence=('没问题，开始生成吧',))
+    observation = FollowupObservation(relation='continue', evidence=(source['message'],))
     merged = payload(source, fresh, task_id=current['task'], turn_id=current['turn'], model_round=1, usage={}, observation=observation)
-    assert merged[rr.KEY] == fresh[rr.KEY] and merged[rr.CONTEXT] == snapshot
-    with connect(current) as c:
-        with pytest.raises(psycopg.Error, match='REQUEST_TARGET_ADOPTION_MISMATCH'):
+    assert rr.KEY not in merged and merged[rr.CONTEXT] == snapshot
+    with pytest.raises(psycopg.Error, match='TASK_FOLLOWUP_REFERENCE_REQUIRED'):
+        with connect(current) as c:
             adopt(c, current, source, observation.model_dump(mode='json'), merged)
     with psycopg.connect(resolution_db) as c:
-        assert str(c.execute('SELECT owner_task_id FROM agent_task_states WHERE root_task_id=%s', (a['task'],)).fetchone()[0]) == a['task']
+        for task in (a, b):
+            assert str(c.execute('SELECT owner_task_id FROM agent_task_states WHERE root_task_id=%s', (task['task'],)).fetchone()[0]) == task['task']
         assert c.execute('SELECT count(*) FROM agent_task_events WHERE continuation_task_id=%s', (current['task'],)).fetchone()[0] == 0
 
 
+@pytest.mark.asyncio
+async def test_incomplete_image_preparation_is_rejected_at_write(resolution_db):
+    old, *_ = await _saved_turn(resolution_db)
+    with pytest.raises(psycopg.Error, match='TASK_IMAGE_PREPARATION_INVALID'):
+        with psycopg.connect(resolution_db) as c:
+            c.execute("UPDATE conversation_turn_checkpoints SET state=state || %s WHERE task_id=%s",
+                      (Jsonb({'_inline_media_action': {'call_id': 'original-window-only'}}), old['task']))
+    with psycopg.connect(resolution_db) as c:
+        assert not c.execute("SELECT state ? '_inline_media_action' FROM conversation_turn_checkpoints WHERE task_id=%s",
+                             (old['task'],)).fetchone()[0]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('fault', ['valid', 'wrong_revision', 'wrong_item', 'changed_payload'])
-def test_explicit_saved_content_can_still_adopt_its_exact_version(resolution_db, fault):
-    # Reuse the production content save path, not a hand-written content record.
-    import asyncio
-    from dataclasses import replace
-    from tests.test_model_directed_loop import case, execute
-    from tests.test_content_objects import document
-    from tests.test_task_execution_model_bridge import call
-    from tests.test_skill_composition_postgres import seed
-    a = seed(resolution_db)
-    async def checkpoint(point, value):
-        with connect(a) as c:
-            return save(c, a, value, expected=value.get('_task_execution_expected_revision', 0))
-    r, p, h, q = case(checkpoint)
-    r.task_bootstrap = replace(r.task_bootstrap, task_id=UUID(a['task']), conversation_id=UUID(a['conv']),
-                               actor_user_id=UUID(a['user']), input_message_id=UUID(a['message']),
-                               execution_identity=r.task_bootstrap.execution_identity.model_copy(update={'workspace_owner_id': a['user']}))
-    r.task_id = a['task']; r.conversation_id = a['conv']; r.turn_id = a['turn']
-    p.execution_context = replace(p.execution_context, actor_user_id=a['user'], workspace_owner_id=a['user'], conversation_id=a['conv'], task_id=a['task'])
-    q = replace(q, user_id=a['user'], conversation_id=a['conv'], task_id=a['task'])
-    p.content_controls_available = True
-    asyncio.run(execute(r, p, h, q, [call(co.SAVE, {'document': document()}, 'real-save')]))
-    group = co.catalog(r.task_execution_state)[0]
-    with connect(a) as c:
-        c.execute("UPDATE conversation_turn_checkpoints SET state=state || %s WHERE task_id=%s", (Jsonb({
-            '_inline_media_action': {'call_id': 'original-window-only'},
-            '_request_response_v1': {'text': 'original response', 'input_revision': 'old'}}), a['task']))
-    _, current, source, _, _ = new_turn(resolution_db, old=a, text='回到前面的方案，执行第二条')
+async def test_explicit_saved_content_can_still_adopt_its_exact_version(resolution_db, fault):
+    from services.task_execution.reducer import digest
+    from tests.model_update_fixtures import call
+    from tests.test_request_window_unification import paired_attempt
+
+    old, current, source, doc, *_ = await _saved_turn(resolution_db, request_text='回到前面的方案，执行第二条')
     with connect(current) as c:
-        snapshot = c.execute('SELECT read_agent_request_context(%s,%s)', (current['task'], current['token'])).fetchone()[0]
-    target = {'kind': 'content', 'basis': 'explicit_reference', 'artifact_id': group['artifact_id'],
-              'revision': group['revision'], 'item_indices': [2], 'root_task_id': a['task']}
-    if fault == 'wrong_revision':
-        target['revision'] = group['revision'] + 1
-    elif fault == 'wrong_item':
-        target['item_indices'] = [100]
-    fresh = {'messages': [], rr.CONTEXT: snapshot, rr.KEY: {'version': 1, 'input_message_id': current['message'],
-             'input_revision': 'b' * 64, 'execution_task_id': current['task'], 'status': 'resolved', 'target': target}}
-    observation = FollowupObservation(relation='continue', evidence=('回到前面的方案，执行第二条',))
-    with connect(current) as c:
+        snap = c.execute('SELECT read_agent_request_context(%s,%s)', (current['task'], current['token'])).fetchone()[0]
+        ref = dict(artifact_id=doc['artifact_id'], revision=doc['revision'] + int(fault == 'wrong_revision'),
+                   item_index=100 if fault == 'wrong_item' else 2)
+        calls = [call('generate_image', {'content_source': ref}, 'second')]
+        revision = digest([current['task'], current['message'], str(snap['context_revision'] or ''), []])
+        proposal = dict(phase='proposed', calls=calls, calls_sha256=digest(calls), input_revision=revision,
+                        handoff_root_task_id=old['task'], owner_task_id=current['task'])
+        fresh = {'messages': [{'role': 'user', 'content': source['message']}], rr.CONTEXT: snap,
+                 '_content_response_v1': proposal, 'next_model_round': 2, 'safe_point': 'after_tool'}
+        paired_attempt(fresh, calls, owner=current['task'], root=old['task'], revision=revision,
+                       source_sha256=source['source_sha256'], relation='amend')
         c.execute("SELECT save_generation_checkpoint(%s,%s,'after_tool',%s)", (current['task'], current['token'], Jsonb(fresh)))
-    merged = payload(source, fresh, task_id=current['task'], turn_id=current['turn'], model_round=1, usage={}, observation=observation)
+    observation = FollowupObservation(relation='amend', evidence=(source['message'],))
+    merged = payload(source, fresh, task_id=current['task'], turn_id=current['turn'], model_round=2, usage={}, observation=observation)
     assert '_inline_media_action' not in merged and '_request_response_v1' not in merged
     if fault == 'changed_payload':
-        merged[rr.KEY]['target']['item_indices'] = [1]
-    with connect(current) as c:
-        if fault != 'valid':
-            with pytest.raises(psycopg.Error, match='REQUEST_TARGET_ADOPTION_MISMATCH'):
-                adopt(c, current, source, observation.model_dump(mode='json'), merged)
-            return
-        result = adopt(c, current, source, observation.model_dump(mode='json'), merged)
+        merged['_task_followup_input_checkpoint']['_content_response_v1']['calls'][0]['arguments'] = '{}'
+
+    def transfer():
+        with connect(current) as c:
+            return adopt(c, current, source, observation.model_dump(mode='json'), merged)
+
+    if fault == 'valid':
+        result = transfer()
         assert result['outcome'] == 'saved'
-        assert adopt(c, current, source, observation.model_dump(mode='json'), merged)['payload'] == result['payload']
-        assert result['payload'][rr.KEY]['target'] == target
+        assert transfer()['payload'] == result['payload']
+        assert result['payload']['_task_followup_input_checkpoint']['_content_response_v1'] == proposal
+    else:
+        with pytest.raises(psycopg.Error, match='CONTENT_ADOPTION_|TASK_FOLLOWUP_'):
+            transfer()
+    with connect(current) as c:
+        owner = c.execute('SELECT owner_task_id FROM agent_task_states WHERE root_task_id=%s', (old['task'],)).fetchone()[0]
+        assert str(owner) == (current if fault == 'valid' else old)['task']
+        assert not c.execute('SELECT count(*) FROM credit_transactions WHERE task_id=%s', (current['task'],)).fetchone()[0]

@@ -8,7 +8,6 @@ from uuid import uuid4
 import pytest
 
 from services.adapters.types import StreamChunk, ToolCallDelta
-from services.agent.image.ecommerce_planner.workflow import EcommerceWorkflow, WorkflowBinding
 from services.handlers.chat import content_tools
 from services.handlers.chat.execution_sink import WebSocketExecutionSink
 from services.task_execution import request_resolution as rr, request_window as window
@@ -18,30 +17,26 @@ from tests.test_response_evidence import routed, CURRENT, answer, chunks, run_co
 
 
 @pytest.mark.parametrize('resume', [True, False])
-async def test_change_subject(monkeypatch, resume):
-    r, p, h, q, rows = await route(monkeypatch, WAIT, 'explain')
-    a = rows[0]
-    a['resolution'] = r.checkpoint_base.pop(rr.KEY)
-    b, now = str(uuid4()), str(uuid4())
+@pytest.mark.parametrize('host_limit', [None, 'explain'])
+async def test_change_subject(monkeypatch, resume, host_limit):
+    from tests.test_chat_request_updates import setup
+    from services.task_execution.contracts import TaskError
+
     text = '确认A，同时分析B。' if resume else '补充说明。'
-    rows.insert(0, dict(message_id=b, source_sha256='c'*64, images=[], text_excerpt='分析B'))
-    rows.insert(0, dict(message_id=now, source_sha256='b'*64, images=[], text_excerpt=text))
-    r.checkpoint_base[rr.CONTEXT]['input_message_id'] = now
-    r.task_id = str(uuid4())
-    q = replace(q, task_id=r.task_id, context_anchor=SimpleNamespace(input_message_id=now, base_revision=9))
-    rr.freeze(r, q, dict(kind='request', source_message_id=a['message_id'], basis='explicit_reference'))
-    window.bind_limit(r, q, 'resume' if resume else None, [dict(type='text', text=text)])
-    assert window.action_limit(r, q) == (None if resume else 'explain')
-    w = object.__new__(EcommerceWorkflow)
-    w.runtime, w.request, w.save = r, q, AsyncMock()
-    w.activated = AsyncMock()
-    w.value = WorkflowBinding(kind='ordinary_image', root_task_id=r.task_id, window_task_id=r.task_id,
-                              generation_run_id=str(uuid4()), intent='other')
-    p.ecom_workflow = w
-    result = await rr.select(r, q, p, dict(intent='other', request_context=dict(
-        focus='selected_target', target=dict(kind='request', basis='explicit_reference', source_message_id=b))))
-    assert result['status'] == 'target_selected'
-    await check_analysis(monkeypatch, r, p, h, q, expected=int(resume))
+    r, p, h, q = setup(text)
+    rows = rr.context(r)['requests']
+    previous = dict(rows[0], message_id=str(uuid4()), task_id=str(uuid4()), text_excerpt=WAIT)
+    previous['resolution'] = dict(status='resolved', input_message_id=previous['message_id'],
+        action_limit=dict(stage='explain', source=previous['message_id'], actor=q.user_id, thread=q.conversation_id))
+    rows.append(previous)
+    p.execution_context = replace(p.execution_context, action_limit=host_limit)
+    r.chat_input_facts = window.chat_input(r, q, p.execution_context)
+    assert window.chat_action_limit(r, q, p) == host_limit
+    await check_analysis(monkeypatch, r, p, h, q, expected=int(host_limit is None))
+    assert previous['resolution']['action_limit']['stage'] == 'explain'
+    assert rr.KEY not in r.checkpoint_base
+    with pytest.raises(TaskError, match='REQUEST_CONTEXT_READ_UNCONFIRMED'):
+        rr.current_source(r, q, {**rr.context(r), 'requests': [previous]})
 
 
 async def test_natural_explicit_save(monkeypatch):
@@ -191,6 +186,9 @@ async def test_mixed_read_cost(monkeypatch):
         from services.tools import build_legacy_catalog
         p.content_visible_tools = {'manage_scheduled_task':
             build_legacy_catalog().require('manage_scheduled_task').to_schema()['function']}
+        from services.handlers.chat.execution_engine import _turn_registry
+        p.execution_context = replace(p.execution_context, action_limit=stage)
+        _turn_registry(p, r, q)
         host = ChatToolMixin()
         host.__dict__.update(vars(h))
         del host._execute_tool_calls

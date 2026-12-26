@@ -101,6 +101,10 @@ def normalize(value):
 
 async def chat_run(case, transport, root, monkeypatch):
     call, raw = sample(case, root)
+    if case == 'image':
+        from services.file_resources import FileReferenceCodec, file_version
+        raw._resource_ref = FileReferenceCodec(org_id='o1', owner_id='u1').issue(
+            'sample.png', file_version(root / 'org/o1/u1/sample.png'))
     executor = MockHandlerExecutor(agent_domain='general',task_id='task1')
     executor.handler.return_value = raw
     monkeypatch.setattr('services.tool_executor.ToolExecutor',lambda **_:executor)
@@ -123,9 +127,10 @@ async def chat_run(case, transport, root, monkeypatch):
     messages=[]; blocks=[dict(running)]
     # These goldens isolate raw ToolResult/delivery projection. Context metadata
     # preservation and replay prefixes are exercised in test_context_result_restoration.
-    images=apply_tool_results(tool_results=results,messages=messages,content_blocks=blocks,start_times={},
+    image_sources = {}
+    images=apply_tool_results(tool_results=results,messages=messages,content_blocks=blocks,start_times={}, image_sources=image_sources,
                               tool_context=Mock(build_context_prompt=lambda: None))
-    append_tool_images(messages,images)
+    append_tool_images(messages,images,image_sources=image_sources)
     await _consume_emit_payloads(host,blocks,sink)
     await sink.flush()
     checkpoint = _build_replay_context(messages,blocks,0,tool_call_ids=[call['id']],next_model_round=1)
@@ -152,6 +157,21 @@ async def test_live_chat_protocol_matches_main(setup,case,transport,monkeypatch)
     assert 'host_message_version' not in expected['checkpoint']
     expected['checkpoint']['host_message_version'] = 1
     assert type(actual['checkpoint']['host_message_version']) is int
+    if case == 'image':
+        from services.tools.resource_access import project_workspace_receipts
+        cp = actual['checkpoint']
+        source = {'list': [raw._resource_ref]}
+        assert cp['messages'][0]['_workspace_sources'] == source
+        assert cp['content_blocks'][0]['_workspace_sources'] == source
+        context = executor.tool_runtime.context('call')
+        public, steps = project_workspace_receipts(context, cp['messages'], cp['content_blocks'], wire=True)
+        assert '_workspace_' not in str(public)
+        assert public == expected['checkpoint']['messages']
+        assert steps == expected['checkpoint']['content_blocks']
+        expected['checkpoint']['messages'][0]['_workspace_sources'] = source
+        expected['checkpoint']['content_blocks'][0]['_workspace_sources'] = source
+        expected['checkpoint']['messages'][-1]['content'][1]['_workspace_image'] = [
+            cp['messages'][0]['tool_call_id'], raw._resource_ref]
     assert actual == expected
     assert isinstance(results[0][1],ToolResult)
     assert results[0][1].raw is raw

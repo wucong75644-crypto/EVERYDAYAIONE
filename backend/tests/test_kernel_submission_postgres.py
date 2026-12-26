@@ -13,7 +13,6 @@ from services.task_execution.operation_store import TaskOperationStore
 from services.tools import ToolCall
 from services.tools.catalog import build_capability_catalog
 from tests.test_managed_read_boundary_postgres import managed_case, read_db, request_case
-from tests.test_task_execution_sandbox_postgres import code_db
 
 pytest_plugins = ["tests.test_content_objects_postgres"]
 
@@ -95,7 +94,7 @@ def kernel_pipe(monkeypatch, tmp_path, change):
 @pytest.mark.parametrize("change", ["normal", "revoke", "permission", "timeout", "cancel",
                                     "broken", "lost", "expired", "error", "kernel_timeout", "database", "steer",
                                     "construct", "disabled", "post_ok", "pause"])
-async def test_kernel_boundary(read_db, code_db, monkeypatch, tmp_path, managed, change):
+async def test_kernel_boundary(read_db, monkeypatch, tmp_path, managed, change):
     from services.tools.feedback import LeaseExpired
     call = ToolCall("original", "code_execute", {"code": "print(42)", "description": "test"})
     kernel, ready, writes = kernel_pipe(monkeypatch, tmp_path, change)

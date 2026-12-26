@@ -1323,7 +1323,10 @@ async def test_saved_revision_managed_read(read_db, monkeypatch, tmp_path, name,
         h._actor_execution_token = task['token']
         h._actor_invocation_store = DatabaseToolInvocationStore(db)
         directory = Path(FileExecutor(str(tmp_path),task['user'],None).workspace_root)
-        (directory/'合同.xlsx').write_text('local')
+        # Replaying a receipt must not change the signed file version.
+        target = directory / '合同.xlsx'
+        if not target.exists():
+            target.write_text('local')
         if point == 'after_save_reserved' and calls and len(attempts) == 1:
             from services.tools.dispatcher import ToolDispatcher
             async def interrupted(*_):
