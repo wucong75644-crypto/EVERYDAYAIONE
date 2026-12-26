@@ -46,6 +46,8 @@ def readonly_tool_scope(policy: Mapping[str, Any]) -> bool:
     for name in policy["allowed_tools"]:
         spec = registry.get(name)
         if (spec is None or spec.risk_level == "dangerous"
+                or spec.policy_rules.optional_effects
+                or "workspace_artifacts" in spec.effects
                 or spec.policy_rules.operation not in {"read", "analysis"}
                 or "preflight" not in spec.policy_rules.execution_modes):
             return False

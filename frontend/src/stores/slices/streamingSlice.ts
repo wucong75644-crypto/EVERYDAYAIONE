@@ -250,7 +250,11 @@ export const createStreamingSlice: StateCreator<
           part.type === 'tool_step' && part.tool_call_id === block.tool_call_id
         ));
         if (existingIndex >= 0) {
-          content[existingIndex] = { ...content[existingIndex], ...block };
+          const previous = content[existingIndex];
+          if (previous.type !== 'tool_step') return state;
+          if (block.status === 'running' && (previous.status !== 'running'
+            || (!previous.execution_status && block.execution_status === 'not_started'))) return state;
+          content[existingIndex] = { ...previous, ...block, execution_status: block.execution_status };
         } else {
           content.push(block);
         }

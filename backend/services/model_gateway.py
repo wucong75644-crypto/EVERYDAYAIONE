@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+from inspect import isawaitable
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
@@ -467,6 +468,14 @@ class ModelGatewaySession:
             outgoing = {**kwargs, "messages": messages}
             if isinstance(policy, ModelRetryPolicy) and policy.prepare_stream is not None:
                 outgoing = policy.prepare_stream(self, outgoing)
+                if isawaitable(outgoing):
+                    try:
+                        outgoing = await asyncio.wait_for(outgoing, timeout=self._remaining_timeout(deadline))
+                    except asyncio.TimeoutError as error:
+                        raise ModelGatewayTimeoutError(self.model_id, stream_timeout, "first_chunk") from error
+                    _raise_if_cancelled(self.request.cancel_token, self.task_id)
+                    if self._closed:
+                        raise asyncio.CancelledError
             if skill_context:
                 from services.skills.context_budget import assess_context
                 assess_context(outgoing["messages"], outgoing.get("tools"),

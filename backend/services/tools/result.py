@@ -196,7 +196,9 @@ class ToolResult:
             result = replace(result, error=ToolError(str(error), "TOOL_ARGUMENTS_INVALID"))
         elif result.error.kind == "TOOL_EXECUTION_FAILED":
             code = denial_code(decision)
-            result = replace(result, error=ToolError(feedback(code, "not_started"), code))
+            hints = ({"partial_read": True} if code == "REQUEST_ACTION_RESTRICTED"
+                     and context.action_limit == "partial_read" else None)
+            result = replace(result, error=ToolError(feedback(code, "not_started"), code, retry_context=hints))
         return cls(result.raw, result.kind, status, decision, result.execution,
                    {**result.audit, "status": status}, result.error, error)
 
@@ -270,7 +272,10 @@ class ToolResult:
         if code == "TOOL_ARGUMENTS_INVALID":
             return ("[TOOL_ARGUMENTS_INVALID] " if model else "") + self.error.message
         if code in FEEDBACK:
-            return feedback(code, self.execution.status, model=model)
+            message = feedback(code, self.execution.status, model=model)
+            if code == "REQUEST_ACTION_RESTRICTED" and self.error.retry_context == {"partial_read": True}:
+                message += "本轮只允许局部读取。请使用能限定范围的方法，或请用户提供所需片段。"
+            return message
         # Project the same public receipt on replay. Hints never authorize execution.
         hints = self.error.retry_context
         if model and self.kind == "exception" and code.startswith("RESOURCE_") and isinstance(hints, dict):

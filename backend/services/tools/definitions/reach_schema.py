@@ -27,15 +27,15 @@ def describe_actions(_description, actions, params):
     props = params['properties']
     if 'upload_video' not in actions:
         for field in ('category_id', 'original', 'source_url'):
-            props.pop(field)
+            props.pop(field, None)
     if not actions.keys() & {'create_post', 'upload_video'}:
         for field in ('title', 'media', 'visibility', 'tags'):
-            props.pop(field)
+            props.pop(field, None)
     if not actions.keys() & {'create_post', 'create_comment', 'upload_video'}:
-        props.pop('content')
+        props.pop('content', None)
     if 'set_like' not in actions:
-        props.pop('liked')
-    if 'business_write' not in actions.values():
+        props.pop('liked', None)
+    if 'business_write' not in actions.values() and 'connection_id' in props:
         props['connection_id']['description'] = '本组织连接ID；唯一账号可省略，多个账号必须明确指定。不传Cookie或账号密码'
     return summary + '\n' + _READ_GUIDANCE
 

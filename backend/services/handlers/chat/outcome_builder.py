@@ -101,6 +101,7 @@ def _build_part(block: dict[str, Any]) -> ContentPart | None:
             tool_name=block["tool_name"],
             tool_call_id=block["tool_call_id"],
             status=block.get("status", "completed"),
+            execution_status=block.get("execution_status"),
             input=block.get("input"),
             code=block.get("code"),
             output=block.get("output"),

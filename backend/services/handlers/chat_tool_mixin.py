@@ -556,7 +556,7 @@ class ChatToolMixin(ChatToolResultMixin):
     async def _push_tool_step_update(
         self, task_id: str, conversation_id: str, message_id: str,
         user_id: str, tool_name: str, tool_call_id: str,
-        success: bool, output: str, elapsed_ms: int,
+        success: bool, output: str, elapsed_ms: int, *, not_started: bool = False,
     ) -> None:
         """推送 tool_step 完成/失败更新到前端（通过 content_block_add）"""
         _step_update: Dict[str, Any] = {
@@ -567,6 +567,8 @@ class ChatToolMixin(ChatToolResultMixin):
             "output": output,
             "elapsed_ms": elapsed_ms,
         }
+        if not_started:
+            _step_update["execution_status"] = "not_started"
         sink = self.__dict__.get("_execution_sink")
         if sink is None and self.__dict__.get("_actor_enabled") is True:
             sink = self.__dict__.get("_actor_sink")

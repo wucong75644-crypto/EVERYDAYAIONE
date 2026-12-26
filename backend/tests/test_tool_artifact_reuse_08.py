@@ -114,12 +114,18 @@ async def test_legacy_cache_source_survives_hits_but_not_replacement(setup):
     executor = MockHandlerExecutor(agent_domain="general")
     loop, context = loop_for(executor)
     # Seed the old AgentResult cache API under the real runtime scope key.
-    ctx = executor.tool_runtime.context()
-    args = {"platform": "dy", "keywords": "x", "_tool_cache_scope": [ctx.actor_user_id, ctx.workspace_owner_id,
-            ctx.org_id, ctx.conversation_id, ctx.task_id, ctx.context_scope, ctx.execution_mode, ctx.agent_domain]}
     raw = artifact_result()
-    loop._cache.put("social_crawler", args, raw)
-    assert loop._cache.get("social_crawler", args) is raw
+    args = {}
+    lookup = loop._cache.get
+
+    def seed_once(name, key):
+        if not args:
+            args.update(key)
+            loop._cache.put(name, key, raw)
+            assert lookup(name, key) is raw
+        return lookup(name, key)
+
+    loop._cache.get = seed_once
     sources = []
     for call_id in ("one", "two"):
         await loop._execute_tools([tc("social_crawler", {"platform": "dy", "keywords": "x"}, call_id)], [], "", context)

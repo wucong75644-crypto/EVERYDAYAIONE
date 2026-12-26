@@ -11,6 +11,7 @@ class ActionFacts:
     operation: str
     risk_level: str
     denied_reason: str | None = None
+    derived_effects: tuple[str, ...] = ()
 
 
 def direct_task_management(context) -> bool:
@@ -45,6 +46,13 @@ def action_facts(spec, action, context, *, platform=None):
 def resolve_action(spec: ToolSpec, arguments: Mapping[str, Any], *, context=None) -> ActionFacts:
     rule = spec.policy_rules.action_rule
     operation, risk = spec.policy_rules.operation, spec.risk_level
+    if rule == 'prebound_read':
+        return ActionFacts(operation, risk, 'request_action_restricted' if arguments else None)
+    if spec.policy_rules.optional_effects:
+        # A malformed switch must never be interpreted as opt-out.
+        effects = tuple(effect for key, effect, _ in spec.policy_rules.optional_effects
+                        if arguments.get(key, False) is not False)
+        return ActionFacts(operation, risk, derived_effects=effects)
     if rule is None:
         return ActionFacts(operation, risk)
     if rule == 'agent_reach':

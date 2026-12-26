@@ -153,7 +153,7 @@ async def prepare_chat_stream(
         retry_context=retry_context, on_retry=on_model_retry,
     )
 
-    def prepare_attempt(session, kwargs):
+    async def prepare_attempt(session, kwargs):
         # 保留工具循环传入的工具列表；Provider 特有搜索工具按每次实际模型添加。
         tools = list(kwargs.get("tools") or [])
         from dataclasses import replace
@@ -169,11 +169,21 @@ async def prepare_chat_stream(
         if issued is not None:
             context = replace(context, authorization_snapshot={
                 **issued.authorization_snapshot, **context.authorization_snapshot})
-        if kwargs.get('messages'):
-            messages, _ = project_workspace_receipts(context, kwargs['messages'], [], wire=True)
-            kwargs = {**kwargs, 'messages': messages}
+        from services.tools.runtime_context import prepare_initial_context
         registry = build_legacy_catalog()
+        # A lease or fallback wait can outlive membership even when the host
+        # snapshot did not change. Refresh before projecting protected receipts.
+        context = await prepare_initial_context(handler, context, registry=registry)
+        if kwargs.get('messages'):
+            view = None if context.authorization_snapshot.get('access_denied_reason') else context
+            messages, _ = project_workspace_receipts(view, kwargs['messages'], [], wire=True)
+            kwargs = {**kwargs, 'messages': messages}
         policy = ToolPolicy(registry)
+
+        def eligible(name):
+            return ((authorized is None or name in authorized)
+                    and registry.check_access(name, context, policy=policy).allowed
+                    and (issued is None or registry.check_access(name, issued, policy=policy).allowed))
 
         def permitted(tool):
             if not isinstance(tool, dict):
@@ -184,16 +194,26 @@ async def prepare_chat_stream(
             if name in FILE_ACTIONS and context.resource_access:
                 if not ResourceAccessBoundary.from_dict(context.resource_access).permits(FILE_ACTIONS[name]):
                     return False
-            return ((authorized is None or name in authorized)
-                    and registry.check_access(name, context, policy=policy).allowed)
+            return eligible(name)
 
-        tools = [tool for tool in tools if permitted(tool)]
+        from services.tools.model_contracts import narrow_read_offer
+
+        def project(tool):
+            if not permitted(tool):
+                return None
+            if context.action_limit == "read":
+                return narrow_read_offer(tool, registry, context, policy)
+            return tool
+
+        tools = [current for tool in tools if (current := project(tool)) is not None]
         choice = kwargs.get('tool_choice')
-        if (isinstance(choice, dict) and not permitted(choice)) or (not tools and choice == 'required'):
+        target = choice.get('function', {}).get('name') if isinstance(choice, dict) else None
+        missing = target and not any(isinstance(t, dict) and t.get('function', {}).get('name') == target
+                                     for t in tools)
+        if missing or (not tools and choice == 'required'):
             kwargs = {**kwargs, 'tool_choice': 'auto' if tools else None}
         search_allowed = (kwargs.get("enable_builtin_tools", True)
-                          and ToolPolicy.within_request(context.action_limit, "read")
-                          and (authorized is None or "web_search" in authorized))
+                          and eligible("web_search"))
         if authorized is None and search_allowed:
             _prepare_provider_tools(session, tools, needs_google_search, session.model_id, task_id)
         # Keep the filtered function available for each retry. The adapter decides

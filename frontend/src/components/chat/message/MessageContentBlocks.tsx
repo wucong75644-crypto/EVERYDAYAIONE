@@ -4,7 +4,7 @@ import { formatRelativeCN } from '../../../utils/formatRelativeCN';
 import api from '../../../services/api';
 import { useMessageStore, type Message } from '../../../stores/useMessageStore';
 import { resolveImageOriginalUrl } from '../../../utils/messageUtils';
-import type { FilePart, ImageAsset, ImagePart } from '../../../types/message';
+import type { FilePart, ImageAsset, ImagePart, ToolStepPart } from '../../../types/message';
 import { FailedMediaPlaceholder } from '../media/MediaPlaceholder';
 import FileCardList from '../media/FileCard';
 import ChartBlock from './ChartBlock';
@@ -119,7 +119,7 @@ export default function MessageContentBlocks({
         if (part.type === 'tool_step') {
           if (part.tool_name === 'save_task_image_plan' || part.tool_name === 'get_conversation_context') return null;
           if (presentation.hidden.has(idx)) return null;
-          const ts = part as { tool_name: string; tool_call_id: string; status: 'running' | 'completed' | 'error' | 'cancelled'; code?: string; output?: string; input?: string; elapsed_ms?: number };
+          const ts = part as ToolStepPart;
           if (ts.tool_name === 'generate_image' && ts.status !== 'error') return null;
           return (
             <div key={ts.tool_call_id || idx} className={MESSAGE_CONTENT_LAYOUT.compact}>
@@ -127,6 +127,7 @@ export default function MessageContentBlocks({
                 toolName={ts.tool_name || 'tool'}
                 displayLabel={presentation.recovery.has(idx) ? '查找与复用已有成果' : undefined}
                 toolCallId={ts.tool_call_id || String(idx)}
+                notStarted={ts.execution_status === 'not_started'}
                 status={ts.status || 'completed'}
                 code={ts.code}
                 output={ts.output}

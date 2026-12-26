@@ -50,6 +50,7 @@ async def test_actual_request_rejected_without_preview(monkeypatch):
     h._execute_tool_calls.assert_not_awaited()
     assert not any(c.args[0].get('status') == 'running' for c in sink.on_block.await_args_list)
     step, = [b for b in blocks if b['type'] == 'tool_step']
+    assert step['execution_status'] == 'not_started'
     assert step['tool_call_id'] in receipts and step['status'] == 'error'
     assert '未执行' in step['output'] and 'private-path' not in str(step)
     assert step in sink.blocks
@@ -72,6 +73,7 @@ async def test_repeated_rejections_and_history(monkeypatch):
     assert len(blocks) == 2 and '13' in blocks[0]['output']
     assert blocks == sink.blocks
     history = build_content_parts(blocks, fallback_text='')
+    assert all(x.execution_status == 'not_started' for x in history)
     assert [x.tool_call_id for x in history] == ['a0', 'b']
     assert all(x.status == 'error' and '未执行' in x.output and not x.input and not x.code for x in history)
     assert 'secret' not in str(history) and 'private' not in str(history)
@@ -102,7 +104,7 @@ async def test_actor_terminal_only_persists_once_and_replays(monkeypatch):
     case[2]._execute_tool_calls.assert_not_awaited()
 
 
-@pytest.mark.parametrize('boundary', ['success', 'other_error', 'permission', 'version', 'legacy', 'input'])
+@pytest.mark.parametrize('boundary', ['success', 'other_error', 'permission', 'version', 'workspace', 'legacy', 'input'])
 async def test_public_feedback_does_not_cross_boundary(monkeypatch, boundary):
     case = await setup(monkeypatch)
     r, p, h, q = case
@@ -115,6 +117,9 @@ async def test_public_feedback_does_not_cross_boundary(monkeypatch, boundary):
         p.execution_context = replace(p.execution_context, authorized_tool_names=frozenset({'file_analyze'}))
     elif boundary == 'input':
         q.context_anchor.base_revision += 1
+    elif boundary == 'workspace':
+        from services.tools.resource_access import ResourceAccessBoundary
+        p.execution_context = replace(p.execution_context, resource_access=ResourceAccessBoundary().as_dict())
     elif boundary == 'version':
         p.execution_context = replace(p.execution_context, resource_versions={'file':'v2'})
     else:

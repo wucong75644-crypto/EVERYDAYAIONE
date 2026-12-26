@@ -18,6 +18,12 @@ describe('ToolStepCard', () => {
   };
 
   describe('状态渲染', () => {
+    it('未确认启动时只显示准备中', () => {
+      render(<ToolStepCard {...baseProps} status="running" notStarted />);
+      expect(screen.getByText('准备中')).toBeDefined();
+      expect(screen.queryByText('执行中')).toBeNull();
+    });
+
     it('running 状态显示"执行中"', () => {
       render(<ToolStepCard {...baseProps} status="running" />);
       expect(screen.getByText('执行中')).toBeDefined();

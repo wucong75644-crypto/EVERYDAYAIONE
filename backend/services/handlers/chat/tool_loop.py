@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from contextvars import ContextVar
 from typing import Any, Awaitable, Callable, Collection
 
 from loguru import logger
@@ -152,12 +153,55 @@ async def begin_tool_calls(
     return start_times
 
 
+_start_updates = ContextVar("chat_start_updates", default=None)
+
+
+async def wait_for_start_update(call_id):
+    updates = _start_updates.get()
+    if updates and call_id in updates:
+        await updates[call_id]
+
+
+async def with_start_feedback(execution, blocks, sink):
+    """Serialize actual starts before terminal updates, including parallel calls."""
+    from services.tools.dispatcher import observe_dispatch_start
+
+    pending = {b['tool_call_id']: b for b in blocks if b.get('type') == 'tool_step'
+               and b.get('status') == 'running' and b.get('execution_status') == 'not_started'}
+    updates = {}
+    token = _start_updates.set(updates)
+    lock = asyncio.Lock()
+
+    async def publish(step):
+        async with lock:
+            try:
+                await sink.on_block_update(step)
+            except Exception:
+                logger.exception("Tool start notification failed")
+
+    def started(call_id):
+        block = pending.pop(call_id, None)
+        if block is not None:
+            block.pop('execution_status')
+            updates[call_id] = asyncio.create_task(publish(dict(block)))
+
+    try:
+        with observe_dispatch_start(started):
+            return await execution
+    finally:
+        _start_updates.reset(token)
+        pending.clear()
+        if updates:
+            await asyncio.gather(*updates.values())
+
+
 def build_running_step(call: dict[str, Any]) -> dict[str, Any]:
     block: dict[str, Any] = {
         "type": "tool_step",
         "tool_name": call["name"],
         "tool_call_id": call["id"],
         "status": "running",
+        "execution_status": "not_started",
     }
     raw_arguments = call.get("arguments", "")
     if raw_arguments:
@@ -233,6 +277,7 @@ def apply_tool_results(
             display_text,
             start_times.get(call["id"]),
             sources=sources,
+            not_started=is_error and isinstance(result, ToolResult) and result.execution.status == "not_started",
             artifacts=(result.artifacts if call['name'] in delivery_providers and isinstance(result, ToolResult)
                        and result.kind == 'agent' and result.status == 'success'
                        and result.outcome == 'succeeded' and not result.execution.cancelled else None),
@@ -251,7 +296,7 @@ def _complete_tool_step(
     is_error: bool,
     output: str,
     started_at: float | None,
-    *, artifacts=None, sources=None,
+    *, artifacts=None, sources=None, not_started=False,
 ) -> None:
     elapsed_ms = (
         int((time.monotonic() - started_at) * 1000)
@@ -263,6 +308,11 @@ def _complete_tool_step(
             and block.get("tool_call_id") == call_id
         ):
             block["status"] = "error" if is_error else "completed"
+            block.pop("execution_status", None)
+            if not_started:
+                block["execution_status"] = "not_started"
+                block.pop("input", None)
+                block.pop("code", None)
             block["elapsed_ms"] = elapsed_ms
             block["output"] = output
             if sources is not None:
@@ -451,6 +501,8 @@ def request_rejections(calls, context, *, registry=None, reads=None):
     for item in plan_siblings(calls):
         name = item['name']
         spec = registry.get(name)
+        derived_effects = ()
+        restricted = False
         if spec is not None:
             operation = spec.policy_rules.operation
             if policy.requires_read_action_check(spec, context):
@@ -460,16 +512,19 @@ def request_rejections(calls, context, *, registry=None, reads=None):
                     continue  # The existing argument parser owns malformed calls.
                 facts = resolve_action(spec, args, context=context)
                 operation = facts.operation
-                if reads is not None and operation == 'read' and not facts.denied_reason:
+                restricted = facts.denied_reason == 'request_action_restricted'
+                derived_effects = facts.derived_effects
+                if not derived_effects and reads is not None and operation == 'read' and not facts.denied_reason:
                     reads[item['id']] = (item.get('arguments'), ToolCall(item['id'], name, args))
         else:
             operation = control_operation(name)
             if operation is None:
                 continue
-        if policy.within_request(context.action_limit, operation):
+        if not restricted and policy.allows_request_action(
+                context.action_limit, operation, spec=spec, derived_effects=derived_effects):
             continue
         call = ToolCall(item['id'], name, {})
-        decision = policy.request_denial(spec, operation)
+        decision = policy.request_denial(spec, operation, derived_effects=derived_effects)
         result = ToolResult.not_executed(call=call, context=context, decision=decision)
         denied[item['id']] = (item, result, True, result.public_failure())
     return denied
@@ -497,7 +552,8 @@ def _denial_groups(runtime, request, scope, offer, blocks, steps):
     fence = digest([input_revision(runtime, request), target, scope.action_limit, scope.permission_mode,
                     sorted(scope.authorized_tool_names) if scope.authorized_tool_names is not None else None,
                     thaw(scope.authorization_snapshot), thaw(scope.feature_flags), thaw(scope.resource_versions),
-                    sorted(offer.functions)])
+                    scope.actor_user_id, scope.org_id, scope.workspace_owner_id, scope.context_scope,
+                    thaw(scope.resource_access), thaw(scope.resource_manifest), sorted(offer.functions)])
     state = runtime.checkpoint_base.get('_request_denials', {})
     def boundary(anchors):
         return digest([(b.get('tool_call_id'), b.get('status')) for b in blocks
@@ -548,7 +604,8 @@ async def publish_request_denials(denied, *, prepared, handler, runtime, request
             if name not in visible:
                 continue
             # Different actions of a mixed tool cannot share one denial.
-            action = batch_fingerprint([call]) if registry.require(name).policy_rules.action_rule else name
+            rules = registry.require(name).policy_rules
+            action = batch_fingerprint([call]) if rules.action_rule or rules.optional_effects else name
             ids = groups.setdefault(f'{action}:{result.decision.operation}:{result.error.kind}', [])
             if key in ids:
                 continue
@@ -558,6 +615,7 @@ async def publish_request_denials(denied, *, prepared, handler, runtime, request
                 steps[anchor] = {'type': 'tool_step', 'tool_name': name, 'tool_call_id': anchor, 'status': 'error'}
                 blocks.append(steps[anchor])
             block = steps[anchor]
+            block['execution_status'] = result.execution.status
             block['output'] = output if len(ids) == 1 else f'{output}（共 {len(ids)} 次请求，均未执行）'
             changed[anchor] = block
     for block in changed.values():

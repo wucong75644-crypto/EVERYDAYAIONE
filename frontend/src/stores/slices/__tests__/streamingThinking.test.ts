@@ -275,6 +275,19 @@ describe('streamingSlice - suggestions', () => {
   });
 
   describe('updateContentBlock', () => {
+    it('同一调用的迟到预览不能覆盖启动或终态', () => {
+      const state = store.getState();
+      state.startStreaming('conv_1', 'msg_1');
+      const running = { type: 'tool_step', tool_name: 'x', tool_call_id: 'x', status: 'running' } as const;
+      const preview = { ...running, execution_status: 'not_started' } as const;
+      const blocks = () => store.getState().optimisticMessages.get('conv_1')![0].content.filter(b => b.type === 'tool_step');
+      for (const block of [preview, running, preview]) state.appendContentBlock('conv_1', block);
+      expect(blocks()).toEqual([running]);
+      state.updateContentBlock('conv_1', 'x', { ...running, status: 'error' });
+      state.appendContentBlock('conv_1', running);
+      expect(blocks()).toEqual([{ ...running, status: 'error' }]);
+    });
+
     it('should update matching tool_step block by tool_call_id', () => {
       const state = store.getState();
       state.startStreaming('conv_1', 'msg_1');

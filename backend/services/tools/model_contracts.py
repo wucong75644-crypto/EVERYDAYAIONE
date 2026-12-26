@@ -66,12 +66,23 @@ def offered_description(spec, context, policy, *, parameters=None):
     """Describe an eligible candidate, narrowing its fresh parameters only when requested."""
     actions = policy.offered_actions(spec, context)
     description = spec.schema['function'].get('description', '')
+    if spec.policy_rules.optional_effects and (context.action_limit == 'read' or context.execution_mode == 'preflight'):
+        for key, _, guidance in spec.policy_rules.optional_effects:
+            if parameters is not None:
+                parameters['properties'].pop(key, None)
+            if guidance:
+                description = description.replace(guidance, '')
     if actions is None:
         return description
     if not actions:
         return None
     if parameters is not None:
-        parameters['properties']['action']['enum'] = list(actions)
+        action = parameters['properties'].get('action', {})
+        allowed = action.get('enum', ())
+        actions = {key: value for key, value in actions.items() if key in allowed}
+        if not actions:
+            return None
+        action['enum'] = list(actions)
     if spec.policy_rules.action_rule == 'agent_reach':
         from .definitions.reach_schema import describe_actions
     else:
@@ -81,7 +92,7 @@ def offered_description(spec, context, policy, *, parameters=None):
 
 def offered_schema(spec, context, policy):
     schema = spec.to_schema()
-    if not spec.policy_rules.action_rule:
+    if not (spec.policy_rules.action_rule or spec.policy_rules.optional_effects):
         return schema
     function = schema['function']
     description = offered_description(spec, context, policy, parameters=function['parameters'])
@@ -90,6 +101,27 @@ def offered_schema(spec, context, policy):
     if description:
         function['description'] = description
     return schema
+
+
+def narrow_read_offer(tool, registry, context, policy):
+    """A retry may narrow a previously sampled definition, never add an option."""
+    from copy import deepcopy
+
+    function = tool.get('function') if isinstance(tool, dict) else None
+    spec = registry.get(function.get('name')) if function else None
+    if not spec or not (spec.policy_rules.optional_effects
+                        or spec.policy_rules.action_rule in ('scheduled_task', 'agent_reach')):
+        return tool
+    narrowed = deepcopy(tool)
+    current = narrowed['function']
+    params = current.get('parameters')
+    if not params or 'properties' not in params:
+        return None
+    description = offered_description(spec, context, policy, parameters=params)
+    if description is None:
+        return None
+    current['description'] = description
+    return narrowed
 
 
 def project_model_tool(tool):

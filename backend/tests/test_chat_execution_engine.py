@@ -251,6 +251,7 @@ async def test_actor_tool_preview_is_emitted_before_arguments_finish():
         "type": "tool_step",
         "tool_name": "erp_agent",
         "tool_call_id": "actor-call:turn-1:round:0:index:0",
+        "execution_status": "not_started",
         "status": "running",
     }]
     assert sink.updated == []

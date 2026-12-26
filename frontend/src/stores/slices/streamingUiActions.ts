@@ -37,7 +37,7 @@ export function createStreamingUiActions(
         ));
         const content = inheritStreamingTextDisplaySnapshot(target.content.map((block) => (
           block.type === 'tool_step' && block.tool_call_id === toolCallId
-            ? { ...block, ...updates }
+            ? { ...block, ...updates, execution_status: updates.status ? updates.execution_status : block.execution_status }
             : block
         )), target.content);
         // 回放可能只包含 terminal tool_step，或 terminal 事件先于 running

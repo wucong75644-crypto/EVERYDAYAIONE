@@ -584,3 +584,25 @@ def test_workspace_image_binding_stays_private_and_old_payload_readable():
     assert FileReadResult(**payload[EXTENSION]['raw']).image_url == raw.image_url
     payload[EXTENSION].pop('workspace_image_ref')
     assert restore(payload, binding).raw._resource_ref is None
+
+
+async def test_cache_cannot_cross_method_ceiling_or_reuse_unscoped_entry(setup):
+    cache = ToolResultCache()
+    executor = MockHandlerExecutor(agent_domain='general')
+    runtime = executor.tool_runtime
+    ctx = runtime.context()
+    args = {'platform': 'dy', 'keywords': 'sample'}
+    old = {**args, '_tool_cache_scope': [ctx.actor_user_id, ctx.workspace_owner_id,
+           ctx.org_id, ctx.conversation_id, ctx.task_id, ctx.context_scope, ctx.execution_mode, ctx.agent_domain]}
+    cache.put('social_crawler', old, AgentResult('old'))
+    executor.handler.return_value = AgentResult('fresh')
+    for index, (ceiling, hit) in enumerate([(None, False), (None, True), ({'social_crawler'}, False),
+                                             ({'social_crawler'}, True), (set(), False)]):
+        executor.allowed_tool_names = ceiling
+        result = await runtime.execute('social_crawler', args, call_id=str(index), cache=cache)
+        assert result.execution.cached is hit
+        if ceiling == set():
+            assert result.execution.status == 'not_started'
+        else:
+            assert result.raw.summary == 'fresh'
+    assert executor.handler.await_count == 2

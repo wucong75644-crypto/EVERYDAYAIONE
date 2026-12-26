@@ -36,6 +36,7 @@ def make_adapter(*steps, price=9):
 def environment(monkeypatch):
     from services.handlers.chat import stream_setup
     handler = ChatHandler(MagicMock())
+    handler.db.table().select().eq().maybe_single().execute.return_value.data = {"user_id": "user"}
     handler._build_llm_messages = AsyncMock(return_value=[{"role": "user", "content": "fixed"}])
     handler._record_breaker_result = Mock()
     handler._send_retry_notification = AsyncMock()
@@ -233,7 +234,9 @@ async def test_actor_ownership_loss_during_fallback_prevents_provider_and_termin
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("first_search,second_search", [(True, False), (False, True)])
-async def test_fallback_rebuilds_provider_search_tools_without_mutating_common_tools(environment, first_search, second_search):
+@pytest.mark.parametrize("owner", ["user", "other"])
+async def test_fallback_rebuilds_provider_search_tools_without_mutating_common_tools(environment, first_search, second_search, owner):
+    environment.handler.db.table().select().eq().maybe_single().execute.return_value.data = {"user_id": owner}
     from dataclasses import replace
     first = make_adapter(ConnectionError("down"))
     second = make_adapter(StreamChunk(content="ok"))
@@ -247,8 +250,8 @@ async def test_fallback_rebuilds_provider_search_tools_without_mutating_common_t
         request=replace(web_request(), needs_google_search=True),
         websocket=websocket(),
     )
-    assert first.stream_chat.call_args.kwargs["tools"] == ([search] if first_search else [])
-    assert second.stream_chat.call_args.kwargs["tools"] == ([search] if second_search else [])
+    assert first.stream_chat.call_args.kwargs["tools"] == ([search] if first_search and owner == "user" else [])
+    assert second.stream_chat.call_args.kwargs["tools"] == ([search] if second_search and owner == "user" else [])
 
 
 @pytest.mark.parametrize("text_only", [False, True])
@@ -597,7 +600,7 @@ async def test_retry_cannot_reintroduce_builtin_search(environment, limit):
         await p.model_gateway.close()
 
 
-@pytest.mark.parametrize("change", ["revoke", "explain", "expired"])
+@pytest.mark.parametrize("change", ["revoke", "explain", "expired", "snapshot", "failed", "owner_changed"])
 async def test_second_attempt_intersects_live_tools(environment, change):
     from dataclasses import replace
     from services.handlers.chat.stream_setup import prepare_chat_stream
@@ -613,7 +616,11 @@ async def test_second_attempt_intersects_live_tools(environment, change):
     p.execution_context = replace(p.execution_context, authorized_tool_names=frozenset(names),
         feature_flags={**p.execution_context.feature_flags, "file_workspace_enabled":True})
     async def fail(**kwargs):
-        changes = dict(revoke=dict(authorized_tool_names=frozenset({"file_search"})),
+        if change == "owner_changed":
+            environment.handler.db.table().select().eq().maybe_single().execute.return_value.data = {"user_id": "other"}
+        changes = dict(owner_changed={}, snapshot=dict(authorization_snapshot={"allowed_tools": ["file_search"]}),
+                       failed=dict(authorization_snapshot={"access_denied_reason": "unavailable"}),
+                       revoke=dict(authorized_tool_names=frozenset({"file_search"})),
                        explain=dict(action_limit="explain"),
                        expired=dict(resource_access=ResourceAccessBoundary((), "selection", True, 1).as_dict()))
         p.execution_context = replace(p.execution_context, **changes[change])
@@ -630,13 +637,15 @@ async def test_second_attempt_intersects_live_tools(environment, change):
     assert len(first.stream_chat.call_args.kwargs["tools"]) == 2
     sent = second.stream_chat.call_args.kwargs
     assert [f["function"]["name"] for f in sent["tools"]] == {
-        "explain":[], "revoke":["file_search"], "expired":["web_search"]}[change]
+        "owner_changed":[], "snapshot":["file_search"], "failed":[], "explain":[], "revoke":["file_search"], "expired":["web_search"]}[change]
     if change != "expired":
+        assert not sent["enable_builtin_tools"]
         assert sent.get("tool_choice") in (None, "auto")
 
 
 @pytest.mark.parametrize("grants", [(True, False), (True, True), (False, True)])
-async def test_each_adapter_gets_receipts_and_tools_after_slot_wait(environment, monkeypatch, grants):
+@pytest.mark.parametrize("change_owner", [False, True])
+async def test_each_adapter_gets_receipts_and_tools_after_slot_wait(environment, monkeypatch, grants, change_owner):
     from copy import deepcopy
     from dataclasses import replace
     from services.file_resources import empty_search_sources
@@ -663,7 +672,11 @@ async def test_each_adapter_gets_receipts_and_tools_after_slot_wait(environment,
 
     async def wait(*args):
         lease = await acquire(*args)
-        scope = granted if next(decisions) else denied
+        allow = next(decisions)
+        if change_owner:
+            owner = "user" if allow else "other"
+            environment.handler.db.table().select().eq().maybe_single().execute.return_value.data = {"user_id": owner}
+        scope = granted if change_owner or allow else denied
         p.execution_context = replace(p.execution_context, resource_access=scope.as_dict())
         return lease
 

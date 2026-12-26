@@ -13,6 +13,7 @@ import { MESSAGE_CONTENT_LAYOUT } from './messageContentLayout';
 interface ToolStepCardProps {
   toolName: string;
   toolCallId: string;
+  notStarted?: boolean;
   status: 'running' | 'completed' | 'error' | 'cancelled';
   code?: string;
   output?: string;
@@ -49,6 +50,7 @@ function tryFormatJson(raw: string): string {
 export default memo(function ToolStepCard({
   toolName,
   toolCallId,
+  notStarted,
   status,
   code,
   output,
@@ -112,7 +114,7 @@ export default memo(function ToolStepCard({
               <span className="thinking-dot" />
               <span className="thinking-dot" />
             </span>
-            <span>执行中</span>
+            <span>{notStarted ? '准备中' : '执行中'}</span>
           </span>
         )}
         {status === 'completed' && (
@@ -128,7 +130,7 @@ export default memo(function ToolStepCard({
             <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M6 18L18 6M6 6l12 12" />
             </svg>
-            <span>失败</span>
+            <span>{notStarted ? '未执行' : '失败'}</span>
             {elapsedMs != null && <span className="text-text-disabled ml-0.5">{formatElapsed(elapsedMs)}</span>}
           </span>
         )}

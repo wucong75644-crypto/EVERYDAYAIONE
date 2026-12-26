@@ -102,6 +102,9 @@ def test_full_spec_contract_unchanged(catalog, name):
         if key not in {'source', 'definition_kind'}:
             if key in CHAT_IMAGE_UPGRADE['spec_changes'].get(name, {}):
                 value = CHAT_IMAGE_UPGRADE['spec_changes'][name][key]
+            if key == 'policy_rules':
+                # None of the frozen catalog entries declares opt-in effects.
+                value = {**value, 'optional_effects': []}
             if name == 'search_knowledge' and key == 'exposure':
                 value = 'legacy_internal'
             if name == 'search_knowledge' and key == 'availability':

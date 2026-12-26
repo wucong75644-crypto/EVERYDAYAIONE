@@ -354,3 +354,24 @@ describe('Legacy receipt filtering requires a matching result', () => {
     if (status === 'error') expect(screen.getByText('失败')).toBeInTheDocument();
   });
 });
+
+describe('Request denial receipts', () => {
+  it.each([true, false])('shows a non-start separately from execution failure, streaming=%s', streaming => {
+    const content = [
+      { type: 'tool_step', tool_name: 'generate_image', tool_call_id: 'denied', status: 'error',
+        execution_status: 'not_started', output: '本次未执行。' },
+      { type: 'tool_step', tool_name: 'file_search', tool_call_id: 'failed', status: 'error',
+        output: '读取失败' },
+      { type: 'text', text: '说明：本轮只查看资料，未生成图片。' },
+    ];
+    const message = normalizeMessage({
+      id: 'decision', conversation_id: 'c1', role: 'assistant', status: streaming ? 'streaming' : 'completed',
+      content: streaming ? content : JSON.stringify(content),
+    });
+    render(<MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
+      isStreaming={streaming} isRegenerating={false} textContent="" onImageClick={vi.fn()} />);
+    expect(screen.getByText('未执行')).toBeInTheDocument();
+    expect(screen.getByText('失败')).toBeInTheDocument();
+    expect(screen.getByText('说明：本轮只查看资料，未生成图片。')).toBeInTheDocument();
+  });
+});

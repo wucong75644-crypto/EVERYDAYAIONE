@@ -97,20 +97,27 @@ class ToolPolicy:
         self.registry = registry
 
     @staticmethod
-    def within_request(limit, operation):
-        if not limit:
+    def allows_request_action(limit, operation, *, spec=None, derived_effects=()):
+        if limit is None:
             return True
-        return limit == "read" and operation == "read"
+        if operation != "read" or derived_effects:
+            return False
+        if limit == "partial_read":
+            return spec is not None and spec.policy_rules.action_rule == "prebound_read"
+        return limit == "read"
 
     @staticmethod
-    def request_denial(spec, operation):
+    def request_denial(spec, operation, *, derived_effects=()):
         return ToolDecision("deny", "request_action_restricted", spec.risk_level if spec else "safe",
-                            operation, False, False, spec.effects if spec else (),
+                            operation, False, False, derived_effects or (spec.effects if spec else ()),
                             spec.replay_requirement if spec else "unspecified")
 
     @staticmethod
     def requires_read_action_check(spec: ToolSpec, context: ToolContext) -> bool:
-        return context.action_limit == "read" and bool(spec.policy_rules.action_rule)
+        rules = spec.policy_rules
+        if context.action_limit == "partial_read":
+            return rules.action_rule == "prebound_read"
+        return context.action_limit == "read" and bool(rules.action_rule or rules.optional_effects)
 
     @staticmethod
     def _mode_reason(spec: ToolSpec, context: ToolContext, operation: str, risk: str, *, catalog=False) -> str | None:
@@ -118,7 +125,7 @@ class ToolPolicy:
         # A mixed capability can expose reads. Resolve its actual operation
         # from arguments at admission, never infer it from its catalog default.
         mixed_read = catalog and ToolPolicy.requires_read_action_check(spec, context)
-        if not mixed_read and not ToolPolicy.within_request(context.action_limit, operation):
+        if not mixed_read and not ToolPolicy.allows_request_action(context.action_limit, operation, spec=spec):
             return "request_action_restricted"
         if operation == "unknown":
             return "unreviewed_operation"
@@ -220,6 +227,8 @@ class ToolPolicy:
             "operation": rules.operation, "plan": rules.plan_allowed, "modes": rules.execution_modes,
             "action_rule": rules.action_rule, "permissions": rules.required_permissions,
         }
+        if rules.optional_effects:
+            definition["optional_effects"] = rules.optional_effects
         return ConfirmationBinding(spec.name, context.call_id, arguments_digest, _digest(scope), _digest(definition))
 
     @staticmethod
@@ -255,13 +264,15 @@ class ToolPolicy:
         operation = spec.policy_rules.operation if spec else "unknown"
         risk = spec.risk_level if spec else "unknown"
 
+        effects = spec.effects if spec else ("unknown",)
+
         def result(outcome: str, reason: str, binding: ConfirmationBinding | None = None) -> ToolDecision:
             parallel = bool(spec and outcome == "allow" and self._parallelizable(spec, operation, risk))
             return ToolDecision(
                 outcome, reason, risk, operation, parallel,
-                bool(spec and spec.cacheable and not (
+                bool(spec and spec.cacheable and not spec.policy_rules.optional_effects and not (
                     spec.policy_rules.action_rule == "scheduled_task" and direct_task_management(context)
-                )), spec.effects if spec else ("unknown",),
+                )), effects,
                 spec.replay_requirement if spec else "unspecified", binding,
             )
 
@@ -279,6 +290,12 @@ class ToolPolicy:
             return result("deny", "invalid_normalized_arguments")
         facts = resolve_action(spec, arguments, context=context)
         operation, risk = facts.operation, facts.risk_level
+        if facts.derived_effects:
+            effects = tuple(e for e in effects if e != "none") + facts.derived_effects
+            if context.execution_mode == "preflight":
+                return result("deny", "preflight_forbidden")
+            if not self.allows_request_action(context.action_limit, operation, spec=spec, derived_effects=effects):
+                return result("deny", "request_action_restricted")
         if reason := self._action_reason(spec, context, facts):
             return result("deny", reason)
         # A dangerous action-bearing Spec needs reviewed action facts or an enum.

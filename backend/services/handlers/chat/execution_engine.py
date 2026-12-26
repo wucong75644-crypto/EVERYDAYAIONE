@@ -25,6 +25,7 @@ from services.handlers.chat.tool_loop import (
     append_tool_images,
     apply_tool_results,
     build_running_step,
+    with_start_feedback,
     compact_tool_context,
     current_tool_context,
     prepare_tool_turn,
@@ -845,7 +846,7 @@ async def _content_offer(tools, prepared, runtime, request, handler, outputs, li
     if limit:
         from .tool_loop import control_operation
         tools = [tool for tool in tools if (operation := control_operation(tool['function']['name'])) is None
-                 or ToolPolicy.within_request(limit, operation)]
+                 or ToolPolicy.allows_request_action(limit, operation)]
     if (not getattr(runtime, "chat_input_facts", None) and content_tools.image_writing_only_request(request, runtime)
             and not content_tools.requires_continued_delivery(request, runtime)):
         for tool in tools:
@@ -2586,6 +2587,7 @@ async def _read_turn_impl(
                         "tool_name": call["name"],
                         "tool_call_id": preview_id,
                         "status": "running",
+                        "execution_status": "not_started",
                     }
                     from services.task_execution.model_directed import enabled as direct_enabled
                     if direct_enabled(runtime):preview_block['presentation']='model_directed'
@@ -4804,7 +4806,7 @@ async def _execute_tools_impl(
                 ready_calls = [c for c in ready_calls if c['id'] not in invalid]
     replay_batch = recovery_only and any(c['id'] not in prepared_inline_ids for c in ready_calls)
     limit = chat_action_limit(runtime, request, prepared)
-    results = await handler._execute_tool_calls(
+    results = await with_start_feedback(handler._execute_tool_calls(
         ready_calls,
         request.task_id,
         request.conversation_id,
@@ -4830,7 +4832,7 @@ async def _execute_tools_impl(
         **({'image_composition': runtime.skill_runtime.checkpoint()['composition'],
             'image_binding_writer': persist_workflow_binding}
            if runtime and runtime.skill_runtime is not None and runtime.skill_runtime.checkpoint_version == 2 else {}),
-    ) if ready_calls else []
+    ), blocks, sink) if ready_calls else []
     if rejected or direct_reused:
         by_call = {item[0]["id"]: item for item in [*results, *rejected,*direct_reused]}
         results = [by_call[call["id"]] for call in calls]

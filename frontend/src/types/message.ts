@@ -151,6 +151,7 @@ export interface ToolStepPart {
   tool_name: string;
   presentation?: 'model_directed';
   tool_call_id: string;
+  execution_status?: 'not_started';
   status: 'running' | 'completed' | 'error' | 'cancelled';
   summary?: string;
   code?: string;

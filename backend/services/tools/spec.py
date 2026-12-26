@@ -46,6 +46,8 @@ class ToolPolicyRules:
     execution_modes: tuple[str, ...] = ("interactive",)
     action_rule: str | None = None
     required_permissions: tuple[str, ...] = ()
+    # Reviewed opt-in boolean parameters, their effects and optional model guidance.
+    optional_effects: tuple[tuple[str, str, str], ...] = ()
 
     def __post_init__(self) -> None:
         if self.operation not in {"unknown", "read", "analysis", "business_write", "generation", "proposal"}:
@@ -56,8 +58,16 @@ class ToolPolicyRules:
             mode not in {"interactive", "scheduled", "preflight"} for mode in self.execution_modes
         ):
             raise ValueError("Invalid policy execution_modes")
-        if self.action_rule not in {None, "erp_query", "erp_write", "erp_raw_read", "scheduled_task", "agent_reach"}:
+        if self.action_rule not in {None, "erp_query", "erp_write", "erp_raw_read", "scheduled_task", "agent_reach", "prebound_read"}:
             raise ValueError("Invalid policy action_rule")
+        if self.optional_effects:
+            if self.action_rule or self.operation != "read":
+                raise ValueError("Optional effects require a static read operation")
+            for key, effect, guidance in self.optional_effects:
+                if not (isinstance(key, str) and key and isinstance(effect, str) and effect
+                        and isinstance(guidance, str)):
+                    raise ValueError("Invalid optional effect")
+            object.__setattr__(self, "optional_effects", tuple(map(tuple, self.optional_effects)))
         if isinstance(self.required_permissions, str) or any(
             not isinstance(code, str) or not code.strip() for code in self.required_permissions
         ):
@@ -113,6 +123,7 @@ class ToolSpec:
     @property
     def static_safe_read(self) -> bool:
         return (self.executor_type == "legacy" and self.policy_rules.action_rule is None
+                and not self.policy_rules.optional_effects
                 and self.policy_rules.operation == "read" and self.risk_level == "safe"
                 and self.replay_requirement != "record_required")
 
@@ -130,6 +141,20 @@ class ToolSpec:
         object.__setattr__(self, "schema_variants", freeze(self.schema_variants))
         if not isinstance(self.policy_rules, ToolPolicyRules):
             raise ValueError("Invalid policy_rules")
+        if self.policy_rules.action_rule == "prebound_read":
+            # The adapter receives only a previously authorized fragment.
+            # No selector, alternate source or wider input can come from a call.
+            params = (self.schema or {}).get("function", {}).get("parameters", {})
+            if (self.policy_rules.operation != "read" or self.effects != ("none",) or self.cacheable
+                    or params.get("properties") != {} or params.get("additionalProperties") is not False):
+                raise ValueError("Prebound reads require a closed parameterless, uncached reader")
+        if self.policy_rules.optional_effects:
+            params = (self.schema or {}).get("function", {}).get("parameters", {})
+            for key, _, _ in self.policy_rules.optional_effects:
+                field_schema = params.get("properties", {}).get(key, {})
+                if (field_schema.get("type") != "boolean" or key in params.get("required", ())
+                        or field_schema.get("default", False) is not False):
+                    raise ValueError("Expected an optional, default-off boolean effect")
         if self.replay_requirement not in {"unspecified", "reexecute_allowed", "record_required"}:
             raise ValueError("Invalid replay_requirement")
         for field in ("name", "handler_key", "source"):

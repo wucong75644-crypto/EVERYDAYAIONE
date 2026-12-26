@@ -272,10 +272,14 @@ class ToolRuntime:
 
             from services.agent.tool_result_cache import ToolResultCache, reusable_result
 
+            admitted_cache_args = None
+
             def cached_result(call, context, decision):
+                nonlocal admitted_cache_args
                 if cache is not None and decision.cacheable and not getattr(lifecycle,'requires_fresh_read',False):
                     try:
-                        raw = cache.get(name, cache_arguments(call))
+                        admitted_cache_args = cache_arguments(call, context)
+                        raw = cache.get(name, admitted_cache_args)
                     except Exception as error:
                         from loguru import logger
                         logger.warning(f"tool_cache_read_failed | error={type(error).__name__}")
@@ -288,7 +292,7 @@ class ToolRuntime:
                         else:
                             result = ToolResult.wrap(raw, call=call, context=context, decision=decision)
                             if isinstance(cache, ToolResultCache):
-                                result = replace(result, artifact_cache_source=cache.source_id(name, cache_arguments(call)))
+                                result = replace(result, artifact_cache_source=cache.source_id(name, admitted_cache_args))
                         if result.execution.cancelled:
                             raise asyncio.CancelledError()
                         if result.execution.status != "succeeded" or result.outcome == "uncertain":
@@ -329,16 +333,29 @@ class ToolRuntime:
                     await lifecycle.complete(result)
                 if cache is not None and result.exception is None and result.decision.cacheable:
                     try:
-                        cache.put(name, cache_arguments(call), result)
+                        cache.put(name, admitted_cache_args or cache_arguments(call, context), result)
                     except Exception as error:
                         from loguru import logger
                         logger.warning(f"tool_cache_write_failed | error={type(error).__name__}")
 
-            def cache_arguments(call):
+            def cache_arguments(call, context):
                 args = thaw(call.arguments)
                 args["_tool_cache_scope"] = [context.actor_user_id, context.workspace_owner_id,
                     context.org_id, context.conversation_id, context.task_id, context.context_scope,
                     context.execution_mode, context.agent_domain]
+                if context.agent_domain == "general":
+                    # Bind to the actual admission, including a deliberately empty
+                    # method ceiling. Old unbound entries cannot supply this proof.
+                    from .policy import _digest
+                    args["_tool_cache_scope"].append(_digest([
+                        context.permission_mode, context.entrypoint, context.personal_context_allowed,
+                        sorted(context.authorized_tool_names) if context.authorized_tool_names is not None else None,
+                        context.authorization_snapshot, context.resource_manifest,
+                        context.resource_versions, context.feature_flags,
+                        # A fixed file is re-authorized by path and digest. A
+                        # directory inventory depends on the entire current scope.
+                        None if file_call is not None else context.resource_access,
+                    ]))
                 if context.action_limit:
                     args["_action_limit"] = context.action_limit
                 if file_call is not None:
