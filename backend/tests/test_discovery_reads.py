@@ -347,3 +347,39 @@ def test_direct_discovery_query_boundaries():
     assert discover(ctx, ' WEB_SEARCH ', blocked={'web_search'}) == []
     assert discover(ctx, 'ß' * 160) == []
     assert isinstance(discover(ctx, 'x'), list)
+
+
+@pytest.mark.parametrize('after_read', [False, True])
+async def test_pending_saved_revision_keeps_independent_file_search(setup, monkeypatch, after_read):
+    from tests.test_saved_revision_workflow import customer_case, tools_for
+    from tests.test_content_revision_contract import read
+    from services.handlers.chat import content_tools
+
+    r, p, h, q, row = await customer_case(size={'resolution': '2K'})
+    if after_read:
+        monkeypatch.setattr(content_tools, 'check_source_scope', lambda *args: None)
+        identity = h.db
+        receipt = await read(r, p, h, q, row, 3)
+        h.db = identity
+        assert receipt['ok']
+    p.content_visible_tools = tools_for(r, q)
+    assert 'generate_image' not in p.content_visible_tools
+    p.content_visible_tools['file_search'] = thaw(build_tool_catalog().require('file_search').schema)['function']
+    p.model_visible_tools = {**p.content_visible_tools, DISCOVER: {'name': DISCOVER}}
+    root = Path(FileExecutor(str(setup[1]), q.user_id, None).workspace_root)
+    root.mkdir(parents=True, exist_ok=True)
+    (root / '报告.csv').write_text('test')
+    harness = ChatHarness(h.db, org_id=None)
+    harness._workspace_user_id = q.user_id
+    bind_workspace(p, harness, q)
+    h._execute_tool_calls = AsyncMock(wraps=harness._execute_tool_calls)
+    monkeypatch.setattr('services.handlers.chat.execution_engine.compact_tool_context', AsyncMock())
+    search = call('file_search', {'keyword': '报告'}, 'independent')
+    await execute(r, p, h, q, [call(DISCOVER, {'query': 'generate_image'}, 'pending'), search])
+    receipts = {m['tool_call_id']: m['content'] for m in p.messages if m['role'] == 'tool'}
+    assert json.loads(receipts['pending']).get('status') == 'revision_before_execution', receipts['pending']
+    assert '报告.csv' in receipts['independent'][0]['text']
+    h._execute_tool_calls.assert_awaited_once()
+    dispatched, = h._execute_tool_calls.await_args.args[0]
+    assert (dispatched['name'], dispatched['id']) == ('file_search', 'independent')
+    assert json.loads(dispatched['arguments']) == {'keyword': '报告'}

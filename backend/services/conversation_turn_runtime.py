@@ -204,8 +204,8 @@ class ConversationTurnRuntime:
             payload = {**copy.deepcopy(self.checkpoint_base),**dict(replay_payload)}
             knowledge_input_provider = getattr(self, 'knowledge_input_provider', None)
             if knowledge_input_provider is not None:
-                from services.knowledge_workspace.input_facts import CHECKPOINT_KEY
-                payload[CHECKPOINT_KEY] = knowledge_input_provider()
+                from services.knowledge_workspace.input_facts import update_checkpoint
+                update_checkpoint(payload, knowledge_input_provider())
             for key in ('checkpoint_kind','result_content','usage','credits_cost','tool_digest'):
                 if key not in replay_payload:payload.pop(key,None)
             if self.task_revision_review is None:payload.pop('_task_revision_review',None)

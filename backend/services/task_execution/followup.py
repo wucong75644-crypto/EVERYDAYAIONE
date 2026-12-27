@@ -80,7 +80,12 @@ def payload(source,current,*,task_id,turn_id,model_round,usage,observation):
             result.pop(key, None)
     result['messages']=[*copy.deepcopy(previous['messages']),*copy.deepcopy(current['messages']),
         {'role':'system','content':'[New authenticated user Turn]\n'+('原目标/成果及未决操作继续保留；根据最新真实用户文字调整工作，旧调用不可沿用新授权，禁止重发未决操作。' if old.model_directed else '原目标/成果及未决操作继续保留；本条新用户文字须经原要求修订核验，禁止沿旧派发或重发未决操作。')}]
-    result['content_blocks']=[]
+    # The new turn may have delivered independent receipts before adoption.
+    # Preserve its settled steps only, never the previous answer or a live draft.
+    result['content_blocks'] = [
+        copy.deepcopy(block) for block in current.get('content_blocks', ())
+        if block.get('type') == 'tool_step' and block.get('status') in {'completed', 'error'}
+    ]
     result['_task_execution']=updated.model_dump(mode='json')
     result['_task_execution_expected_revision']=old.revision
     result['_task_usage']={'version':1,'owner_task_id':str(task_id),'usage':dict(usage)}

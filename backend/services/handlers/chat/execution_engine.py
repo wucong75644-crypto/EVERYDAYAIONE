@@ -1095,6 +1095,12 @@ async def _run_loop(
                     sink=sink, terminal_result=terminal_task_result)
                 return None
     while not prepared.budget.stop_reason:
+        # A batch can persist a host wait without producing a form (for example
+        # a missing native receipt). Local tool blockers leave the task active.
+        if runtime and runtime.task_execution_state is not None and (
+            runtime.task_execution_state.status in {'waiting_approval', 'waiting_dependencies'}
+        ):
+            return None
         correcting = image_arguments.start_round(model_round)
         if prepared.ecom_arguments:
             prepared.ecom_arguments.before_model()
@@ -1310,6 +1316,8 @@ async def _run_loop(
             # Access to retained source content is still checked before sending
             # it to the model; this is not an answer review or display policy.
             await asyncio.to_thread(handler._knowledge_run.revalidate)
+            from services.knowledge_workspace.answer_plan import refresh_route
+            await refresh_route(prepared, handler._knowledge_run)
             from dataclasses import replace
             prepared.execution_context = replace(prepared.execution_context, feature_flags={
                 **prepared.execution_context.feature_flags, 'knowledge_refs_present': True})
@@ -1359,11 +1367,9 @@ async def _run_loop(
         fast_knowledge=(knowledge_plan and knowledge_plan.get('mode') in ('answer','missing')
                         and content_tools.semantic_intent(request, runtime) == 'explain'
                         and not content_tools.requires_continued_delivery(request, runtime))
+        prepared.knowledge_answer_only = bool(fast_knowledge)
         if fast_knowledge:
-            await asyncio.to_thread(handler._knowledge_run.revalidate)
             tools=[]
-        from services.knowledge_workspace.answer_plan import constrain_route_tools
-        tools=await constrain_route_tools(prepared,getattr(handler,'_knowledge_run',None),tools)
         from services.task_execution.model_directed import enabled as direct_enabled
         if direct_enabled(runtime) and not fast_knowledge:
             from services.task_execution.direct_loop import active_image_profiles, saved_image_plans, schemas as direct_schemas
@@ -2282,10 +2288,18 @@ async def _read_turn_impl(
         from services.task_execution import structured_skill_reply
         strict_request = (structured_skill_reply.supported(model_gateway)
                           and not structured_skill_reply.requires_skill_tools(skills))
-    summary_only = getattr(prepared, 'empty_output_retried', False)
-    if summary_only:
+    # Private reviews inherit the prepared stream, but must report any stray
+    # tool call to the verdict validator even after a summary retry.
+    summary_only = not task_review and getattr(prepared, 'empty_output_retried', False)
+    # Text recovery is a provider protocol, not merely a tool-choice hint.
+    # Re-evaluate it on each round so a later registration can use tools again.
+    recovering_text = reply_authoring and response.get('error_code') in {
+        'CONTENT_REPLY_SOURCE_MISSING', 'CONTENT_REPLY_CONTINUATION_REQUIRED'}
+    answer_only = not task_review and getattr(prepared, 'knowledge_answer_only', False)
+    text_only = strict_request or summary_only or recovering_text or answer_only
+    if text_only or task_review:
         tools = []
-    model_messages = skills.model_messages(messages, [] if strict_request else tools) if skills else messages
+    model_messages = skills.model_messages(messages, tools) if skills else messages
     visual_input = None
     if runtime is not None and not task_review:
         from services.task_execution.image_visual_input import prepare as prepare_visual_input
@@ -2356,25 +2370,20 @@ async def _read_turn_impl(
         "thinking_mode": thinking_mode,
         **prepared.stream_kwargs,
     }
-    if summary_only:
+    if text_only or task_review:
         stream_kwargs.update(tools=[], enable_builtin_tools=False)
         stream_kwargs.pop('tool_choice', None)
     if strict_reply is not None:
         # Keep the application-side save definition for validation and recovery.
         # The provider authors only the structured draft in this sampling round.
-        stream_kwargs.update(response_format=response_format, tools=[], enable_builtin_tools=False)
-        stream_kwargs.pop('tool_choice', None)
+        stream_kwargs.update(response_format=response_format)
         stream_kwargs.pop('max_tokens', None)
         stream_kwargs.pop('max_completion_tokens', None)
-    if reply_authoring and response.get('error_code') in {
-            'CONTENT_REPLY_SOURCE_MISSING', 'CONTENT_REPLY_CONTINUATION_REQUIRED'}:
-        stream_kwargs['tool_choice'] = 'none'  # This provider round needs assistant text first.
     if task_review:
         from services.model_reasoning import supports_off
         review_mode = ('disabled' if supports_off(getattr(model_gateway, 'model_id', ''),
                        getattr(model_gateway, 'provider', '')) else None)
-        stream_kwargs.update(tools=[], enable_builtin_tools=False,
-                             max_tokens=6000 if task_review == 'plan_facts' else 2048, thinking_mode=review_mode)
+        stream_kwargs.update(max_tokens=6000 if task_review == 'plan_facts' else 2048, thinking_mode=review_mode)
     # 旧测试/兼容入口仍可注入 adapter-shaped double；只有永久 Gateway
     # 消费本地 turn_index，不能把该内部字段转发给旧 Provider adapter。
     from services.model_gateway import ModelGatewaySession
@@ -2559,7 +2568,7 @@ async def _read_turn_impl(
                 if visible:
                     totals.text += visible
                     await sink.on_text(visible)
-        if chunk.tool_calls and strict_reply is None and not summary_only:
+        if chunk.tool_calls and not text_only:
             # Even missing evidence produces a closed offer. Only host-created
             # calls (e.g. strict draft registration) have no model batch.
             prepared.model_offer = response_tools
@@ -5010,6 +5019,14 @@ async def _execute_tools_impl(
             from services.task_execution.contracts import TaskState
             from services.task_execution.model_bridge import commit_projection
             current = runtime.task_execution_state
+            if waiting_schedule and any(
+                op.tool_name == 'manage_scheduled_task' and op.status in {'reserved', 'uncertain'}
+                for op in current.operations
+            ):
+                notice = {'type': 'text', 'text': '定时任务的变更结果尚未确认，已保留当前记录。请先核对任务状态，避免重复提交。'}
+                blocks.append(notice)
+                totals.text += notice['text']
+                await sink.on_block(notice)
             candidate = TaskState.model_validate({**current.model_dump(), 'revision': current.revision + 1,
                 'status': 'waiting_dependencies' if (managed_images and handler._terminal_image_pending) or waiting_video else 'waiting_approval'})
             await commit_projection(runtime=runtime, candidate=candidate, prepared=prepared, blocks=blocks,

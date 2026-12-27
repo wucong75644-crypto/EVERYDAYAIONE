@@ -697,3 +697,31 @@ async def test_known_image_receipts_prevent_plan_only_automatic_resubmission(ope
     assert runtime.task_execution_state.status == expected
     assert runtime.task_execution_state.operations == state.operations
     assert runtime.task_execution_state.correction_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["waiting_approval", "waiting_dependencies"])
+async def test_committed_wait_without_terminal_ui_does_not_consume_another_round(monkeypatch, status):
+    from services.handlers.chat import execution_engine as engine
+    from services.handlers.chat.stream_session import StreamTotals
+
+    runtime, prepared, handler, request = case()
+    args = {"action": "update", "task_id": "missing", "definition": {"time_str": "09:05"}}
+    batch = [call("manage_scheduled_task", args, "modify")]
+    state = record_calls(None, runtime.task_bootstrap,
+                         [ToolCall("modify", "manage_scheduled_task", args)], build_capability_catalog())
+    read = AsyncMock(return_value=("", "", batch, set()))
+    monkeypatch.setattr(engine, "_read_turn", read)
+    blocks = []
+
+    async def commit_wait(**kwargs):
+        runtime.task_execution_state = state.model_copy(update={"status": status})
+        blocks.append({"type": "text", "text": "独立查询已交付"})
+
+    monkeypatch.setattr(engine, "_execute_tools", commit_wait)
+    await engine._run_loop(handler=handler, request=request, prepared=prepared,
+                           cancellation_event=runtime.cancellation_event, sink=CollectingExecutionSink(),
+                           totals=StreamTotals(), blocks=blocks, runtime=runtime)
+    read.assert_awaited_once()
+    assert runtime.task_execution_state.status == status
+    assert blocks == [{"type": "text", "text": "独立查询已交付"}]

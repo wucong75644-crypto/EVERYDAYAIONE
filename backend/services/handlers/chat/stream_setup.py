@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -25,6 +26,7 @@ class PreparedChatStream:
     skill_context_applied: bool = False
     skill_host_scope_captured: bool = False
     knowledge_answer_plan: Any = None
+    knowledge_answer_only: bool = False
     knowledge_question: str | None = None
     knowledge_input_facts: Any = None
     knowledge_candidates: Any = None
@@ -97,8 +99,22 @@ async def prepare_chat_stream(
     knowledge_question = facts.question if facts else text_content
     knowledge_started_at = time.monotonic()
     from services.knowledge_workspace.runtime import prepare_knowledge_run
+    required = params.get('_knowledge_refs_required') is True
+    previous_runs = ()
+    snapshots = set()
+    if replay_context is not None:
+        from services.knowledge_workspace.input_facts import replay_sources
+        retained, snapshots = replay_sources(messages)
+        from services.knowledge_workspace.runtime import previous_sources
+        previous_runs = await previous_sources(handler, context_anchor, user_id, conversation_id,
+                                               replay_context, snapshots)
+        snapshots.difference_update(run.id for run in previous_runs)
+        required = required or bool(snapshots) or (retained and not previous_runs) or bool(facts and facts.knowledge_used)
     await prepare_knowledge_run(handler, context_anchor, user_id, conversation_id,
-        required=params.get('_knowledge_refs_required') is True, question=knowledge_question)
+        required=required, question=knowledge_question)
+    if snapshots and snapshots != {handler._knowledge_run.id}:
+        from services.knowledge_workspace.chat import unavailable
+        unavailable('KNOWLEDGE_SNAPSHOT_MISMATCH')
     logger.info('Chat knowledge preparation | task={} | active={} | elapsed_ms={} | input_facts={}',
                 task_id, getattr(handler, '_knowledge_run', None) is not None,
                 round((time.monotonic() - knowledge_started_at) * 1000, 3),
@@ -118,7 +134,6 @@ async def prepare_chat_stream(
         messages = await apply_preferences(messages, handler, user_id)
     context_ready_at = time.monotonic()
     if isinstance(context_anchor, ContextAnchor):
-        import asyncio
         from services.handlers.resource_manifest import build_resource_manifest
         input_content = [part.model_dump(mode="json") if hasattr(part, "model_dump") else part
                          for part in content]
@@ -174,6 +189,22 @@ async def prepare_chat_stream(
         # A lease or fallback wait can outlive membership even when the host
         # snapshot did not change. Refresh before projecting protected receipts.
         context = await prepare_initial_context(handler, context, registry=registry)
+        run = getattr(handler, '_knowledge_run', None)
+        if run is not None or previous_runs:
+            # A fallback may reuse evidence long after the first model attempt.
+            from services.knowledge_workspace.chat import KnowledgeRun, unavailable
+            from api.routes.knowledge import enabled
+            from types import SimpleNamespace
+            if ((isinstance(run, KnowledgeRun) or previous_runs)
+                    and not enabled(SimpleNamespace(user_id=user_id, org_id=handler.org_id))):
+                unavailable()
+            if (not getattr(handler, '_personal_context_allowed', True)
+                    or not context.personal_context_allowed
+                    or context.authorization_snapshot.get('access_denied_reason')):
+                unavailable()
+            for bound in (*previous_runs, run):
+                if bound is not None:
+                    await asyncio.to_thread(bound.revalidate)
         if kwargs.get('messages'):
             view = None if context.authorization_snapshot.get('access_denied_reason') else context
             messages, _ = project_workspace_receipts(view, kwargs['messages'], [], wire=True)
@@ -281,6 +312,22 @@ async def prepare_chat_stream(
             budget=budget,
             execution_context=execution_context,
         )
+        run = getattr(handler, '_knowledge_run', None)
+        if replay_context is not None:
+            from services.knowledge_workspace.answer_plan import CHECKPOINT_PREFIX, PREFIX
+            # A checkpoint note is not proof. Rebuild from this input's saved route
+            # and contiguous receipts before resolving any tools.
+            messages[:] = [m for m in messages if not (
+                m.get('role') == 'system' and str(m.get('content', '')).startswith(CHECKPOINT_PREFIX))]
+            if not facts or facts.changed or previous_runs:
+                messages[:] = [m for m in messages if not (
+                    m.get('role') == 'system' and str(m.get('content', '')).startswith(PREFIX))]
+            if run is None:
+                messages[:] = [m for m in messages if not (
+                    m.get('role') == 'system' and str(m.get('content', '')).startswith('知识画布运行快照：'))]
+            elif facts and not facts.changed and run.snapshot.get('read_protocol') == 'hierarchical-v1':
+                from services.knowledge_workspace.directory import saved_route
+                prepared.knowledge_answer_plan = await asyncio.to_thread(saved_route, run, facts.question)
         chat_phase('context.ready', task_id=task_id)
         from services.knowledge_workspace.candidates import start_preparation
         handler._knowledge_candidates = start_preparation(handler, context_anchor, user_id, conversation_id,

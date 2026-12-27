@@ -15,36 +15,19 @@ _slots = weakref.WeakKeyDictionary()
 
 
 def collect(repo, anchor, cancelled):
-    from .scope_selection import roots
     from .query_terms import keywords
     from services.handlers.chat_context.image_sources import content_parts
     with repo.cursor(connection_timeout=.2, read_only=True, statement_timeout_ms=500) as c:
         c.execute("SELECT content FROM public.messages WHERE id=%s AND conversation_id=%s AND turn_id=%s AND role='user'",
                   (anchor.input_message_id, anchor.conversation_id, anchor.turn_id))
         source = c.fetchone()
-        if source is None or cancelled.is_set():
-            return {}
-        query = '\n'.join(p.get('text', '') for p in content_parts(source['content'])
-                          if isinstance(p, dict) and p.get('type') == 'text')
-        terms = keywords(query[:2000])[:8]
-        if not terms:
-            return {}
-        refs, _ = roots(c, query, allow_self_contained=False)
-        containers = [r['root']['id'] for r in refs]
-        if not containers or cancelled.is_set():
-            return {}
-        c.execute('''SELECT o.id,v.revision,left(v.body,4001) AS body
-          FROM public.kb_objects o JOIN public.kb_object_versions v
-            ON v.object_id=o.id AND v.revision=o.current_revision
-          WHERE o.container_id=ANY(%s::uuid[]) AND o.deleted_at IS NULL AND NOT o.undo_hidden
-            AND EXISTS(SELECT 1 FROM unnest(%s::text[]) term
-              WHERE strpos(lower(v.title||' '||left(v.body,4000)),lower(term))>0)
-          ORDER BY (SELECT count(*) FROM unnest(%s::text[]) term
-              WHERE strpos(lower(v.title),lower(term))>0) DESC,o.id LIMIT 8''',
-                  (containers, terms, terms))
-        # Truncated bodies cannot replace full reads/search or imply completeness.
-        return {} if cancelled.is_set() else {
-            (str(r['id']), int(r['revision'])): r['body'] for r in c.fetchall() if len(r['body']) <= 4000}
+    # The input is already bound, but no knowledge source has been chosen.
+    # Do not enumerate roots or read any candidate body on this path.
+    if source is None or cancelled.is_set():
+        return ()
+    query = '\n'.join(p.get('text', '') for p in content_parts(source['content'])
+                      if isinstance(p, dict) and p.get('type') == 'text')
+    return tuple(keywords(query[:2000])[:8])
 
 
 class CandidatePreparation:
@@ -52,6 +35,7 @@ class CandidatePreparation:
         self.repo, self.anchor = repo, anchor
         self.cancelled = threading.Event()
         self.state = 'preparing'
+        self.terms = ()
         self.bodies = {}
         self.task = asyncio.create_task(self._run(), name='knowledge-candidates')
 
@@ -74,37 +58,38 @@ class CandidatePreparation:
         try:
             values = await asyncio.shield(worker)
             if not self.cancelled.is_set():
-                self.bodies, self.state = values, 'ready'
+                self.terms, self.state = values, 'ready'
         except asyncio.CancelledError:
             self.state = 'cancelled'
         except Exception:
             self.state = 'unavailable'
         finally:
-            logger.info('Knowledge candidates | input={} | state={} | count={} | elapsed_ms={}',
-                        self.anchor.input_message_id, self.state, len(self.bodies),
+            logger.info('Knowledge candidates | input={} | state={} | term_count={} | elapsed_ms={}',
+                        self.anchor.input_message_id, self.state, len(self.terms),
                         round((time.monotonic() - started) * 1000, 3))
 
     async def attach(self, run, input_message_id):
         if (self.cancelled.is_set() or str(input_message_id) != str(self.anchor.input_message_id)
                 or run.repo.scope != self.repo.scope):
             return False
-        try:
-            # Waiting is permitted only inside the model-requested knowledge
-            # tool. Slow preparation never delays unrelated tools or chat.
-            await asyncio.wait_for(asyncio.shield(self.task), timeout=.6)
-        except TimeoutError:
+        # A slow tokenizer must not delay discovery. Reads can start without a cache.
+        if self.state not in ('preparing', 'ready'):
             return False
-        except asyncio.CancelledError:
-            if asyncio.current_task().cancelling():
-                raise
-            return False
-        if self.state != 'ready' or self.cancelled.is_set():
-            return False
-        run._candidate_bodies = dict(self.bodies)
+        run._candidate_bodies = self.bodies
+        run._candidate_preparation = self
         return True
+
+    def remember(self, item, body):
+        """Cache only bodies already read under the normal snapshot protocol."""
+        if self.cancelled.is_set() or not self.terms or len(self.bodies) >= 8 or len(body) > 4000:
+            return
+        text = (item['title'] + ' ' + body).lower()
+        if any(term in text for term in self.terms):
+            self.bodies[(str(item['id']), int(item['revision']))] = body
 
     async def close(self):
         self.cancelled.set()
+        self.terms = ()
         self.bodies.clear()
         if not self.task.done():
             self.task.cancel()

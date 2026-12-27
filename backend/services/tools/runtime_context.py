@@ -27,6 +27,13 @@ def catalog_context(org_id, permission_mode="auto", personal_context_allowed=Tru
     )
 
 
+def _knowledge_flags(flags, run):
+    # Temporary suspension must not persist in the host when a new request reopens retrieval.
+    if getattr(run, '_retrieval_closed', False) is True:
+        return {**flags, 'knowledge_refs_present': False, 'knowledge_auto_discovery': False}
+    return flags
+
+
 def chat_context(handler, *, user_id, conversation_id, task_id, permission_mode,
                  budget=None, cancellation=None):
     from types import SimpleNamespace
@@ -89,7 +96,7 @@ def request_context(executor, *, call_id=None) -> ToolContext:
         check_input=getattr(executor, 'check_input', None),
         authorized_tool_names=executor.allowed_tool_names,
         authorization_snapshot=executor.tool_policy_snapshot,
-        feature_flags=feature_flags,
+        feature_flags=_knowledge_flags(feature_flags, getattr(executor, "knowledge_run", None)),
         web_link_refs=getattr(executor, "web_link_refs", None) or {},
         resource_manifest=None if manifest is None else tuple(asdict(a) for a in manifest.assets),
         resource_access=resource_boundary(executor).as_dict(),
@@ -166,7 +173,7 @@ async def prepare_initial_context(handler, context: ToolContext, *, registry=Non
     import asyncio
     from types import SimpleNamespace
 
-    flags = context.feature_flags
+    flags = _knowledge_flags(context.feature_flags, getattr(handler, '_knowledge_run', None))
     if context.execution_mode != "interactive":
         return replace(context, feature_flags={**flags, "skill_org_admin": False})
     if registry is None:

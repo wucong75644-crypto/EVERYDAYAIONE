@@ -27,9 +27,14 @@ def test_followup_keeps_original_facts_unknown_context_and_current_window_withou
         'checkpoint_kind':'commit_ready','result_content':['old result']}
     source={'state':s.model_dump(mode='json'),'checkpoint':cp,'input_message_id':str(uuid4()),'message':'继续原任务'}
     current={'messages':[{'role':'user','content':'继续原任务'}],'new_private_extension':{'keep':True}}
+    cp['content_blocks'] = [{'type':'tool_step','tool_call_id':'old','status':'completed'}]
+    receipt = {'type':'tool_step','tool_call_id':'query','status':'completed'}
+    current['content_blocks'] = [receipt, {'type':'text','text':'未完成草稿'}, {'type':'tool_step','status':'running'}]
     previous=copy.deepcopy(source)
     result=payload(source,current,task_id='new-owner',turn_id='new-turn',model_round=1,usage={'prompt_tokens':9},
         observation=FollowupObservation(relation='continue',evidence=['继续原任务']))
+    assert result['content_blocks'] == [receipt]
+    assert result['content_blocks'][0] is not receipt
     assert result['messages'][:1]==cp['messages'] and result['messages'][1:2]==current['messages']
     assert result['opaque_context']==cp['opaque_context'] and result['_task_followup_input_checkpoint']==current
     assert result['_task_execution']['operations']==cp['_task_execution']['operations']
