@@ -1,4 +1,4 @@
-import { lazy, Suspense } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { toast } from 'react-hot-toast';
 import { formatRelativeCN } from '../../../utils/formatRelativeCN';
 import api from '../../../services/api';
@@ -47,6 +47,22 @@ interface MessageContentBlocksProps {
   animateInitialTail?: boolean;
 }
 
+// Only the complete, historical confirmation template has an equivalent form.
+const legacyConfirmation = /^配置表单已生成，任务尚未创建。\n\n任务预览：[^\r\n]+\n\n请确认是否创建此定时任务？$/u;
+
+function LegacyConfirmation({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <div>
+      <button type="button" className="text-sm text-text-secondary" aria-expanded={expanded}
+        onClick={() => setExpanded(value => !value)}>
+        {expanded ? '收起确认原文' : '展开确认原文'}
+      </button>
+      {expanded && <MarkdownRenderer timingBody content={text} />}
+    </div>
+  );
+}
+
 export default function MessageContentBlocks({
   message,
   imageAssets,
@@ -69,18 +85,10 @@ export default function MessageContentBlocks({
       && (part.content_artifact_id || part.content_incomplete));
   const hasCompletedImageStep = message.content.some(part => part.type === 'tool_step'
     && part.tool_name === 'generate_image' && part.status === 'completed');
-  const firstScheduledTaskFormIndex = message.content.findIndex((part) => (
-    part.type === 'form'
-    && (part as import('../../../types/message').FormPart)
-      .form_type.startsWith('scheduled_task_')
-  ));
   const displayText = (rawText: string, index: number) => {
     const part = message.content[index];
     if (part?.type === 'text' && (part.content_artifact_id || part.content_delivery_id)) return rawText;
-    const text = hasCompletedImageStep ? imagePlanText(rawText) : rawText;
-    // Retain the existing filter for legacy text following scheduled-task forms.
-    return firstScheduledTaskFormIndex >= 0 && index > firstScheduledTaskFormIndex
-      && /配置表单已生成|任务预览|请确认是否创建此定时任务/.test(text) ? '' : text;
+    return hasCompletedImageStep ? imagePlanText(rawText) : rawText;
   };
   const lastIndex = message.content.length - 1;
   const lastPart = message.content[lastIndex];
@@ -141,6 +149,13 @@ export default function MessageContentBlocks({
         if (part.type === 'interrupt_marker') return null;
         if (part.type === 'text' && (part as { text: string }).text) {
           const rawText = (part as { text: string }).text;
+          const previous = message.content[idx - 1];
+          if (!isStreaming && !isRegenerating && message.status === 'completed' && message.role === 'assistant'
+            && !part.content_artifact_id && !part.content_delivery_id && !part.content_incomplete
+            && previous?.type === 'form' && previous.form_type === 'scheduled_task_confirm'
+            && previous.fields?.length === 0 && legacyConfirmation.test(rawText)) {
+            return <LegacyConfirmation key={`legacy-${previous.form_id}-${idx}`} text={rawText} />;
+          }
           const text = displayText(rawText, idx);
           if (!text) return null;
           if (part.content_delivery_id) {

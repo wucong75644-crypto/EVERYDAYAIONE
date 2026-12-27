@@ -978,6 +978,23 @@ async def _run_loop(
     from services.task_execution.model_directed import enabled as direct_enabled
     if runtime is not None:
         runtime._content_delivery_request = request
+
+    async def stop_strict_replay(target):
+        from services.task_execution.content_delivery import strict_stop, UNCONFIRMED
+        stop = strict_stop(runtime, request)
+        if not stop:
+            return False
+        if not any(b.get('content_incomplete') and b.get('content_delivery_final')
+                   and (stop != UNCONFIRMED or b.get('text') == stop) for b in blocks):
+            notice = {'type': 'text', 'text': stop, 'content_incomplete': True, 'content_delivery_final': True}
+            blocks.append(notice)
+            await target.on_block(notice)
+        return True
+
+    if await stop_strict_replay(sink):
+        return None
+    original_sink = sink
+    if runtime is not None:
         from services.task_execution.save_parameter_repair import RepairNoticeSink
         sink = RepairNoticeSink(sink, runtime, request)
     if direct_enabled(runtime):
@@ -1670,6 +1687,8 @@ async def _run_loop(
                 restored = restored_content_calls(runtime, prepared.content_visible_tool_names, request,
                                                   messages=prepared.messages)
             from services.task_execution.content_delivery import pending_response
+            if await stop_strict_replay(original_sink):
+                return None
             proposal = pending_response(runtime, request) if runtime and not restored else None
             prepared.legacy_content_replay = bool(proposal and proposal.get('version') == 1)
             if prepared.legacy_content_replay:
@@ -1757,6 +1776,20 @@ async def _run_loop(
         from .content_stream import is_reply_source, reply_text
         reply_source = is_reply_source(runtime, request)
         active_reply = reply_source and not (runtime.checkpoint_base.get('_content_response_v1', {}).get('phase') == 'committed')
+        if active_reply and sampled:
+            preview = runtime.checkpoint_base['_content_preview_v1']
+            if preview.get('reply_protocol') == 'strict_json' and preview.get('failure'):
+                from services.task_execution.content_delivery import reject_draft
+                reject_draft(runtime, request, preview, current_model_round)
+                if turn_text:
+                    prepared.messages.append({'role': 'assistant', 'content': turn_text})
+                notice = {'type': 'text', 'text': preview['failure_notice'],
+                          'content_incomplete': True, 'content_delivery_final': True}
+                blocks.append(notice)
+                await runtime.safe_point(SafePoint.AFTER_TOOL, replay_payload=_build_replay_context(
+                    prepared.messages, blocks, turn, next_model_round=model_round))
+                await sink.on_block(notice)
+                return None
         if active_reply and turn_text and (getattr(prepared, 'reply_content_available', False)
                 or proposal and proposal.get('reply_source')):
             from services.task_execution.content_delivery import finish_response, stage_response
@@ -1782,15 +1815,9 @@ async def _run_loop(
                     continue
                 return None
             if not calls:
-                save_arguments = {'reply_text': True}
-                if (runtime.checkpoint_base['_content_preview_v1'].get('reply_protocol') == 'strict_json'
-                        or getattr(prepared, 'image_plan_authoring', False)):
-                    needs_images = content_tools.semantic_intent(request, runtime) == 'write_then_submit_images'
-                    if needs_images or content_tools.requires_continued_delivery(request, runtime):
-                        save_arguments['continue_execution'] = True
-                    if needs_images and not getattr(prepared, 'image_plan_authoring', False):
-                        save_arguments['new_content'] = True
-                arguments = json.dumps(save_arguments, separators=(',', ':'))
+                from services.task_execution.content_delivery import reply_arguments
+                arguments = reply_arguments(runtime, request, image_plan=getattr(prepared, 'image_plan_authoring', False),
+                    strict=runtime.checkpoint_base['_content_preview_v1'].get('reply_protocol') == 'strict_json')
                 from services.task_execution.content_delivery import current as current_delivery
                 previous = current_delivery(runtime, request)
                 if previous.get('error_code') == 'CONTENT_REPLY_SOURCE_MISSING':
@@ -2116,6 +2143,8 @@ async def _run_loop(
                 if repeated_tool_call_action == "nudge" else None
             ),
         )
+        if saving_content and await stop_strict_replay(original_sink):
+            return None
         if await stop_parameter_repair(turn, model_round):
             return None
         if runtime is not None and tool_argument_repairs.stopped(runtime, request):
@@ -2454,6 +2483,7 @@ async def _read_turn_impl(
     else:
         model_messages, tools = ModelReferenceBoundary(None).model_input(model_messages, tools)
     strict_reply = None
+    strict_calls = False
     if strict_request:
         from services.task_execution.request_window import action as resolved_action
         action = resolved_action(runtime, request)
@@ -2468,6 +2498,12 @@ async def _read_turn_impl(
         strict_reply = structured_skill_reply.SkillDraft(response_format, '\n'.join(
             m['content'] for m in model_messages if m['role'] in {'system', 'developer'} and isinstance(m.get('content'), str)),
             image_count=image_count)
+        # Bind even a zero-chunk response to the input sampled here.
+        from services.task_execution.content_delivery import input_revision
+        reply_key = delivery_id(runtime, new=True, rotate=True)
+        runtime.checkpoint_base['_content_preview_v1'].update(
+            reply_source=True, visible_text='', reply_input_revision=input_revision(runtime, request),
+            image_plan_reply=image_plan, reply_protocol='strict_json')
         material_notice = (' 本轮素材用途已确定，由后台绑定；方案中省略 materials。' if fixed_materials else
             ' 阅读用户原话并核对目录，为每项明确选择图片用途。要让生图模型参考产品或风格时用 input；'
             '只理解资料时用 analysis。确认该项无需任何图片时填 []。' if choose_materials else '')
@@ -2617,8 +2653,15 @@ async def _read_turn_impl(
                     prompt_preview = None
         except StopAsyncIteration:
             break
-        except (DashScopeStreamProtocolError, ModelGatewayError) as error:
-            if not isinstance(getattr(error, 'original', error), DashScopeStreamProtocolError):
+        except (DashScopeStreamProtocolError, ModelGatewayError, ConnectionError, TimeoutError) as error:
+            original = getattr(error, 'original', error)
+            if strict_reply is not None:
+                from .content_stream import interrupted_reply
+                if not interrupted_reply(original, received=response_tools is not None):
+                    raise
+                totals.last_finish_reason = 'incomplete'
+                break
+            if not isinstance(original, DashScopeStreamProtocolError):
                 raise
             visible_reply = reply_authoring and bool(turn_text)
             if not visible_reply and (
@@ -2644,6 +2687,10 @@ async def _read_turn_impl(
         if isinstance(provider_output, dict):
             prepared.last_provider_output = provider_output
         event = getattr(chunk, "builtin_tool_event", None)
+        if strict_reply is not None and (chunk.tool_calls or event):
+            # No provider action can enter the host-only save/clarification path.
+            strict_calls = True
+            event = None
         if isinstance(event, dict) and event:
             from services.handlers.chat.builtin_tools import present_builtin_event
             block = present_builtin_event(event)
@@ -2674,8 +2721,6 @@ async def _read_turn_impl(
                     runtime.checkpoint_base['_content_preview_v1'].update(
                         reply_source=True, visible_text='', reply_input_revision=input_revision(runtime, request),
                         image_plan_reply=getattr(prepared, 'image_plan_authoring', False))
-                    if strict_reply is not None:
-                        runtime.checkpoint_base['_content_preview_v1']['reply_protocol'] = 'strict_json'
                 if strict_reply is not None:
                     visible = strict_reply.feed(chunk.content)
                 else:
@@ -2684,6 +2729,7 @@ async def _read_turn_impl(
                 turn_text += visible
                 await publish_reply(visible)
                 if strict_reply is not None and strict_reply.invalid:
+                    _accumulate_usage(totals, chunk)
                     totals.last_finish_reason = 'incomplete'
                     await stream_iterator.aclose()
                     break
@@ -2814,11 +2860,15 @@ async def _read_turn_impl(
         commit_visual_input(runtime, visual_input)
     chat_phase('model.end', task_id=request.task_id if request else None, model_round=model_round)
     strict_document = None
-    if strict_reply is not None and totals.last_finish_reason == 'stop':
-        strict_document = strict_reply.completed()
-        if strict_reply.clarification:
+    if strict_reply is not None:
+        outcome = strict_reply.finalize(totals.last_finish_reason, has_calls=strict_calls)
+        strict_document = outcome.document
+        if outcome.failure:
+            runtime.checkpoint_base['_content_preview_v1'].update(
+                failure=outcome.failure, failure_notice=outcome.notice)
+        elif outcome.clarification:
             from services.task_execution.request_resolution import RESPOND
-            arguments = json.dumps({'purpose': 'clarification', 'text': strict_reply.clarification}, ensure_ascii=False)
+            arguments = json.dumps({'purpose': 'clarification', 'text': outcome.clarification}, ensure_ascii=False)
             ordered_calls = [{'id': _stable_actor_tool_call_id(runtime.turn_id, model_round, 0, RESPOND, arguments),
                               'name': RESPOND, 'arguments': arguments}]
     if reply_authoring and not reply_retry and reply_key is not None:
@@ -4412,11 +4462,21 @@ async def _execute_tools_impl(
                 if not content_output_registration:
                     # Replace the paired receipt in the same atomic projection.
                     prepared.messages[-1]['content'] = json.dumps(result, ensure_ascii=False)
+            save_notice = None
+            if not result.get('ok') and current_preview and preview.get('reply_protocol') == 'strict_json':
+                from services.task_execution.content_delivery import strict_stop
+                reason = strict_stop(runtime, request)
+                if reason:
+                    save_notice = dict(type='text', text=reason, content_incomplete=True,
+                                       content_delivery_final=True, task_status='partial')
+                    blocks.append(save_notice)
             original_skills=runtime.skill_runtime
             runtime.skill_runtime=retire_saved_image_method(runtime,candidate)
             await commit_projection(runtime=runtime,candidate=candidate,prepared=prepared,blocks=blocks,
                 point=SafePoint.AFTER_TOOL,build_checkpoint=_build_replay_context,turn=turn,
                 next_model_round=next_model_round,repeated_tool_call_guard=repeated_tool_call_guard)
+            if save_notice:
+                await sink.on_block(save_notice)
             if runtime.skill_runtime is not original_skills:
                 _apply_skill_context(prepared,runtime.skill_runtime)
             from services.agent.observability.chat_lifecycle import chat_phase

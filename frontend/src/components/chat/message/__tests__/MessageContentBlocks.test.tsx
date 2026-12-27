@@ -1,8 +1,8 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Message } from '../../../../types/message';
 import MessageContentBlocks from '../MessageContentBlocks';
-import { normalizeMessage } from '../../../../utils/messageUtils';
+import { getTextContent, normalizeMessage } from '../../../../utils/messageUtils';
 import { scheduledTaskForm } from '../../../../test/fixtures/scheduledTaskForm';
 
 afterEach(() => vi.unstubAllEnvs());
@@ -253,6 +253,9 @@ describe('MessageContentBlocks structured diagrams', () => {
     expect(screen.getByText('我来帮你创建每日付款订单汇报。')).toBeInTheDocument();
     expect(screen.getByText('确认启用定时任务')).toBeInTheDocument();
     expect(screen.queryByText(/配置表单已生成/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '展开确认原文' }));
+    expect(screen.getByText(/配置表单已生成/)).toBeInTheDocument();
+    expect(getTextContent(message)).toContain('请确认是否创建此定时任务？');
   });
 });
 
@@ -414,4 +417,19 @@ describe('Business facts at the chat boundary', () => {
     }
     expect(container.querySelectorAll('.text-green-600')).toHaveLength(1);
   });
+});
+
+it.each([true, false])('preserves an ordinary quote after a form, streaming=%s', streaming => {
+  const text = '任务预览：仅为引文，请保留原句。';
+  const message = normalizeMessage({
+    id: 'example', conversation_id: 'c1', role: 'assistant', status: 'completed',
+    content: [
+      { type: 'form', form_type: 'scheduled_task_confirm', form_id: 'old', title: '确认启用定时任务', fields: [] },
+      { type: 'text', text },
+    ],
+  });
+  expect(getTextContent(message)).toBe(text);
+  const { container } = render(<MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
+    isStreaming={streaming} isRegenerating={false} textContent={text} onImageClick={vi.fn()} />);
+  expect(container.textContent).toContain(text);
 });

@@ -209,6 +209,10 @@ def arm(runtime, request, blocks, parameters, *, issues=None, proposal_arguments
     """Freeze a visible new draft before the rejection is committed."""
     from .content_delivery import current, KEY, checked_size
     value = current(runtime, request)
+    # The host synthesized this registration after validating a tool-free
+    # reply. There are no model-supplied SAVE arguments to repair.
+    if value.get('reply_source') and value.get('reply_protocol') == 'strict_json':
+        return
     # Wire validation can reject the save before ordinary streamed text is
     # appended to blocks. Freeze that same input once its visible block exists.
     rejected = (issues is not None and value.get('phase') == 'rejected'

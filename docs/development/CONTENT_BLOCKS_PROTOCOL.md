@@ -10,9 +10,25 @@
 
 ## 从提案到登记
 
+排查时先核对实际发给模型的工具、回复格式和保存提案的来源。用户提到“方案”或约定三项，都不足以判断走了哪条路径。
+
+- 普通对话由模型按当轮可用工具自主选择是否使用 `save_task_text`、`read_conversation_text`。例如跨稿修订第二项时，用 `read_conversation_text` 读取目标项。[任务控制器](../../backend/services/task_execution/controller.py)另用 `read_task_text` 按 `artifact_id` 读取已存成果原文，普通对话不默认开放该工具。普通标记正文（MARKUP）中，模型显式提出的保存请求若被拒绝，仍可按[原有修参条件](../../backend/services/task_execution/save_parameter_repair.py)和剩余额度修正参数。
+- 专业入口实际选用 `plan_ecommerce_images` 时，沿用原策划工具的输入、结果和版本规则。
+- 宿主已绑定正文创作、模型支持结构化回复且无需额外 Skill 工具时，首次创作才可进入[严格正文的澄清与登记](#严格正文的澄清与登记)。续写和修参不切换到此协议。
+
 同批提案中，原始调用对象、工具名、调用编号和完整参数串均未改变时，可复用[严格参数解码](../../backend/services/tools/argument_validation.py)结果。参数变化或从持久记录恢复时按对应版本重新解析。解码成功不授予保存或执行权限。
 
 [暂存](../../backend/services/task_execution/content_delivery.py)按当次实际发给模型的参数定义核验。[登记前](../../backend/services/handlers/chat/execution_engine.py)跨过异步边界后重新核对当前定义。新增必填项未满足时返回当前缺失字段，不登记稿件。若暂存时已经拒绝，之后放宽定义也不能补办原登记。排查时对照[提案复用](../../backend/tests/test_proposal_arguments.py)和[定义切换测试](../../backend/tests/test_structure_boundaries.py)，同时检查公开参数、原生解析和最终成果目录。
+
+## 严格正文的澄清与登记
+
+仅当[聊天宿主](../../backend/services/handlers/chat/execution_engine.py)已选用结构化 Skill 回复时，才由 [SkillDraft](../../backend/services/task_execution/structured_skill_reply.py) 对这次响应作一次终判。流式文字只是预览。这一轮不向模型提供工具，响应必须正常结束（`stop`）且未夹带工具调用。普通文字和只读定时预览沿用原聊天路径。
+
+- **澄清**　合法澄清不能混入正文或已显示的预览。宿主通过原有 `RESPOND` 回复，不登记稿件。
+- **完整稿**　按本轮约定检查结构、项数和有效输入，逐字核对生成的 Markdown 与已显示的预览。通过后由宿主按采样时的输入版本生成保存提案，进入[保存流程](../../backend/services/task_execution/content_delivery.py)，以实际保存回执确认登记。修订已存稿时沿用原版本和目标项标识。
+- **未完成**　空白、截断、夹带调用、缺项、无效内容或预览不一致时，不登记残稿，也不自动重新采样。已显示的预览保留为未完成内容。检查点记录失败阶段和可定位的项号、字段，不保存这次失败的原始 JSON。例如约定三项只收到两项时，提示缺少第 3 项。
+
+宿主生成的严格保存提案被拒绝后，保留预览并说明未保存，不转入模型修参或重新采样。恢复同一输入时，核对任务、输入版本、预览、原提案和登记记录。仅可继续经核实的原提案。检查点证据冲突或已提交却查不到对应成果时，先停下核对原稿，避免重复保存。详见[终判测试](../../backend/tests/test_strict_outcome_30a.py)和[宿主恢复测试](../../backend/tests/test_host_30a.py)。
 
 ## 保存工具的模型合同
 
