@@ -1,10 +1,11 @@
+import { useDraftState, useDraftScope } from './useDraftSlot';
 /**
  * 音频录制 Hook
  *
  * 使用 Web Audio API 实现音频录制功能
  */
 
-import { useState, useRef, useCallback } from 'react';
+import { useLayoutEffect, useRef, useCallback } from 'react';
 import { logger } from '../utils/logger';
 
 export type RecordingState = 'idle' | 'recording' | 'paused' | 'stopped';
@@ -22,93 +23,84 @@ interface UseAudioRecordingReturn {
 }
 
 export function useAudioRecording(): UseAudioRecordingReturn {
-  const [recordingState, setRecordingState] = useState<RecordingState>('idle');
-  const [audioBlob, setAudioBlob] = useState<Blob | null>(null);
-  const [audioDuration, setAudioDuration] = useState<number>(0);
-  const [error, setError] = useState<string | null>(null);
+  const scope = useDraftScope();
+  const [recordingState, setRecordingState] = useDraftState<RecordingState>('idle');
+  const [audioBlob, setAudioBlob] = useDraftState<Blob | null>(null);
+  const [audioDuration, setAudioDuration] = useDraftState<number>(0);
+  const [error, setError] = useDraftState<string | null>(null);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
+  const pendingRequest = useRef<symbol | null>(null);
   const startTimeRef = useRef<number>(0);
   const durationTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  /**
-   * 开始录音
-   */
+  useLayoutEffect(() => () => {
+    pendingRequest.current = null;
+    const recorder = mediaRecorderRef.current;
+    mediaRecorderRef.current = null;
+    if (recorder && recorder.state !== 'inactive') recorder.stop();
+    recorder?.stream.getTracks().forEach(track => track.stop());
+    if (durationTimerRef.current) clearInterval(durationTimerRef.current);
+  }, [scope?.slot]);
+
   const startRecording = useCallback(async () => {
+    if (pendingRequest.current || mediaRecorderRef.current) return;
+    const request = Symbol();
+    pendingRequest.current = request;
+    let stream: MediaStream | undefined;
     try {
       setError(null);
-
-      // 请求麦克风权限
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          sampleRate: 44100,
-        },
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, sampleRate: 44100 },
       });
-
-      // 创建 MediaRecorder
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm')
-        ? 'audio/webm'
-        : 'audio/mp4';
-
-      const mediaRecorder = new MediaRecorder(stream, {
-        mimeType,
-      });
-
-      mediaRecorderRef.current = mediaRecorder;
-      audioChunksRef.current = [];
-
-      // 监听数据可用事件
-      mediaRecorder.ondataavailable = (event) => {
-        if (event.data.size > 0) {
-          audioChunksRef.current.push(event.data);
-        }
+      if (pendingRequest.current !== request) {
+        stream.getTracks().forEach(track => track.stop());
+        return;
+      }
+      const recorder = new MediaRecorder(stream);
+      const chunks: Blob[] = [];
+      mediaRecorderRef.current = recorder;
+      recorder.ondataavailable = event => {
+        if (event.data.size > 0) chunks.push(event.data);
       };
-
-      // 监听停止事件
-      mediaRecorder.onstop = () => {
-        const blob = new Blob(audioChunksRef.current, { type: mimeType });
-        setAudioBlob(blob);
-        setRecordingState('stopped');
-
-        // 停止所有音轨
-        stream.getTracks().forEach((track) => track.stop());
-
-        // 清理定时器
-        if (durationTimerRef.current) {
-          clearInterval(durationTimerRef.current);
+      recorder.onstop = () => {
+        recorder.stream.getTracks().forEach(track => track.stop());
+        if (mediaRecorderRef.current === recorder) {
+          mediaRecorderRef.current = null;
+          if (durationTimerRef.current) clearInterval(durationTimerRef.current);
           durationTimerRef.current = null;
         }
+        if (chunks.length) {
+          setAudioBlob(new Blob(chunks, {type: recorder.mimeType || chunks[0].type}));
+          setRecordingState('stopped');
+        } else {
+          setRecordingState('idle');
+          setError('录音为空，请重新录制。');
+        }
       };
-
-      // 开始录音
-      mediaRecorder.start();
+      recorder.start();
       setRecordingState('recording');
       startTimeRef.current = Date.now();
-
-      // 启动时长计时器
       durationTimerRef.current = setInterval(() => {
-        const elapsed = (Date.now() - startTimeRef.current) / 1000;
-        setAudioDuration(elapsed);
+        setAudioDuration((Date.now() - startTimeRef.current) / 1000);
       }, 100);
     } catch (err) {
+      stream?.getTracks().forEach(track => track.stop());
+      if (pendingRequest.current !== request) return;
+      mediaRecorderRef.current = null;
       logger.error('audioRecording', '录音失败', err);
-      setError(
-        err instanceof Error
-          ? err.message
-          : '无法访问麦克风，请检查权限设置'
-      );
+      setError(err instanceof Error ? err.message : '无法访问麦克风，请检查权限设置');
       setRecordingState('idle');
+    } finally {
+      if (pendingRequest.current === request) pendingRequest.current = null;
     }
-  }, []);
+  }, [setError, setAudioBlob, setRecordingState, setAudioDuration]);
 
   /**
    * 停止录音
    */
   const stopRecording = useCallback(() => {
-    if (mediaRecorderRef.current && recordingState !== 'idle') {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       mediaRecorderRef.current.stop();
     }
   }, [recordingState]);
@@ -156,8 +148,7 @@ export function useAudioRecording(): UseAudioRecordingReturn {
     setAudioDuration(0);
     setRecordingState('idle');
     setError(null);
-    audioChunksRef.current = [];
-  }, []);
+  }, [setAudioBlob, setAudioDuration, setRecordingState, setError]);
 
   return {
     recordingState,

@@ -5,7 +5,7 @@
  * 本文件仅保留消息查询和删除 API
  */
 
-import { request } from './api';
+import { request, type RequestOwner } from './api';
 import type { DeleteMessageResponse } from '../types/message';
 import type { RawApiMessage } from '../utils/messageUtils';
 import type {
@@ -95,8 +95,9 @@ export async function getMessages(
 }
 
 /** Read one persisted message without replacing the conversation history. */
-export function getMessage(conversationId: string, messageId: string): Promise<RawApiMessage> {
+export function getMessage(conversationId: string, messageId: string, expectedOwner?: RequestOwner): Promise<RawApiMessage> {
   return request<RawApiMessage>({
+    ...(expectedOwner && { expectedOwner }),
     url: `/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}`,
     method: 'GET',
   });

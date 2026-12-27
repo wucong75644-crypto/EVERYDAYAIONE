@@ -7,25 +7,18 @@ import { Mic, Square } from 'lucide-react';
 interface AudioRecorderProps {
   isRecording: boolean;
   recordingTime: number;
-  audioURL: string | null;
   onStartRecording: () => void;
   onStopRecording: () => void;
-  onClearAudio: () => void;
   disabled?: boolean;
 }
 
 export default function AudioRecorder({
   isRecording,
   recordingTime,
-  audioURL: _audioURL,
   onStartRecording,
   onStopRecording,
-  onClearAudio: _onClearAudio,
   disabled = false,
 }: AudioRecorderProps) {
-  // 预留参数供后续音频预览功能使用
-  void _audioURL;
-  void _onClearAudio;
   return (
     <>
       {/* 录音按钮 */}
@@ -45,7 +38,7 @@ export default function AudioRecorder({
       {/* 录音时长显示 */}
       {isRecording && (
         <span className="text-sm text-error font-medium">
-          {Math.floor(recordingTime / 60)}:{(recordingTime % 60).toString().padStart(2, '0')}
+          {Math.floor(recordingTime / 60)}:{Math.floor(recordingTime % 60).toString().padStart(2, '0')}
         </span>
       )}
     </>

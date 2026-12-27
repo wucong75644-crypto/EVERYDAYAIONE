@@ -124,6 +124,32 @@
 
 **运行时资源已实现。** [静态层](../../backend/services/prompt_builder/layers/static_layer.py) 读取 [提示模板](../../backend/services/prompt_builder/templates/)。[策划资源加载器](../../backend/services/agent/image/ecommerce_planner/prompt_resources.py) 按版本读取并核验 [策划资源包](../../backend/config/ecommerce_planner_prompts/)。修改其中的 Markdown 会改变应用输入，需按实际消费方验证。
 
+### 普通聊天草稿与送达核对
+
+33a–33d 本地候选。本节仅适用于 Web 普通聊天新发（`operation=send` 且 `generation_type` 省略或为 `chat`）。重新生成、重试、手动图片和视频保留各自的处理方式。
+
+[草稿](../../frontend/src/hooks/useDraftSlot.tsx)按用户、组织和会话隔离在内存中。首次建会、上传图片或文件、上传录音和发送前均核对发起时的账号和组织，防止异步处理跨身份继续。每次[提交](../../frontend/src/components/chat/input/useInputSubmission.ts)把本次正文、有序附件、知识范围和本轮方法与新输入分开，首次建会后绑定返回的会话。明确拒绝时只在原会话恢复该稿。有新输入时可切换草稿，避免覆盖或拼接。切换账号或组织会重建输入区。重新选择或发送时仍须通过当前权限校验。
+
+[发送器](../../frontend/src/services/messageSender.ts)遇到超时、断网、请求处理中或服务端错误时，不自动重放生成请求。[待核记录](../../frontend/src/services/sendReceipts.ts)在标签页的 `sessionStorage` 只保存核对身份和编号，禁用存储时仅在内存中保留。回到原会话、重连或点击「核对送达」时按原编号查询。用户主动新发同文使用新编号。
+
+**只读接口**　`GET /conversations/{conversation_id}/messages/receipt` 必传查询参数 `client_request_id`、`client_task_id` 和 `assistant_message_id`。[路由](../../backend/api/routes/message.py)先校验会话访问权。[回执查询](../../backend/services/message_idempotency_service.py)按当前用户、组织、会话及三个原编号核对 `message_generation_requests`，响应禁止缓存，不返回原响应正文。
+
+- 唯一命中未过期的 `completed` 且原响应为 200 时返回 `status=accepted`。普通消息按返回的消息编号读回并核对归属，真实任务编号可用时一并返回。控制回执只带受理状态与 `kind=control`，不创建新消息。受理不能证明任务已完成。
+- 在有权访问的会话内，无匹配、处理未完、失败或过期时返回 `status=unknown`。核对失败或原消息无法完整读回时仍显示待核实。查询不创建任务、不补发、不把未知请求恢复成可重发草稿。
+
+### 聊天录音与私有存储
+
+**使用条件**　查询 `GET /models?include_audio_input=true` 的 `audio_input`。当前仅 [Google 提供方且声明支持录音的模型](../../backend/services/chat_audio.py) 可用。每条聊天消息限一段，当前任务运行时先保留录音。按钮和回车走同一[发送入口](../../frontend/src/components/chat/input/useInputSubmission.ts)。浏览器将录音转成 16 kHz 单声道 PCM16 WAV，上传上限 12 MiB。说明文字独立提交，录音作为 `audio` 块传递，禁止附带转写内容。每次向模型提交前复核能力、权限和原录音，仅读取当前用户及组织名下的文件。
+
+**存储配置**　服务端和读取录音的工作进程需能以同一服务身份访问同一私有存储。显式配置 `AUDIO_STORAGE_ROOT` 时预建独立绝对目录，推荐权限 `0700`。路径不可含符号链接，不得与工作区或 Skill 目录重叠，根目录不可由组或其他用户写入。仅当 `APP_ENV` 和 `ENVIRONMENT` 均为 `development` 且绝对路径 `HOME` 是与工作区同级的现有 `app-home` 目录时，未配置可在首次上传时创建 `$HOME/recordings`。其他环境未配置时上传返回 `AUDIO_STORAGE_UNAVAILABLE`，核查[目录与权限](../../backend/services/audio_service.py)。
+
+**播放与保留**　[音频接口](../../backend/api/routes/audio.py)要求登录。向 `POST /audio/upload` 提交 `file`，类型为 `audio/wav`。返回的 `audio_url` 是私有相对引用，可通过 `GET /audio/recordings/{token}` 播放、`GET /audio/info?url=…` 查询，或向 `DELETE /audio/delete` 提交 `audio_url` 删除本人录音。旧外链仅显示历史提示或已有转写，不携带凭证加载。待核实时的录音预览只在内存中保留，刷新后可核对编号。[播放器](../../frontend/src/components/chat/media/RecordingPlayer.tsx)卸载会释放临时播放地址，服务端文件独立保存。
+
+### 聊天原文与图片来源
+
+- **引用原文**　选取同一会话中已完成消息的一个完整文本块或其片段，在聊天模式下随本轮说明发送。手工粘贴按普通正文处理。[选区](../../frontend/src/components/chat/message/textQuote.ts)以 `text.quote` 记录原消息、内容块序号、片段、Unicode 码点范围（含起点、不含终点）、整块 SHA-256 和已有稿件编号。渲染后无法唯一定位时请重新选择。点击引用后，只有原会话、原草稿中最新且仍有效的选区可以接收异步计算的摘要。发送、切换草稿、移除引用或重新选择都会使先前待处理的选区作废。即使发送被拒后恢复原稿，也会丢弃迟到的摘要。[服务端](../../backend/services/chat_quotes.py)在受理前及向模型提交前核实归属、原文和版本。原文变更、删除或失权时停止使用该引用。引用作为资料传入，引用内的确认或取消文字不构成授权。
+- **引用图片**　[引用操作](../../frontend/src/hooks/useImageUpload.ts)按可用资产、原消息、内容块位置及来源任务区分图片。同址异源可以分别选择，签名地址变化不改变来源。引用本身不切换到图片编辑模型。[服务端核源](../../backend/services/handlers/chat_context/image_sources.py)失败时请重新选择原图。聊天按附件列表顺序提交，未就绪时等待上传完成或移除失败项。非聊天模式及电商图模式遇到文件会保留输入并提示切换到聊天模式或移除文件。
+
 ### 从能力到真实调用
 
 1. **定义与发现已实现。** [definitions](../../backend/services/tools/definitions/) 生成 [ToolSpec](../../backend/services/tools/spec.py)。[catalog](../../backend/services/tools/catalog.py) 区分静态定义、含受开关控制连接器的运行目录和包含关闭能力的能力映射。[聊天配置](../../backend/config/chat_tools.py) 按组织、领域和模式选择核心工具，[展示器](../../backend/services/tools/legacy.py) 从同一目录选取开关允许的 Skill 编辑工具。[聊天初始化](../../backend/services/handlers/chat/stream_setup.py) 只保存经初始上下文筛选的候选名称。每轮在宿主上限内复核身份与权限，[prepare_tool_turn](../../backend/services/handlers/chat/tool_loop.py) 将候选和已发现名称交给 [ToolRegistry.resolve](../../backend/services/tools/registry.py)，按本轮上下文与策略筛选后生成新的工具定义。临时拒绝不改写宿主上限。Skill、任务阶段和宿主控制还会增减本轮定义。检查最终发给 [适配器](../../backend/services/adapters/) 的 schema，不能从注册或发现推断授权。

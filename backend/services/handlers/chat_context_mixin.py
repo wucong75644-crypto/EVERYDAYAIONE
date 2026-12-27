@@ -193,6 +193,8 @@ class ChatContextMixin:
             f"messages={len(result.messages)}"
         )
 
+        from services.chat_audio import mark_recording
+        mark_recording(result.messages, content)
         return result.messages
 
     # V2 阶段 4.1: _build_memory_prompt 已删除

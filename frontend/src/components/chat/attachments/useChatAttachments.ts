@@ -1,4 +1,5 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useDraftState } from '../../../hooks/useDraftSlot';
+import { useCallback, useMemo, useRef } from 'react';
 import { useFileUpload } from '../../../hooks/useFileUpload';
 import { useImageUpload } from '../../../hooks/useImageUpload';
 import { categorize } from '../../../utils/fileCategory';
@@ -30,8 +31,7 @@ export function useChatAttachments() {
   } = useWorkspaceAttachmentState();
 
   const nextSequenceRef = useRef(0);
-  const workspaceSequenceRef = useRef(new Map<string, number>());
-  const [workspaceSequences, setWorkspaceSequences] = useState<Map<string, number>>(() => new Map());
+  const [workspaceSequences, setWorkspaceSequences] = useDraftState<Map<string, number>>(new Map());
   const allocateSequence = useCallback(() => nextSequenceRef.current++, []);
 
   const attachments = useMemo<ChatAttachment[]>(() => [
@@ -68,12 +68,12 @@ export function useChatAttachments() {
   }, [addQuotedImageToUpload, allocateSequence]);
 
   const addWorkspaceAttachment = useCallback((file: Parameters<typeof addWorkspaceFile>[0]) => {
-    if (!workspaceSequenceRef.current.has(file.workspace_path)) {
-      workspaceSequenceRef.current.set(file.workspace_path, allocateSequence());
-      setWorkspaceSequences(new Map(workspaceSequenceRef.current));
+    if (!workspaceSequences.has(file.workspace_path)) {
+      const sequence = allocateSequence();
+      setWorkspaceSequences(old => new Map(old).set(file.workspace_path, sequence));
     }
     addWorkspaceFile(file);
-  }, [addWorkspaceFile, allocateSequence]);
+  }, [addWorkspaceFile, allocateSequence, workspaceSequences, setWorkspaceSequences]);
 
   const removeAttachment = useCallback((id: string) => {
     if (id.startsWith('image:')) {
@@ -86,46 +86,35 @@ export function useChatAttachments() {
     }
     if (id.startsWith('workspace:')) {
       const workspacePath = id.slice('workspace:'.length);
-      workspaceSequenceRef.current.delete(workspacePath);
-      setWorkspaceSequences(new Map(workspaceSequenceRef.current));
+      setWorkspaceSequences(old => { const next = new Map(old); next.delete(workspacePath); return next; });
       removeWorkspaceFile(workspacePath);
     }
-  }, [handleRemoveFile, handleRemoveImage, removeWorkspaceFile]);
+  }, [handleRemoveFile, handleRemoveImage, removeWorkspaceFile, setWorkspaceSequences]);
 
   const clearImages = useCallback(() => {
+    const next = new Map(workspaceSequences);
     workspaceFiles
       .filter((file) => categorize(file) === 'image')
-      .forEach((file) => workspaceSequenceRef.current.delete(file.workspace_path));
-    setWorkspaceSequences(new Map(workspaceSequenceRef.current));
+      .forEach((file) => next.delete(file.workspace_path));
+    setWorkspaceSequences(next);
     handleRemoveAllImages();
     clearWorkspaceImages();
-  }, [clearWorkspaceImages, handleRemoveAllImages, workspaceFiles]);
+  }, [clearWorkspaceImages, handleRemoveAllImages, workspaceFiles, workspaceSequences, setWorkspaceSequences]);
 
   const detachForSubmission = useCallback((): AttachmentDraftTransaction => {
     const restoreImages = detachImagesForSubmission();
     const restoreFiles = detachFilesForSubmission();
     const restoreWorkspaceFiles = detachWorkspaceFiles();
-    const detachedWorkspaceSequences = new Map<string, number>();
-    workspaceFiles.forEach((file) => {
-      const sequence = workspaceSequenceRef.current.get(file.workspace_path);
-      if (sequence !== undefined) detachedWorkspaceSequences.set(file.workspace_path, sequence);
-      workspaceSequenceRef.current.delete(file.workspace_path);
-    });
-    setWorkspaceSequences(new Map(workspaceSequenceRef.current));
+    setWorkspaceSequences(new Map());
     return {
       restore: () => {
         restoreImages();
         restoreFiles();
         restoreWorkspaceFiles();
-        detachedWorkspaceSequences.forEach((sequence, workspacePath) => {
-          if (!workspaceSequenceRef.current.has(workspacePath)) {
-            workspaceSequenceRef.current.set(workspacePath, sequence);
-          }
-        });
-        setWorkspaceSequences(new Map(workspaceSequenceRef.current));
+        setWorkspaceSequences(current => new Map([...workspaceSequences, ...current]));
       },
     };
-  }, [detachFilesForSubmission, detachImagesForSubmission, detachWorkspaceFiles, workspaceFiles]);
+  }, [detachFilesForSubmission, detachImagesForSubmission, detachWorkspaceFiles, workspaceSequences, setWorkspaceSequences]);
 
   const imageAttachments = attachments.filter((item) => item.kind === 'image');
   const submissionSnapshot = useMemo(

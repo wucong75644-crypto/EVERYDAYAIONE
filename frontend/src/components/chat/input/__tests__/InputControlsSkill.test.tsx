@@ -198,3 +198,32 @@ describe('Skill tag in the composer', () => {
   });
 
 });
+
+it('shows a visible alert for a retained draft and clears it on a clean draft', () => {
+  const controls = (sendError?: string) => <LazyMotion features={domAnimation}>
+    <InputControls {...baseProps} sendError={sendError} />
+  </LazyMotion>;
+  const {rerender} = render(controls('未发送，内容已保留。积分不足'));
+  expect(screen.getByRole('alert')).toBeVisible();
+  expect(screen.getByRole('alert')).toHaveTextContent('未发送，内容已保留。积分不足');
+  rerender(controls());
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('explains unsupported audio even when the send button is disabled', () => {
+  const old = URL.createObjectURL;
+  const revoke = URL.revokeObjectURL;
+  URL.createObjectURL = () => 'blob:recording';
+  URL.revokeObjectURL = vi.fn();
+  try {
+    const {unmount} = render(<LazyMotion features={domAnimation}>
+      <InputControls {...baseProps} audioBlob={new Blob(['test'])} audioEnabled={false} sendButtonDisabled />
+    </LazyMotion>);
+    expect(screen.getByRole('alert')).toBeVisible();
+    expect(screen.getByRole('alert')).toHaveTextContent('录音未发送，内容已保留。当前模型不支持录音');
+    unmount();
+  } finally {
+    URL.createObjectURL = old;
+    URL.revokeObjectURL = revoke;
+  }
+});

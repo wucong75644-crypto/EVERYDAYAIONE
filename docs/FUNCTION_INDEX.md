@@ -24,6 +24,10 @@ rg -n 'prepare_tool_turn\(|tool_runtime\.execute\(|ToolRuntime\(' backend
 
 **一个工具失败后，其他查询为什么也停了。** 查[聊天局部失败与停止范围](document/TECH_平台架构与职责边界.md#聊天局部失败与停止范围)。按调用编号区分派发前拒绝和执行后失败，核对共同引用、资源授权及独立项的实际回执。恢复时先查原单和检查点中的停止原因。
 
+**聊天发送后没收到回包。** 先区分[拒绝恢复与送达待核](document/TECH_平台架构与职责边界.md#普通聊天草稿与送达核对)。核对[输入区提示](../frontend/src/components/chat/message/PendingSendReceipts.tsx)、[待核身份](../frontend/src/services/sendReceipts.ts)和[原请求回执](../backend/services/message_idempotency_service.py)，用[隔离数据库测试](../backend/tests/test_chat_http_admission_postgres.py)查重复入库和越权。
+
+**录音或引用无法发送。** 核对[模型能力与录音存储](document/TECH_平台架构与职责边界.md#聊天录音与私有存储)、[原文与图片来源](document/TECH_平台架构与职责边界.md#聊天原文与图片来源)，再查[发送条件和附件顺序](../frontend/src/components/chat/input/useInputSubmission.ts)。
+
 **审批通过后为何仍缺成果。** 先区分[范围检查与完整试跑](../backend/services/scheduler/scheduled_task_change_adapter.py)，再按[交付目标与证据核验](document/TECH_平台架构与职责边界.md#交付目标与证据核验)对照批准版本、实际来源、文件和必需步骤。聊天查[任务进度](../backend/services/task_execution/progress.py)，定时查[运行历史](../frontend/src/components/scheduled-tasks/TaskRunHistory.tsx)与投递状态。
 
 **定时任务超时或连续查单提前停止。** 先核对[业务状态和恢复帮助](document/TECH_平台架构与职责边界.md#工具结果与业务状态)，再查[循环进展与恢复入口](document/TECH_平台架构与职责边界.md#通用工具循环的局部失败与安全恢复)。读取要比较实际数据和游标，写入要核原单。普通任务列表不能证明某笔写入已经完成。

@@ -320,6 +320,7 @@ class Settings(BaseSettings):
 
     # 文件操作配置
     file_workspace_enabled: bool = True                          # 文件操作总开关
+    audio_storage_root: Optional[str] = None  # Private recording mount, separate from skills and workspaces
     file_workspace_root: str = "/mnt/nas-workspace"              # NAS 挂载路径（生产）或本地路径（开发）
 
     # Skill 控制面与 Actor Turn Runtime，均默认关闭。

@@ -9,7 +9,7 @@ import asyncio
 import uuid
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from loguru import logger
 
 from api.deps import CurrentUser, CurrentUserId, Database, OrgCtx, ScopedDB, TaskLimitSvc
@@ -177,6 +177,8 @@ async def generate_message(
     """
     user_id = ctx.user_id
 
+    from services.chat_quotes import verify_submission_sources
+    verify_submission_sources(db, user_id, ctx.org_id, conversation_id, body)
     idempotency_service = MessageIdempotencyService(db, user_id, ctx.org_id)
     idempotency_claim = idempotency_service.claim(request, conversation_id, body)
     if idempotency_claim and idempotency_claim.replay_response:
@@ -231,6 +233,9 @@ async def _do_generate_message(
     user_id: str,
 ) -> GenerateResponse | ConversationControlResponse:
     """generate_message 的实际执行逻辑（拆分以支持 try/except 槽位释放）"""
+
+    from services.chat_audio import authorize_recording
+    await authorize_recording(body, user_id, ctx.org_id)
 
     # 控制语义不是新的业务 turn。先读取现有 Actor 状态，再让专用
     # Function Calling 路由器判断；普通消息继续沿用原生成链路。
@@ -514,6 +519,25 @@ async def search_messages(
         org_id=ctx.org_id,
     )
     return result
+
+
+@router.get("/receipt", summary="只读核对原消息请求是否已受理")
+async def get_message_receipt(
+    conversation_id: uuid.UUID,
+    response: Response,
+    ctx: OrgCtx,
+    db: ScopedDB,
+    assistant_message_id: uuid.UUID,
+    client_request_id: str = Query(..., min_length=1, max_length=100),
+    client_task_id: str = Query(..., min_length=1, max_length=100),
+) -> dict[str, str]:
+    response.headers["Cache-Control"] = "no-store"
+    await get_conversation_service(db).get_conversation(
+        str(conversation_id), ctx.user_id, ctx.org_id,
+    )
+    return MessageIdempotencyService(db, ctx.user_id, ctx.org_id).receipt(
+        str(conversation_id), client_request_id, client_task_id, str(assistant_message_id),
+    )
 
 
 @router.get("/{message_id}", response_model=MessageResponse, summary="获取消息详情")

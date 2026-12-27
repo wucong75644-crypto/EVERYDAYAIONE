@@ -160,18 +160,14 @@ export default function MessageContentBlocks({
           if (!text) return null;
           if (part.content_delivery_id) {
             const baseline = streamingTextDisplayBaseline(message.content, idx);
-            return <MarkdownRenderer timingBody key={part.content_delivery_id} content={text}
+            return <div key={part.content_delivery_id} data-quote-index={idx}><MarkdownRenderer timingBody content={text}
               isStreaming={isStreaming && part.content_incomplete === true}
               streamingSegment={`${message.id}:${part.content_delivery_id}`}
-              streamingBaseline={baseline} animateInitial={animateInitialTail} />;
+              streamingBaseline={baseline} animateInitial={animateInitialTail} /></div>;
           }
           if (idx === liveTextIndex) return null;
           return (
-            <MarkdownRenderer
-              timingBody
-              key={idx}
-              content={text}
-            />
+            <div key={idx} data-quote-index={idx}><MarkdownRenderer timingBody content={text} /></div>
           );
         }
         if (part.type === 'tool_result') {
@@ -189,7 +185,7 @@ export default function MessageContentBlocks({
           const img = part as ImagePart;
           const originalUrl = resolveImageOriginalUrl(img) || img.url || '';
           if (!originalUrl) return null;
-          const imgIndex = imageAssets.findIndex((asset) => asset.originalUrl === originalUrl);
+          const imgIndex = imageAssets.findIndex(asset => asset.sourceContentIndex === idx || asset.sourcePart === img);
           // Source identity also recognizes already-persisted show_image blocks.
           const existingImage = img.image_presentation === 'existing_image'
             || (typeof img.source_message_id === 'string' && Number.isInteger(img.source_content_index));

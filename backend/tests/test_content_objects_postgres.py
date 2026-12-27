@@ -831,7 +831,11 @@ async def test_chat_executes_from_registration_to_page_receipt(content_db, monke
             assert raw['id'].endswith(':continued') != history_import
         parsed = ToolCall(raw['id'], raw['name'], native)
         binding = task_image_operations.bindings[raw['id']]
+        prepared = raw['id'] in kwargs.get('prepared_inline_ids', ())
         if kwargs.get('recovery_only'):
+            assert interrupted and crashed
+            assert prepared == before_reserve
+        if kwargs.get('recovery_only') and not prepared:
             assert after_acceptance and crashed
             context = replace(p.execution_context, call_id=parsed.call_id)
             actor = SimpleNamespace(_actor_enabled=True, _actor_invocation_store=object(),

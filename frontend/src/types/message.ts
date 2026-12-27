@@ -29,7 +29,18 @@ export type ContentPart =
   | SkillProposalPart
   | InterruptMarkerPart;
 
+export interface TextQuote {
+  source_message_id: string;
+  source_content_index: number;
+  start: number;
+  end: number;
+  excerpt: string;
+  source_sha256: string;
+  source_artifact_id?: string;
+}
+
 export interface TextPart {
+  quote?: TextQuote;
   type: 'text';
   text: string;
   content_artifact_id?: string;

@@ -75,12 +75,14 @@ describe('sendMessage idempotent retry', () => {
     expect(requestMock.mock.calls[1][0].data).not.toHaveProperty('selected_skill');
   });
 
-  it('retries a timeout with the same IDs and one optimistic update', async () => {
+  it('checks a timeout using the original IDs and loads the accepted history once', async () => {
     requestMock
       .mockRejectedValueOnce(new ApiRequestError(
         'REQUEST_TIMEOUT', '请求超时', undefined, undefined, 'timeout',
       ))
-      .mockResolvedValueOnce(response);
+      .mockResolvedValueOnce({ status: 'accepted', user_message_id: 'actual-user', assistant_message_id: 'assistant-1' })
+      .mockResolvedValueOnce({ id: 'actual-user', role: 'user', conversation_id: 'conv-1', content: 'hello' })
+      .mockResolvedValueOnce(response.assistant_message);
     const subscribeTask = vi.fn();
 
     const pending = sendMessage({
@@ -90,8 +92,12 @@ describe('sendMessage idempotent retry', () => {
     await vi.runAllTimersAsync();
     await expect(pending).resolves.toBe('task-1');
 
-    expect(requestMock).toHaveBeenCalledTimes(2);
-    expect(requestMock.mock.calls[0][0]).toEqual(requestMock.mock.calls[1][0]);
+    expect(requestMock.mock.calls.map(([options]) => options.method)).toEqual(['POST', 'GET', 'GET', 'GET']);
+    expect(requestMock.mock.calls[1][0]).toMatchObject({
+      url: '/conversations/conv-1/messages/receipt',
+      params: { client_request_id: 'request-1', client_task_id: 'task-1', assistant_message_id: 'assistant-1' },
+    });
+    expect(store.addMessage).toHaveBeenCalledWith('conv-1', expect.objectContaining({ id: 'actual-user' }));
     expect(requestMock.mock.calls[0][0]).toMatchObject({
       headers: { 'Idempotency-Key': 'request-1' },
       data: {
@@ -140,58 +146,29 @@ describe('sendMessage idempotent retry', () => {
     );
   });
 
-  it('keeps optimistic state when network outcome remains uncertain', async () => {
-    requestMock.mockRejectedValue(new ApiRequestError(
-      'NETWORK_ERROR', 'Network Error', undefined, undefined, 'network',
-    ));
-    const unsubscribeTask = vi.fn();
-
-    const pending = sendMessage({
-      conversationId: 'conv-1', content: [{ type: 'text', text: 'hello' }],
-      identifiers, unsubscribeTask,
-    });
-    const rejection = expect(pending).rejects.toMatchObject({ sendDisposition: 'uncertain' });
+  it.each([
+    new ApiRequestError('NETWORK_ERROR', 'Network Error', undefined, undefined, 'network'),
+    new ApiRequestError('IDEMPOTENCY_REQUEST_IN_PROGRESS', '处理中', 409, { retry_after: 1 }),
+    new ApiRequestError('API_ERROR', 'Service Unavailable', 503),
+  ])('only reads back an uncertain send (%s)', async error => {
+    requestMock.mockRejectedValueOnce(error).mockResolvedValueOnce({ status: 'unknown' });
+    await expect(sendMessage({
+      conversationId: 'conv-1', content: [{ type: 'text', text: 'hello' }], identifiers,
+    })).rejects.toMatchObject({ sendDisposition: 'uncertain' });
     await vi.runAllTimersAsync();
-    await rejection;
-
-    expect(requestMock).toHaveBeenCalledTimes(3);
-    expect(store.completeStreaming).not.toHaveBeenCalled();
+    expect(requestMock.mock.calls.map(([options]) => options.method)).toEqual(['POST', 'GET']);
     expect(store.removeMessage).not.toHaveBeenCalled();
-    expect(unsubscribeTask).not.toHaveBeenCalled();
+    expect(store.addMessage).not.toHaveBeenCalled();
   });
 
-  it('retries an in-progress idempotency claim after the backend delay', async () => {
-    requestMock
-      .mockRejectedValueOnce(new ApiRequestError(
-        'IDEMPOTENCY_REQUEST_IN_PROGRESS', '请求处理中', 409, { retry_after: 1 },
-      ))
-      .mockResolvedValueOnce(response);
-
-    const pending = sendMessage({
-      conversationId: 'conv-1', content: [{ type: 'text', text: 'hello' }], identifiers,
-    });
-    await vi.advanceTimersByTimeAsync(999);
-    expect(requestMock).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(1);
-    await expect(pending).resolves.toBe('task-1');
-
-    expect(requestMock).toHaveBeenCalledTimes(2);
-    expect(requestMock.mock.calls[0][0]).toEqual(requestMock.mock.calls[1][0]);
-  });
-
-  it('retries an unstructured 503 with the same request', async () => {
-    requestMock
-      .mockRejectedValueOnce(new ApiRequestError('API_ERROR', 'Service Unavailable', 503))
-      .mockResolvedValueOnce(response);
-
-    const pending = sendMessage({
-      conversationId: 'conv-1', content: [{ type: 'text', text: 'hello' }], identifiers,
-    });
-    await vi.runAllTimersAsync();
-    await expect(pending).resolves.toBe('task-1');
-
-    expect(requestMock).toHaveBeenCalledTimes(2);
-    expect(requestMock.mock.calls[0][0]).toEqual(requestMock.mock.calls[1][0]);
+  it('does not synthesize a user message for a control receipt', async () => {
+    requestMock.mockRejectedValueOnce(new ApiRequestError('API_ERROR', 'timeout', 504))
+      .mockResolvedValueOnce({ status: 'accepted', kind: 'control' });
+    const unsubscribeTask = vi.fn();
+    await sendMessage({ conversationId: 'conv-1', content: [{ type: 'text', text: '暂停' }], identifiers, unsubscribeTask });
+    expect(requestMock.mock.calls.map(([options]) => options.method)).toEqual(['POST', 'GET']);
+    expect(store.addMessage).not.toHaveBeenCalled();
+    expect(unsubscribeTask).toHaveBeenCalledWith('task-1');
   });
 
   it('does not retry an explicit business rejection', async () => {
@@ -204,7 +181,8 @@ describe('sendMessage idempotent retry', () => {
     })).rejects.toMatchObject({ sendDisposition: 'rejected' });
 
     expect(requestMock).toHaveBeenCalledTimes(1);
-    expect(store.removeMessage).toHaveBeenCalledWith('user-1');
+    expect(store.removeOptimisticMessage).toHaveBeenCalledWith('conv-1', 'user-1');
+    expect(store.removeOptimisticMessage).toHaveBeenCalledWith('conv-1', 'assistant-1');
   });
 });
 

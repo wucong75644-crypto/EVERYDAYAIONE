@@ -29,7 +29,7 @@ import { MODAL_CLOSE_ANIMATION_DURATION } from '../../../constants/animations';
 
 export default function InputControls(props: InputControlsProps) {
   const {
-    prompt, onPromptChange, onSubmit, onAudioSubmit, onKeyDown,
+    prompt, onPromptChange, onSubmit, audioEnabled, onKeyDown,
     isSubmitting, sendButtonDisabled, sendButtonTooltip,
     selectedModel, availableModels, modelSelectorLocked, modelSelectorLockTooltip, onSelectModel,
     estimatedCredits, creditsHighlight,
@@ -44,7 +44,7 @@ export default function InputControls(props: InputControlsProps) {
     onSaveSettings, onResetSettings,
     attachments, onRemoveAttachment, onOpenWorkspace, onUnifiedFiles, workspaceOpen = false,
     recordingState, audioBlob, audioDuration, onStartRecording, onStopRecording, onClearRecording,
-    requiresImageUpload = false, sendError, hasQuotedImage = false,
+    requiresImageUpload = false, sendError: draftError, hasQuotedImage = false,
     isStreaming = false, onStop,
     effectiveModelType = selectedModel.type, smartSubMode, onSmartSubModeChange,
     mentionDropdownVisible = false, mentionResults = [], mentionActiveIndex = 0,
@@ -129,6 +129,10 @@ export default function InputControls(props: InputControlsProps) {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, [showUploadMenu, showAdvancedDropdown]);
 
+  const sendError = audioBlob && !audioEnabled
+    ? '录音未发送，内容已保留。当前模型不支持录音，请切换到支持音频的聊天模型或移除录音。'
+    : draftError;
+
   // 判断条件
   const supportsDeepThinking = selectedModel.capabilities.thinkingEffort === true;
   const hasContent = prompt.trim().length > 0 || attachments.length > 0
@@ -136,8 +140,8 @@ export default function InputControls(props: InputControlsProps) {
   const canSubmit = !sendButtonDisabled && !skillScopeBlocked && (hasContent || audioBlob);
 
   // 发送/语音按钮互斥显示
-  const showSendButton = hasContent || audioBlob;
-  const showVoiceButton = !showSendButton && selectedModel.capabilities.audioInput && onAudioSubmit;
+  const showSendButton = recordingState !== 'recording' && (hasContent || audioBlob);
+  const showVoiceButton = recordingState === 'recording' || (!showSendButton && audioEnabled);
 
   return (
     <div
@@ -151,6 +155,9 @@ export default function InputControls(props: InputControlsProps) {
         !sendError && !isDragging && permissionMode !== 'plan' && permissionMode !== 'ask' && 'border-border-default hover:shadow-md',
       )}
     >
+        {sendError && <div role="alert" className="mx-2 mt-2 break-words rounded-lg bg-error-light px-3 py-2 text-sm text-error">
+          {sendError}
+        </div>}
       {/* 拖拽提示 */}
       {isDragging && (
         <div className="absolute inset-0 z-10 flex items-center justify-center bg-accent-light/95 rounded-2xl pointer-events-none">
@@ -184,7 +191,7 @@ export default function InputControls(props: InputControlsProps) {
         {/* 音频预览区域 */}
         {audioBlob && (
           <AudioPreview
-            audioURL={URL.createObjectURL(audioBlob)}
+            recording={audioBlob}
             recordingTime={audioDuration}
             onClear={onClearRecording}
           />
@@ -215,7 +222,7 @@ export default function InputControls(props: InputControlsProps) {
               if (skillScopeBlocked && event.key === 'Enter' && !event.shiftKey) event.preventDefault();
               else onKeyDown(event);
             }}
-            placeholder={hasQuotedImage ? '描述你想要的修改...' : requiresImageUpload ? '该模型需要先上传图片才能生成哦～' : smartSubMode === 'image-ecom' ? '描述你的产品和需求，如"221色拼豆收纳盒 淘宝5张主图"' : '发送消息...'}
+            placeholder={effectiveModelType === 'image' && smartSubMode !== 'image-ecom' && hasQuotedImage ? '描述你想要的修改...' : requiresImageUpload ? '该模型需要先上传图片才能生成哦～' : smartSubMode === 'image-ecom' ? '描述你的产品和需求，如"221色拼豆收纳盒 淘宝5张主图"' : '发送消息...'}
             className="min-w-0 flex-1 resize-none border-none outline-none bg-transparent text-text-primary placeholder:text-text-disabled text-base leading-6 pt-2 pb-1 min-h-[44px] max-h-[120px] overflow-y-auto"
             rows={1}
             disabled={isSubmitting}
@@ -449,10 +456,8 @@ export default function InputControls(props: InputControlsProps) {
               <AudioRecorder
                 isRecording={recordingState === 'recording'}
                 recordingTime={audioDuration}
-                audioURL={audioBlob ? URL.createObjectURL(audioBlob) : null}
                 onStartRecording={onStartRecording}
                 onStopRecording={onStopRecording}
-                onClearAudio={onClearRecording}
                 disabled={isSubmitting}
               />
             ) : (

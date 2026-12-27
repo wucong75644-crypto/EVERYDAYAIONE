@@ -4,7 +4,7 @@
  * 提供图片上传等文件上传功能
  */
 
-import { request } from './api';
+import { request, type RequestOwner } from './api';
 
 export interface UploadImageResponse {
   url: string;
@@ -28,12 +28,13 @@ export interface UploadImageResponse {
  * - OSS CDN URL 供视觉模型多模态注入 + 前端展示
  * 返回字段除 url 外还含 name + workspace_path，前端构造 ImagePart 时透传。
  */
-export async function uploadImageFile(file: File): Promise<UploadImageResponse> {
+export async function uploadImageFile(file: File, expectedOwner?: RequestOwner): Promise<UploadImageResponse> {
   const formData = new FormData();
   formData.append('file', file);
   return request<UploadImageResponse>({
     method: 'POST',
     url: '/images/upload',
+    expectedOwner,
     data: formData,
   });
 }

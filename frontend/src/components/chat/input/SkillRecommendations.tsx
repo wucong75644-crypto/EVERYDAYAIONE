@@ -1,7 +1,8 @@
+import { useDraftScope } from '../../../hooks/useDraftSlot';
 import { useEffect, useState } from 'react';
 import { ArrowLeft, Check, Images, Info, SlidersHorizontal, X } from 'lucide-react';
 import {
-  getSkillRecommendations, sendSkillRecommendationFeedback, skillVersion, supportsSkillMode, type SkillTaskMode,
+  skillRequestScope, getSkillRecommendations, sendSkillRecommendationFeedback, skillVersion, supportsSkillMode, type SkillTaskMode,
   type SkillBinding, type SkillFileType, type SkillRecommendation, type SkillRecommendationBatch, type SkillSummary,
 } from '../../../services/skills';
 
@@ -30,7 +31,8 @@ export default function SkillRecommendations({ conversationId, skills, disabled,
   const [fileType, setFileType] = useState<SkillFileType | ''>('');
   const [view, setView] = useState<'list' | 'detail' | 'files'>('list');
   const [detailId, setDetailId] = useState<string | null>(null);
-  const requestKey = JSON.stringify([conversationId, fileType, permissionMode, enabled, taskMode]);
+  const owner = useDraftScope()?.owner;
+  const requestKey = JSON.stringify([conversationId, fileType, permissionMode, enabled, taskMode, owner]);
   const [loaded, setLoaded] = useState<{ key: string; batch: SkillRecommendationBatch } | null>(null);
   const batch = loaded?.key === requestKey ? loaded.batch : null;
   const [dismissed, setDismissed] = useState<{ key: string; ids: string[] } | null>(null);
@@ -38,13 +40,13 @@ export default function SkillRecommendations({ conversationId, skills, disabled,
   useEffect(() => {
     if (!enabled) return;
     let current = true;
-    void getSkillRecommendations(conversationId, fileType ? [fileType] : [], permissionMode, ...(taskMode !== 'smart' ? [taskMode] as const : [])).then(result => {
+    void getSkillRecommendations(conversationId, fileType ? [fileType] : [], permissionMode, ...skillRequestScope(taskMode, owner)).then(result => {
       if (current) setLoaded({ key: requestKey, batch: result });
     }).catch(() => {
       if (current) setLoaded({ key: requestKey, batch: { status: 'unavailable', recommendation_id: null, candidates: [] } });
     });
     return () => { current = false; };
-  }, [conversationId, fileType, permissionMode, requestKey, enabled, taskMode]);
+  }, [conversationId, fileType, permissionMode, requestKey, enabled, taskMode, owner]);
 
   const candidates = enabled && batch?.status === 'ready' ? batch.candidates.filter(c =>
     !(dismissed?.key === requestKey && dismissed.ids.includes(c.skill_id))
@@ -59,7 +61,7 @@ export default function SkillRecommendations({ conversationId, skills, disabled,
   const activeView = view === 'files' && !filesEnabled ? 'list' : view;
   const feedback = (skill: SkillRecommendation, value: 'selected' | 'not_relevant') => {
     if (batch?.recommendation_id) void sendSkillRecommendationFeedback(
-      conversationId, batch.recommendation_id, skill, value,
+      conversationId, batch.recommendation_id, skill, value, ...(owner ? [owner] as const : []),
     ).catch(() => setFeedbackFailed(requestKey));
   };
   const requiredCapabilityUnavailable = (skill: SkillSummary) =>

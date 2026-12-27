@@ -100,6 +100,28 @@ describe('useInputSubmission', () => {
     expect(options.handleChatMessage).toHaveBeenCalledWith('保留这段输入', 'conversation-1', mixed.imageInputs, mixed.files, null, mixed.orderedAttachments, selection);
   });
 
+  it.each([
+    { effectiveModelType: 'image', isEcomMode: false },
+    { effectiveModelType: 'video', isEcomMode: false },
+    { effectiveModelType: 'chat', isEcomMode: true },
+  ] as const)('模式 $effectiveModelType 电商 $isEcomMode 不得丢弃文件后仅发送图片', async mode => {
+    const options = makeOptions({
+      ...mode, conversationId: null, hasImages: true, takeSelectedSkill: vi.fn(),
+      attachmentSnapshot: snapshot([image('photo.png', 'https://example.test/photo.png'),
+        file('report.pdf', 'https://example.test/report.pdf')]),
+    });
+    const { result } = renderHook(() => useInputSubmission(options));
+    await act(() => result.current.handleSubmit());
+    expect(options.setSendError).toHaveBeenCalledWith(expect.stringContaining('输入已保留'));
+    expect(options.clearPromptForSubmission).not.toHaveBeenCalled();
+    expect(options.detachAttachmentsForSubmission).not.toHaveBeenCalled();
+    expect(options.takeSelectedSkill).not.toHaveBeenCalled();
+    expect(createConversation).not.toHaveBeenCalled();
+    expect(options.handleImageGeneration).not.toHaveBeenCalled();
+    expect(options.handleVideoGeneration).not.toHaveBeenCalled();
+    expect(options.handleChatMessage).not.toHaveBeenCalled();
+  });
+
   it('does not consume a selection when submission is disabled or text is steering the active turn', async () => {
     const takeSelectedSkill = vi.fn();
     const options = makeOptions({ takeSelectedSkill, getSendButtonState: () => ({ disabled: true }) });
@@ -453,13 +475,14 @@ describe('useInputSubmission', () => {
     vi.mocked(uploadAudio).mockResolvedValue({
       audio_url: 'https://cdn.example.com/audio.webm', duration: 3, size: 100,
     });
-    const options = makeOptions({ audioBlob: new Blob(['audio'], { type: 'audio/webm' }) });
+    const options = makeOptions({ audioEnabled: true, audioBlob: new Blob(['audio'], { type: 'audio/webm' }) });
     const { result } = renderHook(() => useInputSubmission(options));
 
     await act(() => result.current.handleSubmit());
 
     expect(options.handleChatMessage).toHaveBeenCalledWith(
-      '[语音消息]', 'conversation-1', ['https://cdn.example.com/audio.webm'],
+      options.prompt, 'conversation-1', null, null, null, [], undefined,
+      {part:{type:'audio',url:'https://cdn.example.com/audio.webm',duration:3},blob:options.audioBlob}, undefined,
     );
     expect(options.clearRecording).toHaveBeenCalledOnce();
   });
@@ -576,4 +599,147 @@ it.each([false, true])('submits as a new message only after a confirmed closed s
   expect(options.clearConfirmedSteer).not.toHaveBeenCalled();
   expect(restore).toHaveBeenCalledTimes(withAttachments ? 1 : 0);
   expect(options.setSendError).not.toHaveBeenCalledWith(expect.stringContaining('送达状态未确认'));
+});
+
+import { DraftProvider, useDraftScope, useDraftState } from '../../../../hooks/useDraftSlot';
+import { useTurnSkillSelection } from '../useTurnSkillSelection';
+import { getAvailableSkills, type SkillSummary } from '../../../../services/skills';
+import { useChatAttachments } from '../../attachments/useChatAttachments';
+import type { ReactNode } from 'react';
+
+vi.mock('../../../../services/skills', async importOriginal => ({
+  ...await importOriginal<typeof import('../../../../services/skills')>(), getAvailableSkills: vi.fn(),
+}));
+
+function renderEditor(options: Partial<UseInputSubmissionOptions> = {}) {
+  let id = options.conversationId === undefined ? 'a' : options.conversationId;
+  let actor = 'user';
+  const base = makeOptions(options);
+  const editor = renderHook(() => {
+    const scope = useDraftScope()!;
+    const [prompt, setPrompt] = useDraftState('');
+    const [notice, setNotice] = useDraftState<string | null>(null, false);
+    const [knowledge, selectKnowledge] = useDraftState<string>('');
+    const skill = useTurnSkillSelection(id, true);
+    const attachments = useChatAttachments();
+    const { handleSubmit } = useInputSubmission({
+      ...base, conversationId: id, prompt,
+      setSendError(value) { setNotice(value); base.setSendError(value); },
+      draftSkill: skill.selected ?? undefined,
+      attachmentSnapshot: attachments.submissionSnapshot,
+      knowledgeRefs: knowledge ? [{ root: { kind: 'object', id: knowledge }, policy: 'latest_saved' }] : [],
+    });
+    return { handleSubmit, notice, prompt, setPrompt, knowledge, selectKnowledge, skill, attachments, scope };
+  }, { wrapper: ({children}: {children: ReactNode}) =>
+    <DraftProvider key={actor} conversationId={id}>{children}</DraftProvider> });
+  return { ...editor, base, select: (next: string | null, who = actor) => {
+    id = next; actor = who; editor.rerender();
+  }};
+}
+
+describe('scoped editor submission', () => {
+  it('isolates a late rejection, preserving the entire original and newer draft separately', async () => {
+    let fail!: (error: Error) => void;
+    const sending = new Promise<void>((_, reject) => { fail = reject; });
+    const handler = vi.fn(() => sending);
+    const { result, select } = renderEditor({handleChatMessage: handler});
+    const skill = {skill_id: 'orders', revision: 'v1'} as SkillSummary;
+    vi.mocked(getAvailableSkills).mockResolvedValue([skill]);
+    act(() => {
+      result.current.setPrompt('  A原文 ');
+      result.current.selectKnowledge('root');
+      result.current.skill.select(skill, 'a');
+      result.current.attachments.addQuotedImage({url:'https://cdn.example.com/p.png'});
+    });
+    let pending!: Promise<void>;
+    await act(async () => { pending = result.current.handleSubmit(); void result.current.handleSubmit(); });
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(result.current.prompt).toBe('');
+    expect(result.current.knowledge).toBe('');
+    expect(result.current.attachments.attachments).toHaveLength(0);
+    act(() => result.current.setPrompt('A新稿'));
+    select('b');
+    act(() => result.current.setPrompt('B新稿'));
+    await act(async () => { fail(new Error('rejected')); await pending; });
+    expect(result.current.prompt).toBe('B新稿');
+    expect(result.current.notice).toBeNull();
+    expect(result.current.scope.saved).toBe(false);
+    select('a');
+    expect(result.current.prompt).toBe('A新稿');
+    expect(result.current.notice).toBeNull();
+    expect(result.current.scope.saved).toBe(true);
+    act(() => result.current.scope.toggle(false));
+    expect(result.current.prompt).toBe('  A原文 ');
+    expect(result.current.notice).toBe('未发送，内容已保留。rejected');
+    expect(result.current.knowledge).toBe('root');
+    expect(result.current.skill.selected).toEqual(skill);
+    expect(result.current.attachments.attachments).toHaveLength(1);
+    act(() => result.current.scope.toggle(false));
+    expect(result.current.prompt).toBe('A新稿');
+    expect(result.current.notice).toBeNull();
+    select('a','other');
+    expect(result.current.prompt).toBe('');
+    expect(result.current.scope.saved).toBe(false);
+  });
+
+  it('restores a rejected first conversation and ignores callbacks to retired generations', async () => {
+    vi.mocked(createConversation).mockRejectedValueOnce(new Error('not created'));
+    const { result, base, select } = renderEditor({ conversationId: null });
+    act(() => result.current.setPrompt('draft'));
+    await act(() => result.current.handleSubmit());
+    expect(result.current.prompt).toBe('draft');
+    expect(base.handleChatMessage).not.toHaveBeenCalled();
+    const stale = result.current.setPrompt;
+    vi.mocked(createConversation).mockResolvedValueOnce({id:'c'} as Awaited<ReturnType<typeof createConversation>>);
+    await act(() => result.current.handleSubmit());
+    select('c');
+    expect(result.current.prompt).toBe('');
+    select('other');
+    act(() => stale('late'));
+    expect(result.current.prompt).toBe('');
+  });
+
+  it('does not expose unknown requests as drafts or resurrect stale Skill permissions', async () => {
+    const handler = vi.fn().mockRejectedValue(new ApiRequestError('NETWORK_ERROR','lost',undefined,undefined,'network','uncertain'));
+    const {result, base} = renderEditor({handleChatMessage: handler});
+    act(() => result.current.setPrompt('active'));
+    await act(() => result.current.handleSubmit());
+    expect(result.current.scope.saved).toBe(false);
+    expect(result.current.prompt).toBe('');
+    vi.mocked(getAvailableSkills).mockResolvedValue([]);
+    act(() => {
+      result.current.skill.select({skill_id:'old', revision:'v1'} as SkillSummary,'a');
+      result.current.setPrompt('active');
+    });
+    await act(() => result.current.handleSubmit());
+    expect(base.setSendError).toHaveBeenCalledWith(expect.stringContaining('失效'));
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+});
+
+it.each(['unsupported','upload failed','rejected'])('retains the recording on %s', async reason => {
+  vi.clearAllMocks();
+  vi.mocked(uploadAudio).mockReset();
+  const blob = new Blob(['recording']);
+  if (reason === 'upload failed') vi.mocked(uploadAudio).mockRejectedValueOnce(new Error('请稍后重试'));
+  else vi.mocked(uploadAudio).mockResolvedValueOnce({audio_url:'/audio/recordings/test',duration:3,size:512});
+  const options = makeOptions({audioBlob:blob, audioEnabled:reason!=='unsupported', prompt:'',
+    handleChatMessage:vi.fn().mockRejectedValue(new Error('rejected'))});
+  const {result} = renderHook(() => useInputSubmission(options));
+  await act(() => result.current.handleSubmit());
+  expect(uploadAudio).toHaveBeenCalledTimes(reason==='unsupported' ? 0 : 1);
+  expect(options.handleChatMessage).toHaveBeenCalledTimes(reason==='rejected' ? 1 : 0);
+  expect(options.clearRecording).not.toHaveBeenCalled();
+  expect(options.setSendError).toHaveBeenCalled();
+});
+
+it('does not label a pending receipt as a rejected draft', async () => {
+  const {result} = renderEditor({handleChatMessage:vi.fn().mockRejectedValue(
+    new ApiRequestError('TIMEOUT','timeout',undefined,undefined,'timeout','uncertain'),
+  )});
+  act(() => result.current.setPrompt('pending'));
+  await act(() => result.current.handleSubmit());
+  expect(result.current.notice).toBeNull();
+  expect(result.current.prompt).toBe('');
+  expect(result.current.scope.saved).toBe(false);
 });

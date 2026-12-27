@@ -193,6 +193,12 @@ class GoogleChatAdapter(BaseChatAdapter):
                         if text.strip():
                             parts.append({"text": text})
 
+                    elif item_type == "input_audio":
+                        audio = item["input_audio"]
+                        if audio.get("format") != "wav" or not isinstance(audio.get("data"), bytes):
+                            raise ValueError("Invalid native audio input")
+                        parts.append({"inline_data": {"mime_type": "audio/wav", "data": audio["data"]}})
+
                     elif item_type == "image_url":
                         media_url = item.get("image_url", {}).get("url", "")
                         if media_url:

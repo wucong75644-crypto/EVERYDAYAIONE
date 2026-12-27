@@ -11,6 +11,7 @@ export type GenerationType = 'chat' | 'image' | 'image_ecom' | 'video' | 'audio'
 export type MessageOperation = 'send' | 'regenerate' | 'retry' | 'regenerate_single';
 
 export interface SendOptions {
+  expectedOwner?: import('./api').RequestOwner;
   knowledgeRefs?: KnowledgeReference[];
   selectedSkill?: SkillSelection;
   skillTaskMode?: SkillTaskMode;
@@ -70,8 +71,10 @@ export function getSendFailureDisposition(
   error: unknown,
 ): 'rejected' | 'recorded_failure' | 'uncertain' {
   const apiError = toApiRequestError(error);
+  if (apiError.code === 'SESSION_RESPONSE_CHANGED') return 'uncertain';
   if (apiError.code === 'IMAGE_GENERATION_FAILED') return 'recorded_failure';
   if (apiError.transport === 'timeout' || apiError.transport === 'network') return 'uncertain';
+  if (apiError.status === 408) return 'uncertain';
   if (apiError.status === 409 && apiError.code === 'IDEMPOTENCY_REQUEST_IN_PROGRESS') {
     return 'uncertain';
   }
@@ -265,9 +268,16 @@ export function rollbackOnError(
       clientTaskId: ctx.clientTaskId,
     });
   }
-  store.completeStreaming(conversationId);
-  store.setIsSending(false);
+  if (!store.streamingMessages || store.streamingMessages.get(conversationId) === ctx.assistantMessageId) {
+    store.completeStreaming(conversationId);
+    store.setIsSending(false);
+  }
 
+  if (operation === 'send' && (!generationType || generationType === 'chat')) {
+    store.removeOptimisticMessage(conversationId, ctx.userMessageId);
+    store.removeOptimisticMessage(conversationId, ctx.assistantMessageId);
+    return;
+  }
   if (apiError.code === 'INSUFFICIENT_CREDITS') {
     if (ctx.originalAssistant) {
       store.updateMessage(ctx.assistantMessageId, ctx.originalAssistant);

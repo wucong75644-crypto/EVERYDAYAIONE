@@ -70,3 +70,31 @@ describe('createAttachmentSubmissionSnapshot', () => {
     ))).toEqual(['https://cdn/a.png', 'https://cdn/b.pdf', 'https://cdn/c.png']);
   });
 });
+
+it('keeps ordered identities through removal, resubmission and history parsing', async () => {
+  const { createTextWithAttachments } = await import('../../../../services/messageSender');
+  const { getImageAssets, normalizeMessage } = await import('../../../../utils/messageUtils');
+  const url = 'https://cdn.example.com/shared.png';
+  const image = (i: number): ChatAttachment => ({
+    id: 'image' + i, sourceId: 'image' + i, source: 'quote', kind: 'image', status: 'ready',
+    assetId: 'asset', sourceMessageId: i ? 'second' : 'first', sourceContentIndex: i,
+    sourceTaskId: i ? 'task2' : 'task1', originalUrl: url, previewUrl: url, name: 'shared.png',
+  });
+  const file = (i: number): ChatAttachment => ({
+    id: 'file' + i, sourceId: 'file' + i, source: 'upload', kind: 'file', status: 'ready',
+    url: 'https://cdn.example.com/file' + i, name: i + '.txt', mimeType: 'text/plain', size: 10,
+  });
+  const all = [image(0), file(1), image(1), file(2), image(2)];
+  const send = (input: ChatAttachment[]) => createTextWithAttachments('说明',
+    createAttachmentSubmissionSnapshot(input).orderedAttachments);
+  expect(send(all).map(p => p.type)).toEqual(['text', 'image', 'file', 'image', 'file', 'image']);
+  const remaining = all.filter((_, i) => i !== 2);
+  const original = send(remaining);
+  expect(send(remaining)).toEqual(original);
+  const history = normalizeMessage({ id: 'msg', conversation_id: 'c', role: 'user', content: JSON.stringify(original) });
+  expect(history.content.map(p => p.type)).toEqual(['text', 'image', 'file', 'file', 'image']);
+  expect(getImageAssets(history).map(a => [a.sourceContentIndex, a.sourcePart?.source_message_id,
+    a.sourcePart?.source_content_index, a.sourcePart?.source_task_id])).toEqual([
+    [1, 'first', 0, 'task1'], [4, 'second', 2, 'task2'],
+  ]);
+});

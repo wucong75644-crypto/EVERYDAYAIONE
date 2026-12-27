@@ -4,6 +4,7 @@
 
 /** 模型基础信息（来自后端） */
 export interface ModelInfo {
+  audio_input?: boolean;
   id: string;
   status: string;
 }

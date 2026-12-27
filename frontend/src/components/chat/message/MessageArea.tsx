@@ -288,24 +288,18 @@ export default function MessageArea({
     [conversationId, replaceMessage, appendMessage]
   );
 
-  // 提取所有图片资产（预览用原图，缩略条用 thumbnailUrl）
-  const allImageAssets = useMemo<ImageAsset[]>(() => {
-    return mergedMessages.flatMap(m => getImageAssets(m));
+  // Build the preview and its message offsets in the same pass. Different
+  // messages and blocks can refer to the same display URL.
+  const { allImageAssets, imageOffsets } = useMemo(() => {
+    const allImageAssets: ImageAsset[] = [];
+    const imageOffsets = new Map<string, number>();
+    for (const message of mergedMessages) {
+      const assets = getImageAssets(message);
+      if (assets.length) imageOffsets.set(message.id, allImageAssets.length);
+      allImageAssets.push(...assets);
+    }
+    return { allImageAssets, imageOffsets };
   }, [mergedMessages]);
-
-  // 创建图片原图 URL 索引 Map（O(1) 查找优化）
-  const imageUrlIndexMap = useMemo(() => {
-    const map = new Map<string, number>();
-    allImageAssets.forEach((asset, index) => map.set(asset.originalUrl, index));
-    return map;
-  }, [allImageAssets]);
-
-  // 计算每条消息的第一张图片索引
-  const getImageIndex = useCallback((message: Message): number => {
-    const assets = getImageAssets(message);
-    if (assets.length === 0) return -1;
-    return imageUrlIndexMap.get(assets[0].originalUrl) ?? -1;
-  }, [imageUrlIndexMap]);
 
   // 重新生成相关状态（由 message.status 管理）
 
@@ -493,7 +487,7 @@ export default function MessageArea({
                     (part) => part.type === 'interrupt_marker'
                       && part.reason === 'user_pause',
                   );
-                const imageIndex = getImageIndex(message);
+                const imageIndex = imageOffsets.get(message.id) ?? -1;
                 const isLastAi = message.id === lastCompletedAiId;
 
                 return (

@@ -521,7 +521,8 @@ class MessageResponse(BaseModel):
 
         # 构建 content
         # 如果只有文本，返回字符串；否则返回数组
-        if len(msg.content) == 1 and isinstance(msg.content[0], TextPart):
+        if (len(msg.content) == 1 and isinstance(msg.content[0], TextPart)
+                and set(serialize_content_part(msg.content[0])) == {"type", "text"}):
             content_value: Union[str, List[Dict[str, Any]]] = text_content
         else:
             content_value = serialize_content_parts(msg.content)

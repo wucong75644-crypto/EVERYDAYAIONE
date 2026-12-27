@@ -56,7 +56,6 @@ const PRO_IMAGE_MODEL = ALL_MODELS.find((m) => m.id === 'nano-banana-pro')!;
 function defaultParams() {
   return {
     hasImage: false,
-    hasQuotedImage: false,
     conversationId: null as string | null,
     conversationModelId: null as string | null,
     onAutoSaveModel: vi.fn(),
@@ -72,6 +71,28 @@ beforeEach(() => {
 // ============================================================
 // 初始状态
 // ============================================================
+
+describe('图片与任务类型', () => {
+  it('已有聊天会话添加图片不切到生图，仍可主动选择编辑', async () => {
+    const params = { ...defaultParams(), conversationId: 'chat', conversationModelId: CHAT_MODEL.id };
+    const { result, rerender } = renderHook((hasImage) => useModelSelection({ ...params, hasImage }), { initialProps: false });
+    await act(async () => {});
+    expect(result.current.selectedModel.id).toBe(CHAT_MODEL.id);
+    await act(async () => rerender(true));
+    expect(result.current.selectedModel.id).toBe(CHAT_MODEL.id);
+    expect(params.onAutoSaveModel).not.toHaveBeenCalled();
+    act(() => result.current.handleUserSelectModel(EDIT_MODEL));
+    expect(result.current.selectedModel.id).toBe(EDIT_MODEL.id);
+  });
+
+  it('原会话使用文生图时仍可添加参考图切换到编辑', async () => {
+    const params = { ...defaultParams(), conversationId: 'draw', conversationModelId: IMAGE_MODEL.id };
+    const { result, rerender } = renderHook((hasImage) => useModelSelection({ ...params, hasImage }), { initialProps: false });
+    await act(async () => {});
+    await act(async () => rerender(true));
+    expect(result.current.selectedModel.id).toBe(EDIT_MODEL.id);
+  });
+});
 
 describe('初始状态', () => {
   it('默认选中智能模型（auto）', () => {

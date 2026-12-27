@@ -518,3 +518,31 @@ def test_completed_output_discovery_does_not_repeat_frozen_queued_submission(sta
     assert source['available'] is not failed
     assert source['reference'] == {'message_id':'generated','content_index':0} if not failed else 'reference' not in source
     assert row == before
+
+
+def test_submission_same_url_different_blocks_and_asset_mismatch(context):
+    from core.exceptions import ValidationError
+    from schemas.message import GenerateRequest, serialize_content_parts
+    from services.chat_quotes import verify_submission_sources
+
+    row, owner, _, _ = context
+    owner.db.set_table_data('conversations', [{'id': owner.conversation_id, 'user_id': owner.user_id, 'org_id': None}])
+    url = 'https://media.test/same'
+    for index in (1, 3):
+        row['content'][index].update(url=url, asset_id=f'asset-{index}')
+    owner.db.set_table_data('messages', [row])
+    assets = [dict(id=f'asset-{index}', org_id=None, storage_owner_key=owner.user_id, storage_scope='user',
+                   status='ready', media_type='image', workspace_path=row['content'][index]['workspace_path'])
+              for index in (1, 3)]
+    owner.db.set_table_data('user_assets', [*assets, dict(assets[1], id='different-asset')])
+    def image(index):
+        return dict(row['content'][index], source_message_id=row['id'], source_content_index=index,
+                    url=url+'?signature=rotated')
+    content = [image(3), dict(type='text', text='第一处'), image(1), dict(type='text', text='另一处'), image(3)]
+    body = GenerateRequest(content=content)
+    verify_submission_sources(owner.db, owner.user_id, None, owner.conversation_id, body)
+    assert serialize_content_parts(body.content) == content
+    for damage in (dict(source_content_index=1), dict(asset_id='different-asset'), dict(source_task_id='wrong')):
+        altered = GenerateRequest(content=[dict(image(3), **damage)])
+        with pytest.raises(ValidationError):
+            verify_submission_sources(owner.db, owner.user_id, None, owner.conversation_id, altered)

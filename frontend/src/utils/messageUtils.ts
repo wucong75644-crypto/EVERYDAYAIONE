@@ -68,8 +68,8 @@ export function getImageAssets(message: Message): ImageAsset[] {
   if (!Array.isArray(message.content)) return [];
 
   return message.content
-    .filter((p): p is ImagePart => p.type === 'image')
-    .map((p): ImageAsset | null => {
+    .map((p, index): ImageAsset | null => {
+      if (p.type !== 'image') return null;
       const originalUrl = resolveImageOriginalUrl(p);
       if (!originalUrl) return null;
       return {
@@ -80,7 +80,7 @@ export function getImageAssets(message: Message): ImageAsset[] {
         ...(p.height ? { height: p.height } : {}),
         ...(p.name ? { filename: p.name } : {}),
         sourcePart: p,
-        sourceContentIndex: message.content.indexOf(p),
+        sourceContentIndex: index,
       };
     })
     .filter((asset): asset is ImageAsset => !!asset);

@@ -284,6 +284,22 @@ async def prepare_chat_stream(
                 candidate_allowed=candidate_allowed,
                 browse_visible=_browse_visibility(context, registry, policy, permitted, target),
                 usage_visible=_usage_visibility(context, registry, permitted, target, prepared.recovery_receipts))
+        from services.chat_quotes import text_quotes, project_quotes
+        quotes = text_quotes(content)
+        if quotes:
+            kwargs["messages"] = project_quotes(
+                handler.db, user_id, handler.org_id, conversation_id,
+                kwargs["messages"], quotes, allowed=bool(context.personal_context_allowed
+                    and not context.authorization_snapshot.get("access_denied_reason")),
+            )
+        from services.chat_audio import provider_recording, recording
+        audio = recording(content)
+        if audio is not None:
+            kwargs["messages"] = await provider_recording(
+                kwargs["messages"], audio, session.model_id, user_id, handler.org_id,
+                allowed=bool(context.personal_context_allowed
+                             and not context.authorization_snapshot.get("access_denied_reason")),
+            )
         # Keep the filtered function available for each retry. The adapter decides
         # whether its hosted implementation can replace it for the actual model.
         return {**kwargs, "tools": tools, "enable_builtin_tools": search_allowed}

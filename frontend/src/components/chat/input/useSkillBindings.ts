@@ -1,5 +1,6 @@
+import { useDraftScope } from '../../../hooks/useDraftSlot';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { addSkillBinding, getAvailableSkills, getSkillBindings, removeSkillBinding,
+import { addSkillBinding, skillRequestScope, getAvailableSkills, getSkillBindings, removeSkillBinding,
   type SkillBinding, type SkillSummary, type SkillTaskMode } from '../../../services/skills';
 import { ApiRequestError } from '../../../services/api';
 
@@ -10,6 +11,7 @@ interface Confirmation {
 
 /** Shared by the picker and tags; a write changes scope only after server acknowledgement. */
 export function useSkillBindings(conversationId: string | null, enabled: boolean, taskMode: SkillTaskMode = 'smart') {
+  const owner = useDraftScope()?.owner;
   const [data, setData] = useState<{ id: string; mode: SkillTaskMode; bindings: SkillBinding[] } | null>(null);
   const [loading, setLoading] = useState(false);
   const [pending, setPending] = useState(false);
@@ -29,7 +31,7 @@ export function useSkillBindings(conversationId: string | null, enabled: boolean
     setError('');
     setRejected(false);
     try {
-      const result = await getSkillBindings(conversationId, ...(taskMode !== 'smart' ? [taskMode] as const : []));
+      const result = await getSkillBindings(conversationId, ...skillRequestScope(taskMode, owner));
       if (version !== requests.current.version) return;
       setData({ id: conversationId, mode: taskMode, bindings: result });
       // A timed-out write may have succeeded. Reconcile from the server before enabling send.
@@ -42,7 +44,7 @@ export function useSkillBindings(conversationId: string | null, enabled: boolean
     } finally {
       if (version === requests.current.version) setLoading(false);
     }
-  }, [enabled, conversationId, taskMode]);
+  }, [enabled, conversationId, taskMode, owner]);
 
   useEffect(() => {
     const lifecycle = requests.current;
@@ -123,20 +125,20 @@ export function useSkillBindings(conversationId: string | null, enabled: boolean
       if (bindings.length >= 4 || bindings.some(b => b.skill_id === skill.skill_id)) return;
       return mutate(async (_isCurrent, recordIntent) => {
         recordIntent();
-        const result = await addSkillBinding(conversationId!, skill, ...(taskMode !== 'smart' ? [taskMode] as const : []));
+        const result = await addSkillBinding(conversationId!, skill, ...skillRequestScope(taskMode, owner));
         return [...bindings, { ...skill, binding_id: result.binding_id, available: true }];
       }, { complete, matches: result => result.some(b => b.skill_id === skill.skill_id && b.revision === skill.revision) });
     },
     remove: (binding: SkillBinding, complete: () => void, keepForTurn = false) => mutate(async (isCurrent, recordIntent) => {
       if (keepForTurn) {
-        const catalog = await getAvailableSkills(conversationId!, ...(taskMode !== 'smart' ? [taskMode] as const : []));
+        const catalog = await getAvailableSkills(conversationId!, ...skillRequestScope(taskMode, owner));
         // Never replace a pinned older version with the latest revision implicitly.
         if (!isCurrent() || !binding.available || !catalog.some(s => s.skill_id === binding.skill_id && s.revision === binding.revision)) {
           throw new Error('Pinned revision is not available for turn selection');
         }
       }
       recordIntent();
-      await removeSkillBinding(conversationId!, binding.binding_id);
+      await removeSkillBinding(conversationId!, binding.binding_id, ...(owner ? [owner] as const : []));
       return bindings.filter(b => b.binding_id !== binding.binding_id);
     }, { complete, matches: result => !result.some(b => b.binding_id === binding.binding_id) }),
   };
