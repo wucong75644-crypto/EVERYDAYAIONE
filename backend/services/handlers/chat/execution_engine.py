@@ -3645,9 +3645,16 @@ async def _execute_tools_impl(
                             key = content_tools.discovery_key(args['query'])
                             blocked.update(hosted)
                             exact_tool = discovery_offers.get(key)
-                            if (exact_tool is not None and registry.get(key) is not None
-                                    and not registry.check_access(key, lookup_context, policy=ToolPolicy(registry)).allowed):
-                                exact_tool = None
+                            if exact_tool is not None and registry.get(key) is not None:
+                                from services.tools.model_contracts import narrow_read_offer
+                                policy = ToolPolicy(registry)
+                                # A name can survive withdrawal of an action or optional effect.
+                                # Intersect the live permissions with the sampled wire definition.
+                                current = (narrow_read_offer({'function': exact_tool}, registry, lookup_context, policy)
+                                           if registry.check_access(key, lookup_context, policy=policy).allowed else None)
+                                exact_tool = current['function'] if current else None
+                                if exact_tool is None:
+                                    blocked.add(key)
                             from services.task_execution.content_revision import pending_reads
                             required_reads = pending_reads(runtime, request) if key == content_objects.SAVE else []
                             from services.task_execution.saved_image_revision import pending_execution

@@ -775,50 +775,118 @@ def discover(context, query, blocked=(), *, registry=None):
     return discover_by_key(context, discovery_key(query), blocked, registry=registry)
 
 
+# Compatibility only. New terms belong to their registered action.
+_LEGACY_ALIASES = {
+    'generate_image': ('生图', '换背景', '改图', '修图', '抠图', '做图'),
+    'file_delete': ('删除文件', '删文件', '删除一个文件', '删除这个文件'),
+    'restore_file': ('恢复文件', '找回文件', '撤销删除'),
+    'file_search': ('找文件', '搜索文件', '查找文件'),
+    'file_analyze': ('分析文件', '读取文件', '查看文件'),
+    'code_execute': ('word', 'docx', '沙盒', '导出报告'),
+    'web_search': ('搜索网页', '上网查', '网上找', '搜索互联网'),
+    'manage_scheduled_task': ('定时任务', '定时提醒'),
+}
+_LEGACY_OBJECTS = {'generate_video': ('视频', '短片', 'video'), 'generate_image': ('图片', 'image')}
+_LEGACY_ACTION_ALIASES = {'manage_scheduled_task': {'create': ('设置提醒',)}}
+
+
+def _legacy_score(spec, description, query, words, actions, terms):
+    """Prefer a leading alias over incidental mentions in other legacy entries."""
+    aliases = _LEGACY_ALIASES.get(spec.name, ())
+    for action, bound_aliases in _LEGACY_ACTION_ALIASES.get(spec.name, {}).items():
+        if actions and action in actions:
+            aliases += bound_aliases
+    if aliases and any(term.startswith(aliases) for term in terms):
+        return 2, 4
+    objects = _LEGACY_OBJECTS.get(spec.name, ())
+    score = len(words.intersection(spec.name.split('_')).difference(objects))
+    score += 4 * sum(alias in query for alias in aliases)
+    if len(query) >= 2:
+        text = description.casefold()
+        # Existing schemas use separate exclusion and template sections.
+        if objects or query in text:
+            positive = text.partition('不要用于：')[0]
+            for obj in objects:
+                if obj in terms:
+                    return 2, 4
+                # A bare media noun embedded in another phrase is insufficient.
+                # Check the complete remaining phrase against the supported use.
+                rest = query.removesuffix(obj).removeprefix(obj).strip()
+                if rest and rest != query and rest in positive.partition('\n')[0]:
+                    return 1, 4
+            if any(query in paragraph for paragraph in positive.split('\n\n') if '范本:' not in paragraph):
+                score += 2
+    return (1, score) if score else (0, 0)
+
+
+def _reviewed_rank(entry, query):
+    # Never compose an action from one entry with an object from another.
+    # Bare objects and standalone verbs are exact search terms, not evidence
+    # for every longer phrase that mentions them.
+    for action in entry.actions:
+        for obj in entry.objects:
+            if ((query.startswith(action) and obj in query[len(action):])
+                    or query.endswith((obj + action, obj + ' ' + action))):
+                return 4
+    if query in entry.purposes or query in entry.aliases:
+        return 3
+    if query in entry.actions or query in entry.objects:
+        return 2
+    return 0
+
+
 def discover_by_key(context, query: str, blocked=(), *, registry=None):
     # Length applies before casefold, which may expand Unicode characters.
-    from services.tools.model_contracts import offered_description
+    from services.tools.model_contracts import describe_offer
     registry = registry or build_tool_catalog()
     policy = ToolPolicy(registry)
+    # Syntactic, independent of whether a hidden tool with this name exists.
+    identifier = re.fullmatch(r'[a-z0-9_.-]*[_.-][a-z0-9_.-]*', query)
+    # Retain the full search key, and recognize additional list elements for
+    # recall only. Never parse the user message or infer an execution order.
+    terms = (query,)
+    if not identifier:
+        parts = re.split(r'[,，、;；+&]|以及|并且|并|和|与|或|\b(?:and|or)\b', query)
+        if len(parts) > 1 and all(part.strip() for part in parts):
+            terms += tuple(part.strip() for part in parts)
     words = set(re.findall(r'[a-z0-9]+', query))
-    aliases = {
-        'generate_video': ('视频', '短片', 'video'),
-        'generate_image': ('生图', '图片', 'image', '换背景', '改图', '修图', '抠图', '做图'),
-        'file_delete': ('删除文件', '删文件', '删除一个文件', '删除这个文件'),
-        'restore_file': ('恢复文件', '找回文件', '撤销删除'),
-        'file_search': ('找文件', '搜索文件', '查找文件'),
-        'file_analyze': ('分析文件', '读取文件', '查看文件'),
-        'code_execute': ('word', 'docx', '沙盒', '导出报告'),
-        'web_search': ('搜索网页', '上网查', '网上找', '搜索互联网'),
-        'manage_scheduled_task': ('定时任务', '定时提醒', '设置提醒'),
-    }
     matches = []
     exact_matches = []
+    leading_alias = False
     for spec in registry.specs():
+        exact = query in (spec.name.casefold(), spec.capability)
+        if not exact and (identifier or exact_matches):
+            continue
         # Existing domain-specific entrypoints retain their own routing prerequisites.
         if (spec.exposure is not Exposure.PUBLIC or spec.name in blocked
                 or spec.name in {'plan_ecommerce_images', 'get_conversation_context', 'image_agent'}
                 or not registry.check_access(spec.name, context, policy=policy).allowed):
             continue
-        description = offered_description(spec, context, policy)
+        actions = policy.offered_actions(spec, context)
+        description = describe_offer(spec, context, actions)
         if description is None:
             continue
         description = description or spec.name
-        exact = query in (spec.name, spec.capability)
         if exact:
             exact_matches.append({'name': spec.name, 'description': description.splitlines()[0][:240]})
             continue
-        name_words = set(spec.name.split('_'))
-        score = len(words & name_words)
-        score += 4 * sum(alias in query for alias in aliases.get(spec.name, ()))
-        if len(query) >= 2 and query in description.casefold():
-            score += 2
-        if score:
-            matches.append((score, spec.name, description.splitlines()[0][:240]))
-    if exact_matches or re.fullmatch(r'[a-z0-9]+(?:[_.][a-z0-9]+)+', query):
+        if spec.discovery:
+            entries = registry.discovery_entries(spec, context, actions=actions)
+            rank = max((_reviewed_rank(entry, term) for entry in entries for term in terms), default=0)
+            if rank:
+                rank += 1  # Reviewed matches precede both legacy tiers.
+            score = 0
+        else:
+            rank, score = _legacy_score(spec, description, query, words, actions, terms)
+            leading_alias |= rank == 2
+        if rank:
+            matches.append((-rank, -score, spec.name, description.splitlines()[0][:240]))
+    if exact_matches:
         return exact_matches[:5]
+    if leading_alias:
+        matches = [m for m in matches if m[0] < -1]
     return [{'name': name, 'description': description}
-            for _, name, description in sorted(matches, key=lambda row: (-row[0], row[1]))[:5]]
+            for _, _, name, description in sorted(matches)[:5]]
 
 
 def select_text_fragments(messages, arguments):

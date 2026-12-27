@@ -92,6 +92,33 @@ class ToolAvailability:
 
 
 @dataclass(frozen=True, kw_only=True)
+class DiscoveryEntry:
+    """Reviewed search terms for one action. Exclusions never count as positive evidence."""
+
+    actions: tuple[str, ...] = ()
+    objects: tuple[str, ...] = ()
+    purposes: tuple[str, ...] = ()
+    aliases: tuple[str, ...] = ()
+    exclusions: tuple[str, ...] = ()
+    # Exact schema action or optional side-effect parameter, independent of search terms.
+    action: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.action is not None and (not isinstance(self.action, str) or not self.action.strip()
+                                        or self.action != self.action.strip()):
+            raise ValueError("Invalid discovery action")
+        for name in ("actions", "objects", "purposes", "aliases", "exclusions"):
+            terms = getattr(self, name)
+            if not isinstance(terms, (tuple, list)) or any(
+                not isinstance(term, str) or not term.strip() for term in terms
+            ):
+                raise ValueError(f"Invalid discovery {name}")
+            object.__setattr__(self, name, tuple(dict.fromkeys(term.strip().casefold() for term in terms)))
+        if not (self.actions or self.objects or self.purposes or self.aliases):
+            raise ValueError("Discovery requires positive terms")
+
+
+@dataclass(frozen=True, kw_only=True)
 class ToolSpec:
     name: str
     schema: Mapping[str, Any] | None
@@ -119,6 +146,7 @@ class ToolSpec:
 
     # Potential outputs for discovery and attempt tracking, never proof of publication.
     delivery_kinds: tuple[str, ...] = ()
+    discovery: tuple[DiscoveryEntry, ...] = ()
 
     @property
     def static_safe_read(self) -> bool:
@@ -188,6 +216,13 @@ class ToolSpec:
             if not isinstance(self.legacy_validation_schema, Mapping):
                 raise ValueError("Invalid legacy_validation_schema")
             object.__setattr__(self, "legacy_validation_schema", freeze(self.legacy_validation_schema))
+        if not isinstance(self.discovery, (tuple, list)) or any(
+            not isinstance(entry, DiscoveryEntry) for entry in self.discovery
+        ):
+            raise ValueError("Invalid discovery entries")
+        object.__setattr__(self, "discovery", tuple(self.discovery))
+        if self.discovery and self.exposure is not Exposure.PUBLIC:
+            raise ValueError("Discovery requires a public definition")
         if self.schema is None:
             if self.exposure is Exposure.PUBLIC:
                 raise ValueError(f"Public tool {self.name} missing schema")
@@ -208,6 +243,20 @@ class ToolSpec:
         required = parameters.get("required", ())
         if not isinstance(required, (list, tuple)) or any(key not in parameters["properties"] for key in required):
             raise ValueError(f"Invalid schema required fields: {self.name}")
+        if self.discovery:
+            action = parameters["properties"].get("action", {})
+            if not isinstance(action, Mapping):
+                raise ValueError("Invalid discovery action schema")
+            actions = action.get("enum", ())
+            if "enum" in action and (not isinstance(actions, (list, tuple)) or not actions or
+                    any(not isinstance(key, str) or not key.strip() for key in actions)):
+                raise ValueError("Invalid discovery action enum")
+            optional = {key for key, _, _ in self.policy_rules.optional_effects}
+            for entry in self.discovery:
+                if actions and entry.action not in actions:
+                    raise ValueError("Discovery requires an existing schema action")
+                if not actions and entry.action is not None and entry.action not in optional:
+                    raise ValueError("Unknown discovery effect")
         object.__setattr__(self, "schema", freeze(self.schema))
 
     def to_schema(self, variant: str | None = None) -> dict[str, Any] | None:

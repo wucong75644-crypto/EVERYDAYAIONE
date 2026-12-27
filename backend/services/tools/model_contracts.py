@@ -64,7 +64,11 @@ def model_parameters(name, parameters):
 
 def offered_description(spec, context, policy, *, parameters=None):
     """Describe an eligible candidate, narrowing its fresh parameters only when requested."""
-    actions = policy.offered_actions(spec, context)
+    return describe_offer(spec, context, policy.offered_actions(spec, context), parameters=parameters)
+
+
+def describe_offer(spec, context, actions, *, parameters=None):
+    """Use the same action projection for visible wording and search terms."""
     description = spec.schema['function'].get('description', '')
     if spec.policy_rules.optional_effects and (context.action_limit == 'read' or context.execution_mode == 'preflight'):
         for key, _, guidance in spec.policy_rules.optional_effects:
@@ -104,7 +108,7 @@ def offered_schema(spec, context, policy):
 
 
 def narrow_read_offer(tool, registry, context, policy):
-    """A retry may narrow a previously sampled definition, never add an option."""
+    """Retry and exact discovery may narrow a sampled definition, never add an option."""
     from copy import deepcopy
 
     function = tool.get('function') if isinstance(tool, dict) else None
@@ -120,6 +124,10 @@ def narrow_read_offer(tool, registry, context, policy):
     description = offered_description(spec, context, policy, parameters=params)
     if description is None:
         return None
+    # An expanded live policy cannot restore guidance for an option which
+    # was absent from the sampled definition, or replace its own wording.
+    if params == function['parameters']:
+        return tool
     current['description'] = description
     return narrowed
 
