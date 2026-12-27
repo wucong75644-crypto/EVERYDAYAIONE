@@ -13,6 +13,8 @@ from typing import Any, Awaitable, Callable
 
 from loguru import logger
 
+from . import tool_progress
+
 from schemas.message import ContentPart, TextPart
 from services.handlers.chat.execution_sink import (
     CollectingExecutionSink,
@@ -105,6 +107,11 @@ class _RepeatedToolCallGuard:
     _last_fingerprint: str = ""
     _consecutive_count: int = 0
     _input_revision: str | None = None
+    _window: tuple[tuple[str, str, str], ...] = ()
+    _prior: tuple[tuple[str, str, str], ...] = field(default=(), init=False)
+    _proposal: str = field(default="", init=False)
+    _stop_code: str = field(default="", init=False)
+    _stop_scope: str = field(default="", init=False)
 
     @classmethod
     def from_replay_context(
@@ -124,15 +131,73 @@ class _RepeatedToolCallGuard:
         ):
             return cls()
         revision = state.get('input_revision')
-        return cls(fingerprint, count, revision if isinstance(revision, str) else None)
+        guard = cls(fingerprint, count, revision if isinstance(revision, str) else None)
+        # Legacy stop codes only attested identical results, not repeated actions.
+        guard._window = tool_progress.restore(state.get('observations'), fingerprint)
+        if guard._window:
+            code, scope = state.get('stop_code'), state.get('stop_scope')
+            if (guard._input_revision and tool_progress.pattern(guard._window) == 'stop'
+                    and isinstance(code, str) and code in tool_progress.REASONS
+                    and isinstance(scope, str) and re.fullmatch('[a-f0-9]{64}', scope)):
+                guard._stop_code, guard._stop_scope = code, scope
+            elif code or scope or not guard._input_revision:
+                guard.reset()
+        return guard
 
-    def observe(self, calls: list[dict[str, Any]], *, input_revision: str | None = None) -> str:
-        """返回 continue、nudge 或 stop；只阻止连续的同一批调用。"""
+    def observe(self, calls, *, input_revision=None, exploring=False):
         if input_revision is not None and input_revision != self._input_revision:
-            self._last_fingerprint = ""
-            self._consecutive_count = 0
+            self.reset()
             self._input_revision = input_revision
-        fingerprint = self._fingerprint(calls)
+        self._prior, self._window = self._window, ()
+        self._stop_code = self._stop_scope = ""
+        from services.tools.argument_validation import batch_fingerprint
+        pure_lookup = calls and all(c['name'] == content_tools.DISCOVER for c in calls)
+        self._proposal = batch_fingerprint(calls) if len(calls) == 1 or pure_lookup else ""
+        if exploring:
+            # Reads can acquire new evidence even at identical arguments.
+            self._last_fingerprint, self._consecutive_count = "", 0
+            return "continue"
+        return self._advance(self._fingerprint(calls))
+
+    def observe_result(self, runtime, context, offer, outcome, *, limit=None):
+        if not self._proposal or not outcome or context is None or not tool_progress.can_wrap(runtime):
+            return
+        scope = tool_progress.scope_identity(runtime, context, limit)
+        if scope is None:
+            return
+        row = tool_progress.observation(scope, offer, self._proposal, outcome)
+        if row is None:
+            return
+        self._window = tool_progress.extend(self._prior, row)
+        self._last_fingerprint, self._consecutive_count = tool_progress.digest(row), 1
+        self._proposal, self._prior = "", ()
+        action = tool_progress.pattern(self._window)
+        if action == "stop":
+            self._stop_code, self._stop_scope = outcome[0], scope
+        elif len(self._window) >= 2 and self._window[-2][2] == row[2]:
+            # The same result for a different proposal is feedback only.
+            return "nudge"
+        return action
+
+    async def stop_reason(self, revision, runtime, handler, prepared, request=None):
+        if not self._stop_code or revision != self._input_revision:
+            return ""
+        from services.tools import build_legacy_catalog
+        from services.task_execution.request_window import chat_action_limit
+        live = await current_tool_context(handler, prepared, build_legacy_catalog())
+        limit = chat_action_limit(runtime, request, prepared)
+        if live is None or self._stop_scope != tool_progress.scope_identity(runtime, live, limit):
+            self.reset()
+            return ""
+        return tool_progress.REASONS[self._stop_code]
+
+    def reset(self):
+        self._last_fingerprint = self._stop_code = self._stop_scope = ""
+        self._consecutive_count = 0
+        self._window = self._prior = ()
+        self._proposal = ""
+
+    def _advance(self, fingerprint):
         if fingerprint == self._last_fingerprint:
             self._consecutive_count += 1
         else:
@@ -150,6 +215,8 @@ class _RepeatedToolCallGuard:
         return {
             "fingerprint": self._last_fingerprint,
             "consecutive_count": min(self._consecutive_count, 2),
+            **({"observations": list(self._window)} if self._window else {}),
+            **({"stop_code": self._stop_code, "stop_scope": self._stop_scope} if self._stop_code else {}),
             **({"input_revision": self._input_revision} if self._input_revision is not None else {}),
         }
 
@@ -161,14 +228,15 @@ class _RepeatedToolCallGuard:
         return batch_fingerprint(calls, revision_fences=READ_CONTROLS)
 
     def history_changed(self):
+        self._window = self._prior = ()
+        self._proposal = self._stop_scope = self._stop_code = ""
         # This successful read is the first observation of the new source version.
         if self._last_fingerprint:
             self._consecutive_count = 1
 
     def discard_rejected_batch(self):
         # No dispatch occurred. The checkpointed correction ledger owns this retry.
-        self._last_fingerprint = ""
-        self._consecutive_count = 0
+        self.reset()
 
 
 _EMPTY_NOTICE = "上一轮没有正文。本轮仅整理已有结果，未核实的操作状态仍未知。"
@@ -1050,6 +1118,7 @@ async def _run_loop(
     if await restore_response():
         return None
     repeated_tool_call_guard = repeated_tool_call_guard or _RepeatedToolCallGuard()
+    prepared.progress_stop_reason = ""
     from services.handlers.chat.image_argument_correction import ImageArgumentCorrection
     image_arguments = ImageArgumentCorrection(blocks)
     prepared.image_arguments = image_arguments
@@ -1187,7 +1256,7 @@ async def _run_loop(
             await recover_handoff(runtime, prepared, request, blocks, prepared.budget.turns_used,
                                   model_round, _build_replay_context)
             had_steers = bool(getattr(runtime, '_steer_messages', ()))
-            await _inject_runtime_steers(runtime, prepared)
+            await _inject_runtime_steers(runtime, prepared, repeated_tool_call_guard)
             if had_steers:
                 await runtime.safe_point(SafePoint.BEFORE_MODEL, replay_payload=_build_replay_context(
                     prepared.messages, blocks, prepared.budget.turns_used, next_model_round=model_round,
@@ -1218,6 +1287,12 @@ async def _run_loop(
             return None
         if direct_enabled(runtime) and content_objects.save_repair_exhausted(prepared.messages):
             break
+        if tool_progress.can_wrap(runtime):
+            reason = await repeated_tool_call_guard.stop_reason(
+                request_input_revision(runtime, request), runtime, handler, prepared, request)
+            if reason:
+                prepared.progress_stop_reason = reason
+                return None
         prepared.budget.use_turn()
         turn = prepared.budget.turns_used - 1
         followup=getattr(runtime,'task_followup_candidate',None) if runtime else None
@@ -1950,7 +2025,9 @@ async def _run_loop(
             guard_calls=plan_guard_calls(calls)
         from services.task_execution.content_delivery import input_revision
         repeated_tool_call_action = repeated_tool_call_guard.observe(
-            guard_calls, input_revision=input_revision(runtime, request))
+            guard_calls, input_revision=input_revision(runtime, request),
+            exploring=tool_progress.can_wrap(runtime) and (
+                all(c['name'] == content_tools.DISCOVER for c in calls)))
         if repeated_tool_call_action == "stop":
             if all(call['name'] == content_objects.SAVE for call in calls):
                 if await stop_parameter_repair(turn, model_round, exhausted=True):
@@ -1961,13 +2038,18 @@ async def _run_loop(
                 totals.text += notice['text']
                 await sink.on_block(notice)
                 return None
+            summarize = (tool_progress.can_wrap(runtime)
+                         and any(m.get('role') == 'tool' for m in prepared.messages)
+                         and tool_progress.read_only(calls))
             await _stop_repeated_tool_calls(
-                calls=calls,
+                summarize=summarize, calls=calls,
                 previewed_call_ids=previewed_call_ids,
                 blocks=blocks,
                 sink=sink,
                 totals=totals,
             )
+            if summarize:
+                prepared.progress_stop_reason = '已停止重复的相同读取请求，最后一次请求未启动。'
             return None
         form_hint = await _execute_tools(
             handler=handler,
@@ -2020,7 +2102,8 @@ async def _run_loop(
         image_metrics = image_arguments.summary()
         if image_metrics is not None:
             totals.usage["image_argument_metrics"] = image_metrics
-        resource_stop = getattr(getattr(executor, "_tool_runtime", None), "resource_stop_reason", "")
+        resource_stop = ("" if tool_progress.can_wrap(runtime) else
+                         getattr(getattr(executor, "_tool_runtime", None), "resource_stop_reason", ""))
         if await finish_inline_receipt(turn, model_round):
             return None
         result_stop = getattr(handler, "_tool_result_stop_reason", "")
@@ -2995,14 +3078,22 @@ async def _execute_tools_impl(
         if denied:
             if not assistant_already_present:
                 prepared.messages.append(_assistant_tool_message(turn_text, calls))
-            await publish_request_denials(denied, prepared=prepared, handler=handler, runtime=runtime,
+            denial_scope = await publish_request_denials(denied, prepared=prepared, handler=handler, runtime=runtime,
                                           request=request, blocks=blocks, sink=sink, registry=catalog, offer=model_offer)
             denied_dependents = content_tools.dependent_ids(calls, denied) - denied.keys()
             calls = [c for c in calls if c['id'] not in denied]
             assistant_already_present = True
             if not calls:
-                await runtime.safe_point(SafePoint.AFTER_TOOL, replay_payload=_build_replay_context(
-                    prepared.messages, blocks, turn, next_model_round=next_model_round))
+                if repeated_tool_call_guard and not recovery_only:
+                    feedback = repeated_tool_call_guard.observe_result(
+                        runtime, denial_scope or checked_context, model_offer,
+                        tool_progress.denial_result(denied), limit=limit)
+                    if feedback == 'nudge':
+                        prepared.messages.append(tool_progress.notice())
+                if runtime is not None:
+                    await runtime.safe_point(SafePoint.AFTER_TOOL, replay_payload=_build_replay_context(
+                        prepared.messages, blocks, turn, next_model_round=next_model_round,
+                        repeated_tool_call_guard=repeated_tool_call_guard))
                 return None
     from services.task_execution.image_reference_catalog import for_runtime
     image_references = for_runtime(runtime)
@@ -3375,6 +3466,7 @@ async def _execute_tools_impl(
             viewed_images = []
             viewed_references = []
             delivered_images = []
+            lookup_results = []
             response_wait_state = None
             response_notice = None
             from . import existing_image_delivery
@@ -3613,6 +3705,15 @@ async def _execute_tools_impl(
                             result['message'] = ('无法核对所选来源，本次没有展示或生成。旧图不在最近目录时用list_conversation_images查询；'
                                 '游标无效时从第一页重查，不沿用其他输入的游标或image_ref。找到候选后可用view_image核图。'
                                 'has_more=true可复制next_cursor继续；没有更多结果或多个候选仍无法核实时请用户说明。')
+                if call['name'] == content_tools.DISCOVER:
+                    lookup_results.append(result)
+                    if (len(lookup_results) == len(calls) and not assistant_already_present
+                            and repeated_tool_call_guard and not recovery_only):
+                        feedback = repeated_tool_call_guard.observe_result(
+                            runtime, lookup_context, model_offer, tool_progress.discovery_result(lookup_results),
+                            limit=limit)
+                        if feedback == 'nudge':
+                            result['progress'] = 'unchanged'
                 output = json.dumps(result, ensure_ascii=False)
                 prepared.messages.append({'role': 'tool', 'tool_call_id': call['id'], 'content': output})
                 for block in blocks:
@@ -4859,6 +4960,25 @@ async def _execute_tools_impl(
     if rejected or direct_reused:
         by_call = {item[0]["id"]: item for item in [*results, *rejected,*direct_reused]}
         results = [by_call[call["id"]] for call in calls]
+    receipt_feedback = None
+    if repeated_tool_call_guard and not recovery_only and tool_progress.can_wrap(runtime):
+        scope = getattr(prepared, 'turn_authorization', None) or prepared.execution_context
+        if not assistant_already_present:
+            outcome = tool_progress.resource_result(results)
+            if tool_progress.independent_reads(results):
+                # The original proposal guard owns confirmations and uncertain
+                # effects. Completed independent reads need fresh observations.
+                repeated_tool_call_nudge = None
+                if not outcome:
+                    repeated_tool_call_guard.reset()
+            receipt_feedback = repeated_tool_call_guard.observe_result(
+                runtime, scope, model_offer, outcome, limit=limit)
+        owner = getattr(getattr(handler, '_tool_executor', None), '_tool_runtime', None)
+        resource_stop = getattr(owner, 'resource_stop_reason', '')
+        if isinstance(resource_stop, str) and resource_stop:
+            if tool_progress.authorization_unavailable(results):
+                handler._tool_result_stop_reason = resource_stop
+            owner.consume_resource_stop()
     if ecom_arguments:
         ecom_arguments.observe(results)
         if ecom_arguments.stop_message:
@@ -4971,6 +5091,8 @@ async def _execute_tools_impl(
     )
     if assistant_already_present:
         content_tools.order_discovery_receipts(prepared.messages)
+    if receipt_feedback == 'nudge':
+        prepared.messages.append(tool_progress.notice())
     from services.tools.resource_access import project_workspace_receipts
     _flush_visual_receipt(runtime, prepared.messages)
     append_tool_images(prepared.messages, image_urls, image_sources=image_sources)
@@ -4986,11 +5108,13 @@ async def _execute_tools_impl(
             runtime.task_direct_result_issues=[]
     if runtime:
         await runtime.safe_point(SafePoint.AFTER_TOOL)
-        await _inject_runtime_steers(runtime, prepared)
+        await _inject_runtime_steers(runtime, prepared, repeated_tool_call_guard)
     elif getattr(request, "steer_reader", None) is not None:
         steer_message = request.steer_reader()
         if steer_message:
             _inject_steer_messages(prepared.messages, [steer_message], prepared=prepared)
+            if repeated_tool_call_guard:
+                repeated_tool_call_guard.reset()
     if repeated_tool_call_nudge:
         prepared.messages.append({
             "role": "system",
@@ -5251,7 +5375,7 @@ async def _execute_skill_batch_impl(
         if original_skills is not None and skills is not original_skills:
             original_skills.adopt(skills)
             runtime.skill_runtime = original_skills
-        await _inject_runtime_steers(runtime, prepared)
+        await _inject_runtime_steers(runtime, prepared, repeated_tool_call_guard)
     for block in skill_blocks:
         await sink.on_block(block)
     call_ids = {call["id"] for call in calls}
@@ -5315,9 +5439,9 @@ def _build_replay_context(
     if skill_runtime is not None:
         payload["skill_runtime"] = skill_runtime.checkpoint()
     if repeated_tool_call_guard is not None:
-        guard_state = repeated_tool_call_guard.replay_state()
-        if guard_state:
-            payload["repeated_tool_call_guard"] = guard_state
+        # Actor merges this patch into checkpoint_base. An empty state explicitly
+        # invalidates a previous stop when an unversioned user steer arrives.
+        payload["repeated_tool_call_guard"] = repeated_tool_call_guard.replay_state()
     return payload
 
 
@@ -5328,6 +5452,7 @@ async def _stop_repeated_tool_calls(
     blocks: list[dict[str, Any]],
     sink: ExecutionSink,
     totals: StreamTotals,
+    summarize: bool = False,
 ) -> None:
     """终止已被 Actor 预览的第三次相同调用，并交付可见停止说明。"""
     for call in calls:
@@ -5344,6 +5469,8 @@ async def _stop_repeated_tool_calls(
             })
             await sink.on_block_update(block)
             break
+    if summarize:
+        return
     block = {"type": "text", "text": _REPEATED_TOOL_CALL_STOP}
     blocks.append(block)
     totals.text += _REPEATED_TOOL_CALL_STOP
@@ -5443,7 +5570,10 @@ async def _report_pending_input(runtime, prepared, totals, blocks, sink):
     # need their original text in the replay payload before commit_ready.
     if runtime.task_user_changes is None:
         _inject_steer_messages(prepared.messages, runtime._steer_messages, prepared=prepared)
-    notice = {'type': 'text', 'text': '已收到补充要求，本轮执行预算已用完，补充要求尚未处理。',
+    pending = ('已收到补充要求，本轮已提前停止，补充要求尚未处理。'
+               if getattr(prepared, 'progress_stop_reason', '') else
+               '已收到补充要求，本轮执行预算已用完，补充要求尚未处理。')
+    notice = {'type': 'text', 'text': pending,
               'content_delivery_final': True, 'content_incomplete': True}
     blocks.append(notice)
     totals.text += notice['text']
@@ -5457,7 +5587,8 @@ async def _apply_budget_stop(
     sink: ExecutionSink,
     *,cancellation_event=None,runtime=None,request=None,
 ) -> None:
-    if not prepared.budget.stop_reason:
+    progress_reason = getattr(prepared, 'progress_stop_reason', '')
+    if not prepared.budget.stop_reason and not progress_reason:
         return
     if runtime is not None and request is not None:
         from services.task_execution.content_completion import phase, incomplete_text
@@ -5485,16 +5616,29 @@ async def _apply_budget_stop(
     skills = getattr(runtime, 'skill_runtime', None)
     messages = [m for m in prepared.messages if not _is_empty_notice(m)]
     reserved_recovery = len(messages) != len(prepared.messages)
+    prior_credits = totals.usage.get("api_credits")
+
+    def account_summary(chunk):
+        _accumulate_usage(totals, chunk)
+        # The provider may repeat its cumulative snapshot within this request.
+        if prior_credits is not None and getattr(chunk, "credits_consumed", None) is not None:
+            totals.usage["api_credits"] = prior_credits + chunk.credits_consumed
+
     synthesis = await synthesize_wrap_up(
         model_gateway=_get_model_gateway(prepared),
         messages=skills.model_messages(messages, []) if skills else messages,
         content_blocks=blocks,
-        reason=stop_message(prepared.budget.stop_reason),
+        reason=progress_reason or stop_message(prepared.budget.stop_reason),
+        on_usage=account_summary,
         **({'skill_context': True} if skills and skills.has_active_skills else {}),
     )
     if await _input_changed_after_model(runtime):
         await _report_pending_input(runtime, prepared, totals, blocks, sink)
         return
+    if progress_reason and not synthesis:
+        from services.agent.stop_policy import fallback_progress
+        progress = fallback_progress(blocks)
+        synthesis = progress_reason + (f" {progress}。" if progress else "")
     if synthesis:
         totals.text = synthesis
         block = {"type": "text", "text": synthesis}
@@ -5519,8 +5663,8 @@ async def _apply_budget_stop(
 
 
 def _accumulate_usage(totals: StreamTotals, chunk: Any) -> None:
-    totals.usage["prompt_tokens"] += chunk.prompt_tokens or 0
-    totals.usage["completion_tokens"] += chunk.completion_tokens or 0
+    totals.usage["prompt_tokens"] += getattr(chunk, "prompt_tokens", 0) or 0
+    totals.usage["completion_tokens"] += getattr(chunk, "completion_tokens", 0) or 0
     for key in ("cached_tokens", "cache_creation_input_tokens"):
         value = getattr(chunk, key, 0)
         if type(value) is int and value:
@@ -5528,9 +5672,9 @@ def _accumulate_usage(totals: StreamTotals, chunk: Any) -> None:
     for name, count in (getattr(chunk, "builtin_tool_usage", None) or {}).items():
         key = f"{name}_calls"
         totals.usage[key] = totals.usage.get(key, 0) + count
-    if chunk.credits_consumed is not None:
+    if getattr(chunk, "credits_consumed", None) is not None:
         totals.usage["api_credits"] = chunk.credits_consumed
-    if chunk.finish_reason:
+    if getattr(chunk, "finish_reason", None):
         totals.last_finish_reason = chunk.finish_reason
 
 
@@ -5581,7 +5725,7 @@ async def _sink_tool_calls(
         await callback(calls, turn)
 
 
-async def _inject_runtime_steers(runtime, prepared):
+async def _inject_runtime_steers(runtime, prepared, guard=None):
     from services.task_execution import request_resolution
     from services.task_execution.request_window import refresh_chat_input
     def refresh(owner):
@@ -5635,6 +5779,10 @@ async def _inject_runtime_steers(runtime, prepared):
             if hasattr(staged, field):
                 setattr(prepared, field, getattr(staged, field))
         runtime.consume_steer_messages()
+        if inbox is None and guard:
+            # Legacy steers have no inbox revision. Discard the previous
+            # observation before checkpointing the newly delivered input.
+            guard.reset()
         if getattr(runtime, 'chat_input_facts', None):
             runtime.chat_input_facts = trial.chat_input_facts
     else:

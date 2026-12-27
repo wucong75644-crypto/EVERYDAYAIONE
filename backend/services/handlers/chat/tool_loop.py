@@ -589,13 +589,14 @@ async def publish_request_denials(denied, *, prepared, handler, runtime, request
 
     missing = [row for key, row in denied.items() if key not in steps and public_tool_step(row[0]['name'])
                and (spec := registry.get(row[0]['name'])) and spec.exposure is Exposure.PUBLIC]
+    scope = None
     if missing and offer and offer.functions:
         # Check name visibility independently of the restriction being explained.
         # This local view never enters discovery, sampling or execution.
         scope = await current_tool_context(handler, prepared, registry)
         visibility = replace(scope, action_limit=None)
         policy = ToolPolicy(registry)
-        groups = _denial_groups(runtime, request, scope, offer, blocks, steps)
+        groups = _denial_groups(runtime, request, scope, offer, blocks, steps) if runtime is not None else {}
         visible = {name for name in {row[0]['name'] for row in missing}
                    if (not offer.target or name == offer.target)
                    and registry.check_access(name, visibility, policy=policy).allowed}
@@ -620,3 +621,4 @@ async def publish_request_denials(denied, *, prepared, handler, runtime, request
             changed[anchor] = block
     for block in changed.values():
         await sink.on_block_update(block)
+    return scope

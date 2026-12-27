@@ -53,6 +53,10 @@ class ToolRuntime:
         self._failed_kernel_codes: set[str] = set()
         self._kernel_uncertain = False
 
+    def consume_resource_stop(self):
+        """Chat evaluates the entire batch. Discard the legacy signal, retaining resource evidence."""
+        self.resource_stop_reason = ""
+
     def context(self, call_id=None):
         context = executor_context(self.executor, call_id=call_id)
         identity = request_scope(context)
@@ -439,8 +443,12 @@ class ToolRuntime:
                                                     on_result=on_result)
                 if file_call is not None and result.exception is None and result.status in {"success", "empty"}:
                     self.resource_selections.record(file_call)
-                    if (self._resource_failures and result.status == "success" and result.execution.handler_started
-                            and not result.execution.cached and not result.execution.replayed):
+                    live = (result.execution.handler_started and not result.execution.cached
+                            and not result.execution.replayed)
+                    if live and not file_call.write and context.resource_versions:
+                        from .policy import _digest
+                        result = replace(result, resource_revision=_digest(context.resource_versions))
+                    if live and self._resource_failures and result.status == "success":
                         identities = [file_call.target_identity(target) for target in file_call.targets]
                         if file_call.resolver.name_query:
                             identities.append(file_call.resolver.name_query)

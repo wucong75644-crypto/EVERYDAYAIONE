@@ -20,7 +20,8 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Optional
+from itertools import groupby
+from typing import Any, Callable, Optional
 
 from loguru import logger
 
@@ -281,63 +282,87 @@ _WRAP_UP_SYSTEM_PROMPT = (
 )
 
 
+_STEP_STATES = {
+    "completed": "步骤完成", "success": "步骤完成", "error": "返回异常",
+    "failed": "执行失败", "succeeded": "已返回",
+    "not_started": "未启动", "uncertain": "结果未知", "unknown": "结果未知",
+}
+
+
+def _step_state(block: dict) -> str:
+    state = block.get("execution_status")
+    # succeeded 仅表示处理器返回，不能覆盖业务异常。
+    if not state or state == "succeeded":
+        state = block.get("status") or state
+    return state if isinstance(state, str) and state in _STEP_STATES else "unknown"
+
+
+def fallback_progress(blocks: list[dict]) -> str:
+    """无可用模型正文时只报告步骤状态，不推断业务成果或重发工具内容。"""
+    from collections import Counter
+
+    counts = Counter(_STEP_STATES[_step_state(b)] for b in blocks if b.get("type") == "tool_step")
+    return "，".join(f"{label} {count} 项" for label, count in counts.items())
+
+
 def build_synthesis_context(
     content_blocks: list[dict] | None = None,
     emit_payloads: list[dict] | None = None,
+    *,
+    metadata_only: bool = False,
 ) -> str:
-    """构建 wrap_up 合成的补充上下文。
-
-    从 content_blocks 和 emit_payloads 中提取摘要,
-    补充 messages 可能因压缩而丢失的信息。
-    """
+    """默认返回已投影记录的展示摘要。系统消息只可使用枚举状态与计数。"""
     parts: list[str] = []
+    steps = []
+    for block in content_blocks or ():
+        if block.get("type") != "tool_step":
+            continue
+        state = _step_state(block)
+        if metadata_only:
+            steps.append(state)
+        else:
+            preview = str(block.get("output", block.get("result", "")))[:200]
+            steps.append(f"- {block.get('tool_name', 'unknown')}({state}): {preview}")
+    if steps and metadata_only:
+        steps = [f"- {state} × {sum(1 for _ in run)}" for state, run in groupby(steps)]
+    if steps:
+        parts.append("## 工具执行记录（按步骤顺序）\n" + "\n".join(steps))
 
-    # 工具结果摘要(从 content_blocks 提取)
-    if content_blocks:
-        tool_summaries = []
-        for block in content_blocks:
-            if block.get("type") == "tool_step":
-                name = block.get("tool_name", "unknown")
-                status = block.get("status", "unknown")
-                result_preview = str(block.get("result", ""))[:200]
-                tool_summaries.append(f"- {name}({status}): {result_preview}")
-        if tool_summaries:
-            parts.append("## 工具执行记录\n" + "\n".join(tool_summaries))
-
-    # 产物列表(emit_payloads:chart/file/image/table 统一)
     if emit_payloads:
-        items: list[str] = []
-        for p in emit_payloads:
-            kind = p.get("kind", "?")
-            label = (
-                p.get("title") or p.get("name") or p.get("alt") or p.get("label") or ""
-            )
-            items.append(f"- [{kind}] {label}")
-        parts.append("## 已生成的产物\n" + "\n".join(items))
-
+        if metadata_only:
+            parts.append(f"已生成的产物数量：{len(emit_payloads)}")
+        else:
+            items = []
+            for p in emit_payloads:
+                label = p.get("title") or p.get("name") or p.get("alt") or p.get("label") or ""
+                items.append(f"- [{p.get('kind', '?')}] {label}")
+            parts.append("## 已生成的产物\n" + "\n".join(items))
     return "\n\n".join(parts)
 
 
 def _slim_messages_for_synthesis(
     messages: list[dict],
     keep_recent: int = 3,
+    *,
+    content_blocks: list[dict] | None = None,
 ) -> list[dict]:
-    """精简 messages 用于 wrap_up 合成，降低 token 消耗。
+    """在已执行上下文预算的消息上按用户轮次裁剪，保留原顺序及完整工具组。
 
-    保留：所有 system 消息（含 Hook 注入的错误提示）+ 最近 N 轮非 system 交互。
-    评审结论：合成时精简 messages 输入，content_blocks 摘要补全局覆盖。
+    工具图片、补充要求也可能是 user。当前任务最早的回执将保留范围
+    扩展到发起请求及其上轮，原消息上的资源来源供每次模型尝试重新投影。
     """
-    if len(messages) <= keep_recent * 2 + 1:
+    users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    if len(users) <= keep_recent:
         return list(messages)
-
-    # 收集所有 system 消息（开头的系统提示 + 中间 Hook 注入的错误描述）
-    system_msgs = [m for m in messages if m.get("role") == "system"]
-
-    # 收集最近 N 轮非 system 交互（assistant + tool + user）
-    non_system = [m for m in messages if m.get("role") != "system"]
-    recent = non_system[-(keep_recent * 2):]
-
-    return system_msgs + recent
+    start = users[-keep_recent]
+    current = {b["tool_call_id"] for b in content_blocks or ()
+               if b.get("type") == "tool_step" and b.get("tool_call_id")}
+    for index, msg in enumerate(messages[:start]):
+        if msg.get("role") == "tool" and msg.get("tool_call_id") in current:
+            preceding = [i for i in users if i < index]
+            start = preceding[-2] if len(preceding) > 1 else 0
+            break
+    return [m for i, m in enumerate(messages) if i >= start or m.get("role") == "system"]
 
 
 _WRAP_UP_TIMEOUT = 15.0  # wrap_up 合成超时（秒）
@@ -353,6 +378,7 @@ async def synthesize_wrap_up(
     *,
     adapter: Any = None,
     skill_context: bool = False,
+    on_usage: Callable[[Any], None] | None = None,
 ) -> str | None:
     """Final Synthesis Turn — 不传 tools,强制纯文本输出。
 
@@ -366,7 +392,7 @@ async def synthesize_wrap_up(
         raise ValueError("MODEL_GATEWAY_AND_MESSAGES_REQUIRED")
 
     # 构建补充上下文
-    extra_ctx = build_synthesis_context(content_blocks, emit_payloads)
+    extra_ctx = build_synthesis_context(content_blocks, emit_payloads, metadata_only=True)
     system_content = _WRAP_UP_SYSTEM_PROMPT
     if extra_ctx:
         system_content += f"\n\n{extra_ctx}"
@@ -374,7 +400,7 @@ async def synthesize_wrap_up(
         system_content += f"\n\n停止原因：{reason}"
 
     # 精简 messages 降低 token 消耗
-    slim = _slim_messages_for_synthesis(messages)
+    slim = _slim_messages_for_synthesis(messages, content_blocks=content_blocks)
     slim.append({"role": "system", "content": system_content})
 
     async def _collect() -> str | None:
@@ -383,6 +409,8 @@ async def synthesize_wrap_up(
             messages=slim, tools=None, enable_builtin_tools=False, temperature=0.3,
             **({"skill_context": True} if skill_context else {}),
         ):
+            if on_usage is not None:
+                on_usage(chunk)
             if chunk.content:
                 text += chunk.content
         return text.strip() if text and text.strip() else None

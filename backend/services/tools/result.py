@@ -70,6 +70,8 @@ class ToolResult:
     model_overrides: dict[str, Any] = field(default_factory=dict, repr=False)
     # Legacy cache provenance is process-local, never invented historical audit.
     artifact_cache_source: str | None = field(default=None, repr=False)
+    # Comparison evidence for this live read only. Never a grant or a replay key.
+    resource_revision: str | None = field(default=None, repr=False, compare=False)
 
     @property
     def artifact_source(self) -> tuple | None:
