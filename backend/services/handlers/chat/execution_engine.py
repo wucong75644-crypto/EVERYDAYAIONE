@@ -5035,6 +5035,9 @@ async def _execute_tools_impl(
                                 for c in check if c['id'] in invalid)
                 ready_calls = [c for c in ready_calls if c['id'] not in invalid]
     limit = chat_action_limit(runtime, request, prepared)
+    from .tool_loop import call_order, ordered_receipts
+    original_order = call_order(calls)
+    dispatch_order = call_order(ready_calls)
     results = await with_start_feedback(handler._execute_tool_calls(
         ready_calls,
         request.task_id,
@@ -5063,11 +5066,10 @@ async def _execute_tools_impl(
             'image_binding_writer': persist_workflow_binding}
            if runtime and runtime.skill_runtime is not None and runtime.skill_runtime.checkpoint_version == 2 else {}),
     ), blocks, sink) if ready_calls else []
-    for dispatched, outcome, _, _ in results:
+    returned = ordered_receipts(dispatch_order, results)
+    results = ordered_receipts(original_order, [*returned, *rejected, *direct_reused])
+    for dispatched, outcome, _, _ in returned:
         receipts.result(dispatched, outcome)
-    if rejected or direct_reused:
-        by_call = {item[0]["id"]: item for item in [*results, *rejected,*direct_reused]}
-        results = [by_call[call["id"]] for call in calls]
     receipt_feedback = None
     if repeated_tool_call_guard and not recovery_only and tool_progress.can_wrap(runtime):
         scope = getattr(prepared, 'turn_authorization', None) or prepared.execution_context
@@ -5179,12 +5181,6 @@ async def _execute_tools_impl(
                     payload=command.payload or {},
                 )
         runtime.push(command)
-    await _check_cancelled(
-        cancellation_event, request, prepared.messages, blocks,
-        totals, "post_tool",
-    )
-    from .native_plan_delivery import stage as stage_native_plan
-    stage_native_plan(runtime,request,results)
     image_sources = {}
     image_urls = apply_tool_results(
         image_sources=image_sources,
@@ -5199,12 +5195,20 @@ async def _execute_tools_impl(
     )
     if assistant_already_present:
         content_tools.order_discovery_receipts(prepared.messages)
-    if receipt_feedback == 'nudge':
-        prepared.messages.append(tool_progress.notice())
     from services.tools.resource_access import project_workspace_receipts
     _flush_visual_receipt(runtime, prepared.messages)
     append_tool_images(prepared.messages, image_urls, image_sources=image_sources)
     prepared.messages[:], blocks[:] = project_workspace_receipts(prepared.execution_context, prepared.messages, blocks)
+    # Cancellation sees completed, permission-filtered receipts. It must
+    # still precede plan delivery, task advancement and the next model turn.
+    await _check_cancelled(
+        cancellation_event, request, prepared.messages, blocks,
+        totals, "post_tool",
+    )
+    from .native_plan_delivery import stage as stage_native_plan
+    stage_native_plan(runtime,request,results)
+    if receipt_feedback == 'nudge':
+        prepared.messages.append(tool_progress.notice())
     if direct_enabled(runtime):
         from services.task_execution.direct_loop import advance_results,retire_not_dispatched
         runtime.task_execution_state=retire_not_dispatched(runtime.task_execution_state,{r[0]['id'] for r in rejected})

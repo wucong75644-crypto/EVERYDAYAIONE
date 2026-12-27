@@ -216,6 +216,31 @@ def build_running_step(call: dict[str, Any]) -> dict[str, Any]:
     return block
 
 
+def call_order(calls):
+    """Freeze identity before dispatch. A repeated ID cannot select a receipt."""
+    expected = {}
+    for call in calls:
+        key = call["id"]
+        if not isinstance(key, str) or not key.strip() or key in expected:
+            raise ValueError("Missing or duplicate tool call ID")
+        expected[key] = call["name"]
+    return expected
+
+
+def ordered_receipts(expected, rows):
+    """Pair by the original call, independent of completion and rejection order."""
+    indexed = {}
+    for row in rows:
+        call = row[0]
+        key = call["id"]
+        if key in indexed or key not in expected or call["name"] != expected[key]:
+            raise ValueError("Unmatched tool receipt")
+        indexed[key] = row
+    if indexed.keys() != expected.keys():
+        raise ValueError("Incomplete tool receipts")
+    return [indexed[key] for key in expected]
+
+
 def apply_tool_results(
     *,
     tool_results: list[tuple[Any, Any, bool, str]],

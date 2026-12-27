@@ -185,6 +185,12 @@ async def test_next_model_round_readvertises_and_passes_narrowed_scope_to_execut
     await runtime.skill_runtime.initialize()
     p, h, seen = prepared(), handler(), []
 
+    async def allowed_read(batch, *args, **kwargs):
+        assert [c["name"] for c in batch] == ["file_search"]
+        return [(batch[0], "fixture match", False, "fixture match")]
+
+    h._execute_tool_calls.side_effect = allowed_read
+
     async def model(prep, tools, *args, **kwargs):
         seen.append({t["function"]["name"] for t in tools})
         if len(seen) == 1:

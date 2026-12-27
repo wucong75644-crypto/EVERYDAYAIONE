@@ -4,7 +4,7 @@ ToolLoopExecutor 并行执行单元测试
 覆盖：_execute_tools 三阶段重构后的行为
 - 阶段 1 预处理：exit_hit 短路、JSON 解析失败、DANGEROUS 拦截、参数校验
 - 阶段 2 并行执行：单工具快路径、多工具 gather、异常安全包裹
-- 阶段 3 后处理：结果顺序保持、steer 打断（idx 索引）、tool_expansion 注入
+- 阶段 3 后处理：结果顺序保持、steer 后保留原回执、tool_expansion 注入
 """
 
 import asyncio
@@ -107,10 +107,12 @@ class TestPhase1Preprocess:
 
         # route_to_chat 命中退出信号，local_data 不执行
         assert result is not None
-        # messages 只有 assistant + tool(OK)，没有 local_data 的结果
+        # 退出指令和确未派发项都须匹配原调用。
         tool_msgs = [m for m in hook_ctx.messages if m.get("role") == "tool"]
-        assert len(tool_msgs) == 1
+        assert [m["tool_call_id"] for m in tool_msgs] == ["tc1", "tc2"]
         assert tool_msgs[0]["content"] == "OK"
+        assert "未派发" in tool_msgs[1]["content"]
+        assert not hook_ctx.tools_called
 
     @pytest.mark.asyncio
     async def test_bad_json_returns_error(self):
@@ -283,51 +285,27 @@ class TestPhase3PostProcess:
         assert "local_stock_query_RESULT" in tool_msgs[1]["content"]
 
     @pytest.mark.asyncio
-    async def test_steer_skips_remaining_parallel_results(self):
-        """并行执行后 steer 到达 → 跳过剩余结果（使用 idx 索引）"""
+    async def test_steer_keeps_remaining_parallel_results(self, monkeypatch):
+        """第一条回执进入后处理时改口，保留整批已完成的结果。"""
         tle = _make_executor()
-        hook_ctx = _make_hook_ctx(task_id="task-steer-parallel")
+        ctx = _make_hook_ctx(task_id="task-steer-parallel")
+        names = ["local_data", "local_stock_query", "local_shop_list"]
+        calls = [_tc(str(i), name, raw) for i, (name, raw) in enumerate(zip(
+            names, ['{"doc_type":"order"}', '{"product_code":"A01"}', '{}'],
+        ))]
 
-        async def mock_invoke(executor, cache, name, args, budget, timeout, **kwargs):
+        async def invoke(executor, cache, name, *args, **kwargs):
             return f"{name}_ok", "success", False, 50
 
-        with patch(
-            "services.agent.tool_loop_helpers.invoke_tool_result_with_cache",
-            side_effect=mock_invoke,
-        ):
-            # mock ws_manager.check_steer: 第一个工具后处理时触发
-            call_count = 0
-
-            def mock_check_steer(task_id):
-                nonlocal call_count
-                call_count += 1
-                # 第一次检查就触发
-                if call_count == 1:
-                    return "用户打断了"
-                return None
-
-            with patch(
-                "services.websocket_manager.ws_manager"
-            ) as mock_ws:
-                mock_ws.check_steer = mock_check_steer
-                completed = [
-                    _tc("tc1", "local_data", '{"doc_type":"order"}'),
-                    _tc("tc2", "local_stock_query", '{"product_code":"A01"}'),
-                    _tc("tc3", "local_shop_list", "{}"),
-                ]
-                await tle._execute_tools(completed, [], "", hook_ctx)
-
-        # messages 分析
-        tool_msgs = [m for m in hook_ctx.messages if m.get("role") == "tool"]
-        user_msgs = [m for m in hook_ctx.messages if m.get("role") == "user"]
-
-        # tc1 正常执行（local_data_ok）
-        assert "local_data_ok" in tool_msgs[0]["content"]
-        # tc2, tc3 被跳过
-        skipped = [m for m in tool_msgs if "跳过此工具调用" in m.get("content", "")]
-        assert len(skipped) == 2
-        # 用户打断消息注入
-        assert user_msgs[-1]["content"] == "用户打断了"
+        monkeypatch.setattr("services.agent.tool_loop_helpers.invoke_tool_result_with_cache", invoke)
+        monkeypatch.setattr("services.websocket_manager.ws_manager.check_steer",
+                            lambda _: "用户打断了" if tle._turn_receipts else None)
+        text = await tle._execute_tools(calls, [], "旧目标", ctx)
+        replies = [m for m in ctx.messages if m["role"] == "tool"]
+        assert [m["tool_call_id"] for m in replies] == ["0", "1", "2"]
+        assert all(name + "_ok" in msg["content"] for name, msg in zip(names, replies))
+        assert ctx.messages[-1] == {"role": "user", "content": "用户打断了"}
+        assert not text
 
     @pytest.mark.asyncio
     async def test_tool_expansion_injects_after_execution(self):

@@ -747,7 +747,13 @@ async def test_restored_actor_with_plan_cannot_gain_write(monkeypatch, damage, w
         yield StreamChunk(attempt_context=attempt, content='只讨论。', finish_reason='stop')
 
     prepared.adapter.stream_chat = model
-    handler._execute_tool_calls.return_value = []
+    # The authorized case reaches dispatch. Return its actual actor ID so the
+    # host can pair the fixture response just like a real handler response.
+    async def completed(batch, *args, **kwargs):
+        assert [c['name'] for c in batch] == ['code_execute']
+        return [(batch[0], 'fixture result', False, 'fixture result')]
+
+    handler._execute_tool_calls.side_effect = completed
     invalid = damage in ('context', 'new_missing', 'version', 'task', 'anchor', 'row',
                          'subject', 'revision', 'digest', 'untagged')
     try:

@@ -462,7 +462,7 @@ async def test_steer_keeps_completed_artifacts_and_audits(setup,monkeypatch):
         return AgentResult(name,emit_payloads=[{'kind':'file','name':name+'.csv','url':'https://example.test/'+name+'.csv'}])
     executor.handler.side_effect=handle
     loop,ctx=loop_for(executor);ctx.task_id='task1';loop.hooks=[ToolAuditHook()]
-    monkeypatch.setattr('services.websocket_manager.ws_manager.check_steer',lambda _: '用户打断')
+    monkeypatch.setattr('services.websocket_manager.ws_manager.check_steer',lambda _: '用户打断' if loop._emit_payloads else None)
     writes=[]
     async def audit(_db,entry): writes.append(entry)
     monkeypatch.setattr('services.agent.tool_audit.record_tool_audit',audit)
@@ -471,7 +471,9 @@ async def test_steer_keeps_completed_artifacts_and_audits(setup,monkeypatch):
     assert executor.handler.await_count==2 and len(loop._emit_payloads)==2 and len(writes)==2
     assert {w.tool_call_id for w in writes}=={'a','b'}
     assert ctx.messages[-1]=={'role':'user','content':'用户打断'}
-    assert '跳过此工具调用' in next(m['content'] for m in ctx.messages if m.get('tool_call_id')=='b')
+    second = next(m for m in ctx.messages if m.get('tool_call_id') == 'b')
+    assert 'social_crawler' in second['content']
+    assert second['_retain_receipt'] and second['_business_facts']
 
 
 @pytest.mark.parametrize('failure',['business','delivery'])

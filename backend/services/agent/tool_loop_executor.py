@@ -703,7 +703,24 @@ class ToolLoopExecutor:
             asst_msg["_dashscope_output"] = self._last_provider_output
         if getattr(self, "_last_reasoning_content", ""):
             asst_msg["reasoning_content"] = self._last_reasoning_content
-        messages.append(asst_msg)
+        ids = [tc["id"] for tc in completed]
+        if any(not isinstance(key, str) or not key.strip() for key in ids) or len(set(ids)) != len(ids):
+            raise ValueError("Missing or duplicate tool call ID")
+        # Hooks may append context; publish the complete protocol block ahead of it.
+        insertion = len(messages)
+        replies = {}
+        steer_message = None
+
+        def steered():
+            nonlocal steer_message
+            if hook_ctx.task_id and not steer_message:
+                from services.websocket_manager import ws_manager
+                steer_message = ws_manager.check_steer(hook_ctx.task_id)
+            return bool(steer_message)
+
+        def unstarted(tc, reason, *, result=None, status="not_dispatched"):
+            replies[tc["id"]] = {"role": "tool", "tool_call_id": tc["id"], "content": reason}
+            record(tc, result, status)
 
         # ============================================================
         # 阶段 1：预处理（串行）
@@ -720,21 +737,20 @@ class ToolLoopExecutor:
 
         ready: List[Tuple[Dict, str, Dict]] = []  # (tc, tool_name, args)
         self._exit_hit = False
+        exit_call = None
 
         for tc in completed:
             tool_name = tc["name"]
             schema = offer.functions.get(tool_name, {}).get("parameters")
             if schema is None:
                 accumulated = missing_contract(tool_name, offer.unavailable)
-                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": accumulated})
-                record(tc, None, "not_dispatched")
+                unstarted(tc, accumulated)
                 continue
             try:
                 args = decode_model_arguments(tool_name, tc.get("arguments"), schema)
             except ModelArgumentError as error:
-                record(tc, None, "not_dispatched")
                 accumulated = str(error)
-                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": accumulated})
+                unstarted(tc, accumulated)
                 continue
 
             # 保留模型原参数，按当次公开合同校验。
@@ -743,37 +759,31 @@ class ToolLoopExecutor:
             except PermissionError as error:
                 from services.tools.feedback import classify, feedback
                 denial = feedback(classify(error, handler_started=False), "not_started", model=True)
-                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": denial})
-                record(tc, denial, "error")
+                unstarted(tc, denial, result=denial, status="error")
                 accumulated = denial
                 continue
             args, validation_error = validate_tool_args(
                 tool_name, args, offer.functions, model_entrypoint=True,
             )
             if validation_error:
-                messages.append({
-                    "role": "tool", "tool_call_id": tc["id"],
-                    "content": validation_error,
-                })
-                record(tc, None, "not_dispatched")
+                unstarted(tc, validation_error)
                 accumulated = validation_error
                 continue
 
             if tool_name in self.strategy.exit_signals:
-                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": "OK"})
-                self._exit_hit = True
-                accumulated = turn_text or ""
+                for other in completed:
+                    if other is not tc and other["id"] not in replies:
+                        unstarted(other, "本轮退出，未派发此调用。")
+                ready.clear()
+                exit_call = tc
                 break
             ready.append((tc, tool_name, args))
-
-        if self._exit_hit or not ready:
-            return accumulated
 
         # ============================================================
         # 阶段 2：执行（并行，对齐 LangGraph ToolNode asyncio.gather）
         # 单工具走快路径，多工具 gather 并行
         # ============================================================
-        from services.agent.tool_loop_helpers import invoke_tool_result_with_cache
+        from services.agent.tool_loop_helpers import invoke_tool_result_with_cache, outcome_facts
 
         async def _invoke_safe(
             tc: Dict, tool_name: str, args: Dict,
@@ -794,32 +804,47 @@ class ToolLoopExecutor:
                 return tc, tool_name, args, feedback(classify(e), "uncertain", model=True), "error", False, 0
 
         by_id = {tc["id"]: (tc, name, args) for tc, name, args in ready}
-        planned = self.executor.tool_runtime.batches(
-            ToolCall(tc["id"], name, args) for tc, name, args in ready
-        )
-        results = []
-        for _, batch in planned:
-            entries = [by_id[call.call_id] for call in batch]
-            for tc, tool_name, args in entries:
-                tools_called.append(tool_name)
-                for hook in self.hooks:
-                    await hook.on_tool_start(hook_ctx, tool_name, args)
-            if len(entries) == 1:
-                results.append(await _invoke_safe(*entries[0]))
-            else:
-                from services.tools.runtime import run_parallel
-                results.extend(await run_parallel(_invoke_safe(*entry) for entry in entries))
-
-        # ============================================================
-        # 阶段 3：后处理（串行，按原始顺序）
-        # 归一化 / 文件收集 / 截断 / 入 messages / hooks / steer
-        # ============================================================
-        steer_hit = False
-        steer_message = None
+        finished = {}
+        audited = set()
+        collected = set()
         image_blocks = []
 
-        audited = set()
+        async def invoke(entry):
+            # A sibling can interrupt gather after this handler has returned.
+            result = await _invoke_safe(*entry)
+            finished[entry[0]["id"]] = result
+
         try:
+            if exit_call is not None:
+                if steered():
+                    unstarted(exit_call, "用户已补充要求，本轮未退出。")
+                else:
+                    self._exit_hit = True
+                    replies[exit_call["id"]] = {"role": "tool", "tool_call_id": exit_call["id"], "content": "OK"}
+                    accumulated = turn_text or ""
+
+            planned = self.executor.tool_runtime.batches(
+                ToolCall(tc["id"], name, args) for tc, name, args in ready
+            ) if ready else ()
+            for _, batch in planned:
+                entries = [by_id[call.call_id] for call in batch]
+                for tc, name, args in entries:
+                    if steered():
+                        break
+                    for hook in self.hooks:
+                        await hook.on_tool_start(hook_ctx, name, args)
+                if steered():
+                    for tc, _, _ in entries:
+                        unstarted(tc, "用户已补充要求，此调用尚未派发。")
+                    continue
+                tools_called.extend(name for _, name, _ in entries)
+                if len(entries) == 1:
+                    await invoke(entries[0])
+                else:
+                    from services.tools.runtime import run_parallel
+                    await run_parallel(invoke(entry) for entry in entries)
+
+            results = [finished[key] for key in ids if key in finished]
             for idx, (tc, tool_name, args, result, audit_status, is_cached, elapsed_ms) in enumerate(results):
                 now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -829,6 +854,7 @@ class ToolLoopExecutor:
                     if warnings:
                         logger.warning(f"ToolOutput validation | tool={tool_name} | issues={warnings}")
                 content = result.model_content("tool_loop") if isinstance(result, ToolResult) else result or ""
+                collected.add(tc["id"])
                 self._register_result_files(result, tool_name)
                 is_truncated = False
                 # Preserve the old AgentResult projection/budget; stage plain text only.
@@ -839,26 +865,20 @@ class ToolLoopExecutor:
                     if isinstance(result, ToolResult):
                         result = result.with_model_content("tool_loop", content, truncated=is_truncated)
 
-                from services.agent.tool_loop_helpers import outcome_facts
                 facts = outcome_facts(result)
 
-                # Step 4: 入 messages
-                if steer_hit:
-                    messages.append({"role": "tool", "tool_call_id": tc["id"],
-                                     "content": "⚠ 用户发送了新消息，跳过此工具调用。"})
-                else:
-                    message = {"role": "tool", "tool_call_id": tc["id"],
-                               "timestamp": now_iso, "content": content, "_business_facts": facts}
-                    if isinstance(result, ToolResult):
-                        # Preserve the original model projection, including any
-                        # recovery locator. Never infer acceptance from stdout.
-                        artifacts = result.artifacts
-                        if (artifacts.emit_payloads or artifacts.file_ref or result.outcome == "uncertain"
-                                or result.metadata.get("accepted") is True
-                                or result.metadata.get("submission_state") in ("accepted", "submitted", "uncertain")):
-                            message["_retain_receipt"] = True
-                    messages.append(message)
-                    accumulated = content
+                message = {"role": "tool", "tool_call_id": tc["id"],
+                           "timestamp": now_iso, "content": content, "_business_facts": facts}
+                if isinstance(result, ToolResult):
+                    # Preserve the original model projection, including any
+                    # recovery locator. Never infer acceptance from stdout.
+                    artifacts = result.artifacts
+                    if (artifacts.emit_payloads or artifacts.file_ref or result.outcome == "uncertain"
+                            or result.metadata.get("accepted") is True
+                            or result.metadata.get("submission_state") in ("accepted", "submitted", "uncertain")):
+                        message["_retain_receipt"] = True
+                replies[tc["id"]] = message
+                accumulated = content
                 if isinstance(result, ToolResult):
                     image_blocks.extend(result.model_image_blocks)
 
@@ -867,7 +887,7 @@ class ToolLoopExecutor:
 
                 # Hook 链：单工具执行后（审计 + 失败反思等）
                 for hook in self.hooks:
-                    if steer_hit and not isinstance(hook, ToolAuditHook):
+                    if steered() and not isinstance(hook, ToolAuditHook):
                         continue
                     if isinstance(hook, ToolAuditHook):
                         audited.add(tc["id"])  # reserve before await; audit failure is not a retry
@@ -881,48 +901,65 @@ class ToolLoopExecutor:
                         turn_completion_tokens=turn_completion_tokens if idx == 0 else 0,
                     )
 
-                # ── 打断检查点：用户在工具执行期间发了新消息 ──
-                if hook_ctx.task_id and not steer_hit:
-                    from services.websocket_manager import ws_manager
-                    _steer = ws_manager.check_steer(hook_ctx.task_id)
-                    if _steer:
-                        logger.info(
-                            f"ToolLoop steer | task={hook_ctx.task_id} | "
-                            f"msg={_steer[:50]}"
-                        )
-                        # Business calls have already completed. Continue collecting
-                        # their artifacts/audits even when model feedback is skipped.
-                        steer_message = _steer
-                        steer_hit = True
-
-                # 仅更新下一轮的候选，不能改变本轮公开合同。
-                if self.strategy.enable_tool_expansion and not steer_hit:
+                # A change affects future suggestions, never the original receipt.
+                if not steered() and self.strategy.enable_tool_expansion:
                     selected_tools[:] = self.executor.tool_runtime.advertised(
                         (t["function"]["name"] for t in selected_tools),
                         discovered_names=(tool_name,),
                     )
 
+            if not self._exit_hit:
+                steered()
+            messages[insertion:insertion] = [asst_msg, *(replies[key] for key in ids)]
             if image_blocks:
                 messages.append({"role": "user", "content": [
                     {"type": "text", "text": "[系统：以下是工具返回的图片]"}, *image_blocks,
                 ]})
             if steer_message:
                 self._recent_calls.clear()
+                messages.append({"role": "system", "content": (
+                    "以上回执只说明原要求下的执行状态，不能证明已满足新要求。按最新要求判断是否仍适用，"
+                    "不得重复已完成的操作，受理或状态未知的先核对原单。"
+                )})
                 messages.append({"role": "user", "content": steer_message})
+                accumulated = ""
         except (Exception, asyncio.CancelledError):
-            # All business calls in this batch already completed. A display/file
-            # failure must not hide their audit facts or trigger another dispatch.
-            logger.warning("tool_result_delivery_failed | completed={} | audited={}", len(results), len(audited))
+            if steer_message:
+                # check_steer consumes the signal. Keep it in this turn even if
+                # projection fails, without overwriting a later listener.
+                self._recent_calls.clear()
+                messages.extend([
+                    {"role": "system", "content": "原工具回执未完整写入。先核对原单，不得据此重发操作。"},
+                    {"role": "user", "content": steer_message},
+                ])
+            # Only returned calls are known. Never infer cancellation or non-dispatch
+            # for the interrupted ones, and never replace the original exception.
+            results = [finished[key] for key in ids if key in finished]
             for idx, (tc, name, args, result, status, cached, ms) in enumerate(results):
-                if tc["id"] in audited:
-                    continue
-                for hook in self.hooks:
-                    if isinstance(hook, ToolAuditHook):
-                        audited.add(tc["id"])
-                        await hook.on_tool_end(
-                            hook_ctx, name, args, result, status, ms, cached, False, tc["id"],
-                            turn_prompt_tokens=turn_prompt_tokens if idx == 0 else 0,
-                            turn_completion_tokens=turn_completion_tokens if idx == 0 else 0,
-                        )
+                key = tc["id"]
+                if id(tc) not in self._turn_receipts:
+                    try:
+                        facts = outcome_facts(result)
+                    except Exception:
+                        # Broken metadata must not turn an observed return into
+                        # an unstarted call or suppress the original interruption.
+                        facts = outcome_facts(None)
+                    record(tc, result, status, facts)
+                if key not in collected:
+                    try:
+                        self._register_result_files(result, name)
+                    except Exception:
+                        logger.warning("tool_artifact_collection_failed | tool={}", name)
+                if key not in audited:
+                    for hook in self.hooks:
+                        if isinstance(hook, ToolAuditHook):
+                            try:
+                                await hook.on_tool_end(
+                                    hook_ctx, name, args, result, status, ms, cached, False, key,
+                                    turn_prompt_tokens=turn_prompt_tokens if idx == 0 else 0,
+                                    turn_completion_tokens=turn_completion_tokens if idx == 0 else 0,
+                                )
+                            except (Exception, asyncio.CancelledError):
+                                logger.warning("tool_audit_interrupted | tool={}", name)
             raise
         return accumulated
