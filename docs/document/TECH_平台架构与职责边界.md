@@ -114,6 +114,8 @@
 
 **Skill 集成按入口部分实现。** [解析器](../../backend/services/skills/resolver.py) 处理候选及工具上限，[SkillRuntime](../../backend/services/skills/runtime.py) 按开关和上下文装入手选、会话绑定或允许动态激活的内容，处理附件与检查点。组合冲突查 [coordination](../../backend/services/skills/coordination.py)。[定时绑定](../../backend/services/skills/scheduled.py) 使用任务保存的 revision 快照，校验版本与权限。Skill 声明不能扩大调用者权限。专用工作流可有服务端固定绑定。
 
+**Skill 范围声明（读取兼容）**　[元数据](../../backend/services/skills/contracts.py)的 `tool_scope` 缺省时沿用原版本的工具策略、名称和能力回退规则，不重算历史摘要。新声明中 `inherit` 继承当前宿主上限，`subset` 仅保留 `names` 列出的业务工具，`none` 不使用业务工具。三者都不能扩权。必需能力单独校验，缺项拒绝该方法，不强制调用工具。未知模式、显式空值和新旧范围混填均不按继承处理。激活、恢复和定时读取沿用 [范围求交](../../backend/services/skills/resolver.py)，不跳过版本、组织、当前授权或真实审批。现有创建、编辑和发布入口不开放新声明写入，未变更旧稿默认值。
+
 **运行时资源已实现。** [静态层](../../backend/services/prompt_builder/layers/static_layer.py) 读取 [提示模板](../../backend/services/prompt_builder/templates/)。[策划资源加载器](../../backend/services/agent/image/ecommerce_planner/prompt_resources.py) 按版本读取并核验 [策划资源包](../../backend/config/ecommerce_planner_prompts/)。修改其中的 Markdown 会改变应用输入，需按实际消费方验证。
 
 ### 从能力到真实调用

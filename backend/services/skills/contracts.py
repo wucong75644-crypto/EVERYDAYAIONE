@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Annotated, Literal, TYPE_CHECKING
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_serializer, model_validator
 
 if TYPE_CHECKING:
     from services.skills.assets import SkillResources
@@ -74,6 +74,36 @@ class TaskStageContract(Contract):
     restriction_scope: Literal['phase', 'task'] = 'task'
 
 
+class SkillToolScope(Contract):
+    """An explicit ceiling, independent of the capabilities needed to run."""
+
+    mode: Literal['inherit', 'subset', 'none']
+    names: tuple[Annotated[str, Field(strict=True, pattern=r'^[a-zA-Z0-9_-]+$', max_length=200)], ...] = ()
+
+    @field_validator('names', mode='before')
+    @classmethod
+    def explicit_names(cls, value):
+        if not isinstance(value, (list, tuple)):
+            raise ValueError('SKILL_TOOL_SCOPE_INVALID')
+        return value
+
+    @model_validator(mode='after')
+    def validate_names(self):
+        if self.mode == 'subset':
+            if not self.names or len(set(self.names)) != len(self.names):
+                raise ValueError('SKILL_TOOL_SCOPE_INVALID')
+        elif 'names' in self.model_fields_set:
+            raise ValueError('SKILL_TOOL_SCOPE_INVALID')
+        return self
+
+    @model_serializer(mode='wrap')
+    def serialize_scope(self, handler):
+        result = handler(self)
+        if self.mode != 'subset':
+            result.pop('names', None)
+        return result
+
+
 class SkillCatalogMetadata(Contract):
     """Published frontmatter `catalog`; immutable with its revision.
 
@@ -96,21 +126,38 @@ class SkillCatalogMetadata(Contract):
     allowed_capabilities: tuple[CapabilityKey, ...] = Field(default=(), max_length=64)
     recommended_file_types: tuple[SkillFileType, ...] = Field(default=(), max_length=7)
     tool_policy: Literal['restricted', 'platform'] = 'restricted'
+    tool_scope: SkillToolScope | None = None
     coordination: CoordinationContract | None = None
     task_stage: TaskStageContract | None = None
     content_protocol: Literal['content-objects-v2'] | None = None
 
     @model_validator(mode='after')
     def unambiguous_tool_policy(self):
+        if 'tool_scope' in self.model_fields_set:
+            if self.tool_scope is None:
+                raise ValueError('SKILL_TOOL_SCOPE_INVALID')
+            if {'tool_policy', 'allowed_tool_names', 'allowed_capabilities'} & self.model_fields_set:
+                raise ValueError('SKILL_TOOL_POLICY_CONFLICT')
+            if self.tool_scope.mode == 'none' and self.required_capabilities:
+                raise ValueError('SKILL_CAPABILITY_CONFLICT')
         if self.allowed_capabilities and not set(self.required_capabilities) <= set(self.allowed_capabilities):
             raise ValueError('SKILL_CAPABILITY_CONFLICT')
         if self.tool_policy == 'platform' and self.allowed_tool_names:
             raise ValueError('SKILL_TOOL_POLICY_CONFLICT')
         return self
 
+    def require_writable_scope(self):
+        # Published declarations are readable before the authoring protocol supports them.
+        if self.tool_scope is not None:
+            raise SkillError('SKILL_TOOL_SCOPE_READ_ONLY')
+
     @model_serializer(mode='wrap')
     def preserve_legacy_metadata(self, handler):
         result = handler(self)
+        if self.tool_scope is None:
+            result.pop('tool_scope', None)
+        else:
+            result.pop('allowed_tool_names', None)
         for key in ('required_capabilities', 'allowed_capabilities'):
             if not getattr(self, key):
                 result.pop(key, None)

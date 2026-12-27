@@ -200,6 +200,7 @@ class SkillStorage:
         there is no final file with a temporary second hard link to impede retry.
         """
         validated = self.validate_bytes(package, publication, raw)
+        validated.catalog_metadata.require_writable_scope()
         assets = assets or {}
         sources = sources or {}
         if set(assets) != {a.id for a in validated.resources.assets}:

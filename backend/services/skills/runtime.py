@@ -713,6 +713,20 @@ class SkillRuntime:
                 await model_feedback(self, candidate, result["ok"])
         return result
 
+    def _check_explicit_scope(self, candidate):
+        """Reject incompatible requirements before opening a new method's body."""
+        metadata = candidate.catalog_metadata
+        peers = [self.directory[key].catalog_metadata for key in self.active]
+        if metadata.tool_scope is None and not any(peer.tool_scope is not None for peer in peers):
+            return
+        ceiling = skill_tool_ceiling(metadata, self.platform_tool_names, self.effective_allowed_tool_names,
+                                     available_tool_names=self.available_tool_names)
+        if ceiling != self.effective_allowed_tool_names:
+            for peer in peers:
+                if peer.required_capabilities:
+                    skill_tool_ceiling(peer, self.platform_tool_names, ceiling,
+                                       available_tool_names=self.available_tool_names)
+
     async def _activate(self, raw_arguments: str, *, manual: bool = False, session: bool = False,
                         scheduled: bool = False, action: ActionContext | None = None,
                         proposal=None, call=None) -> dict:
@@ -750,6 +764,7 @@ class SkillRuntime:
                     contract=contract_for(candidate, ''))
                 from services.skills.coordination import owners_for
                 owners_for([*self._participants(), probe], action)
+            self._check_explicit_scope(candidate)
             validated = await self.source.load(candidate)
             self._check_cancelled()
             self._validate_identity(candidate, validated)
@@ -870,6 +885,10 @@ class SkillRuntime:
                 candidate = directory.get(saved.skill_key)
                 if candidate is None or saved.skill_key in active or saved.revision != candidate.revision:
                     raise SkillError("SKILL_REPLAY_IDENTITY_INVALID")
+                is_resident = saved.skill_key in resident_keys
+                metadata = candidate.catalog_metadata
+                if not is_resident and metadata.tool_scope is not None and metadata.required_capabilities:
+                    skill_tool_ceiling(metadata, self.platform_tool_names, ceiling)
                 validated = await self.source.load(candidate, restoring=True)
                 self._check_cancelled()
                 self._validate_identity(candidate, validated)
@@ -888,15 +907,18 @@ class SkillRuntime:
                         raise SkillError('SKILL_REPLAY_RENDER_INVALID')
                     await self.source.load_assets(candidate, validated, saved.loaded_asset_ids)
                     self._check_cancelled()
-                metadata = validated.catalog_metadata
                 declared_ceiling = None
-                if metadata.required_capabilities or metadata.allowed_capabilities:
+                if metadata.tool_scope is not None:
+                    # Validate the recorded scope against its pinned declaration.
+                    # Today's host may have lost optional tools since the save.
+                    recorded = saved.effective_allowed_tool_names
+                    declared_ceiling = skill_tool_ceiling(metadata, recorded, recorded)
+                elif metadata.required_capabilities or metadata.allowed_capabilities:
                     declared_ceiling = skill_tool_ceiling(
                         metadata, self.platform_tool_names, self.platform_tool_names,
                     )
                 elif metadata.tool_policy == 'restricted':
                     declared_ceiling = frozenset(metadata.allowed_tool_names)
-                is_resident = saved.skill_key in resident_keys
                 if is_resident:
                     from services.task_execution.methods import profile_for
                     binding = completed_bindings.get(saved.skill_key)
@@ -911,7 +933,7 @@ class SkillRuntime:
                 if (not is_resident and declared_ceiling is not None
                         and not saved.effective_allowed_tool_names <= declared_ceiling):
                     raise SkillError("SKILL_REPLAY_TOOL_SCOPE_INVALID")
-                if not is_resident and metadata.required_capabilities:
+                if not is_resident and metadata.tool_scope is None and metadata.required_capabilities:
                     skill_tool_ceiling(metadata, self.platform_tool_names, ceiling)
                 # Platform policy has no Skill-level tool declaration. Its saved
                 # ceiling is narrowed below by the current host authorization.

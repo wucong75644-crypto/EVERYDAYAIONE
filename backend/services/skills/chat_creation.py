@@ -46,6 +46,11 @@ class ChatSkillCandidate(DraftContent):
     required_skills: tuple[SkillKey, ...] | None = Field(default=None, max_length=4)
     intended_use: Literal['chat', 'scheduled_task'] | None = None
 
+    @model_validator(mode='after')
+    def writable_scope(self):
+        self.catalog_metadata.require_writable_scope()
+        return self
+
     def draft_content(self, base_content: DraftContent | None = None) -> DraftContent:
         if not self.description.strip():
             raise ValueError('SKILL_CANDIDATE_DESCRIPTION_REQUIRED')
@@ -326,6 +331,8 @@ def read_personal_skill_for_edit(db, settings, *, actor_id: str, org_id: str | N
         'task_modes': list(content.catalog_metadata.task_modes),
         'triggers': list(content.catalog_metadata.triggers),
         'required_capabilities': list(content.catalog_metadata.required_capabilities),
+        **({'tool_scope': content.catalog_metadata.tool_scope.model_dump(mode='json')}
+           if content.catalog_metadata.tool_scope is not None else {}),
         'required_skills': (list(content.catalog_metadata.coordination.requires)
                             if content.catalog_metadata.coordination else []),
         'workflow_output_profile': (content.catalog_metadata.task_stage.output_profile

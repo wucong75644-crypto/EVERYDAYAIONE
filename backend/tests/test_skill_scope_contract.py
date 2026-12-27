@@ -1,0 +1,128 @@
+"""Reviewed Skill scopes are explicit ceilings, never grants or write inputs."""
+import hashlib
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+from pydantic import ValidationError
+
+from services.skills.authoring_contracts import CreateSkill, SaveDraft, DraftContent, new_draft_content, reviewed_document
+from services.skills.chat_creation import ChatSkillCandidate, read_personal_skill_for_edit
+from services.skills.contracts import SkillCatalogMetadata, SkillError
+from services.skills.repository import SkillRepository
+from services.skills.resolver import skill_tool_ceiling
+from tests.test_skill_storage import PACKAGE, DOCUMENT, publication, storage
+
+TOOLS = {'file_search', 'file_delete', 'web_search'}
+REQUIRED = ('workspace.file.search',)
+
+
+@pytest.mark.parametrize('legacy, compact, expected', [
+    ({}, '{}', '14a14b07c2b667b6ab8ddf558f2c4da112280ae81efa344214dc74adeb340f67'),
+    ({'allowed_tool_names': []}, '{"allowed_tool_names":[]}', '14a14b07c2b667b6ab8ddf558f2c4da112280ae81efa344214dc74adeb340f67'),
+    ({'tool_policy': 'platform'}, '{"tool_policy":"platform"}', '69d93fe60790891c96f3f355b98a81a4fdbf2fe806a0f3e41b14677110e2d36e'),
+])
+def test_pre_scope_revision(legacy, compact, expected):
+    metadata = SkillCatalogMetadata(**legacy)
+    assert metadata.model_dump_json(exclude_unset=True) == compact
+    assert hashlib.sha256(metadata.model_dump_json().encode()).hexdigest() == expected
+    assert skill_tool_ceiling(metadata, TOOLS, TOOLS) == (TOOLS if 'tool_policy' in legacy else set())
+
+
+@pytest.mark.parametrize('scope, ceiling', [
+    ({'mode': 'inherit'}, {'file_search', 'web_search'}),
+    ({'mode': 'subset', 'names': ['file_search', 'file_delete']}, {'file_search'}),
+    ({'mode': 'none'}, set()),
+])
+def test_reviewed_scope_round_trip(scope, ceiling):
+    metadata = SkillCatalogMetadata(tool_scope=scope)
+    assert metadata.model_dump(mode='json', exclude_unset=True) == {'tool_scope': scope}
+    assert SkillCatalogMetadata.model_validate_json(metadata.model_dump_json()) == metadata
+    assert skill_tool_ceiling(metadata, TOOLS, {'file_search', 'web_search', 'foreign'}) == ceiling
+    assert not skill_tool_ceiling(metadata, TOOLS, TOOLS, available_tool_names=())
+    assert not skill_tool_ceiling(metadata, TOOLS, None)
+
+
+def test_requirement_is_independent_of_ceiling():
+    legacy = SkillCatalogMetadata(required_capabilities=REQUIRED)
+    assert skill_tool_ceiling(legacy, TOOLS, TOOLS) == {'file_search'}
+    metadata = SkillCatalogMetadata(required_capabilities=REQUIRED, tool_scope={'mode':'inherit'})
+    assert skill_tool_ceiling(metadata, iter(TOOLS), TOOLS, available_tool_names=TOOLS) == TOOLS
+    with pytest.raises(SkillError, match='REQUIRED_CAPABILITY_UNAVAILABLE'):
+        skill_tool_ceiling(metadata, TOOLS, TOOLS, available_tool_names={'web_search'})
+    restricted = SkillCatalogMetadata(required_capabilities=REQUIRED, tool_scope={'mode':'subset', 'names':['web_search']})
+    with pytest.raises(SkillError, match='REQUIRED_CAPABILITY_UNAVAILABLE'):
+        skill_tool_ceiling(restricted, TOOLS, TOOLS)
+    unknown = SkillCatalogMetadata(required_capabilities=['unknown.tool'], tool_scope={'mode':'inherit'})
+    with pytest.raises(SkillError, match='UNKNOWN_CAPABILITY'):
+        skill_tool_ceiling(unknown, TOOLS, TOOLS)
+
+
+@pytest.mark.parametrize('scope', [
+    None, {}, 'inherit', {'mode': 'all'}, {'mode': 'inherit', 'names': []},
+    {'mode':'none', 'names':['file_search']}, {'mode':'none', 'unknown':1},
+    {'mode':'subset'}, *[{'mode':'subset', 'names':value} for value in (
+        [], 'file_search', ['*'], [''], [' x'], ['a','a'], [True], [b'a'], {'a':1}, {'a'})],
+])
+def test_invalid_scope_has_no_fallback(scope):
+    with pytest.raises(ValidationError):
+        SkillCatalogMetadata(tool_scope=scope)
+
+
+@pytest.mark.parametrize('extra', [{'tool_policy':'restricted'}, {'tool_policy':'platform'},
+                                    {'allowed_tool_names':[]}, {'allowed_capabilities':[]},
+                                    {'required_capabilities':REQUIRED}])
+def test_conflicting_declarations(extra):
+    with pytest.raises(ValidationError):
+        SkillCatalogMetadata(tool_scope={'mode':'none'}, **extra)
+
+
+def test_review_and_details_read_but_writes_refuse_scope(storage, monkeypatch):
+    document = DOCUMENT.replace('revision: v1', 'revision: v1\ncatalog:\n  tool_scope:\n    mode: none')
+    raw = document.encode()
+    validated = storage.validate_bytes(PACKAGE, publication(document), raw)
+    draft = DraftContent(description='用途', body='正文', catalog_metadata=validated.catalog_metadata)
+    author = Mock()
+    author.list.return_value = [dict(package_id=str(uuid4()), skill_key='report', scope_kind='personal', status='published')]
+    author.detail.return_value = dict(scope_kind='personal', editable=True, available_revision='v1')
+    author.read_revision_for_chat_edit.return_value = dict(revision='v1', content=draft)
+    monkeypatch.setattr('services.skills.chat_creation._personal_skill_authoring', lambda *a, **kw: author)
+    detail = read_personal_skill_for_edit(None, None, actor_id='usr', org_id=None, conversation_id='conv',
+                                          arguments={'skill_key':'report'})
+    assert '"tool_scope":{"mode":"none"}' in detail.summary
+    repository = Mock()
+    repository.get_owned_package.return_value = PACKAGE
+    for write in (lambda: SkillRepository.publish_revision(repository, uuid4(), validated),
+                  lambda: CreateSkill(skill_key='report', content=draft),
+                  lambda: SaveDraft(expected_version=1, content=draft),
+                  lambda: ChatSkillCandidate(name='测试', **draft.model_dump()),
+                  lambda: new_draft_content(draft),
+                  lambda: reviewed_document(PACKAGE, 'v1', draft),
+                  lambda: storage.publish(PACKAGE, publication(document), raw)):
+        with pytest.raises(ValueError, match='SKILL_TOOL_SCOPE_READ_ONLY'):
+            write()
+    assert not list(storage.root.iterdir())
+
+
+@pytest.mark.parametrize('via_chat', [False, True])
+def test_legacy_payload_cannot_overwrite_locked_scope(via_chat):
+    from contextlib import nullcontext
+    from services.skills.authoring import SkillAuthoring
+    from services.skills.chat_creation import content_digest
+
+    author = SkillAuthoring(Mock(), None)
+    cursor = Mock()
+    author._transaction = Mock(return_value=nullcontext(cursor))
+    author._package = Mock(return_value=Mock(skill_key='report'))
+    draft = dict(version=1, status='draft', content={'catalog_metadata': {'tool_scope': {'mode': 'none'}}})
+    cursor.fetchone.side_effect = ([True, None] if via_chat else []) + [draft]
+    legacy = DraftContent(description='用途', body='旧端修改')
+    with pytest.raises(SkillError, match='SKILL_TOOL_SCOPE_READ_ONLY'):
+        if via_chat:
+            author.commit_chat_draft(change_set_id=uuid4(), package_id=uuid4(), skill_key='report',
+                                     content=legacy, operation='update', expected_version=1,
+                                     content_sha256=content_digest(legacy))
+        else:
+            author.save(uuid4(), SaveDraft(expected_version=1, content=legacy))
+    assert 'FOR UPDATE' in cursor.execute.call_args.args[0]
+    assert not any(call.args[0].lstrip().startswith('UPDATE') for call in cursor.execute.call_args_list)

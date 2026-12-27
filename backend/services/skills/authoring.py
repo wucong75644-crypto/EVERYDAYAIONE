@@ -78,6 +78,13 @@ class SkillAuthoring:
             raise SkillError('SKILL_VERSION_CONFLICT')
 
     @staticmethod
+    def _protect_stored_scope(draft):
+        # A legacy replacement omits the new declaration. Check the locked
+        # JSON directly, without revalidating unrelated historical fields.
+        if draft and 'tool_scope' in draft['content'].get('catalog_metadata', {}):
+            raise SkillError('SKILL_TOOL_SCOPE_READ_ONLY')
+
+    @staticmethod
     def _insert_draft(cursor, package_id, content):
         cursor.execute('''INSERT INTO public.skill_drafts(package_id, revision, content)
             VALUES (%s, %s, %s) RETURNING *''',
@@ -157,6 +164,7 @@ class SkillAuthoring:
                     self._check_version(draft, expected_version)
                     if not draft or draft['status'] != 'draft':
                         raise SkillError('SKILL_TRANSITION_INVALID')
+                    self._protect_stored_scope(draft)
                     cursor.execute('''UPDATE public.skill_drafts SET content = %s, revision = %s,
                         version = version + 1 WHERE package_id = %s RETURNING *''',
                         (Jsonb(new_draft_content(content).model_dump(mode='json')),
@@ -285,6 +293,8 @@ class SkillAuthoring:
                     if draft and draft['status'] != 'published':
                         raise SkillError('SKILL_EDIT_DRAFT_CONFLICT')
 
+                    self._protect_stored_scope(draft)
+                    saved_revision.catalog_metadata.require_writable_scope()
                     base_content = self._revision_content_for_edit(package, saved_revision)
                     edited_content = content
                     metadata = base_content.catalog_metadata.model_copy(update={
@@ -600,6 +610,7 @@ class SkillAuthoring:
             self._check_version(draft, data.expected_version)
             if not draft or draft['status'] != 'draft':
                 raise SkillError('SKILL_TRANSITION_INVALID')
+            self._protect_stored_scope(draft)
             cursor.execute('''UPDATE public.skill_drafts SET content = %s, revision = %s, version = version + 1
                 WHERE package_id = %s''', (Jsonb(data.content.model_dump(mode='json')), 'v' + uuid4().hex, package_id))
         return self.detail(package_id)
@@ -614,6 +625,7 @@ class SkillAuthoring:
                 if draft and draft['status'] != 'published':
                     raise SkillError('SKILL_TRANSITION_INVALID')
                 if draft:
+                    self._protect_stored_scope(draft)
                     cursor.execute('''UPDATE public.skill_drafts SET status = 'draft', revision = %s,
                         approved_by = NULL, approved_sha256 = NULL, approved_at = NULL, version = version + 1
                         WHERE package_id = %s''', ('v' + uuid4().hex, package_id))
@@ -627,6 +639,7 @@ class SkillAuthoring:
                         validated = self._storage().validate(package, PublishRevision(
                             revision=saved.revision, content_sha256=saved.content_sha256,
                             body_sha256=saved.body_sha256), nas_path=saved.nas_path)
+                        validated.catalog_metadata.require_writable_scope()
                         texts = self._storage().read_assets(validated, [a.id for a in validated.resources.assets])
                         content = DraftContent(description=validated.summary, body=validated.body,
                             catalog_metadata=validated.catalog_metadata,

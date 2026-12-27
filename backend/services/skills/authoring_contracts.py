@@ -3,7 +3,7 @@
 import hashlib
 from typing import Annotated, Literal
 
-from pydantic import Field, model_validator
+from pydantic import AfterValidator, Field, model_validator
 import yaml
 
 from services.skills.contracts import Contract, PublishRevision, SkillCatalogMetadata, SkillError, SkillKey
@@ -33,14 +33,23 @@ class RevisionContent(Contract):
     template_variables: dict[VariableName, TemplateVariable] = Field(default_factory=dict)
 
 
+def _writable_content(content: DraftContent) -> DraftContent:
+    content.catalog_metadata.require_writable_scope()
+    return content
+
+
+WritableContent = Annotated[DraftContent, AfterValidator(_writable_content)]
+
+
 class CreateSkill(Contract):
     skill_key: SkillKey
-    content: DraftContent = Field(default_factory=DraftContent)
+    content: WritableContent = Field(default_factory=DraftContent)
 
 
 def new_draft_content(content: DraftContent) -> DraftContent:
     """Creation default only: never reinterpret saved drafts or revisions."""
     metadata = content.catalog_metadata
+    metadata.require_writable_scope()
     if not {'tool_policy', 'allowed_tool_names', 'required_capabilities', 'allowed_capabilities'} & metadata.model_fields_set:
         return content.model_copy(update={
             'catalog_metadata': metadata.model_copy(update={'tool_policy': 'platform'}),
@@ -53,7 +62,7 @@ class ExpectedVersion(Contract):
 
 
 class SaveDraft(ExpectedVersion):
-    content: DraftContent
+    content: WritableContent
 
 
 class TransitionDraft(ExpectedVersion):
@@ -78,6 +87,7 @@ def confirm_model_selection(content: DraftContent, allowed: bool) -> DraftConten
 
 
 def reviewed_document(package, revision: str, content: DraftContent):
+    content.catalog_metadata.require_writable_scope()
     contract = content.catalog_metadata.coordination
     if contract and package.skill_key in contract.requires:
         raise SkillError('SKILL_DEPENDENCY_INVALID')
