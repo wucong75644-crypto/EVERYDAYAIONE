@@ -1,6 +1,6 @@
 # 部署目录
 
-本地发布、验收和失败恢复只用 [release.sh](release.sh)，授权、步骤和检查统一查 [本地受控发布](../docs/development/APPROVED_DELIVERY.md)。禁止直接运行内部部署脚本。云端只按 [开发指南](../docs/development/CLOUD.md) 开发测试。
+发布、验收和本地失败恢复只用 [release.sh](release.sh)，授权、步骤和检查统一查 [受控发布](../docs/development/APPROVED_DELIVERY.md)。禁止直接运行内部部署脚本。个人云端按 [开发指南](../docs/development/CLOUD.md) 加 `--cloud` 发布或验收。
 
 ## 身份与配置边界
 

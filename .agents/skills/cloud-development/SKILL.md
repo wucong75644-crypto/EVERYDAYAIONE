@@ -1,6 +1,6 @@
 ---
 name: cloud-development
-description: 配置、启动和验证 EVERYDAYAIONE 云端开发环境，按授权交付任务分支。生产发布、验收和恢复仅限本地。
+description: 配置、启动和验证 EVERYDAYAIONE 云端开发环境，按授权交付任务分支。按独立授权执行云端受控发布和验收关闭。
 ---
 
 先读根目录 AGENTS.md 和 [云端开发指南](../../../docs/development/CLOUD.md)。
@@ -15,4 +15,4 @@ description: 配置、启动和验证 EVERYDAYAIONE 云端开发环境，按授�
 开发 bootstrap 仅允许当前工作树散列对应的私有实例；数据目录与密码按任务隔离，Redis 使用独立进程及 DB 15，不能用逻辑 DB 号替代进程隔离。未知非空库、损坏 receipt/checksum 或结构漂移会明确拒绝，禁止覆盖数据或伪造“历史迁移已应用”。现有用户配置不属于此实例时保留并停止。详见 `docs/development/CLOUD_SCHEMA_BOOTSTRAP.md`。外部模型/短信/OSS、沙盒与外部自动化没有单独授权与开发凭据时均不启用。
 日志在忽略目录 `.cloud-dev/`，可能包含连接信息，禁止完整贴到对话或提交。
 
-日常测试和页面预览留在云端本任务环境。生产发布、验收和恢复统一由本地 `deploy/release.sh` 执行；已有相应授权时才推送任务分支，交付分支、完整 SHA、实际验证结果和未完成项，由本地接续原分支。云端收到“提交部署”时也只完成这一交接，不得宣称已部署。不要创建 GitHub production/accept/verification 请求，不读取生产凭据或直连生产。详见 AGENTS.md 和 docs/development/APPROVED_DELIVERY.md。
+日常测试和预览留在任务环境。收到“提交部署”后按云端开发指南与 docs/development/APPROVED_DELIVERY.md 执行 bash deploy/release.sh --cloud，保留任务等待验收。只有明确“清理工作树”才使用 --cloud --accept-and-close。不得从环境启动流程自动发布，不使用 GitHub 请求标签。报告完整 SHA、实际验证、发布或验收回执及未完成项。失败或状态不明时保留现场，由本地受控恢复。

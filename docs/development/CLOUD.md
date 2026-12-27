@@ -1,6 +1,6 @@
 # Codex 云端开发
 
-云端限开发、测试及已授权的任务分支推送。生产发布、验收和失败恢复统一使用[本地受控入口](APPROVED_DELIVERY.md)。共同规则在 `COLLABORATION.md`，项目约束在根目录 `AGENTS.md`；适用技能已经放在 `.agents/skills/`，无需读取 `/Users/...` 或安装个人目录技能。
+个人云端支持开发、测试、提交部署和验收关闭，与本地共用[受控入口](APPROVED_DELIVERY.md)。共同规则在 `COLLABORATION.md`，项目约束在根目录 `AGENTS.md`；适用技能已经放在 `.agents/skills/`，无需读取 `/Users/...` 或安装个人目录技能。
 
 日常测试和页面预览在本任务开发环境执行。[GitHub CI](PRE_RELEASE_CHECKS.md) 仅作可选补充检查，不连接生产、不执行部署。不要创建 production/accept/verification 请求标签。配置与演练时禁用生产执行。
 
@@ -16,7 +16,7 @@
 
 完整原生开发模式使用 `CLOUD_PYTHON=python3.12 bash scripts/cloud/setup.sh --with-services`。Python/Node 仍须预装；该显式选项额外校验并在工作区解包精确版本的 PostgreSQL 17、pgvector、Redis，创建任务私有 loopback 数据服务及经审计的空库 bootstrap。默认不带选项仍仅安装依赖。此路径不读取生产结构或数据，也不运行 production migration_runner。结构来源、失败/重试边界与验证见 [原生空库初始化](CLOUD_SCHEMA_BOOTSTRAP.md)。
 
-允许访问 npm/PyPI 包源及依赖下载域名；功能测试所需 API 逐项添加域名。环境变量在 Codex Environment variables 或个人 vault 中配置，HTTPS API 凭据可按云端支持情况使用 Network secrets。不要上传 deploy/config.env、生产 .env、SSH 密钥、用户数据或个人技能账号缓存。
+允许访问 npm/PyPI 包源及依赖下载域名；功能测试所需 API 逐项添加域名。环境变量在 Codex Environment variables 或个人 vault 中配置，HTTPS API 凭据可按云端支持情况使用 Network secrets。不要把 deploy/config.env、生产 .env、SSH 私钥、用户数据或个人技能账号缓存放进开发配置或仓库。
 
 ## 每个开发任务
 
@@ -77,7 +77,24 @@ npm run build
 
 测试中的 APP_ENV=testing 不能替代数据库隔离；不要带生产凭据运行测试。启动检查、mock 测试、数据库集成验证和真实外部 API 验证应如实区分。
 
-## 本地接续与受控发布
+## 个人云端受控发布
+
+建树仍加 `--development-only`，它只阻止复制本机配置。环境启动、普通开发和测试不自动执行发布。仅对已核验代码和依赖的个人 EVERYDAYAIONE-dev 任务开放生产权限。先检查 Git 推送权限、独立任务工作树、干净的 main 主目录、Python 3.12、Node、OpenSSH 和 rsync。验收需要 main 写权限。不得在外部 PR、共享任务或 GitHub Actions 注入生产凭据。
+
+- 通过个人保险库为发布进程提供 `CODEX_CLOUD_SSH_KEY`，使用已登记的 OpenSSH Ed25519 身份。另设 `EVERYDAYAI_PROD_KNOWN_HOST`，值为已独立核实的单行 `TailscaleIPv4 ssh-ed25519 公钥正文`，不带注释。轮换时独立核实并更新 deploy/cloud_transport.py 的相应指纹。
+- 需要个人云端 Tailscale 网络，经 proxy:8088 的 CONNECT 访问生产 SSH 22。入口校验双端指纹，仅对生产别名使用临时配置，退出时清除。配置错误时停止，不回退本机密钥。不要输出变量、开启命令跟踪或保存带密钥的环境快照。
+- 保险库变量若注入整台 VM，同一用户的代码仍可能读取它或发布期间的临时文件。使用专门的可信任务，普通开发不注入私钥。强制销毁进程可能跳过退出清理，异常时核实临时目录及锁状态。
+
+“提交部署”时在任务树内按实际情况二选一，按[发布流程](APPROVED_DELIVERY.md)补齐文件、迁移等参数。保留测试、生产锁、数据库身份、构建和健康检查。记录完整候选 SHA 和发布回执，等待用户验收。
+
+```bash
+bash deploy/release.sh --cloud --message "本次变更说明" --file "本任务文件路径"
+bash deploy/release.sh --cloud --deploy-task "$(git rev-parse HEAD)"
+```
+
+只有明确“清理工作树”才在原任务树执行 `bash deploy/release.sh --cloud --accept-and-close`。核验已发布候选后合入 main，同步执行环境主目录并关闭该任务。其他电脑的工作树不会随之删除。换 VM 时先按下节恢复原分支和 SHA，缺少证据或权限时停止。失败或状态不明时保留回执、日志与锁，按本地恢复流程核查，不自动重试。
+
+## 可选的本地接续
 
 云端开发结果在用户授权后提交、推送到对应 codex/task/* 分支，记录 SHA 及验证结果。未推送的工作不能靠本地 fetch 取回。
 
@@ -90,7 +107,3 @@ git worktree add --track -b codex/task/<任务分支后缀> ../EVERYDAYAIONE-wor
 ```
 
 部署配置由本地维护者在本地补充为 deploy/config.env，权限 0600，不通过 Git 传输。确认本地 HEAD 就是云端交付 SHA，检查本地已有修改后再继续。
-
-“提交部署”授权本次提交、推送及本地生产测试，不授权验收关闭。已有对应授权时，本地核对交付身份、分支和 SHA，按[发布流程](APPROVED_DELIVERY.md) 使用 `bash deploy/release.sh`。有新修改传提交信息与精确文件清单，无新修改使用 `--deploy-task <完整HEAD>`。禁止从云端发布或以可选检查替代本地门禁。
-
-只有明确要求“清理工作树”，才在本地按项目规则执行 `--accept-and-close`。云端测试完成不触发合并、发布或清理。

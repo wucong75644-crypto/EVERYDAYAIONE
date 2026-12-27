@@ -6,7 +6,7 @@
 
 ## Codex 云端开发
 
-依赖准备：`bash scripts/cloud/setup.sh`。云端创建任务使用 `task-worktree.sh start <slug> --development-only`，不要求或复制生产部署配置。完整配置、启动和本地接续见 [云端开发指南](../docs/development/CLOUD.md)。
+依赖准备：`bash scripts/cloud/setup.sh`。云端创建任务使用 `task-worktree.sh start <slug> --development-only`，不要求或复制生产部署配置。完整配置、启动、云端受控发布和本地接续见 [云端开发指南](../docs/development/CLOUD.md)。
 
 ## 仅提交推送（不部署）
 
