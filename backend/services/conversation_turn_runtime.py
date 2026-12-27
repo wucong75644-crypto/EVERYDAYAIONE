@@ -263,6 +263,9 @@ class ConversationTurnRuntime:
                 if result.get('outcome') != 'saved':
                     raise RuntimeError('SKILL_COMPOSITION_NOT_SAVED')
                 self.committed_composition_revision = payload['_skill_composition']['revision']
+            if (point == SafePoint.AFTER_SKILL_ACTIVATION and self.skill_runtime is not None
+                    and result.get('outcome') != 'saved'):
+                raise RuntimeError('SKILL_ACTIVATION_NOT_SAVED')
             if '_task_execution' in payload:
                 if result.get('outcome') != 'saved':
                     raise RuntimeError('TASK_EXECUTION_NOT_SAVED')

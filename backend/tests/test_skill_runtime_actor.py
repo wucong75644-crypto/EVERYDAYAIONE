@@ -433,6 +433,12 @@ async def test_image_skill_adds_only_currently_allowed_schemas(monkeypatch,enabl
     tools=prepare_tool_turn(core_tools=p.core_tools,discovered_names=p.tool_context.discovered_tools,org_id='org-1',turn=0,
         messages=p.messages,tool_context=p.tool_context,permission=p.permission,execution_context=p.execution_context)
     names={tool['function']['name'] for tool in tools}
+    assert 'generate_image' not in names
+    assert not p.tool_context.discovered_tools
+    p.tool_context.discovered_tools.add('generate_image')
+    tools=prepare_tool_turn(core_tools=p.core_tools,discovered_names=p.tool_context.discovered_tools,org_id='org-1',turn=1,
+        messages=p.messages,tool_context=p.tool_context,permission=p.permission,execution_context=p.execution_context)
+    names={tool['function']['name'] for tool in tools}
     assert ('generate_image' in names) is (enabled and personal)
     assert 'web_search' not in names
     assert p.execution_context.authorized_tool_names=={'generate_image','get_conversation_context','file_search'}

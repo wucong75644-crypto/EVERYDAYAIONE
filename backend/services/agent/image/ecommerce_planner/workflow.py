@@ -707,7 +707,7 @@ class EcommerceWorkflow:
     def _chat_service(self):
         return bool(getattr(self.runtime, 'chat_input_facts', None))
 
-    async def initialize(self, *, recover_previous=True):
+    async def initialize(self, *, recover_previous=True, candidate_only=False):
         from services.task_execution.request_window import input_revision
         task = await asyncio.to_thread(lambda: self.scope.table("tasks").select(
             "id,request_params,input_message_id,user_id,org_id,conversation_id,status").eq("id", self.request.task_id).single().execute().data)
@@ -717,8 +717,24 @@ class EcommerceWorkflow:
         from services.task_execution.request_window import action as window_action
         decided = window_action(self.runtime, self.request)
         self.value = binding((task.get("request_params") or {}).get(KEY))
+        # Older checkpoint writers merge request_params. An exited temporary
+        # projection may still be present beside the newer composition.
+        composition = (task.get("request_params") or {}).get('_skill_composition') or {}
+        released = (isinstance(composition, dict) and composition.get('turn_id')
+                    and composition['turn_id'] == str(getattr(self.runtime, 'turn_id', None))
+                    and composition.get('workflow_links') == {} and self.method_only())
+        if released:
+            self.value = None
+            self.request.params.pop(KEY, None)
         if decided is not None and self.value is None:
             self.value = binding(self.runtime.checkpoint_base.get(KEY))
+            if released and self.method_only():
+                self.value = None
+        if released and self.value is None:
+            self.runtime.checkpoint_base = {k: v for k, v in self.runtime.checkpoint_base.items() if k != KEY}
+            if recover_previous and getattr(getattr(self.request, 'selected_skill', None), 'skill_id', None) != SKILL:
+                self.released_method = True
+                return
         if self._chat_service() and self.value and self.value.kind != 'main_images':
             self.value = None
             decided = None
@@ -790,8 +806,8 @@ class EcommerceWorkflow:
                 self.value = WorkflowBinding(kind="main_images", root_task_id=self.request.task_id,
                     window_task_id=self.request.task_id, generation_run_id=str(uuid4()))
             return
-        if self.request.replay_context:
-            return  # Resume frozen actions; never classify an old checkpoint again.
+        if candidate_only or self.request.replay_context:
+            return  # A Skill control or old checkpoint cannot choose a new business action.
         if recover_previous:
             # A previous plan is context, not authorization to execute it.
             rows = await asyncio.to_thread(lambda: self.scope.table("tasks").select("id,request_params")
@@ -1135,7 +1151,8 @@ class EcommerceWorkflow:
                 if method_for(composition, 'image.planning') == 'ecommerce.server_plan':
                     return composition.owners.get('image.planning')
             return None
-        return SKILL if skills and SKILL in skills.active else None
+        return (SKILL if skills and SKILL in skills.active and skills.directory[SKILL].scope_kind == 'platform'
+                else None)
 
     def requires_server_binding(self):
         return bool(self.value and self.value.kind == 'main_images' and (self.value.skill or self.value.plan_id
@@ -1156,11 +1173,6 @@ class EcommerceWorkflow:
                 return False
             if 'plan_ecommerce_images' in incompatible_protocol_tools(prospective):
                 return False
-        if self.value and self.value.kind == "main_images":
-            return True
-        if self._chat_service():
-            return False
-        await self.identify()
         return bool(self.value and self.value.kind == "main_images")
 
     async def activated(self):
@@ -1185,11 +1197,23 @@ class EcommerceWorkflow:
         self.value.skill = identity
         await self.save()
 
+    def release_method(self, skills):
+        """Drop the transient chat projection only after a successful exit."""
+        from services.skills.coordination import ActionContext
+        self.value = None
+        self.request.params.pop(KEY, None)
+        self.runtime.workflow_projection = None
+        self.runtime.checkpoint_base = {k: v for k, v in self.runtime.checkpoint_base.items() if k != KEY}
+        skills.bind_workflow(None)
+        if skills.action_context.source == 'workflow':
+            skills.set_action(ActionContext())
+
     def method_only(self):
         """A fresh chat method has no order, routed action or delivery contract."""
         value = self.value
         return bool(value and value.kind == 'main_images' and value.mode == 'new'
-                    and not (value.plan_id or value.source_task_id or value.intent or value.request_context)
+                    and not (value.plan_id or value.source_task_id or value.intent or value.request_context
+                             or value.image_count or value.reuse_through_stage or value.reset_window)
                     and not getattr(self, 'route', None)
                     and getattr(getattr(self, 'runtime', None), 'chat_input_facts', None))
 

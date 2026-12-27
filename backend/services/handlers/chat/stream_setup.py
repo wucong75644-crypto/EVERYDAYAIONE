@@ -25,6 +25,7 @@ class PreparedChatStream:
     skill_host_authorized_tool_names: Any = None
     skill_context_applied: bool = False
     skill_host_scope_captured: bool = False
+    skill_projected_authorized_tool_names: Any = None
     knowledge_answer_plan: Any = None
     knowledge_answer_only: bool = False
     knowledge_question: str | None = None

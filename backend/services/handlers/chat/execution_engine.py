@@ -351,14 +351,26 @@ def _project_legacy_recovery(messages, request, runtime, guard):
 
 
 def _planner_entry(request, runtime):
-    if request.selected_skill and request.selected_skill.skill_id == 'ecommerce-main-images':
-        return True
     return any(record and (not getattr(runtime, 'chat_input_facts', None)
                            or isinstance(record, dict) and record.get('kind') == 'main_images')
                for record in (request.params.get('_ecom_workflow'), runtime.checkpoint_base.get('_ecom_workflow')))
 
 
-async def _prepare_planner(handler, request, runtime, prepared, *, recover_previous):
+def _platform_planner(skills, key):
+    if not skills or key != 'ecommerce-main-images':
+        return False
+    candidate = skills.directory.get(key)
+    return candidate is not None and candidate.scope_kind == 'platform'
+
+
+def _selected_planner(skills):
+    return bool(skills and (skills.manual_skill_id == 'ecommerce-main-images'
+                or 'ecommerce-main-images' in skills.session_skill_ids
+                or 'ecommerce-main-images' in skills.resident)
+                and _platform_planner(skills, 'ecommerce-main-images'))
+
+
+async def _prepare_planner(handler, request, runtime, prepared, *, recover_previous, candidate_only=False):
     context = prepared.execution_context
     if runtime is None or not hasattr(handler, 'db') or not context or context.execution_mode != 'interactive':
         return
@@ -368,13 +380,19 @@ async def _prepare_planner(handler, request, runtime, prepared, *, recover_previ
                                       and context.context_scope == 'user'
                                       and (not getattr(runtime, 'chat_input_facts', None)
                                            or context.feature_flags.get('chat_image_async_enabled') is True))
-    await workflow.initialize(recover_previous=recover_previous)
+    await workflow.initialize(recover_previous=recover_previous, candidate_only=candidate_only)
     return workflow
 
 
 async def _load_planner(handler, request, runtime, prepared, *, recover_previous):
     workflow = await _prepare_planner(handler, request, runtime, prepared, recover_previous=recover_previous)
     if workflow is None:
+        return
+    if getattr(workflow, 'released_method', False):
+        handler._ecom_workflow_pin = None
+        prepared.messages[:] = [m for m in prepared.messages if not (
+            m.get('role') == 'system' and isinstance(m.get('content'), str)
+            and m['content'].startswith('[Server main-image workflow]'))]
         return
     prepared.ecom_workflow = workflow
     handler._ecom_workflow_pin = workflow.value.skill if workflow.requires_server_binding() else None
@@ -388,7 +406,7 @@ async def _planner_candidate(handler, request, runtime, prepared):
     if runtime.skill_runtime:
         trial.skill_runtime = runtime.skill_runtime.staged()
     trial_request = replace(request, params=copy.deepcopy(request.params))
-    return await _prepare_planner(handler, trial_request, trial, prepared, recover_previous=False)
+    return await _prepare_planner(handler, trial_request, trial, prepared, recover_previous=False, candidate_only=True)
 
 
 def _adopt_planner(workflow, request, runtime, prepared):
@@ -557,12 +575,12 @@ async def execute_chat(
             completed_phase_ids = {binding.skill_key for binding in completed_phase_bindings(runtime.task_execution_state)}
             if skills is not None:
                 completed_phase_ids.update(skills.resident)
-        if (skills and not prepared.ecom_workflow and
-                ('ecommerce-main-images' in skills.session_skill_ids or 'ecommerce-main-images' in skills.resident)):
-            await _load_planner(handler, request, runtime, prepared, recover_previous=False)
+        selected_planner = _selected_planner(skills)
+        if selected_planner and not prepared.ecom_workflow:
+            await _load_planner(handler, request, runtime, prepared,
+                                recover_previous=skills.manual_skill_id == 'ecommerce-main-images')
         workflow = getattr(prepared, "ecom_workflow", None)
-        if workflow and not (skills and (skills.manual_skill_id == "ecommerce-main-images"
-                or "ecommerce-main-images" in skills.session_skill_ids)):
+        if workflow and not selected_planner:
             question = workflow.entry_question()
             if question and not any(b.get("ecom_entry_question") is True for b in blocks):
                 block = {"type": "text", "text": question, "ecom_entry_question": True}
@@ -665,6 +683,8 @@ async def execute_chat(
                 await runtime.safe_point(SafePoint.BEFORE_TOOL)
                 await _check_cancelled(event, request, prepared.messages, blocks, totals, "before_workflow_skill")
                 key = workflow.value.skill.get("skill_key", "ecommerce-main-images")
+                if key == 'ecommerce-main-images' and not _platform_planner(skills, key):
+                    raise SkillBindingError("原主图工作流的 Skill 当前不可用，已停止执行。")
                 result = await skills.activate(json.dumps({"skill_id": key}))
                 if not result.get("ok"):
                     raise SkillBindingError("主图入口 Skill 无法启用，已停止执行：" + result.get("code", "SKILL_UNAVAILABLE"))
@@ -837,6 +857,18 @@ def _turn_registry(prepared, runtime, request):
     outputs = content_tools.requested_deliveries(request, runtime)
     prepared.delivery_candidates = registry.delivery_candidates(outputs)
     discovered_names = set(prepared.tool_context.discovered_tools)
+    skills = getattr(runtime, 'skill_runtime', None)
+    if skills and skills.active and prepared.execution_context.execution_mode == 'interactive':
+        # Project actual method dependencies for this request, never persist
+        # the authorization ceiling as a discovery receipt.
+        from services.skills.workflow_contracts import required_protocol_tools
+        required = required_protocol_tools(skills.composition) if skills.composition else set()
+        capabilities = {cap for key in skills.active
+                        for cap in skills.directory[key].catalog_metadata.required_capabilities}
+        if capabilities:
+            from services.tools.catalog import build_capability_catalog
+            required.update(build_capability_catalog().capability_tools(capabilities))
+        discovered_names.update(required & skills.effective_allowed_tool_names)
     if runtime:
         discovered_names.update(content_tools.checkpoint_state(runtime).get("names", ()))
         if (content_tools.enabled(runtime, prepared.execution_context)
@@ -1433,10 +1465,10 @@ async def _run_loop(
         if (runtime and runtime.skill_runtime is not None and runtime.skill_runtime.allows_dynamic_activation
                 and (activation_schema := runtime.skill_runtime.activation_schema())):
             tools.append(activation_schema)
-        if (runtime and runtime.skill_runtime is not None and runtime.skill_runtime.allows_dynamic_activation
-                and any(key != runtime.skill_runtime.manual_skill_id and key not in runtime.skill_runtime.session_skill_ids
-                        for key in runtime.skill_runtime.active)):
-            tools.append(DEACTIVATE_SKILL_SCHEMA)
+        if runtime and runtime.skill_runtime and runtime.skill_runtime.allows_dynamic_activation:
+            exit_schema = _exit_schema(runtime, getattr(prepared, 'ecom_workflow', None))
+            if exit_schema:
+                tools.append(exit_schema)
         if runtime and runtime.skill_runtime is not None:
             if runtime.skill_runtime.has_deferred_assets:
                 tools.append(READ_SKILL_ASSET_SCHEMA)
@@ -5235,13 +5267,23 @@ async def _execute_tools_impl(
     return form_hint
 
 
-def _apply_skill_context(prepared: Any, skills: Any) -> None:
+def _capture_skill_host(prepared):
+    host = prepared.execution_context.authorized_tool_names
     if not getattr(prepared, "skill_host_scope_captured", False):
         prepared.skill_host_scope_captured = True
-        prepared.skill_host_authorized_tool_names = prepared.execution_context.authorized_tool_names
+        prepared.skill_host_authorized_tool_names = host
+    elif host is not None and host is not getattr(prepared, 'skill_projected_authorized_tool_names', None):
+        # ToolContext freezes this set. Only our own last projection may be
+        # widened on exit, never a replacement supplied by the host.
+        previous = prepared.skill_host_authorized_tool_names
+        prepared.skill_host_authorized_tool_names = host if previous is None else previous & host
+    return prepared.skill_host_authorized_tool_names
+
+
+def _apply_skill_context(prepared: Any, skills: Any) -> None:
+    current = _capture_skill_host(prepared)
     if skills.has_active_skills or getattr(prepared, "skill_context_applied", False):
         prepared.skill_context_applied = True
-        current = prepared.skill_host_authorized_tool_names
         if current is not None:
             skills.restrict_tools(current)
         snapshot = dict(prepared.execution_context.authorization_snapshot)
@@ -5254,10 +5296,33 @@ def _apply_skill_context(prepared: Any, skills: Any) -> None:
             authorized_tool_names=skills.effective_allowed_tool_names,
             authorization_snapshot=snapshot,
         )
-        if prepared.execution_context.execution_mode == "interactive":
-            # Registry/Policy still filter this already authorized ceiling.
-            prepared.tool_context.discovered_tools.update(skills.effective_allowed_tool_names)
+        prepared.skill_projected_authorized_tool_names = prepared.execution_context.authorized_tool_names
     skills.ensure_messages(prepared.messages)
+
+
+def _method_owner(workflow, key):
+    value = getattr(workflow, 'value', None)
+    return bool(key and value and value.kind == 'main_images'
+                and key in {workflow.server_skill_key(), (value.skill or {}).get('skill_key')})
+
+
+def _external_exit_blocker(runtime, workflow, key):
+    task = runtime.task_execution_state
+    if task and any(binding.skill_key == key for binding in task.method_bindings):
+        return 'TASK_METHOD_PHASE_BOUND'
+    if _method_owner(workflow, key) and not workflow.method_only():
+        return 'SKILL_BINDING_LOCKED'
+    return None
+
+
+def _exit_schema(runtime, workflow):
+    skills = runtime.skill_runtime
+    keys = [key for key in skills.active if not skills.deactivation_blocker(key)
+            and not _external_exit_blocker(runtime, workflow, key)]
+    if keys:
+        schema = copy.deepcopy(DEACTIVATE_SKILL_SCHEMA)
+        schema['function']['parameters']['properties']['skill_id']['enum'] = keys
+        return schema
 
 
 async def _execute_skill_batch(**kwargs) -> None:
@@ -5267,6 +5332,20 @@ async def _execute_skill_batch(**kwargs) -> None:
     original = runtime.skill_runtime if runtime else None
     original_task = runtime.task_execution_state if runtime else None
     save_sequence = runtime.replay_save_sequence if runtime else 0
+    if (original and original.has_active_skills and prepared.execution_context.authorized_tool_names
+            is not getattr(prepared, 'skill_projected_authorized_tool_names', None)):
+        # Revocation survives rollback. A pure exit can remove the method
+        # needing a revoked capability. Validate all survivors before saving.
+        current = _capture_skill_host(prepared)
+        if current is not None:
+            original.narrow_host_tools(current)
+            prepared.execution_context = replace(prepared.execution_context,
+                authorized_tool_names=original.effective_allowed_tool_names)
+            prepared.skill_projected_authorized_tool_names = prepared.execution_context.authorized_tool_names
+            prepared.skill_context_applied = True
+    if (original and original.has_active_skills and getattr(prepared, 'skill_host_authorized_tool_names', None) is not None
+            and any(call['name'] != DEACTIVATE_SKILL for call in kwargs['calls'])):
+        original.restrict_tools(prepared.skill_host_authorized_tool_names)
     messages = copy.deepcopy(prepared.messages)
     blocks = copy.deepcopy(kwargs['blocks'])
     context = prepared.execution_context
@@ -5277,9 +5356,9 @@ async def _execute_skill_batch(**kwargs) -> None:
     request_params = getattr(getattr(workflow, 'request', None) or kwargs.get('request'), 'params', None)
     old_base = runtime.checkpoint_base if runtime else None
     old_params = copy.deepcopy(request_params) if request_params is not None else None
-    context_flags = {name: getattr(prepared, name) for name in (
-        'skill_host_scope_captured', 'skill_host_authorized_tool_names', 'skill_context_applied')
-        if hasattr(prepared, name)}
+    scope_fields = ('skill_host_scope_captured', 'skill_host_authorized_tool_names',
+                    'skill_context_applied', 'skill_projected_authorized_tool_names')
+    context_flags = {name: getattr(prepared, name) for name in scope_fields if hasattr(prepared, name)}
     projection = copy.deepcopy(getattr(runtime, 'workflow_projection', None)) if runtime else None
     try:
         await _execute_skill_batch_impl(**kwargs)
@@ -5308,7 +5387,7 @@ async def _execute_skill_batch(**kwargs) -> None:
         if request_params is not None:
             request_params.clear()
             request_params.update(old_params)
-        for name in ('skill_host_scope_captured', 'skill_host_authorized_tool_names', 'skill_context_applied'):
+        for name in scope_fields:
             if name in context_flags:
                 setattr(prepared, name, context_flags[name])
             elif hasattr(prepared, name):
@@ -5329,7 +5408,6 @@ async def _execute_skill_batch_impl(
         runtime.skill_runtime = skills
     results = []
     skill_blocks = []
-    rejected_candidates = {b['candidate_skill_id'] for b in blocks if b.get('candidate_skill_id')}
     ordered_calls = skills.ordered_control_calls(calls, proposal=proposal_arguments) if skills is not None else calls
     for call in ordered_calls:
         key = None
@@ -5349,33 +5427,35 @@ async def _execute_skill_batch_impl(
             except (ValueError, TypeError, KeyError, RecursionError):
                 key = None
             candidate = None
+            server_method = _platform_planner(skills, key)
             if (handler is not None and workflow is None and call["name"] == ACTIVATE_SKILL
-                    and key == 'ecommerce-main-images' and key not in rejected_candidates
-                    and key in skills.directory and skills.directory[key].catalog_metadata.model_selectable
+                    and server_method and key not in skills.active and skills.directory[key].catalog_metadata.model_selectable
                     and runtime.skill_coordination):
                 candidate = workflow = await _planner_candidate(handler, request, runtime, prepared)
             if call["name"] == READ_SKILL_ASSET:
                 result = await skills.read_asset(call.get('arguments', ''))
             elif call["name"] == DEACTIVATE_SKILL:
-                task_state = runtime.task_execution_state
-                bound = next((b for b in task_state.method_bindings if b.skill_key == key), None) if task_state else None
-                if bound is not None:
-                    result = control_result('TASK_METHOD_PHASE_BOUND', message='当前方法仍关联任务交付，请先完成该阶段。')
-                elif (workflow and workflow.value and workflow.value.kind == "main_images"
-                        and key in {workflow.server_skill_key(), workflow.value.skill.get('skill_key')}):
-                    result = control_result("SKILL_BINDING_LOCKED")
+                blocker = _external_exit_blocker(runtime, workflow, key)
+                if blocker == 'TASK_METHOD_PHASE_BOUND':
+                    result = control_result(blocker, message='当前方法仍关联任务交付，请先完成该阶段。')
+                elif blocker:
+                    result = control_result(blocker)
                 else:
+                    temporary = _method_owner(workflow, key)
                     old_messages = skills.messages()
                     result = await skills.deactivate(call.get("arguments", ""), proposal=proposal_arguments, call=call)
                     if result["ok"]:
                         prepared.messages[:] = [m for m in prepared.messages if m not in old_messages]
-            elif isinstance(key, str) and key in rejected_candidates:
-                result = control_result('SKILL_CANDIDATE_ALREADY_REJECTED', state_unchanged=True,
-                    message='当前候选已拒绝，请继续使用现有方法或选择不同的候选。')
-            elif (key == "ecommerce-main-images" and getattr(runtime, "chat_input_facts", None)
+                        if temporary:
+                            workflow.release_method(skills)
+                            prepared.ecom_workflow = None
+                            prepared.messages[:] = [m for m in prepared.messages if not (
+                                m.get('role') == 'system' and isinstance(m.get('content'), str)
+                                and m['content'].startswith('[Server main-image workflow]'))]
+            elif (server_method and key not in skills.active and getattr(runtime, "chat_input_facts", None)
                     and (not workflow or not workflow.allow_server_planning)):
                 result = control_result("SKILL_PLANNING_UNAVAILABLE", message="当前会话未启用主图策划服务。")
-            elif (key == "ecommerce-main-images" and workflow
+            elif (server_method and key not in skills.active and workflow
                     and not await workflow.allows_planning()):
                 result = control_result("SKILL_NOT_APPLICABLE", message="当前方法与已绑定的策划协议不兼容。")
             else:
@@ -5388,7 +5468,7 @@ async def _execute_skill_batch_impl(
                 else:
                     skills.task_execution_state = runtime.task_execution_state
                     activation_options = {}
-                    if key == "ecommerce-main-images" and workflow and skills.action_context.action == 'other':
+                    if server_method and workflow and skills.action_context.action == 'other':
                         from services.skills.coordination import ActionContext
                         activation_options['action'] = ActionContext(action='plan', source='workflow')
                     result = await skills.activate(call.get("arguments", ""), proposal=proposal_arguments, call=call,
@@ -5401,16 +5481,13 @@ async def _execute_skill_batch_impl(
                         runtime.task_execution_state = append_active_methods(runtime.task_execution_state, skills,
                             activated_skill_id=result['skill_id'])
                         result = {**result, 'task_revision': runtime.task_execution_state.revision}
-        if call["name"] == ACTIVATE_SKILL and result.get('code') not in {
-            'SKILL_CANDIDATE_ALREADY_REJECTED', 'SKILL_ALREADY_ACTIVE',
-        }:
+        if call["name"] == ACTIVATE_SKILL and result.get('code') != 'SKILL_ALREADY_ACTIVE':
             block = skill_step(result, skills, step_id=call["id"])
             if (not result['ok'] and isinstance(key, str) and skills is not None
                     and key in skills.directory and key != skills.manual_skill_id and key not in skills.session_skill_ids):
                 # Missing dependencies can be repaired by a later activation.
                 if result['code'] != 'SKILL_DEPENDENCY_UNAVAILABLE':
                     block['candidate_skill_id'] = key
-                    rejected_candidates.add(key)
             skill_blocks.append(block)
         text = json.dumps(result, ensure_ascii=False)
         results.append((call, text, not result["ok"], text))
@@ -5419,12 +5496,17 @@ async def _execute_skill_batch_impl(
         start_times=start_times, tool_context=prepared.tool_context,
     )
     blocks.extend(skill_blocks)
+    legacy_activation = None
     if skills is not None:
         _apply_skill_context(prepared, skills)
         workflow = getattr(prepared, 'ecom_workflow', None)
         if workflow and hasattr(workflow, 'coordinate') and any(b.get('status') == 'completed' for b in skill_blocks):
             await workflow.coordinate(skills)
-            await workflow.activated()
+            if getattr(runtime, 'skill_coordination', False):
+                await workflow.activated()
+            elif workflow.server_skill_key() is not None:
+                # Legacy workflows write directly. Wait for the Skill checkpoint.
+                legacy_activation = workflow
     if runtime:
         # Save completed call/result pairs, rendered text and scope atomically
         # before pause/cancel reduction or any external delivery can interrupt.
@@ -5441,9 +5523,13 @@ async def _execute_skill_batch_impl(
             if runtime.replay_save_sequence == save_sequence:
                 runtime.skill_runtime = original_skills
             raise  # No business IO may follow an unconfirmed composition save.
+        if legacy_activation is not None and runtime.replay_save_sequence == save_sequence:
+            raise RuntimeError('SKILL_ACTIVATION_NOT_SAVED')
         if original_skills is not None and skills is not original_skills:
             original_skills.adopt(skills)
             runtime.skill_runtime = original_skills
+        if legacy_activation is not None:
+            await legacy_activation.activated()
         await _inject_runtime_steers(runtime, prepared, repeated_tool_call_guard)
     for block in skill_blocks:
         await sink.on_block(block)

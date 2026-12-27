@@ -55,10 +55,20 @@ async def read_skill_asset(state, raw):
         if asset_id not in active.deferred_asset_ids:
             raise SkillError('SKILL_ASSET_NOT_DECLARED')
         candidate = state.directory[key]
+
+        def check_selection():
+            # IO may finish after an exit or replacement. A pinned file alone
+            # does not authorize publishing into a different active context.
+            state._check_cancelled()
+            if key not in state.active or state._retired(key):
+                raise SkillError('SKILL_NOT_ACTIVE')
+            if state.active[key] is not active or state.directory.get(key) is not candidate:
+                raise SkillError('SKILL_SELECTION_CHANGED')
+
         # This resource belongs to an already active exact revision. Match
         # replay semantics for deprecated versions, while rechecking grants.
         validated = await state.source.load(candidate, restoring=True)
-        state._check_cancelled()
+        check_selection()
         state._validate_identity(candidate, validated)
         if (validated.body_sha256 != active.body_sha256
                 or deferred_assets(validated) != active.deferred_asset_ids):
@@ -72,16 +82,19 @@ async def read_skill_asset(state, raw):
         values = server_arguments(validated.resources, state.template_context)
         if argument_summary(values) != active.args_summary.model_dump(mode='json'):
             raise SkillError('SKILL_TEMPLATE_SERVER_VALUE_UNAVAILABLE')
-        others = sum(len(a.rendered.encode('utf-8')) for a in (*state.active.values(), *state.resident.values())
-                     if a.skill_key != key)
-        maximum = min(state.maximum_rendered, state.maximum_turn_rendered - others)
+
+        def available_budget():
+            others = sum(len(a.rendered.encode('utf-8')) for a in (*state.active.values(), *state.resident.values())
+                         if a.skill_key != key)
+            return min(state.maximum_rendered, state.maximum_turn_rendered - others)
+
         entry = next(a for a in validated.resources.assets if a.id == asset_id)
         # Reject before expensive original-file reads; expansion is checked again below.
-        if len(active.rendered.encode('utf-8')) + len(asset_header(entry).encode('utf-8')) + entry.bytes > maximum:
+        if len(active.rendered.encode('utf-8')) + len(asset_header(entry).encode('utf-8')) + entry.bytes > available_budget():
             raise SkillError('SKILL_ASSET_BUDGET_EXCEEDED')
         texts = await state.source.load_assets(candidate, validated, (asset_id,))
-        state._check_cancelled()
-        rendered = render_resources(validated, (asset_id,), active.rendered, values, texts, maximum)
+        check_selection()
+        rendered = render_resources(validated, (asset_id,), active.rendered, values, texts, available_budget())
         state.active = {**state.active, key: active.model_copy(update={
             'rendered': rendered, 'rendered_sha256': digest(rendered),
             'loaded_asset_ids': (*active.loaded_asset_ids, asset_id),

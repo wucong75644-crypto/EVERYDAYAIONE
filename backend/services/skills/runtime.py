@@ -230,21 +230,26 @@ class SkillRuntime:
         blocked = incompatible_protocol_tools(composition)
         return [tool for tool in tools if tool['function']['name'] not in blocked]
 
-    def restrict_tools(self, host_ceiling):
+    def narrow_host_tools(self, host_ceiling):
         host = self._initial_ceiling & frozenset(host_ceiling)
         ceiling = self.effective_allowed_tool_names & host
-        if ceiling == self.effective_allowed_tool_names:
-            # Empty phase tools must not hide a later host permission narrowing.
-            self._initial_ceiling = host
-            return
-        composition = self._compose(tools=ceiling)
-        for key in self.active:
-            skill_tool_ceiling(self.directory[key].catalog_metadata, self.platform_tool_names, ceiling,
-                               available_tool_names=self.available_tool_names)
-        if not required_protocol_tools(composition) <= ceiling:
-            raise SkillError('SKILL_REQUIRED_CAPABILITY_UNAVAILABLE')
+        # A host restriction survives even when the remaining method can no
+        # longer run. Exiting that method must not restore revoked authority.
         self._initial_ceiling = host
-        self.effective_allowed_tool_names, self.composition = ceiling, composition
+        if ceiling != self.effective_allowed_tool_names:
+            self.composition = self._compose(tools=ceiling)
+            self.effective_allowed_tool_names = ceiling
+
+    def restrict_tools(self, host_ceiling):
+        self.narrow_host_tools(host_ceiling)
+        ceiling = self.effective_allowed_tool_names
+        for key in self.active:
+            metadata = self.directory[key].catalog_metadata
+            if metadata.required_capabilities:
+                skill_tool_ceiling(metadata, self.platform_tool_names, ceiling,
+                                   available_tool_names=self.available_tool_names)
+        if not required_protocol_tools(self.composition) <= ceiling:
+            raise SkillError('SKILL_REQUIRED_CAPABILITY_UNAVAILABLE')
 
     def bind_workflow(self, projection):
         if self.checkpoint_version == 2:
@@ -303,6 +308,8 @@ class SkillRuntime:
         return ordered
 
     def adopt(self, staged):
+        if not staged._initial_ceiling <= self._initial_ceiling:
+            staged.restrict_tools(self._initial_ceiling)
         self._initial_ceiling &= staged._initial_ceiling
         self.active = staged.active
         self.resident = staged.resident
@@ -401,6 +408,9 @@ class SkillRuntime:
         if previous:
             await self.source.verify_active(candidate, previous)
             self._check_cancelled()
+            if candidate.catalog_metadata.required_capabilities:
+                skill_tool_ceiling(candidate.catalog_metadata, self.platform_tool_names,
+                                   self.effective_allowed_tool_names, available_tool_names=self.available_tool_names)
             return control_result("SKILL_ALREADY_ACTIVE", ok=True, skill_id=candidate.skill_key,
                                   revision=previous.revision)
 
@@ -646,6 +656,24 @@ class SkillRuntime:
         ) for a in visible_active], pending_assets=any(
             set(a.deferred_asset_ids).difference(a.loaded_asset_ids) for a in visible_active))
 
+    def _check_deactivation(self, key):
+        if (not self.allows_dynamic_activation or key == self.manual_skill_id
+                or key in self.session_skill_ids or self.scheduled_snapshot is not None):
+            raise SkillError("SKILL_BINDING_LOCKED")
+        if key not in self.active:
+            raise SkillError("SKILL_NOT_ACTIVE")
+        from services.skills.coordination import owners_for
+        remaining = [p for p in self.composition.participants if p.skill_key != key]
+        owners_for(remaining, self.action_context)
+
+    def deactivation_blocker(self, key):
+        """Project runtime locks without loading a body or changing state."""
+        try:
+            self._check_deactivation(key)
+        except SkillError as error:
+            return str(error)
+        return None
+
     async def deactivate(self, raw_arguments: str, *, proposal=None, call=None) -> dict:
         self._check_cancelled()
         try:
@@ -656,11 +684,7 @@ class SkillRuntime:
             if not isinstance(request, dict) or set(request) != {"skill_id"} or not isinstance(request["skill_id"], str):
                 return control_result("SKILL_ACTIVATION_INVALID")
             key = request["skill_id"]
-            if (not self.allows_dynamic_activation or key == self.manual_skill_id
-                    or key in self.session_skill_ids or self.scheduled_snapshot is not None):
-                return control_result("SKILL_BINDING_LOCKED")
-            if key not in self.active:
-                return control_result("SKILL_NOT_ACTIVE")
+            self._check_deactivation(key)
             remaining = {k: a for k, a in self.active.items() if k != key}
             ceiling = self._initial_ceiling
             updated = {}
@@ -670,13 +694,17 @@ class SkillRuntime:
                 updated[k] = active.model_copy(update={"effective_allowed_tool_names": declared})
                 ceiling &= declared
             composition = self._compose(active=updated, tools=ceiling)
+            if not required_protocol_tools(composition) <= ceiling:
+                raise SkillError('SKILL_REQUIRED_CAPABILITY_UNAVAILABLE')
             self.active = updated
             self.effective_allowed_tool_names = ceiling
             self.composition = composition
             return control_result("SKILL_DEACTIVATED", ok=True, skill_id=key)
         except CompositionConflict as error:
             return control_result(str(error), conflicting_skills=list(error.keys), state_unchanged=True)
-        except (ValueError, TypeError, SkillError, RecursionError):
+        except SkillError as error:
+            return control_result(str(error))
+        except (ValueError, TypeError, RecursionError):
             return control_result("SKILL_ACTIVATION_INVALID")
 
     async def activate_manual(self, selection: SkillSelection) -> dict:
