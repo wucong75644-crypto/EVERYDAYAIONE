@@ -32,7 +32,10 @@ def step_state(block: dict) -> str:
         return 'unknown'
     if execution in ('accepted', 'partial', 'confirmation_required', 'cancelled'):
         return execution
-    business = (block.get('business_facts') or {}).get('business_status')
+    facts = block.get('business_facts')
+    if facts is not None and not isinstance(facts, dict):
+        return 'unknown'
+    business = (facts or {}).get('business_status')
     if business in ('empty', 'partial', 'timeout', 'plan', 'waiting', 'unknown', 'error', 'cancelled'):
         return business
     return {'completed': 'returned', 'error': 'error', 'cancelled': 'cancelled'}.get(
@@ -167,7 +170,9 @@ def format_tool_digest(digest: dict | None) -> str:
         if digest.get('version') == 2:
             state = entry.get('state')
             label = STATE_LABELS.get(state, STATE_LABELS['unknown']) if isinstance(state, str) else STATE_LABELS['unknown']
-            lines.append(f'- {label} {name}')
+            call = entry.get('call_id')
+            suffix = f' (call_id={json.dumps(call, ensure_ascii=False)})' if isinstance(call, str) and call else ''
+            lines.append(f'- {label} {name}{suffix}')
         else:
             # Legacy ok came from keyword matching. It cannot attest to a return.
             hint = _safe_history_hint(entry)

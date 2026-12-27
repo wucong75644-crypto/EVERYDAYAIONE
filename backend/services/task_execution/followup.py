@@ -3,6 +3,7 @@ import copy,json,hashlib
 from typing import Literal
 from pydantic import Field
 from .contracts import Fact,TaskState,TaskError
+from .host_events import host_message
 
 RESUME_ATTEMPT = '_task_resume_attempt'
 WINDOW_CONTEXT_KEYS = ('_request_context_v1', '_request_response_v1',
@@ -79,7 +80,7 @@ def payload(source,current,*,task_id,turn_id,model_round,usage,observation):
         else:
             result.pop(key, None)
     result['messages']=[*copy.deepcopy(previous['messages']),*copy.deepcopy(current['messages']),
-        {'role':'system','content':'[New authenticated user Turn]\n'+('原目标/成果及未决操作继续保留；根据最新真实用户文字调整工作，旧调用不可沿用新授权，禁止重发未决操作。' if old.model_directed else '原目标/成果及未决操作继续保留；本条新用户文字须经原要求修订核验，禁止沿旧派发或重发未决操作。')}]
+        host_message(source, 'followup', source['input_message_id'], {'model_directed': old.model_directed})]
     # The new turn may have delivered independent receipts before adoption.
     # Preserve its settled steps only, never the previous answer or a live draft.
     result['content_blocks'] = [

@@ -291,8 +291,9 @@ class ToolRuntime:
                     if raw is not None:
                         check_result_resources(context, raw)
                         if isinstance(raw, dict) and "tool_result" in raw:
-                            from .result_payload import restore_result
+                            from .result_payload import check_result_origin, restore_result
                             result = restore_result(raw, call=call, context=context, decision=decision)
+                            check_result_origin(result, call, context, cached=True)
                         else:
                             result = ToolResult.wrap(raw, call=call, context=context, decision=decision)
                             if isinstance(cache, ToolResultCache):

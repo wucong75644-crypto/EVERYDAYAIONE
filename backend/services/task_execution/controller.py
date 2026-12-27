@@ -9,6 +9,7 @@ from typing import Literal
 
 from pydantic import Field, ValidationError, field_validator
 
+from .native_results import native_reference
 from .contracts import Artifact, Digest, Fact, Key, TaskError, TaskState, WorkPlan
 from .reducer import (complete_step, finish, missing_requirements, ready_steps,
                       register_artifacts, revise_plan)
@@ -432,8 +433,7 @@ class TaskController:
             elif name == 'complete_task_step':
                 # File exports can expire or be replaced after import. Read the
                 # original receipt and current bytes before completing delivery.
-                native=[a for a in self.state.artifacts if a.id in value.artifact_ids and 'native.read.result' in a.validations
-                    and (a.kind=='file' or 'native.mcp.read' in a.validations)]
+                native=[a for a in self.state.artifacts if a.id in value.artifact_ids and native_reference(a)]
                 for artifact in native:await self._read_native_artifact(artifact)
                 for artifact in self.state.artifacts:
                     if artifact.id in value.artifact_ids and 'native.sandbox.result' in artifact.validations:
@@ -472,7 +472,7 @@ class TaskController:
                 artifact=next((a for a in self.state.artifacts if a.id==value.artifact_id and a.kind=='text'),None)
                 if artifact is None or not artifact.inline_text:
                     raise TaskError('TASK_ARTIFACT_NOT_FOUND')
-                if 'native.mcp.read' in artifact.validations:await self._read_native_artifact(artifact)
+                if native_reference(artifact):await self._read_native_artifact(artifact)
                 if 'native.sandbox.result' in artifact.validations:await self._read_code_artifact(artifact)
                 candidate=self.state
                 extra.update(text=artifact.inline_text,artifact_id=artifact.id,sha256=artifact.sha256)
@@ -502,7 +502,11 @@ class TaskController:
                         candidate = self.state
                     else:
                         found=await self.artifact_reader.native_result(self.state,artifact_id=value.artifact_id)
-                        if value.artifact_id is None:extra['results']=found.get('results',[])
+                        if value.artifact_id is None:
+                            # A journal entry proves dispatch only. Never include arguments or payloads.
+                            extra['results']=[{k:row[k] for k in ('tool_call_id','tool_name','status','completed_at') if k in row}
+                                              for row in found.get('results',[])]
+                            extra['status_scope']='invocation_only'
                         else:
                             from .native_results import read_result
                             artifact=next((a for a in self.state.artifacts if a.id==value.artifact_id),None)
@@ -569,7 +573,7 @@ class TaskController:
                         source = await self.artifact_reader.load_text(self.state,
                             source_logical_task_id=value.source_logical_task_id, artifact_id=value.source_artifact_id)
                     validations = ('artifact.exists',)
-                    if 'native.mcp.read' in source.validations:
+                    if native_reference(source):
                         if value.source_logical_task_id!=self.state.root_task_id:
                             raise TaskError('TASK_NATIVE_CONNECTOR_REUSE_REQUIRES_IMPORT')
                         await self._read_native_artifact(source)

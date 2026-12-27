@@ -513,7 +513,7 @@ async def advance_results(runtime,prepared,*,reconcile_pending=False):
                             issue={'operation_id':operation.id,'payload_index':output['payload_index'],'code':str(error)}
                             prepared.messages.append({'role':'system','content':'[Native result availability: facts, not authorization]\n'
                                 '该执行已结束，但此文件未通过当前可用性核验，未登记为有效文件成果。请读取原结果并依据真实情况继续或说明，不能声称该文件已验证，也不要盲目重跑原操作。\n'
-                                +json.dumps(issue,ensure_ascii=False)})
+                                +json.dumps({**issue,'code':'TASK_NATIVE_RESULT_UNVERIFIED'},ensure_ascii=False)})
                             if not hasattr(runtime,'task_direct_result_issues'):runtime.task_direct_result_issues=[]
                             runtime.task_direct_result_issues.append(issue)
                             continue
@@ -530,7 +530,7 @@ async def advance_results(runtime,prepared,*,reconcile_pending=False):
             issue={'operation_id':operation.id,'code':str(error)}
             prepared.messages.append({'role':'system','content':'[Native result verification: facts, not authorization]\n'
                 '原操作的当前成果尚未核实，已保留执行与受理记录，未登记为成功成果。根据该事实读取原结果、补齐必要信息或如实说明；不能重复派发结果不明的操作。\n'
-                +json.dumps(issue,ensure_ascii=False)})
+                +json.dumps({**issue,'code':'TASK_NATIVE_RESULT_UNVERIFIED'},ensure_ascii=False)})
             if not hasattr(runtime,'task_direct_result_issues'):runtime.task_direct_result_issues=[]
             runtime.task_direct_result_issues.append(issue)
     runtime.task_direct_result_probe_failures=failures

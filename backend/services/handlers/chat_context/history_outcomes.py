@@ -120,6 +120,17 @@ def project_completed_assistant(content: Any, digest=None) -> str:
                 facts = _fields(block, "tool_name")
                 if block.get("tool_call_id"):
                     facts["call_id"] = block["tool_call_id"]
+                business = block.get("business_facts")
+                if isinstance(business, dict) and not business.get("restricted"):
+                    import re
+                    for name in ("source_ref", "artifact_ref"):
+                        ref = business.get(name)
+                        if isinstance(ref, str) and re.fullmatch("[0-9a-f]{32}", ref):
+                            facts[name] = ref
+                    if business.get("coverage") in ("complete", "partial", "unknown"):
+                        facts["coverage"] = business["coverage"]
+                    if business.get("truncated") is True:
+                        facts["truncated"] = True
                 add(kind, label, facts, block)
         elif kind == "tool_result":
             # This is a visible agent conclusion, unlike raw tool_step.output.

@@ -18,6 +18,8 @@ rg -n 'prepare_tool_turn\(|tool_runtime\.execute\(|ToolRuntime\(' backend
 
 **工具卡显示结束，业务是否成功。** 先锁定同一请求、同一次采样和同一条提议，再按 `tool_call_id` 对照[启动通知](../backend/services/handlers/chat/tool_loop.py)、[步骤展示](../frontend/src/components/chat/message/ToolStepCard.tsx)和[历史投影](../backend/services/handlers/chat_context/history_outcomes.py)。按[业务状态说明](document/TECH_平台架构与职责边界.md#工具结果与业务状态)分别核对 `execution_status`、`business_facts` 和原单。通用循环查 [tool_outcomes](../backend/services/agent/tool_loop_executor.py)，定时任务再查 [completion_gate](../backend/services/scheduler/scheduled_task_workflow.py)。同号重试、隐藏步骤或旧记录缺证时对照[回执回归](../backend/tests/test_result_facts_26.py)，不能仅凭编号或正文补出业务成功。
 
+**任务恢复后只有调用状态，或旧成果无法再用。** 沿[原结果恢复与复用](document/TECH_平台架构与职责边界.md#原结果恢复与复用)核对同一任务、轮次和调用。先用 [read_task_result](../backend/services/task_execution/controller.py) 定位原调用。只有调用状态时不能确认业务完成。已有成果用其 `artifact_id` 回看，检查当前身份、工具权限、原始参数及文件是否仍可访问。已受理但没有终态的操作继续查原单。工作簿已生成、发送失败时分开核对文件和渠道回执，不能因为投递失败就重新生成。若内部续接被拒，按[宿主事件迁移与回退](document/TECH_平台架构与职责边界.md#宿主事件迁移与回退)核对读写版本和事件来源，禁止改历史文案强行接回。
+
 **点击确认后断线。** 从[弹窗](../frontend/src/components/chat/modals/ToolConfirmModal.tsx)追到 [WebSocketContext](../frontend/src/contexts/WebSocketContext.tsx) 的确认或拒绝回调。[send](../frontend/src/hooks/useWebSocket.ts) 在连接未打开时返回 `false`，这次明确未发，回调仍清弹窗。若发送抛错，后面的清除语句不会执行。发送返回成功后断线，客户端仍无法据此判断服务端是否已记录。
 
 - 按会话、任务和确认请求的 `tool_call_id` 查 [WS 接收](../backend/api/routes/ws.py)。这个值来自 [确认绑定](../backend/services/handlers/chat_tool_mixin.py) 的摘要。Actor 路径查 `APPROVAL_RESULT` 原命令与 `_poll_durable_tool_confirmation` 的消费，冲突响应不能覆盖首次决定。即使客户端没看到结果也可能已入库。legacy 查 `resolve_confirm` 的本地等待方，不能套用持久恢复。见[确认边界测试](../backend/tests/test_tool_confirmation_boundary_08.py)。

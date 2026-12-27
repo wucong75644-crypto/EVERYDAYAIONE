@@ -296,7 +296,7 @@ def deserialize_tool_result(payload: Any) -> Any:
     if kind == "agent_result":
         return AgentResult(
             summary=str(payload.get("summary") or ""),
-            status=str(payload.get("status") or "success"),
+            status=str(payload.get("status") or "unknown"),
             error_message=str(payload.get("error_message") or ""),
             emit_payloads=(
                 payload.get("emit_payloads")

@@ -386,11 +386,20 @@ def check_result_resources(context, value):
     ref = value.get("file_ref") if isinstance(value, dict) else getattr(value, "file_ref", None)
     paths = [p["workspace_path"] for p in payloads if isinstance(p, dict) and p.get("workspace_path")]
     if ref is not None:
-        paths.append(ref.get("path") if isinstance(ref, dict) else ref.path)
+        if isinstance(ref, dict):
+            from services.agent.tool_output import FileRef
+            ref = FileRef(**ref)
+        paths.append(ref.path)
     if not paths:
         return
     files = FileExecutor(get_settings().file_workspace_root, context.workspace_owner_id,
                          context.org_id, create_root=False)
+    from .resource_access import ResourceAccessBoundary
+    from .spec import thaw
+    try:
+        boundary = ResourceAccessBoundary.from_dict(thaw(context.resource_access))
+    except (KeyError, TypeError, ValueError):
+        boundary = ResourceAccessBoundary()
     root = Path(files.workspace_root).resolve()
     for value in paths:
         if not isinstance(value, str) or not value:
@@ -398,10 +407,17 @@ def check_result_resources(context, value):
         path = Path(value)
         target = path if path.is_absolute() else root / path
         try:
-            target.resolve().relative_to(root)
+            relative = target.resolve().relative_to(root).as_posix()
         except ValueError:
             from .feedback import ReplayScopeDenied
             raise ReplayScopeDenied("replay_resource_scope_mismatch: 工具未执行") from None
+        boundary.require("read", relative)
+        if ref is not None and value == ref.path:
+            if (not path.is_absolute() or relative != ref.sandbox_ref or Path(ref.filename).name != ref.filename
+                    or not ref.is_valid() or target.stat().st_size != ref.size_bytes):
+                raise PermissionError("replay_resource_changed")
+        if not target.is_file():
+            raise PermissionError("replay_resource_unavailable")
 
 
 async def check_kernel_submission(executor, original):

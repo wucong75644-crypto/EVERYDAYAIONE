@@ -108,6 +108,18 @@ class ImageHandler(BaseHandler):
                         raise ValueError('TASK_IMAGE_STATE_OWNER_CHANGED')
                     if managed and logical['state']['root_task_id']!=str(task_state.root_task_id):
                         raise ValueError('TASK_IMAGE_STATE_OWNER_CHANGED')
+                    # Bind only this verification to current access. The saved plan
+                    # and its original reviewer cannot authorize data reuse.
+                    if any('native.read.result' in a.get('validations', ())
+                           for a in logical['state'].get('artifacts', ())):
+                        provider = getattr(getattr(task_operations, 'runtime', None),
+                                           'task_result_context_provider', None)
+                        if callable(provider):
+                            resolver.result_context = await provider()
+                        else:
+                            from services.tools.runtime_context import refresh_context
+                            tools = owner.tool_runtime
+                            resolver.result_context = await refresh_context(owner, tools.context(), tools.registry)
                     await asyncio.to_thread(verify_native_resources,logical['state'],call_id,original_arguments,normalized,refs,native=resolver)
                 elif task_operations is not None or managed:
                     raise ValueError('TASK_IMAGE_STATE_OWNER_CHANGED')

@@ -90,7 +90,7 @@ class ImageOperationLifecycle(ActorToolLifecycle):
 
     def replay_result(self, write, call, context, decision):
         if write.outcome == 'replay':
-            return self._replayed(write.result, call, context, decision)
+            return self._replayed(write.result, call, context, decision, operation=write.operation)
         if write.outcome=='reconciled':
             from dataclasses import replace
             from services.agent.agent_result import AgentResult
@@ -128,7 +128,7 @@ class ImageOperationLifecycle(ActorToolLifecycle):
                 record = await store.effect_result(state, identity)
                 if not isinstance(record.get('result'), dict):
                     raise UncertainToolInvocationError('TASK_OPERATION_RECONCILIATION_REQUIRED')
-                return self._replayed(record['result'], call, context, decision)
+                return self._replayed(record['result'], call, context, decision, operation=existing)
             write = await self._begin(call)
             return self.replay_result(write, call, context, decision)
 

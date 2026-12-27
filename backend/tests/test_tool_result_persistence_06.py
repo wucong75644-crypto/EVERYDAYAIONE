@@ -98,7 +98,8 @@ def test_legacy_payload_defaults_do_not_invent_history(payload):
     recovered = restore(payload, binding)
     old = old_function('deserialize_tool_result')(payload)
     if isinstance(old, AgentResult):
-        assert recovered.raw.summary == old.summary and recovered.status == old.status
+        assert recovered.raw.summary == old.summary
+        assert recovered.status == (old.status if payload.get("status") else "unknown")
         assert recovered.raw.emit_payloads == old.emit_payloads
         assert recovered.agent_context['tokens_used'] == 0 and recovered.agent_context['thinking_text'] == ''
         assert recovered.error is None or recovered.error.retryable is None

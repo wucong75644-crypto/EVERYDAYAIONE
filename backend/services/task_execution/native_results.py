@@ -286,13 +286,55 @@ def lifecycle_for(handler,context,registry,name,*,recovery_only=False):
     return ActorToolLifecycle(handler,context,recovery_only=recovery_only)
 
 
+def native_reference(artifact):
+    # Older same-task copies retained the locator but dropped the validation tag.
+    return VALIDATOR in artifact.validations or artifact.reference.startswith('task-native-result:')
+
+
+def _check_scope(state, context):
+    identity = state.execution_identity
+    if (context is None or context.actor_user_id != str(state.actor_user_id)
+            or context.org_id != (str(state.org_id) if state.org_id else None)
+            or context.workspace_owner_id != identity.workspace_owner_id
+            or context.context_scope != identity.context_scope
+            or context.personal_context_allowed != identity.personal_context_allowed
+            or context.conversation_id != str(state.conversation_id)):
+        raise TaskError('TASK_NATIVE_RESULT_SCOPE_DENIED')
+
+
+def _confirmed_read(record, call, context, decision):
+    """Bind a consumption to its producer. A returned handler alone proves no delivery."""
+    from dataclasses import replace
+    from services.tools.result_payload import check_result_origin, restore_result
+    result = restore_result(record['result'], call=call, context=context, decision=decision)
+    check_result_origin(result, call, replace(context,task_id=str(record['task_id'])))
+    facts = result.business_facts()
+    if (facts.get('truncated') or facts['coverage'] == 'partial'
+            or (result.kind != 'string' and facts['business_status'] not in ('success', 'empty'))):
+        raise ValueError()
+    from services.tools.resource_access import workspace_result
+    from services.file_resources import workspace_view
+    if workspace_result(call.name) or result.workspace_sources is not None:
+        view = workspace_view(context, result.workspace_sources)
+        if view.verified_empty:
+            # Empty search proves absence only within the original scope.
+            # Its original text, table columns and attachments are not evidence.
+            from services.agent.agent_result import AgentResult
+            result = replace(result, raw=AgentResult(view.replacement, status='empty'), model_overrides={})
+        elif view.replacement is not None:
+            raise TaskError('TASK_NATIVE_RESULT_SCOPE_DENIED')
+    return result
+
+
 def import_result(state,value,record,*,owner_task_id,context,registry):
     """The ledger supplies result + args hash; arguments are only a hash witness."""
     from services.tool_invocation_store import hash_tool_arguments
     from services.tools import ToolCall
-    from services.tools.result_payload import extension_of,restore_result
+    from services.tools.result_payload import extension_of
     from services.tools.runtime_context import check_result_resources
     from services.tools.spec import thaw
+    _check_scope(state,context)
+    if record.get('tool_call_id')!=value.tool_call_id:raise TaskError('TASK_NATIVE_RESULT_SCOPE_DENIED')
     step=next((s for s in ready_steps(state) if s.id==value.step_id),None)
     if step is None:raise TaskError('TASK_STEP_NOT_READY')
     if record.get('status')!='succeeded':raise TaskError('TASK_NATIVE_RESULT_NOT_CONFIRMED')
@@ -317,7 +359,7 @@ def import_result(state,value,record,*,owner_task_id,context,registry):
             or audit.get('org_id')!=(str(state.org_id) if state.org_id else None)
             or audit.get('args_hash')!=record['args_hash']):raise ValueError()
         check_result_resources(scoped,payload)
-        result=restore_result(payload,call=call,context=scoped,decision=decision)
+        result=_confirmed_read(record,call,scoped,decision)
         if result.status not in {'success','empty'} or result.error is not None or result.exception is not None or result.execution.status!='succeeded' or result.execution.cancelled:
             raise ValueError()
     except (ValueError,TypeError,KeyError,PermissionError):raise TaskError('TASK_NATIVE_RESULT_UNVERIFIED') from None
@@ -340,6 +382,7 @@ def import_result(state,value,record,*,owner_task_id,context,registry):
         extra={'text':text,'cached':result.execution.cached,'replayed':result.execution.replayed}
     identity=digest([record['id'],value.step_id,value.kind,checksum])
     extra['result_status']=result.status
+    extra['business_facts']=result.business_facts()
     validations=('artifact.exists',VALIDATOR)+((EMPTY_VALIDATOR,) if result.status=='empty' else ())
     if spec.executor_type=='mcp':validations+=(MCP_VALIDATOR,)
     artifact=Artifact(id='native-read-'+identity[:32],kind=value.kind,reference='task-native-result:'+record['id'],
@@ -355,22 +398,26 @@ def read_result(state,artifact,record,*,context=None):
     try:
         extension=extension_of(record['result']);raw=decode_raw(extension)
         execution=extension['execution'];audit=extension['audit']
-        if MCP_VALIDATOR in artifact.validations:
-            from services.tools import ToolCall
-            from services.tools.catalog import build_capability_catalog
-            from services.tools.policy import ToolPolicy
-            registry=build_capability_catalog();spec=registry.get(record.get('tool_name'))
+        from services.tools import ToolCall
+        from services.tools.catalog import build_capability_catalog
+        from services.tools.policy import ToolPolicy
+        from services.tools.runtime_context import check_result_resources
+        from services.tool_invocation_store import hash_tool_arguments
+        _check_scope(state,context)
+        if (record['tool_call_id']!=artifact.source_call_id or str(record['task_id'])!=str(artifact.source_task_id)):
+            raise TaskError('TASK_NATIVE_RESULT_SCOPE_DENIED')
+        registry=build_capability_catalog()
+        spec=registry.get(record.get('tool_name'))
+        if MCP_VALIDATOR in artifact.validations or getattr(spec,'executor_type',None)=='mcp':
             verify_mcp_audit(spec,audit)
-            if (context is None or context.actor_user_id!=str(state.actor_user_id)
-                or context.org_id!=(str(state.org_id) if state.org_id else None)
-                or context.workspace_owner_id!=state.execution_identity.workspace_owner_id
-                or context.conversation_id!=str(state.conversation_id)):raise TaskError('TASK_NATIVE_MCP_CONTEXT_REQUIRED')
-            args=record.get('arguments')
-            from services.tool_invocation_store import hash_tool_arguments
-            if not isinstance(args,dict) or hash_tool_arguments(args)!=record['args_hash']:raise TaskError('TASK_NATIVE_RESULT_ARGUMENTS_MISMATCH')
-            call=ToolCall(record['tool_call_id'],spec.name,args)
-            if not supports_read(spec,ToolPolicy(registry).decide(call.name,context,call.arguments)):
-                raise TaskError('TASK_NATIVE_RESULT_READ_REQUIRED')
+        args=record.get('arguments')
+        if not isinstance(args,dict) or hash_tool_arguments(args)!=record['args_hash']:
+            raise TaskError('TASK_NATIVE_RESULT_ARGUMENTS_MISMATCH')
+        call=ToolCall(record['tool_call_id'],record['tool_name'],args)
+        decision=ToolPolicy(registry).decide(call.name,context,call.arguments)
+        if not supports_read(spec,decision):raise TaskError('TASK_NATIVE_RESULT_READ_REQUIRED')
+        result=_confirmed_read(record,call,context,decision)
+        if artifact.kind!='file':check_result_resources(context,record['result'])
         expected_status='empty' if EMPTY_VALIDATOR in artifact.validations else 'success'
         if (record['status']!='succeeded' or extension['status']!=expected_status
             or execution['status']!='succeeded' or execution['cancelled'] or extension['error'] is not None
@@ -385,22 +432,20 @@ def read_result(state,artifact,record,*,context=None):
             checksum,value=verify_file(state,extension,context)
             if checksum!=artifact.sha256:raise ValueError()
         elif artifact.kind=='data':
-            value={'data':raw.data,'columns':extension['raw'].get('columns')}
+            if result.artifacts.data is None:raise ValueError()
+            value={'data':result.artifacts.data,'columns':extension['raw'].get('columns')}
             if digest(value)!=artifact.sha256:raise ValueError()
         elif artifact.kind=='text':
             value={'text':artifact.inline_text}
             # Recompute the same native projection used at import. Checking
             # only the saved inline copy would miss a changed native receipt.
-            overrides=extension['model_overrides']
-            if 'tool_loop' in overrides:text=overrides['tool_loop']
-            elif extension['kind']=='agent':text=raw.to_tool_content()
-            elif extension['kind']=='file_read':text=raw.text
-            elif extension['kind']=='form':text=raw.llm_hint
-            else:text=str(raw)
+            text=result.model_content('tool_loop')
             if text!=artifact.inline_text or hashlib.sha256(text.encode()).hexdigest()!=artifact.sha256:raise ValueError()
         else:raise ValueError()
-    except (ValueError,KeyError,TypeError,AttributeError):raise TaskError('TASK_NATIVE_RESULT_CHANGED') from None
-    return {**value,'result_status':expected_status}
+    except TaskError:
+        raise
+    except (ValueError,KeyError,TypeError,AttributeError,PermissionError):raise TaskError('TASK_NATIVE_RESULT_CHANGED') from None
+    return {**value,'result_status':expected_status,'business_facts':result.business_facts()}
 
 
 def fact_sources(native,state,expected=None):
@@ -413,13 +458,21 @@ def fact_sources(native,state,expected=None):
         artifact=artifacts.get(key)
         if artifact is None:raise TaskError('TASK_NATIVE_RESULT_REFERENCE_INVALID')
         record_id=artifact.reference.removeprefix('task-native-result:')
-        row=native.owner.db.table('tool_invocations').select('id,task_id,conversation_id,tool_call_id,tool_name,args_hash,status,result').eq('id',record_id).single().execute().data
+        row=native.owner.db.table('tool_invocations').select('id,task_id,turn_id,conversation_id,tool_call_id,tool_name,args_hash,status,result').eq('id',record_id).single().execute().data
         if (not row or str(row['task_id'])!=str(artifact.source_task_id) or row['conversation_id']!=str(state.conversation_id)
                 or row['tool_call_id']!=artifact.source_call_id):raise TaskError('TASK_NATIVE_RESULT_SCOPE_DENIED')
         parent=native.owner.db.table('tasks').select('id,user_id,org_id,conversation_id').eq('id',row['task_id']).single().execute().data
         if (not parent or parent['user_id']!=str(state.actor_user_id) or parent.get('org_id')!=(str(state.org_id) if state.org_id else None)
                 or parent['conversation_id']!=str(state.conversation_id)):raise TaskError('TASK_NATIVE_RESULT_SCOPE_DENIED')
-        value=read_result(state,artifact,row)
+        checkpoint=native.owner.db.table('conversation_turn_checkpoints').select('state').eq('task_id',row['task_id']).single().execute().data
+        arguments=restore_arguments((checkpoint or {}).get('state',{}).get('_task_read_arguments'),
+                                    task_id=row['task_id'],turn_id=row['turn_id'])
+        witness=arguments['calls'].get(row['tool_call_id'],{})
+        if witness.get('tool_name')!=row['tool_name']:raise TaskError('TASK_NATIVE_RESULT_ARGUMENTS_MISMATCH')
+        value=read_result(state,artifact,{**row,'arguments':witness['arguments']},
+                          context=getattr(native,'result_context',None))
+        # Existing signed plan snapshots cover data, columns and status only.
+        value.pop('business_facts',None)
         body=json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':'))
         facts.append({'id':'tool:'+artifact.id,'artifact_id':artifact.id,'sha256':artifact.sha256,'tool_name':row['tool_name'],'text':body})
     return facts

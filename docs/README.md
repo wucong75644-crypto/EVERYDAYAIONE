@@ -15,6 +15,7 @@
 | 工具能查到却不能直接调用、目录翻页失效 | [查找与浏览复核](document/TECH_工具可见性与发现盘点.md#查找与浏览复核) | [从能力到真实调用](document/TECH_平台架构与职责边界.md#从能力到真实调用) |
 | 工具报错后能否改参、怎样核实原单 | [按公开错误查恢复案例](document/TECH_工具可见性与发现盘点.md#按公开错误查恢复案例) | [回执关联](../backend/services/handlers/chat/catalog_recovery.py) 和 [纠错记录](../backend/services/handlers/chat/tool_argument_repairs.py) |
 | 工具步骤已结束，怎样判断查空、部分完成、待审批或结果未知 | [工具结果与业务状态](document/TECH_平台架构与职责边界.md#工具结果与业务状态) | [聊天与循环排查](FUNCTION_INDEX.md#从界面反查) 和 [原单拒绝核证](document/TECH_平台架构与职责边界.md#原单拒绝核证) |
+| 中断后怎样查原结果、恢复接回或回退 398 | [原结果恢复与复用](document/TECH_平台架构与职责边界.md#原结果恢复与复用) | [宿主事件迁移与回退](document/TECH_平台架构与职责边界.md#宿主事件迁移与回退) 和 [聊天排查](FUNCTION_INDEX.md#从界面反查) |
 | 本地验证、影响分析 | [测试记录与复用](development/APPROVED_DELIVERY.md#本地测试记录)、[检查与离线回放](development/PRE_RELEASE_CHECKS.md) | [脚本入口](../scripts/README.md)、[前端测试](../frontend/TESTING.md)、[检查脚本](../scripts/ci/) 和 [隔离测试](../scripts/testing/) |
 | 云端环境、开发库 | [云端开发](development/CLOUD.md)、[开发库初始化](development/CLOUD_SCHEMA_BOOTSTRAP.md) | [开发环境脚本](../scripts/cloud/) |
 | 生产发布、恢复和验收 | [本地受控发布](development/APPROVED_DELIVERY.md) | [唯一发布入口](../deploy/release.sh) |

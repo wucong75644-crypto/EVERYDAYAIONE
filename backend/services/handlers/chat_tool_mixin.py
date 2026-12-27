@@ -176,7 +176,7 @@ class ChatToolMixin(ChatToolResultMixin):
         normalized = []
         for tc in tool_calls:
             try:
-                if not recovery_only and tc["name"] in REVIEWED_MODEL_TOOLS:
+                if tc["id"] not in executor._task_recovery_ids and tc["name"] in REVIEWED_MODEL_TOOLS:
                     args = decode_tool_arguments(tc.get("arguments"), proposal=proposal_arguments, call=tc)
                 else:
                     args = json.loads(tc["arguments"]) if tc.get("arguments") else {}

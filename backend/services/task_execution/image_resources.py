@@ -118,8 +118,16 @@ def native_resolver(handler,request,context):
         resource_access_boundary=getattr(handler,'_resource_access_boundary',None),
         _actor_runtime=getattr(handler,'_actor_runtime',None),
         _tool_runtime=getattr(getattr(handler,'_tool_executor',None),'_tool_runtime',None))
-    return ChatImageInputResolver(owner,base_revision=parent['base_context_revision'],
+    resolver = ChatImageInputResolver(owner,base_revision=parent['base_context_revision'],
         input_message_id=str(parent['input_message_id']),legacy_sources=legacy_catalog(parent),require_known_sources=True)
+    resolver.result_context = context
+    return resolver
+
+
+async def current_result_context(handler, context):
+    runtime = getattr(handler, '_actor_runtime', None)
+    provider = getattr(runtime, 'task_result_context_provider', None)
+    return await provider() if callable(provider) else context
 
 
 def create_resolver(handler,request,context):
@@ -144,12 +152,13 @@ def create_resolver(handler,request,context):
             return resolve_size_requirement(dict(arguments),references,intent=intent,previous=previous,action=action)
         return await asyncio.to_thread(read)
     async def prepare_request(arguments,state,call_id,*,binding_required=True,reference_cache=None):
+        current = await current_result_context(handler, context)
         def read():
             from core.config import get_settings
             from core.db_scope import DatabaseScope,DatabaseAccessKind,ScopedDatabaseClient
             from services.handlers.chat_image_preparation import parent_binding, prepare_input
             from services.handlers.chat_image_request import validate_single_image_request
-            native=native_resolver(handler,request,context)
+            native=native_resolver(handler,request,current)
             parent=handler.db.table('tasks').select('request_params').eq('id',request.task_id).single().execute().data
             workflow=parent_binding(parent, native.owner)
             scoped=ScopedDatabaseClient(handler.db,DatabaseScope(context.actor_user_id,context.org_id,DatabaseAccessKind.RUNTIME))

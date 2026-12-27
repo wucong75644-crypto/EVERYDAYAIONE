@@ -5034,7 +5034,6 @@ async def _execute_tools_impl(
                 rejected.extend((c, AgentResult(notice, status='error', error_message='CHAT_PROPOSAL_CHANGED'), True, notice)
                                 for c in check if c['id'] in invalid)
                 ready_calls = [c for c in ready_calls if c['id'] not in invalid]
-    replay_batch = recovery_only and any(c['id'] not in prepared_inline_ids for c in ready_calls)
     limit = chat_action_limit(runtime, request, prepared)
     results = await with_start_feedback(handler._execute_tool_calls(
         ready_calls,
@@ -5051,8 +5050,8 @@ async def _execute_tools_impl(
         agent_domain=prepared.execution_context.agent_domain,
         **({'action_limit': limit} if limit else {}),
         **({'task_image_operations': image_operations} if image_operations is not None else {}),
-        **({'recovery_only': True} if replay_batch else {}),
-        **({'prepared_inline_ids': frozenset(prepared_inline_ids)} if replay_batch and prepared_inline_ids else {}),
+        **({'recovery_only': True} if recovery_only else {}),
+        **({'prepared_inline_ids': frozenset(prepared_inline_ids)} if recovery_only and prepared_inline_ids else {}),
         **({'chat_source_bindings': bound_sources} if direct_enabled(runtime) and bound_sources else {}),
         authorized_tool_names=prepared.execution_context.authorized_tool_names,
         **({"image_skill_snapshot": tuple({"skill_key": active.skill_key, "revision": active.revision,

@@ -174,6 +174,25 @@ def extension_of(payload):
     extension = checked[EXTENSION]
     if not isinstance(extension, dict) or type(extension.get("version")) is not int or extension["version"] != VERSION:
         raise ToolPayloadError("tool_payload_unsupported_version")
+    execution = extension.get("execution")
+    if (not isinstance(execution, dict)
+            or execution.get("status") not in ("not_started", "succeeded", "failed", "uncertain")
+            or any(type(execution.get(key)) is not bool for key in ("handler_started", "cancelled", "cached", "replayed"))
+            or any(type(execution.get(key)) is not int or execution[key] < 0 for key in ("elapsed_ms", "attempts"))
+            or not isinstance(execution.get("effects"), list)
+            or not all(isinstance(effect, str) for effect in execution["effects"])
+            or not isinstance(extension.get("audit"), dict)
+            or type(extension["audit"].get("truncated")) is not bool
+            or (extension.get("receipt_id") is not None and not isinstance(extension["receipt_id"], str))):
+        raise ToolPayloadError("tool_payload_invalid_result")
+    reused = execution["cached"] or execution["replayed"]
+    if (extension["audit"].get("status") != extension.get("status")
+            or (execution["cached"] and execution["replayed"])
+            or (reused and (execution["handler_started"] or execution["attempts"] != 0))
+            or (execution["status"] == "succeeded" and not (execution["handler_started"] or reused))
+            or (extension.get("kind") == "agent" and (not isinstance(extension.get("raw"), dict)
+                or not isinstance(extension["raw"].get("metadata", {}), dict)))):
+        raise ToolPayloadError("tool_payload_invalid_result")
     if extension.get("kind") == "exception":
         extension["model_overrides"] = {}
         error = extension.get("error")
@@ -224,6 +243,22 @@ def decode_raw(extension):
     if kind == "exception":
         return None
     raise ToolPayloadError("tool_payload_unknown_kind")
+
+
+def check_result_origin(result, call, context, *, cached=False):
+    """Check persisted producer evidence before exposing it to a consumer."""
+    from services.tool_invocation_store import hash_tool_arguments
+    from .spec import thaw
+    origin = result.audit.get("origin")
+    if origin is None:
+        return  # Legacy shells have only the caller's ledger checks.
+    if (origin.get("tool_name") != call.name or not origin.get("tool_call_id")
+            or (not (cached or result.execution.cached or result.execution.replayed)
+                and origin["tool_call_id"] != call.call_id)
+            or any(origin.get(field) != getattr(context, field) for field in (
+                "actor_user_id", "workspace_owner_id", "org_id", "conversation_id", "task_id"))
+            or origin.get("args_hash") != hash_tool_arguments(thaw(call.arguments))):
+        raise ToolPayloadError("tool_payload_origin_mismatch")
 
 
 def restore_result(payload, *, call, context, decision):

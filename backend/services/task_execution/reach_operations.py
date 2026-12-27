@@ -110,7 +110,7 @@ class ReachOperationLifecycle(ActorToolLifecycle):
 
     def replay_result(self,write,call,context,decision):
         if write.operation.status!='completed':raise UncertainToolInvocationError('TASK_OPERATION_RECONCILIATION_REQUIRED')
-        if write.outcome=='replay':return self._replayed(write.result,call,context,decision)
+        if write.outcome=='replay':return self._replayed(write.result,call,context,decision,operation=write.operation)
         if write.outcome=='reconciled':
             from dataclasses import replace
             from services.agent.agent_result import AgentResult

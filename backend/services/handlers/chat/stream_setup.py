@@ -78,7 +78,8 @@ async def prepare_chat_stream(
             raise RuntimeError("ACTOR_REPLAY_CONTEXT_INVALID")
         # ReplayCheckpoint 已经冻结了完整模型上下文；继续时不能再次从
         # interrupted history 读取，否则会把旧 partial 当成新的上下文。
-        messages = [dict(message) for message in raw_messages]
+        from services.task_execution.host_events import project_host_message
+        messages = [project_host_message(message) for message in raw_messages]
         from services.handlers.chat_context.attachments import refresh_legacy_attachments
         refresh_legacy_attachments(messages, text_content, handler._extract_workspace_files(content),
                                    getattr(handler, 'org_id', None))
