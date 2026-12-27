@@ -49,6 +49,10 @@ def _origin(value):
     return value
 
 
+# WwLogin starts at open.work and can navigate to login.work.
+_QR_ORIGINS = ('https://open.work.weixin.qq.com', 'https://login.work.weixin.qq.com')
+
+
 class DesktopWecom:
     def __init__(self, sessions, oauth, *, public_origin, frame_origins, admission: Admission | None = None):
         self.sessions = sessions
@@ -123,13 +127,13 @@ class DesktopWecom:
         nonce = secrets.token_urlsafe(24)
         csp = ("default-src 'none'; base-uri 'none'; form-action 'none'; "
                f"frame-ancestors {self.frames}; script-src 'nonce-{nonce}'; "
-               "frame-src https://login.work.weixin.qq.com; style-src 'unsafe-inline'")
+               f"frame-src {' '.join(_QR_ORIGINS)}; style-src 'unsafe-inline'")
         return HTMLResponse(
             '<!doctype html><html lang="zh"><meta charset="UTF-8"><title>企业微信登录</title>'
             '<div id="qr"></div>'
             f'<script nonce="{nonce}">window.addEventListener("message",e=>{{'
             'const frame=document.querySelector("#qr iframe");'
-            'if(!frame||e.source!==frame.contentWindow||e.origin!=="https://login.work.weixin.qq.com")'
+            f'if(!frame||e.source!==frame.contentWindow||!{json.dumps(_QR_ORIGINS)}.includes(e.origin))'
             'e.stopImmediatePropagation();},true);</script>'
             f'<script nonce="{nonce}" src="https://wwcdn.weixin.qq.com/node/wework/wwopen/js/wwLogin-1.2.7.js"></script>'
             f'<script nonce="{nonce}">const config={config};'

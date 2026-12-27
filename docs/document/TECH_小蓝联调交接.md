@@ -8,6 +8,13 @@
 
 登录页优先以顶层窗口打开返回的 qr_page_url，跨源 iframe 未授权。亦可使用 wecom_browser 和本机环回。受控发布重载现有代理，不安装仓库的首次配置模板，实际日志及嵌入策略须独立核查。398 与 399 在迁移事务中临时补齐外键列授权，保留原有授权。真实客户端、供应商计费与企业扫码仍需联调。以下隔离操作约束仅适用于本地复验。
 
+### 2026-12-28 登录复验
+
+- 旧版 d0344947 的扫码页仅放行 login.work.weixin.qq.com，真实 Chrome 拦截了 SDK 首次加载。修订后桌面页 frame-src 与消息来源均限 HTTPS 的 open.work.weixin.qq.com 和 login.work.weixin.qq.com。消息必须来自本页二维码子窗口。原 frame-ancestors、nonce、一次性 state、PKCE 和发起方校验保留。
+- 新建尝试并顶层打开一次性页面，核对最终响应头和可识别的二维码。员工确认后原发起端轮询 result，校验 state，使用原 verifier 换码并请求 bootstrap。不能复用旧窗口、页面票据或已取消的尝试。浏览器能识别二维码不代表已完成员工确认。
+- Redis 6.2 不支持 PEXPIRE LT。授权码改为在原事务内检查剩余毫秒数并只缩短到最多 60 秒。密码或短信登录验证成功后都经过此步骤。
+- 短信发送和登录须沿用同一尝试及密钥，验证码按六位字符串保留前导零。不要预先核销，使用最新发送的登录码。旧日志缺少细分原因，400 不能直接认定输错。复验失败只回传请求号、接口、时间与错误码，后端按请求号查阶段，禁止转发原始 URL、授权码、短信、手机号、密码或令牌。
+
 ## 1. 怎样接入隔离环境
 
 [应用工厂](../../backend/main.py) 接受 `create_app(desktop=...)`。由服务端构造 [DesktopServices](../../backend/api/routes/desktop.py)，提供 sessions、identity、sms、wecom、catalog、ledger、enforce_limit、chat 和 images。缺少依赖不能启用。仅在本任务独立测试环境装配，不能由请求头、客户端参数或模型指定供应商、账本及企业授权。

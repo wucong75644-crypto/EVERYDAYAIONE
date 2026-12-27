@@ -1,4 +1,5 @@
 """Use only fake company and provider records plus a private Redis instance."""
+import json
 import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -58,6 +59,16 @@ def begin(client, browser=False):
     assert page.status_code == 200 and result['attempt_secret'] not in page.text
     assert 'WwLogin' in page.text and 'fake-wecom_agent_secret' not in page.text
     assert 'frame-ancestors http://127.0.0.1:5000' in page.headers['content-security-policy']
+    origins = ['https://open.work.weixin.qq.com', 'https://login.work.weixin.qq.com']
+    policies = page.headers.get_list('content-security-policy')
+    assert len(policies) == 1
+    rules = [rule.strip() for rule in policies[0].split(';')]
+    assert [rule.split()[1:] for rule in rules if rule.startswith('frame-src ')] == [origins]
+    nonce = re.search(r"script-src 'nonce-([^']+)'", policies[0])[1]
+    assert page.text.count(f'<script nonce="{nonce}"') == 3
+    assert 'e.source!==frame.contentWindow' in page.text
+    assert f'!{json.dumps(origins)}.includes(e.origin)' in page.text
+    assert page.text.index('e.stopImmediatePropagation()') < page.text.index('wwLogin-1.2.7.js')
     assert client.get(url).status_code == 400
     state = re.search(r'"state": "(xl\.[\w-]+)"', page.text)[1]
     return {k: result[k] for k in ('attempt_id', 'attempt_secret')}, dict(state=state, code='fake')

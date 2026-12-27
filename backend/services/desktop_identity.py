@@ -1,6 +1,7 @@
 """桌面身份的只读查询。调用方负责核验短信或会话、换码前复核及事务身份。"""
 
 import re
+from collections.abc import Callable
 from urllib.parse import urlsplit
 
 from core.security import verify_password
@@ -92,11 +93,14 @@ class DesktopIdentity:
         """仅供调用方成功核销该手机号的桌面登录验证码后解析身份。"""
         return str(self._phone_account(org_id, phone, password_required=False)["id"])
 
-    def authenticate(self, org_id: str, phone: str, password: str) -> str:
+    def authenticate(self, org_id: str, phone: str, password: str,
+                     *, on_password_check: Callable[[], None] | None = None) -> str:
         """密码登录必须验证密码，无密码输入不得转为短信登录。"""
         if not isinstance(password, str) or not 6 <= len(password) <= 32:
             raise IdentityDenied
         user = self._phone_account(org_id, phone, password_required=True)
+        if on_password_check is not None:
+            on_password_check()
         password_hash = user.get("password_hash")
         if not isinstance(password_hash, str) or not password_hash:
             raise IdentityDenied

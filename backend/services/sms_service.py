@@ -36,15 +36,15 @@ local value = redis.call('GET', KEYS[1])
 if not value then return 0 end
 local source, version, code = string.match(value, '^([a-z]+):(%x+):(%d+)$')
 if source == 'web' or source == 'desktop' then
-    if #version ~= 32 then return 0 end
+    if #version ~= 32 then return -1 end
 elseif source == 'debug' and ARGV[2] == 'debug' then
-    if #version ~= 32 then return 0 end
+    if #version ~= 32 then return -1 end
 elseif ARGV[2] ~= 'desktop' and string.match(value, '^%d+$') then
     code = value
 else
-    return 0
+    return -1
 end
-if code ~= ARGV[1] then return 0 end
+if code ~= ARGV[1] then return -2 end
 return redis.call('DEL', KEYS[1])
 """
 
@@ -188,22 +188,29 @@ class SmsService:
 
     async def verify_code(
         self, phone: str, code: str, purpose: str, *, desktop: bool = False,
+        request_id: str | None = None,
     ) -> bool:
         """原子匹配并核销。错误输入、未受理状态和不允许的来源均不删除。"""
-        return await asyncio.to_thread(
-            self._verify_code_sync, phone, code, purpose, desktop=desktop,
+        result = await asyncio.to_thread(
+            self._consume_code_sync, phone, code, purpose, desktop=desktop,
         )
+        # Only DEL=1 signifies success. Never coerce a negative Lua reason to True.
+        if result != 1 and desktop and request_id:
+            reason = {0: "missing_or_expired", -1: "inactive", -2: "mismatch",
+                      -3: "unavailable"}.get(result, "unknown")
+            logger.warning("Desktop SMS | request_id={} reason={}", request_id, reason)
+        return result == 1
 
-    def _verify_code_sync(
+    def _consume_code_sync(
         self, phone: str, code: str, purpose: str, *, desktop: bool,
-    ) -> bool:
+    ) -> int:
         if desktop and not self._desktop_available(purpose):
-            return False
+            return -3
         consumer = "desktop" if desktop else ("debug" if self.settings.app_debug else "web")
         try:
-            return bool(get_redis_client().eval(
+            return get_redis_client().eval(
                 _CONSUME_CODE, 1, self._get_redis_key(phone, purpose), code, consumer,
-            ))
+            )
         except Exception:
             logger.error("SMS verification unavailable")
             raise AppException(

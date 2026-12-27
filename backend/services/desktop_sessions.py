@@ -17,6 +17,15 @@ from redis import Redis
 from redis.exceptions import WatchError
 
 
+# Redis 6.2 lacks PEXPIRE LT. Recheck the deadline at EXEC, so an attempt
+# nearing its expiry can never gain time between the WATCH read and the write.
+_CAP_GRANT_TTL = """
+if redis.call('PTTL', KEYS[1]) > tonumber(ARGV[1]) then
+    redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+"""
+
+
 class Denied(Exception):
     """An invalid, expired or racing grant. Never echo input values."""
 
@@ -160,7 +169,7 @@ class DesktopSessions:
         pipe.multi()
         pipe.set(key, json.dumps(row), keepttl=True)
         if remaining > self.GRANT_SECONDS * 1000:
-            pipe.pexpire(key, self.GRANT_SECONDS * 1000, lt=True)
+            pipe.eval(_CAP_GRANT_TTL, 1, key, self.GRANT_SECONDS * 1000)
         return dict(status='ready', code=code, state=row['state'])
 
     def cancel(self, attempt_id, attempt_secret):
