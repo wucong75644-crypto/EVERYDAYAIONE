@@ -149,15 +149,15 @@ def read_only(calls, *, catalog=None):
                and not spec.policy_rules.action_rule for call in calls)
 
 
-def authorization_unavailable(results):
+def authorization_stop(results):
     """Missing authority is terminal. An action-specific denial is not."""
     from services.tools.resource_access import ResourceAccessError
     for _, result, _, _ in results:
         error = getattr(result, 'exception', None)
         if (isinstance(error, ResourceAccessError) and error.recovery == 'stop'
                 and error.code in {'RESOURCE_AUTHORIZATION_UNAVAILABLE', 'RESOURCE_AUTHORIZATION_EXPIRED'}):
-            return True
-    return False
+            return error.code + '：当前资源授权已失效或无法核验，请重新确认授权后继续。'
+    return ''
 
 
 def independent_reads(results, *, catalog=None):

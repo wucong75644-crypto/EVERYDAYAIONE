@@ -3104,6 +3104,8 @@ async def _execute_tools_impl(
     if proposal_arguments is None:
         from services.tools.argument_validation import ProposalArguments
         proposal_arguments = ProposalArguments(calls)
+    # Any rewritten proposal must retain the existing conservative stop policy.
+    original_inputs = {c['id']: (c['name'], c.get('arguments')) for c in calls}
     totals = totals or StreamTotals()
     if runtime is not None:
         runtime._content_delivery_request = request
@@ -5083,12 +5085,17 @@ async def _execute_tools_impl(
                     repeated_tool_call_guard.reset()
             receipt_feedback = repeated_tool_call_guard.observe_result(
                 runtime, scope, model_offer, outcome, limit=limit)
-        owner = getattr(getattr(handler, '_tool_executor', None), '_tool_runtime', None)
-        resource_stop = getattr(owner, 'resource_stop_reason', '')
-        if isinstance(resource_stop, str) and resource_stop:
-            if tool_progress.authorization_unavailable(results):
-                handler._tool_result_stop_reason = resource_stop
+    from . import failure_scope
+    local = failure_scope.local_failures(
+        runtime, results, direct_errors, rejected, proposal_arguments, original_inputs, recovery_only=recovery_only)
+    owner = getattr(getattr(handler, '_tool_executor', None), '_tool_runtime', None)
+    resource_stop = getattr(owner, 'resource_stop_reason', '')
+    authority_stop = tool_progress.authorization_stop(results)
+    if isinstance(resource_stop, str) and resource_stop:
+        if authority_stop or (tool_progress.can_wrap(runtime) and repeated_tool_call_guard and not recovery_only):
             owner.consume_resource_stop()
+        elif local:
+            owner.consume_action_stop(result.exception for call, result, _, _ in returned if call['id'] in local)
     if ecom_arguments:
         ecom_arguments.observe(results)
         if ecom_arguments.stop_message:
@@ -5101,14 +5108,14 @@ async def _execute_tools_impl(
             code = getattr(failure, 'kind', '')
         else:
             code = str(getattr(failure, 'message', None) or getattr(result, 'error_message', None) or '')
-        if code.startswith(('CHAT_INPUT_', 'CHAT_SOURCE_')):
-            direct_errors.setdefault(call['id'], (code, '执行输入未通过核验，本次停止自动提交：' + code))
-    if any(code.startswith(('CHAT_INPUT', 'CHAT_SOURCE', 'CONTENT_', 'IMAGE_SOURCE', 'IMAGE_ORIGINAL', 'IMAGE_REFERENCE',
+        if call['id'] not in local and code.startswith(('CHAT_INPUT_', 'CHAT_SOURCE_')):
+            direct_errors.setdefault(call['id'], (code, '执行输入未通过核验，请核对原始内容和目标。'))
+    if not authority_stop and any(code.startswith(('CHAT_INPUT', 'CHAT_SOURCE', 'CONTENT_', 'IMAGE_SOURCE', 'IMAGE_ORIGINAL', 'IMAGE_REFERENCE',
                             'IMAGE_QUOTED', 'IMAGE_ASSET', 'IMAGE_CONTENT', 'IMAGE_LEGACY',
                             'RESOURCE_', 'TASK_IMAGE_INPUT', 'TASK_IMAGE_RESOURCE',
                             'IMAGE_SIZE', 'IMAGE_ASPECT', 'IMAGE_EXACT', 'IMAGE_CANVAS', 'IMAGE_DIMENSIONS',
                             'IMAGE_RESOLUTION')) and call_id not in repair_rejections
-           for call_id, (code, _message) in direct_errors.items()):
+           for call_id, (code, _message) in direct_errors.items() if call_id not in local):
         from services.handlers.image_size_requirements import size_user_message
         reasons = list(dict.fromkeys(size_user_message(code) or message for code, message in direct_errors.values()))
         prefix = '' if all(size_user_message(code) for code, _ in direct_errors.values()) else '本轮已停止提交。'
@@ -5154,6 +5161,8 @@ async def _execute_tools_impl(
         guard.observe(results, proposal=proposal_arguments)
         if guard.stop_message:
             handler._tool_result_stop_reason = getattr(handler, "_tool_result_stop_reason", "") or guard.stop_message
+    if authority_stop:
+        handler._tool_result_stop_reason = authority_stop
     if runtime:
         tool_call_ids = [call["id"] for call in calls]
         command_id = _actor_tool_completion_command_id(
@@ -5207,6 +5216,8 @@ async def _execute_tools_impl(
     )
     from .native_plan_delivery import stage as stage_native_plan
     stage_native_plan(runtime,request,results)
+    if local:
+        prepared.messages.append(failure_scope.notice())
     if receipt_feedback == 'nudge':
         prepared.messages.append(tool_progress.notice())
     if direct_enabled(runtime):

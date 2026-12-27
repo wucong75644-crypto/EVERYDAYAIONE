@@ -1099,7 +1099,8 @@ async def test_single_policy_stages(entry, setup, monkeypatch, name, args, count
 async def test_duplicate_calls_fail_before_dispatch(setup, monkeypatch, entry):
     executor = MockHandlerExecutor(agent_domain="general", tool_entrypoint="model")
     calls = [tc("web_search", {"query": query}, "same") for query in ("a", "b")]
-    with pytest.raises(ValueError, match="Duplicate tool call_id"):
+    expected = "Duplicate tool call_id" if entry == "chat" else "Missing or duplicate tool call ID"
+    with pytest.raises(ValueError, match=expected):
         await invoke(entry, executor, calls, monkeypatch)
     executor.handler.assert_not_awaited()
 

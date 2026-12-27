@@ -49,6 +49,7 @@ class ToolRuntime:
         self.resource_selections = ResourceSelections()
         self.resource_stop_reason = ""
         self._resource_failures = {}
+        self._action_stop = None
         self._selection_identity = None
         self._failed_kernel_codes: set[str] = set()
         self._kernel_uncertain = False
@@ -56,6 +57,16 @@ class ToolRuntime:
     def consume_resource_stop(self):
         """Chat evaluates the entire batch. Discard the legacy signal, retaining resource evidence."""
         self.resource_stop_reason = ""
+        self._action_stop = None
+
+    def consume_action_stop(self, errors):
+        """Consume only this batch's single, first action-specific refusal."""
+        if self._action_stop is not None and any(
+            getattr(exc, "_resource_failure_key", None) == self._action_stop for exc in errors
+        ):
+            self.consume_resource_stop()
+            return True
+        return False
 
     def context(self, call_id=None):
         context = executor_context(self.executor, call_id=call_id)
@@ -63,7 +74,7 @@ class ToolRuntime:
         if self._selection_identity is not None and self._selection_identity != identity:
             from .resource_access import ResourceSelections
             self.resource_selections = ResourceSelections()
-            self.resource_stop_reason = ""
+            self.consume_resource_stop()
             self._resource_failures.clear()
             self._failed_kernel_codes.clear()
             self._kernel_uncertain = False
@@ -488,6 +499,10 @@ class ToolRuntime:
             error._resource_failure_key = key
             self._resource_failures[key] = self._resource_failures.get(key, 0) + 1
             if error.recovery == "stop" or self._resource_failures[key] >= 2:
+                self._action_stop = (
+                    key if not self.resource_stop_reason and self._resource_failures[key] == 1
+                    and error.code == "RESOURCE_ACTION_DENIED" else None
+                )
                 self.resource_stop_reason = str(error) + " 已停止无进展的工具调用，请明确资源范围或处理授权后继续。"
         return result
 
