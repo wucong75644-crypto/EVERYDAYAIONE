@@ -14,6 +14,8 @@ rg -n 'prepare_tool_turn\(|tool_runtime\.execute\(|ToolRuntime\(' backend
 
 ## 从界面反查
 
+**有扣费却找不到工具记录。** 先按[工具审计与聊天积分](document/TECH_平台架构与职责边界.md#工具审计与聊天积分)核对任务及流水。再查[审计派发](../backend/services/handlers/chat_tool_mixin.py)、[写入](../backend/services/agent/tool_audit.py)与[分区告警](../backend/services/scheduler/tool_audit_partitions.py)。同一会话内按调用逐项核实，工具调用次数不能推算扣费次数。
+
 **正文缺项或定时预览看似消失。** 先区分[严格正文的澄清与登记](development/CONTENT_BLOCKS_PROTOCOL.md#严格正文的澄清与登记)和普通文字。[消息展示](../frontend/src/components/chat/message/MessageContentBlocks.tsx)只在助手消息已完成且未流式输出或重新生成时，折叠紧跟空字段 `scheduled_task_confirm` 表单的完整旧版确认副本。可展开查看原文。含“任务预览”的普通说明、引用、成果和未完成正文保留。见[展示测试](../frontend/src/components/chat/message/__tests__/MessageContentBlocks.test.tsx)。
 
 **断线后缺消息或步骤顺序异常。** 从[历史分页](../frontend/src/utils/messageHistory.ts)的 `readLatestMessages` 查恢复作用域、会话和本地历史边界。已有历史且首批满 30 条、没有重叠时，继续按游标读到已知消息或末页。游标停滞、续页失败时保留原边界，重试时补齐整个缺口。再查[重连处理](../frontend/src/contexts/WebSocketContext.tsx)与[跨页恢复测试](../frontend/src/hooks/__tests__/reconnectHistory.test.ts)。同文可能来自不同事件，核对[实时分块](../frontend/src/contexts/wsMessageHandlers.ts)和[流式存储](../frontend/src/stores/slices/streamingSlice.ts)的消息、交付和步骤编号。

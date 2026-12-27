@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict
 
@@ -98,6 +99,28 @@ def build_args_hash(args: Dict[str, Any]) -> str:
     return hashlib.md5(sorted_json.encode()).hexdigest()[:12]
 
 
+_UUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+_ACTOR_CALL = rf"actor-call:{_UUID}:round:[0-9]{{1,10}}:index:[0-9]{{1,10}}:[0-9a-f]{{24}}"
+
+
+def _log_id(value: str) -> str:
+    """Only expose canonical IDs. Client and provider IDs can contain arbitrary text."""
+    if not isinstance(value, str) or not value:
+        return ""
+    if re.fullmatch(_UUID, value) or re.fullmatch(_ACTOR_CALL, value):
+        return value
+    return "sha256:" + hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def warn_audit_failure(stage: str, task_id: str, tool_call_id: str, error: Exception) -> None:
+    """Use the same identity at dispatch and insert. DB errors may include full rows."""
+    task, call = _log_id(task_id), _log_id(tool_call_id)
+    logger.bind(task_id=task, tool_call_id=call, audit_stage=stage).warning(
+        "Tool audit {} failed | task={} | call={} | error={}",
+        stage, task, call, type(error).__name__,
+    )
+
+
 async def record_tool_audit(db: Any, entry: ToolAuditEntry) -> None:
     """写入审计记录（fire-and-forget，失败只 warning）
 
@@ -110,10 +133,11 @@ async def record_tool_audit(db: Any, entry: ToolAuditEntry) -> None:
         row = asdict(entry)
         execution = row.pop("execution")
         if execution:
-            logger.bind(tool_execution=execution, tool_call_id=entry.tool_call_id,
-                        task_id=entry.task_id, trace_id=entry.trace_id).info(
+            call = _log_id(entry.tool_call_id)
+            logger.bind(tool_execution=execution, tool_call_id=call,
+                        task_id=_log_id(entry.task_id), trace_id=_log_id(entry.trace_id)).info(
                 "Tool audit execution | tool={} | call={} | facts={}",
-                entry.tool_name, entry.tool_call_id, json.dumps(execution, ensure_ascii=False),
+                entry.tool_name, call, json.dumps(execution, ensure_ascii=False),
             )
         await asyncio.to_thread(
             lambda: db.table("tool_audit_log").insert(
@@ -121,7 +145,4 @@ async def record_tool_audit(db: Any, entry: ToolAuditEntry) -> None:
             ).execute()
         )
     except Exception as e:
-        logger.warning(
-            f"Tool audit write failed | tool={entry.tool_name} | "
-            f"task={entry.task_id} | error={e}"
-        )
+        warn_audit_failure("write", entry.task_id, entry.tool_call_id, e)

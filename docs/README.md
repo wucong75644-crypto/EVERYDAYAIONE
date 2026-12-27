@@ -14,6 +14,7 @@
 | Skill 如何限制工具、怎样从回复整理候选 | [Skill 工具范围与编辑](document/TECH_Skill聊天编辑.md#工具范围与必要能力) | [选中回复的来源校验](document/TECH_ARCHITECTURE.md#从聊天回复整理-skill) |
 | 工具能查到却不能直接调用、目录翻页失效 | [查找与浏览复核](document/TECH_工具可见性与发现盘点.md#查找与浏览复核) | [从能力到真实调用](document/TECH_平台架构与职责边界.md#从能力到真实调用) |
 | 工具报错后能否改参、怎样核实原单 | [按公开错误查恢复案例](document/TECH_工具可见性与发现盘点.md#按公开错误查恢复案例) | [回执关联](../backend/services/handlers/chat/catalog_recovery.py) 和 [纠错记录](../backend/services/handlers/chat/tool_argument_repairs.py) |
+| 聊天扣费能否追到工具调用 | [工具审计与聊天积分](document/TECH_平台架构与职责边界.md#工具审计与聊天积分) | [审计缺行与扣费排查](FUNCTION_INDEX.md#从界面反查) |
 | 工具步骤已结束，怎样判断查空、部分完成、待审批或结果未知 | [工具结果与业务状态](document/TECH_平台架构与职责边界.md#工具结果与业务状态) | [聊天与循环排查](FUNCTION_INDEX.md#从界面反查) 和 [原单拒绝核证](document/TECH_平台架构与职责边界.md#原单拒绝核证) |
 | 查单何时停止、超时后能否重发 | [循环进展与两种恢复入口](document/TECH_平台架构与职责边界.md#通用工具循环的局部失败与安全恢复) | [调用与恢复排查](FUNCTION_INDEX.md#从界面反查) |
 | 一个工具失败，其他查询能否继续 | [聊天局部失败与停止范围](document/TECH_平台架构与职责边界.md#聊天局部失败与停止范围) | [调用与恢复排查](FUNCTION_INDEX.md#从界面反查) |

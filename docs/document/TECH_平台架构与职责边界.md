@@ -168,6 +168,18 @@
    - [按公开错误查恢复案例](TECH_工具可见性与发现盘点.md#按公开错误查恢复案例)沿用 `find_available_tools` 的只读入口。模型决定是否查阅、如何修正和是否继续。[宿主](../../backend/services/handlers/chat/catalog_recovery.py)关联当前输入的结构化错误回执，核对主体、工具、动作、公开错误标识和实发定义。错误类别、模型自述及处理器返回成功均不能单独证明业务结果。原调用与查例请求各有调用编号。原回执只在当前输入的执行流内关联，不从对话文本或检查点重建。[重放](../../backend/services/handlers/chat/stream_setup.py)按查例请求编号核实页面摘要、输入范围、当前权限和用法版本。页面提及图片查单时还要核对本轮是否仍提供对应字段。缺少凭据的旧页只保留历史标记。查例不占用或补充业务纠错次数，混批时业务调用仍按原目标计数。
 6. **缓存限于有条件的复用。** [独立循环助手](../../backend/services/agent/tool_loop_helpers.py) 传入 [ToolResultCache](../../backend/services/agent/tool_result_cache.py) 的路径按策略、参数、有效期、大小与结果完整性判断，命中仍检查资源。聊天的 `ChatToolMixin` 调用运行时传生命周期，不能据此假定它也传入同一个缓存。新鲜读取、失败、不确定结果和有状态的沙盒代码不能当普通成功缓存复用。模型上下文缓存、跨调用结果复用和同一操作的持久回放分开查。
 
+### 工具审计与聊天积分
+
+同一聊天可多次调用工具，工具被拒或查空时也可能已产生模型用量。核对时分三步。
+
+1. **核对调用。** 先按组织、用户、会话和任务限定范围，再按轮次、`tool_call_id` 对照执行记录、原单及 `tool_audit_log`。接回时先确认当前执行任务和原操作的归属。[聊天审计](../../backend/services/handlers/chat_tool_mixin.py)仅在当前追踪号与任务编号一致时写入 `trace_id`，否则留空。追踪号只能辅助排查。缺行先查该路径是否应写、查询权限与范围，再查分区维护和以下告警。证据不足标为未知，禁止重发或补扣。
+   - [聊天](../../backend/services/handlers/chat_tool_result_mixin.py)和[通用循环](../../backend/services/agent/loop_hooks.py)派发审计失败记 `dispatch`，[异步写入](../../backend/services/agent/tool_audit.py)失败记 `write`。告警保留任务、调用、阶段及错误类别，不输出异常原文。
+   - 查告警时，规范 UUID 和符合 `_ACTOR_CALL` 格式的调用号可直接检索。其他非空字符串按原值编码为 UTF-8（`surrogatepass`），用 `sha256:` 加完整 64 位小写十六进制摘要检索。缺失编号留空，表内任务和调用编号保持原值。
+2. **核对聊天扣费。** 本分支 398 后的 `399_chat_credit_task_link.sql` 仅为[Actor 终态提交](../../backend/services/conversation_execution.py)的新付费聊天绑定流水。五参 `deduct_credits_atomic` 成功时增返新行主键 `history_id`。`commit_generation_turn` 在同一事务按该主键核对用户、组织、`conversation_cost`、负扣款额和空关联，再将锁定的 `tasks.id` 写入 `credits_history.related_id`。不接受客户端指定绑定。未命中则扣款和提交一起回滚。零费不扣，同一有效执行令牌重放已提交结果不再扣。任务与消息上的金额是同一笔消耗，不相加。
+3. **核对媒体原单。** 图片和视频按父任务、原调用和子单查实际交易、结算及退款，区分预算、冻结与实扣。[图片成本报表](../../backend/migrations/274_chat_image_settlement.sql)分列用户退款与供应商成本估算，`unconfirmed` 不能证明实际供应商费用。
+
+迁移保持四参函数、现有签名及权限。旧[直扣路径](../../backend/services/handlers/chat_handler.py)和历史流水缺少可靠关联时保留未知，不按时间、模型或金额猜单，不回填。受控回退使用 `399_chat_credit_task_link_rollback.sql` 恢复 398 的两个函数定义，保留已写关联和账务事实，回退后的新流水不再保证有任务编号。
+
 ### 工具结果与业务状态
 
 判断一次调用发生了什么，先取同一请求、同一次尝试的原回执。模型根据回执和用户目标决定是否继续、如何选路。宿主保留调用证据，领域工具报告实际结果，平台按[公开字段](../../backend/schemas/tool_facts.py)传递[业务事实](../../backend/services/tools/business_facts.py)。工具名称预览、处理器启动、业务受理、产物可用和渠道送达分别取证。消息结束不能证明用户目标已达成。

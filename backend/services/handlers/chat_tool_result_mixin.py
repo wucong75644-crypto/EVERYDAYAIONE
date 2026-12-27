@@ -9,6 +9,7 @@ from typing import Any
 from loguru import logger
 
 from schemas.websocket import build_tool_result
+from services.agent.tool_audit import warn_audit_failure
 
 
 @dataclass(frozen=True)
@@ -339,4 +340,4 @@ class ChatToolResultMixin:
                 **({"mcp_audit": mcp_audit} if mcp_audit is not None else {}),
             )
         except Exception as error:
-            logger.warning(f"Tool audit dispatch failed | call={context.tool_call_id} | error={type(error).__name__}")
+            warn_audit_failure("dispatch", context.task_id, context.tool_call_id, error)

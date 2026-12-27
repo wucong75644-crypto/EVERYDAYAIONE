@@ -620,6 +620,9 @@ class ChatToolMixin(ChatToolResultMixin):
         from services.agent.tool_audit import (
             ToolAuditEntry, build_args_hash, mcp_audit_columns, record_tool_audit,
         )
+        from services.agent.observability import get_trace_id
+
+        trace = get_trace_id()
         mcp_columns = mcp_audit_columns(mcp_audit or {})
         asyncio.create_task(record_tool_audit(self.db, ToolAuditEntry(
             task_id=task_id, conversation_id=conversation_id,
@@ -628,7 +631,7 @@ class ChatToolMixin(ChatToolResultMixin):
             turn=turn, args_hash=build_args_hash(args),
             result_length=result_length, elapsed_ms=elapsed_ms,
             status=status, is_truncated=is_truncated, is_cached=is_cached,
-            execution=execution or {},
+            execution=execution or {}, trace_id=trace if trace == task_id else "",
             **mcp_columns,
         )))
 

@@ -19,6 +19,7 @@ from typing import Any, Dict, Optional
 from loguru import logger
 
 from services.agent.loop_types import HookContext
+from services.agent.tool_audit import warn_audit_failure
 
 
 # ============================================================
@@ -191,7 +192,7 @@ class ToolAuditHook(LoopHook):
             )
             asyncio.create_task(record_tool_audit(ctx.db, entry))
         except Exception as e:
-            logger.warning(f"ToolAuditHook failed | tool={tool_name} | error={type(e).__name__}")
+            warn_audit_failure("dispatch", ctx.task_id, tool_call_id, e)
 
 
 # ============================================================
