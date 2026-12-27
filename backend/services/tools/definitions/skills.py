@@ -80,9 +80,8 @@ def _schema_prepare_skill_draft():
                 '普通新建候选默认保存为个人 Skill；用户在候选卡片中自行选择个人、当前组织申请或平台申请。'
                 '仅当组织管理员明确要求更新某个已有组织 Skill 草稿时传 target_skill_name；必须按用户明确说出的名称精确匹配，'
                 '服务端会读取组织内唯一同名草稿并确定其 ID/版本；没有或有多个匹配时先追问，不得猜测目标。'
-                '若用户要求更新个人 Skill，必须先调用 get_personal_skill_for_edit 读取已发布版本，再把返回的 target package_id、'
-                'expected_revision 和 expected_draft_version 原样作为 target_package_id、expected_target_revision、'
-                'expected_target_draft_version 传入；更新候选锁定在个人范围，不能选择组织或平台。只更新用户要求的内容，'
+                '若用户要求更新个人 Skill，必须先调用 get_personal_skill_for_edit 读取已发布版本，再把返回的'
+                'target_package_id、expected_target_revision 和 expected_target_draft_version 三项同名原样传入；更新候选锁定在个人范围，不能选择组织或平台。只更新用户要求的内容，'
                 '保持正文中未要求修改的规则、附件引用和模板信息。'
             ),
             'parameters': {

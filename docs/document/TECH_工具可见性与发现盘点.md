@@ -12,6 +12,14 @@
 
 再做两组对照。将查找与本轮已提供、无依赖的合法读取交换顺序，核实[独立读取](../../backend/tests/test_discovery_batch_22.py)按原请求范围处理。随后撤权并重试，核实[历史候选](../../backend/tests/test_discovery_history_22.py)及[旧目录页](../../backend/tests/test_catalog_history_23.py)不会继续披露失权内容，原始回执仍可追溯。
 
+## 按动作查用法
+
+通过 `find_available_tools` 传 `{"mode":"usage","tool":"manage_scheduled_task","action":"list"}` 查列表动作。无动作区分时省略 `action`，例如 `{"mode":"usage","tool":"web_search"}`。用法请求不能混传 `query`、`category` 或 `cursor`。对照[入口与历史测试](../../backend/tests/test_usage_entry_24.py)，核实仅查用法时业务调用为零，撤销动作后重试不再发送旧参数和案例。
+
+- 先看 `status`。仅 `ready` 提供当前本地参数。`available` 表示可发现，`prerequisite` 表示尚有前置条件，`hosted` 表示由供应商托管。后者不提供本地调用样例。无权与不存在的请求核对 `error=unavailable`。
+- 再看 `example_status`。仅 `verified` 返回[合成正反例](../../backend/services/tools/definitions/usage.py)。核对当前公开结构与隔离的原生参数校验，正例应通过，反例应被拒绝。验证不执行示例，也不能证明真实业务已完成。`missing` 时没有适用专例，不能照搬旧版本。托管工具标为 `hosted`。
+- 对照[用法测试](../../backend/tests/test_catalog_usage_24.py)，把网页搜索反例中的 `q` 与正例的 `query` 对比，日期和来源应保持一致。文件检索用 `keyword`。反例的 `MODEL_TOOL_ARGUMENTS_INVALID` 和 `not_dispatched` 描述示例预期，不能据此对用户请求自动改参、重试或判定执行结果。
+
 <!-- docs:history -->
 ## 历史投影与设计依据
 

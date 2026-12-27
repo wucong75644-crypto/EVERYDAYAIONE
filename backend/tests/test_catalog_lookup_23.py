@@ -51,7 +51,7 @@ async def test_browse_invalid_arguments_never_load(monkeypatch, extra, field):
         error['path'] == '$.' + field for error in receipt.get('issues', []))
 
 
-@pytest.mark.parametrize('mode', ['usage', 'error_help'])
+@pytest.mark.parametrize('mode', ['error_help'])
 async def test_future_reader_contract_isolated_from_search(monkeypatch, mode):
     # Only the isolated offer provides these readers. No production help or business side effects.
     mode_spec = SCHEMAS[0]['function']['parameters']['properties']['mode']

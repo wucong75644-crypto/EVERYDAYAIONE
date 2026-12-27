@@ -76,3 +76,77 @@ def build_schema():
                 'tags': {'type':'array','maxItems':10,'items':{'type':'string','maxLength':50}},
                 'liked': {'type': 'boolean', 'description': '期望点赞状态；不是切换当前状态'},
             }}}}
+
+
+# Field applicability only. Eligibility and confirmation come from the live policy.
+_TARGET = {'url', 'url_ref'}
+_MEDIA = {'content', 'title', 'media', 'visibility', 'tags'}
+_USAGE = {
+    'auto': ('自动识别只读请求，无链接时 query 缺省或为空白则使用 task', _TARGET | {'query', 'max_results', 'cursor', 'page'}),
+    'search': ('显式搜索时原生校验要求非空 query', {'query', 'max_results'}),
+    'read': ('读取指定链接', _TARGET | {'max_results', 'cursor', 'page'}),
+    'transcript': ('读取指定链接的字幕', _TARGET | {'cursor'}),
+    'read_comments': ('读取指定链接的评论', _TARGET | {'cursor', 'page', 'max_results'}),
+    'list_connections': ('查看本组织可用连接', set()),
+    'create_post': ('发布明确的正文，媒体须符合平台要求', _MEDIA),
+    'create_comment': ('向指定链接写入明确的评论正文', _TARGET | {'content'}),
+    'set_like': ('指定链接与期望点赞状态', _TARGET | {'liked'}),
+    'upload_video': ('上传视频，按平台要求提供分类与媒体', _MEDIA | {'category_id', 'original', 'source_url'}),
+}
+
+
+def _supports_write(platform, actions):
+    # Reuse the adapter's pure capability check, without preparing any operation.
+    from types import SimpleNamespace
+    from services.agent.agent_reach.contracts import ReachError
+    from services.agent.agent_reach.write_adapters import check_write
+    for action in actions:
+        try:
+            check_write(SimpleNamespace(platform=platform, action=action))
+        except ReachError:
+            continue
+        return True
+    return False
+
+
+def describe_usage(spec, context, actions, parameters=None):
+    from ..action_rules import action_facts
+    lines = []
+    allowed = {'task', 'action'}
+    for action in actions:
+        facts = action_facts(spec, action, context)
+        purpose, fields = _USAGE[action]
+        allowed.update(fields)
+        if action != 'list_connections':
+            allowed.update(('platform', 'connection_id'))
+        if facts.operation == 'business_write':
+            purpose += '，须有写入权限并明确平台与账号'
+            if facts.risk_level == 'dangerous':
+                purpose += '，须展示最终内容并由操作者确认'
+        lines.append(f'{action}：{purpose}。')
+    if parameters is not None:
+        props = {k: v for k, v in parameters['properties'].items() if k in allowed}
+        if 'max_results' in props and set(actions) == {'search'}:
+            props['max_results']['description'] = '搜索结果数量。'
+        if 'page' in props:
+            props['page']['description'] = '仅在返回 next_page 时续页。'
+        if set(actions.values()) == {'business_write'}:
+            if 'connection_id' in props:
+                props['connection_id']['description'] = '必须明确指定本组织连接 ID，不传账号密码或 Cookie。'
+            if 'platform' in props and 'enum' in props['platform']:
+                props['platform']['enum'] = [key for key in props['platform']['enum'] if _supports_write(key, actions)]
+            for key in ('url_ref', 'url'):
+                if key in props:
+                    props[key]['description'] = '已登记的目标链接用 url_ref，否则传完整公开 url，二者互斥。'
+        if 'media' in props:
+            props['media']['description'] = '使用签名 resource_ref，不传网址或服务器路径。'
+            role = props['media'].get('items', {}).get('properties', {}).get('role', {})
+            if 'upload_video' not in actions:
+                if 'enum' in role:
+                    role['enum'] = [key for key in role['enum'] if key == 'image']
+                if 'visibility' in props:
+                    props['visibility']['description'] = '图片发布需明确可见范围，小红书不支持 unlisted。'
+            elif 'create_post' not in actions and 'enum' in role:
+                role['enum'] = [key for key in role['enum'] if key in ('video', 'cover')]
+        parameters['properties'] = props
+    return ''.join(lines)

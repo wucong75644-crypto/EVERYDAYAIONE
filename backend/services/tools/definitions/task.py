@@ -125,3 +125,27 @@ def build_specs():
             ),
         ),
     )
+
+
+def describe_usage(actions, parameters=None):
+    """Only describe the applicable fields of already visible task actions."""
+    meanings = {'list': '查看任务和 ID', 'create': '填写后须确认表单', 'update': '只填写变更字段',
+                'pause': '暂停后续执行', 'resume': '恢复执行', 'delete': '删除须确认'}
+    summary = '、'.join(f'{key}（{meanings[key]}）' for key in actions)
+    if parameters is not None:
+        props = parameters['properties']
+        allowed = {'action'}
+        if {'create', 'update'} & actions.keys():
+            allowed.update(('definition', 'recipient'))
+            if 'definition' in props:
+                props['definition']['description'] = '仅按实际需求提供任务字段，不能传权限、执行策略或用户 ID。'
+        if {'update', 'pause', 'resume', 'delete'} & actions.keys():
+            allowed.update(('task_id', 'task_name'))
+            if 'task_name' in props:
+                props['task_name']['description'] = '任务名称，重名时须进一步确认。'
+        props['action']['description'] = summary
+        parameters['properties'] = {key: value for key, value in props.items() if key in allowed}
+    if set(actions) == {'list'}:
+        return summary
+    return summary + ('。须以实际回执为准。' if 'business_write' in actions.values()
+                      else '。变更仅准备提案或表单，不直接生效。')

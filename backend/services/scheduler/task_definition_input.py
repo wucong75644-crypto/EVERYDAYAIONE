@@ -48,6 +48,11 @@ def validate_task_tool_arguments(arguments: Any) -> None:
     """Reject misplaced arguments before forms, parsing or database access."""
     from services.tools.catalog import build_tool_catalog
     parameters = build_tool_catalog().require("manage_scheduled_task").to_schema()["function"]["parameters"]
+    validate_task_parameters(arguments, parameters)
+
+
+def validate_task_parameters(arguments: Any, parameters: Mapping) -> None:
+    """Validate against the full native definition, without rebuilding the catalog."""
     if not isinstance(arguments, dict):
         raise TaskDefinitionInputError("工具参数必须为对象。")
     for key, value in arguments.items():

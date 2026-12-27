@@ -2,7 +2,7 @@
 
 > 问题与复盘按原始时间、版本和复现条件阅读。曾经的“当前”“待发布”只对应记录当时。开发入口见 [文档中心](README.md)。
 <!-- docs:history -->
-- 2026-12-27 / 个人 Skill 编辑的工具说明与读取回执字段名不一致（7a2e58f1 静态核实，待整改）。[候选工具文案](../backend/services/tools/definitions/skills.py)把来源版本写作 `expected_revision` 和 `expected_draft_version`，而[读取与候选校验](../backend/services/skills/chat_creation.py)都使用 `target_package_id`、`expected_target_revision`、`expected_target_draft_version`。按[编辑说明](document/TECH_Skill聊天编辑.md#更新已发布的个人-skill)原样传递三项。尚无由此引发真实误调的证据。后续应对照模型实收说明、读取回执与候选入参复验。
+- 2026-12-27 / 个人 Skill 编辑的工具说明与读取回执字段名不一致（7a2e58f1 静态核实，现已本地修正，未部署）。[候选工具文案](../backend/services/tools/definitions/skills.py)曾把来源版本写作 `expected_revision` 和 `expected_draft_version`，而[读取与候选校验](../backend/services/skills/chat_creation.py)都使用 `target_package_id`、`expected_target_revision`、`expected_target_draft_version`。按[编辑说明](document/TECH_Skill聊天编辑.md#更新已发布的个人-skill)原样传递三项。尚无由此引发真实误调的证据。[字段及用法回归](../backend/tests/test_catalog_usage_24.py)核对原定义与合成样例，实际更新仍须核实目标版本及确认流程。
 - 2026-12-27 / 评论续读游标校验过晚（本地版本 7a2e58f1，待整改）。单独调用评论读取且误传工具目录游标时，[渠道入口](../backend/services/agent/agent_reach/service.py)先请求上游，再由[文本分页](../backend/services/agent/agent_reach/pagination.py)拒绝。隔离复现中渠道替身调用一次，未请求真实渠道。只浏览目录不会触发此调用。复验应区分请求前可识别的非法格式和取回内容才能识别的版本变化，并保留合法续读。
 
 - 2026-12-25 / 普通聊天接回时，同批查询、改稿与生图相互阻断（14a 原树，本地整改，未发布）。旧入口按整批拒绝，改稿前有说明文字还会跳过接回。保存回执也可能让恢复流程提前结束。现按实际依赖隔离拒绝，在接回和恢复时核实未完成项。回归见 [两角色交接与中断](../backend/tests/test_content_objects_postgres.py)、[新对话独立调用](../backend/tests/test_chat_input_facts.py)和[同一次确认的条目](../backend/tests/test_chat_request_updates.py)。模型与外部服务使用替身。

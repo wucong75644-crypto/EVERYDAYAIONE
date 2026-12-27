@@ -29,6 +29,8 @@
 3. `prepare_skill_draft` 须同时提供目标标识 `target_package_id`、基准版本 `expected_target_revision` 和草稿版本 `expected_target_draft_version`（无草稿时为 0）。三项均沿用[读取回执](../../backend/services/skills/chat_creation.py)的同名字段，无需改名。服务端重新核验所有权、当前发布版本和草稿状态，生成个人范围锁定的聊天候选。候选记录 operation、target package、revision 和草稿版本。
 4. 候选卡片展示“修改现有个人 Skill”和原版本信息，不提供归属切换。确认接口在事务中锁定目标、复核本人所有权及版本，复用已有 NAS 发布校验并写入新 revision；原版仍可查阅。
 
+可用 `find_available_tools` 查询 `{"mode":"usage","tool":"prepare_skill_draft"}`。仅查说明不读取个人 Skill 正文或生成候选。[合成示例](TECH_工具可见性与发现盘点.md#按动作查用法)中的标识和版本不能替代真实回执。
+
 若目标不存在、名称不唯一、存在未发布草稿、目标版本变化或 NAS/数据库写入失败，保持现有发布版本不变并返回可恢复错误。候选幂等；重复确认返回原回执。
 
 ## 激活、退出与定时执行

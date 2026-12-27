@@ -539,14 +539,23 @@ def _browse(*args, **kwargs):
     return browse(*args, **kwargs)
 
 
-CATALOG_READERS = {'browse': _browse}
+def _usage(*args, **kwargs):
+    from .catalog_usage import usage
+    return usage(*args, **kwargs)
+
+
+CATALOG_READERS = {'browse': _browse, 'usage': _usage}
 DISCOVERY_SCHEMA = schema(
     DISCOVER,
     '查找当前可用工具。单传 query（精确工具名或简短目标）查找候选。'
     '只读浏览用 mode=browse，省略 category 列分类，传返回的分类列工具。'
-    '续页保持原分类并传 next_cursor 为 cursor。浏览不加载，调用以实际提供的定义为准。',
+    '续页保持原分类并传 next_cursor 为 cursor。'
+    '查用法与示例用 mode=usage、tool（工具名），可指定 action（动作名）。'
+    '三种方式分开用。浏览与查用法不加载工具，调用以实际提供的定义为准。',
     {'query': {'type': 'string', 'minLength': 1, 'maxLength': 160},
      'mode': {'type': 'string', 'enum': list(CATALOG_READERS)},
+     'tool': {'type': 'string', 'minLength': 1, 'maxLength': 160},
+     'action': {'type': 'string', 'minLength': 1, 'maxLength': 160},
      'category': {'type': 'string', 'minLength': 1, 'maxLength': 128},
      'cursor': {'type': 'string', 'minLength': 1, 'maxLength': 256}},
 )
@@ -559,11 +568,27 @@ def lookup_error(args):
     rejection = offered_argument_error(DISCOVER, args, parameters)
     if rejection:
         return {'ok': False, **json.loads(rejection)}
-    if set(args) == {'query'} or (args.get('mode') in CATALOG_READERS and 'query' not in args):
+    mode = args.get('mode')
+    if mode == 'usage':
+        fields = {'mode', 'tool', 'action'}
+    elif mode == 'browse':
+        fields = {'mode', 'category', 'cursor'}
+    elif mode is None:
+        fields = {'query'}
+    else:
+        fields = {'mode'}
+    if (mode is None and 'query' not in args) or (mode is not None and mode not in CATALOG_READERS):
+        field = 'mode'
+    elif mode == 'usage' and not args.get('tool', '').strip():
+        field = 'tool'
+    elif mode == 'usage' and 'action' in args and not args['action'].strip():
+        field = 'action'
+    else:
+        field = next((key for key in args if key not in fields), None)
+    if field is None:
         return None
-    field = 'query' if 'query' in args else 'mode'
     return {'ok': False, 'code': 'MODEL_TOOL_ARGUMENTS_INVALID', 'field': field,
-            'submission_state': 'not_dispatched', 'message': '单传 query 查找，或用 mode=browse 浏览。'}
+            'submission_state': 'not_dispatched', 'message': DISCOVERY_SCHEMA['function']['description']}
 
 
 SCHEMAS = (

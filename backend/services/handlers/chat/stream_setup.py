@@ -276,7 +276,8 @@ async def prepare_chat_stream(
 
             kwargs['messages'] = project_control_hints(kwargs['messages'], tools,
                 candidate_allowed=candidate_allowed,
-                browse_visible=_browse_visibility(context, registry, policy, permitted, target))
+                browse_visible=_browse_visibility(context, registry, policy, permitted, target),
+                usage_visible=_usage_visibility(context, registry, permitted, target))
         # Keep the filtered function available for each retry. The adapter decides
         # whether its hosted implementation can replace it for the actual model.
         return {**kwargs, "tools": tools, "enable_builtin_tools": search_allowed}
@@ -367,6 +368,34 @@ async def prepare_chat_stream(
     except BaseException:
         await model_gateway.close()
         raise
+
+
+def _usage_visibility(context, registry, permitted, target):
+    """Only replay unchanged public usage. Keep the per-attempt cache local to this projection."""
+    current = {}
+
+    def visible(facts, offered):
+        from .content_tools import CATALOG_READERS
+        name = facts.get('tool')
+        action = facts.get('action')
+        if not isinstance(name, str) or ('action' in facts and not isinstance(action, str)):
+            return False
+        key = (name, action)
+        if key not in current:
+            if (context.authorization_snapshot.get('access_denied_reason')
+                    or not permitted({'function': {'name': name}})):
+                current[key] = None
+                return False
+            args = {'mode': 'usage', 'tool': name}
+            if action is not None:
+                args['action'] = action
+            # A previous hosted offer or prerequisite is not proof of the next attempt's state.
+            current[key] = CATALOG_READERS['usage'](
+                context, args, scope=(), registry=registry, offers=offered, hosted=set(),
+                blocked=set(), restricted=bool(target), pending_revision=False)
+        return current[key] == facts
+
+    return visible
 
 
 def _browse_visibility(context, registry, policy, permitted, target):
