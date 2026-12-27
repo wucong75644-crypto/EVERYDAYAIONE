@@ -8,6 +8,10 @@
 
 客户端先应用待处理分片，再按事件序号和步骤编号恢复。无交付编号的完整正文只收束末尾开放段，快照中未收束的余文可续写。两个独立片段即便同文也保留。正式登记、预览替换与版本核验仍按原交付协议处理，旧记录缺文不推测补写。
 
+### 工具步骤的展示与执行结果
+
+[后端步骤](../../backend/services/handlers/chat/tool_loop.py)创建预览时可同时带 `status=running` 和 `execution_status=not_started`。处理器实际启动后才撤销未启动标记。终态直接到达时，客户端也要按调用编号接收，不能要求先收到运行中事件。步骤结束后仍须保留待确认、已受理、部分完成或结果不明等回执，见[消息类型](../../frontend/src/types/message.ts)、[启动反馈测试](../../backend/tests/test_tool_start_feedback.py)和[消息事件测试](../../frontend/src/contexts/__tests__/wsMessageHandlers.test.ts)。
+
 ## 1. 问题与根因
 
 结构化输出曾在 Markdown 代码块中显示为 `[object Object]`。直接原因是语法高亮插件先把源码转换成 React 节点，随后组件使用 `String(children)` 提取内容。根本原因是系统把“外部协议数据、可信状态、渲染节点”混在同一条链路中，并依赖 TypeScript 静态类型代替运行时校验。

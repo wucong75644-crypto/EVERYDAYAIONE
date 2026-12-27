@@ -14,12 +14,18 @@ rg -n 'prepare_tool_turn\(|tool_runtime\.execute\(|ToolRuntime\(' backend
 
 ## 从界面反查
 
+**断线后缺消息或步骤顺序异常。** 从[历史分页](../frontend/src/utils/messageHistory.ts)的 `readLatestMessages` 查恢复作用域、会话和本地历史边界。已有历史且首批满 30 条、没有重叠时，继续按游标读到已知消息或末页。游标停滞、续页失败时保留原边界，重试时补齐整个缺口。再查[重连处理](../frontend/src/contexts/WebSocketContext.tsx)与[跨页恢复测试](../frontend/src/hooks/__tests__/reconnectHistory.test.ts)。同文可能来自不同事件，核对[实时分块](../frontend/src/contexts/wsMessageHandlers.ts)和[流式存储](../frontend/src/stores/slices/streamingSlice.ts)的消息、交付和步骤编号。
+
+**工具卡显示结束，业务是否成功。** 按 `tool_call_id` 对照[启动通知](../backend/services/handlers/chat/tool_loop.py)、[步骤展示](../frontend/src/components/chat/message/ToolStepCard.tsx)和[历史投影](../backend/services/handlers/chat_context/history_outcomes.py)。有 `execution_status` 时，区分未启动、待确认、已受理、局部结果、不确定或取消。字段缺失时不推断业务成功。最终核实原单和实际回执。排查同名重试、缺结果或历史状态不符时，见[回执回归](../backend/tests/test_tool_digest_receipts.py)。
+
 **点击确认后断线。** 从[弹窗](../frontend/src/components/chat/modals/ToolConfirmModal.tsx)追到 [WebSocketContext](../frontend/src/contexts/WebSocketContext.tsx) 的确认或拒绝回调。[send](../frontend/src/hooks/useWebSocket.ts) 在连接未打开时返回 `false`，这次明确未发，回调仍清弹窗。若发送抛错，后面的清除语句不会执行。发送返回成功后断线，客户端仍无法据此判断服务端是否已记录。
 
 - 按会话、任务和确认请求的 `tool_call_id` 查 [WS 接收](../backend/api/routes/ws.py)。这个值来自 [确认绑定](../backend/services/handlers/chat_tool_mixin.py) 的摘要。Actor 路径查 `APPROVAL_RESULT` 原命令与 `_poll_durable_tool_confirmation` 的消费，冲突响应不能覆盖首次决定。即使客户端没看到结果也可能已入库。legacy 查 `resolve_confirm` 的本地等待方，不能套用持久恢复。见[确认边界测试](../backend/tests/test_tool_confirmation_boundary_08.py)。
 - 从绑定回到原调用，按[架构中的派发路径](document/TECH_平台架构与职责边界.md#从能力到真实调用)查策略、处理器、领域原单和 `ToolResult`。在[聊天引擎](../backend/services/handlers/chat/execution_engine.py)查 `apply_tool_results` 与下一轮实际消息、工具定义，向前追本轮输入和生成请求。决定已存仍需核实执行结果，未知时勿重派。
 
 **追加要求有没有到达。** 从[输入控制](../frontend/src/components/chat/input/useInputTaskControls.ts)按 `request_id` 对照 [WS 回执](../backend/api/routes/ws.py) `steer_result`。Actor 的 `enqueued` 只说明入队。沿原任务和事件查[安全点](../backend/services/conversation_turn_runtime.py)对 `STEER` 的消费，再查聊天引擎的 `_inject_runtime_steers` 和下一次实际模型请求。
+
+**当前资料为什么不能沿用。** 先对照[本轮输入](../backend/services/task_execution/request_window.py)的用户消息及已送达补充，再查实际发送的工具定义和读取权限。附件派生信息查 [project_derivatives](../backend/services/handlers/chat_context/attachments.py) 与[版本用例](../backend/tests/test_attachment_versions.py)。知识查询和导出分开核对已用来源与权限，见[跨轮知识用例](../backend/tests/test_knowledge_host_scope.py)。若只有个别调用失败，按[执行入口](../backend/services/handlers/chat/execution_engine.py)的依赖关系追踪同批其他调用，再用[进展判定](../backend/services/handlers/chat/tool_progress.py)区分重复周期与新输入、换页或版本变化。
 
 **生图后普通说明消失。** 对照同一消息的实时分块与[历史加载](../frontend/src/hooks/useMessageLoader.ts)返回的 `content`。若原块仍有“说明：第二张有误，请勿投放”，查[多块渲染](../frontend/src/components/chat/message/MessageContentBlocks.tsx)。消息含 `generate_image` 工具步时，普通文本经过 [imagePlanText](../frontend/src/components/chat/message/chatImageDisplay.ts)，从匹配的“说明：”行起可能整段截掉。带 `content_artifact_id` 或 `content_delivery_id` 的文本绕过该过滤。[已有用例](../frontend/src/components/chat/message/__tests__/chatImageDisplay.test.ts)覆盖旧回执裁剪。整条复制另从 [MessageItem](../frontend/src/components/chat/message/MessageItem.tsx) 经 [getTextContent](../frontend/src/utils/messageUtils.ts) 读取文本块或旧字符串，再交给 [MessageActions](../frontend/src/components/chat/message/MessageActions.tsx)，复制内容可能仍然完整。
 

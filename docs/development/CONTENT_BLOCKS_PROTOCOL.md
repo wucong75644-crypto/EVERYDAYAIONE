@@ -8,6 +8,12 @@
 
 存储形态为 document → items（方案）→ blocks（板块）。每个方案及板块有宿主分配的稳定 ID；每个不可变 Artifact 对应一个文档 revision。新格式以板块 text 为完整可见内容的唯一权威源；可选 title 仅用于索引。旧格式仍按原标题拼接规则读取，正文不另存第二份。`shared_blocks` 只用于整组共同要求，限制作用范围的要求放各方案自己的 blocks。产品实际尺寸、主体占比、光效、构图和负面限制保留在 text；输出比例、清晰度等工具规格放 options，素材放 materials。不对自由文字做猜测删除。
 
+## 从提案到登记
+
+同批提案中，原始调用对象、工具名、调用编号和完整参数串均未改变时，可复用[严格参数解码](../../backend/services/tools/argument_validation.py)结果。参数变化或从持久记录恢复时按对应版本重新解析。解码成功不授予保存或执行权限。
+
+[暂存](../../backend/services/task_execution/content_delivery.py)按当次实际发给模型的参数定义核验。[登记前](../../backend/services/handlers/chat/execution_engine.py)跨过异步边界后重新核对当前定义。新增必填项未满足时返回当前缺失字段，不登记稿件。若暂存时已经拒绝，之后放宽定义也不能补办原登记。排查时对照[提案复用](../../backend/tests/test_proposal_arguments.py)和[定义切换测试](../../backend/tests/test_structure_boundaries.py)，同时检查公开参数、原生解析和最终成果目录。
+
 ## 保存工具的模型合同
 
 下文描述 `save_task_text` 分支。[结构化 Skill 回复](../../backend/services/task_execution/structured_skill_reply.py) 等路径有自己的输入形态，排查时以该轮最终提供的参数和回复格式为准。

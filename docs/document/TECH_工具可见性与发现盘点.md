@@ -1,6 +1,19 @@
 # 工具可见性与发现盘点
 
-> 历史专题，保留该阶段的设计、范围和证据。现行职责与调用入口见 [平台架构与职责边界](TECH_平台架构与职责边界.md)。
+## 查找与浏览复核
+
+排查“目录里能看到，为什么这轮不能调”时，先取同一请求、同一轮、同一次采样实际发送的工具定义和托管记录，再核当前权限、查找回执、检查点及下一次实发。职责和调用链见[从能力到真实调用](TECH_平台架构与职责边界.md#从能力到真实调用)。模型可直接使用已提供且获准的工具，不必先查目录。
+
+| 要核对的现象 | 在隔离请求中如何复查 | 判据 |
+| --- | --- | --- |
+| 用途命中与精确名称不同 | 在 [查找入口](../../backend/services/handlers/chat/content_tools.py) 单传 `{"query":"file_search"}`，再单传用途。另将多动作工具收窄为只读 | 已提供工具按精确名称查到的动作取当轮实发与当前权限的交集。已审核的用途资料按可见动作正向匹配，不拼接不同动作。隐藏名称与不存在的名称不能借查找区分。前五项不代表完整目录。[排序反例](../../backend/tests/test_discovery_rank_21.py) · [动态动作](../../backend/tests/test_discovery_current_21.py) |
+| 查到多个工具，但只有部分进入候选 | 对照[逐项分类](../../backend/services/handlers/chat/discovery.py)和调用前后的 `candidate_versions`。用途结果为 `mixed` 时逐项查看 `status` | 仅 `check_next_turn` 新登记候选。已提供、托管和缺前置项均不借本次查询加载。检查点缺定义摘要或版本改变时不能据此恢复。新候选须等后续轮次实际提供，才可按对应定义提议调用。[混合结果](../../backend/tests/test_discovery_items_22.py) · [恢复](../../backend/tests/test_discovery_loading_22.py) |
+| 分类翻页是否改变后续能力 | 在 `find_available_tools` 单传 `{"mode":"browse"}`，从返回的 `categories` 选一个作为 `category`。续页保留原条件，将上一页的 `next_cursor` 原样作为 `cursor` 传回。另测混传 `query`、换分类和中途撤权 | 浏览的 `available` 仅表示可查找。稳定范围下无重漏，末页省略续页标识。冲突参数和越界游标拒绝，不自动重回首页。纯浏览前后候选及已加载集合不变，业务派发为零。业务列表另用各自翻页协议。[分页反例](../../backend/tests/test_catalog_browse.py) · [入口与检查点](../../backend/tests/test_catalog_lookup_23.py) |
+
+再做两组对照。将查找与本轮已提供、无依赖的合法读取交换顺序，核实[独立读取](../../backend/tests/test_discovery_batch_22.py)按原请求范围处理。随后撤权并重试，核实[历史候选](../../backend/tests/test_discovery_history_22.py)及[旧目录页](../../backend/tests/test_catalog_history_23.py)不会继续披露失权内容，原始回执仍可追溯。
+
+<!-- docs:history -->
+## 历史投影与设计依据
 
 2026-11-13 · 本地代码基线 cf0c1625。逐项表由现有 ToolSpec、Registry、ToolPolicy 和聊天 prepare_tool_turn 生成。使用隔离的合成账号、显式功能开关和内存参数，未访问生产、未调用模型或业务工具。✓ 表示在该场景的注册工具投影中有真实参数定义。后续主循环仍能因知识直答、任务阶段、Skill 协议及恢复状态缩小投影。本表不代表生产账号的实时清单。
 
