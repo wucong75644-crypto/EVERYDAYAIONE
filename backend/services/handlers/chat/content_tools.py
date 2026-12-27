@@ -1432,10 +1432,17 @@ def references_lookup(arguments, sources, *, discovery=False):
             suffix = r'(?:\.[\w-]+|\[\d+\])*'
             field = r'\.(?:ok|status|code|message|tools(?:\[\d+\](?:\.\w+)*)?|recovery)'
             reference = root + suffix
-            if ((discovery and re.fullmatch(root + field, value.strip()))
-                    or re.search(r'\$\{\s*' + reference + r'\s*\}', value)
-                    or re.search(r'\{\{\s*' + reference + r'\s*\}\}', value)):
+            if discovery and re.fullmatch(root + field, value.strip()):
                 return True
+            # Count immediately preceding slashes in the decoded string.
+            # An odd one escapes this token only. A later real reference still binds.
+            expression = rf'\$\{{\s*{reference}\s*\}}|\{{\{{\s*{reference}\s*\}}\}}'
+            for match in re.finditer(expression, value):
+                start = match.start()
+                while start and value[start - 1] == '\\':
+                    start -= 1
+                if (match.start() - start) % 2 == 0:
+                    return True
     return False
 
 

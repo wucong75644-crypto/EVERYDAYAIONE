@@ -6,6 +6,8 @@ import json
 from typing import get_args
 
 from schemas.tool_facts import BusinessStatus, SubmissionState
+from services.changeset import ChangeSetStatus
+from .definitions.media import has_child_reference
 
 
 _STATES = get_args(BusinessStatus)
@@ -40,7 +42,7 @@ def _coverage(meta, state):
     return facts
 
 
-def agent_facts(raw):
+def agent_facts(raw, *, tool_name=None):
     meta = raw.metadata if isinstance(raw.metadata, dict) else {}
     state = raw.status if raw.status in _STATES else 'unknown'
     stage = meta.get('submission_state')
@@ -52,11 +54,14 @@ def agent_facts(raw):
         stage = 'completed'
     elif accepted is True and stage is None:
         stage = 'accepted'
-    if raw.status == 'confirmation_required' or (
-            raw.status == 'success' and isinstance(change, dict) and change.get('status') == 'awaiting_approval'):
+    if stage not in _UNCERTAIN and (raw.status == 'confirmation_required' or (
+            raw.status == 'success' and isinstance(change, dict)
+            and change.get('status') == ChangeSetStatus.AWAITING_APPROVAL)):
         stage = 'confirmation_required'
+    negative = stage in ('not_dispatched', 'not_started', 'not_accepted', 'not_submitted')
     if (stage in _UNCERTAIN
-            or (accepted is True and stage in ('not_dispatched', 'not_started', 'not_accepted'))
+            or (negative and (accepted is True or completed is True))
+            or (negative and has_child_reference(tool_name, meta))
             or (completed is False and stage == 'completed')
             or (accepted is False and stage in ('accepted', 'submitted', 'partial'))
             or (accepted is False and stage == 'completed' and meta.get('reused') is not True)):
@@ -88,12 +93,7 @@ def tool_facts(result):
     execution = result.execution
     facts = {'coverage': 'unknown', 'business_status': 'unknown'}
     if result.kind == 'agent':
-        facts = agent_facts(result.raw)
-        if (result.audit.get('tool_name') in ('generate_image', 'generate_video')
-                and facts.get('submission_state') in ('not_dispatched', 'not_accepted', 'not_started')
-                and (result.metadata.get('completed') is True
-                     or any(result.metadata.get(key) is not None for key in ('task_id', 'message_id')))):
-            facts.update(business_status='unknown', submission_state='uncertain')
+        facts = agent_facts(result.raw, tool_name=result.audit.get('tool_name'))
     elif result.kind == 'form':
         facts.update(business_status='waiting')
     elif result.kind == 'file_read':
@@ -103,7 +103,9 @@ def tool_facts(result):
     elif execution.cancelled:
         facts.update(business_status='cancelled')
     elif execution.status == 'not_started':
-        if result.status == 'confirmation_required':
+        if facts.get('submission_state') in _UNCERTAIN + ('accepted', 'submitted', 'completed', 'partial'):
+            facts.update(business_status='unknown', submission_state='uncertain')
+        elif result.status == 'confirmation_required':
             facts.update(business_status='waiting', submission_state='confirmation_required')
         else:
             facts.update(business_status='not_started', submission_state='not_dispatched')

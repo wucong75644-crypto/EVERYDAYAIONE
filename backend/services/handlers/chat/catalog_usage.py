@@ -25,16 +25,8 @@ def usage(context, args, *, scope, registry, offers, hosted, blocked, restricted
     if action is not None and (not actions or action not in actions):
         return unavailable
     selected = {action: actions[action]} if action else actions
-    action_guide = None
-    if spec.policy_rules.action_rule == 'scheduled_task':
-        from services.tools.definitions.task import describe_usage as action_guide
-    elif spec.policy_rules.action_rule == 'agent_reach':
-        from functools import partial
-        from services.tools.definitions.reach_schema import describe_usage
-        action_guide = partial(describe_usage, spec, context)
-    if action_guide:
-        description = action_guide(selected)
-    status = discovery.offer_status(name, offers, hosted, pending_revision)
+    description = spec.describe_usage(context, selected) or description
+    status = discovery.offer_status(spec, offers, hosted, pending_revision)
     version = discovery.definition_version(spec)
     page = dict(ok=True, mode='usage', tool=name, status=status, example_status='missing',
                 description=offer_summary(description))
@@ -51,8 +43,7 @@ def usage(context, args, *, scope, registry, offers, hosted, blocked, restricted
             description = describe_offer(spec, context, selected, parameters=parameters)
             if description is None:
                 return unavailable
-            if action_guide:
-                description = action_guide(selected, parameters)
+            description = spec.describe_usage(context, selected, parameters) or description
             page['actions'] = selected
         parameters.pop('examples', None)
         page['parameters'] = parameters

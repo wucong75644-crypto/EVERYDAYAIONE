@@ -14,6 +14,8 @@
 
 ## 按动作查用法
 
+[工具定义](../../backend/services/tools/spec.py)分别声明使用前置条件、动作说明及可核单字段。目录仅按当轮定义和当前可见动作展示。例如[图片定义](../../backend/services/tools/definitions/media.py)声明稿件版本要求和查单字段。专属定义改变目录行为而公开参数未改时，维护者须同步更新 `catalog_revision`，使[旧候选版本](../../backend/services/handlers/chat/discovery.py)失效。版本匹配仍须复核当前权限。
+
 通过 `find_available_tools` 传 `{"mode":"usage","tool":"manage_scheduled_task","action":"list"}` 查列表动作。无动作区分时省略 `action`，例如 `{"mode":"usage","tool":"web_search"}`。用法请求不能混传 `query`、`category` 或 `cursor`。对照[入口与历史测试](../../backend/tests/test_usage_entry_24.py)，核实仅查用法时业务调用为零，撤销动作后重试不再发送旧参数和案例。
 
 - 先看 `status`。仅 `ready` 提供当前本地参数。`available` 表示可发现，`prerequisite` 表示尚有前置条件，`hosted` 表示由供应商托管。后者不提供本地调用样例。无权与不存在的请求核对 `error=unavailable`。
@@ -26,7 +28,7 @@
 
 1. **核实原调用。** [入口](../../backend/tests/test_recovery_entry_25.py)按当前可见范围提供说明。无权和不存在的工具或动作统一返回 `unavailable`。核对 `matched`，只有当前输入的宿主回执唯一匹配且定义仍适用，才可据此说明原调用状态。缺少证据、调用标识重复、版本变化或没有对应公开错误时，不从案例推断业务结果。
 2. **区分状态和示例。** 对照[恢复案例测试](../../backend/tests/test_recovery_guide_25.py)。`submission_state` 描述已关联的调用，`example_status=verified` 仅表示有适用的合成示例。网页搜索误传 `q` 时核对实际错误字段、未派发事实和当前参数，保留日期与来源。已停止纠错或次数耗尽时不提供改参例。无匹配示例不代表用户需要重述需求。
-3. **对照处理器和业务状态。** [ToolResult.recovery_code](../../backend/services/tools/result.py) 优先取错误标识。部分完成（`partial`）有公开反馈表认可的 `public_error_code` 时才据此提供查询标识。定时任务变更即使处理器成功返回，变更单仍在 `awaiting_approval` 时，面向模型的回执包含 `[TOOL_CONFIRMATION_REQUIRED outcome=confirmation_required]`。聊天在变更卡处停轮，等待原审批，不因此追加模型请求。处理器已运行但明确报告业务未派发时，保留两项事实，不套用派发前的参数修正例。
+3. **对照处理器和业务状态。** [ToolResult.recovery_code](../../backend/services/tools/result.py) 优先取错误标识。部分完成（`partial`）有公开反馈表认可的 `public_error_code` 时才据此提供查询标识。定时任务变更即使处理器成功返回，变更单仍在 `awaiting_approval` 时，面向模型的回执包含 `[TOOL_CONFIRMATION_REQUIRED outcome=confirmation_required]`。聊天在变更卡处停轮，等待原审批，不因此追加模型请求。处理器已运行且[业务事实](TECH_平台架构与职责边界.md#工具结果与业务状态)确认业务未派发时，保留两项事实，不套用派发前的参数修正例。若同时出现图片任务编号和未派发标记，则按未知处理。
 4. **核对已有影响。** 受理未知时核实是否接单，最终结果未知时核实执行结果，部分完成时保留已完成项。例如生图调用须在当前会话、组织和操作者范围内唯一对应当前任务已登记的图片任务，且本轮实际提供 `read_conversation_text` 的 `image_task_status` 时，才提示该途径。没有可核实的查单途径就说明限制。查例本身不查询原单、不提交任务，也不提供重发授权。
 
 <!-- docs:history -->

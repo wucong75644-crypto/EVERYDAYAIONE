@@ -1,5 +1,7 @@
 """task ToolSpec ownership. Business handlers are unchanged."""
 
+from dataclasses import dataclass
+
 from ..spec import Exposure, ToolAvailability, ToolPolicyRules, ToolSpec
 
 
@@ -105,9 +107,31 @@ def describe_actions(description, actions, params):
     return mode + description
 
 
+@dataclass(frozen=True, kw_only=True)
+class ScheduledTaskSpec(ToolSpec):
+    def describe_usage(self, context, actions, parameters=None):
+        return describe_usage(actions, parameters)
+
+    def cacheable_for(self, operation):
+        # The list is a live view of independently changing task states.
+        return self.cacheable and operation != "read"
+
+    def operation_target(self, arguments):
+        # Compare selectors using the same semantics as ChatTaskManager._find_task.
+        # A name can be ambiguous. Creation has no existing task ID.
+        key = arguments.get("task_id")
+        if (arguments.get("action") in ("pause", "resume", "update", "delete")
+                and isinstance(key, str) and key.strip() and not arguments.get("task_name")):
+            return {k: v for k, v in arguments.items() if k != "task_id"}, key.strip()
+        return None
+
+    def targets_overlap(self, first, second):
+        return not first or not second or first.startswith(second) or second.startswith(first)
+
+
 def build_specs():
     return (
-        ToolSpec(
+        ScheduledTaskSpec(
             name='manage_scheduled_task', capability='platform.manage_scheduled_task', schema=_schema_manage_scheduled_task(),
             domain='general', availability=ToolAvailability(requires_org=True, requires_personal_context=True),
             risk_level='safe', parallelizable=True, cacheable=True,

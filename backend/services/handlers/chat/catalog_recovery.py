@@ -18,32 +18,15 @@ def _scope(principal, runtime, request):
 
 
 def _stage(result):
-    """Handler completion can be a business rejection. Preserve uncertainty."""
-    meta = result.metadata
-    stage = meta.get('submission_state')
-    if result.status == 'confirmation_required':
-        return 'confirmation_required'
-    accepted = meta.get('accepted')
-    if ((accepted is True and stage in ('not_started', 'not_dispatched', 'not_accepted', 'acceptance_unknown'))
-            or (accepted is False and stage in ('accepted', 'partial', 'outcome_unknown'))):
+    """Project only verified phases. Neither an error code nor a hint proves non-dispatch."""
+    if not isinstance(result, ToolResult) or result.execution.cancelled:
         return None
-    if stage == 'not_dispatched' and result.kind == 'agent':
+    facts = result.business_facts()
+    if stage := facts.get('submission_state'):
         return stage
-    if stage in ('partial', 'outcome_unknown', 'acceptance_unknown'):
-        return stage
-    if accepted is True or stage == 'accepted':
-        return 'outcome_unknown' if stage == 'uncertain' else 'accepted'
-    if stage == 'not_accepted' and meta.get('accepted') is False:
-        return stage
-    if stage == 'uncertain' or result.execution.status == 'uncertain':
-        if result.error.kind == 'TOOL_ACCEPTANCE_UNKNOWN':
-            return 'acceptance_unknown'
-        if result.error.kind == 'TOOL_OUTCOME_UNKNOWN':
-            return 'outcome_unknown'
-        return 'uncertain'
-    if result.execution.status == 'not_started' and not result.execution.handler_started:
-        return 'not_dispatched'
-    if stage == 'failed' or result.execution.status == 'failed':
+    if facts['business_status'] == 'partial':
+        return 'partial'
+    if result.execution.status == 'failed':
         return 'failed'
     return None
 
@@ -80,23 +63,27 @@ class Receipts:
         return key, fact
 
 
-def _image_lookup(runtime, context, key, offers):
+def lookup_proof(spec, runtime, context, key, offers):
     """An in-scope registered child and a live read shape are both required."""
     from .content_tools import READ
     properties = offers.get(READ, {}).get('parameters', {}).get('properties', {})
     state = getattr(runtime, 'task_execution_state', None)
-    if state is None or 'image_task_status' not in properties:
+    if state is None or not spec.supports_lookup(properties) or not spec.lookup_guidance:
+        return False
+    if not key or not getattr(runtime, 'task_id', None) or str(runtime.task_id) != str(context.task_id):
         return False
     if (str(state.conversation_id), str(state.org_id), str(state.actor_user_id)) != (
             str(context.conversation_id), str(context.org_id), str(context.actor_user_id)):
         return False
-    operations = [op for op in state.operations if op.tool_name == 'generate_image'
+    operations = [op for op in state.operations if op.tool_name == spec.name
                   and str(op.owner_task_id) == str(runtime.task_id) and op.invocation_id == key]
     if len(operations) != 1:
         return False
     ref = operations[0].receipt_ref or ''
     try:
-        return ref == 'task:' + str(UUID(ref.removeprefix('task:')))
+        if isinstance(ref, str) and ref == 'task:' + str(UUID(ref.removeprefix('task:'))):
+            return digest([spec.name, key, ref, str(runtime.task_id)])
+        return False
     except ValueError:
         return False
 
@@ -136,8 +123,7 @@ class Capture:
         code = result.recovery_code
         if not code:
             return
-        state = _stage(result) if result.error else (
-            'partial' if result.status == 'partial' else 'confirmation_required')
+        state = _stage(result)
         audit = result.audit
         if (audit.get('tool_call_id') != call['id'] or audit.get('tool_name') != call['name']
                 or any(audit.get(k) != getattr(self.context, k) for k in (
@@ -172,8 +158,9 @@ class Capture:
         if not match:
             return None
         key, fact = match
-        if args['tool'] == 'generate_image' and _image_lookup(self.runtime, context, key, offers):
-            fact = dict(fact, lookup_available=True)
+        proof = lookup_proof(registry.require(args['tool']), self.runtime, context, key, offers)
+        if proof:
+            fact = dict(fact, lookup_available=True, lookup_proof=(key, proof))
         if fact['code'] == tool_argument_repairs.INVALID and self.runtime is not None:
             remaining = tool_argument_repairs.remaining(self.runtime, self.request, args['tool'], args.get('action'))
             return dict(fact, remaining=remaining)
@@ -188,7 +175,7 @@ def recovery(context, args, *, capture=None, query_id=None, **options):
     if not guide.get('ok'):
         return dict(ok=False, mode='recovery', error='unavailable')
     receipt = capture.lookup(context, args, options['registry'], options['offers']) if capture else None
-    page = recovery_guide(guide, args['error_code'], receipt)
+    page = recovery_guide(guide, args['error_code'], receipt, spec=options['registry'].require(args['tool']))
     if capture and capture.book and query_id and query_id not in capture.book.repeated:
-        capture.book.pages[query_id] = (digest(page), guide['version'], bool(receipt and receipt.get('lookup_available')))
+        capture.book.pages[query_id] = (digest(page), guide['version'], receipt and receipt.get('lookup_proof'))
     return page

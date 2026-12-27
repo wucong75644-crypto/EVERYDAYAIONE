@@ -25,6 +25,7 @@ from services.agent.loop_types import (
     HookContext, LoopConfig, LoopResult, LoopStrategy,
 )
 from services.tools.result import ToolResult
+from services.agent.tool_loop_scope import LoopScope, write_like
 from services.agent.tool_result_cache import ToolResultCache
 
 # 产物通道:SandboxExecutor.execute 直接产出 AgentResult.emit_payloads
@@ -38,9 +39,10 @@ def _model_messages(messages):
 
     projected = []
     for message in messages:
-        if '_retain_receipt' in message or '_business_facts' in message:
+        if '_retain_receipt' in message or '_business_facts' in message or '_loop_guard' in message:
             message = message.copy()
             message.pop('_retain_receipt', None)
+            message.pop('_loop_guard', None)
             facts = message.pop('_business_facts', None)
             if facts and message['role'] == 'tool':
                 message['content'] = with_facts(message['content'], facts)
@@ -89,6 +91,7 @@ class ToolLoopExecutor:
         self._file_registry = None
         # 停止策略：本轮所有工具的原始结果（供 run() 中 classify 使用）
         # 每项: (tool_name, result, audit_status)
+        self._scope = LoopScope()
         self._recent_calls: List[str] = []
         self._turn_tool_outcomes: List[Tuple[str, Any, str]] = []
         self._turn_receipts: dict[int, dict] = {}
@@ -138,12 +141,10 @@ class ToolLoopExecutor:
         self._collected_artifact_sources.clear()
 
         # ── 停止策略：初始化追踪器和配置 ──
-        from services.agent.stop_policy import (
-            FailureTracker, StopPolicyConfig,
-            classify_tool_result, evaluate, StopDecision, ResultClass,
-        )
+        from services.agent.stop_policy import StopPolicyConfig
         stop_config = self.config.stop_config or StopPolicyConfig()
-        tracker = FailureTracker()
+        runtime = self.executor.tool_runtime
+        self._scope = LoopScope.restore(messages, runtime)
         stop_reason = ""
         wrap_up_reason = ""
         failure_message = ""
@@ -152,6 +153,9 @@ class ToolLoopExecutor:
         for turn in range(self.config.max_turns):
             hook_ctx.turn = turn + 1
 
+            if self._scope.check(runtime, budget):
+                stop_reason = self._scope.stopped
+                break
             should_continue = await self._pre_turn_checks(
                 turn, total_tokens, hook_ctx,
             )
@@ -166,6 +170,9 @@ class ToolLoopExecutor:
                     stop_reason = hook_ctx.budget.stop_reason
                 break
 
+            if self._scope.check(runtime, budget):
+                stop_reason = self._scope.stopped
+                break
             self._builtin_events.clear()
             try:
                 tc_acc, turn_text, turn_tokens, _pt, _ct = await self._stream_one_turn(
@@ -183,6 +190,9 @@ class ToolLoopExecutor:
             for event in self._builtin_events.values():
                 tool_outcomes.append(dict(event, turn=hook_ctx.turn))
 
+            if not tc_acc and self._scope.check(runtime, budget):
+                stop_reason = self._scope.stopped
+                break
             if not tc_acc:
                 # 没有 tool_calls — 委托给 helper 决定是否中止/继续
                 action, new_text, new_synth, empty_turns = (
@@ -193,22 +203,27 @@ class ToolLoopExecutor:
                 )
                 if action == "break":
                     accumulated_text = new_text
-                    is_llm_synthesis = new_synth
+                    is_llm_synthesis = new_synth and bool(new_text.strip())
+                    if not is_llm_synthesis and turn + 1 < self.config.max_turns:
+                        wrap_up_reason = "empty_response"
                     break
                 # action == "continue"
                 continue
 
             completed = list(tc_acc.values())
 
-            if self._is_loop_detected(completed, self._recent_calls):
+            from services.tools.argument_validation import ProposalArguments
+            proposal = ProposalArguments(completed)
+            if self._is_loop_detected(completed, self._recent_calls, proposal):
                 if previous_batch_rejected and not failure_message:
                     failure_message = "工具参数连续未通过校验，相关调用未派发，已停止重复尝试。"
                 stop_reason = "loop_detected"
                 break
 
+            originals = {c["id"]: (c["name"], c.get("arguments")) for c in completed}
             accumulated_text = await self._execute_tools(
                 completed, selected_tools, turn_text, hook_ctx,
-                turn_prompt_tokens=_pt, turn_completion_tokens=_ct,
+                turn_prompt_tokens=_pt, turn_completion_tokens=_ct, proposal=proposal,
             )
 
             # Validation and parallel execution finish in different orders.
@@ -219,73 +234,32 @@ class ToolLoopExecutor:
                 and all(status == "not_dispatched" for _, _, status in self._turn_tool_outcomes)
             )
 
-            # 退出信号工具命中
+            if self._scope.check(runtime, budget):
+                stop_reason = self._scope.stopped
+                break
             if self._exit_hit:
-                is_llm_synthesis = bool(turn_text)
+                is_llm_synthesis = bool(turn_text.strip())
                 break
 
-            # ── 停止策略：分类 + 追踪 + 决策 ──
-            # 遍历本轮所有工具结果，取最严重的做决策
-            from services.agent.stop_policy import most_severe
-            from services.agent.agent_result import AgentResult
-
-            turn_classes: List[ResultClass] = []
-            worst_tool_name = ""
-            for _tn, _res, _aud in self._turn_tool_outcomes:
-                if _aud == "not_dispatched":
-                    continue
-                rc = classify_tool_result(_res, _aud)
-                turn_classes.append(rc)
-                if rc == ResultClass.SUCCESS:
-                    tracker.record_success()
-                else:
-                    error_text = ""
-                    if isinstance(_res, ToolResult):
-                        if _res.exception is not None or (_res.error and _res.error.category != "tool"):
-                            error_text = _res.model_content("tool_loop")
-                        elif _res.error:
-                            error_text = _res.error.message
-                    elif isinstance(_res, AgentResult):
-                        error_text = _res.error_message
-                    elif isinstance(_res, str):
-                        error_text = _res
-                    failure_message = error_text or f"{_tn}:{rc.value}"
-                    if isinstance(_res, ToolResult):
-                        error_text = getattr(_res.exception, "_resource_failure_key", None) or error_text
-                    tracker.record_failure(_tn, error_text)
-                    worst_tool_name = _tn
-            self._turn_tool_outcomes.clear()
-
-            resource_stop = getattr(getattr(self.executor, "_tool_runtime", None), "resource_stop_reason", "")
-            if isinstance(resource_stop, str) and resource_stop:
-                stop_reason = "resource_access_blocked"
-                failure_message = resource_stop
-                break
-
-            result_class = most_severe(turn_classes)
-            decision = evaluate(
-                tracker, result_class, stop_config,
-                turns_remaining=self.config.max_turns - (turn + 1),
+            failures, local = self._scope.assess(
+                runtime, completed, self._records, self._replies, originals, stop_config,
+                self.config.max_turns - turn - 1, self._invalid,
             )
-
-            # ── 决策日志（非 CONTINUE 时记录） ──
-            if decision != StopDecision.CONTINUE:
-                logger.info(
-                    f"StopPolicy decision | tool={worst_tool_name or 'multi'} | "
-                    f"result_class={result_class.value} | decision={decision.value} | "
-                    f"consecutive={tracker.consecutive_failures} | "
-                    f"same_streak={tracker.same_error_streak} | "
-                    f"turns_remaining={self.config.max_turns - (turn + 1)}"
-                )
-
-            if decision == StopDecision.WRAP_UP:
-                stop_reason = "wrap_up_failure"
-                wrap_up_reason = (
-                    f"consecutive_failures={tracker.consecutive_failures} | "
-                    f"result_class={result_class.value}"
-                )
+            self._scope.record_progress(completed, self._records, self._offer, self._recent_calls)
+            self._turn_tool_outcomes.clear()
+            if runtime.resource_stop_reason:
+                stop_reason = "resource_access_blocked"
+                failure_message = "资源范围未通过核验或重复操作未取得进展。"
                 break
-            # CONTINUE / HARD_FAIL(不在此层处理) → 继续循环
+            if failures:
+                stop_reason = "wrap_up_failure"
+                wrap_up_reason = "result_class=" + ",".join(sorted({rc.value for rc in failures}))
+                failure_message = ("操作待确认或结果尚未核实，请核对原单，不要重复执行。"
+                                   if self._scope.pending else "部分工具未能完成，已停止重复尝试。")
+                break
+            if local:
+                from services.handlers.chat.failure_scope import notice
+                messages.append(notice())
 
             logger.info(
                 f"ToolLoop turn {turn + 1} | "
@@ -302,7 +276,7 @@ class ToolLoopExecutor:
     def _is_loop_detected(
         self,
         completed: List[Dict[str, Any]],
-        recent_calls: List[str],
+        recent_calls: List[str], proposal=None,
     ) -> bool:
         """循环检测：连续 3 次相同调用判定为死循环。
 
@@ -310,7 +284,7 @@ class ToolLoopExecutor:
         """
         from services.tools.argument_validation import batch_fingerprint
 
-        call_key = batch_fingerprint(completed)
+        call_key = batch_fingerprint(completed, proposal=proposal)
         recent_calls.append(call_key)
         if len(recent_calls) >= 3 and len(set(recent_calls[-3:])) == 1:
             logger.warning(f"ToolLoop loop detected | call={call_key}")
@@ -334,7 +308,8 @@ class ToolLoopExecutor:
         # wrap_up_budget 是预算协议预留给纯文本最终结论的一轮，不表示执行失败；
         # 所以使用 wrap_up_reason 触发合成，但不写入 stop_reason。
         synthesis_reason = wrap_up_reason or stop_reason
-        if synthesis_reason and not is_llm_synthesis:
+        if (synthesis_reason and not is_llm_synthesis and not self._scope.check(self.executor.tool_runtime, hook_ctx.budget)
+                and turn + 1 < self.config.max_turns):
             from services.agent.stop_policy import synthesize_wrap_up
             synthesis = await synthesize_wrap_up(
                 model_gateway=self.model_gateway,
@@ -343,7 +318,7 @@ class ToolLoopExecutor:
                 reason=synthesis_reason,
                 **({"skill_context": True} if self.skill_context else {}),
             )
-            if synthesis:
+            if synthesis and synthesis.strip():
                 accumulated_text = synthesis
                 is_llm_synthesis = True
                 logger.info(
@@ -355,12 +330,22 @@ class ToolLoopExecutor:
                     f"ToolLoop wrap_up synthesis failed | reason={synthesis_reason}"
                 )
 
+        if self._scope.check(self.executor.tool_runtime, hook_ctx.budget):
+            stop_reason = self._scope.stopped
+            is_llm_synthesis = False
         if not is_llm_synthesis:
+            from services.agent.stop_policy import fallback_progress
             logger.warning(
                 f"ToolLoop exited without synthesis | "
                 f"raw_len={len(accumulated_text)} | turns={turn + 1}"
             )
-            accumulated_text = self.config.no_synthesis_fallback_text
+            progress = fallback_progress([
+                {"type": "tool_step", "business_facts": row} for row in tool_outcomes or []
+            ])
+            accumulated_text = (f"{progress}。未生成完整结论。" if progress
+                                else self.config.no_synthesis_fallback_text)
+            if self._scope.pending:
+                accumulated_text += "请先核对原单，不要重复执行。"
             if not failure_message:
                 failure_message = stop_reason or "final_synthesis_missing"
 
@@ -370,13 +355,20 @@ class ToolLoopExecutor:
                 accumulated_text = await hook.on_text_synthesis(
                     hook_ctx, accumulated_text,
                 )
+                if self._scope.check(self.executor.tool_runtime, hook_ctx.budget):
+                    break
 
+        if is_llm_synthesis and self._scope.check(self.executor.tool_runtime, hook_ctx.budget):
+            stop_reason = self._scope.stopped
+            is_llm_synthesis = False
+            accumulated_text = "执行条件已变化，请核对已有进度。"
+            failure_message = stop_reason
         return LoopResult(
             text=accumulated_text,
             total_tokens=total_tokens,
             turns=min(turn + 1, self.config.max_turns),
             is_llm_synthesis=is_llm_synthesis,
-            emit_payloads=self._emit_payloads,
+            emit_payloads=[] if stop_reason in {"execution_unavailable", "resource_access_blocked"} else self._emit_payloads,
             stop_reason=stop_reason,
             wrap_up_reason=wrap_up_reason,
             failure_message=failure_message,
@@ -672,14 +664,23 @@ class ToolLoopExecutor:
         hook_ctx: HookContext,
         turn_prompt_tokens: int = 0,
         turn_completion_tokens: int = 0,
+        proposal=None,
     ) -> str:
         """执行一轮工具调用（含退出信号短路、缓存、超时、hook 触发、自动扩展）"""
         messages = hook_ctx.messages
         tools_called = hook_ctx.tools_called
         self._turn_tool_outcomes.clear()  # 清空上一轮残留
         self._turn_receipts.clear()
+        self._records = {}
+        self._invalid = {}
+        from services.tools.argument_validation import ProposalArguments
+        from services.handlers.chat.tool_argument_repairs import _target, _operation
+        self._scope.proposal = proposal = proposal or ProposalArguments(completed)
+        runtime = self.executor.tool_runtime
+        guards = {}
 
         def record(tc, result, status, facts=None):
+            self._records[tc["id"]] = result, status
             self._turn_tool_outcomes.append((tc['name'], result, status))
             self._turn_receipts[id(tc)] = dict(
                 origin='local', turn=hook_ctx.turn,
@@ -708,7 +709,7 @@ class ToolLoopExecutor:
             raise ValueError("Missing or duplicate tool call ID")
         # Hooks may append context; publish the complete protocol block ahead of it.
         insertion = len(messages)
-        replies = {}
+        replies = self._replies = {}
         steer_message = None
 
         def steered():
@@ -721,6 +722,9 @@ class ToolLoopExecutor:
         def unstarted(tc, reason, *, result=None, status="not_dispatched"):
             replies[tc["id"]] = {"role": "tool", "tool_call_id": tc["id"], "content": reason}
             record(tc, result, status)
+            guard = self._scope.observe(tc, result, status, runtime)
+            if guard and status != "not_dispatched":
+                replies[tc["id"]]["_loop_guard"] = guard
 
         # ============================================================
         # 阶段 1：预处理（串行）
@@ -730,7 +734,7 @@ class ToolLoopExecutor:
         from services.tools import ToolCall
         from services.model_tool_offer import consumed_functions
         from services.agent.tool_args_validator import missing_contract, validate_tool_args
-        offer = consumed_functions(self.consumed_attempt)
+        offer = self._offer = consumed_functions(self.consumed_attempt)
 
         accumulated = turn_text
         from services.tools.model_contracts import ModelArgumentError, decode_model_arguments
@@ -747,8 +751,9 @@ class ToolLoopExecutor:
                 unstarted(tc, accumulated)
                 continue
             try:
-                args = decode_model_arguments(tool_name, tc.get("arguments"), schema)
+                args = decode_model_arguments(tool_name, tc.get("arguments"), schema, proposal=proposal, call=tc)
             except ModelArgumentError as error:
+                self._invalid[tc["id"]] = _target(tool_name)
                 accumulated = str(error)
                 unstarted(tc, accumulated)
                 continue
@@ -766,6 +771,7 @@ class ToolLoopExecutor:
                 tool_name, args, offer.functions, model_entrypoint=True,
             )
             if validation_error:
+                self._invalid[tc["id"]] = _target(tool_name, _operation(args, schema))
                 unstarted(tc, validation_error)
                 accumulated = validation_error
                 continue
@@ -823,11 +829,54 @@ class ToolLoopExecutor:
                     replies[exit_call["id"]] = {"role": "tool", "tool_call_id": exit_call["id"], "content": "OK"}
                     accumulated = turn_text or ""
 
-            planned = self.executor.tool_runtime.batches(
+            from services.handlers.chat.content_tools import dependent_ids, references_lookup
+            from services.tools.argument_validation import batch_fingerprint
+
+            # A sibling result is not materialized yet, regardless of order.
+            # A read cannot consume its own result. Keep prior failed IDs and
+            # ambiguous self-references in writes under the original barrier.
+            waiting = set()
+            sources = set(ids)
+            for tc, name, args in ready:
+                providers = sources if write_like(runtime.registry.get(name), args) else sources - {tc["id"]}
+                if references_lookup(args, providers | self._scope.blocked):
+                    waiting.add(tc["id"])
+            blocked = dependent_ids(completed, waiting | set(replies), proposal_arguments=proposal)
+            planned = runtime.batches(
                 ToolCall(tc["id"], name, args) for tc, name, args in ready
             ) if ready else ()
+            from services.agent.stop_policy import StopPolicyConfig
+            limit = (self.config.stop_config or StopPolicyConfig()).max_same_error_retries
+            # Parallel calls reserve slots before dispatch. Carry failed slots
+            # and explicit refusals into later serial batches of this proposal.
+            attempts = dict(self._scope.tracker.attempts)
+            barred = self._scope.barred.copy()
             for _, batch in planned:
-                entries = [by_id[call.call_id] for call in batch]
+                reserved = set()
+                entries = []
+                for call in batch:
+                    tc, name, args = by_id[call.call_id]
+                    if self._scope.check(runtime, hook_ctx.budget):
+                        unstarted(tc, "执行条件已失效，本项未派发。")
+                        continue
+                    if call.call_id in blocked:
+                        unstarted(tc, "本项依赖尚未核实的结果，未派发。")
+                        continue
+                    fingerprint = batch_fingerprint([tc], proposal=proposal)
+                    if fingerprint in barred or attempts.get(fingerprint, 0) > limit:
+                        unstarted(tc, "原操作不允许再次尝试，未派发。")
+                        continue
+                    spec = runtime.registry.get(name)
+                    if write_like(spec, args):
+                        if (self._scope.awaiting(tc, runtime)
+                                or fingerprint in reserved or fingerprint in self._scope.writes):
+                            unstarted(tc, "请核对原操作回执，本项未重复派发。")
+                            continue
+                        reserved.add(fingerprint)
+                    attempts[fingerprint] = attempts.get(fingerprint, 0) + 1
+                    entries.append((tc, name, args))
+                if not entries:
+                    continue
                 for tc, name, args in entries:
                     if steered():
                         break
@@ -837,12 +886,24 @@ class ToolLoopExecutor:
                     for tc, _, _ in entries:
                         unstarted(tc, "用户已补充要求，此调用尚未派发。")
                     continue
+                if self._scope.check(runtime, hook_ctx.budget):
+                    for tc, _, _ in entries:
+                        unstarted(tc, "执行条件已失效，本项未派发。")
+                    continue
                 tools_called.extend(name for _, name, _ in entries)
                 if len(entries) == 1:
                     await invoke(entries[0])
                 else:
                     from services.tools.runtime import run_parallel
                     await run_parallel(invoke(entry) for entry in entries)
+                for tc, _, _ in entries:
+                    _, _, _, result, status, _, _ = finished[tc["id"]]
+                    guard = guards[tc["id"]] = self._scope.observe(tc, result, status, runtime)
+                    if guard.get("barred"):
+                        barred.add(guard["barred"])
+                    if not guard.get("blocked"):
+                        attempts[batch_fingerprint([tc], proposal=proposal)] -= 1
+                blocked = dependent_ids(completed, blocked | (self._scope.blocked & set(ids)), proposal_arguments=proposal)
 
             results = [finished[key] for key in ids if key in finished]
             for idx, (tc, tool_name, args, result, audit_status, is_cached, elapsed_ms) in enumerate(results):
@@ -873,10 +934,11 @@ class ToolLoopExecutor:
                     # Preserve the original model projection, including any
                     # recovery locator. Never infer acceptance from stdout.
                     artifacts = result.artifacts
-                    if (artifacts.emit_payloads or artifacts.file_ref or result.outcome == "uncertain"
-                            or result.metadata.get("accepted") is True
-                            or result.metadata.get("submission_state") in ("accepted", "submitted", "uncertain")):
+                    if (artifacts.emit_payloads or artifacts.file_ref or guards[tc["id"]].get("pending")
+                            or result.metadata.get("accepted") is True):
                         message["_retain_receipt"] = True
+                if guards[tc["id"]]:
+                    message["_loop_guard"] = guards[tc["id"]]
                 replies[tc["id"]] = message
                 accumulated = content
                 if isinstance(result, ToolResult):
@@ -916,6 +978,7 @@ class ToolLoopExecutor:
                     {"type": "text", "text": "[系统：以下是工具返回的图片]"}, *image_blocks,
                 ]})
             if steer_message:
+                replies[ids[-1]].setdefault("_loop_guard", {})["input_changed"] = True
                 self._recent_calls.clear()
                 messages.append({"role": "system", "content": (
                     "以上回执只说明原要求下的执行状态，不能证明已满足新要求。按最新要求判断是否仍适用，"

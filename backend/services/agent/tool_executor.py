@@ -560,12 +560,16 @@ class ToolExecutor(
                 metadata={"change_set": result.get("data") or {}},
             )
 
-        return AgentResult(
+        response = AgentResult(
             summary=result.get("text", str(result)),
             status="error" if result.get("success") is False else "success",
             error_message=result.get("text") if result.get("success") is False else None,
             metadata={"retryable": result.get("retryable", False)} if result.get("success") is False else {},
         )
+
+        # Keep the comparison token out of data, metadata, audit and model output.
+        response._observation_revision = getattr(manager, "list_revision", None)
+        return response
 
     # ========================================
     # 搜索工具（按需发现 API/模型文档）

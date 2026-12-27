@@ -148,6 +148,34 @@ class ToolSpec:
     delivery_kinds: tuple[str, ...] = ()
     discovery: tuple[DiscoveryEntry, ...] = ()
 
+    # Domain hints apply only after the host verifies visibility and live authority.
+    catalog_revision = 1  # Bump on behavior-only changes to a specialized catalog projection.
+    requires_saved_revision = False
+    lookup_field = None
+    lookup_guidance = None
+
+    def supports_lookup(self, read_parameters: Mapping[str, Any]) -> bool:
+        return bool(self.lookup_field and self.lookup_field in read_parameters)
+
+    def describe_usage(self, context, actions, parameters=None) -> str | None:
+        return None
+
+    def cacheable_for(self, operation: str) -> bool:
+        """A domain may narrow static eligibility after live action classification."""
+        return self.cacheable
+
+    def operation_target(self, arguments: Mapping[str, Any]) -> tuple[dict, str | None] | None:
+        """Return comparison inputs and an optional target, or None for no comparison protocol."""
+        return None
+
+    def targets_overlap(self, first: str | None, second: str | None) -> bool:
+        """Without a domain comparator, target independence is unknown."""
+        return True
+
+    def pending_targets_overlap(self, first: str | None, second: str | None) -> bool:
+        """A pending operation may still affect a different selector's destination."""
+        return self.targets_overlap(first, second)
+
     @property
     def static_safe_read(self) -> bool:
         return (self.executor_type == "legacy" and self.policy_rules.action_rule is None

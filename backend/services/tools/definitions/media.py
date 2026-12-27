@@ -1,5 +1,7 @@
 """media ToolSpec ownership. Business handlers are unchanged."""
 
+from dataclasses import dataclass
+
 from ..spec import Exposure, ToolAvailability, ToolPolicyRules, ToolSpec
 
 
@@ -161,9 +163,22 @@ def _schema_image_agent():
     }
 
 
+def has_child_reference(tool_name, metadata):
+    """Even malformed child references contradict a definitive non-submission."""
+    return tool_name in ('generate_image', 'generate_video') and any(
+        metadata.get(key) is not None for key in ('task_id', 'message_id'))
+
+
+@dataclass(frozen=True, kw_only=True)
+class ImageSpec(ToolSpec):
+    requires_saved_revision = True
+    lookup_field = 'image_task_status'
+    lookup_guidance = '可用 read_conversation_text 的 image_task_status 核对当前任务已登记的原图片任务。'
+
+
 def build_specs():
     return (
-        ToolSpec(
+        ImageSpec(
             name='generate_image', capability='platform.generate_image', schema=_schema_generate_image_async(),
             domain='general', availability=ToolAvailability(requires_personal_context=True, feature_flags=('chat_image_async_enabled',)),
             risk_level='confirm', parallelizable=True, cacheable=False,

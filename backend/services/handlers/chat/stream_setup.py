@@ -401,17 +401,21 @@ def _usage_visibility(context, registry, permitted, target, receipts=None):
                 context, args, scope=(), registry=registry, offers=offered, hosted=set(),
                 blocked=set(), restricted=bool(target), pending_revision=False)
         if facts.get('mode') == 'recovery':
-            from .catalog_recovery import _principal
+            from .catalog_recovery import _principal, lookup_proof
             from services.task_execution.reducer import digest
-            from .content_tools import READ
             if (not receipts or receipts.owner[0] != _principal(context) or not (current[key] or {}).get('ok')
                     or not receipts.current(receipts.runtime, receipts.request)):
                 return False
             fingerprint, version, lookup = receipts.pages.get(query_id, (None, None, False))
             if fingerprint != digest(facts):
                 return False
-            fields = offered.get(READ, {}).get('parameters', {}).get('properties', {})
-            return version == current[key]['version'] and (not lookup or 'image_task_status' in fields)
+            if version != current[key]['version']:
+                return False
+            if not lookup:
+                return True
+            invocation, original = lookup
+            return (invocation not in receipts.repeated and original ==
+                    lookup_proof(registry.require(name), receipts.runtime, context, invocation, offered))
         return current[key] == facts
 
     return visible

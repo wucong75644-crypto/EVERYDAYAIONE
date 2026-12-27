@@ -13,12 +13,13 @@ def blocked_names(registry, offers, hosted, blocked, restricted):
     return blocked
 
 
-def offer_status(name, offers, hosted, pending_revision):
+def offer_status(spec, offers, hosted, pending_revision):
+    name = spec.name
     if name.casefold() in hosted:
         return 'hosted'
     if name in offers:
         return 'ready'
-    if name == 'generate_image' and pending_revision:
+    if spec.requires_saved_revision and pending_revision:
         return 'prerequisite'
     return 'available'
 
@@ -31,7 +32,7 @@ def classify(context, key, *, registry, offers, hosted, blocked, restricted, pen
     statuses = set()
     for row in rows:
         name = row['name']
-        status = offer_status(name, offers, hosted, pending_revision)
+        status = offer_status(registry.require(name), offers, hosted, pending_revision)
         if status == 'available':
             status = 'check_next_turn'
             candidates.add(name)
@@ -45,11 +46,15 @@ def definition_version(spec):
     """Identity of a discovery hint, never evidence of live execution permission."""
     from dataclasses import asdict
     from services.task_execution.reducer import digest
-    from services.tools.spec import thaw
-    return digest([spec.name, spec.source, spec.capability, spec.handler_key, spec.executor_type,
-                   spec.domain, spec.exposure.value, spec.risk_level, spec.effects,
-                   asdict(spec.policy_rules), asdict(spec.availability),
-                   thaw(spec.schema), thaw(spec.schema_variants)])
+    from services.tools.spec import ToolSpec, thaw
+    identity = [spec.name, spec.source, spec.capability, spec.handler_key, spec.executor_type,
+                spec.domain, spec.exposure.value, spec.risk_level, spec.effects,
+                asdict(spec.policy_rules), asdict(spec.availability),
+                thaw(spec.schema), thaw(spec.schema_variants)]
+    if type(spec) is not ToolSpec:
+        identity.extend([type(spec).__module__, type(spec).__qualname__, spec.catalog_revision,
+                         spec.requires_saved_revision, spec.lookup_field, spec.lookup_guidance])
+    return digest(identity)
 
 
 def restore_names(state, registry):
@@ -82,7 +87,8 @@ def search(query, *, runtime, request, context, registry, offers, blocked, hoste
             blocked.add(key)
     from services.task_execution.content_revision import pending_reads
     required_reads = pending_reads(runtime, request) if key == content_objects.SAVE else []
-    if (key == 'generate_image' and pending_revisions and exact_tool is None
+    spec = registry.get(key)
+    if (spec and spec.requires_saved_revision and pending_revisions and exact_tool is None
             and key not in blocked and not restricted
             and registry.check_access(key, context, policy=ToolPolicy(registry)).allowed):
         from services.task_execution.content_revision import public_fields

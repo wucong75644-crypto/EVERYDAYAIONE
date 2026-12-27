@@ -118,14 +118,17 @@ class ToolResult:
             hint = raw.metadata.get("retryable")
             retryable = hint if type(hint) is bool else None
             # A returned rejection is a completed handler, not a dispatch exception.
+            from .business_facts import agent_facts
+            stage = agent_facts(raw, tool_name=call.name).get("submission_state")
             code = str(status)
-            if raw.metadata.get("accepted") is False and raw.metadata.get("submission_state") == "not_accepted":
+            if raw.metadata.get("accepted") is False and stage == "not_accepted":
                 code = "TOOL_NOT_ACCEPTED"
-            elif raw.metadata.get("submission_state") == "uncertain":
+            elif stage == "uncertain":
                 code = "TOOL_OUTCOME_UNKNOWN"
             public_code = raw.metadata.get("public_error_code")
             if isinstance(public_code, str) and public_code in FEEDBACK:
-                code = public_code
+                if public_code != "TOOL_NOT_ACCEPTED" or stage == "not_accepted":
+                    code = public_code
             error = ToolError(
                 raw.summary if code in FEEDBACK else raw.error_message, code, retryable,
                 retryable is True and decision.effects == ("none",) and code not in FEEDBACK,
@@ -239,7 +242,7 @@ class ToolResult:
     def outcome(self) -> str:
         """Public business outcome. A returned handler can report a rejected write."""
         if self.kind == "agent" and self.is_failure:
-            stage = self.metadata.get("submission_state")
+            stage = self.business_facts().get("submission_state")
             if stage in ("uncertain", "not_started", "failed", "not_dispatched", "not_accepted"):
                 return stage
             return "error"
@@ -254,10 +257,8 @@ class ToolResult:
             code = self.metadata.get('public_error_code')
             if isinstance(code, str) and code in FEEDBACK:
                 return code
-        if self.status == 'success' and self.audit.get('tool_name') == 'manage_scheduled_task':
-            change = self.metadata.get('change_set')
-            if isinstance(change, dict) and change.get('status') == 'awaiting_approval':
-                return 'TOOL_CONFIRMATION_REQUIRED'
+        if self.status == 'success' and self.business_facts().get('submission_state') == 'confirmation_required':
+            return 'TOOL_CONFIRMATION_REQUIRED'
         return None
 
     def model_content(self, consumer: str) -> Any:

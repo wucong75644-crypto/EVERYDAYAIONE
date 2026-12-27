@@ -41,7 +41,7 @@ def browse(context, args, *, scope, registry, offers, hosted, blocked, restricte
         if visible is None:
             continue
         description, actions, _ = visible
-        status = discovery.offer_status(spec.name, offers, hosted, pending_revision)
+        status = discovery.offer_status(spec, offers, hosted, pending_revision)
         groups.setdefault(category_of(spec), []).append({
             'name': spec.name, 'description': offer_summary(description), 'status': status,
         })

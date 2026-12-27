@@ -270,7 +270,7 @@ class ToolPolicy:
             parallel = bool(spec and outcome == "allow" and self._parallelizable(spec, operation, risk))
             return ToolDecision(
                 outcome, reason, risk, operation, parallel,
-                bool(spec and spec.cacheable and not spec.policy_rules.optional_effects and not (
+                bool(spec and spec.cacheable_for(operation) and not spec.policy_rules.optional_effects and not (
                     spec.policy_rules.action_rule == "scheduled_task" and direct_task_management(context)
                 )), effects,
                 spec.replay_requirement if spec else "unspecified", binding,

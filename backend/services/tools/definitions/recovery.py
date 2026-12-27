@@ -24,6 +24,7 @@ _ORDER = {
     'outcome_unknown': '最终结果未知，需核实原单执行结果。',
     'uncertain': '执行状态不确定，需核实原单受理情况和结果。',
     'accepted': '已受理，后续进度以原单为准。',
+    'submitted': '已提交，尚需核实受理及执行结果。',
     'partial': '部分完成，区分已完成和未完成项，核对原单剩余范围。',
 }
 _MISSING = '暂无匹配案例，不能据此推断原调用状态。'
@@ -41,7 +42,7 @@ def _description(name, code):
     return _PUBLIC.get(code)
 
 
-def recovery_guide(usage, error_code, receipt):
+def recovery_guide(usage, error_code, receipt, *, spec=None):
     """Expose only the reviewed public explanation and matching, revalidated examples."""
     page = {k: usage[k] for k in ('tool', 'action', 'status', 'version') if k in usage}
     page.update(ok=True, mode='recovery', matched=False, example_status='missing', guidance=_MISSING)
@@ -63,8 +64,12 @@ def recovery_guide(usage, error_code, receipt):
     page.update(matched=True, submission_state=state)
     if state in _ORDER:
         lookup = '当前无可核实的查单入口。'
-        if usage['tool'] == 'generate_image' and receipt.get('lookup_available') is True:
-            lookup = '可用 read_conversation_text 的 image_task_status 核对当前任务已登记的原图片任务。'
+        if receipt.get('lookup_available') is True:
+            if spec is None:  # Legacy direct projection without a live catalog.
+                from ..catalog import definition_registry
+                spec = definition_registry().get(usage['tool'])
+            if spec and spec.name == usage['tool'] and spec.lookup_guidance:
+                lookup = spec.lookup_guidance
         page['guidance'] = _ORDER[state] + lookup + '不要重复提交。'
     elif state == 'confirmation_required':
         page['guidance'] = '等待明确确认，查询案例不代表批准。'

@@ -101,9 +101,10 @@ async def test_history_needs_exact_page_same_input_and_current_visibility(monkey
 def test_bound_image_status_requires_registered_invocation_and_real_offer():
     from types import SimpleNamespace
     from uuid import uuid4
-    from services.handlers.chat.catalog_recovery import _image_lookup
+    from services.handlers.chat.catalog_recovery import lookup_proof
     from services.handlers.chat.content_tools import READ, READ_SCHEMA
 
+    spec = build_legacy_catalog().require('generate_image')
     ctx = actor(task_id='task')
     op = SimpleNamespace(tool_name='generate_image', invocation_id='call', owner_task_id='task',
                          receipt_ref='task:' + str(uuid4()))
@@ -111,12 +112,12 @@ def test_bound_image_status_requires_registered_invocation_and_real_offer():
                             org_id=ctx.org_id, operations=[op])
     runtime = SimpleNamespace(task_execution_state=state, task_id=ctx.task_id)
     offers = {READ: READ_SCHEMA['function']}
-    assert _image_lookup(runtime, ctx, 'call', offers)
-    assert not _image_lookup(runtime, ctx, 'other', offers)
-    assert not _image_lookup(runtime, ctx, 'call', {})
-    assert not _image_lookup(runtime, actor(org_id='foreign'), 'call', offers)
+    assert lookup_proof(spec, runtime, ctx, 'call', offers)
+    assert not lookup_proof(spec, runtime, ctx, 'other', offers)
+    assert not lookup_proof(spec, runtime, ctx, 'call', {})
+    assert not lookup_proof(spec, runtime, actor(org_id='foreign', task_id='task'), 'call', offers)
     op.receipt_ref = 'task:missing'
-    assert not _image_lookup(runtime, ctx, 'call', offers)
+    assert not lookup_proof(spec, runtime, ctx, 'call', offers)
 
 
 @pytest.mark.parametrize('stage,accepted', [('not_accepted', True), ('acceptance_unknown', True),

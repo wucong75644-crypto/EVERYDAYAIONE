@@ -1,4 +1,4 @@
-"""Chat-only scope of a failed proposal. This does not grant dispatch or retries."""
+"""Scope of a failed proposal, with separate entrypoint eligibility. This does not grant dispatch or retries."""
 
 from services.task_execution.request_resolution import ordinary_chat
 from services.tools.argument_validation import proposal_input
@@ -33,7 +33,7 @@ _LOCAL_INPUT = {
 }
 
 
-def _observation(call, result):
+def _observation(call, result, *, returned_read_errors):
     if not isinstance(result, ToolResult):
         return False
     decision, execution = result.decision, result.execution
@@ -45,6 +45,7 @@ def _observation(call, result):
         or execution.replayed
         or execution.status not in ("not_started", "succeeded", "failed")
         or result.status == "confirmation_required"
+        or result.business_facts().get("submission_state") == "confirmation_required"
         or result.metadata.get("accepted")
         or result.metadata.get("submission_state")
     ):
@@ -65,7 +66,10 @@ def _observation(call, result):
             "unknown" not in decision.effects
             or (
                 decision.operation == "read"
-                and result.status in ("success", "empty")
+                and (result.status in ("success", "empty") or (
+                    returned_read_errors and result.status in ("error", "timeout")
+                    and result.error is not None and result.error.category == "tool"
+                ))
                 and execution.status == "succeeded"
                 and execution.handler_started
             )
@@ -82,8 +86,20 @@ def local_failures(runtime, results, direct_errors, rejected, proposal, original
     projection = getattr(runtime, "workflow_projection", None)
     if isinstance(projection, dict) and projection.get("kind") == "main_images":
         return set()
-    failed, successes = set(), set()
     rejected_ids = {row[0]["id"] for row in rejected}
+    for call, *_ in rejected:
+        if (
+            not ordinary_chat(runtime)
+            or direct_errors.get(call["id"], (None,))[0] not in _LOCAL_INPUT
+            or call["name"] in content_tools.MEDIA_TOOLS
+        ):
+            return set()
+    return independent_failures(results, rejected_ids, proposal, original_inputs)
+
+
+def independent_failures(results, rejected_ids, proposal, original_inputs, *, returned_read_errors=False):
+    """Both loops require live outcomes, stable inputs and a genuinely independent success."""
+    failed, successes = set(), set()
     calls = [row[0] for row in results]
     from services.task_execution.direct_loop import content_reference
 
@@ -109,16 +125,9 @@ def local_failures(runtime, results, direct_errors, rejected, proposal, original
                 return set()
             documents.setdefault(identity, set()).add(key)
         if key in rejected_ids:
-            code = direct_errors.get(key, (None,))[0]
-            if (
-                not ordinary_chat(runtime)
-                or code not in _LOCAL_INPUT
-                or call["name"] in content_tools.MEDIA_TOOLS
-            ):
-                return set()
             failed.add(key)
             continue
-        if not _observation(call, result):
+        if not _observation(call, result, returned_read_errors=returned_read_errors):
             return set()
         execution = result.execution
         if bool(error) != result.is_failure:

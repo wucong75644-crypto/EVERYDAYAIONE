@@ -174,6 +174,51 @@ def owns(name, offer, repair_chat_images):
     )
 
 
+def _exhausted(detail):
+    """Preserve the producing host's fields. Only the caller decides exhaustion."""
+    result = dict(detail)
+    if detail.get('code') not in {INVALID, EXHAUSTED}:
+        result['original_code'] = detail.get('code')
+    result.update(code=EXHAUSTED, recovery={'action': 'stop'}, message=STOP)
+    return result
+
+
+def _public_rejection(raw):
+    """Read only the pre-dispatch validator's own public error envelope."""
+    try:
+        detail = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return {}
+    if (isinstance(detail, dict) and detail.get('stage') == 'validate'
+            and detail.get('submission_state') == 'not_dispatched'
+            and isinstance(detail.get('code'), str)
+            and (detail['code'] in (INVALID, EXHAUSTED) or detail['code'] in _SOURCE_RECOVERY)):
+        return detail
+    return {}
+
+
+def exhausted_rejection(raw):
+    """Project host validation feedback, never arbitrary tool output or arguments."""
+    detail = _public_rejection(raw)
+    code = detail.get('code')
+    if code in _SOURCE_RECOVERY and _SOURCE_RECOVERY[code][0] == 'stop':
+        return json.dumps({'code': code, 'stage': 'validate', 'submission_state': 'not_dispatched',
+                           'recovery': {'action': 'stop'}, 'message': _SOURCE_RECOVERY[code][1]}, ensure_ascii=False)
+    original = detail.get('original_code') if code == EXHAUSTED else code
+    result = {key: detail[key] for key in ('stage', 'submission_state') if key in detail}
+    result['code'] = code or EXHAUSTED
+    if isinstance(original, str) and (original == INVALID or original in _SOURCE_RECOVERY):
+        result['original_code'] = original
+    fields = detail.get('allowed_fields')
+    if isinstance(fields, list) and all(isinstance(name, str) for name in fields):
+        result['allowed_fields'] = fields
+    if isinstance(detail.get('issues'), list):
+        public = ('path', 'reason', 'character_offset', 'utf8_byte_offset')
+        result['issues'] = [{k: issue[k] for k in public if k in issue}
+                            for issue in detail['issues'] if isinstance(issue, dict)]
+    return json.dumps(_exhausted(result), ensure_ascii=False)
+
+
 @dataclass
 class Batch:
     state: Checkpoint
@@ -282,10 +327,7 @@ class Batch:
         exhausted = {call_id for call_id, target in self.targets.items() if counts[target] >= LIMIT}
         for call_id in exhausted - terminal:
             detail = json.loads(self.rejections[call_id])
-            if detail.get('code') not in {INVALID, EXHAUSTED}:
-                detail['original_code'] = detail.get('code')
-            detail.update(code=EXHAUSTED, recovery={'action': 'stop'}, message=STOP)
-            self.rejections[call_id] = json.dumps(detail, ensure_ascii=False)
+            self.rejections[call_id] = json.dumps(_exhausted(detail), ensure_ascii=False)
         self.state.stopped = len(exhausted | terminal) == len(calls)
         if terminal:
             self.state.reason='canvas_binding'

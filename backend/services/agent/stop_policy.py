@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from itertools import groupby
 from typing import Any, Callable, Optional
@@ -70,6 +70,32 @@ class StopDecision(str, Enum):
 # 错误分类器
 # ============================================================
 
+NOT_SENT = frozenset({"not_dispatched", "not_started", "not_submitted", "not_accepted"})
+
+
+def unresolved(facts, *, may_write, failed=False):
+    """Only a possible effect needs original-order reconciliation, live or restored."""
+    if not may_write or facts.get("submission_state") in NOT_SENT:
+        return False
+    if (facts.get("submission_state") in {
+        "accepted", "submitted", "uncertain", "acceptance_unknown",
+        "outcome_unknown", "confirmation_required", "partial",
+    } or facts.get("business_status") == "waiting"):
+        return True
+    return (facts.get("dispatch") != "not_started"
+            and (failed or facts.get("business_status") in {"error", "timeout", "unknown", "partial"}))
+
+
+def requires_reconciliation(result):
+    from services.tools.result import ToolResult
+
+    if not isinstance(result, ToolResult):
+        return False
+    may_write = (result.decision.operation not in {"read", "analysis"}
+                 or result.decision.risk_level != "safe")
+    return unresolved(result.business_facts(), may_write=may_write, failed=result.is_failure)
+
+
 def classify_tool_result(
     result: Any,
     audit_status: str,
@@ -80,7 +106,7 @@ def classify_tool_result(
     """
     from services.tools.result import ToolResult
     if isinstance(result, ToolResult):
-        if result.execution.cancelled or result.outcome == "uncertain":
+        if result.execution.cancelled or result.outcome == "uncertain" or requires_reconciliation(result):
             return ResultClass.FATAL
         # A persisted resource receipt identifies the failure, never a live
         # selection. Keep it out of both the success and text fallback paths.
@@ -114,11 +140,16 @@ def classify_tool_result(
                 and result.exception.target is not None
             ):
                 return ResultClass.RETRYABLE
-            # Live selectors without a unique target retain the existing
-            # distinction between conflicting inputs and ambiguous matches.
-        if result.status == "timeout":
+            if result.error.kind == "RESOURCE_AMBIGUOUS":
+                return ResultClass.AMBIGUOUS
+            return ResultClass.RETRYABLE if recovery == "select_resource" else ResultClass.FATAL
+        # Wording never determines control for a live envelope. Returned reads
+        # and verified non-submissions can consume the existing correction budget.
+        if (result.execution.status == "not_started"
+                or result.business_facts().get("submission_state") in NOT_SENT
+                or (result.decision.operation in {"read", "analysis"} and result.decision.risk_level == "safe")):
             return ResultClass.RETRYABLE
-        return _classify_error_text(result.error.message if result.error else "")
+        return ResultClass.FATAL
 
     # ── 第一优先级：audit_status（旧调用方兼容） ──
     if audit_status == "success":
@@ -187,6 +218,13 @@ class FailureTracker:
     last_error_signature: str = ""
     total_failures: int = 0
     has_meaningful_progress: bool = False
+
+    # Count by action across unrelated successes, including tool discovery.
+    attempts: dict[str, int] = field(default_factory=dict)
+
+    def record_attempt(self, key: str) -> None:
+        self.attempts[key] = self.attempts.get(key, 0) + 1
+        self.same_error_streak = self.attempts[key]
 
     def record_success(self) -> None:
         """工具成功 → 重置连续计数，标记有进展"""

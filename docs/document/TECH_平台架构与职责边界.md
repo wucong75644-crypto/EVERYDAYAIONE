@@ -178,6 +178,8 @@
 | 范围与缺口 | `coverage` 记录完整、部分或未知。查 `has_more`、截断和续页依据。[文件搜索](../../backend/services/agent/file_tool_mixin.py)在已核范围内返回有效空结果。若仍有后页或结果被截断，保留部分覆盖，不能从页长推断全量。[工作区空结果](../../backend/services/file_resources.py)按检索范围核对。只有当前授权与原范围吻合时才保留查空事实。范围变化时由[资源校验](../../backend/services/tools/resource_access.py)重新核实可见来源。原范围无法核实时，受限步骤标记 `restricted=true`，去掉旧来源和产物引用，不再沿用原结果与覆盖结论。 |
 | 来源与产物 | [结果存储](../../backend/services/tools/result_payload.py)在 v1 扩展中保留原回执的 `receipt_id`。公开的 `source_ref` 和 `artifact_ref` 只供关联，不授予读取权限。旧回执缺少标识时不补造，产物是否可读仍须按当前授权查验。 |
 
+**恢复帮助。** [错误案例](../../backend/services/handlers/chat/catalog_recovery.py)核对当前主体、输入版本、调用编号和当轮可用定义，再从 `ToolResult.business_facts()` 读取提交阶段。例如图片处理器报告未派发，但同时给出子任务编号，此时阶段为未知。模型收到的提示与[原回执](../../backend/services/tools/result.py)保持一致。提示仅用于解释，不能凭错误标识、调用编号或相同参数重发业务。参见[矛盾证据对照](../../backend/tests/test_arch_contracts.py)。
+
 **聊天与历史。** [聊天请求准备](../../backend/services/handlers/chat/stream_setup.py)在每次采样前复核当前权限，再由 `project_messages` 在请求副本中附上工具事实，核对 `platform_metadata.source=platform_tool_result` 与宿主原记录。工具正文即使仿写同样的标识，也不能作为平台证据。[步骤](../../backend/services/handlers/chat/tool_loop.py)经[消息结构](../../backend/schemas/message.py)保留 `business_facts`。[步骤卡](../../frontend/src/components/chat/message/ToolStepCard.tsx)结合已有执行标识显示查空、部分、等待等状态。[实时与回放合并](../../frontend/src/stores/slices/streamingUiActions.ts)可直接接收完整终态，迟到的运行通知不能使终态倒退。同号终态的可见来源不同则分别保留。完整受限回执会替换同名同号的旧步骤，移除旧输入和代码，后到的普通回放不能重新展示已撤销内容。核对无可见步骤的调用时，按[同次提议](../../backend/services/handlers/tool_digest.py)关联，跨尝试相同编号不能互相覆盖。
 
 **通用循环与定时任务。** [通用循环](../../backend/services/agent/tool_loop_executor.py)在 `LoopResult.tool_outcomes` 中保留原工具名和状态，并按轮次、尝试和调用记录事实。本地调用沿用审计口径。供应商内置事件单列为 `origin=builtin`，只取同一次实际消费的托管结果及可公开来源。声明可用不能证明已执行，内置事件不计入本地成功工具。
@@ -192,7 +194,28 @@
 - **资源授权。** [运行时](../../backend/services/tools/runtime.py)按目标、范围及适用版本记录失败。区分单个动作被拒与[授权失效或无法核验](../../backend/services/handlers/chat/tool_progress.py)。后者要求停止并重新确认授权。同一失败重复出现仍受无进展保护。
 - **保留保护。** 缓存或重放不能单独证明本轮有独立进展。仅恢复原单、主图专项、等待确认、已受理或提交状态不明的批次不走这条放宽路径。没有充分证据时保留原有停止与修参判断。纠错提示不授予执行权。已经成功的操作不重做，受理或结果未知的先对账。
 
-[正反序及恢复对照](../../backend/tests/test_independent_local_29.py)核对模型收到的逐项回执、后续调用次数和共享授权失效时的停止。通用工具循环仍按各自入口处理。
+[正反序及恢复对照](../../backend/tests/test_independent_local_29.py)核对模型收到的逐项回执、后续调用次数和共享授权失效时的停止。
+
+### 通用工具循环的局部失败与安全恢复
+
+[通用循环](../../backend/services/agent/tool_loop_executor.py)与[聊天](#聊天局部失败与停止范围)共用[独立性判断](../../backend/services/handlers/chat/failure_scope.py)。例如，甲查询成功，乙输入无效，丙引用乙的结果，丁独立。保留甲的回执，丙等待有效输入，丁仍按自身权限判断。交换提议顺序不改变引用关系。模型可以在限额内改参或换方法，每次派发仍须核实执行条件。
+
+同一次提议按原调用及原文复用[参数解码](../../backend/services/tools/argument_validation.py)，变更原文后重验。判断[引用依赖](../../backend/services/handlers/chat/content_tools.py)时，按 JSON 解码后的字符串计算模板前紧邻的连续反斜杠。奇数个表示字面量，零个或偶数个保留引用语义。例如查询中出现 `\${b.answer}` 可作为模板文本，`${b.answer}` 或 `{{b.answer}}` 指向已知来源 b 时，即使两旁有文字也须检查依赖。转义不会产生读取权限。
+
+| 判断 | 依据及边界 |
+| --- | --- |
+| 读取有无进展 | [循环控制](../../backend/services/agent/tool_loop_scope.py)只用本轮真实执行、获准且安全的读取结果更新[进展记录](../../backend/services/handlers/chat/tool_progress.py)。同参查询出现新的业务数据、资源版本或续页游标时，可继续查询。缓存、重放和更换调用编号不能证明进展。连续两轮相同提议没有新进展时，第三次相同提议在派发前停止。更新进展不会重置总预算。 |
+| 是否消耗纠错次数 | 同一输入下，参数解析或校验失败按工具和可识别动作每轮记一次，累计三次即返回纠错耗尽提示，后续不再加计。只有整批仍为坏参且本轮前相关额度均已耗尽时，才因该规则停止。混批中的合法修正和独立项仍按权限执行。等待依赖、缺少定义和防重拦截不扣纠错额度，无关成功不清账。 |
+| 原操作能否重发 | [停止策略](../../backend/services/agent/stop_policy.py)核对处理器、提交状态和业务结果。明确未提交才可按原策略判断能否修正。收到明确拒绝重试的回执后，即使另一个查询成功，也不能原样再发。已受理、待确认或写入未知时先核实原单。 |
+| 其他操作能否继续 | [工具定义](../../backend/services/tools/spec.py)提供目标比较依据。[定时任务](../../backend/services/tools/definitions/task.py)的完整编号和短前缀可能指向同一对象，不能靠切换编号绕过防重。仅有名称或缺少编号不能证明目标独立。经核实的其他目标另验权限。单动作拒绝不撤销整体授权，取消、共享授权失效或硬预算耗尽时停止后续派发。 |
+
+**定时列表与写入目标。** `manage_scheduled_task` 的 `list` 动作按实际读取策略禁用结果缓存。[任务列表](../../backend/services/scheduler/chat_task_manager.py)用任务编号、名称、状态、调度配置和运行次数等比较进展，忽略行顺序和轮询时间。宿主收到改口后重新观察进展和参数纠错，已发生的写入仍受保护。[文件恢复](../../backend/services/tools/definitions/file_sandbox.py)也区分已完成和待核目标。例如不同删除记录可能恢复到同一路径，待核时不能只凭编号不同放行。
+
+**两种恢复入口。** 聊天中管理定时任务时，[Actor 控制器](../../backend/services/task_execution/controller.py)先核对原操作、当前身份、会话、资源范围及查询资格，再由[操作存储](../../backend/services/task_execution/operation_store.py)读取原单。[领域回执](../../backend/services/task_execution/scheduled_operations.py)须与原调用、目标、动作及版本匹配，才能据此推进操作状态。
+
+[定时执行器](../../backend/services/agent/scheduled_task_agent.py)每次构造执行上下文，没有上述 Actor 原单凭证。同一请求恢复时，宿主记录可以保留待核操作、受阻调用和失败计数。旧记录中的普通列表查询失败不会生成待核写入。列表结果、模型消息、缓存和另一次操作成功都不能解除原单限制。没有可信终态时保留相关写入保护，允许按权限查询。模型未给出有效总结时，只按已有回执提示进度或说明尚无完整结论。
+
+[通用循环回归测试](../../backend/tests/test_tool_loop_scope.py)覆盖正反序依赖、恢复后重复写入、并行尝试限额、停止后零派发和空回复。[进展与纠错对照](../../backend/tests/test_arch_loop_evidence.py)覆盖列表状态变化、重复轮询、转义、参数复用和混批耗尽。
 
 ### 用户改口与已执行回执
 
