@@ -157,6 +157,25 @@ async def test_live_chat_protocol_matches_main(setup,case,transport,monkeypatch)
     assert 'host_message_version' not in expected['checkpoint']
     expected['checkpoint']['host_message_version'] = 1
     assert type(actual['checkpoint']['host_message_version']) is int
+    # The v26 facts are additive. Verify every live and replay projection while
+    # retaining the full pre-existing golden comparison below.
+    facts = results[0][1].business_facts()
+    expected_state = {'string': 'unknown', 'form': 'waiting', 'media_failure': 'error'}.get(case, 'success')
+    assert facts['business_status'] == expected_state
+
+    def qualify_step(value):
+        if isinstance(value, dict):
+            if value.get('type') == 'tool_step' and value.get('status') in ('completed', 'error'):
+                value['business_facts'] = facts
+            else:
+                for part in value.values():
+                    qualify_step(part)
+        elif isinstance(value, list):
+            for part in value:
+                qualify_step(part)
+
+    qualify_step(expected)
+    expected['checkpoint']['messages'][0]['_business_facts'] = facts
     if case == 'image':
         from services.tools.resource_access import project_workspace_receipts
         cp = actual['checkpoint']
@@ -432,7 +451,8 @@ async def test_full_tool_loop_uncertain_wraps_up_without_retry(setup,monkeypatch
     assert result.stop_reason=='wrap_up_failure' and '不要重复执行' in result.failure_message
     assert 'external response lost' not in result.failure_message
     assert result.total_tokens==5
-    assert result.tool_outcomes==[{'tool_name':'generate_video','status':'error'}]
+    assert [(r['tool_name'], r['status']) for r in result.tool_outcomes] == [('generate_video', 'error')]
+    assert result.tool_outcomes[0]['business_status'] == 'unknown'
 
 
 async def test_steer_keeps_completed_artifacts_and_audits(setup,monkeypatch):

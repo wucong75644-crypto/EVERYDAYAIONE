@@ -324,7 +324,15 @@ def receipt_copy(items, views, *, public=False):
         if view is not None and (item.get('role') == 'tool' or item.get('type') == 'tool_step'):
             item = public_receipt(item) if public else dict(item)
             if view.replacement is not None:
-                item['content' if item.get('role') == 'tool' else 'output'] = view.replacement
+                replacement = view.replacement
+                if not view.verified_empty:
+                    item.pop("_business_facts", None)
+                    if item.get('type') == 'tool_step':
+                        from .business_facts import restricted_facts
+                        item['business_facts'] = restricted_facts()
+                        for key in ('input', 'code', 'emitted_kinds'):
+                            item.pop(key, None)
+                item['content' if item.get('role') == 'tool' else 'output'] = replacement
         parts = item.get('content')
         if isinstance(parts, list) and any(isinstance(p, dict) and '_workspace_image' in p for p in parts):
             kept = []

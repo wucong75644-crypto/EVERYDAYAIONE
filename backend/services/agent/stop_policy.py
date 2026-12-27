@@ -286,6 +286,7 @@ _STEP_STATES = {
     "completed": "步骤完成", "success": "步骤完成", "error": "返回异常",
     "failed": "执行失败", "succeeded": "已返回",
     "accepted": "已受理", "partial": "部分完成", "confirmation_required": "待确认", "cancelled": "已取消",
+    "waiting": "等待处理", "empty": "查询为空", "plan": "仅提供计划", "timeout": "执行超时",
     "not_started": "未启动", "uncertain": "结果未知", "unknown": "结果未知",
 }
 
@@ -294,7 +295,7 @@ def _step_state(block: dict) -> str:
     state = block.get("execution_status")
     # succeeded 仅表示处理器返回，不能覆盖业务异常。
     if not state or state == "succeeded":
-        state = block.get("status") or state
+        state = (block.get("business_facts") or {}).get("business_status") or block.get("status") or state
     return state if isinstance(state, str) and state in _STEP_STATES else "unknown"
 
 

@@ -571,6 +571,7 @@ class ChatToolMixin(ChatToolResultMixin):
         self, task_id: str, conversation_id: str, message_id: str,
         user_id: str, tool_name: str, tool_call_id: str,
         success: bool, output: str, elapsed_ms: int, *, refinement: str | None = None,
+        business_facts: dict | None = None,
     ) -> None:
         """推送 tool_step 完成/失败更新到前端（通过 content_block_add）"""
         _step_update: Dict[str, Any] = {
@@ -581,6 +582,8 @@ class ChatToolMixin(ChatToolResultMixin):
             "output": output,
             "elapsed_ms": elapsed_ms,
         }
+        if business_facts:
+            _step_update["business_facts"] = business_facts
         if refinement:
             _step_update["execution_status"] = refinement
         sink = self.__dict__.get("_execution_sink")

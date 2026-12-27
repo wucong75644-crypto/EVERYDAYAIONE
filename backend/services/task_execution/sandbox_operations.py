@@ -6,7 +6,7 @@ from uuid import UUID
 from services.conversation_state import ConversationStopRequested
 from services.tools.spec import thaw
 from .contracts import Artifact,TaskError
-from .operation_store import TaskOperationPersistenceError
+from .operation_store import TaskOperationPersistenceError, rejection_source
 from .reach_operations import ReachOperationLifecycle
 from .reducer import digest,ready_steps
 
@@ -39,7 +39,7 @@ def phase(result):
     value=result.metadata.get('code_execution',{})
     code=thaw(result.audit.get('args',{})).get('code')
     if not isinstance(code,str) or value.get('code_sha256')!=hashlib.sha256(code.encode()).hexdigest():return 'unknown'
-    if value.get('phase')=='not_started' and result.status=='error':return 'not_started'
+    if value.get('phase')=='not_started' and rejection_source(result)=='sandbox':return 'not_started'
     if (value.get('phase')=='finished' and value.get('kernel_status') in {'ok','error'}
         and value.get('request_id') and result.status in {'success','error'}):return 'finished'
     return 'unknown'

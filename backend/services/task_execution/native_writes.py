@@ -4,7 +4,7 @@ from uuid import UUID
 
 from services.conversation_state import ConversationStopRequested
 from .contracts import Artifact,TaskError,TaskState
-from .operation_store import TaskOperationPersistenceError
+from .operation_store import TaskOperationPersistenceError, rejection_source
 from .reducer import digest,ready_steps
 from .scheduled_operations import ScheduledOperationLifecycle
 
@@ -230,7 +230,7 @@ class NativeWriteLifecycle(ScheduledOperationLifecycle):
             operation=next(op for op in self.runtime.task_execution_state.operations if op.id==self.operation_id)
             observed=self.proof_phase(self.runtime.task_execution_state,operation,proof)
             if result.exception is None and result.execution.status=='succeeded' and not result.execution.cancelled:
-                if proof.get('phase')=='prepared' and result.kind=='agent' and result.status=='error':status='failed_before_dispatch'
+                if proof.get('phase')=='prepared' and rejection_source(result)=='native':status='failed_before_dispatch'
                 elif result.status=='success' and observed in {'accepted','completed'}:
                     status=observed;reference='native-write:'+proof['native_id']
         except TaskError as error:

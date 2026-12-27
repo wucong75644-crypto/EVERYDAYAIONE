@@ -230,10 +230,11 @@ def apply_tool_results(
     """把工具结果写回模型消息和 tool_step，返回待注入的图片 URL。"""
     image_urls: list[str] = []
     from services.tools.result import ToolResult
+    from services.agent.agent_result import AgentResult
     from services.tools.resource_access import workspace_result
     from services.handlers.chat.content_tools import video_receipt_kind
     from services.handlers.tool_loop_context import append_context_metadata
-    from services.handlers.tool_digest import execution_status
+    from services.handlers.tool_digest import execution_status, record_attempt, step_state
 
     tool_context.update_from_batch(tool_results)
     for call, result, is_error, display_text in tool_results:
@@ -258,6 +259,10 @@ def apply_tool_results(
             sources = None
         elif workspace_result(call['name']) and not sources:
             sources = {}
+        facts = result.business_facts() if isinstance(result, (ToolResult, AgentResult)) else None
+        if call["id"] in recorded_tool_call_ids:
+            facts = dict(dispatch='not_started', business_status='not_started',
+                         submission_state='not_dispatched', coverage='unknown')
         if call["id"] not in recorded_tool_call_ids:
             content = unpack_tool_result(result)
             receipt = video_receipt_kind(result) if call['name'] == 'generate_video' and not is_error else None
@@ -269,15 +274,16 @@ def apply_tool_results(
                 "role": "tool",
                 "tool_call_id": call["id"],
                 "content": content,
+                **({"_business_facts": facts} if facts else {}),
                 **({'_workspace_sources': sources} if sources is not None else {}),
             })
-        _complete_tool_step(
+        closed = _complete_tool_step(
             content_blocks,
             call["id"],
             is_error,
             display_text,
             start_times.get(call["id"]),
-            sources=sources,
+            sources=sources, business_facts=facts,
             # Pre-dispatch repairs already have a host rejection and return plain
             # text. They must not lose that fact when the batch is finalized.
             not_started=(call["id"] in recorded_tool_call_ids or
@@ -287,6 +293,8 @@ def apply_tool_results(
                        and result.kind == 'agent' and result.status == 'success'
                        and result.outcome == 'succeeded' and not result.execution.cancelled else None),
         )
+        if closed and facts:
+            record_attempt(messages, tool_context, call, step_state(closed))
     if tool_results:
         message = messages[-1]
         message["content"] = append_context_metadata(
@@ -301,17 +309,19 @@ def _complete_tool_step(
     is_error: bool,
     output: str,
     started_at: float | None,
-    *, artifacts=None, sources=None, not_started=False, refinement=None,
-) -> None:
+    *, artifacts=None, sources=None, not_started=False, refinement=None, business_facts=None,
+) -> dict | None:
     elapsed_ms = (
         int((time.monotonic() - started_at) * 1000)
         if started_at else 0
     )
-    for block in blocks:
+    for block in reversed(blocks):
         if (
             block.get("type") == "tool_step"
             and block.get("tool_call_id") == call_id
         ):
+            if business_facts:
+                block["business_facts"] = business_facts
             block["status"] = "error" if is_error else "completed"
             block.pop("execution_status", None)
             # Persist refinements with the step itself. A summary can be omitted,
@@ -330,7 +340,7 @@ def _complete_tool_step(
                 # belong to this call's public delivery protocol.
                 block['emitted_kinds'] = sorted({p['kind'] for p in artifacts.emit_payloads or ()
                     if isinstance(p, dict) and isinstance(p.get('kind'), str)})
-            return
+            return block
 
 
 def append_tool_images(

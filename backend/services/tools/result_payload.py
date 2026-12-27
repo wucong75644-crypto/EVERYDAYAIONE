@@ -131,6 +131,7 @@ def encode_result(result: ToolResult) -> dict:
     audit["args_hash"] = source_audit.get("args_hash") or hash_tool_arguments(thaw(result.audit.get("args", {})))
     audit["truncated"] = result.audit.get("truncated", False)
     extension = _JSONBoundary().copy({
+        "receipt_id": result.receipt_id,
         "version": VERSION, "kind": result.kind, "status": result.status, "raw": raw,
         "execution": _record(result.execution), "audit": audit,
         "error": _record(result.error) if result.error else None,
@@ -235,7 +236,7 @@ def restore_result(payload, *, call, context, decision):
         from services.agent.agent_result import AgentResult
         if not isinstance(raw, (str, AgentResult)):
             raw = str(raw)
-        return ToolResult.wrap(raw, call=call, context=context, decision=decision)
+        return replace(ToolResult.wrap(raw, call=call, context=context, decision=decision), receipt_id=None)
     try:
         raw = decode_raw(extension)
         if extension["kind"] == "agent" and raw.status != extension["status"]:
@@ -255,6 +256,6 @@ def restore_result(payload, *, call, context, decision):
         audit.update(truncated=extension["audit"]["truncated"], origin=extension["audit"],
                      payload_version=VERSION, omitted_metadata=extension["omitted_metadata"])
         return ToolResult(raw, extension["kind"], extension["status"], decision, execution,
-                          audit, error, exception, extension["model_overrides"])
+                          audit, error, exception, extension["model_overrides"], receipt_id=extension.get("receipt_id"))
     except (KeyError, TypeError, ValueError) as exc:
         raise ToolPayloadError("tool_payload_invalid_result") from exc

@@ -425,7 +425,8 @@ async def test_loop_stops_invalid_operation_with_paired_failure(monkeypatch, nam
     assert result.stop_reason == 'loop_detected'
     assert '未派发' in result.failure_message and 'field' not in result.failure_message
     assert not ctx.tools_called
-    assert result.tool_outcomes == [{'tool_name': name, 'status': 'not_dispatched'}] * 2
+    assert [(r['tool_name'], r['status']) for r in result.tool_outcomes] == [(name, 'not_dispatched')] * 2
+    assert [r['tool_call_id'] for r in result.tool_outcomes] == ['0', '1']
     assert tle._stream_one_turn.await_count == 3
     tle.executor.handler.assert_not_awaited()
 
@@ -448,7 +449,12 @@ async def test_loop_mixed_repair_does_not_hide_success(monkeypatch):
                ({}, '已完成', 1, 1, 0)]
     tle.consumed_attempt = sampled_attempt(tools)
     monkeypatch.setattr(tle, '_stream_one_turn', AsyncMock(side_effect=samples))
-    invoke = AsyncMock(return_value=('ok', 'success', False, 1))
+    from services.agent.agent_result import AgentResult
+    from services.agent.tool_loop_helpers import invoke_tool_result_with_cache
+
+    tle.executor = MockHandlerExecutor(agent_domain="general")
+    tle.executor.handler.return_value = AgentResult(summary='ok')
+    invoke = AsyncMock(wraps=invoke_tool_result_with_cache)
     monkeypatch.setattr('services.agent.tool_loop_helpers.invoke_tool_result_with_cache', invoke)
     result = await tle.run([], tools, [], ctx)
     invoke.assert_awaited_once()

@@ -5,7 +5,7 @@ from uuid import UUID
 from services.tools.spec import thaw
 from .contracts import TaskError,TaskState
 from .native_writes import NativeWriteLifecycle,binding,receipt_artifact as native_artifact
-from .operation_store import TaskOperationPersistenceError
+from .operation_store import TaskOperationPersistenceError, rejection_source
 
 from config.kie_models import KLING_TEXT_VIDEO, get_model_config
 
@@ -17,15 +17,6 @@ VALIDATOR='native.video.result'
 
 
 class VideoNotAccepted(ValueError):pass
-
-
-def rejected(result):
-    metadata=result.metadata
-    return (result.audit.get('tool_name')=='generate_video' and result.kind=='agent' and result.status=='error'
-        and result.exception is None and result.execution.status=='succeeded' and result.execution.handler_started
-        and not result.execution.cancelled and not result.execution.cached and not result.execution.replayed
-        and metadata.get('accepted') is False and metadata.get('completed') is False
-        and metadata.get('submission_state')=='not_accepted' and metadata.get('task_id') is None and metadata.get('message_id') is None)
 
 
 def frozen_request(owner,args,parent):
@@ -107,7 +98,7 @@ class VideoLifecycle(NativeWriteLifecycle):
     def bind(self,state,call):return binding(state,call,self.registry,permitted=frozenset({'generate_video'}),artifact_kinds=frozenset({'file','receipt'}))
 
     async def complete(self,result):
-        if self.operation_id is not None and rejected(result):
+        if self.operation_id is not None and rejection_source(result) == 'media' and result.audit.get('tool_name') == 'generate_video':
             from services.conversation_state import ConversationStopRequested
             async with self.runtime.task_operation_lock:
                 try:self.adopt(await self.operation_store().complete_invocation(self.runtime.task_execution_state,

@@ -16,7 +16,7 @@ rg -n 'prepare_tool_turn\(|tool_runtime\.execute\(|ToolRuntime\(' backend
 
 **断线后缺消息或步骤顺序异常。** 从[历史分页](../frontend/src/utils/messageHistory.ts)的 `readLatestMessages` 查恢复作用域、会话和本地历史边界。已有历史且首批满 30 条、没有重叠时，继续按游标读到已知消息或末页。游标停滞、续页失败时保留原边界，重试时补齐整个缺口。再查[重连处理](../frontend/src/contexts/WebSocketContext.tsx)与[跨页恢复测试](../frontend/src/hooks/__tests__/reconnectHistory.test.ts)。同文可能来自不同事件，核对[实时分块](../frontend/src/contexts/wsMessageHandlers.ts)和[流式存储](../frontend/src/stores/slices/streamingSlice.ts)的消息、交付和步骤编号。
 
-**工具卡显示结束，业务是否成功。** 按 `tool_call_id` 对照[启动通知](../backend/services/handlers/chat/tool_loop.py)、[步骤展示](../frontend/src/components/chat/message/ToolStepCard.tsx)和[历史投影](../backend/services/handlers/chat_context/history_outcomes.py)。有 `execution_status` 时，区分未启动、待确认、已受理、局部结果、不确定或取消。字段缺失时不推断业务成功。最终核实原单和实际回执。排查同名重试、缺结果或历史状态不符时，见[回执回归](../backend/tests/test_tool_digest_receipts.py)。
+**工具卡显示结束，业务是否成功。** 先锁定同一请求、同一次采样和同一条提议，再按 `tool_call_id` 对照[启动通知](../backend/services/handlers/chat/tool_loop.py)、[步骤展示](../frontend/src/components/chat/message/ToolStepCard.tsx)和[历史投影](../backend/services/handlers/chat_context/history_outcomes.py)。按[业务状态说明](document/TECH_平台架构与职责边界.md#工具结果与业务状态)分别核对 `execution_status`、`business_facts` 和原单。通用循环查 [tool_outcomes](../backend/services/agent/tool_loop_executor.py)，定时任务再查 [completion_gate](../backend/services/scheduler/scheduled_task_workflow.py)。同号重试、隐藏步骤或旧记录缺证时对照[回执回归](../backend/tests/test_result_facts_26.py)，不能仅凭编号或正文补出业务成功。
 
 **点击确认后断线。** 从[弹窗](../frontend/src/components/chat/modals/ToolConfirmModal.tsx)追到 [WebSocketContext](../frontend/src/contexts/WebSocketContext.tsx) 的确认或拒绝回调。[send](../frontend/src/hooks/useWebSocket.ts) 在连接未打开时返回 `false`，这次明确未发，回调仍清弹窗。若发送抛错，后面的清除语句不会执行。发送返回成功后断线，客户端仍无法据此判断服务端是否已记录。
 

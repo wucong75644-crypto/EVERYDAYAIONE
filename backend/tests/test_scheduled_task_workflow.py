@@ -329,7 +329,9 @@ async def test_preflight_and_execution_consume_same_release_once(entry, allow, s
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["preflight", "production"])
 @pytest.mark.parametrize("args,calls", [(None, 0), ("{}", 0), ('{"query":"日报"}', 1)])
-async def test_optional_empty_query_real_loop(mode, args, calls):
+@pytest.mark.parametrize("typed", [True, False])
+async def test_optional_empty_query_real_loop(mode, args, calls, typed):
+    from services.agent.agent_result import AgentResult
     from services.agent.scheduled_task_agent import ScheduledTaskAgent
     from tests.test_scheduled_task_agent_integration import FakeAdapter, make_task
     from tests.tool_runtime_support import MockHandlerExecutor
@@ -348,7 +350,7 @@ async def test_optional_empty_query_real_loop(mode, args, calls):
         agent_domain="general", task_id=agent.task_id, execution_mode=agent.execution_mode,
         allowed_tool_names=policy.allowed_tools, tool_policy_snapshot=policy.as_dict(),
     )
-    executor.handler.return_value = "查询结果为空"
+    executor.handler.return_value = AgentResult(summary="查询结果为空", status="empty") if typed else "查询结果为空"
     with (
         patch("services.adapters.factory.create_chat_adapter", return_value=adapter),
         patch("services.agent.tool_executor.ToolExecutor", return_value=executor),
@@ -359,9 +361,10 @@ async def test_optional_empty_query_real_loop(mode, args, calls):
     ):
         result = await agent.execute()
     assert executor.handler.await_count == calls
-    assert result.status == ("success" if calls else "error")
-    assert result.completion_gate["successful_tools"] == (["web_search"] if calls else [])
-    assert result.completion_gate["reasons"] == ([] if calls else ["empty_business_result"])
+    verified_empty = typed and calls
+    assert result.status == ("success" if verified_empty else "error")
+    assert result.completion_gate["successful_tools"] == (["web_search"] if verified_empty else [])
+    assert result.completion_gate["reasons"] == ([] if verified_empty else ["empty_business_result"])
 
 
 @pytest.mark.asyncio

@@ -151,6 +151,17 @@ export interface ToolStepPart {
   tool_name: string;
   presentation?: 'model_directed';
   tool_call_id: string;
+  business_facts?: {
+    business_status: 'success' | 'empty' | 'partial' | 'waiting' | 'error' | 'timeout' | 'plan' | 'unknown' | 'not_started' | 'cancelled';
+    dispatch: 'started' | 'not_started' | 'unknown' | 'cached' | 'replayed';
+    coverage: 'complete' | 'partial' | 'unknown';
+    submission_state?: string;
+    restricted?: boolean;
+    source_ref?: string;
+    artifact_ref?: string;
+    has_more?: boolean;
+    truncated?: boolean;
+  };
   execution_status?: 'not_started' | 'uncertain' | 'partial' | 'accepted' | 'confirmation_required' | 'cancelled';
   status: 'running' | 'completed' | 'error' | 'cancelled';
   summary?: string;

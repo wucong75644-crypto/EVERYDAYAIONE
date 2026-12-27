@@ -357,6 +357,7 @@ def _visible_sources(context, sources):
 class WorkspaceView:
     replacement: str | None
     image_refs: frozenset[str]
+    verified_empty: bool = False
 
 
 def empty_search_sources(boundary):
@@ -389,7 +390,7 @@ def workspace_view(context, sources, *, legacy=False):
             boundary = None
         if not legacy and boundary and boundary.permits("list") and sources == empty_search_sources(boundary):
             # Never reuse free text or any attachment from an empty receipt.
-            return WorkspaceView("工作区获准搜索范围内未找到匹配文件", frozenset())
+            return WorkspaceView("工作区获准搜索范围内未找到匹配文件", frozenset(), verified_empty=True)
         sources = {}
     visible, complete = _visible_sources(context, sources)
     images = frozenset(ref for action, _, ref in visible if action == 'list')

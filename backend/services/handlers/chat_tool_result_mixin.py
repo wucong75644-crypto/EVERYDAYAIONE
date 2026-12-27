@@ -81,10 +81,14 @@ class ChatToolResultMixin:
         from services.tools.resource_access import workspace_result
         from services.file_resources import workspace_view
         sources = result.workspace_sources
+        facts = result.business_facts()
         if not result.is_failure and (sources or workspace_result(context.tool_name)):
             view = workspace_view(context.execution_context, sources)
             if view.replacement is not None:
                 display = view.replacement
+                if not view.verified_empty:
+                    from services.tools.business_facts import restricted_facts
+                    facts = restricted_facts()
         ChatToolResultMixin._stage_change_set(self, result.metadata)
         fields = result.audit_fields()
         if result.display["terminal_form"]:
@@ -109,6 +113,7 @@ class ChatToolResultMixin:
         from services.handlers.tool_digest import execution_status
         await ChatToolResultMixin._finish_tool_step(
             self, context, not result.is_failure, display, refinement=execution_status(result),
+            business_facts=facts,
         )
         return tool_call, result, result.is_failure, display
 
@@ -127,7 +132,7 @@ class ChatToolResultMixin:
             result.summary[:100] if result.summary else "",
         )
         await ChatToolResultMixin._finish_tool_step(
-            self, context, not result.is_failure, display,
+            self, context, not result.is_failure, display, business_facts=result.business_facts(),
         )
         ChatToolResultMixin._audit_tool_result(
             self, context, len(result.summary), result.status,
@@ -297,7 +302,7 @@ class ChatToolResultMixin:
         context: ToolResultContext,
         success: bool,
         output: str,
-        *, refinement: str | None = None,
+        *, refinement: str | None = None, business_facts: dict | None = None,
     ) -> None:
         from services.handlers.chat.tool_loop import wait_for_start_update
         await wait_for_start_update(context.tool_call_id)
@@ -312,6 +317,7 @@ class ChatToolResultMixin:
             output=output,
             elapsed_ms=context.elapsed_ms,
             **({"refinement": refinement} if refinement else {}),
+            **({"business_facts": business_facts} if business_facts else {}),
         )
 
     def _audit_tool_result(

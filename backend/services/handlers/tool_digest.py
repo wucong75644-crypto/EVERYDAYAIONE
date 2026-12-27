@@ -17,6 +17,10 @@ STATE_LABELS = {
     'partial': '部分完成',
     'confirmation_required': '待确认',
     'unknown': '状态未知',
+    'empty': '查询为空',
+    'timeout': '执行超时',
+    'plan': '仅提供计划',
+    'waiting': '等待处理',
 }
 
 
@@ -28,13 +32,17 @@ def step_state(block: dict) -> str:
         return 'unknown'
     if execution in ('accepted', 'partial', 'confirmation_required', 'cancelled'):
         return execution
+    business = (block.get('business_facts') or {}).get('business_status')
+    if business in ('empty', 'partial', 'timeout', 'plan', 'waiting', 'unknown', 'error', 'cancelled'):
+        return business
     return {'completed': 'returned', 'error': 'error', 'cancelled': 'cancelled'}.get(
         block.get('status'), 'unknown')
 
 
 def receipt_state(result) -> str:
     """Keep the execution boundary distinct from the business outcome."""
-    if result.status == 'confirmation_required':
+    facts = result.business_facts()
+    if facts.get('submission_state') == 'confirmation_required' or result.status == 'confirmation_required':
         return 'confirmation_required'
     if result.execution.cancelled:
         return 'cancelled'
@@ -42,15 +50,15 @@ def receipt_state(result) -> str:
     if not isinstance(metadata, dict):
         return 'unknown'
     outcome = result.outcome
-    if outcome == 'uncertain' or metadata.get('submission_state') == 'uncertain':
+    if outcome == 'uncertain' or facts.get('submission_state') in ('uncertain', 'acceptance_unknown', 'outcome_unknown'):
         return 'unknown'
     if outcome in ('not_started', 'not_dispatched'):
         return 'not_dispatched'
-    if result.status == 'partial':
+    if facts['business_status'] == 'partial':
         return 'partial'
     if result.is_failure:
         return 'error'
-    if metadata.get('accepted') is True:
+    if facts.get('submission_state') == 'accepted' and facts['business_status'] == 'waiting':
         return 'accepted'
     return 'returned'
 
@@ -67,10 +75,33 @@ def execution_status(result) -> str | None:
 
 def record_hidden_receipt(prepared, call, state):
     """Host-owned results with no tool step can only appear in the digest."""
-    receipts = getattr(getattr(prepared, 'tool_context', None), 'digest_receipts', None)
-    if isinstance(receipts, dict):
-        key = call['name'], call['id']
-        receipts[key] = 'unknown' if key in receipts else state
+    context = getattr(prepared, 'tool_context', None)
+    if not hasattr(prepared, 'messages'):
+        # Legacy isolated hosts have no live proposal object. Only unique IDs may match.
+        receipts = getattr(context, 'digest_receipts', None)
+        if isinstance(receipts, dict):
+            key = (call['name'], call['id'])
+            receipts[key] = 'unknown' if key in receipts else state
+        return
+    record_attempt(prepared.messages, context, call, state)
+
+
+def record_attempt(messages, tool_context, call, state):
+    """Bind to the actual assistant proposal. No persisted identifier is an attempt proof."""
+    receipts = getattr(tool_context, 'digest_receipts', None)
+    if not isinstance(receipts, dict):
+        return
+    for message in reversed(messages):
+        if message.get('role') != 'assistant':
+            continue
+        candidates = [item for item in message.get('tool_calls') or ()
+                      if isinstance(item, dict) and item.get('id') == call['id']
+                      and isinstance(item.get('function'), dict) and item['function'].get('name') == call['name']]
+        if candidates:
+            if len(candidates) == 1:
+                item = candidates[0]
+                receipts[id(item)] = item, ('unknown' if id(item) in receipts else state)
+            return
 
 
 def observed_state(step: str | None, receipt: str | None) -> str:
@@ -88,13 +119,13 @@ def observed_state(step: str | None, receipt: str | None) -> str:
 
 def build_tool_digest(messages, conversation_id, *, blocks=(), receipts=None):
     """One entry per proposal. Reused transport IDs alone cannot identify an attempt."""
-    calls = [(fn.get('name'), call.get('id'))
+    calls = [(fn.get('name'), call.get('id'), call)
              for msg in messages if msg.get('role') == 'assistant'
              for call in msg.get('tool_calls') or () if isinstance(call, dict)
              if isinstance(fn := call.get('function'), dict) and isinstance(fn.get('name'), str)]
     if not calls:
         return None
-    counts = Counter(key for key in calls if isinstance(key[1], str))
+    counts = Counter((name, key) for name, key, _ in calls if isinstance(key, str))
     steps = {}
     for block in blocks:
         if block.get('type') == 'tool_step':
@@ -103,13 +134,17 @@ def build_tool_digest(messages, conversation_id, *, blocks=(), receipts=None):
 
     entries = []
     digest = {'version': 2, 'tools': entries}
-    for name, call_id in calls[:_MAX_TOOL_ENTRIES]:
+    for name, call_id, proposal in calls[:_MAX_TOOL_ENTRIES]:
         entry = {'name': name, 'state': 'unknown'}
         key = name, call_id
         if isinstance(call_id, str) and call_id:
             entry['call_id'] = call_id
+        bound = (receipts or {}).get(id(proposal))
+        receipt = bound[1] if bound and bound[0] is proposal else None
         if 'call_id' in entry and counts[key] == 1:
-            entry['state'] = observed_state(steps.get(key), (receipts or {}).get(key))
+            entry['state'] = observed_state(steps.get(key), receipt or (receipts or {}).get(key))
+        elif receipt:
+            entry['state'] = receipt
         entries.append(entry)
         if len(json.dumps(digest, ensure_ascii=False).encode()) > _MAX_DIGEST_BYTES:
             entries.pop()

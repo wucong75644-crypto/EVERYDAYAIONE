@@ -34,6 +34,7 @@ class PreparedChatStream:
     consumed_attempt: Any = None
     turn_action_limit: str | None = None
     turn_authorization: Any = None
+    project_receipts_on_attempt: bool = False
     sampled_catalog: Any = None
     recovery_receipts: Any = None
 
@@ -222,7 +223,8 @@ async def prepare_chat_stream(
         if kwargs.get('messages'):
             view = None if context.authorization_snapshot.get('access_denied_reason') else context
             messages, _ = project_workspace_receipts(view, kwargs['messages'], [], wire=True)
-            kwargs = {**kwargs, 'messages': messages}
+            from services.tools.business_facts import project_messages
+            kwargs = {**kwargs, 'messages': project_messages(messages)}
         policy = ToolPolicy(registry)
 
         def eligible(name):
@@ -343,6 +345,7 @@ async def prepare_chat_stream(
             core_tools=core_tools,
             stream_kwargs=stream_kwargs,
             tool_context=tool_context,
+            project_receipts_on_attempt=True,
             budget=budget,
             execution_context=execution_context,
         )

@@ -168,6 +168,28 @@
    - [按公开错误查恢复案例](TECH_工具可见性与发现盘点.md#按公开错误查恢复案例)沿用 `find_available_tools` 的只读入口。模型决定是否查阅、如何修正和是否继续。[宿主](../../backend/services/handlers/chat/catalog_recovery.py)关联当前输入的结构化错误回执，核对主体、工具、动作、公开错误标识和实发定义。错误类别、模型自述及处理器返回成功均不能单独证明业务结果。原调用与查例请求各有调用编号。原回执只在当前输入的执行流内关联，不从对话文本或检查点重建。[重放](../../backend/services/handlers/chat/stream_setup.py)按查例请求编号核实页面摘要、输入范围、当前权限和用法版本。页面提及图片查单时还要核对本轮是否仍提供对应字段。缺少凭据的旧页只保留历史标记。查例不占用或补充业务纠错次数，混批时业务调用仍按原目标计数。
 6. **缓存限于有条件的复用。** [独立循环助手](../../backend/services/agent/tool_loop_helpers.py) 传入 [ToolResultCache](../../backend/services/agent/tool_result_cache.py) 的路径按策略、参数、有效期、大小与结果完整性判断，命中仍检查资源。聊天的 `ChatToolMixin` 调用运行时传生命周期，不能据此假定它也传入同一个缓存。新鲜读取、失败、不确定结果和有状态的沙盒代码不能当普通成功缓存复用。模型上下文缓存、跨调用结果复用和同一操作的持久回放分开查。
 
+### 工具结果与业务状态
+
+判断一次调用发生了什么，先取同一请求、同一次尝试的原回执。模型根据回执和用户目标决定是否继续、如何选路。宿主保留调用证据，领域工具报告实际结果，平台按[公开字段](../../backend/schemas/tool_facts.py)传递[业务事实](../../backend/services/tools/business_facts.py)。工具名称预览、处理器启动、业务受理、产物可用和渠道送达分别取证。消息结束不能证明用户目标已达成。
+
+| 要核对的事实 | 读取方式与反例 |
+| --- | --- |
+| 处理器与业务 | `dispatch` 区分启动、未启动、缓存、重放和未知。另查 `submission_state` 与 `business_status`。处理器可以成功返回拒绝回执。等待批准、已经受理、仅有计划、执行超时和结果未知均不能算成品已交付。 |
+| 范围与缺口 | `coverage` 记录完整、部分或未知。查 `has_more`、截断和续页依据。[文件搜索](../../backend/services/agent/file_tool_mixin.py)在已核范围内返回有效空结果。若仍有后页或结果被截断，保留部分覆盖，不能从页长推断全量。[工作区空结果](../../backend/services/file_resources.py)按检索范围核对。只有当前授权与原范围吻合时才保留查空事实。范围变化时由[资源校验](../../backend/services/tools/resource_access.py)重新核实可见来源。原范围无法核实时，受限步骤标记 `restricted=true`，去掉旧来源和产物引用，不再沿用原结果与覆盖结论。 |
+| 来源与产物 | [结果存储](../../backend/services/tools/result_payload.py)在 v1 扩展中保留原回执的 `receipt_id`。公开的 `source_ref` 和 `artifact_ref` 只供关联，不授予读取权限。旧回执缺少标识时不补造，产物是否可读仍须按当前授权查验。 |
+
+**聊天与历史。** [聊天请求准备](../../backend/services/handlers/chat/stream_setup.py)在每次采样前复核当前权限，再由 `project_messages` 在请求副本中附上工具事实，核对 `platform_metadata.source=platform_tool_result` 与宿主原记录。工具正文即使仿写同样的标识，也不能作为平台证据。[步骤](../../backend/services/handlers/chat/tool_loop.py)经[消息结构](../../backend/schemas/message.py)保留 `business_facts`。[步骤卡](../../frontend/src/components/chat/message/ToolStepCard.tsx)结合已有执行标识显示查空、部分、等待等状态。[实时与回放合并](../../frontend/src/stores/slices/streamingUiActions.ts)可直接接收完整终态，迟到的运行通知不能使终态倒退。同号终态的可见来源不同则分别保留。完整受限回执会替换同名同号的旧步骤，移除旧输入和代码，后到的普通回放不能重新展示已撤销内容。核对无可见步骤的调用时，按[同次提议](../../backend/services/handlers/tool_digest.py)关联，跨尝试相同编号不能互相覆盖。
+
+**通用循环与定时任务。** [通用循环](../../backend/services/agent/tool_loop_executor.py)在 `LoopResult.tool_outcomes` 中保留原工具名和状态，并按轮次、尝试和调用记录事实。本地调用沿用审计口径。供应商内置事件单列为 `origin=builtin`，只取同一次实际消费的托管结果及可公开来源。声明可用不能证明已执行，内置事件不计入本地成功工具。
+
+[定时结算](../../backend/services/scheduler/scheduled_task_workflow.py)对有结构化证据的本地记录同时核对审计成功、启动或复用、业务结果和分页缺口。等待、未知和部分结果不能满足必需工具的成功条件。有效空还须符合 `allow_empty_result`。旧双字段记录保留兼容判断。缺少已验证的授权工具成功结果时，保留原有空查询否决保护，不能凭正文新增通过依据。复核时用[同文不同状态](../../backend/tests/test_result_facts_26.py)和[循环与结算对照](../../backend/tests/test_loop_outcomes_26.py)比较真实出口。
+
+### 原单拒绝核证
+
+[操作存储](../../backend/services/task_execution/operation_store.py)按当前调用和处理结果选择需要的领域凭证。图片和视频核明确未受理且无子任务或消息编号，沙盒核执行阶段，文件与 ERP 核原生登记，社交操作核关联调用及未派发凭证。缺证或矛盾不能认定明确拒绝，也不因此取得重发权限。[F063](../../backend/migrations/341_agent_task_operations.sql) 的 `agent_task_rejection_verified(jsonb,jsonb)` 在开始时复核旧拒绝、完成时核对本次拒绝，仍在原事务内验证。
+
+本机开发入口按模板核对历史迁移，并要求后续编号连续。当前分支在 396 后接[迁移 397](../../backend/migrations/397_agent_task_video_rejection_evidence.sql)，保留原签名和权限，收紧 F063 调用的视频核证函数。未受理回执若同时携带任务或消息编号，不再通过该项核证。按[迁移执行器](../../backend/scripts/migration_runner.py)核对完整文件名和账本，旧分支的 `397_restore_stable_execution_contract.sql` 虽然同号，但属于另一条迁移历史。若账本或模板已包含旧文件，保留原库，停止混用并核实基线，禁止改名顶替或覆盖账本。[回退脚本](../../backend/migrations/rollback/397_agent_task_video_rejection_evidence_rollback.sql)会恢复旧函数，也会撤销编号冲突检查。受控回退前先核在途原单和应用版本，不重发业务。用[数据库对照](../../backend/tests/test_task_execution_video_queue_postgres.py)验证前进、回退与旧回执。
+
 ### 状态、交付和恢复
 
 - **结构校验与稿件登记**　[采样记录](../../backend/services/task_execution/pending_batch.py)按实发定义检查撤回候选。[保存检查点](../../backend/services/task_execution/content_delivery.py)校验当时的公开参数并收集可修复字段。[执行入口](../../backend/services/handlers/chat/execution_engine.py)在异步边界后按当前定义重新检查，保留当前拒绝字段。已拒绝的提议没有可供登记的成功检查点，定义变宽也不能补办原登记。引用展开、原生输入、授权和服务直调仍各自核验。提议内复用 JSON 解码结果不构成结构或执行许可。技能排序、候选读取、激活和推荐反馈使用同一提议的严格解码结果，各自保留预算、目录、锁和反馈条件。图片纠错按当前调用独立核对保护字段，预留与回执不能以相同调用编号替代本次参数。

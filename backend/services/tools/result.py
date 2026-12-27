@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from uuid import uuid4
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -72,6 +73,13 @@ class ToolResult:
     artifact_cache_source: str | None = field(default=None, repr=False)
     # Comparison evidence for this live read only. Never a grant or a replay key.
     resource_revision: str | None = field(default=None, repr=False, compare=False)
+
+    # Opaque per-attempt correlation, separate from legacy audit and invocation IDs.
+    receipt_id: str | None = field(default_factory=lambda: uuid4().hex, repr=False, compare=False)
+
+    def business_facts(self) -> dict[str, Any]:
+        from services.tools.business_facts import tool_facts
+        return tool_facts(self)
 
     @property
     def artifact_source(self) -> tuple | None:

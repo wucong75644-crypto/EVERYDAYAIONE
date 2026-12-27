@@ -34,8 +34,18 @@ from services.agent.tool_result_cache import ToolResultCache
 
 def _model_messages(messages):
     """Archive eligibility belongs to the host, not the adapter protocol."""
-    return [{k: v for k, v in m.items() if k != '_retain_receipt'} if '_retain_receipt' in m else m
-            for m in messages]
+    from services.tools.business_facts import with_facts
+
+    projected = []
+    for message in messages:
+        if '_retain_receipt' in message or '_business_facts' in message:
+            message = message.copy()
+            message.pop('_retain_receipt', None)
+            facts = message.pop('_business_facts', None)
+            if facts and message['role'] == 'tool':
+                message['content'] = with_facts(message['content'], facts)
+        projected.append(message)
+    return projected
 
 
 class ToolLoopExecutor:
@@ -81,6 +91,8 @@ class ToolLoopExecutor:
         # 每项: (tool_name, result, audit_status)
         self._recent_calls: List[str] = []
         self._turn_tool_outcomes: List[Tuple[str, Any, str]] = []
+        self._turn_receipts: dict[int, dict] = {}
+        self._builtin_events: dict[tuple[str, str], dict] = {}
 
     # ========================================
     # 工具循环主逻辑
@@ -135,7 +147,7 @@ class ToolLoopExecutor:
         stop_reason = ""
         wrap_up_reason = ""
         failure_message = ""
-        tool_outcomes: List[Dict[str, str]] = []
+        tool_outcomes: List[Dict[str, Any]] = []
 
         for turn in range(self.config.max_turns):
             hook_ctx.turn = turn + 1
@@ -154,6 +166,7 @@ class ToolLoopExecutor:
                     stop_reason = hook_ctx.budget.stop_reason
                 break
 
+            self._builtin_events.clear()
             try:
                 tc_acc, turn_text, turn_tokens, _pt, _ct = await self._stream_one_turn(
                     messages, selected_tools,
@@ -167,12 +180,15 @@ class ToolLoopExecutor:
                 raise
 
             total_tokens += turn_tokens
+            for event in self._builtin_events.values():
+                tool_outcomes.append(dict(event, turn=hook_ctx.turn))
 
             if not tc_acc:
                 # 没有 tool_calls — 委托给 helper 决定是否中止/继续
                 action, new_text, new_synth, empty_turns = (
                     self._handle_empty_response(
-                        turn_text, bool(tools_called or tool_outcomes), empty_turns, messages,
+                        turn_text, bool(tools_called or any(
+                            row['origin'] == 'local' for row in tool_outcomes)), empty_turns, messages,
                     )
                 )
                 if action == "break":
@@ -195,6 +211,9 @@ class ToolLoopExecutor:
                 turn_prompt_tokens=_pt, turn_completion_tokens=_ct,
             )
 
+            # Validation and parallel execution finish in different orders.
+            # Keep the sampling order even for repeats, rejections and exits.
+            tool_outcomes.extend(self._turn_receipts[id(tc)] for tc in completed if id(tc) in self._turn_receipts)
             previous_batch_rejected = (
                 len(self._turn_tool_outcomes) == len(completed)
                 and all(status == "not_dispatched" for _, _, status in self._turn_tool_outcomes)
@@ -213,7 +232,6 @@ class ToolLoopExecutor:
             turn_classes: List[ResultClass] = []
             worst_tool_name = ""
             for _tn, _res, _aud in self._turn_tool_outcomes:
-                tool_outcomes.append({"tool_name": _tn, "status": _aud})
                 if _aud == "not_dispatched":
                     continue
                 rc = classify_tool_result(_res, _aud)
@@ -309,7 +327,7 @@ class ToolLoopExecutor:
         stop_reason: str = "",
         wrap_up_reason: str = "",
         failure_message: str = "",
-        tool_outcomes: List[Dict[str, str]] | None = None,
+        tool_outcomes: List[Dict[str, Any]] | None = None,
     ) -> LoopResult:
         """循环退出后的兜底文本 / wrap_up 合成 / hook 链 + 打包 LoopResult"""
         # ── wrap_up 合成（失败停止或预算预留） ──
@@ -398,9 +416,9 @@ class ToolLoopExecutor:
 
         # A scheduled run has one live request. Archive tool payloads within
         # their original pairs, never the request or the operation identities.
-        if estimate_tokens(messages) > target:
+        if estimate_tokens(_model_messages(messages)) > target:
             compact_stale_tool_results(messages)
-        return estimate_tokens(messages) <= target
+        return estimate_tokens(_model_messages(messages)) <= target
 
     def _handle_empty_response(
         self,
@@ -468,7 +486,7 @@ class ToolLoopExecutor:
             return False
 
         # 上下文压缩：基于模型窗口大小（对标大厂：每轮压缩到窗口内）
-        estimated = estimate_tokens(hook_ctx.messages)
+        estimated = estimate_tokens(_model_messages(hook_ctx.messages))
         threshold = int(
             self.config.context_window * self.config.context_compression_threshold
         )
@@ -504,7 +522,8 @@ class ToolLoopExecutor:
         self._last_provider_output = None
         self._last_reasoning_content = ""
         self._builtin_executed = False
-        sources = {}
+        events = {}
+        self._builtin_events.clear()
         from services.adapters.dashscope.responses import CACHE_MODELS
 
         async for chunk in self.model_gateway.stream_chat(
@@ -516,12 +535,12 @@ class ToolLoopExecutor:
             attempt = getattr(chunk, "attempt_context", None)
             if tc_acc and attempt is not self.consumed_attempt:
                 raise RuntimeError("MODEL_TOOL_ATTEMPT_CHANGED")
+            if attempt is not self.consumed_attempt:
+                events.clear()
             self.consumed_attempt = attempt
             event = getattr(chunk, "builtin_tool_event", None)
-            if isinstance(event, dict) and event.get("status") == "completed":
-                self._builtin_executed = True
-                for source in event.get("sources", []):
-                    sources[source["url"]] = source.get("title") or source["url"]
+            if isinstance(event, dict):
+                events[event['name'], event['id']] = event
             if isinstance(getattr(chunk, "provider_output", None), dict):
                 self._last_provider_output = chunk.provider_output
             if getattr(chunk, "thinking_content", None) and getattr(self.model_gateway, "model_id", "") in CACHE_MODELS:
@@ -547,6 +566,16 @@ class ToolLoopExecutor:
                 _completion_tokens += chunk.completion_tokens or 0
                 turn_tokens = _prompt_tokens + _completion_tokens
 
+        from services.agent.tool_loop_helpers import builtin_outcome
+        from services.model_tool_offer import consumed_functions
+        sources = {}
+        hosted = consumed_functions(self.consumed_attempt).hosted if events else ()
+        for key, event in events.items():
+            row, links = builtin_outcome(event, self.consumed_attempt, hosted)
+            self._builtin_events[key] = row
+            if row['status'] == 'completed':
+                self._builtin_executed = True
+                sources.update(links)
         if sources:
             from services.handlers.chat.builtin_tools import source_text
             turn_text += source_text(sources)
@@ -648,6 +677,17 @@ class ToolLoopExecutor:
         messages = hook_ctx.messages
         tools_called = hook_ctx.tools_called
         self._turn_tool_outcomes.clear()  # 清空上一轮残留
+        self._turn_receipts.clear()
+
+        def record(tc, result, status, facts=None):
+            self._turn_tool_outcomes.append((tc['name'], result, status))
+            self._turn_receipts[id(tc)] = dict(
+                origin='local', turn=hook_ctx.turn,
+                attempt_id=getattr(self.consumed_attempt, 'attempt_id', None),
+                tool_name=tc['name'], tool_call_id=tc['id'], status=status,
+                **(facts or dict(dispatch='not_started', business_status='not_started', coverage='unknown')),
+            )
+
 
         asst_msg: Dict[str, Any] = {
             "role": "assistant", "content": turn_text or None,
@@ -687,12 +727,12 @@ class ToolLoopExecutor:
             if schema is None:
                 accumulated = missing_contract(tool_name, offer.unavailable)
                 messages.append({"role": "tool", "tool_call_id": tc["id"], "content": accumulated})
-                self._turn_tool_outcomes.append((tool_name, None, "not_dispatched"))
+                record(tc, None, "not_dispatched")
                 continue
             try:
                 args = decode_model_arguments(tool_name, tc.get("arguments"), schema)
             except ModelArgumentError as error:
-                self._turn_tool_outcomes.append((tool_name, None, "not_dispatched"))
+                record(tc, None, "not_dispatched")
                 accumulated = str(error)
                 messages.append({"role": "tool", "tool_call_id": tc["id"], "content": accumulated})
                 continue
@@ -704,7 +744,7 @@ class ToolLoopExecutor:
                 from services.tools.feedback import classify, feedback
                 denial = feedback(classify(error, handler_started=False), "not_started", model=True)
                 messages.append({"role": "tool", "tool_call_id": tc["id"], "content": denial})
-                self._turn_tool_outcomes.append((tool_name, denial, "error"))
+                record(tc, denial, "error")
                 accumulated = denial
                 continue
             args, validation_error = validate_tool_args(
@@ -715,7 +755,7 @@ class ToolLoopExecutor:
                     "role": "tool", "tool_call_id": tc["id"],
                     "content": validation_error,
                 })
-                self._turn_tool_outcomes.append((tool_name, None, "not_dispatched"))
+                record(tc, None, "not_dispatched")
                 accumulated = validation_error
                 continue
 
@@ -799,13 +839,16 @@ class ToolLoopExecutor:
                     if isinstance(result, ToolResult):
                         result = result.with_model_content("tool_loop", content, truncated=is_truncated)
 
+                from services.agent.tool_loop_helpers import outcome_facts
+                facts = outcome_facts(result)
+
                 # Step 4: 入 messages
                 if steer_hit:
                     messages.append({"role": "tool", "tool_call_id": tc["id"],
                                      "content": "⚠ 用户发送了新消息，跳过此工具调用。"})
                 else:
                     message = {"role": "tool", "tool_call_id": tc["id"],
-                               "timestamp": now_iso, "content": content}
+                               "timestamp": now_iso, "content": content, "_business_facts": facts}
                     if isinstance(result, ToolResult):
                         # Preserve the original model projection, including any
                         # recovery locator. Never infer acceptance from stdout.
@@ -820,7 +863,7 @@ class ToolLoopExecutor:
                     image_blocks.extend(result.model_image_blocks)
 
                 # 停止策略：记录本轮工具结果（供 run() 中 classify 使用）
-                self._turn_tool_outcomes.append((tool_name, result, audit_status))
+                record(tc, result, audit_status, facts)
 
                 # Hook 链：单工具执行后（审计 + 失败反思等）
                 for hook in self.hooks:

@@ -288,6 +288,29 @@ describe('streamingSlice - suggestions', () => {
       expect(blocks()).toEqual([{ ...running, status: 'error' }]);
     });
 
+    it('回放保留不同尝试的终态，迟到名称和重复回执不覆盖前项', () => {
+      const state = store.getState();
+      state.startStreaming('conv_1', 'msg_1');
+      const step = { type: 'tool_step', tool_name: 'x', tool_call_id: 'same', status: 'completed' } as const;
+      const first = { ...step, business_facts: { business_status: 'empty', dispatch: 'started', coverage: 'complete', source_ref: 'a' } } as const;
+      const next = { ...step, business_facts: { ...first.business_facts, source_ref: 'b', business_status: 'success' } } as const;
+      state.updateContentBlock('conv_1', 'same', first);
+      state.appendContentBlock('conv_1', next);
+      state.updateContentBlock('conv_1', 'same', next);
+      state.updateContentBlock('conv_1', 'same', { ...step, status: 'running', execution_status: 'not_started' });
+      const blocks = store.getState().optimisticMessages.get('conv_1')![0].content.filter(b => b.type === 'tool_step');
+      expect(blocks).toEqual([first, next]);
+      const denied = { ...step, status: 'error', execution_status: 'not_started' } as const;
+      state.updateContentBlock('conv_1', 'same', denied);
+      const restored = store.getState().optimisticMessages.get('conv_1')![0].content.filter(b => b.type === 'tool_step');
+      expect(restored).toEqual([first, next, denied]);
+      const narrowed = { ...step, business_facts: { business_status: 'unknown', dispatch: 'unknown', coverage: 'unknown', restricted: true } } as const;
+      state.updateContentBlock('conv_1', 'same', narrowed);
+      state.updateContentBlock('conv_1', 'same', { ...first, output: 'private' });
+      const safe = store.getState().optimisticMessages.get('conv_1')![0].content.filter(b => b.type === 'tool_step');
+      expect(safe).toEqual([narrowed]);
+    });
+
     it('should update matching tool_step block by tool_call_id', () => {
       const state = store.getState();
       state.startStreaming('conv_1', 'msg_1');

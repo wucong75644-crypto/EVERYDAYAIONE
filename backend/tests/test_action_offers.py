@@ -411,10 +411,11 @@ def test_schema_projection_uses_resolving_policy_without_trial_or_second_access(
         assert sorted(c.args[0].name for c in project.call_args_list) == sorted(NAMES)
 
 
-@pytest.mark.parametrize('revoked', [False, True])
-async def test_preflight_adapter_respects_frozen_release(monkeypatch, revoked):
+@pytest.mark.parametrize('revoked, typed', [(False, True), (True, True), (False, False)])
+async def test_preflight_adapter_respects_frozen_release(monkeypatch, revoked, typed):
     """Use the full preflight agent, without creating a draft or contacting a platform."""
     from core.config import get_settings
+    from services.agent.agent_result import AgentResult
     from services.agent.scheduled_task_agent import ScheduledTaskAgent
     from services.scheduler.scheduled_task_change_adapter import ScheduledTaskChangeAdapter, PreflightRequest
     from tests.test_scheduled_task_agent_integration import make_task
@@ -429,6 +430,12 @@ async def test_preflight_adapter_respects_frozen_release(monkeypatch, revoked):
 
     def executor(db, **kwargs):
         instance = MockHandlerExecutor(**kwargs)
+        # list_connections returns a typed non-empty account result. The same
+        # summary alone cannot certify a successful required step.
+        summary = '当前组织可用账号：' + json.dumps([dict(
+            id=ACCOUNT, platform='dy', account_id='demo', display_name='fixture')], ensure_ascii=False)
+        instance.handler.return_value = AgentResult(
+            summary=summary, source=REACH, status='success') if typed else summary
         executors.append(instance)
         if revoked:
             instance.db.active = False
@@ -450,7 +457,11 @@ async def test_preflight_adapter_respects_frozen_release(monkeypatch, revoked):
         assert not result.passed and not wire
         exe.handler.assert_not_awaited()
     else:
-        assert result.passed and result.result['full_run'], result
+        assert result.result['full_run'], result
+        if typed:
+            assert result.passed, result
+        else:
+            assert not result.passed and 'required_tools_missing:agent_reach' in result.reasons
         exe.handler.assert_awaited_once()
         for body in wire:
             tool, = body['tools']

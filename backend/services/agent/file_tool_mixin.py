@@ -28,6 +28,15 @@ from services.agent.file_describe_mixin import FileDescribeMixin
 __all__ = ["FileToolMixin", "CrawlerToolMixin"]
 
 
+def _listing_facts(data, sources):
+    """Keep the enumerator's explicit limit flag independent of row count."""
+    truncated = data.get("truncated")
+    facts = {"workspace_sources": sources}
+    if type(truncated) is bool:
+        facts.update(coverage="partial" if truncated else "complete", truncated=truncated)
+    return facts
+
+
 class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
     """文件操作工具 Mixin（搜索 + 分析 + 删除恢复继承自 FileDeleteMixin）"""
 
@@ -252,7 +261,7 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
             paths.append(executor.resolve_safe_path(data["path"]))
         sources = self._directory_sources(executor, paths)
         if not data["dirs"] and not data["files"]:
-            return AgentResult(summary=f"目录为空: {data['path']}", status="empty", metadata={"workspace_sources": sources})
+            return AgentResult(summary=f"目录为空: {data['path']}", status="empty", metadata=_listing_facts(data, sources))
 
         total = len(data["dirs"]) + len(data["files"])
         lines = [f"目录: {data['path']} | 共 {total} 项"]
@@ -270,7 +279,7 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
 
         if data["truncated"]:
             lines.append("结果不完整，请缩小搜索范围；不能据此断言目标唯一。")
-        return AgentResult(summary="\n".join(lines), status="success", metadata={"workspace_sources": sources})
+        return AgentResult(summary="\n".join(lines), status="success", metadata=_listing_facts(data, sources))
 
     async def _search_files(self, executor: Any, args: Dict[str, Any]) -> Any:
         from services.agent.agent_result import AgentResult
@@ -287,7 +296,7 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
             from services.file_resources import empty_search_sources
             return AgentResult(
                 summary="工作区获准搜索范围内未找到匹配文件", status="empty",
-                metadata={"resource_scope": "workspace", "workspace_sources": empty_search_sources(access)},
+                metadata={"resource_scope": "workspace", **_listing_facts(data, empty_search_sources(access))},
             )
         lines = [f"搜索结果 | 共 {len(data['entries'])} 项"]
         sources = self._directory_sources(executor, [
@@ -303,7 +312,7 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
                     lines.append(f"    行 {hit['line']}: {hit['preview']}")
         if data["truncated"]:
             lines.append("结果不完整，请缩小搜索范围；不能据此断言目标唯一。")
-        return AgentResult(summary="\n".join(lines), status="success", metadata={"workspace_sources": sources})
+        return AgentResult(summary="\n".join(lines), status="success", metadata=_listing_facts(data, sources))
 
     # ================================================================
     # file_analyze：数据文件结构读取（Excel/CSV → prescan → Parquet）

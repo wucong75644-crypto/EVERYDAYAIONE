@@ -24,22 +24,32 @@ class TaskOperationPersistenceError(RuntimeError):
     """Unknown commit outcome; never interpreted as permission to redo IO."""
 
 
+def rejection_source(result: ToolResult) -> str | None:
+    """Select the required proof, never a retry right. SQL rechecks under the ledger lock."""
+    execution = result.execution
+    if (result.kind != 'agent' or result.status != 'error' or result.exception is not None
+            or execution.status != 'succeeded' or not execution.handler_started
+            or execution.cancelled or execution.cached or execution.replayed):
+        return None
+    meta = result.metadata
+    if (meta.get('accepted') is True or meta.get('completed') is True
+            or meta.get('submission_state') not in (None, 'not_accepted', 'not_dispatched', 'not_started')):
+        return None
+    name = result.audit.get('tool_name')
+    if name in ('generate_image', 'generate_video'):
+        if (meta.get('accepted') is False and meta.get('completed') is False
+                and meta.get('submission_state') == 'not_accepted'
+                and meta.get('task_id') is None and meta.get('message_id') is None):
+            return 'media'
+        return None
+    # Legacy adapters may lack a submission state. Only their domain ledger
+    # or the bound kernel acknowledgement can prove a non-send.
+    return {'agent_reach': 'reach', 'code_execute': 'sandbox', 'erp_execute': 'native',
+            'file_delete': 'native', 'restore_file': 'native'}.get(name)
+
+
 def image_rejected_before_acceptance(result):
-    metadata = result.metadata
-    return (result.audit.get('tool_name') == 'generate_image' and result.kind == 'agent'
-        and result.status == 'error' and result.exception is None
-        and result.execution.status == 'succeeded' and result.execution.handler_started
-        and not result.execution.cancelled and not result.execution.cached and not result.execution.replayed
-        and metadata.get('accepted') is False and metadata.get('completed') is False
-        and metadata.get('submission_state') == 'not_accepted'
-        and metadata.get('task_id') is None and metadata.get('message_id') is None)
-
-
-def reach_rejection_candidate(result):
-    # The SQL bridge separately requires a linked native not_dispatched record.
-    return (result.audit.get('tool_name')=='agent_reach' and result.kind=='agent' and result.status=='error'
-        and result.exception is None and result.execution.status=='succeeded' and result.execution.handler_started
-        and not result.execution.cancelled and not result.execution.cached and not result.execution.replayed)
+    return result.audit.get('tool_name') == 'generate_image' and rejection_source(result) == 'media'
 
 
 @dataclass(frozen=True)
@@ -267,18 +277,23 @@ class TaskOperationStore:
         if operation.tool_name=='code_execute':
             from .sandbox_operations import phase as sandbox_phase
             observed=sandbox_phase(result)
-        native_rejection=False
-        if status=='failed_before_dispatch' and operation.tool_name in {'erp_execute','restore_file','file_delete'} and result.kind=='agent' and result.status=='error' and result.exception is None:
-            proof=await self.native_write_receipt(state,operation.id)
-            if operation.tool_name=='file_delete':from .file_deletions import validate_proof
-            elif operation.tool_name=='restore_file':from .file_restores import validate_proof
-            else:from .native_writes import validate_proof
-            validate_proof(state,operation,proof)
-            native_rejection=proof.get('phase')=='prepared' and result.execution.status=='succeeded' and result.execution.handler_started and not result.execution.cancelled and not result.execution.cached and not result.execution.replayed
-        from .video_operations import rejected as video_rejected
-        if status == 'failed_before_dispatch' and (receipt_ref is not None or not (
-                image_rejected_before_acceptance(result) or video_rejected(result) or reach_rejection_candidate(result) or observed=='not_started' or native_rejection)):
-            raise TaskError('TASK_OPERATION_REJECTION_UNVERIFIED')
+        if status == 'failed_before_dispatch':
+            source = rejection_source(result)
+            if receipt_ref is not None or not source or (source == 'sandbox' and observed != 'not_started'):
+                raise TaskError('TASK_OPERATION_REJECTION_UNVERIFIED')
+            # Reach has already checked the linked receipt in its adapter. The
+            # transaction independently requires a matching native ID and code.
+            if source == 'native':
+                proof = await self.native_write_receipt(state, operation.id)
+                if operation.tool_name == 'file_delete':
+                    from .file_deletions import validate_proof
+                elif operation.tool_name == 'restore_file':
+                    from .file_restores import validate_proof
+                else:
+                    from .native_writes import validate_proof
+                validate_proof(state, operation, proof)
+                if proof.get('phase') != 'prepared':
+                    raise TaskError('TASK_OPERATION_REJECTION_UNVERIFIED')
         if status not in {'uncertain', 'failed_before_dispatch'} and (result.exception is not None or (result.error is not None and observed!='finished')
                 or result.execution.status != 'succeeded' or result.execution.cancelled):
             raise TaskError('TASK_OPERATION_SUCCESS_UNVERIFIED')

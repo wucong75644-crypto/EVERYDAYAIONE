@@ -314,16 +314,41 @@ def completion_gate(*, result: Any, policy: ScheduledExecutionPolicy) -> Dict[st
     if not text:
         reasons.append("empty_final_output")
     tools_called = set(getattr(result, "tools_called", []) or [])
-    successful_tools = {
-        outcome.get("tool_name") for outcome in getattr(result, "tool_outcomes", []) or []
-        if outcome.get("status") == "success" and outcome.get("tool_name")
-    }
+    outcomes = getattr(result, "tool_outcomes", []) or []
+    successful_tools = set()
+    verified = set()
+    empty = set()
+    for outcome in outcomes:
+        name = outcome.get("tool_name")
+        if not name or outcome.get("status") != "success" or outcome.get("origin") == "builtin":
+            continue
+        if "business_status" not in outcome:
+            # Existing two-field runs retain the legacy gate only, never
+            # promoting audit success into a new business receipt.
+            successful_tools.add(name)
+            continue
+        if (outcome.get("dispatch") not in ("started", "cached", "replayed")
+                or outcome.get("coverage") == "partial" or outcome.get("has_more") is True):
+            continue
+        state = outcome["business_status"]
+        if state == "empty":
+            empty.add(name)
+            if not policy.allow_empty_result:
+                continue
+        elif state == "success":
+            verified.add(name)
+        else:
+            continue
+        successful_tools.add(name)
     missing = policy.required_tools - successful_tools
     if missing:
         reasons.append(f"required_tools_missing:{','.join(sorted(missing))}")
-    # 即使所有步骤都可选，空查询也需要已授权工具的成功记录。
-    if "查询结果为空" in text and (
-        not policy.allow_empty_result or not successful_tools.intersection(policy.allowed_tools)
+    # Preserve the old negative guard for legacy runs lacking typed evidence.
+    if not verified.intersection(policy.allowed_tools) and (
+        (empty.intersection(policy.allowed_tools) and not policy.allow_empty_result)
+        or ("查询结果为空" in text and (
+            not policy.allow_empty_result or not successful_tools.intersection(policy.allowed_tools)
+        ))
     ):
         reasons.append("empty_business_result")
     return {

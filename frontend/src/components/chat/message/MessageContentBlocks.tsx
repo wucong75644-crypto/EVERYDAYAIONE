@@ -122,12 +122,13 @@ export default function MessageContentBlocks({
           const ts = part as ToolStepPart;
           if (ts.tool_name === 'generate_image' && ts.status !== 'error') return null;
           return (
-            <div key={ts.tool_call_id || idx} className={MESSAGE_CONTENT_LAYOUT.compact}>
+            <div key={ts.business_facts?.source_ref ? ts.tool_call_id + ts.business_facts.source_ref : ts.tool_call_id || idx} className={MESSAGE_CONTENT_LAYOUT.compact}>
               <ToolStepCard
                 toolName={ts.tool_name || 'tool'}
                 displayLabel={presentation.recovery.has(idx) ? '查找与复用已有成果' : undefined}
                 toolCallId={ts.tool_call_id || String(idx)}
                 executionStatus={ts.execution_status}
+                businessFacts={ts.business_facts}
                 status={ts.status || 'completed'}
                 code={ts.code}
                 output={ts.output}

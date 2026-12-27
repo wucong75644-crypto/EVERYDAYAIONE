@@ -9,7 +9,7 @@ import type { StateCreator } from 'zustand';
 import type { ContentPart, Message, GenerationParams, TextPart, ToolStepPart } from '../../types/message';
 import { createOptimisticMessageActions } from './optimisticMessageActions';
 import { createStreamingLifecycleActions } from './streamingLifecycleActions';
-import { createStreamingUiActions } from './streamingUiActions';
+import { createStreamingUiActions, mergeToolStep } from './streamingUiActions';
 import { inheritStreamingTextDisplaySnapshot, markStreamingTextDisplaySnapshot } from '../../utils/streamingTextDisplay';
 
 // ============================================================
@@ -246,18 +246,7 @@ export const createStreamingSlice: StateCreator<
           content.push(block);
         }
       } else if (block.type === 'tool_step' && block.tool_call_id) {
-        const existingIndex = content.findIndex((part) => (
-          part.type === 'tool_step' && part.tool_call_id === block.tool_call_id
-        ));
-        if (existingIndex >= 0) {
-          const previous = content[existingIndex];
-          if (previous.type !== 'tool_step') return state;
-          if (block.status === 'running' && (previous.status !== 'running'
-            || (!previous.execution_status && block.execution_status === 'not_started'))) return state;
-          content[existingIndex] = { ...previous, ...block, execution_status: block.execution_status };
-        } else {
-          content.push(block);
-        }
+        if (!mergeToolStep(content, block.tool_call_id, block)) return state;
       } else if (block.type === 'text' && block.content_artifact_id) {
         const existingIndex = content.findIndex((part) => (
           part.type === 'text' && part.content_artifact_id === block.content_artifact_id

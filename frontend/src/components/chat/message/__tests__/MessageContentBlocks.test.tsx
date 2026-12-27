@@ -395,3 +395,23 @@ describe('Tool execution receipts', () => {
     expect(container.querySelector('.text-green-600, .text-red-500')).toBeNull();
   });
 });
+
+describe('Business facts at the chat boundary', () => {
+  it.each([true, false])('same output with distinct receipts, streaming=%s', streaming => {
+    const content = ['success', 'empty', 'plan', 'waiting', 'partial', 'timeout', 'error', 'unknown'].map(state => ({
+      type: 'tool_step', tool_name: 'file_search', tool_call_id: state, output: '相同摘要',
+      status: state === 'error' || state === 'timeout' ? 'error' : 'completed',
+      business_facts: { business_status: state, coverage: 'unknown', dispatch: 'started' },
+    }));
+    const message = normalizeMessage({
+      id: 'facts', conversation_id: 'c1', role: 'assistant', status: streaming ? 'streaming' : 'completed',
+      content: streaming ? content : JSON.stringify(content),
+    });
+    const { container } = render(<MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
+      isStreaming={streaming} isRegenerating={false} textContent="" onImageClick={vi.fn()} />);
+    for (const label of ['查询为空', '仅提供计划', '等待处理', '部分完成', '执行超时', '失败', '状态未知']) {
+      expect(screen.getByText(label)).toBeInTheDocument();
+    }
+    expect(container.querySelectorAll('.text-green-600')).toHaveLength(1);
+  });
+});

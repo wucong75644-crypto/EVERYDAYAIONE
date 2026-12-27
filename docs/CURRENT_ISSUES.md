@@ -2,6 +2,7 @@
 
 > 问题与复盘按原始时间、版本和复现条件阅读。曾经的“当前”“待发布”只对应记录当时。开发入口见 [文档中心](README.md)。
 <!-- docs:history -->
+- 2026-12-27 / 工具业务状态与原单核证（基线 `6604c06a`，本地修订，未部署）。[通用循环](../backend/tests/test_loop_outcomes_26.py)曾只汇总本地审计状态，定时任务可能把部分或等待计为成功，内置搜索也可能带入上次尝试的来源。现按尝试保留[业务结果](document/TECH_平台架构与职责边界.md#工具结果与业务状态)。另在隔离 PostgreSQL 复现视频未受理回执携带任务编号仍通过旧核证，见[迁移 397 与回退范围](document/TECH_平台架构与职责边界.md#原单拒绝核证)。未证实真实业务发生重发。
 - 2026-12-27 / 个人 Skill 编辑的工具说明与读取回执字段名不一致（7a2e58f1 静态核实，现已本地修正，未部署）。[候选工具文案](../backend/services/tools/definitions/skills.py)曾把来源版本写作 `expected_revision` 和 `expected_draft_version`，而[读取与候选校验](../backend/services/skills/chat_creation.py)都使用 `target_package_id`、`expected_target_revision`、`expected_target_draft_version`。按[编辑说明](document/TECH_Skill聊天编辑.md#更新已发布的个人-skill)原样传递三项。尚无由此引发真实误调的证据。[字段及用法回归](../backend/tests/test_catalog_usage_24.py)核对原定义与合成样例，实际更新仍须核实目标版本及确认流程。
 - 2026-12-27 / 评论续读游标校验过晚（本地版本 7a2e58f1，待整改）。单独调用评论读取且误传工具目录游标时，[渠道入口](../backend/services/agent/agent_reach/service.py)先请求上游，再由[文本分页](../backend/services/agent/agent_reach/pagination.py)拒绝。隔离复现中渠道替身调用一次，未请求真实渠道。只浏览目录不会触发此调用。复验应区分请求前可识别的非法格式和取回内容才能识别的版本变化，并保留合法续读。
 

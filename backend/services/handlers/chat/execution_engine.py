@@ -2431,6 +2431,10 @@ async def _read_turn_impl(
     if text_only or task_review:
         tools = []
     model_messages = skills.model_messages(messages, tools) if skills else messages
+    # Production gateways bind the projection to each attempt after refreshing access.
+    if not getattr(prepared, 'project_receipts_on_attempt', False):
+        from services.tools.business_facts import project_messages
+        model_messages = project_messages(model_messages)
     visual_input = None
     if runtime is not None and not task_review:
         from services.task_execution.image_visual_input import prepare as prepare_visual_input

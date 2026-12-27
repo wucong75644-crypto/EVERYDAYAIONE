@@ -19,7 +19,20 @@ const receiptLabels: Partial<Record<NonNullable<ToolStepPart['execution_status']
   cancelled: '已取消',
 };
 
+const businessLabels: Partial<Record<NonNullable<ToolStepPart['business_facts']>['business_status'], string>> = {
+  error: '失败',
+  empty: '查询为空',
+  partial: '部分完成',
+  waiting: '等待处理',
+  timeout: '执行超时',
+  plan: '仅提供计划',
+  unknown: '状态未知',
+  not_started: '未执行',
+  cancelled: '已取消',
+};
+
 interface ToolStepCardProps {
+  businessFacts?: ToolStepPart['business_facts'];
   executionStatus?: ToolStepPart['execution_status'];
   toolName: string;
   toolCallId: string;
@@ -61,6 +74,7 @@ export default memo(function ToolStepCard({
   toolName,
   toolCallId,
   executionStatus,
+  businessFacts,
   notStarted = executionStatus === 'not_started',
   status,
   code: streamedCode,
@@ -78,8 +92,12 @@ export default memo(function ToolStepCard({
   const hasContent = !!(code || output || input);
   // running 不可展开（无内容）；cancelled 即使无 output 也可展开（用户看输入参数）
   const canExpand = hasContent && status !== 'running';
+  const businessStatus = businessFacts?.business_status;
+  const businessLabel = status !== 'running' && businessStatus && Object.hasOwn(businessLabels, businessStatus)
+    ? businessLabels[businessStatus] : undefined;
+  const completedLabel = status === 'completed' && !businessStatus ? '调用已返回' : undefined;
   const receipt = executionStatus && Object.hasOwn(receiptLabels, executionStatus)
-    ? receiptLabels[executionStatus] : undefined;
+    ? receiptLabels[executionStatus] : businessLabel ?? completedLabel;
   const isCancelled = executionStatus === 'cancelled' || (!receipt && status === 'cancelled');
 
   return (

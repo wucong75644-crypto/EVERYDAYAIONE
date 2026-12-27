@@ -100,3 +100,34 @@ async def test_business_failure_is_not_success_just_because_handler_returned():
         await store.complete_invocation(candidate, operation_id=operation.id,
             result=native_result(candidate, call, error=True), status='completed', receipt_ref='fake')
     execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize('tool', ['generate_image', 'generate_video'])
+@pytest.mark.parametrize('change', ['none', 'task_id', 'message_id', 'missing', 'unknown', 'replayed', 'accepted'])
+def test_media_rejection_needs_explicit_negative_evidence(tool, change):
+    from services.task_execution.operation_store import rejection_source
+    _, state, _, call, _ = sample()
+    result = native_result(state, ToolCall(call.call_id, tool, call.arguments), error=True)
+    meta = result.raw.metadata
+    if change in ('task_id', 'message_id'):
+        meta[change] = str(uuid4())
+    elif change == 'missing':
+        meta.pop('completed')
+    elif change == 'unknown':
+        meta['submission_state'] = 'uncertain'
+    elif change == 'accepted':
+        meta['accepted'] = True
+    elif change == 'replayed':
+        result = replace(result, execution=replace(result.execution, replayed=True))
+    assert rejection_source(result) == ('media' if change == 'none' else None)
+
+
+@pytest.mark.parametrize('tool', ['restore_file', 'file_delete', 'erp_execute', 'agent_reach', 'code_execute'])
+def test_domain_proof_never_overrides_acknowledged_or_unknown_dispatch(tool):
+    from services.task_execution.operation_store import rejection_source
+    _, state, _, call, _ = sample()
+    result = native_result(state, ToolCall(call.call_id, tool, call.arguments), error=True)
+    for meta in ({'accepted': True}, {'completed': True}, {'submission_state': 'uncertain'}):
+        result.raw.metadata.clear()
+        result.raw.metadata.update(meta)
+        assert rejection_source(result) is None

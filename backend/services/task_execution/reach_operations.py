@@ -11,7 +11,7 @@ from services.handlers.chat.tool_lifecycle import ActorToolLifecycle
 from services.tools.result import UncertainToolInvocationError
 from services.tools.spec import thaw
 from .contracts import Artifact,TaskError
-from .operation_store import TaskOperationPersistenceError
+from .operation_store import TaskOperationPersistenceError, rejection_source
 from .reducer import digest,ready_steps
 
 VALIDATOR='native.reach.receipt'
@@ -163,15 +163,15 @@ class ReachOperationLifecycle(ActorToolLifecycle):
         async with self.runtime.task_operation_lock:
             status='uncertain';reference=None
             try:
-                from .operation_store import reach_rejection_candidate
-                if (result.status=='success' and result.exception is None and result.error is None) or reach_rejection_candidate(result):
+                candidate = rejection_source(result) == 'reach'
+                if (result.status=='success' and result.exception is None and result.error is None) or candidate:
                     proof=await self.operation_store().reach_receipt(self.runtime.task_execution_state,self.operation_id)
                     operation=next(op for op in self.runtime.task_execution_state.operations if op.id==self.operation_id)
                     if (proof.get('task_id')!=str(operation.owner_task_id)
                         or proof.get('turn_id')!=str(operation.owner_turn_id)
                         or proof.get('tool_call_id')!=operation.invocation_id
                         or proof.get('args_hash')!=operation.arguments_sha256):raise TaskError('TASK_WRITE_RECEIPT_UNCONFIRMED')
-                    if (reach_rejection_candidate(result) and proof.get('linked_native_id') is not None
+                    if (candidate and proof.get('linked_native_id') is not None
                         and proof.get('state')=='failed' and proof.get('receipt',{}).get('stage')=='not_dispatched'
                         and proof.get('receipt',{}).get('code')==getattr(result.raw,'error_message',None)):
                         status='failed_before_dispatch'

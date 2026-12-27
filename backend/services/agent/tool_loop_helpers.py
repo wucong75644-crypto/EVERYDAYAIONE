@@ -98,3 +98,27 @@ async def invoke_tool_with_cache(
     if result.exception is not None:
         return _legacy_loop_error(result), status, cached, ms
     return result.to_legacy(), status, cached, ms
+
+
+def outcome_facts(result):
+    """A legacy string or lost envelope cannot attest execution or coverage."""
+    from services.tools.result import ToolResult
+    if isinstance(result, (ToolResult, AgentResult)):
+        return result.business_facts()
+    return dict(dispatch='unknown', business_status='unknown', coverage='unknown')
+
+
+def builtin_outcome(event, attempt, hosted):
+    """Provider activity is not a local invocation or proof of complete coverage."""
+    from services.adapters.dashscope.responses import public_sources
+
+    status = event['status']
+    sources = []
+    if status == 'completed' and event['name'] in hosted:
+        sources = public_sources({'action': {'sources': event.get('sources')}})
+    links = {source['url']: source['title'] or source['url'] for source in sources}
+    business = 'error' if status == 'failed' else 'success' if sources else 'unknown'
+    return dict(origin='builtin', attempt_id=getattr(attempt, 'attempt_id', None),
+                tool_name=event['name'], tool_call_id=event['id'], status=status,
+                dispatch='hosted', business_status=business, coverage='unknown',
+                sources=list(links)), links
