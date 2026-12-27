@@ -237,6 +237,21 @@ class ToolResult:
             return "error"
         return self.execution.status
 
+    @property
+    def recovery_code(self):
+        """Public follow-up key, independent of whether the handler returned normally."""
+        if self.error:
+            return self.error.kind
+        if self.status == 'partial':
+            code = self.metadata.get('public_error_code')
+            if isinstance(code, str) and code in FEEDBACK:
+                return code
+        if self.status == 'success' and self.audit.get('tool_name') == 'manage_scheduled_task':
+            change = self.metadata.get('change_set')
+            if isinstance(change, dict) and change.get('status') == 'awaiting_approval':
+                return 'TOOL_CONFIRMATION_REQUIRED'
+        return None
+
     def model_content(self, consumer: str) -> Any:
         """Original pre-truncation projection; Chat image injection remains separate."""
         if consumer not in {"chat", "tool_loop"}:
@@ -250,8 +265,10 @@ class ToolResult:
         raw = self.raw
         if self.kind == "agent":
             content = raw.to_message_content() if consumer == "chat" else raw.to_tool_content()
-            if self.error and self.error.kind in FEEDBACK:
-                marker = f"[{self.error.kind} outcome={self.outcome}]"
+            code = self.recovery_code
+            if code in FEEDBACK:
+                stage = self.outcome if self.error else ('partial' if self.status == 'partial' else 'confirmation_required')
+                marker = f"[{code} outcome={stage}]"
                 return [*content, {"type": "text", "text": marker}] if isinstance(content, list) else marker + " " + content
             return content
         if self.kind == "file_read":

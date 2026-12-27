@@ -81,6 +81,21 @@ def current(runtime, request):
     return None
 
 
+def _target(name, action=None):
+    return digest([name, action, INVALID])
+
+
+def remaining(runtime, request, name, action=None):
+    """Read only this input's budget. A missing ledger is not a new allowance."""
+    state = current(runtime, request)
+    if state is None:
+        return None
+    if state.stopped:
+        return 0
+    charged = state.counts.get(_target(name, action))
+    return None if charged is None else max(0, LIMIT - charged)
+
+
 def stopped(runtime, request):
     state = current(runtime, request)
     return bool(state and state.stopped)
@@ -97,7 +112,7 @@ def control_failure(runtime, request, call, detail):
     input_id = _input_id(runtime, request, previous)
     version = _input_version(runtime, input_id)
     counts = dict(previous.counts) if previous and previous.input_version == version else {}
-    target = digest([call['name'], None, INVALID])
+    target = _target(call['name'])
     batch = Batch(Checkpoint(input_id=input_id, input_version=version, counts=counts, stopped=False),
                   {call['id']: json.dumps(detail, ensure_ascii=False)}, {call['id']: target})
     batch.finish([call])
@@ -214,7 +229,7 @@ class Batch:
                 rejection = offered_argument_error(name, wire, parameters, input_type=input_type,
                                                    public=public, native_arguments=args)
             if rejection:
-                target = digest([name, _operation(args, parameters), INVALID])
+                target = _target(name, _operation(args, parameters))
                 targets[call['id']] = target
                 rejections[call['id']] = rejection
         if not rejections:
@@ -247,7 +262,7 @@ class Batch:
                 continue
             code, _ = errors[call_id]
             action, guidance = recoverable[call_id]
-            batch.targets[call_id] = digest([call['name'], None, INVALID])
+            batch.targets[call_id] = _target(call['name'])
             batch.rejections[call_id] = json.dumps({
                 'code': code, 'stage': 'validate', 'submission_state': 'not_dispatched',
                 'recovery': {'action': action}, 'message': guidance,

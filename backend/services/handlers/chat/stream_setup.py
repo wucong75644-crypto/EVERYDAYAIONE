@@ -34,6 +34,8 @@ class PreparedChatStream:
     consumed_attempt: Any = None
     turn_action_limit: str | None = None
     turn_authorization: Any = None
+    sampled_catalog: Any = None
+    recovery_receipts: Any = None
 
     @property
     def adapter(self) -> Any:
@@ -197,6 +199,7 @@ async def prepare_chat_stream(
                 **issued.authorization_snapshot, **context.authorization_snapshot})
         from services.tools.runtime_context import prepare_initial_context
         registry = build_legacy_catalog()
+        prepared.sampled_catalog = registry
         # A lease or fallback wait can outlive membership even when the host
         # snapshot did not change. Refresh before projecting protected receipts.
         context = await prepare_initial_context(handler, context, registry=registry)
@@ -277,7 +280,7 @@ async def prepare_chat_stream(
             kwargs['messages'] = project_control_hints(kwargs['messages'], tools,
                 candidate_allowed=candidate_allowed,
                 browse_visible=_browse_visibility(context, registry, policy, permitted, target),
-                usage_visible=_usage_visibility(context, registry, permitted, target))
+                usage_visible=_usage_visibility(context, registry, permitted, target, prepared.recovery_receipts))
         # Keep the filtered function available for each retry. The adapter decides
         # whether its hosted implementation can replace it for the actual model.
         return {**kwargs, "tools": tools, "enable_builtin_tools": search_allowed}
@@ -370,11 +373,11 @@ async def prepare_chat_stream(
         raise
 
 
-def _usage_visibility(context, registry, permitted, target):
+def _usage_visibility(context, registry, permitted, target, receipts=None):
     """Only replay unchanged public usage. Keep the per-attempt cache local to this projection."""
     current = {}
 
-    def visible(facts, offered):
+    def visible(facts, offered, *, query_id=None):
         from .content_tools import CATALOG_READERS
         name = facts.get('tool')
         action = facts.get('action')
@@ -393,6 +396,18 @@ def _usage_visibility(context, registry, permitted, target):
             current[key] = CATALOG_READERS['usage'](
                 context, args, scope=(), registry=registry, offers=offered, hosted=set(),
                 blocked=set(), restricted=bool(target), pending_revision=False)
+        if facts.get('mode') == 'recovery':
+            from .catalog_recovery import _principal
+            from services.task_execution.reducer import digest
+            from .content_tools import READ
+            if (not receipts or receipts.owner[0] != _principal(context) or not (current[key] or {}).get('ok')
+                    or not receipts.current(receipts.runtime, receipts.request)):
+                return False
+            fingerprint, version, lookup = receipts.pages.get(query_id, (None, None, False))
+            if fingerprint != digest(facts):
+                return False
+            fields = offered.get(READ, {}).get('parameters', {}).get('properties', {})
+            return version == current[key]['version'] and (not lookup or 'image_task_status' in fields)
         return current[key] == facts
 
     return visible

@@ -20,6 +20,15 @@
 - 再看 `example_status`。仅 `verified` 返回[合成正反例](../../backend/services/tools/definitions/usage.py)。核对当前公开结构与隔离的原生参数校验，正例应通过，反例应被拒绝。验证不执行示例，也不能证明真实业务已完成。`missing` 时没有适用专例，不能照搬旧版本。托管工具标为 `hosted`。
 - 对照[用法测试](../../backend/tests/test_catalog_usage_24.py)，把网页搜索反例中的 `q` 与正例的 `query` 对比，日期和来源应保持一致。文件检索用 `keyword`。反例的 `MODEL_TOOL_ARGUMENTS_INVALID` 和 `not_dispatched` 描述示例预期，不能据此对用户请求自动改参、重试或判定执行结果。
 
+## 按公开错误查恢复案例
+
+例如网页搜索收到参数错误，模型可以直接核对当前定义，也可以向 `find_available_tools` 传 `{"mode":"recovery","tool":"web_search","error_code":"MODEL_TOOL_ARGUMENTS_INVALID"}`。有动作时带原 `action`，同码有多笔时可带宿主回传的原调用 `call_id`。不混传查找、分类或分页条件，不接受自报的提交状态。
+
+1. **核实原调用。** [入口](../../backend/tests/test_recovery_entry_25.py)按当前可见范围提供说明。无权和不存在的工具或动作统一返回 `unavailable`。核对 `matched`，只有当前输入的宿主回执唯一匹配且定义仍适用，才可据此说明原调用状态。缺少证据、调用标识重复、版本变化或没有对应公开错误时，不从案例推断业务结果。
+2. **区分状态和示例。** 对照[恢复案例测试](../../backend/tests/test_recovery_guide_25.py)。`submission_state` 描述已关联的调用，`example_status=verified` 仅表示有适用的合成示例。网页搜索误传 `q` 时核对实际错误字段、未派发事实和当前参数，保留日期与来源。已停止纠错或次数耗尽时不提供改参例。无匹配示例不代表用户需要重述需求。
+3. **对照处理器和业务状态。** [ToolResult.recovery_code](../../backend/services/tools/result.py) 优先取错误标识。部分完成（`partial`）有公开反馈表认可的 `public_error_code` 时才据此提供查询标识。定时任务变更即使处理器成功返回，变更单仍在 `awaiting_approval` 时，面向模型的回执包含 `[TOOL_CONFIRMATION_REQUIRED outcome=confirmation_required]`。聊天在变更卡处停轮，等待原审批，不因此追加模型请求。处理器已运行但明确报告业务未派发时，保留两项事实，不套用派发前的参数修正例。
+4. **核对已有影响。** 受理未知时核实是否接单，最终结果未知时核实执行结果，部分完成时保留已完成项。例如生图调用须在当前会话、组织和操作者范围内唯一对应当前任务已登记的图片任务，且本轮实际提供 `read_conversation_text` 的 `image_task_status` 时，才提示该途径。没有可核实的查单途径就说明限制。查例本身不查询原单、不提交任务，也不提供重发授权。
+
 <!-- docs:history -->
 ## 历史投影与设计依据
 

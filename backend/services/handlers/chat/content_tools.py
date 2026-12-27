@@ -544,18 +544,26 @@ def _usage(*args, **kwargs):
     return usage(*args, **kwargs)
 
 
-CATALOG_READERS = {'browse': _browse, 'usage': _usage}
+def _recovery(*args, **kwargs):
+    from .catalog_recovery import recovery
+    return recovery(*args, **kwargs)
+
+
+CATALOG_READERS = {'browse': _browse, 'usage': _usage, 'recovery': _recovery}
 DISCOVERY_SCHEMA = schema(
     DISCOVER,
     '查找当前可用工具。单传 query（精确工具名或简短目标）查找候选。'
     '只读浏览用 mode=browse，省略 category 列分类，传返回的分类列工具。'
     '续页保持原分类并传 next_cursor 为 cursor。'
     '查用法与示例用 mode=usage、tool（工具名），可指定 action（动作名）。'
-    '三种方式分开用。浏览与查用法不加载工具，调用以实际提供的定义为准。',
+    '查恢复案例用 mode=recovery、tool、error_code（公开错误标识），可指定 action 和原调用 call_id。'
+    '分开查询。浏览和查例不加载工具、不查单、不重发，调用以实际提供的定义为准。',
     {'query': {'type': 'string', 'minLength': 1, 'maxLength': 160},
      'mode': {'type': 'string', 'enum': list(CATALOG_READERS)},
      'tool': {'type': 'string', 'minLength': 1, 'maxLength': 160},
      'action': {'type': 'string', 'minLength': 1, 'maxLength': 160},
+     'error_code': {'type': 'string', 'minLength': 1, 'maxLength': 160},
+     'call_id': {'type': 'string', 'minLength': 1, 'maxLength': 256},
      'category': {'type': 'string', 'minLength': 1, 'maxLength': 128},
      'cursor': {'type': 'string', 'minLength': 1, 'maxLength': 256}},
 )
@@ -569,7 +577,9 @@ def lookup_error(args):
     if rejection:
         return {'ok': False, **json.loads(rejection)}
     mode = args.get('mode')
-    if mode == 'usage':
+    if mode == 'recovery':
+        fields = {'mode', 'tool', 'action', 'error_code', 'call_id'}
+    elif mode == 'usage':
         fields = {'mode', 'tool', 'action'}
     elif mode == 'browse':
         fields = {'mode', 'category', 'cursor'}
@@ -579,9 +589,13 @@ def lookup_error(args):
         fields = {'mode'}
     if (mode is None and 'query' not in args) or (mode is not None and mode not in CATALOG_READERS):
         field = 'mode'
-    elif mode == 'usage' and not args.get('tool', '').strip():
+    elif mode in ('usage', 'recovery') and not args.get('tool', '').strip():
         field = 'tool'
-    elif mode == 'usage' and 'action' in args and not args['action'].strip():
+    elif mode == 'recovery' and not args.get('error_code', '').strip():
+        field = 'error_code'
+    elif mode == 'recovery' and 'call_id' in args and not args['call_id'].strip():
+        field = 'call_id'
+    elif mode in ('usage', 'recovery') and 'action' in args and not args['action'].strip():
         field = 'action'
     else:
         field = next((key for key in args if key not in fields), None)

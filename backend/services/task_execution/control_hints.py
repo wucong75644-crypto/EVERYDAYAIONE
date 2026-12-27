@@ -88,16 +88,17 @@ def _host_notice(name, facts):
     return True
 
 
-def _discovery(facts, offered, candidate_allowed, browse_visible, usage_visible):
+def _discovery(facts, offered, candidate_allowed, browse_visible, usage_visible, query_id):
     """Reproject each visible lookup item, never treating history as a definition."""
     from services.handlers.chat.content_tools import DISCOVER
     mode = facts.get('mode')
-    if mode in ('browse', 'usage') and facts.get('ok') is True:
-        visible = usage_visible if mode == 'usage' else browse_visible
+    if mode in ('browse', 'usage', 'recovery') and facts.get('ok') is True:
+        visible = usage_visible if mode != 'browse' else browse_visible
+        options = {'query_id': query_id} if mode == 'recovery' else {}
         # Keep the original page for the gateway's per-attempt scope check.
         # An altered page would falsely imply the same continuation boundary.
         if DISCOVER in offered and (candidate_allowed is None or (
-                visible is not None and visible(facts, offered))):
+                visible is not None and visible(facts, offered, **options))):
             return False
         facts.clear()
         facts.update(ok=True, mode=mode, status='historical')
@@ -187,7 +188,7 @@ def project_control_hints(messages, tools, *, originals=None, candidate_allowed=
             continue
         changed = _host_notice(name, facts) | _narrow(facts, forms) | _images(facts, forms)
         if name == DISCOVER:
-            changed |= _discovery(facts, offered, candidate_allowed, browse_visible, usage_visible)
+            changed |= _discovery(facts, offered, candidate_allowed, browse_visible, usage_visible, key)
         request = facts.get('current_request')
         if role == 'system' and isinstance(request, dict):
             resolution = request.get('resolution')

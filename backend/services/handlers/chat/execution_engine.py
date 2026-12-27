@@ -1441,6 +1441,7 @@ async def _run_loop(
                 await prepare_selected(runtime, request, prepared.execution_context)
         from services.tools import ToolPolicy
         registry, outputs, discovered_names = _turn_registry(prepared, runtime, request)
+        prepared.sampled_catalog = registry
         prepared.turn_action_limit = limit
         turn_context = await current_tool_context(handler, prepared, registry)
         if turn_context and turn_context.action_limit != limit:
@@ -2240,6 +2241,9 @@ async def _read_turn(
     model_round: int = 0, task_review: bool | str = False, proposal_arguments=None,
 ) -> tuple[str, str, list[dict[str, Any]], set[str]]:
     from services.agent.observability.model_request import capture_requests
+    book = getattr(prepared, 'recovery_receipts', None)
+    if book and not book.current(runtime, request):
+        prepared.recovery_receipts = None
     rows = []
     with capture_requests(rows):
         try:
@@ -3116,6 +3120,8 @@ async def _execute_tools_impl(
     from services.task_execution.request_window import chat_action_limit
     limit = chat_action_limit(runtime, request, prepared)
     from services.tools.catalog import build_capability_catalog
+    from .catalog_recovery import Capture
+    receipts = Capture(prepared, runtime, request, calls, model_offer)
     catalog = None
     checked_reads = {}
     checked_context = None
@@ -3127,6 +3133,8 @@ async def _execute_tools_impl(
         checked_context = replace(prepared.execution_context, action_limit=limit)
         denied = request_rejections(calls, checked_context, registry=catalog, reads=checked_reads, proposal=proposal_arguments)
         if denied:
+            for denied_call, denied_result, _, _ in denied.values():
+                receipts.result(denied_call, denied_result)
             if not assistant_already_present:
                 prepared.messages.append(_assistant_tool_message(turn_text, calls))
             denial_scope = await publish_request_denials(denied, prepared=prepared, handler=handler, runtime=runtime,
@@ -3150,7 +3158,7 @@ async def _execute_tools_impl(
     image_references = for_runtime(runtime)
     from services.task_execution.reference_boundary import ModelReferenceBoundary, NativeToolCall, NativeContext
     reference_boundary = ModelReferenceBoundary(image_references)
-    model_call_arguments = {}
+    model_call_arguments = receipts.arguments
     control_errors = {}
     repair_wire_arguments = {}
     invalid_syntax = {}
@@ -3403,6 +3411,7 @@ async def _execute_tools_impl(
                         block = skill_step(result, skills, step_id=call['id'])
                         blocks.append(block)
                         await sink.on_block(block)
+                receipts.reject(call, result)
                 output = json.dumps(result, ensure_ascii=False)
                 if syntax_batch and call['id'] in syntax_batch.rejections:
                     syntax_batch.rejections[call['id']] = output
@@ -3657,7 +3666,9 @@ async def _execute_tools_impl(
                                 reader = content_tools.CATALOG_READERS[args['mode']]
                                 result = reader(lookup_context, args, scope=scope, registry=registry,
                                                 offers=discovery_offers, hosted=hosted, blocked=blocked,
-                                                restricted=restricted, pending_revision=bool(pending_revisions))
+                                                restricted=restricted, pending_revision=bool(pending_revisions),
+                                                **({'capture': receipts, 'query_id': call['id']}
+                                                   if args['mode'] == 'recovery' else {}))
                             else:
                                 result, candidates = discovery.search(
                                     args['query'], runtime=runtime, request=request, context=lookup_context,
@@ -3884,6 +3895,7 @@ async def _execute_tools_impl(
                     finish_response(runtime, None, result, request=request)
                 if result.get('code') == 'CONTENT_IMAGE_REVISION_STOPPED':
                     handler._tool_result_stop_reason = result['message']
+                receipts.reject(call, result)
                 output = json.dumps(result, ensure_ascii=False)
                 prepared.messages.append({'role': 'tool', 'tool_call_id': key, 'content': output})
                 block = next((b for b in blocks if b.get('tool_call_id') == key), None)
@@ -4839,6 +4851,7 @@ async def _execute_tools_impl(
         if call["id"] in repair_rejections:
             # Rejected input may not even decode to an object. Never present it as running.
             output = repair_rejections[call["id"]]
+            receipts.reject(call, json.loads(output))
             block = {"type": "tool_step", "tool_call_id": call["id"], "tool_name": call["name"],
                      "input": call.get("arguments", ""), "status": "error", "execution_status": "not_started",
                      "output": tool_argument_repairs.display_rejection(output)}
@@ -5047,6 +5060,8 @@ async def _execute_tools_impl(
             'image_binding_writer': persist_workflow_binding}
            if runtime and runtime.skill_runtime is not None and runtime.skill_runtime.checkpoint_version == 2 else {}),
     ), blocks, sink) if ready_calls else []
+    for dispatched, outcome, _, _ in results:
+        receipts.result(dispatched, outcome)
     if rejected or direct_reused:
         by_call = {item[0]["id"]: item for item in [*results, *rejected,*direct_reused]}
         results = [by_call[call["id"]] for call in calls]

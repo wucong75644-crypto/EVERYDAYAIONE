@@ -15,7 +15,7 @@ REASONS = {
 
 def discovery_result(results):
     """Keep each host receipt aligned with its proposal in the ordered batch."""
-    if any(row.get('mode') in ('browse', 'usage') for row in results):
+    if any(row.get('mode') in ('browse', 'usage', 'recovery') for row in results):
         return None  # Read-only pages cannot establish a repeated candidate search.
     statuses = {row.get('status') for row in results}
     if all(row.get('code') == 'CHAT_CONTENT_CONTROL_UNAVAILABLE' for row in results):
