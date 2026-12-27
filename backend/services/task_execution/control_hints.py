@@ -89,30 +89,48 @@ def _host_notice(name, facts):
 
 
 def _discovery(facts, offered, candidate_allowed):
-    """Old discovery text is evidence of a lookup, never a current definition."""
+    """Reproject each visible lookup item, never treating history as a definition."""
     from services.handlers.chat.content_tools import DISCOVER
     status = facts.get('status')
+    if (status == 'revision_before_execution' and candidate_allowed is not None
+            and not candidate_allowed('generate_image')):
+        facts.clear()
+        facts.update(ok=True, status='historical', tools=[])
+        return True
     rows = facts.get('tools')
-    if status not in ('ready', 'check_next_turn') or not isinstance(rows, list) or not rows:
+    if status not in ('ready', 'check_next_turn', 'mixed', 'hosted', 'prerequisite') or not isinstance(rows, list) or not rows:
         return False
+    itemized = status == 'mixed' or any(isinstance(row, dict) and 'status' in row for row in rows)
     current = []
     for row in rows:
         name = row.get('name') if isinstance(row, dict) else None
         if not isinstance(name, str):
             continue
-        if status == 'ready':
-            if name in offered:
-                current.append(offered[name])
-        elif name in offered or (DISCOVER in offered and (candidate_allowed is None or candidate_allowed(name))):
-            # A lookup candidate need not have been loaded. Keep its identity,
-            # without turning a past suggestion into an executable definition.
-            current.append({'name': name})
-    if current == rows:
-        return False
+        state = row.get('status') if itemized else status
+        if state not in ('ready', 'check_next_turn', 'hosted', 'prerequisite'):
+            continue
+        if name not in offered and (state == 'ready' or DISCOVER not in offered
+                                    or (candidate_allowed is not None and not candidate_allowed(name))):
+            continue
+        if not itemized:
+            # Legacy receipts and exact lookup keep their original wire format.
+            current.append(offered[name] if state == 'ready' else {'name': name})
+            continue
+        # Never copy an old action description, schema or prerequisites onto a
+        # retry. A hosted result or a missing condition is only a previous fact.
+        item = {'name': name, 'status': state}
+        # The adapter may still replace a local function with a hosted tool.
+        # A preliminary offer can never promote an old candidate to ready.
+        if state in ('hosted', 'prerequisite') or (state == 'check_next_turn' and name in offered):
+            item['historical_status'] = state
+        current.append(item)
     if not current:
-        facts.update(historical_status=status, status='historical', match_count=len(rows))
+        facts.update(historical_status=status, status='historical')
+    elif itemized:
+        states = {item['status'] for item in current}
+        facts['status'] = next(iter(states)) if len(states) == 1 else 'mixed'
     facts['tools'] = current
-    return True
+    return current != rows or status != facts['status']
 
 
 def project_control_hints(messages, tools, *, originals=None, candidate_allowed=None):

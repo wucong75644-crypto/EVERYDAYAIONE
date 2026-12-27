@@ -870,7 +870,8 @@ def _turn_registry(prepared, runtime, request):
             required.update(build_capability_catalog().capability_tools(capabilities))
         discovered_names.update(required & skills.effective_allowed_tool_names)
     if runtime:
-        discovered_names.update(content_tools.checkpoint_state(runtime).get("names", ()))
+        from .discovery import restore_names
+        discovered_names.update(restore_names(content_tools.checkpoint_state(runtime), registry))
         if (content_tools.enabled(runtime, prepared.execution_context)
                 and not runtime.checkpoint_base.get('_continuation_input')):
             for names in prepared.delivery_candidates.values():
@@ -3529,7 +3530,8 @@ async def _execute_tools_impl(
                         repeated_tool_call_guard=repeated_tool_call_guard))
                     return None
             state = content_tools.checkpoint_state(runtime)
-            names = set(state.get('names', ()))
+            from . import discovery
+            versions = dict(state.get('candidate_versions') or {})
             observed = dict(state.get('observed_history', {}))
             from services.tools.model_contracts import offered_argument_error
 
@@ -3643,7 +3645,6 @@ async def _execute_tools_impl(
                             blocked = {'image_agent'} if (active_image_profiles(runtime)
                                 or saved_image_plans(runtime.task_execution_state)) else set()
                             key = content_tools.discovery_key(args['query'])
-                            blocked.update(hosted)
                             exact_tool = discovery_offers.get(key)
                             if exact_tool is not None and registry.get(key) is not None:
                                 from services.tools.model_contracts import narrow_read_offer
@@ -3659,9 +3660,9 @@ async def _execute_tools_impl(
                             required_reads = pending_reads(runtime, request) if key == content_objects.SAVE else []
                             from services.task_execution.saved_image_revision import pending_execution
                             pending_revisions = pending_execution(runtime, request)
-                            if pending_revisions and 'generate_image' not in discovery_offers:
-                                blocked.add('generate_image')
-                            if key == 'generate_image' and pending_revisions and exact_tool is None:
+                            if (key == 'generate_image' and pending_revisions and exact_tool is None
+                                    and key not in blocked and not (model_offer and model_offer.target)
+                                    and registry.check_access(key, lookup_context, policy=ToolPolicy(registry)).allowed):
                                 from services.task_execution.content_revision import public_fields
                                 result = {'ok': True, 'tools': [], 'status': 'revision_before_execution',
                                     'message': '当前已选旧稿须先读取并修订保存，再执行成功回执中的新版。',
@@ -3678,11 +3679,12 @@ async def _execute_tools_impl(
                             elif exact_tool is not None:
                                 result = {'ok': True, 'tools': [exact_tool], 'status': 'ready'}
                             else:
-                                candidates = ([] if model_offer and model_offer.target else
-                                    content_tools.discover_by_key(lookup_context, key, blocked, registry=registry))
-                                names.update(item['name'] for item in candidates)
-                                result = {'ok': True, 'tools': candidates,
-                                          'status': 'check_next_turn' if candidates else 'no_match'}
+                                result, candidates = discovery.classify(
+                                    lookup_context, key, registry=registry, offers=discovery_offers,
+                                    hosted=hosted, blocked=blocked, restricted=bool(model_offer and model_offer.target),
+                                    pending_revision=bool(pending_revisions))
+                                for name in candidates:
+                                    versions[name] = discovery.definition_version(registry.require(name))
                         elif (call['name'] == content_tools.READ and set(args) == {'show_image'}
                               and (selection_error := existing_image_delivery.selection_rejection(runtime, request, args['show_image']))):
                             result = selection_error
@@ -3818,7 +3820,8 @@ async def _execute_tools_impl(
             else:
                 append_tool_images(prepared.messages, viewed_images, references=viewed_references)
             runtime.checkpoint_base[content_tools.STATE] = {
-                **state, 'names': sorted(names), 'observed_history': dict(list(observed.items())[-32:]),
+                **state, 'names': sorted(versions), 'candidate_versions': versions,
+                'observed_history': dict(list(observed.items())[-32:]),
             }
             if reads:
                 # Keep the original declaration. Only unresolved siblings continue.
@@ -5068,8 +5071,8 @@ async def _execute_tools_impl(
     if repeated_tool_call_guard and not recovery_only and tool_progress.can_wrap(runtime):
         scope = getattr(prepared, 'turn_authorization', None) or prepared.execution_context
         if not assistant_already_present:
-            outcome = tool_progress.resource_result(results)
-            if tool_progress.independent_reads(results):
+            outcome, independent = tool_progress.result_facts(results)
+            if independent:
                 # The original proposal guard owns confirmations and uncertain
                 # effects. Completed independent reads need fresh observations.
                 repeated_tool_call_nudge = None

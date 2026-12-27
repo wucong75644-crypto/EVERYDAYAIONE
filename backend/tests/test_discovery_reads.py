@@ -81,7 +81,7 @@ def mixed(monkeypatch, save=None):
     return r, p, h, q
 
 
-@pytest.mark.parametrize('query,status', [('搜索网页', 'check_next_turn'), ('zzzqqq', 'no_match')])
+@pytest.mark.parametrize('query,status', [('搜索网页', 'ready'), ('zzzqqq', 'no_match')])
 async def test_mixed_feedback(monkeypatch, query, status):
     from unittest.mock import Mock
     from services.handlers.chat import content_tools

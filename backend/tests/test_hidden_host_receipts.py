@@ -19,7 +19,7 @@ def digest(prepared, blocks):
 @pytest.mark.parametrize('query,status,expected', [
     ('zzzqqq', 'no_match', 'miss'),
     ('web_search', 'ready', 'returned'),
-    ('搜索网页', 'check_next_turn', 'returned'),
+    ('搜索网页', 'ready', 'returned'),
 ])
 async def test_one_turn_discovery(monkeypatch, query, status, expected):
     r, p, h, q = mixed(monkeypatch)

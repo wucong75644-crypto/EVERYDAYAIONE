@@ -835,7 +835,7 @@ def _reviewed_rank(entry, query):
     return 0
 
 
-def discover_by_key(context, query: str, blocked=(), *, registry=None):
+def discover_by_key(context, query: str, blocked=(), *, registry=None, offers=None):
     # Length applies before casefold, which may expand Unicode characters.
     from services.tools.model_contracts import describe_offer
     registry = registry or build_tool_catalog()
@@ -863,15 +863,31 @@ def discover_by_key(context, query: str, blocked=(), *, registry=None):
                 or not registry.check_access(spec.name, context, policy=policy).allowed):
             continue
         actions = policy.offered_actions(spec, context)
+        # Search only the actions shared by the sampled and live definitions.
+        # Apply this before scoring so a withdrawn action cannot consume a slot.
+        sampled = offers.get(spec.name) if offers is not None else None
+        if sampled is not None:
+            properties = sampled.get('parameters', {}).get('properties', {})
+            if actions is not None:
+                sent = properties.get('action', {}).get('enum', ())
+                actions = {key: value for key, value in actions.items() if key in sent}
         description = describe_offer(spec, context, actions)
         if description is None:
             continue
+        if sampled is not None and actions is None:
+            summary = sampled.get('description') or description
+            for key, _, guidance in spec.policy_rules.optional_effects:
+                if key not in properties or guidance not in description:
+                    summary = summary.replace(guidance, '')
+            description = summary
         description = description or spec.name
         if exact:
             exact_matches.append({'name': spec.name, 'description': description.splitlines()[0][:240]})
             continue
         if spec.discovery:
             entries = registry.discovery_entries(spec, context, actions=actions)
+            if sampled is not None and spec.policy_rules.optional_effects:
+                entries = [e for e in entries if e.action is None or e.action in properties]
             rank = max((_reviewed_rank(entry, term) for entry in entries for term in terms), default=0)
             if rank:
                 rank += 1  # Reviewed matches precede both legacy tiers.

@@ -20,7 +20,10 @@ def discovery_result(results):
         return None  # unavailable authority cannot prove an unchanged candidate scope
     if statuses == {'no_match'}:
         return 'empty', []
-    if statuses <= {'no_match', 'check_next_turn', 'ready'}:
+    if statuses <= {'no_match', 'check_next_turn', 'ready', 'mixed', 'hosted', 'prerequisite'} and (
+            statuses & {'check_next_turn', 'ready', 'mixed'}):
+        # Keep the ordered per-item states in the evidence. A changed candidate
+        # (e.g. loading completed) must break an otherwise repeated lookup.
         return 'candidates', [(row['status'], row['tools']) for row in results]
     return None  # corrections, revision requests and other control barriers own their recovery
 
@@ -81,7 +84,15 @@ def extend(window, observation):
     return (*window[-5:], observation)
 
 
-def resource_result(results):
+def result_facts(results):
+    """Two independent checks share only immutable definitions within this batch."""
+    from functools import cache
+    from services.tools.catalog import build_capability_catalog
+    catalog = cache(build_capability_catalog)
+    return resource_result(results, catalog=catalog), independent_reads(results, catalog=catalog)
+
+
+def resource_result(results, *, catalog=None):
     """Only retries classified by the resource owner are comparable across checkpoints."""
     from services.tools.result import ToolResult
     if len(results) != 1:
@@ -96,7 +107,7 @@ def resource_result(results):
         if isinstance(key, str) and result.execution.status == 'not_started':
             return 'resource', key
     elif (result.execution.status == 'succeeded' and not result.execution.cancelled
-          and (result.resource_revision or read_only([call]))):
+          and (result.resource_revision or read_only([call], catalog=catalog))):
         artifacts = result.artifacts
         if artifacts.emit_payloads or artifacts.form or artifacts.file_ref or artifacts.image_url:
             return None
@@ -125,11 +136,11 @@ def can_wrap(runtime):
             and getattr(runtime, 'task_requirement_review', None) is None)
 
 
-def read_only(calls):
+def read_only(calls, *, catalog=None):
     """Keep the hard stop for unknown or potentially effectful proposals."""
     from services.tools.catalog import build_capability_catalog
 
-    registry = build_capability_catalog()
+    registry = (catalog or build_capability_catalog)()
     return all((spec := registry.get(call['name'])) is not None
                and 'unknown' not in spec.effects
                and spec.policy_rules.operation == 'read' and not spec.policy_rules.optional_effects
@@ -147,10 +158,10 @@ def authorization_unavailable(results):
     return False
 
 
-def independent_reads(results):
+def independent_reads(results, *, catalog=None):
     from services.tools.result import ToolResult
     return bool(results) and all(
         isinstance(result, ToolResult) and result.status != 'confirmation_required'
         and result.execution.status in ('not_started', 'succeeded', 'failed')
         for _, result, _, _ in results
-    ) and read_only([call for call, _, _, _ in results])
+    ) and read_only([call for call, _, _, _ in results], catalog=catalog)
