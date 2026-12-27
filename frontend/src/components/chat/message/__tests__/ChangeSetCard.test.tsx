@@ -62,6 +62,30 @@ describe('ChangeSetCard', () => {
     expect(screen.queryByText('流程已结束')).not.toBeInTheDocument();
   });
 
+  it('distinguishes approved sources without showing raw URLs or claiming a trial', async () => {
+    vi.mocked(changeSetService.get).mockResolvedValue(makeChangeSet({
+      plan_snapshot: { candidate: { output_contract: { evidence_version: 1, allow_partial: false,
+        goals: [{ id: 'secret', kind: 'file', format: 'xlsx', period: '2026-08',
+          sources: ['https://user:secret@a.example/private?token=secret', '/private/secret'] }] } } },
+      checks: [{ ...makeChangeSet().checks[0], status: 'skipped', result: { full_run: false } }],
+    }));
+    render(<ChangeSetCard changeSetId="change-1" />);
+    expect(await screen.findByText('执行范围检查')).toBeVisible();
+    expect(screen.getByText(/目标 1 · 文件至少 1 项.*来源 1（a.example）、来源 2.*期间 2026-08/)).toBeVisible();
+    expect(screen.queryByText(/private|secret|完整试跑/)).toBeNull();
+  });
+
+  it('shows missing evidence from a full trial', async () => {
+    vi.mocked(changeSetService.get).mockResolvedValue(makeChangeSet({
+      checks: [{ ...makeChangeSet().checks[0], status: 'failed', result: { full_run: true,
+        completion_gate: { passed: false, coverage: { status: 'missing',
+          goals: [{ kind: 'read', matched: 0, minimum: 1, status: 'missing', missing_sources: 1 }] } } } }],
+    }));
+    render(<ChangeSetCard changeSetId="change-1" />);
+    expect(await screen.findByText('完整试跑')).toBeVisible();
+    expect(screen.getByText(/还缺 1 个来源/)).toBeVisible();
+  });
+
   it('reads the current ChangeSet and renders generic sections plus scheduled-task labels', async () => {
     render(<ChangeSetCard changeSetId="change-1" />);
 

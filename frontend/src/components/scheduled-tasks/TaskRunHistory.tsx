@@ -12,6 +12,7 @@ const DiagramBlock = lazy(() => import('../chat/message/DiagramBlock'));
 import { CheckCircle2, XCircle, Clock, Loader2, FileText } from 'lucide-react';
 import { useScheduledTaskStore } from '../../stores/useScheduledTaskStore';
 import { cn } from '../../utils/cn';
+import { DeliveryCoverage } from './DeliveryGoals';
 import type { TaskRun } from '../../types/scheduledTask';
 
 interface Props {
@@ -75,7 +76,10 @@ function ResultBlock({ block, runId }: { block: ContentPart; runId: string }) {
 }
 
 function RunRow({ run }: { run: TaskRun }) {
-  const config = STATUS_CONFIG[run.status] || STATUS_CONFIG.skipped;
+  const gate = run.completion_gate;
+  const partial = run.status === 'success' && gate?.passed === true && gate.coverage?.status === 'partial';
+  const config = partial ? { ...STATUS_CONFIG.success, label: '部分交付', color: 'text-warning' }
+    : STATUS_CONFIG[run.status] || STATUS_CONFIG.skipped;
   const Icon = config.icon;
   const isRunning = run.status === 'running';
 
@@ -107,6 +111,7 @@ function RunRow({ run }: { run: TaskRun }) {
             <span className="text-[var(--s-text-tertiary)]">{run.credits_used} 积分</span>
           )}
         </div>
+        <DeliveryCoverage gate={gate} />
         {run.notification_decision?.reason && <p className="text-xs">{run.notification_decision.reason}</p>}
         {run.result_summary && (
           <p className="text-xs text-[var(--s-text-secondary)] mt-0.5 whitespace-pre-wrap">
@@ -119,12 +124,13 @@ function RunRow({ run }: { run: TaskRun }) {
         </details>}
         {run.error_message && (
           <p className="text-xs text-[var(--s-error)] mt-0.5 line-clamp-2">
-            {run.error_message}
+            {gate?.coverage && Array.isArray(gate.reasons) && gate.reasons.some(reason => run.error_message?.includes(reason))
+              ? '交付检查未通过，请核对任务要求。' : run.error_message}
           </p>
         )}
         {run.events && run.events.length > 0 && (
           <div className="mt-1 space-y-0.5 border-l border-[var(--s-border-subtle)] pl-2">
-            {run.events.map((event, index) => (
+            {run.events.filter(event => !gate?.coverage || event.event_type !== 'completion_gate').map((event, index) => (
               <p key={`${event.event_type}-${event.tool_name || index}`} className="text-[11px] text-[var(--s-text-tertiary)]">
                 {event.tool_name || event.event_type} · {event.status}
                 {event.summary ? ` · ${event.summary}` : ''}

@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Tuple
 from loguru import logger
 
 from services.agent.erp_agent_types import is_context_length_error
+from services.agent import scheduled_evidence
 from services.agent.loop_hooks import LoopHook, ToolAuditHook
 from services.agent.loop_types import (
     HookContext, LoopConfig, LoopResult, LoopStrategy,
@@ -95,6 +96,8 @@ class ToolLoopExecutor:
         self._recent_calls: List[str] = []
         self._turn_tool_outcomes: List[Tuple[str, Any, str]] = []
         self._turn_receipts: dict[int, dict] = {}
+        self._scheduled = getattr(executor, "execution_mode", None) in ("scheduled", "preflight")
+        self._pending_evidence = []
         self._builtin_events: dict[tuple[str, str], dict] = {}
 
     # ========================================
@@ -134,6 +137,7 @@ class ToolLoopExecutor:
         total_tokens = 0
         is_llm_synthesis = False
         empty_turns = 0
+        self._pending_evidence.clear()
         self._recent_calls.clear()
         previous_batch_rejected = False
         context_recovery_used = False
@@ -358,6 +362,10 @@ class ToolLoopExecutor:
                 if self._scope.check(self.executor.tool_runtime, hook_ctx.budget):
                     break
 
+        if is_llm_synthesis and not stop_reason and self._pending_evidence:
+            await scheduled_evidence.verify_workspace(
+                self.executor.tool_runtime, self._pending_evidence, self._emit_payloads,
+            )
         if is_llm_synthesis and self._scope.check(self.executor.tool_runtime, hook_ctx.budget):
             stop_reason = self._scope.stopped
             is_llm_synthesis = False
@@ -564,6 +572,8 @@ class ToolLoopExecutor:
         hosted = consumed_functions(self.consumed_attempt).hosted if events else ()
         for key, event in events.items():
             row, links = builtin_outcome(event, self.consumed_attempt, hosted)
+            if self._scheduled:
+                scheduled_evidence.hosted_evidence(row, self.consumed_attempt)
             self._builtin_events[key] = row
             if row['status'] == 'completed':
                 self._builtin_executed = True
@@ -688,7 +698,8 @@ class ToolLoopExecutor:
                 tool_name=tc['name'], tool_call_id=tc['id'], status=status,
                 **(facts or dict(dispatch='not_started', business_status='not_started', coverage='unknown')),
             )
-
+            if self._scheduled:
+                scheduled_evidence.remember(self._pending_evidence, self._turn_receipts[id(tc)], result)
 
         asst_msg: Dict[str, Any] = {
             "role": "assistant", "content": turn_text or None,

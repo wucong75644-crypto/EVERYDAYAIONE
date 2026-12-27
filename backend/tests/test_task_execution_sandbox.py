@@ -86,6 +86,9 @@ async def test_code_output_is_real_file_and_replays_without_running_worker_twice
     assert 'path' not in found.result['outputs'][0]
     imported=await controller.control('import_task_code_result',{'expected_revision':controller.state.revision,'operation_id':op.id},call_id='import')
     assert imported.result['ok'],imported.result
+    from services.task_execution.native_files import workspace_file_key
+    assert controller.state.artifacts[-1].workspace_file_key == workspace_file_key(
+        controller.state, {'workspace_path': '下载/report.zip'})
     done=await controller.control('complete_task_step',{'expected_revision':controller.state.revision,'step_id':'code',
         'artifact_ids':[imported.result['imported_artifact_id']]},call_id='complete')
     assert done.result['ok'] and finish(controller.state).status=='completed'

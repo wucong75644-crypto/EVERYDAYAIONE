@@ -117,7 +117,14 @@ async def test_actual_safe_read_journal_and_argument_witness_survive_context_com
         '_task_execution':next_state.model_dump(mode='json'),'_task_read_arguments':runtime.task_read_arguments},expected=state.revision)
     recovered=(await reader.native_result(next_state,artifact_id=artifact.id))['record']
     recovered_body=read_result(next_state,artifact,recovered,context=context)
-    if kind=='file':assert recovered_body['content_sha256']==body['content_sha256']
+    if kind=='file':
+        from services.task_execution.native_files import workspace_file_key
+        from services.task_execution.contracts import TaskError
+        assert recovered_body['content_sha256']==body['content_sha256']
+        assert artifact.workspace_file_key == workspace_file_key(state,body)
+        assert 'workspace_file_key' not in recovered_body
+        with pytest.raises(TaskError,match='TASK_NATIVE_RESULT_CHANGED'):
+            read_result(next_state,artifact.model_copy(update={'workspace_file_key':'0'*64}),recovered,context=context)
     else:assert recovered_body['data']==body['data']
     assert recovered_body['result_status']==result.status
     if empty:assert body['data']==[] and body['result_status']=='empty'

@@ -381,11 +381,13 @@ def import_result(state,value,record,*,owner_task_id,context,registry):
         checksum=hashlib.sha256(text.encode()).hexdigest()
         extra={'text':text,'cached':result.execution.cached,'replayed':result.execution.replayed}
     identity=digest([record['id'],value.step_id,value.kind,checksum])
+    from .native_files import workspace_file_key
     extra['result_status']=result.status
     extra['business_facts']=result.business_facts()
     validations=('artifact.exists',VALIDATOR)+((EMPTY_VALIDATOR,) if result.status=='empty' else ())
     if spec.executor_type=='mcp':validations+=(MCP_VALIDATOR,)
     artifact=Artifact(id='native-read-'+identity[:32],kind=value.kind,reference='task-native-result:'+record['id'],
+        workspace_file_key=workspace_file_key(state, extra) if value.kind == 'file' else None,
         sha256=checksum,source_task_id=UUID(record['task_id']),delivery_task_id=UUID(str(owner_task_id)),
         source_call_id=record['tool_call_id'],step_id=step.id,validations=validations,inline_text=text)
     return artifact,extra
@@ -428,9 +430,11 @@ def read_result(state,artifact,record,*,context=None):
             or audit.get('args_hash')!=record.get('args_hash')):raise ValueError()
         if extension['kind']=='agent' and raw.status!=expected_status:raise ValueError()
         if artifact.kind=='file':
-            from .native_files import verify_file
+            from .native_files import verify_file, workspace_file_key
             checksum,value=verify_file(state,extension,context)
-            if checksum!=artifact.sha256:raise ValueError()
+            if checksum != artifact.sha256 or (artifact.workspace_file_key
+                    and artifact.workspace_file_key != workspace_file_key(state, value)):
+                raise ValueError()
         elif artifact.kind=='data':
             if result.artifacts.data is None:raise ValueError()
             value={'data':result.artifacts.data,'columns':extension['raw'].get('columns')}

@@ -91,3 +91,17 @@ it.each([
   expect(screen.getByText('成功')).toBeVisible();
   expect(screen.getByText(label)).toBeVisible();
 });
+
+it('separates partial output from delivery failure without leaking gate reasons', () => {
+  state.tasks[0].status = 'paused';
+  state.runs.t1 = [{ id: 'r1', task_id: 't1', org_id: 'o1', status: 'success',
+    started_at: new Date().toISOString(), credits_used: 0, tokens_used: 0, push_status: 'push_failed',
+    completion_gate: { passed: true, reasons: ['goal_missing:private'], coverage: { status: 'partial',
+      goals: [{ kind: 'source', matched: 0, minimum: 1, status: 'missing', missing_sources: 1 }] } },
+    events: [{ event_type: 'completion_gate', status: 'passed', summary: 'goal_missing:private' }] }];
+  render(<TaskRunHistory taskId="t1" />);
+  expect(screen.getByText('部分交付')).toBeVisible();
+  expect(screen.getByText('通知投递失败')).toBeVisible();
+  expect(screen.getByText(/还缺 1 个来源/)).toBeVisible();
+  expect(screen.queryByText(/private/)).toBeNull();
+});

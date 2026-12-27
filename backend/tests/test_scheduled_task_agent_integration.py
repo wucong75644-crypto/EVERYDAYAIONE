@@ -178,9 +178,8 @@ class TestExecuteHappyPath:
 
     @pytest.mark.asyncio
     async def test_single_turn_direct_reply(self):
-        """force_tool_use_first=True: 首轮纯文本被忽略，连续2次空工具后采用文本"""
+        """资料充分的解释任务仅需一轮"""
         adapter = FakeAdapter([
-            {"text": "昨日销售总额 12.5 万元", "tool_calls": []},
             {"text": "昨日销售总额 12.5 万元", "tool_calls": []},
         ])
         executor = FakeToolExecutor()
@@ -189,11 +188,12 @@ class TestExecuteHappyPath:
              patch("services.adapters.factory.create_chat_adapter", return_value=adapter), \
              patch("services.agent.tool_executor.ToolExecutor", return_value=executor):
 
-            agent = ScheduledTaskAgent(MagicMock(), make_task())
+            agent = ScheduledTaskAgent(MagicMock(), make_task(prompt="用一句话复述昨日销售总额 12.5 万元"))
             result = await agent.execute()
 
         assert result.status == "success"
-        assert adapter.call_count == 2
+        assert adapter.call_count == 1
+        executor.handler.assert_not_awaited()
         assert "12.5 万" in result.text
         assert result.tools_called == []
         assert result.tokens_used > 0
@@ -229,10 +229,8 @@ class TestExecuteHappyPath:
         assert executor.calls[0][0] == "erp_agent"
 
     @pytest.mark.asyncio
-    async def test_extract_emit_payloads_from_sandbox_output(self):
-        """工具结果中含 [EMIT] marker → ToolLoopExecutor 解析 → result.files (emit_payloads)。
-        沙盒 IO 统一协议:沙盒主进程不再产 [FILE] marker,LLM 调 emit_file 由 tool_loop_executor 接管。
-        """
+    async def test_text_marker_is_not_a_verified_file(self):
+        """A model-visible marker cannot substitute for a host receipt."""
         sandbox_output = (
             "已生成文件\n"
             '[EMIT]{"kind":"file","path":"下载/销售日报.xlsx",'
@@ -254,10 +252,10 @@ class TestExecuteHappyPath:
             agent = ScheduledTaskAgent(MagicMock(), make_task())
             result = await agent.execute()
 
-        assert result.status == "success"
-        # [EMIT] marker 由 ToolLoopExecutor 解析,但 file/image 因没有真实文件
-        # 跳过上传,这里只验证 status 和文本流程,emit_payloads 长度允许 0
-        # (file 上传依赖真实 host_dir + 文件存在,FakeToolExecutor 不提供)
+        assert result.status == "error"
+        assert "loop_stopped:wrap_up_failure" in result.completion_gate["reasons"]
+        assert not result.files and not result.content_blocks
+        assert len(executor.calls) == 1
         assert "销售日报" in result.text
 
     @pytest.mark.asyncio
@@ -370,7 +368,7 @@ class TestExecuteSafetyGuards:
             "erp_agent": RuntimeError("ERP 接口超时"),
         })
 
-        with patch("config.phase_tools.build_domain_tools", return_value=[]), \
+        with patch("services.agent.tool_audit.record_tool_audit", new_callable=AsyncMock) as audit, \
              patch("services.adapters.factory.create_chat_adapter", return_value=adapter), \
              patch("services.agent.tool_executor.ToolExecutor", return_value=executor):
 
@@ -378,7 +376,11 @@ class TestExecuteSafetyGuards:
             result = await agent.execute()
 
         assert result.status == "error"
-        assert "execution=uncertain" in result.error_message
+        audit.assert_called_once()
+        entry = audit.call_args.args[1]
+        assert entry.tool_name == "erp_agent" and entry.execution["status"] == "uncertain"
+        assert "loop_stopped:wrap_up_failure" in result.completion_gate["reasons"]
+        assert result.error_message and "execution=" not in result.error_message
         assert len(executor.calls) == 1
         assert result.tools_called == ["erp_agent"]
 
@@ -472,13 +474,11 @@ class TestSummaryGeneration:
 
     @pytest.mark.asyncio
     async def test_long_text_triggers_summary_call(self):
-        """text 超过 500 字 → 调用 LLM 生成摘要（force_tool_use_first 需连续2轮空工具）"""
+        """text 超过 500 字 → 调用 LLM 生成摘要"""
         long_text = "数据" * 300  # 600 字
         adapter = FakeAdapter([
             {"text": long_text, "tool_calls": []},
-            # 第2轮：force_tool_use_first 强制再来一轮，仍输出长文本
-            {"text": long_text, "tool_calls": []},
-            # 第3次调用是 _generate_summary
+            # 第2次调用是 _generate_summary
             {"text": "200 字摘要", "tool_calls": []},
         ])
         executor = FakeToolExecutor()
@@ -510,7 +510,7 @@ class TestTemplatePreparation:
         user_msg = messages[-1]["content"]
         assert "模板文件" in user_msg
         assert "销售模板.xlsx" in user_msg
-        assert "pd.read_excel" in user_msg
+        assert "按模板格式" in user_msg and "下载/x.xlsx" not in user_msg
 
 
 def test_context_overflow_recovery_preserves_user_turn_once():

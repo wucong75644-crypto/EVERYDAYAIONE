@@ -10,7 +10,7 @@ from typing import Literal
 from pydantic import Field, ValidationError, field_validator
 
 from .native_results import native_reference
-from .contracts import Artifact, Digest, Fact, Key, TaskError, TaskState, WorkPlan
+from .contracts import Artifact, Digest, Fact, Key, TaskError, TaskState, WorkPlan, requirement_coverage
 from .reducer import (complete_step, finish, missing_requirements, ready_steps,
                       register_artifacts, revise_plan)
 from .image_resources import BindImageResources
@@ -169,7 +169,8 @@ class TaskController:
                 'steps': [s.model_dump(mode='json') for s in self.state.steps],
                 'ready_step_ids': [s.id for s in ready_steps(self.state)],
                 'missing_requirement_ids': list(missing_requirements(self.state)),
-                'artifacts': [a.model_dump(mode='json', exclude={'inline_text'}) for a in self.state.artifacts],
+                'requirement_coverage': requirement_coverage(self.state),
+                'artifacts': [a.model_dump(mode='json', exclude={'inline_text', 'workspace_file_key'}) for a in self.state.artifacts],
                 'completed_step_ids': [r.step_id for r in self.state.results if r.step_id in {s.id for s in self.state.steps}],
                 'requirements_revision':self.state.requirements_revision,
                 'verified_user_changes':[v.message for v in self.state.requirements_history]}
@@ -311,7 +312,9 @@ class TaskController:
         try:identity,index=artifact.reference.removeprefix('sandbox-result:').rsplit(':',1);index=int(index)
         except (ValueError,TypeError):raise TaskError('TASK_SANDBOX_RESULT_UNVERIFIED') from None
         actual,value=await self._code_result(identity,kind=artifact.kind,index=index)
-        if actual.sha256!=artifact.sha256 or actual.reference!=artifact.reference:raise TaskError('TASK_SANDBOX_OUTPUT_CHANGED')
+        if (actual.sha256 != artifact.sha256 or actual.reference != artifact.reference
+                or (artifact.workspace_file_key and actual.workspace_file_key != artifact.workspace_file_key)):
+            raise TaskError('TASK_SANDBOX_OUTPUT_CHANGED')
         return value
 
     async def _read_image_artifact(self, artifact):
@@ -491,6 +494,7 @@ class TaskController:
                 if self.plan_fact_guard is None:raise TaskError('TASK_PLAN_FACT_SOURCE_RESOLVER_UNAVAILABLE')
                 await self.plan_fact_guard(self.state,artifact.step_id,[artifact.id],value.fact_references,force=True)
                 return ControlOutcome({'ok':True,'status':'fact_review_pending','revision':self.state.revision,
+                    'requirement_coverage': requirement_coverage(self.state),
                     'instruction':'等待宿主核验新的原图/事实来源；未改写原规划或完成状态，未执行生图。'})
             elif name in {'import_task_result','read_task_result'}:
                 if self.artifact_reader is None:raise TaskError('TASK_ARTIFACT_READER_UNAVAILABLE')

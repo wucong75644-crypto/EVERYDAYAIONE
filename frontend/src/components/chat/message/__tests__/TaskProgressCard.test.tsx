@@ -21,6 +21,15 @@ beforeEach(() => { vi.useFakeTimers(); visibility.inView = true; vi.clearAllMock
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 describe('authenticated task progress', () => {
+  it('reports partial requirements separately from steps', async () => {
+    load.mockResolvedValue({ ...base, requirement_coverage: [
+      { kind: 'image', matched: 1, minimum: 3, status: 'partial' },
+    ] });
+    render(<TaskProgressCard rootTaskId={root} messageId="message" />);
+    await tick();
+    expect(screen.getByText('目标 1 · 图片 1/3 · 部分满足')).toBeVisible();
+  });
+
   it('does not turn accepted operations into completed output', async () => {
     load.mockResolvedValue(base);
     render(<TaskProgressCard rootTaskId={root} messageId="message" />);

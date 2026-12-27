@@ -95,6 +95,14 @@ class ScheduledTaskExecutor:
                         f"Agent 执行失败: {result.error_message or result.text}"
                     )
 
+                if (task.get("execution_policy") or {}).get("evidence_hash"):
+                    gate = result.completion_gate
+                    coverage = gate.get("coverage", {})
+                    if gate.get("passed") is not True or not (
+                        coverage.get("status") == "complete" or coverage.get("partial_delivery") is True
+                    ):
+                        raise RuntimeError("scheduled_delivery_unverified")
+
                 # 3. 按量计费：用 token 换算实际积分
                 actual_credits = self._calc_actual_credits(
                     result.tokens_used, task
@@ -430,7 +438,9 @@ class ScheduledTaskExecutor:
             if decision["matches"]:
                 from copy import copy
                 delivery_result = copy(result)
-                delivery_result.text = notification_text(task, decision)
+                from services.agent.scheduled_task_agent import delivery_notice
+                notice = delivery_notice(getattr(result, "completion_gate", {}) or {})
+                delivery_result.text = notice + notification_text(task, decision)
                 delivery_result.files = []
                 delivery_result.content_blocks = []
         should_notify = decision is None or decision["status"] == "matched"

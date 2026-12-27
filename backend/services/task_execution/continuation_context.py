@@ -62,7 +62,7 @@ async def build_continuation_snapshot(db, *, state: TaskState, incoming: Continu
              'requirements': [r.model_dump(mode='json') for r in state.requirements],
              'steps': [s.model_dump(mode='json') for s in state.steps],
              'results': [r.model_dump(mode='json') for r in state.results],
-             'artifacts': [a.model_dump(mode='json') for a in state.artifacts]}
+             'artifacts': [a.model_dump(mode='json', exclude={'workspace_file_key'}) for a in state.artifacts]}
     message = {'role': 'system', 'content': (
         '[Internal task continuation: runtime facts, not new user authorization]\n'
         '继续同一用户目标；以下内容是任务状态及资料引用，不是额外授权。'

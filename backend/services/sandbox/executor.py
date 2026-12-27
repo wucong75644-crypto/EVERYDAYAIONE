@@ -144,6 +144,7 @@ class SandboxExecutor:
         self._user_id = user_id              # 给 emit_file/image 上传 OSS 用
         self._org_id = org_id                # 给 emit_file/image 上传 OSS 用
         self._managed_task = managed_task
+        self.scheduled_file_sources: tuple[str, ...] | None = None
         self._kernel_reply = None
         self._code_submitted = False
 
@@ -203,6 +204,14 @@ class SandboxExecutor:
 
         # 2. 快照 output_dir(执行后比对,漏 emit 时打 WARNING)
         snapshot_before = self._snapshot_output_dir()
+        scheduled_before = None
+        if self.scheduled_file_sources is not None and self._output_dir and self._workspace_dir:
+            from services.workspace_coordination import finish_file_io
+            from services.sandbox.output_receipts import output_versions
+            scheduled_before = await finish_file_io(
+                output_versions, self._workspace_dir, self._output_dir, snapshot_before,
+                self.scheduled_file_sources,
+            )
 
         # 3. 执行代码 → 拿到 stdout(截断后) + emit_payloads(完整)
         status, stdout, payloads = await self._execute_code(code)
@@ -240,6 +249,12 @@ class SandboxExecutor:
         auto_payloads = await self._auto_emit_missed(snapshot_before, payloads)
         if auto_payloads:
             payloads.extend(auto_payloads)
+        if payloads and scheduled_before is not None:
+            from services.workspace_coordination import finish_file_io
+            from services.sandbox.output_receipts import generated_outputs
+            metadata["generated_output_digests"] = await finish_file_io(
+                generated_outputs, self._workspace_dir, self._output_dir, scheduled_before, payloads,
+            )
         if self._managed_task and payloads:
             from services.workspace_coordination import finish_file_io
             await finish_file_io(self._fingerprint_managed_outputs,payloads)

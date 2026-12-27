@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from services.conversation_commands import SafePoint
 
-from .contracts import TaskError, TaskState
+from .contracts import TaskError, TaskState, requirement_coverage
 from .controller import CONTROL_INPUTS, TaskController
 from .reducer import consume_model_round, finish, missing_requirements
 from .bootstrap import START_TASK
@@ -203,6 +203,7 @@ async def review_model_completion(*, runtime, prepared, blocks, build_checkpoint
             'status': 'active' if again else 'partial'})
         prepared.messages.append({'role': 'system', 'content': '[Task completion check]\n'
             + json.dumps({'code': str(exc), 'missing_requirement_ids': missing_requirements(state),
+                'requirement_coverage': requirement_coverage(state),
                 'continue_task': again,
                 'instruction': '根据已保存成果继续剩余工作；不要重复已受理操作，不需要重复询问已有授权。'
                                if again else '本次达到执行预算，保留未完成项与已有成果。'}, ensure_ascii=False)})

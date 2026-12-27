@@ -166,7 +166,9 @@ def import_result(state,operation,record,*,kind,index,context,registry,owner_tas
         else:raise ValueError()
     except (ValueError,TypeError,KeyError,AttributeError,IndexError):raise TaskError('TASK_SANDBOX_RESULT_UNVERIFIED') from None
     identity=digest([operation.id,kind,index,checksum])
+    from .native_files import workspace_file_key
     artifact=Artifact(id='sandbox-'+identity[:32],kind=kind,reference='sandbox-result:'+operation.id+':'+str(index),sha256=checksum,
+        workspace_file_key=workspace_file_key(state, value) if kind == 'file' else None,
         source_task_id=operation.owner_task_id,delivery_task_id=UUID(str(owner_task_id)),source_call_id=operation.invocation_id,
         step_id=operation.step_id,inline_text=text,validations=('artifact.exists',VALIDATOR))
     return artifact,value

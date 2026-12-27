@@ -1,3 +1,4 @@
+import { GoalProgressList } from '../../scheduled-tasks/DeliveryGoals';
 import { useEffect, useRef, useState } from 'react';
 import { isAxiosError } from 'axios';
 import { pauseTaskByMessageId, cancelTaskByMessageId } from '../../../services/message';
@@ -119,6 +120,7 @@ function ProgressView({ rootTaskId, messageId, presentation, onResume, requirePl
     {value && <>
       {!modelDirected && <p className="mt-1 text-xs text-text-tertiary">已完成 {value.completed_steps}/{value.total_steps} 个步骤 · 已满足 {value.completed_requirements}/{value.total_requirements} 项交付要求</p>}
       {modelDirected && value.image_jobs && value.image_jobs.total > 0 && <p className="mt-1 text-xs text-text-tertiary">已有 {value.image_jobs.completed} 张图片完成</p>}
+      {!modelDirected && <GoalProgressList rows={value.requirement_coverage} />}
       {value.pending_results > 0 && <p className="mt-1 text-xs">有 {value.pending_results} 项操作已受理，尚未确认最终结果。</p>}
       {value.unconfirmed_results > 0 && <p className="mt-1 text-xs">有 {value.unconfirmed_results} 项操作结果待核实，请勿重复提交。</p>}
       {(pausable.has(value.status) || value.status === 'paused') && <div className="mt-2 flex gap-3">

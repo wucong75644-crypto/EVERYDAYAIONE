@@ -5,6 +5,14 @@ from .contracts import TaskError
 from .reducer import digest
 
 
+def workspace_file_key(state, verified):
+    """Count the same verified workspace path once across calls and exports.
+
+    The receipt and content digests remain independent version checks.
+    """
+    return digest([str(state.org_id), state.execution_identity.workspace_owner_id, verified['workspace_path']])
+
+
 def verify_file(state,extension,context):
     from core.config import get_settings
     from services.file_executor import FileExecutor

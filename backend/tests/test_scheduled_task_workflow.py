@@ -63,7 +63,8 @@ def test_completion_gate_requires_user_confirmed_tool_coverage():
     }, timeout_sec=180)
     result = SimpleNamespace(
         stop_reason="", is_llm_synthesis=True, text="已完成", tools_called=["erp_agent"],
-        tool_outcomes=[{"tool_name": "erp_agent", "status": "success"}],
+        tool_outcomes=[{"tool_name": "erp_agent", "status": "success",
+                        "dispatch": "started", "business_status": "success"}],
     )
     gate = completion_gate(result=result, policy=policy)
     assert gate["passed"] is False
@@ -87,7 +88,7 @@ def test_completion_gate_requires_required_tool_to_succeed_not_just_be_requested
 async def test_create_plan_uses_gateway_stream_and_closes_session() -> None:
     async def stream_chat(**_kwargs):
         yield SimpleNamespace(
-            content='{"objective":"日报","allowed_tools":["erp_agent"],"steps":[{"id":"query","intent":"查询数据","tools":["erp_agent"],"required":true}],"output_contract":{"allow_empty_result":false,"required_evidence":[]}}',
+            content='{"objective":"日报","allowed_tools":["erp_agent"],"steps":[{"id":"query","intent":"查询数据","tools":["erp_agent"],"required":true}],"output_contract":{"allow_empty_result":false,"goals":[{"id":"data","kind":"result"}],"required_evidence":["data"]}}',
             prompt_tokens=4,
             completion_tokens=6,
             finish_reason="stop",
@@ -112,6 +113,39 @@ async def test_create_plan_uses_gateway_stream_and_closes_session() -> None:
     assert plan["objective"] == "日报"
     assert policy.allowed_tools == frozenset({"erp_agent"})
     gateway.open_chat.assert_called_once()
+    session.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("contract,error", [
+    ({"allow_empty_result": False, "required_evidence": []}, "goals"),
+    ({"goals": [{"id": "data", "kind": "result"}],
+      "required_evidence": ["data", "生成新的日报文件"]}, "required_evidence"),
+    ({"goals": [{"id": "note", "kind": "text"}],
+      "required_evidence": ["生成新的日报文件"]}, "required_evidence"),
+    ({"goals": [{"id": "note", "kind": "text"}]}, None),
+])
+async def test_new_plan_requires_explicit_goals_even_with_optional_steps(contract, error):
+    import json
+
+    async def stream_chat(**kwargs):
+        raw = {"objective": "日报", "steps": [{"tools": ["web_search"], "required": False}],
+               "output_contract": contract}
+        yield SimpleNamespace(content=json.dumps(raw), prompt_tokens=1, completion_tokens=1, finish_reason="stop")
+
+    session = SimpleNamespace(stream_chat=stream_chat, close=AsyncMock())
+    definition = {"name": "日报", "prompt": "生成新的日报文件" if error else "解释日报",
+                  "schedule_type": "daily", "timeout_sec": 180}
+    with patch("services.model_gateway.get_model_gateway") as gateway:
+        gateway.return_value.open_chat.return_value = session
+        if error:
+            with pytest.raises(ValueError, match=error):
+                await create_plan(db=Mock(), org_id="org", definition=definition)
+        else:
+            plan, policy = await create_plan(db=Mock(), org_id="org", definition=definition)
+            assert not policy.required_tools
+            result = SimpleNamespace(text="说明", is_llm_synthesis=True, tool_outcomes=[])
+            assert completion_gate(result=result, policy=policy, plan_snapshot=plan)["passed"]
     session.close.assert_awaited_once()
 
 
@@ -171,7 +205,8 @@ async def test_scheduled_release_roundtrip(allow):
             assert restored.required_tools == policy.required_tools == {"web_search"}
             assert restored.allowed_tools == policy.allowed_tools == {"web_search", "file_search"}
             result = SimpleNamespace(text="查询结果为空", is_llm_synthesis=True,
-                                     tool_outcomes=[{"tool_name": "web_search", "status": "success"}])
+                                     tool_outcomes=[{"tool_name": "web_search", "status": "success",
+                                                     "dispatch": "started", "business_status": "empty"}])
             assert completion_gate(result=result, policy=restored)["passed"] is allow
             base = dict(snapshot, execution_policy=saved, plan_snapshot=release.as_dict())
         assert planner.await_count == 2
@@ -257,17 +292,20 @@ async def test_invalid_model_boolean_fails_draft_before_trial():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["begin", "propose"])
-@pytest.mark.parametrize("allow,statuses,text,passed", [
-    (True, ["timeout"], "查询结果为空", False),
-    (True, ["error"], "查询结果为空", False),
-    (True, ["not_dispatched"], "查询结果为空", False),
-    (True, [], "查询结果为空", False),
-    (True, [], "普通解释", True),
-    (True, ["success"], "查询结果为空", True),
-    (True, ["success", "error"], "查询结果为空", True),
-    (False, ["success"], "查询结果为空", False),
+@pytest.mark.parametrize("allow,statuses,kind,text,passed", [
+    (True, ["timeout"], "result", "查询结果为空", False),
+    (True, ["error"], "result", "查询结果为空", False),
+    (True, ["not_dispatched"], "result", "查询结果为空", False),
+    (True, [], "result", "查询结果为空", False),
+    (True, [], "result", "没有查到相关记录", False),
+    (True, [], "text", "普通解释", True),
+    (False, [], "text", "原文引用查询结果为空", True),
+    (True, ["success"], "result", "查询结果为空", True),
+    (True, ["success", "error"], "result", "查询结果为空", True),
+    (False, ["success"], "result", "查询结果为空", False),
+    (False, ["success"], "result", "没有查到相关记录", False),
 ])
-async def test_preflight_and_execution_consume_same_release_once(entry, allow, statuses, text, passed):
+async def test_preflight_and_execution_consume_same_release_once(entry, allow, statuses, kind, text, passed):
     import json
     from services.agent.loop_types import LoopResult
     from services.agent.scheduled_task_agent import ScheduledTaskAgent
@@ -282,6 +320,9 @@ async def test_preflight_and_execution_consume_same_release_once(entry, allow, s
     raw["steps"][0]["required"] = False
     raw["output_contract"]["allow_empty_result"] = allow
 
+    raw["output_contract"]["goals"] = [{"id": "delivery", "kind": kind,
+                                        "allow_empty": kind == "result" and allow}]
+
     async def stream_chat(**kwargs):
         yield SimpleNamespace(content=json.dumps(raw), prompt_tokens=4, completion_tokens=6, finish_reason="stop")
 
@@ -290,7 +331,8 @@ async def test_preflight_and_execution_consume_same_release_once(entry, allow, s
     loop = Mock()
     loop.run = AsyncMock(return_value=LoopResult(
         text=text, total_tokens=42, turns=2, is_llm_synthesis=True,
-        tool_outcomes=[{"tool_name": name, "status": status}
+        tool_outcomes=[{"tool_name": name, "status": status, "dispatch": "started",
+                        "origin": "local", "business_status": "empty" if status == "success" else status}
                        for name, status in zip(raw["allowed_tools"], statuses)],
     ))
     with (
@@ -338,6 +380,7 @@ async def test_optional_empty_query_real_loop(mode, args, calls, typed):
 
     raw = _raw_plan()
     raw["steps"][0]["required"] = False
+    raw["output_contract"]["goals"] = [{"id": "query", "kind": "result", "allow_empty": True}]
     plan, policy = _compile(raw)
     task = make_task()
     task.update(plan_snapshot=plan, execution_policy=policy.as_dict())
@@ -364,7 +407,7 @@ async def test_optional_empty_query_real_loop(mode, args, calls, typed):
     verified_empty = typed and calls
     assert result.status == ("success" if verified_empty else "error")
     assert result.completion_gate["successful_tools"] == (["web_search"] if verified_empty else [])
-    assert result.completion_gate["reasons"] == ([] if verified_empty else ["empty_business_result"])
+    assert result.completion_gate["reasons"] == ([] if verified_empty else ["goal_missing:query"])
 
 
 @pytest.mark.asyncio
@@ -373,6 +416,7 @@ async def test_news_plan_uses_only_step_tools_as_model_input():
 
     raw = _raw_plan()
     del raw["allowed_tools"]
+    raw["output_contract"]["goals"] = [{"id": "news", "kind": "source"}]
     raw["steps"].append({"tools": ["web_search", "code_execute"], "required": True})
     seen = []
 

@@ -137,6 +137,9 @@ def submission_assessment(operation: str, base: Mapping, proposed: Mapping,
                 or int(proposed.get("timeout_sec") or 0) > 180):
             reasons.append("usage_requires_review")
     else:
+        previous = (base.get("execution_policy") or {}).get("evidence_hash")
+        if previous != policy.get("evidence_hash"):
+            reasons.append("delivery_goals_changed")
         if not _same_skill_binding(base, proposed):
             reasons.append("skill_binding_changed")
         if not instruction_scope_preserved(base, proposed):

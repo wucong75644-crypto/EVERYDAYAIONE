@@ -196,7 +196,29 @@
 
 **通用循环与定时任务。** [通用循环](../../backend/services/agent/tool_loop_executor.py)在 `LoopResult.tool_outcomes` 中保留原工具名和状态，并按轮次、尝试和调用记录事实。本地调用沿用审计口径。供应商内置事件单列为 `origin=builtin`，只取同一次实际消费的托管结果及可公开来源。声明可用不能证明已执行，内置事件不计入本地成功工具。
 
-[定时结算](../../backend/services/scheduler/scheduled_task_workflow.py)对有结构化证据的本地记录同时核对审计成功、启动或复用、业务结果和分页缺口。等待、未知和部分结果不能满足必需工具的成功条件。有效空还须符合 `allow_empty_result`。旧双字段记录保留兼容判断。缺少已验证的授权工具成功结果时，保留原有空查询否决保护，不能凭正文新增通过依据。复核时用[同文不同状态](../../backend/tests/test_result_facts_26.py)和[循环与结算对照](../../backend/tests/test_loop_outcomes_26.py)比较真实出口。
+### 交付目标与证据核验
+
+以下为 31–33 号本地候选，未部署。模型决定如何在授权范围内完成目标。服务端分别核对必需方法、交付物和实际送达。
+
+**聊天任务。** [目标覆盖](../../backend/services/task_execution/contracts.py)只汇总当前版本中与目标关联、已产出结果的步骤，按产物种类和校验记录计数。新工作区文件按主体、组织和路径对应的标识去重，同一路径经多次调用不能充当多个文件。旧记录缺少标识时沿用原引用。[进度](../../backend/services/task_execution/progress.py)的 `requirement_coverage` 给出目标编号、类型、已核数量、最低数量和 `complete / partial / missing`。这是当时的核验记录，再次使用仍要核对当前访问权和版本。模型直接调用模式的内部绑定不作为用户目标展示。
+
+**定时审批。** [新建与重新规划](../../backend/services/scheduler/scheduled_task_workflow.py)时，`create_plan` 要求至少一项有效结构化目标，`required_evidence` 每项都须引用已有目标编号。审批时对照用户原意逐项核查，纯说明才选 `text`。若将指定来源查询、实际读取或生成文件误列为纯说明，结构校验无法识别这种遗漏，应退回重拟。
+
+**快照与兼容。** [计划编译和复核](../../backend/services/scheduler/scheduled_evidence.py)在 `plan_snapshot.candidate.output_contract` 中保存 `evidence_version=1` 的目标。每项可约束种类、数量、指定来源全部或任选、期间、版本、格式及本次新取要求。目标内可选方法不能解除计划中独立必需的步骤。审批后按策略的 `evidence_hash` 复核计划、工具范围和要求，缺损或不一致时停止。已有审批快照沿用原读取路径。只改时间且规划输入未变时，复核后复用原计划。旧快照中未绑定目标的文字承诺 `required_evidence` 记为缺证，须重新审查计划，不从原文猜测条件或自动补签。
+
+**范围与试跑。** [变更预检](../../backend/services/scheduler/scheduled_task_change_adapter.py)中的 `full_run=false` 只说明做了范围或确定性检查。检查通过时试跑仍为 `skipped`。完整试跑调用定时 Agent，同时要求执行成功和完成检查通过。正式运行重新核验，不借用试跑结果。[定时入口](../../backend/services/agent/scheduled_task_agent.py)设置 `force_tool_use_first=False`，由模型决定首轮是否调用工具。纯说明可直接作答，必需方法和成果仍须逐项核验。其他宿主沿用各自的循环策略。
+
+**逐项验真。** [宿主取证](../../backend/services/agent/scheduled_evidence.py)按本次实际尝试和调用关联回执，[完成检查](../../backend/services/scheduler/scheduled_task_workflow.py)按目标去重统计。同一工具重复列为必需步骤时，单次成功不能证明多个不同对象均已完成。
+
+| 核对项 | 通过条件与常见缺口 |
+| --- | --- |
+| 业务结果 | 本地调用须有审计成功、派发或有效复用及业务结果。只有工具名和成功标记、失败、等待、截断或仍有后页均不足。空结果须有相应许可。缓存和重放不能证明本次新取，缺少可信期间字段时不能证明指定期间。 |
+| 来源与读取 | 搜索命中可证明定位，读取需另有读取回执。仅明确允许内置来源的目标可计入本次已核实、完成且有来源的托管结果。内置事件不能替代必需的本地方法。 |
+| 文件 | [沙盒回执](../../backend/services/sandbox/output_receipts.py)核对本次生成或变更及交付前的版本和内容摘要。XLSX 还要通过安全检查并能实际打开工作表。文件名、修改时间或模型声称已生成均不足。 |
+
+**部分与送达。** 默认全部达标。显式批准 `allow_partial` 后，至少一项完整，且缺口仅为未限定来源、新鲜度、期间或版本的普通结果目标时，才可保留部分交付资格。仍须满足必需方法、循环正常结束和非空最终综合等条件。[目标展示](../../frontend/src/components/scheduled-tasks/DeliveryGoals.tsx)区分覆盖情况与检查结论。检查失败不能按成功结果计费、投递。检查通过后仍查通知条件、[执行记录](../../backend/services/scheduler/task_executor.py)及[投递回执](../../backend/services/scheduler/delivery_worker.py)确认是否送达。
+
+对照用例见[聊天计数](../../backend/tests/test_task_requirement_coverage_31.py)、[定时目标](../../backend/tests/test_scheduled_goals_31.py)和[交付判定](../../backend/tests/test_scheduled_delivery_32.py)。
 
 ### 聊天局部失败与停止范围
 

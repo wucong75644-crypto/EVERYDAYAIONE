@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List
 from uuid import uuid4
 
+from services.scheduler.scheduled_evidence import compile_contract, evidence_hash
 from services.planner import CapabilityRegistry, PlanCandidate, PlanStep, PlannerFramework
 
 
@@ -75,6 +76,7 @@ class ScheduledExecutionPolicy:
     final_reserve_sec: float
     allow_empty_result: bool = False
     version: int = 1
+    evidence_hash: str | None = None
 
     @classmethod
     def from_dict(cls, value: Dict[str, Any] | None, *, timeout_sec: int) -> "ScheduledExecutionPolicy":
@@ -92,11 +94,13 @@ class ScheduledExecutionPolicy:
             final_reserve_sec=max(3.0, min(float(value.get("final_reserve_sec", 15.0)), cap / 3)),
             allow_empty_result=value.get("allow_empty_result") is True,
             version=int(value.get("version", 1)),
+            evidence_hash=value.get("evidence_hash"),
         )
 
     def as_dict(self) -> Dict[str, Any]:
         return {
             "version": self.version,
+            **({"evidence_hash": self.evidence_hash} if self.evidence_hash else {}),
             "allowed_tools": sorted(self.allowed_tools),
             "required_tools": sorted(self.required_tools),
             "tool_timeout_sec": self.tool_timeout_sec,
@@ -165,16 +169,17 @@ def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec
     allow_empty = contract.get("allow_empty_result", False)
     if not isinstance(allow_empty, bool):
         raise PlanInputError("output_contract.allow_empty_result 必须是布尔值")
-    evidence = contract.get("required_evidence")
-    if not isinstance(evidence, list):
-        evidence = []
+    if len({step["id"] for step in normalized_steps}) != len(steps):
+        raise PlanInputError("规划步骤编号重复")
+    try:
+        output = compile_contract(contract, allowed)
+    except ValueError as exc:
+        raise PlanInputError(str(exc)) from None
+    evidence = output["required_evidence"]
     candidate = PlanCandidate(
         target={"resource_type": "scheduled_task"},
         input_contract={"type": "scheduled_task_definition"},
-        output_contract={
-            "allow_empty_result": allow_empty,
-            "required_evidence": [str(x)[:160] for x in evidence if str(x).strip()][:8],
-        },
+        output_contract=output,
         steps=tuple(
             PlanStep(
                 step_id=step["id"], intent=step["intent"], tools=step["tools"],
@@ -213,6 +218,7 @@ def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec
         erp_step_timeout_sec=min(60.0, max(5.0, timeout_sec - 20.0)),
         final_reserve_sec=min(15.0, max(5.0, timeout_sec / 6)),
         allow_empty_result=allow_empty,
+        evidence_hash=evidence_hash(plan) if output.get("goals") or evidence else None,
     )
     return plan, policy
 
@@ -273,10 +279,23 @@ async def create_plan(*, db: Any, org_id: str, definition: Dict[str, Any]) -> tu
             "instruction": "调度器会按任务配置负责最终投递；计划只负责取数、计算和生成结果，不规划发送消息、查找 webhook 或调用发送工具。",
         },
         "available_tools": tool_descriptions,
+        "evidence_rules": (
+            "将每一项必交成果分别放在 goals，工具步骤可选不代表成果可选。纯说明用 text，"
+            "来源定位用 source，原文读取用 read，真实业务结果用 result，新文件用 file 并可指定 format 扩展名。"
+            "保留指定来源、期间 period、版本 revision、最新 fresh、数量 minimum。未指定条件省略，禁止编造。"
+            "同一来源要求全部命中选 all，明确可替代才选 any。仅用户允许时才声明允许空、部分或内置来源。"
+            "步骤 required 表示指定工具本身必须执行，任选方法列在目标 tools，步骤设可选。"
+        ),
         "required_output_schema": {
             "objective": "string",
             "steps": [{"id": "string", "intent": "string", "tools": ["tool name; only from available_tools"], "required": "boolean; true only when the step is necessary for the result", "verify": "string"}],
-            "output_contract": {"allow_empty_result": False, "required_evidence": ["string"]},
+            "output_contract": {
+                "allow_empty_result": False, "allow_partial": False,
+                "goals": [{"id": "stable_id", "kind": "text|result|source|read|file",
+                           "tools": ["allowed alternative method"], "sources": ["exact URL or relative path"],
+                           "source_mode": "all|any", "minimum": 1, "fresh": False,
+                           "allow_empty": False, "allow_builtin": False}],
+            },
         },
     }
     settings = get_settings()
@@ -296,66 +315,72 @@ async def create_plan(*, db: Any, org_id: str, definition: Dict[str, Any]) -> tu
             ],
         )
         raw = parse_json_object(getattr(response, "content", ""))
-        return validate_plan(raw, available_tools={tool["name"] for tool in tool_descriptions},
-                             timeout_sec=int(definition["timeout_sec"]))
+        plan, policy = validate_plan(
+            raw, available_tools={tool["name"] for tool in tool_descriptions},
+            timeout_sec=int(definition["timeout_sec"]),
+        )
+        # Only fresh planner output must declare every delivery goal. Existing
+        # approved snapshots remain readable without inventing new conditions.
+        contract = plan["output_contract"]
+        goal_ids = {goal["id"] for goal in contract.get("goals", ())}
+        if not goal_ids:
+            raise PlanInputError("新计划必须在 output_contract.goals 中列出交付目标")
+        if not goal_ids.issuperset(contract["required_evidence"]):
+            raise PlanInputError("required_evidence 必须全部对应已声明的交付目标编号")
+        return plan, policy
     finally:
         await model_gateway.close()
 
 
-def completion_gate(*, result: Any, policy: ScheduledExecutionPolicy) -> Dict[str, Any]:
+def completion_gate(*, result: Any, policy: ScheduledExecutionPolicy, plan_snapshot=None) -> Dict[str, Any]:
     """决定一段文本能否成为可计费、可投递的定时任务结果。"""
+    from services.scheduler.scheduled_evidence import approved_contract, evaluate_coverage, local_success
+
     reasons: List[str] = []
     stop_reason = str(getattr(result, "stop_reason", "") or "")
     if stop_reason:
         reasons.append(f"loop_stopped:{stop_reason}")
-    if not bool(getattr(result, "is_llm_synthesis", False)):
+    if getattr(result, "is_llm_synthesis", False) is not True:
         reasons.append("final_synthesis_missing")
-    text = str(getattr(result, "text", "") or "").strip()
-    if not text:
+    if not isinstance(getattr(result, "text", None), str) or not result.text.strip():
         reasons.append("empty_final_output")
-    tools_called = set(getattr(result, "tools_called", []) or [])
-    outcomes = getattr(result, "tool_outcomes", []) or []
-    successful_tools = set()
-    verified = set()
-    empty = set()
-    for outcome in outcomes:
-        name = outcome.get("tool_name")
-        if not name or outcome.get("status") != "success" or outcome.get("origin") == "builtin":
+    try:
+        contract = approved_contract(plan_snapshot, policy)
+        coverage = evaluate_coverage(contract, plan_snapshot, policy, result)
+    except (TypeError, ValueError, AttributeError, KeyError):
+        contract = {}
+        coverage = dict(status="missing", goals=[], reasons=["scheduled_goal_snapshot_invalid"])
+
+    successful, empty, nonempty = set(), set(), set()
+    for row in getattr(result, "tool_outcomes", ()) or ():
+        if not isinstance(row, dict) or row.get("tool_name") not in policy.allowed_tools:
             continue
-        if "business_status" not in outcome:
-            # Existing two-field runs retain the legacy gate only, never
-            # promoting audit success into a new business receipt.
-            successful_tools.add(name)
-            continue
-        if (outcome.get("dispatch") not in ("started", "cached", "replayed")
-                or outcome.get("coverage") == "partial" or outcome.get("has_more") is True):
-            continue
-        state = outcome["business_status"]
-        if state == "empty":
+        name = row["tool_name"]
+        if local_success(row):
+            nonempty.add(name)
+            successful.add(name)
+        elif local_success(row, allow_empty=True):
             empty.add(name)
-            if not policy.allow_empty_result:
-                continue
-        elif state == "success":
-            verified.add(name)
-        else:
-            continue
-        successful_tools.add(name)
-    missing = policy.required_tools - successful_tools
+            if policy.allow_empty_result or any(
+                goal["allow_empty"] and (not goal["tools"] or name in goal["tools"])
+                for goal in contract.get("goals", ())
+            ):
+                successful.add(name)
+
+    coverage["empty_tools"] = sorted((empty & successful) - nonempty)
+    missing = policy.required_tools - successful
     if missing:
         reasons.append(f"required_tools_missing:{','.join(sorted(missing))}")
-    # Preserve the old negative guard for legacy runs lacking typed evidence.
-    if not verified.intersection(policy.allowed_tools) and (
-        (empty.intersection(policy.allowed_tools) and not policy.allow_empty_result)
-        or ("查询结果为空" in text and (
-            not policy.allow_empty_result or not successful_tools.intersection(policy.allowed_tools)
-        ))
-    ):
+    if empty and not successful and not contract.get("goals"):
         reasons.append("empty_business_result")
+    if not coverage.get("partial_delivery"):
+        reasons.extend(coverage["reasons"])
     return {
         "passed": not reasons,
         "reasons": reasons,
-        "tools_called": sorted(tools_called),
-        "successful_tools": sorted(successful_tools),
+        "coverage": coverage,
+        "tools_called": sorted(set(getattr(result, "tools_called", []) or [])),
+        "successful_tools": sorted(successful),
         "required_tools": sorted(policy.required_tools),
     }
 
@@ -363,7 +388,7 @@ def completion_gate(*, result: Any, policy: ScheduledExecutionPolicy) -> Dict[st
 def _trace_rows(*, org_id: str, execution_kind: str, execution_id: str, task_id: str | None,
                 plan: Dict[str, Any], result: Any, gate: Dict[str, Any]) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
-    for index, step in enumerate(plan.get("steps", []), start=1):
+    for index, step in enumerate(plan.get("candidate", plan).get("steps", []), start=1):
         rows.append({
             "org_id": org_id, "execution_kind": execution_kind, "execution_id": execution_id,
             "task_id": task_id, "step_order": index, "event_type": "planned_step",
@@ -374,14 +399,15 @@ def _trace_rows(*, org_id: str, execution_kind: str, execution_id: str, task_id:
         rows.append({
             "org_id": org_id, "execution_kind": execution_kind, "execution_id": execution_id,
             "task_id": task_id, "step_order": 100 + offset, "event_type": "tool_called",
-            "tool_name": tool_name, "status": "completed" if gate.get("passed") else "checked",
+            "tool_name": tool_name, "status": "completed" if gate.get("passed") is True else "checked",
             "summary": "工具调用已完成；详见工具审计记录", "metadata": {},
         })
     rows.append({
         "org_id": org_id, "execution_kind": execution_kind, "execution_id": execution_id,
         "task_id": task_id, "step_order": 999, "event_type": "completion_gate",
-        "tool_name": None, "status": "passed" if gate.get("passed") else "failed",
-        "summary": "; ".join(gate.get("reasons", [])) or "满足结果契约",
+        "tool_name": None, "status": "passed" if gate.get("passed") is True else "failed",
+        "summary": "; ".join(gate.get("reasons") or (gate.get("coverage") or {}).get("reasons", []))
+                   or ("满足结果契约" if gate.get("passed") is True else "未核实交付条件"),
         "metadata": gate,
     })
     return rows
@@ -432,8 +458,8 @@ async def create_draft_and_preflight(
         result = await ScheduledTaskAgent(
             db, preflight_task, execution_mode="preflight",
         ).execute()
-        gate = result.completion_gate or completion_gate(result=result, policy=policy)
-        passed = result.status == "success" and bool(gate.get("passed"))
+        gate = result.completion_gate or completion_gate(result=result, policy=policy, plan_snapshot=plan)
+        passed = result.status == "success" and gate.get("passed") is True
         final_status = "passed" if passed else ("timeout" if result.status == "timeout" else "failed")
         trace = _trace_rows(
             org_id=org_id, execution_kind="preflight", execution_id=preflight_id,

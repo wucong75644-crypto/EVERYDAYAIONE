@@ -1,3 +1,4 @@
+import { ApprovedGoals, DeliveryCoverage } from '../../scheduled-tasks/DeliveryGoals';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   AlertTriangle,
@@ -87,6 +88,7 @@ const taskReasonLabels: Record<string, string> = {
   recipient_changed: '推送对象发生变化，请确认接收人。',
   instruction_scope_changed: '执行内容已改写，请核对店铺、时间范围和输出内容。',
   data_scope_changed: '数据范围发生变化，请核对本次范围。',
+  delivery_goals_changed: '交付要求发生变化，请核对目标、来源和交付条件。',
   tool_scope_expanded: '需要增加可调用工具，请核对执行范围。',
   usage_increased: '积分上限、重试次数或执行时长增加，请核对费用设置。',
   usage_requires_review: '请核对任务频率和每次积分上限。',
@@ -255,14 +257,19 @@ function Checks({ checks, nonExecutionPreflightLabel }: {
       {checks.map((check) => {
         const passed = check.status === 'passed' || check.status === 'skipped' && check.result?.full_run === false;
         const failed = check.status === 'failed';
-        return <li key={check.id} className="flex min-w-0 items-center gap-2 text-xs">
+        const preflight = check.check_type === 'preflight';
+        const scopeOnly = preflight && (check.result?.full_run === false || nonExecutionPreflightLabel);
+        const checkedRun = preflight && check.result?.full_run === true;
+        const label = checkedRun ? '完整试跑' : scopeOnly
+          ? nonExecutionPreflightLabel || '执行范围检查'
+          : checkLabels[check.check_type] || '流程检查';
+        return <li key={check.id} className="text-xs"><div className="flex min-w-0 items-center gap-2">
           {passed ? <CheckCircle2 className="h-4 w-4 shrink-0 text-success" aria-hidden="true" /> : failed ? <XCircle className="h-4 w-4 shrink-0 text-error" aria-hidden="true" /> : <Clock3 className="h-4 w-4 shrink-0 text-text-tertiary" aria-hidden="true" />}
-          <span className="min-w-0 flex-1 break-words text-text-secondary">{
-            check.check_type === 'preflight' && nonExecutionPreflightLabel
-              ? nonExecutionPreflightLabel
-              : checkLabels[check.check_type] || '流程检查'
-          }</span>
+          <span className="min-w-0 flex-1 break-words text-text-secondary">{label}</span>
           <span className={cn('shrink-0', passed ? 'text-success' : failed ? 'text-error' : 'text-text-tertiary')}>{passed ? '通过' : failed ? '未通过' : check.status === 'running' ? '进行中' : '待执行'}</span>
+        </div>
+          {scopeOnly && check.result.mode === 'validated_capability_scope' && <p className="ml-6 text-text-tertiary">未执行完整试跑</p>}
+          {checkedRun && <DeliveryCoverage gate={check.result.completion_gate} />}
         </li>;
       })}
     </ul>
@@ -451,8 +458,10 @@ export default function ChangeSetCard({
         {!directTask && <Section title={presentation?.summaryTitle || '变更摘要'}><ChangeSummary changeSet={changeSet} adapter={adapter} /></Section>}
         {presentation?.showDiff !== false && <Section defaultOpen={!directTask || hasApproval} title={`${presentation?.diffTitle || 'Diff'}${diff.length ? ` · ${diff.length} 项` : ''}`}><DiffView entries={diff} /></Section>}
         <Section title="风险与权限影响" defaultOpen={!directTask || hasApproval}><div className="flex flex-wrap gap-2 text-xs"><span className="inline-flex items-center gap-1 rounded-full bg-warning/10 px-2 py-1 text-warning"><AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />{getRiskLabel(changeSet.risk_level)}</span><span className="inline-flex items-center gap-1 rounded-full bg-active px-2 py-1 text-text-secondary"><ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />{policyText}</span></div></Section>
-        {presentation?.showPlan !== false && <Section title="AI 规划的执行路径" defaultOpen={!directTask}><ol className="list-decimal space-y-1.5 pl-5 text-xs leading-5 text-text-secondary">{planSteps.length ? planSteps.map((step) => <li key={step} className="break-words">{step}</li>) : <li className="list-none pl-0">执行路径将在规划完成后显示。</li>}</ol></Section>}
-        <Section defaultOpen={!directTask || status === 'failed' || status === 'rejected'} title={presentation?.checksTitle || '校验与只读试跑'}><Checks checks={changeSet.checks} nonExecutionPreflightLabel={directTask ? '执行范围检查' : presentation?.nonExecutionPreflightLabel} /></Section>
+        {presentation?.showPlan !== false && <Section title="AI 规划的执行路径" defaultOpen={!directTask || hasApproval}><ol className="list-decimal space-y-1.5 pl-5 text-xs leading-5 text-text-secondary">{planSteps.length ? planSteps.map((step) => <li key={step} className="break-words">{step}</li>) : <li className="list-none pl-0">执行路径将在规划完成后显示。</li>}</ol>
+          {changeSet.resource_type === 'scheduled_task' && <ApprovedGoals snapshot={changeSet.plan_snapshot} />}
+        </Section>}
+        <Section defaultOpen={!directTask || hasApproval || status === 'failed' || status === 'rejected'} title={presentation?.checksTitle || '校验与只读试跑'}><Checks checks={changeSet.checks} nonExecutionPreflightLabel={directTask ? '执行范围检查' : presentation?.nonExecutionPreflightLabel} /></Section>
         </TaskDetails>
       </div>
 

@@ -146,7 +146,7 @@ export interface TaskRun {
   tokens_used: number;
   notification_decision?: { status: string; counts?: Record<string, number>; reason?: string } | null;
   result_message_id?: string | null;
-  completion_gate?: { passed: boolean; reasons: string[] } | null;
+  completion_gate?: import('./deliveryGoal').CompletionGate | null;
   events?: Array<{
     event_type: string;
     tool_name?: string | null;
@@ -183,7 +183,7 @@ export interface ScheduledTaskDraft {
     error_message?: string | null;
     notification_decision?: { status: string; counts?: Record<string, number>; reason?: string } | null;
   result_message_id?: string | null;
-  completion_gate?: { passed: boolean; reasons: string[] } | null;
+  completion_gate?: import('./deliveryGoal').CompletionGate | null;
     tool_trace?: Array<{ event_type: string; tool_name?: string | null; status: string; summary?: string | null }>;
   } | null;
 }

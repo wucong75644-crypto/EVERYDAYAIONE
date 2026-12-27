@@ -257,7 +257,10 @@ async def test_headless_agent_injects_pinned_method_and_limits_advertised_and_ex
     monkeypatch.setattr('services.model_gateway.get_model_gateway', lambda: SimpleNamespace(open_chat=lambda request: gateway))
     loop = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(
         text='complete', total_tokens=5, turns=1, emit_payloads=[], stop_reason='', is_llm_synthesis=True,
-        tools_called=['file_search'], tool_outcomes=[{'tool_name': 'file_search', 'status': 'success'}])))
+        failure_message='', tools_called=['file_search'], tool_outcomes=[{
+            'tool_name': 'file_search', 'status': 'success', 'origin': 'local',
+            'dispatch': 'started', 'business_status': 'success', 'coverage': 'complete',
+        }])))
     captured = []
     def build_loop(self, model, executor, tools, timeout):
         captured.append(executor)
