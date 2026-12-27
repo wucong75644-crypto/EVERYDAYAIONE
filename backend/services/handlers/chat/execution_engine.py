@@ -1805,18 +1805,21 @@ async def _run_loop(
                 continue
         if calls and not proposal_arguments.bound:
             proposal_arguments.reset(calls)
-        save_validation = None
+        save_rejected = False
         if (direct_enabled(runtime) and not proposal
                 and (prepared.model_offer is None or all(c['name'] in prepared.model_visible_tools for c in calls))
                 and any(c['name'] == content_objects.SAVE for c in calls)):
             from services.task_execution.content_delivery import stage_response
-            save_validation = await stage_response(
+            staged_validation = await stage_response(
                 runtime, request, prepared, blocks, turn, current_model_round,
                 reply_text(runtime, request) if active_reply else turn_text, calls,
                 totals.last_finish_reason, _build_replay_context, source='tool', proposal_arguments=proposal_arguments,
                 reply_source=active_reply or getattr(prepared, 'reply_content_available', False),
                 wire_parameters=(prepared.model_visible_tools[content_objects.SAVE]['parameters']
                                  if prepared.model_offer else None))
+            # Staging may have published a rejection instead of a usable checkpoint.
+            # Its structural result cannot authorize a later mutable wire contract.
+            save_rejected = bool(staged_validation and staged_validation[0])
         if prepared.delivery_call_repair and not prepared.budget.stop_reason:
             state = content_tools.checkpoint_state(runtime)
             targets = prepared.delivery_call_repair
@@ -2065,7 +2068,7 @@ async def _run_loop(
             turn=turn,
             turn_text=turn_text,
             calls=calls,
-            model_offer=prepared.model_offer, save_validation=save_validation, proposal_arguments=proposal_arguments,
+            model_offer=prepared.model_offer, save_rejected=save_rejected, proposal_arguments=proposal_arguments,
             previewed_call_ids=previewed_call_ids,
             next_model_round=model_round,
             cancellation_event=cancellation_event,
@@ -3055,7 +3058,7 @@ async def _execute_tools_impl(
     recovery_only: bool = False,
     content_output_registration: bool = False,
     indexed_gaps: tuple[str, ...] = (),
-    model_offer=None, save_validation=None, proposal_arguments=None,
+    model_offer=None, save_rejected=False, proposal_arguments=None,
 ) -> str | None:
     if proposal_arguments is None:
         from services.tools.argument_validation import ProposalArguments
@@ -3232,10 +3235,15 @@ async def _execute_tools_impl(
                         else:
                             contract_errors[call['id']] = json.loads(rejection)
                         continue
-                if name == content_objects.SAVE and save_validation and save_validation[0]:
+                if name == content_objects.SAVE and save_rejected:
                     from services.task_execution.reference_prompt_format import FormatArgumentsError
-                    save_issues = save_validation[1]
-                    raise FormatArgumentsError(save_validation[0], code=content_objects.INVALID_OBJECT)
+                    offered = public_tools.get(name)
+                    if offered:
+                        issues, save_issues = save_parameter_repair.validate_arguments(raw, offered['parameters'])
+                        if issues:
+                            raise FormatArgumentsError(issues, code=content_objects.INVALID_OBJECT)
+                    # A new contract cannot retroactively stage the rejected call.
+                    raise TaskError('CHAT_PROPOSAL_CHANGED')
                 from services.task_execution.content_delivery import current as current_proposal
                 if (call['name'] == content_objects.SAVE and current_proposal(runtime, request).get('finish_reason')
                         in {'length', 'incomplete'} and not ({'repair','continuation'} & raw.keys())):
@@ -3254,7 +3262,7 @@ async def _execute_tools_impl(
                             image_plan=getattr(prepared, 'image_plan_authoring', False)))['function'] if native else None
                     if offered is None:
                         raise TaskError('CONTENT_REPLY_SOURCE_UNAVAILABLE')
-                    issues, save_issues = save_validation or save_parameter_repair.validate_arguments(raw, offered['parameters'])
+                    issues, save_issues = save_parameter_repair.validate_arguments(raw, offered['parameters'])
                     if issues:
                         raise FormatArgumentsError(issues, code=content_objects.INVALID_OBJECT)
                     if not proposal['text'].strip():
@@ -3286,7 +3294,7 @@ async def _execute_tools_impl(
                         offered = reference_boundary.schema({'function': native_offered})['function'] if native_offered else None
                     if offered is not None:
                         from services.task_execution.reference_prompt_format import FormatArgumentsError
-                        issues, save_issues = save_validation or save_parameter_repair.validate_arguments(raw, offered['parameters'])
+                        issues, save_issues = save_parameter_repair.validate_arguments(raw, offered['parameters'])
                         if issues:
                             raise FormatArgumentsError(issues, code=content_objects.INVALID_OBJECT)
                 decoded_calls.append(NativeToolCall(name=call['name'], arguments=decoded, call_id=call['id'])
@@ -3334,7 +3342,7 @@ async def _execute_tools_impl(
                                           issues=save_issues, proposal_arguments=proposal_arguments)
                 code = ('CONTENT_REPLY_SOURCE_MISSING' if any(str(e) == 'CONTENT_REPLY_SOURCE_MISSING' for e in reference_errors.values())
                         else content_objects.INVALID_OBJECT)
-                if not (save_validation and save_validation[0]):
+                if not save_rejected:
                     finish_response(runtime, None, {'ok': False, 'code': code}, request=request)
             if not assistant_already_present:
                 prepared.messages.append(history_message(calls))
@@ -3354,7 +3362,7 @@ async def _execute_tools_impl(
                 rejected_activation = call['name'] == ACTIVATE_SKILL and call['id'] in contract_errors
                 if rejected_activation:
                     skills = getattr(runtime, 'skill_runtime', None)
-                    status = (await skills.rejected_activation_status(call.get('arguments'))
+                    status = (await skills.rejected_activation_status(call.get('arguments'), proposal=proposal_arguments, call=call)
                               if skills and model_offer.functions and not model_offer.target else None)
                     if status:
                         result = {**status, 'submission_state': 'not_dispatched'}
@@ -4730,7 +4738,7 @@ async def _execute_tools_impl(
             if call['name'] not in SKILL_CONTROL_TOOLS:
                 blocks.append(build_running_step(call))
         try:
-            await _execute_skill_batch(handler=handler, request=request, prepared=prepared, calls=calls, runtime=runtime,
+            await _execute_skill_batch(proposal_arguments=proposal_arguments, handler=handler, request=request, prepared=prepared, calls=calls, runtime=runtime,
                 blocks=blocks, sink=sink, start_times={}, turn=turn,
                 next_model_round=next_model_round, repeated_tool_call_guard=repeated_tool_call_guard)
         except BaseException:
@@ -4786,7 +4794,7 @@ async def _execute_tools_impl(
         try:
             runtime.skill_runtime.prepare_tool_action([c for c in calls
                 if c['name'] not in task_blocked_names and c['name'] not in plan_blockers
-                and c['id'] not in image_binding_errors and c['id'] not in repair_rejections])
+                and c['id'] not in image_binding_errors and c['id'] not in repair_rejections], proposal=proposal_arguments)
             _apply_skill_context(prepared, runtime.skill_runtime)
         except SkillError as exc:
             coordination_error = control_result(str(exc), state_unchanged=True,
@@ -4842,13 +4850,13 @@ async def _execute_tools_impl(
                      True, message) for call in calls]
     else:
         if guard and recorded_recovery_ids:
-            fresh, rejected = guard.filter_calls([c for c in calls if c['id'] not in recorded_recovery_ids])
+            fresh, rejected = guard.filter_calls([c for c in calls if c['id'] not in recorded_recovery_ids], proposal=proposal_arguments)
             allowed = recorded_recovery_ids | {c['id'] for c in fresh}
             ready_calls = [c for c in calls if c['id'] in allowed]
         else:
             parameters = offered_tools.get('generate_image', {}).get('parameters') if legacy_image_guard else None
             ready_calls, rejected = guard.filter_calls(calls, parameters=parameters,
-                arguments=model_call_arguments) if guard else (calls, [])
+                arguments=model_call_arguments, proposal=proposal_arguments) if guard else (calls, [])
     if repair_rejections:
         rejected = [item for item in rejected if item[0]['id'] not in repair_rejections]
         rejected.extend((call, repair_rejections[call['id']], True, tool_argument_repairs.display_rejection(repair_rejections[call['id']]))
@@ -4902,7 +4910,7 @@ async def _execute_tools_impl(
             if terminal:
                 handler._tool_result_stop_reason = message
     if guard:
-        guard.reserve_dispatch([c for c in ready_calls if c['id'] not in recorded_recovery_ids])
+        guard.reserve_dispatch([c for c in ready_calls if c['id'] not in recorded_recovery_ids], proposal=proposal_arguments)
         if guard.repair and guard.repair.get("dispatch_reserved") and runtime is None:
             raise RuntimeError("IMAGE_ARGUMENT_CORRECTION_CHECKPOINT_REQUIRED")
     if runtime:
@@ -4925,7 +4933,7 @@ async def _execute_tools_impl(
     )
     if any(call["name"] in SKILL_CONTROL_TOOLS for call in calls):
         await _execute_skill_batch(
-            handler=handler, request=request, prepared=prepared, calls=calls, runtime=runtime, blocks=blocks,
+            proposal_arguments=proposal_arguments, handler=handler, request=request, prepared=prepared, calls=calls, runtime=runtime, blocks=blocks,
             sink=sink, start_times=start_times, turn=turn,
             next_model_round=next_model_round, repeated_tool_call_guard=repeated_tool_call_guard,
         )
@@ -5098,7 +5106,7 @@ async def _execute_tools_impl(
         from services.task_execution.image_binding import image_dependencies_waiting
         handler._terminal_image_pending = image_dependencies_waiting(runtime.task_execution_state)
     if guard:
-        guard.observe(results)
+        guard.observe(results, proposal=proposal_arguments)
         if guard.stop_message:
             handler._tool_result_stop_reason = getattr(handler, "_tool_result_stop_reason", "") or guard.stop_message
     if runtime:
@@ -5310,7 +5318,7 @@ async def _execute_skill_batch(**kwargs) -> None:
 
 async def _execute_skill_batch_impl(
     *, prepared, calls, runtime, blocks, sink, start_times, turn,
-    next_model_round, repeated_tool_call_guard, handler=None, request=None,
+    next_model_round, repeated_tool_call_guard, handler=None, request=None, proposal_arguments=None,
 ) -> None:
     """Whole model batch barrier, including invalid/disabled activations."""
     skills = runtime.skill_runtime if runtime else None
@@ -5322,7 +5330,7 @@ async def _execute_skill_batch_impl(
     results = []
     skill_blocks = []
     rejected_candidates = {b['candidate_skill_id'] for b in blocks if b.get('candidate_skill_id')}
-    ordered_calls = skills.ordered_control_calls(calls) if skills is not None else calls
+    ordered_calls = skills.ordered_control_calls(calls, proposal=proposal_arguments) if skills is not None else calls
     for call in ordered_calls:
         key = None
         if call["name"] not in SKILL_CONTROL_TOOLS:
@@ -5334,8 +5342,11 @@ async def _execute_skill_batch_impl(
         else:
             workflow = getattr(prepared, "ecom_workflow", None)
             try:
-                key = json.loads(call.get("arguments", ""))["skill_id"]
-            except (ValueError, TypeError, KeyError):
+                from services.tools.argument_validation import decode_tool_arguments
+                candidate_key = decode_tool_arguments(call.get('arguments'), proposal=proposal_arguments,
+                                                      call=call).get('skill_id')
+                key = candidate_key if isinstance(candidate_key, str) else None
+            except (ValueError, TypeError, KeyError, RecursionError):
                 key = None
             candidate = None
             if (handler is not None and workflow is None and call["name"] == ACTIVATE_SKILL
@@ -5355,7 +5366,7 @@ async def _execute_skill_batch_impl(
                     result = control_result("SKILL_BINDING_LOCKED")
                 else:
                     old_messages = skills.messages()
-                    result = await skills.deactivate(call.get("arguments", ""))
+                    result = await skills.deactivate(call.get("arguments", ""), proposal=proposal_arguments, call=call)
                     if result["ok"]:
                         prepared.messages[:] = [m for m in prepared.messages if m not in old_messages]
             elif isinstance(key, str) and key in rejected_candidates:
@@ -5380,7 +5391,8 @@ async def _execute_skill_batch_impl(
                     if key == "ecommerce-main-images" and workflow and skills.action_context.action == 'other':
                         from services.skills.coordination import ActionContext
                         activation_options['action'] = ActionContext(action='plan', source='workflow')
-                    result = await skills.activate(call.get("arguments", ""), **activation_options)
+                    result = await skills.activate(call.get("arguments", ""), proposal=proposal_arguments, call=call,
+                                                   **activation_options)
                     if candidate and result.get('ok') and result.get('code') != 'SKILL_ALREADY_ACTIVE':
                         _adopt_planner(candidate, request, runtime, prepared)
                     if (result.get('ok') and result.get('code') != 'SKILL_ALREADY_ACTIVE'

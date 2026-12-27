@@ -76,7 +76,20 @@ async def test_uncommitted_narrative(monkeypatch, operation):
         message_id=str(uuid4()), user_id=q.user_id, model_id='offline', websocket=ws,
         save_content=AsyncMock(), save_blocks=AsyncMock())
     claim = '正式稿已经保存成功'
+    rounds = 0
+
     async def stream(**kwargs):
+        nonlocal rounds
+        rounds += 1
+        if operation == content_tools.DISCOVER and rounds > 1:
+            assert rounds == 2
+            # Discovery returns a real tool receipt and leaves the model free to clarify.
+            receipt, = [json.loads(m['content']) for m in p.messages if m['role'] == 'tool']
+            assert receipt['ok'] and any(t['name'] == 'file_search' for t in receipt['tools'])
+            args = dict(purpose='clarification', text='什么主题？')
+            yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id='clarify', name=rr.RESPOND,
+                                                       arguments_delta=json.dumps(args))], finish_reason='tool_calls')
+            return
         yield StreamChunk(content=claim)
         if operation in ('invalid', 'save_task_text'):
             for part in chunks(dict(text='原稿内容', **({'name': '无效字段'} if operation == 'invalid' else {}))):
@@ -92,6 +105,9 @@ async def test_uncommitted_narrative(monkeypatch, operation):
     assert claim not in str(_initial_replay_blocks(json.loads(json.dumps(replay))))
     assert ws.send_to_task_or_user.await_count
     assert claim not in str(ws.mock_calls)
+    if operation == content_tools.DISCOVER:
+        assert rounds == 2 and totals.text == '什么主题？'
+        assert '什么主题？' in str(ws.mock_calls)
     assert len(catalog(r.task_execution_state)) == int(operation == 'save_task_text')
     if operation in ('invalid', 'save_task_text'):
         assert sum(b.get('text', '').count('原稿内容') for b in blocks) == 1
@@ -177,6 +193,8 @@ async def test_mixed_read_cost(monkeypatch):
     from services.handlers.chat import execution_engine
 
     monkeypatch.setattr(execution_engine, 'compact_tool_context', AsyncMock())
+    from services.tools.argument_validation import _decode_strict
+
     samples = []
     for stage, action in [(None, 'list'), ('read', 'list'), ('read', 'create')]:
         r, p, h, q, _ = await route(monkeypatch, '查看定时任务', stage)
@@ -196,7 +214,12 @@ async def test_mixed_read_cost(monkeypatch):
         monkeypatch.setattr(ToolExecutor, '_manage_scheduled_task', handler)
         counts = Counter()
         def observe(frame, event, arg):
-            if event == 'call' and frame.f_code.co_name in ('decode_tool_arguments', 'resolve_action', 'build_legacy_catalog'):
+            if event != 'call':
+                return
+            # Count strict parses, not consumers reading independent copies.
+            if frame.f_code is _decode_strict.__code__:
+                counts['strict'] += 1
+            elif frame.f_code.co_name in ('resolve_action', 'build_legacy_catalog'):
                 counts[frame.f_code.co_name] += 1
         previous = sys.getprofile()
         try:
@@ -207,8 +230,9 @@ async def test_mixed_read_cost(monkeypatch):
         assert handler.await_count == int(action=='list'), (counts, p.messages[-1])
         samples.append(counts)
     assert samples[1] <= samples[0], samples
-    assert samples[0] == Counter(resolve_action=5, decode_tool_arguments=4, build_legacy_catalog=1), samples
+    assert samples[0] == Counter(resolve_action=5, strict=1, build_legacy_catalog=1), samples
     assert samples[1] == samples[0]
+    assert samples[2] == Counter(resolve_action=1, strict=1), samples
 
 
 @pytest.mark.parametrize('intent', ['write', 'write_then_submit_images'])

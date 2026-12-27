@@ -196,14 +196,14 @@ class SkillRuntime:
             raise SkillError('SKILL_REQUIRED_CAPABILITY_UNAVAILABLE')
         self.action_context, self.composition = action, composition
 
-    def prepare_tool_action(self, calls):
+    def prepare_tool_action(self, calls, *, proposal=None):
         actions = set()
         for call in calls:
             if call['name'] == 'plan_ecommerce_images':
                 actions.add('plan')
             elif call['name'] == 'generate_image':
                 try:
-                    args = decode_tool_arguments(call.get('arguments') or '{}')
+                    args = decode_tool_arguments(call.get('arguments') or '{}', proposal=proposal, call=call)
                 except (ValueError, TypeError, RecursionError):
                     continue  # The existing argument-correction boundary owns malformed input.
                 if isinstance(args, dict):
@@ -262,16 +262,19 @@ class SkillRuntime:
         staged.recommendation_batch = None
         return staged
 
-    def ordered_control_calls(self, calls):
+    def ordered_control_calls(self, calls, *, proposal=None):
         """Order adjacent activations by dependencies; preserve other barriers."""
         ordered, available = [], set(self.active) | set(self.resident)
         pending = []
+
+        def control_key(call):
+            return decode_tool_arguments(call.get('arguments') or '{}', proposal=proposal, call=call).get('skill_id')
 
         def flush():
             while pending:
                 def ready(call):
                     try:
-                        key = decode_tool_arguments(call.get('arguments') or '{}').get('skill_id')
+                        key = control_key(call)
                         candidate = self.directory.get(key)
                         contract = getattr(getattr(candidate, 'catalog_metadata', None), 'coordination', None)
                         return contract is None or set(contract.requires) <= available
@@ -281,7 +284,7 @@ class SkillRuntime:
                 call = pending.pop(index)
                 ordered.append(call)
                 try:
-                    available.add(decode_tool_arguments(call.get('arguments') or '{}').get('skill_id'))
+                    available.add(control_key(call))
                 except (ValueError, TypeError, AttributeError, RecursionError):
                     pass
 
@@ -293,7 +296,7 @@ class SkillRuntime:
             ordered.append(call)
             if call['name'] == DEACTIVATE_SKILL:
                 try:
-                    available.discard(decode_tool_arguments(call.get('arguments') or '{}').get('skill_id'))
+                    available.discard(control_key(call))
                 except (ValueError, TypeError, AttributeError, RecursionError):
                     pass
         flush()
@@ -402,22 +405,22 @@ class SkillRuntime:
                                   revision=previous.revision)
 
     @staticmethod
-    def _activation_request(raw_arguments):
+    def _activation_request(raw_arguments, *, proposal=None, call=None):
         if not isinstance(raw_arguments, str):
             raise SkillError("SKILL_ACTIVATION_INVALID")
         bounded(raw_arguments, MAX_ARGS_BYTES + 256, "SKILL_ARGS_BUDGET_EXCEEDED")
-        request = decode_tool_arguments(raw_arguments)
+        request = decode_tool_arguments(raw_arguments, proposal=proposal, call=call)
         if (not isinstance(request, dict) or set(request) - {"skill_id", "args"}
                 or not isinstance(request.get("skill_id"), str)):
             raise SkillError("SKILL_ACTIVATION_INVALID")
         return request
 
-    async def rejected_activation_status(self, raw_arguments):
+    async def rejected_activation_status(self, raw_arguments, *, proposal=None, call=None):
         # Only read existing state. Do not activate or record recommendation feedback.
         if not self.allows_dynamic_activation:
             return None
         try:
-            request = self._activation_request(raw_arguments)
+            request = self._activation_request(raw_arguments, proposal=proposal, call=call)
             key = request['skill_id']
             if 'args' in request or key not in self.active or self._retired(key) or key in self._finished_methods():
                 return None
@@ -643,13 +646,13 @@ class SkillRuntime:
         ) for a in visible_active], pending_assets=any(
             set(a.deferred_asset_ids).difference(a.loaded_asset_ids) for a in visible_active))
 
-    async def deactivate(self, raw_arguments: str) -> dict:
+    async def deactivate(self, raw_arguments: str, *, proposal=None, call=None) -> dict:
         self._check_cancelled()
         try:
             if not isinstance(raw_arguments, str):
                 return control_result("SKILL_ACTIVATION_INVALID")
             bounded(raw_arguments, MAX_ARGS_BYTES, "SKILL_ARGS_BUDGET_EXCEEDED")
-            request = decode_tool_arguments(raw_arguments)
+            request = decode_tool_arguments(raw_arguments, proposal=proposal, call=call)
             if not isinstance(request, dict) or set(request) != {"skill_id"} or not isinstance(request["skill_id"], str):
                 return control_result("SKILL_ACTIVATION_INVALID")
             key = request["skill_id"]
@@ -693,12 +696,14 @@ class SkillRuntime:
 
     @measure_skill("activate")
     async def activate(self, raw_arguments: str, *, manual: bool = False, session: bool = False,
-                       scheduled: bool = False, action: ActionContext | None = None) -> dict:
-        result = await self._activate(raw_arguments, manual=manual, session=session, scheduled=scheduled, action=action)
+                       scheduled: bool = False, action: ActionContext | None = None,
+                       proposal=None, call=None) -> dict:
+        result = await self._activate(raw_arguments, manual=manual, session=session, scheduled=scheduled, action=action,
+                                      proposal=proposal, call=call)
         if (self.recommendation_batch is not None and not (manual or session or scheduled)
                 and isinstance(raw_arguments, str) and len(raw_arguments) <= MAX_ARGS_BYTES + 256):
             try:
-                request = decode_tool_arguments(raw_arguments)
+                request = decode_tool_arguments(raw_arguments, proposal=proposal, call=call)
                 key = request.get("skill_id") if isinstance(request, dict) else None
                 candidate = self.directory.get(key) if isinstance(key, str) else None
             except (ValueError, TypeError, RecursionError):
@@ -709,13 +714,14 @@ class SkillRuntime:
         return result
 
     async def _activate(self, raw_arguments: str, *, manual: bool = False, session: bool = False,
-                        scheduled: bool = False, action: ActionContext | None = None) -> dict:
+                        scheduled: bool = False, action: ActionContext | None = None,
+                        proposal=None, call=None) -> dict:
         self._check_cancelled()
         action = action or self.action_context
         if not self.allows_dynamic_activation and not (scheduled and self.scheduled_snapshot is not None):
             return control_result("SKILL_SCHEDULED_ACTIVATION_FORBIDDEN")
         try:
-            request = self._activation_request(raw_arguments)
+            request = self._activation_request(raw_arguments, proposal=proposal, call=call)
             args = request.get("args", {})
             argument_summary(args)
             if args:
