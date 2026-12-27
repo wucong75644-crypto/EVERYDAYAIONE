@@ -347,18 +347,20 @@ class ScheduledTaskChangeAdapter(ChangeSetAdapter):
         if operation in {"pause", "resume"}:
             value["schedule_enabled"] = operation == "resume"
         if operation in {"create", "update"}:
-            from services.skills.scheduled import bind_scheduled_skills, EMPTY_SNAPSHOT
+            from services.skills.scheduled import bind_scheduled_skills, EMPTY_SNAPSHOT, scheduled_snapshot_matches
             from services.skills.contracts import SkillError
             base = request.context.base_snapshot
             incoming = request.proposed_snapshot
             if "skill_revision_snapshot" in incoming and incoming["skill_revision_snapshot"] != base.get("skill_revision_snapshot"):
                 raise ScheduledTaskChangeError("Skill 快照只能由服务端生成")
             try:
-                value["skill_revision_snapshot"] = (
-                    await bind_scheduled_skills(self.db, owner=self._execution_owner(request.context),
+                snapshot = base.get("skill_revision_snapshot", dict(EMPTY_SNAPSHOT))
+                if "skills" in value:
+                    bound = await bind_scheduled_skills(self.db, owner=self._execution_owner(request.context),
                         org=self.org_id, task_id=request.context.resource_id, selections=value.pop("skills"))
-                    if "skills" in value else base.get("skill_revision_snapshot", dict(EMPTY_SNAPSHOT))
-                )
+                    if not scheduled_snapshot_matches(snapshot, bound):
+                        snapshot = bound
+                value["skill_revision_snapshot"] = snapshot
             except SkillError as exc:
                 raise ScheduledTaskChangeError(str(exc), status_code=422) from None
         return NormalizeResult(proposed_snapshot=value, patch=())
@@ -480,7 +482,7 @@ class ScheduledTaskChangeAdapter(ChangeSetAdapter):
             "id": context.resource_id,
             "org_id": self.org_id,
             "user_id": self._execution_owner(context),
-            **dict(context.proposed_snapshot),
+            **task_snapshot(context.proposed_snapshot),
             "execution_policy": execution_policy,
             "plan_snapshot": release,
         }

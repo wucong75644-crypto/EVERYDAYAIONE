@@ -54,10 +54,16 @@ def readonly_tool_scope(policy: Mapping[str, Any]) -> bool:
     return True
 
 
+def _same_skill_binding(base, proposed):
+    from services.skills.scheduled import EMPTY_SNAPSHOT, scheduled_snapshot_matches
+    return scheduled_snapshot_matches(base.get("skill_revision_snapshot", EMPTY_SNAPSHOT),
+                                      proposed.get("skill_revision_snapshot", EMPTY_SNAPSHOT))
+
+
 def plan_inputs_unchanged(base: Mapping, proposed: Mapping) -> bool:
     return all(base.get(key) == proposed.get(key) for key in (
         "prompt", "data_scope", "template_file", "push_target",
-    )) and (base.get("notification_policy") or {"mode": "always"}) == (proposed.get("notification_policy") or {"mode": "always"}) and base.get("skill_revision_snapshot", {"version": 1, "skills": []}) == proposed.get("skill_revision_snapshot", {"version": 1, "skills": []}) and valid_execution_policy(base.get("execution_policy")) and bool(base.get("plan_snapshot"))
+    )) and (base.get("notification_policy") or {"mode": "always"}) == (proposed.get("notification_policy") or {"mode": "always"}) and _same_skill_binding(base, proposed) and valid_execution_policy(base.get("execution_policy")) and bool(base.get("plan_snapshot"))
 
 
 def _frequency(snapshot: Mapping) -> float:
@@ -131,6 +137,8 @@ def submission_assessment(operation: str, base: Mapping, proposed: Mapping,
                 or int(proposed.get("timeout_sec") or 0) > 180):
             reasons.append("usage_requires_review")
     else:
+        if not _same_skill_binding(base, proposed):
+            reasons.append("skill_binding_changed")
         if not instruction_scope_preserved(base, proposed):
             reasons.append("instruction_scope_changed")
         if proposed.get("data_scope") != base.get("data_scope"):

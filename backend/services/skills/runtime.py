@@ -103,6 +103,22 @@ class ActiveSkill(Contract):
         return sorted(value)
 
 
+def _required_activation_order(directory, keys, *, available=()):
+    """Resolve fixed methods in binding order, after their prerequisites."""
+    ready_keys = set(available)
+    waiting = list(keys)
+    ordered = []
+    while waiting:
+        ready = next((key for key in waiting if ready_keys.issuperset(
+            getattr(directory[key].catalog_metadata.coordination, 'requires', ()))), None)
+        if ready is None:
+            return None
+        ordered.append(ready)
+        ready_keys.add(ready)
+        waiting.remove(ready)
+    return tuple(ordered)
+
+
 class RuntimeCheckpoint(Contract):
     version: int = Field(default=1, ge=1, le=2)
     turn_id: str
@@ -333,17 +349,12 @@ class SkillRuntime:
             keys.append(self.manual_skill_id)
         if self.scheduled_snapshot is not None:
             keys = list(self.directory)
-        ordered = []
         completed = set(completed_phase_ids)
         waiting = [key for key in keys if key not in completed and key not in self.resident]
-        while waiting:
-            ready = next((key for key in waiting if not (
-                set(getattr(self.directory[key].catalog_metadata.coordination, 'requires', ()))
-                - set(ordered) - set(self.active) - set(self.resident))), None)
-            if ready is None:
-                return control_result('SKILL_DEPENDENCY_UNAVAILABLE', state_unchanged=True)
-            ordered.append(ready)
-            waiting.remove(ready)
+        ordered = _required_activation_order(self.directory, waiting,
+                                             available=self.active.keys() | self.resident.keys())
+        if ordered is None:
+            return control_result('SKILL_DEPENDENCY_UNAVAILABLE', state_unchanged=True)
         for key in ordered:
             result = await staged.activate(encoded({'skill_id': key}),
                 manual=key == self.manual_skill_id, session=key in self.session_skill_ids,
@@ -506,19 +517,12 @@ class SkillRuntime:
         self._initial_ceiling = snapshot_ceiling(snapshot, self._initial_ceiling)
         self.effective_allowed_tool_names = self._initial_ceiling
         if checkpoint is not None:
-            if checkpoint.get("scheduled_snapshot") != self.scheduled_snapshot:
-                raise SkillReplayError("SKILL_SCHEDULED_CHECKPOINT_MISMATCH")
             await self._restore(checkpoint)
         else:
             self.directory = {p.candidate.skill_key: p.candidate for p in parsed.skills}
             required = await self.activate_required()
             if not required['ok']:
                 raise SkillReplayError(required['code'])
-        for pin in parsed.skills:
-            if pin.candidate.skill_key not in self.active:
-                result = await self.activate(encoded({"skill_id": pin.candidate.skill_key}), scheduled=True)
-                if not result["ok"]:
-                    raise SkillReplayError(result["code"])
 
     @property
     def allows_dynamic_activation(self):
@@ -870,7 +874,7 @@ class SkillRuntime:
             # Old checkpoints have no recoverable host scope: retain their narrower ceiling.
             self._initial_ceiling &= (checkpoint.host_allowed_tool_names
                 if checkpoint.host_allowed_tool_names is not None else checkpoint.effective_allowed_tool_names)
-            if checkpoint.scheduled_snapshot != self.scheduled_snapshot:
+            if self.scheduled_snapshot is None and checkpoint.scheduled_snapshot is not None:
                 raise SkillError("SKILL_SCHEDULED_CHECKPOINT_MISMATCH")
             if checkpoint.turn_id != self.turn_id:
                 raise SkillError("SKILL_REPLAY_TURN_MISMATCH")
@@ -886,9 +890,13 @@ class SkillRuntime:
                     or not set(checkpoint.session_skill_ids) <= directory.keys()):
                 raise SkillError("SKILL_REPLAY_DIRECTORY_INVALID")
             if self.scheduled_snapshot is not None:
-                from services.skills.scheduled import ScheduledSkillSnapshot
-                expected = {p.candidate.skill_key: p.candidate for p in ScheduledSkillSnapshot.parse(self.scheduled_snapshot).skills}
-                if directory != expected or checkpoint.manual_skill_id or checkpoint.session_skill_ids:
+                from services.skills.scheduled import ScheduledSkillSnapshot, scheduled_snapshot_matches
+                expected = tuple(p.candidate for p in ScheduledSkillSnapshot.parse(self.scheduled_snapshot).skills)
+                # v1 has no composition proof. Verify the full activation sequence
+                # before loading any method, without repairing gaps on replay.
+                if (not scheduled_snapshot_matches(checkpoint.scheduled_snapshot, self.scheduled_snapshot)
+                        or checkpoint.directory != expected or checkpoint.manual_skill_id or checkpoint.session_skill_ids
+                        or tuple(a.skill_key for a in checkpoint.active) != _required_activation_order(directory, directory)):
                     raise SkillError("SKILL_SCHEDULED_CHECKPOINT_MISMATCH")
             bounded(self._directory_text(directory.values()), MAX_DIRECTORY_BYTES,
                     "SKILL_REPLAY_DIRECTORY_INVALID")

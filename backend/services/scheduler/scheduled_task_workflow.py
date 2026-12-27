@@ -399,9 +399,10 @@ async def create_draft_and_preflight(
         }).execute()
         started = time.monotonic()
         from services.agent.scheduled_task_agent import ScheduledTaskAgent
+        from services.scheduler.scheduled_task_change_adapter import task_snapshot
         preflight_task = {
             "id": preflight_id, "org_id": org_id, "user_id": execution_owner_id or user_id,
-            **definition, "execution_policy": policy.as_dict(), "plan_snapshot": plan, "last_summary": None,
+            **task_snapshot(definition), "execution_policy": policy.as_dict(), "plan_snapshot": plan, "last_summary": None,
         }
         result = await ScheduledTaskAgent(
             db, preflight_task, execution_mode="preflight",

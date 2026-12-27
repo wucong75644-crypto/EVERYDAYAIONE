@@ -4,7 +4,7 @@ import asyncio
 from dataclasses import replace
 from uuid import UUID
 
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import Field, TypeAdapter, ValidationError, field_serializer
 
 from services.skills.contracts import Contract, Sha256, SkillError
 from services.skills.renderer import MAX_ACTIVE_SKILLS
@@ -19,6 +19,10 @@ class ScheduledSkillPin(Contract):
     content_sha256: Sha256
     body_sha256: Sha256
     allowed_tool_names: frozenset[str]
+
+    @field_serializer("allowed_tool_names", when_used="json")
+    def serialize_allowed_tools(self, names: frozenset[str]) -> list[str]:
+        return sorted(names)
 
 
 class ScheduledSkillSnapshot(Contract):
@@ -37,6 +41,26 @@ class ScheduledSkillSnapshot(Contract):
 
 
 EMPTY_SNAPSHOT = {"version": 1, "skills": []}
+
+
+def scheduled_snapshot_matches(saved, expected):
+    """Compare pins without rewriting old frozenset order or dropping duplicates."""
+    if saved is None or expected is None:
+        return saved is expected
+
+    def ordered(snapshot):
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("skills"), list):
+            return None
+        pins = []
+        for pin in snapshot["skills"]:
+            names = pin.get("allowed_tool_names") if isinstance(pin, dict) else None
+            if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+                return None
+            pins.append({**pin, "allowed_tool_names": sorted(names)})
+        return {**snapshot, "skills": pins}
+
+    left = ordered(saved)
+    return left is not None and left == ordered(expected)
 
 
 class ScheduledSkillSource(ActorSkillSource):
@@ -92,15 +116,24 @@ async def _executor(db, owner, org, task_id, allowed=None):
     return executor, permitted
 
 
+def _selection_ceiling(metadata, permitted):
+    """Legacy name-only selections require the whole list at configuration."""
+    names = skill_tool_ceiling(metadata, permitted, permitted)
+    if (metadata.tool_scope is None and metadata.tool_policy == 'restricted'
+            and not metadata.required_capabilities and not metadata.allowed_capabilities
+            and not set(metadata.allowed_tool_names) <= names):
+        raise SkillError("SKILL_SCHEDULED_TOOL_DENIED")
+    return names
+
+
 def _joint_ceiling(scopes, tools):
     """A later restriction can remove an earlier method's required capability."""
     host = ceiling = frozenset(tools)
     for _, names in scopes:
         ceiling &= names
-    if any(metadata.tool_scope is not None for metadata, _ in scopes):
-        for metadata, names in scopes:
-            if metadata.required_capabilities and ceiling != names:
-                skill_tool_ceiling(metadata, host, ceiling)
+    for metadata, names in scopes:
+        if metadata.required_capabilities and ceiling != names:
+            skill_tool_ceiling(metadata, host, ceiling)
     return ceiling
 
 
@@ -131,11 +164,7 @@ async def bind_scheduled_skills(db, *, owner, org, task_id, selections):
         revision = await asyncio.to_thread(source.repository.assigned_revision, candidate.package_id, candidate.revision)
         if not revision.reviewed:
             raise SkillError("SKILL_SCHEDULED_REVIEW_REQUIRED")
-        metadata = candidate.catalog_metadata
-        if (metadata.tool_scope is None and metadata.tool_policy == 'restricted'
-                and not set(metadata.allowed_tool_names) <= permitted):
-            raise SkillError("SKILL_SCHEDULED_TOOL_DENIED")
-        pending.append((candidate, revision.id, skill_tool_ceiling(metadata, permitted, permitted)))
+        pending.append((candidate, revision.id, _selection_ceiling(candidate.catalog_metadata, permitted)))
     _joint_ceiling([(candidate.catalog_metadata, names) for candidate, _, names in pending], permitted)
     pins = []
     for candidate, revision_id, names in pending:
@@ -161,9 +190,7 @@ def _pinned_ceiling(pins, tools):
     for pin in pins:
         metadata = pin.candidate.catalog_metadata
         names = pin.allowed_tool_names
-        if metadata.tool_scope is not None:
-            names = skill_tool_ceiling(metadata, names, names)
-        scopes.append((metadata, names))
+        scopes.append((metadata, skill_tool_ceiling(metadata, names, names)))
     return _joint_ceiling(scopes, tools)
 
 
@@ -196,15 +223,12 @@ async def scheduled_skill_options(db, *, owner, org, task_id):
     options = []
     for candidate in await source.discover():
         revision = await asyncio.to_thread(source.repository.assigned_revision, candidate.package_id, candidate.revision)
-        metadata = candidate.catalog_metadata
         if not revision.reviewed:
             continue
-        if metadata.tool_scope is not None:
-            try:
-                skill_tool_ceiling(metadata, permitted, permitted)
-            except SkillError:
-                continue
-        elif metadata.tool_policy == 'restricted' and not set(metadata.allowed_tool_names) <= permitted:
+        metadata = candidate.catalog_metadata
+        try:
+            _selection_ceiling(metadata, permitted)
+        except SkillError:
             continue
         options.append({'skill_id': candidate.skill_key, 'revision': candidate.revision,
             'name': metadata.name or candidate.skill_key, 'description': candidate.description})
