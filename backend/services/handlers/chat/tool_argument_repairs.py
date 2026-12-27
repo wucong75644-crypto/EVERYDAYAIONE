@@ -166,7 +166,7 @@ class Batch:
     targets: dict[str, str]
 
     @classmethod
-    def prepare(cls, runtime, request, calls, offers, *, repair_chat_images=False, model_arguments=None):
+    def prepare(cls, runtime, request, calls, offers, *, repair_chat_images=False, model_arguments=None, proposal=None):
         previous = read(runtime)
         input_id = _input_id(runtime, request, previous)
         version = _input_version(runtime, input_id)
@@ -185,7 +185,7 @@ class Batch:
             chat_image = repair_chat_images and name == 'generate_image'
             args = {}
             try:
-                args = decode_model_arguments(name, call.get('arguments'), parameters)
+                args = decode_model_arguments(name, call.get('arguments'), parameters, proposal=proposal, call=call)
             except ValueError as error:
                 rejection = str(error)
             else:
@@ -285,7 +285,7 @@ class Batch:
         for block in blocks:
             if block.get('tool_call_id') in self.rejections:
                 output = self.rejections[block['tool_call_id']]
-                block.update(status='error', output=display_rejection(output))
+                block.update(status='error', execution_status='not_started', output=display_rejection(output))
                 if internal_images and internal_image_rejection(block.get('tool_name'), output):
                     block['internal_image_repair'] = True
         runtime.checkpoint_base[KEY] = self.state.model_dump(mode='json',exclude_none=True)

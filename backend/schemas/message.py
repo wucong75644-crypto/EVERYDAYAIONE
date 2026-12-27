@@ -92,7 +92,7 @@ class ToolStepPart(BaseModel):
     tool_name: str
     presentation: Literal['model_directed'] | None = None
     tool_call_id: str
-    execution_status: Literal["not_started"] | None = None
+    execution_status: Literal["not_started", "uncertain", "partial", "accepted", "confirmation_required", "cancelled"] | None = None
     status: str = "running"  # "running" | "completed" | "error"
     input: Optional[str] = None      # 所有工具：调用参数（JSON）
     code: Optional[str] = None       # code_execute 专用：语法高亮用的代码

@@ -127,7 +127,7 @@ export default function MessageContentBlocks({
                 toolName={ts.tool_name || 'tool'}
                 displayLabel={presentation.recovery.has(idx) ? '查找与复用已有成果' : undefined}
                 toolCallId={ts.tool_call_id || String(idx)}
-                notStarted={ts.execution_status === 'not_started'}
+                executionStatus={ts.execution_status}
                 status={ts.status || 'completed'}
                 code={ts.code}
                 output={ts.output}

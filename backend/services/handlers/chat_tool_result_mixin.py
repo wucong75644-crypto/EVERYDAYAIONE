@@ -106,9 +106,9 @@ class ChatToolResultMixin:
         await ChatToolResultMixin._send_tool_result(
             self, context, not result.is_failure, display[:100],
         )
+        from services.handlers.tool_digest import execution_status
         await ChatToolResultMixin._finish_tool_step(
-            self, context, not result.is_failure, display,
-            not_started=result.is_failure and result.execution.status == "not_started",
+            self, context, not result.is_failure, display, refinement=execution_status(result),
         )
         return tool_call, result, result.is_failure, display
 
@@ -297,7 +297,7 @@ class ChatToolResultMixin:
         context: ToolResultContext,
         success: bool,
         output: str,
-        *, not_started: bool = False,
+        *, refinement: str | None = None,
     ) -> None:
         from services.handlers.chat.tool_loop import wait_for_start_update
         await wait_for_start_update(context.tool_call_id)
@@ -311,7 +311,7 @@ class ChatToolResultMixin:
             success=success,
             output=output,
             elapsed_ms=context.elapsed_ms,
-            **({"not_started": True} if not_started else {}),
+            **({"refinement": refinement} if refinement else {}),
         )
 
     def _audit_tool_result(

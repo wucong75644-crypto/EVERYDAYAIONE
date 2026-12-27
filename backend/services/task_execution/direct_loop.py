@@ -9,7 +9,7 @@ import copy
 import hashlib
 import re
 import json
-from services.tools.argument_validation import decode_tool_arguments
+from services.tools.argument_validation import decode_tool_arguments, proposal_input
 from dataclasses import replace
 from uuid import UUID
 
@@ -304,7 +304,7 @@ def schemas(runtime,controller=None):
     return result
 
 
-def plan_guard_calls(calls):
+def plan_guard_calls(calls, *, proposal_arguments=None):
     """Use the existing replayable repeat guard for invalid plan variants.
 
     Do not collapse valid updates or a batch containing business operations.
@@ -314,7 +314,8 @@ def plan_guard_calls(calls):
     normalized=[]
     for call in calls:
         try:
-            WorkingPlanUpdate.model_validate(decode_tool_arguments(call.get('arguments','')))
+            WorkingPlanUpdate.model_validate(decode_tool_arguments(
+                call.get('arguments', ''), proposal=proposal_arguments, call=call))
         except (ValueError,TypeError,RecursionError):
             normalized.append({**call,'arguments':'{"invalid_working_plan":true}'})
         else:normalized.append(call)
@@ -326,7 +327,7 @@ def plan_siblings(calls):
     return [call for call in calls if call['name'] != PLAN_SCHEMA['function']['name']]
 
 
-def stage_plan_calls(runtime, prepared, blocks, calls, assistant, *, assistant_already_present=False):
+def stage_plan_calls(runtime, prepared, blocks, calls, assistant, *, assistant_already_present=False, proposal_arguments=None):
     """Plan notes and independent tool calls may share one model response.
 
     The caller checkpoints the complete assistant/tool pairing before effects.
@@ -338,7 +339,8 @@ def stage_plan_calls(runtime, prepared, blocks, calls, assistant, *, assistant_a
         prepared.messages.append(copy.deepcopy(assistant))
     for call in plans:
         try:
-            update = WorkingPlanUpdate.model_validate(decode_tool_arguments(call.get('arguments', '')))
+            update = WorkingPlanUpdate.model_validate(decode_tool_arguments(
+                call.get('arguments', ''), proposal=proposal_arguments, call=call))
             plan = WorkingPlan(explanation=update.explanation, steps=update.steps)
             state = runtime.task_execution_state
             plan_id = runtime.task_direct_plan_id
@@ -375,7 +377,7 @@ def stage_plan_calls(runtime, prepared, blocks, calls, assistant, *, assistant_a
     return plan_siblings(calls), True
 
 
-def stage_native_calls(runtime,prepared,calls,registry,*,server_image_plan=False,media_slots=None,checked_reads=None):
+def stage_native_calls(runtime,prepared,calls,registry,*,server_image_plan=False,media_slots=None,checked_reads=None,proposal_arguments=None):
     candidate=runtime.task_execution_state
     errors={}
     for call in calls:
@@ -384,7 +386,8 @@ def stage_native_calls(runtime,prepared,calls,registry,*,server_image_plan=False
             continue
         if call['name'] not in NATIVE_TOOLS:continue
         try:
-            args=json.loads(call.get('arguments',''))
+            if 'arguments' not in call:continue
+            args=proposal_input(call, proposal_arguments)
             if not isinstance(args,dict):continue
             if call['name']=='generate_image':
                 from services.tools.argument_validation import validate_model_image_arguments
@@ -411,7 +414,7 @@ def stage_native_calls(runtime,prepared,calls,registry,*,server_image_plan=False
                             if str(error) == 'TASK_DIRECT_EFFECT_UNRESOLVED' else
                             '本次调用未派发：'+str(error)+'。核实已有操作，不能重复执行。')
                 errors[call['id']] = (str(error), guidance)
-        except (ValueError,TypeError):continue  # Native argument validation keeps its original correction path.
+        except (ValueError,TypeError,RecursionError):continue  # Native argument validation keeps its original correction path.
     if candidate is not None and runtime.task_execution_state is None:
         candidate=TaskState.model_validate({**candidate.model_dump(),
             'model_rounds_used':getattr(getattr(prepared,'budget',None),'turns_used',0)})
@@ -735,11 +738,11 @@ def content_reference(name, args):
     return args.get('base' if name == SAVE else 'content_source') if isinstance(args, dict) else None
 
 
-def content_references(calls):
+def content_references(calls, *, proposal_arguments=None):
     refs = {}
     for call in calls:
         try:
-            args = json.loads(call['arguments'])
+            args = proposal_input(call, proposal_arguments)
         except (ValueError, TypeError, RecursionError):
             continue
         ref = content_reference(call['name'], args)
@@ -748,13 +751,13 @@ def content_references(calls):
     return refs
 
 
-async def resolve_content_handoff(runtime, calls):
+async def resolve_content_handoff(runtime, calls, *, proposal_arguments=None):
     """Bind a path offered by the scoped catalog; recheck it under the current Turn lease."""
     from .request_resolution import groups as content_groups
     groups = content_groups(runtime)
     if runtime.task_execution_state is not None:
         return
-    refs = content_references(calls)
+    refs = content_references(calls, proposal_arguments=proposal_arguments)
     if not refs or any(not isinstance(r, dict) or not isinstance(r.get('artifact_id'), str) for r in refs.values()):
         return
     selected = {ref['artifact_id'] for ref in refs.values()}
@@ -771,11 +774,11 @@ async def resolve_content_handoff(runtime, calls):
             return source
 
 
-def can_resume_content_calls(runtime, calls, request, *, server_image_plan=False, source=None):
+def can_resume_content_calls(runtime, calls, request, *, server_image_plan=False, source=None, proposal_arguments=None):
     from services.handlers.chat.content_tools import bind_image_selection, validate_model_input, semantic_context
     from .content_objects import SAVE, SaveContent, compile_input, is_current, load
 
-    refs = content_references(calls)
+    refs = content_references(calls, proposal_arguments=proposal_arguments)
     if not refs:
         return False
     from .request_resolution import binding
@@ -799,7 +802,7 @@ def can_resume_content_calls(runtime, calls, request, *, server_image_plan=False
                 if len(indices) != len(draft.updates) or max(indices) > len(document.items):
                     return False
                 continue
-            args = json.loads(call['arguments'])
+            args = proposal_input(call, proposal_arguments)
             validate_model_input(call['name'], args, server_image_plan=server_image_plan)
             if not isinstance(args, dict) or 'content_source' not in args:
                 return False
@@ -808,7 +811,7 @@ def can_resume_content_calls(runtime, calls, request, *, server_image_plan=False
                 reference, action = bind_image_selection(runtime, request, state, reference)
                 args.update(action)
             compile_input(state, call['name'], args, reference, request_context=semantic_context(request, runtime))
-    except (ValueError, TypeError, KeyError):
+    except (ValueError, TypeError, KeyError, RecursionError):
         return False
     return True
 

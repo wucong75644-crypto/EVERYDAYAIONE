@@ -162,7 +162,7 @@ def pending_response(runtime, request):
     return None
 
 
-async def stage_response(runtime, request, prepared, blocks, turn, model_round, text, calls, finish, build_checkpoint, *, source='tool', control_pending=False, handoff=None, reply_source=False, wire_parameters=None):
+async def stage_response(runtime, request, prepared, blocks, turn, model_round, text, calls, finish, build_checkpoint, *, source='tool', control_pending=False, handoff=None, reply_source=False, wire_parameters=None, proposal_arguments=None):
     previous = current(runtime, request)
     value = {'version': 2, 'contract_version': CONTRACT_VERSION, 'phase': 'proposed',
              'owner_task_id': str(runtime.task_id), 'input_revision': input_revision(runtime, request),
@@ -198,11 +198,13 @@ async def stage_response(runtime, request, prepared, blocks, turn, model_round, 
     runtime.checkpoint_base[KEY] = checked_size(value)
     validation = None
     if source == 'tool' and len(calls) == 1 and calls[0].get('name') == co.SAVE:
-        from services.tools.argument_validation import decode_tool_arguments
+        from services.tools.argument_validation import ProposalArguments, decode_tool_arguments
+        if type(proposal_arguments) is ProposalArguments:
+            proposal_arguments.bind_staged_copy(calls[0], value['calls'][0])
         incomplete = finish in {'length', 'incomplete'}
         try:
-            arguments = decode_tool_arguments(calls[0]['arguments'])
-        except ValueError:
+            arguments = decode_tool_arguments(calls[0]['arguments'], proposal=proposal_arguments, call=calls[0])
+        except (ValueError, TypeError, RecursionError):
             incomplete = True
         else:
             if wire_parameters is not None:
@@ -217,7 +219,7 @@ async def stage_response(runtime, request, prepared, blocks, turn, model_round, 
             from .save_parameter_repair import arm
             offered = (getattr(prepared, 'model_visible_tools', {}).get(co.SAVE)
                        or getattr(prepared, 'content_visible_tools', {}).get(co.SAVE) or {})
-            arm(runtime, request, blocks, offered.get('parameters'))
+            arm(runtime, request, blocks, offered.get('parameters'), proposal_arguments=proposal_arguments)
     if handoff is None and source == 'tool' and len(calls) > 1:
         # Mixed wire arguments are not a replayable save. The first durable
         # projection pairs the validated batch with its handoff attempt or

@@ -316,7 +316,7 @@ def offer(runtime, request, tools):
     return result
 
 
-def materialize_sections(runtime, request, call):
+def materialize_sections(runtime, request, call, *, proposal_arguments=None):
     """Merge section deltas only after a server-observed read of this version."""
     from . import content_objects as co
     from .contracts import TaskError
@@ -325,8 +325,9 @@ def materialize_sections(runtime, request, call):
     if call['name'] != co.SAVE:
         return call
     try:
-        raw = json.loads(call['arguments'])
-    except (ValueError, TypeError):
+        from services.tools.argument_validation import proposal_input
+        raw = proposal_input(call, proposal_arguments)
+    except (ValueError, TypeError, RecursionError):
         return call  # Preserve the normal malformed-JSON repair contract.
     if isinstance(raw, dict) and raw.get('base') and any(update.get('plan_id') for update in raw.get('updates', ())):
         from .content_source import state_for
@@ -351,7 +352,7 @@ def materialize_sections(runtime, request, call):
         raise TaskError('CONTENT_BASE_VERSION_CHANGED')
     if record.presentation_profile != PROFILE:
         raise TaskError('CONTENT_SECTION_PROFILE_MISMATCH')
-    arguments = json.loads(call['arguments'])
+    arguments = raw
     for update, raw in zip(value.updates, arguments['updates']):
         patch = update.item.reference_sections
         if patch is None:

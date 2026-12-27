@@ -76,6 +76,7 @@ class ChatToolMixin(ChatToolResultMixin):
         prepared_inline_ids=frozenset(),
         chat_source_bindings=None,
         action_limit=None,
+        proposal_arguments=None,
     ) -> List[tuple]:
         """执行工具调用：安全检查 → 并行/串行分批 → 返回结果
 
@@ -164,15 +165,23 @@ class ChatToolMixin(ChatToolResultMixin):
         executor._current_message_images = self._extract_user_image_urls(messages)
         results: List[tuple] = []
 
-        # Normalize for scheduling only. Execution parses the original model arguments.
-        by_id = {tc["id"]: tc for tc in tool_calls}
+        # Scheduling and execution inspect independent copies of the same proposal.
+        from services.tools.argument_validation import ProposalArguments, decode_tool_arguments
+        from services.tools.model_contracts import REVIEWED_MODEL_TOOLS
+        if proposal_arguments is None:
+            proposal_arguments = ProposalArguments(tool_calls)
+        originals = {}
         normalized = []
         for tc in tool_calls:
             try:
-                args = json.loads(tc["arguments"]) if tc.get("arguments") else {}
+                if not recovery_only and tc["name"] in REVIEWED_MODEL_TOOLS:
+                    args = decode_tool_arguments(tc.get("arguments"), proposal=proposal_arguments, call=tc)
+                else:
+                    args = json.loads(tc["arguments"]) if tc.get("arguments") else {}
                 normalized.append(ToolCall(tc["id"], tc["name"], args))
             except (TypeError, ValueError, RecursionError):
                 normalized.append(ToolCall(tc["id"], tc["name"], {}))
+            originals[id(normalized[-1])] = tc
         batches = executor.tool_runtime.batches(normalized, isolate_single_read=True)
 
         # Prepare independent image requests concurrently, but publish their
@@ -190,14 +199,14 @@ class ChatToolMixin(ChatToolResultMixin):
         async def execute_call(tc):
             try:
                 return await self._execute_single_tool(
-                    tc, executor, task_id, conversation_id, message_id, user_id, turn,
+                    tc, executor, task_id, conversation_id, message_id, user_id, turn, proposal_arguments,
                 )
             finally:
                 if tc["id"] in image_predecessors:
                     image_predecessors[tc["id"]][1].set()
 
         for use_tasks, calls in batches:
-            batch = [by_id[call.call_id] for call in calls]
+            batch = [originals[id(call)] for call in calls]
             if use_tasks:
                 # 只读工具：并行执行
                 tasks = [
@@ -251,6 +260,7 @@ class ChatToolMixin(ChatToolResultMixin):
         message_id: str,
         user_id: str,
         turn: int,
+        proposal_arguments=None,
     ) -> tuple:
         """校验单个工具调用，执行后委托结果分类器处理。"""
         import time
@@ -270,10 +280,12 @@ class ChatToolMixin(ChatToolResultMixin):
             recovery_only = tc['id'] in getattr(executor, '_task_recovery_ids', ())
             if tc["name"] == "generate_image" and runtime.context(tc["id"]).entrypoint == "model":
                 from services.tools.argument_validation import parse_model_image_arguments
-                args = parse_model_image_arguments(runtime.registry.require(tc["name"]), tc.get("arguments"))
+                args = parse_model_image_arguments(runtime.registry.require(tc["name"]), tc.get("arguments"),
+                                                   proposal=proposal_arguments, call=tc)
             else:
                 args = decode_model_arguments(tc["name"], tc.get("arguments"),
-                                              strict=not recovery_only and tc["name"] in REVIEWED_MODEL_TOOLS)
+                                              strict=not recovery_only and tc["name"] in REVIEWED_MODEL_TOOLS,
+                                              proposal=proposal_arguments, call=tc)
             result_ctx = replace(result_ctx, args=args)
             lifecycle = (executor._task_image_operations.lifecycle(self, runtime.context(tc['id']), tc['id'],
                     recovery_only=recovery_only)
@@ -556,7 +568,7 @@ class ChatToolMixin(ChatToolResultMixin):
     async def _push_tool_step_update(
         self, task_id: str, conversation_id: str, message_id: str,
         user_id: str, tool_name: str, tool_call_id: str,
-        success: bool, output: str, elapsed_ms: int, *, not_started: bool = False,
+        success: bool, output: str, elapsed_ms: int, *, refinement: str | None = None,
     ) -> None:
         """推送 tool_step 完成/失败更新到前端（通过 content_block_add）"""
         _step_update: Dict[str, Any] = {
@@ -567,8 +579,8 @@ class ChatToolMixin(ChatToolResultMixin):
             "output": output,
             "elapsed_ms": elapsed_ms,
         }
-        if not_started:
-            _step_update["execution_status"] = "not_started"
+        if refinement:
+            _step_update["execution_status"] = refinement
         sink = self.__dict__.get("_execution_sink")
         if sink is None and self.__dict__.get("_actor_enabled") is True:
             sink = self.__dict__.get("_actor_sink")

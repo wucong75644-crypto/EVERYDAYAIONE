@@ -1,5 +1,6 @@
 """Close the original pending native batch before another model sample."""
 from .contracts import TaskError
+from services.tools.argument_validation import proposal_input
 
 
 def pending_calls(messages):
@@ -71,7 +72,7 @@ def proposal_digest(runtime, request, call_id, name, arguments, *, evidence=None
                    call_id, name, arguments])
 
 
-def record_proposals(runtime, request, calls, offers):
+def record_proposals(runtime, request, calls, offers, *, proposal_arguments=None):
     import json
     from services.handlers.chat import content_tools
     from .reducer import digest
@@ -105,10 +106,10 @@ def record_proposals(runtime, request, calls, offers):
     proofs = {}
     for call in calls:
         try:
-            arguments = json.loads(call['arguments'])
+            arguments = proposal_input(call, proposal_arguments)
             if call['id'] in definitions:
                 proofs[call['id']] = proposal_digest(runtime, request, call['id'], call['name'], arguments)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             continue  # Invalid model arguments have no recovery proof.
     runtime.checkpoint_base[content_tools.STATE] = {
         **content_tools.checkpoint_state(runtime), 'proposal_digests': proofs,
@@ -132,7 +133,7 @@ def matches_proposal(runtime, call_id, name, arguments):
         runtime, request, call_id, name, arguments)
 
 
-def changed_declarations(runtime, request, context, messages, calls):
+def changed_declarations(runtime, request, context, messages, calls, *, proposal_arguments=None):
     """Check what survived the last await against the issued tool declarations."""
     import json
     pending, _ = pending_calls(messages)
@@ -145,9 +146,13 @@ def changed_declarations(runtime, request, context, messages, calls):
             changed.add(key)
             continue
         try:
-            if not matches_proposal(runtime, key, item['name'], json.loads(item['arguments'])):
+            # The live assistant declaration retains the original string object.
+            # Reloaded or replaced declarations must be read independently.
+            args = (proposal_input(call, proposal_arguments)
+                    if item['arguments'] is call.get('arguments') else json.loads(item['arguments']))
+            if not matches_proposal(runtime, key, item['name'], args):
                 changed.add(key)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             changed.add(key)
     return changed
 
@@ -165,8 +170,7 @@ def _scope(runtime, request):
             current_source(runtime, request, context(runtime))['source_sha256']]
 
 
-def sampled_proposals(runtime, request, calls, revision, offers):
-    import json
+def sampled_proposals(runtime, request, calls, revision, offers, *, proposal_arguments=None):
     from .reducer import digest
     from services.tools.model_contracts import offered_argument_error
     if not revision or not calls or not getattr(runtime, 'chat_input_facts', None):
@@ -179,8 +183,8 @@ def sampled_proposals(runtime, request, calls, revision, offers):
         if key not in remaining or name not in offers or name == REVISE:
             continue
         try:
-            args = json.loads(call['arguments'])
-        except (ValueError, TypeError):
+            args = proposal_input(call, proposal_arguments)
+        except (ValueError, TypeError, RecursionError):
             continue
         if not isinstance(args, dict) or not offers[name].get('parameters') or offered_argument_error(
                 name, args, offers[name]['parameters'], public=True):

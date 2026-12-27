@@ -18,6 +18,16 @@ describe('ToolStepCard', () => {
   };
 
   describe('状态渲染', () => {
+    it.each(['code', 'input'])('待确认终态不展示流式合并残留的 %s', (field) => {
+      const props = { ...baseProps, [field]: 'sensitive' };
+      const { rerender } = render(<ToolStepCard {...props} status="running" />);
+      rerender(<ToolStepCard {...props} status="error" executionStatus="confirmation_required" output="请确认" />);
+      fireEvent.click(screen.getByRole('button'));
+      expect(screen.getByText('待确认')).toBeDefined();
+      expect(screen.getByText('请确认')).toBeDefined();
+      expect(screen.queryByText('sensitive')).toBeNull();
+    });
+
     it('未确认启动时只显示准备中', () => {
       render(<ToolStepCard {...baseProps} status="running" notStarted />);
       expect(screen.getByText('准备中')).toBeDefined();

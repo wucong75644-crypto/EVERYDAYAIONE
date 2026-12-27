@@ -805,7 +805,7 @@ def check_image_execution(runtime, request, call=None):
     return None
 
 
-def check(runtime, request, call, *, root_task_id=None):
+def check(runtime, request, call, *, root_task_id=None, proposal_arguments=None):
     """Return a correctable rejection before adoption, reuse or dispatch."""
     from .content_delivery import input_revision
     value = binding(runtime)
@@ -831,8 +831,9 @@ def check(runtime, request, call, *, root_task_id=None):
             return None
     # Registering a freshly authored document is preparation, not an effect.
     try:
-        args = json.loads(call.get('arguments') or '{}')
-    except (ValueError, TypeError):
+        from services.tools.argument_validation import proposal_input
+        args = proposal_input(call, proposal_arguments) if call.get('arguments') else {}
+    except (ValueError, TypeError, RecursionError):
         return None  # Original argument validation owns malformed payloads.
     if not isinstance(args, dict):
         return None

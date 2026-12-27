@@ -65,6 +65,7 @@ class ToolLoopContext:
         self.used_tools: List[str] = []               # 已使用的工具
         self.failed_tools: List[str] = []             # 执行失败的工具
         self.discovered_tools: Set[str] = set()       # 通过搜索发现的新工具名
+        self.digest_receipts: dict[tuple[str, str], str] = {}
         self.recent_results: list[tuple[dict, Any, bool, str]] = []
 
     def update_from_batch(self, results: list[tuple]) -> None:

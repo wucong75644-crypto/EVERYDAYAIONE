@@ -233,6 +233,7 @@ def apply_tool_results(
     from services.tools.resource_access import workspace_result
     from services.handlers.chat.content_tools import video_receipt_kind
     from services.handlers.tool_loop_context import append_context_metadata
+    from services.handlers.tool_digest import execution_status
 
     tool_context.update_from_batch(tool_results)
     for call, result, is_error, display_text in tool_results:
@@ -277,7 +278,11 @@ def apply_tool_results(
             display_text,
             start_times.get(call["id"]),
             sources=sources,
-            not_started=is_error and isinstance(result, ToolResult) and result.execution.status == "not_started",
+            # Pre-dispatch repairs already have a host rejection and return plain
+            # text. They must not lose that fact when the batch is finalized.
+            not_started=(call["id"] in recorded_tool_call_ids or
+                         isinstance(result, ToolResult) and result.execution.status == "not_started"),
+            refinement=execution_status(result) if isinstance(result, ToolResult) else None,
             artifacts=(result.artifacts if call['name'] in delivery_providers and isinstance(result, ToolResult)
                        and result.kind == 'agent' and result.status == 'success'
                        and result.outcome == 'succeeded' and not result.execution.cancelled else None),
@@ -296,7 +301,7 @@ def _complete_tool_step(
     is_error: bool,
     output: str,
     started_at: float | None,
-    *, artifacts=None, sources=None, not_started=False,
+    *, artifacts=None, sources=None, not_started=False, refinement=None,
 ) -> None:
     elapsed_ms = (
         int((time.monotonic() - started_at) * 1000)
@@ -309,8 +314,11 @@ def _complete_tool_step(
         ):
             block["status"] = "error" if is_error else "completed"
             block.pop("execution_status", None)
-            if not_started:
-                block["execution_status"] = "not_started"
+            # Persist refinements with the step itself. A summary can be omitted,
+            # truncated, or rebuilt after a checkpoint without this live result.
+            if refinement or not_started:
+                block["execution_status"] = refinement or 'not_started'
+            if not_started or refinement == "not_started":
                 block.pop("input", None)
                 block.pop("code", None)
             block["elapsed_ms"] = elapsed_ms
@@ -488,7 +496,7 @@ def control_operation(name):
     return None
 
 
-def request_rejections(calls, context, *, registry=None, reads=None):
+def request_rejections(calls, context, *, registry=None, reads=None, proposal=None):
     """Check only the user boundary before reference binding or any read/reuse."""
     from services.tools.action_rules import resolve_action
     from services.tools.argument_validation import decode_tool_arguments
@@ -507,7 +515,7 @@ def request_rejections(calls, context, *, registry=None, reads=None):
             operation = spec.policy_rules.operation
             if policy.requires_read_action_check(spec, context):
                 try:
-                    args = decode_tool_arguments(item.get('arguments') or '{}')
+                    args = decode_tool_arguments(item.get('arguments'), proposal=proposal, call=item)
                 except (ValueError, TypeError, RecursionError):
                     continue  # The existing argument parser owns malformed calls.
                 facts = resolve_action(spec, args, context=context)
@@ -571,7 +579,7 @@ def _denial_groups(runtime, request, scope, offer, blocks, steps):
     return state['groups']
 
 
-async def publish_request_denials(denied, *, prepared, handler, runtime, request, blocks, sink, registry, offer):
+async def publish_request_denials(denied, *, prepared, handler, runtime, request, blocks, sink, registry, offer, proposal=None):
     """Keep one model receipt per call. Only the public view folds repeated non-starts."""
     from dataclasses import replace
     from services.tools import ToolPolicy
@@ -606,7 +614,7 @@ async def publish_request_denials(denied, *, prepared, handler, runtime, request
                 continue
             # Different actions of a mixed tool cannot share one denial.
             rules = registry.require(name).policy_rules
-            action = batch_fingerprint([call]) if rules.action_rule or rules.optional_effects else name
+            action = batch_fingerprint([call], proposal=proposal) if rules.action_rule or rules.optional_effects else name
             ids = groups.setdefault(f'{action}:{result.decision.operation}:{result.error.kind}', [])
             if key in ids:
                 continue

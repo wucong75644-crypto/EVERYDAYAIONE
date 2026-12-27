@@ -251,7 +251,7 @@ def controller_for(runtime, *, state=None):
 
 async def execute_control_batch(*, prepared, runtime, calls, assistant, blocks,
                                 turn, next_model_round, build_checkpoint, sink,
-                                repeated_tool_call_guard=None, assistant_already_present=False):
+                                repeated_tool_call_guard=None, assistant_already_present=False, proposal_arguments=None):
     """Consume the whole batch as a barrier; paired rejected tools never dispatch.
 
     A private controller stages changes. The real checkpoint contains the new
@@ -325,7 +325,7 @@ async def execute_control_batch(*, prepared, runtime, calls, assistant, blocks,
             display = None
         else:
             try:
-                arguments = decode_tool_arguments(call.get('arguments', ''))
+                arguments = decode_tool_arguments(call.get('arguments', ''), proposal=proposal_arguments, call=call)
             except (ValueError, TypeError, RecursionError):
                 arguments = None
             display = None

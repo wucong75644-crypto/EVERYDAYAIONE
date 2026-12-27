@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import json
 import hashlib
+from collections import Counter
 from typing import Any
 
 from .content_extractors import extract_text_from_content
+from ..tool_digest import STATE_LABELS, observed_state, step_state
 
 _OUTCOMES_MARKER = "[历史交付与工具状态：仅记录已发生的事实]"
 
@@ -41,18 +43,30 @@ def _fields(block: dict, *names: str) -> dict:
             if isinstance(block.get(name), str) and block[name]}
 
 
-def completed_tool_names(content: Any) -> set[str]:
-    return {b.get("tool_name", "") for b in content_blocks(content)
-            if b.get("type") == "tool_step" and b.get("status") in {"completed", "error", "cancelled"}}
+def completed_steps(content: Any):
+    return Counter((b.get("tool_name"), b.get("tool_call_id")) for b in content_blocks(content)
+                   if b.get("type") == "tool_step" and b.get("status") in {"completed", "error", "cancelled"})
 
 
-def project_completed_assistant(content: Any) -> str:
+def project_completed_assistant(content: Any, digest=None) -> str:
+    # Only refinements from a matched host receipt can qualify a visible step.
+    receipts = {}
+    if isinstance(digest, dict) and digest.get('version') == 2:
+        for item in digest['tools'] if isinstance(digest.get('tools'), list) else ():
+            if (isinstance(item, dict) and isinstance(item.get('call_id'), str)
+                    and isinstance(item.get('name'), str) and isinstance(item.get('state'), str)
+                    and item['state'] in STATE_LABELS):
+                key = item['name'], item['call_id']
+                receipts[key] = item.get('state') if key not in receipts else None
     text = extract_text_from_content(content)
     outcomes: dict[tuple, tuple[str, dict]] = {}
 
     def add(kind: str, label: str, facts: dict, source: dict | None = None) -> None:
-        identity = next((facts[k] for k in ("call_id", "form_id", "workspace_path", "url") if facts.get(k)), None)
-        # Exact duplicates and duplicate references are one historical delivery.
+        # Calls represent attempts, even when a legacy tool ID is reused.
+        if kind == 'tool_step':
+            outcomes[kind, len(outcomes)] = (label, facts)
+            return
+        identity = next((facts[k] for k in ("form_id", "workspace_path", "url") if facts.get(k)), None)
         # Distinct files with the same display name remain distinct.
         fingerprint = hashlib.sha256(json.dumps(source or facts, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         key = (kind, label, identity or fingerprint)
@@ -99,8 +113,10 @@ def project_completed_assistant(content: Any) -> str:
                          if kind == 'image' else f'已提供{noun}')
             add(kind, label, facts, block)
         elif kind == "tool_step":
-            label = {"completed": "调用已返回", "error": "调用失败", "cancelled": "已取消"}.get(block.get("status"))
-            if label:
+            if block.get("status") in ("completed", "error", "cancelled"):
+                state = step_state(block)
+                receipt = receipts.get((block.get("tool_name"), block.get("tool_call_id")))
+                label = STATE_LABELS[observed_state(state, receipt)]
                 facts = _fields(block, "tool_name")
                 if block.get("tool_call_id"):
                     facts["call_id"] = block["tool_call_id"]

@@ -1,8 +1,8 @@
 """Scoped, read-only draft sources. Resolving a source never adopts its task."""
 import copy
-import json
 from dataclasses import dataclass
 
+from services.tools.argument_validation import proposal_input
 from .contracts import TaskError, TaskState
 from . import content_objects as co
 
@@ -164,7 +164,7 @@ async def prepare_selected(runtime, request, context=None):
             runtime._content_source_error = error if isinstance(error, ContentSourceError) else ContentSourceError(str(error))
 
 
-async def prepare_calls(runtime, request, calls, context=None):
+async def prepare_calls(runtime, request, calls, context=None, *, proposal_arguments=None):
     runtime._content_source_request = request
     runtime._resolved_content_sources = None
     errors = {}
@@ -172,7 +172,7 @@ async def prepare_calls(runtime, request, calls, context=None):
         if call['name'] not in {co.SAVE, 'generate_image'} and not getattr(runtime, 'chat_input_facts', None):
             continue
         try:
-            value = json.loads(call['arguments'])
+            value = proposal_input(call, proposal_arguments)
             if not isinstance(value, dict):
                 continue
             reference = value.get('base') if call['name'] == co.SAVE else value.get('content_source')
@@ -189,19 +189,19 @@ async def prepare_calls(runtime, request, calls, context=None):
             await resolve(runtime, reference, context=context, refresh=True)
         except ContentSourceError as error:
             errors[call['id']] = error
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError, RecursionError):
             continue  # Original shape and strict-JSON validation owns malformed calls.
     return errors
 
 
-def call_state(runtime, call):
+def call_state(runtime, call, *, proposal_arguments=None):
     try:
-        value = json.loads(call['arguments'])
+        value = proposal_input(call, proposal_arguments)
         if not isinstance(value, dict):
             return getattr(runtime, 'task_execution_state', None)
         ref = value.get('base') if call['name'] == co.SAVE else value.get('content_source')
         if isinstance(ref, dict):
             return state_for(runtime, {k: ref[k] for k in ('artifact_id', 'item_index', 'sha256', 'revision', 'plan_id') if k in ref})
-    except (ValueError, TypeError, KeyError):
+    except (ValueError, TypeError, KeyError, RecursionError):
         pass
     return getattr(runtime, 'task_execution_state', None)

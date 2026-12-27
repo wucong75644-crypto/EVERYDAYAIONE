@@ -81,7 +81,7 @@ def record_request(body, protocol):
         pass
 
 
-def record_response(runtime, model_round, finish_reason, calls):
+def record_response(runtime, model_round, finish_reason, calls, *, proposal_arguments=None):
     """Bounded per-round evidence; content remains in its private proposal ledger."""
     if runtime is None:
         return
@@ -93,9 +93,9 @@ def record_response(runtime, model_round, finish_reason, calls):
         value = {'name':call.get('name'), 'argument_bytes':len(encoded),
                  'argument_sha256':hashlib.sha256(encoded).hexdigest()}
         try:
-            decode_tool_arguments(raw)
+            decode_tool_arguments(raw, proposal=proposal_arguments, call=call)
             value['json_valid'] = True
-        except (ValueError, TypeError) as error:
+        except (ValueError, TypeError, RecursionError) as error:
             value['json_valid'] = False
             if isinstance(error,json.JSONDecodeError):
                 value['character_offset'] = error.pos

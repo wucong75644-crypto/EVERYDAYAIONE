@@ -10,6 +10,14 @@ import json
 from .contracts import TaskError
 
 
+class RejectedSyntax(dict):
+    """Ephemeral evidence on a history copy. JSON persistence drops the type."""
+
+    def __init__(self, function):
+        super().__init__(function)
+        self.original = function.copy()
+
+
 class ImageReferences:
     def __init__(self, snapshot):
         self.references = {}
@@ -474,18 +482,7 @@ class ImageReferences:
             for call in message.get('tool_calls', ()):
                 function = call.get('function', {})
                 if isinstance(function.get('arguments'), str):
-                    if function.get('name') == 'save_task_text':
-                        try:
-                            arguments = json.loads(function['arguments'])
-                            base = arguments.get('base') or {}
-                            if (call.get('id') in self.contents.authored_calls
-                                    or self.contents.profiles.get(base.get('artifact_id')) == 'reference-prompts-v1'):
-                                from .reference_prompt_format import encode_example
-                                from .content_update_wire import flat_examples
-                                function['arguments'] = json.dumps(flat_examples(encode_example(arguments)), ensure_ascii=False)
-                        except (ValueError, TypeError, AttributeError, KeyError):
-                            pass  # Failed/unknown historical forms remain evidence, never repaired by guessing.
-                    function['arguments'] = self.text(function['arguments'])
+                    call['function'] = {**function, 'arguments': self._history_arguments(call)}
             if message.get('role') in {'system', 'tool'} and isinstance(message.get('content'), str):
                 message['content'] = self.text(message['content'])
             elif message.get('role') in {'system', 'tool'} and isinstance(message.get('content'), list):
@@ -502,6 +499,31 @@ class ImageReferences:
             '稿件从当前目录或读取回执复制content_ref和原条目编号，不能填写artifact_id；'
             'content_ref只定位稿件，image_ref只定位图片，后台保留真实ID、版本、轮次和权限校验。'})
         return result
+
+    def _history_arguments(self, call):
+        from services.tools.argument_validation import decode_tool_arguments
+        function = call['function']
+        raw = function['arguments']
+        if not raw or (isinstance(function, RejectedSyntax) and function == function.original):
+            return 'null'
+        try:
+            # Legacy histories may lack a paired syntax receipt. Never use a
+            # last-key-wins reader or interpret an authored string as host facts.
+            original = arguments = decode_tool_arguments(raw)
+            if function.get('name') == 'save_task_text':
+                base = arguments.get('base') or {}
+                if (call.get('id') in self.contents.authored_calls
+                        or (isinstance(base, dict) and self.contents.profiles.get(base.get('artifact_id')) == 'reference-prompts-v1')):
+                    from .reference_prompt_format import encode_example
+                    from .content_update_wire import flat_examples
+                    try:
+                        arguments = flat_examples(encode_example(arguments))
+                    except (ValueError, TypeError, AttributeError, KeyError, IndexError):
+                        pass  # Already public or incomplete drafts still need correction.
+            projected = self.encode(arguments)
+            return raw if projected == original else json.dumps(projected, ensure_ascii=False)
+        except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
+            return 'null'
 
     def text(self, text):
         # Host facts are JSON, sometimes preceded by a system instruction line.

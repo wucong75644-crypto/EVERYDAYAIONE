@@ -1282,10 +1282,12 @@ def dependency_rejection():
                 submission_state='not_dispatched', message='本项依赖的输入或同一次确认未通过核验。')
 
 
-def dependent_ids(calls, failed):
+def dependent_ids(calls, failed, *, proposal_arguments=None):
     """Trace actual input dependencies, including one decision covering several items."""
     from services.task_execution.content_objects import SAVE
     from services.task_execution.direct_loop import content_reference
+
+    from services.tools.argument_validation import proposal_input
 
     blocked = set(failed)
     if not blocked or len(calls) == 1:
@@ -1297,7 +1299,7 @@ def dependent_ids(calls, failed):
     for call in calls:
         key = call['id']
         try:
-            args = json.loads(call['arguments'])
+            args = proposal_input(call, proposal_arguments)
         except (ValueError, TypeError, RecursionError):
             continue
         if not isinstance(args, dict):

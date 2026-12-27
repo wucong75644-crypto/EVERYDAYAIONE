@@ -285,6 +285,7 @@ _WRAP_UP_SYSTEM_PROMPT = (
 _STEP_STATES = {
     "completed": "步骤完成", "success": "步骤完成", "error": "返回异常",
     "failed": "执行失败", "succeeded": "已返回",
+    "accepted": "已受理", "partial": "部分完成", "confirmation_required": "待确认", "cancelled": "已取消",
     "not_started": "未启动", "uncertain": "结果未知", "unknown": "结果未知",
 }
 

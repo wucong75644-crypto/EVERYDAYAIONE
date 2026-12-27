@@ -205,7 +205,7 @@ def validate_arguments(arguments, parameters):
     return public, (affected, blocked) if public else None
 
 
-def arm(runtime, request, blocks, parameters, *, issues=None):
+def arm(runtime, request, blocks, parameters, *, issues=None, proposal_arguments=None):
     """Freeze a visible new draft before the rejection is committed."""
     from .content_delivery import current, KEY, checked_size
     value = current(runtime, request)
@@ -231,9 +231,10 @@ def arm(runtime, request, blocks, parameters, *, issues=None):
         return
     continuation = False
     from_reply = value.get('reply_source') is True
-    from services.tools.argument_validation import decode_tool_arguments
+    from services.tools.argument_validation import ProposalArguments, decode_tool_arguments
     try:
-        args = decode_tool_arguments(raw)
+        args = (proposal_arguments.decode_staged(calls[0]) if type(proposal_arguments) is ProposalArguments
+                else decode_tool_arguments(raw))
     except json.JSONDecodeError:
         if from_reply:
             return  # Metadata retries reuse the parsed reply document.
@@ -243,7 +244,7 @@ def arm(runtime, request, blocks, parameters, *, issues=None):
             continuation = True
         except ValueError:
             return
-    except ValueError:
+    except (ValueError, RecursionError):
         args = {}  # Duplicate/invalid fields cannot be repaired by appending.
     if from_reply:
         from .reply_content_source import materialize

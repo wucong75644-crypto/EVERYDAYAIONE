@@ -375,3 +375,23 @@ describe('Request denial receipts', () => {
     expect(screen.getByText('说明：本轮只查看资料，未生成图片。')).toBeInTheDocument();
   });
 });
+
+describe('Tool execution receipts', () => {
+  it.each([true, false])('shows explicit outcomes without a success or failure icon, streaming=%s', streaming => {
+    const content = ['uncertain', 'partial', 'accepted', 'confirmation_required', 'cancelled'].map(execution_status => ({
+      type: 'tool_step', tool_name: 'file_search', tool_call_id: execution_status, execution_status,
+      status: execution_status === 'uncertain' ? 'error' : 'completed',
+    }));
+    const message = normalizeMessage({
+      id: 'receipts', conversation_id: 'c1', role: 'assistant', status: streaming ? 'streaming' : 'completed',
+      content: streaming ? content : JSON.stringify(content),
+    });
+    const { container } = render(<MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
+      isStreaming={streaming} isRegenerating={false} textContent="" onImageClick={vi.fn()} />);
+    for (const label of ['状态未知', '部分完成', '已受理', '待确认', '已取消']) {
+      expect(screen.getByText(label)).toBeInTheDocument();
+    }
+    expect(screen.queryByText('失败')).toBeNull();
+    expect(container.querySelector('.text-green-600, .text-red-500')).toBeNull();
+  });
+});

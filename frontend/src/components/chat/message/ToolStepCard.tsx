@@ -9,8 +9,18 @@
 import { useState, memo } from 'react';
 import { getToolCallText } from '../../../constants/placeholder';
 import { MESSAGE_CONTENT_LAYOUT } from './messageContentLayout';
+import type { ToolStepPart } from '../../../types/message';
+
+const receiptLabels: Partial<Record<NonNullable<ToolStepPart['execution_status']>, string>> = {
+  uncertain: '状态未知',
+  partial: '部分完成',
+  accepted: '已受理',
+  confirmation_required: '待确认',
+  cancelled: '已取消',
+};
 
 interface ToolStepCardProps {
+  executionStatus?: ToolStepPart['execution_status'];
   toolName: string;
   toolCallId: string;
   notStarted?: boolean;
@@ -50,20 +60,27 @@ function tryFormatJson(raw: string): string {
 export default memo(function ToolStepCard({
   toolName,
   toolCallId,
-  notStarted,
+  executionStatus,
+  notStarted = executionStatus === 'not_started',
   status,
-  code,
+  code: streamedCode,
   output,
-  input,
+  input: streamedInput,
   elapsedMs,
   displayLabel,
 }: ToolStepCardProps) {
   const [expanded, setExpanded] = useState(false);
   const label = displayLabel || getToolLabel(toolName);
+  // Merged stream previews may still carry arguments from before the approval gate.
+  const pendingApproval = status !== 'running' && executionStatus === 'confirmation_required';
+  const code = pendingApproval ? undefined : streamedCode;
+  const input = pendingApproval ? undefined : streamedInput;
   const hasContent = !!(code || output || input);
   // running 不可展开（无内容）；cancelled 即使无 output 也可展开（用户看输入参数）
   const canExpand = hasContent && status !== 'running';
-  const isCancelled = status === 'cancelled';
+  const receipt = executionStatus && Object.hasOwn(receiptLabels, executionStatus)
+    ? receiptLabels[executionStatus] : undefined;
+  const isCancelled = executionStatus === 'cancelled' || (!receipt && status === 'cancelled');
 
   return (
     <div
@@ -107,7 +124,13 @@ export default memo(function ToolStepCard({
         </span>
 
         {/* 状态标签 */}
-        {status === 'running' && (
+        {receipt && (
+          <span className="flex items-center gap-1 text-text-secondary shrink-0">
+            <span>{receipt}</span>
+            {elapsedMs != null && <span className="text-text-disabled">{formatElapsed(elapsedMs)}</span>}
+          </span>
+        )}
+        {!receipt && status === 'running' && (
           <span className="flex items-center gap-1 text-text-tertiary shrink-0">
             <span className="thinking-dots" style={{ fontSize: '8px' }}>
               <span className="thinking-dot" />
@@ -117,7 +140,7 @@ export default memo(function ToolStepCard({
             <span>{notStarted ? '准备中' : '执行中'}</span>
           </span>
         )}
-        {status === 'completed' && (
+        {!receipt && status === 'completed' && (
           <span className="flex items-center gap-1 text-green-600 dark:text-green-400 shrink-0">
             <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M5 13l4 4L19 7" />
@@ -125,7 +148,7 @@ export default memo(function ToolStepCard({
             {elapsedMs != null && <span className="text-text-disabled">{formatElapsed(elapsedMs)}</span>}
           </span>
         )}
-        {status === 'error' && (
+        {!receipt && status === 'error' && (
           <span className="flex items-center gap-1 text-red-500 shrink-0">
             <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M6 18L18 6M6 6l12 12" />
@@ -134,7 +157,7 @@ export default memo(function ToolStepCard({
             {elapsedMs != null && <span className="text-text-disabled ml-0.5">{formatElapsed(elapsedMs)}</span>}
           </span>
         )}
-        {status === 'cancelled' && (
+        {!receipt && status === 'cancelled' && (
           <span className="flex items-center gap-1 text-yellow-600 dark:text-yellow-500 shrink-0">
             <span className="text-[10px]">⏸</span>
             <span>已中断</span>
@@ -168,7 +191,7 @@ export default memo(function ToolStepCard({
             <div>
               <div className="text-[10px] font-medium text-text-tertiary mb-1 uppercase tracking-wider">Result</div>
               <pre className={`rounded-md p-2 overflow-x-auto text-[11px] leading-relaxed max-h-60 overflow-y-auto whitespace-pre-wrap ${
-                status === 'error'
+                !receipt && status === 'error'
                   ? 'bg-red-50 text-red-600 dark:bg-red-950/30 dark:text-red-400'
                   : 'bg-[var(--color-bg-primary)] border border-border-default/40 text-text-secondary'
               }`}>

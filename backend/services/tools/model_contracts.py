@@ -164,9 +164,11 @@ def offered_argument_error(name, arguments, parameters, *, input_type=None, publ
     return _rejection(name, issues, parameters)
 
 
-def decode_model_arguments(name, raw, parameters=None, *, strict=True):
+def decode_model_arguments(name, raw, parameters=None, *, strict=True, proposal=None, call=None):
     try:
         if strict:
+            if proposal is not None and call is not None and call.get("name") == name:
+                return decode_tool_arguments(raw, proposal=proposal, call=call)
             return decode_tool_arguments(raw)
         decoded = json.loads(raw) if raw else {}
         if not isinstance(decoded, dict):
