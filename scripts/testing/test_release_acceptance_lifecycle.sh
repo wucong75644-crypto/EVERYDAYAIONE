@@ -76,6 +76,12 @@ printf 'base\n' > "$seed/product.txt"
 printf 'other-base\n' > "$seed/other-product.txt"
 printf 'deploy/config.env\n' > "$seed/.gitignore"
 run git -C "$seed" add deploy/verify-production-database.py deploy/release.sh deploy/release-coordination.sh deploy/deploy.sh scripts/task-worktree.sh product.txt other-product.txt .gitignore
+# Only the fixture trusts the throwaway key and targets the temporary directory.
+ssh-keygen -q -t ed25519 -N '' -f "$tmp_root/test_key"
+test_fp=$(ssh-keygen -lf "$tmp_root/test_key.pub" | awk '{print $2}')
+sed -E "s@^(HOST_FP|CLIENT_FP) = .*@\1 = \"$test_fp\"@; s|/var/www/everydayai|$fake_production|g" \
+    "$source_root/deploy/cloud_transport.py" > "$seed/deploy/cloud_transport.py"
+run git -C "$seed" add deploy/cloud_transport.py
 run git -C "$seed" commit -m base
 run git -C "$seed" branch -M main
 run git -C "$seed" remote add origin "$remote"
@@ -151,6 +157,12 @@ import shlex
 import subprocess
 import sys
 
+if "root@everydayai-production" in sys.argv:
+    assert sys.argv[1] == "-F" and "CODEX_CLOUD_SSH_KEY" not in os.environ
+    assert os.path.isfile(sys.argv[2])
+    with open(os.environ["CLOUD_TRACE"], "a") as trace:
+        print(os.path.dirname(sys.argv[2]), file=trace)
+    sys.argv[sys.argv.index("root@everydayai-production")] = "test@example.invalid"
 # The newer release entry validates DB identity before calling the executor.
 # Only accept this exact mocked host + interpreter + exact checked-in guard.
 if sys.argv[-3:] == ["test@example.invalid", "/var/www/everydayai/backend/venv/bin/python", "-"]:
@@ -167,6 +179,14 @@ if (sys.argv[-2] != "test@example.invalid"
 raise SystemExit(subprocess.run(command).returncode)
 FAKE_SSH
 chmod +x "$fake_bin/ssh"
+printf '#!/bin/sh\nexit 1\n' > "$fake_bin/rsync"
+chmod +x "$fake_bin/rsync"
+export CLOUD_TRACE="$tmp_root/cloud-trace"
+cloud_release() (
+    export CODEX_CLOUD_SSH_KEY="$(tr '\n' ' ' < "$tmp_root/test_key")"
+    export EVERYDAYAI_PROD_KNOWN_HOST="100.64.0.1 $(cut -d' ' -f1,2 "$tmp_root/test_key.pub")"
+    ./deploy/release.sh --cloud "$@"
+)
 export PATH="$fake_bin:$PATH"
 export FAKE_PRODUCTION="$fake_production"
 export TEST_DATABASE_GUARD="$source_root/deploy/verify-production-database.py"
@@ -212,7 +232,7 @@ if rg -Fx -- '--skip-test' "$migration_deploy_args" >/dev/null; then
 fi
 (
     cd "$candidate"
-    DEPLOY_ARGS_FILE="$migration_deploy_args" ./deploy/release.sh --deploy-task "$candidate_sha" --full-test
+    DEPLOY_ARGS_FILE="$migration_deploy_args" cloud_release --deploy-task "$candidate_sha" --full-test
 ) > "$tmp_root/forced.log"
 grep -Fx "scripts/ci/release_tests.py full run" "$migration_deploy_args.tests"
 (
@@ -229,8 +249,12 @@ rg -F 'status_after=DEPLOYED_PENDING_ACCEPTANCE' "$tmp_root/reused-tests.log" >/
 
 (
     cd "$candidate"
-    ./deploy/release.sh --accept-and-close
+    cloud_release --accept-and-close
 ) > "$tmp_root/accept.log"
+[[ "$(sort -u "$CLOUD_TRACE" | wc -l)" -eq 2 ]] || fail "云端发布和验收未分别使用临时身份"
+while read -r directory; do
+    [[ ! -e "$directory" ]] || fail "云端 SSH 临时目录未清理"
+done < "$CLOUD_TRACE"
 
 stable_main=$(git -C "$root" ls-remote origin refs/heads/main | awk '{print $1}')
 candidate_tree=$(git -C "$root" rev-parse "${candidate_sha}^{tree}")
