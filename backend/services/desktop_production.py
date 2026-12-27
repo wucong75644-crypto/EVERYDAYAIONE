@@ -1,0 +1,74 @@
+"""Server-owned company policy. Never infer the tenant or origins from requests."""
+from urllib.parse import urlsplit
+
+import oss2
+
+from api.routes.desktop import build_desktop
+from services.adapters.kie.client import KieClient
+from services.desktop_catalog import ChatModel
+from services.desktop_images import DesktopImages, PrivateReferences
+from services.desktop_wecom import _origin
+from services.model_gateway import get_model_gateway
+from services.sms_service import get_sms_service
+
+# Existing company identity used by the website's enterprise integration.
+COMPANY = 'eadc4c11-7e83-4279-a849-cfe0cbf6982b'
+QUOTAS = {
+    'start': 60, 'qr': 120, 'result': 600, 'cancel': 60, 'send': 5, 'verify': 20,
+    'exchange': 60, 'refresh': 120, 'logout': 120, 'bootstrap': 120, 'usage': 30,
+    '/api/v1/models': 120, '/api/v1/chat/completions': 60,
+    '/api/v1/images/generations': 10, '/api/v1/images/edits': 10,
+    '/api/desktop/requests/{request_id}': 120,
+}
+
+
+def _storage(settings):
+    if not all((settings.oss_endpoint, settings.oss_bucket_name, settings.oss_access_key_id,
+                settings.oss_access_key_secret)):
+        return None
+    endpoint = urlsplit(settings.oss_endpoint if '://' in settings.oss_endpoint
+                        else 'https://' + settings.oss_endpoint)
+    if not endpoint.hostname or endpoint.username or endpoint.password:
+        return None
+    auth = oss2.Auth(settings.oss_access_key_id, settings.oss_access_key_secret)
+    bucket = oss2.Bucket(auth, 'https://' + endpoint.hostname, settings.oss_bucket_name)
+    return PrivateReferences(bucket, host=settings.oss_bucket_name + '.' + endpoint.hostname,
+                             ttl_seconds=900)
+
+
+def build_production(settings):
+    from core.database import get_db, get_redis_client
+
+    if not settings.is_production:
+        raise ValueError('Desktop production assembly requires production settings')
+    callback = settings.wecom_oauth_redirect_uri or ''
+    origin = callback.removesuffix('/api/auth/wecom/callback') if callback.endswith(
+        '/api/auth/wecom/callback') else 'https://everydayai.com.cn'
+    try:
+        if not _origin(origin).startswith('https://'):
+            raise ValueError
+    except ValueError:
+        origin = 'https://everydayai.com.cn'
+    try:
+        storage = _storage(settings)
+    except (ValueError, oss2.exceptions.ClientError):
+        # Disable edits without impacting website login or ordinary generation.
+        storage = None
+    images = DesktopImages(client=KieClient(settings.kie_api_key or ''), storage=storage,
+                           result_hosts={'tempfile.aiquickdraw.com'})
+
+    def grant(org, user, model):
+        if org != COMPANY or not user:
+            return False
+        if model == 'qwen3.8-flash':
+            return bool(settings.dashscope_api_key)
+        return bool(settings.kie_api_key and (storage or not model.endswith('-image-to-image')))
+
+    return build_desktop(
+        db=get_db(), redis=get_redis_client(), enabled_orgs={COMPANY},
+        public_origin=origin, model_base_url=origin+'/api/v1', frame_origins=[origin],
+        quotas=QUOTAS, access_seconds=900, family_seconds=30*86400,
+        enterprise_grant=grant, price_version='xl-v1',
+        chat_models=[ChatModel('xl-chat', 'qwen3.8-flash', 1_000_000, 131072)],
+        chat=get_model_gateway(), images=images, sms=get_sms_service(),
+    )

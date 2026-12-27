@@ -385,7 +385,7 @@ class DashScopeChatAdapter(BaseChatAdapter):
         except httpx.TimeoutException as e:
             raise DashScopeAPIError(f"Request timeout: {e}") from e
         except Exception as e:
-            logger.error(f"DashScope stream error | model={self._model_id} | error={e}")
+            logger.error(f"DashScope stream error | model={self._model_id} | kind={type(e).__name__}")
             raise DashScopeAPIError(f"Stream failed: {e}") from e
 
     @with_response_offer

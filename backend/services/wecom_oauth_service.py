@@ -151,20 +151,19 @@ class WecomOAuthService:
                     params={"access_token": access_token, "code": code},
                 )
                 data = resp.json()
-        except Exception as e:
-            logger.error(f"Wecom OAuth: getuserinfo request failed | error={e}")
+        except Exception:
+            logger.error("Wecom OAuth: getuserinfo request failed")
             raise ExternalServiceError("企微", "企业微信服务暂时不可用")
 
         errcode = data.get("errcode", 0)
         if errcode != 0:
-            errmsg = data.get("errmsg", "unknown")
-            logger.warning(f"Wecom OAuth: API error | errcode={errcode} | errmsg={errmsg}")
+            logger.warning("Wecom OAuth: upstream rejected request")
             raise ExternalServiceError("企微", "企业微信授权失败，请重试")
 
         # 非企业成员返回 openid 而非 userid
         userid = data.get("userid")
         if not userid:
-            logger.warning(f"Wecom OAuth: non-member scan | openid={data.get('openid')}")
+            logger.warning("Wecom OAuth: non-member scan")
             raise PermissionDeniedError("仅限企业成员使用扫码登录")
 
         return {

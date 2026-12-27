@@ -248,7 +248,7 @@ class KieImageAdapter(BaseImageAdapter):
                 raise
             logger.error(
                 f"Image generate failed: model={self.model}, "
-                f"prompt_preview={prompt[:50]}..., error={e}"
+                f"error_type={type(e).__name__}"
             )
             raise KieAPIError(f"Image generate failed: {e}") from e
 

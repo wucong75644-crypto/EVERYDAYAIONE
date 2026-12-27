@@ -1,0 +1,81 @@
+# XL-01 小蓝联调交接
+
+本页对应任务树内的隔离开发版本。先看[主管方案与进度](TECH_小蓝公司后端接口开发方案.md)、[报文样例及验收矩阵](TECH_小蓝接口契约与验收.md)和[桌面接口 OpenAPI](xiaolan-openapi.json)。生产启用范围见下文，发布状态另查受控发布回执。
+
+## 生产接入
+
+[生产装配](../../backend/services/desktop_production.py) 仅由 APP_ENV=production 的服务入口加载。仅开放给蓝创组织（发行配置取 COMPANY），沿用员工身份与订阅校验。平台模型密钥在服务端使用。默认 API 来源为企微回调的 HTTPS 站点，回调不匹配时拒绝扫码。访问令牌 900 秒，设备会话最长 30 天。限流值见 QUOTAS，按 60 秒窗口执行。
+
+登录页优先以顶层窗口打开返回的 qr_page_url，跨源 iframe 未授权。亦可使用 wecom_browser 和本机环回。受控发布重载现有代理，不安装仓库的首次配置模板，实际日志及嵌入策略须独立核查。398 与 399 在迁移事务中临时补齐外键列授权，保留原有授权。真实客户端、供应商计费与企业扫码仍需联调。以下隔离操作约束仅适用于本地复验。
+
+## 1. 怎样接入隔离环境
+
+[应用工厂](../../backend/main.py) 接受 `create_app(desktop=...)`。由服务端构造 [DesktopServices](../../backend/api/routes/desktop.py)，提供 sessions、identity、sms、wecom、catalog、ledger、enforce_limit、chat 和 images。缺少依赖不能启用。仅在本任务独立测试环境装配，不能由请求头、客户端参数或模型指定供应商、账本及企业授权。
+
+- 先接隔离 Redis、全新本地 PostgreSQL、模拟短信、企微、图片存储和推理供应商。限流器必须有各动作的额度和可信来源，禁止直接信任客户端提供的转发地址。持久会话使用 PersistentDesktopSessions，重新启动后复核撤销和已用刷新凭据。
+- 企业管理员须确认企业应用、可见范围、可信域、公司 HTTPS 来源和 `/api/auth/wecom/callback`。企业配置缺失时拒绝。首次自动入企要求批准记录有效、审批后核查过移除历史且无移除。手机只登录已绑定的有效员工。禁用后重新调用必须拒绝，企微离职同步时延仍须实测。
+- 主机发起登录，桌面 Gateway 独占领取凭据、PKCE verifier 和刷新令牌。本机浏览器不得持有刷新令牌。所有样例均使用虚构数据，不记录令牌、授权串、手机号、正文及图片。真实短信、模型、对象存储和企业测试需另外落实授权。
+
+## 2. 按调用顺序核对
+
+| 实际入口 | 客户端行为及断言 |
+| --- | --- |
+| POST `/api/desktop/auth/start` | 默认 wecom_qr，打开返回的公司扫码页。GET `/api/desktop/auth/qr` 是页面，不在 OpenAPI 中。wecom_browser 作为同机浏览器兼容方式。 |
+| POST `/api/desktop/auth/result`、`/api/desktop/auth/cancel` | 原端凭尝试标识和独立领取凭据查询。二维码刷新、取消或切换时废弃旧尝试，迟到回执不能覆盖新登录。 |
+| POST `/api/desktop/auth/send-code`、`/api/desktop/auth/login/phone`、`/api/desktop/auth/login/password` | 分别使用 sms 或 password 尝试。短信登录直接提交验证码，不预调网站 verify-code。手机号和密码禁止写入日志。 |
+| POST `/api/desktop/auth/exchange`、`/api/desktop/auth/refresh`、`/api/desktop/auth/logout` | 核对客户端状态再换码，轮换后替换旧凭据，注销只影响本设备。禁止用网站令牌替代。 |
+| GET `/api/desktop/bootstrap`、`/api/v1/models` | 使用 Bearer 和 X-Org-Id。取可用余额、基址、默认模型和能力，按实际目录发起请求。没有聊天权限时不得擅自替换。 |
+| POST `/api/v1/chat/completions` | 先验证普通响应，再验证 SSE 中文分片与多工具调用。按 index 拼参数，按工具 ID 关联结果，授权与执行留在小蓝。每次新推理轮次用新键。 |
+| POST `/api/v1/images/generations`、`/api/v1/images/edits` | 前者 JSON，后者 multipart 重复 image[]，按上传顺序提交。成功解码 data[0].b64_json 并在本机保存。 |
+| GET `/api/desktop/requests/{request_id}` | 生成请求携带 Idempotency-Key，保存返回的 X-Request-Id。状态不明先查原单，禁止自动换键重发。结算或退款后重读 bootstrap，余额变化本身不能证明某笔已完成。 |
+| GET `/api/org/desktop/usage` | 使用网站企业 owner 或 admin 身份。since 和 until 必须带时区，时间跨度大于零且不超过 31 天。按企业、员工核对，桌面凭据不得访问。 |
+
+## 3. 模型、限制与费用
+
+[目录](../../backend/services/desktop_catalog.py) 取企业授权与当前用户订阅交集。文本具体模型限制为 `qwen3.8-flash`，别名由服务端配置，生产别名 xl-chat 仅向具备订阅及授权的员工返回。输出上限看目录，max_tokens 与 max_completion_tokens 不可同时给出。[纯推理收费](../../backend/services/desktop_chat.py) 对 API 积分向上取整，否则按适配器用量估算，**不额外加 1**。网站收费规则保持原样。
+
+| 图片别名 | generations | edits |
+| --- | --- | --- |
+| everydayai-image-flare | gpt-image-2-5-flare-text-to-image | gpt-image-2-5-flare-image-to-image |
+| everydayai-image-sunburst | gpt-image-2-5-sunburst-text-to-image | gpt-image-2-5-sunburst-image-to-image |
+
+[请求限制](../../backend/api/routes/desktop_images.py)及[媒体处理](../../backend/services/desktop_images.py)按字节计算。提示词 1–20,000 字符，n 仅 1，size 支持 auto 或 1024x1024，仅返回 b64_json，拒绝 mask 和 background。文生图请求体最多 256,000 字节，编辑整个请求含表单边界最多 32,000,000 字节，PNG/JPEG 参考图 1–16 张，每张最多 30,000,000 字节。边长至多 8,192，像素总数至多 16,000,000，结果下载最多 12,000,000 字节。临时签名时长最多 3,600 秒。默认图片等待 120 秒、每 2 秒查询，须核实实际代理超时及下载域名白名单。按当前 1K 配置每张 6 分，执行前以实际模型价格复核。
+
+## 4. 隔离验证命令与回退
+
+在任务树根目录使用已安装 backend 依赖的 Python，确保本地 PostgreSQL 工具可用、测试使用临时集群和隔离 Redis。以下是可复跑入口，不能用跳过项替代通过。
+
+```sh
+cd backend
+python -m pytest -q tests/test_desktop_{sessions,phone,identity,wecom,admission,persistent_sessions}.py tests/test_sms_delivery.py
+python -m pytest -q tests/test_desktop_{chat,images,ledger}.py
+python -m pytest -q tests/test_desktop_*.py tests/test_sms_delivery.py
+```
+
+阶段自测分别记录为 A 批 97、聊天 20、图片 34、账务 4。各组版本和覆盖不同，不合并计数。独测与复审需对最终同一候选重新核对。检查并发同键、同键异参、掉线、重启、重复回调、失败退款和权限变化时的原交易、供应商提交次数、日志与实际余额。
+
+- 仅批准在全新测试库验证 [398 账务](../../backend/migrations/398_desktop_inference.sql)、[399 准入](../../backend/migrations/399_desktop_admission.sql)、[400 会话](../../backend/migrations/400_desktop_sessions.sql) 与对应[回退定义](../../backend/migrations/rollback/)。不得对已有库执行。夹具验证不能代替完整目标库兼容性。
+- 先停止新授权与派发，保留在途对账。[DesktopRecovery](../../backend/services/desktop_recovery.py) 的 notification 只按原供应商号查询，sweep 对明确未提交的预留释放，未知项保留原请求号。确认工作进程、回调入口和周期调度实际接线后再验收，不以类存在推定会自动运行。
+- 退出桌面装配，复验默认网站。仅在上述隔离库逆序验证 400 撤销会话并保留凭据历史、399 移除准入函数并保留批准记录、398 遇账务记录拒绝删表。禁止清空流水绕过保护。
+- 待 Mac、Windows 和本机浏览器实测扫码、切换、刷新、工具拒绝与续传、四条图片映射、临时对象清理、余额时延和真实错误链路。另核 Sentry、真实供应商超时与跨进程恢复。以上均不作为上线结论。
+
+## 最终隔离复验与开放前检查
+
+在隔离环境的 backend 目录运行 `python -m services.desktop_contract` 生成契约，运行 `python -m pytest -q tests/test_desktop_*.py` 复验桌面部分。本轮后端选集含网站及网关相关用例，共 718 项通过，阶段次数不累加。
+
+- 推理请求提供 Content-Length 和 1–128 字符可打印幂等键，聊天 JSON 上限 4 MiB。聊天按实际用量和既有精度结算，小额可能为零，不另加分。
+- 桌面启用后恢复进程每 60 秒检查超过 300 秒的记录。缺供应商号且无法判断受理状态的交易保留预留，人工核账，不重发。
+
+### 本地复验记录与正式环境前置条件
+
+| 事项 | 本地复验 | 对接时仍需核实 |
+| --- | --- | --- |
+| 客户端 | [三条流程](../../backend/tests/test_desktop_full_flow.py)使用真实服务装配、全新 Unix socket PostgreSQL 和 Redis，模拟企微响应，验证 macos、windows 参数和浏览器环回，覆盖重复换码、切换企业、订阅变更及禁用 | 实际客户端版本、扫码页面嵌入、环回监听、企微可信域及短信送达，真实模型账单与 OSS 删除凭证 |
+| 数据库 | [独立权限测试](../../backend/tests/test_desktop_guardrails.py)验证五表由 everydayai_owner 持有，运行角色 everydayai 不可清表或关闭 RLS。399 仅允许读取并消费有效批准，400 回退先撤销再关闭策略，398 非空拒绝删除 | 核对迁移身份能切换两角色、所有者对外键目标有 REFERENCES 权限，运行身份无超级用户、角色继承提权和 BYPASSRLS。仅批准隔离库，勿在已有库套用 |
+| 代理 | [本机代理测试](../../backend/tests/test_desktop_proxy.py)使用 Nginx 1.31.8 与假上游，验证扫码 CSP、同源头、no-referrer、伪造转发头及故障 502。敏感路径禁用原始错误日志，保留脱敏访问状态 | 本地测试不含真实 TLS、CDN、上游追踪或客户端崩溃日志。模板按单层边缘代理取真实来源，多层代理先验证可信代理链 |
+| 网站 | [忘密](../../backend/tests/test_desktop_password_recovery.py)只在重置时核销，错误可改，成功不可重放。[并发合并](../../backend/tests/test_desktop_merge_race.py)有旧账全量回滚，保留原账号并提示联系管理员，无旧账仅成功一次 | 禁止绕过外键转移账务。网站原有自动入企逻辑仍单独生效，须核对成员来源和移除同步，桌面准入不替代网站政策 |
+
+- 限流窗口 60 秒，服务端必须明确提供 start、send、verify、result、exchange、refresh、cancel、qr、logout、bootstrap、usage 和模型列表、聊天、图片生成、编辑、回执五个路由模板的正整数额度。测试额度不能直接沿用到正式环境。超限返回 429 和 Retry-After。
+- 运维可在已授权的隔离环境调用 PersistentDesktopSessions.expired_counts()，只统计过期未换码尝试、过期会话及其轮换摘要，不公开用户信息。未启用删除。交易、审批、移除和撤销证据保留。
+- 开发机复测代理需要 PATH 中有 nginx 并带 HTTP SSL 模块。确认测试结果无跳过。前端在 frontend 执行 `npm run test:run -- src/pages/__tests__/ForgotPassword.test.tsx src/pages/__tests__/wecomCallback.test.ts`，本轮 9 项通过。
+- 三端实机回执逐端记录客户端版本、系统版本、脱敏请求号、流程、预期与实测、扣费前后差额、回收结果及复审人。不得附口令、二维码、验证码、原始回调、签名链接或用户内容。真实联调需要单独的测试身份和费用授权。

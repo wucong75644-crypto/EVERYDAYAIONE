@@ -12,6 +12,7 @@ from loguru import logger
 
 from core.config import get_settings
 from core.exceptions import (
+    AppException,
     AuthenticationError,
     ConflictError,
     NotFoundError,
@@ -83,11 +84,11 @@ class AuthService:
         result = self.db.table("users").insert(user_data).execute()
 
         if not result.data:
-            logger.error(f"Failed to create user | phone={phone}")
+            logger.error("Failed to create user")
             raise ValidationError("注册失败，请稍后重试")
 
         user = result.data[0]
-        logger.info(f"User registered | user_id={user['id']} | phone={phone}")
+        logger.info(f"User registered | user_id={user['id']}")
 
         # 4. 记录积分赠送
         self.db.table("credits_history").insert({
@@ -148,7 +149,7 @@ class AuthService:
             source="web",
         )
 
-        logger.info(f"User logged in by phone code | user_id={user['id']} | phone={phone}")
+        logger.info(f"User logged in by phone code | user_id={user['id']}")
 
         # 5. 生成 token
         token = self._create_token_response(user["id"])
@@ -203,7 +204,7 @@ class AuthService:
             source="web",
         )
 
-        logger.info(f"User logged in by password | user_id={user['id']} | phone={phone}")
+        logger.info(f"User logged in by password | user_id={user['id']}")
 
         # 6. 生成 token
         token = self._create_token_response(user["id"])
@@ -297,7 +298,7 @@ class AuthService:
 
         logger.info(
             f"User logged in via org | user_id={user_id} | "
-            f"org_id={org_id} | org_name={org_name}"
+            f"org_id={org_id}"
         )
 
         # 7. 返回 token + 用户信息 + 企业信息
@@ -326,22 +327,25 @@ class AuthService:
         """
         try:
             sms_service = get_sms_service()
-            return await sms_service.send_verification_code(phone, purpose)
-        except (ValidationError, AuthenticationError, ConflictError, NotFoundError) as e:
+            accepted = await sms_service.send_verification_code(phone, purpose)
+        except (ValidationError, AuthenticationError, ConflictError, NotFoundError):
             # 业务异常直接抛出
             raise
-        except Exception as e:
-            logger.error(f"Failed to send verification code | phone={phone} | purpose={purpose} | error={e}")
-            from core.exceptions import AppException
+        except Exception:
+            logger.error("Failed to send verification code")
             raise AppException(
                 code="SMS_SEND_ERROR",
                 message="发送验证码失败，请稍后重试",
                 status_code=500
-            )
+            ) from None
+
+        if not accepted:
+            raise AppException("SMS_SEND_ERROR", "发送验证码失败，请稍后重试", 500)
+        return True
 
     async def verify_code_only(self, phone: str, code: str, purpose: str) -> bool:
         """
-        仅验证验证码（不消费，用于忘记密码第一步）
+        成功即核销验证码，同一码不可再用于登录或重置密码
 
         Args:
             phone: 手机号
@@ -358,17 +362,16 @@ class AuthService:
             if not await self._verify_code(phone, code, purpose):
                 raise ValidationError("验证码错误或已过期")
             return True
-        except (ValidationError, AuthenticationError, ConflictError, NotFoundError) as e:
+        except (ValidationError, AuthenticationError, ConflictError, NotFoundError):
             # 业务异常直接抛出
             raise
-        except Exception as e:
-            logger.error(f"Failed to verify code | phone={phone} | purpose={purpose} | error={e}")
-            from core.exceptions import AppException
+        except Exception:
+            logger.error("Failed to verify code")
             raise AppException(
                 code="VERIFY_CODE_ERROR",
                 message="验证码验证失败，请稍后重试",
                 status_code=500
-            )
+            ) from None
 
     async def reset_password(
         self, phone: str, code: str, new_password: str
@@ -407,20 +410,19 @@ class AuthService:
                 "password_hash": password_hash
             }).eq("id", user_id).execute()
 
-            logger.info(f"User password reset | user_id={user_id} | phone={phone}")
+            logger.info(f"User password reset | user_id={user_id}")
 
             return {"message": "密码重置成功"}
-        except (ValidationError, AuthenticationError, ConflictError, NotFoundError) as e:
+        except (ValidationError, AuthenticationError, ConflictError, NotFoundError):
             # 业务异常直接抛出
             raise
-        except Exception as e:
-            logger.error(f"Failed to reset password | phone={phone} | error={e}")
-            from core.exceptions import AppException
+        except Exception:
+            logger.error("Failed to reset password")
             raise AppException(
                 code="RESET_PASSWORD_ERROR",
                 message="密码重置失败，请稍后重试",
                 status_code=500
-            )
+            ) from None
 
     async def _verify_code(self, phone: str, code: str, purpose: str) -> bool:
         """
@@ -437,17 +439,16 @@ class AuthService:
         try:
             sms_service = get_sms_service()
             return await sms_service.verify_code(phone, code, purpose)
-        except (ValidationError, AuthenticationError, ConflictError, NotFoundError) as e:
+        except (ValidationError, AuthenticationError, ConflictError, NotFoundError):
             # 业务异常直接抛出
             raise
-        except Exception as e:
-            logger.error(f"Failed to verify code internally | phone={phone} | purpose={purpose} | error={e}")
-            from core.exceptions import AppException
+        except Exception:
+            logger.error("Failed to verify code internally")
             raise AppException(
                 code="VERIFY_CODE_ERROR",
                 message="验证码验证失败，请稍后重试",
                 status_code=500
-            )
+            ) from None
 
     async def refresh_access_token(self, raw_refresh_token: str) -> dict:
         """

@@ -1,0 +1,253 @@
+"""Desktop images: one Kie submission per reserved request, no website side effects."""
+
+import asyncio
+import base64
+import re
+import time
+from dataclasses import dataclass
+from io import BytesIO
+from uuid import UUID
+
+import httpx
+from loguru import logger
+from PIL import Image
+
+from services.adapters.kie.client import KieAPIError
+from services.adapters.kie.image_adapter import KieImageAdapter
+from services.adapters.kie.models import CreateTaskRequest, TaskState
+from services.desktop_inference import InferenceError
+from services.desktop_sessions import Denied
+from services.handlers.image_request_settings import (
+    build_image_generate_kwargs,
+    resolve_image_generation_settings,
+)
+from services.workspace_coordination import finish_file_io
+
+MAX_REFERENCE = 30_000_000
+MAX_BODY = 32_000_000
+MAX_OUTPUT = 12_000_000
+MAX_FILES = 16
+MAX_PIXELS = 16_000_000
+MAX_EDGE = 8192
+
+
+@dataclass(frozen=True, repr=False)
+class Reference:
+    content: bytes
+    mime: str
+
+
+def checked_image(data: bytes, mime: str, maximum: int) -> Reference:
+    """Validate the actual image, including compressed pixels, before any reservation."""
+    if not data or len(data) > maximum:
+        raise ValueError('Invalid image length')
+    formats = ('JPEG', 'PNG')
+    with Image.open(BytesIO(data), formats=formats) as image:
+        if (max(image.size) > MAX_EDGE or image.width * image.height > MAX_PIXELS
+                or getattr(image, 'n_frames', 1) != 1):
+            raise ValueError('Invalid image dimensions')
+        actual = Image.MIME[image.format]
+        if mime not in (actual, 'application/octet-stream'):
+            raise ValueError('Invalid image type')
+        image.verify()
+    with Image.open(BytesIO(data), formats=formats) as image:
+        image.load()
+    return Reference(data, actual)
+
+
+def _trusted(url, hosts):
+    # Require the exact authority, no embedded credentials, redirect or alternate port.
+    if not isinstance(url, str) or len(url) > 8192 or re.search(r'[\x00-\x20\\#]', url):
+        raise ValueError('Invalid media location')
+    parsed = httpx.URL(url)
+    if (not parsed.is_absolute_url or parsed.scheme != 'https'
+            or parsed.host not in hosts or not url.startswith(f'https://{parsed.host}/')):
+        raise ValueError('Untrusted media location')
+    return parsed
+
+
+class PrivateReferences:
+    """A dedicated private OSS bucket must expire desktop-input/ via lifecycle policy.
+
+    The read grant is shorter than object lifetime. A crash or unknown supplier
+    result leaves only expiring private objects, never a workspace/CDN copy.
+    """
+
+    def __init__(self, bucket, *, host: str, ttl_seconds: int):
+        if not 0 < ttl_seconds <= 3600 or not host:
+            raise ValueError('Invalid reference storage settings')
+        self.bucket = bucket
+        self.host = host
+        self.ttl = ttl_seconds
+
+    async def put(self, key, ref):
+        await finish_file_io(self.bucket.put_object, key, ref.content, headers={
+            'Content-Type': ref.mime,
+            'x-oss-object-acl': 'private',
+            'Cache-Control': 'private, no-store',
+        })
+        url = await finish_file_io(self.bucket.sign_url, 'GET', key, self.ttl)
+        parsed = _trusted(url, {self.host})
+        if not parsed.query or parsed.path != '/' + key:
+            raise ValueError('Invalid signed read URL')
+        return url
+
+    async def cleanup_recovered(self, request_id):
+        # All possible keys are confined to one original UUID. Do not list the bucket.
+        prefix = f'desktop-input/{UUID(str(request_id)).hex}/'
+        try:
+            await finish_file_io(self.bucket.batch_delete_objects,
+                                 [prefix + str(i) for i in range(MAX_FILES)])
+        except Exception:
+            logger.warning('Recovered image cleanup deferred to lifecycle')
+
+    async def cleanup(self, keys):
+        for key in keys:
+            try:
+                await finish_file_io(self.bucket.delete_object, key)
+            except Exception:
+                # Deletion must not change an already committed charge or prompt a retry.
+                logger.warning('Desktop temporary image deletion deferred to lifecycle')
+
+
+def quote_image(model, size, edit):
+    settings = resolve_image_generation_settings({
+        'model': model, 'resolution': '1K',
+        'aspect_ratio': 'auto' if size == 'auto' else '1:1',
+    }, edit)
+    if (settings['model_id'] != model or settings['resolution'] != '1K'
+            or settings['num_images'] != 1 or type(settings['total_credits']) is not int
+            or settings['total_credits'] <= 0):
+        raise InferenceError(503, 'service_unavailable', '图片定价暂不可用')
+    return settings
+
+
+def _prepare(client, settings, prompt, urls):
+    adapter = KieImageAdapter(client, settings['model_id'])
+    params = build_image_generate_kwargs(prompt, urls, settings, 'png', '', True)
+    adapter.validate_prompt(prompt)
+    adapter.validate_size(params['size'])
+    adapter.validate_resolution(params['resolution'])
+    adapter.validate_format(params['output_format'])
+    adapter.validate_image_urls(urls)
+    if bool(urls) != adapter.requires_image_input:
+        raise ValueError('Invalid reference count')
+    payload = adapter._build_input_params(
+        prompt, params['image_urls'], params['size'], params['output_format'], params['resolution'],
+    )
+    return CreateTaskRequest(model=adapter.model_id, input=payload)
+
+
+class DesktopImages:
+    def __init__(self, *, client, storage, result_hosts, wait_seconds=120, poll_seconds=2):
+        if not result_hosts or not 0 < poll_seconds <= wait_seconds <= 600:
+            raise ValueError('Missing media hosts or invalid timeout')
+        self.client = client
+        self.storage = storage
+        self.result_hosts = frozenset(result_hosts)
+        self.wait = wait_seconds
+        self.interval = poll_seconds
+
+    async def _download(self, url):
+        # Transport only. No ambient proxy, redirects, cookies, request or signed URL logs.
+        target = _trusted(url, self.result_hosts)
+        request = httpx.Request('GET', target, headers={'Accept-Encoding': 'identity'})
+        async with httpx.AsyncHTTPTransport(trust_env=False) as transport:
+            response = await transport.handle_async_request(request)
+            try:
+                if response.status_code != 200 or response.headers.get('content-encoding', 'identity') != 'identity':
+                    raise ValueError('Invalid result response')
+                if int(response.headers.get('content-length', 0)) > MAX_OUTPUT:
+                    raise ValueError('Result too large')
+                data = bytearray()
+                async for chunk in response.aiter_raw():
+                    if len(data) + len(chunk) > MAX_OUTPUT:
+                        raise ValueError('Result too large')
+                    data.extend(chunk)
+                mime = response.headers.get('content-type', '').partition(';')[0].lower()
+                return await asyncio.to_thread(checked_image, bytes(data), mime, MAX_OUTPUT)
+            finally:
+                await response.aclose()
+
+    async def _check(self, op, provider_id, model_id, maximum):
+        # An authenticated query, not an untrusted callback body, is the receipt.
+        receipt = await self.client.query_task(provider_id)
+        if (not receipt.is_success or receipt.task_id != provider_id
+                or receipt.model not in (None, model_id)):
+            raise ValueError('Invalid task receipt')
+        if receipt.state == TaskState.FAIL:
+            await op.failed()
+        elif receipt.state == TaskState.SUCCESS:
+            # Charge for confirmed generation only once, separate from result delivery.
+            await op.finish(maximum, {'images': 1})
+        return receipt
+
+    async def reconcile(self, op, provider_id, model_id, maximum):
+        """Only the trusted recovery worker supplies the original task and frozen price."""
+        async with asyncio.timeout(self.wait):
+            receipt = await self._check(op, provider_id, model_id, maximum)
+        terminal = receipt.state in (TaskState.SUCCESS, TaskState.FAIL)
+        if terminal and self.storage and model_id.endswith('-image-to-image'):
+            await self.storage.cleanup_recovered(op.request_id)
+        return terminal
+
+    async def generate(self, op, settings, prompt, refs, reauthorize):
+        keys = []
+        submitting = False
+        submitted = False
+        terminal = False
+        try:
+            async with asyncio.timeout(self.wait):
+                urls = []
+                for index, ref in enumerate(refs):
+                    key = f'desktop-input/{UUID(str(op.request_id)).hex}/{index}'
+                    keys.append(key)
+                    urls.append(await self.storage.put(key, ref))
+                prepared = _prepare(self.client, settings, prompt, urls)
+                await reauthorize()
+                submitting = True
+                await op.dispatch()
+                submitted = True
+                try:
+                    accepted = await self.client.create_task_once(prepared)
+                except KieAPIError as exc:
+                    if exc.status_code in (400, 401, 402, 403, 422, 429):
+                        await op.failed()
+                        terminal = True
+                    raise
+                if not accepted.is_success or not accepted.task_id:
+                    raise ValueError('Missing task receipt')
+                await op.accepted(accepted.task_id)
+                while True:
+                    receipt = await self._check(
+                        op, accepted.task_id, settings['model_id'], settings['total_credits'],
+                    )
+                    if receipt.state == TaskState.FAIL:
+                        terminal = True
+                        raise InferenceError(502, 'upstream_error', '图片生成失败')
+                    if receipt.state == TaskState.SUCCESS:
+                        terminal = True
+                        break
+                    await asyncio.sleep(self.interval)
+                results = receipt.result_urls
+                if not isinstance(results, list) or len(results) != 1:
+                    raise ValueError('Expected one result')
+                image = await self._download(results[0])
+                await reauthorize()
+                await op.check()
+                return {'created': int(time.time()), 'data': [
+                    {'b64_json': base64.b64encode(image.content).decode('ascii')},
+                ]}
+        except (Exception, asyncio.CancelledError) as exc:
+            if not submitting:
+                await op.failed()
+            elif submitted and not terminal:
+                await op.uncertain()
+            if isinstance(exc, (InferenceError, Denied, asyncio.CancelledError)):
+                raise
+            if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+                raise InferenceError(504, 'upstream_timeout', '图片请求超时，请按原请求号核对') from None
+            raise InferenceError(502, 'upstream_error', '图片服务暂不可用') from None
+        finally:
+            if keys and (not submitted or terminal):
+                await self.storage.cleanup(keys)

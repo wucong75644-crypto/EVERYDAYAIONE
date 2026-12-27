@@ -192,6 +192,11 @@ def main():
         total_cred = sum(r["merged_credits"] for r in results)
         print(f"  共删除 {total} 个账号，迁移积分 {total_cred}")
 
+    except psycopg2.errors.ForeignKeyViolation as e:
+        conn.rollback()
+        if e.diag.table_name == "desktop_inference" and e.diag.constraint_name == "desktop_inference_user_id_fkey":
+            raise SystemExit("原账号有小蓝交易记录，当前组已回滚。已完成组保持不变，请保留原账号并联系管理员。") from None
+        raise
     except Exception as e:
         conn.rollback()
         print(f"\n❌ 执行失败已回滚: {e}", file=sys.stderr)

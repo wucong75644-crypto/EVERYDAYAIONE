@@ -12,7 +12,7 @@ import math
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, AsyncIterator, Callable
+from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable
 from uuid import uuid4
 from weakref import WeakSet
 
@@ -96,6 +96,7 @@ class ModelCallRequest:
     retry_policy: Any = None
     budget: Any = None
     idle_timeout: float | None = None
+    before_provider: Callable[[], Awaitable[None]] | None = None
 
     def __post_init__(self):
         if self.idle_timeout is not None:
@@ -466,6 +467,10 @@ class ModelGatewaySession:
             if self._closed:
                 raise asyncio.CancelledError
             self._check_provider_available()
+            # A queued request may lose its authorization before admission.
+            if self.request.before_provider is not None:
+                await self.request.before_provider()
+                _raise_if_cancelled(self.request.cancel_token, self.task_id)
             provider_stream = self._adapter.stream_chat(
                 messages=messages,
                 reasoning_effort=reasoning_effort,

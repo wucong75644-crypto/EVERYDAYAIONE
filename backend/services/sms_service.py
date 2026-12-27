@@ -4,18 +4,49 @@
 集成阿里云短信 SDK，提供验证码发送和验证功能。
 """
 
+import asyncio
 import json
+import secrets
 from typing import Optional
 
 from alibabacloud_dysmsapi20170525 import models as sms_models
 from alibabacloud_dysmsapi20170525.client import Client as SmsClient
 from alibabacloud_tea_openapi import models as open_api_models
+from alibabacloud_tea_util.models import RuntimeOptions
 from loguru import logger
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from core.config import Settings, get_settings
 from core.database import get_redis_client
+from core.exceptions import AppException, SMSServiceError
 from core.security import generate_verification_code
+
+
+# 同一手机号和用途只保留最新尝试。晚到的供应商响应不可覆盖或删除后发版本。
+_FINISH_SEND = """
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+if ARGV[2] == '' then return redis.call('DEL', KEYS[1]) end
+redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+return 1
+"""
+
+# 网站可核销切换前的纯数字旧码。桌面只消费已受理的真实登录码。
+_CONSUME_CODE = """
+local value = redis.call('GET', KEYS[1])
+if not value then return 0 end
+local source, version, code = string.match(value, '^([a-z]+):(%x+):(%d+)$')
+if source == 'web' or source == 'desktop' then
+    if #version ~= 32 then return 0 end
+elseif source == 'debug' and ARGV[2] == 'debug' then
+    if #version ~= 32 then return 0 end
+elseif ARGV[2] ~= 'desktop' and string.match(value, '^%d+$') then
+    code = value
+else
+    return 0
+end
+if code ~= ARGV[1] then return 0 end
+return redis.call('DEL', KEYS[1])
+"""
 
 
 class SmsService:
@@ -72,162 +103,114 @@ class SmsService:
         """生成 Redis key"""
         return f"{self.REDIS_KEY_PREFIX}:{phone}:{purpose}"
 
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=1, max=10),
-        reraise=True,
-    )
     def _send_sms_request(
-        self,
-        phone: str,
-        template_code: str,
-        template_param: dict,
+        self, phone: str, template_code: str, template_param: dict,
     ) -> bool:
-        """
-        发送短信请求（带重试）
-
-        Args:
-            phone: 手机号
-            template_code: 模板代码
-            template_param: 模板参数
-
-        Returns:
-            是否发送成功
-        """
-        if self.client is None:
-            logger.error("SMS client not initialized")
+        """一次供应商调用，桌面发送结果不明时不自动重发。"""
+        client = self.client
+        if client is None:
             return False
-
         request = sms_models.SendSmsRequest(
             phone_numbers=phone,
             sign_name=self.settings.aliyun_sms_sign_name,
             template_code=template_code,
             template_param=json.dumps(template_param),
         )
+        response = client.send_sms_with_options(
+            request, RuntimeOptions(autoretry=False, max_attempts=1),
+        )
+        return response.body.code == "OK"
 
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=1, max=10),
+        reraise=True,
+    )
+    def _send_web_sms(self, phone: str, template_code: str, template_param: dict) -> bool:
+        """保留网站原有异常重试策略。"""
+        return self._send_sms_request(phone, template_code, template_param)
+
+    def _desktop_available(self, purpose: str) -> bool:
+        return bool(
+            purpose == "login" and not self.settings.app_debug
+            and self._is_configured() and self._get_template_code(purpose)
+        )
+
+    async def send_verification_code(
+        self, phone: str, purpose: str, *, desktop: bool = False,
+    ) -> bool:
+        """仅供应商受理后激活当次验证码。模拟发送仅供显式调试的网站。"""
+        return await asyncio.to_thread(
+            self._send_verification_code_sync, phone, purpose, desktop=desktop,
+        )
+
+    def _send_verification_code_sync(
+        self, phone: str, purpose: str, *, desktop: bool,
+    ) -> bool:
+        if desktop and not self._desktop_available(purpose):
+            raise SMSServiceError("当前无法发送登录验证码")
         try:
-            response = self.client.send_sms(request)
-            if response.body.code == "OK":
-                logger.info(
-                    f"SMS sent successfully | phone={phone} | "
-                    f"biz_id={response.body.biz_id}"
-                )
-                return True
-            else:
-                logger.error(
-                    f"SMS send failed | phone={phone} | "
-                    f"code={response.body.code} | message={response.body.message}"
-                )
-                return False
-        except Exception as e:
-            logger.error(f"SMS send exception | phone={phone} | error={e}")
-            raise
+            debug = self.settings.app_debug
+            if not debug:
+                if not self._is_configured():
+                    return False
+                template = self._get_template_code(purpose)
+                if not template:
+                    return False
 
-    async def send_verification_code(self, phone: str, purpose: str) -> bool:
-        """
-        发送验证码
-
-        Args:
-            phone: 手机号
-            purpose: 用途 (register/login/reset_password/bind_phone)
-
-        Returns:
-            是否发送成功
-        """
-        try:
-            # 开发环境：模拟发送成功
-            if self.settings.app_debug:
-                code = "123456"
-                redis_client = get_redis_client()
-                redis_key = self._get_redis_key(phone, purpose)
-                redis_client.setex(redis_key, self.CODE_EXPIRE_SECONDS, code)
-                logger.info(
-                    f"[DEV] Verification code sent | phone={phone} | "
-                    f"purpose={purpose} | code={code}"
-                )
+            redis_client = get_redis_client()
+            key = self._get_redis_key(phone, purpose)
+            version = secrets.token_hex(16)
+            if debug:
+                # 沿用网站本地调试约定，来源标记禁止桌面使用。
+                redis_client.setex(key, self.CODE_EXPIRE_SECONDS, f"debug:{version}:123456")
                 return True
 
-            # 检查配置
-            if not self._is_configured():
-                logger.warning(
-                    f"SMS not configured, falling back to dev mode | phone={phone}"
-                )
-                code = "123456"
-                redis_client = get_redis_client()
-                redis_key = self._get_redis_key(phone, purpose)
-                redis_client.setex(redis_key, self.CODE_EXPIRE_SECONDS, code)
-                return True
-
-            # 获取模板代码
-            template_code = self._get_template_code(purpose)
-            if not template_code:
-                logger.error(f"Template not found for purpose | purpose={purpose}")
-                return False
-
-            # 生成验证码
             code = generate_verification_code()
+            pending = f"pending:{version}"
+            redis_client.setex(key, self.CODE_EXPIRE_SECONDS, pending)
+            send = self._send_sms_request if desktop else self._send_web_sms
+            try:
+                accepted = send(phone, template, {"code": code})
+            except Exception:
+                redis_client.eval(_FINISH_SEND, 1, key, pending, "", self.CODE_EXPIRE_SECONDS)
+                raise
 
-            # 存储到 Redis
-            redis_client = get_redis_client()
-            redis_key = self._get_redis_key(phone, purpose)
-            redis_client.setex(redis_key, self.CODE_EXPIRE_SECONDS, code)
-
-            # 发送短信
-            success = self._send_sms_request(
-                phone=phone,
-                template_code=template_code,
-                template_param={"code": code},
+            source = "desktop" if desktop else "web"
+            active = f"{source}:{version}:{code}" if accepted else ""
+            applied = redis_client.eval(
+                _FINISH_SEND, 1, key, pending, active, self.CODE_EXPIRE_SECONDS,
             )
+            return bool(accepted and applied)
+        except Exception:
+            logger.error("SMS delivery or activation failed")
+            raise SMSServiceError("发送验证码失败，请稍后重试") from None
 
-            if not success:
-                # 发送失败，删除 Redis 中的验证码
-                redis_client.delete(redis_key)
+    async def verify_code(
+        self, phone: str, code: str, purpose: str, *, desktop: bool = False,
+    ) -> bool:
+        """原子匹配并核销。错误输入、未受理状态和不允许的来源均不删除。"""
+        return await asyncio.to_thread(
+            self._verify_code_sync, phone, code, purpose, desktop=desktop,
+        )
 
-            return success
-        except Exception as e:
-            logger.error(f"Failed to send verification code | phone={phone} | purpose={purpose} | error={e}")
-            from core.exceptions import SMSServiceError
-            raise SMSServiceError(
-                message="发送验证码失败，请稍后重试",
-                original_error=str(e)
-            )
-
-    async def verify_code(self, phone: str, code: str, purpose: str) -> bool:
-        """
-        验证验证码
-
-        Args:
-            phone: 手机号
-            code: 验证码
-            purpose: 用途
-
-        Returns:
-            验证码是否正确
-        """
-        try:
-            redis_client = get_redis_client()
-            redis_key = self._get_redis_key(phone, purpose)
-
-            stored_code = redis_client.get(redis_key)
-            if stored_code and stored_code == code:
-                # 验证成功，删除验证码（一次性使用）
-                redis_client.delete(redis_key)
-                logger.info(f"Verification code verified | phone={phone} | purpose={purpose}")
-                return True
-
-            logger.warning(
-                f"Verification code mismatch | phone={phone} | "
-                f"purpose={purpose} | provided={code}"
-            )
+    def _verify_code_sync(
+        self, phone: str, code: str, purpose: str, *, desktop: bool,
+    ) -> bool:
+        if desktop and not self._desktop_available(purpose):
             return False
-        except Exception as e:
-            logger.error(f"Failed to verify code | phone={phone} | purpose={purpose} | error={e}")
-            from core.exceptions import AppException
+        consumer = "desktop" if desktop else ("debug" if self.settings.app_debug else "web")
+        try:
+            return bool(get_redis_client().eval(
+                _CONSUME_CODE, 1, self._get_redis_key(phone, purpose), code, consumer,
+            ))
+        except Exception:
+            logger.error("SMS verification unavailable")
             raise AppException(
                 code="VERIFY_CODE_ERROR",
                 message="验证码验证失败，请稍后重试",
-                status_code=500
-            )
+                status_code=500,
+            ) from None
 
 
 # 单例实例
