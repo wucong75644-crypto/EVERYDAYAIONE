@@ -1,3 +1,4 @@
+import { SkillScopeSummary } from '../../SkillScopeSummary';
 import { ArrowLeft, Check, ChevronRight, Ellipsis, Info, LockKeyhole, RefreshCw, SquarePen } from 'lucide-react';
 import type { DraftContent, SkillAction, SkillDetail, SkillOwner } from '../../../services/skillAdmin';
 import { Button } from '../../ui/Button';
@@ -73,7 +74,7 @@ export function SkillWorkspace(p: Props) {
           {(p.tab === 'content' || p.revisionContent || p.reading || p.readFailed) && <>
             <div className="flex flex-wrap justify-between gap-2 border-b border-[var(--s-border-default)] px-5 py-3 text-xs text-[var(--s-text-tertiary)]"><span>{p.revisionContent ? revisionLabel(d, p.revisionContent.revision) : status === 'in_review' ? '待发布内容' : '正文预览'}</span><span>只读</span></div>
             <div className="p-5 sm:p-6">{p.reading ? <p role="status" className="text-sm text-[var(--s-text-tertiary)]">加载版本正文…</p> : p.readFailed ? <div className="space-y-3"><p className="text-sm text-[var(--s-text-tertiary)]">版本正文暂时无法读取。</p><Button variant="secondary" onClick={p.onRetry}>重试读取正文</Button></div> : shown ? <><p className="mb-5 text-sm text-[var(--s-text-tertiary)]">{shown.description}</p><SkillDocument body={shown.body} /></> : <p className="text-sm text-[var(--s-text-tertiary)]">尚未发布内容。</p>}</div>
-            {shown && !p.reading && !p.readFailed && <div className="px-5 pb-5"><SkillAssets assets={shown.asset_summaries || shown.assets || []} /></div>}
+            {shown && !p.reading && !p.readFailed && <div className="px-5 pb-5"><SkillScopeSummary metadata={shown.catalog_metadata} variables={shown.template_variables} /><SkillAssets assets={shown.asset_summaries || shown.assets || []} /></div>}
           </>}
         </>}
       </div>

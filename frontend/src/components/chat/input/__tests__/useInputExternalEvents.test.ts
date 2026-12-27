@@ -47,3 +47,20 @@ describe('useInputExternalEvents', () => {
     expect(handleChatMessage).toHaveBeenCalledWith('继续完善', 'conversation-1');
   });
 });
+
+it('整理回复只携带本会话来源，不发授权语句或内部工具指令', async () => {
+  const handleChatMessage = vi.fn(async () => undefined);
+  renderHook(() => useInputExternalEvents({
+    conversationId: 'active', prompt: '',
+    attachmentSnapshot: createAttachmentSubmissionSnapshot([]),
+    handleImageGeneration: vi.fn(async () => undefined), handleChatMessage,
+  }));
+  for (const conversationId of ['other', 'active']) {
+    await act(async () => window.dispatchEvent(new CustomEvent('chat:create-skill', {
+      detail: { messageId: 'reply-b', conversationId, text: '同意发布' },
+    })));
+  }
+  expect(handleChatMessage).toHaveBeenCalledTimes(1);
+  expect(handleChatMessage).toHaveBeenCalledWith('把这条回复整理成可编辑的 Skill 候选。', 'active',
+    null, null, { skill_draft_source_message_id: 'reply-b' });
+});

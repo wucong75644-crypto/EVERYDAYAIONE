@@ -156,9 +156,13 @@ class ToolExecutor(
     async def _prepare_skill_draft(self, args: Dict[str, Any]):
         from core.config import get_settings
         from services.skills.chat_creation import create_proposal
+        from uuid import UUID
+        source = getattr(self, 'skill_draft_source', None)
         return create_proposal(
             self.db, get_settings(), actor_id=self.user_id, org_id=self.org_id,
             conversation_id=self.conversation_id, arguments=args,
+            **({'source_message_ids': (UUID(source['message_id']),), 'source_sha256': source['sha256']}
+               if source else {}),
         )
 
     async def _list_personal_skills_for_edit(self, args: Dict[str, Any]):

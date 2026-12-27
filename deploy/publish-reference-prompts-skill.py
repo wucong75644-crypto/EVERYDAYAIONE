@@ -125,7 +125,9 @@ def publish(connection, settings, raw, token, *, app=APP, backup_root=Path('/roo
         def __getattr__(self, name):
             return getattr(storage, name)
 
-        def publish(self, package, publication, content, *, assets=None, sources=None):
+        def publish(self, package, publication, content, *, approved_sha256, assets=None, sources=None):
+            if approved_sha256 != publication.content_sha256:
+                raise ValueError('SKILL_APPROVAL_REQUIRED')
             if assets or sources:
                 raise ValueError('SKILL_RELEASE_SOURCE_INVALID')
             checked = storage.validate_bytes(package, publication, content)

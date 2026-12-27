@@ -1,3 +1,4 @@
+import { SkillScopeSummary } from '../../SkillScopeSummary';
 import { useCallback, useEffect, useState } from 'react';
 import { Check, ChevronDown, Loader2, RotateCw, X } from 'lucide-react';
 import { skillCreationService, type SkillChatProposal } from '../../../services/skillCreation';
@@ -40,6 +41,7 @@ export function PlatformSkillRequestQueue({ onResolved }: { onResolved: () => vo
             <div className="flex flex-wrap items-center justify-between gap-3"><div className="min-w-0"><h4 className="text-sm font-medium">{name}</h4><p className="mt-1 text-xs text-[var(--s-text-secondary)]">{row.content.description || '未填写用途说明'} · {row.source_message_refs?.length ?? 0} 条来源摘要</p></div>
               <div className="flex items-center gap-2"><Button variant="secondary" size="sm" disabled={!!busyId} onClick={() => setExpanded(expanded === row.id ? null : row.id)}><ChevronDown size={14} className="mr-1" />{expanded === row.id ? '收起' : '查看正文'}</Button><Button variant="secondary" size="sm" disabled={!!busyId} loading={busyId === row.id} onClick={() => void decide(row, 'reject')}><X size={14} className="mr-1" />退回</Button><Button size="sm" disabled={!!busyId} loading={busyId === row.id} onClick={() => void decide(row, 'approve')}><Check size={14} className="mr-1" />审核并发布</Button></div>
             </div>
+            <SkillScopeSummary metadata={row.content.catalog_metadata || {}} assets={row.content.asset_summaries} variables={row.content.template_variables} />
             {expanded === row.id && <pre className="mt-3 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-[var(--s-surface-sunken)] p-3 text-xs leading-5">{row.content.body}</pre>}
           </article>;
         })}</div>}

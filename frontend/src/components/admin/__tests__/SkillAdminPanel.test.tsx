@@ -152,7 +152,7 @@ describe('Skill admin workspace', () => {
     fireEvent.change(screen.getByLabelText('唯一标识'), { target: { value: 'orders' } });
     fireEvent.click(screen.getByRole('button', { name: '创建草稿' }));
     await screen.findByLabelText('Skill 操作说明');
-    expect(api.createManagedSkill).toHaveBeenCalledWith(orgOwner, 'orders', expect.objectContaining({ catalog_metadata: { name: '订单报告', tool_policy: 'platform' } }));
+    expect(api.createManagedSkill).toHaveBeenCalledWith(orgOwner, 'orders', expect.objectContaining({ catalog_metadata: { name: '订单报告', tool_scope: { mode: 'inherit' }, required_capabilities: [] } }));
     expect(api.saveSkillDraft).not.toHaveBeenCalled();
   });
 
@@ -571,4 +571,33 @@ describe('Skill admin workspace', () => {
     expect(within(row).getAllByText('已停止使用').length).toBeGreaterThan(0);
     expect(within(row).queryByText('第 1 版')).not.toBeInTheDocument();
   });
+});
+
+it('replaces legacy constraints explicitly, checks conflicts and displays the saved server scope', async () => {
+  const saved = detail('draft', false, 2);
+  saved.draft!.content.catalog_metadata = { name: '订单报告', tool_scope: { mode: 'subset', names: ['file_search'] },
+    required_capabilities: ['workspace.file.search'] };
+  vi.mocked(api.saveSkillDraft).mockResolvedValue(saved);
+  await open();
+  fireEvent.click(screen.getByRole('radio', { name: '仅限指定工具' }));
+  const names = screen.getByLabelText(/工具标识/);
+  expect(names).toHaveValue('file_search');
+  fireEvent.change(names, { target: { value: '' } });
+  fireEvent.click(screen.getByRole('button', { name: '保存草稿' }));
+  expect(screen.getByText('请至少指定一个工具。')).toBeVisible();
+  fireEvent.change(screen.getByLabelText(/必要能力/), { target: { value: 'workspace.file.search' } });
+  fireEvent.click(screen.getByRole('radio', { name: '禁用工具' }));
+  fireEvent.click(screen.getByRole('button', { name: '保存草稿' }));
+  expect(screen.getByText('禁用工具前请清空必要能力。')).toBeVisible();
+  expect(api.saveSkillDraft).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('radio', { name: '仅限指定工具' }));
+  fireEvent.change(screen.getByLabelText(/工具标识/), { target: { value: 'file_search\nweb_search' } });
+  fireEvent.click(screen.getByRole('button', { name: '保存草稿' }));
+  await waitFor(() => expect(screen.getByLabelText(/工具标识/)).toHaveValue('file_search'));
+  expect(screen.getByLabelText(/必要能力/)).toHaveValue('workspace.file.search');
+  const metadata = vi.mocked(api.saveSkillDraft).mock.calls[0]![3].catalog_metadata;
+  expect(metadata).toMatchObject({ tool_scope: { mode: 'subset', names: ['file_search', 'web_search'] },
+    required_capabilities: ['workspace.file.search'], required_permissions: ['orders.read'] });
+  expect(metadata).not.toHaveProperty('allowed_tool_names');
+  expect(api.transitionSkill).not.toHaveBeenCalled();
 });

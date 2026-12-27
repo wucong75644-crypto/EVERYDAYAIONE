@@ -147,7 +147,7 @@ class SkillCatalogMetadata(Contract):
         return self
 
     def require_writable_scope(self):
-        # Published declarations are readable before the authoring protocol supports them.
+        # Direct publication lacks the approval checks of the authoring workflow.
         if self.tool_scope is not None:
             raise SkillError('SKILL_TOOL_SCOPE_READ_ONLY')
 

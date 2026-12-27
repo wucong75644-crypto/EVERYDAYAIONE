@@ -191,7 +191,8 @@ class SkillStorage:
                               content_hash, body_hash, summary.strip(), body, catalog_metadata, resources)
 
     def publish(self, package, publication: PublishRevision, raw: bytes,
-                *, assets: dict[str, bytes] | None = None,
+                *, approved_sha256: str | None = None,
+                assets: dict[str, bytes] | None = None,
                 sources: dict[str, bytes] | None = None) -> ValidatedSkill:
         """Install a complete revision directory, never replace a published file.
 
@@ -200,7 +201,8 @@ class SkillStorage:
         there is no final file with a temporary second hard link to impede retry.
         """
         validated = self.validate_bytes(package, publication, raw)
-        validated.catalog_metadata.require_writable_scope()
+        if approved_sha256 != publication.content_sha256:
+            validated.catalog_metadata.require_writable_scope()
         assets = assets or {}
         sources = sources or {}
         if set(assets) != {a.id for a in validated.resources.assets}:

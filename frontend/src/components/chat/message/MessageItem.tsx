@@ -467,6 +467,7 @@ export default memo(function MessageItem({
 
         {/* 操作工具栏 */}
         <MessageActions
+          conversationId={message.conversation_id}
           messageId={message.id}
           content={textContent}
           isUser={isUser}

@@ -85,8 +85,9 @@ class FakeSqlCursor:
             else:
                 self.row = {'id': uuid4(), 'version': 1, 'status': 'awaiting_confirmation'}
                 self.pool.idempotency[key] = {'id': self.row['id'], 'version': 1,
-                    'status': 'awaiting_confirmation', 'content_sha256': params[6]}
-        elif 'SELECT id, version, status, content_sha256 FROM public.skill_chat_proposals' in query:
+                    'status': 'awaiting_confirmation', 'content_sha256': params[6],
+                    'source_message_refs': params[7].obj, 'operation': 'create'}
+        elif 'SELECT id, version, status, content_sha256, source_message_refs, operation FROM public.skill_chat_proposals' in query:
             self.row = self.pool.idempotency.get((params[0], params[1], params[2]))
         return self
     def fetchone(self):
@@ -118,8 +119,8 @@ def admin_db():
     })
 
 
-def test_candidate_overrides_every_authority_field_and_drops_assets():
-    candidate = ChatSkillCandidate.model_validate({
+def test_candidate_rejects_authority_fields_and_defaults_to_no_grants():
+    arguments = {
         "name": "白底商品图",
         "description": "为商品生成电商白底图",
         "body": "保留产品结构，使用纯白背景。",
@@ -134,13 +135,17 @@ def test_candidate_overrides_every_authority_field_and_drops_assets():
             "execution_modes": ["scheduled"],
         },
             "template_variables": {"secret": {"type": "string", "source": "conversation_scope"}},
+    }
+    with pytest.raises(ValidationError):
+        ChatSkillCandidate.model_validate(arguments)
+    candidate = ChatSkillCandidate.model_validate({
+        k: v for k, v in arguments.items() if k not in {'catalog_metadata', 'template_variables'}
     })
-
     content = candidate.draft_content()
     metadata = content.catalog_metadata
     assert metadata.name == "白底商品图"
     assert metadata.model_selectable is False
-    assert metadata.tool_policy == "platform"
+    assert metadata.tool_scope.mode == "inherit"
     assert metadata.allowed_tool_names == ()
     assert metadata.required_permissions == ()
     assert metadata.required_feature_flags == ()
@@ -650,7 +655,7 @@ def test_duplicate_candidate_tool_call_replays_the_original_candidate(monkeypatc
     create_proposal(db, settings(), actor_id=actor_id, org_id=org_id,
                     conversation_id='conversation-1', arguments={'name': '方案', 'description': '可复用的处理规则。', 'body': '规则'})
     assert sum('INSERT INTO public.skill_chat_proposals' in query for query, _ in db.pool.statements) == 2
-    assert any('SELECT id, version, status, content_sha256 FROM public.skill_chat_proposals' in query
+    assert any('SELECT id, version, status, content_sha256, source_message_refs, operation FROM public.skill_chat_proposals' in query
                for query, _ in db.pool.statements)
 
 
@@ -670,7 +675,7 @@ def test_candidate_tool_call_rejects_idempotency_key_with_different_content(monk
     original_execute = FakeSqlCursor.execute
     def execute_with_conflict(self, query, params=()):
         original_execute(self, query, params)
-        if 'SELECT id, version, status, content_sha256 FROM public.skill_chat_proposals' in query:
+        if 'SELECT id, version, status, content_sha256, source_message_refs, operation FROM public.skill_chat_proposals' in query:
             self.row = {'id': uuid4(), 'version': 1, 'status': 'awaiting_confirmation', 'content_sha256': '0' * 64}
         return self
     monkeypatch.setattr(FakeSqlCursor, 'execute', execute_with_conflict)
@@ -1006,7 +1011,7 @@ def test_scheduled_candidate_opt_in_preserves_authority_boundary_and_edit_use():
     assert content.catalog_metadata.execution_modes == ('interactive', 'scheduled', 'preflight')
     assert content.catalog_metadata.model_selectable is False
     assert content.catalog_metadata.allowed_tool_names == ()
-    assert content.catalog_metadata.tool_policy == 'platform'
+    assert content.catalog_metadata.tool_scope.mode == 'inherit'
     edited = ChatSkillCandidate(name='持续采集', description='更新', body='保留基线')
     assert edited.draft_content(base_content=content).catalog_metadata.execution_modes == content.catalog_metadata.execution_modes
     chat_only = ChatSkillCandidate(name='持续采集', description='更新', body='聊天', intended_use='chat')

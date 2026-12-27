@@ -90,6 +90,13 @@ async def prepare_chat_stream(
             permission_mode=permission_mode,
             context_anchor=context_anchor,
         )
+    from services.skills.message_source import SOURCE, project_reply
+    source = params.get(SOURCE)
+    handler._skill_draft_source = None
+    if source:
+        messages = await asyncio.to_thread(project_reply, handler.db, user_id, handler.org_id,
+                                           conversation_id, source, messages, replay=replay_context is not None)
+        handler._skill_draft_source = (task_id, source)
     chat_phase('context.history', task_id=task_id)
     from services.agent.agent_reach.web_links import prepare_links
     messages, handler._web_link_refs = prepare_links(

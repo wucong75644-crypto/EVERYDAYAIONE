@@ -300,6 +300,15 @@ async def _do_generate_message(
     from services.skills.media import resolve_task_mode
     from services.skills.retry import original_intent, capture_intent
     skill_intent = None
+    from services.skills.message_source import SOURCE, read_reply
+    if body.params is not None:
+        body.params.pop(SOURCE, None)
+        if 'skill_draft_source_message_id' in body.params:
+            if body.operation != MessageOperation.SEND or gen_type != GenerationType.CHAT:
+                raise HTTPException(422, '请从聊天回复发起整理')
+            source, _ = await asyncio.to_thread(read_reply, db, user_id, ctx.org_id, conversation_id,
+                                                body.params.pop('skill_draft_source_message_id'))
+            body.params[SOURCE] = source
     if body.operation in (MessageOperation.RETRY, MessageOperation.REGENERATE, MessageOperation.REGENERATE_SINGLE):
         if body.params is None:
             body.params = {}

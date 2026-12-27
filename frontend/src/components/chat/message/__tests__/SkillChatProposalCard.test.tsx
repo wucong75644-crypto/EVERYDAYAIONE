@@ -91,4 +91,19 @@ describe('SkillChatProposalCard', () => {
     expect(await screen.findByText('个人 Skill 已更新，原有版本保留。')).toBeInTheDocument();
     expect(screen.getByText('已更新')).toBeInTheDocument();
   });
+  it('previews scope, capabilities and server resource summaries without publishing', async () => {
+    const proposal = makeProposal();
+    proposal.content.catalog_metadata = { tool_scope: { mode: 'subset', names: ['file_search'] },
+      required_capabilities: ['workspace.file.search'] };
+    proposal.content.asset_summaries = [{ id: 'guide', name: '核对表', kind: 'reference', bytes: 77,
+      summary: '逐项复查', format: 'txt', loading: 'on_demand' }];
+    proposal.content.template_variables = { who: { type: 'string', source: 'actor_user_id' } };
+    vi.mocked(skillCreationService.getChatProposal).mockResolvedValue(proposal);
+    render(<SkillChatProposalCard proposalId="proposal-1" />);
+    expect(await screen.findByText(/仅限指定工具.*file_search/)).toBeVisible();
+    expect(screen.getByText(/必要能力.*workspace.file.search/)).toBeVisible();
+    expect(screen.getByText(/核对表.*77 字节.*按需读取/)).toBeVisible();
+    expect(screen.getByText(/who ← actor_user_id/)).toBeVisible();
+    expect(skillCreationService.confirmChatProposal).not.toHaveBeenCalled();
+  });
 });

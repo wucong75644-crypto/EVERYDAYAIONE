@@ -1,4 +1,5 @@
-"""Reviewed Skill scopes are explicit ceilings, never grants or write inputs."""
+"""Reviewed Skill scopes are explicit ceilings, never grants."""
+from datetime import datetime, timezone
 import hashlib
 from unittest.mock import Mock
 from uuid import uuid4
@@ -7,8 +8,8 @@ import pytest
 from pydantic import ValidationError
 
 from services.skills.authoring_contracts import CreateSkill, SaveDraft, DraftContent, new_draft_content, reviewed_document
-from services.skills.chat_creation import ChatSkillCandidate, read_personal_skill_for_edit
-from services.skills.contracts import SkillCatalogMetadata, SkillError
+from services.skills.chat_creation import read_personal_skill_for_edit
+from services.skills.contracts import SkillCatalogMetadata, SkillError, SkillPackage
 from services.skills.repository import SkillRepository
 from services.skills.resolver import skill_tool_ceiling
 from tests.test_skill_storage import PACKAGE, DOCUMENT, publication, storage
@@ -77,7 +78,7 @@ def test_conflicting_declarations(extra):
         SkillCatalogMetadata(tool_scope={'mode':'none'}, **extra)
 
 
-def test_review_and_details_read_but_writes_refuse_scope(storage, monkeypatch):
+def test_details_read_but_unreviewed_publication_refuses_scope(storage, monkeypatch):
     document = DOCUMENT.replace('revision: v1', 'revision: v1\ncatalog:\n  tool_scope:\n    mode: none')
     raw = document.encode()
     validated = storage.validate_bytes(PACKAGE, publication(document), raw)
@@ -93,11 +94,6 @@ def test_review_and_details_read_but_writes_refuse_scope(storage, monkeypatch):
     repository = Mock()
     repository.get_owned_package.return_value = PACKAGE
     for write in (lambda: SkillRepository.publish_revision(repository, uuid4(), validated),
-                  lambda: CreateSkill(skill_key='report', content=draft),
-                  lambda: SaveDraft(expected_version=1, content=draft),
-                  lambda: ChatSkillCandidate(name='测试', **draft.model_dump()),
-                  lambda: new_draft_content(draft),
-                  lambda: reviewed_document(PACKAGE, 'v1', draft),
                   lambda: storage.publish(PACKAGE, publication(document), raw)):
         with pytest.raises(ValueError, match='SKILL_TOOL_SCOPE_READ_ONLY'):
             write()
@@ -126,3 +122,57 @@ def test_legacy_payload_cannot_overwrite_locked_scope(via_chat):
             author.save(uuid4(), SaveDraft(expected_version=1, content=legacy))
     assert 'FOR UPDATE' in cursor.execute.call_args.args[0]
     assert not any(call.args[0].lstrip().startswith('UPDATE') for call in cursor.execute.call_args_list)
+
+
+@pytest.mark.parametrize('scope, required', [
+    ({'mode': 'none'}, ()),
+    ({'mode': 'inherit'}, REQUIRED),
+    ({'mode': 'subset', 'names': ['file_search']}, REQUIRED),
+])
+def test_editor_scope_save_and_approved_release(storage, scope, required):
+    from contextlib import nullcontext
+    from services.skills.authoring import SkillAuthoring
+
+    request = CreateSkill(skill_key='report', content={
+        'description': '用途', 'body': '正文',
+        'catalog_metadata': {'tool_scope': scope, 'required_capabilities': required},
+    })
+    content = new_draft_content(request.content)
+    assert content is request.content
+    author = SkillAuthoring(Mock(), None)
+    cursor = Mock()
+    author._transaction = Mock(return_value=nullcontext(cursor))
+    package = SkillPackage(**PACKAGE.model_dump(), id=uuid4(), created_at=datetime.now(timezone.utc))
+    author._package = Mock(return_value=package)
+    author.detail = Mock()
+    author._storage = Mock(return_value=storage)
+    cursor.fetchone.return_value = dict(version=1, status='draft',
+        content={'catalog_metadata': {'tool_scope': {'mode': 'inherit'}}})
+    author.save(package.id, SaveDraft(expected_version=1, content=content))
+    saved = cursor.execute.call_args.args[1][0].obj
+    assert DraftContent.model_validate(saved) == content
+    assert not list(storage.root.iterdir())
+    release, _ = reviewed_document(package, 'v1', DraftContent.model_validate(saved))
+    draft = dict(content=saved, revision='v1', status='in_review', approved_by=uuid4(),
+                 approved_sha256='0' * 64)
+    with pytest.raises(SkillError, match='SKILL_APPROVAL_REQUIRED'):
+        author._review_or_publish(cursor, package, draft, 'publish')
+    assert not list(storage.root.iterdir())
+    cursor.fetchone.return_value = {'id': uuid4()}
+    draft['approved_sha256'] = release.content_sha256
+    author._review_or_publish(cursor, package, draft, 'publish')
+    validated = storage.validate(package, release)
+    assert validated.catalog_metadata == content.catalog_metadata
+    assert validated.catalog_metadata.tool_scope.model_dump(mode='json') == scope
+    assert validated.catalog_metadata.required_capabilities == required
+
+    # Reopen a published-only package without rewriting the historical revision.
+    from services.skills.authoring_contracts import TransitionDraft
+    row = dict(release.model_dump(), id=uuid4(), package_id=package.id,
+               nas_path=validated.nas_path, summary=validated.summary, status='published',
+               catalog_metadata=saved['catalog_metadata'], created_at=datetime.now(timezone.utc))
+    cursor.fetchone.side_effect = [None, row, {}]
+    author.transition(package.id, TransitionDraft(action='start_draft', expected_version=0))
+    cloned = cursor.execute.call_args.args[1][2].obj
+    assert DraftContent.model_validate(cloned) == content
+    assert storage.validate(package, release) == validated

@@ -141,6 +141,8 @@ class ChatToolMixin(ChatToolResultMixin):
             for key, value in executor_kwargs.items():
                 setattr(executor, key, value)
         from services.task_execution.request_window import input_guard
+        selected = getattr(self, '_skill_draft_source', None)
+        executor.skill_draft_source = selected[1] if isinstance(selected, tuple) and selected[0] == task_id else None
         executor.action_limit = action_limit
         executor.check_input = input_guard(getattr(self, '_actor_runtime', None))
         executor.knowledge_candidates = knowledge_candidates

@@ -1,8 +1,9 @@
+import { SkillScopeSummary } from '../../SkillScopeSummary';
 import { useCallback, useEffect, useState } from 'react';
 import { BookOpen, Check, ChevronDown, CircleAlert, Loader2, Pencil, Play, ThumbsDown, ThumbsUp, X } from 'lucide-react';
 import type { ChangeSet } from '../../../types/changeset';
 import { changeSetService } from '../../../services/changeSet';
-import { skillCreationService, type SkillCandidateEdit, type SkillTrialEstimate, type SkillTrialResult } from '../../../services/skillCreation';
+import { skillCreationService, type SkillChatProposal, type SkillCandidateEdit, type SkillTrialEstimate, type SkillTrialResult } from '../../../services/skillCreation';
 import { Button } from '../../ui/Button';
 import { cn } from '../../../utils/cn';
 
@@ -193,7 +194,7 @@ export default function SkillDraftCard({ changeSetId, fallbackTitle }: Props) {
   );
 
   const snapshot = changeSet.proposed_snapshot;
-  const content = (snapshot.content || {}) as Record<string, unknown>;
+  const content = (snapshot.content || {}) as Partial<SkillChatProposal['content']>;
   const status = changeSet.status;
   const awaiting = status === 'awaiting_approval';
   const applied = status === 'applied';
@@ -262,6 +263,7 @@ export default function SkillDraftCard({ changeSetId, fallbackTitle }: Props) {
         ) : (
           <>
             <p className="break-words text-sm text-text-primary">{String(snapshot.description || content.description || '尚未填写用途')}</p>
+            <SkillScopeSummary metadata={content.catalog_metadata || {}} assets={content.asset_summaries} variables={content.template_variables} />
             <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
               <div><div className="mb-1 text-text-tertiary">适用模式</div><div className="flex flex-wrap gap-1.5">{modes.map((mode) => <span key={mode} className="rounded-full bg-active px-2 py-1 text-text-secondary">{MODE_LABELS[mode] || mode}</span>)}</div></div>
               <div><div className="mb-1 text-text-tertiary">保存位置</div><div className="text-text-secondary">当前组织</div></div>

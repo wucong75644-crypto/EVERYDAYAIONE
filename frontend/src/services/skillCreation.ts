@@ -1,3 +1,4 @@
+import type { SkillAssetSummary, SkillTemplateVariable } from './skillAdmin';
 import api from './api';
 import type { ChangeSet } from '../types/changeset';
 
@@ -59,7 +60,11 @@ export interface SkillChatProposal {
   operation?: 'create' | 'update';
   target_package_id?: string | null;
   target_revision?: string | null;
-  content: { description: string; body: string; catalog_metadata?: Record<string, unknown> };
+  content: {
+    description: string; body: string; catalog_metadata?: Record<string, unknown>;
+    asset_summaries?: SkillAssetSummary[];
+    template_variables?: Record<string, SkillTemplateVariable>;
+  };
   content_sha256: string;
   version: number;
   status: 'awaiting_confirmation' | 'awaiting_review' | 'committed' | 'cancelled' | 'rejected' | 'expired';

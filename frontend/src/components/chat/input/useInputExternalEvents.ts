@@ -15,7 +15,8 @@ interface UseInputExternalEventsOptions {
     images?: string[] | ImageInputInfo[] | null,
     params?: Record<string, unknown> | null,
   ) => Promise<void>;
-  handleChatMessage: (content: string, conversationId: string) => Promise<void>;
+  handleChatMessage: (content: string, conversationId: string, images?: null, files?: null,
+    params?: Record<string, unknown>) => Promise<void>;
 }
 
 export function useInputExternalEvents(options: UseInputExternalEventsOptions) {
@@ -62,7 +63,22 @@ export function useInputExternalEvents(options: UseInputExternalEventsOptions) {
         logger.error('inputArea', '发送建议失败', error);
       }
     };
+    const createSkill = async (event: Event) => {
+      const source = (event as CustomEvent).detail;
+      if (!conversationId || source?.conversationId !== conversationId || !source.messageId) return;
+      try {
+        await handleChatMessage('把这条回复整理成可编辑的 Skill 候选。', conversationId, null, null,
+          { skill_draft_source_message_id: source.messageId });
+      } catch (error) {
+        logger.error('inputArea', '发起 Skill 整理失败', error);
+        toast.error('未能发起整理，请重试');
+      }
+    };
+    window.addEventListener('chat:create-skill', createSkill);
     window.addEventListener('chat:send-suggestion', handler);
-    return () => window.removeEventListener('chat:send-suggestion', handler);
+    return () => {
+      window.removeEventListener('chat:create-skill', createSkill);
+      window.removeEventListener('chat:send-suggestion', handler);
+    };
   }, [conversationId, handleChatMessage]);
 }

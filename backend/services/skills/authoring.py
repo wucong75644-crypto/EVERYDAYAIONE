@@ -2,8 +2,6 @@
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import hashlib
-import json
 from uuid import UUID, uuid4
 
 from psycopg.errors import UniqueViolation
@@ -78,10 +76,11 @@ class SkillAuthoring:
             raise SkillError('SKILL_VERSION_CONFLICT')
 
     @staticmethod
-    def _protect_stored_scope(draft):
+    def _protect_stored_scope(draft, content):
         # A legacy replacement omits the new declaration. Check the locked
         # JSON directly, without revalidating unrelated historical fields.
-        if draft and 'tool_scope' in draft['content'].get('catalog_metadata', {}):
+        if (draft and content.catalog_metadata.tool_scope is None
+                and 'tool_scope' in draft['content'].get('catalog_metadata', {})):
             raise SkillError('SKILL_TOOL_SCOPE_READ_ONLY')
 
     @staticmethod
@@ -113,14 +112,17 @@ class SkillAuthoring:
             raise SkillError('SKILL_KEY_EXISTS') from None
 
     def commit_chat_draft(self, *, change_set_id, package_id, skill_key, content,
-                          operation, expected_version, content_sha256):
+                          operation, expected_version, content_sha256, preview=None, source_refs=()):
         """Commit a confirmed chat proposal exactly once with its receipt."""
         import re
+        from services.skills.chat_creation import chat_preview, confirm_chat_edit, preview_digest
 
+        if preview is None:
+            preview = chat_preview(content)
         if (not re.fullmatch(r'[a-z][a-z0-9_-]{0,63}', skill_key)
                 or operation not in ('create', 'update')
-                or hashlib.sha256(json.dumps(content.model_dump(mode='json'), ensure_ascii=False,
-                    sort_keys=True, separators=(',', ':')).encode()).hexdigest() != content_sha256):
+                or (operation == 'create' and chat_preview(content) != preview)
+                or preview_digest(preview, source_refs) != content_sha256):
             raise SkillError('SKILL_CANDIDATE_INVALID')
         org_id = self.repository._require_org()
         actor_id = self.repository.scope.actor_user_id
@@ -164,10 +166,11 @@ class SkillAuthoring:
                     self._check_version(draft, expected_version)
                     if not draft or draft['status'] != 'draft':
                         raise SkillError('SKILL_TRANSITION_INVALID')
-                    self._protect_stored_scope(draft)
+                    self._protect_stored_scope(draft, content)
+                    content = confirm_chat_edit(DraftContent.model_validate(draft['content']), preview)
                     cursor.execute('''UPDATE public.skill_drafts SET content = %s, revision = %s,
                         version = version + 1 WHERE package_id = %s RETURNING *''',
-                        (Jsonb(new_draft_content(content).model_dump(mode='json')),
+                        (Jsonb(content.model_dump(mode='json')),
                          'v' + uuid4().hex, package_id))
                     draft = cursor.fetchone()
                 cursor.execute('''INSERT INTO public.skill_authoring_receipts
@@ -202,6 +205,8 @@ class SkillAuthoring:
                 proposal = cursor.fetchone()
                 if not proposal:
                     raise SkillError('SKILL_PROPOSAL_UNAVAILABLE')
+                if int(proposal['version']) != expected_version or proposal['content_sha256'] != content_sha256:
+                    raise SkillError('SKILL_PROPOSAL_STALE')
                 if proposal['status'] in ('committed', 'awaiting_review'):
                     if (proposal['target_scope'] != target_scope
                             or bool((proposal['result'] or {}).get('model_selectable')) != allow_model_selection):
@@ -211,9 +216,7 @@ class SkillAuthoring:
                             'package_id': str(proposal['package_id']) if proposal['package_id'] else None,
                             'result': proposal['result'], 'replayed': True}
                 if (proposal['status'] != 'awaiting_confirmation'
-                        or proposal['expires_at'] <= datetime.now(timezone.utc)
-                        or int(proposal['version']) != expected_version
-                        or proposal['content_sha256'] != content_sha256):
+                        or proposal['expires_at'] <= datetime.now(timezone.utc)):
                     raise SkillError('SKILL_PROPOSAL_STALE')
                 cursor.execute('''SELECT user_id, org_id, scope_type FROM public.conversations
                     WHERE id = %s::uuid FOR SHARE''', (proposal['conversation_id'],))
@@ -241,11 +244,12 @@ class SkillAuthoring:
                     raise SkillError('SKILL_ORG_SUBMISSION_DISABLED')
                 if target_scope == 'platform' and not policy.platform_submission_enabled:
                     raise SkillError('SKILL_PLATFORM_SUBMISSION_DISABLED')
-                content = DraftContent.model_validate(proposal['content'])
-                from services.skills.chat_creation import content_digest
-                if content_digest(content) != content_sha256:
+                from services.skills.chat_creation import confirm_chat_edit, preview_content, preview_digest
+                if preview_digest(proposal['content'], proposal.get('source_message_refs')) != content_sha256:
                     raise SkillError('SKILL_CANDIDATE_HASH_MISMATCH')
-                content = confirm_model_selection(content, allow_model_selection)
+                content = preview_content(proposal['content'])
+                if proposal.get('operation', 'create') != 'update':
+                    content = confirm_model_selection(content, allow_model_selection)
                 if (proposal.get('operation', 'create') == 'update'
                         and (target_scope != 'personal' or proposal.get('target_scope') != 'personal')):
                     raise SkillError('SKILL_PROPOSAL_SCOPE_CONFLICT')
@@ -293,34 +297,10 @@ class SkillAuthoring:
                     if draft and draft['status'] != 'published':
                         raise SkillError('SKILL_EDIT_DRAFT_CONFLICT')
 
-                    self._protect_stored_scope(draft)
-                    saved_revision.catalog_metadata.require_writable_scope()
+                    self._protect_stored_scope(draft, content)
                     base_content = self._revision_content_for_edit(package, saved_revision)
-                    edited_content = content
-                    metadata = base_content.catalog_metadata.model_copy(update={
-                        'name': edited_content.catalog_metadata.name,
-                        'triggers': edited_content.catalog_metadata.triggers,
-                        'task_modes': edited_content.catalog_metadata.task_modes,
-                        'model_selectable': allow_model_selection,
-                        'coordination': edited_content.catalog_metadata.coordination,
-                        'task_stage': edited_content.catalog_metadata.task_stage,
-                        'required_capabilities': edited_content.catalog_metadata.required_capabilities,
-                        'execution_modes': edited_content.catalog_metadata.execution_modes,
-                        'agent_domains': ('general',),
-                        'conversation_scopes': ('user',),
-                        'tool_policy': 'platform',
-                        'allowed_tool_names': (),
-                        'required_permissions': (),
-                        'required_feature_flags': (),
-                        'actor_user_ids': (),
-                    })
-                    updated_content = new_draft_content(DraftContent(
-                        description=edited_content.description,
-                        body=edited_content.body,
-                        catalog_metadata=metadata,
-                        assets=base_content.assets,
-                        template_variables=base_content.template_variables,
-                    ))
+                    updated_content = confirm_model_selection(
+                        confirm_chat_edit(base_content, proposal['content']), allow_model_selection)
                     if draft:
                         cursor.execute('''UPDATE public.skill_drafts SET content = %s, revision = %s,
                             status = 'draft', approved_by = NULL, approved_sha256 = NULL, approved_at = NULL,
@@ -419,9 +399,9 @@ class SkillAuthoring:
                     decision_at = now(), decision_reason = %s, updated_at = now()
                     WHERE id = %s::uuid RETURNING id''', (actor_id, reason[:1000], proposal_id))
                 return {'proposal_id': str(proposal_id), 'status': 'rejected'}
-            from services.skills.chat_creation import content_digest
+            from services.skills.chat_creation import preview_digest
             content = DraftContent.model_validate(proposal['content'])
-            if content_digest(content) != proposal['content_sha256']:
+            if preview_digest(proposal['content'], proposal.get('source_message_refs')) != proposal['content_sha256']:
                 raise SkillError('SKILL_CANDIDATE_HASH_MISMATCH')
             from services.skills.authoring_contracts import confirm_model_selection
             allowed = (proposal['result'] or {}).get('model_selectable') is True
@@ -610,7 +590,7 @@ class SkillAuthoring:
             self._check_version(draft, data.expected_version)
             if not draft or draft['status'] != 'draft':
                 raise SkillError('SKILL_TRANSITION_INVALID')
-            self._protect_stored_scope(draft)
+            self._protect_stored_scope(draft, data.content)
             cursor.execute('''UPDATE public.skill_drafts SET content = %s, revision = %s, version = version + 1
                 WHERE package_id = %s''', (Jsonb(data.content.model_dump(mode='json')), 'v' + uuid4().hex, package_id))
         return self.detail(package_id)
@@ -625,7 +605,6 @@ class SkillAuthoring:
                 if draft and draft['status'] != 'published':
                     raise SkillError('SKILL_TRANSITION_INVALID')
                 if draft:
-                    self._protect_stored_scope(draft)
                     cursor.execute('''UPDATE public.skill_drafts SET status = 'draft', revision = %s,
                         approved_by = NULL, approved_sha256 = NULL, approved_at = NULL, version = version + 1
                         WHERE package_id = %s''', ('v' + uuid4().hex, package_id))
@@ -639,7 +618,6 @@ class SkillAuthoring:
                         validated = self._storage().validate(package, PublishRevision(
                             revision=saved.revision, content_sha256=saved.content_sha256,
                             body_sha256=saved.body_sha256), nas_path=saved.nas_path)
-                        validated.catalog_metadata.require_writable_scope()
                         texts = self._storage().read_assets(validated, [a.id for a in validated.resources.assets])
                         content = DraftContent(description=validated.summary, body=validated.body,
                             catalog_metadata=validated.catalog_metadata,
@@ -706,6 +684,7 @@ class SkillAuthoring:
             if not draft['approved_by'] or draft['approved_sha256'] != publication.content_sha256:
                 raise SkillError('SKILL_APPROVAL_REQUIRED')
             validated = self._storage().publish(package, publication, raw,
+                approved_sha256=draft['approved_sha256'],
                 assets={a.id: a.content.encode('utf-8') for a in content.assets},
                 sources={a.id: a.source.raw() for a in content.assets if a.source})
             cursor.execute('''INSERT INTO public.skill_revisions
