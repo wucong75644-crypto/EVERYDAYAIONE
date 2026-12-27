@@ -534,9 +534,40 @@ READ_PARAMETERS['oneOf'] = [
 ]
 
 
+def _browse(*args, **kwargs):
+    from .catalog_browse import browse
+    return browse(*args, **kwargs)
+
+
+CATALOG_READERS = {'browse': _browse}
+DISCOVERY_SCHEMA = schema(
+    DISCOVER,
+    '查找当前可用工具。单传 query（精确工具名或简短目标）查找候选。'
+    '只读浏览用 mode=browse，省略 category 列分类，传返回的分类列工具。'
+    '续页保持原分类并传 next_cursor 为 cursor。浏览不加载，调用以实际提供的定义为准。',
+    {'query': {'type': 'string', 'minLength': 1, 'maxLength': 160},
+     'mode': {'type': 'string', 'enum': list(CATALOG_READERS)},
+     'category': {'type': 'string', 'minLength': 1, 'maxLength': 128},
+     'cursor': {'type': 'string', 'minLength': 1, 'maxLength': 256}},
+)
+
+
+def lookup_error(args):
+    """The native and replay paths also enforce the current control contract."""
+    from services.tools.model_contracts import offered_argument_error
+    parameters = DISCOVERY_SCHEMA['function']['parameters']
+    rejection = offered_argument_error(DISCOVER, args, parameters)
+    if rejection:
+        return {'ok': False, **json.loads(rejection)}
+    if set(args) == {'query'} or (args.get('mode') in CATALOG_READERS and 'query' not in args):
+        return None
+    field = 'query' if 'query' in args else 'mode'
+    return {'ok': False, 'code': 'MODEL_TOOL_ARGUMENTS_INVALID', 'field': field,
+            'submission_state': 'not_dispatched', 'message': '单传 query 查找，或用 mode=browse 浏览。'}
+
+
 SCHEMAS = (
-    schema(DISCOVER, '查找当前可用工具。用精确工具名或简短目标查找，只返回当前权限范围内的匹配项。后续按实际提供的定义调用；没有匹配时不要猜工具名。',
-           {'query': {'type': 'string', 'minLength': 1, 'maxLength': 160}}, ('query',)),
+    DISCOVERY_SCHEMA,
     READ_SCHEMA,
     LIST_IMAGES_SCHEMA,
 )
@@ -835,9 +866,43 @@ def _reviewed_rank(entry, query):
     return 0
 
 
+def offer_summary(description):
+    return description.splitlines()[0][:240]
+
+
+def visible_offer(spec, context, *, registry, policy, blocked, offers):
+    """Project a searchable/browsable summary against sampled and current permissions."""
+    from services.tools.model_contracts import describe_offer
+    # Existing domain-specific entrypoints retain their own routing prerequisites.
+    if (spec.exposure is not Exposure.PUBLIC or spec.name in blocked
+            or spec.name in {'plan_ecommerce_images', 'get_conversation_context', 'image_agent'}
+            or not registry.check_access(spec.name, context, policy=policy).allowed):
+        return None
+    actions = policy.offered_actions(spec, context)
+    # Search only the actions shared by the sampled and live definitions.
+    # Apply this before scoring so a withdrawn action cannot consume a slot.
+    properties = None
+    sampled = offers.get(spec.name) if offers is not None else None
+    if sampled is not None:
+        properties = sampled.get('parameters', {}).get('properties', {})
+        if actions is not None:
+            sent = properties.get('action', {}).get('enum', ())
+            actions = {key: value for key, value in actions.items() if key in sent}
+    description = describe_offer(spec, context, actions)
+    if description is None:
+        return None
+    if sampled is not None and actions is None:
+        summary = sampled.get('description') or description
+        for key, _, guidance in spec.policy_rules.optional_effects:
+            if key not in properties or guidance not in description:
+                summary = summary.replace(guidance, '')
+        description = summary
+    description = description or spec.name
+    return description, actions, properties
+
+
 def discover_by_key(context, query: str, blocked=(), *, registry=None, offers=None):
     # Length applies before casefold, which may expand Unicode characters.
-    from services.tools.model_contracts import describe_offer
     registry = registry or build_tool_catalog()
     policy = ToolPolicy(registry)
     # Syntactic, independent of whether a hidden tool with this name exists.
@@ -857,36 +922,16 @@ def discover_by_key(context, query: str, blocked=(), *, registry=None, offers=No
         exact = query in (spec.name.casefold(), spec.capability)
         if not exact and (identifier or exact_matches):
             continue
-        # Existing domain-specific entrypoints retain their own routing prerequisites.
-        if (spec.exposure is not Exposure.PUBLIC or spec.name in blocked
-                or spec.name in {'plan_ecommerce_images', 'get_conversation_context', 'image_agent'}
-                or not registry.check_access(spec.name, context, policy=policy).allowed):
+        visible = visible_offer(spec, context, registry=registry, policy=policy, blocked=blocked, offers=offers)
+        if visible is None:
             continue
-        actions = policy.offered_actions(spec, context)
-        # Search only the actions shared by the sampled and live definitions.
-        # Apply this before scoring so a withdrawn action cannot consume a slot.
-        sampled = offers.get(spec.name) if offers is not None else None
-        if sampled is not None:
-            properties = sampled.get('parameters', {}).get('properties', {})
-            if actions is not None:
-                sent = properties.get('action', {}).get('enum', ())
-                actions = {key: value for key, value in actions.items() if key in sent}
-        description = describe_offer(spec, context, actions)
-        if description is None:
-            continue
-        if sampled is not None and actions is None:
-            summary = sampled.get('description') or description
-            for key, _, guidance in spec.policy_rules.optional_effects:
-                if key not in properties or guidance not in description:
-                    summary = summary.replace(guidance, '')
-            description = summary
-        description = description or spec.name
+        description, actions, properties = visible
         if exact:
-            exact_matches.append({'name': spec.name, 'description': description.splitlines()[0][:240]})
+            exact_matches.append({'name': spec.name, 'description': offer_summary(description)})
             continue
         if spec.discovery:
             entries = registry.discovery_entries(spec, context, actions=actions)
-            if sampled is not None and spec.policy_rules.optional_effects:
+            if properties is not None and spec.policy_rules.optional_effects:
                 entries = [e for e in entries if e.action is None or e.action in properties]
             rank = max((_reviewed_rank(entry, term) for entry in entries for term in terms), default=0)
             if rank:
@@ -896,7 +941,7 @@ def discover_by_key(context, query: str, blocked=(), *, registry=None, offers=No
             rank, score = _legacy_score(spec, description, query, words, actions, terms)
             leading_alias |= rank == 2
         if rank:
-            matches.append((-rank, -score, spec.name, description.splitlines()[0][:240]))
+            matches.append((-rank, -score, spec.name, offer_summary(description)))
     if exact_matches:
         return exact_matches[:5]
     if leading_alias:

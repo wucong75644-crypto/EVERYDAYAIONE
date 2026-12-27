@@ -274,7 +274,9 @@ async def prepare_chat_stream(
                         and permitted({'function': {'name': name}})
                         and offered_description(spec, context, policy) is not None)
 
-            kwargs['messages'] = project_control_hints(kwargs['messages'], tools, candidate_allowed=candidate_allowed)
+            kwargs['messages'] = project_control_hints(kwargs['messages'], tools,
+                candidate_allowed=candidate_allowed,
+                browse_visible=_browse_visibility(context, registry, policy, permitted, target))
         # Keep the filtered function available for each retry. The adapter decides
         # whether its hosted implementation can replace it for the actual model.
         return {**kwargs, "tools": tools, "enable_builtin_tools": search_allowed}
@@ -365,6 +367,40 @@ async def prepare_chat_stream(
     except BaseException:
         await model_gateway.close()
         raise
+
+
+def _browse_visibility(context, registry, policy, permitted, target):
+    """Recheck only actual historical pages, sharing no grants between attempts."""
+    summaries = {}
+    categories = None
+
+    def visible(facts, offered):
+        nonlocal categories
+        from .catalog_browse import category_of
+        from .content_tools import offer_summary, visible_offer
+
+        def summary(spec):
+            if spec.name not in summaries:
+                current = None
+                if (not target or spec.name in offered) and permitted({'function': {'name': spec.name}}):
+                    current = visible_offer(spec, context, registry=registry, policy=policy,
+                                            blocked=(), offers=offered)
+                summaries[spec.name] = offer_summary(current[0]) if current else None
+            return summaries[spec.name]
+
+        groups = facts.get('categories')
+        if isinstance(groups, list) and 'tools' not in facts:
+            if categories is None:
+                categories = {category_of(s) for s in registry.specs() if summary(s) is not None}
+            return all(isinstance(group, str) and group in categories for group in groups)
+        rows = facts.get('tools')
+        return (groups is None and isinstance(rows, list) and all(
+            isinstance(row, dict) and isinstance(name := row.get('name'), str)
+            and (spec := registry.get(name)) is not None and isinstance(row.get('description'), str)
+            and summary(spec) == row['description'] and (row.get('status') != 'ready' or name in offered)
+            for row in rows))
+
+    return visible
 
 
 def _normalize_permission_mode(permission_mode: Any) -> str:

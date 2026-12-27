@@ -88,9 +88,18 @@ def _host_notice(name, facts):
     return True
 
 
-def _discovery(facts, offered, candidate_allowed):
+def _discovery(facts, offered, candidate_allowed, browse_visible):
     """Reproject each visible lookup item, never treating history as a definition."""
     from services.handlers.chat.content_tools import DISCOVER
+    if facts.get('mode') == 'browse' and facts.get('ok') is True:
+        # Keep the original page for the gateway's per-attempt scope check.
+        # An altered page would falsely imply the same continuation boundary.
+        if DISCOVER in offered and (candidate_allowed is None or (
+                browse_visible is not None and browse_visible(facts, offered))):
+            return False
+        facts.clear()
+        facts.update(ok=True, mode='browse', status='historical')
+        return True
     status = facts.get('status')
     if (status == 'revision_before_execution' and candidate_allowed is not None
             and not candidate_allowed('generate_image')):
@@ -133,7 +142,7 @@ def _discovery(facts, offered, candidate_allowed):
     return current != rows or status != facts['status']
 
 
-def project_control_hints(messages, tools, *, originals=None, candidate_allowed=None):
+def project_control_hints(messages, tools, *, originals=None, candidate_allowed=None, browse_visible=None):
     """Project only paired host controls and marked context, never authored payloads."""
     from services.handlers.chat.content_tools import CONTROLS, DISCOVER
     from .request_resolution import SELECT
@@ -175,7 +184,7 @@ def project_control_hints(messages, tools, *, originals=None, candidate_allowed=
             continue
         changed = _host_notice(name, facts) | _narrow(facts, forms) | _images(facts, forms)
         if name == DISCOVER:
-            changed |= _discovery(facts, offered, candidate_allowed)
+            changed |= _discovery(facts, offered, candidate_allowed, browse_visible)
         request = facts.get('current_request')
         if role == 'system' and isinstance(request, dict):
             resolution = request.get('resolution')

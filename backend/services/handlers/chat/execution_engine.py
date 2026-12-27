@@ -3543,6 +3543,7 @@ async def _execute_tools_impl(
             viewed_references = []
             delivered_images = []
             lookup_results = []
+            record_query = False
             response_wait_state = None
             response_notice = None
             from . import existing_image_delivery
@@ -3634,8 +3635,10 @@ async def _execute_tools_impl(
                                     result['parameters'] = selection_parameters
                             else:
                                 result = await request_resolution.select(runtime, request, prepared, args)
-                        elif call['name'] == content_tools.DISCOVER and set(args) == {'query'}:
-                            from services.tools import ToolPolicy, build_legacy_catalog
+                        elif call['name'] == content_tools.DISCOVER and (error := content_tools.lookup_error(args)):
+                            result = error
+                        elif call['name'] == content_tools.DISCOVER:
+                            from services.tools import build_legacy_catalog
                             if lookup_context is None:
                                 registry = build_legacy_catalog()
                                 lookup_context = await current_tool_context(handler, prepared, registry)
@@ -3644,45 +3647,23 @@ async def _execute_tools_impl(
                             from services.task_execution.direct_loop import active_image_profiles, saved_image_plans
                             blocked = {'image_agent'} if (active_image_profiles(runtime)
                                 or saved_image_plans(runtime.task_execution_state)) else set()
-                            key = content_tools.discovery_key(args['query'])
-                            exact_tool = discovery_offers.get(key)
-                            if exact_tool is not None and registry.get(key) is not None:
-                                from services.tools.model_contracts import narrow_read_offer
-                                policy = ToolPolicy(registry)
-                                # A name can survive withdrawal of an action or optional effect.
-                                # Intersect the live permissions with the sampled wire definition.
-                                current = (narrow_read_offer({'function': exact_tool}, registry, lookup_context, policy)
-                                           if registry.check_access(key, lookup_context, policy=policy).allowed else None)
-                                exact_tool = current['function'] if current else None
-                                if exact_tool is None:
-                                    blocked.add(key)
-                            from services.task_execution.content_revision import pending_reads
-                            required_reads = pending_reads(runtime, request) if key == content_objects.SAVE else []
                             from services.task_execution.saved_image_revision import pending_execution
                             pending_revisions = pending_execution(runtime, request)
-                            if (key == 'generate_image' and pending_revisions and exact_tool is None
-                                    and key not in blocked and not (model_offer and model_offer.target)
-                                    and registry.check_access(key, lookup_context, policy=ToolPolicy(registry)).allowed):
-                                from services.task_execution.content_revision import public_fields
-                                result = {'ok': True, 'tools': [], 'status': 'revision_before_execution',
-                                    'message': '当前已选旧稿须先读取并修订保存，再执行成功回执中的新版。',
-                                    'recovery': {'steps': ['read_saved_item', 'save_revision', 'execute_saved_revision'],
-                                                 'items': public_fields(runtime, {'items': pending_revisions})['items']}}
-                            elif required_reads and not getattr(runtime, 'chat_input_facts', None):
-                                from services.task_execution.control_hints import READ_REQUIRED
-                                result = {'ok': True, 'tools': [], 'status': 'read_before_revision',
-                                    'message': READ_REQUIRED,
-                                    'recovery': {'tool': 'read_conversation_text', 'calls': required_reads}}
-                            elif key in hosted and (registry.get(key) is None or
-                                    registry.check_access(key, lookup_context, policy=ToolPolicy(registry)).allowed):
-                                result = {'ok': True, 'tools': [], 'status': 'hosted'}
-                            elif exact_tool is not None:
-                                result = {'ok': True, 'tools': [exact_tool], 'status': 'ready'}
+                            restricted = bool(model_offer and model_offer.target)
+                            if 'mode' in args:
+                                scope = (request.user_id, lookup_context.org_id, request.conversation_id,
+                                         lookup_context.actor_user_id, lookup_context.workspace_owner_id,
+                                         lookup_context.context_scope)
+                                reader = content_tools.CATALOG_READERS[args['mode']]
+                                result = reader(lookup_context, args, scope=scope, registry=registry,
+                                                offers=discovery_offers, hosted=hosted, blocked=blocked,
+                                                restricted=restricted, pending_revision=bool(pending_revisions))
                             else:
-                                result, candidates = discovery.classify(
-                                    lookup_context, key, registry=registry, offers=discovery_offers,
-                                    hosted=hosted, blocked=blocked, restricted=bool(model_offer and model_offer.target),
-                                    pending_revision=bool(pending_revisions))
+                                result, candidates = discovery.search(
+                                    args['query'], runtime=runtime, request=request, context=lookup_context,
+                                    registry=registry, offers=discovery_offers, hosted=hosted, blocked=blocked,
+                                    restricted=restricted, pending_revisions=pending_revisions)
+                                record_query = True
                                 for name in candidates:
                                     versions[name] = discovery.definition_version(registry.require(name))
                         elif (call['name'] == content_tools.READ and set(args) == {'show_image'}
@@ -3819,10 +3800,12 @@ async def _execute_tools_impl(
                     urls=viewed_images, references=viewed_references, ids=sorted(read_ids))
             else:
                 append_tool_images(prepared.messages, viewed_images, references=viewed_references)
-            runtime.checkpoint_base[content_tools.STATE] = {
-                **state, 'names': sorted(versions), 'candidate_versions': versions,
-                'observed_history': dict(list(observed.items())[-32:]),
-            }
+            # A read-only page must not create or normalize candidate state.
+            if record_query or observed != state.get('observed_history', {}):
+                runtime.checkpoint_base[content_tools.STATE] = {
+                    **state, 'names': sorted(versions), 'candidate_versions': versions,
+                    'observed_history': dict(list(observed.items())[-32:]),
+                }
             if reads:
                 # Keep the original declaration. Only unresolved siblings continue.
                 assistant_already_present = True

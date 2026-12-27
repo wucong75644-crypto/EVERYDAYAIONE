@@ -3,26 +3,36 @@
 from .content_tools import discover_by_key
 
 
-def classify(context, key, *, registry, offers, hosted, blocked, restricted, pending_revision):
-    """Classify purpose matches against this sampling attempt and current access."""
+def blocked_names(registry, offers, hosted, blocked, restricted):
     if restricted:
         # Pinned requests may describe their actual offer but cannot grow it.
         blocked = set(blocked).union(
             spec.name for spec in registry.specs()
             if spec.name not in offers and spec.name.casefold() not in hosted
         )
+    return blocked
+
+
+def offer_status(name, offers, hosted, pending_revision):
+    if name.casefold() in hosted:
+        return 'hosted'
+    if name in offers:
+        return 'ready'
+    if name == 'generate_image' and pending_revision:
+        return 'prerequisite'
+    return 'available'
+
+
+def classify(context, key, *, registry, offers, hosted, blocked, restricted, pending_revision):
+    """Classify purpose matches against this sampling attempt and current access."""
+    blocked = blocked_names(registry, offers, hosted, blocked, restricted)
     rows = discover_by_key(context, key, blocked, registry=registry, offers=offers)
     candidates = set()
     statuses = set()
     for row in rows:
         name = row['name']
-        if name.casefold() in hosted:
-            status = 'hosted'
-        elif name in offers:
-            status = 'ready'
-        elif name == 'generate_image' and pending_revision:
-            status = 'prerequisite'
-        else:
+        status = offer_status(name, offers, hosted, pending_revision)
+        if status == 'available':
             status = 'check_next_turn'
             candidates.add(name)
         row['status'] = status
@@ -50,3 +60,45 @@ def restore_names(state, registry):
     return {name for name in state.get('names', ())
             if isinstance(name, str) and (spec := registry.get(name)) is not None
             and versions.get(name) == definition_version(spec)}
+
+
+def search(query, *, runtime, request, context, registry, offers, blocked, hosted, restricted, pending_revisions):
+    """Only a query can nominate candidates. An exact match still needs live authority."""
+    from services.task_execution import content_objects
+    from services.tools import ToolPolicy
+    from .content_tools import discovery_key
+
+    key = discovery_key(query)
+    exact_tool = offers.get(key)
+    if exact_tool is not None and registry.get(key) is not None:
+        from services.tools.model_contracts import narrow_read_offer
+        policy = ToolPolicy(registry)
+        # A name can survive withdrawal of an action or optional effect.
+        # Intersect the live permissions with the sampled wire definition.
+        current = (narrow_read_offer({'function': exact_tool}, registry, context, policy)
+                   if registry.check_access(key, context, policy=policy).allowed else None)
+        exact_tool = current['function'] if current else None
+        if exact_tool is None:
+            blocked.add(key)
+    from services.task_execution.content_revision import pending_reads
+    required_reads = pending_reads(runtime, request) if key == content_objects.SAVE else []
+    if (key == 'generate_image' and pending_revisions and exact_tool is None
+            and key not in blocked and not restricted
+            and registry.check_access(key, context, policy=ToolPolicy(registry)).allowed):
+        from services.task_execution.content_revision import public_fields
+        return {'ok': True, 'tools': [], 'status': 'revision_before_execution',
+            'message': '当前已选旧稿须先读取并修订保存，再执行成功回执中的新版。',
+            'recovery': {'steps': ['read_saved_item', 'save_revision', 'execute_saved_revision'],
+                         'items': public_fields(runtime, {'items': pending_revisions})['items']}}, ()
+    if required_reads and not getattr(runtime, 'chat_input_facts', None):
+        from services.task_execution.control_hints import READ_REQUIRED
+        return {'ok': True, 'tools': [], 'status': 'read_before_revision',
+            'message': READ_REQUIRED,
+            'recovery': {'tool': 'read_conversation_text', 'calls': required_reads}}, ()
+    if key in hosted and (registry.get(key) is None or
+            registry.check_access(key, context, policy=ToolPolicy(registry)).allowed):
+        return {'ok': True, 'tools': [], 'status': 'hosted'}, ()
+    if exact_tool is not None:
+        return {'ok': True, 'tools': [exact_tool], 'status': 'ready'}, ()
+    return classify(context, key, registry=registry, offers=offers, hosted=hosted,
+                    blocked=blocked, restricted=restricted, pending_revision=bool(pending_revisions))
