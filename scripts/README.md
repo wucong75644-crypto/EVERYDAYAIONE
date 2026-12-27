@@ -1,5 +1,6 @@
 # 项目脚本
 
+- 主管新任或续接先运行 `./scripts/task-worktree.sh rules` 和 `./scripts/task-worktree.sh supervisor`。同版复核和 `supervisor-check` 用法见[项目定位](../docs/development/PROJECT_REGISTRY.md)。
 - 任务归属、创建和关闭按 [项目规则](../AGENTS.md)。[工作树脚本](task-worktree.sh) 的开发模式跳过生产配置复制。
 - [检查与影响分析](../docs/development/PRE_RELEASE_CHECKS.md) 对应 [ci](ci/) 与 [隔离测试](testing/)。本地提交部署与恢复只按 [发布流程](../docs/development/APPROVED_DELIVERY.md)。
 - [数据库脚本](database/) 和 [安全脚本](security/) 含早期平台维护工具。生产迁移由受控入口处理，现行迁移目录见 [数据和持久化](../docs/document/TECH_ARCHITECTURE.md#数据和持久化)。不要按旧脚本直接改库、配置或业务记录。

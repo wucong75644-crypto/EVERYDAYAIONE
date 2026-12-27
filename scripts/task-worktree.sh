@@ -23,6 +23,8 @@ usage() {
     cat <<'EOF'
 用法：
   ./scripts/task-worktree.sh rules
+  ./scripts/task-worktree.sh supervisor [--task 顺序或任务编号]
+  ./scripts/task-worktree.sh supervisor-check [--task 顺序或任务编号]
   ./scripts/task-worktree.sh start <slug> [--base origin/main] [--path PATH] [--development-only]
   ./scripts/task-worktree.sh sync-stable-base --commit <origin-main-sha> [--exclude-path PATH]
   ./scripts/task-worktree.sh close --current --confirm
@@ -30,6 +32,7 @@ usage() {
 
 约束：
   rules 只读远端 main 指向的项目入口、共同规则和架构总纲，不同步工作文件。
+  supervisor 只读主管制度和项目事实，supervisor-check 仅显示核查摘要。两者均不授权或派工。
   start 从最新 origin/main 创建 codex/task/* 分支，并记录其稳定基座。
   --development-only 不要求或复制 deploy/config.env，适用于云端纯开发任务。
   sync-stable-base 只更新活跃 codex/task/* 工作树的本地基座元数据，不改代码。
@@ -54,7 +57,11 @@ read_rules() (
     collaboration=$(git cat-file blob "$stable:docs/development/COLLABORATION.md") \
         || fail "无法读取 $stable 的共同规则"
     overview=$(git cat-file blob "$stable:docs/document/TECH_平台架构与职责边界.md" \
-        | awk '/^## / { show=($0=="## 架构总纲") } show') || fail "无法读取 $stable 的平台架构"
+        | awk '
+            /^## / { show=($0=="## 架构总纲"); if (show) sections++ }
+            show { print; if ($0!="## 架构总纲" && /[^[:space:]]/) body=1 }
+            END { if (sections!=1 || !body) exit 1 }
+        ') || fail "无法读取 $stable 的平台架构"
     [[ -n "$entry" && -n "$collaboration" && "$overview" == *$'\n'* ]] || fail "$stable 的必读内容不完整"
     printf 'TASK_RULES stable_main=%s checkout=%s\n\n%s\n\n%s\n\n%s\n' "$stable" "$checkout" "$entry" "$collaboration" "$overview"
 )
@@ -295,6 +302,9 @@ main() {
         rules)
             [[ $# -eq 1 ]] || fail "rules 不接受额外参数"
             read_rules
+            ;;
+        supervisor|supervisor-check)
+            python3 -I -B "$(dirname "$0")/supervisor.py" "$@"
             ;;
         start)
             shift

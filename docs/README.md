@@ -2,6 +2,8 @@
 
 开发从 [项目入口](../AGENTS.md) 进入。跨模块行为、责任归属和实现状态统一查 [平台架构与职责边界](document/TECH_平台架构与职责边界.md)。按本次问题选读下表，文档维护遵循 [共同协作规则](development/COLLABORATION.md)。
 
+主管新任、接续或临时代理时，先按[主管自动接手](../AGENTS.md#主管自动接手)核对同版规则与[项目定位](development/PROJECT_REGISTRY.md)，再按[主管选人与调度规范](development/SUPERVISOR.md)和[岗位与技能索引](development/ROLE_DIRECTORY.md)确认实际分工。
+
 ## 按问题找入口
 
 | 要查什么 | 优先读 | 核对依据 |
