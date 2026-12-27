@@ -147,7 +147,7 @@ def selection_schema(runtime=None):
     return {'type': 'function', 'function': {'name': SELECT,
         'description': '核对最近请求或读取来源后，明确选择/纠正本次动作与目标。只单独调用，不执行业务；'
                        'request_context填写所选需求的规格、素材和target，不沿用无关旧方案。intent=explain时用image_action=analyze表示分析，display_existing表示实际向用户展示已有图；改成其他意图时image_action填null。未准备执行稿、未派发且没有接回旧任务时可纠正。'
-                       ' 历史图片的名称和模型填写的role不是视觉事实；requires_view_before_selection=true时先单独调用read_conversation_text.view_image核实，再选择该图。重新展示仍引用原图image_ref，不作为新的生成事件。'
+                       ' 历史图片的名称和模型填写的role不是视觉事实；requires_view_before_selection=true时必须先核图，再选择该图。重新展示仍引用原图image_ref，不作为新的生成事件。'
                        ' image_plan判断新稿是否用于将来出图；reference_usage与本轮是否出图独立。参考用户产品/风格创作可执行提示词时用input，仅明确只供分析时用analysis。'
                        + guidance + action_target_contract.IMAGE_EXECUTION_GUIDANCE,
         'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['intent', 'request_context'],
@@ -452,9 +452,9 @@ def native_context(runtime):
             'resolution': public_resolution(binding(runtime)),
             'instruction': 'recent_requests含尚未提交的真实需求；未提交不是已受理或等待批准。'
                 '先核对本次目标，再使用content_source。历史完成项不是当前任务的默认答案。'
-                'text_requires_read=true的摘要不含完整要求，准备执行前用read_conversation_text读取原消息。'
-                '目标不明确或缺少资料时，用respond_without_execution提交具体问题；该工具不执行业务。'
-                '已有完整有效的引用时直接使用。需要纠正已选目标时，可单独调用resolve_request_target。'
+                'text_requires_read=true的摘要不含完整要求，准备执行前必须读取原消息。'
+                '目标不明确或缺少资料时，提出具体问题，澄清不等于执行业务。'
+                '已有完整有效的引用时直接使用。目标纠正与业务执行分开。'
                 '目标缺稿时依据真实需求准备新稿，不执行无关旧稿。'}
     if snapshot.get('image_reference_version') == 1:
         from .image_history import selection_metadata
@@ -499,7 +499,7 @@ def native_context(runtime):
             'message_id': candidate['source_message_id'], 'content_index': candidate['content_index']},
             intent=rejection.get('requested_intent', 'explain'),
             image_action=rejection.get('image_action', 'display_existing'), model_view=True)
-        rejection['instruction'] = '按recovery指定的tool和arguments继续，保留原候选和用户动作；核图或选择不等于展示或生成。'
+        rejection['instruction'] = '保留原候选和用户动作；核图或选择不等于展示或生成。'
     from .reference_boundary import NativeContext
     return NativeContext(result)
 
@@ -900,8 +900,8 @@ def check(runtime, request, call, *, root_task_id=None):
             and ('document' in args or 'message_source' in args)):
         from .content_objects import REVISION_USAGE
         return ('REQUEST_TARGET_REVISION_REQUIRED',
-            '本次已选定真实保存稿。先用read_conversation_text读取所选完整条目，'
-            '再用save_task_text的base和updates修订原稿；不要重新登记整组document或message_source。'
+            '本次已选定真实保存稿。须先读取所选完整条目，'
+            '再用base和updates修订原稿；不要重新登记整组document或message_source。'
             '仅更新用户指定的条目和字段，保留其他条目、未改规格与素材。'
             '用户只要求修改方案、不出图时continue_execution=false；修改并出图才设为true。' + REVISION_USAGE)
     if call['name'] == 'save_task_text' and target['kind'] == 'content':

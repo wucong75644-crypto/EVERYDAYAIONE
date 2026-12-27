@@ -21,7 +21,7 @@ MODEL_GUIDANCE = (
     '后台按同一合同生成原版Markdown，执行只使用生成的完整提示词和负面提示词正文。'
     f'长度按后台渲染后的字符总数计算（包括固定标题和分隔）：prompt合计不超过{RENDERED_LIMITS["prompt"]}，'
     f'presentation合计不超过{RENDERED_LIMITS["presentation"]}，reference_analysis连同标题不超过{RENDERED_LIMITS["reference_analysis"]}；不是每个子字段各有总预算。'
-    '修改旧稿先单独调用read_conversation_text读取指定条目及format_contract；'
+    '修改旧稿须先单独读取指定条目及format_contract；'
     '复制读取回执content_source中的content_ref和item_index，用base和updates修订，不能重建另一组代替原稿。'
     '新建必须填写全部章节。修订updates只列用户指定条目；presentation和prompt是章节补丁，只填改变的子字段，'
     '省略的章节由后台从本次已读取且版本一致的原稿保留；传入章节必须给出该章节的完整新正文。'
@@ -233,6 +233,8 @@ def project_tool(function):
 
 def workflow_guidance(workflow):
     state = workflow['state']
+    if 'required_sources' in state:
+        return ' 当前修订所需的原稿来源（仍缺读取凭据）：' + json.dumps(state['required_sources'], ensure_ascii=False)
     if workflow['revision_required']:
         return (' 当前已选稿件的修订流程（后台核验状态，不是新的选图建议）：'
             + json.dumps(state, ensure_ascii=False)

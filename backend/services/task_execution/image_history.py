@@ -27,8 +27,8 @@ GUIDANCE = (
     '例如最早灯塔成图：{"order":"oldest_first","source":"generated","limit":10}。'
     'has_more=true时原样复制next_cursor继续，例如{"order":"oldest_first","source":"generated","limit":10,"cursor":"复制next_cursor"}。'
     '也可仅传{"cursor":"复制next_cursor","limit":10}，后台沿用游标绑定的排序和来源；显式填写order/source时必须与原查询一致。空页仍可能有下一页。'
-    '回执request_excerpt仅是消息摘要。用read_conversation_text的view_image核图；用户要求展示时用show_image。'
-    '例如{"show_image":{"image_ref":"复制核实后的image_ref"}}。编辑时将真实引用放入调用的素材。'
+    '回执request_excerpt仅是消息摘要，图片定位不证明已核图。'
+    '图片引用仅对本次来源有效。'
     '示例中的复制文字是占位说明，必须替换为真实回执。多个候选无法核实时询问用户，不默认第一张或最近图。'
     '查询及看图不代表已经给用户展示，不新增执行授权。'
 )

@@ -309,7 +309,7 @@ class ImageReferences:
             parameters['examples'] = [example for example in parameters.get('examples', ())
                                      if not _issues(example, parameters, image_hints=False)]
             function['description'] += (' 图片目标只允许选择当前已满足前置条件的image_ref；'
-                '其他历史候选先按其next_step核图，下一次提供的选择合同会更新。没有可选图不等于没有候选；'
+                '其他需要核图的候选在核实前不可选。没有可选图不等于没有候选；'
                 '不要为了绕过核图改成其他目标，也不默认选择示例。')
         props = result.get('properties', {})
         if {'body', 'title'} <= props.keys():
@@ -496,7 +496,7 @@ class ImageReferences:
         result.append({'role': 'system', 'content': REFERENCE_GUIDANCE +
             '图片选择统一复制当前目录的image_ref；编辑用image_ref和edit_instruction，'
             '素材项的reference必须是对象{"image_ref":"当前目录编号"}，不能直接填编号字符串；'
-            'view_image、show_image填写对象中的image_ref。不要填写图片消息ID和位置。'
+            '核图和展示是不同动作。不要填写图片消息ID和位置。'
             '后台还原真实身份并核验来源、权限和版本；短引用不代表执行授权。'
             '短引用仅用于工具参数，不向用户展示内部编号；用户看旧图时直接交付图片。'
             '稿件从当前目录或读取回执复制content_ref和原条目编号，不能填写artifact_id；'

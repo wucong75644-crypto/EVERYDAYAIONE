@@ -17,9 +17,9 @@ REFERENCE_GUIDANCE = (
     '稿件条目编号、版本和来源轮次分别保留；短引用不代表执行授权。'
     '图片素材填写{"reference":{"image_ref":"当前目录编号"},"role":"底图","usage":"input"}；'
     '读稿填写{"content_source":{"content_ref":"当前目录编号","item_index":3}}；'
-    '看旧图填写{"show_image":{"image_ref":"当前目录编号"}}。'
+    '历史图片使用所属来源的image_ref。'
     '示例只说明结构，引用必须取自实际候选。'
-    '最近目录不是全部历史，缺少指定旧图时先list_conversation_images分页查询并view_image核实；'
+    '最近目录不是全部历史，图片定位不证明已核图；'
     '已找回历史图也可选择，不用其他候选替代。'
     '尚未保存的需求选request或image后准备新稿，不能编造content目标或稿件编号；'
     'content仅用于目录中真实存在且版本匹配的保存稿。'
@@ -108,10 +108,13 @@ class ModelReferenceBoundary:
         return self.catalog.encode(value) if self.catalog else copy.deepcopy(value)
 
     def model_input(self, messages, tools, *, plain_text_registration=False):
-        if not self.catalog:
-            return messages, self.schema(tools)
-        return (self.catalog.messages(messages),
-                self.catalog.tools(tools, plain_text_registration=plain_text_registration))
+        if self.catalog:
+            wire = self.catalog.messages(messages)
+            offer = self.catalog.tools(tools, plain_text_registration=plain_text_registration)
+        else:
+            wire, offer = messages, self.schema(tools)
+        from .control_hints import project_control_hints
+        return project_control_hints(wire, offer, originals=messages), offer
 
     def schema(self, value):
         if self.catalog:

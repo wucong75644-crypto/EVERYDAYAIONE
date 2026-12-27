@@ -241,5 +241,13 @@ async def test_display_rejection_gives_the_model_the_matching_correction(monkeyp
     blocks = await execute(r, p, h, q, [call(content_tools.READ, {'show_image': ref})])
     result = json.loads(p.messages[-1]['content'])
     assert result['code'] == code
-    assert 'resolve_request_target' not in result['message'] and 'view_image' in result['message']
+    assert 'resolve_request_target' not in result['message'] and '定位候选不代表已核图' in result['message']
+    assert 'view_image' not in result['message']  # No control was guaranteed by the rejection.
+    current = display.offer(r, q, [content_tools.READ_SCHEMA])
+    wire = for_runtime(r).tools(current)[0]['function']
+    properties = wire['parameters']['properties']
+    assert 'view_image' in properties and 'show_image' not in properties
+    view = {'view_image': for_runtime(r).encode(ref)}
+    Draft202012Validator(wire['parameters']).validate(view)
+    assert not display.offer(r, q, [])
     assert not any(b.get('type') == 'image' for b in blocks)

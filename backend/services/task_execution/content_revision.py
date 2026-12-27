@@ -11,7 +11,7 @@ def input_revision(runtime, request):
 
 KEY = '_content_revision_reads_v1'
 READ_GUIDANCE = (
-    '修改已有稿件必须先单独用read_conversation_text的content_source读取每个待修改条目。'
+    '修改已有稿件必须先按content_source单独读取每个待修改条目。'
     '读取回执同时给出完整item和format_contract；按旧稿要求修订，不以当前是否激活Skill决定旧稿格式。'
     'content_source绑定所选稿件及版本，后台按该来源解析原任务；读取其他稿件不改变本次选择。'
     '后台核验本次真实读取记录；历史摘要、示例和模型声称已读取均不能代替读取回执。'
@@ -268,7 +268,7 @@ def offer(runtime, request, tools):
     workflow = {'stage': 'read_required' if needed else 'revision_required',
         'read_required_for_revision': bool(needed),
         'read_calls': [{'tool': 'read_conversation_text', 'arguments': args} for args in needed],
-        'items': revisions, 'next_tool': 'read_conversation_text' if needed else SAVE,
+        'items': revisions,
         'steps': ['read_saved_item', 'save_revision', 'execute_saved_revision']}
     # Convert the complete object, not just field names embedded in prose.
     public = model_view(runtime, workflow)
@@ -292,7 +292,13 @@ def offer(runtime, request, tools):
             source['not'] = {'required': ['item_index'],
                 'properties': {'item_index': {'enum': sorted(blocked_indices)}}}
         if name == SAVE:
-            tool['function']['_content_workflow'] = {'revision_required': bool(revisions), 'state': public}
+            state = public
+            if needed and not any(t.get('function', {}).get('name') == 'read_conversation_text'
+                                  and 'content_source' in t['function']['parameters'].get('properties', {})
+                                  for t in tools):
+                state = dict(public)
+                state['required_sources'] = [row['arguments'] for row in state.pop('read_calls')]
+            tool['function']['_content_workflow'] = {'revision_required': bool(revisions), 'state': state}
         if name == 'read_conversation_text':
             if revisions:
                 tool['function']['description'] += (

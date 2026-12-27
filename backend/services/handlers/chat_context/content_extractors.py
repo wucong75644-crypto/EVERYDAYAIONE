@@ -5,29 +5,12 @@ DB 里 content 可能是 JSON 字符串或 block 列表，三个提取函数处�
 
 import hashlib
 import json
-import re
 from typing import Any, Dict, List
 
 
-# 匹配系统生成的 <attachments> 块（双特征 count="数字" + hint="..."，防误剥用户字面输入）
-_ATTACHMENTS_RE = re.compile(
-    r'\n*<attachments\s+count="\d+"[^>]*hint="[^"]*">.*?</attachments>\s*',
-    flags=re.DOTALL,
-)
-
-
-def strip_attachments_xml(text: str) -> str:
-    """剥离 user message 里的系统生成 <attachments> XML。
-
-    DB 存的是完整 user content（含 XML，作审计/导出用），
-    加载发给 LLM 时移除 XML 让历史 user message 保持纯净。
-
-    防误剥：regex 要求 count="数字" + hint="..." 双特征，
-    用户字面输入 <attachments>foo</attachments> 不会被匹中。
-    """
-    if not text or "<attachments" not in text:
-        return text
-    return _ATTACHMENTS_RE.sub("", text).rstrip()
+def strip_attachments_xml(text: str, *, generated_suffix: str = "") -> str:
+    """Only callers with a proven host suffix may remove it. Raw DB text has no provenance."""
+    return text.removesuffix(generated_suffix) if text and generated_suffix else text
 
 
 def extract_image_urls_from_content(content: Any) -> List[str]:
@@ -77,8 +60,7 @@ def extract_interrupt_marker(content: Any) -> Dict[str, Any] | None:
 def extract_text_from_content(content: Any) -> str:
     """从 DB content 字段提取纯文本，跳过图片/视频 URL。
 
-    末尾 strip_attachments_xml：剥离历史 user message 里的 <attachments> 系统块，
-    让发给 LLM 的历史保持纯净（DB 存储不变）。
+    历史纯文本没有宿主来源凭证，完整保留用户粘贴的 XML。
     """
     if isinstance(content, str):
         try:
@@ -87,7 +69,7 @@ def extract_text_from_content(content: Any) -> str:
                 return extract_text_from_content(parsed)
         except (json.JSONDecodeError, TypeError):
             pass
-        return strip_attachments_xml(content.strip())
+        return content.strip()
     if isinstance(content, list):
         texts = []
         for part in content:
@@ -95,7 +77,7 @@ def extract_text_from_content(content: Any) -> str:
                 continue
             ptype = part.get("type")
             if ptype == "text":
-                text = strip_attachments_xml(part.get("text", "").strip())
+                text = part.get("text", "").strip()
                 if text:
                     texts.append(text)
         return " ".join(texts)
@@ -136,12 +118,12 @@ def extract_oai_messages_from_content(
             if isinstance(parsed, list):
                 blocks = parsed
             else:
-                text = strip_attachments_xml(content.strip())
+                text = content.strip()
                 if text:
                     msgs.append({"role": role, "content": f"{ts_prefix}{text}"})
                 return msgs
         except (json.JSONDecodeError, TypeError):
-            text = strip_attachments_xml(content.strip())
+            text = content.strip()
             if text:
                 msgs.append({"role": role, "content": f"{ts_prefix}{text}"})
             return msgs
@@ -170,7 +152,7 @@ def extract_oai_messages_from_content(
         ptype = part.get("type")
 
         if ptype == "text":
-            text = strip_attachments_xml((part.get("text") or "").strip())
+            text = (part.get("text") or "").strip()
             if not text:
                 continue
             prefix = "" if ts_consumed else ts_prefix

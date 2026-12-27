@@ -106,12 +106,12 @@ class TestFormatAttachmentsWithId:
         assert "<path>" in xml
 
     def test_xml_contains_usage_rules(self):
-        """附件使用规则文字必须注入（让 LLM 知道分工）。"""
+        """保留可用的身份字段，不指定执行顺序。"""
         xml = format_attachments(
             [_file("a.xlsx")],
             org_id="org",
         )
-        assert "【附件使用规则】" in xml
+        assert "【附件使用规则】" not in xml
         assert "file_id" in xml
         assert "<name>" in xml
         assert "<path>" in xml

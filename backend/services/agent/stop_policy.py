@@ -401,6 +401,8 @@ async def synthesize_wrap_up(
 
     # 精简 messages 降低 token 消耗
     slim = _slim_messages_for_synthesis(messages, content_blocks=content_blocks)
+    from services.task_execution.control_hints import project_control_hints
+    slim = project_control_hints(slim, [])
     slim.append({"role": "system", "content": system_content})
 
     async def _collect() -> str | None:

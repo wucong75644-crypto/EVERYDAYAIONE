@@ -170,6 +170,7 @@ def test_analysis_and_attachment_status_target_full_path(tmp_path, monkeypatch):
         source.parent.mkdir()
         source.write_text("sales\n1\n")
         cache.register(item["workspace_path"], workspace=str(source))
+    cache.set_staging_dir(str(tmp_path))
     parquet = tmp_path / "first.parquet"
     parquet.write_bytes(b"isolated parquet placeholder")
     source = tmp_path / files[0]["workspace_path"]
@@ -183,7 +184,7 @@ def test_analysis_and_attachment_status_target_full_path(tmp_path, monkeypatch):
     assert re.findall(r"<parquet>(.*?)</parquet>", rendered) == ["staging/first.parquet"]
     prompt = build_workspace_prompt(files, conversation_id="conv", org_id="org")
     assert prompt.count("已分析") == 1
-    assert prompt.count("待治理") == 1
+    assert prompt.count("数据文件") == 2 and "待治理" not in prompt
 
 
 @pytest.mark.parametrize("reverse", [False, True])

@@ -1,15 +1,4 @@
-"""附件路由 Baseline 测试套件
-
-目的：在修改提示词之前建立 baseline，断言「修复后期望行为」。
-- 通过的测试 = 当前已经正常工作的功能（需要继续保留，防回归）
-- 失败的测试 = 当前 bug 复现的精确证据（修复目标）
-
-按行业标准（Anthropic Tool Use Best Practices + OpenAI Prompt Engineering）：
-1. tool description 必须包含 What / When to use / When NOT to use / Returns
-2. attachments XML 每个 status 必须有配对的 inline 行动指引
-3. system prompt 不重复 description 已声明的工具规则（DRY）
-4. 同一指令在 messages 数组里只出现一次（避免双重注入）
-"""
+"""公共附件投影与工具自身说明分开验证。"""
 
 import pytest
 
@@ -42,69 +31,32 @@ def _file(name, mime, *, wp=None, size=None, **extra):
 # ============================================================
 
 
-class TestImageAttachmentBaseline:
-    """图片附件：已视觉注入，XML 应明示无需工具"""
-
-    def test_image_xml_has_action_visual_injected(self):
-        """图片块应包含 <action> 指明已视觉注入"""
-        out = ChatContextMixin._format_attachments(
-            [_file("photo.png", "image/png", width=1920, height=1080)],
-            conversation_id=_CONV,
-        )
-        assert "<status>image</status>" in out
-        assert "<action>" in out, "图片块缺 <action> 字段（行动指引）"
-        assert "视觉" in out or "看图" in out, "图片 action 应说明已视觉注入"
-        assert "无需" in out or "不需要" in out, "图片 action 应说明无需工具"
-
-    def test_image_xml_excludes_file_analyze(self):
-        """图片块的 action 不应引向 file_analyze"""
-        out = ChatContextMixin._format_attachments(
-            [_file("chart.png", "image/png")], conversation_id=_CONV,
-        )
-        # 提取 image 块内容
-        img_block_start = out.find("<status>image</status>")
-        img_block_end = out.find("</file>", img_block_start)
-        img_block = out[img_block_start:img_block_end]
-        assert "file_analyze" not in img_block, \
-            "图片块不应提及 file_analyze（它仅支持 .xlsx/.xls/.csv/.tsv）"
-
-
-class TestRawDataAttachmentBaseline:
-    """未分析的 Excel/CSV：XML 应指向 file_analyze"""
-
-    def test_xlsx_raw_action_points_to_file_analyze(self):
-        out = ChatContextMixin._format_attachments(
-            [_file(
-                "sales.xlsx",
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            )],
-            conversation_id=_CONV,
-        )
-        assert "<status>raw</status>" in out
-        assert "<action>" in out, "raw 块缺 <action>"
-        assert "file_analyze" in out, "raw 块 action 应指向 file_analyze"
-
-    def test_csv_raw_action_points_to_file_analyze(self):
-        out = ChatContextMixin._format_attachments(
-            [_file("data.csv", "text/csv")], conversation_id=_CONV,
-        )
-        assert "<status>raw</status>" in out
-        # 当前实现：raw 块没有 action 字段（修复目标）
-        assert "<action>" in out
+@pytest.mark.parametrize("name,status", [
+    ("image.png", "image"), ("sales.xlsx", "raw"), ("data.csv", "raw"),
+    ("report.pdf", "doc"), ("memo.docx", "doc"), ("data.txt", "text"),
+    ("unknown.bin", "binary"), ("data.parquet", "parquet"),
+])
+def test_attachment_facts_without_routes(name, status):
+    out = ChatContextMixin._format_attachments([_file(name, "application/octet-stream")])
+    assert f"<status>{status}</status>" in out
+    assert "<id>fid_" in out and name in out
+    for directive in ("<action>", "<read_call", "file_analyze", "file_search", "code_execute", "open("):
+        assert directive not in out
 
 
 class TestAnalyzedDataAttachmentBaseline:
-    """已分析的 xlsx：XML 应指向 pd.read_parquet + 给出 parquet 路径"""
-
-    def test_analyzed_action_points_to_pd_read_parquet(self, tmp_path):
+    def test_valid_derivative_path_without_usage_recipe(self, tmp_path):
         source = tmp_path / "report.xlsx"
         source.write_bytes(b"source")
+        derivative = tmp_path / "report.parquet"
+        derivative.write_bytes(b"isolated")
         cache = get_file_cache(_CONV + "-analyzed")
         cache.register(
             "上传/2026-06/report.xlsx",
             workspace=str(source),
-            parquet="/host/staging/x/report.parquet",
+            parquet=str(derivative),
         )
+        cache.set_staging_dir(str(tmp_path))
         cache.set_analyzed("report.xlsx", True)
 
         out = ChatContextMixin._format_attachments(
@@ -116,89 +68,13 @@ class TestAnalyzedDataAttachmentBaseline:
         )
         assert "<status>analyzed</status>" in out
         assert "<parquet>staging/report.parquet</parquet>" in out
-        assert "<action>" in out
-        assert "pd.read_parquet" in out or "read_parquet" in out
+        assert "<action>" not in out and "read_parquet" not in out
         other = ChatContextMixin._format_attachments(
             [_file("report.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                    wp="different/report.xlsx")], conversation_id=_CONV + "-analyzed",
         )
         assert "<status>raw</status>" in other
         assert "<parquet>" not in other
-
-
-class TestDocAttachmentBaseline:
-    """PDF/Word/PPT：XML 应指向 code_execute + 对应库"""
-
-    def test_pdf_action_points_to_code_execute(self):
-        out = ChatContextMixin._format_attachments(
-            [_file("doc.pdf", "application/pdf")], conversation_id=_CONV,
-        )
-        assert "<status>doc</status>" in out
-        assert "<action>" in out
-        assert "code_execute" in out, "PDF action 应指向 code_execute"
-
-    def test_docx_action_points_to_code_execute(self):
-        out = ChatContextMixin._format_attachments(
-            [_file(
-                "方案.docx",
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            )],
-            conversation_id=_CONV,
-        )
-        assert "<status>doc</status>" in out
-        assert "<action>" in out
-        assert "code_execute" in out
-
-
-class TestTextAttachmentBaseline:
-    """文本文件：XML 应指向 code_execute + open()"""
-
-    def test_text_action_points_to_open(self):
-        out = ChatContextMixin._format_attachments(
-            [_file("readme.md", "text/markdown")], conversation_id=_CONV,
-        )
-        assert "<status>text</status>" in out
-        assert "<action>" in out
-        assert "code_execute" in out or "open(" in out
-
-
-class TestBinaryAttachmentBaseline:
-    """未知类型：XML 应建议询问用户"""
-
-    def test_binary_action_asks_user(self):
-        out = ChatContextMixin._format_attachments(
-            [_file("x.bin", "application/octet-stream")], conversation_id=_CONV,
-        )
-        assert "<status>binary</status>" in out
-        assert "<action>" in out
-        assert "询问" in out or "确认" in out
-
-
-# ============================================================
-# 2. 状态枚举完备性（单一事实来源）
-# ============================================================
-
-
-class TestStatusActionEnumComplete:
-    """所有 status 必须有对应 action（单一事实来源 _STATUS_ACTIONS dict）"""
-
-    def test_status_actions_dict_exists(self):
-        from services.handlers.chat_context import attachments
-        assert hasattr(attachments, "_STATUS_ACTIONS"), \
-            "应存在 _STATUS_ACTIONS dict 作为单一事实来源"
-
-    def test_status_actions_covers_all_statuses(self):
-        from services.handlers.chat_context import attachments
-        actions = getattr(attachments, "_STATUS_ACTIONS", {})
-        expected = {"image", "raw", "analyzed", "parquet",
-                    "doc", "text", "binary"}
-        assert set(actions.keys()) == expected, \
-            f"状态枚举不完备：缺 {expected - set(actions.keys())}"
-
-
-# ============================================================
-# 3. 双重注入 / DRY 检查
-# ============================================================
 
 
 class TestNoDoubleInjection:
@@ -214,10 +90,10 @@ class TestNoDoubleInjection:
         return handler
 
     @pytest.mark.asyncio
-    async def test_xlsx_file_analyze_hint_appears_only_once(
+    async def test_xlsx_no_platform_tool_route(
         self, chat_handler_db,
     ):
-        """上传一个 xlsx，messages 里 'file_analyze' 引导只应在 attachments XML 出现一次"""
+        """公共附件不推荐具体处理工具"""
         from unittest.mock import AsyncMock, patch
         from schemas.message import FilePart
 
@@ -257,7 +133,7 @@ class TestNoDoubleInjection:
         workspace_block = next(s for s in file_related_systems if "<attachments" not in s)
         attachments_block = next(s for s in file_related_systems if "<attachments" in s)
         assert "file_analyze" not in workspace_block
-        assert attachments_block.count("<action>调 file_analyze") == 1
+        assert "file_analyze" not in attachments_block and "<read_call" not in attachments_block
 
     @pytest.mark.asyncio
     async def test_xlsx_file_in_at_most_2_system_messages(
@@ -317,7 +193,7 @@ class TestBuildWorkspacePromptStateAware:
         )
         assert callable(build_workspace_prompt)
 
-    def test_no_hardcoded_tool_names(self):
+    def test_no_hardcoded_tool_names(self, tmp_path):
         """状态感知版禁止硬编码工具名（防止回退到 DRY 违规的旧版）"""
         from services.handlers.chat_context.attachments import (
             build_workspace_prompt,
@@ -325,10 +201,15 @@ class TestBuildWorkspacePromptStateAware:
         from services.agent.file_path_cache import get_file_cache
         conv = "test-no-hardcode"
         cache = get_file_cache(conv)
+        source = tmp_path / "report.xlsx"
+        source.write_bytes(b"source")
+        derivative = tmp_path / "report.parquet"
+        derivative.write_bytes(b"isolated")
         cache.register(
-            "report.xlsx", workspace="/abs/report.xlsx",
-            parquet="/staging/r.parquet",
+            "上传/report.xlsx", workspace=str(source),
+            parquet=str(derivative),
         )
+        cache.set_staging_dir(str(tmp_path))
         cache.set_analyzed("report.xlsx", True)
 
         out = build_workspace_prompt(
@@ -361,11 +242,14 @@ class TestBuildWorkspacePromptStateAware:
         conv = "test-state-aware-analyzed"
         source = tmp_path / "report.xlsx"
         source.write_bytes(b"source")
+        derivative = tmp_path / "report.parquet"
+        derivative.write_bytes(b"isolated")
         cache = get_file_cache(conv)
         cache.register(
             "上传/report.xlsx", workspace=str(source),
-            parquet="/staging/r.parquet",
+            parquet=str(derivative),
         )
+        cache.set_staging_dir(str(tmp_path))
         cache.set_analyzed("report.xlsx", True)
 
         out = build_workspace_prompt(
@@ -377,7 +261,7 @@ class TestBuildWorkspacePromptStateAware:
         assert "待治理" not in out
 
     def test_state_aware_for_raw_xlsx(self):
-        """raw xlsx 应标记「待治理」"""
+        """仅标记数据文件"""
         from services.handlers.chat_context.attachments import (
             build_workspace_prompt,
         )
@@ -386,7 +270,7 @@ class TestBuildWorkspacePromptStateAware:
               "workspace_path": "上传/sales.xlsx", "size": 156000}],
             "test-raw-state",
         )
-        assert "待治理" in out
+        assert "数据文件" in out and "待治理" not in out
         assert "已分析" not in out
 
 
@@ -575,10 +459,10 @@ class TestE2EImageOnlyScenario:
             "应有且仅有 1 个 image_url block"
 
     @pytest.mark.asyncio
-    async def test_image_attachments_xml_action_field_present(
+    async def test_image_attachments_xml_visual_state(
         self, chat_handler_db,
     ):
-        """图片场景，attachments XML 的 image 块应有 <action>"""
+        """图片场景记录视觉状态"""
         from unittest.mock import AsyncMock, patch
         from schemas.message import ImagePart
 
@@ -611,4 +495,4 @@ class TestE2EImageOnlyScenario:
             f"应有 1 条 attachments XML system message，实际 {len(att_systems)}"
         att_xml = att_systems[0]
         assert "<status>image</status>" in att_xml
-        assert "<action>" in att_xml, "图片场景 attachments XML 缺 <action>"
+        assert "<action>" not in att_xml and "<visually_present>" in att_xml

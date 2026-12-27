@@ -3586,8 +3586,9 @@ async def _execute_tools_impl(
                                     'recovery': {'steps': ['read_saved_item', 'save_revision', 'execute_saved_revision'],
                                                  'items': public_fields(runtime, {'items': pending_revisions})['items']}}
                             elif required_reads and not getattr(runtime, 'chat_input_facts', None):
+                                from services.task_execution.control_hints import READ_REQUIRED
                                 result = {'ok': True, 'tools': [], 'status': 'read_before_revision',
-                                    'message': '保存工具在成功读取所选旧稿后提供。先调用read_conversation_text。',
+                                    'message': READ_REQUIRED,
                                     'recovery': {'tool': 'read_conversation_text', 'calls': required_reads}}
                             elif key in hosted and (registry.get(key) is None or
                                     registry.check_access(key, lookup_context, policy=ToolPolicy(registry)).allowed):
@@ -3702,9 +3703,8 @@ async def _execute_tools_impl(
                         elif result['code'] == 'CHAT_CONTENT_VERSION_UNAVAILABLE':
                             result['message'] = '请核对实际稿件和版本。旧版内容可读取对应原消息，不自动替换成新版。'
                         elif call['name'] in {content_tools.READ, content_tools.LIST_IMAGES}:
-                            result['message'] = ('无法核对所选来源，本次没有展示或生成。旧图不在最近目录时用list_conversation_images查询；'
-                                '游标无效时从第一页重查，不沿用其他输入的游标或image_ref。找到候选后可用view_image核图。'
-                                'has_more=true可复制next_cursor继续；没有更多结果或多个候选仍无法核实时请用户说明。')
+                            from services.task_execution.control_hints import SOURCE_UNVERIFIED
+                            result['message'] = SOURCE_UNVERIFIED
                 if call['name'] == content_tools.DISCOVER:
                     lookup_results.append(result)
                     if (len(lookup_results) == len(calls) and not assistant_already_present

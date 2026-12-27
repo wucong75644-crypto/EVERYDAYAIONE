@@ -93,11 +93,9 @@ async def test_attachment_call_is_valid_without_inventing_reference(fixture, mon
     e._handlers["file_analyze"] = AsyncMock(return_value=raw)
     xml = format_attachments([file], org_id="o1")
     root = ElementTree.fromstring(xml[:xml.index("</attachments>") + len("</attachments>")].strip())
-    call = root.find("file/read_call")
-    assert call is not None, "Attached file must supply a copyable read call, not only an ambiguous ID."
-    assert call.attrib["tool"] == "file_analyze"
-    args = json.loads(call.text)
-    assert set(args) == {"file_id"}
+    assert root.find("file/read_call") is None
+    args = {"file_id": root.findtext("file/id")}
+    assert args["file_id"].startswith("fid_")
     result = await invoke(entry, e, [tc("file_analyze", args)], monkeypatch)
     e._handlers["file_analyze"].assert_awaited_once()
     assert "resource_ref" not in e._handlers["file_analyze"].call_args.args[0]
@@ -182,7 +180,7 @@ async def test_non_tabular_search_has_no_analyze_call(fixture):
 def test_attachment_and_tool_schemas_share_selector_contract():
     from config.file_call_contract import FILE_ANALYZE_SELECTOR_GUIDANCE, file_analyze_arguments
     from config.file_tools import build_file_tools
-    assert FILE_ANALYZE_SELECTOR_GUIDANCE in format_attachments([attachment()], org_id="o1")
+    assert FILE_ANALYZE_SELECTOR_GUIDANCE not in format_attachments([attachment()], org_id="o1")
     schemas = {tool["function"]["name"]: tool["function"] for tool in build_file_tools()}
     assert FILE_ANALYZE_SELECTOR_GUIDANCE in schemas["file_analyze"]["description"]
     # Search advertises discovery only; its results still supply the unchanged

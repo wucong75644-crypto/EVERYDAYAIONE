@@ -75,6 +75,9 @@ async def prepare_chat_stream(
         # ReplayCheckpoint 已经冻结了完整模型上下文；继续时不能再次从
         # interrupted history 读取，否则会把旧 partial 当成新的上下文。
         messages = [dict(message) for message in raw_messages]
+        from services.handlers.chat_context.attachments import refresh_legacy_attachments
+        refresh_legacy_attachments(messages, text_content, handler._extract_workspace_files(content),
+                                   getattr(handler, 'org_id', None))
     else:
         messages = await handler._build_llm_messages(
             content,
@@ -237,6 +240,11 @@ async def prepare_chat_stream(
             return tool
 
         tools = [current for tool in tools if (current := project(tool)) is not None]
+        if kwargs.get('messages'):
+            from services.handlers.chat_context.attachments import project_derivatives
+            can_read = any(FILE_ACTIONS.get(t.get('function', {}).get('name')) == 'read'
+                           for t in tools if isinstance(t, dict))
+            project_derivatives(kwargs['messages'], view if can_read else None, conversation_id)
         choice = kwargs.get('tool_choice')
         target = choice.get('function', {}).get('name') if isinstance(choice, dict) else None
         missing = target and not any(isinstance(t, dict) and t.get('function', {}).get('name') == target
@@ -247,6 +255,18 @@ async def prepare_chat_stream(
                           and eligible("web_search"))
         if authorized is None and search_allowed:
             _prepare_provider_tools(session, tools, needs_google_search, session.model_id, task_id)
+        if kwargs.get('messages'):
+            from services.task_execution.control_hints import project_control_hints
+
+            def candidate_allowed(name):
+                from services.tools.model_contracts import offered_description
+                from services.tools.spec import Exposure
+                spec = registry.get(name)
+                return (spec is not None and spec.exposure is Exposure.PUBLIC
+                        and permitted({'function': {'name': name}})
+                        and offered_description(spec, context, policy) is not None)
+
+            kwargs['messages'] = project_control_hints(kwargs['messages'], tools, candidate_allowed=candidate_allowed)
         # Keep the filtered function available for each retry. The adapter decides
         # whether its hosted implementation can replace it for the actual model.
         return {**kwargs, "tools": tools, "enable_builtin_tools": search_allowed}

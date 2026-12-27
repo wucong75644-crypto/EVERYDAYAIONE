@@ -505,8 +505,8 @@ READ_SCHEMA = schema(READ, '在当前会话固定历史中读取资料。修订�
                  '每个待修改条目均须先成功读取。后台记录当前输入、版本和条目；历史摘要不能代替读取。'
                  '按原图重做用image_task_id读取所选成图的原始输入、实际提示词和规格。查询当前任务内已登记的图片受理或结果用image_task_status。'
                  '用message_id查看指定消息。定位历史图时设list_images=true，仅返回图片分组和定位。图片序号只在所属消息或成果组内有效，仍有多个候选时请用户选择。'
-                 '最近目录不是全部历史；找更早图片或未知消息时先用list_conversation_images分页查询，核图后选择其image_ref。'
-                 '模型需要看图分析时用view_image。用户要看旧图时用show_image交付，两个参数都复制所选图片的reference。view_image只供模型看图，不向用户发图；show_image成功并保存本轮图片内容块才算交付。只读动作不会提交生成。'
+                 '最近目录不是全部历史；未列出不代表不存在。历史图按实际来源核实后选择其image_ref。'
+                 '核图和展示分别使用本次定义中提供的参数，复制所选图片的reference。核图只供模型分析，不向用户发图；实际展示成功并保存本轮图片内容块才算交付。只读动作不会提交生成。'
                  'text_exact/text_exacts读取逐字片段。'
                  '执行已登记稿件时把其content_source交给目标工具。' + READ_MODE_GUIDANCE,
            {'content_source': ContentReadReference.model_json_schema(),
