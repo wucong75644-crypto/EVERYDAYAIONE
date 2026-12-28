@@ -1,10 +1,27 @@
 # XL-01 小蓝接口契约与验收
 
+## 千问 4 双模式（本地候选，优先于历史示例）
+
+GET /api/v1/models 以 id 作为调用值，新增可选 display_name 和 capabilities.thinking。生产配置齐备时共七个别名，四款聊天为 xl-chat、qwen4-max、deepseek-v4-pro、kimi-k2.5。聊天仍为文本输入，普通、SSE 与本地工具沿用同一个接口。网站订阅不新增千问 4，旧客户端继续用 xl-chat。
+
+| 选择 | 百炼模型 | 思考 | 上下文 / 输出上限 | 每百万输入 / 输出积分 | 输出上限设 160 时预留 |
+|---|---|---|---|---|---|
+| xl-chat 默认快速 | [qwen4-35b-a3b](https://help.aliyun.com/zh/model-studio/qwen4-35b-a3b) | 关闭 | 1,000,000 / 131,072 | 6 / 34 | 6 |
+| qwen4-max 手动选择 | [qwen4-max](https://help.aliyun.com/zh/model-studio/qwen4-max) | high | 1,000,000 / 262,144 | 142 / 425 | 142 |
+
+按照服务端上下文和输出上限预留。未指定输出上限时分别预留 10、253 分。结算优先采用有效供应商积分，否则按实际用量分方向截断后相加，思考消耗计入供应商输出用量。不额外加 1 分。快速版不可用时不自动改用 Max。
+
+## DeepSeek V4 Pro（本地候选，优先于下方历史说明）
+
+小蓝目录返回 deepseek-v4-pro，仍使用公司百炼接入，默认模型仍为 xl-chat。旧输入 deepseek-v3.2 仅作兼容，按 V4 权限校验、出站和记账；响应 model 沿用请求名称。已保存的 V3.2 原单沿原编号查询，不重放。上下文 1,000,000，输出最多 65,536 token，非思考模式，支持普通、流式及本地工具。参考[百炼思考参数](https://help.aliyun.com/zh/model-studio/deep-thinking)与[函数调用](https://help.aliyun.com/zh/model-studio/qwen-function-calling)。
+
+员工估价沿用输入 29、输出 113 积分/百万 token，分方向截断。按完整上下文和请求输出上限预留，max_tokens=160 预留 29，默认最大输出预留 36。余额不足返回 402。实际优先采用有效供应商积分，否则按实际 token 计算，结算释放差额。网站计价保持原状。
+
 ## v1.4 增量（优先于旧版示例）
 
 [第四轮步骤](TECH_小蓝联调交接.md)和 [OpenAPI](xiaolan-openapi.json) 同步新增 GET /api/desktop/requests/lookup 与 GET /api/v1/images/{request_id}。前者以企业、员工、原路径和幂等键摘要查账；后者只领取本人已确认且仍有权访问的原图，均不发单、不记账。图片 size=1024x1024 对应 1K 方图，实际像素由供应商决定，不做重采样。生成成功即结算，交付失败走原单恢复。客户端应兼容无响应头的网关断线。
 
-原 deepseek-v3.2 见[百炼下线公告](https://help.aliyun.com/zh/model-studio/model-depreciation)。仅桌面上游改用百炼 siliconflow/deepseek-v3.2，参考[百炼工具调用](https://help.aliyun.com/zh/model-studio/qwen-function-calling)，客户端别名和定价保持不变。
+原 deepseek-v3.2 见[百炼下线公告](https://help.aliyun.com/zh/model-studio/model-depreciation)。历史 v1.4 桌面上游曾改用百炼 siliconflow/deepseek-v3.2，参考[百炼工具调用](https://help.aliyun.com/zh/model-studio/qwen-function-calling)，客户端别名和定价保持不变。
 
 ## v1.3 增量（本地，优先于原 v1.2 示例）
 

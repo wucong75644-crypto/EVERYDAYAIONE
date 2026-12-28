@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from services.adapters.dashscope.chat_adapter import DESKTOP_SAMPLING
+from services.desktop_catalog import DESKTOP_PRICES
 from services.desktop_inference import InferenceError
 
 
@@ -114,7 +115,23 @@ class ChatRequest(Input):
         })
         args['max_tokens'] = max_tokens
         args['desktop_sampling'] = DESKTOP_SAMPLING
+        if model.model_id == 'qwen4-max':
+            args.update(thinking_mode='deep_think', reasoning_effort='high')
+        elif model.model_id == 'qwen4-35b-a3b':
+            args['thinking_mode'] = 'disabled'
         return args
+
+
+def estimate_credits(session, input_tokens, output_tokens):
+    price = DESKTOP_PRICES.get(session.model_id)
+    if price is not None:
+        # Same per-direction truncation as DashScopeChatAdapter. Do not use its
+        # one-credit fallback for models without a website adapter tariff.
+        return (input_tokens * price.credits_per_1m_input // 1_000_000
+                + output_tokens * price.credits_per_1m_output // 1_000_000)
+    return session.estimate_cost_unified(
+        input_tokens=input_tokens, output_tokens=output_tokens,
+    ).estimated_credits
 
 
 def actual_credits(session, usage, api_credits):
@@ -124,9 +141,7 @@ def actual_credits(session, usage, api_credits):
                 or api_credits < 0):
             raise ValueError('Invalid provider cost')
         return math.ceil(api_credits)
-    return session.estimate_cost_unified(
-        input_tokens=usage['prompt_tokens'], output_tokens=usage['completion_tokens'],
-    ).estimated_credits
+    return estimate_credits(session, usage['prompt_tokens'], usage['completion_tokens'])
 
 
 class Completion:

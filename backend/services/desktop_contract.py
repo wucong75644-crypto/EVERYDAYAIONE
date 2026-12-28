@@ -33,7 +33,10 @@ def _responses():
     status = _object(status={'enum': ['cancelled', 'expired', 'pending']})
     model = _object(id=text, object=text, created=number, owned_by=text,
                     capabilities={'type': 'object'})
-    model['properties'].update(context_window=number, max_output_tokens=number)
+    model['properties'].update(context_window=number, max_output_tokens=number, display_name=text)
+    model['properties']['capabilities']['properties'] = {
+        'thinking': dict(type='boolean', description='千问 4 当前是否启用深度思考，按模型选择，不在请求体中设置'),
+    }
     message = _object(role=text, content=optional_text)
     message['properties']['tool_calls'] = _array(
         _object(id=text, type=text, function=_object(name=text, arguments=text)))

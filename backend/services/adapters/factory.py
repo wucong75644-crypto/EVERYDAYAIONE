@@ -29,7 +29,26 @@ from .dashscope.responses import BUILTIN_TOOLS, CACHE_MODELS
 # 模型注册表（集中管理，易于扩展）
 # ============================================================
 
+# Desktop-only concrete models. No website subscription or default-model entry.
+DESKTOP_QWEN = frozenset({"qwen4-35b-a3b", "qwen4-max"})
+
 MODEL_REGISTRY: Dict[str, ModelConfig] = {
+    "qwen4-35b-a3b": ModelConfig(
+        model_id="qwen4-35b-a3b", provider=ModelProvider.DASHSCOPE,
+        provider_model="qwen4-35b-a3b", display_name="Qwen4-35B-A3B",
+        input_price=0.057, output_price=0.34,
+        credits_per_1k_input=0.006, credits_per_1k_output=0.034,
+        supports_tools=True, supports_thinking=True,
+        max_tokens=131072, context_window=1_000_000,
+    ),
+    "qwen4-max": ModelConfig(
+        model_id="qwen4-max", provider=ModelProvider.DASHSCOPE,
+        provider_model="qwen4-max", display_name="Qwen4-Max",
+        input_price=1.42, output_price=4.25,
+        credits_per_1k_input=0.142, credits_per_1k_output=0.425,
+        supports_tools=True, supports_thinking=True,
+        max_tokens=262144, context_window=1_000_000,
+    ),
     "kimi-k3": ModelConfig(
         model_id="kimi-k3", provider=ModelProvider.DASHSCOPE,
         provider_model="kimi-k3", display_name="Kimi K3",
@@ -693,7 +712,7 @@ def get_model_config(model_id: str) -> Optional[ModelConfig]:
 def get_all_models() -> Dict[str, ModelConfig]:
     """获取主模型可选项；内部策划专用模型不暴露为用户主模型。"""
     return {key:value for key,value in MODEL_REGISTRY.items()
-        if key not in {"gpt-5-6-luna", "gpt-6-luna", "kimi-k3", "gemini-3.8-flash"}}
+        if key not in DESKTOP_QWEN and key not in {"gpt-5-6-luna", "gpt-6-luna", "kimi-k3", "gemini-3.8-flash"}}
 
 
 def get_models_by_provider(provider: ModelProvider) -> Dict[str, ModelConfig]:

@@ -35,7 +35,7 @@ def record_request(body, protocol):
                    'message_count': len(messages) if isinstance(messages, list) else 0,
                    'reasoning': body.get('reasoning'), 'enable_thinking': body.get('enable_thinking'),
                    'reasoning_effort': body.get('reasoning_effort'),
-                   'max_output_tokens': body.get('max_output_tokens', body.get('max_tokens'))}
+                   'max_output_tokens': body.get('max_output_tokens', body.get('max_completion_tokens', body.get('max_tokens')))}
         from services.model_gateway import get_model_attempt_context
         attempt = get_model_attempt_context()
         if attempt is not None:

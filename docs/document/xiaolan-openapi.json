@@ -2937,6 +2937,12 @@
                       "items": {
                         "properties": {
                           "capabilities": {
+                            "properties": {
+                              "thinking": {
+                                "description": "千问 4 当前是否启用深度思考，按模型选择，不在请求体中设置",
+                                "type": "boolean"
+                              }
+                            },
                             "type": "object"
                           },
                           "context_window": {
@@ -2944,6 +2950,9 @@
                           },
                           "created": {
                             "type": "integer"
+                          },
+                          "display_name": {
+                            "type": "string"
                           },
                           "id": {
                             "type": "string"

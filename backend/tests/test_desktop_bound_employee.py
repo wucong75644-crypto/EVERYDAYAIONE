@@ -116,7 +116,7 @@ async def test_bound_employee_callback_models(monkeypatch, employee, database, i
         assert initial['user']['id'] == employee and initial['credits']['balance'] == 37
         assert initial['default_model'] == 'xl-chat'
         assert [item['id'] for item in await catalog()] == [
-            'xl-chat', 'deepseek-v3.2', 'kimi-k2.5', *ALIASES, *VIDEOS,
+            'xl-chat', 'qwen4-max', 'deepseek-v4-pro', 'kimi-k2.5', *ALIASES, *VIDEOS,
         ]
         with database.pool.connection() as c:
             for model in ['qwen3.8-flash'] + [f'gpt-image-2-5-{v}-{mode}' for v in ('flare', 'sunburst')
@@ -126,7 +126,7 @@ async def test_bound_employee_callback_models(monkeypatch, employee, database, i
         assert updated['default_model'] == 'xl-chat'
         assert all(updated['capabilities'][k] for k in ('chat', 'image_generation', 'image_edit'))
         modes = {m['id']: m['capabilities'] for m in await catalog()}
-        assert set(modes) == {'xl-chat', 'deepseek-v3.2', 'kimi-k2.5', *ALIASES, *VIDEOS}
+        assert set(modes) == {'xl-chat', 'qwen4-max', 'deepseek-v4-pro', 'kimi-k2.5', *ALIASES, *VIDEOS}
         assert updated['capabilities']['video_generation']
         assert all(modes[alias] == dict(type='video', quote_required=True) for alias in VIDEOS)
         monkeypatch.setattr('services.desktop_catalog.video_available', lambda: False)

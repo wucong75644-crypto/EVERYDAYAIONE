@@ -93,16 +93,18 @@ def test_repeated_chat_bills_once(api, subject, pool, stream):
         assert replay.status_code == 409
         assert replay.json()["error"]["code"] == code
         assert replay.headers["X-Request-Id"] == rid
-    assert len(api.calls) == 1 and pg.balance(pool, actor) == 98
+    # 100k input × 6/M and 30k output × 34/M truncate separately to 0 + 1.
+    assert len(api.calls) == 1 and api.calls[0]['model'] == 'qwen4-35b-a3b'
+    assert pg.balance(pool, actor) == 99
     now = datetime.now(timezone.utc)
     rows = ledger.usage(actor, now - timedelta(minutes=5), now)
     assert len(rows) == 1
-    assert rows[0]["credits"] == 2 and rows[0]["tokens"] == USAGE["total_tokens"]
+    assert rows[0]["credits"] == 1 and rows[0]["tokens"] == USAGE["total_tokens"]
     with pool.connection() as conn:
         assert conn.execute(
             "SELECT change_amount,balance_after FROM credits_history WHERE related_id=%s",
             (rid,),
-        ).fetchall() == [(-2, 98)]
+        ).fetchall() == [(-1, 99)]
 
 
 def test_permission_rechecked_before_dispatch(api, subject, pool):

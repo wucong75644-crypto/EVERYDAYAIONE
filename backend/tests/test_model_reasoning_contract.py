@@ -70,6 +70,9 @@ def test_wire_measurement_is_bounded_private_and_captures_final_tool_surface(mon
     assert 'private schema' not in json.dumps(published)
     assert rows[0]['role_bytes']['user'] > 0
     assert len(rows[0]['tool_sha256']) == 64
+    with capture_requests(rows := []):
+        record_request(body | {'model': 'qwen4-max', 'max_completion_tokens': 160}, 'test.chat')
+    assert rows[0]['max_output_tokens'] == 160
     oversized = body | {'tools': [tool | {'private': 'x' * 70000}]}
     with capture_requests(rows := []):
         record_request(oversized, 'test.chat')

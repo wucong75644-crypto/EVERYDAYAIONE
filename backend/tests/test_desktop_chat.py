@@ -18,7 +18,7 @@ from services.desktop_inference import InferenceError, bind_inference
 from services.model_gateway import ModelGateway
 
 PATH = '/api/v1/chat/completions'
-MODEL = 'qwen3.8-flash'
+MODEL = 'qwen4-35b-a3b'
 CHAT = ChatModel('xl-chat', MODEL, 1_000_000, 131072)
 QUESTION = dict(model=CHAT.alias, messages=[dict(role='user', content='你好')])
 TOOLS = [dict(type='function', function=dict(name='local_status', parameters={'type': 'object'}))]
@@ -55,6 +55,8 @@ def system(monkeypatch):
 
     def transport(request):
         server.posted.append(json.loads(request.content))
+        if hasattr(server, 'error_body'):
+            return httpx.Response(server.status, json=server.error_body)
         return httpx.Response(server.status, stream=Data(server.events))
 
     def factory(model, **kwargs):
@@ -112,9 +114,9 @@ def test_non_stream_actual_only(system):
     assert result.status_code == 200, result.text
     assert result.json()['usage'] == USAGE
     assert result.json()['choices'][0]['message']['content'] == '你好'
-    assert len(system.posted) == 1 and system.posted[0]['max_tokens'] == 30000
+    assert len(system.posted) == 1 and system.posted[0]['max_completion_tokens'] == 30000
     assert system.posted[0]['model'] == MODEL
-    assert system.ledger.finish.call_args.args[1:] == (2, USAGE)
+    assert system.ledger.finish.call_args.args[1:] == (1, USAGE)
     assert actual_credits(None, USAGE, 2.1) == 3
     assert actual_credits(None, USAGE, 1) == 1
     system.ledger.dispatch.assert_called_once()
@@ -135,7 +137,7 @@ def test_stream_and_usage(system):
     assert start['id'] == stop['id'] == usage['id']
 
 
-@pytest.mark.parametrize('chat,cost', zip(DESKTOP_CHATS, (2, 5, 13)))
+@pytest.mark.parametrize('chat,cost', zip(DESKTOP_CHATS, (1, 26, 5, 13), strict=True))
 @pytest.mark.parametrize('stream', [True, False])
 def test_parallel_tools_and_local_rejection(system, stream, chat, cost):
     system.allowed = {chat.model_id}
@@ -146,9 +148,10 @@ def test_parallel_tools_and_local_rejection(system, stream, chat, cost):
                      {'usage': USAGE}, '[DONE]']
     r = system.client.post(PATH, json=QUESTION | dict(model=chat.alias, stream=stream,
                                                       tools=TOOLS, tool_choice='auto', max_tokens=30000))
-    expected = 'siliconflow/deepseek-v3.2' if chat.model_id == 'deepseek-v3.2' else chat.model_id
+    expected = chat.model_id
     assert system.posted[0]['model'] == expected
-    assert system.posted[0]['max_tokens'] == 30000
+    cap = 'max_completion_tokens' if expected.startswith('qwen4-') else 'max_tokens'
+    assert system.posted[0][cap] == 30000
     assert system.ledger.finish.call_args.args[1:] == (cost, USAGE)
     assert r.status_code == 200, r.text
     assert system.posted[0]['tool_choice'] == 'auto'
@@ -308,8 +311,8 @@ def test_video_catalog_default_off_and_per_variant_policy(monkeypatch):
 
 
 @pytest.mark.parametrize('stream', [False, True])
-def test_desktop_deepseek_wire_name_only(system, stream):
-    model = 'deepseek-v3.2'
+def test_desktop_deepseek_v4(system, stream):
+    model = 'deepseek-v4-pro'
     system.allowed = {model}
     body = dict(QUESTION, model=model, max_tokens=160, stream=stream)
     system.events = [part('stop', content='你好'), {'usage': dict(
@@ -320,12 +323,13 @@ def test_desktop_deepseek_wire_name_only(system, stream):
     assert 'siliconflow' not in result.text
     assert len(system.posted) == 1
     posted = system.posted[0]
-    assert posted['model'] == 'siliconflow/deepseek-v3.2'
+    assert posted['model'] == model
     assert posted['max_tokens'] == 160 and posted['enable_thinking'] is False
     assert 'desktop_sampling' not in posted and posted['stream'] is True
     assert system.ledger.reserve.call_args.args[4:6] == (model, model)
+    assert system.ledger.reserve.call_args.args[6] == 29
     assert system.ledger.finish.call_args.args[1] == 1
-    assert system.client.post(PATH, json=dict(body, model=posted['model'])).status_code == 403
+    assert system.client.post(PATH, json=dict(body, model='siliconflow/deepseek-v3.2')).status_code == 403
     assert len(system.posted) == 1
 
 
@@ -339,8 +343,9 @@ def test_website_deepseek_not_rerouted():
 
 @pytest.mark.parametrize('stream', [False, True])
 def test_desktop_deepseek_rejection_is_refunded_once(system, stream, monkeypatch):
-    system.allowed = {'deepseek-v3.2'}
-    system.status = 404
+    system.allowed = {'deepseek-v4-pro'}
+    system.status = 400
+    system.error_body = {'error': {'code': 'InvalidParameter', 'message': 'invalid max_tokens PRIVATE'}}
     report = Mock()
     monkeypatch.setattr('api.routes.desktop_chat.logger', report)
     response = system.client.post(PATH, json=dict(QUESTION, model='deepseek-v3.2', stream=stream))
@@ -351,4 +356,76 @@ def test_desktop_deepseek_rejection_is_refunded_once(system, stream, monkeypatch
     system.ledger.finish.assert_not_called()
     system.ledger.uncertain.assert_not_called()
     assert report.warning.call_args.args[1:] == (
-        response.headers['x-request-id'], 'deepseek-v3.2', 404, True)
+        response.headers['x-request-id'], 'deepseek-v4-pro', 400, True, 'InvalidParameter', 'max_tokens')
+
+
+def test_cached_deepseek_alias_requires_v4_grant(system):
+    body = dict(QUESTION, model='deepseek-v3.2', max_tokens=160)
+    system.allowed = {'deepseek-v3.2'}
+    assert system.client.post(PATH, json=body).status_code == 403
+    system.ledger.reserve.assert_not_called()
+    system.allowed = {'deepseek-v4-pro'}
+    result = system.client.post(PATH, json=body)
+    assert result.status_code == 200 and result.json()['model'] == body['model']
+    assert system.posted[0]['model'] == 'deepseek-v4-pro'
+    assert system.ledger.reserve.call_args.args[4:6] == ('deepseek-v4-pro', 'deepseek-v4-pro')
+    assert system.ledger.finish.call_args.args[1] == 5
+
+
+def test_deepseek_v4_price_and_redaction():
+    from api.routes.desktop_chat import _safe_rejection
+    from services.adapters.dashscope.chat_adapter import DashScopeAPIError
+    from services.desktop_chat import estimate_credits
+
+    session = SimpleNamespace(model_id='deepseek-v4-pro')
+    assert estimate_credits(session, 1_000_000, 65_536) == 36
+    assert estimate_credits(session, 1, 160) == 0
+    assert actual_credits(session, USAGE, 1.2) == 2
+    exc = DashScopeAPIError('private', 400, error_code='not_a_safe_code', provider_message='secret')
+    assert _safe_rejection(exc) == ('other', 'unspecified')
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('alias,model,thinking,hold,cost', [
+    ('xl-chat', 'qwen4-35b-a3b', False, 6, 0),
+    ('qwen4-max', 'qwen4-max', True, 142, 14),
+])
+def test_qwen4_modes(system, stream, alias, model, thinking, hold, cost):
+    system.allowed = {model}
+    item, = system.client.get('/api/v1/models').json()['data']
+    assert item['id'] == alias and item['capabilities']['thinking'] is thinking
+    assert item['display_name'].startswith('Qwen4')
+    assert system.catalog('company', 'employee')['default_model'] == (None if thinking else 'xl-chat')
+    usage = dict(prompt_tokens=100000, completion_tokens=120, total_tokens=100120)
+    system.events = [part(reasoning_content='private'), part('stop', content='ok'),
+                     {'usage': usage}, '[DONE]']
+    r = system.client.post(PATH, json=dict(QUESTION, model=alias, stream=stream, max_tokens=160))
+    assert r.status_code == 200 and 'private' not in r.text and 'ok' in r.text
+    posted, = system.posted
+    assert posted['model'] == model and posted['enable_thinking'] is thinking
+    assert posted.get('reasoning_effort') == ('high' if thinking else None)
+    assert posted['max_completion_tokens'] == 160 and 'max_tokens' not in posted
+    assert system.ledger.reserve.call_args.args[6] == hold
+    assert system.ledger.finish.call_args.args[1] == cost
+
+
+def test_qwen4_desktop_only(system):
+    from services.adapters.factory import DESKTOP_QWEN, get_all_models
+    from services.subscription_service import KNOWN_MODEL_IDS
+    assert not DESKTOP_QWEN.intersection(get_all_models())
+    assert not DESKTOP_QWEN.intersection(KNOWN_MODEL_IDS)
+    assert system.client.post(PATH, json=dict(QUESTION, model='qwen4-max')).status_code == 403
+    assert system.client.post(PATH, json=dict(QUESTION, enable_thinking=True)).status_code == 400
+    system.ledger.reserve.assert_not_called()
+
+
+@pytest.mark.parametrize('model', ['qwen4-35b-a3b', 'qwen4-max'])
+@pytest.mark.parametrize('options', [{}, {'desktop_sampling': True, 'enable_builtin_tools': True}])
+async def test_website_direct_qwen4_cannot_reach_transport(model, options):
+    adapter = DashScopeChatAdapter('mock', model)
+    adapter._get_client = Mock(side_effect=AssertionError('unexpected provider request'))
+    with pytest.raises(ValueError, match='Desktop-only'):
+        await adapter.chat_sync(QUESTION['messages'], **options)
+    with pytest.raises(ValueError, match='Desktop-only'):
+        await anext(adapter.stream_chat(QUESTION['messages'], **options))
+    adapter._get_client.assert_not_called()

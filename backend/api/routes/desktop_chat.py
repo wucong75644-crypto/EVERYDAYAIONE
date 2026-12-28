@@ -13,7 +13,7 @@ from starlette.concurrency import run_in_threadpool
 from services.adapters.dashscope.chat_adapter import DashScopeAPIError
 from services.adapters.types import ProviderUnavailableError
 from services.adapters.factory import get_model_config
-from services.desktop_chat import ChatRequest, Completion, actual_credits
+from services.desktop_chat import ChatRequest, Completion, actual_credits, estimate_credits
 from services.desktop_inference import InferenceError, InferenceRoute, authorize, reserve
 from services.desktop_sessions import AccessExpired, Denied, Forbidden
 from services.model_gateway import ModelCallRequest, ModelGatewayTimeoutError
@@ -58,6 +58,22 @@ def _error(exc):
     return InferenceError(502, 'upstream_error', '模型响应异常')
 
 
+def _safe_rejection(exc):
+    # Never emit raw provider messages, arbitrary identifiers or echoed user data.
+    codes = {'InvalidParameter', 'InvalidParameter.ParameterError', 'InvalidRequest',
+             'invalid_request_error', 'ModelNotFound', 'model_not_found', 'AccessDenied',
+             'CommodityNotPurchased', 'DataInspectionFailed', 'PermissionDenied',
+             'ModelAccessDenied', 'ModelNotOpen', 'Throttling.AllocationQuota', 'insufficient_quota'}
+    code = exc.error_code if exc.error_code in codes else 'other'
+    message = (exc.provider_message or '').lower()
+    for field in ('enable_thinking', 'stream_options', 'max_tokens', 'tool_choice', 'temperature'):
+        if field in message:
+            return code, field
+    if any(word in message for word in ('permission', 'not activated', 'not enabled', 'not purchased')):
+        return code, 'access'
+    return code, 'unspecified'
+
+
 async def _sample(session, args, op, completion, maximum):
     rejected = False
     try:
@@ -70,8 +86,8 @@ async def _sample(session, args, op, completion, maximum):
     except (ProviderUnavailableError, ModelGatewayTimeoutError, DashScopeAPIError) as exc:
         if isinstance(exc, DashScopeAPIError):
             logger.warning(
-                'Desktop chat upstream failed | request_id={} model={} status={} rejected={}',
-                op.request_id, session.model_id, exc.status_code, exc.request_rejected,
+                'Desktop chat upstream failed | request_id={} model={} status={} rejected={} code={} hint={}',
+                op.request_id, session.model_id, exc.status_code, exc.request_rejected, *_safe_rejection(exc),
             )
         rejected = completion.first and (
             isinstance(exc, ProviderUnavailableError)
@@ -151,10 +167,10 @@ def chat_router(*, catalog, provider):
                 raise InferenceError(503, 'service_unavailable', '模型配置异常')
             # Bound native token pricing against the configured provider window.
             # Never estimate a lower limit from untrusted client token counts.
-            maximum = session.estimate_cost_unified(
+            maximum = estimate_credits(session,
                 input_tokens=get_model_config(model.model_id).context_window,
                 output_tokens=args['max_tokens'],
-            ).estimated_credits
+            )
             if type(maximum) is not int or maximum <= 0:
                 raise InferenceError(503, 'service_unavailable', '模型费用上限不可用')
             op = await reserve(request, actor, model.alias, model.model_id,

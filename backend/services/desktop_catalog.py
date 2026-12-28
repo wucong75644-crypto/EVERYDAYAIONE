@@ -4,11 +4,19 @@ from dataclasses import dataclass
 from typing import Callable
 
 from config.kie_models import KIE_MODEL_CONFIGS
-from services.adapters.dashscope.chat_adapter import DASHSCOPE_PRICING
-from services.adapters.factory import get_model_config
+from services.adapters.dashscope.chat_adapter import DASHSCOPE_PRICING, DashScopeModelPricing
+from services.adapters.factory import DESKTOP_QWEN, get_model_config
 from services.desktop_inference import InferenceError
 from services.desktop_video_price import VIDEO_MODELS, video_available
 from services.subscription_service import KNOWN_MODEL_IDS, SubscriptionService
+
+DEEPSEEK = 'deepseek-v4-pro'
+# Keep the approved employee tariff local to desktop. Website estimates are independent.
+DESKTOP_PRICES = {
+    DEEPSEEK: DashScopeModelPricing(credits_per_1m_input=29, credits_per_1m_output=113),
+    'qwen4-35b-a3b': DashScopeModelPricing(credits_per_1m_input=6, credits_per_1m_output=34),
+    'qwen4-max': DashScopeModelPricing(credits_per_1m_input=142, credits_per_1m_output=425),
+}
 
 IMAGE_ALIASES = {
     f'everydayai-image-{variant}': (
@@ -31,10 +39,10 @@ class ChatModel:
     def available(self) -> bool:
         # Other adapters need their own token cap, pricing and local-tool wire tests.
         config = get_model_config(self.model_id)
-        price = DASHSCOPE_PRICING.get(self.model_id)
+        price = DESKTOP_PRICES.get(self.model_id) or DASHSCOPE_PRICING.get(self.model_id)
         return bool(
             self.model_id in DESKTOP_CHAT_IDS
-            and self.model_id in KNOWN_MODEL_IDS and config
+            and (self.model_id in KNOWN_MODEL_IDS or self.model_id in DESKTOP_QWEN) and config
             and config.provider_model == self.model_id
             and 0 < self.context_window <= config.context_window
             and 0 < self.max_output_tokens <= min(config.max_tokens, self.context_window)
@@ -44,8 +52,9 @@ class ChatModel:
 
 
 DESKTOP_CHATS = (
-    ChatModel('xl-chat', 'qwen3.8-flash', 1_000_000, 131072),
-    ChatModel('deepseek-v3.2', 'deepseek-v3.2', 131_072, 65536),
+    ChatModel('xl-chat', 'qwen4-35b-a3b', 1_000_000, 131072),
+    ChatModel('qwen4-max', 'qwen4-max', 1_000_000, 262144),
+    ChatModel(DEEPSEEK, DEEPSEEK, 1_000_000, 65536),
     ChatModel('kimi-k2.5', 'kimi-k2.5', 262_144, 32768),
 )
 DESKTOP_CHAT_IDS = frozenset(chat.model_id for chat in DESKTOP_CHATS)
@@ -113,7 +122,8 @@ class DesktopCatalog:
         raise InferenceError(403, 'model_forbidden', '当前图片模型或操作不可用')
 
     def chat(self, org_id, user_id, alias) -> ChatModel:
-        chat = self._chats.get(alias)
+        # Cached v1.4 clients retain the old input spelling, never the old permission.
+        chat = self._chats.get(DEEPSEEK if alias == 'deepseek-v3.2' else alias)
         if chat and self._chat_allowed(org_id, user_id, chat):
             return chat
         raise InferenceError(403, 'model_forbidden', '当前聊天模型不可用')
@@ -128,6 +138,9 @@ class DesktopCatalog:
                     max_output_tokens=chat.max_output_tokens,
                     capabilities=dict(type='chat', stream=chat.stream, tools=chat.tools, vision=False),
                 ))
+                if chat.model_id in DESKTOP_QWEN:
+                    items[-1]['display_name'] = get_model_config(chat.model_id).display_name
+                    items[-1]['capabilities']['thinking'] = chat.model_id == 'qwen4-max'
         for alias, pair in IMAGE_ALIASES.items():
             generation, edit = (self._image_allowed(org_id, user_id, model) for model in pair)
             if generation or edit:
@@ -141,9 +154,10 @@ class DesktopCatalog:
 
     def __call__(self, org_id, user_id):
         items = self.models(org_id, user_id)['data']
-        default = next((m['id'] for m in items if m['capabilities']['type'] == 'chat'), None)
+        chats = [m['id'] for m in items if m['capabilities']['type'] == 'chat']
+        default = next((alias for alias in chats if alias != 'qwen4-max'), None)
         capabilities = dict(
-            chat=default is not None,
+            chat=bool(chats),
             image_generation=any(m['capabilities'].get('generation') for m in items),
             image_edit=any(m['capabilities'].get('edit') for m in items),
             embeddings=False,

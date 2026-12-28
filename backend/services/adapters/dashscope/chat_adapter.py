@@ -194,6 +194,11 @@ class DashScopeChatAdapter(BaseChatAdapter):
     # 统一接口实现
     # ============================================================
 
+    def _check_desktop_access(self, kwargs):
+        from services.adapters.factory import DESKTOP_QWEN
+        if self._model_id in DESKTOP_QWEN and kwargs.get('desktop_sampling') is not DESKTOP_SAMPLING:
+            raise ValueError('Desktop-only model')
+
     def _request_body(self, messages, *, stream, reasoning_effort, thinking_mode, **kwargs):
         from services.model_reasoning import validate_reasoning
         validate_reasoning(self._model_id, 'dashscope', thinking_mode)
@@ -208,10 +213,13 @@ class DashScopeChatAdapter(BaseChatAdapter):
         if kwargs.get("temperature") is not None:
             body["temperature"] = kwargs["temperature"]
         desktop = kwargs.get("desktop_sampling") is DESKTOP_SAMPLING
-        if desktop and self._model_id == "deepseek-v3.2":
-            # DashScope's hosted name is wire-only. Keep the original tariff and ledger ID.
-            body["model"] = "siliconflow/deepseek-v3.2"
-        desktop_cap = desktop and self._model_id in {"deepseek-v3.2", "kimi-k2.5"}
+        if desktop and self._model_id in {"qwen4-35b-a3b", "qwen4-max"}:
+            body["max_completion_tokens"] = kwargs["max_tokens"]
+            if self._model_id == "qwen4-max":
+                body["reasoning_effort"] = "high"
+                # Desktop tool continuations carry only messages and tool results.
+                body["preserve_thinking"] = False
+        desktop_cap = desktop and self._model_id in {"deepseek-v4-pro", "kimi-k2.5"}
         if (desktop_cap or self._model_id in {"qwen3.8-max", "qwen3.8-flash"}) and kwargs.get("max_tokens") is not None:
             body["max_tokens"] = kwargs["max_tokens"]
         if self._model_id in STRICT_JSON_MODELS:
@@ -270,6 +278,7 @@ class DashScopeChatAdapter(BaseChatAdapter):
     ) -> AsyncIterator[StreamChunk]:
         """流式聊天（统一接口）"""
 
+        self._check_desktop_access(kwargs)
         tools = kwargs.get("tools")
         # Only replace the search function actually offered for this attempt.
         if kwargs.get("enable_builtin_tools", False) and self.supports_builtin_search and any(
@@ -404,6 +413,7 @@ class DashScopeChatAdapter(BaseChatAdapter):
         **kwargs,
     ) -> ChatResponse:
         """非流式聊天（统一接口）"""
+        self._check_desktop_access(kwargs)
         request_body = self._request_body(messages, stream=False, reasoning_effort=reasoning_effort,
             thinking_mode=thinking_mode, **kwargs)
 

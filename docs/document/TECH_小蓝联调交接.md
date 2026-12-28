@@ -1,5 +1,15 @@
 # XL-01 小蓝联调交接
 
+## 千问 4 定向复验（本地候选，部署后生效）
+
+默认 xl-chat 替换为 Qwen4-35B-A3B，标为快速；另列 qwen4-max，标为深度思考，仅手动选择。读取 display_name 和 capabilities.thinking，旧版缺字段时兼容。不要在请求体设置 enable_thinking 或 reasoning_effort。收到的正文仅显示最终回答，勿要求或记录内部推理过程。其余 DeepSeek V4 Pro、Kimi、图片与视频按目录显示。
+
+先离线检查目录、普通聊天、SSE 终止与用量、工具调用续轮、撤权和余额不足。新付费测试须先确认费用。按[计费表](TECH_小蓝接口契约与验收.md)核对原单预留、实际扣费和释放差额，保留请求号。下方 v1.3 与 v1.4 模型名仅为历史记录。
+
+## DeepSeek V4 Pro 定向复验（本地候选，待部署）
+
+刷新目录后选 deepseek-v4-pro；旧客户端传 deepseek-v3.2 也只调用 V4 Pro，不接受第三方托管 ID。沿用 v1.4 请求结构。真实测试需先确认费用，再分别试普通、SSE、工具续轮。建议 max_tokens=160，预留 29 积分，最终以原单 actual 为准。失败记录 HTTP、公司请求编号、错误码和退款状态，不换键重放。模型在目录可见不等于该账号已经能生成。
+
 ## v1.4 第四轮定向复验
 
 保留 v1.3 的别名、请求及员工价格。新增两个只读 GET，共 21 条 OpenAPI 路径。二者须带桌面 Bearer 和 X-Org-Id，均按当前企业与员工隔离。客户端先持久化原 POST 的路径和随机幂等键，再发请求；不要将键、授权信息、图片内容或临时链接写入日志。
@@ -7,7 +17,7 @@
 1. 已知原编号时 GET /api/desktop/requests/{request_id}。若连接中断、代理返回 HTML 502 或缺编号，用 GET /api/desktop/requests/lookup，头 Idempotency-Key 传原键，X-Original-Path 传原 POST 完整路径（如 /api/v1/images/edits，无域名、无参数）。支持图片生成、编辑、聊天和视频生成，限每分钟 60 次。返回 request_id、phase、actual、usage。查单的 X-Request-Id 仅为此次追踪号。404 可能是原单尚未落库，不要自动重发付费请求。
 2. 原图片单 confirmed 后 GET /api/v1/images/{request_id}（每分钟 10 次）。只读查询供应商原任务，仍需该图片模型权限。成功返回 created 与 data[0].b64_json，立即解码保存，检查原单 actual 和余额不变。409 image_not_ready 稍后查单，image_refunded 不再领取；502 image_result_unavailable 或 504 upstream_timeout 可稍后按原编号再取，持续失败联系后台，临时文件有保留期限。禁止重发原付费订单。
 3. size=1024x1024 表示 1K、1:1，auto 表示 1K 自动比例。以解码后的实际像素为准。1254×1254 PNG 在现有限制内可作编辑参考，不裁切、不缩放、不增加费用。低内存或图片处理槽位用尽时返回 503 image_capacity，拒绝发生在新预扣之前。主机强制终止进程时仍可能没有 JSON，按步骤 1 恢复。
-4. DeepSeek 仍传 deepseek-v3.2，小蓝通过原百炼账号转交 siliconflow/deepseek-v3.2，网站不变。先模拟普通、SSE、工具续轮及异常退款。新增真实调用先向用户确认费用。不要重复测试已成功的付费项目。
+4. 历史 v1.4 方案（V4 候选上线前）仍传 deepseek-v3.2，小蓝通过原百炼账号转交 siliconflow/deepseek-v3.2，网站不变。先模拟普通、SSE、工具续轮及异常退款。新增真实调用先向用户确认费用。不要重复测试已成功的付费项目。
 5. 仅回传北京时间、客户端版本、路径、HTTP、错误码、原单及查询追踪号、phase、actual、余额差和图片解码结果。不要附原图。
 
 ## v1.3 视频联调（本地候选）
