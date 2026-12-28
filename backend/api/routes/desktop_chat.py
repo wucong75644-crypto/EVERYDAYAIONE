@@ -1,0 +1,197 @@
+"""Authenticated single-sampling chat, without the website task or Agent loop."""
+
+import asyncio
+import json
+from contextlib import aclosing
+
+import anyio
+from fastapi import APIRouter, Request
+from fastapi.responses import StreamingResponse
+from loguru import logger
+from starlette.concurrency import run_in_threadpool
+
+from services.adapters.dashscope.chat_adapter import DashScopeAPIError
+from services.adapters.types import ProviderUnavailableError
+from services.adapters.factory import get_model_config
+from services.desktop_chat import ChatRequest, Completion, actual_credits, estimate_credits
+from services.desktop_inference import InferenceError, InferenceRoute, authorize, reserve
+from services.desktop_sessions import AccessExpired, Denied, Forbidden
+from services.model_gateway import ModelCallRequest, ModelGatewayTimeoutError
+
+
+class _EventStream(StreamingResponse):
+    """Close a suspended provider even when ASGI send() fails between frames."""
+
+    def __init__(self, events, session, op):
+        super().__init__(events, media_type='text/event-stream',
+                         headers={'X-Accel-Buffering': 'no'})
+        self.session = session
+        self.op = op
+
+    async def stream_response(self, send):
+        try:
+            # If sending HTTP headers fails the async generator never starts.
+            # This is a confirmed no-submit, unlike a disconnect after streaming.
+            try:
+                await send(dict(type='http.response.start', status=self.status_code,
+                                headers=self.raw_headers))
+            except BaseException:
+                with anyio.CancelScope(shield=True):
+                    try:
+                        await self.op.failed()
+                    finally:
+                        await self.session.close()
+                raise
+            async for frame in self.body_iterator:
+                await send(dict(type='http.response.body', body=frame.encode(), more_body=True))
+            await send(dict(type='http.response.body', body=b'', more_body=False))
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self.body_iterator.aclose()
+
+
+def _error(exc):
+    if isinstance(exc, InferenceError):
+        return exc
+    if isinstance(exc, TimeoutError):
+        return InferenceError(504, 'upstream_timeout', '模型响应超时')
+    return InferenceError(502, 'upstream_error', '模型响应异常')
+
+
+def _safe_rejection(exc):
+    # Never emit raw provider messages, arbitrary identifiers or echoed user data.
+    codes = {'InvalidParameter', 'InvalidParameter.ParameterError', 'InvalidRequest',
+             'invalid_request_error', 'ModelNotFound', 'model_not_found', 'AccessDenied',
+             'CommodityNotPurchased', 'DataInspectionFailed', 'PermissionDenied',
+             'ModelAccessDenied', 'ModelNotOpen', 'Throttling.AllocationQuota', 'insufficient_quota'}
+    code = exc.error_code if exc.error_code in codes else 'other'
+    message = (exc.provider_message or '').lower()
+    for field in ('enable_thinking', 'stream_options', 'max_tokens', 'tool_choice', 'temperature'):
+        if field in message:
+            return code, field
+    if any(word in message for word in ('permission', 'not activated', 'not enabled', 'not purchased')):
+        return code, 'access'
+    return code, 'unspecified'
+
+
+async def _sample(session, args, op, completion, maximum):
+    rejected = False
+    try:
+        async with aclosing(session.stream_chat(**args)) as chunks:
+            async for chunk in chunks:
+                delta = completion.consume(chunk)
+                if delta:
+                    yield delta
+        completion.verify()
+    except (ProviderUnavailableError, ModelGatewayTimeoutError, DashScopeAPIError) as exc:
+        if isinstance(exc, DashScopeAPIError):
+            logger.warning(
+                'Desktop chat upstream failed | request_id={} model={} status={} rejected={} code={} hint={}',
+                op.request_id, session.model_id, exc.status_code, exc.request_rejected, *_safe_rejection(exc),
+            )
+        rejected = completion.first and (
+            isinstance(exc, ProviderUnavailableError)
+            or (isinstance(exc, ModelGatewayTimeoutError) and exc.phase == 'queue')
+            or (isinstance(exc, DashScopeAPIError) and exc.request_rejected)
+        )
+        raise
+    finally:
+        # A client disconnect is not proof of rejection. Only supplier usage can
+        # settle a partial generation. Unknown acceptance stays in reconciliation.
+        with anyio.CancelScope(shield=True):
+            try:
+                if completion.usage:
+                    actual = actual_credits(session, completion.usage, completion.api_credits)
+                    if type(actual) is not int or not 0 <= actual <= maximum:
+                        await op.uncertain()
+                        raise InferenceError(503, 'service_unavailable', '费用待核对')
+                    await op.finish(actual, completion.usage)
+                elif rejected or completion.awaiting_admission:
+                    await op.failed()
+                else:
+                    await op.uncertain()
+            finally:
+                await session.close()
+
+
+async def _events(session, args, op, completion, maximum, include_usage):
+    try:
+        async with aclosing(_sample(session, args, op, completion, maximum)) as output:
+            async for delta in output:
+                yield completion.event(delta)
+        yield completion.event(finish=True)
+        if include_usage:
+            yield completion.event(usage=True)
+        yield 'data: [DONE]\n\n'
+    except Exception as exc:
+        error = _error(exc)
+        payload = dict(request_id=op.request_id, error=dict(
+            type='server_error', code=error.code, message=error.message, param=None,
+        ))
+        yield 'event: error\ndata: ' + json.dumps(payload, ensure_ascii=False) + '\n\n'
+
+
+def chat_router(*, catalog, provider):
+    """provider is a ModelGateway instance with a trusted one-attempt adapter factory."""
+    router = APIRouter(prefix='/api/v1', route_class=InferenceRoute)
+
+    @router.get('/models')
+    async def models(request: Request):
+        actor = await authorize(request)
+        return await run_in_threadpool(catalog.models, actor.org_id, actor.user_id)
+
+    @router.post('/chat/completions')
+    async def chat(body: ChatRequest, request: Request):
+        actor = await authorize(request)
+        model = await run_in_threadpool(catalog.chat, actor.org_id, actor.user_id, body.model)
+        args = body.sampling(model)
+        async def recheck():
+            try:
+                await op.check()
+                if await run_in_threadpool(catalog.chat, actor.org_id, actor.user_id, body.model) != model:
+                    raise InferenceError(403, 'model_forbidden', '模型权限已变更')
+            except Forbidden:
+                raise InferenceError(403, 'org_forbidden', '当前组织不可用') from None
+            except AccessExpired:
+                raise InferenceError(401, 'token_expired', '请刷新凭据') from None
+            except Denied:
+                raise InferenceError(401, 'session_revoked', '请重新登录') from None
+            completion.awaiting_admission = False
+
+        session = provider.open_chat(ModelCallRequest(
+            before_provider=recheck,
+            model_id=model.model_id, org_id=actor.org_id, request_id=actor.request_id,
+        ))
+        try:
+            if session.model_id != model.model_id:
+                raise InferenceError(503, 'service_unavailable', '模型配置异常')
+            # Bound native token pricing against the configured provider window.
+            # Never estimate a lower limit from untrusted client token counts.
+            maximum = estimate_credits(session,
+                input_tokens=get_model_config(model.model_id).context_window,
+                output_tokens=args['max_tokens'],
+            )
+            if type(maximum) is not int or maximum <= 0:
+                raise InferenceError(503, 'service_unavailable', '模型费用上限不可用')
+            op = await reserve(request, actor, model.alias, model.model_id,
+                               body.model_dump(exclude_none=True), maximum)
+            completion = Completion(op.request_id, body)
+            await op.dispatch()
+            completion.awaiting_admission = True
+        except (Exception, asyncio.CancelledError):
+            with anyio.CancelScope(shield=True):
+                await session.close()
+            raise
+        if body.stream:
+            include = body.stream_options and body.stream_options.include_usage
+            return _EventStream(_events(session, args, op, completion, maximum, include),
+                                session, op)
+        try:
+            async with aclosing(_sample(session, args, op, completion, maximum)) as output:
+                async for _ in output:
+                    pass
+            return completion.response()
+        except Exception as exc:
+            raise _error(exc) from None
+
+    return router

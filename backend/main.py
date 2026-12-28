@@ -28,6 +28,7 @@ from core.local_db import RowNotFoundError
 from core.limiter import limiter
 from core.redis import RedisClient
 from core.logging_config import setup_logging
+from core.desktop_privacy import filter_event, protect_access_log, protect_http_logs
 from services.background_task_worker import BackgroundTaskWorker
 from services.websocket_manager import ws_manager
 
@@ -37,6 +38,8 @@ from services.websocket_manager import ws_manager
 
 # 1. 配置日志（文件 + 控制台）
 setup_logging()
+protect_access_log()
+protect_http_logs()
 
 
 # 1.5 时间事实层 sanity check（设计文档：docs/document/TECH_ERP时间准确性架构.md §11.3）
@@ -102,6 +105,8 @@ if settings.sentry_dsn:
 
     sentry_sdk.init(
         dsn=settings.sentry_dsn,
+        before_send=filter_event,
+        before_send_transaction=filter_event,
         environment=settings.environment,
         traces_sample_rate=0.1,  # 性能监控采样率（10%）
         profiles_sample_rate=0.1,  # 性能分析采样率（10%）
@@ -169,10 +174,18 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
                 "frame-ancestors 'none'; "
                 "upgrade-insecure-requests;"
             )
-        response.headers["Content-Security-Policy"] = csp_policy
+        # Only the server-rendered, nonce-protected desktop login page may
+        # specify its own explicit embedding allowlist.
+        page_policy = response.headers.get("Content-Security-Policy", "")
+        if (request.url.path == "/api/desktop/auth/qr" and response.status_code == 200
+                and response.headers.get("Content-Type", "").startswith("text/html")
+                and "frame-ancestors " in page_policy and "script-src 'nonce-" in page_policy):
+            del response.headers["X-Frame-Options"]
+        else:
+            response.headers["Content-Security-Policy"] = csp_policy
 
         # 推荐策略
-        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
 
         # 权限策略
         response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
@@ -316,9 +329,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     import asyncio
     async with mcp.session_manager.run():
         personal_worker = asyncio.create_task(worker_loop()) if settings.kie_mcp_token and settings.kie_api_key else None
+        recovery = getattr(app.state, "desktop_recovery", None)
+        desktop_worker = asyncio.create_task(recovery.run()) if recovery else None
         try:
             yield
         finally:
+            if desktop_worker:
+                desktop_worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await desktop_worker
+            image_client = getattr(app.state, "desktop_image_client", None)
+            if image_client is not None:
+                await image_client.close()
             if personal_worker:
                 personal_worker.cancel()
                 with suppress(asyncio.CancelledError):
@@ -371,7 +393,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("Shutting down EVERYDAYAI API")
 
 
-def create_app() -> FastAPI:
+def create_app(*, desktop=None) -> FastAPI:
     """
     创建 FastAPI 应用实例
 
@@ -413,6 +435,9 @@ def create_app() -> FastAPI:
 
     # 注册路由
     register_routers(app)
+    if desktop is not None:
+        from api.routes.desktop import mount_desktop
+        mount_desktop(app, desktop)
 
     from services.kie_video_mcp import authenticated_app
     app.mount("/api/kie-mcp", authenticated_app)
@@ -425,18 +450,24 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     from fastapi.exceptions import RequestValidationError
 
+    def is_auth(request: Request) -> bool:
+        return request.url.path.startswith(("/api/auth/", "/api/desktop/auth/"))
+
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
         """记录请求校验失败的详细信息"""
         errors = exc.errors()
-        if request.url.path.startswith(('/api/agent-reach', '/api/admin/kuaimai/login')):
+        if is_auth(request) or request.url.path.startswith(('/api/agent-reach', '/api/admin/kuaimai/login')):
             # Validation inputs may contain credentials, including malformed bodies.
             errors = [{'type': 'invalid_request', 'loc': ('body',), 'msg': '请求字段不合法'}]
-        logger.warning(
-            f"ValidationError | path={request.url.path} | "
-            f"content_type={request.headers.get('content-type', 'N/A')} | "
-            f"detail={errors}"
-        )
+        if is_auth(request):
+            logger.warning("ValidationError | path={}", request.url.path)
+        else:
+            logger.warning(
+                f"ValidationError | path={request.url.path} | "
+                f"content_type={request.headers.get('content-type', 'N/A')} | "
+                f"detail={errors}"
+            )
         return JSONResponse(
             status_code=422,
             content={
@@ -451,10 +482,13 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppException)
     async def app_exception_handler(request: Request, exc: AppException) -> JSONResponse:
         """处理应用自定义异常"""
-        logger.warning(
-            f"AppException | code={exc.code} | message={exc.message} | "
-            f"path={request.url.path} | details={exc.details}"
-        )
+        if is_auth(request):
+            logger.warning("AppException | path={} | code={}", request.url.path, exc.code)
+        else:
+            logger.warning(
+                f"AppException | code={exc.code} | message={exc.message} | "
+                f"path={request.url.path} | details={exc.details}"
+            )
         return JSONResponse(
             status_code=exc.status_code,
             content={
@@ -486,9 +520,12 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(Exception)
     async def general_exception_handler(request: Request, exc: Exception) -> JSONResponse:
         """处理未捕获的异常"""
-        logger.exception(
-            f"Unhandled exception | path={request.url.path} | error={str(exc)}"
-        )
+        if is_auth(request):
+            logger.error("Unhandled exception | path={} | kind={}", request.url.path, type(exc).__name__)
+        else:
+            logger.exception(
+                f"Unhandled exception | path={request.url.path} | error={str(exc)}"
+            )
         return JSONResponse(
             status_code=500,
             content={
@@ -605,7 +642,17 @@ def register_routers(app: FastAPI) -> None:
 
 
 # 创建应用实例
-app = create_app()
+def server_app(settings):
+    if not settings.is_production:
+        return create_app()
+    from services.desktop_production import build_production
+    desktop = build_production(settings)
+    application = create_app(desktop=desktop)
+    application.state.desktop_image_client = desktop.images.client
+    return application
+
+
+app = server_app(settings)
 
 
 if __name__ == "__main__":

@@ -155,13 +155,22 @@ async def handle_webhook(
             content={"error": str(e)},
         )
 
-    logger.info(
-        f"Webhook received | provider={provider} | task_id={external_task_id}"
-    )
+    if not isinstance(external_task_id, str) or not 0 < len(external_task_id) <= 256:
+        return JSONResponse(status_code=400, content={"error": "Invalid task ID"})
+    logger.info(f"Webhook received | provider={provider}")
 
     # 4. 查询任务获取类型
     service = TaskCompletionService(db)
     task = service.get_task(external_task_id)
+    if not task and model_provider == ModelProvider.KIE:
+        recovery = getattr(request.scope.get("app"), "state", None)
+        recovery = getattr(recovery, "desktop_recovery", None)
+        if recovery and isinstance(external_task_id, str):
+            try:
+                if await recovery.notification(external_task_id):
+                    return JSONResponse(status_code=200, content={"status": "ok"})
+            except Exception:
+                return JSONResponse(status_code=503, content={"error": "Reconciliation pending"})
     if not task and request.query_params.get('video_task'):
         # The existing callback token above authenticates this provider reply.
         # Correlate a response-lost create only to its server-owned child/nonce.
@@ -180,8 +189,7 @@ async def handle_webhook(
             return JSONResponse(status_code=503,content={'error':'Video binding not confirmed'})
     if not task:
         logger.warning(
-            f"Webhook: task not found | provider={provider} | "
-            f"task_id={external_task_id}"
+            f"Webhook: task not found | provider={provider}"
         )
         return JSONResponse(
             status_code=404,

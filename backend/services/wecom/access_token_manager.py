@@ -22,6 +22,11 @@ def _redis_key(org_id: str) -> str:
     return f"wecom:access_token:{org_id}"
 
 
+def _log_scope(org_id: str) -> str:
+    # The isolated desktop cache key contains the credential fingerprint.
+    return "desktop" if ":desktop:" in org_id else org_id
+
+
 async def get_access_token(
     org_id: str,
     corp_id: str,
@@ -46,8 +51,8 @@ async def get_access_token(
             cached = await redis.get(key)
             if cached:
                 return cached
-        except Exception as e:
-            logger.warning(f"Wecom token: Redis read failed | org_id={org_id} | error={e}")
+        except Exception:
+            logger.warning(f"Wecom token: Redis read failed | org_id={_log_scope(org_id)}")
 
     # 2. 缓存未命中，从 API 获取
     return await _fetch_and_cache_token(org_id, corp_id, agent_secret)
@@ -61,7 +66,7 @@ async def _fetch_and_cache_token(
 ) -> Optional[str]:
     """从企微 API 获取 token 并缓存到 Redis"""
     if not corp_id or not agent_secret:
-        logger.error(f"Wecom token: corp_id or agent_secret not configured | org_id={org_id}")
+        logger.error(f"Wecom token: corp_id or agent_secret not configured | org_id={_log_scope(org_id)}")
         return None
 
     for attempt in range(1, retries + 1):
@@ -75,10 +80,9 @@ async def _fetch_and_cache_token(
 
             errcode = data.get("errcode", -1)
             if errcode != 0:
-                errmsg = data.get("errmsg", "unknown")
                 logger.warning(
-                    f"Wecom token: API error | org_id={org_id} | attempt={attempt} | "
-                    f"errcode={errcode} | errmsg={errmsg}"
+                    f"Wecom token: API error | org_id={_log_scope(org_id)} | attempt={attempt} | "
+                    "provider rejected token request"
                 )
                 continue
 
@@ -92,19 +96,19 @@ async def _fetch_and_cache_token(
             if redis:
                 try:
                     await redis.set(key, token, ex=ttl)
-                except Exception as e:
-                    logger.warning(f"Wecom token: Redis write failed | org_id={org_id} | error={e}")
+                except Exception:
+                    logger.warning(f"Wecom token: Redis write failed | org_id={_log_scope(org_id)}")
 
             logger.info(
-                f"Wecom token: refreshed | org_id={org_id} | "
+                f"Wecom token: refreshed | org_id={_log_scope(org_id)} | "
                 f"expires_in={expires_in}s | cache_ttl={ttl}s"
             )
             return token
 
-        except Exception as e:
+        except Exception:
             logger.warning(
-                f"Wecom token: fetch failed | org_id={org_id} | attempt={attempt} | error={e}"
+                f"Wecom token: fetch failed | org_id={_log_scope(org_id)} | attempt={attempt}"
             )
 
-    logger.error(f"Wecom token: all retries exhausted | org_id={org_id}")
+    logger.error(f"Wecom token: all retries exhausted | org_id={_log_scope(org_id)}")
     return None

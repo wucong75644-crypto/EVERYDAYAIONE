@@ -402,7 +402,6 @@ class KieClient:
         client = await self._get_client()
 
         logger.info(f"Creating task for model: {request.model}")
-        logger.debug(f"Task input: {request.input}")
 
         response = await client.post(
             self.TASK_CREATE_ENDPOINT,
@@ -422,7 +421,7 @@ class KieClient:
             )
 
         result = CreateTaskResponse(**response_data)
-        logger.info(f"Task created successfully: {result.task_id}")
+        logger.info("Kie task accepted")
 
         return result
 

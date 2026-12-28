@@ -10,6 +10,7 @@ import pytest
     (
         "aiofiles",
         "alibabacloud_tea_openapi",
+        "alibabacloud_tea_util",
         "dotenv",
         "multipart",
         "numpy",

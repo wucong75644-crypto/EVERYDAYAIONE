@@ -179,6 +179,4 @@ def generate_verification_code(length: int = 6) -> str:
     Returns:
         验证码字符串
     """
-    import random
-
-    return "".join(random.choices("0123456789", k=length))
+    return "".join(secrets.choice("0123456789") for _ in range(length))
