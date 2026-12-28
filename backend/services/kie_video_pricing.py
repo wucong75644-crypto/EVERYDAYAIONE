@@ -38,12 +38,13 @@ def amount(value):
 
 
 def estimate_dimensions(model, duration, resolution, sound, *, video_count=0, input_seconds=None,
-                        declared=False, fractional=False, dynamic_range=None, now=None):
+                        declared=False, fractional=False, dynamic_range=None, now=None, window=None):
     """Price validated dimensions. Callers validate capabilities/media identity first."""
+    version, verified, expires = window or (PRICING_VERSION, VERIFIED_AT, EXPIRES_AT)
     rule = RATES.get(model)
     result = {'status': 'complete', 'estimated_credits': None, 'estimated_usd': None,
               'confidence': 'declared_media_estimate' if declared else 'public_rate_estimate',
-              'pricing_version': PRICING_VERSION, 'verified_at': VERIFIED_AT, 'expires_at': EXPIRES_AT,
+              'pricing_version': version, 'verified_at': verified, 'expires_at': expires,
               'sources': [rule['source']] if rule else [], 'missing_inputs': [], 'breakdown': [],
               'warnings': ['官方公开价表估算，非实时供应商报价或锁价；实际输出时长、扣费取整及充值成本可能不同。最终以creditsConsumed为准。']}
     if declared:
@@ -54,7 +55,7 @@ def estimate_dimensions(model, duration, resolution, sound, *, video_count=0, in
     if not rule:
         result.update(status='unavailable', reason='PRICE_NOT_AVAILABLE')
         return result
-    if instant < datetime.fromisoformat(VERIFIED_AT) or instant >= datetime.fromisoformat(EXPIRES_AT):
+    if instant < datetime.fromisoformat(verified) or instant >= datetime.fromisoformat(expires):
         result.update(status='unavailable', reason='PRICE_STALE')
         result['warnings'].append('价表不在核对有效期内，需重新核对，不能使用旧总价排序或通过估算预算。')
         return result

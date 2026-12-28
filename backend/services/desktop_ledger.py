@@ -6,7 +6,9 @@ from psycopg.types.json import Jsonb
 from core.db_scope import DatabaseAccessKind as Kind, DatabaseScope, _scoped_cursor
 from services.desktop_inference import InferenceError, Principal
 
-METRICS = frozenset(('images', 'prompt_tokens', 'completion_tokens', 'total_tokens',
+from services.desktop_video_price import VERSION as VIDEO_VERSION
+
+METRICS = frozenset(('videos', 'images', 'prompt_tokens', 'completion_tokens', 'total_tokens',
                      'input_tokens', 'output_tokens'))
 
 
@@ -45,7 +47,7 @@ class DesktopLedger:
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'reserved')
                 ON CONFLICT (org_id,user_id,route,key_hash) DO NOTHING RETURNING id""",
                         (*identity, actor.request_id, digest, task_id, alias, model_id,
-                         self.price_version, maximum, tx))
+                         VIDEO_VERSION if '/videos/' in route else self.price_version, maximum, tx))
             if not cur.fetchone():
                 cur.execute("""SELECT id,payload_hash,actual FROM desktop_inference
                     WHERE org_id=%s AND user_id=%s AND route=%s AND key_hash=%s""", identity)
@@ -142,6 +144,8 @@ class DesktopLedger:
             # History is net realized spend. Holds/releases are in credit_transactions.
             if actual:
                 kind = 'image_generation_cost' if '/images/' in row['route'] else 'conversation_cost'
+                if '/videos/' in row['route']:
+                    kind = 'video_generation_cost'
                 cur.execute("""INSERT INTO credits_history
                     (user_id,org_id,change_amount,balance_after,change_type,description,related_id)
                     VALUES (%s,%s,%s,%s,%s::credits_change_type,'Desktop inference',%s)""",
@@ -155,7 +159,7 @@ class DesktopLedger:
             self._member(cur, actor, admin=True)
             cur.execute("""SELECT user_id,alias,model_id,phase,count(*) requests,
                         sum(actual) credits, sum((usage->>'total_tokens')::bigint) tokens,
-                        sum((usage->>'images')::bigint) images
+                        sum((usage->>'images')::bigint) images, sum((usage->>'videos')::bigint) videos
                         FROM desktop_inference WHERE org_id=%s AND created_at>=%s AND created_at<%s
                         GROUP BY user_id,alias,model_id,phase ORDER BY user_id,alias,model_id,phase""",
                         (actor.org_id, since, until))
@@ -198,3 +202,15 @@ class DesktopLedger:
             cur.execute("""UPDATE desktop_inference SET updated_at=now()
                         WHERE id=%s AND org_id=%s AND user_id=%s AND actual IS NULL""",
                         (actor.request_id, actor.org_id, actor.user_id))
+
+    def video_operation(self, actor, request_id):
+        with self._cursor(actor) as cur:
+            self._member(cur, actor)
+            cur.execute("""SELECT phase,actual,maximum,model_id,provider_id FROM desktop_inference
+                        WHERE id=%s AND org_id=%s AND user_id=%s
+                        AND route='/api/v1/videos/generations'""",
+                        (request_id, actor.org_id, actor.user_id))
+            row = cur.fetchone()
+            if not row:
+                raise InferenceError(404, 'not_found', '未找到视频请求')
+            return row

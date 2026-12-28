@@ -1,5 +1,13 @@
 # XL-01 小蓝接口契约与验收
 
+## v1.3 增量（本地，优先于原 v1.2 示例）
+
+蓝创有效成员可直接使用 xl-chat（qwen3.8-flash）、deepseek-v3.2、kimi-k2.5、everydayai-image-sunburst、everydayai-wan-3、everydayai-kling-4。按实际可用配置返回，禁止未授权模型直调。网站订阅与网站收费保持不变。视频目录项 capabilities.type 为 video，quote_required 为 true。bootstrap 中可选 video_generation 缺失或 false 时禁用新视频。新增三条视频接口，见[完整报文定义](xiaolan-openapi.json)和[视频联调步骤](TECH_小蓝联调交接.md)。验收须复核发单次数、原单余额差、退款、权限撤销及断线恢复。
+
+**成本与有效期**　[Wan 3.0](https://kie.ai/wan3.0-video) 按输入视频总秒数加输出秒数计，480p、720p、1080p 每秒 8、16、32 点。[Kling 4.0](https://kie.ai/kling-4-0) 的 720p、1080p、4k 无视频参考每输出秒 28.5、42.5、99 点，有视频参考按输出秒数加输入总秒数与输出秒数的较大值，每秒 17、25.5、59 点。1080p、4k HDR 每输出秒另计 8.5、14 点。1 KIE 点按 1 员工积分折算，每单只在最后向上取整，无平台加价。报价窗口从北京时间 2026-12-28 至 2027-01-27 零点前，需重新核价才能续开，既有订单可继续查询。
+
+**账务边界**　[402 迁移](../../backend/migrations/402_desktop_video.sql) 扩展原单路由，需已有 video_generation_cost 枚举。[回退](../../backend/migrations/rollback/402_desktop_video_rollback.sql) 遇视频历史会拒绝，保留原单，不删历史。成功、可信成片和有效正费用三者齐全才按 creditsConsumed 结算，释放差额。明确未受理或失败且零费用退回。受理不明、缺费、超额、成功零费、异常链接均不交付、不猜扣，保留原单待核。后台仅查原任务，不重发，无供应商编号须人工核账。
+
 [主管开发方案](TECH_小蓝公司后端接口开发方案.md) · 交接单 v1.2（2026-12-27） · 基线 `eefb7fc6` · 隔离开发版
 
 ### 当前实现范围（A–E）
@@ -8,7 +16,7 @@
 
 下文保留 v1.2 目标和验收样例。实际字段以[导出契约](xiaolan-openapi.json)和[联调交接](TECH_小蓝联调交接.md)为准。非生产默认关闭，生产由[服务端装配](../../backend/api/routes/desktop.py)。扫码页与复用的网站回调另计。
 
-- [身份服务](../../backend/services/desktop_identity.py) 仅允许受信企业。首次企微自动加入须有公司批准且未被移除的证据，缺证拒绝。手机登录不自动入企。模型按授权和订阅过滤。
+- [身份服务](../../backend/services/desktop_identity.py) 仅允许受信企业。首次企微自动加入须有公司批准且未被移除的证据，缺证拒绝。手机登录不自动入企。模型按蓝创授权过滤。
 - [设备会话](../../backend/services/desktop_sessions.py) 使用 PostgreSQL 和 Redis。尝试最长 300 秒，临时码最长 60 秒。仅原发起方凭密钥区分 cancelled 和 expired。刷新不延长设备最长寿命。
 - 纯聊天仅按实际推理费用结算，不另加 1 积分。图片沿用模型定价。未知结果按原请求对账。
 
@@ -232,7 +240,7 @@ model_base_url 使用已批准的公司 HTTPS 来源，客户端固定信任范�
 
 登录后首次读取，每轮聊天和图片结算提交后重新读取 bootstrap。断流或超时尚未确认时显示“结算中”，按受限退避重查，恢复前台再同步。余额变化不能证明某一笔已结算，若无法获知终态，先对齐按原请求号返回状态的机制。失败保留最近值并标记待更新，零余额正常显示，退出清空；按会话、组织和请求顺序丢弃迟到响应。联调记录冻结、结算或退款提交时间和首次新值可见时间，覆盖多端并发、断线恢复及切换账号，交接实测时延。
 
-GET /api/v1/models 示例
+GET /api/v1/models 示例（节选）
 
 ```json
 {
@@ -244,15 +252,8 @@ GET /api/v1/models 示例
       "created": 0,
       "owned_by": "everydayai",
       "capabilities": { "type": "chat", "stream": true, "tools": true, "vision": false },
-      "context_window": 32768,
-      "max_output_tokens": 4096
-    },
-    {
-      "id": "everydayai-image-flare",
-      "object": "model",
-      "created": 0,
-      "owned_by": "everydayai",
-      "capabilities": { "type": "image", "generation": true, "edit": true }
+      "context_window": 1000000,
+      "max_output_tokens": 131072
     },
     {
       "id": "everydayai-image-sunburst",
@@ -265,7 +266,7 @@ GET /api/v1/models 示例
 }
 ```
 
-模型 ID 是稳定的公司别名。用同一份服务端策略计算目录、默认模型与实际授权。仅发布已验证支持的能力和真实限制。订阅、企业策略或模型状态改变时，旧客户端绕过列表直接请求也要重新验证。无权限时不能静默改用更贵的模型。
+模型 ID 是稳定的公司别名。用同一份服务端策略计算目录、默认模型与实际授权。仅发布已验证支持的能力和真实限制。企业策略或模型状态改变时，旧客户端绕过列表直接请求也要重新验证。无权限时不能静默改用更贵的模型。
 
 ## 5. 模型请求与返回契约
 
@@ -381,11 +382,10 @@ data: [DONE]
 
 ### 5.3 文生图与图生图（均为 P0）
 
-客户端只选择公司模型别名。有参考图调用 edits，无参考图调用 generations。服务端先按下表解析现有模型 ID，再校验该具体模型的企业授权、订阅、参数和价格。模型列表中的 generation 和 edit 单独计算，bootstrap 对应字段表示至少有一个模型可用。两项都无权使用时隐藏该别名。
+客户端只选择公司模型别名。有参考图调用 edits，无参考图调用 generations。服务端先按下表解析现有模型 ID，再校验该具体模型的企业授权、参数和价格。模型列表中的 generation 和 edit 单独计算，bootstrap 对应字段表示至少有一个模型可用。两项都无权使用时隐藏该别名。
 
 | 公司别名 | generations 文生图 | edits 图生图 |
 | --- | --- | --- |
-| everydayai-image-flare | gpt-image-2-5-flare-text-to-image | gpt-image-2-5-flare-image-to-image |
 | everydayai-image-sunburst | gpt-image-2-5-sunburst-text-to-image | gpt-image-2-5-sunburst-image-to-image |
 
 两个接口都使用第 4、5 节的身份和幂等请求头。首版 n 默认且仅支持 1，表示输出一张，与参考图数量无关。size 支持 auto 和 1024x1024，后者映射到 1:1、1K。其他尺寸和背景参数根据现有适配器及计费能力开放。不能准确映射时返回 400，禁止静默改变计价档位。
@@ -396,7 +396,7 @@ POST /api/v1/images/generations，Content-Type 为 application/json。要求非�
 
 ```json
 {
-  "model": "everydayai-image-flare",
+  "model": "everydayai-image-sunburst",
   "prompt": "画一只蓝色长耳兔，白色背景",
   "size": "1024x1024",
   "n": 1,
@@ -421,7 +421,7 @@ image[]=@reference.png
 
 **基线限制与实现检查**　[适配配置](../../backend/services/adapters/kie/configs.py) 两个编辑模型均列出 16 张、单张 30 MB、提示词 20000 字符。[网站上传](../../backend/api/routes/image.py) 的 100 MiB 不直接继承。联调前确认 MB 换算、总请求字节、解码像素、边长和输出上限，取代理、服务和模型可承受值中最严者。逐项测上限和上限加一，限制解码资源并清理失败残留。
 
-[resolve_image_generation_settings](../../backend/services/handlers/image_request_settings.py) 与 build_image_generate_kwargs 负责归一化入口核对。[图片适配器](../../backend/services/adapters/kie/image_adapter.py) 的 generate 仅在有图时调用 validate_image_urls，故 edits 必须先验非空。复用 _build_input_params、query_task 和 parse_callback 的语义，抽出单次提交边界。检查 [create_task_once](../../backend/services/adapters/kie/client.py) 的调试日志、默认重试和旁路上传路径，禁止发送未批准副本或记录 prompt_preview。四条映射在[注册配置](../../backend/config/kie_models.py)的 1K 用户价均为 6 积分，仅作基线对照，测试按同版本实际定价断言。
+[resolve_image_generation_settings](../../backend/services/handlers/image_request_settings.py) 与 build_image_generate_kwargs 负责归一化入口核对。[图片适配器](../../backend/services/adapters/kie/image_adapter.py) 的 generate 仅在有图时调用 validate_image_urls，故 edits 必须先验非空。复用 _build_input_params、query_task 和 parse_callback 的语义，抽出单次提交边界。检查 [create_task_once](../../backend/services/adapters/kie/client.py) 的调试日志、默认重试和旁路上传路径，禁止发送未批准副本或记录 prompt_preview。Sunburst 两条映射在[注册配置](../../backend/config/kie_models.py)的 1K 用户价均为 6 积分，仅作基线对照，测试按同版本实际定价断言。
 
 #### 两个接口的共同返回与结算
 
@@ -495,7 +495,7 @@ image[]=@reference.png
 | A | 默认企微扫码、短信、密码 → 换码 → bootstrap → 退出 | 二维码首屏加载和过期刷新、错误验证码和密码、切换后旧扫码迟到、首次建号、老账号、扫码取消、授权码重放、错误 PKCE、回调不匹配、禁用用户、跨企业、刷新及单设备退出 |
 | B | 模型目录 → 非流式聊天 → 积分流水 | 授权模型过滤、禁用模型直调、余额不足、正常扣费、重复请求、并发和重启后的账务一致性 |
 | C | 流式聊天 → 工具调用 → 本机回传结果 | 普通文本、中文分片、参数分片、多工具 ID、拒绝执行、断流、取消、超时、用量及退款 |
-| D | 文生图和图生图 → 本地保存 | Flare、Sunburst 各跑文生图和图生图，验证四条映射、输入顺序、输出可解码、按模型分别授权、费用与原价格一致 |
+| D | 文生图和图生图 → 本地保存 | Sunburst 跑文生图和图生图，验证两条映射并拒绝 Flare、输入顺序、输出可解码、按模型分别授权、费用与原价格一致 |
 | E | 图片异常恢复及网站回归 | 缺图、格式错误、超限、无权限均不提交或扣费。验证超时重试、重复回调、轮询竞态、失败退款。小蓝不新增网站会话或工作区文件，原网站上传与生图保持可用 |
 
 **A 批补充验收**　对同一个已绑定员工，Mac、Windows、本机浏览器分别走三种方式，逐次比对 user_id、org_id、权限、账本归属，固定账本快照时余额一致。另测未绑定、已移除、配置丢失、重复领码、假来源消息、跨设备领取、短信限流、并发核销、取消与换码竞争。旧网站找回密码、扫码绑定、企业登录必须回归。测试仅用模拟短信，真实发送另行授权。B–E 各测右上角余额在确认、退款、断流后与服务端一致。
@@ -514,7 +514,7 @@ python -m pytest -q tests/test_auth_service.py tests/test_wecom_oauth_service.py
 D、E 均为首期验收项。实施后由文档负责人整理以下联调包，另获授权再外发。
 
 - 三端扫码录屏与回调证据、组件版本和可信来源、取消与过期事件、原端领取示例、手机字段及限流、同账号比对、积分刷新时延。
-- 图片复用清单，标明具体复用函数、必要改动及理由。提供两种 HTTP 请求样例、四条模型映射的测试结果、图像限制、超时和结算说明。
+- 图片复用清单，标明具体复用函数、必要改动及理由。提供两种 HTTP 请求样例、两条 Sunburst 映射和 Flare 拒绝的测试结果、图像限制、超时和结算说明。
 
 - 实际路由、OpenAPI 文件、字段类型、响应包裹、凭据刷新与注销样例、模型别名及支持能力。全部使用虚构数据。
 - 不含密钥的测试环境接入说明、可执行的接口测试命令、SSE 文本和工具调用分片样例、计费前后断言。

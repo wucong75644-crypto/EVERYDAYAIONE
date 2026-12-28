@@ -7,6 +7,7 @@ from config.kie_models import KIE_MODEL_CONFIGS
 from services.adapters.dashscope.chat_adapter import DASHSCOPE_PRICING
 from services.adapters.factory import get_model_config
 from services.desktop_inference import InferenceError
+from services.desktop_video_price import VIDEO_MODELS, video_available
 from services.subscription_service import KNOWN_MODEL_IDS, SubscriptionService
 
 IMAGE_ALIASES = {
@@ -32,7 +33,7 @@ class ChatModel:
         config = get_model_config(self.model_id)
         price = DASHSCOPE_PRICING.get(self.model_id)
         return bool(
-            self.model_id == 'qwen3.8-flash'
+            self.model_id in DESKTOP_CHAT_IDS
             and self.model_id in KNOWN_MODEL_IDS and config
             and config.provider_model == self.model_id
             and 0 < self.context_window <= config.context_window
@@ -40,6 +41,14 @@ class ChatModel:
             and (not self.tools or config.supports_tools)
             and price and price.credits_per_1m_input > 0 and price.credits_per_1m_output > 0
         )
+
+
+DESKTOP_CHATS = (
+    ChatModel('xl-chat', 'qwen3.8-flash', 1_000_000, 131072),
+    ChatModel('deepseek-v3.2', 'deepseek-v3.2', 131_072, 65536),
+    ChatModel('kimi-k2.5', 'kimi-k2.5', 262_144, 32768),
+)
+DESKTOP_CHAT_IDS = frozenset(chat.model_id for chat in DESKTOP_CHATS)
 
 
 class SubscribedModels:
@@ -57,16 +66,18 @@ class SubscribedModels:
 
 
 class DesktopCatalog:
-    """The supplied policy must check the employee, enterprise and subscription."""
+    """Session checks enforce membership. The policy controls company and personal grants."""
 
-    def __init__(self, *, allow: Callable[[str, str, str], bool], chats=(), images=True):
+    def __init__(self, *, allow: Callable[[str, str, str], bool], chats=(), images=True, videos=False):
         self._allow = allow
         self._chats = {}
         for chat in chats:
-            if not chat.alias or chat.alias in IMAGE_ALIASES or chat.alias in self._chats:
+            if (not chat.alias or chat.alias in IMAGE_ALIASES or chat.alias in VIDEO_MODELS
+                    or chat.alias in self._chats):
                 raise ValueError('Invalid desktop model alias')
             self._chats[chat.alias] = chat
         self._images = images
+        self._videos = videos
 
     def _permitted(self, org_id, user_id, model_id):
         return bool(org_id and user_id and self._allow(org_id, user_id, model_id) is True)
@@ -80,7 +91,16 @@ class DesktopCatalog:
         return (self._images and model in KNOWN_MODEL_IDS and config.get('is_active') is True
                 and type(price) is int and price > 0 and self._permitted(org_id, user_id, model))
 
+    def can_read_video(self, org_id, user_id, model):
+        return (self._videos and any(model in variants for variants in VIDEO_MODELS.values())
+                and self._permitted(org_id, user_id, model))
+
+    def _video_allowed(self, org_id, user_id, model):
+        return self._videos and video_available() and self._permitted(org_id, user_id, model)
+
     def permits(self, org_id, user_id, model_id):
+        if any(model_id in variants for variants in VIDEO_MODELS.values()):
+            return self._video_allowed(org_id, user_id, model_id)
         if any(model_id in pair for pair in IMAGE_ALIASES.values()):
             return self._image_allowed(org_id, user_id, model_id)
         return any(chat.model_id == model_id and self._chat_allowed(org_id, user_id, chat)
@@ -114,14 +134,20 @@ class DesktopCatalog:
                 items.append(dict(**common, id=alias, capabilities=dict(
                     type='image', generation=generation, edit=edit,
                 )))
+        for alias, variants in VIDEO_MODELS.items():
+            if any(self._video_allowed(org_id, user_id, model) for model in variants):
+                items.append(dict(**common, id=alias, capabilities=dict(type='video', quote_required=True)))
         return dict(object='list', data=items)
 
     def __call__(self, org_id, user_id):
         items = self.models(org_id, user_id)['data']
         default = next((m['id'] for m in items if m['capabilities']['type'] == 'chat'), None)
-        return dict(default_model=default, capabilities=dict(
+        capabilities = dict(
             chat=default is not None,
             image_generation=any(m['capabilities'].get('generation') for m in items),
             image_edit=any(m['capabilities'].get('edit') for m in items),
             embeddings=False,
-        ))
+        )
+        if self._videos:
+            capabilities['video_generation'] = any(m['capabilities']['type'] == 'video' for m in items)
+        return dict(default_model=default, capabilities=capabilities)

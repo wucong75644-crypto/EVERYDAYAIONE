@@ -1,10 +1,23 @@
 # XL-01 小蓝联调交接
 
+## v1.3 视频联调（本地候选）
+
+1. 用原 Bearer 和 X-Org-Id 查 bootstrap 与模型目录。仅向有效蓝创员工开放。聊天默认 xl-chat，另有 deepseek-v3.2、kimi-k2.5。图片仅 Sunburst。视频须配置 KIE 和私有存储，参考音视频还需 ffprobe。
+2. POST /api/v1/videos/estimate 用 JSON 和唯一 Idempotency-Key。Wan 默认 720p 5 秒，预留 80 分。Kling 用 everydayai-kling-4 且须显式 sound 为 true，默认 1080p 5 秒，预留 213 分。均指无视频参考的普通动态范围。报价不扣费。
+
+```json
+{"model":"everydayai-wan-3","prompt":"文具包装正面，镜头缓慢推进","duration_seconds":5,"sound":false}
+```
+
+3. 展示 max_credits，经员工确认后，300 秒内以相同键和相同内容加 quote_id、max_credits 两字段 POST /api/v1/videos/generations。202 仅表示受理。quote_invalid 需重新报价。重复提交按 409 返回原单时查原编号，超时不得换键重发。
+4. GET /api/v1/videos/{request_id} 查看 phase、actual、max_credits 和 url。仅 confirmed 且有 url 时及时下载。链接临时有效，后续依赖供应商保留结果，不承诺永久可取。refunded 表示退款，unknown 保留原单待核。禁止记录链接和素材。按每分钟报价 20、提交 6、查询 120 次限流。
+5. assets 最多 20 个，每项传 kind、mime、data_base64，不传外部 URL。整个 JSON 含 Base64 最多 48 MiB。图片为 JPEG 或 PNG，单张最多 10 MiB。参考视频 MP4 需服务端测得整秒，参考音频 MP3 或 WAV。按模型校验组合。Kling 使用 image、end_image 和最多 8 个 keyframe，或使用 reference_image、reference_video 进入参考模式。Wan 可使用 reference_audio。详见[参数校验](../../backend/services/kie_video_models.py)和[价格及回退](TECH_小蓝接口契约与验收.md)。
+
 本页对应任务树内的隔离开发版本。先看[主管方案与进度](TECH_小蓝公司后端接口开发方案.md)、[报文样例及验收矩阵](TECH_小蓝接口契约与验收.md)和[桌面接口 OpenAPI](xiaolan-openapi.json)。生产启用范围见下文，发布状态另查受控发布回执。
 
 ## 生产接入
 
-[生产装配](../../backend/services/desktop_production.py) 仅由 APP_ENV=production 的服务入口加载。仅开放给蓝创组织（发行配置取 COMPANY），沿用员工身份与订阅校验。平台模型密钥在服务端使用。默认 API 来源为企微回调的 HTTPS 站点，回调不匹配时拒绝扫码。访问令牌 900 秒，设备会话最长 30 天。限流值见 QUOTAS，按 60 秒窗口执行。
+[生产装配](../../backend/services/desktop_production.py) 仅由 APP_ENV=production 的服务入口加载。仅开放给蓝创组织（发行配置取 COMPANY），沿用员工身份校验，小蓝白名单免个人订阅。平台模型密钥在服务端使用。默认 API 来源为企微回调的 HTTPS 站点，回调不匹配时拒绝扫码。访问令牌 900 秒，设备会话最长 30 天。限流值见 QUOTAS，按 60 秒窗口执行。
 
 登录页优先以顶层窗口打开返回的 qr_page_url，跨源 iframe 未授权。亦可使用 wecom_browser 和本机环回。受控发布重载现有代理，不安装仓库的首次配置模板，实际日志及嵌入策略须独立核查。398 与 399 在迁移事务中临时补齐外键列授权，保留原有授权。真实客户端、供应商计费与企业扫码仍需联调。以下隔离操作约束仅适用于本地复验。
 
@@ -45,11 +58,10 @@
 
 ## 3. 模型、限制与费用
 
-[目录](../../backend/services/desktop_catalog.py) 取企业授权与当前用户订阅交集。文本具体模型限制为 `qwen3.8-flash`，别名由服务端配置，生产别名 xl-chat 仅向具备订阅及授权的员工返回。输出上限看目录，max_tokens 与 max_completion_tokens 不可同时给出。[纯推理收费](../../backend/services/desktop_chat.py) 对 API 积分向上取整，否则按适配器用量估算，**不额外加 1**。网站收费规则保持原样。
+[目录](../../backend/services/desktop_catalog.py) 按公司白名单及服务配置过滤，蓝创有效成员无需个人订阅。输出上限看目录，max_tokens 与 max_completion_tokens 不可同时给出。[纯推理收费](../../backend/services/desktop_chat.py) 对 API 积分向上取整，否则按适配器用量估算，**不额外加 1**。网站收费规则保持原样。
 
 | 图片别名 | generations | edits |
 | --- | --- | --- |
-| everydayai-image-flare | gpt-image-2-5-flare-text-to-image | gpt-image-2-5-flare-image-to-image |
 | everydayai-image-sunburst | gpt-image-2-5-sunburst-text-to-image | gpt-image-2-5-sunburst-image-to-image |
 
 [请求限制](../../backend/api/routes/desktop_images.py)及[媒体处理](../../backend/services/desktop_images.py)按字节计算。提示词 1–20,000 字符，n 仅 1，size 支持 auto 或 1024x1024，仅返回 b64_json，拒绝 mask 和 background。文生图请求体最多 256,000 字节，编辑整个请求含表单边界最多 32,000,000 字节，PNG/JPEG 参考图 1–16 张，每张最多 30,000,000 字节。边长至多 8,192，像素总数至多 16,000,000，结果下载最多 12,000,000 字节。临时签名时长最多 3,600 秒。默认图片等待 120 秒、每 2 秒查询，须核实实际代理超时及下载域名白名单。按当前 1K 配置每张 6 分，执行前以实际模型价格复核。
@@ -70,7 +82,7 @@ python -m pytest -q tests/test_desktop_*.py tests/test_sms_delivery.py
 - 仅批准在全新测试库验证 [398 账务](../../backend/migrations/398_desktop_inference.sql)、[399 准入](../../backend/migrations/399_desktop_admission.sql)、[400 会话](../../backend/migrations/400_desktop_sessions.sql) 与对应[回退定义](../../backend/migrations/rollback/)。不得对已有库执行。夹具验证不能代替完整目标库兼容性。
 - 先停止新授权与派发，保留在途对账。[DesktopRecovery](../../backend/services/desktop_recovery.py) 的 notification 只按原供应商号查询，sweep 对明确未提交的预留释放，未知项保留原请求号。确认工作进程、回调入口和周期调度实际接线后再验收，不以类存在推定会自动运行。
 - 退出桌面装配，复验默认网站。仅在上述隔离库逆序验证 400 撤销会话并保留凭据历史、399 移除准入函数并保留批准记录、398 遇账务记录拒绝删表。禁止清空流水绕过保护。
-- 待 Mac、Windows 和本机浏览器实测扫码、切换、刷新、工具拒绝与续传、四条图片映射、临时对象清理、余额时延和真实错误链路。另核 Sentry、真实供应商超时与跨进程恢复。以上均不作为上线结论。
+- 待 Mac、Windows 和本机浏览器实测扫码、切换、刷新、工具拒绝与续传、两条 Sunburst 图片映射、临时对象清理、余额时延和真实错误链路。另核 Sentry、真实供应商超时与跨进程恢复。以上均不作为上线结论。
 
 ## 最终隔离复验与开放前检查
 

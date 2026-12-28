@@ -5,8 +5,10 @@ import oss2
 
 from api.routes.desktop import build_desktop
 from services.adapters.kie.client import KieClient
-from services.desktop_catalog import ChatModel
+from services.desktop_catalog import DESKTOP_CHATS, DESKTOP_CHAT_IDS, IMAGE_ALIASES
 from services.desktop_images import DesktopImages, PrivateReferences
+from services.desktop_video_price import VIDEO_MODELS
+from services.desktop_video_provider import DesktopVideoProvider
 from services.desktop_wecom import _origin
 from services.model_gateway import get_model_gateway
 from services.sms_service import get_sms_service
@@ -19,6 +21,8 @@ QUOTAS = {
     '/api/v1/models': 120, '/api/v1/chat/completions': 60,
     '/api/v1/images/generations': 10, '/api/v1/images/edits': 10,
     '/api/desktop/requests/{request_id}': 120,
+    '/api/v1/videos/estimate': 20, '/api/v1/videos/generations': 6,
+    '/api/v1/videos/{request_id}': 120,
 }
 
 
@@ -54,21 +58,28 @@ def build_production(settings):
     except (ValueError, oss2.exceptions.ClientError):
         # Disable edits without impacting website login or ordinary generation.
         storage = None
-    images = DesktopImages(client=KieClient(settings.kie_api_key or ''), storage=storage,
+    kie_key = (settings.kie_api_key or '').strip()
+    images = DesktopImages(client=KieClient(kie_key), storage=storage,
                            result_hosts={'tempfile.aiquickdraw.com'})
+
+    videos = DesktopVideoProvider(kie_key, storage) if kie_key and storage else None
 
     def grant(org, user, model):
         if org != COMPANY or not user:
             return False
-        if model == 'qwen3.8-flash':
-            return bool(settings.dashscope_api_key)
-        return bool(settings.kie_api_key and (storage or not model.endswith('-image-to-image')))
+        if model in DESKTOP_CHAT_IDS:
+            return bool((settings.dashscope_api_key or '').strip())
+        if any(model in variants for variants in VIDEO_MODELS.values()):
+            return videos is not None
+        if model not in IMAGE_ALIASES['everydayai-image-sunburst']:
+            return False
+        return bool(kie_key and (storage or not model.endswith('-image-to-image')))
 
     return build_desktop(
         db=get_db(), redis=get_redis_client(), enabled_orgs={COMPANY},
         public_origin=origin, model_base_url=origin+'/api/v1', frame_origins=[origin],
         quotas=QUOTAS, access_seconds=900, family_seconds=30*86400,
         enterprise_grant=grant, price_version='xl-v1',
-        chat_models=[ChatModel('xl-chat', 'qwen3.8-flash', 1_000_000, 131072)],
-        chat=get_model_gateway(), images=images, sms=get_sms_service(),
+        chat_models=DESKTOP_CHATS, require_subscription=False,
+        chat=get_model_gateway(), images=images, sms=get_sms_service(), videos=videos,
     )

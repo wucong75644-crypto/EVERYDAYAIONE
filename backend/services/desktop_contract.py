@@ -37,14 +37,15 @@ def _responses():
     message = _object(role=text, content=optional_text)
     message['properties']['tool_calls'] = _array(
         _object(id=text, type=text, function=_object(name=text, arguments=text)))
+    caps = _object(chat=flag, image_generation=flag, image_edit=flag, embeddings=flag)
+    caps['properties']['video_generation'] = flag
     return {
         'start': attempt, 'result': {'oneOf': [grant, status]}, 'cancel': _object(status={'const': 'cancelled'}),
         'phone': grant, 'password': grant, 'send-code': _object(message=text),
         'exchange': session, 'refresh': session, 'logout': _object(message=text),
         'bootstrap': _object(user=_object(id=text, display_name=text), org=_object(id=text, name=text),
                              credits=_object(balance=number, unit=text), model_base_url=text,
-                             default_model=optional_text, capabilities=_object(
-                                 chat=flag, image_generation=flag, image_edit=flag, embeddings=flag)),
+                             default_model=optional_text, capabilities=caps),
         'models': _object(object=text, data=_array(model)),
         'completions': _object(id=text, created=number, model=text, object=text,
                                usage=_object(prompt_tokens=number, completion_tokens=number,
@@ -53,14 +54,14 @@ def _responses():
         '{request_id}': _object(request_id=text, phase=text, actual=optional_int, usage={'type': 'object'}),
         'usage': _object(data=_array(_object(user_id=text, alias=text, model_id=text, phase=text,
                                              requests=number, credits=optional_int, tokens=optional_int,
-                                             images=optional_int))),
+                                             videos=optional_int, images=optional_int))),
     }
 
 
 def export():
-    app = FastAPI(title='EverydayAi 小蓝', version='1.2')
+    app = FastAPI(title='EverydayAi 小蓝', version='1.3')
     # Generate schemas without constructing a provider or a DB connection.
-    stub = SimpleNamespace(permits=None)
+    stub = SimpleNamespace(permits=None, redis=None)
     mount_desktop(app, DesktopServices(**{field: stub for field in DesktopServices.__annotations__}))
     doc = app.openapi()
     doc['components']['securitySchemes'] = {
@@ -71,7 +72,7 @@ def export():
         for method, operation in methods.items():
             responses = operation['responses']
             name = path.rsplit('/', 1)[1]
-            if name in schemas:
+            if name in schemas and '/videos/' not in path:
                 responses['200']['content']['application/json']['schema'] = schemas[name]
             admin = path.startswith('/api/org/')
             if not admin:
@@ -83,7 +84,7 @@ def export():
                 operation['parameters'] = params + [_header('X-Org-Id')]
             if path.startswith('/api/v1/') and method == 'post':
                 operation['parameters'].extend([_header('Idempotency-Key'), _header('X-Task-Id', False)])
-                responses['200']['headers'] = {'X-Request-Id': {'schema': {'type': 'string'}}}
+                responses['202' if '202' in responses else '200']['headers'] = {'X-Request-Id': {'schema': {'type': 'string'}}}
                 if path.endswith('completions'):
                     responses['200']['content']['text/event-stream'] = {'schema': {'type': 'string'}}
             if not admin:

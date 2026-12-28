@@ -29,11 +29,18 @@ def pool(chat_image_postgres_socket):
         c.execute("ALTER TABLE credits_history ADD COLUMN related_id uuid")
         c.execute("ALTER TYPE credits_change_type ADD VALUE 'conversation_cost'")
         c.execute("ALTER TYPE credits_change_type ADD VALUE 'image_generation_cost'")
+        c.execute("ALTER TYPE credits_change_type ADD VALUE 'video_generation_cost'")
         c.execute((SQL/'040_atomic_refund_credits.sql').read_text())
         c.execute(UP)
         c.execute(DOWN)
         c.execute(UP)
         c.execute(UP)
+
+        video = (SQL/'402_desktop_video.sql').read_text()
+        c.execute(video)
+        c.execute((SQL/'rollback/402_desktop_video_rollback.sql').read_text())
+        c.execute(video)
+        c.execute(video)
 
     def role(conn):
         conn.execute('SET ROLE everydayai')

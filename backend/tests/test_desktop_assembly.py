@@ -17,7 +17,7 @@ from services.desktop_contract import export
 def test_config_and_docs():
     doc = export()
     assert doc == json.loads((Path(__file__).parents[2]/'docs/document/xiaolan-openapi.json').read_text())
-    assert len(doc['paths']) == 16
+    assert len(doc['paths']) == 19
     routes = {r.path for r in create_app().routes}
     assert not routes.intersection(doc['paths'])
     deps = DesktopServices(**{name: Mock() for name in DesktopServices.__annotations__})

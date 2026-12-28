@@ -102,6 +102,10 @@ class InferenceRoute(APIRoute):
                         if _header(request, 'content-type').partition(';')[0].strip().lower() != 'application/json':
                             return error(400, 'invalid_request', '请使用 JSON')
                         limit = min(limit, 4 << 20)
+                    if '/videos/' in request.url.path:
+                        if _header(request, 'content-type').partition(';')[0].strip().lower() != 'application/json':
+                            return error(400, 'invalid_request', '请使用 JSON')
+                        limit = min(limit, 48 << 20)
                     length = _header(request, 'content-length')
                     if not length.isascii() or not length.isdigit() or int(length) > limit:
                         return error(400, 'invalid_request', '请提供限制内的请求长度')

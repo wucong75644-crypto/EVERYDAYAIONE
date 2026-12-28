@@ -38,6 +38,23 @@ def test_company_production_routes_and_tenant_boundary(monkeypatch, cluster, dat
     deps = build_production(settings)
     assert isinstance(deps, DesktopServices)
     assert deps.sessions.enabled_orgs == {COMPANY}
+    monkeypatch.setattr('services.desktop_catalog.video_available', lambda: True)
+    assert deps.catalog.models(other, 'employee')['data'] == []
+    for concrete in ('wan/3-0-video', 'kling-4.0/reference-to-video', 'kling-4.0/keyframe-to-video'):
+        assert deps.catalog.permits(COMPANY, 'employee', concrete)
+        assert not deps.catalog.permits(other, 'employee', concrete)
+    assert not deps.catalog.permits(COMPANY, 'employee', 'wan/3-0-video-prime')
+    assert not deps.catalog.permits(COMPANY, 'employee', 'everydayai-kling-4')
+    for missing in ('kie_api_key', 'oss_bucket_name'):
+        limited = build_production(settings.model_copy(update={missing: ''}))
+        assert limited.videos is None
+        assert 'video_generation' not in limited.catalog(COMPANY, 'employee')['capabilities']
+        assert not limited.catalog.permits(COMPANY, 'employee', 'wan/3-0-video')
+    monkeypatch.setattr('services.desktop_catalog.video_available', lambda: False)
+    assert not deps.catalog.permits(COMPANY, 'employee', 'wan/3-0-video')
+    for mode in ('text-to-image', 'image-to-image'):
+        assert deps.catalog.permits(COMPANY, 'employee', 'gpt-image-2-5-sunburst-' + mode)
+        assert not deps.catalog.permits(COMPANY, 'employee', 'gpt-image-2-5-flare-' + mode)
     app = server_app(settings)
     assert set(export()['paths']) <= {r.path for r in app.routes}
     # Never start the real site lifespan or load the external WeCom JavaScript.

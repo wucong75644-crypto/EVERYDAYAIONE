@@ -5,7 +5,8 @@ from services.desktop_inference import Operation
 
 
 class DesktopRecovery:
-    def __init__(self, ledger, images):
+    def __init__(self, ledger, images, videos=None):
+        self.videos = videos
         self.ledger = ledger
         self.images = images
 
@@ -29,6 +30,12 @@ class DesktopRecovery:
                     # The phase lock prevents a late dispatch from authorizing an external call.
                     if await asyncio.to_thread(self.ledger.release_unsubmitted, actor):
                         continue
+                elif row.get('route') == '/api/v1/videos/generations':
+                    if self.videos and row['provider_id']:
+                        from services.desktop_video import reconcile_video
+                        done, _ = await reconcile_video(self.videos, Operation(self.ledger, actor), row)
+                        if done:
+                            continue
                 elif row['provider_id'] and await self.notification(row['provider_id']):
                     continue
             except Exception:

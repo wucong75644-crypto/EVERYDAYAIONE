@@ -25,7 +25,8 @@ from tests.test_desktop_production import COMPANY, ORIGIN
 cluster = flow.cluster
 database = flow.database
 isolated_redis = flow.isolated_redis
-ALIASES = ('everydayai-image-flare', 'everydayai-image-sunburst')
+ALIASES = ('everydayai-image-sunburst',)
+VIDEOS = ('everydayai-wan-3', 'everydayai-kling-4')
 
 
 @pytest.fixture(scope="module")
@@ -73,6 +74,7 @@ async def test_bound_employee_callback_models(monkeypatch, employee, database, i
         return httpx.Response(200, json={'errcode': 0, 'userid': 'existing'})
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', provider)
+    monkeypatch.setattr('services.desktop_catalog.video_available', lambda: True)
     app = server_app(settings)
     app.dependency_overrides[get_db] = lambda: database
     path = isolated_redis.connection_pool.connection_kwargs['path']
@@ -112,7 +114,10 @@ async def test_bound_employee_callback_models(monkeypatch, employee, database, i
 
         initial = await bootstrap()
         assert initial['user']['id'] == employee and initial['credits']['balance'] == 37
-        assert initial['default_model'] is None and await catalog() == []
+        assert initial['default_model'] == 'xl-chat'
+        assert [item['id'] for item in await catalog()] == [
+            'xl-chat', 'deepseek-v3.2', 'kimi-k2.5', *ALIASES, *VIDEOS,
+        ]
         with database.pool.connection() as c:
             for model in ['qwen3.8-flash'] + [f'gpt-image-2-5-{v}-{mode}' for v in ('flare', 'sunburst')
                                              for mode in ('text-to-image', 'image-to-image')]:
@@ -121,9 +126,21 @@ async def test_bound_employee_callback_models(monkeypatch, employee, database, i
         assert updated['default_model'] == 'xl-chat'
         assert all(updated['capabilities'][k] for k in ('chat', 'image_generation', 'image_edit'))
         modes = {m['id']: m['capabilities'] for m in await catalog()}
-        assert set(modes) == {'xl-chat', *ALIASES}
+        assert set(modes) == {'xl-chat', 'deepseek-v3.2', 'kimi-k2.5', *ALIASES, *VIDEOS}
+        assert updated['capabilities']['video_generation']
+        assert all(modes[alias] == dict(type='video', quote_required=True) for alias in VIDEOS)
+        monkeypatch.setattr('services.desktop_catalog.video_available', lambda: False)
+        assert not (await bootstrap())['capabilities']['video_generation']
+        assert not set(VIDEOS).intersection(item['id'] for item in await catalog())
         for alias in ALIASES:
             assert modes[alias]['generation'] and modes[alias]['edit']
+        # Even a personal Flare subscription must not allow direct requests.
+        for alias in ('everydayai-image-flare', 'gpt-image-2-5-flare-text-to-image'):
+            denied = await client.post(
+                '/api/v1/images/generations', json={'model': alias, 'prompt': 'test'},
+                headers={**headers, 'Idempotency-Key': str(uuid4())},
+            )
+            assert denied.status_code == 403 and denied.json()['error']['code'] == 'model_forbidden'
         with database.pool.connection() as c:
             assert c.execute("SELECT count(*) FROM org_members WHERE org_id=%s",
                              (COMPANY,)).fetchone()['count'] == 1

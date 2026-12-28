@@ -27,13 +27,17 @@ class DesktopServices:
     enforce_limit: object
     chat: object
     images: object
+    videos: object = None
 
 
 def mount_desktop(app, config: DesktopServices):
-    if any(value is None for value in vars(config).values()):
+    if any(value is None for k, value in vars(config).items() if k != 'videos'):
         raise ValueError('Incomplete desktop configuration')
     app.state.desktop_wecom = config.wecom
-    app.state.desktop_recovery = DesktopRecovery(config.ledger, config.images)
+    app.state.desktop_recovery = DesktopRecovery(config.ledger, config.images, config.videos)
+    if config.videos is not None:
+        from services.desktop_video import video_router
+        app.include_router(video_router(config.catalog, config.videos, config.sessions.redis))
     bind_inference(app, sessions=config.sessions, ledger=config.ledger,
                    enforce_limit=config.enforce_limit, permits=config.catalog.permits)
     app.include_router(phone_router(
@@ -71,7 +75,8 @@ def mount_desktop(app, config: DesktopServices):
 
 def build_desktop(*, db, redis, enabled_orgs, public_origin, model_base_url,
                   frame_origins, quotas, access_seconds, family_seconds,
-                  enterprise_grant, price_version, chat_models, chat, images, sms):
+                  enterprise_grant, price_version, chat_models, chat, images, sms,
+                  require_subscription=True, videos=None):
     """Explicit composition root. Never derive enterprise policy from incoming requests."""
     from api.routes.desktop_auth import RedisDesktopLimit
     from services.desktop_catalog import DesktopCatalog, SubscribedModels
@@ -84,6 +89,8 @@ def build_desktop(*, db, redis, enabled_orgs, public_origin, model_base_url,
     required = {'qr', 'bootstrap', 'logout', 'usage', 'start', 'send', 'verify', 'result', 'exchange', 'refresh', 'cancel',
                 '/api/v1/models', '/api/v1/chat/completions', '/api/v1/images/generations',
                 '/api/v1/images/edits', '/api/desktop/requests/{request_id}'}
+    if videos is not None:
+        required.update(('/api/v1/videos/estimate', '/api/v1/videos/generations', '/api/v1/videos/{request_id}'))
     if missing := required.difference(quotas):
         raise ValueError(f'Missing desktop quotas: {sorted(missing)}')
     orgs = frozenset(enabled_orgs)
@@ -92,7 +99,8 @@ def build_desktop(*, db, redis, enabled_orgs, public_origin, model_base_url,
                                          access_seconds=access_seconds, family_seconds=family_seconds)
     wecom = DesktopWecom(sessions, WecomOAuthService(db), public_origin=public_origin,
                           frame_origins=frame_origins, admission=DesktopAdmission(db))
-    catalog = DesktopCatalog(allow=SubscribedModels(db, enterprise_grant), chats=chat_models)
+    allow = enterprise_grant if require_subscription is False else SubscribedModels(db, enterprise_grant)
+    catalog = DesktopCatalog(allow=allow, chats=chat_models, videos=videos is not None)
     return DesktopServices(sessions, identity, sms, wecom, catalog,
                            DesktopLedger(db.pool, price_version=price_version),
-                           RedisDesktopLimit(redis, quotas), chat, images)
+                           RedisDesktopLimit(redis, quotas), chat, images, videos)

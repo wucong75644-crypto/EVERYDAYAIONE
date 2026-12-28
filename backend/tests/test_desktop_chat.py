@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from api.routes.desktop_chat import chat_router
 from services.adapters.dashscope.chat_adapter import DashScopeChatAdapter
 from services.adapters.types import StreamChunk
-from services.desktop_catalog import ChatModel, DesktopCatalog, IMAGE_ALIASES, SubscribedModels
+from services.desktop_catalog import DESKTOP_CHATS, ChatModel, DesktopCatalog, IMAGE_ALIASES, SubscribedModels
 from services.desktop_chat import actual_credits
 from services.desktop_inference import InferenceError, bind_inference
 from services.model_gateway import ModelGateway
@@ -58,7 +58,7 @@ def system(monkeypatch):
         return httpx.Response(server.status, stream=Data(server.events))
 
     def factory(model, **kwargs):
-        assert model == MODEL and kwargs['org_id'] == 'company'
+        assert model in server.allowed and kwargs['org_id'] == 'company'
         adapter = DashScopeChatAdapter('mock', model, session_cache_enabled=False)
         adapter._client = httpx.AsyncClient(base_url='https://invalid.example/',
                                            transport=httpx.MockTransport(transport))
@@ -66,7 +66,7 @@ def system(monkeypatch):
 
     server.catalog = DesktopCatalog(
         allow=lambda org, user, model: org == 'company' and user == 'employee' and model in server.allowed,
-        chats=[CHAT],
+        chats=DESKTOP_CHATS,
     )
     gateway = ModelGateway(adapter_factory=factory, event_publisher=Mock())
     app = FastAPI()
@@ -135,14 +135,20 @@ def test_stream_and_usage(system):
     assert start['id'] == stop['id'] == usage['id']
 
 
+@pytest.mark.parametrize('chat,cost', zip(DESKTOP_CHATS, (2, 5, 13)))
 @pytest.mark.parametrize('stream', [True, False])
-def test_parallel_tools_and_local_rejection(system, stream):
+def test_parallel_tools_and_local_rejection(system, stream, chat, cost):
+    system.allowed = {chat.model_id}
     first = [dict(index=i, id=f'call-{i}', type='function',
                   function=dict(name='local_status', arguments='{')) for i in (0, 1)]
     tails = [dict(index=i, function=dict(arguments='}')) for i in (1, 0)]
     system.events = [part(tool_calls=first), part(tool_calls=tails), part('tool_calls'),
                      {'usage': USAGE}, '[DONE]']
-    r = system.client.post(PATH, json=QUESTION | dict(stream=stream, tools=TOOLS, tool_choice='auto'))
+    r = system.client.post(PATH, json=QUESTION | dict(model=chat.alias, stream=stream,
+                                                      tools=TOOLS, tool_choice='auto', max_tokens=30000))
+    assert system.posted[0]['model'] == chat.model_id
+    assert system.posted[0]['max_tokens'] == 30000
+    assert system.ledger.finish.call_args.args[1:] == (cost, USAGE)
     assert r.status_code == 200, r.text
     assert system.posted[0]['tool_choice'] == 'auto'
     if stream:
@@ -157,7 +163,7 @@ def test_parallel_tools_and_local_rejection(system, stream):
                dict(role='tool', tool_call_id='call-1', content='员工拒绝'),
                dict(role='tool', tool_call_id='call-0', content='在线')]
     system.events = [part('stop', content='收到'), {'usage': USAGE}, '[DONE]']
-    r = system.client.post(PATH, json=dict(model=CHAT.alias, messages=history),
+    r = system.client.post(PATH, json=dict(model=chat.alias, messages=history),
                            headers={'Idempotency-Key': 'next'})
     assert r.status_code == 200
     assert system.posted[-1]['messages'][-2:] == history[-2:]
@@ -278,3 +284,22 @@ def test_model_revocation_while_waiting_for_gateway_slot(system, monkeypatch, st
     system.ledger.failed.assert_called_once()
     system.ledger.finish.assert_not_called()
     system.ledger.uncertain.assert_not_called()
+
+
+def test_video_catalog_default_off_and_per_variant_policy(monkeypatch):
+    monkeypatch.setattr('services.desktop_catalog.video_available', lambda: True)
+    allowed = {'kling-4.0/reference-to-video'}
+
+    def allow(org, user, model):
+        return model in allowed
+
+    default = DesktopCatalog(allow=allow)
+    assert 'video_generation' not in default('company', 'employee')['capabilities']
+    assert not default.permits('company', 'employee', 'kling-4.0/reference-to-video')
+    live = DesktopCatalog(allow=allow, videos=True)
+    assert [m['id'] for m in live.models('company', 'employee')['data']] == ['everydayai-kling-4']
+    assert live.permits('company', 'employee', 'kling-4.0/reference-to-video')
+    assert not live.permits('company', 'employee', 'kling-4.0/keyframe-to-video')
+    allowed.clear()
+    assert not live('company', 'employee')['capabilities']['video_generation']
+    assert not live.permits('company', 'employee', 'kling-4.0/reference-to-video')

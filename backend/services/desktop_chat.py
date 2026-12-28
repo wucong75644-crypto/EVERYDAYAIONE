@@ -112,6 +112,7 @@ class ChatRequest(Input):
             'messages', 'temperature', 'tools', 'tool_choice',
         })
         args['max_tokens'] = max_tokens
+        args['desktop_output_cap'] = True
         return args
 
 
