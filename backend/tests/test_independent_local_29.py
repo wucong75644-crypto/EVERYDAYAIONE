@@ -53,7 +53,8 @@ async def test_local_error_keeps_independent_followup(monkeypatch, failure, reve
     specs, handlers, effects = isolated_tools("sum_values")
     for spec in specs:
         registry.register(spec)
-    monkeypatch.setattr(tools, "build_legacy_catalog", lambda: registry)
+    from tests.tool_runtime_support import install_test_catalog
+    install_test_catalog(monkeypatch, registry)
     monkeypatch.setattr(
         "services.permissions.checker.PermissionChecker.check_many",
         AsyncMock(return_value={"fixture.calculate"}),

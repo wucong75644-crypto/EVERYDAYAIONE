@@ -1,4 +1,6 @@
 """MCP result snapshots in Actor checkpoints; never an execution permission."""
+import re
+
 from .mcp_allowlist import TOOL_NAME
 from .result_payload import encode_result, validate_payload
 
@@ -17,6 +19,14 @@ def restore_invocations(replay_context, runtime):
                 or not isinstance(row["tool_call_id"], str) or not row["tool_call_id"]
                 or row["tool_call_id"] in saved):
             raise ValueError("MCP_CHECKPOINT_INVALID")
+        # Managed data lives only in the fenced ledger. This fingerprint is
+        # non-authoritative and cannot be consumed as a result or permission.
+        if isinstance(row["result"], dict) and set(row["result"]) == {"managed_fingerprint"}:
+            fingerprint = row["result"]["managed_fingerprint"]
+            if not isinstance(fingerprint, str) or not re.fullmatch("[0-9a-f]{64}", fingerprint):
+                raise ValueError("MCP_CHECKPOINT_INVALID")
+            saved[row["tool_call_id"]] = row
+            continue
         extension = row["result"].get("tool_result") if isinstance(row["result"], dict) else None
         audit = extension.get("audit") if isinstance(extension, dict) else None
         if (not isinstance(audit, dict) or audit.get("tool_name") != TOOL_NAME
@@ -31,8 +41,24 @@ def restore_invocations(replay_context, runtime):
 
 
 def remember_invocation(runtime, result):
+    if result.audit.get("tool_name") != TOOL_NAME:
+        from services.task_execution.reducer import digest
+        audit = result.audit.get("origin", result.audit)
+        if not audit.get("credential_version"):
+            return
+        from services.tool_invocation_store import hash_tool_arguments
+        from .spec import thaw
+        fingerprint = digest([runtime.task_id, runtime.turn_id, runtime.conversation_id,
+                              audit["tool_call_id"], audit["actor_user_id"], audit["org_id"],
+                              audit["connector_id"], audit["capability"], audit["profile_version"],
+                              audit["credential_version"], audit["tool_name"], audit["remote_tool_name"],
+                              audit.get("args_hash") or hash_tool_arguments(thaw(audit["args"])),
+                              audit["result_sha256"]])
+        payload = {"managed_fingerprint": fingerprint}
+    else:
+        payload = encode_result(result)
     row = {"task_id": runtime.task_id, "turn_id": runtime.turn_id,
-           "tool_call_id": result.audit["tool_call_id"], "result": encode_result(result)}
+           "tool_call_id": result.audit["tool_call_id"], "result": payload}
     proposed = dict(runtime.mcp_invocations)
     proposed[row["tool_call_id"]] = row
     runtime.mcp_invocations = restore_invocations({"mcp_invocations": list(proposed.values())}, runtime)

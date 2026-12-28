@@ -43,22 +43,54 @@ def preflight_allowed_tool_names(org_id: str) -> set[str]:
     return set(_preflight_tools(org_id).advertised)
 
 
-def _preflight_tools(org_id: str):
+async def planning_catalog(db, org_id, owner):
+    from services.tools.catalog import request_catalog
+    from services.tools.runtime_context import catalog_context
+    from dataclasses import replace
+
+    context = replace(catalog_context(org_id), actor_user_id=str(owner), workspace_owner_id=str(owner),
+                      execution_mode="preflight")
+    return await request_catalog(db, context) if owner else None
+
+
+async def bind_scheduled_catalog(executor, policy):
+    """Bind only exact current versions selected in this approved schedule."""
+    from services.tools.catalog import request_catalog
+    from services.tools.registry import ToolRegistry
+
+    pins = policy.get("managed_capabilities", {})
+    if not pins:
+        return True  # A fresh executor has static tools only.
+    runtime = executor.tool_runtime
+    if not isinstance(pins, dict) or not pins.keys() <= set(policy["allowed_tools"]):
+        return False
+    current = await request_catalog(executor.db, runtime.context())
+    retained = [spec for spec in current.specs() if not getattr(spec, "managed_read", None)]
+    for name, required in pins.items():
+        spec = current.get(name)
+        if not getattr(spec, "managed_read", None) or spec.capability != required:
+            return False
+        retained.append(spec)
+    runtime.bind_catalog(ToolRegistry(retained))
+    return True
+
+
+def _preflight_tools(org_id: str, *, registry=None, owner=None):
     """预检可用工具：只允许读取或隔离沙盒计算，禁止业务副作用。"""
     from services.tools import build_legacy_catalog, ToolPolicy, ToolContext, LegacyAdvertisement
     from core.config import get_settings
-    registry = build_legacy_catalog()
+    registry = registry or build_legacy_catalog()
     names = frozenset(s.name for s in registry.specs() if "preflight" in s.policy_rules.execution_modes)
     settings = get_settings()
     context = ToolContext(
-        actor_user_id="preflight-catalog", workspace_owner_id="preflight-catalog",
+        actor_user_id=owner or "preflight-catalog", workspace_owner_id=owner or "preflight-catalog",
         org_id=org_id, context_scope="user", personal_context_allowed=True,
         agent_domain="general", permission_mode="auto", execution_mode="preflight",
         task_id="preflight-catalog", authorized_tool_names=names,
         authorization_snapshot={"version": 1, "allowed_tools": sorted(names)},
-        feature_flags={key: getattr(settings, key) is True for key in (
+        feature_flags={key: getattr(settings, key, False) is True for key in (
             "file_workspace_enabled", "sandbox_enabled", "crawler_enabled", "agent_reach_enabled",
-            "kb_legacy_search_enabled",
+            "kb_legacy_search_enabled", "mcp_connectors_enabled",
         )},
     )
     return registry.resolve(context, policy=ToolPolicy(registry),
@@ -77,6 +109,7 @@ class ScheduledExecutionPolicy:
     allow_empty_result: bool = False
     version: int = 1
     evidence_hash: str | None = None
+    managed_capabilities: tuple[tuple[str, str], ...] = ()
 
     @classmethod
     def from_dict(cls, value: Dict[str, Any] | None, *, timeout_sec: int) -> "ScheduledExecutionPolicy":
@@ -95,11 +128,13 @@ class ScheduledExecutionPolicy:
             allow_empty_result=value.get("allow_empty_result") is True,
             version=int(value.get("version", 1)),
             evidence_hash=value.get("evidence_hash"),
+            managed_capabilities=tuple(sorted(value.get("managed_capabilities", {}).items())),
         )
 
     def as_dict(self) -> Dict[str, Any]:
         return {
             "version": self.version,
+            **({"managed_capabilities": dict(self.managed_capabilities)} if self.managed_capabilities else {}),
             **({"evidence_hash": self.evidence_hash} if self.evidence_hash else {}),
             "allowed_tools": sorted(self.allowed_tools),
             "required_tools": sorted(self.required_tools),
@@ -114,7 +149,7 @@ class PlanInputError(ValueError):
     """可写入变更事件的校验原因。只使用固定文案和步骤序号。"""
 
 
-def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec: int) -> tuple[Dict[str, Any], ScheduledExecutionPolicy]:
+def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec: int, specs=None) -> tuple[Dict[str, Any], ScheduledExecutionPolicy]:
     """校验模型规划并编译为系统可执行的 policy，拒绝模型虚构的能力。"""
     if not isinstance(raw, dict):
         raise PlanInputError("规划结果不是对象")
@@ -176,9 +211,10 @@ def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec
     except ValueError as exc:
         raise PlanInputError(str(exc)) from None
     evidence = output["required_evidence"]
+    pins = {name: specs[name].capability for name in allowed if specs and getattr(specs[name], "managed_read", None)}
     candidate = PlanCandidate(
         target={"resource_type": "scheduled_task"},
-        input_contract={"type": "scheduled_task_definition"},
+        input_contract={"type": "scheduled_task_definition", **({"managed_capabilities": pins} if pins else {})},
         output_contract=output,
         steps=tuple(
             PlanStep(
@@ -193,7 +229,9 @@ def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec
         ),
         risk_info={"execution_mode": "scheduled"},
     )
-    validation = PlannerFramework(CapabilityRegistry.from_names(available_tools)).validator.validate(
+    capabilities = (CapabilityRegistry.from_specs(specs[name] for name in available_tools)
+                    if specs is not None else CapabilityRegistry.from_names(available_tools))
+    validation = PlannerFramework(capabilities).validator.validate(
         candidate, execution_mode="scheduled",
     )
     if not validation.valid:
@@ -213,6 +251,7 @@ def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec
     }
     policy = ScheduledExecutionPolicy(
         allowed_tools=frozenset(allowed),
+        managed_capabilities=tuple(sorted(pins.items())),
         required_tools=frozenset(validation.tool_policy["required_tools"]),
         tool_timeout_sec=min(75.0, max(10.0, timeout_sec - 15.0)),
         erp_step_timeout_sec=min(60.0, max(5.0, timeout_sec - 20.0)),
@@ -238,7 +277,7 @@ def parse_json_object(text: str) -> Dict[str, Any]:
     return value
 
 
-async def create_plan(*, db: Any, org_id: str, definition: Dict[str, Any]) -> tuple[Dict[str, Any], ScheduledExecutionPolicy]:
+async def create_plan(*, db: Any, org_id: str, definition: Dict[str, Any], registry=None, owner=None) -> tuple[Dict[str, Any], ScheduledExecutionPolicy]:
     """由模型选择工具和初始路径；系统随后验证并收敛权限。"""
     from core.config import get_settings
     from services.model_gateway import (
@@ -247,9 +286,9 @@ async def create_plan(*, db: Any, org_id: str, definition: Dict[str, Any]) -> tu
         get_model_gateway,
     )
 
-    resolved = _preflight_tools(org_id)
+    resolved = _preflight_tools(org_id, registry=registry, owner=owner)
     from services.skills.scheduled import snapshot_ceiling, EMPTY_SNAPSHOT
-    available = snapshot_ceiling(definition.get("skill_revision_snapshot", EMPTY_SNAPSHOT), resolved.advertised)
+    available = snapshot_ceiling(definition.get("skill_revision_snapshot", EMPTY_SNAPSHOT), resolved.advertised, registry=registry)
     from services.tools.model_contracts import offered_description
     tool_descriptions = [
         {"name": name, "description": description[:280]}
@@ -299,11 +338,14 @@ async def create_plan(*, db: Any, org_id: str, definition: Dict[str, Any]) -> tu
         },
     }
     settings = get_settings()
+    from services.scheduler.managed_stream import ManagedStream
+    guard = ManagedStream(db, resolved.context, (resolved.advertised[t["name"]] for t in tool_descriptions))
     model_gateway = get_model_gateway().open_chat(
         ModelCallRequest(
             model_id=getattr(settings, "agent_loop_model", None) or "qwen3.8-flash",
             org_id=org_id,
             db=db,
+            prepare_stream=guard.prepare_stream if guard.bindings else None,
         )
     )
     try:
@@ -316,7 +358,7 @@ async def create_plan(*, db: Any, org_id: str, definition: Dict[str, Any]) -> tu
         )
         raw = parse_json_object(getattr(response, "content", ""))
         plan, policy = validate_plan(
-            raw, available_tools={tool["name"] for tool in tool_descriptions},
+            raw, available_tools={tool["name"] for tool in tool_descriptions}, specs=resolved.advertised,
             timeout_sec=int(definition["timeout_sec"]),
         )
         # Only fresh planner output must declare every delivery goal. Existing
@@ -437,7 +479,9 @@ async def create_draft_and_preflight(
         "source_task_id": source_task_id,
     }).execute()
     try:
-        plan, policy = await create_plan(db=db, org_id=org_id, definition=definition)
+        owner = user_id if (execution_owner_id or user_id) == user_id else None
+        registry = await planning_catalog(db, org_id, owner)
+        plan, policy = await create_plan(db=db, org_id=org_id, definition=definition, registry=registry, owner=owner)
         preflight_id = str(uuid4())
         db.table("scheduled_task_drafts").update({
             "status": "preflight_running", "plan": plan,

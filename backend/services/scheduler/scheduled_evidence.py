@@ -67,7 +67,9 @@ def compile_contract(contract, allowed):
 def evidence_hash(candidate):
     """Bind the decision inputs across flat drafts and Planner release serialization."""
     from services.scheduler.scheduled_task_workflow import stable_json_hash
+    pins = (candidate.get("input_contract") or {}).get("managed_capabilities")
     return stable_json_hash({
+        **({"managed_capabilities": pins} if pins else {}),
         "output_contract": candidate["output_contract"],
         "steps": [{k: step[k] for k in ("id", "intent", "required", "tools", "verify")}
                   for step in candidate["steps"]],
@@ -82,6 +84,10 @@ def approved_contract(plan_snapshot, policy):
     snapshot = {} if plan_snapshot is None else plan_snapshot
     try:
         plan = snapshot.get("candidate", snapshot)
+        pins = (plan.get("input_contract") or {}).get("managed_capabilities", {})
+        if (pins != dict(policy.managed_capabilities)
+                or snapshot.get("tool_policy", {}).get("managed_capabilities", pins) != pins):
+            raise ValueError
         contract = plan.get("output_contract", {})
         if not isinstance(contract, dict):
             raise ValueError

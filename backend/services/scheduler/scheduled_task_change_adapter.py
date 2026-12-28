@@ -197,6 +197,13 @@ def _tool_scope(snapshot: Mapping[str, Any]) -> list[str]:
     return sorted({str(name) for name in policy.get("allowed_tools", []) if str(name).strip()})
 
 
+def _scope_expanded(base, policy):
+    pinned = (base.get("execution_policy") or {}).get("managed_capabilities", {})
+    return (bool(set(policy.get("allowed_tools", ())) - set(_tool_scope(base)))
+            or any(pinned.get(name) != capability
+                   for name, capability in policy.get("managed_capabilities", {}).items()))
+
+
 def build_scheduled_task_diff(
     base: Mapping[str, Any], proposed: Mapping[str, Any], *, operation: str,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -531,6 +538,9 @@ class ScheduledTaskChangeAdapter(ChangeSetAdapter):
             tool_policy_snapshot=dict(policy), permission_mode="auto", task_id=context.resource_id,
             tool_entrypoint="model",
         )
+        from services.scheduler.scheduled_task_workflow import bind_scheduled_catalog
+        if not await bind_scheduled_catalog(executor, policy):
+            return ("execution_authorization_unavailable",)
         runtime = executor.tool_runtime
         trusted = await refresh_context(executor, runtime.context(), runtime.registry)
         reasons = []
@@ -742,14 +752,13 @@ class ScheduledTaskChangeSetService:
                 policy.pop("submission", None)
                 context = replace(context, policy_snapshot=policy)
             release = await self._build_release(context.operation, context.proposed_snapshot, context.policy_snapshot,
-                                                base=context.base_snapshot)
-            released_tools = set(release.tool_policy.get("allowed_tools", []))
+                                                base=context.base_snapshot, context=context)
             external = not await self.adapter._is_self_target(context.proposed_snapshot.get("push_target"))
             assessment = DefaultRiskPolicy().assess(
                 resource_type=TASK_RESOURCE_TYPE, operation=context.operation,
                 context={"destructive": context.operation == "delete", "external_effect": context.operation == "delete" or external,
                          "affects_many": context.proposed_snapshot.get("push_target", {}).get("type") == "multi",
-                         "tool_scope_expanded": context.operation == "create" or bool(released_tools - set(_tool_scope(context.base_snapshot)))},
+                         "tool_scope_expanded": context.operation == "create" or _scope_expanded(context.base_snapshot, release.tool_policy)},
             )
             release = replace(
                 release,
@@ -899,10 +908,9 @@ class ScheduledTaskChangeSetService:
                 ),
             },
         )
-        release = await self._build_release(operation, normalized_snapshot, assessment.as_snapshot(), base=base)
+        release = await self._build_release(operation, normalized_snapshot, assessment.as_snapshot(), base=base, context=context)
         # 工具范围由发布计划决定；对 update 重新比较一次，避免模型在计划阶段
         # 扩大工具白名单却仍沿用低风险标签。
-        released_tools = set(release.tool_policy.get("allowed_tools", []))
         final_assessment = DefaultRiskPolicy().assess(
             resource_type=TASK_RESOURCE_TYPE,
             operation=operation,
@@ -910,9 +918,7 @@ class ScheduledTaskChangeSetService:
                 "destructive": operation == "delete",
                 "external_effect": operation == "delete" or external,
                 "affects_many": normalized_snapshot.get("push_target", {}).get("type") == "multi",
-                "tool_scope_expanded": operation == "create" or bool(
-                    released_tools - set(_tool_scope(base))
-                ),
+                "tool_scope_expanded": operation == "create" or _scope_expanded(base, release.tool_policy),
             },
         )
         assessment = final_assessment
@@ -998,11 +1004,19 @@ class ScheduledTaskChangeSetService:
             await self._transition(service, change_set_id, "preflighting", "awaiting_approval", "awaiting_approval")
         return self._with_projection(repo.get(change_set_id, self.org_id), repo)
 
-    async def _build_release(self, operation: str, snapshot: Mapping[str, Any], risk: Mapping[str, Any], *, base=None) -> PlanRelease:
+    async def _build_release(self, operation: str, snapshot: Mapping[str, Any], risk: Mapping[str, Any], *, base=None, context=None) -> PlanRelease:
         if operation in {"create", "update"}:
             from services.scheduler.task_submission import plan_inputs_unchanged
             from config.chat_tools import get_core_specs
-            framework = PlannerFramework(CapabilityRegistry.from_specs(get_core_specs(org_id=self.org_id)))
+            from services.scheduler.scheduled_task_workflow import planning_catalog
+            from core.config import get_settings
+            owner = None
+            if context and getattr(get_settings(), "mcp_connectors_enabled", False) is True:
+                if self.adapter._execution_owner(context) == self.user_id:
+                    owner = self.user_id
+            registry = await planning_catalog(self.db, self.org_id, owner) if owner else None
+            managed = [s for s in registry.specs() if getattr(s, "managed_read", None)] if registry else []
+            framework = PlannerFramework(CapabilityRegistry.from_specs((*get_core_specs(org_id=self.org_id), *managed)))
             if operation == "update" and base and plan_inputs_unchanged(base, snapshot):
                 from services.scheduler.scheduled_evidence import approved_contract
                 from services.scheduler.scheduled_task_workflow import ScheduledExecutionPolicy
@@ -1032,10 +1046,11 @@ class ScheduledTaskChangeSetService:
                 if policy.evidence_hash:
                     raise ValueError("scheduled_goal_snapshot_invalid")
             from services.scheduler.scheduled_task_workflow import create_plan
-            legacy_plan, legacy_policy = await create_plan(db=self.db, org_id=self.org_id, definition=dict(snapshot))
+            legacy_plan, legacy_policy = await create_plan(db=self.db, org_id=self.org_id, definition=dict(snapshot),
+                                                           registry=registry, owner=owner)
             candidate = PlanCandidate(
                 target={"resource_type": TASK_RESOURCE_TYPE, "operation": operation},
-                input_contract={"type": "scheduled_task_definition"},
+                input_contract=legacy_plan.get("input_contract") or {"type": "scheduled_task_definition"},
                 output_contract=legacy_plan["output_contract"],
                 steps=tuple(PlanStep(
                     step_id=str(step.get("id") or f"step-{index}"), intent=str(step.get("intent") or "执行任务"),
@@ -1050,6 +1065,8 @@ class ScheduledTaskChangeSetService:
             release = framework.release(candidate, execution_mode="scheduled")
             return replace(release, tool_policy={
                 **release.tool_policy,
+                **({"managed_capabilities": dict(legacy_policy.managed_capabilities)}
+                   if legacy_policy.managed_capabilities else {}),
                 "allow_empty_result": legacy_policy.allow_empty_result,
                 **({"evidence_hash": legacy_policy.evidence_hash} if legacy_policy.evidence_hash else {}),
             })

@@ -848,10 +848,10 @@ def _superseded_input_failure(runtime, reason):
     return True
 
 
-def _turn_registry(prepared, runtime, request):
+def _turn_registry(prepared, runtime, request, registry=None):
     """Resolve discovery and delivery facts afresh, including during pending replay."""
     from services.tools import build_legacy_catalog
-    registry = build_legacy_catalog()
+    registry = registry or build_legacy_catalog()
     if runtime is not None:
         runtime._chat_turn_registry = registry
     outputs = content_tools.requested_deliveries(request, runtime)
@@ -867,7 +867,7 @@ def _turn_registry(prepared, runtime, request):
                         for cap in skills.directory[key].catalog_metadata.required_capabilities}
         if capabilities:
             from services.tools.catalog import build_capability_catalog
-            required.update(build_capability_catalog().capability_tools(capabilities))
+            required.update(build_capability_catalog(registry=registry).capability_tools(capabilities))
         discovered_names.update(required & skills.effective_allowed_tool_names)
     if runtime:
         from .discovery import restore_names
@@ -1457,7 +1457,10 @@ async def _run_loop(
             if not getattr(runtime, 'chat_input_facts', None):
                 await prepare_selected(runtime, request, prepared.execution_context)
         from services.tools import ToolPolicy
-        registry, outputs, discovered_names = _turn_registry(prepared, runtime, request)
+        from .turn_catalog import sample
+        registry, outputs, discovered_names = _turn_registry(prepared, runtime, request, await sample(handler, prepared))
+        prepared.turn_catalog = registry
+        prepared.image_offer_variant = None
         prepared.sampled_catalog = registry
         prepared.turn_action_limit = limit
         turn_context = await current_tool_context(handler, prepared, registry)
@@ -1508,6 +1511,7 @@ async def _run_loop(
                 tools = [tool for tool in tools if tool['function']['name'] != 'image_agent']
                 if not plans and not content_tools.enabled(runtime, prepared.execution_context):
                     from services.task_execution.direct_loop import existing_image_source_schema
+                    prepared.image_offer_variant = 'existing_source'
                     tools = [existing_image_source_schema(tool) if tool['function']['name'] == 'generate_image'
                              else tool for tool in tools]
             tools.extend(direct_schemas(runtime,controller_for(runtime)))
@@ -1521,7 +1525,8 @@ async def _run_loop(
             from services.task_execution.methods import blocked_tool_names
             from services.tools.catalog import build_capability_catalog
             from services.task_execution.dispatch import annotate_task_tools, plan_dispatch_blockers
-            catalog = build_capability_catalog()
+            catalog = build_capability_catalog(registry=registry)
+            prepared.image_offer_variant = 'task'
             tools = annotate_task_tools(tools, catalog)
             blocked = blocked_tool_names(runtime.task_execution_state, catalog, runtime.skill_runtime)
             blocked |= plan_dispatch_blockers(runtime.task_execution_state, catalog).keys()
@@ -2463,7 +2468,8 @@ async def _read_turn_impl(
     # Production gateways bind the projection to each attempt after refreshing access.
     if not getattr(prepared, 'project_receipts_on_attempt', False):
         from services.tools.business_facts import project_messages
-        model_messages = project_messages(model_messages)
+        from .managed_receipts import project as project_managed
+        model_messages = project_messages(project_managed(model_messages, None, lambda _: False, None))
     visual_input = None
     if runtime is not None and not task_review:
         from services.task_execution.image_visual_input import prepare as prepare_visual_input
@@ -3177,6 +3183,13 @@ async def _execute_tools_impl(
     limit = chat_action_limit(runtime, request, prepared)
     from services.tools.catalog import build_capability_catalog
     from .catalog_recovery import Capture
+    from . import turn_catalog
+    if recovery_only:
+        prepared.sampled_catalog = await turn_catalog.restore(handler, prepared, runtime, calls)
+    sampled = getattr(prepared, "sampled_catalog", None)
+    turn_catalog.remember(runtime, calls, sampled, model_offer if not recovery_only else None)
+    if runtime is not None and sampled is not None:
+        runtime._chat_turn_registry = sampled
     receipts = Capture(prepared, runtime, request, calls, model_offer)
     catalog = None
     checked_reads = {}
@@ -3185,7 +3198,7 @@ async def _execute_tools_impl(
     if limit and calls:
         from dataclasses import replace
         from .tool_loop import publish_request_denials, request_rejections
-        catalog = build_capability_catalog()
+        catalog = build_capability_catalog(registry=sampled)
         checked_context = replace(prepared.execution_context, action_limit=limit)
         denied = request_rejections(calls, checked_context, registry=catalog, reads=checked_reads, proposal=proposal_arguments)
         if denied:
@@ -3259,7 +3272,7 @@ async def _execute_tools_impl(
         # Without an authenticated chat window, keep the original paired
         # discovery protocol. No newly discovered name is usable in this sample.
         from services.tools import build_legacy_catalog
-        registry = build_legacy_catalog()
+        registry = sampled or build_legacy_catalog()
         observation_batch = not recovery_only and all(
             c['name'] == content_tools.DISCOVER or (c['name'] in public_tools
                 and registry.get(c['name']) and registry.get(c['name']).static_safe_read)
@@ -3282,7 +3295,7 @@ async def _execute_tools_impl(
     if batch_owns_arguments:
         repair_names.update(
             c['name'] for c in syntax_calls
-            if tool_argument_repairs.owns(c['name'], offered_tools.get(c['name'], {}), repair_chat_images)
+            if tool_argument_repairs.owns(c['name'], offered_tools.get(c['name'], {}), repair_chat_images, sampled)
         )
         syntax_owners.update(repair_names)
     if calls:
@@ -3523,8 +3536,7 @@ async def _execute_tools_impl(
         reads = content_tools.independent_calls(calls, model_call_arguments,
                                                 getattr(prepared, 'discovery_provider_ids', ()))
         if reads and not recovery_only:
-            from services.tools import build_legacy_catalog
-            registry = build_legacy_catalog()
+            registry = await turn_catalog.refresh(handler, prepared, prepared.execution_context)
             lookup_context = await current_tool_context(handler, prepared, registry)
             from services.tools.policy import ToolPolicy
             policy = ToolPolicy(registry)
@@ -3538,9 +3550,10 @@ async def _execute_tools_impl(
     )
     if use_repair_contract and not recovery_only:
         repair_batch = tool_argument_repairs.Batch.prepare(
-            runtime, request, repair_calls, offered_tools, repair_chat_images=repair_chat_images,
+            runtime, request, repair_calls, offered_tools, repair_chat_images=repair_chat_images, registry=sampled,
             proposal=proposal_arguments, model_arguments=model_call_arguments if model_offer is not None else None)
     repair_rejections = repair_batch.rejections if repair_batch else {}
+    prior_targets = repair_batch.targets if repair_batch else {}
     direct_reused=[]
     bound_sources = {}
     if direct_enabled(runtime):
@@ -3703,9 +3716,8 @@ async def _execute_tools_impl(
                         elif call['name'] == content_tools.DISCOVER and (error := content_tools.lookup_error(args)):
                             result = error
                         elif call['name'] == content_tools.DISCOVER:
-                            from services.tools import build_legacy_catalog
+                            registry = await turn_catalog.refresh(handler, prepared, prepared.execution_context)
                             if lookup_context is None:
-                                registry = build_legacy_catalog()
                                 lookup_context = await current_tool_context(handler, prepared, registry)
                             if lookup_context.authorization_snapshot.get('access_denied_reason'):
                                 raise PermissionError('CHAT_CONTENT_CONTROL_UNAVAILABLE')
@@ -3715,20 +3727,29 @@ async def _execute_tools_impl(
                             from services.task_execution.saved_image_revision import pending_execution
                             pending_revisions = pending_execution(runtime, request)
                             restricted = bool(model_offer and model_offer.target)
+                            live_offers = {name: offer for name, offer in discovery_offers.items()
+                                           if registry.get(name) or sampled is None
+                                           or not getattr(sampled.get(name), "managed_read", None)}
+                            if 'generate_image' in live_offers:
+                                projected = turn_catalog.image_offer(
+                                    {'function': live_offers.pop('generate_image')}, registry,
+                                    getattr(prepared, 'image_offer_variant', None))
+                                if projected:
+                                    live_offers['generate_image'] = projected['function']
                             if 'mode' in args:
                                 scope = (request.user_id, lookup_context.org_id, request.conversation_id,
                                          lookup_context.actor_user_id, lookup_context.workspace_owner_id,
                                          lookup_context.context_scope)
                                 reader = content_tools.CATALOG_READERS[args['mode']]
                                 result = reader(lookup_context, args, scope=scope, registry=registry,
-                                                offers=discovery_offers, hosted=hosted, blocked=blocked,
+                                                offers=live_offers, hosted=hosted, blocked=blocked,
                                                 restricted=restricted, pending_revision=bool(pending_revisions),
                                                 **({'capture': receipts, 'query_id': call['id']}
                                                    if args['mode'] == 'recovery' else {}))
                             else:
                                 result, candidates = discovery.search(
                                     args['query'], runtime=runtime, request=request, context=lookup_context,
-                                    registry=registry, offers=discovery_offers, hosted=hosted, blocked=blocked,
+                                    registry=registry, offers=live_offers, hosted=hosted, blocked=blocked,
                                     restricted=restricted, pending_revisions=pending_revisions)
                                 record_query = True
                                 for name in candidates:
@@ -3912,7 +3933,7 @@ async def _execute_tools_impl(
             ceiling = prepared.execution_context.authorized_tool_names
             if pending:
                 from .tool_loop import visible_schemas
-                registry, outputs, names = _turn_registry(prepared, runtime, request)
+                registry, outputs, names = _turn_registry(prepared, runtime, request, sampled)
                 live = await current_tool_context(handler, prepared, registry)
                 schemas = visible_schemas(registry, live, prepared.permission, handler.org_id, prepared.core_tools, names)
                 if runtime.skill_runtime is not None:
@@ -4757,7 +4778,7 @@ async def _execute_tools_impl(
                     proofs[call_id] = proof
             runtime.checkpoint_base[content_tools.STATE] = {**state, 'bindings': proofs}
         if not any(c['name'] in SKILL_CONTROL_TOOLS or c['name'] in TASK_CONTROL_TOOLS for c in calls):
-            catalog = catalog or build_capability_catalog()
+            catalog = catalog or build_capability_catalog(registry=sampled)
             candidate, native_errors = stage_native_calls(runtime, prepared,
                 [call for call in calls if call['id'] not in direct_errors and call['id'] not in repair_rejections], catalog,
                 checked_reads={key: value for key, (_, value) in checked_reads.items()}
@@ -4858,7 +4879,7 @@ async def _execute_tools_impl(
         from services.task_execution.methods import blocked_tool_names
         from services.tools.catalog import build_capability_catalog
         from services.task_execution.dispatch import plan_dispatch_blockers
-        catalog = catalog or build_capability_catalog()
+        catalog = catalog or build_capability_catalog(registry=sampled)
         if direct_enabled(runtime):
             from services.task_execution.direct_loop import bind_image_recipes
             candidate,recipe_errors=await bind_image_recipes(runtime,
@@ -5119,6 +5140,7 @@ async def _execute_tools_impl(
         **({'prepared_inline_ids': frozenset(prepared_inline_ids)} if recovery_only and prepared_inline_ids else {}),
         **({'chat_source_bindings': bound_sources} if direct_enabled(runtime) and bound_sources else {}),
         authorized_tool_names=prepared.execution_context.authorized_tool_names,
+        **({"sampled_catalog": sampled} if sampled is not None else {}),
         **({"image_skill_snapshot": tuple({"skill_key": active.skill_key, "revision": active.revision,
                 "body_sha256": active.body_sha256, "rendered_sha256": active.rendered_sha256}
                 for active in runtime.skill_runtime.active.values())}
@@ -5130,6 +5152,11 @@ async def _execute_tools_impl(
     ), blocks, sink) if ready_calls else []
     returned = ordered_receipts(dispatch_order, results)
     results = ordered_receipts(original_order, [*returned, *rejected, *direct_reused])
+    if not recovery_only and returned:
+        charged = tool_argument_repairs.Batch.returned(
+            runtime, request, original_inputs, returned, sampled, prior_targets)
+        if charged:
+            repair_batch = charged
     for dispatched, outcome, _, _ in returned:
         receipts.result(dispatched, outcome)
     receipt_feedback = None
@@ -5262,6 +5289,8 @@ async def _execute_tools_impl(
         delivery_providers={name for names in getattr(prepared, 'delivery_candidates', {}).values()
                             for name in names},
     )
+    from .managed_receipts import mark
+    mark(prepared.messages, results, sampled, prepared.execution_context)
     if assistant_already_present:
         content_tools.order_discovery_receipts(prepared.messages)
     from services.tools.resource_access import project_workspace_receipts
@@ -5370,6 +5399,7 @@ def _apply_skill_context(prepared: Any, skills: Any) -> None:
     current = _capture_skill_host(prepared)
     if skills.has_active_skills or getattr(prepared, "skill_context_applied", False):
         prepared.skill_context_applied = True
+        prepared.skill_catalog = getattr(skills, "capability_registry", None) if skills.has_active_skills else None
         if current is not None:
             skills.restrict_tools(current)
         snapshot = dict(prepared.execution_context.authorization_snapshot)
@@ -5429,6 +5459,7 @@ async def _execute_skill_batch(**kwargs) -> None:
                 authorized_tool_names=original.effective_allowed_tool_names)
             prepared.skill_projected_authorized_tool_names = prepared.execution_context.authorized_tool_names
             prepared.skill_context_applied = True
+        prepared.skill_catalog = getattr(original, "capability_registry", None)
     if (original and original.has_active_skills and getattr(prepared, 'skill_host_authorized_tool_names', None) is not None
             and any(call['name'] != DEACTIVATE_SKILL for call in kwargs['calls'])):
         original.restrict_tools(prepared.skill_host_authorized_tool_names)
@@ -5442,7 +5473,7 @@ async def _execute_skill_batch(**kwargs) -> None:
     request_params = getattr(getattr(workflow, 'request', None) or kwargs.get('request'), 'params', None)
     old_base = runtime.checkpoint_base if runtime else None
     old_params = copy.deepcopy(request_params) if request_params is not None else None
-    scope_fields = ('skill_host_scope_captured', 'skill_host_authorized_tool_names',
+    scope_fields = ('skill_catalog', 'skill_host_scope_captured', 'skill_host_authorized_tool_names',
                     'skill_context_applied', 'skill_projected_authorized_tool_names')
     context_flags = {name: getattr(prepared, name) for name in scope_fields if hasattr(prepared, name)}
     projection = copy.deepcopy(getattr(runtime, 'workflow_projection', None)) if runtime else None
@@ -5683,7 +5714,8 @@ def _build_replay_context(
         # Actor merges this patch into checkpoint_base. An empty state explicitly
         # invalidates a previous stop when an unversioned user steer arrives.
         payload["repeated_tool_call_guard"] = repeated_tool_call_guard.replay_state()
-    return payload
+    from .managed_receipts import checkpoint_copy
+    return checkpoint_copy(payload)
 
 
 async def _stop_repeated_tool_calls(

@@ -55,6 +55,10 @@ class ToolRuntime:
         self._failed_kernel_codes: set[str] = set()
         self._kernel_uncertain = False
 
+    def bind_catalog(self, registry):
+        """Install one sampled turn before its batch, preserving invocation and refusal state."""
+        self.registry = self.service.registry = self.policy.registry = registry
+
     def consume_resource_stop(self):
         """Chat evaluates the entire batch. Discard the legacy signal, retaining resource evidence."""
         self.resource_stop_reason = ""
@@ -181,11 +185,45 @@ class ToolRuntime:
             # Replay existing accepted calls first. Fresh model calls must use
             # the same platform contract as advertisement, before approval,
             # invocation reservation or any generation business IO.
+            async def verify_personal_access(binding):
+                from .mcp_grants import read_access
+                from .runtime_context import check_delivery
+                check_delivery(self.executor, original, name)
+                await asyncio.to_thread(read_access, self.executor.db, binding)
+                check_delivery(self.executor, original, name)
+
+            async def verified_replay(result):
+                spec = self.registry.get(name)
+                binding = getattr(spec, "managed_read", None)
+                if binding is None:
+                    return result
+                from services.tool_invocation_store import hash_tool_arguments
+                from .mcp_audit import decorate_result, verify_managed_replay
+                from .mcp_boundary import MCPError
+                try:
+                    await verify_personal_access(binding)
+                    valid = verify_managed_replay(
+                        result, spec=spec, context=context, call_id=call.call_id,
+                        arguments_hash=hash_tool_arguments(thaw(call.arguments)),
+                    )
+                except Exception:
+                    valid = False
+                self.check_lifetime(context)
+                if not valid:
+                    raise MCPError("MCP_REPLAY_UNVERIFIED")
+                return decorate_result(result, spec)
+
             def validate_new_call():
                 if name == "generate_image" and context.entrypoint == "model":
                     from .argument_validation import validate_model_image_arguments
                     validate_model_image_arguments(self.registry.get(name), call.arguments)
-                if context.entrypoint == "model" and not getattr(lifecycle, "recovery_only", False):
+                spec = self.registry.get(name)
+                if getattr(spec, "managed_read", None) is not None:
+                    from .feedback import ModelArgumentError
+                    error = spec.argument_error(thaw(call.arguments))
+                    if error:
+                        raise ModelArgumentError(error)
+                elif context.entrypoint == "model" and not getattr(lifecycle, "recovery_only", False):
                     from .model_contracts import REVIEWED_MODEL_TOOLS, model_argument_error, ModelArgumentError
                     if name in REVIEWED_MODEL_TOOLS:
                         parameters = self.registry.require(name).to_schema()["function"]["parameters"]
@@ -201,6 +239,15 @@ class ToolRuntime:
                 decision = self.policy.decide(name, context, call.arguments)
                 if decision.outcome == "deny":
                     return self._observe_resource_result(ToolResult.not_executed(call=call, context=context, decision=decision), context)
+                binding = getattr(self.registry.get(name), "managed_read", None)
+                if binding is not None:
+                    # Direct calls and recovered records both pass this gate before lookup.
+                    try:
+                        await verify_personal_access(binding)
+                    except Exception:
+                        denied = replace(decision, outcome="deny", reason="mcp_access_unavailable")
+                        return ToolResult.not_executed(call=call, context=context, decision=denied)
+                    self.check_lifetime(context)
                 file_call = resolve_file_call(self.executor, name, call.arguments, selections=selections,
                                               check=lambda: self.check_lifetime(context))
                 if file_call is not None:
@@ -224,7 +271,7 @@ class ToolRuntime:
                         _, _, result = await self.service.admit_invocation(call, lifecycle.admission(
                             self.executor, call, context, row, verify_chat_source, None,
                         ))
-                        return result
+                        return await verified_replay(result)
                     # A fresh forced reservation refreshes authorization inside
                     # admission. No replay or preparation consumes it here.
                     fresh_record = row is None and not lifecycle.recovery_only and not lifecycle.importable_read
@@ -246,12 +293,12 @@ class ToolRuntime:
                             self.check_lifetime(context, deadline)
                         replay = await lifecycle.replay_record(row, call, context, decision)
                         if replay is not None:
-                            return replay
+                            return await verified_replay(replay)
                 elif lifecycle is not None:
                     replay = await lifecycle.replay(call, context, decision)
                     if replay is not None:
                         self.check_lifetime(context)
-                        return replay
+                        return await verified_replay(replay)
                 if not continuous:
                     validate_new_call()
                 if file_call is not None:
@@ -460,6 +507,8 @@ class ToolRuntime:
                                                     invocation_admission=invocation_admission if managed else None,
                                                     before_dispatch=None if managed else before_dispatch,
                                                     on_result=on_result)
+                if result.execution.replayed:
+                    result = await verified_replay(result)
                 if file_call is not None and result.exception is None and result.status in {"success", "empty"}:
                     self.resource_selections.record(file_call)
                     live = (result.execution.handler_started and not result.execution.cached

@@ -128,6 +128,9 @@ def encode_result(result: ToolResult) -> dict:
         "connector_id", "capability", "remote_tool_name", "replay_requirement",
         "invocation_status", "replayed", "result_sha256", "error_code",
     )}
+    if source_audit.get("credential_version") is not None:
+        audit.update(credential_version=source_audit["credential_version"],
+                     profile_version=source_audit["profile_version"])
     audit["args_hash"] = source_audit.get("args_hash") or hash_tool_arguments(thaw(result.audit.get("args", {})))
     audit["truncated"] = result.audit.get("truncated", False)
     extension = _JSONBoundary().copy({

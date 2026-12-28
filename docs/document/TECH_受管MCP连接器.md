@@ -1,6 +1,6 @@
 # 受管 MCP 连接器
 
-38b–38e 本地候选，未部署。范围包括组织管理、连接测试、工具发现和定义审核。**启用只记录管理状态。** 受管工具不加入模型目录，不发送 `tools/call`，不授予用户业务权限。没有预装厂商服务。原 [test-readonly 样例](mcp-phase3-step2.md)继续使用独立的本地 stdio 测试路径及原开关，不能作为受管配置安装。
+38b–38g 本地候选，未部署。组织管理、连接测试、发现和批准由 38b–38e 提供。38f–38g 增加本人受控只读调用，默认关闭。**仅启用实例不会授予执行权。** 不支持远端写操作。没有预装厂商服务。原 [test-readonly 样例](mcp-phase3-step2.md)继续使用独立的本地 stdio 测试路径及原开关，不能作为受管配置安装。
 
 ## 操作与核对
 
@@ -24,8 +24,36 @@
 - [远程检查](../../backend/services/tools/mcp_remote.py)采用 MCP 2025-11-25 Streamable HTTP，接受 JSON 或 SSE 响应。每次检查独立会话，连接及请求前重核资格。传输预算 5 秒，含授权检查与审核的检查阶段预算 6 秒，另计数据库预占及回写。断连或取消时尽力结束本次会话，无法追回已发送的数据。迟到结果不能覆盖新修订。
 - `tools/list` 最多 8 次分页请求。服务声明列表变化且发出变更通知时，允许丢弃旧页重取一次，共用时限与页数。重复游标、缺页、越界、重名或不兼容时不接受部分列表。[数据限制](../../backend/services/tools/mcp_boundary.py)包括响应正文及累计工具列表各不超过 65536 字节，JSON 深度最多 8，每个数组或对象最多 64 项。[审核](../../backend/services/tools/mcp_review.py)仅接受支持的 Schema 子集，按实例和远端名生成稳定名称，批准摘要另绑定组织、操作者、配置、凭证版本与定义内容。
 
+## 只读准入与模型边界
+
+[服务端默认配置](../../backend/core/config.py)如下。无需接入时保持原值。
+
+```dotenv
+MCP_CONNECTORS_ENABLED=false
+MCP_MANAGEMENT_ENABLED=false
+MCP_MANAGEMENT_PROFILES_JSON=[]
+MCP_READ_GRANTS_JSON=[]
+```
+
+1. 运维独立核实目标工具、数据范围与服务端强制只读的专用凭证。远端自报的只读注解、工具名或管理员勾选都不能代替核验。全局开关也影响原样例，变更前核对影响范围。
+2. [准入列表](../../backend/services/tools/mcp_grants.py)为 JSON 数组。每项严格六个字段，`org_id`、`user_id`、`instance_id` 用规范小写非零 UUID，`credential_version` 用正整数，`profile_version` 和 `digest` 分别取配置版本摘要及单个获批工具摘要（64 位小写十六进制）。不要填配置版本原文、整份快照摘要或令牌。
+3. 两个开关均开启、配置有效、实例已启用且连接正常、当前组织的有效管理成员使用本人有效凭证、批准及运维准入全部匹配时，才进入[请求目录](../../backend/services/tools/catalog.py)。仍须通过宿主模式、工具策略和原能力上限。仅允许本人在个人上下文使用，群聊中即使操作者是管理员也不得使用个人凭证。聊天、Skill 与定时任务不得借用其他管理员身份。定时依赖按完整能力 `mcp.read.d<digest>` 核对。轮内复核只缩减已冻结的授权，旧任务不能按同名工具升级。
+4. [模型](../../backend/services/tools/mcp_spec.py)按稳定名称和公开参数约束自主决定是否调用及传入哪些业务参数。远端说明、示例和返回内容只作外部资料。身份、服务地址、凭证与远端名称映射由平台控制。[执行器](../../backend/services/tools/mcp_executor.py)在同一会话重新发现并核对目标完整定义，每次发送前及返回时复核资格。调用阶段遇列表变化即停止。单次派发至多一次 `tools/call`，超时、断连或取消不自动补发。
+
+[每次向模型发送工具目录前](../../backend/services/handlers/chat/turn_catalog.py)，图片工具在原授权和宿主参数范围内重新读取额度与透明背景开关，重试不能新增透明背景参数。受管工具回执与工具发现返回的远端资料不得带入[旧轮次二次摘要](../../backend/services/handlers/context_compressor/summary.py)。
+
+## 结果、纠错与恢复
+
+- [结果](../../backend/services/tools/mcp_read_result.py)优先使用结构化内容，有输出约束时必须符合。无结构数据时可用文本。内容最多 16 项，每条文本最多 8192 字节。有后续分页证据标为部分结果，`rows`、`items` 至少出现一个且出现的集合均为空，无后页也无资源时才可标空。无证据不推断查无数据。资源链接仅生成绑定本次来源的限时引用，最长一小时，不自动取回。
+- 参数不合法可在发送前拦截。已派发的 `isError` 仅在 `structuredContent.error` 命中唯一已审错误案例、修正示例通过约束且字段可核对时，向模型提供错误码、字段和可验证的选项。由模型决定如何修正，与发送前参数错误共用[同一输入、同一目标的三次预算](../../backend/services/handlers/chat/tool_argument_repairs.py)。同轮同目标只计一次，耗尽后停止该目标的纠错，保留已派发事实和同批成功项。未知错误、权限、网络和协议故障不转成参数纠错。
+- 停用、撤销、轮换、失去成员资格或撤去运维准入后，复核不通过即停止使用，已发请求无法追回。需恢复时按当前版本重新核对凭证、发现、批准、启用和运维准入。
+- [定时任务](../../backend/services/scheduler/managed_stream.py)每次向模型发送后续请求前（含总结和重试）都复核本人权限、工具绑定和本次运行中最早到期的资源引用。压缩消息不延长有效期。撤权、过期或复核失败即停止本次运行。结果原文仅用于当次投递，[跨次摘要](../../backend/services/agent/scheduled_task_agent.py)只记录完成状态，下一次运行不沿用上次原文。
+- [聊天检查点](../../backend/services/handlers/chat/managed_receipts.py)移除受管结果原文，保留引用和[调用指纹](../../backend/services/tools/mcp_checkpoint.py)。恢复时须查回持久调用记录并通过当前授权、原任务与会话、本人、调用号、参数、版本、定义、结果及引用有效期核验。缺证时不展示原文，也不重新派发。
+
 ## 迁移与回退
+
+404 迁移 `404_mcp_read_material.sql` 依赖 403，仅新增 `public.api_mcp_read_material`，运行角色中仅 `everydayai` 可执行。数据库从当前身份取操作者，锁内核对实例、修订、快照、唯一工具与本人凭证，锁后再查过期时间。目录复核只返回凭证版本，执行取材时另返回加密信封。切换前保持准入关闭，核对本人、跨组织拒绝、撤权和旧记录恢复。回退先关闭准入、停用受管调用并核清在途请求，切回兼容 403 的应用，再按受控流程用 `404_mcp_read_material_rollback.sql` 移除该函数，保留实例、凭证和历史审计。
 
 [403](../../backend/migrations/403_mcp_installations.sql)新增 `mcp_installations`、`mcp_installation_requests`，通过受限函数管理并校验审计来源。保留旧样例、历史审计与原凭证存储。切换前停止管理写入并核清在途检查。用隔离实例核对跨组织拒绝、双端修订冲突、超时查证、轮换后旧批准失效，以及卸载重装的新编号。
 
-[数据库回退](../../backend/migrations/rollback/403_mcp_installations_rollback.sql)只允许两张新表均为空且可恢复旧审计约束。已有实例或请求历史时会拒绝，卸载也不清除历史。此时保持管理关闭，保留 403、撤销记录和审计数据，按受控流程回退应用。禁止删记录换取降级。
+[403 数据库回退](../../backend/migrations/rollback/403_mcp_installations_rollback.sql)只允许两张新表均为空且可恢复旧审计约束。已有实例或请求历史时会拒绝，卸载也不清除历史。此时保持管理关闭，保留 403、撤销记录和审计数据，按受控流程回退应用。禁止删记录换取降级。

@@ -168,23 +168,29 @@ class ScheduledTaskAgent:
                 max_wall_time=deadline,
             )
 
-            # 5. 打开共享 ModelGateway 会话
+            # 5. 选择模型
             from services.model_gateway import ModelCallRequest, get_model_gateway
             from core.config import get_settings
             settings = get_settings()
             model_id = (
                 getattr(settings, "agent_loop_model", None) or "qwen3.8-flash"
             )
-            model_gateway = get_model_gateway().open_chat(
-                ModelCallRequest(
-                    model_id=model_id,
-                    org_id=self.org_id,
-                    db=self.db,
-                    task_id=self.task_id,
-                    budget=budget,
-                    cancel_token=self.cancellation_event,
+
+            def open_session(guard=None):
+                return get_model_gateway().open_chat(
+                    ModelCallRequest(
+                        model_id=model_id,
+                        org_id=self.org_id,
+                        db=self.db,
+                        task_id=self.task_id,
+                        budget=budget,
+                        prepare_stream=guard.prepare_stream if guard else None,
+                        cancel_token=self.cancellation_event,
+                    )
                 )
-            )
+
+            if not policy.managed_capabilities:
+                model_gateway = open_session()
 
             # 6. 创建 ToolExecutor
             from services.agent.tool_executor import ToolExecutor
@@ -214,6 +220,10 @@ class ScheduledTaskAgent:
                 and PurePosixPath(source).as_posix() == source and source != "."
                 and not any(c in source for c in ":\\*?[]\x00")
             )
+            from services.scheduler.scheduled_task_workflow import bind_scheduled_catalog
+            if not await bind_scheduled_catalog(executor, raw_policy):
+                return ScheduledTaskResult(text="任务工具版本或授权已变化，需重新确认", status="error",
+                                           error_message="execution_authorization_unavailable")
             all_tools = executor.tool_runtime.advertised(policy.allowed_tools)
             if not all_tools and policy.allowed_tools:
                 return ScheduledTaskResult(text="任务授权已不可用，工具未执行", status="error",
@@ -236,6 +246,7 @@ class ScheduledTaskAgent:
                     turn_id=str(self.task.get("execution_id") or self.task_id),
                     source=source_for_executor(executor, settings, snapshot),
                     **skill_budget_options(settings),
+                    capability_registry=executor.tool_runtime.registry,
                     platform_tool_names=(s.name for s in executor.tool_runtime.registry.specs()),
                     authorized_tool_names=policy.allowed_tools, cancellation_event=self.cancellation_event,
                     execution_mode=self.execution_mode,
@@ -263,11 +274,22 @@ class ScheduledTaskAgent:
                 self.user_id, self.org_id, self.conversation_id,
             ))
 
+            guard = None
+            if policy.managed_capabilities:
+                from services.scheduler.managed_stream import ManagedStream
+                runtime = executor.tool_runtime
+                guard = ManagedStream(self.db, runtime.context(), runtime.registry.specs(), runtime=runtime)
+                if {k: "mcp.read.d" + v.digest for k, v in guard.bindings.items()} != dict(policy.managed_capabilities):
+                    raise PermissionError("SCHEDULED_MCP_BINDING_MISMATCH")
+                model_gateway = open_session(guard)
+
             # 8. 共享 ToolLoopExecutor（无 WS 推送 / 无时间校验 / 无失败反思）
             tool_loop, hook_ctx = self._build_tool_loop(
                 model_gateway, executor, all_tools, policy.tool_timeout_sec,
             )
 
+            if guard:
+                tool_loop.hooks.append(guard)
             result = await tool_loop.run(
                 messages=messages,
                 selected_tools=all_tools,  # 仅本次实际获准的工具可见
@@ -275,6 +297,9 @@ class ScheduledTaskAgent:
                 hook_ctx=hook_ctx,
                 budget=budget,
             )
+            if guard:
+                # A failed final synthesis cannot be downgraded to success.
+                await guard.check()
             total_tokens += result.total_tokens
             text = result.text
             turns = result.turns
@@ -329,9 +354,13 @@ class ScheduledTaskAgent:
             notice = delivery_notice(gate)
             if notice:
                 text = notice + text
-                summary = text[:500]
+            if guard:
+                # Keep current deliveries unchanged. The persisted summary and
+                # completion notice cannot carry personal data into another run.
+                await guard.check()
+                summary = "受管工具任务已完成，请查看本次结果。"
             else:
-                summary = await self._generate_summary(text, model_gateway)
+                summary = text[:500] if notice else await self._generate_summary(text, model_gateway)
 
             return ScheduledTaskResult(
                 text=text or "",
@@ -530,7 +559,7 @@ class ScheduledTaskAgent:
             )
 
         # 上次执行摘要（跨次状态，借鉴 LangGraph stateful cron）
-        if self.task.get("last_summary"):
+        if self.task.get("last_summary") and not (self.task.get("execution_policy") or {}).get("managed_capabilities"):
             user_msg += (
                 f"\n\n## 上次执行摘要（仅供对比参考）\n"
                 f"{self.task['last_summary']}"

@@ -46,6 +46,17 @@ class _InvalidSchemaReference(ValueError):
     pass
 
 
+def _json_equal(value, expected):
+    """Schema equality separates JSON booleans from numbers even inside frozen collections."""
+    if isinstance(expected, Mapping):
+        return (isinstance(value, Mapping) and value.keys() == expected.keys()
+                and all(_json_equal(value[key], item) for key, item in expected.items()))
+    if isinstance(expected, (list, tuple)):
+        return (isinstance(value, (list, tuple)) and len(value) == len(expected)
+                and all(_json_equal(left, right) for left, right in zip(value, expected)))
+    return isinstance(value, bool) == isinstance(expected, bool) and value == expected
+
+
 def _issues(value, schema, *, image_hints=True, on_issue=None):
     try:
         return _schema_issues(value, schema, schema, "$", 0, image_hints, on_issue)
@@ -103,10 +114,10 @@ def _schema_issues(value, schema, root, path, depth, image_hints, on_issue=None,
             issues.extend(nested(value, branch))
     if "not" in schema and not nested(value, schema['not'], probe=True):
         add('命中禁止的参数组合')
-    if "const" in schema and value != schema['const']:
+    if "const" in schema and not _json_equal(value, schema['const']):
         add('值不符合const')
-    if "enum" in schema and value not in schema["enum"]:
-        add("可选值为 " + json.dumps(schema["enum"], ensure_ascii=False))
+    if "enum" in schema and not any(_json_equal(value, option) for option in schema["enum"]):
+        add("可选值为 " + json.dumps(thaw(schema["enum"]), ensure_ascii=False))
     if "oneOf" in schema:
         count = sum(not nested(value, branch, probe=True) for branch in schema["oneOf"])
         if count != 1:

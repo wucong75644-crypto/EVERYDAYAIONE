@@ -381,11 +381,14 @@ async def execute_control_batch(*, prepared, runtime, calls, assistant, blocks,
             else:
                 outcome = await controller.control(call['name'], arguments, call_id=call['id'])
                 result, display = outcome.result, outcome.display_text
-        staged_messages.append({'role': 'tool', 'tool_call_id': call['id'],
-                                'content': json.dumps(result, ensure_ascii=False)})
+        from .control_receipts import protect
+        message = {'role': 'tool', 'tool_call_id': call['id'], 'content': json.dumps(result, ensure_ascii=False)}
+        if controller is not None and result.get('ok') and call['name'] in CONTROL_INPUTS:
+            protect(message, controller.state, call['name'], arguments, result)
+        staged_messages.append(message)
         block = {'type': 'tool_step', 'tool_name': call['name'],
                  'tool_call_id': call['id'], 'status': 'completed' if result['ok'] else 'error',
-                 'output': json.dumps(result, ensure_ascii=False)}
+                 'output': message['content']}
         for index, old in enumerate(staged_blocks):
             if old.get('tool_call_id') == call['id']:
                 staged_blocks[index] = block

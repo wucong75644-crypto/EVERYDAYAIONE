@@ -22,6 +22,8 @@ from tests.test_chat_execution_engine import _request
 
 
 def case(callback=None):
+    from tests.directed_case_fixture import prepare_directed_host
+    prepare_directed_host()
     b=bootstrap();r=actor(callback);r.task_bootstrap=b
     r.task_id=str(b.task_id);r.conversation_id=str(b.conversation_id);r.turn_id=str(uuid4())
     p=prepared();p.messages=[{'role':'system','content':'完整记忆、原上下文和已完成成果'}, {'role':'user','content':b.original_goal}]

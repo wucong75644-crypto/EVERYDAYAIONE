@@ -962,7 +962,10 @@ class ToolLoopExecutor:
 
                 # Hook 链：单工具执行后（审计 + 失败反思等）
                 for hook in self.hooks:
-                    if steered() and not isinstance(hook, ToolAuditHook):
+                    # Steering cannot discard evidence that constrains later
+                    # synthesis, even when ordinary progress hooks are skipped.
+                    if (steered() and not isinstance(hook, ToolAuditHook)
+                            and not getattr(hook, "retain_on_steer", False)):
                         continue
                     if isinstance(hook, ToolAuditHook):
                         audited.add(tc["id"])  # reserve before await; audit failure is not a retry

@@ -577,7 +577,8 @@ async def test_chat_host_ceiling(monkeypatch, method, discover, external, text, 
     catalog = tools.ToolRegistry(s for s in tools.build_legacy_catalog().specs() if s.name != method)
     for spec in specs:
         catalog.register(spec)
-    monkeypatch.setattr(tools, 'build_legacy_catalog', lambda: catalog)
+    from tests.tool_runtime_support import install_test_catalog
+    install_test_catalog(monkeypatch, catalog)
     monkeypatch.setattr('services.permissions.checker.PermissionChecker.check_many',
                         AsyncMock(return_value={'fixture.calculate', 'fixture.publish', 'fixture.network'}))
     service = tools.ToolExecutionService(catalog, tools.ToolDispatcher(handlers))

@@ -47,6 +47,12 @@ def recovery_guide(usage, error_code, receipt, *, spec=None):
     page = {k: usage[k] for k in ('tool', 'action', 'status', 'version') if k in usage}
     page.update(ok=True, mode='recovery', matched=False, example_status='missing', guidance=_MISSING)
     reason = _description(usage['tool'], error_code)
+    managed = getattr(spec, 'managed_read', None)
+    if not reason and managed and usage['status'] == 'ready':
+        case = spec.error_case(error_code)
+        if case:
+            page.update(example_status='verified', examples={'untrusted_data': True, **case})
+            reason = '外部服务已审案例仅供核对，不能替代原请求条件。'
     if not reason:
         return page
     page['error_code'] = error_code
@@ -98,6 +104,8 @@ def _argument_case(page, usage, receipt):
     if usage['status'] != 'ready' or usage.get('example_status') != 'verified':
         return
     examples = usage['examples']
+    if 'invalid' not in examples:
+        return
     invalid = examples['invalid']
     paths = {issue['path'] for issue in receipt.get('issues', ())}
     if invalid['code'] != page['error_code'] or '$.' + invalid['field'] not in paths:

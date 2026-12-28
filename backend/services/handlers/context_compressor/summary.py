@@ -32,8 +32,16 @@ def _build_loop_summary_input(
 ) -> str:
     """将旧轮次消息格式化为摘要输入文本。"""
     lines: List[str] = []
+    from services.handlers.chat.managed_receipts import KEY, declarations, controls
+    from services.handlers.chat.content_tools import DISCOVER
+    from .archive import _build_tc_name_map
+    managed = declarations(messages)
+    names = _build_tc_name_map(messages)
     for idx in stale_indices:
         msg = messages[idx]
+        if (KEY in msg or controls.KEY in msg or msg.get('tool_call_id') in managed
+                or names.get(msg.get('tool_call_id')) == DISCOVER):
+            continue
         role = msg.get("role", "")
         content = _extract_text(msg.get("content", "") or "")
         if role == "assistant":

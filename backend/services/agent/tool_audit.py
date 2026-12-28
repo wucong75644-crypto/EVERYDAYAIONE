@@ -56,18 +56,23 @@ class ToolAuditEntry:
 
 
 def mcp_audit_columns(fields: dict[str, Any]) -> dict[str, Any]:
-    """Project only the current fixed allowlist facts to durable audit columns."""
+    """Project reviewed identifiers only. PostgreSQL rechecks the live source on insert."""
     facts = (
         fields.get("connector_id"), fields.get("capability"),
         fields.get("remote_tool_name"), fields.get("replay_requirement"),
     )
     if facts != ("test-readonly", "test.sample.read", "lookup_sample", "record_required"):
-        return {}
+        if (not all(isinstance(v, str) for v in facts) or not re.fullmatch(_UUID, facts[0])
+                or not re.fullmatch("[0-9a-f]{64}", facts[1])
+                or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", facts[2])
+                or facts[3] != "record_required"):
+            return {}
     invocation_status = fields.get("invocation_status")
     replayed = fields.get("replayed")
     digest = fields.get("result_sha256")
     error_code = fields.get("error_code")
     safe_errors = {
+        "MCP_TOOL_NOT_ALLOWLISTED", "MCP_REPLAY_UNVERIFIED", "MCP_INCOMPATIBLE", "MCP_PAYLOAD_LIMIT", "MCP_ARGUMENTS_INVALID",
         "MCP_AUTH_FAILED", "MCP_CONNECTOR_DISABLED", "MCP_CREDENTIAL_UNAVAILABLE",
         "MCP_FEATURE_DISABLED", "MCP_HEALTH_FAILED", "MCP_REMOTE_ERROR",
         "MCP_PROTOCOL_ERROR", "MCP_RESULT_INVALID", "MCP_SCHEMA_NOT_REVIEWED",
@@ -139,6 +144,9 @@ async def record_tool_audit(db: Any, entry: ToolAuditEntry) -> None:
                 "Tool audit execution | tool={} | call={} | facts={}",
                 entry.tool_name, call, json.dumps(execution, ensure_ascii=False),
             )
+        if entry.connector_id not in (None, "test-readonly"):
+            from services.tools.mcp_org import scoped_mcp_database
+            db = scoped_mcp_database(db, org_id=entry.org_id, actor_user_id=entry.user_id)
         await asyncio.to_thread(
             lambda: db.table("tool_audit_log").insert(
                 row, returning=False,

@@ -1,4 +1,4 @@
-"""Durable, pre-dispatch argument correction for tools offered to the chat model."""
+"""Durable argument correction for tools offered to the chat model."""
 
 import json
 from dataclasses import dataclass
@@ -50,7 +50,7 @@ class Checkpoint(BaseModel):
     input_version: str = Field(min_length=64, max_length=64)
     counts: dict[str, StrictInt]
     stopped: bool
-    reason: Literal['canvas_binding'] | None = None
+    reason: Literal['canvas_binding', 'service_rejection'] | None = None
 
 
 def _input_id(runtime, request, previous):
@@ -103,6 +103,8 @@ def stopped(runtime, request):
 
 def stop_message(runtime):
     state=read(runtime)
+    if state and state.reason == 'service_rejection':
+        return '已停止纠错。外部服务已返回业务错误，原回执和已完成的结果均已保留。'
     return CANVAS_STOP if state and state.reason=='canvas_binding' else STOP
 
 
@@ -167,9 +169,10 @@ def source_rejections(calls, errors):
             and call['name'] in {'generate_image', 'generate_video', 'code_execute'}}
 
 
-def owns(name, offer, repair_chat_images):
+def owns(name, offer, repair_chat_images, registry=None):
     return offer.get('parameters') is not None and (
         name in REVIEWED_MODEL_TOOLS or name == 'plan_ecommerce_images'
+        or (registry is not None and getattr(registry.get(name), 'managed_read', None) is not None)
         or (repair_chat_images and name == 'generate_image')
     )
 
@@ -219,6 +222,19 @@ def exhausted_rejection(raw):
     return json.dumps(_exhausted(result), ensure_ascii=False)
 
 
+def correction(spec, result):
+    from services.tools.result import ToolResult
+    if (not getattr(spec, 'managed_read', None) or not isinstance(result, ToolResult)
+            or result.kind != 'agent' or not result.execution.handler_started
+            or result.execution.status != 'succeeded' or result.raw.status != 'error'
+            or result.raw.source != spec.name):
+        return None
+    detail = result.raw.metadata.get('mcp_correction')
+    if isinstance(detail, dict) and spec.error_case(detail.get('code')):
+        return detail
+    return None
+
+
 @dataclass
 class Batch:
     state: Checkpoint
@@ -226,7 +242,7 @@ class Batch:
     targets: dict[str, str]
 
     @classmethod
-    def prepare(cls, runtime, request, calls, offers, *, repair_chat_images=False, model_arguments=None, proposal=None):
+    def prepare(cls, runtime, request, calls, offers, *, repair_chat_images=False, model_arguments=None, proposal=None, registry=None):
         previous = read(runtime)
         input_id = _input_id(runtime, request, previous)
         version = _input_version(runtime, input_id)
@@ -239,7 +255,7 @@ class Batch:
             if inline_image_action.has_prepared_call(runtime, call) and inline_image_action.is_inline_call(call):
                 # Restore checks the original call digest, recipe and reservation against the checkpoint.
                 continue
-            if not owns(name, offers.get(name, {}), repair_chat_images):
+            if not owns(name, offers.get(name, {}), repair_chat_images, registry):
                 continue
             parameters = offers[name]['parameters']
             chat_image = repair_chat_images and name == 'generate_image'
@@ -273,8 +289,11 @@ class Batch:
                 wire = model_arguments[call['id']] if public else args
                 rejection = offered_argument_error(name, wire, parameters, input_type=input_type,
                                                    public=public, native_arguments=args)
+            target = _target(name, _operation(args, parameters))
+            if (not rejection and registry is not None and getattr(registry.get(name), 'managed_read', None)
+                    and counts.get(target, 0) >= LIMIT):
+                rejection = json.dumps(dict(code=EXHAUSTED, submission_state='not_dispatched', stage='validate'))
             if rejection:
-                target = _target(name, _operation(args, parameters))
                 targets[call['id']] = target
                 rejections[call['id']] = rejection
         if not rejections:
@@ -315,6 +334,32 @@ class Batch:
         batch.finish(calls, charged=charged)
         return batch
 
+    @classmethod
+    def returned(cls, runtime, request, calls, results, registry, already):
+        """Charge actual service rejections without replacing dispatched receipts."""
+        if registry is None or runtime is None:
+            return None
+        targets = {}
+        for call, result, _, _ in results:
+            spec = registry.get(call['name'])
+            if not correction(spec, result) or result.execution.replayed or result.execution.cached:
+                continue
+            args = result.audit.get('args', {})
+            targets[call['id']] = _target(call['name'], _operation(args, spec.schema['function']['parameters']))
+        if not targets:
+            return None
+        previous = read(runtime)
+        input_id = _input_id(runtime, request, previous)
+        version = _input_version(runtime, input_id)
+        counts = dict(previous.counts) if previous and previous.input_version == version else {}
+        batch = cls(Checkpoint(input_id=input_id, input_version=version, counts=counts,
+                               stopped=False), {}, {**already, **targets})
+        batch.finish(calls, charged=set(already.values()))
+        if batch.state.stopped:
+            batch.state.reason = 'service_rejection'
+        runtime.checkpoint_base[KEY] = batch.state.model_dump(mode='json', exclude_none=True)
+        return batch
+
     def finish(self, calls, *, charged=frozenset()):
         # with_sources may include an already exhausted schema rejection.
         terminal = {key for key, raw in self.rejections.items()
@@ -325,7 +370,7 @@ class Batch:
         for target in set(self.targets.values()) - charged:
             counts[target] = min(counts.get(target, 0) + 1, LIMIT)
         exhausted = {call_id for call_id, target in self.targets.items() if counts[target] >= LIMIT}
-        for call_id in exhausted - terminal:
+        for call_id in (exhausted - terminal) & self.rejections.keys():
             detail = json.loads(self.rejections[call_id])
             self.rejections[call_id] = json.dumps(_exhausted(detail), ensure_ascii=False)
         self.state.stopped = len(exhausted | terminal) == len(calls)

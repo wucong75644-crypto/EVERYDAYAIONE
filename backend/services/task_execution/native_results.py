@@ -36,6 +36,41 @@ def verify_mcp_audit(spec,audit):
         raise TaskError('TASK_NATIVE_MCP_IDENTITY_CHANGED')
 
 
+def _current_registry(registry, record, context):
+    """Rebuild only the journaled definition, never give the task a new capability."""
+    name = record.get("tool_name")
+    spec = registry.get(name)
+    if spec is not None and not getattr(spec, "managed_read", None):
+        return registry
+    from services.tools.result_payload import extension_of
+    audit = (extension_of(record.get("result")) or {}).get("audit") or {}
+    if not audit.get("credential_version"):
+        if spec is not None:
+            raise TaskError("TASK_NATIVE_MCP_IDENTITY_CHANGED")
+        return registry
+    if (str(record["task_id"]) != context.task_id or not context.org_id
+            or context.authorization_snapshot.get("access_denied_reason")
+            or context.feature_flags.get("mcp_connectors_enabled") is not True):
+        raise TaskError("TASK_NATIVE_RESULT_SCOPE_DENIED")
+    from core.database import get_db
+    from services.tools.mcp_grants import managed_tools, personal_read_scope
+    if not personal_read_scope(context, getattr(spec, "managed_read", None)):
+        raise TaskError("TASK_NATIVE_RESULT_SCOPE_DENIED")
+    from services.tools.mcp_spec import managed_spec
+    from services.tools.registry import ToolRegistry
+    try:
+        for binding, tool in managed_tools(get_db(), org_id=context.org_id, user_id=context.actor_user_id):
+            if personal_read_scope(context, binding) and binding.name == name and binding.digest == audit.get("capability"):
+                current = managed_spec(binding, tool)
+                verify_mcp_audit(current, audit)
+                if spec is not None and spec.managed_read != binding:
+                    break
+                return ToolRegistry([s for s in registry.specs() if s.name != name] + [current])
+    except Exception:
+        pass
+    raise TaskError("TASK_NATIVE_MCP_IDENTITY_CHANGED")
+
+
 def supports_read(spec,decision):
     return bool(spec is not None and decision.outcome=='allow' and decision.operation=='read'
         and (spec.name in PLAIN_READS or spec.policy_rules.action_rule in ACTION_READ_RULES or reviewed_mcp_read(spec)))
@@ -302,12 +337,17 @@ def _check_scope(state, context):
         raise TaskError('TASK_NATIVE_RESULT_SCOPE_DENIED')
 
 
-def _confirmed_read(record, call, context, decision):
+def _confirmed_read(record, call, context, decision, spec):
     """Bind a consumption to its producer. A returned handler alone proves no delivery."""
     from dataclasses import replace
     from services.tools.result_payload import check_result_origin, restore_result
     result = restore_result(record['result'], call=call, context=context, decision=decision)
     check_result_origin(result, call, replace(context,task_id=str(record['task_id'])))
+    if getattr(spec, "managed_read", None):
+        from services.tools.mcp_audit import verify_managed_replay
+        if not verify_managed_replay(result, spec=spec, context=context, call_id=call.call_id,
+                                      arguments_hash=record["args_hash"]):
+            raise TaskError("TASK_NATIVE_MCP_IDENTITY_CHANGED")
     facts = result.business_facts()
     if (facts.get('truncated') or facts['coverage'] == 'partial'
             or (result.kind != 'string' and facts['business_status'] not in ('success', 'empty'))):
@@ -338,7 +378,10 @@ def import_result(state,value,record,*,owner_task_id,context,registry):
     step=next((s for s in ready_steps(state) if s.id==value.step_id),None)
     if step is None:raise TaskError('TASK_STEP_NOT_READY')
     if record.get('status')!='succeeded':raise TaskError('TASK_NATIVE_RESULT_NOT_CONFIRMED')
+    registry=_current_registry(registry,record,context)
     spec=registry.get(record.get('tool_name'))
+    if getattr(spec, "managed_read", None) and str(owner_task_id) != context.task_id:
+        raise TaskError("TASK_NATIVE_RESULT_SCOPE_DENIED")
     if spec is None or step.capability!=spec.capability:raise TaskError('TASK_NATIVE_RESULT_CAPABILITY_MISMATCH')
     arguments=thaw(value.arguments) if value.arguments is not None else record.get('arguments')
     if not isinstance(arguments,dict) or hash_tool_arguments(arguments)!=record.get('args_hash'):
@@ -359,7 +402,7 @@ def import_result(state,value,record,*,owner_task_id,context,registry):
             or audit.get('org_id')!=(str(state.org_id) if state.org_id else None)
             or audit.get('args_hash')!=record['args_hash']):raise ValueError()
         check_result_resources(scoped,payload)
-        result=_confirmed_read(record,call,scoped,decision)
+        result=_confirmed_read(record,call,scoped,decision,spec)
         if result.status not in {'success','empty'} or result.error is not None or result.exception is not None or result.execution.status!='succeeded' or result.execution.cancelled:
             raise ValueError()
     except (ValueError,TypeError,KeyError,PermissionError):raise TaskError('TASK_NATIVE_RESULT_UNVERIFIED') from None
@@ -408,7 +451,7 @@ def read_result(state,artifact,record,*,context=None):
         _check_scope(state,context)
         if (record['tool_call_id']!=artifact.source_call_id or str(record['task_id'])!=str(artifact.source_task_id)):
             raise TaskError('TASK_NATIVE_RESULT_SCOPE_DENIED')
-        registry=build_capability_catalog()
+        registry=_current_registry(build_capability_catalog(),record,context)
         spec=registry.get(record.get('tool_name'))
         if MCP_VALIDATOR in artifact.validations or getattr(spec,'executor_type',None)=='mcp':
             verify_mcp_audit(spec,audit)
@@ -418,7 +461,7 @@ def read_result(state,artifact,record,*,context=None):
         call=ToolCall(record['tool_call_id'],record['tool_name'],args)
         decision=ToolPolicy(registry).decide(call.name,context,call.arguments)
         if not supports_read(spec,decision):raise TaskError('TASK_NATIVE_RESULT_READ_REQUIRED')
-        result=_confirmed_read(record,call,context,decision)
+        result=_confirmed_read(record,call,context,decision,spec)
         if artifact.kind!='file':check_result_resources(context,record['result'])
         expected_status='empty' if EMPTY_VALIDATOR in artifact.validations else 'success'
         if (record['status']!='succeeded' or extension['status']!=expected_status

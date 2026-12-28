@@ -5,6 +5,12 @@ from unittest.mock import AsyncMock
 from services.agent.tool_executor import ToolExecutor
 
 
+def install_test_catalog(monkeypatch, registry):
+    """Supply synthetic definitions to legacy and request-local catalog callers alike."""
+    from services.tools import ToolRegistry
+    monkeypatch.setattr("services.tools.catalog.build_tool_catalog", lambda: ToolRegistry(registry.specs()))
+
+
 class IdentityDB:
     def __init__(self, user_id="u1", org_id="o1", **conversation):
         self.user_id, self.org_id = user_id, org_id

@@ -38,6 +38,7 @@ class ModelArgumentError(ValueError):
 
 # Stable lookup key -> public category, reason, conditional recovery.
 FEEDBACK = {
+    "MCP_REPLAY_UNVERIFIED": ("verification", "无法核实原读取结果或引用已失效。", "请核对原任务和当前授权，不自动重新派发。"),
     "REQUEST_ACTION_RESTRICTED": ("access", "该操作超出用户本轮指定的范围。", "当前范围不支持此次操作。"),
     "replay_resource_scope_mismatch": ("access", "历史结果的文件超出当前工作区范围。", "请核对获准资源。"),
     "TOOL_ARGUMENT_SCOPE_DENIED": ("access", "参数中的身份或任务范围与当前授权不符。", "请使用当前会话的授权范围，不要指定其他身份。"),

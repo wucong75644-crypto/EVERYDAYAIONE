@@ -217,7 +217,8 @@ async def test_chat_updates(monkeypatch, scenario, path):
     specs, handlers, effects = isolated_tools('sum_values')
     for spec in specs:
         registry.register(spec)
-    monkeypatch.setattr(tools, 'build_legacy_catalog', lambda: registry)
+    from tests.tool_runtime_support import install_test_catalog
+    install_test_catalog(monkeypatch, registry)
     monkeypatch.setattr('services.permissions.checker.PermissionChecker.check_many',
                         AsyncMock(return_value={'fixture.calculate', 'scheduled_task.manage'}))
     if preview:
@@ -1501,7 +1502,8 @@ def _chain_io(monkeypatch, r, p, h, q, *, resumed=None):
     specs, handlers, sums = isolated_tools('sum_values')
     registry = tools.build_legacy_catalog()
     registry.register(specs[0])
-    monkeypatch.setattr(tools, 'build_legacy_catalog', lambda: registry)
+    from tests.tool_runtime_support import install_test_catalog
+    install_test_catalog(monkeypatch, registry)
     monkeypatch.setattr('services.permissions.checker.PermissionChecker.check_many',
                         AsyncMock(return_value={'fixture.calculate'}))
     p.execution_context = replace(p.execution_context, authorization_snapshot={'permissions': {'fixture.calculate': True}})

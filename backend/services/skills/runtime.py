@@ -129,6 +129,7 @@ class RuntimeCheckpoint(Contract):
     manual_skill_id: SkillKey | None = None
     session_skill_ids: tuple[SkillKey, ...] = Field(default=(), max_length=MAX_ACTIVE_SKILLS)
     host_allowed_tool_names: frozenset[str] | None = None
+    managed_capabilities: dict[str, str] = Field(default_factory=dict)
     context_version: Literal[1, 2] = 1
     scheduled_snapshot: dict | None = None
     composition: Composition | None = None
@@ -143,9 +144,12 @@ def control_result(code: str, *, ok: bool = False, **details) -> dict:
 
 
 class SkillRuntime:
+    def _tool_ceiling(self, *args, **kwargs):
+        return skill_tool_ceiling(*args, registry=self.capability_registry, **kwargs)
+
     def __init__(self, *, turn_id: str, source, platform_tool_names, authorized_tool_names,
                  cancellation_event: asyncio.Event, template_context: dict | None = None,
-                 execution_mode: str = "interactive", available_tool_names=None, maximum_body=MAX_BODY_BYTES,
+                 execution_mode: str = "interactive", available_tool_names=None, capability_registry=None, maximum_body=MAX_BODY_BYTES,
                  maximum_rendered=MAX_RENDERED_BYTES, maximum_turn_rendered=MAX_TURN_RENDERED_BYTES, task_execution_state=None, allow_deferred_assets=True):
         if min(maximum_body, maximum_rendered, maximum_turn_rendered) <= 0:
             raise ValueError("Skill byte budgets must be positive")
@@ -156,6 +160,7 @@ class SkillRuntime:
         self.execution_mode = execution_mode
         self.allow_deferred_assets = allow_deferred_assets and execution_mode == 'interactive'
         self.scheduled_snapshot = None
+        self.capability_registry = capability_registry
         self.platform_tool_names = frozenset(platform_tool_names)
         self.available_tool_names = (self.platform_tool_names if available_tool_names is None else
                                      self.platform_tool_names & frozenset(available_tool_names))
@@ -262,7 +267,7 @@ class SkillRuntime:
         for key in self.active:
             metadata = self.directory[key].catalog_metadata
             if metadata.required_capabilities:
-                skill_tool_ceiling(metadata, self.platform_tool_names, ceiling,
+                self._tool_ceiling(metadata, self.platform_tool_names, ceiling,
                                    available_tool_names=self.available_tool_names)
         if not required_protocol_tools(self.composition) <= ceiling:
             raise SkillError('SKILL_REQUIRED_CAPABILITY_UNAVAILABLE')
@@ -420,7 +425,7 @@ class SkillRuntime:
             await self.source.verify_active(candidate, previous)
             self._check_cancelled()
             if candidate.catalog_metadata.required_capabilities:
-                skill_tool_ceiling(candidate.catalog_metadata, self.platform_tool_names,
+                self._tool_ceiling(candidate.catalog_metadata, self.platform_tool_names,
                                    self.effective_allowed_tool_names, available_tool_names=self.available_tool_names)
             return control_result("SKILL_ALREADY_ACTIVE", ok=True, skill_id=candidate.skill_key,
                                   revision=previous.revision)
@@ -514,7 +519,7 @@ class SkillRuntime:
         from services.skills.scheduled import ScheduledSkillSnapshot, snapshot_ceiling
         parsed = ScheduledSkillSnapshot.parse(snapshot)
         self.scheduled_snapshot = parsed.model_dump(mode="json")
-        self._initial_ceiling = snapshot_ceiling(snapshot, self._initial_ceiling)
+        self._initial_ceiling = snapshot_ceiling(snapshot, self._initial_ceiling, registry=self.capability_registry)
         self.effective_allowed_tool_names = self._initial_ceiling
         if checkpoint is not None:
             await self._restore(checkpoint)
@@ -570,8 +575,16 @@ class SkillRuntime:
                              if message.get('role') != 'system'), len(messages))
             messages[boundary:boundary] = missing
 
+    def _managed_versions(self):
+        if self.capability_registry is None:
+            return {}
+        return {spec.name: spec.capability for spec in self.capability_registry.specs()
+                if getattr(spec, "managed_read", None) and spec.name in self._initial_ceiling}
+
     def checkpoint(self) -> dict:
+        pins = self._managed_versions()
         return RuntimeCheckpoint(
+            managed_capabilities=pins,
             version=self.checkpoint_version,
             turn_id=self.turn_id, directory=tuple(self.directory.values()),
             active=tuple(self.active.values()), resident=tuple(self.resident.values()),
@@ -583,6 +596,7 @@ class SkillRuntime:
             composition=self._compose() if self.checkpoint_version == 2 else None,
         ).model_dump(mode="json", exclude=(
             ({'manual_skill_id'} if self.manual_skill_id is None else set())
+            | ({'managed_capabilities'} if not pins else set())
             | ({'resident'} if not self.resident else set())
             | ({'context_version'} if self.context_version == 1 else set())
             | ({'session_skill_ids'} if not self.session_skill_ids else set())
@@ -693,7 +707,7 @@ class SkillRuntime:
             ceiling = self._initial_ceiling
             updated = {}
             for k, active in remaining.items():
-                declared = skill_tool_ceiling(self.directory[k].catalog_metadata, self.platform_tool_names,
+                declared = self._tool_ceiling(self.directory[k].catalog_metadata, self.platform_tool_names,
                     self._initial_ceiling, available_tool_names=self.available_tool_names)
                 updated[k] = active.model_copy(update={"effective_allowed_tool_names": declared})
                 ceiling &= declared
@@ -751,12 +765,12 @@ class SkillRuntime:
         peers = [self.directory[key].catalog_metadata for key in self.active]
         if metadata.tool_scope is None and not any(peer.tool_scope is not None for peer in peers):
             return
-        ceiling = skill_tool_ceiling(metadata, self.platform_tool_names, self.effective_allowed_tool_names,
+        ceiling = self._tool_ceiling(metadata, self.platform_tool_names, self.effective_allowed_tool_names,
                                      available_tool_names=self.available_tool_names)
         if ceiling != self.effective_allowed_tool_names:
             for peer in peers:
                 if peer.required_capabilities:
-                    skill_tool_ceiling(peer, self.platform_tool_names, ceiling,
+                    self._tool_ceiling(peer, self.platform_tool_names, ceiling,
                                        available_tool_names=self.available_tool_names)
 
     async def _activate(self, raw_arguments: str, *, manual: bool = False, session: bool = False,
@@ -811,7 +825,7 @@ class SkillRuntime:
             summary = ArgumentSummary.model_validate(argument_summary(values))
             bounded(rendered + "".join(a.rendered for a in (*self.active.values(), *self.resident.values())),
                     self.maximum_turn_rendered, "SKILL_TURN_BUDGET_EXCEEDED")
-            ceiling = skill_tool_ceiling(
+            ceiling = self._tool_ceiling(
                 validated.catalog_metadata, self.platform_tool_names, self.effective_allowed_tool_names,
                 available_tool_names=self.available_tool_names,
             )
@@ -837,7 +851,7 @@ class SkillRuntime:
                             raise SkillError('TASK_METHOD_PHASE_COMPLETED')
             composition = self._compose(active=proposed, tools=ceiling, action=action)
             for key in proposed:
-                skill_tool_ceiling(self.directory[key].catalog_metadata, self.platform_tool_names, ceiling,
+                self._tool_ceiling(self.directory[key].catalog_metadata, self.platform_tool_names, ceiling,
                                    available_tool_names=self.available_tool_names)
             if not required_protocol_tools(composition) <= ceiling:
                 raise SkillError('SKILL_REQUIRED_CAPABILITY_UNAVAILABLE')
@@ -871,6 +885,8 @@ class SkillRuntime:
     async def _restore(self, raw):
         try:
             checkpoint = RuntimeCheckpoint.model_validate(raw)
+            self._initial_ceiling -= {name for name, cap in self._managed_versions().items()
+                                      if checkpoint.managed_capabilities.get(name) != cap}
             # Old checkpoints have no recoverable host scope: retain their narrower ceiling.
             self._initial_ceiling &= (checkpoint.host_allowed_tool_names
                 if checkpoint.host_allowed_tool_names is not None else checkpoint.effective_allowed_tool_names)
@@ -924,7 +940,7 @@ class SkillRuntime:
                 is_resident = saved.skill_key in resident_keys
                 metadata = candidate.catalog_metadata
                 if not is_resident and metadata.tool_scope is not None and metadata.required_capabilities:
-                    skill_tool_ceiling(metadata, self.platform_tool_names, ceiling)
+                    self._tool_ceiling(metadata, self.platform_tool_names, ceiling)
                 validated = await self.source.load(candidate, restoring=True)
                 self._check_cancelled()
                 self._validate_identity(candidate, validated)
@@ -948,9 +964,9 @@ class SkillRuntime:
                     # Validate the recorded scope against its pinned declaration.
                     # Today's host may have lost optional tools since the save.
                     recorded = saved.effective_allowed_tool_names
-                    declared_ceiling = skill_tool_ceiling(metadata, recorded, recorded)
+                    declared_ceiling = self._tool_ceiling(metadata, recorded, recorded)
                 elif metadata.required_capabilities or metadata.allowed_capabilities:
-                    declared_ceiling = skill_tool_ceiling(
+                    declared_ceiling = self._tool_ceiling(
                         metadata, self.platform_tool_names, self.platform_tool_names,
                     )
                 elif metadata.tool_policy == 'restricted':
@@ -970,7 +986,7 @@ class SkillRuntime:
                         and not saved.effective_allowed_tool_names <= declared_ceiling):
                     raise SkillError("SKILL_REPLAY_TOOL_SCOPE_INVALID")
                 if not is_resident and metadata.tool_scope is None and metadata.required_capabilities:
-                    skill_tool_ceiling(metadata, self.platform_tool_names, ceiling)
+                    self._tool_ceiling(metadata, self.platform_tool_names, ceiling)
                 # Platform policy has no Skill-level tool declaration. Its saved
                 # ceiling is narrowed below by the current host authorization.
                 if not is_resident and not checkpoint.effective_allowed_tool_names <= saved.effective_allowed_tool_names:
@@ -1070,13 +1086,16 @@ async def create_skill_runtime(*, handler, context, runtime, replay_context=None
     if workflow_pin and not scheduled and checkpoint is None:
         from services.agent.image.ecommerce_planner.workflow import WorkflowSkillSource
         source = WorkflowSkillSource(source, workflow_pin)
-    capability_registry = build_capability_catalog()
+    from services.tools.catalog import request_catalog
+    live_catalog = await request_catalog(getattr(handler, "db", None), context)
+    capability_registry = build_capability_catalog(registry=live_catalog)
     currently_authorized = policy_available_tool_names(capability_registry, context)
     state = SkillRuntime(
         turn_id=runtime.turn_id, source=source, execution_mode=context.execution_mode,
         task_execution_state=getattr(runtime, 'task_execution_state', None),
         allow_deferred_assets=not explicit_only and not scheduled,
         **skill_budget_options(settings),
+        capability_registry=capability_registry,
         platform_tool_names=(s.name for s in capability_registry.specs()),
         authorized_tool_names=currently_authorized,
         available_tool_names=currently_authorized,

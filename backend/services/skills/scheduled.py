@@ -100,15 +100,18 @@ def source_for_executor(executor, settings, snapshot, *, configuring=False):
 
 async def _executor(db, owner, org, task_id, allowed=None):
     from services.agent.tool_executor import ToolExecutor
-    from services.tools import build_legacy_catalog
+    from services.tools.catalog import request_catalog
+    from services.tools.runtime_context import catalog_context
     from services.tools.runtime_context import refresh_context
-    registry = build_legacy_catalog()
+    context = replace(catalog_context(org), actor_user_id=str(owner), workspace_owner_id=str(owner), execution_mode="scheduled")
+    registry = await request_catalog(db, context)
     names = frozenset(s.name for s in registry.specs()) if allowed is None else frozenset(allowed)
     executor = ToolExecutor(
         db=db, user_id=owner, org_id=org, conversation_id=None, task_id=task_id,
         allowed_tool_names=names, execution_mode="scheduled", permission_mode="auto",
         tool_policy_snapshot={"version": 1, "allowed_tools": sorted(names)}, tool_entrypoint="model",
     )
+    executor.tool_runtime.bind_catalog(registry)
     trusted = await refresh_context(executor, executor.tool_runtime.context(), registry)
     if trusted.authorization_snapshot.get("access_denied_reason"):
         raise SkillError("SKILL_SCHEDULED_AUTHORIZATION_UNAVAILABLE")
@@ -116,9 +119,14 @@ async def _executor(db, owner, org, task_id, allowed=None):
     return executor, permitted
 
 
-def _selection_ceiling(metadata, permitted):
+def _mapping(executor):
+    from services.tools.catalog import build_capability_catalog
+    return build_capability_catalog(registry=getattr(executor.tool_runtime, "registry", None))
+
+
+def _selection_ceiling(metadata, permitted, registry=None):
     """Legacy name-only selections require the whole list at configuration."""
-    names = skill_tool_ceiling(metadata, permitted, permitted)
+    names = skill_tool_ceiling(metadata, permitted, permitted, registry=registry)
     if (metadata.tool_scope is None and metadata.tool_policy == 'restricted'
             and not metadata.required_capabilities and not metadata.allowed_capabilities
             and not set(metadata.allowed_tool_names) <= names):
@@ -126,14 +134,14 @@ def _selection_ceiling(metadata, permitted):
     return names
 
 
-def _joint_ceiling(scopes, tools):
+def _joint_ceiling(scopes, tools, registry=None):
     """A later restriction can remove an earlier method's required capability."""
     host = ceiling = frozenset(tools)
     for _, names in scopes:
         ceiling &= names
     for metadata, names in scopes:
         if metadata.required_capabilities and ceiling != names:
-            skill_tool_ceiling(metadata, host, ceiling)
+            skill_tool_ceiling(metadata, host, ceiling, registry=registry)
     return ceiling
 
 
@@ -164,8 +172,8 @@ async def bind_scheduled_skills(db, *, owner, org, task_id, selections):
         revision = await asyncio.to_thread(source.repository.assigned_revision, candidate.package_id, candidate.revision)
         if not revision.reviewed:
             raise SkillError("SKILL_SCHEDULED_REVIEW_REQUIRED")
-        pending.append((candidate, revision.id, _selection_ceiling(candidate.catalog_metadata, permitted)))
-    _joint_ceiling([(candidate.catalog_metadata, names) for candidate, _, names in pending], permitted)
+        pending.append((candidate, revision.id, _selection_ceiling(candidate.catalog_metadata, permitted, _mapping(executor))))
+    _joint_ceiling([(candidate.catalog_metadata, names) for candidate, _, names in pending], permitted, _mapping(executor))
     pins = []
     for candidate, revision_id, names in pending:
         validated = await source.load(candidate)
@@ -181,17 +189,17 @@ async def bind_scheduled_skills(db, *, owner, org, task_id, selections):
     return ScheduledSkillSnapshot(skills=tuple(pins)).model_dump(mode="json")
 
 
-def snapshot_ceiling(snapshot, tools):
-    return _pinned_ceiling(ScheduledSkillSnapshot.parse(snapshot).skills, tools)
+def snapshot_ceiling(snapshot, tools, *, registry=None):
+    return _pinned_ceiling(ScheduledSkillSnapshot.parse(snapshot).skills, tools, registry)
 
 
-def _pinned_ceiling(pins, tools):
+def _pinned_ceiling(pins, tools, registry=None):
     scopes = []
     for pin in pins:
         metadata = pin.candidate.catalog_metadata
         names = pin.allowed_tool_names
-        scopes.append((metadata, skill_tool_ceiling(metadata, names, names)))
-    return _joint_ceiling(scopes, tools)
+        scopes.append((metadata, skill_tool_ceiling(metadata, names, names, registry=registry)))
+    return _joint_ceiling(scopes, tools, registry)
 
 
 async def validate_scheduled_skills(db, *, owner, org, task_id, snapshot, policy=None):
@@ -204,7 +212,7 @@ async def validate_scheduled_skills(db, *, owner, org, task_id, snapshot, policy
         raise SkillError("SKILL_SCHEDULED_RUNTIME_DISABLED")
     allowed = (policy or {}).get("allowed_tools")
     executor, permitted = await _executor(db, owner, org, task_id, allowed)
-    ceiling = _pinned_ceiling(parsed.skills, permitted)
+    ceiling = _pinned_ceiling(parsed.skills, permitted, _mapping(executor))
     if allowed is not None and not set(allowed) <= ceiling:
         raise SkillError("SKILL_SCHEDULED_TOOL_DENIED")
     source = source_for_executor(executor, settings, snapshot)
@@ -227,7 +235,7 @@ async def scheduled_skill_options(db, *, owner, org, task_id):
             continue
         metadata = candidate.catalog_metadata
         try:
-            _selection_ceiling(metadata, permitted)
+            _selection_ceiling(metadata, permitted, _mapping(executor))
         except SkillError:
             continue
         options.append({'skill_id': candidate.skill_key, 'revision': candidate.revision,

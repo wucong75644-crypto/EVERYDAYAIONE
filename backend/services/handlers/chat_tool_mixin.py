@@ -77,6 +77,7 @@ class ChatToolMixin(ChatToolResultMixin):
         chat_source_bindings=None,
         action_limit=None,
         proposal_arguments=None,
+        sampled_catalog=None,
     ) -> List[tuple]:
         """执行工具调用：安全检查 → 并行/串行分批 → 返回结果
 
@@ -154,6 +155,8 @@ class ChatToolMixin(ChatToolResultMixin):
             call['id'] for call in tool_calls if recovery_only and call['id'] not in prepared_inline_ids
         )
         executor._chat_source_bindings = chat_source_bindings or {}
+        if sampled_catalog is not None:
+            executor.tool_runtime.bind_catalog(sampled_catalog)
         executor.tool_runtime.context()  # clear any previous execution identity before restore
         if getattr(self, "_tool_selection_history_task_id", None) == task_id:
             executor.tool_runtime.resource_selections.restore(
@@ -305,8 +308,8 @@ class ChatToolMixin(ChatToolResultMixin):
             if direct_enabled(actor_runtime):
                 if not hasattr(actor_runtime,'task_direct_results'):actor_runtime.task_direct_results={}
                 actor_runtime.task_direct_results[tc['id']]=envelope
-            from services.tools.mcp_allowlist import TOOL_NAME as MCP_TOOL_NAME
-            if tc["name"] == MCP_TOOL_NAME and envelope.decision.replay_requirement == "record_required":
+            from services.tools.mcp_audit import connector_facts
+            if connector_facts(runtime.registry.get(tc["name"])) and envelope.decision.replay_requirement == "record_required":
                 actor_runtime = getattr(self, "_actor_runtime", None)
                 if actor_runtime is not None:
                     from services.tools.mcp_checkpoint import remember_invocation

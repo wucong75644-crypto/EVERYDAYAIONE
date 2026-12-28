@@ -1,0 +1,96 @@
+"""Request-local tool definitions. Checkpoint proofs can only narrow a live registry."""
+from services.tools import catalog
+from services.tools.registry import ToolRegistry
+
+_PROOFS = "_managed_call_versions"
+
+
+async def sample(handler, prepared):
+    context = prepared.execution_context
+    if context is None:
+        return catalog.build_tool_catalog()
+    return await catalog.request_catalog(getattr(handler, "db", None), context, frozen=getattr(prepared, "skill_catalog", None))
+
+
+async def refresh(handler, prepared, context):
+    frozen = getattr(prepared, "sampled_catalog", None)
+    if frozen is None or context is None:
+        return catalog.build_tool_catalog()
+    current = await catalog.request_catalog(getattr(handler, "db", None), context, frozen=frozen)
+    from services.tools.definitions.media import ImageSpec
+    image = current.get('generate_image')
+    previous = frozen.get('generate_image')
+    if isinstance(image, ImageSpec) and isinstance(previous, ImageSpec):
+        image = image.intersect(previous)
+        if image is not current.get(image.name):
+            return ToolRegistry(image if spec.name == image.name else spec for spec in current.specs())
+    return current
+
+
+def _proof(runtime, call, binding):
+    from services.task_execution.reducer import digest
+    from dataclasses import asdict
+    return digest(["managed-proposal-v2", runtime.task_id, runtime.turn_id, runtime.conversation_id,
+                   call["id"], call["name"], call.get("arguments"), asdict(binding)])
+
+
+def remember(runtime, calls, registry, offer):
+    if runtime is None or registry is None or offer is None or not hasattr(runtime, "checkpoint_base"):
+        return
+    proofs = {call["id"]: _proof(runtime, call, binding) for call in calls
+              if call["name"] in offer.functions and
+              (binding := getattr(registry.get(call["name"]), "managed_read", None))}
+    if proofs:
+        runtime.checkpoint_base[_PROOFS] = proofs
+    else:
+        runtime.checkpoint_base.pop(_PROOFS, None)
+
+
+async def restore(handler, prepared, runtime, calls):
+    # The invocation ledger separately verifies arguments and owns replay.
+    # Never rebind an old declaration to a newer tool with the same alias.
+    proofs = getattr(runtime, "checkpoint_base", {}).get(_PROOFS)
+    if not isinstance(proofs, dict) or not proofs:
+        return catalog.build_tool_catalog()
+    current = await sample(handler, prepared)
+
+    def matches(spec):
+        binding = getattr(spec, "managed_read", None)
+        if binding is None:
+            return True
+        relevant = [call for call in calls if call["name"] == spec.name]
+        return relevant and all(proofs.get(c["id"]) == _proof(runtime, c, binding) for c in relevant)
+
+    return ToolRegistry(spec for spec in current.specs() if matches(spec))
+
+
+def image_offer(tool, current, variant):
+    """Refresh only catalog-owned details, preserving the host's parameter contract."""
+    function = tool.get('function') if isinstance(tool, dict) else None
+    if not function or function.get('name') != 'generate_image':
+        return tool
+    live = current.get('generate_image')
+    if not live:
+        return None
+    parameters = function.get('parameters', {})
+    properties = parameters.get('properties', {})
+    if not ('mode' in properties and 'prompt' in properties):
+        # Saved plans, source-only, and inline editing own independent descriptions.
+        return tool
+    new = live.to_schema()
+    if 'background' not in properties and 'background' in new['function']['parameters']['properties']:
+        from services.tools.definitions.media import _schema_generate_image_async
+        new = _schema_generate_image_async(allow_background=False)
+    if 'background' in properties and 'background' not in new['function']['parameters']['properties']:
+        if 'background' in parameters.get('required', ()):
+            return None
+        properties = {key: item for key, item in properties.items() if key != 'background'}
+        parameters = {**parameters, 'properties': properties}
+    if variant == 'existing_source':
+        from services.task_execution.direct_loop import existing_image_source_schema
+        new = existing_image_source_schema(new)
+    elif variant == 'task':
+        from services.task_execution.dispatch import annotate_task_tools
+        new = annotate_task_tools([new], current)[0]
+    return {**tool, 'function': {**function, 'parameters': parameters,
+                                  'description': new['function']['description']}}

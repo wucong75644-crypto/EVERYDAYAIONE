@@ -4,6 +4,7 @@ import errno
 import hashlib
 import hmac
 import os
+import re
 from pathlib import Path, PurePosixPath
 import stat
 from uuid import uuid4
@@ -170,8 +171,11 @@ class SkillStorage:
             from services.tools.catalog import build_capability_catalog
             registry = build_capability_catalog()
             try:
-                registry.capability_tools(catalog_metadata.required_capabilities)
-                registry.capability_tools(catalog_metadata.allowed_capabilities)
+                # Actor-bound grants can only be resolved at activation. A
+                # declaration is a version requirement, never a permission.
+                requested = (*catalog_metadata.required_capabilities, *catalog_metadata.allowed_capabilities)
+                registry.capability_tools(key for key in requested
+                                          if not re.fullmatch(r"mcp\.read\.d[0-9a-f]{64}", key))
             except ValueError:
                 raise SkillError("SKILL_UNKNOWN_CAPABILITY") from None
         try:

@@ -554,7 +554,8 @@ class ChatGenerationExecutor:
         payload = result.get("payload")
         if not isinstance(payload, dict):
             raise RuntimeError("ACTOR_REPLAY_CONTEXT_INVALID")
-        return payload
+        from .managed_receipts import checkpoint_copy
+        return checkpoint_copy(payload)
 
     async def _load_input_content(
         self,

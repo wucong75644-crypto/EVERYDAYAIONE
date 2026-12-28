@@ -248,6 +248,8 @@ class ConversationTurnRuntime:
                         payload['_ecom_workflow'] = self.workflow_projection
             if self.mcp_invocations:
                 payload["mcp_invocations"] = list(self.mcp_invocations.values())
+            from services.handlers.chat.managed_receipts import checkpoint_copy
+            payload = checkpoint_copy(payload)
             result = await self._replay_checkpoint_callback(point, payload)
             if result.get('outcome') == 'saved':
                 self.replay_save_sequence += 1

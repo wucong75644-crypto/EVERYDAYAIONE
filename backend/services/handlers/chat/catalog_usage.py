@@ -48,9 +48,16 @@ def usage(context, args, *, scope, registry, offers, hosted, blocked, restricted
         parameters.pop('examples', None)
         page['parameters'] = parameters
         page['description'] = description
-        guide = checked_guide(name, action, parameters, version=version, version_of=discovery.definition_version)
-        if guide:
-            page.update(guide, example_status='verified')
+        if getattr(spec, 'managed_read', None):
+            if live['function'] != spec.to_schema()['function']:
+                return unavailable
+            sample = spec.usage_example(parameters)
+            if sample is not None:
+                page.update(example_status='verified', examples={'untrusted_data': True, 'valid': sample})
+        else:
+            guide = checked_guide(name, action, parameters, version=version, version_of=discovery.definition_version)
+            if guide:
+                page.update(guide, example_status='verified')
     else:
         page['notice'] = '本轮未提供此调用定义，目录说明不会加载工具。'
     page['version'] = digest([version, page])

@@ -168,6 +168,15 @@ def _skill_flags(flags, identity):
             "skill_chat_creation_enabled": flags.get("skill_chat_creation_enabled") is True and enabled is True}
 
 
+def _current_image_flags(flags, context):
+    if flags.get("chat_image_async_enabled") is not True:
+        return flags
+    from core.config import get_settings
+    from services.handlers.chat_image_request import chat_image_acceptance_allowed
+    return {**flags, "chat_image_async_enabled": chat_image_acceptance_allowed(
+        get_settings(), context.actor_user_id)}
+
+
 async def prepare_initial_context(handler, context: ToolContext, *, registry=None) -> ToolContext:
     """Read one advertisement/lookup batch from the unmerged host context."""
     import asyncio
@@ -192,7 +201,7 @@ async def prepare_initial_context(handler, context: ToolContext, *, registry=Non
     except Exception:
         identity = False, False
         snapshot["access_denied_reason"] = snapshot.get("access_denied_reason") or "identity_or_authorization_unavailable"
-    return replace(context, feature_flags=_skill_flags(flags, identity), authorization_snapshot=snapshot)
+    return replace(context, feature_flags=_skill_flags(_current_image_flags(flags, context), identity), authorization_snapshot=snapshot)
 
 
 async def refresh_context(executor, context, registry):
@@ -267,7 +276,7 @@ async def refresh_authorization(executor, context, registry, *, load_resources=N
     return replace(
         context,
         authorization_snapshot=snapshot,
-        feature_flags=_skill_flags(flags, identity),
+        feature_flags=_skill_flags(_current_image_flags(flags, context), identity),
         resource_access=resource_boundary(executor).as_dict(),
     )
 

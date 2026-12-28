@@ -1,4 +1,4 @@
-"""Single-inspection MCP Streamable HTTP client. No execution or shared sessions."""
+"""One private MCP session for inspection or a single preauthorized read."""
 import asyncio
 import json
 import re
@@ -169,7 +169,7 @@ async def _safe(operation):
         raise MCPError("MCP_UNAVAILABLE") from None
 
 
-async def _inspect(profile, token, discover, authorize):
+async def _inspect(profile, token, discover, authorize, *, prepare_read=None):
     _check(isinstance(profile, ManagedProfile) and re.fullmatch(r"[!-~]{1,4096}", token))
     await authorize()
     target, address = await _safe(_address(profile.endpoint))
@@ -185,7 +185,13 @@ async def _inspect(profile, token, discover, authorize):
             writer.close()
 
     try:
-        tools = await _negotiate(request, discover)
+        tools = await _negotiate(request, discover, refresh=prepare_read is None)
+        if prepare_read is not None:
+            # A read is never retried. Any change during discovery or dispatch
+            # invalidates this attempt, even if the server stays connected.
+            params = prepare_read(tools)
+            result = await request("tools/call", params)
+            await authorize()
     except (MCPError, asyncio.CancelledError):
         # Best effort only, never evidence of remote cancellation. Revocation
         # still stops both cleanup requests before any credentials are sent.
@@ -198,12 +204,21 @@ async def _inspect(profile, token, discover, authorize):
         except Exception:
             pass
         raise
+    if prepare_read is None:
+        if session.session_id:
+            await request(None)
+        return tools
     if session.session_id:
-        await request(None)
-    return tools
+        # A failed DELETE cannot turn an observed result into a retry signal.
+        try:
+            async with asyncio.timeout(.25):
+                await request(None)
+        except (TimeoutError, MCPError):
+            pass
+    return result, session.session_id.decode("ascii")
 
 
-async def _negotiate(request, discover):
+async def _negotiate(request, discover, *, refresh):
     info = await request("initialize", {
         "protocolVersion": PROTOCOL_VERSION, "capabilities": {},
         "clientInfo": {"name": "everydayai", "version": "1"},
@@ -226,7 +241,7 @@ async def _negotiate(request, discover):
             try:
                 page = await request("tools/list", {"cursor": cursor} if cursor else {})
             except _ListChanged as exc:
-                if not capabilities["tools"].get("listChanged") or refreshed:
+                if not refresh or not capabilities["tools"].get("listChanged") or refreshed:
                     raise MCPError("MCP_PROTOCOL_ERROR") from exc
                 # Discard every old page. One full restart shares the same
                 # deadline and page allowance; never replay business requests.

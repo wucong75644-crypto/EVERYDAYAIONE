@@ -120,10 +120,11 @@ class Capture:
     def result(self, call, result):
         if not self.book or not isinstance(result, ToolResult):
             return
-        code = result.recovery_code
+        detail = tool_argument_repairs.correction(self.registry.get(call['name']), result) if self.registry else None
+        code = detail['code'] if detail else result.recovery_code
         if not code:
             return
-        state = _stage(result)
+        state = 'failed' if detail else _stage(result)
         audit = result.audit
         if (audit.get('tool_call_id') != call['id'] or audit.get('tool_name') != call['name']
                 or any(audit.get(k) != getattr(self.context, k) for k in (

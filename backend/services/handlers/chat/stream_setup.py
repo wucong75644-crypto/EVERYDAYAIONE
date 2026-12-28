@@ -35,6 +35,8 @@ class PreparedChatStream:
     turn_action_limit: str | None = None
     turn_authorization: Any = None
     project_receipts_on_attempt: bool = False
+    image_offer_variant: str | None = None
+    turn_catalog: Any = None
     sampled_catalog: Any = None
     recovery_receipts: Any = None
 
@@ -71,7 +73,8 @@ async def prepare_chat_stream(
     handler._knowledge_input_facts = None
     permission_mode = _normalize_permission_mode(permission_mode)
     if replay_context is not None:
-        raw_messages = replay_context.get("messages")
+        from .managed_receipts import checkpoint_copy
+        raw_messages = checkpoint_copy(replay_context).get("messages")
         if not isinstance(raw_messages, list) or not all(
             isinstance(message, dict) for message in raw_messages
         ):
@@ -189,7 +192,8 @@ async def prepare_chat_stream(
         from dataclasses import replace
         from services.task_execution.request_window import effective_limit
         from services.tools.resource_access import FILE_ACTIONS, ResourceAccessBoundary, project_workspace_receipts
-        from services.tools import ToolPolicy, build_legacy_catalog
+        from services.tools import ToolPolicy
+        from .turn_catalog import image_offer, refresh
 
         context = prepared.execution_context
         authorized = context.authorized_tool_names
@@ -200,7 +204,8 @@ async def prepare_chat_stream(
             context = replace(context, authorization_snapshot={
                 **issued.authorization_snapshot, **context.authorization_snapshot})
         from services.tools.runtime_context import prepare_initial_context
-        registry = build_legacy_catalog()
+        initial = prepared.turn_catalog or prepared.sampled_catalog
+        registry = await refresh(handler, prepared, context)
         prepared.sampled_catalog = registry
         # A lease or fallback wait can outlive membership even when the host
         # snapshot did not change. Refresh before projecting protected receipts.
@@ -224,8 +229,7 @@ async def prepare_chat_stream(
         if kwargs.get('messages'):
             view = None if context.authorization_snapshot.get('access_denied_reason') else context
             messages, _ = project_workspace_receipts(view, kwargs['messages'], [], wire=True)
-            from services.tools.business_facts import project_messages
-            kwargs = {**kwargs, 'messages': project_messages(messages)}
+
         policy = ToolPolicy(registry)
 
         def eligible(name):
@@ -233,12 +237,21 @@ async def prepare_chat_stream(
                     and registry.check_access(name, context, policy=policy).allowed
                     and (issued is None or registry.check_access(name, issued, policy=policy).allowed))
 
+        if kwargs.get('messages'):
+            from services.tools.business_facts import project_messages
+            from .managed_receipts import project_attempt
+            visible = await project_attempt(messages, registry, eligible, view,
+                db=getattr(handler, 'db', None), turn_id=getattr(handler, '_actor_turn_id', None),
+                runtime=getattr(handler, '_actor_runtime', None))
+            kwargs = {**kwargs, 'messages': project_messages(visible)}
+
         def permitted(tool):
             if not isinstance(tool, dict):
                 return True
             name = tool.get('function', {}).get('name')
             if not name or registry.get(name) is None:
-                return True
+                # A withdrawn managed definition is not a provider-owned tool.
+                return not (name and initial and getattr(initial.get(name), "managed_read", None))
             if name in FILE_ACTIONS and context.resource_access:
                 if not ResourceAccessBoundary.from_dict(context.resource_access).permits(FILE_ACTIONS[name]):
                     return False
@@ -249,7 +262,8 @@ async def prepare_chat_stream(
         def project(tool):
             if not permitted(tool):
                 return None
-            if context.action_limit == "read":
+            tool = image_offer(tool, registry, prepared.image_offer_variant)
+            if tool and context.action_limit == "read":
                 return narrow_read_offer(tool, registry, context, policy)
             return tool
 

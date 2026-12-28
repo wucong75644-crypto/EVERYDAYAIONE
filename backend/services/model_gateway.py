@@ -97,6 +97,7 @@ class ModelCallRequest:
     retry_policy: Any = None
     budget: Any = None
     idle_timeout: float | None = None
+    prepare_stream: Callable[[Any, dict[str, Any]], Any] | None = None
 
     def __post_init__(self):
         if self.idle_timeout is not None:
@@ -466,8 +467,13 @@ class ModelGatewaySession:
             # request from the original turn on each attempt, including fallback.
             _raise_if_cancelled(self.request.cancel_token, self.task_id)
             outgoing = {**kwargs, "messages": messages}
-            if isinstance(policy, ModelRetryPolicy) and policy.prepare_stream is not None:
-                outgoing = policy.prepare_stream(self, outgoing)
+            # Retry projection runs first. The host's authorization boundary
+            # also covers single-attempt requests without a routing policy.
+            for prepare in (policy.prepare_stream if isinstance(policy, ModelRetryPolicy) else None,
+                            self.request.prepare_stream):
+                if prepare is None:
+                    continue
+                outgoing = prepare(self, outgoing)
                 if isawaitable(outgoing):
                     try:
                         outgoing = await asyncio.wait_for(outgoing, timeout=self._remaining_timeout(deadline))
