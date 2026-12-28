@@ -4,9 +4,13 @@
 详见 docs/document/TECH_用户中断与恢复机制.md §八.1
 """
 
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from psycopg.types.json import Jsonb
+
+from core.local_db import QueryBuilder, QueryResponse
 
 from services.handlers.interrupt_anchor import (
     INTERRUPTED_TOOL_RESULT,
@@ -380,117 +384,128 @@ class TestPersistInterruptAnchor:
         )
 
 
+def _recovery_db(*tasks, messages=None, before_update=None):
+    """保留真实查询构造，内存行在 UPDATE 执行时再匹配条件。"""
+    if messages is None:
+        messages = [dict(id="m", conversation_id="c", org_id=None, role="assistant",
+                         status="interrupted", content=[{"type": "text", "text": "正确"}])]
+    tables = {"messages": messages, "tasks": tasks}
+    updates = []
+
+    class Query(QueryBuilder):
+        def execute(self):
+            if self._operation == "update":
+                updates.append(self.build_statement())
+                if before_update:
+                    before_update()
+            rows = list(tables[self._table])
+            for key, op, value in self._filters:
+                if op == ">=" and key == "created_at":
+                    continue
+                if op == "IN":
+                    rows = [row for row in rows if row[key] in value]
+                elif op == "IS NULL":
+                    rows = [row for row in rows if row[key] is None]
+                else:
+                    assert op == "=" and value is not None
+                    expected = value.obj if isinstance(value, Jsonb) else value
+                    rows = [row for row in rows if row[key] == expected]
+            if self._operation == "update":
+                for row in rows:
+                    row.update(self._data)
+            return QueryResponse(data=[row.copy() for row in rows[:self._limit_val]])
+
+    return SimpleNamespace(table=lambda name: Query(None, name), updates=updates, messages=messages)
+
+
+def _chat(**changes):
+    return dict(dict(id="t", type="chat", assistant_message_id="m", external_task_id="ext",
+                     user_id="u", org_id=None, conversation_id="c", delivery_context={},
+                     status="running", execution_attempt=1, terminal_reason=None,
+                     accumulated_blocks=[]), **changes)
+
+
+@pytest.mark.asyncio
 class TestReconcileInterruptedMessages:
-    """reconcile_interrupted_messages — 自愈机制"""
-
-    def _make_db(self, interrupted_msgs, task_lookups):
-        """构造一个简化的 mock db。
-
-        interrupted_msgs: list[dict] - messages 表的返回行
-        task_lookups: dict[msg_id, list[dict]] - 按 msg_id 索引的 task 返回
-        """
-        db = MagicMock()
-        update_calls = []
-
-        class MsgChain:
-            def select(self, *a, **kw): return self
-            def eq(self, *a, **kw): return self
-            def gte(self, *a, **kw): return self
-            def limit(self, *a, **kw): return self
-            def execute(self):
-                result = MagicMock()
-                result.data = interrupted_msgs
-                return result
-
-        class TaskSelectChain:
-            def __init__(self, msg_id):
-                self.msg_id = msg_id
-            def execute(self):
-                result = MagicMock()
-                result.data = task_lookups.get(self.msg_id, [])
-                return result
-
-        class TaskUpdateChain:
-            def __init__(self, payload):
-                self.payload = payload
-            def eq(self, field, value):
-                update_calls.append((value, self.payload))
-                mock = MagicMock()
-                mock.execute.return_value = MagicMock(data=[])
-                return mock
-
-        class TaskChain:
-            def __init__(self):
-                self._eq_value = None
-            def select(self, *a, **kw):
-                return self
-            def eq(self, field, value):
-                self._eq_value = value
-                return TaskSelectChain(value)
-            def update(self, payload):
-                return TaskUpdateChain(payload)
-
-        def table_dispatch(name):
-            if name == "messages":
-                return MsgChain()
-            elif name == "tasks":
-                return TaskChain()
-            raise ValueError(name)
-
-        db.table = table_dispatch
-        db.update_calls = update_calls
-        return db
-
-    @pytest.mark.asyncio
     async def test_no_interrupted_messages(self):
-        db = self._make_db([], {})
-        result = await reconcile_interrupted_messages(db)
+        result = await reconcile_interrupted_messages(_recovery_db(messages=[]))
         assert result == {"scanned": 0, "reconciled": 0}
 
-    @pytest.mark.asyncio
-    async def test_already_consistent_skipped(self):
-        msg_id = "msg_A"
-        msg_content = [{"type": "text", "text": "hi"}]
-        db = self._make_db(
-            interrupted_msgs=[{"id": msg_id, "content": msg_content, "conversation_id": "c"}],
-            task_lookups={
-                msg_id: [{
-                    "external_task_id": "task_A",
-                    "accumulated_blocks": msg_content,
-                    "status": "cancelled",
-                }]
-            },
-        )
-        result = await reconcile_interrupted_messages(db)
-        assert result == {"scanned": 1, "reconciled": 0}
-        assert db.update_calls == []
-
-    @pytest.mark.asyncio
-    async def test_inconsistent_reconciled(self):
-        msg_id = "msg_A"
-        msg_content = [{"type": "text", "text": "正确"}]
-        db = self._make_db(
-            interrupted_msgs=[{"id": msg_id, "content": msg_content, "conversation_id": "c"}],
-            task_lookups={
-                msg_id: [{
-                    "external_task_id": "task_A",
-                    "accumulated_blocks": [{"type": "text", "text": "陈旧"}],
-                    "status": "running",
-                }]
-            },
-        )
-        result = await reconcile_interrupted_messages(db)
-        assert result == {"scanned": 1, "reconciled": 1}
-        assert len(db.update_calls) == 1
-        assert db.update_calls[0][0] == "task_A"
-        assert db.update_calls[0][1]["accumulated_blocks"] == msg_content
-        assert db.update_calls[0][1]["status"] == "cancelled"
-
-    @pytest.mark.asyncio
     async def test_msg_without_task_skipped(self):
-        db = self._make_db(
-            interrupted_msgs=[{"id": "msg_orphan", "content": [], "conversation_id": "c"}],
-            task_lookups={},
-        )
-        result = await reconcile_interrupted_messages(db)
+        result = await reconcile_interrupted_messages(_recovery_db())
         assert result == {"scanned": 1, "reconciled": 0}
+
+    async def test_already_consistent_skipped(self):
+        task = _chat(status="cancelled")
+        db = _recovery_db(task)
+        task["accumulated_blocks"] = db.messages[0]["content"]
+        assert await reconcile_interrupted_messages(db) == {"scanned": 1, "reconciled": 0}
+        assert not db.updates
+
+    @pytest.mark.parametrize("status", ["running", "pending", "cancelled"])
+    async def test_inconsistent_reconciled(self, status):
+        task = _chat(status=status, accumulated_blocks=None)
+        other = _chat(id="t2", conversation_id="c2", assistant_message_id="m2")
+        db = _recovery_db(task, other)
+        assert await reconcile_interrupted_messages(db) == {"scanned": 1, "reconciled": 1}
+        assert task["status"] == "cancelled"
+        assert task["accumulated_blocks"] == db.messages[0]["content"]
+        assert other["status"] == "running" and not other["accumulated_blocks"]
+        sql, _ = db.updates[0]
+        assert '"org_id" IS NULL' in sql and '"accumulated_blocks" IS NULL' in sql
+        assert await reconcile_interrupted_messages(db) == {"scanned": 1, "reconciled": 0}
+
+    @pytest.mark.parametrize("status", ["paused", "cancelled"])
+    @pytest.mark.parametrize("same", [False, True])
+    async def test_startup_preserves_control_candidates(self, monkeypatch, status, same):
+        import main
+        from api.routes.task import _control_candidates
+
+        task = _chat(status=status, delivery_context={"actor": True},
+                     terminal_reason=f"user_{status}", org_id="o")
+        db = _recovery_db(task)
+        db.messages[0]["org_id"] = "o"
+        if same:
+            task["accumulated_blocks"] = db.messages[0]["content"]
+        before = task.copy()
+        monkeypatch.setattr(main.RedisClient, "acquire_lock", AsyncMock(side_effect=[None, "lock"]))
+        monkeypatch.setattr(main.RedisClient, "release_lock", AsyncMock())
+        await main._recover_startup_tasks(db)
+        rows = _control_candidates(db, SimpleNamespace(user_id="u", org_id="o"), "m",
+                                   action="resume", task_id="t", execution_attempt=1)
+        assert task["status"] == status
+        if status == "paused":
+            assert rows == [before] and task == before and not db.updates
+        else:
+            assert not rows and task == {**before, "accumulated_blocks": db.messages[0]["content"]}
+            if not same:
+                assert '"status"' not in db.updates[0][0].split(" WHERE ")[0]
+
+    @pytest.mark.parametrize("status", ["pending", "running", "completed", "failed", "cancelled"])
+    async def test_actor_state_owned_by_control(self, status):
+        task = _chat(status=status, delivery_context={"actor": True}, terminal_reason="user_paused")
+        db = _recovery_db(task)
+        assert await reconcile_interrupted_messages(db) == {"scanned": 1, "reconciled": 0}
+        assert not db.updates
+
+    @pytest.mark.parametrize("tasks", [
+        [_chat(), _chat(id="t2")], [_chat(org_id="another")], [_chat(conversation_id="other")],
+        [_chat(type="image")], [_chat(status="completed")], [_chat(status="failed")],
+        [_chat(status="paused")], [_chat(delivery_context=None)], [_chat(delivery_context={"actor": 1})],
+    ])
+    async def test_unknown_or_ineligible_skipped(self, tasks):
+        db = _recovery_db(*tasks)
+        assert await reconcile_interrupted_messages(db) == {"scanned": 1, "reconciled": 0}
+        assert not db.updates
+
+    @pytest.mark.parametrize("changed", [
+        {"status": "completed"}, {"execution_attempt": 2}, {"delivery_context": {"actor": True}},
+        {"conversation_id": "other"}, {"assistant_message_id": "other"}, {"org_id": "other"},
+        {"accumulated_blocks": ["new"]}, {"terminal_reason": "user_paused"},
+    ])
+    async def test_concurrent_change_wins(self, changed):
+        task = _chat()
+        before = task.copy()
+        db = _recovery_db(task, before_update=lambda: task.update(changed))
+        assert await reconcile_interrupted_messages(db) == {"scanned": 1, "reconciled": 0}
+        assert len(db.updates) == 1 and task == {**before, **changed}

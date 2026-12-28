@@ -89,6 +89,7 @@
 - 请求范围提前拒绝时，每次调用仍有独立模型回执。公开步骤复用安全失败信息，未启动的请求直接显示未执行。只读时需按参数判断动作的工具等准入后再显示运行。相同输入、权限、版本和操作的连续拒绝可以汇总次数，已有步骤完成或失败后重新计数。内部控制、无权名称和原始参数不进入拒绝卡片。见[拒绝回执与历史对照](../../backend/tests/test_request_denial_projection.py)。
 - 查找入口自身须可用。同批按名和用途查询共享一次新鲜资格检查。`ready` 返回本次公开定义，`hosted` 仅说明供应商形式，`check_next_turn` 表示可尝试下轮加载。旧回执不能恢复授权。模型可直接调用本次提供的工具，按公开参数与短引用校验后仍须通过原生版本、权限、确认和派发检查。见[实调与查询对照](../../backend/tests/test_consumed_dispatch.py)。
 - 同名工具也要区分本地函数与供应商内置能力。[KIE](../../backend/services/adapters/kie/chat_adapter.py) 按定义来源区分，关闭内置搜索仍保留同名本地函数。推理模式、参数兼容及发送前拒绝条件查对应适配器。
+- KIE Chat 同步和流式请求按模型的函数调用能力传递历史。支持时，[历史消息模型](../../backend/services/adapters/kie/models.py)只从助手的 `tool_calls` 取原编号、函数类型、名称和原始参数字符串，从工具消息取 `tool_call_id`。同名调用按编号关联，不按返回顺序猜配。即使本轮没有提供工具，历史关联仍保留，也不授予新调用权限。不支持函数调用的模型不附加这两项。排查时对照[出站请求测试](../../backend/tests/test_kie_chat_history.py)核对实际消息与本轮工具列表。
 - 传输异常不能证明供应商收到请求，只有结束标记的响应也可能没有交给宿主的事件。空事件也会关闭自动重试窗口。按快照的 `evidence` 分辨传输结果，另查可见正文、工具增量、实际受理和结算。见[隔离传输对照](../../backend/tests/test_attempt_tools.py)。
 
 **定位示例**
@@ -109,6 +110,8 @@
 - [企微入站](../../backend/services/wecom/wecom_ingress_mixin.py) 有独立身份、消息归一化与入队路径。[执行作用域](../../backend/services/handlers/chat/execution_scope.py) 用数据库会话与投递上下文核对操作者，群聊使用频道工作区，禁用个人上下文。通过 [企微运行进程](../../backend/wecom_ws_runner.py) 等渠道设施投递。Web 用 [WebSocket](../../backend/api/routes/ws.py) 收事件，结合 [任务查询](../../backend/api/routes/task.py)、[状态同步](../../frontend/src/hooks/useTaskStatusSync.ts) 和消息重载恢复。客户端展示、已生成、渠道已送达分别核实。
 
 **定时任务已实现，执行环境不同。** 查 [任务接口](../../backend/api/routes/scheduled_tasks.py) 和聊天内任务管理的 [变更适配器](../../backend/services/scheduler/scheduled_task_change_adapter.py)，区分修改任务定义与执行一次任务。规划时由 [get_core_specs](../../backend/config/chat_tools.py) 提供核心定义，交给 [CapabilityRegistry.from_specs](../../backend/services/planner/registry.py)。[预检](../../backend/services/scheduler/scheduled_task_workflow.py) 保留名称查询接口。创建计划时复用一次目录解析的结果，先与固定 Skill 范围取交集，再按当前动作资格生成简短用途说明。此处不复制参数定义，计划验证仍由原能力目录负责。执行仍受批准时冻结的范围约束。[后台扫描](../../backend/services/background_task_worker.py)后由 [ScheduledTaskExecutor](../../backend/services/scheduler/task_executor.py) 调 [ScheduledTaskAgent](../../backend/services/agent/scheduled_task_agent.py)，经 [ToolLoopExecutor](../../backend/services/agent/tool_loop_executor.py) 使用共同工具运行时。检查授权快照、执行时权限和完成判定，再追运行记录、结果消息与 [投递 worker](../../backend/services/scheduler/delivery_worker.py)。无人值守不能靠模型补确认。
+
+[原草稿确认](TECH_定时任务心跳系统.md#原草稿确认的时间校验)根据预检时保存的时间配置重新计算下次执行时间。排查确认失败时，先区分这条接口与聊天变更单，再按响应核对配置、权限和预检状态。
 
 定时方法由服务端按执行人锁定已审核版本和工具上限。预检身份及执行策略取自服务端，任务定义不能覆盖。候选与绑定沿用相同范围解释，多方法取交集后再验各自的必要能力。旧版仅列工具名的受限方法保留原配置校验。运行和恢复仍受当前权限限制，不能借用聊天授权。修改时省略方法保留原绑定，显式清空表示解绑。原绑定发生实质变化时，即使可用工具没变，直接提交也须经原审批流程。快照比较仅忽略每个固定方法内无序工具名的排列差异，方法次序、版本、身份和摘要仍严格核对。
 
@@ -177,6 +180,8 @@
 2. **模型选择和宿主调度分开。** 宿主按请求、配置与可用性选择模型，[ModelGateway.open_chat](../../backend/services/model_gateway.py) 通过 [factory](../../backend/services/adapters/factory.py) 创建适配器，处理流、超时和有条件的重试。模型可直接答复、查找能力或提出调用。没有依赖的安全读取可由宿主并行，有依赖先取回真实结果。[工具发现](../../backend/services/handlers/chat/content_tools.py) 可与发现前已公开且独立、满足安全条件的读取同批。名称、能力、用途匹配和旧稿读写前置判断共用规范化的查找词。新发现项留待后续轮次重新投影。混有控制或潜在副作用的批次仍有屏障。见 [发现与读取反例](../../backend/tests/test_discovery_reads.py)。
 3. **结构化授权检查已实现，跨轮停点按版本生效。** [运行上下文](../../backend/services/tools/runtime_context.py) 区分操作者、工作区所有者、组织、会话、任务、模式和资源。[ToolPolicy.decide](../../backend/services/tools/policy.py) 依据[动作识别](../../backend/services/tools/action_rules.py)，结合真实动作、业务权限、授权范围与风险判定。计划模式限制写入与生成，预检仅允许符合条件的读取或分析。普通定时任务禁止危险动作，专用定时发布另验精确授权。危险动作需要绑定调用、参数、范围、资源和定义的有效批准。[聊天确认](../../backend/services/handlers/chat_tool_mixin.py) 校验批准者与调用标识。自动模式、模型自报批准和历史确认均不能替代当前批准。拒绝、失效或无可用确认渠道时不得派发。领域的变更确认、费用、配额和供应商受理另行检查。
    - 聊天跨轮请求对照[目标解析](../../backend/services/task_execution/request_resolution.py)和[请求窗口](../../backend/services/task_execution/request_window.py)中的输入版本与选定目标，旧决定不能替代当前输入。
+   - 聊天在提交工具批次前，由[执行入口](../../backend/services/handlers/chat_tool_mixin.py)按[本轮目录](../../backend/services/handlers/chat/turn_catalog.py)重新核对本地登记。执行目录只保留本轮已有项。工具已移除，或来源、处理器标识、风险级别、回放要求等发生变化时，不转派给同名工具。参数定义兼容的更新可继续，图片能力取当前与原范围的交集。原提议及实发摘要保留。
+   - 聊天批次等待结束后，[工具运行时](../../backend/services/tools/runtime.py)在读取缓存或新派发前再次核对非受管项的登记。模型生图按图片契约复核，纳入[模型参数检查](../../backend/services/tools/model_contracts.py)的新调用用当前定义校验原参。已核实的原单回放不重走新调用校验。受管连接器另按[原绑定与现行资格](TECH_受管MCP连接器.md)核验。排查换版时对照[聊天连续性测试](../../backend/tests/test_chat_execution_continuity.py)，分别检查发送、批次绑定和等待后的定义。
    - [Worker 入口](../../backend/services/handlers/chat/executor.py)按已核验的会话身份建立请求上下文。还没有业务任务状态时，[受管读取](../../backend/services/task_execution/native_results.py)使用本次已核验的启动身份限定执行器和调用账本，不创建业务任务。结果导入仍须有相应任务状态。
    - 用户或模型明确选用主图策划时，[策划服务](../../backend/services/agent/image/ecommerce_planner/workflow.py)核对服务开关、方法版本、协议冲突与已有绑定。加载方法不会批准图片生成。聊天只把同会话上一轮已完成任务绑定的可续改方案作为候选。跨轮续改时，模型显式传入方案编号和版本，[策划工具](../../backend/services/agent/image/ecommerce_planner/service.py)重查归属与版本并保留新轮次的执行标识。同轮续改已产生就绪版本时，复核素材和输入后回放原单。新做仍使用本轮素材。独立读取在方法激活前后均按本轮身份登记。就绪方案卡片随消息保存，同一条消息中相同方案版本只展示一次。仅有工作计划时，[进度查询](../../backend/services/task_execution/progress.py)将已结束但仍有待办的轮次显示为尚未完成，消息结束不补写工具回执。
    - [知识指标](../../backend/services/knowledge_metrics.py)由连接池上下文或受管事务负责提交和回滚。[启动恢复](../../backend/main.py)中的孤儿任务回收、消息锚点对账各自只释放持有的锁令牌。
@@ -212,7 +217,7 @@
    - [聊天](../../backend/services/handlers/chat_tool_result_mixin.py)和[通用循环](../../backend/services/agent/loop_hooks.py)派发审计失败记 `dispatch`，[异步写入](../../backend/services/agent/tool_audit.py)失败记 `write`。告警保留任务、调用、阶段及错误类别，不输出异常原文。
    - 查告警时，规范 UUID 和符合 `_ACTOR_CALL` 格式的调用号可直接检索。其他非空字符串按原值编码为 UTF-8（`surrogatepass`），用 `sha256:` 加完整 64 位小写十六进制摘要检索。缺失编号留空，表内任务和调用编号保持原值。
 2. **核对聊天扣费。** 本分支 398 后的 `399_chat_credit_task_link.sql` 仅为[Actor 终态提交](../../backend/services/conversation_execution.py)的新付费聊天绑定流水。五参 `deduct_credits_atomic` 成功时增返新行主键 `history_id`。`commit_generation_turn` 在同一事务按该主键核对用户、组织、`conversation_cost`、负扣款额和空关联，再将锁定的 `tasks.id` 写入 `credits_history.related_id`。不接受客户端指定绑定。未命中则扣款和提交一起回滚。零费不扣，同一有效执行令牌重放已提交结果不再扣。任务与消息上的金额是同一笔消耗，不相加。
-3. **核对媒体原单。** 图片和视频按父任务、原调用和子单查实际交易、结算及退款，区分预算、冻结与实扣。[图片成本报表](../../backend/migrations/274_chat_image_settlement.sql)分列用户退款与供应商成本估算，`unconfirmed` 不能证明实际供应商费用。
+3. **核对媒体原单。** 图片和视频按父任务、原调用和子单查实际交易、结算及退款，区分预算、冻结与实扣。[图片成本报表](../../backend/migrations/274_chat_image_settlement.sql)分列用户退款与供应商成本估算，`unconfirmed` 不能证明实际供应商费用。普通聊天图片写回失败时，按[图片原单恢复与迁移 406](TECH_聊天图片失败原位重试.md#发布与回滚)核查消息、资产与交易。
 
 迁移保持四参函数、现有签名及权限。旧[直扣路径](../../backend/services/handlers/chat_handler.py)和历史流水缺少可靠关联时保留未知，不按时间、模型或金额猜单，不回填。受控回退使用 `399_chat_credit_task_link_rollback.sql` 恢复 398 的两个函数定义，保留已写关联和账务事实，回退后的新流水不再保证有任务编号。
 

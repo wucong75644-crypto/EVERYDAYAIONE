@@ -105,7 +105,9 @@ WorkspaceView / FileCard / ImagePreview / MessageItem
 
 ```ts
 export interface PreviewItem {
-  url?: string;              // CDN URL（首选）
+  previewBlob?: Blob;        // 仅供本次预览使用的已鉴权内容
+  onDownload?: () => Promise<void>; // 工作区文件卡下载原件时重新核权
+  url?: string;              // 普通资源地址或临时对象 URL
   workspacePath?: string;    // workspace 相对路径（fallback 后端代理）
   filename: string;          // 含扩展名
   mimeType?: string | null;
@@ -246,9 +248,15 @@ const { Document, Page, pdfjs } = await import('react-pdf');
 - `react-pdf@^9.x`（~10KB） + `pdfjs-dist@^4.x`（~300KB gzip，动态加载不进首屏）
 - 与 `xlsx`（~300KB，已用）同等量级
 
+### 聊天工作区文件预览
+
+[工作区文件卡](../../frontend/src/components/chat/media/WorkspaceFileCard.tsx)每次打开都按原引用和当前用户、组织请求预览或转换接口。工作簿、文本和 DOCX 通过[共享读取函数](../../frontend/src/preview/fetchPreview.ts)直接读取本次返回的 `previewBlob`，来源标记为 `blob`。无需再次请求临时 URL，也无需放宽内容安全策略。临时 URL 仍供直接展示的适配器使用，关闭、切换主体或卸载时撤销。
+
+点击下载时，文件卡按原引用重新核权并读取原件。预览或下载被拒绝时，不补路径、不改用 CDN，也不能用任意外链要求服务端代取文件。重开历史消息展示当前可访问的版本。见[工作簿重开、拒绝与下载测试](../../frontend/src/components/chat/media/__tests__/WorkspaceFileCard.test.tsx)。
+
 ### CDN 优先的历史设计
 
-以下是早期方案。[聊天工作区文件卡](../../frontend/src/components/chat/media/WorkspaceFileCard.tsx)直接请求已鉴权的预览或转换接口，不能用任意外链要求服务端代取文件。
+以下是早期方案。未传入 `previewBlob` 的普通 URL 仍按原流程读取。
 
 OSS bucket CORS 已配置（允许 `*.everydayai.com.cn` + `cdn.*` + `localhost:*`），
 CORS 错误本不该发生；但 CDN 本身可能故障（实际遇到过 ERR_HTTP2_PROTOCOL_ERROR），
@@ -272,7 +280,7 @@ pptx 转换输出   →  后端 LibreOffice → inline PDF stream    ← 主路�
    FileResponse 默认 attachment 导致的 PDF "iframe 黑屏 + 触发下载" 隐患
 
 ### CDN 流量节省策略 100% 保留
-所有 adapter（含 PdfAdapter / DocxAdapter / SpreadsheetAdapter）首先 fetch CDN URL，
+早期方案要求所有 adapter（含 PdfAdapter / DocxAdapter / SpreadsheetAdapter）首先 fetch CDN URL，
 流量从 CDN 出。仅在 CDN 错误时才走后端代理（消耗 ECS 临时流量，但属于事故应对）。
 
 ## 9. 工作量估算

@@ -38,6 +38,7 @@ class ToolRuntime:
     def __init__(self, executor):
         self.executor = executor
         self.registry = build_legacy_catalog()
+        self._after_wait = None
         from .mcp_executor import MCPExecutor
         self.service = ToolExecutionService(self.registry, ToolDispatcher(
             build_legacy_handlers(executor), mcp_executor=MCPExecutor(
@@ -55,8 +56,9 @@ class ToolRuntime:
         self._failed_kernel_codes: set[str] = set()
         self._kernel_uncertain = False
 
-    def bind_catalog(self, registry):
+    def bind_catalog(self, registry, *, after_wait=None):
         """Install one sampled turn before its batch, preserving invocation and refusal state."""
+        self._after_wait = after_wait
         self.registry = self.service.registry = self.policy.registry = registry
 
     def consume_resource_stop(self):
@@ -213,11 +215,10 @@ class ToolRuntime:
                     raise MCPError("MCP_REPLAY_UNVERIFIED")
                 return decorate_result(result, spec)
 
-            def validate_new_call():
+            def validate_new_call(spec=self.registry.get(name)):
                 if name == "generate_image" and context.entrypoint == "model":
                     from .argument_validation import validate_model_image_arguments
-                    validate_model_image_arguments(self.registry.get(name), call.arguments)
-                spec = self.registry.get(name)
+                    validate_model_image_arguments(spec, call.arguments)
                 from .mcp_spec import managed_binding
                 if managed_binding(spec) is not None:
                     from .feedback import ModelArgumentError
@@ -227,7 +228,7 @@ class ToolRuntime:
                 elif context.entrypoint == "model" and not getattr(lifecycle, "recovery_only", False):
                     from .model_contracts import REVIEWED_MODEL_TOOLS, model_argument_error, ModelArgumentError
                     if name in REVIEWED_MODEL_TOOLS:
-                        parameters = self.registry.require(name).to_schema()["function"]["parameters"]
+                        parameters = spec.to_schema()["function"]["parameters"]
                         error = model_argument_error(name, original_call.arguments, parameters)
                         if error:
                             raise ModelArgumentError(error)
@@ -347,6 +348,17 @@ class ToolRuntime:
 
             def cached_result(call, context, decision):
                 nonlocal admitted_cache_args
+                # Both dispatch paths converge here after waiting, before
+                # cache use or a new effect. A read reservation can still
+                # roll back. Never revalidate an already replayed result.
+                if self._after_wait is not None:
+                    from .mcp_spec import managed_binding
+                    bound = self.registry.require(name)
+                    if managed_binding(bound) is None:
+                        live = self._after_wait(bound)
+                        if live is None:
+                            raise PermissionError("TOOL_DEFINITION_CHANGED")
+                        validate_new_call(live)
                 if cache is not None and decision.cacheable and not getattr(lifecycle,'requires_fresh_read',False):
                     try:
                         admitted_cache_args = cache_arguments(call, context)

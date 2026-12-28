@@ -81,7 +81,7 @@ export function WorkspaceFileCard({ file, workspaceUrl, children }: {
       } else {
         if (resource.current) URL.revokeObjectURL(resource.current);
         resource.current = url;
-        open({ url, filename: convert ? file.name + '.pdf' : file.name,
+        open({ url, previewBlob: blob, filename: convert ? file.name + '.pdf' : file.name,
           mimeType: convert ? 'application/pdf' : file.mime_type, onDownload: () => access(true) });
       }
     } catch {

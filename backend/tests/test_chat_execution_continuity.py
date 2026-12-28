@@ -570,7 +570,7 @@ async def test_execution_continuity(read_db,monkeypatch,tmp_path,tool,order,poin
     await run_tools(read_db, monkeypatch, tmp_path, tool, order, point)
 
 
-async def run_tools(read_db,monkeypatch,tmp_path,tool,order,point,*,selected=None,control=None,reverse=False):
+async def run_tools(read_db,monkeypatch,tmp_path,tool,order,point,*,selected=None,control=None,reverse=False,rejected=None):
     names = selected or ([{'g':'generate_image','c':'code_execute','f':'file_search'}[n]
              for n in tool[3:]] if tool.startswith('mix') else [tool])
     settings = get_settings()
@@ -740,6 +740,13 @@ async def run_tools(read_db,monkeypatch,tmp_path,tool,order,point,*,selected=Non
             children=len(children),fees=fees, receipts=[(m.get('tool_call_id'),hashlib.sha256(str(m.get('content')).encode()).hexdigest()[:12])
             for m in messages if m.get('role')=='tool'])))
         assert sorted(starts)==sorted(entered)
+
+        if rejected:
+            expected_names = [n for n in names if n != rejected]
+            assert sorted(entered) == sorted(expected_names)
+            assert sorted(rows) == sorted((n, 'succeeded') for n in expected_names)
+            assert not operations and not children and not fees and not reservations
+            return
 
         if point.startswith(('steer-deny-','steer-allow-')):
             from pathlib import Path
@@ -1272,3 +1279,170 @@ def test_directory_source_matches_database_encoding(read_db):
             verify_source_parts({**row,field:value},parts)
     with pytest.raises(TaskError, match='REQUEST_CONTEXT_READ_UNCONFIRMED'):
         verify_source_parts(row,[parts[0],dict(parts[1],name='乙.xlsx')])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('scenario', ['optional', 'removed', 'retarget', 'wait', 'succeeded', 'uncertain'])
+async def test_execution_definition_boundary(read_db, monkeypatch, tmp_path, scenario):
+    from services.tools import catalog, runtime_context
+    from services.tools.spec import thaw
+
+    target = 'generate_image' if scenario == 'removed' else 'file_search'
+    original = ChatHarness._execute_tool_calls
+    authorize = runtime_context.refresh_authorization
+    observed = []
+    changed = []
+    recovery = scenario in ('succeeded', 'uncertain')
+
+    def change():
+        assert not changed
+        changed.append(scenario)
+        specs = {spec.name: spec for spec in catalog.build_specs()}
+        previous = specs.pop(target)
+        if scenario == 'retarget':
+            specs[target] = replace(previous, handler_key='web_search')
+        elif scenario != 'removed':
+            schema = thaw(previous.schema)
+            parameters = schema['function']['parameters']
+            parameters['properties']['revision'] = {'type': 'string'}
+            if scenario != 'optional':
+                parameters.setdefault('required', []).append('revision')
+            specs[target] = replace(previous, schema=schema)
+        monkeypatch.setattr(catalog, 'build_specs', lambda: tuple(specs.values()))
+
+    async def during_authorization(*args, **kwargs):
+        current = await authorize(*args, **kwargs)
+        if kwargs.get('latest_request') and not changed:
+            change()
+        return current
+
+    async def execute(host, calls, *args, **kwargs):
+        matches = [c for c in calls if c['name'] == target]
+        if not matches:
+            return await original(host, calls, *args, **kwargs)
+        call, = matches
+        observed.append(call['id'])
+        if not recovery or len(observed) == 2:
+            if scenario == 'wait':
+                monkeypatch.setattr(runtime_context, 'refresh_authorization', during_authorization)
+            else:
+                change()
+        results = await original(host, calls, *args, **kwargs)
+        _, item, failed, text = next(row for row in results if row[0]['id'] == call['id'])
+        bound = host._tool_executor.tool_runtime.registry.get(target)
+        if recovery and len(observed) == 1:
+            assert not failed and '合同.xlsx' in text
+        elif scenario in ('removed', 'retarget'):
+            assert failed and bound is None
+        elif scenario == 'wait':
+            assert failed and 'MODEL_TOOL_ARGUMENTS_INVALID' in str(item.exception)
+            assert 'revision' not in bound.schema['function']['parameters']['properties']
+        elif scenario == 'optional':
+            assert not failed and 'revision' in bound.schema['function']['parameters']['properties']
+        else:
+            assert 'revision' in bound.schema['function']['parameters']['required']
+            if scenario == 'succeeded':
+                assert not failed and '合同.xlsx' in text
+            else:
+                assert failed and 'ACTOR_TOOL_INVOCATION_UNCERTAIN' in str(item.exception)
+        return results
+
+    monkeypatch.setattr(ChatHarness, '_execute_tool_calls', execute)
+    if recovery:
+        stage = 3 if scenario == 'succeeded' else 4
+        await run_tools(read_db, monkeypatch, tmp_path, target, 'first', f'life-{stage}-0')
+        assert len(observed) == 2 and observed[0] == observed[1]
+    else:
+        names = [target, 'file_search'] if scenario == 'removed' else [target, 'web_search']
+        await run_tools(read_db, monkeypatch, tmp_path, 'chain', 'standalone', 'direct',
+                        selected=names, rejected=None if scenario == 'optional' else target)
+        assert len(observed) == 1
+    assert changed == [scenario]
+
+
+@pytest.mark.asyncio
+async def test_execution_image_keeps_live_requirements_and_prior_limit(monkeypatch):
+    from services.handlers.chat import turn_catalog
+    from services.tools import catalog
+    from services.tools.registry import ToolRegistry
+
+    image = catalog.build_tool_catalog().require('generate_image')
+    old = image.to_schema()
+    old['function']['parameters']['properties'].pop('background', None)
+    previous = ToolRegistry([replace(image, schema=old)])
+    new = image.to_schema()
+    parameters = new['function']['parameters']
+    parameters['properties'].update(background={'type': 'string'}, revision={'type': 'string'})
+    parameters.setdefault('required', []).append('revision')
+    monkeypatch.setattr(catalog, 'build_specs', lambda: (replace(image, schema=new),))
+    live = turn_catalog.for_execution(previous).require(image.name)
+    contract = live.to_schema()['function']['parameters']
+    assert 'background' not in contract['properties']
+    assert 'revision' in contract['required']
+    assert 'transparent' not in live.to_schema()['function']['description']
+    parameters['required'].append('background')
+    assert turn_catalog.for_execution(previous).get(image.name) is None
+    prepared = SimpleNamespace(sampled_catalog=previous)
+    refreshed = await turn_catalog.refresh(None, prepared, SimpleNamespace())
+    assert refreshed.get(image.name) is None
+
+
+@pytest.mark.asyncio
+async def test_execution_keeps_managed_identity_on_local_name_collision(monkeypatch):
+    from services.handlers.chat import turn_catalog
+    from services.tools import catalog
+    from services.tools.mcp_spec import managed_spec
+    from services.tools.registry import ToolRegistry
+    from tests.test_mcp_request_catalog import entry
+
+    managed = managed_spec(*entry('sample'))
+    registry = ToolRegistry([managed])
+    call = dict(id='a', name=managed.name, arguments='{}')
+    runtime = SimpleNamespace(task_id='t', turn_id='r', conversation_id='c', checkpoint_base={})
+    turn_catalog.remember(runtime, [call], registry, SimpleNamespace(functions={managed.name}))
+    local = catalog.build_tool_catalog().require('file_search')
+    schema = local.to_schema()
+    schema['function']['name'] = managed.name
+    local = replace(local, name=managed.name, schema=schema)
+    monkeypatch.setattr(catalog, 'build_specs', lambda: (local,))
+    assert turn_catalog.for_execution(registry).require(managed.name) is managed
+    restored = await turn_catalog.restore(None, SimpleNamespace(execution_context=None), runtime, [call])
+    assert restored.get(managed.name) is None
+
+
+@pytest.mark.asyncio
+async def test_execution_rebinds_reused_executor_without_resetting_consumed_ids(monkeypatch):
+    from services.agent.tool_executor import ToolExecutor
+    from services.tools import catalog
+    from services.tools.feedback import DuplicateInvocation, ModelArgumentError
+
+    host = ChatHarness()
+    sampled = catalog.build_tool_catalog()
+    search = sampled.require('web_search')
+    handler = AsyncMock(return_value='合同检索完成')
+
+    def factory(**kwargs):
+        executor = ToolExecutor(**kwargs)
+        executor._handlers[search.name] = handler
+        return executor
+
+    monkeypatch.setattr('services.tool_executor.ToolExecutor', factory)
+    monkeypatch.setattr('services.handlers.chat_tool_mixin.ws_manager.send_to_task_or_user', AsyncMock())
+
+    async def run(id_, turn):
+        call = dict(id=id_, name=search.name, arguments=json.dumps({'query': '合同'}))
+        result, = await host._execute_tool_calls([call], 'task', 'c', 'm', 'u1', turn, sampled_catalog=sampled)
+        return result[1].exception
+
+    assert await run('first', 1) is None
+    executor = host._tool_executor
+    with monkeypatch.context() as patch:
+        schema = search.to_schema()
+        params = schema['function']['parameters']
+        params['properties']['revision'] = {'type': 'string'}
+        params.setdefault('required', []).append('revision')
+        patch.setattr(catalog, 'build_specs', lambda: (replace(search, schema=schema),))
+        assert isinstance(await run('second', 2), ModelArgumentError)
+    assert isinstance(await run('first', 3), DuplicateInvocation)
+    assert await run('third', 4) is None
+    assert host._tool_executor is executor and handler.await_count == 2

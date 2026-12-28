@@ -65,7 +65,7 @@ async def test_closed_lookup_uses_same_scope_for_two_turns_and_reopens(environme
     assert discover(reopened, 'knowledge_workspace.read') and discover(reopened, 'knowledge_discover')
 
 
-@pytest.mark.parametrize('change', ['close', 'revoke'])
+@pytest.mark.parametrize('change', ['close', 'revoke', 'missing'])
 async def test_retry_rechecks_bound_knowledge(environment, change):
     first, second = make_adapter(), make_adapter(StreamChunk(content='ok'))
     environment.configure(first, second)
@@ -73,15 +73,29 @@ async def test_retry_rechecks_bound_knowledge(environment, change):
     p = await prepare_chat_stream(handler=handler, content=[TextPart(text='test')],
         user_id='user', conversation_id='conv', task_id='task', model_id=A,
         permission_mode='auto', needs_google_search=False, params={'_is_smart_mode':True}, context_anchor=object())
-    run = handler._knowledge_run = SimpleNamespace(revalidate=Mock())
+    from core.exceptions import AppException
+    from services.knowledge_workspace.chat import KnowledgeRun
+
+    cursor = Mock()
+    cursor.fetchone.return_value = {"id": "selected"}
+    cursor.fetchall.return_value = []
+    @contextmanager
+    def open_cursor():
+        yield cursor
+
+    repo = SimpleNamespace(cursor=open_cursor)
+    selected = {"root": {"kind": "container", "id": "selected"}}
+    run = handler._knowledge_run = KnowledgeRun(repo, "snapshot", {"refs": [selected], "items": []})
     p.execution_context = replace(p.execution_context, feature_flags={**p.execution_context.feature_flags,
                                   'knowledge_refs_present':True, 'knowledge_auto_discovery':True,
                                   'file_workspace_enabled':True})
     async def fail(**kwargs):
         if change == 'close':
             run._retrieval_closed = True
+        elif change == 'missing':
+            cursor.fetchone.return_value = None
         else:
-            run.revalidate.side_effect = PermissionError('revoked')
+            run.revalidate = Mock(side_effect=PermissionError('revoked'))
         raise ConnectionError('offline')
         yield
     first.stream_chat.side_effect = fail
@@ -95,9 +109,14 @@ async def test_retry_rechecks_bound_knowledge(environment, change):
             await send()
             assert [t['function']['name'] for t in second.stream_chat.call_args.kwargs['tools']] == ['file_search']
         else:
-            with pytest.raises(ModelGatewayError, match='revoked') as caught:
+            with pytest.raises(ModelGatewayError) as caught:
                 await send()
-            assert isinstance(caught.value.__cause__, PermissionError)
+            cause = caught.value.__cause__
+            if change == 'missing':
+                assert isinstance(cause, AppException) and cause.code == 'KNOWLEDGE_NOT_FOUND'
+                assert cursor.execute.call_args.args[1][0] == 'selected'
+            else:
+                assert isinstance(cause, PermissionError) and str(cause) == 'revoked'
             second.stream_chat.assert_not_called()
         assert len(first.stream_chat.call_args.kwargs['tools']) == 3
     finally:

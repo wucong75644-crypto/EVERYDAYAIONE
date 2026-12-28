@@ -156,7 +156,9 @@ class ChatToolMixin(ChatToolResultMixin):
         )
         executor._chat_source_bindings = chat_source_bindings or {}
         if sampled_catalog is not None:
-            executor.tool_runtime.bind_catalog(sampled_catalog)
+            from .chat import turn_catalog
+            executor.tool_runtime.bind_catalog(turn_catalog.for_execution(sampled_catalog),
+                                               after_wait=turn_catalog.after_wait)
         executor.tool_runtime.context()  # clear any previous execution identity before restore
         if getattr(self, "_tool_selection_history_task_id", None) == task_id:
             executor.tool_runtime.resource_selections.restore(
@@ -283,7 +285,8 @@ class ChatToolMixin(ChatToolResultMixin):
         try:
             runtime = executor.tool_runtime
             recovery_only = tc['id'] in getattr(executor, '_task_recovery_ids', ())
-            if tc["name"] == "generate_image" and runtime.context(tc["id"]).entrypoint == "model":
+            if (tc["name"] == "generate_image" and runtime.registry.get(tc["name"]) is not None
+                    and runtime.context(tc["id"]).entrypoint == "model"):
                 from services.tools.argument_validation import parse_model_image_arguments
                 args = parse_model_image_arguments(runtime.registry.require(tc["name"]), tc.get("arguments"),
                                                    proposal=proposal_arguments, call=tc)

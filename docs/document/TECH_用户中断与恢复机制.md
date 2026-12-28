@@ -13,6 +13,8 @@
 | `paused`、`already_paused` 或匹配的暂停快照 | 已确认暂停。等待用户审批和任务已完成各有独立状态。 |
 | `cancelled` 或 `already_cancelled` | 对应任务已停止。外部已受理的业务另查原单。 |
 
+**重启后核对暂停。** 主动暂停和取消都可能留下 `interrupted` 消息。[启动恢复](../../backend/services/handlers/interrupt_anchor.py)保留 Actor 任务状态。按原任务和执行尝试核对暂停快照与继续回执，历史误取消记录不会自动重开。
+
 **继续与重连。** [继续原任务](../../frontend/src/services/taskResume.ts)按实际恢复回执订阅或重新加载。恢复入队只证明已受理。重新读取失败时保留原稿并核对历史，不重新发一份生成请求。[消息事件](../../frontend/src/contexts/wsMessageHandlers.ts)和[控制结果](../../frontend/src/contexts/wsTaskMessageHandlers.ts)按任务、执行尝试及可用的流编号和序号核实。若要主动换一个结果，见[原轮次与重新生成](TECH_平台架构与职责边界.md#重试与重新生成的原轮次)。
 
 **连接与撤权。** 订阅只用于路由。[本机任务推送](../../backend/services/websocket_manager.py)和 [Redis 转发](../../backend/services/websocket_redis.py)须匹配任务所属用户和组织，个人任务须明确组织为空。每帧投递前复核账号、所属组织及成员资格是否仍有效。归属缺失、撤权或复核失败均停止该范围的投递。排查漏收时，先核对当前连接身份，再按原任务查服务端状态。
@@ -983,36 +985,17 @@ async def _persist_anchor():
             "status": "cancelled",
         }).eq("external_task_id", task_id).execute()
     except Exception as e:
-        # 副表失败不致命，下次刷新会自愈
+        # 旧聊天副表写入失败时可由启动扫描按条件校正
         logger.warning(f"tasks 表落锚失败，依赖重建机制 | {e}")
 ```
 
 ### 17.4 崩溃恢复（自愈机制）
 
-Worker 启动时 reconcile：
+[服务启动](../../backend/main.py)取得恢复锁后，[校正程序](../../backend/services/handlers/interrupt_anchor.py)默认扫描最近一小时内最多 100 条 `interrupted` 助手消息。只处理会话、消息唯一匹配且组织一致的聊天任务。
 
-```python
-async def reconcile_interrupted_messages():
-    """扫描 status='interrupted' 但 accumulated_blocks 不一致的 task"""
-    interrupted_msgs = await db.table("messages").select(
-        "id, content, conversation_id"
-    ).eq("status", "interrupted").execute()
-
-    for msg in interrupted_msgs.data:
-        task = await db.table("tasks").select(
-            "external_task_id, accumulated_blocks"
-        ).eq("assistant_message_id", msg["id"]).execute()
-
-        if not task.data:
-            continue
-        task = task.data[0]
-        if task["accumulated_blocks"] != msg["content"]:
-            # 不一致 → 以 messages 为准重建 tasks
-            await db.table("tasks").update({
-                "accumulated_blocks": msg["content"],
-                "status": "cancelled",
-            }).eq("external_task_id", task["external_task_id"]).execute()
-```
+- Actor 任务由控制流程决定状态。只有任务已为 `cancelled` 且原因为 `user_cancelled` 时才校正 `accumulated_blocks`。暂停、已继续或归属不明的任务均跳过。
+- 旧非 Actor 聊天可将 `pending`、`running` 补记为取消。已取消的只校正正文。
+- 写入前重读仍处于中断状态的消息，按任务主键、会话、消息、组织、类型、上下文、执行尝试、原状态、终止原因和旧正文做条件更新。条件不再满足时不计修复。见[启动与并发回归](../../backend/tests/test_interrupt_anchor.py)。
 
 ### 17.5 不上 DB transaction 的理由
 

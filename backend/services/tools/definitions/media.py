@@ -179,7 +179,16 @@ class ImageSpec(ToolSpec):
         from dataclasses import replace
         if ('background' in self.schema['function']['parameters']['properties']
                 and 'background' not in previous.schema['function']['parameters']['properties']):
-            return replace(self, schema=_schema_generate_image_async(allow_background=False))
+            schema = self.to_schema()
+            parameters = schema['function']['parameters']
+            if 'background' in parameters.get('required', ()):
+                return None
+            # Keep current constraints, including new requirements. Only
+            # the capability description needs a fresh projection.
+            del parameters['properties']['background']
+            limited = _schema_generate_image_async(allow_background=False)
+            schema['function']['description'] = limited['function']['description']
+            return replace(self, schema=schema)
         return self
 
     requires_saved_revision = True

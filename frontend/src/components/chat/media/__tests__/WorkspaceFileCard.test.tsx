@@ -13,7 +13,7 @@ const file = { type: 'file' as const, name: 'a.txt', url: 'https://cdn.example/w
   workspace_path: 'a.txt', mime_type: 'text/plain' };
 const revoke = vi.fn();
 beforeEach(() => {
-  vi.stubGlobal('fetch', vi.fn(async () => new Response('preview text')));
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('blocked fetch')));
   vi.stubGlobal('URL', class extends URL {
     static createObjectURL = () => 'blob:owned';
     static revokeObjectURL = revoke;
@@ -22,7 +22,7 @@ beforeEach(() => {
   localStorage.setItem('user', JSON.stringify({id:'alice'}));
   localStorage.setItem('current_org_id','home');
   api.defaults.adapter = adapter;
-  adapter.mockImplementation(async config => ({ config, data: new Blob(['preview text']) }));
+  adapter.mockImplementation(async config => ({ config, data: await new Response('preview text').blob() }));
 });
 afterEach(() => {
   cleanup();
@@ -32,6 +32,39 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.resetAllMocks();
+});
+
+it('renders the authorized workbook without fetching its object URL and rechecks on reopen', async () => {
+  const { utils, write } = await import('xlsx');
+  const url = file.url.replace('a.txt', 'sorted.xlsx');
+  render(<FileCardList files={[{ ...file, name: 'sorted.xlsx', url,
+    workspace_path: 'sorted.xlsx', mime_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }]} />);
+  for (const values of [[30, 20, 10], [10, 20, 30]]) {
+    const book = utils.book_new();
+    utils.book_append_sheet(book, utils.aoa_to_sheet([['金额'], ...values.map(value => [value])]));
+    const blob = await new Response(write(book, { type: 'array', bookType: 'xlsx' })).blob();
+    adapter.mockImplementationOnce(async config => ({ config, data: blob }));
+    fireEvent.click(screen.getByText('预览'));
+    const table = await screen.findByRole('table');
+    expect(Array.from(table.querySelectorAll('tbody td:last-child'), cell => cell.textContent)).toEqual(values.map(String));
+    expect(adapter.mock.lastCall?.[0]).toMatchObject({ url: '/files/workspace/preview', params: { url },
+      expectedOwner: { userId: 'alice', orgId: 'home' }, responseType: 'blob' });
+    fireEvent.click(screen.getByLabelText('关闭'));
+    expect(table).not.toBeInTheDocument();
+  }
+  expect(adapter).toHaveBeenCalledTimes(2);
+  expect(revoke).toHaveBeenCalledTimes(2);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('still fetches ordinary non-workspace preview URLs', async () => {
+  const url = 'https://cdn.example/files/a.txt';
+  vi.mocked(fetch).mockResolvedValueOnce(new Response('ordinary text'));
+  render(<FileCardList files={[{ ...file, url, workspace_path: undefined }]} />);
+  fireEvent.click(screen.getByText('预览'));
+  expect(await screen.findByText('ordinary text')).toBeVisible();
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(url);
+  expect(adapter).not.toHaveBeenCalled();
 });
 
 it.each([403,404])('does not try another path or the CDN on %s', async status => {
@@ -51,7 +84,7 @@ it.each(['close','organization','download','unmount'])('revokes the preview on %
   expect(screen.getByText(/原版本未核实/)).toBeVisible();
   fireEvent.click(screen.getByText('预览'));
   expect(await screen.findByText('preview text')).toBeVisible();
-  expect(fetch).toHaveBeenCalledWith('blob:owned');
+  expect(fetch).not.toHaveBeenCalled();
   expect(adapter.mock.calls[0][0].params).toEqual({path:'a.txt'});
   if (action === 'organization') act(() => useAuthStore.setState({currentOrgId:'other'}));
   if (action === 'close') fireEvent.click(screen.getByLabelText('关闭'));

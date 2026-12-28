@@ -13,6 +13,7 @@ from services.tools import (
     Exposure, LegacyAdvertisement, ToolAccessDecision, ToolAvailability, ToolContext, ToolPolicy,
     ToolRegistry, build_legacy_catalog, validate_legacy_coverage,
 )
+from tests.test_file_target_execution import fixture as search_workspace
 
 
 @pytest.fixture(scope="module")
@@ -577,3 +578,197 @@ def test_startup_domain_coverage_without_schema_projection(monkeypatch):
     assert not missing_domains(registry, names)
     probe = names | {"unknown", "route_to_chat", "get_conversation_context"}
     assert missing_domains(registry, probe) == validate_registry(probe) == ["get_conversation_context", "unknown"]
+
+
+def _reviewed_targets(executor):
+    """Independent test expectations for reviewed receivers. New tools still get structural checks."""
+    from config.erp_local_tools import ERP_LOCAL_TOOLS
+    from config.erp_tools import ERP_SYNC_TOOLS
+    from config.file_tools import FILE_INFO_TOOLS
+    from services.tool_executor import ToolExecutor
+
+    direct = {
+        "get_conversation_context": ToolExecutor._get_conversation_context,
+        "list_personal_skills_for_edit": ToolExecutor._list_personal_skills_for_edit,
+        "get_personal_skill_for_edit": ToolExecutor._get_personal_skill_for_edit,
+        "search_knowledge": ToolExecutor._search_knowledge,
+        "knowledge_discover": ToolExecutor._knowledge_discover,
+        "social_crawler": ToolExecutor._social_crawler,
+        "erp_api_search": ToolExecutor._erp_api_search,
+        "code_execute": ToolExecutor._code_execute,
+        "web_search": ToolExecutor._web_search,
+        "agent_reach": ToolExecutor._agent_reach,
+        "generate_image": ToolExecutor._generate_image,
+        "plan_ecommerce_images": ToolExecutor._plan_ecommerce_images,
+        "generate_video": ToolExecutor._generate_video,
+        "erp_agent": ToolExecutor._erp_agent,
+        "erp_analyze": ToolExecutor._erp_analyze,
+        "manage_scheduled_task": ToolExecutor._manage_scheduled_task,
+        "image_agent": ToolExecutor._image_agent,
+        "prepare_skill_draft": ToolExecutor._prepare_skill_draft,
+        "fetch_all_pages": ToolExecutor._fetch_all_pages,
+    }
+    generated = {
+        **{name: ToolExecutor._make_file_handler(executor, name) for name in FILE_INFO_TOOLS},
+        **{name: ToolExecutor._make_erp_handler(executor, name) for name in ERP_SYNC_TOOLS},
+        **{name: ToolExecutor._make_local_handler(executor, name) for name in ERP_LOCAL_TOOLS},
+        **{"knowledge_" + action: ToolExecutor._knowledge_handler(executor, action)
+           for action in ("outline", "search", "read", "follow_reference")},
+    }
+    return direct, generated
+
+
+def _matches_receiver(executor, target, name, direct, generated):
+    from inspect import getclosurevars
+
+    if name in direct:
+        return getattr(target, "__func__", None) is direct[name] and target.__self__ is executor
+    if name in generated:
+        expected = generated[name]
+        if getattr(target, "__code__", None) is not expected.__code__:
+            return False
+        captured = getclosurevars(target).nonlocals
+        return captured.get("self") is executor and captured == getclosurevars(expected).nonlocals
+    return True
+
+
+def _binding_issues(registry, schemas, executor, bindings):
+    """Check the actual dispatcher table without invoking any business handler."""
+    issues = validate_legacy_coverage(registry, public_schemas=schemas, handler_names=executor._handlers)
+    if issues:
+        return issues
+    direct, generated = _reviewed_targets(executor)
+    remaining = dict(bindings)
+    for spec in registry.specs():
+        key = spec.executor_type, spec.handler_key
+        wrapper = remaining.pop(key, None)
+        if wrapper is None:
+            return (f"missing_binding:{spec.name}:{key}",)
+        target = wrapper._handler
+        if (target is not executor._handlers.get(spec.name) or not callable(target)
+                or not _matches_receiver(executor, target, spec.name, direct, generated)):
+            return (f"wrong_target:{spec.name}",)
+    return tuple(f"extra_binding:{key}" for key in remaining)
+
+
+def test_full_dispatcher_contract_and_single_faults(registry):
+    from services.tool_executor import ToolExecutor
+    from services.tools.dispatcher import observe_dispatch_start
+
+    executor = ToolExecutor(None, "actor-a", "conversation-a", "org-a")
+    bindings = executor.tool_runtime.service.dispatcher._handlers
+    schemas = get_chat_tools("org-a")
+    search = registry.require("file_search")
+    schema = search.to_schema()
+
+    def check(catalog=registry, public=schemas, table=bindings):
+        return _binding_issues(catalog, public, executor, table)
+
+    started = Mock()
+    with observe_dispatch_start(started):
+        assert check() == ()
+        assert check(public=[*schemas, schema]) == ("duplicate_schema:file_search",)
+        assert check(public=[s for s in schemas if s != schema]) == ("unexpected_public_spec:file_search",)
+        assert check(public=[*schemas, {"function": {"name": "unknown"}}]) == ("missing_public_spec:unknown",)
+        key, other = ("legacy", "file_search"), ("legacy", "file_analyze")
+        assert check(table={k: v for k, v in bindings.items() if k != key}) == (f"missing_binding:file_search:{key}",)
+        original = executor._handlers.pop("file_search")
+        assert check() == ("missing_handler:file_search:file_search",)
+        executor._handlers["file_search"] = original
+        changed = ToolRegistry(replace(s, executor_type="mcp") if s is search else s for s in registry.specs())
+        assert check(changed) == ("missing_binding:file_search:('mcp', 'file_search')",)
+        swapped = {**bindings, key: bindings[other], other: bindings[key]}
+        assert check(table=swapped) == ("wrong_target:file_search",)
+        exchanged = {"file_search": "file_analyze", "file_analyze": "file_search"}
+        wrong = ToolRegistry(replace(s, handler_key=exchanged[s.name]) if s.name in exchanged else s
+                             for s in registry.specs())
+        assert check(wrong) == ("wrong_target:file_search",)
+        assert check() == ()
+    started.assert_not_called()
+
+
+@pytest.mark.parametrize("name,other", [
+    ("generate_image", "generate_video"),
+    ("file_search", "file_analyze"),
+    ("knowledge_outline", "knowledge_read"),
+    ("erp_info_query", "erp_product_query"),
+    ("local_data", "local_product_stats"),
+    ("generate_image", "foreign"),
+    ("file_search", "foreign"),
+    ("erp_info_query", "local_factory"),
+    ("local_data", "sync_factory"),
+])
+def test_wrong_receiver_before_dispatcher_assembly(registry, name, other):
+    from services.tool_executor import ToolExecutor
+    from services.tools.dispatcher import observe_dispatch_start
+    from services.tools.legacy_handler import build_legacy_handlers
+
+    executor = ToolExecutor(None, "actor-a", "conversation-a", "org-a")
+    handlers = executor._handlers
+    original = handlers.copy()
+    if other == "foreign":
+        handlers[name] = ToolExecutor(None, "actor-b", "conversation-b", "org-b")._handlers[name]
+    elif other == "local_factory":
+        handlers[name] = executor._make_local_handler(name)
+    elif other == "sync_factory":
+        handlers[name] = executor._make_erp_handler(name)
+    else:
+        handlers[name], handlers[other] = handlers[other], handlers[name]
+
+    started = Mock()
+    schemas = get_chat_tools("org-a")
+    with observe_dispatch_start(started):
+        table = executor.tool_runtime.service.dispatcher._handlers
+        assert _binding_issues(registry, schemas, executor, table) == (f"wrong_target:{name}",)
+        handlers.update(original)
+        assert _binding_issues(registry, schemas, executor, build_legacy_handlers(executor)) == ()
+    started.assert_not_called()
+
+
+async def test_new_read_discovered_and_dispatched_without_host_changes(registry):
+    from services.handlers.chat.content_tools import discover
+    from services.tool_executor import ToolExecutor
+    from services.tools import ToolCall
+    from services.tools.dispatcher import observe_dispatch_start
+
+    executor = ToolExecutor(None, "actor-a", "conversation-a", "org-a")
+    name = "sample_lookup"
+    search = registry.require("file_search")
+    schema = search.to_schema()
+    schema["function"]["name"] = name
+    extra = replace(search, name=name, capability="sample.lookup", schema=schema, handler_key=name)
+    catalog = ToolRegistry([*registry.specs(), extra])
+    received = []
+
+    async def read_record(arguments):
+        received.append(arguments)
+        return {"sample": "record-7"}[arguments["keyword"]]
+
+    executor._handlers[name] = read_record
+    runtime = executor.tool_runtime
+    runtime.bind_catalog(catalog)
+    ctx = context(conversation_id="conversation-a")
+    started = Mock()
+    with observe_dispatch_start(started):
+        assert _binding_issues(catalog, [*get_chat_tools("org-a"), schema], executor,
+                               runtime.service.dispatcher._handlers) == ()
+        match, = discover(ctx, name, registry=catalog)
+        assert match["name"] == name and not received
+        started.assert_not_called()
+        result = await runtime.service.execute(ToolCall("lookup", match["name"], {"keyword": "sample"}), ctx)
+    started.assert_called_once()
+    assert result.raw == "record-7" and received == [{"keyword": "sample"}]
+
+
+async def test_file_search_bound_receiver_once(search_workspace, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    executor, _, create = search_workspace
+    target = create("uploads/unique-lookup.csv")
+    create("uploads/unrelated.csv")
+    receiver = AsyncMock(wraps=executor._file_dispatch)
+    monkeypatch.setattr(executor, "_file_dispatch", receiver)
+    result = await executor.execute("file_search", {"keyword": "unique-lookup", "scope": "workspace"})
+    receiver.assert_awaited_once()
+    assert receiver.await_args.args[0] == "file_search"
+    assert result.status == "success" and target.name in result.summary and "unrelated.csv" not in result.summary

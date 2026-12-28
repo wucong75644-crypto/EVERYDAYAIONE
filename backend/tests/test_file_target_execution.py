@@ -126,12 +126,14 @@ async def test_cold_actor_resumes_signed_target_without_second_dialog(fixture, m
     e.tool_confirmer = lambda call, ctx, decision: harness._confirm_tool_call(call, ctx, decision, "m1")
     await invoke("chat", e, [tc("file_delete", args)], monkeypatch, harness)
     owner = dict(user_id="u1", org_id="o1", conversation_id="c1", task_id="task1", execution_token="lease")
-    issue.assert_called_once_with(**owner, binding_digest=digest, timeout=60.0)
+    issue.assert_called_once_with(**owner, binding_digest=digest, timeout=60.0, mcp=None)
     consume.assert_called_once_with(**owner, tool_call_id=ticket["tool_call_id"], binding_digest=digest)
     close.assert_called_once_with(**owner, tool_call_id=ticket["tool_call_id"])
     assert not manager._pending_confirms
     assert not target.exists() and e._handlers["file_delete"].await_count == 1
-    assert store.completed[0]["status"] == "succeeded"
+    completed, = store.completed
+    assert (completed["task_id"], completed["turn_id"], completed["tool_call_id"],
+            completed["execution_token"], completed["status"]) == ("task1", "turn", "call", "lease", "succeeded")
     assert not [c for c in manager.send_to_task_or_user.call_args_list if c.args[-1]["type"] == "tool_confirm_request"]
 
 

@@ -217,7 +217,9 @@ async def test_planner_summary_matches_ceiling_without_schema_copy(monkeypatch, 
         tools = json.loads(kwargs['messages'][-1]['content'])['available_tools']
         seen.update((t['name'], t['description']) for t in tools)
         plan = dict(objective='查询', steps=[dict(tools=[target], required=True)],
-                    output_contract={'allow_empty_result': False})
+                    output_contract={'allow_empty_result': False,
+                                     'goals': [{'id': 'lookup', 'kind': 'result'}],
+                                     'required_evidence': ['lookup']})
         yield SimpleNamespace(content=json.dumps(plan), prompt_tokens=1, completion_tokens=1, finish_reason='stop')
     session = SimpleNamespace(stream_chat=stream_chat, close=AsyncMock())
     original, resolve = ToolSpec.to_schema, ToolRegistry.resolve

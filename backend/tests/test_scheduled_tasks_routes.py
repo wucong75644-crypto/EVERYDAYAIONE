@@ -1019,3 +1019,131 @@ def test_legacy_parse_failure_preserves_form_with_422_and_no_schedule_write():
         response = TestClient(app).post('/api/scheduled-tasks/parse', json={'text':'每周一上午给我订单日报'})
     assert response.status_code == 422
     assert response.json()['detail'] == '已有内容已保留'
+
+
+class TestConfirmFrozenSchedule:
+    path = "/api/scheduled-tasks/drafts/d1/confirm"
+
+    @pytest.mark.parametrize("revision", [False, True])
+    @pytest.mark.parametrize("fields,cron,expected", [
+        (dict(schedule_type="daily", time_str="00:17"), "17 0 * * *", "2030-02-01T00:17"),
+        (dict(schedule_type="weekly", time_str="08:43", weekdays=[5, 1]), "43 8 * * 1,5", "2030-02-01T08:43"),
+        (dict(schedule_type="monthly", time_str="08:43", day_of_month=31), "43 8 31 * *", "2030-03-31T08:43"),
+        (dict(schedule_type="cron", cron_expr="*/15 * * * *"), "*/15 * * * *", "2030-02-01T00:00"),
+        (dict(schedule_type="once", run_at="2030-02-02T11:12:00+09:00"), None, "2030-02-02T11:12"),
+    ])
+    def test_confirm(self, revision, fields, cron, expected):
+        from copy import deepcopy
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+        import time_machine
+        from services.scheduler.scheduled_task_workflow import stable_json_hash
+
+        db = FakeDB()
+        client = TestClient(_build_app(db))
+        task = dict(id="t1", user_id="user_1", name="日报", prompt="查询",
+                    timezone="Asia/Tokyo", push_target=dict(type="web", user_id="user_1"))
+
+        async def preflight(**kwargs):
+            definition = kwargs["definition"]
+            return dict(id="d1", definition=definition, config_hash=stable_json_hash(definition),
+                        source_task_id=kwargs.get("source_task_id"))
+
+        with patch("api.routes.scheduled_tasks.check_permission", new=AsyncMock(return_value=True)), \
+             patch("services.scheduler.scheduled_task_workflow.create_draft_and_preflight", new=preflight):
+            with time_machine.travel("2030-01-01T00:00:00+00:00", tick=False):
+                if revision:
+                    db.add("scheduled_tasks", [{**task, **fields, "cron_expr": cron}])
+                    result = client.patch("/api/scheduled-tasks/t1", json={"name": "新日报"})
+                else:
+                    result = client.post("/api/scheduled-tasks/drafts", json={**task, **fields})
+            assert result.status_code == 200
+            draft = result.json()["data"]
+            frozen = deepcopy(draft)
+            definition = draft["definition"]
+            assert "time_str" not in definition and definition["cron_expr"] == cron
+            db.add("scheduled_task_drafts", [draft])
+            if revision:
+                db.add("scheduled_tasks", [task])
+            db.add_rpc("confirm_scheduled_task_draft", dict(outcome="updated" if revision else "created", task_id="t1"))
+            db.add("scheduled_tasks", [dict(task, **definition)])
+            with time_machine.travel("2030-01-31T14:59:00+00:00", tick=False):
+                response = client.post(self.path, json=dict(config_hash=draft["config_hash"]))
+        assert response.status_code == 200
+        assert response.json()["data"]["schedule_type"] == fields["schedule_type"]
+        (method, args), = db.rpc_calls
+        assert method == "confirm_scheduled_task_draft" and draft == frozen
+        assert args["p_config_hash"] == frozen["config_hash"]
+        target = datetime.fromisoformat(expected).replace(tzinfo=ZoneInfo("Asia/Tokyo"))
+        assert args["p_next_run_at"] == target.astimezone(timezone.utc).isoformat()
+
+    @pytest.mark.parametrize("changes", [
+        dict(cron_expr=None), dict(cron_expr="*/5 9 * * *"), dict(cron_expr="0 9 1 * *"),
+        dict(schedule_type="weekly", cron_expr="0 9 * * 1,3", weekdays=[1]),
+        dict(schedule_type="weekly", cron_expr="0 9 * * 1", weekdays=[1, 8]),
+        dict(schedule_type="monthly", cron_expr="0 9 31 * *", day_of_month=30),
+        dict(schedule_type="monthly", cron_expr="0 9 32 * *", day_of_month=32),
+        dict(schedule_type="once", cron_expr=None, run_at="2000-01-01T00:00:00Z"),
+        dict(schedule_type="cron", cron_expr="invalid"), dict(timezone="Bad/Zone"),
+        dict(timezone=""), dict(timezone={}), dict(timezone=True),
+    ])
+    def test_invalid(self, changes):
+        definition = dict(schedule_type="daily", cron_expr="0 9 * * *", timezone="Asia/Tokyo",
+                          weekdays=None, day_of_month=None, run_at=None)
+        db = FakeDB()
+        db.add("scheduled_task_drafts", [dict(config_hash="a"*64, definition={**definition, **changes})])
+        with patch("api.routes.scheduled_tasks.check_permission", new=AsyncMock(return_value=True)):
+            response = TestClient(_build_app(db)).post(self.path, json=dict(config_hash="a"*64))
+        assert response.status_code == 409 and not db.rpc_calls
+
+    @pytest.mark.parametrize("guard,status", [
+        ("scope", 404), ("create_denied", 403), ("edit_denied", 403),
+        ("hash", 409), ("skills", 409), ("not_ready", 409), ("source_running", 409),
+    ])
+    def test_confirmation_guards(self, guard, status):
+        from services.skills.contracts import SkillError
+
+        db = FakeDB()
+        revision = guard in {"edit_denied", "source_running"}
+        draft = dict(config_hash="a" * 64, source_task_id="t1" if revision else None,
+                     definition=dict(schedule_type="daily", cron_expr="17 0 * * *", timezone="Asia/Tokyo"))
+        db.add("scheduled_task_drafts", [] if guard == "scope" else [draft])
+        if revision:
+            db.add("scheduled_tasks", [dict(id="t1", user_id="user_1")])
+        db.add_rpc("confirm_scheduled_task_draft", dict(outcome=guard))
+        permission = AsyncMock(return_value=not guard.endswith("_denied"))
+        skills = AsyncMock(side_effect=SkillError("SKILL_SCHEDULED_TOOL_DENIED") if guard == "skills" else None)
+        with patch("api.routes.scheduled_tasks.check_permission", new=permission), \
+             patch("services.skills.scheduled.validate_scheduled_skills", new=skills):
+            response = TestClient(_build_app(db)).post(
+                self.path, json=dict(config_hash=("b" if guard == "hash" else "a") * 64),
+            )
+        assert response.status_code == status
+        if guard != "scope":
+            assert permission.await_args.args[3] == ("task.edit" if revision else "task.create")
+        if guard in {"not_ready", "source_running"}:
+            (method, args), = db.rpc_calls
+            assert method == "confirm_scheduled_task_draft"
+            assert (args["p_org_id"], args["p_user_id"]) == ("org_1", "user_1")
+        else:
+            assert not db.rpc_calls
+
+    @pytest.mark.parametrize("zone", [{}, {"timezone": None}])
+    @pytest.mark.parametrize("kind", ["cron", "daily"])
+    def test_legacy_timezone(self, kind, zone):
+        import time_machine
+
+        db = FakeDB()
+        definition = dict(schedule_type=kind, cron_expr="17 0 * * *", **zone)
+        db.add("scheduled_task_drafts", [dict(config_hash="a" * 64, definition=definition)])
+        db.add_rpc("confirm_scheduled_task_draft", dict(outcome="created", task_id="t1"))
+        db.add("scheduled_tasks", [dict(id="t1")])
+        with time_machine.travel("2030-01-31T15:59:00+00:00", tick=False), patch(
+            "api.routes.scheduled_tasks.check_permission", new=AsyncMock(return_value=True)
+        ):
+            response = TestClient(_build_app(db)).post(self.path, json=dict(config_hash="a" * 64))
+        assert response.status_code == 200
+        (method, args), = db.rpc_calls
+        assert method == "confirm_scheduled_task_draft"
+        assert args["p_next_run_at"] == "2030-01-31T16:17:00+00:00"
+        assert definition == dict(schedule_type=kind, cron_expr="17 0 * * *", **zone)

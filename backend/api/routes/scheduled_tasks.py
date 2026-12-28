@@ -570,6 +570,51 @@ async def get_task_draft(
     return {"success": True, "data": draft}
 
 
+def _draft_next_run(definition: Dict[str, Any]) -> str:
+    """核对预检时冻结的频率，只重新计算下次执行时间。"""
+    from zoneinfo import ZoneInfo
+    from core.exceptions import ValidationError
+    from services.scheduler.task_definition_input import simple_task_time
+
+    try:
+        if not isinstance(definition, dict):
+            raise ValueError
+        kind = definition["schedule_type"]
+        # 与确认 RPC 的 COALESCE 一致，旧草稿仅缺键或 null 时使用上海时区。
+        tz = definition.get("timezone")
+        if tz is None:
+            tz = "Asia/Shanghai"
+        if not isinstance(tz, str) or not tz:
+            raise ValueError
+        ZoneInfo(tz)
+        if kind not in ("daily", "weekly", "monthly", "once", "cron"):
+            raise ValueError
+        fields = SimpleNamespace(
+            schedule_type=kind, cron_expr=definition.get("cron_expr"),
+            run_at=definition.get("run_at"), weekdays=definition.get("weekdays"),
+            day_of_month=definition.get("day_of_month"),
+        )
+        if kind == "weekly" and (not isinstance(fields.weekdays, list) or any(
+            type(day) is not int or not 0 <= day <= 6 for day in fields.weekdays
+        )):
+            raise ValueError
+        if kind == "monthly" and type(fields.day_of_month) is not int:
+            raise ValueError
+        if not isinstance(fields.run_at if kind == "once" else fields.cron_expr, str):
+            raise ValueError
+        # 只有表单携带 time_str。固定时分须能完整还原原表达式，不能截断复杂 cron。
+        if kind in ("daily", "weekly", "monthly"):
+            fields.time_str = simple_task_time(definition)
+        resolved = _resolve_schedule_fields(fields, tz)
+        if any(resolved[key] != definition.get(key) for key in ("cron_expr", "weekdays", "day_of_month")):
+            raise ValueError
+        if kind != "once" and fields.run_at is not None:
+            raise ValueError
+        return resolved["next_run_at"]
+    except (HTTPException, ValidationError, KeyError, TypeError, ValueError, OverflowError):
+        raise HTTPException(409, "任务时间配置已失效，请重新规划并试跑") from None
+
+
 @router.post("/drafts/{draft_id}/confirm", summary="确认启用已预检的定时任务")
 async def confirm_task_draft(
     draft_id: str,
@@ -594,10 +639,7 @@ async def confirm_task_draft(
     definition = draft.get("definition") or {}
     if payload.config_hash != draft.get("config_hash"):
         raise HTTPException(409, "任务配置已变化，请重新规划并试跑")
-    try:
-        schedule = _resolve_schedule_fields(SimpleNamespace(**definition), definition.get("timezone") or "Asia/Shanghai")
-    except HTTPException:
-        raise HTTPException(409, "任务时间配置已失效，请重新规划并试跑")
+    next_run_at = _draft_next_run(definition)
     from services.skills.scheduled import validate_scheduled_skills, EMPTY_SNAPSHOT
     from services.skills.contracts import SkillError
     try:
@@ -610,7 +652,7 @@ async def confirm_task_draft(
     response = db.rpc("confirm_scheduled_task_draft", {
         "p_draft_id": draft_id, "p_org_id": org_id, "p_user_id": user_id,
         "p_config_hash": payload.config_hash, "p_task_id": task_id,
-        "p_next_run_at": schedule["next_run_at"],
+        "p_next_run_at": next_run_at,
     }).execute()
     outcome = response.data if response else None
     if not isinstance(outcome, dict) or outcome.get("outcome") not in {"created", "updated", "confirmed"}:

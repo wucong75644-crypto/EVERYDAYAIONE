@@ -25,10 +25,42 @@ async def refresh(handler, prepared, context):
     image = current.get('generate_image')
     previous = frozen.get('generate_image')
     if isinstance(image, ImageSpec) and isinstance(previous, ImageSpec):
-        image = image.intersect(previous)
-        if image is not current.get(image.name):
-            return ToolRegistry(image if spec.name == image.name else spec for spec in current.specs())
+        limited = image.intersect(previous)
+        if limited is not image:
+            return ToolRegistry(limited if spec is image else spec for spec in current.specs()
+                                if spec is not image or limited is not None)
     return current
+
+
+def _execution_spec(previous, current):
+    # A managed proposal is anchored to its original binding. Its lifecycle
+    # checks live authority and owns recovery, even when discovery is down.
+    if managed_binding(previous) is not None:
+        return previous
+    live = current.get(previous.name)
+    if type(live) is not type(previous) or managed_binding(live) is not None:
+        return None
+    if previous.executor_type == "mcp":
+        return live if live == previous else None
+    # Parameter changes can be compatible. A routing or policy change must
+    # never turn the proposal into a different operation or skip its ledger.
+    identity = ("source", "executor_type", "handler_key", "capability", "domain",
+                "availability", "exposure", "risk_level", "effects", "policy_rules",
+                "replay_requirement", "cacheable", "parallelizable")
+    if any(getattr(previous, key) != getattr(live, key) for key in identity):
+        return None
+    from services.tools.definitions.media import ImageSpec
+    return live.intersect(previous) if isinstance(live, ImageSpec) else live
+
+
+def for_execution(sampled):
+    current = catalog.build_tool_catalog()
+    return ToolRegistry(spec for previous in sampled.specs()
+                        if (spec := _execution_spec(previous, current)) is not None)
+
+
+def after_wait(bound):
+    return _execution_spec(bound, catalog.build_tool_catalog())
 
 
 def _proof(runtime, call, binding):
@@ -74,9 +106,9 @@ async def restore(handler, prepared, runtime, calls):
 
     def matches(spec):
         binding = managed_binding(spec)
-        if binding is None:
-            return True
         relevant = [call for call in calls if call["name"] == spec.name]
+        if binding is None:
+            return not any(c["id"] in proofs for c in relevant)
         return relevant and all(_matches(runtime, c, binding, proofs.get(c["id"])) for c in relevant)
 
     return ToolRegistry(spec for spec in current.specs() if matches(spec))

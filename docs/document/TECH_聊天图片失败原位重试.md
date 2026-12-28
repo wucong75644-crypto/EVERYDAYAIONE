@@ -18,9 +18,11 @@
 
 ## 发布与回滚
 
-发布必须包含迁移 `299_chat_image_retry_in_place.sql`，同时发布前后端。迁移保留已有详情项目和 Skill 试用分支，不修改历史迁移。
+[迁移 299](../../backend/migrations/299_chat_image_retry_in_place.sql)引入原位重试。普通聊天图片的发布函数 `publish_chat_image_result` 在 299 中把正文转成 TEXT，写入 JSONB 列时会报 `42804`。供应商可能已经受理，结果和预扣也可能已保存。遇到 `settling` 时沿[图片生命周期](../../backend/services/handlers/chat_image_lifecycle.py)核对原任务、消息位置、资产和交易。按原单恢复，禁止重发生成或重复扣退。
 
-回滚 SQL 位于 `backend/migrations/rollback/299_chat_image_retry_in_place_rollback.sql`，恢复迁移 283 中的两个函数定义。回滚前应等待在途原位重试完成，再整体回滚前后端；历史任务记录保留。
+在 405 后应用[迁移 406](../../backend/migrations/406_chat_image_message_content.sql)。先停止图片写入和恢复，核实列类型、函数定义、所有者和授权。JSONB 列直接写入单项数组，TEXT 列保留原定义，未知变体停止。迁移不改历史记录或计费策略。恢复后核对发布和结算各执行一次，迟到回执不能覆盖新的尝试。见[数据库回归](../../backend/tests/test_chat_image_content_postgres.py)。
+
+[回退 406](../../backend/migrations/rollback/406_chat_image_message_content_rollback.sql)会恢复 JSONB 写回故障，须保持停写和暂停恢复，保留原单及交易。不得跳过中间版本直接回退 299，也不得用旧库覆盖新增数据。
 
 ## 验证
 

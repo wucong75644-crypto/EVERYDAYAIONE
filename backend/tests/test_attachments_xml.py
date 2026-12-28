@@ -376,8 +376,7 @@ class TestAttachmentsLegacyPath:
         from schemas.message import FilePart
         from core import config as _cfg_mod
 
-        # 关 flag
-        _cfg_mod.get_settings.cache_clear()
+        # 保持与 core.config.settings 共用实例，测试结束后由 monkeypatch 恢复开关。
         monkeypatch.setattr(
             _cfg_mod.get_settings(), "messages_attachments_as_system", False,
         )

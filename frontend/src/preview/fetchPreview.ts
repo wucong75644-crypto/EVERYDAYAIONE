@@ -11,8 +11,8 @@ import type { PreviewItem } from './types';
 
 export interface FetchPreviewResult {
   response: Response;
-  /** 实际使用的 URL（用于错误日志/调试）*/
-  fetchedFrom: 'cdn' | 'backend';
+  /** 实际读取来源 */
+  fetchedFrom: 'blob' | 'cdn' | 'backend';
 }
 
 /**
@@ -24,7 +24,10 @@ export interface FetchPreviewResult {
  * @throws 当 CDN + 后端代理都失败时抛出明确错误
  */
 export async function fetchPreviewResponse(item: PreviewItem): Promise<FetchPreviewResult> {
-  // 第一选择：CDN URL
+  // 工作区文件卡已按原引用核权，直接读取本次内容，不再请求临时 URL。
+  if (item.previewBlob) return { response: new Response(item.previewBlob), fetchedFrom: 'blob' };
+
+  // 普通 URL 仍优先走 CDN
   if (item.url) {
     try {
       const r = await fetch(item.url);

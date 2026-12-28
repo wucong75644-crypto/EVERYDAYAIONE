@@ -607,3 +607,107 @@ async def test_cache_cannot_cross_method_ceiling_or_reuse_unscoped_entry(setup):
         else:
             assert result.raw.summary == 'fresh'
     assert executor.handler.await_count == 2
+
+
+async def test_search_empty_receipt_chain(setup, monkeypatch):
+    """A completed HTTP search with no usable evidence is still empty after persistence."""
+    from schemas.message import serialize_content_parts
+    from services.agent.tool_executor import ToolExecutor
+    from services.handlers.chat.outcome_builder import build_content_parts
+    from services.handlers.chat.tool_loop import apply_tool_results, build_running_step
+    from services.handlers.tool_loop_context import ToolLoopContext
+    from services.tools.business_facts import project_messages
+    from tests.test_web_search_provider import _http_client, _response
+    from tests.tool_runtime_support import IdentityDB
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, 'web_search_provider', 'doubao')
+    monkeypatch.setattr(settings, 'web_search_ark_api_key', 'offline')
+    client = _http_client(_response({'status': 'completed', 'output': [
+        {'type': 'web_search_call', 'action': {'queries': ['rare']}}]}))
+    monkeypatch.setattr('services.agent.web_search.doubao_provider.httpx.AsyncClient', lambda **kw: client)
+    runtime = ToolExecutor(IdentityDB(), 'u1', 'c1', 'o1', task_id='task1').tool_runtime
+    call = ToolCall('lookup', 'web_search', {'query': 'rare'})
+    result = await runtime.execute(call.name, dict(call.arguments), call_id=call.call_id)
+    client.post.assert_awaited_once()
+    assert client.post.await_args.kwargs['json']['input'] == 'rare'
+    assert result.execution.status == 'succeeded' and result.status == 'empty'
+    binding = (call, runtime.context(call.call_id), result.decision)
+
+    def check(payload):
+        recovered = restore(payload, binding)
+        entry = {'id': call.call_id, 'name': call.name}
+        blocks, messages = [build_running_step(entry)], []
+        apply_tool_results(tool_results=[(entry, recovered, recovered.is_failure, recovered.raw.summary)],
+                           messages=messages, content_blocks=blocks, start_times={}, tool_context=ToolLoopContext())
+        saved, = serialize_content_parts(build_content_parts(json.loads(json.dumps(blocks)), fallback_text=''))
+        message, = project_messages(messages)
+        assert message['tool_call_id'] == saved['tool_call_id'] == call.call_id
+        assert saved['business_facts']['business_status'] == 'empty', 'web_search saved business_status'
+        content = message['content']
+        marker = content[-1]['text'] if isinstance(content, list) else content.splitlines()[-1]
+        assert json.loads(marker)['platform_metadata']['state']['business_status'] == 'empty'
+
+    original = encode_result(result)
+    check(original)
+    # A coherent wrong producer record can pass schema and internal status consistency checks.
+    changed = ToolResult.wrap(replace(result.raw, status='success'), call=call,
+                              context=binding[1], decision=result.decision)
+    with pytest.raises(AssertionError, match='web_search saved business_status'):
+        check(encode_result(changed))
+    check(original)
+    client.post.assert_awaited_once()
+
+
+async def test_actor_original_link_chain(setup, monkeypatch):
+    from services.agent.tool_executor import ToolExecutor
+    from services.handlers.chat.tool_lifecycle import ActorToolLifecycle
+    from tests.tool_runtime_support import IdentityDB
+
+    store = InvocationStore()
+    host = actor_harness(store)
+    kernel = SimpleNamespace(execute=AsyncMock(return_value=AgentResult('42')))
+    monkeypatch.setattr('services.sandbox.functions.build_sandbox_executor', lambda **kw: kernel)
+    monkeypatch.setattr('services.sandbox.kernel_manager.get_kernel_manager', Mock())
+    monkeypatch.setattr(ToolExecutor, '_record_sandbox_metric', Mock())
+    monkeypatch.setattr(ToolExecutor, '_record_sandbox_knowledge', Mock())
+    args = {'code': 'print(6 * 7)', 'description': '计算'}
+    key = dict(task_id='task1', conversation_id='c1', turn_id='turn', tool_call_id='calculate')
+    store.lookup = Mock(wraps=store.lookup)
+    store.begin = Mock(wraps=store.begin)
+
+    async def invoke_code(recover):
+        runtime = ToolExecutor(IdentityDB(), 'u1', 'c1', 'o1', task_id='task1').tool_runtime
+        lifecycle = ActorToolLifecycle(host, runtime.context('calculate'), recovery_only=recover)
+        result = await runtime.execute('code_execute', args, call_id='calculate', lifecycle=lifecycle)
+        store.lookup.assert_called_with(**key)
+        return result
+
+    initial = await invoke_code(False)
+    assert initial.status == 'success' and initial.raw.summary == '42' and initial.receipt_id
+    completed, = store.completed
+    start = store.begin.call_args.kwargs
+    assert start['tool_name'] == 'code_execute' and start['args_hash'] == hash_tool_arguments(args)
+    assert all(start[k] == v for k, v in key.items())
+    assert all(completed[k] == key[k] for k in ('task_id', 'turn_id', 'tool_call_id'))
+    row = dict(tool_name=start['tool_name'], args_hash=start['args_hash'],
+               status=completed['status'], result=json.loads(json.dumps(completed['result'])))
+
+    def check(result):
+        assert result.execution.replayed, 'code_execute original calculate missing'
+        assert result.audit['origin']['tool_call_id'] == 'calculate'
+        assert result.execution.attempts == 0 and result.receipt_id == initial.receipt_id
+        assert result.raw.summary == '42'
+
+    store.row = row
+    check(await invoke_code(True))
+    store.row = None
+    lost = await invoke_code(True)
+    assert lost.execution.status == 'uncertain' and 'ACTOR_RECOVERY_UNRECORDED_EFFECT' in str(lost.exception)
+    with pytest.raises(AssertionError, match='code_execute original calculate missing'):
+        check(lost)
+    store.row = row
+    check(await invoke_code(True))
+    assert store.lookup.call_count == 4 and len(store.completed) == 1
+    store.begin.assert_called_once()
+    kernel.execute.assert_awaited_once_with(args['code'], args['description'])

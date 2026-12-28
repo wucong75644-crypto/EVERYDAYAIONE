@@ -16,6 +16,7 @@ from .models import (
     ChatCompletionRequest,
     ChatCompletionChunk,
     ChatMessage,
+    HistoricalToolCall,
     ChatContentPart,
     MessageRole,
     ReasoningEffort,
@@ -179,10 +180,7 @@ class KieChatAdapter(BaseChatAdapter):
                 # 所有 block 已统一为 type="text"，直接转 ChatContentPart
                 parts = [ChatContentPart(**block) for block in content
                     if isinstance(block, dict) and block.get("type") in {"text", "image_url"}]
-                messages.append(ChatMessage(
-                    role=role,
-                    content=parts if parts else "",
-                ))
+                message = ChatMessage(role=role, content=parts or "")
             elif attachments:
                 # 提取媒体 URL
                 media_urls = [
@@ -190,11 +188,17 @@ class KieChatAdapter(BaseChatAdapter):
                     for att in attachments
                     if att.get("type") in ("image", "video", "audio", "file")
                 ]
-                messages.append(
-                    self.format_multimodal_message(role, content, media_urls)
-                )
+                message = self.format_multimodal_message(role, content, media_urls)
             else:
-                messages.append(self.format_text_message(role, content))
+                message = self.format_text_message(role, content)
+
+            # 合法历史与本轮是否提供工具独立，关联只取宿主提供的原号。
+            if self.supports_function_calling:
+                if role == MessageRole.ASSISTANT and msg.get("tool_calls"):
+                    message.tool_calls = [HistoricalToolCall.model_validate(call) for call in msg["tool_calls"]]
+                elif role == MessageRole.TOOL and isinstance(msg.get("tool_call_id"), str):
+                    message.tool_call_id = msg["tool_call_id"]
+            messages.append(message)
 
         return messages
 

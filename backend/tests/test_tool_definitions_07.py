@@ -560,3 +560,67 @@ def test_erp_scope_upgrade_preserves_unrelated_schema_contracts():
         '- 统计口径：默认有效订单；指定口径优先、追问沿用；刷单按租户规则',
     )
     assert ERP_SCOPE_UPGRADE['erp_agent'] == old_erp
+
+
+@pytest.mark.parametrize('drift', ['required.task_name', 'action.enum', 'definition_version', 'valid.task_id'])
+def test_chat_pause_example_drift_39(catalog, monkeypatch, drift):
+    from services.handlers.chat.discovery import definition_version
+    from services.tools import ToolRegistry
+    from services.tools.definitions import usage
+    from services.tools.dispatcher import observe_dispatch_start
+    from tests.test_catalog_usage_24 import actor, lookup, offered
+
+    name = 'manage_scheduled_task'
+    spec = catalog.require(name)
+    wire = offered(catalog, name, actor())
+    original = lookup(catalog, name, 'pause')
+    case = ('39/10-02', '74', name, 'pause', definition_version(spec), drift)
+    assert original['status'] == 'ready' and original['example_status'] == 'verified', case
+    assert original['examples']['valid'] == {'action': 'pause', 'task_id': 'a1b2c3d4'}, case
+    assert original['examples']['invalid']['field'] == 'task_id', case
+    started = []
+    with observe_dispatch_start(started.append), monkeypatch.context() as patch:
+        registry = catalog
+        params = wire['parameters']
+        if drift == 'required.task_name':
+            params['required'].append('task_name')
+        elif drift == 'action.enum':
+            params['properties']['action']['enum'].remove('pause')
+        elif drift == 'definition_version':
+            registry = ToolRegistry([replace(spec, source='unreviewed')])
+        else:
+            sample = usage._sample(name, 'pause', params)
+            patch.setattr(usage, '_sample', lambda *_: replace(sample, valid=dict(sample.valid, task_id=1)))
+        changed = lookup(registry, name, 'pause', offers={name: wire})
+        if drift == 'action.enum':
+            assert changed == {'ok': False, 'mode': 'usage', 'error': 'unavailable'}, case
+        else:
+            assert changed['status'] == 'ready' and changed['example_status'] == 'missing', case
+            assert changed['version'] != original['version'] and 'examples' not in changed, case
+    assert lookup(catalog, name, 'pause') == original and not started, case
+
+
+@pytest.mark.parametrize('drift', ['error_code', 'receipt', 'public_description'])
+async def test_chat_web_search_recovery_drift_39(monkeypatch, drift):
+    from services.tools.definitions import recovery
+    from tests.test_recovery_entry_25 import DISCOVER, HELP, WEB, session
+
+    prepared, send = await session(monkeypatch)  # Checks zero handler calls on every turn.
+    rejected = await send(WEB, {'q': 'synthetic'}, 'bad')
+    assert rejected['code'] == 'MODEL_TOOL_ARGUMENTS_INVALID' and rejected['submission_state'] == 'not_dispatched'
+    query = dict(HELP, call_id='bad')
+    original = await send(DISCOVER, query, 'before')
+    case = ('39/10-02', '41', WEB, 'recovery', original['version'], '$.q', drift)
+    assert original['matched'] and original['example_status'] == 'verified', case
+    assert original['examples']['invalid']['field'] == 'q', case
+    with monkeypatch.context() as patch:
+        if drift == 'error_code':
+            patch.setitem(query, 'error_code', 'TOOL_NOT_OFFERED')
+        elif drift == 'receipt':
+            patch.delitem(prepared.recovery_receipts.errors, 'bad')
+        else:
+            patch.delitem(recovery._PUBLIC, rejected['code'])
+        changed = await send(DISCOVER, query, 'changed')
+        assert changed['ok'] and not changed['matched'] and changed['example_status'] == 'missing', case
+        assert 'examples' not in changed and 'submission_state' not in changed, case
+    assert await send(DISCOVER, query, 'after') == original, case

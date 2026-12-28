@@ -383,3 +383,80 @@ async def test_pending_saved_revision_keeps_independent_file_search(setup, monke
     dispatched, = h._execute_tool_calls.await_args.args[0]
     assert (dispatched['name'], dispatched['id']) == ('file_search', 'independent')
     assert json.loads(dispatched['arguments']) == {'keyword': '报告'}
+
+
+@pytest.mark.parametrize('fault', ['omit', 'grant'])
+async def test_discovery_across_actual_requests(setup, monkeypatch, fault):
+    """A new candidate is eligible only at the next sample and only while authorized."""
+    import asyncio
+    from services.handlers.chat.execution_engine import _run_loop
+    from services.handlers.chat.execution_sink import CollectingExecutionSink
+    from services.handlers.chat.stream_session import StreamTotals
+    from tests.test_consumed_dispatch import paired, sampling_session
+
+    async def run(damage=None, *, revoke=False):
+        r, p, h, q = mixed(monkeypatch)
+        r.wait_for_command = asyncio.Event().wait
+        p.core_tools = [build_tool_catalog().require('file_search').to_schema()]
+        root = Path(FileExecutor(str(setup[1]), q.user_id, None).workspace_root)
+        (root / 'report-40.csv').write_text('test')
+        harness = ChatHarness(h.db, org_id=None)
+        harness._workspace_user_id = q.user_id
+        bind_workspace(p, harness, q)
+        wire = []
+        calls = [('d', DISCOVER, {'query': 'web_search'}), ('w', 'web_search', {'query': 'news'}),
+                 ('f', 'file_search', {'keyword': 'report-40'})]
+        session = sampling_session(calls, wire, 'ordinary')
+        p.model_gateway, p.stream_kwargs = session, {}
+        prepare = session.request.retry_policy.prepare_stream
+
+        def outgoing(model, kwargs):
+            options = prepare(model, kwargs)
+            tools = options['tools']
+            if not wire and damage == 'omit':
+                tools.remove(next(t for t in tools if t['function']['name'] == 'file_search'))
+            if len(wire) == 1 and damage == 'grant':
+                tools.append(build_tool_catalog().require('web_search').to_schema())
+            return options
+
+        async def dispatch(batch, *args, **kwargs):
+            results = await harness._execute_tool_calls(batch, *args, **kwargs)
+            if revoke:
+                patch.setattr('services.tools.runtime_context._check_identity',
+                              Mock(side_effect=PermissionError('membership_revoked')))
+            return results
+
+        h._execute_tool_calls = AsyncMock(side_effect=dispatch)
+        session.request.retry_policy.prepare_stream = outgoing
+        with monkeypatch.context() as patch:
+            search = AsyncMock(return_value=SearchResponse(answer='unexpected'))
+            patch.setattr('services.agent.web_search.service.search_web', search)
+            try:
+                await _run_loop(handler=h, request=q, prepared=p, cancellation_event=r.cancellation_event,
+                                sink=CollectingExecutionSink(), totals=StreamTotals(), blocks=[], runtime=r)
+            finally:
+                await session.close()
+        search.assert_not_awaited()
+        first, second = wire
+        names = [t['function']['name'] for t in first['tools']]
+        assert names.count('file_search') == 1, 'request omitted file_search'
+        assert DISCOVER in names and 'web_search' not in names
+        batch, = h._execute_tool_calls.await_args_list
+        assert [c['name'] for c in batch.args[0]] == ['file_search']
+        receipts = paired(second['messages'])
+        assert len(receipts) == 3
+        by_name = {c['function']['name']: receipts[c['id']] for m in second['messages']
+                   for c in m.get('tool_calls', [])}
+        assert 'report-40.csv' in str(by_name['file_search'])
+        denied = str(by_name['web_search'])
+        assert 'CHAT_CONTENT_CONTROL_BARRIER' in denied or 'TOOL_NOT_OFFERED' in denied
+        assert 'check_next_turn' in str(by_name[DISCOVER])
+        offered = [t['function']['name'] for t in second['tools']]
+        assert offered.count('web_search') == int(not revoke), 'candidate grant web_search'
+
+    revoke = fault == 'grant'
+    await run(revoke=revoke)
+    expected = 'candidate grant web_search' if revoke else 'request omitted file_search'
+    with pytest.raises(AssertionError, match=expected):
+        await run(fault, revoke=revoke)
+    await run(revoke=revoke)

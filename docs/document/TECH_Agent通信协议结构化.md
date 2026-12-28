@@ -440,6 +440,8 @@ AgentResult.to_message_content() → list[dict]（结构化 block，主 Agent �
 
 ### 3.5 KIE adapter — format_messages_from_history
 
+**版本说明**　本文的问题清单、下方伪代码、改动表与 Phase 4 清单保留 2026 年 4 月的设计记录。现行 [KIE Chat 适配器](../../backend/services/adapters/kie/chat_adapter.py)接收已转换的文本和图片块。支持函数调用时，助手的完整调用与工具回执都保留原编号。具体字段和本轮权限边界见[平台架构与职责边界](TECH_平台架构与职责边界.md#从用户操作到可见结果)。
+
 ```python
 # 改后 (kie/chat_adapter.py:168-184)
 for msg in history:

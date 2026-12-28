@@ -15,6 +15,8 @@ import type { ComponentType, ExoticComponent } from 'react';
 export interface PreviewItem {
   /** Reauthorize downloads independently of any cached preview. */
   onDownload?: () => Promise<void>;
+  /** 当前预览已鉴权的文件内容，仅供预览，下载需重新授权。 */
+  previewBlob?: Blob;
   /** CDN URL（首选）— 也可以是 blob URL（聊天输入框上传图） */
   url?: string;
   /** 图片缩略图 URL；仅用于列表/缩略条展示，不能用于下载或主体预览 */

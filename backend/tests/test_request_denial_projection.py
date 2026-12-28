@@ -92,15 +92,22 @@ async def test_actor_terminal_only_persists_once_and_replays(monkeypatch):
     await batch(case, [call('file_analyze', {'file_id':'private'}, str(i)) for i in range(13)]
                 + [call('code_execute', {'code':'secret'}, 'c')], blocks, sink)
     assert case[2].db.reads == ['conversations']
-    events = [data['block'] for kind, data in store.events if kind == 'content_block_add']
-    assert len(events) == 2 and events == blocks
-    assert [b['status'] for b in events] == ['error', 'error']
-    assert '13' in events[0]['output']
-    assert 'secret' not in str(ws.messages) and 'private' not in str(store.events)
-    await sink.on_block_update(events[0])
+    receipts = paired(case[1].messages)
+    assert list(receipts) == [str(i) for i in range(13)] + ['c']
+    assert all('REQUEST_ACTION_RESTRICTED' in str(value) for value in receipts.values())
+    # The internal denial summary retains the count. Public steps carry only the terminal state.
+    public = [dict(type='tool_step', tool_name=name, tool_call_id=key, status='error',
+                   execution_status='not_started') for name, key in [('file_analyze', '0'), ('code_execute', 'c')]]
+    assert [{k: v for k, v in block.items() if k != 'output'} for block in blocks] == public
+    assert '13' in blocks[0]['output'] and all('未执行' in block['output'] for block in blocks)
+    assert [data['block'] for kind, data in store.events if kind == 'content_block_add'] == public
+    await sink.on_block_update(blocks[0])
     await sink.flush_progress()
-    assert db.calls[-1][1]['p_accumulated_blocks'].obj == blocks
-    assert len(paired(case[1].messages)) == 14
+    replay = public + [public[0]]
+    assert [data['block'] for kind, data in store.events if kind == 'content_block_add'] == replay
+    assert [msg['payload']['block'] for *_, msg in ws.messages if msg['type'] == 'content_block_add'] == replay
+    assert db.calls[-1][1]['p_accumulated_blocks'].obj == store.snapshots[-1][1] == public
+    assert all(value not in str((ws.messages, store.events, blocks)) for value in ('secret', 'private'))
     case[2]._execute_tool_calls.assert_not_awaited()
 
 

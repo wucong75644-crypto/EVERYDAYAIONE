@@ -1,6 +1,6 @@
 import type { ContentPart } from '../../types/message';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { create } from 'zustand';
 import wire from '../../../../backend/tests/fixtures/content_delivery_wire.json';
 import optionalContent from '../../../../backend/tests/fixtures/optional_content_display.json';
@@ -11,6 +11,9 @@ import image2Delivery from '../../../../backend/tests/fixtures/chat_skill_image2
 import { createMessageSlice, type MessageSlice } from '../../stores/slices/messageSlice';
 import { createStreamingSlice, type StreamingSlice } from '../../stores/slices/streamingSlice';
 import { createMessageStreamProjection } from '../messageStreamProjection';
+import MessageItem from '../../components/chat/message/MessageItem';
+import { startChatTiming, readChatTiming } from '../../utils/chatTiming';
+import { createWSMessageHandlers } from '../wsMessageHandlers';
 import type { HandlerDeps } from '../wsMessageHandlerShared';
 import { calcRemainingText, normalizeMessage } from '../../utils/messageUtils';
 import MessageContentBlocks from '../../components/chat/message/MessageContentBlocks';
@@ -23,6 +26,53 @@ function createDeliveryStore() {
 }
 
 afterEach(() => { cleanup(); vi.unstubAllEnvs(); });
+
+it('H03 tracks the first body through WS and MessageItem without reusing it on resume', async () => {
+  const store = createDeliveryStore();
+  const id = 'h03-body';
+  const send = vi.fn();
+  store.getState().startStreaming('conv', id);
+  const handlers = createWSMessageHandlers({
+    getStore: () => store.getState(), taskConversationMapRef: { current: new Map([['task', 'conv']]) },
+    deliveryCursorRef: { current: new Map() }, chunkBufferRef: { current: new Map() },
+    flushTimerRef: { current: null }, operationContextRef: { current: new Map() }, send,
+  } as unknown as HandlerDeps);
+  const chunk = (attempt: number, seq: number, text: string, offset: number) => {
+    const event = {
+      type: 'message_chunk' as const, timestamp: Date.now(), message_id: id, conversation_id: 'conv', task_id: 'task',
+      payload: { stream_id: 'stream-' + attempt, execution_attempt: attempt, delivery_seq: seq,
+        chunk: text, content_delivery_id: 'draft', content_offset: offset },
+    };
+    handlers.message_chunk(event);
+  };
+  const current = () => store.getState().optimisticMessages.get('conv')![0];
+  startChatTiming(id, 'task');
+  const view = render(<MessageItem message={current()} isStreaming />);
+  chunk(1, 0, '', 0);
+  expect(readChatTiming(id)).toMatchObject({ chunks: 0, firstChunkMs: null, firstAppliedMs: null, firstDomFrameMs: null });
+  chunk(1, 1, '甲', 0);
+  expect(readChatTiming(id)).toMatchObject({ taskId: 'task', attempt: 1, streamId: 'stream-1', chunks: 1,
+    firstChunkMs: expect.any(Number), firstAppliedMs: expect.any(Number), firstDomFrameMs: null });
+  view.rerender(<MessageItem message={current()} isStreaming />);
+  await waitFor(() => expect(readChatTiming(id)?.firstDomBeforeTerminal).toBe(true));
+  expect(view.container.querySelector('[data-chat-body]')).toHaveTextContent('甲');
+  chunk(1, 3, '缺口', 3);
+  expect(send).toHaveBeenCalledExactlyOnceWith({ type: 'subscribe',
+    payload: { task_id: 'task', last_index: 1, last_delivery_seq: 1 } });
+  expect(readChatTiming(id)?.chunks).toBe(1);
+  chunk(2, 1, '乙', 3);
+  chunk(1, 2, '迟到', 6);
+  chunk(2, 1, '重复', 6);
+  expect(readChatTiming(id)).toMatchObject({ attempt: 2, streamId: 'stream-2', chunks: 1,
+    firstChunkMs: null, firstAppliedMs: null, firstDomFrameMs: null });
+  expect(current().content).toEqual([expect.objectContaining({ text: '甲乙', content_incomplete: true })]);
+  view.unmount();
+  const restored = normalizeMessage({ ...current(), content: JSON.stringify(current().content) });
+  const reopened = render(<MessageItem message={restored} isStreaming />);
+  await waitFor(() => expect(reopened.container.querySelector('[data-chat-body]')).toHaveTextContent('甲乙'));
+  expect(readChatTiming(id)?.firstDomFrameMs).toBeNull();
+  expect(send).toHaveBeenCalledTimes(1);
+});
 
 it('renders main and secondary Markdown headings before completion and preserves levels after reload', async () => {
   const store = createDeliveryStore();
