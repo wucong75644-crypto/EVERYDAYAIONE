@@ -169,7 +169,11 @@ class ChatGenerationExecutor:
             actor_user_id=execution_scope.actor_user_id, org_id=task.get('org_id'),
             execution_scope=execution_scope,
         ) if replay_context and '_task_execution' in replay_context else None
-        runtime.task_native_event_pending = is_continuation and source_kind in {'scheduled', 'video'}
+        from services.task_execution.mcp_write_proof import is_mcp_write
+        runtime.task_native_event_pending = (is_continuation and source_kind in {'scheduled', 'video'}) or (
+            runtime.task_execution_state is not None and any(
+                is_mcp_write(op) and op.status in {'reserved', 'accepted', 'uncertain'}
+                for op in runtime.task_execution_state.operations))
         if is_continuation and source_kind == 'image':
             from services.task_execution.contracts import ContinuationInput, TaskError
 

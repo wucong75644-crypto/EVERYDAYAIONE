@@ -148,7 +148,7 @@ class WecomDeliveryWorker:
 
             await deliver_items(
                 self._rpc, "conversation", claim, version, items, authorize,
-                lambda item: self._send_with_lease(claim, item), checkpoints,
+                lambda item: self._send_with_lease(claim, item, task, authorize), checkpoints,
             )
             await self._complete(claim, checkpoints)
         except EvidenceStopped:
@@ -166,9 +166,27 @@ class WecomDeliveryWorker:
         self,
         claim: WecomDeliveryClaim,
         item: Any,
+        task: Mapping[str, Any],
+        authorize,
     ) -> str:
+        async def load_file():
+            from core.database import get_db
+            from services.tools.mcp_resource import load_result_file
+            await self._renew(claim)
+            await authorize()
+            from services.tools.mcp_boundary import MCPError
+            try:
+                return await asyncio.to_thread(
+                    load_result_file, get_db(), item.content, org_id=str(task["org_id"]),
+                    user_id=str(task["user_id"]), task_id=str(task["id"]),
+                    conversation_id=str(task["conversation_id"]), call_id=item.source_call_id,
+                )
+            except MCPError:
+                raise PermissionError from None
+
+        options = {"load_file": load_file} if item.kind == "file" else {}
         send_task = asyncio.create_task(
-            self._sender.send_receipt(claim.target_context, item)
+            self._sender.send_receipt(claim.target_context, item, **options)
         )
         try:
             while True:
@@ -223,12 +241,21 @@ class WecomDeliveryWorker:
         checkpoints: set[str],
         error: Exception,
     ) -> None:
+        reason = type(error).__name__
+        if isinstance(error, RetryableSend):
+            # The app can fail before upload, during upload or before submission.
+            # Record only the proven non-send, never a guessed socket failure.
+            transport = claim.target_context.get("transport")
+            if transport == "app":
+                reason = "WECOM_APP_FILE_NOT_SENT" if error.kind == "file" else "WECOM_APP_MESSAGE_NOT_SENT"
+            elif transport == "smart_robot":
+                reason = "WECOM_WS_UNAVAILABLE"
         result = await self._rpc(
             "fail_conversation_delivery",
             {
                 "p_delivery_id": claim.delivery_id,
                 "p_lease_token": claim.lease_token,
-                "p_error": "WECOM_WS_UNAVAILABLE" if isinstance(error, RetryableSend) else type(error).__name__,
+                "p_error": reason,
                 "p_delivered_items": Jsonb(sorted(checkpoints)),
                 "p_max_attempts": self._max_attempts,
             },

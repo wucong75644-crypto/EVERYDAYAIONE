@@ -320,6 +320,10 @@ def apply_tool_results(
                        and result.kind == 'agent' and result.status == 'success'
                        and result.outcome == 'succeeded' and not result.execution.cancelled else None),
         )
+        if closed and not is_error and call["id"] not in recorded_tool_call_ids:
+            from services.tools.mcp_resource import result_files
+            if files := result_files(result):
+                closed["result_files"] = files
         if closed and facts:
             record_attempt(messages, tool_context, call, step_state(closed))
     if tool_results:

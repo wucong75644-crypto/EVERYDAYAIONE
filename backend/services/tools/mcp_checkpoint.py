@@ -1,10 +1,18 @@
 """MCP result snapshots in Actor checkpoints; never an execution permission."""
 import re
 
-from .mcp_allowlist import TOOL_NAME
+from .mcp_allowlist import TOOLS
 from .result_payload import encode_result, validate_payload
 
 MAX_INVOCATIONS = 64
+
+
+def _inline_allowed(audit):
+    # Only the built-in synthetic connector has a public inline result.
+    # Personal reads and writes share the same opaque marker format.
+    return (isinstance(audit, dict) and "credential_version" not in audit
+            and any(tool.reviewed_read_only_safe and tool.name == audit.get("tool_name")
+                    for tool in TOOLS.values()))
 
 
 def restore_invocations(replay_context, runtime):
@@ -29,7 +37,7 @@ def restore_invocations(replay_context, runtime):
             continue
         extension = row["result"].get("tool_result") if isinstance(row["result"], dict) else None
         audit = extension.get("audit") if isinstance(extension, dict) else None
-        if (not isinstance(audit, dict) or audit.get("tool_name") != TOOL_NAME
+        if (not _inline_allowed(audit)
                 or audit.get("tool_call_id") != row["tool_call_id"]
                 or audit.get("task_id") != runtime.task_id
                 or audit.get("conversation_id") != runtime.conversation_id):
@@ -41,9 +49,9 @@ def restore_invocations(replay_context, runtime):
 
 
 def remember_invocation(runtime, result):
-    if result.audit.get("tool_name") != TOOL_NAME:
+    audit = result.audit.get("origin", result.audit)
+    if not _inline_allowed(audit):
         from services.task_execution.reducer import digest
-        audit = result.audit.get("origin", result.audit)
         if not audit.get("credential_version"):
             return
         from services.tool_invocation_store import hash_tool_arguments

@@ -172,6 +172,10 @@ def record_operation(state: TaskState, operation_id: str, *, owner_task_id,
                    'completed': set(), 'failed_before_dispatch': set(), 'failed_after_dispatch': set()}
     if status == operation.status and receipt_ref == operation.receipt_ref:
         return state
+    # A synchronous, authoritative MCP failure can be the first reply.
+    from .mcp_write_proof import is_mcp_write
+    if is_mcp_write(operation):
+        transitions["reserved"].add("failed_after_dispatch")
     if status not in transitions[operation.status]:
         raise TaskError('TASK_EFFECT_TRANSITION_DENIED')
     if status in {'accepted', 'completed'} and not receipt_ref:

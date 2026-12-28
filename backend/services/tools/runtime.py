@@ -218,7 +218,8 @@ class ToolRuntime:
                     from .argument_validation import validate_model_image_arguments
                     validate_model_image_arguments(self.registry.get(name), call.arguments)
                 spec = self.registry.get(name)
-                if getattr(spec, "managed_read", None) is not None:
+                from .mcp_spec import managed_binding
+                if managed_binding(spec) is not None:
                     from .feedback import ModelArgumentError
                     error = spec.argument_error(thaw(call.arguments))
                     if error:

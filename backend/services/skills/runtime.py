@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from dataclasses import asdict
 import json
 from services.tools.argument_validation import decode_tool_arguments
 from typing import Any, Literal
@@ -578,8 +579,19 @@ class SkillRuntime:
     def _managed_versions(self):
         if self.capability_registry is None:
             return {}
-        return {spec.name: spec.capability for spec in self.capability_registry.specs()
-                if getattr(spec, "managed_read", None) and spec.name in self._initial_ceiling}
+        from services.tools.mcp_grants import ManagedWrite
+        from services.tools.mcp_spec import managed_binding
+
+        pins = {}
+        for spec in self.capability_registry.specs():
+            binding = managed_binding(spec)
+            if binding is None or spec.name not in self._initial_ceiling:
+                continue
+            # Read pins retain their existing format. A write also depends on the
+            # paired status contract and installation revision, beyond its schema.
+            pins[spec.name] = (digest(encoded(asdict(binding))) if isinstance(binding, ManagedWrite)
+                               else spec.capability)
+        return pins
 
     def checkpoint(self) -> dict:
         pins = self._managed_versions()

@@ -175,6 +175,42 @@ async def _send(payload: dict, creds: OrgWecomCreds, *, receipt=False) -> bool |
     return result if receipt else result == "accepted"
 
 
+async def send_result_file(userid: str, creds: OrgWecomCreds, load_file) -> str:
+    """Private application delivery only. Neither URLs nor uploaded IDs are persisted."""
+    if (not userid or userid.strip() != userid or userid.lower() == "@all" or "|" in userid
+            or not callable(load_file)):
+        return "rejected"
+    token = await get_access_token(creds.org_id, creds.corp_id, creds.agent_secret)
+    if not token:
+        return "retryable"
+    sending = False
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            content = await load_file()
+            response = await client.post(
+                UPLOAD_MEDIA_URL, params={"access_token": token, "type": "file"},
+                files={"media": ("result.txt", content, "text/plain")},
+            )
+            data = response.json()
+            if (not response.is_success or not isinstance(data, dict)
+                    or data.get("type", "file") != "file"
+                    or type(data.get("errcode", 0)) is not int or data.get("errcode", 0) != 0
+                    or not isinstance(data.get("media_id"), str) or not data["media_id"].strip()):
+                return "retryable"
+            # The upload is temporary storage, never acceptance by a recipient.
+            if await load_file() != content:
+                return "rejected"
+            sending = True
+            return await _post_receipt({
+                "touser": userid, "agentid": creds.agent_id, "msgtype": "file",
+                "file": {"media_id": data["media_id"]},
+            }, token, client)
+    except Exception as error:
+        if sending:
+            return "unknown"
+        return "rejected" if isinstance(error, PermissionError) else "retryable"
+
+
 async def send_app_receipt(payload: dict, creds: OrgWecomCreds) -> str:
     """Only the response to this exact request attests channel acceptance."""
     token = await get_access_token(creds.org_id, creds.corp_id, creds.agent_secret)
@@ -182,12 +218,19 @@ async def send_app_receipt(payload: dict, creds: OrgWecomCreds) -> str:
         return "retryable"
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.post(
-                SEND_MSG_URL, params={"access_token": token}, json=payload,
-            )
-            if not resp.is_success:
-                return "unknown"
-            data = resp.json()
+            return await _post_receipt(payload, token, client)
+    except Exception:
+        return "unknown"
+
+
+async def _post_receipt(payload, token, client):
+    try:
+        resp = await client.post(
+            SEND_MSG_URL, params={"access_token": token}, json=payload,
+        )
+        if not resp.is_success:
+            return "unknown"
+        data = resp.json()
     except Exception as error:
         logger.warning("Wecom send response unavailable | error={}", type(error).__name__)
         return "unknown"

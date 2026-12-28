@@ -128,6 +128,8 @@ export default function MessageContentBlocks({
                 toolCallId={ts.tool_call_id || String(idx)}
                 executionStatus={ts.execution_status}
                 businessFacts={ts.business_facts}
+                resultFiles={ts.result_files}
+                conversationId={message.conversation_id}
                 status={ts.status}
                 code={details?.code}
                 output={details?.output}

@@ -1,6 +1,6 @@
-"""Request-local intersection of operator, installation and personal MCP read grants."""
+"""Request-local intersection of operator, installation and personal MCP grants."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import re
 from uuid import UUID
@@ -14,7 +14,7 @@ from .mcp_profiles import ManagedProfile
 
 
 @dataclass(frozen=True, slots=True)
-class ManagedRead:
+class _Identity:
     org_id: str
     user_id: str
     instance_id: str
@@ -26,7 +26,22 @@ class ManagedRead:
     remote_name: str
 
 
-def personal_read_scope(context, binding: ManagedRead | None = None) -> bool:
+@dataclass(frozen=True, slots=True)
+class ManagedRead(_Identity):
+    """Read authority cannot be reused for mutations."""
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedWrite(_Identity):
+    revision: int
+    snapshot_digest: str
+    status_digest: str
+    status_name: str
+    status_remote_name: str
+    contract: str
+
+
+def personal_read_scope(context, binding: _Identity | None = None) -> bool:
     """A personal grant never follows its principal into a shared workspace."""
     return (context.context_scope == "user" and context.personal_context_allowed is True
             and bool(context.org_id and context.actor_user_id)
@@ -58,26 +73,53 @@ def _digest(value):
     return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
 
 
-def _grants(org_id, user_id):
+def _grants(org_id, user_id, *, write):
     settings = get_settings()
     if (settings.mcp_connectors_enabled is not True or settings.mcp_management_enabled is not True
             or not _identity(org_id) or not _identity(user_id)):
         return set()
-    rows = json.loads(settings.mcp_read_grants_json, object_pairs_hook=_unique_object)
-    if not isinstance(rows, list):
-        return set()
-    return {
-        (row["instance_id"], row["profile_version"], row["credential_version"], row["digest"])
-        for row in rows
-        if isinstance(row, dict) and row.keys() == _GRANT_FIELDS
-        and row["org_id"] == org_id and row["user_id"] == user_id
-        and _identity(row["instance_id"]) and _version(row["credential_version"])
-        and _digest(row["profile_version"]) and _digest(row["digest"])
-    }
+    raw = getattr(settings, "mcp_write_grants_json", "[]") if write else settings.mcp_read_grants_json
+    rows = json.loads(raw, object_pairs_hook=_unique_object)
+    fields = _GRANT_FIELDS | {"status_digest", "contract"} if write else _GRANT_FIELDS
+    grants = {}
+    for row in rows if isinstance(rows, list) else ():
+        if (not isinstance(row, dict) or row.keys() != fields
+                or row["org_id"] != org_id or row["user_id"] != user_id
+                or not _identity(row["instance_id"]) or not _version(row["credential_version"])
+                or not _digest(row["profile_version"]) or not _digest(row["digest"])):
+            continue
+        if write and (row["contract"] != "operation-v1" or not _digest(row["status_digest"])
+                      or row["status_digest"] == row["digest"]):
+            continue
+        key = (row["instance_id"], row["profile_version"], row["credential_version"], row["digest"])
+        # Ambiguous pairings cannot select a reconciliation tool.
+        grants[key] = row if grants.get(key, row) == row else None
+    return grants
 
 
-def _candidates(db, org_id, user_id):
-    grants = _grants(org_id, user_id)
+_STATUS_SCHEMA = {"type": "object", "properties": {"operation_id": {"type": "string"}},
+                  "required": ["operation_id"], "additionalProperties": False}
+
+
+def _write_pair(row, tool, grant):
+    hints = tool.get("annotations", {})
+    if (hints.get("readOnlyHint") is not False or hints.get("idempotentHint") is not True
+            or grant["status_digest"] not in row["approved"]):
+        return None
+    status, = [t for t in row["tools"] if t["digest"] == grant["status_digest"]]
+    status_hints = status.get("annotations", {})
+    if (status_hints.get("readOnlyHint") is not True or status_hints.get("destructiveHint") is True
+            or status.get("input_schema") != _STATUS_SCHEMA):
+        return None
+    for key in ("digest", "name", "remote_name"):
+        if (not isinstance(status[key], str) or not status[key] or status[key] == tool[key]
+                or sum(t[key] in (status[key], tool[key]) for t in row["tools"]) != 2):
+            return None
+    return status
+
+
+def _candidates(db, org_id, user_id, *, write=False):
+    grants = _grants(org_id, user_id, write=write)
     if not grants:
         return
     profiles = mcp_profiles.managed_profiles()
@@ -100,15 +142,25 @@ def _candidates(db, org_id, user_id):
                 if not isinstance(tool, dict) or not _digest(tool.get("digest")):
                     continue
                 digest = tool["digest"]
-                if (digest not in row["approved"] or
-                        (row["instance_id"], profile.profile_version, row["credential_version"], digest)
-                        not in grants):
+                grant = grants.get((row["instance_id"], profile.profile_version, row["credential_version"], digest))
+                if not grant or digest not in row["approved"]:
                     continue
                 if not all(isinstance(tool.get(k), str) and tool[k] for k in ("name", "remote_name")):
                     continue
-                binding = ManagedRead(org_id, user_id, row["instance_id"], profile.profile_id,
-                                      profile.profile_version, row["credential_version"], digest,
-                                      tool["name"], tool["remote_name"])
+                identity = (org_id, user_id, row["instance_id"], profile.profile_id,
+                            profile.profile_version, row["credential_version"], digest,
+                            tool["name"], tool["remote_name"])
+                if write:
+                    status = _write_pair(row, tool, grant)
+                    if not status:
+                        continue
+                    binding = ManagedWrite(*identity, row["revision"], row["snapshot_digest"],
+                                           status["digest"], status["name"], status["remote_name"], grant["contract"])
+                else:
+                    hints = tool.get("annotations", {})
+                    if hints.get("readOnlyHint") is False or hints.get("destructiveHint") is True:
+                        continue
+                    binding = ManagedRead(*identity)
                 yield scoped, row, profile, binding, tool
         except (KeyError, TypeError, ValueError):
             continue
@@ -153,7 +205,62 @@ def read_access(db, binding: ManagedRead, *, include_material: bool = False) -> 
     try:
         for scoped, row, profile, current, _ in _candidates(db, binding.org_id, binding.user_id):
             if current == binding:
-                return profile, _recheck(scoped, row, current, include_material)
+                data = _recheck(scoped, row, current, include_material)
+                if include_material:
+                    data = dict(data, snapshot=_snapshot(row))
+                return profile, data
     except Exception:
         pass
     raise MCPError("MCP_AUTH_FAILED")
+
+
+def _snapshot(row):
+    return dict(snapshot_digest=row["snapshot_digest"], tools=row["tools"])
+
+
+def _checked_writes(db, org_id, user_id):
+    """405 checks active identity and credential expiry without disclosing material."""
+    from dataclasses import asdict
+    for scoped, row, profile, binding, tool in _candidates(db, org_id, user_id, write=True):
+        try:
+            data = scoped.rpc("api_mcp_write_check", {"p_binding": asdict(binding)}).execute().data
+            if data == {"credential_version": binding.credential_version} and _version(data["credential_version"]):
+                yield binding, tool, profile, row
+        except Exception:
+            continue
+
+
+def managed_writes(db, *, org_id: str, user_id: str) -> tuple[tuple[ManagedWrite, dict], ...]:
+    try:
+        return tuple((binding, tool) for binding, tool, _, _ in _checked_writes(db, org_id, user_id))
+    except Exception:
+        return ()
+
+
+def _live_write(db, binding, recovery):
+    """Only reconciliation may survive a disable/enable cycle with identical reviewed facts."""
+    if (type(binding) is not ManagedWrite or type(recovery) is not bool
+            or not _version(binding.revision) or not _version(binding.credential_version)):
+        raise MCPError("MCP_AUTH_FAILED")
+    try:
+        for current, _, profile, row in _checked_writes(db, binding.org_id, binding.user_id):
+            if (current == binding or (recovery and current.revision > binding.revision
+                                       and replace(current, revision=binding.revision) == binding)):
+                return current, profile, row
+    except Exception:
+        pass
+    raise MCPError("MCP_AUTH_FAILED")
+
+
+def write_access(db, binding: ManagedWrite, *, recovery: bool = False) -> ManagedProfile:
+    return _live_write(db, binding, recovery)[1]
+
+
+def write_snapshot(db, binding: ManagedWrite):
+    _, profile, row = _live_write(db, binding, False)
+    return profile, _snapshot(row)
+
+
+def current_write_binding(db, binding: ManagedWrite) -> ManagedWrite:
+    """For status checks only. Never refresh the revision presented for approval."""
+    return _live_write(db, binding, True)[0]

@@ -7,6 +7,7 @@
  */
 
 import { useState, memo } from 'react';
+import ResultFileDownload from './ResultFileDownload';
 import { getToolCallText } from '../../../constants/placeholder';
 import { MESSAGE_CONTENT_LAYOUT } from './messageContentLayout';
 import type { ToolStepPart } from '../../../types/message';
@@ -35,6 +36,8 @@ const businessLabels: Partial<Record<NonNullable<ToolStepPart['business_facts']>
 
 interface ToolStepCardProps {
   businessFacts?: ToolStepPart['business_facts'];
+  resultFiles?: ToolStepPart['result_files'];
+  conversationId?: string;
   executionStatus?: ToolStepPart['execution_status'];
   toolName: string;
   toolCallId: string;
@@ -77,6 +80,8 @@ export default memo(function ToolStepCard({
   toolCallId,
   executionStatus,
   businessFacts,
+  resultFiles,
+  conversationId,
   notStarted,
   status,
   code: streamedCode,
@@ -99,6 +104,10 @@ export default memo(function ToolStepCard({
     && !!(streamedCode || streamedOutput || streamedInput);
   const receiptLabel = () => {
     if (restricted) return '无权查看';
+    if (isCancelled && (stage === 'accepted' || stage === 'submitted')) return '已停止等待，操作已受理';
+    if (isCancelled && (stage === 'acceptance_unknown' || stage === 'outcome_unknown' || stage === 'uncertain')) {
+      return '已停止等待，结果待核实';
+    }
     if (isCancelled) return '已取消';
     if (pending) return '待确认';
     if (executionStatus === 'uncertain' || stage === 'uncertain'
@@ -174,6 +183,10 @@ export default memo(function ToolStepCard({
           {!restricted && elapsedMs != null && <span className="text-text-disabled">{formatElapsed(elapsedMs)}</span>}
         </span>
       </button>
+      {successful && conversationId && Array.isArray(resultFiles) && resultFiles.length === 1 && (
+        <ResultFileDownload key={JSON.stringify([conversationId, toolCallId, resultFiles[0]?.ref, resultFiles[0]?.expires_at])}
+          file={resultFiles[0]} conversationId={conversationId} callId={toolCallId} />
+      )}
 
       {/* 折叠内容区：Input（调用参数）+ Result（返回结果），对齐 Claude 风格 */}
       {expanded && canExpand && (

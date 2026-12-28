@@ -327,3 +327,28 @@ def test_distinct_sources_versions_and_manifest():
         scheduled_version("task", "owner_alert", message),
         scheduled_version("task", "result", dict(message, content=[])),
     }) == 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport,kind,state,reason", [
+    ("app", "file", "retryable", "WECOM_APP_FILE_NOT_SENT"),
+    ("app", "text", "retryable", "WECOM_APP_MESSAGE_NOT_SENT"),
+    ("smart_robot", "text", "retryable", "WECOM_WS_UNAVAILABLE"),
+    ("app", "file", "unknown", None),
+    ("app", "file", "rejected", None),
+])
+async def test_retry_error_preserves_transport_and_confirmed_non_send(transport, kind, state, reason):
+    claim = _claim()
+    claim["target_context"]["transport"] = transport
+    db = _DB({
+        "claim_conversation_delivery": [claim],
+        "fail_conversation_delivery": [{"outcome": "retry_scheduled"}],
+    })
+    sender = MagicMock()
+    sender.build_items.return_value = [WecomDeliveryItem("item", kind, "private-ref")]
+    sender.send_receipt = AsyncMock(return_value=state)
+    await WecomDeliveryWorker(db, sender).run_once()
+    errors = [params["p_error"] for name, params in db.calls if name == "fail_conversation_delivery"]
+    assert errors == ([reason] if reason else [])
+    assert [p["p_state"] for n, p in db.calls if n == "delivery_item_evidence"] == ["reserved", state]
+    sender.send_receipt.assert_awaited_once()

@@ -24,38 +24,41 @@ async def request_catalog(db, context: ToolContext, *, frozen: ToolRegistry | No
             or context.authorization_snapshot.get("access_denied_reason")):
         return registry
 
-    from .mcp_grants import managed_tools, personal_read_scope
+    from .mcp_grants import managed_tools, managed_writes, personal_read_scope
     if not personal_read_scope(context):
         return registry
     from .mcp_boundary import MCPError
-    try:
-        entries = await asyncio.to_thread(
-            managed_tools, db, org_id=context.org_id, user_id=context.actor_user_id,
-        )
-    except Exception:
-        # A failed credential lookup must not remove unrelated local tools.
-        return registry
-    if not entries:
-        return registry
-    from .mcp_spec import managed_spec
-    for binding, tool in entries:
-        if not personal_read_scope(context, binding):
-            continue
-        if frozen is not None and getattr(frozen.get(binding.name), "managed_read", None) != binding:
-            continue
+    from .mcp_spec import managed_binding, managed_spec, managed_write_spec
+    sources = [(managed_tools, managed_spec)]
+    if context.execution_mode == "interactive" and context.permission_mode != "plan" and not context.action_limit:
+        sources.append((managed_writes, managed_write_spec))
+    for lookup, project in sources:
         try:
-            registry.register(managed_spec(binding, tool))
-        except (KeyError, TypeError, ValueError, MCPError):
-            # An unsupported schema or conflicting alias never replaces a local tool.
+            entries = await asyncio.to_thread(
+                lookup, db, org_id=context.org_id, user_id=context.actor_user_id,
+            )
+        except Exception:
+            # A failed credential lookup must not remove unrelated tools.
             continue
+        for binding, tool in entries:
+            if not personal_read_scope(context, binding):
+                continue
+            if frozen is not None and managed_binding(frozen.get(binding.name)) != binding:
+                continue
+            try:
+                registry.register(project(binding, tool))
+            except (KeyError, TypeError, ValueError, MCPError):
+                # An unsupported schema or conflicting alias never replaces a local tool.
+                continue
     return registry
 
 
 def build_capability_catalog(*, registry: ToolRegistry | None = None) -> ToolRegistry:
     """Stable capability mapping, including reviewed MCP specs while gated off."""
     from .mcp_allowlist import registered_specs
+    from .mcp_spec import managed_binding
     managed = () if registry is None else tuple(
-        spec for spec in registry.specs() if getattr(spec, "managed_read", None) is not None
+        spec for spec in registry.specs() if managed_binding(spec) is not None
     )
     return ToolRegistry((*build_specs(), *registered_specs(), *managed))
 

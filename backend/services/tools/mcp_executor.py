@@ -17,6 +17,9 @@ class MCPExecutor:
         context = self._context_provider(call_id)
         if context.feature_flags.get("mcp_connectors_enabled") is not True:
             raise MCPError("MCP_FEATURE_DISABLED")
+        if getattr(spec, "managed_write", None) is not None:
+            from services.task_execution.mcp_writes import execute_write
+            return await execute_write(spec, thaw(freeze(arguments)), call_id, context, self._context_provider)
         if getattr(spec, "managed_read", None) is not None:
             timeout = min(5.0, context.budget.remaining) if context.budget is not None else 5.0
             return await bounded_operation(
@@ -109,7 +112,7 @@ class MCPExecutor:
         from .mcp_profiles import open_credential
         from .mcp_read_result import normalize_read_result
         from .mcp_remote import _inspect
-        from .mcp_review import review_tools
+        from .mcp_catalog_proof import CatalogProof
         from .mcp_spec import ManagedSpec, managed_spec
         from .policy import ToolPolicy
         from .registry import ToolRegistry
@@ -148,9 +151,9 @@ class MCPExecutor:
             if live != profile:
                 raise MCPError("MCP_AUTH_FAILED")
 
-        def prepare_read(tools):
+        def prepare_call(review):
             try:
-                rows = review_tools(tools, **scope)["tools"]
+                rows = review["tools"]
                 target, = [row for row in rows if row["remote_name"] == binding.remote_name]
                 if managed_spec(binding, target) != spec:
                     raise ValueError
@@ -158,7 +161,9 @@ class MCPExecutor:
                 raise MCPError("MCP_SCHEMA_NOT_REVIEWED") from None
             return {"name": binding.remote_name, "arguments": arguments}
 
-        raw, session_id = await _inspect(profile, token, True, authorize, prepare_read=prepare_read)
+        catalog = CatalogProof(scope, material.get("snapshot"))
+        raw, session_id = await _inspect(profile, token, True, authorize,
+                                         prepare_call=prepare_call, catalog=catalog)
         result = normalize_read_result(raw, spec=spec, context=replace(context, call_id=call_id),
                                        arguments=arguments, redact_values=(token, profile.endpoint, session_id))
         await authorize()

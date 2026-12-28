@@ -10,6 +10,7 @@ from typing import Literal
 from pydantic import Field, ValidationError, field_validator
 
 from .native_results import native_reference
+from .mcp_write_proof import is_mcp_write
 from .contracts import Artifact, Digest, Fact, Key, TaskError, TaskState, WorkPlan, requirement_coverage
 from .reducer import (complete_step, finish, missing_requirements, ready_steps,
                       register_artifacts, revise_plan)
@@ -102,7 +103,7 @@ CONTROL_INPUTS = {'update_task_plan': WorkPlan, 'save_task_text': SaveTextInput,
                   'read_task_write_result':ImportWriteReceipt,'import_task_receipt':ImportWriteReceipt,'read_task_scheduled_result':ImportWriteReceipt,'read_task_code_result':ImportWriteReceipt,'import_task_code_result':ImportCodeResult}
 CONTROL_DESCRIPTIONS = {
     'reuse_task_image':'复用已发布且当前可访问、与当前规划参数及原图字节一致的真实成图，不新增图片生成计费。arguments复制该槽generate_image完整参数；source_task_id可指定原任务。找不到精确匹配返回NOT_FOUND，再按新规划生成。',
-    'read_task_write_result':'核实原ERP写操作、视频或文件删除／恢复的持久化执行和原始回执。按当前operations复制operation_id；未知结果不重新提交，异步或部分受理不是完成。核实到实际完成回执后可import_task_receipt；文件删除部分完成时按返回resume说明沿原参数继续剩余原版本。',
+    'read_task_write_result':'核实 ERP 写操作、视频、文件删除／恢复和受管 MCP 写操作的持久化回执。受管 MCP 仅查看已保存的状态，原单由宿主核验。按当前operations复制operation_id；未知结果不重新提交，异步或部分受理不是完成。核实到实际完成回执后可import_task_receipt；文件删除部分完成时按返回resume说明沿原参数继续剩余原版本。',
     'read_task_scheduled_result':'核实原计划任务操作的表单/ChangeSet和真实业务回执。只读取当前operations中的operation_id；等待确认/检查不等于创建完成。核实到原事务回执后推进原操作，不重新提交或绕过表单确认。之后import_task_receipt导入真实回执。',
 
     'read_task_code_result':'读取当前code_execute操作的原生状态、原stdout与已返回产物列表（含真实payload_index）。上下文压缩后按operations中的ID读取，不重跑代码。错误或不确定执行不等于完成用户交付。',
@@ -230,7 +231,7 @@ class TaskController:
         from .native_writes import validate_proof
         from services.tools.catalog import build_capability_catalog
         from services.tools.policy import ToolPolicy
-        operation=next((op for op in self.state.operations if op.id==operation_id and op.tool_name in {'erp_execute','restore_file','file_delete','generate_video'}),None)
+        operation=next((op for op in self.state.operations if op.id==operation_id and (is_mcp_write(op) or op.tool_name in {'erp_execute','restore_file','file_delete','generate_video'})),None)
         if operation is None:raise TaskError('TASK_NATIVE_WRITE_PROOF_UNCONFIRMED')
         store=self.operation_store() if callable(self.operation_store) else self.operation_store
         if store is None:raise TaskError('TASK_OPERATION_STORE_UNAVAILABLE')
@@ -243,6 +244,11 @@ class TaskController:
             or context.personal_context_allowed!=self.state.execution_identity.personal_context_allowed):
             raise TaskError('TASK_NATIVE_WRITE_SCOPE_DENIED')
         proof=await store.native_write_receipt(self.state,operation_id)
+        if is_mcp_write(operation):
+            import asyncio
+            from .mcp_write_proof import current_spec
+            _, observed = await asyncio.to_thread(current_spec, self.state, operation, proof, context)
+            return operation, proof, observed
         if operation.tool_name=='generate_video':
             from .video_operations import validate_proof as video_validate
             observed=video_validate(self.state,operation,proof)
@@ -370,7 +376,7 @@ class TaskController:
                 from .reducer import record_operation
                 operation,proof,observed=await self._write_result(value.operation_id)
                 candidate=self.state
-                if observed in {'completed','accepted','failed'}:
+                if not is_mcp_write(operation) and observed in {'completed','accepted','failed'}:
                     candidate=record_operation(self.state,operation.id,owner_task_id=operation.owner_task_id,
                         status='failed_after_dispatch' if observed=='failed' else observed,
                         receipt_ref=None if observed=='failed' else 'native-write:'+proof['native_id'])
@@ -422,10 +428,11 @@ class TaskController:
                     from .scheduled_operations import artifact_from_receipt
                     operation,proof=await self._scheduled_result(operation.id)
                     artifact,body=artifact_from_receipt(self.state,operation,proof,owner_task_id=self.owner_task_id)
-                elif operation.tool_name in {'erp_execute','restore_file','file_delete','generate_video'}:
+                elif is_mcp_write(operation) or operation.tool_name in {'erp_execute','restore_file','file_delete','generate_video'}:
                     from .native_writes import receipt_artifact as write_artifact
                     operation,proof,_=await self._write_result(operation.id)
-                    if operation.tool_name=='generate_video':from .video_operations import receipt_artifact as write_artifact
+                    if is_mcp_write(operation):from .mcp_write_proof import receipt_artifact as write_artifact
+                    elif operation.tool_name=='generate_video':from .video_operations import receipt_artifact as write_artifact
                     elif operation.tool_name=='file_delete':from .file_deletions import receipt_artifact as write_artifact
                     elif operation.tool_name=='restore_file':from .file_restores import receipt_artifact as write_artifact
                     artifact,body=write_artifact(self.state,operation,proof,owner_task_id=self.owner_task_id)
@@ -450,12 +457,13 @@ class TaskController:
                         checked,_=artifact_from_receipt(self.state,operation,proof,owner_task_id=self.owner_task_id)
                         if checked.model_copy(update={'delivery_task_id':artifact.delivery_task_id})!=artifact:raise TaskError('TASK_SCHEDULED_RECEIPT_CHANGED')
                 for artifact in self.state.artifacts:
-                    if artifact.id in value.artifact_ids and any(tag in artifact.validations for tag in ('native.write.receipt','native.file.restore','native.file.delete','native.video.result')):
+                    if artifact.id in value.artifact_ids and any(tag in artifact.validations for tag in ('native.mcp.receipt','native.write.receipt','native.file.restore','native.file.delete','native.video.result')):
                         from .native_writes import receipt_artifact as write_artifact
                         operation=next((op for op in self.state.operations if op.receipt_ref==artifact.reference),None)
                         if operation is None:raise TaskError('TASK_NATIVE_WRITE_PROOF_UNCONFIRMED')
                         operation,proof,_=await self._write_result(operation.id)
-                        if operation.tool_name=='generate_video':from .video_operations import receipt_artifact as write_artifact
+                        if is_mcp_write(operation):from .mcp_write_proof import receipt_artifact as write_artifact
+                        elif operation.tool_name=='generate_video':from .video_operations import receipt_artifact as write_artifact
                         elif operation.tool_name=='file_delete':from .file_deletions import receipt_artifact as write_artifact
                         elif operation.tool_name=='restore_file':from .file_restores import receipt_artifact as write_artifact
                         checked,_=write_artifact(self.state,operation,proof,owner_task_id=self.owner_task_id)

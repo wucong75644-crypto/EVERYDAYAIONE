@@ -106,10 +106,16 @@ def normalize_read_result(raw, *, spec, context, arguments, redact_values):
     data = raw.get("structuredContent")
     _require(isinstance(content, list) and len(content) <= 16)
     _require("structuredContent" not in raw or isinstance(data, dict))
+    embedded = None
     texts, refs = [], []
     for item in content:
         _require(isinstance(item, dict))
-        if item.get("type") == "resource_link":
+        if item.get("type") == "resource":
+            from .mcp_resource import seal_resource
+            _require(not embedded and not raw.get("isError") and item.keys() == {"type", "resource"})
+            descriptor, embedded = seal_resource(item["resource"], origin, redact_values)
+            refs.append(descriptor)
+        elif item.get("type") == "resource_link":
             refs.append(_reference(item, origin))
         else:
             _require(item.get("type") == "text" and isinstance(item.get("text"), str)
@@ -139,6 +145,12 @@ def normalize_read_result(raw, *, spec, context, arguments, redact_values):
     _check_public(payload, redact_values)
     summary = bounded_json(payload)
     metadata = {"mcp_read": origin, "mcp_result_hash": _hash([origin, status, summary])}
+    if embedded:
+        # A read may also return ordinary text/rows. Neither a receipt nor
+        # a link constitutes the authenticated body of a delivered file.
+        _require(status == "success" and len(refs) == 1 and (not data or
+                 not data.keys() & {"state", "status", "submission_state", "accepted", "operation_id"}))
+        metadata["mcp_embedded"] = embedded
     if status == "error":
         metadata["retryable"] = False
         metadata["mcp_correction"] = payload["error"]

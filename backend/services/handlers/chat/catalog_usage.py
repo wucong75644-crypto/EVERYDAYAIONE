@@ -2,6 +2,7 @@
 from copy import deepcopy
 
 from services.task_execution.reducer import digest
+from services.tools.mcp_spec import managed_binding
 from services.tools import ToolPolicy
 from services.tools.model_contracts import describe_offer, narrow_read_offer
 from services.tools.definitions.usage import checked_guide
@@ -48,7 +49,7 @@ def usage(context, args, *, scope, registry, offers, hosted, blocked, restricted
         parameters.pop('examples', None)
         page['parameters'] = parameters
         page['description'] = description
-        if getattr(spec, 'managed_read', None):
+        if managed_binding(spec):
             if live['function'] != spec.to_schema()['function']:
                 return unavailable
             sample = spec.usage_example(parameters)

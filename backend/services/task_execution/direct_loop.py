@@ -384,7 +384,8 @@ def stage_native_calls(runtime,prepared,calls,registry,*,server_image_plan=False
         if call['name'] == 'image_agent' and (active_image_profiles(runtime) or saved_image_plans(candidate)):
             errors[call['id']] = ('CONTENT_INPUT_PATH_RETIRED', '旧图片编排入口已停用；请保存完整原文并使用generate_image的content_source提交。')
             continue
-        if call['name'] not in NATIVE_TOOLS:continue
+        if call['name'] not in NATIVE_TOOLS and not getattr(registry.get(call['name']), 'managed_write', None):
+            continue
         try:
             if 'arguments' not in call:continue
             args=proposal_input(call, proposal_arguments)
@@ -447,6 +448,10 @@ async def advance_results(runtime,prepared,*,reconcile_pending=False):
     if native_store is None:
         factory=getattr(runtime,'task_operation_store_factory',None)
         native_store=factory() if factory is not None else None
+    if reconcile_pending and native_store is not None:
+        from .mcp_writes import recover_pending
+        await recover_pending(runtime, prepared, native_store)
+        state = runtime.task_execution_state
     class SnapshotReads:
         # All proofs are read against the same committed checkpoint while the
         # controller stages several results for one atomic save. Staged fact

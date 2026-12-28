@@ -331,6 +331,7 @@ class Settings(BaseSettings):
     mcp_management_profiles_json: SecretStr = Field(default=SecretStr("[]"), repr=False, exclude=True)
     # Operator-vetted read-only identity and definition bindings. Never client input.
     mcp_read_grants_json: str = Field(default="[]", repr=False, exclude=True)
+    mcp_write_grants_json: str = Field(default="[]", repr=False, exclude=True)
     skill_catalog_enabled: bool = False
     skill_runtime_enabled: bool = False
     skill_recommendations_enabled: bool = False

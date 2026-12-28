@@ -162,7 +162,8 @@ class ToolRegistry:
             return "domain_mismatch"
         if spec.executor_type == "mcp" and context.feature_flags.get("mcp_connectors_enabled") is not True:
             return "feature_unavailable:mcp_connectors_enabled"
-        binding = getattr(spec, "managed_read", None)
+        from .mcp_spec import managed_binding
+        binding = managed_binding(spec)
         if binding is not None:
             from .mcp_grants import personal_read_scope
             if not personal_read_scope(context, binding):

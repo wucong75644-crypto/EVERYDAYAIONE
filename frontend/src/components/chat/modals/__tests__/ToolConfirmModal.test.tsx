@@ -10,6 +10,21 @@ function render(ui: React.ReactElement) {
 }
 
 describe('ToolConfirmModal', () => {
+  it('keeps the reviewed action and target visible without exposing the installation alias', async () => {
+    const alias = 'mcp_' + 'f'.repeat(40);
+    const onConfirm = vi.fn();
+    render(<ToolConfirmModal onConfirm={onConfirm} onReject={vi.fn()} request={{
+      toolCallId: 'original', toolName: alias, arguments: { target: 'B-106' },
+      description: '向乙服务提交申请，费用未知', timeout: 60,
+    }} />);
+    await waitFor(() => expect(screen.getByText('外部工具')).toBeVisible());
+    expect(screen.getByText('向乙服务提交申请，费用未知')).toBeVisible();
+    expect(screen.getByText('B-106')).toBeVisible();
+    expect(document.body.textContent).not.toContain(alias);
+    fireEvent.click(screen.getByRole('button', { name: '确认执行' }));
+    expect(onConfirm).toHaveBeenCalledWith('original');
+  });
+
   it('renders nothing without an active request', () => {
     const { container } = render(
       <ToolConfirmModal request={null} onConfirm={vi.fn()} onReject={vi.fn()} />,

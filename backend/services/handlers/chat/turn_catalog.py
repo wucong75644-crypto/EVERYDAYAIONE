@@ -1,5 +1,9 @@
 """Request-local tool definitions. Checkpoint proofs can only narrow a live registry."""
+from dataclasses import replace
+
 from services.tools import catalog
+from services.tools.mcp_grants import ManagedWrite
+from services.tools.mcp_spec import managed_binding
 from services.tools.registry import ToolRegistry
 
 _PROOFS = "_managed_call_versions"
@@ -30,8 +34,22 @@ async def refresh(handler, prepared, context):
 def _proof(runtime, call, binding):
     from services.task_execution.reducer import digest
     from dataclasses import asdict
-    return digest(["managed-proposal-v2", runtime.task_id, runtime.turn_id, runtime.conversation_id,
+    fingerprint = digest(["managed-proposal-v2", runtime.task_id, runtime.turn_id, runtime.conversation_id,
                    call["id"], call["name"], call.get("arguments"), asdict(binding)])
+    if isinstance(binding, ManagedWrite):
+        return {"fingerprint": fingerprint, "revision": binding.revision}
+    return fingerprint
+
+
+def _matches(runtime, call, binding, proof):
+    if isinstance(binding, ManagedWrite):
+        # Only recovery of an already dispatched operation can cross a
+        # disable/re-enable cycle. 405 rechecks its original evidence.
+        revision = proof.get("revision") if isinstance(proof, dict) else None
+        if type(revision) is not int or not 0 < revision <= binding.revision:
+            return False
+        binding = replace(binding, revision=revision)
+    return proof == _proof(runtime, call, binding)
 
 
 def remember(runtime, calls, registry, offer):
@@ -39,7 +57,7 @@ def remember(runtime, calls, registry, offer):
         return
     proofs = {call["id"]: _proof(runtime, call, binding) for call in calls
               if call["name"] in offer.functions and
-              (binding := getattr(registry.get(call["name"]), "managed_read", None))}
+              (binding := managed_binding(registry.get(call["name"])))}
     if proofs:
         runtime.checkpoint_base[_PROOFS] = proofs
     else:
@@ -55,11 +73,11 @@ async def restore(handler, prepared, runtime, calls):
     current = await sample(handler, prepared)
 
     def matches(spec):
-        binding = getattr(spec, "managed_read", None)
+        binding = managed_binding(spec)
         if binding is None:
             return True
         relevant = [call for call in calls if call["name"] == spec.name]
-        return relevant and all(proofs.get(c["id"]) == _proof(runtime, c, binding) for c in relevant)
+        return relevant and all(_matches(runtime, c, binding, proofs.get(c["id"])) for c in relevant)
 
     return ToolRegistry(spec for spec in current.specs() if matches(spec))
 

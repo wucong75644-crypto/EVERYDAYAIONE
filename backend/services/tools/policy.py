@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Callable, Iterable, Mapping
 
 from .action_rules import action_facts, direct_task_management, resolve_action
@@ -229,6 +229,8 @@ class ToolPolicy:
             "operation": rules.operation, "plan": rules.plan_allowed, "modes": rules.execution_modes,
             "action_rule": rules.action_rule, "permissions": rules.required_permissions,
         }
+        if getattr(spec, "managed_write", None) is not None:
+            definition["managed_write"] = asdict(spec.managed_write)
         if rules.optional_effects:
             definition["optional_effects"] = rules.optional_effects
         return ConfirmationBinding(spec.name, context.call_id, arguments_digest, _digest(scope), _digest(definition))

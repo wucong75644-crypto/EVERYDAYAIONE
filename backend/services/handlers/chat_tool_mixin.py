@@ -126,7 +126,7 @@ class ChatToolMixin(ChatToolResultMixin):
             image_composition=image_composition,
             image_binding_writer=image_binding_writer,
             tool_confirmer=lambda call, ctx, decision: ChatToolMixin._confirm_tool_call(
-                self, call, ctx, decision, message_id,
+                self, call, ctx, decision, message_id, spec=executor.tool_runtime.registry.get(call.name),
             ),
         )
         # Request-local coordinator; never stored on a shared tool registry.
@@ -415,7 +415,7 @@ class ChatToolMixin(ChatToolResultMixin):
             error_message=error_message,
         )
 
-    async def _confirm_tool_call(self, call, context, decision, message_id):
+    async def _confirm_tool_call(self, call, context, decision, message_id, *, spec=None):
         from dataclasses import asdict
         from services.tools.policy import _digest
         from services.tools.spec import thaw
@@ -423,9 +423,16 @@ class ChatToolMixin(ChatToolResultMixin):
         scope = dict(user_id=context.actor_user_id, org_id=context.org_id or None,
                      task_id=context.task_id, conversation_id=context.conversation_id)
 
+        mcp = None
+        preview_data = None
+        if getattr(spec, "managed_write", None) is not None:
+            if getattr(self, "_actor_enabled", False) is not True:
+                raise ValueError("confirmation_scope_missing")
+            from .chat.mcp_confirmation import preview
+            mcp, *preview_data = await preview(self.db, spec, call, context, decision)
+
         async def publish(request_id, expires_at, timeout):
-            description = f"AI 要执行写操作: {call.name}"
-            display_arguments=thaw(call.arguments)
+            description, display_arguments = preview_data or (f"AI 要执行写操作: {call.name}", thaw(call.arguments))
             if call.name == "file_delete":
                 from core.config import get_settings
                 from services.file_executor import FileExecutor
@@ -456,7 +463,7 @@ class ChatToolMixin(ChatToolResultMixin):
         if getattr(self, "_actor_enabled", False) is True:
             return await ChatToolMixin._wait_for_tool_confirmation(
                 self, scope=scope, tool_call_id=call.call_id, binding_digest=binding_digest,
-                timeout=timeout, publish=publish,
+                timeout=timeout, publish=publish, mcp=mcp,
             )
 
         from schemas.websocket_builders import local_confirmation_window
@@ -476,7 +483,7 @@ class ChatToolMixin(ChatToolResultMixin):
             await asyncio.gather(waiter, return_exceptions=True)
 
     async def _wait_for_tool_confirmation(
-        self, *, scope, tool_call_id, binding_digest, timeout, publish,
+        self, *, scope, tool_call_id, binding_digest, timeout, publish, mcp=None,
     ) -> bool:
         """Actor decisions travel only through the owner-bound durable window."""
         from datetime import datetime, timezone
@@ -491,7 +498,7 @@ class ChatToolMixin(ChatToolResultMixin):
         # issued identifier on cancellation so no abandoned prompt remains live.
         issuing = asyncio.create_task(asyncio.to_thread(
             receipts.issue_confirmation, **scope, execution_token=token,
-            binding_digest=binding_digest, timeout=timeout,
+            binding_digest=binding_digest, timeout=timeout, mcp=mcp,
         ))
         try:
             ticket = await asyncio.shield(issuing)
@@ -553,7 +560,7 @@ class ChatToolMixin(ChatToolResultMixin):
         self, task_id: str, conversation_id: str, message_id: str,
         user_id: str, tool_name: str, tool_call_id: str,
         success: bool, output: str, elapsed_ms: int, *, refinement: str | None = None,
-        business_facts: dict | None = None,
+        business_facts: dict | None = None, result_files=None,
     ) -> None:
         """推送 tool_step 完成/失败更新到前端（通过 content_block_add）"""
         _step_update: Dict[str, Any] = {
@@ -564,6 +571,8 @@ class ChatToolMixin(ChatToolResultMixin):
             "output": output,
             "elapsed_ms": elapsed_ms,
         }
+        if result_files:
+            _step_update["result_files"] = result_files
         if business_facts:
             _step_update["business_facts"] = business_facts
         if refinement:

@@ -103,6 +103,7 @@ def _build_part(block: dict[str, Any]) -> ContentPart | None:
             status=block.get("status", "completed"),
             execution_status=block.get("execution_status"),
             business_facts=block.get("business_facts"),
+            result_files=block.get("result_files"),
             input=block.get("input"),
             code=block.get("code"),
             output=block.get("output"),

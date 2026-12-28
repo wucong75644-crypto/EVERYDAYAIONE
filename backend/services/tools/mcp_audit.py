@@ -12,11 +12,12 @@ def connector_facts(spec):
         return None
     from .mcp_allowlist import CONNECTOR_ID, REMOTE_TOOL_NAME, TOOLS
 
-    binding = getattr(spec, "managed_read", None)
+    from .mcp_spec import ManagedSpec, ManagedWriteSpec, managed_binding
+    binding = managed_binding(spec)
     if binding is not None:
-        from .mcp_spec import ManagedSpec
-        if (not isinstance(spec, ManagedSpec) or binding.name != spec.name
-                or spec.capability != "mcp.read.d" + binding.digest
+        prefix = "mcp.write.d" if isinstance(spec, ManagedWriteSpec) else "mcp.read.d"
+        if (not isinstance(spec, (ManagedSpec, ManagedWriteSpec)) or binding.name != spec.name
+                or spec.capability != prefix + binding.digest
                 or spec.replay_requirement != "record_required"):
             return None
         return dict(connector_id=binding.instance_id, capability=binding.digest,
@@ -47,6 +48,8 @@ def _result_digest(result):
 def verify_managed_replay(result, *, spec, context, call_id, arguments_hash):
     """Validate the producing invocation after the caller has rechecked current grants."""
     from .mcp_read_result import verify_read_result
+    if getattr(spec, "managed_read", None) is None:
+        return False
     audit = result.audit.get("origin")
     facts = connector_facts(spec)
     if (not facts or "credential_version" not in facts or not isinstance(audit, dict)

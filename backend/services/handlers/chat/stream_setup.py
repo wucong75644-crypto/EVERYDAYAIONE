@@ -245,13 +245,15 @@ async def prepare_chat_stream(
                 runtime=getattr(handler, '_actor_runtime', None))
             kwargs = {**kwargs, 'messages': project_messages(visible)}
 
+        from services.tools.mcp_spec import managed_binding
+
         def permitted(tool):
             if not isinstance(tool, dict):
                 return True
             name = tool.get('function', {}).get('name')
             if not name or registry.get(name) is None:
                 # A withdrawn managed definition is not a provider-owned tool.
-                return not (name and initial and getattr(initial.get(name), "managed_read", None))
+                return not (name and initial and managed_binding(initial.get(name)))
             if name in FILE_ACTIONS and context.resource_access:
                 if not ResourceAccessBoundary.from_dict(context.resource_access).permits(FILE_ACTIONS[name]):
                     return False

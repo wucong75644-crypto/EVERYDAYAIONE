@@ -50,7 +50,7 @@ def public_step(block, denied=()):
                 and facts.get("dispatch") in ("started", "cached", "replayed")):
             base["output"] = "工具执行超时" if business == "timeout" else "工具执行失败"
     elif block.get("status") == "completed":
-        for key in ("input", "code", "output", "emitted_kinds"):
+        for key in ("input", "code", "output", "emitted_kinds", "result_files"):
             if key in block:
                 base[key] = block[key]
     return base

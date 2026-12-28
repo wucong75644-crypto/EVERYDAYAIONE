@@ -35,8 +35,9 @@ def _seal(context, binding, declaration, message, expiry):
 def mark(messages, results, registry, context):
     if registry is None:
         return
+    from services.tools.mcp_spec import managed_binding
     pending = {call['id']: (binding, result) for call, result, _, _ in results
-               if (binding := getattr(registry.get(call['name']), 'managed_read', None))}
+               if (binding := managed_binding(registry.get(call['name'])))}
     if not pending:
         return
     declared = declarations(messages)
@@ -46,6 +47,12 @@ def mark(messages, results, registry, context):
         if message.get('role') != 'tool' or key not in pending:
             continue
         binding, result = pending.pop(key)
+        if getattr(registry.get(binding.name), 'managed_write', None):
+            native = (result.raw.metadata.get('mcp_operation') if isinstance(result, ToolResult)
+                      and result.kind == 'agent' else None)
+            if native:
+                message[KEY] = dict(name=binding.name, version=3, operation_id=native['operation_id'])
+                continue
         expiry = None
         if isinstance(result, ToolResult) and result.kind == 'agent' and result.raw.metadata.get('mcp_read'):
             payload = json.loads(result.raw.summary)
@@ -66,7 +73,8 @@ def project(messages, registry, eligible, context):
             proof = message.pop(KEY, None)
             proof = proof if isinstance(proof, dict) else {}
             name, expiry = proof.get('name'), proof.get('expiry')
-            binding = getattr(registry.get(name), 'managed_read', None) if registry is not None and isinstance(name, str) else None
+            from services.tools.mcp_spec import managed_binding
+            binding = managed_binding(registry.get(name)) if registry is not None and isinstance(name, str) else None
             if not (isinstance(proof, _Live) and binding and eligible(name) and context is not None
                     and (expiry is None or type(expiry) in (int, float) and expiry > time.time())
                     and proof.get('seal') == _seal(context, binding, declared.get(key), message, expiry)):
@@ -110,6 +118,10 @@ def checkpoint_copy(payload):
                         and _ALIAS.fullmatch(str(marker.get("name")))
                         and re.fullmatch("[a-f0-9]{64}", str(marker.get("result_sha256")))):
                     proof = dict(version=2, name=marker["name"], result_sha256=marker["result_sha256"])
+                elif (isinstance(marker, dict) and marker.get("version") == 3
+                      and _ALIAS.fullmatch(str(marker.get("name")))
+                      and re.fullmatch("[a-f0-9]{64}", str(marker.get("operation_id")))):
+                    proof = dict(version=3, name=marker["name"], operation_id=marker["operation_id"])
                 message = {"role": "tool", "tool_call_id": key, "content": UNAVAILABLE, KEY: proof}
             clean["messages"].append(message)
     for field in ("content_blocks", "result_content"):
@@ -167,6 +179,22 @@ def _restore(db, turn_id, key, declaration, proof, registry, context):
     return result
 
 
+async def _write_status(runtime, context, turn_id, key, declaration, proof, registry):
+    from services.task_execution.mcp_writes import _result
+    from services.task_execution.mcp_write_proof import is_mcp_write
+
+    name = declaration['name']
+    args = json.loads(declaration['arguments'])
+    op, = [op for op in runtime.task_execution_state.operations if op.id == proof['operation_id']]
+    if (not is_mcp_write(op) or op.tool_name != name or proof['name'] != name or op.invocation_id != key
+            or str(op.owner_turn_id) != str(turn_id) or not isinstance(args, dict)
+            or digest(args) != op.arguments_sha256):
+        return
+    current, observed, _ = await controls.write_evidence(runtime, context, op)
+    if current == registry.get(name):
+        return dict(role='tool', tool_call_id=key, content=_result(op.id, observed).to_message_content())
+
+
 async def project_attempt(messages, registry, eligible, context, *, db, turn_id, runtime=None):
     """Resolve references from the ledger only for this provider attempt."""
     declared = declarations(messages)
@@ -201,6 +229,11 @@ async def project_attempt(messages, registry, eligible, context, *, db, turn_id,
         if calls[key] != 1 or receipts[key] != 1 or positions[key] >= index or not eligible(declared[key]["name"]):
             continue
         try:
+            if proof.get("version") == 3:
+                copy = await _write_status(runtime, context, turn_id, key, declared[key], proof, registry)
+                if copy is not None:
+                    projected[index] = copy
+                continue
             result = await asyncio.to_thread(
                 _restore, db, turn_id, key, declared[key], proof, registry, context,
             )

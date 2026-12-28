@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from services.task_execution.reducer import digest
+from services.tools.mcp_spec import managed_binding
 from services.tools.model_contracts import (
     REVIEWED_MODEL_TOOLS, decode_model_arguments, offered_argument_error,
 )
@@ -172,7 +173,7 @@ def source_rejections(calls, errors):
 def owns(name, offer, repair_chat_images, registry=None):
     return offer.get('parameters') is not None and (
         name in REVIEWED_MODEL_TOOLS or name == 'plan_ecommerce_images'
-        or (registry is not None and getattr(registry.get(name), 'managed_read', None) is not None)
+        or (registry is not None and managed_binding(registry.get(name)) is not None)
         or (repair_chat_images and name == 'generate_image')
     )
 
@@ -224,7 +225,7 @@ def exhausted_rejection(raw):
 
 def correction(spec, result):
     from services.tools.result import ToolResult
-    if (not getattr(spec, 'managed_read', None) or not isinstance(result, ToolResult)
+    if (not managed_binding(spec) or not isinstance(result, ToolResult)
             or result.kind != 'agent' or not result.execution.handler_started
             or result.execution.status != 'succeeded' or result.raw.status != 'error'
             or result.raw.source != spec.name):
@@ -290,7 +291,7 @@ class Batch:
                 rejection = offered_argument_error(name, wire, parameters, input_type=input_type,
                                                    public=public, native_arguments=args)
             target = _target(name, _operation(args, parameters))
-            if (not rejection and registry is not None and getattr(registry.get(name), 'managed_read', None)
+            if (not rejection and registry is not None and managed_binding(registry.get(name))
                     and counts.get(target, 0) >= LIMIT):
                 rejection = json.dumps(dict(code=EXHAUSTED, submission_state='not_dispatched', stage='validate'))
             if rejection:

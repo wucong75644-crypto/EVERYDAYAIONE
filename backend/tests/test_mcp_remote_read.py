@@ -13,6 +13,7 @@ from services.tools import mcp_grants, mcp_profiles, mcp_remote
 from services.tools.context import ToolContext
 from services.tools.mcp_boundary import MCPError, MCPTimeoutError
 from services.tools.mcp_executor import MCPExecutor
+from services.tools.mcp_catalog_proof import _content_digest, _EXTENSION
 from services.tools.mcp_review import review_tools
 from services.tools.mcp_spec import managed_spec
 
@@ -29,6 +30,9 @@ TOOL = {"name": "lookup", "inputSchema": {
 async def fixture(monkeypatch, mode="ok"):
     state = SimpleNamespace(calls=[], params=[], sessions=[], revoked=False, blocked=asyncio.Event())
 
+    state.claim = None
+    tools = [TOOL, dict(TOOL, name="other")]
+
     async def handle(reader, writer):
         try:
             head = await reader.readuntil(b"\r\n\r\n")
@@ -44,6 +48,8 @@ async def fixture(monkeypatch, mode="ok"):
                 value = dict(protocolVersion=mcp_remote.PROTOCOL_VERSION,
                              serverInfo=dict(name="remote", version="1"),
                              capabilities={"tools": {"listChanged": True}})
+                if state.claim is not None:
+                    value["capabilities"]["experimental"] = {_EXTENSION: {"sha256": state.claim}}
                 extra = "Mcp-Session-Id: synthetic-session\r\n"
             elif method.startswith("notifications/"):
                 code, value = 202, None
@@ -88,7 +94,8 @@ async def fixture(monkeypatch, mode="ok"):
         endpoint = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/mcp"
         profile = mcp_profiles.ManagedProfile("offline", "offline", endpoint, "1")
         scope = dict(org_id="org", user_id="actor", instance_id="instance", credential_version=1)
-        reviewed = review_tools([TOOL], profile=profile, **scope)["tools"][0]
+        snapshot = review_tools(tools, profile=profile, **scope)
+        reviewed = snapshot["tools"][0]
         binding = mcp_grants.ManagedRead(**scope, profile_id="offline", profile_version=profile.profile_version,
                                          **{k: reviewed[k] for k in ("digest", "name", "remote_name")})
         state.spec = managed_spec(binding, reviewed)
@@ -103,7 +110,7 @@ async def fixture(monkeypatch, mode="ok"):
         def access(db, identity, *, include_material=False):
             if identity != binding or state.revoked:
                 raise MCPError("MCP_AUTH_FAILED")
-            return profile, {"envelope": {}} if include_material else {}
+            return profile, {"envelope": {}, "snapshot": snapshot} if include_material else {}
 
         monkeypatch.setattr(mcp_remote, "_address", AsyncMock(return_value=(urlsplit(endpoint), "127.0.0.1")))
         monkeypatch.setattr(mcp_grants, "read_access", access)
@@ -168,3 +175,24 @@ async def test_tampered_frozen_definition_cannot_dispatch(monkeypatch):
         with pytest.raises(MCPError, match="MCP_SCHEMA_NOT_REVIEWED"):
             await s.executor.execute(spoof, ARGS, "call")
         assert not s.params
+
+
+async def test_initialize_claim_is_bound_to_current_catalog_and_grant(monkeypatch):
+    async with fixture(monkeypatch) as s:
+        s.claim = _content_digest([dict(TOOL, name="other"), TOOL])
+        await s.executor.execute(s.spec, ARGS, "cold")
+        await s.executor.execute(s.spec, ARGS, "hot")
+        assert s.calls.count("initialize") == 2 and s.calls.count("tools/list") == 2
+        assert s.calls.count("tools/call") == 2 and s.calls.count("delete") == 2
+        for missing in (None, "invalid"):
+            s.claim = missing
+            await s.executor.execute(s.spec, ARGS, "cold-again")
+        assert s.calls.count("tools/list") == 6
+        s.claim = "0" * 64
+        with pytest.raises(MCPError, match="MCP_SCHEMA_NOT_REVIEWED"):
+            await s.executor.execute(s.spec, ARGS, "drift")
+        assert s.calls.count("tools/list") == 8 and s.calls.count("tools/call") == 4
+        s.revoked = True
+        with pytest.raises(MCPError):
+            await s.executor.execute(s.spec, ARGS, "revoked")
+        assert s.calls.count("initialize") == 5

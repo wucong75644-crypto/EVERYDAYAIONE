@@ -26,7 +26,7 @@ function Management({ userId, orgId }: { userId: string; orgId: string }) {
       <h3 className="font-semibold">受管 MCP 服务</h3>
       <button type="button" className={button} onClick={refresh}>刷新列表</button>
     </header>
-    <p className="text-xs leading-5 text-text-secondary">连接测试只验证连通性。工具定义仅供管理审核，启用后仍不授予业务调用权限。</p>
+    <p className="text-xs leading-5 text-text-secondary">连接测试只验证连通性。审核工具并启用服务后，仍需为本人单独开通调用权限。写操作和对应的查单工具都需审核，且每次写入前都要确认。</p>
     <p className="text-xs text-text-secondary">当前组织 {orgId} · 管理员 {userId} · 成员不可调用</p>
     {notice && <p role="status">{notice}</p>}
     {error && <p role="alert" className="text-error">{error}</p>}

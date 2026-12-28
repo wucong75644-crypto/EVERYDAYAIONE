@@ -102,7 +102,7 @@ def _save(tx, task):
         raise InvalidConfirmation
 
 
-def issue_confirmation(*, execution_token, binding_digest, timeout, **scope):
+def issue_confirmation(*, execution_token, binding_digest, timeout, mcp=None, **scope):
     """Register before publishing. Resume a live identical binding without extending it."""
     if not isinstance(binding_digest, str) or not binding_digest or not 0 < timeout <= 60:
         raise InvalidConfirmation
@@ -116,11 +116,13 @@ def issue_confirmation(*, execution_token, binding_digest, timeout, **scope):
             if (window["generation"] != task["generation"]
                     or datetime.fromisoformat(window["expires_at"]) <= now):
                 del windows[key]
-            elif window["binding"] == binding_digest:
+            elif window["binding"] == binding_digest and window.get("mcp") == mcp:
                 return dict(tool_call_id=key, expires_at=window["expires_at"])
         key = ACTOR_CONFIRMATION_PREFIX + secrets.token_urlsafe(24)
         expiry = (now + timedelta(seconds=timeout)).isoformat()
         windows[key] = dict(binding=binding_digest, generation=task["generation"], expires_at=expiry)
+        if mcp is not None:
+            windows[key]["mcp"] = mcp
         _save(tx, task)
         return dict(tool_call_id=key, expires_at=expiry)
 
@@ -210,6 +212,13 @@ def consume_confirmation(*, execution_token, tool_call_id, binding_digest, **sco
         if data["turn_id"] != str(task["turn_id"]) or any(
                 data.get(key) != value for key, value in window.items()):
             raise InvalidConfirmation
+        if data["approved"] and "mcp" in window:
+            # Claim the exact live answer before deleting its window. A close,
+            # an applied event or a duplicate click alone never grants dispatch.
+            tx._cursor.execute("SELECT public.consume_mcp_approval(%s,%s,%s,%s) AS consumed",
+                               (task["id"], execution_token, tool_call_id, binding_digest))
+            if tx._cursor.fetchone()["consumed"] is not True:
+                raise InvalidConfirmation
         del task["windows"][tool_call_id]
         _save(tx, task)
         return data["approved"]

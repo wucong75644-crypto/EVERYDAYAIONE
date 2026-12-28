@@ -82,6 +82,12 @@ class ThinkingPart(BaseModel):
     duration_ms: Optional[int] = None
 
 
+class ResultFile(BaseModel):
+    ref: str = Field(pattern=r"^mcp-file-[a-f0-9]{32}-[a-f0-9]{64}$")
+    name: Literal["result.txt"]
+    expires_at: float
+
+
 class ToolStepPart(BaseModel):
     """工具调用步骤块（折叠式卡片，持久化到 content）
 
@@ -89,6 +95,7 @@ class ToolStepPart(BaseModel):
     状态机：running → completed / error。
     通过 content_block_add WS 推送，前端渲染为可折叠步骤卡片。
     """
+    result_files: list[ResultFile] | None = Field(default=None, max_length=1)
     type: Literal["tool_step"] = "tool_step"
     tool_name: str
     presentation: Literal['model_directed'] | None = None

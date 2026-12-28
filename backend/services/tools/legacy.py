@@ -81,11 +81,12 @@ class LegacyAdvertisement:
         # Current scheduled/preflight loops do not dynamically expand tools.
         if context.execution_mode != "interactive":
             return initial
-        # Offer reviewed reads directly. Registry/Policy still enforce the host ceiling.
+        # Offer reviewed actions directly. Registry/Policy still enforce the host ceiling.
         from .mcp_allowlist import TOOL_NAME
         mcp_names = {TOOL_NAME} if context.feature_flags.get("mcp_connectors_enabled") is True else set()
         if general_chat and registry is not None and flags.get("mcp_connectors_enabled") is True:
-            mcp_names.update(spec.name for spec in registry.specs() if getattr(spec, "managed_read", None))
+            from .mcp_spec import managed_binding
+            mcp_names.update(spec.name for spec in registry.specs() if managed_binding(spec))
         knowledge_names = {'knowledge_outline','knowledge_search','knowledge_read','knowledge_follow_reference'} if context.feature_flags.get('knowledge_refs_present') else set()
         if flags.get('knowledge_auto_discovery'):knowledge_names.add('knowledge_discover')
         return initial | discovered_names | mcp_names | knowledge_names

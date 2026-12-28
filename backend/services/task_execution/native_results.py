@@ -291,6 +291,11 @@ def restore_arguments(raw,*,task_id,turn_id):
 def lifecycle_for(handler,context,registry,name,*,recovery_only=False):
     state=getattr(getattr(handler,'_actor_runtime',None),'task_execution_state',None)
     spec=registry.get(name)
+    if getattr(spec, "managed_write", None) is not None:
+        from .mcp_writes import MCPOperationLifecycle
+        if not isinstance(state, TaskState) or state.image_binding_version < 3 or not state.model_directed:
+            raise TaskError("TASK_OPERATION_ACTOR_REQUIRED")
+        return MCPOperationLifecycle(handler, context, registry=registry, recovery_only=recovery_only)
     if isinstance(state,TaskState) and state.image_binding_version>=3 and name=='generate_video':
         from .video_operations import VideoLifecycle
         return VideoLifecycle(handler,context,registry=registry,recovery_only=recovery_only)

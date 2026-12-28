@@ -14,6 +14,10 @@ class EvidenceStopped(Exception):
 class RetryableSend(Exception):
     """The transport explicitly reported that the item was not sent."""
 
+    def __init__(self, item):
+        super().__init__()
+        self.kind = item.kind
+
 
 def _version(*values):
     data = json.dumps(values, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
@@ -77,5 +81,5 @@ async def deliver_items(rpc, stream, claim, version, items, authorize, send, acc
         if receipt.get("outcome") != state or state in ("unknown", "rejected"):
             raise EvidenceStopped
         if state == "retryable":
-            raise RetryableSend
+            raise RetryableSend(item)
         accepted.add(item.key)

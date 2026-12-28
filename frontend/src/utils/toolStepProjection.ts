@@ -77,6 +77,7 @@ export function mergeToolStep(content: ContentPart[], callId: string, updates: P
   if (updates.status === 'unknown' && !['running', 'unknown'].includes(previous.status)) return false;
   content[index] = complete && previous.status !== 'running' ? updates as ToolStepPart : {
     ...previous, ...updates, execution_status: updates.status ? updates.execution_status : previous.execution_status,
+    ...(updates.status && previous.result_files ? { result_files: updates.result_files } : {}),
   };
   return true;
 }

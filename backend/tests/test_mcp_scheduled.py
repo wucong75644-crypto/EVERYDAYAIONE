@@ -94,3 +94,41 @@ def test_approval_and_delivery_evidence_include_exact_version():
     plan["input_contract"]["managed_capabilities"] = dict(changed.managed_capabilities)
     with pytest.raises(ValueError):
         approved_contract(plan, changed)
+
+
+async def test_skill_replay_pins_write_and_preserves_unrelated_read():
+    from dataclasses import asdict
+    from services.tools.mcp_grants import ManagedWrite
+    from services.tools.mcp_spec import managed_write_spec
+    from services.tools.spec import thaw
+
+    original = build()
+    tool = thaw(original.reviewed_tool)
+    binding = ManagedWrite(**asdict(original.managed_read), revision=1, snapshot_digest="a" * 64,
+                           status_digest="b" * 64, status_name="check", status_remote_name="check",
+                           contract="operation-v1")
+    unrelated = build(GOOD)
+    schema = unrelated.to_schema()
+    schema["function"]["name"] = "other"
+    other = replace(unrelated, name="other", schema=schema)
+
+    def runtime(spec):
+        return SkillRuntime(turn_id="t", source=None, platform_tool_names={spec.name, other.name},
+                            authorized_tool_names=None, capability_registry=ToolRegistry([spec, other]),
+                            cancellation_event=asyncio.Event())
+
+    write = managed_write_spec(binding, tool)
+    saved = runtime(write).checkpoint()
+    same = runtime(write)
+    await same._restore(saved)
+    assert same.effective_allowed_tool_names == {binding.name, other.name}
+    for change in ({"revision": 2}, {"status_digest": "c" * 64}, {"credential_version": 2}):
+        changed = runtime(managed_write_spec(replace(binding, **change), tool))
+        await changed._restore(saved)
+        assert changed.effective_allowed_tool_names == {other.name}
+    # Neither a same-alias read nor an unversioned checkpoint grants a write.
+    old = runtime(original).checkpoint()
+    for checkpoint in (old, {**saved, "managed_capabilities": {other.name: other.capability}}):
+        restored = runtime(write)
+        await restored._restore(checkpoint)
+        assert restored.effective_allowed_tool_names == {other.name}

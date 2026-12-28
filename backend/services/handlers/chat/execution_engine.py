@@ -3182,6 +3182,7 @@ async def _execute_tools_impl(
     from services.task_execution.request_window import chat_action_limit
     limit = chat_action_limit(runtime, request, prepared)
     from services.tools.catalog import build_capability_catalog
+    from services.tools.mcp_spec import managed_binding
     from .catalog_recovery import Capture
     from . import turn_catalog
     if recovery_only:
@@ -3729,7 +3730,7 @@ async def _execute_tools_impl(
                             restricted = bool(model_offer and model_offer.target)
                             live_offers = {name: offer for name, offer in discovery_offers.items()
                                            if registry.get(name) or sampled is None
-                                           or not getattr(sampled.get(name), "managed_read", None)}
+                                           or not managed_binding(sampled.get(name))}
                             if 'generate_image' in live_offers:
                                 projected = turn_catalog.image_offer(
                                     {'function': live_offers.pop('generate_image')}, registry,

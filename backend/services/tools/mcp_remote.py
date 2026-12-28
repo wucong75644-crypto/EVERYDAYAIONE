@@ -1,4 +1,4 @@
-"""One private MCP session for inspection or a single preauthorized read."""
+"""One private MCP session for inspection or one preauthorized tool call."""
 import asyncio
 import json
 import re
@@ -81,7 +81,7 @@ class _Session:
             raise MCPError("MCP_UNAVAILABLE")
         return reader, writer
 
-    async def exchange(self, reader, writer, method, params):
+    async def exchange(self, reader, writer, method, params, *, before_send=None):
         headers = [
             ("Host", self.target.netloc), ("Authorization", "Bearer " + self.token),
             ("Accept", "application/json, text/event-stream"), ("Connection", "close"),
@@ -91,19 +91,26 @@ class _Session:
         if self.session_id:
             headers.append(("Mcp-Session-Id", self.session_id))
         data = b""
+        pending = None
         if method:
             msg = {"jsonrpc": "2.0", "method": method, "params": params}
             if not method.startswith("notifications/"):
                 self.request_id += 1
                 msg["id"] = self.request_id
                 if method != "initialize":
-                    self.pending = self.request_id
+                    pending = self.request_id
             data = bounded_json(msg).encode()
             headers.extend([("Content-Type", "application/json"), ("Content-Length", str(len(data)))])
         conn = h11.Connection(h11.CLIENT)
-        writer.write(conn.send(h11.Request(
+        header = conn.send(h11.Request(
             method="POST" if method else "DELETE", target=self.target.path or "/", headers=headers,
-        )))
+        ))
+        if method == "tools/call" and before_send is not None:
+            # The socket is open and the body frozen. Do not yield between the
+            # committed single-use claim and the first write to this socket.
+            await before_send()
+        self.pending = pending
+        writer.write(header)
         writer.write(conn.send(h11.Data(data=data)))
         writer.write(conn.send(h11.EndOfMessage()))
         await writer.drain()
@@ -169,7 +176,7 @@ async def _safe(operation):
         raise MCPError("MCP_UNAVAILABLE") from None
 
 
-async def _inspect(profile, token, discover, authorize, *, prepare_read=None):
+async def _inspect(profile, token, discover, authorize, *, prepare_call=None, before_send=None, catalog=None):
     _check(isinstance(profile, ManagedProfile) and re.fullmatch(r"[!-~]{1,4096}", token))
     await authorize()
     target, address = await _safe(_address(profile.endpoint))
@@ -180,16 +187,16 @@ async def _inspect(profile, token, discover, authorize, *, prepare_read=None):
         reader, writer = await _safe(session.connect())
         try:
             await authorize()
-            return await _safe(session.exchange(reader, writer, method, params or {}))
+            return await _safe(session.exchange(reader, writer, method, params or {}, before_send=before_send))
         finally:
             writer.close()
 
     try:
-        tools = await _negotiate(request, discover, refresh=prepare_read is None)
-        if prepare_read is not None:
-            # A read is never retried. Any change during discovery or dispatch
+        tools = await _negotiate(request, discover, refresh=prepare_call is None, catalog=catalog)
+        if prepare_call is not None:
+            # Tool calls are never retried. Any change during discovery or dispatch
             # invalidates this attempt, even if the server stays connected.
-            params = prepare_read(tools)
+            params = prepare_call(catalog.review(tools))
             result = await request("tools/call", params)
             await authorize()
     except (MCPError, asyncio.CancelledError):
@@ -204,7 +211,7 @@ async def _inspect(profile, token, discover, authorize, *, prepare_read=None):
         except Exception:
             pass
         raise
-    if prepare_read is None:
+    if prepare_call is None:
         if session.session_id:
             await request(None)
         return tools
@@ -218,7 +225,7 @@ async def _inspect(profile, token, discover, authorize, *, prepare_read=None):
     return result, session.session_id.decode("ascii")
 
 
-async def _negotiate(request, discover, *, refresh):
+async def _negotiate(request, discover, *, refresh, catalog=None):
     info = await request("initialize", {
         "protocolVersion": PROTOCOL_VERSION, "capabilities": {},
         "clientInfo": {"name": "everydayai", "version": "1"},
@@ -234,6 +241,8 @@ async def _negotiate(request, discover, *, refresh):
     _check(await request("ping") == {})
     tools = []
     if discover:
+        if catalog is not None and catalog.confirmed(capabilities):
+            return None
         cursor = None
         seen = set()
         refreshed = False

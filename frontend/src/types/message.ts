@@ -162,6 +162,7 @@ export interface ToolStepPart {
   tool_name: string;
   presentation?: 'model_directed';
   tool_call_id: string;
+  result_files?: Array<{ ref: string; name: string; expires_at: number }>;
   business_facts?: {
     business_status: 'success' | 'empty' | 'partial' | 'waiting' | 'error' | 'timeout' | 'plan' | 'unknown' | 'not_started' | 'cancelled';
     dispatch: 'started' | 'not_started' | 'unknown' | 'cached' | 'replayed';

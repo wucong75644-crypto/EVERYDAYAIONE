@@ -1,3 +1,4 @@
+import { publicToolName } from '../../../constants/placeholder';
 import { useEffect, useState } from 'react';
 import { AlertTriangle } from 'lucide-react';
 import Modal from '../../common/Modal';
@@ -65,7 +66,7 @@ function Confirmation({
     if (canAnswer && Date.now() < end) (approve ? onConfirm : onReject)(id);
   }
 
-  const label = TOOL_LABELS[request.toolName] || redactConfirmationText(request.toolName);
+  const label = TOOL_LABELS[request.toolName] || redactConfirmationText(publicToolName(request.toolName));
   const entries = Object.entries(redactConfirmationArguments(request.arguments));
   const choiceLabel = choice === true ? '确认' : choice === false ? '拒绝' : '决定';
   const canDismiss = !canAnswer && !!onDismiss;

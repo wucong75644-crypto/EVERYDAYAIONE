@@ -110,6 +110,7 @@ class ChatToolResultMixin:
         )
         from services.handlers.tool_digest import execution_status
         from services.public_tool_steps import public_step
+        from services.tools.mcp_resource import result_files
         preview = public_step(dict(type="tool_step", status="error" if result.is_failure else "completed",
                                    output=display, execution_status=execution_status(result),
                                    business_facts=facts))
@@ -118,7 +119,7 @@ class ChatToolResultMixin:
         )
         await ChatToolResultMixin._finish_tool_step(
             self, context, not result.is_failure, display, refinement=execution_status(result),
-            business_facts=facts,
+            business_facts=facts, result_files=result_files(result),
         )
         return tool_call, result, result.is_failure, display
 
@@ -306,7 +307,7 @@ class ChatToolResultMixin:
         context: ToolResultContext,
         success: bool,
         output: str,
-        *, refinement: str | None = None, business_facts: dict | None = None,
+        *, refinement: str | None = None, business_facts: dict | None = None, result_files=None,
     ) -> None:
         from services.handlers.chat.tool_loop import wait_for_start_update
         await wait_for_start_update(context.tool_call_id)
@@ -320,6 +321,7 @@ class ChatToolResultMixin:
             success=success,
             output=output,
             elapsed_ms=context.elapsed_ms,
+            **({"result_files": result_files} if result_files else {}),
             **({"refinement": refinement} if refinement else {}),
             **({"business_facts": business_facts} if business_facts else {}),
         )

@@ -115,10 +115,11 @@ class TaskOperationStore:
             raise TaskError('TASK_SCHEDULED_RECEIPT_UNCONFIRMED')
         return value['proof']
 
-    async def native_write_receipt(self,state,operation_id):
+    async def native_write_receipt(self,state,operation_id,*,allow_missing=False):
         operation=next((op for op in state.operations if op.id==operation_id),None)
         rpc={'file_delete':'read_agent_task_file_delete','generate_video':'read_agent_task_video'}.get(operation.tool_name if operation else '', 'read_agent_task_native_write')
         value=await self._rpc(rpc,state,{'p_operation_id':operation_id})
+        if allow_missing and value.get('outcome') == 'not_found':return None
         if value.get('outcome')!='found' or not isinstance(value.get('proof'),dict):raise TaskError('TASK_NATIVE_WRITE_PROOF_UNCONFIRMED')
         return value['proof']
 
@@ -224,8 +225,8 @@ class TaskOperationStore:
         if updated.receipt_ref!='task:'+str(child):raise TaskOperationPersistenceError('TASK_OPERATION_RECEIPT_INVALID')
         return self._confirmed(value,expected,updated,{'reconciled'})
 
-    async def begin(self, state, *, step_id, effect_key, effect_version, call):
-        spec = self.registry.get(call.name)
+    async def begin(self, state, *, step_id, effect_key, effect_version, call, registry=None):
+        spec = (self.registry if registry is None else registry).get(call.name)
         if spec is None or not spec.capability:
             raise TaskError('TASK_EFFECT_CAPABILITY_MISMATCH')
         candidate, operation, action = reserve_operation(state, expected_revision=state.revision,
@@ -249,6 +250,30 @@ class TaskOperationStore:
         })
         return self._confirmed(result, candidate, operation,
             {'execute'} if action == 'reserve' else {'replay', 'reconcile'})
+
+    async def reconcile_mcp(self, state, operation, result, status):
+        """Commit the first observation or a later original-order lookup under the same fence."""
+        from services.tools.result_payload import encode_result
+        from .mcp_write_proof import is_mcp_write
+        if operation not in state.operations or not is_mcp_write(operation):
+            raise TaskError("TASK_OPERATION_RESULT_SCOPE_MISMATCH")
+        reference = "mcp:" + operation.id if status in ("accepted", "completed") else None
+        candidate = record_operation(state, operation.id, owner_task_id=operation.owner_task_id,
+                                     status=status, receipt_ref=reference)
+        payload = encode_result(result)
+        audit = payload["tool_result"]["audit"]
+        if (audit["task_id"] != str(operation.owner_task_id) or audit["tool_name"] != operation.tool_name
+                or audit["tool_call_id"] != operation.invocation_id or audit["args_hash"] != operation.arguments_sha256
+                or audit["actor_user_id"] != str(state.actor_user_id) or audit["org_id"] != str(state.org_id)
+                or audit["workspace_owner_id"] != state.execution_identity.workspace_owner_id
+                or audit["conversation_id"] != str(state.conversation_id)):
+            raise TaskError("TASK_OPERATION_RESULT_SCOPE_MISMATCH")
+        value = await self._rpc("reconcile_agent_mcp_operation", state, {
+            "p_operation_id": operation.id, "p_status": status, "p_receipt_ref": reference,
+            "p_result": Jsonb(payload), "p_error_message": "",
+        })
+        updated = next(op for op in candidate.operations if op.id == operation.id)
+        return self._confirmed(value, candidate, updated, {"reconciled"})
 
     async def complete_invocation(self, state, *, operation_id, result: ToolResult, status, receipt_ref=None):
         """Record the initial native invocation, not a later child completion.

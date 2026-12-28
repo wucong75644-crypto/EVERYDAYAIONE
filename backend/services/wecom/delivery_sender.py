@@ -26,6 +26,7 @@ class WecomDeliveryItem:
     key: str
     kind: str
     content: str
+    source_call_id: str | None = None
 
 
 class WecomDeliverySender:
@@ -76,7 +77,21 @@ class WecomDeliverySender:
             if (fallback := _structured_fallback(part)) is not None
         ]
         stream_text = "\n\n".join([*text_parts, *graphic_fallbacks])
+        files = {}
         for index, part in enumerate(parts):
+            if (part.get("type") == "tool_step" and part.get("status") == "completed"
+                    and delivery_kind == "assistant_terminal" and task.get("status") == "completed"
+                    and context.get("transport") == "app" and context.get("chattype") == "single"):
+                descriptors = part.get("result_files")
+                call = part.get("tool_call_id")
+                if (isinstance(descriptors, list) and len(descriptors) == 1
+                        and isinstance(descriptors[0], dict) and isinstance(call, str) and call):
+                    ref = descriptors[0].get("ref")
+                    if isinstance(ref, str) and ref.startswith("mcp-file-"):
+                        from hashlib import sha256
+                        key = "file:" + sha256(ref.encode()).hexdigest()
+                        files.setdefault(key, WecomDeliveryItem(key, "file", ref, call))
+                continue
             kind = part.get("type")
             if kind in {"chart", "diagram", "table"}:
                 logger.info(
@@ -105,6 +120,7 @@ class WecomDeliverySender:
                 )
             else:
                 items.append(WecomDeliveryItem(f"{kind}:{index}", kind, str(value)))
+        items.extend(files.values())
         # A shared stream request cannot attest its final frame. Keep that
         # checkpoint last even after expiry so recovery sees the same plan.
         if context.get("stream_id") and (stream_text or items):
@@ -140,6 +156,8 @@ class WecomDeliverySender:
         context: Mapping[str, Any],
         item: WecomDeliveryItem,
     ) -> bool:
+        if item.kind == "file":
+            return False
         transport = context.get("transport")
         if transport == "smart_robot":
             return await self._send_smart_robot(context, item)
@@ -148,14 +166,19 @@ class WecomDeliverySender:
         raise RuntimeError("WECOM_DELIVERY_TRANSPORT_INVALID")
 
     async def send_receipt(
-        self, context: Mapping[str, Any], item: WecomDeliveryItem,
+        self, context: Mapping[str, Any], item: WecomDeliveryItem, *, load_file=None,
     ) -> str:
         """Durable callers must never infer delivery from a legacy boolean."""
         try:
+            if item.kind == "file" and (
+                context.get("transport") != "app" or context.get("chattype") != "single"
+                or not item.source_call_id or not callable(load_file)
+            ):
+                return "rejected"
             if context.get("transport") == "smart_robot":
                 result = await self._send_smart_robot(context, item, receipt=True)
             elif context.get("transport") == "app":
-                result = await self._send_app(context, item, receipt=True)
+                result = await self._send_app(context, item, receipt=True, load_file=load_file)
             else:
                 return "rejected"
         except Exception:
@@ -207,7 +230,7 @@ class WecomDeliverySender:
         self,
         context: Mapping[str, Any],
         item: WecomDeliveryItem,
-        *, receipt: bool = False,
+        *, receipt: bool = False, load_file=None,
     ) -> bool | str:
         from services.wecom.app_message_sender import (
             OrgWecomCreds,
@@ -233,8 +256,11 @@ class WecomDeliverySender:
         )
         userid = _required_str(context, "wecom_userid")
         if receipt and ("|" in userid or userid.strip().lower() == "@all" or not userid.strip()
-                        or item.kind not in {"text", "markdown", "image", "video"}):
+                        or item.kind not in {"text", "markdown", "image", "video", "file"}):
             return "rejected"
+        if item.kind == "file":
+            from services.wecom.app_message_sender import send_result_file
+            return await send_result_file(userid, creds, load_file) if receipt else False
         if item.kind in {"text", "markdown"}:
             if item.kind == "markdown":
                 return await send_markdown(userid, item.content, creds, receipt=receipt)

@@ -9,6 +9,15 @@ import { scheduledTaskForm } from '../../../../test/fixtures/scheduledTaskForm';
 afterEach(() => vi.unstubAllEnvs());
 
 describe.each(['history', 'restored'])('projected step visibility in %s', source => {
+  it('hides installation aliases while preserving ordinary tool names', () => {
+    const alias = 'mcp_' + 'a'.repeat(40);
+    draw(alias, ['completed']);
+    expect(screen.getByText(/外部工具/)).toBeVisible();
+    expect(document.body.textContent).not.toContain(alias);
+    draw('mcp_test_lookup', ['completed']);
+    expect(screen.getByText(/mcp_test_lookup/)).toBeVisible();
+  });
+
   function draw(tool_name: string, statuses: string[]) {
     const message = normalizeMessage({
       id: 'projected', conversation_id: 'c1', role: 'assistant', status: 'completed',
