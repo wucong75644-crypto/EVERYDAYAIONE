@@ -948,6 +948,10 @@ async def list_runs(
 ) -> Dict[str, Any]:
     org_id = _require_org(org_ctx)
 
+    from services.websocket_manager import active_task_identity
+    if not await asyncio.to_thread(active_task_identity, db, user_id, org_id):
+        raise HTTPException(403, "无权查看此任务的执行历史")
+
     # 先校验任务可见性
     result = scoped_db.table("scheduled_tasks").select("*").eq("id", task_id).execute()
     if not result.data:
@@ -963,7 +967,7 @@ async def list_runs(
         .order("started_at", desc=True) \
         .limit(limit) \
         .execute()
-    run_rows = list(runs.data or [])
+    run_rows = [dict(row) for row in runs.data or []]
     run_ids = [row["id"] for row in run_rows]
     if run_ids:
         events = scoped_db.table("scheduled_task_execution_events") \
@@ -977,6 +981,9 @@ async def list_runs(
             event_map.setdefault(str(event["execution_id"]), []).append(event)
         for run in run_rows:
             run["events"] = event_map.get(str(run["id"]), [])
+
+    from services.scheduler.delivery_history import project_run_deliveries
+    await asyncio.to_thread(project_run_deliveries, scoped_db, run_rows, task, user_id, org_id)
 
     # Historical runs contain emit payloads (tables/charts as well as files).
     # Project through the same converter as chat; leave the stored payload intact.

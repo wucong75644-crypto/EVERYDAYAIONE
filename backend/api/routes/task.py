@@ -111,6 +111,8 @@ async def stop_image(task_id: UUID, ctx: OrgCtx, db: ScopedDB):
 
 
 class ImageFeedbackRequest(BaseModel):
+    message_id: UUID | None = None
+    conversation_id: UUID | None = None
     rating: Literal["helpful", "not_helpful"]
     model_config = {"extra": "forbid"}
 
@@ -118,7 +120,10 @@ class ImageFeedbackRequest(BaseModel):
 @router.put("/{task_id}/image/feedback", summary="记录图片版本反馈")
 async def feedback_image(task_id: UUID, body: ImageFeedbackRequest, ctx: OrgCtx, db: ScopedDB):
     from services.handlers.chat_image_controls import ChatImageControls
-    return await ChatImageControls(_image_scope(db, ctx), ctx.user_id, ctx.org_id).feedback(str(task_id), body.rating)
+    return await ChatImageControls(_image_scope(db, ctx), ctx.user_id, ctx.org_id).feedback(
+        str(task_id), body.rating, message_id=str(body.message_id) if body.message_id else None,
+        conversation_id=str(body.conversation_id) if body.conversation_id else None,
+    )
 
 
 def _current_image_attempts(db, tasks):
@@ -188,7 +193,10 @@ async def get_pending_tasks(
         all_tasks = [task for task in pending_response.data + recent_completed_response.data
             if (task.get("request_params") or {}).get("_media_request_v1", {}).get("origin", {}).get("destination") not in {"skill_trial", "detail_project"}]
 
+        from services.public_tool_steps import public_blocks
         all_tasks = _current_image_attempts(db, all_tasks)
+        all_tasks = [{**task, "accumulated_blocks": public_blocks(task["accumulated_blocks"])}
+                     if task.get("accumulated_blocks") else task for task in all_tasks]
         return {
             "tasks": all_tasks,
             "count": len(all_tasks),

@@ -250,7 +250,11 @@ class MessageService:
             )
 
             result = query_builder.execute()
+            import json
             messages = [format_message(msg) for msg in result.data]
+            # SQL searches raw JSON. A private field alone must not disclose a hit.
+            messages = [msg for msg in messages if query_stripped.casefold() in
+                        json.dumps(msg["content"], ensure_ascii=False).casefold()]
 
             logger.info(
                 f"Messages searched | conversation_id={conversation_id} | "

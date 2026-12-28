@@ -9,7 +9,8 @@ import type { StateCreator } from 'zustand';
 import type { ContentPart, Message, GenerationParams, TextPart, ToolStepPart } from '../../types/message';
 import { createOptimisticMessageActions } from './optimisticMessageActions';
 import { createStreamingLifecycleActions } from './streamingLifecycleActions';
-import { createStreamingUiActions, mergeToolStep } from './streamingUiActions';
+import { mergeToolStep, restoreToolSteps } from '../../utils/toolStepProjection';
+import { createStreamingUiActions } from './streamingUiActions';
 import { inheritStreamingTextDisplaySnapshot, markStreamingTextDisplaySnapshot } from '../../utils/streamingTextDisplay';
 
 // ============================================================
@@ -256,7 +257,8 @@ export const createStreamingSlice: StateCreator<
         const last = content[lastTextIndex];
         if (existingIndex >= 0) {
           content[existingIndex] = block;
-        } else if (last?.type === 'text' && !last.content_artifact_id && (last.text === block.text ||
+        } else if (last?.type === 'text' && !last.content_artifact_id && (
+          (lastTextIndex === content.length - 1 && openText.has(last) && last.text === block.text) ||
           (block.content_replaces_text === last.text && block.text.startsWith(last.text + '\n\n')))) {
           content.splice(lastTextIndex, 1);
           content.push(block);
@@ -347,7 +349,7 @@ export const createStreamingSlice: StateCreator<
       if (!list) return state;
 
       // 构建 content：结构化 blocks + 剩余流式文字
-      const content = [...blocks];
+      const content = restoreToolSteps(blocks);
       if (remainingText) {
         content.push(streamingText(remainingText));
       }

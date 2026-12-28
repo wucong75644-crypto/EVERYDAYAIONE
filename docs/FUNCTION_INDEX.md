@@ -20,6 +20,12 @@ rg -n 'prepare_tool_turn\(|tool_runtime\.execute\(|ToolRuntime\(' backend
 
 **断线后缺消息或步骤顺序异常。** 从[历史分页](../frontend/src/utils/messageHistory.ts)的 `readLatestMessages` 查恢复作用域、会话和本地历史边界。已有历史且首批满 30 条、没有重叠时，继续按游标读到已知消息或末页。游标停滞、续页失败时保留原边界，重试时补齐整个缺口。再查[重连处理](../frontend/src/contexts/WebSocketContext.tsx)与[跨页恢复测试](../frontend/src/hooks/__tests__/reconnectHistory.test.ts)。同文可能来自不同事件，核对[实时分块](../frontend/src/contexts/wsMessageHandlers.ts)和[流式存储](../frontend/src/stores/slices/streamingSlice.ts)的消息、交付和步骤编号。
 
+**网页有结果、企微缺项。** 按[分目标核对](document/TECH_定时任务可靠投递.md#分目标核对)查[发送证据](../backend/services/wecom/delivery_evidence.py)和[运行历史](../backend/services/scheduler/delivery_history.py)。先核实原目标与已受理项，再判断能否补送。
+
+**切换消息后操作状态或评分异常。** 按[消息操作与专项反馈](document/TECH_平台架构与职责边界.md#消息操作与专项反馈)分别查[消息归属](../frontend/src/components/chat/message/useActionScope.ts)、图片任务版本和方法候选或试用编号。
+
+**重连后步骤重复、正文或表格不一致。** 从[展示边界](document/TECH_平台架构与职责边界.md#步骤正文与成果展示)核对[公开回执](../backend/services/public_tool_steps.py)、[调用与来源](../frontend/src/utils/toolStepProjection.ts)及[正文分块](../frontend/src/components/chat/message/MessageItem.tsx)。工作区文件另核[当前权限与定位](../backend/api/routes/file_common.py)和[转换缓存](../backend/api/routes/file_office_convert.py)。
+
 **工具卡显示结束，业务是否成功。** 先锁定同一请求、同一次采样和同一条提议，再按 `tool_call_id` 对照[启动通知](../backend/services/handlers/chat/tool_loop.py)、[步骤展示](../frontend/src/components/chat/message/ToolStepCard.tsx)和[历史投影](../backend/services/handlers/chat_context/history_outcomes.py)。按[业务状态说明](document/TECH_平台架构与职责边界.md#工具结果与业务状态)分别核对 `execution_status`、`business_facts` 和原单。通用循环查 [tool_outcomes](../backend/services/agent/tool_loop_executor.py)，定时任务再查 [completion_gate](../backend/services/scheduler/scheduled_task_workflow.py)。同号重试、隐藏步骤或旧记录缺证时对照[回执回归](../backend/tests/test_result_facts_26.py)，不能仅凭编号或正文补出业务成功。
 
 **一个工具失败后，其他查询为什么也停了。** 查[聊天局部失败与停止范围](document/TECH_平台架构与职责边界.md#聊天局部失败与停止范围)。按调用编号区分派发前拒绝和执行后失败，核对共同引用、资源授权及独立项的实际回执。恢复时先查原单和检查点中的停止原因。

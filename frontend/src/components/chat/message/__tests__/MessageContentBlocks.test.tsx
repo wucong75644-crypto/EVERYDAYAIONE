@@ -3,9 +3,39 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Message } from '../../../../types/message';
 import MessageContentBlocks from '../MessageContentBlocks';
 import { getTextContent, normalizeMessage } from '../../../../utils/messageUtils';
+import { restoreToolSteps } from '../../../../utils/toolStepProjection';
 import { scheduledTaskForm } from '../../../../test/fixtures/scheduledTaskForm';
 
 afterEach(() => vi.unstubAllEnvs());
+
+describe.each(['history', 'restored'])('projected step visibility in %s', source => {
+  function draw(tool_name: string, statuses: string[]) {
+    const message = normalizeMessage({
+      id: 'projected', conversation_id: 'c1', role: 'assistant', status: 'completed',
+      content: statuses.map(status => ({ type: 'tool_step', tool_name, tool_call_id: 'same',
+        presentation: 'model_directed', status })),
+    });
+    if (source === 'restored') message.content = restoreToolSteps(message.content);
+    render(<MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
+      isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />);
+  }
+
+  it.each([['error', '失败'], ['cancelled', '已取消']])('keeps a single internal %s', (status, label) => {
+    draw('start_task_execution', ['running', status]);
+    expect(screen.getAllByText(label)).toHaveLength(1);
+  });
+
+  it('does not give a failed reuse the recovery label', () => {
+    draw('read_task_text', ['running', 'error']);
+    expect(screen.getByText('失败')).toBeInTheDocument();
+    expect(screen.queryByText('查找与复用已有成果')).toBeNull();
+  });
+
+  it('ignores a superseded save error', () => {
+    draw('save_task_text', ['error', 'completed']);
+    expect(screen.queryByText(/保存状态尚未确认/)).toBeNull();
+  });
+});
 
 describe('Internal content saving', () => {
   it.each([true, false])('keeps a recovered failure card hidden while streaming=%s', isStreaming => {
@@ -260,7 +290,7 @@ describe('MessageContentBlocks structured diagrams', () => {
 });
 
 
-it.each(['running', 'completed', 'cancelled'])('hides image tool details while status=%s', (status) => {
+it.each(['running', 'completed', 'cancelled', 'error'])('shows image tool step while status=%s', (status) => {
   const message = normalizeMessage({
     id: 'image-tools', conversation_id: 'c1', role: 'assistant', status: 'completed',
     content: [{ type: 'text', text: '方案1 · 星空音乐家' },
@@ -270,11 +300,11 @@ it.each(['running', 'completed', 'cancelled'])('hides image tool details while s
   render(<MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
     isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />);
   expect(screen.getByText('方案1 · 星空音乐家')).toBeInTheDocument();
-  expect(screen.queryByText('生成图片')).not.toBeInTheDocument();
+  fireEvent.click(screen.getByText('生成图片'));
   expect(screen.queryByText('private-task-id')).not.toBeInTheDocument();
 });
 
-it('keeps selected plans but hides the old submission summary', () => {
+it('keeps unstructured legacy summaries intact', () => {
   const message = normalizeMessage({
     id: 'receipt', conversation_id: 'c1', role: 'assistant', status: 'completed',
     content: [{ type: 'text', text: '方案1 · 星空音乐家' },
@@ -284,9 +314,9 @@ it('keeps selected plans but hides the old submission summary', () => {
   render(<MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
     isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />);
   expect(screen.getByText('方案1 · 星空音乐家')).toBeInTheDocument();
-  expect(screen.queryByText(/本次提交/)).not.toBeInTheDocument();
-  expect(screen.queryByText(/排队中/)).not.toBeInTheDocument();
-  expect(screen.queryByText(/private-task-id/)).not.toBeInTheDocument();
+  expect(screen.getByText(/本次提交/)).toBeInTheDocument();
+  expect(screen.getByText(/排队中/)).toBeInTheDocument();
+  expect(screen.getByText(/private-task-id/)).toBeInTheDocument();
 });
 
 vi.mock('../TaskProgressCard', () => ({ default: ({ rootTaskId, messageId }: { rootTaskId: string; messageId: string }) =>
@@ -432,4 +462,27 @@ it.each([true, false])('preserves an ordinary quote after a form, streaming=%s',
   const { container } = render(<MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
     isStreaming={streaming} isRegenerating={false} textContent={text} onImageClick={vi.fn()} />);
   expect(container.textContent).toContain(text);
+});
+
+it('keeps independent image receipts and repeated rows in two tables after a heading', () => {
+  const table = '|方案|背景|\n|---|---|\n|二|浅灰色|\n|二|浅灰色|';
+  const text = `说明：原始正文\n\n${table}\n\n${table}`;
+  const message = normalizeMessage({
+    id: 'm', conversation_id: 'c', role: 'assistant', status: 'completed',
+    content: ['accepted', 'not_started'].map((execution_status, index) => ({
+      type: 'tool_step', tool_name: 'generate_image', tool_call_id: index ? 'ab' : 'a',
+      status: 'completed', execution_status, output: 'private',
+      business_facts: { source_ref: index ? 'c' : 'bc', dispatch: index ? 'not_started' : 'started',
+        coverage: 'unknown', business_status: index ? 'not_started' : 'waiting' },
+    })),
+  });
+  message.content.push({ type: 'text', text });
+  render(<MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
+    isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />);
+  fireEvent.click(screen.getByText('未执行'));
+  expect(screen.queryByText('private')).toBeNull();
+  expect(screen.getByText('已受理')).toBeVisible();
+  expect(screen.getAllByRole('table')).toHaveLength(2);
+  expect(screen.getAllByText('浅灰色')).toHaveLength(4);
+  expect(getTextContent(message)).toContain(text);
 });

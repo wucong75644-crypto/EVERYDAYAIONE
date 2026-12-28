@@ -63,6 +63,7 @@ class FakeQueryBuilder:
 
 class FakeDB:
     def __init__(self):
+        self.pool = MagicMock()
         self._tables: dict = {}
         self._rpc_responses: dict = {}
         self.rpc_calls: list[tuple[str, dict | None]] = []
@@ -765,6 +766,21 @@ class TestTaskOperations:
 class TestRunsAndChatTargets:
     """新增端点测试：/runs 和 /chat-targets"""
 
+    @pytest.fixture(autouse=True)
+    def active_identity(self):
+        # The real identity lookup is exercised against PostgreSQL in test_scheduled_delivery_history.
+        with patch("services.websocket_manager.active_task_identity", return_value=True) as active:
+            yield active
+
+    def test_inactive_run_viewer_is_denied_before_task_lookup(self, active_identity):
+        active_identity.return_value = False
+        db, _ = self._make_task_db_with_runs()
+        response = TestClient(_build_app(db)).get("/api/scheduled-tasks/t1/runs")
+        active_identity.assert_called_once_with(db, "user_1", "org_1")
+        assert response.status_code == 403
+        assert len(db._tables["scheduled_tasks"]) == 1
+        db.pool.connection.assert_not_called()
+
     def _make_task_db_with_runs(self):
         db = FakeDB()
         task = {
@@ -817,6 +833,33 @@ class TestRunsAndChatTargets:
         assert blocks[-1]["url"] == "/legacy.csv"
         assert body["data"][0]["result_files"] == runs[0]["result_files"]
 
+
+    def test_run_delivery_receipts_are_batched_and_owner_only(self):
+        for actor in ("user_1", "auditor"):
+            db, _ = self._make_task_db_with_runs()
+            db.add("scheduled_task_runs", [
+                dict(id=key, task_id="t1", org_id="org_1", result_message_id="other-private-message")
+                for key in ("r1", "r2")
+            ])
+            execute = db.pool.connection.return_value.__enter__.return_value.execute
+            execute.return_value.fetchall.return_value = [
+                dict(id="secret", target_context={"type": "wecom_group", "chatid": "private"},
+                     run_id=key, status="delivered", evidence=None, attempt_count=1, saved=False)
+                for key in ("r1", "r2")
+            ]
+            with patch("api.routes.scheduled_tasks.check_permission", new=AsyncMock(return_value=True)):
+                response = TestClient(_build_app(db, user_id=actor)).get("/api/scheduled-tasks/t1/runs")
+            assert response.status_code == 200
+            assert "private" not in response.text and "secret" not in response.text
+            rows = response.json()["data"]
+            if actor == "user_1":
+                execute.assert_called_once()
+                assert execute.call_args.args[1][-1] == ["r1", "r2"]
+                assert all(row["deliveries"] == [{"channel": "wecom_group", "state": "unknown"}]
+                           for row in rows)
+            else:
+                execute.assert_not_called()
+                assert all("deliveries" not in row for row in rows)
 
     def test_list_runs_no_permission_returns_403(self):
         db, _task = self._make_task_db_with_runs()

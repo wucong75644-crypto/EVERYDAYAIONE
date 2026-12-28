@@ -1,7 +1,7 @@
 /** Ephemeral streaming UI actions extracted from the main Zustand slice factory. */
 
 import type { StateCreator } from 'zustand';
-import type { ContentPart, ToolStepPart } from '../../types/message';
+import { mergeToolStep } from '../../utils/toolStepProjection';
 import type { StreamingSlice, StreamingSliceDeps } from './streamingSlice';
 import { inheritStreamingTextDisplaySnapshot } from '../../utils/streamingTextDisplay';
 
@@ -18,48 +18,6 @@ type UiActionKeys =
   | 'updateContentBlock'
   | 'setToolConfirmRequest'
   | 'setIsSending';
-
-/** A terminal replay may arrive without a preview. Distinct receipts must not overwrite each other. */
-export function mergeToolStep(content: ContentPart[], callId: string, updates: Partial<ToolStepPart>) {
-  const source = updates.business_facts?.source_ref;
-  const terminal = updates.status && updates.status !== 'running';
-  const sameCall = (part: ContentPart): part is ToolStepPart => part.type === 'tool_step'
-    && part.tool_call_id === callId && (!updates.tool_name || updates.tool_name === part.tool_name);
-  const complete = updates.type === 'tool_step' && updates.tool_call_id === callId && updates.tool_name && updates.status;
-  if (complete && updates.business_facts?.restricted) {
-    // An authorization change invalidates previous outputs even on an incremental replay.
-    const restricted = { ...updates } as ToolStepPart;
-    delete restricted.input;
-    delete restricted.code;
-    const index = content.findIndex(sameCall);
-    if (index < 0) content.push(restricted);
-    else {
-      content[index] = restricted;
-      for (let i = content.length - 1; i > index; --i) {
-        if (sameCall(content[i])) content.splice(i, 1);
-      }
-    }
-    return true;
-  }
-  if (content.some(part => sameCall(part) && part.business_facts?.restricted)) return false;
-  const index = content.findIndex(part => sameCall(part)
-    && ((!terminal && !source) || part.status === 'running' || source === part.business_facts?.source_ref));
-  const previous = content[index];
-  if (previous?.type === 'tool_step') {
-    if (updates.status === 'running' && (previous.status !== 'running'
-      || (!previous.execution_status && updates.execution_status === 'not_started'))) return false;
-    if (terminal && previous.status !== 'running' && !source && updates.tool_name && updates.tool_call_id === callId) {
-      content[index] = updates as ToolStepPart;
-      return true;
-    }
-    content[index] = { ...previous, ...updates,
-      execution_status: updates.status ? updates.execution_status : previous.execution_status };
-    return true;
-  }
-  if (!complete) return false;
-  content.push(updates as ToolStepPart);
-  return true;
-}
 
 export function createStreamingUiActions(
   set: SetState,

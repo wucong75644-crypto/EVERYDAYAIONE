@@ -4,7 +4,7 @@ import { formatRelativeCN } from '../../../utils/formatRelativeCN';
 import api from '../../../services/api';
 import { useMessageStore, type Message } from '../../../stores/useMessageStore';
 import { resolveImageOriginalUrl } from '../../../utils/messageUtils';
-import type { FilePart, ImageAsset, ImagePart, ToolStepPart } from '../../../types/message';
+import type { FilePart, ImageAsset, ImagePart } from '../../../types/message';
 import { FailedMediaPlaceholder } from '../media/MediaPlaceholder';
 import FileCardList from '../media/FileCard';
 import ChartBlock from './ChartBlock';
@@ -23,7 +23,6 @@ import ToolStepCard from './ToolStepCard';
 import ChangeSetCard from './ChangeSetCard';
 import SkillDraftCard from './SkillDraftCard';
 import SkillChatProposalCard from './SkillChatProposalCard';
-import { imagePlanText } from './chatImageDisplay';
 import { MESSAGE_CONTENT_LAYOUT } from './messageContentLayout';
 import { isSkillUiEnabled } from '../../../config/featureFlags';
 import { skillVersion } from '../../../services/skills';
@@ -77,25 +76,16 @@ export default function MessageContentBlocks({
   onRegenerateSingle,
   animateInitialTail = false,
 }: MessageContentBlocksProps) {
-  const presentation = taskStepPresentation(message.content);
+  const { steps, hidden, recovery } = taskStepPresentation(message.content);
   const saveStatusUnconfirmed = !isStreaming && !isRegenerating
-    && message.content.some(part => part.type === 'tool_step'
-      && part.tool_name === 'save_task_text' && ['error', 'cancelled'].includes(part.status))
+    && Array.from(steps.values()).some(part => part.tool_name === 'save_task_text' && ['error', 'cancelled'].includes(part.status))
     && !message.content.some(part => part.type === 'text'
       && (part.content_artifact_id || part.content_incomplete));
-  const hasCompletedImageStep = message.content.some(part => part.type === 'tool_step'
-    && part.tool_name === 'generate_image' && part.status === 'completed');
-  const displayText = (rawText: string, index: number) => {
-    const part = message.content[index];
-    if (part?.type === 'text' && (part.content_artifact_id || part.content_delivery_id)) return rawText;
-    return hasCompletedImageStep ? imagePlanText(rawText) : rawText;
-  };
   const lastIndex = message.content.length - 1;
   const lastPart = message.content[lastIndex];
   const liveTextIndex = isStreaming && lastPart?.type === 'text' && !lastPart.content_artifact_id && !lastPart.content_delivery_id ? lastIndex : -1;
-  const liveText = liveTextIndex >= 0 ? displayText((lastPart as { text: string }).text, liveTextIndex) : '';
-  const restored = streamingTextDisplayBaseline(message.content, liveTextIndex);
-  const liveBaseline = restored ? { ...restored, text: displayText(restored.text, liveTextIndex) } : undefined;
+  const liveText = liveTextIndex >= 0 ? (lastPart as { text: string }).text : '';
+  const liveBaseline = streamingTextDisplayBaseline(message.content, liveTextIndex);
 
   return (
     <div className={`${MESSAGE_CONTENT_LAYOUT.fill} space-y-1`}>
@@ -125,22 +115,23 @@ export default function MessageContentBlocks({
           );
         }
         if (part.type === 'tool_step') {
-          if (part.tool_name === 'save_task_image_plan' || part.tool_name === 'get_conversation_context') return null;
-          if (presentation.hidden.has(idx)) return null;
-          const ts = part as ToolStepPart;
-          if (ts.tool_name === 'generate_image' && ts.status !== 'error') return null;
+          const ts = steps.get(idx);
+          if (!ts || hidden.has(idx) || ts.tool_name === 'save_task_image_plan'
+              || ts.tool_name === 'get_conversation_context') return null;
+          // Image slots own the preview. Raw generator diagnostics are not a user-facing result.
+          const details = ts.tool_name === 'generate_image' ? undefined : ts;
           return (
-            <div key={ts.business_facts?.source_ref ? ts.tool_call_id + ts.business_facts.source_ref : ts.tool_call_id || idx} className={MESSAGE_CONTENT_LAYOUT.compact}>
+            <div key={JSON.stringify([message.id, ts.tool_call_id, ts.tool_name, ts.business_facts?.source_ref, idx])} className={MESSAGE_CONTENT_LAYOUT.compact}>
               <ToolStepCard
                 toolName={ts.tool_name || 'tool'}
-                displayLabel={presentation.recovery.has(idx) ? '查找与复用已有成果' : undefined}
+                displayLabel={recovery.has(idx) ? '查找与复用已有成果' : undefined}
                 toolCallId={ts.tool_call_id || String(idx)}
                 executionStatus={ts.execution_status}
                 businessFacts={ts.business_facts}
-                status={ts.status || 'completed'}
-                code={ts.code}
-                output={ts.output}
-                input={ts.input}
+                status={ts.status}
+                code={details?.code}
+                output={details?.output}
+                input={details?.input}
                 elapsedMs={ts.elapsed_ms}
               />
             </div>
@@ -156,7 +147,7 @@ export default function MessageContentBlocks({
             && previous.fields?.length === 0 && legacyConfirmation.test(rawText)) {
             return <LegacyConfirmation key={`legacy-${previous.form_id}-${idx}`} text={rawText} />;
           }
-          const text = displayText(rawText, idx);
+          const text = rawText;
           if (!text) return null;
           if (part.content_delivery_id) {
             const baseline = streamingTextDisplayBaseline(message.content, idx);
@@ -316,7 +307,7 @@ export default function MessageContentBlocks({
         if (part.type === 'changeset') {
           const reference = part as import('../../../types/message').ChangeSetPart;
           if (reference.resource_type === 'skill_draft') {
-            return <SkillDraftCard key={`skill-draft-${reference.change_set_id}-${idx}`} changeSetId={reference.change_set_id} fallbackTitle={reference.title} />;
+            return <SkillDraftCard key={JSON.stringify(['draft', message.conversation_id, message.id, reference.change_set_id, idx])} changeSetId={reference.change_set_id} fallbackTitle={reference.title} />;
           }
           return (
             <ChangeSetCard
@@ -329,7 +320,7 @@ export default function MessageContentBlocks({
         }
         if (part.type === 'skill_proposal') {
           const proposal = part as import('../../../types/message').SkillProposalPart;
-          return <SkillChatProposalCard key={`skill-proposal-${proposal.proposal_id}-${idx}`}
+          return <SkillChatProposalCard key={JSON.stringify(['proposal', message.conversation_id, message.id, proposal.proposal_id, idx])}
             proposalId={proposal.proposal_id} fallbackTitle={proposal.title} />;
         }
         if (part.type === 'ecom_plan') {

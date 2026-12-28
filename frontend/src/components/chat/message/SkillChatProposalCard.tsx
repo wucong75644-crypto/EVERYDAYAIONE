@@ -1,3 +1,4 @@
+import { useActionScope } from './useActionScope';
 import { SkillScopeSummary } from '../../SkillScopeSummary';
 import { useCallback, useEffect, useState } from 'react';
 import { BookOpen, Check, Loader2, ThumbsDown, ThumbsUp, X } from 'lucide-react';
@@ -27,29 +28,34 @@ function actionErrorMessage(reason: unknown): string {
     ? reason.message : '操作未完成，候选仍保留，请刷新状态后重试。';
 }
 
-export default function SkillChatProposalCard({ proposalId, fallbackTitle }: {
-  proposalId: string; fallbackTitle?: string;
-}) {
+interface Props { proposalId: string; fallbackTitle?: string }
+export default function SkillChatProposalCard(props: Props) {
+  return <Proposal key={props.proposalId} {...props} />;
+}
+function Proposal({ proposalId, fallbackTitle }: Props) {
+  const { current, invalid } = useActionScope();
   const [proposal, setProposal] = useState<SkillChatProposal | null>(null);
   const [target, setTarget] = useState<Target>('personal');
   const [allowModelSelection, setAllowModelSelection] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const refresh = useCallback(async ({ preserveError = false }: RefreshOptions = {}) => {
+    if (!current()) return;
     try {
       const next = await skillCreationService.getChatProposal(proposalId);
+      if (!current() || next.id !== proposalId) throw new Error();
       setProposal(next);
       if (!preserveError) setError('');
       setTarget(current => next.available_targets?.[current] === false
         ? (['personal', 'org', 'platform'] as const).find(scope => next.available_targets?.[scope] === true) || current
         : current);
     }
-    catch { if (!preserveError) setError('暂时无法读取 Skill 候选，请刷新页面后重试。'); }
-  }, [proposalId]);
+    catch { setProposal(null); if (!preserveError) setError('暂时无法读取 Skill 候选，请刷新页面后重试。'); }
+  }, [proposalId, current]);
   useEffect(() => { setAllowModelSelection(false); void refresh(); }, [refresh]);
 
   const act = async (operation: 'confirm' | 'cancel') => {
-    if (!proposal || busy) return;
+    if (!current() || !proposal || busy) return;
     setBusy(true); setError('');
     try {
       if (operation === 'confirm') {
@@ -64,16 +70,22 @@ export default function SkillChatProposalCard({ proposalId, fallbackTitle }: {
       }
     } catch (reason) {
       setError(actionErrorMessage(reason));
-      await refresh({ preserveError: true });
+      if (current()) await refresh({ preserveError: true });
     } finally { setBusy(false); }
   };
   const sendFeedback = async (rating: 'helpful' | 'not_helpful') => {
+    if (!current() || busy || !proposal || proposal.feedback_rating) return;
+    setBusy(true);
     try {
       await skillCreationService.feedbackChatProposal(proposalId, rating);
+      if (!current()) return;
+      setError('');
       setProposal(current => current ? { ...current, feedback_rating: rating } : current);
-    } catch { setError('反馈暂未保存，请稍后重试。'); }
+    } catch { if (current()) setError('反馈暂未保存，请稍后重试。'); }
+    finally { setBusy(false); }
   };
 
+  if (invalid) return null;
   if (!proposal) return <div className="my-3 flex items-center gap-2 rounded-xl border border-border-default bg-surface px-4 py-3 text-sm text-text-secondary">
     <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />{error || '正在读取 Skill 候选…'}
   </div>;
@@ -138,7 +150,7 @@ export default function SkillChatProposalCard({ proposalId, fallbackTitle }: {
         <Button size="sm" disabled={busy || !targetAvailable} loading={busy} onClick={() => void act('confirm')}><Check className="mr-1 h-3.5 w-3.5" />{updating ? '确认发布更新' : '确认并继续'}</Button>
       </div> : <div className="flex items-center justify-between border-t border-border-default pt-3">
         <span className="text-xs text-text-tertiary">这次整理结果对你有帮助吗？</span>
-        <div className="flex gap-1"><Button variant="ghost" size="sm" aria-label="有帮助" disabled={!!proposal.feedback_rating} onClick={() => void sendFeedback('helpful')}><ThumbsUp className="h-4 w-4" /></Button><Button variant="ghost" size="sm" aria-label="没有帮助" disabled={!!proposal.feedback_rating} onClick={() => void sendFeedback('not_helpful')}><ThumbsDown className="h-4 w-4" /></Button></div>
+        <div className="flex gap-1"><Button variant="ghost" size="sm" aria-label="有帮助" disabled={busy || !!proposal.feedback_rating} aria-pressed={proposal.feedback_rating === 'helpful'} onClick={() => void sendFeedback('helpful')}><ThumbsUp className="h-4 w-4" /></Button><Button variant="ghost" size="sm" aria-label="没有帮助" disabled={busy || !!proposal.feedback_rating} aria-pressed={proposal.feedback_rating === 'not_helpful'} onClick={() => void sendFeedback('not_helpful')}><ThumbsDown className="h-4 w-4" /></Button></div>
       </div>}
     </div>
   </section>;

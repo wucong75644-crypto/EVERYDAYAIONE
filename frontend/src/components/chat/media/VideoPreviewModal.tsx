@@ -15,6 +15,7 @@ interface VideoPreviewModalProps {
   videoUrl: string | null;
   onClose: () => void;
   filename?: string;
+  onDownload?: () => Promise<void>;
   onPrev?: () => void;
   onNext?: () => void;
   hasPrev?: boolean;
@@ -24,6 +25,7 @@ interface VideoPreviewModalProps {
 export default memo(function VideoPreviewModal({
   videoUrl,
   onClose,
+  onDownload,
   filename = 'video',
   onPrev,
   onNext,
@@ -72,11 +74,12 @@ export default memo(function VideoPreviewModal({
     if (!videoUrl || isDownloading) return;
     try {
       setIsDownloading(true);
+      if (onDownload) return await onDownload();
       await downloadFile(videoUrl, filename);
     } finally {
       setIsDownloading(false);
     }
-  }, [videoUrl, filename, isDownloading]);
+  }, [videoUrl, filename, isDownloading, onDownload]);
 
   if (!videoUrl) return null;
 

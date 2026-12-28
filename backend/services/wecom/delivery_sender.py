@@ -76,7 +76,6 @@ class WecomDeliverySender:
             if (fallback := _structured_fallback(part)) is not None
         ]
         stream_text = "\n\n".join([*text_parts, *graphic_fallbacks])
-        stream_text_added = False
         for index, part in enumerate(parts):
             kind = part.get("type")
             if kind in {"chart", "diagram", "table"}:
@@ -100,28 +99,18 @@ class WecomDeliverySender:
                 continue
             if kind == "text":
                 if context.get("stream_id"):
-                    if stream_text_added:
-                        continue
-                    items.append(
-                        WecomDeliveryItem("stream:text", "text", stream_text)
-                    )
-                    stream_text_added = True
                     continue
                 items.extend(
                     self._text_items(f"text:{index}", str(value), context)
                 )
             else:
                 items.append(WecomDeliveryItem(f"{kind}:{index}", kind, str(value)))
-        if context.get("stream_id") and not stream_text_added and stream_text:
-            items.insert(
-                0,
-                WecomDeliveryItem("stream:text", "text", stream_text),
-            )
-        elif context.get("stream_id") and not stream_text_added and items:
-            items.insert(
-                0,
-                WecomDeliveryItem("stream:text", "text", "分析已完成。"),
-            )
+        # A shared stream request cannot attest its final frame. Keep that
+        # checkpoint last even after expiry so recovery sees the same plan.
+        if context.get("stream_id") and (stream_text or items):
+            items.append(WecomDeliveryItem(
+                "stream:text", "text", stream_text or "本条回复包含媒体，详见单独消息。",
+            ))
         if not items:
             items.extend(
                 self._text_items(
@@ -158,15 +147,33 @@ class WecomDeliverySender:
             return await self._send_app(context, item)
         raise RuntimeError("WECOM_DELIVERY_TRANSPORT_INVALID")
 
+    async def send_receipt(
+        self, context: Mapping[str, Any], item: WecomDeliveryItem,
+    ) -> str:
+        """Durable callers must never infer delivery from a legacy boolean."""
+        try:
+            if context.get("transport") == "smart_robot":
+                result = await self._send_smart_robot(context, item, receipt=True)
+            elif context.get("transport") == "app":
+                result = await self._send_app(context, item, receipt=True)
+            else:
+                return "rejected"
+        except Exception:
+            return "unknown"
+        return result if result in ("accepted", "rejected", "retryable") else "unknown"
+
     async def _send_smart_robot(
         self,
         context: Mapping[str, Any],
         item: WecomDeliveryItem,
-    ) -> bool:
+        *, receipt: bool = False,
+    ) -> bool | str:
         client = self._ws_client_getter(_optional_str(context.get("org_id")))
         chatid = _required_str(context, "chatid")
         if not client or not client.is_connected:
-            return False
+            return "retryable" if receipt else False
+        if receipt and (not client.org_id or client.org_id != context.get("org_id")):
+            return "rejected"
         if item.kind == "text" and context.get("stream_task_id"):
             task_id = str(context["stream_task_id"])
             await stop_stream_keepalive(task_id)
@@ -177,7 +184,8 @@ class WecomDeliverySender:
                     content=clean_for_stream(item.content),
                     finish=True,
                 )
-                return bool(client.is_connected)
+                # The stream shares its req_id with prior chunks and keepalives.
+                return "unknown" if receipt else bool(client.is_connected)
         msgtype = "markdown" if item.kind in {"text", "image"} else "text"
         content = item.content
         if item.kind == "text":
@@ -186,6 +194,8 @@ class WecomDeliverySender:
             content = f"![图片]({content})"
         else:
             content = f"视频已生成：{content}"
+        if receipt:
+            return await client.send_proactive_receipt(chatid, msgtype, {"content": content})
         sent = await client.send_proactive(
             chatid=chatid,
             msgtype=msgtype,
@@ -197,7 +207,8 @@ class WecomDeliverySender:
         self,
         context: Mapping[str, Any],
         item: WecomDeliveryItem,
-    ) -> bool:
+        *, receipt: bool = False,
+    ) -> bool | str:
         from services.wecom.app_message_sender import (
             OrgWecomCreds,
             send_image,
@@ -211,6 +222,8 @@ class WecomDeliverySender:
         agent_id = await self._resolver.get(org_id, "wecom_agent_id")
         secret = await self._resolver.get(org_id, "wecom_agent_secret")
         if not agent_id or not secret:
+            if receipt:
+                return "rejected"
             raise RuntimeError("WECOM_APP_CREDENTIALS_MISSING")
         creds = OrgWecomCreds(
             org_id=org_id,
@@ -219,20 +232,23 @@ class WecomDeliverySender:
             agent_secret=secret,
         )
         userid = _required_str(context, "wecom_userid")
+        if receipt and ("|" in userid or userid.strip().lower() == "@all" or not userid.strip()
+                        or item.kind not in {"text", "markdown", "image", "video"}):
+            return "rejected"
         if item.kind in {"text", "markdown"}:
             if item.kind == "markdown":
-                return await send_markdown(userid, item.content, creds)
-            return await send_text(userid, item.content, creds)
+                return await send_markdown(userid, item.content, creds, receipt=receipt)
+            return await send_text(userid, item.content, creds, receipt=receipt)
         media_id = await upload_temp_media(item.content, creds, item.kind)
         if not media_id:
             return await send_text(
                 userid,
                 f"{'图片' if item.kind == 'image' else '视频'}已生成：{item.content}",
-                creds,
+                creds, receipt=receipt,
             )
         if item.kind == "image":
-            return await send_image(userid, media_id, creds)
-        return await send_video(userid, media_id, creds)
+            return await send_image(userid, media_id, creds, receipt=receipt)
+        return await send_video(userid, media_id, creds, receipt=receipt)
 
 
 def _required_str(context: Mapping[str, Any], key: str) -> str:

@@ -217,14 +217,11 @@ export function usePreview() {
 - 限制：复杂样式（如批注、嵌入图表）可能丢失；onError 显示「样式异常，可下载查看完整版」
 
 ### pptx 预览（PptxAdapter）
-- 前端：调后端 endpoint，得到 PDF URL → iframe 渲染
-- 后端新增 endpoint：`POST /files/workspace/preview/render`
-  - 入参：`{ workspace_path: string }`
-  - 出参：`{ pdf_url: string }` 或直接 stream PDF
-  - 实现：调用 `libreoffice --headless --convert-to pdf` 转换
-  - 缓存：OSS 上 `workspace/{path}_{mtime}.preview.pdf`，第二次直接命中缓存
-  - 生产部署需要：`apt install libreoffice`（约 500MB），第一次冷启动 ~3s
-- 同样适用于：`doc`、`ppt` 老格式（LibreOffice 都支持）→ 注册多个 ext 到同一 adapter
+[工作区转换接口](../../backend/api/routes/file_office_convert.py) `POST /files/workspace/preview/render` 支持 pptx、ppt 和 doc。请求只传 `workspace_path` 或工作区 `url` 之一。服务端对当前授权文件取快照，用 LibreOffice 转换并返回 PDF 字节流。转换失败时显示公开错误，下载原件需重新核权。
+
+### 工作区转换缓存隔离
+
+OSS 私有对象使用 `workspace-preview-cache/v2/{摘要}.pdf`。摘要覆盖用户、组织、工作区根目录、相对路径、文件版本和内容。命中缓存或完成转换后，返回前再查当前权限和源文件版本。旧缓存不复用，缓存失效不影响源文件。历史消息中的路径不能证明文件仍为当时版本。
 
 ### 修复 PDF "iframe 黑屏 + 自动下载" — PDF.js 自渲染
 
@@ -249,7 +246,9 @@ const { Document, Page, pdfjs } = await import('react-pdf');
 - `react-pdf@^9.x`（~10KB） + `pdfjs-dist@^4.x`（~300KB gzip，动态加载不进首屏）
 - 与 `xlsx`（~300KB，已用）同等量级
 
-### 架构：CDN 优先 + 后端兜底（沿用历史设计）+ 显式故障感知
+### CDN 优先的历史设计
+
+以下是早期方案。[聊天工作区文件卡](../../frontend/src/components/chat/media/WorkspaceFileCard.tsx)直接请求已鉴权的预览或转换接口，不能用任意外链要求服务端代取文件。
 
 OSS bucket CORS 已配置（允许 `*.everydayai.com.cn` + `cdn.*` + `localhost:*`），
 CORS 错误本不该发生；但 CDN 本身可能故障（实际遇到过 ERR_HTTP2_PROTOCOL_ERROR），
@@ -297,7 +296,7 @@ pptx 转换输出   →  后端 LibreOffice → inline PDF stream    ← 主路�
 | 风险 | 等级 | 对策 |
 |------|------|------|
 | 拆 FilePreviewModal 412 行漏细节 | 高 | 行号对照表逐条迁移；最终 diff 检查；adapter 单测覆盖每个分支 |
-| 后端 LibreOffice 部署/性能 | 中 | OSS 缓存（mtime key） + 大文件超时控制 + 失败 fallback 到下载 |
+| 后端 LibreOffice 部署/性能 | 中 | [隔离缓存](#工作区转换缓存隔离)、转换超时和原件下载核权 |
 | mammoth 不支持复杂样式 | 低 | onError 兜底文案 + 下载按钮 |
 | PptxAdapter 调用后端 失败 | 中 | FallbackAdapter 兜底（提示 + 下载）|
 | 迁移期间两套并存 | 低 | 不并存，一次性切完；中间 commit 不部署 |
@@ -339,8 +338,8 @@ pptx 转换输出   →  后端 LibreOffice → inline PDF stream    ← 主路�
 2. **mammoth.js 安全性**：加 DOMPurify 清洗输出 HTML（docx 内若嵌入恶意 HTML）
 3. **后端 LibreOffice subprocess**：
    - timeout（防大文件卡死，默认 60s）
-   - 转换失败 fallback：返回 4xx + 错误消息，前端 FallbackAdapter 兜底
-4. **pptx 转换缓存 key**：`workspace-preview-cache/{md5(file_content)}_{mtime}.pdf` —— 同内容秒开，文件改名/修改重新转
+   - 核对源文件变化、转换超时和转换失败的公开提示
+4. 按[工作区转换缓存隔离](#工作区转换缓存隔离)复验不同主体的同路径文件和版本变化。
 
 ## 14. 实施顺序（按依赖）
 

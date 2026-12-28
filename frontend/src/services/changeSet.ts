@@ -1,5 +1,5 @@
 /** ChangeSet 状态/审计客户端；不提供直接写业务对象的通用方法。 */
-import api from './api';
+import api, { request, type RequestOwner } from './api';
 import type { ChangeSet, ChangeSetTimeline } from '../types/changeset';
 
 interface ApiResponse<T> {
@@ -10,7 +10,12 @@ interface ApiResponse<T> {
 const BASE = '/change-sets';
 
 export const changeSetService = {
-  async get(id: string): Promise<ChangeSet> {
+  async get(id: string, expectedOwner?: RequestOwner): Promise<ChangeSet> {
+    if (expectedOwner) {
+      const result = await request<ApiResponse<ChangeSet>>({ url: `${BASE}/${encodeURIComponent(id)}`, expectedOwner });
+      if (!result.success || result.data.id !== id) throw new Error('候选未核实');
+      return result.data;
+    }
     const res = await api.get<ApiResponse<ChangeSet>>(`${BASE}/${id}`);
     return res.data.data;
   },

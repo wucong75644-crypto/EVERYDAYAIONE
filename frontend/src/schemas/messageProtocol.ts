@@ -1,8 +1,9 @@
 /** Runtime protocol boundary for message content received from external sources. */
 
+import { narrowHistory, publicStep } from '../utils/toolStepProjection';
 import { z } from 'zod';
 import { isPresentationColor } from '../utils/messagePresentation';
-import type { ContentPart } from '../types/message';
+import type { ContentPart, ToolStepPart } from '../types/message';
 import { logger } from '../utils/logger';
 
 const optionalString = z.string().optional();
@@ -40,6 +41,10 @@ const nullEquivalentFields: Record<string, readonly string[]> = {
 function normalizeNullEquivalentFields(input: unknown): unknown {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
   const candidate = input as Record<string, unknown>;
+  // A malformed optional field must not discard a revocation and leave prior output visible.
+  if (candidate.type === 'tool_step' && (input as ToolStepPart).business_facts?.restricted) {
+    return publicStep(input as ToolStepPart);
+  }
   const fields = nullEquivalentFields[String(candidate.type)] ?? [];
   if (!fields.some((field) => candidate[field] === null)) return input;
   const normalized = { ...candidate };
@@ -170,7 +175,9 @@ const contentPartSchema = z.preprocess(normalizeNullEquivalentFields, z.discrimi
     presentation: z.literal('model_directed').optional(),
     tool_name: z.string(),
     tool_call_id: z.string(),
-    status: z.enum(['running', 'completed', 'error', 'cancelled']),
+    status: z.enum(['running', 'completed', 'error', 'cancelled', 'unknown']).catch('unknown'),
+    execution_status: z.enum(['not_started', 'uncertain', 'partial', 'accepted', 'confirmation_required', 'cancelled'])
+      .optional().catch(undefined),
     summary: optionalString,
     code: optionalString,
     output: optionalString,
@@ -340,8 +347,8 @@ export function parseContentParts(
     return [];
   }
 
-  return input.flatMap((part) => {
+  return narrowHistory(input.flatMap((part) => {
     const parsed = parseContentPart(part, context);
     return parsed ? [parsed] : [];
-  });
+  }));
 }

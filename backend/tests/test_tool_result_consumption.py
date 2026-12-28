@@ -175,6 +175,29 @@ async def test_live_chat_protocol_matches_main(setup,case,transport,monkeypatch)
                 qualify_step(part)
 
     qualify_step(expected)
+    if case == "media_failure":
+        # Exactly one live tool step per transport, one Actor replay step and
+        # one legacy summary change. Keep the internal checkpoint unmodified.
+        def public_frame(frame):
+            block = frame.get("block", {})
+            if block.get("type") == "tool_step" and block.get("status") == "error":
+                assert block["output"] == "图片生成失败"
+                block["output"] = "工具执行失败"
+                return "step"
+            if block.get("type") == "image" and block.get("failed"):
+                assert block["error"] == "provider failure"
+                block["error"] = "生成失败"
+                return "image"
+
+        frames = [packet[3] for packet in expected["ws"]]
+        assert [kind for packet in frames if (kind := public_frame(packet["payload"]))] == ["step", "image"]
+        replay = [kind for _, payload in expected["events"] if (kind := public_frame(payload))]
+        assert replay == (["step", "image"] if transport == "actor" else [])
+        summaries = [packet["payload"] for packet in frames if packet["type"] == "tool_result"]
+        assert len(summaries) == int(transport == "legacy")
+        for summary in summaries:
+            assert summary["summary"] == "图片生成失败" and summary["success"] is False
+            summary["summary"] = "工具执行失败"
     expected['checkpoint']['messages'][0]['_business_facts'] = facts
     if case == 'image':
         from services.tools.resource_access import project_workspace_receipts
@@ -590,3 +613,20 @@ async def test_real_chat_image_handler_returns_receipt_without_provider_io(setup
     assert result.collect_payloads('chat')==[]
     accepted.assert_awaited_once()
     provider.assert_not_called()
+
+
+@pytest.mark.parametrize("transport", ["legacy", "actor"])
+@pytest.mark.parametrize("status, expected", [("error", "工具执行失败"), ("timeout", "工具执行超时")])
+async def test_failure_summary_and_output_are_public_receipt_only(setup, monkeypatch, transport, status, expected):
+    diagnostic = "Traceback /private/fixture.csv: backend exception 500"
+    result = AgentResult(diagnostic, status=status, error_message=diagnostic)
+    monkeypatch.setattr(__name__ + ".sample", lambda *_: (tc("web_search", {"query": "fixture"}), result))
+    actual, _, _, _, raw = await chat_run("diagnostic", transport, setup[1], monkeypatch)
+    assert raw.summary == diagnostic
+    assert diagnostic not in str(actual["ws"]) and diagnostic not in str(actual["events"])
+    packets = [packet[3] for packet in actual["ws"]]
+    outputs = [p["payload"]["block"]["output"] for p in packets
+               if p["payload"].get("block", {}).get("status") == "error"]
+    assert outputs == [expected]
+    summaries = [p["payload"]["summary"] for p in packets if p["type"] == "tool_result"]
+    assert summaries == ([expected] if transport == "legacy" else [])

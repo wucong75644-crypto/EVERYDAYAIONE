@@ -23,6 +23,9 @@ def _build_ws_message(
     message_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """构建 WebSocket 消息基础结构"""
+    if any(key in payload for key in ("block", "message", "events", "accumulated_blocks", "content_part")):
+        from services.public_tool_steps import public_delivery
+        payload = public_delivery(payload)
     message = {
         "type": msg_type.value,
         "payload": payload,

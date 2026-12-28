@@ -174,7 +174,7 @@ export interface ToolStepPart {
     truncated?: boolean;
   };
   execution_status?: 'not_started' | 'uncertain' | 'partial' | 'accepted' | 'confirmation_required' | 'cancelled';
-  status: 'running' | 'completed' | 'error' | 'cancelled';
+  status: 'running' | 'completed' | 'error' | 'cancelled' | 'unknown';
   summary?: string;
   code?: string;
   output?: string;

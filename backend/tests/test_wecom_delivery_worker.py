@@ -9,6 +9,13 @@ from services.wecom.delivery_sender import WecomDeliveryItem
 from services.wecom.delivery_worker import WecomDeliveryClaim, WecomDeliveryWorker
 
 
+@pytest.fixture(autouse=True)
+def _authorize(monkeypatch):
+    scope = AsyncMock()
+    monkeypatch.setattr("services.wecom.delivery_worker.conversation_scope", scope)
+    return scope
+
+
 class _Call:
     def __init__(self, data):
         self._data = data
@@ -46,9 +53,15 @@ class _DB:
             "id": "message", "content": [{"type": "text", "text": "完成"}],
         }
         self.calls = []
+        self.accepted = next(iter(outcomes.get("claim_conversation_delivery", [])), {}).get("delivered_items", [])
 
     def rpc(self, name, params):
         self.calls.append((name, params))
+        if name == "delivery_item_evidence" and name not in self.outcomes:
+            state = params["p_state"]
+            if state == "reserved" and params["p_item_key"] in self.accepted:
+                return _Call({"outcome": "accepted"})
+            return _Call({"outcome": state, "reservation_token": "f040e969-e381-4182-b3cb-ea6320472e03"})
         return _Call(self.outcomes[name].pop(0))
 
     def table(self, name):
@@ -57,7 +70,7 @@ class _DB:
 
 def _claim(delivered=None, delivery_kind="assistant_terminal"):
     return {
-        "outcome": "claimed", "delivery_id": "delivery", "task_id": "task",
+        "outcome": "claimed", "delivery_evidence": {}, "delivery_id": "delivery", "task_id": "task",
         "delivery_kind": delivery_kind,
         "lease_token": "token", "target_context": {
             "org_id": "org", "transport": "smart_robot", "chatid": "chat",
@@ -92,11 +105,11 @@ async def test_worker_checkpoints_each_item_then_completes():
         WecomDeliveryItem("text:0", "text", "A"),
         WecomDeliveryItem("image:1", "image", "url"),
     ]
-    sender.send = AsyncMock(return_value=True)
+    sender.send_receipt = AsyncMock(return_value="accepted")
 
     assert await WecomDeliveryWorker(db, sender).run_once() is True
 
-    assert sender.send.await_count == 2
+    assert sender.send_receipt.await_count == 2
     complete = [call for call in db.calls if call[0].startswith("complete_")][0]
     assert complete[1]["p_delivered_items"].obj == ["image:1", "text:0"]
 
@@ -113,29 +126,29 @@ async def test_worker_skips_checkpointed_item_after_retry():
         WecomDeliveryItem("text:0", "text", "A"),
         WecomDeliveryItem("image:1", "image", "url"),
     ]
-    sender.send = AsyncMock(return_value=True)
+    sender.send_receipt = AsyncMock(return_value="accepted")
 
     await WecomDeliveryWorker(db, sender).run_once()
 
-    sender.send.assert_awaited_once()
-    assert sender.send.call_args.args[1].key == "image:1"
+    sender.send_receipt.assert_awaited_once()
+    assert sender.send_receipt.call_args.args[1].key == "image:1"
 
 
 @pytest.mark.asyncio
-async def test_worker_completes_when_sender_skips_chart_only_message():
+async def test_worker_never_completes_when_sender_skips_chart_only_message():
     db = _DB({
         "claim_conversation_delivery": [_claim(["text:0"])],
-        "complete_conversation_delivery": [{"outcome": "delivered"}],
+        "fail_conversation_delivery": [{"outcome": "retry_scheduled"}],
     })
     sender = MagicMock()
     sender.build_items.return_value = []
-    sender.send = AsyncMock(return_value=True)
+    sender.send_receipt = AsyncMock(return_value="accepted")
 
     await WecomDeliveryWorker(db, sender).run_once()
 
-    sender.send.assert_not_awaited()
-    complete = [call for call in db.calls if call[0].startswith("complete_")][0]
-    assert complete[1]["p_delivered_items"].obj == ["text:0"]
+    sender.send_receipt.assert_not_awaited()
+    assert db.calls[-1][0] == "fail_conversation_delivery"
+    assert db.calls[-1][1]["p_delivered_items"].obj == ["text:0"]
 
 
 @pytest.mark.asyncio
@@ -146,9 +159,10 @@ async def test_worker_schedules_retry_with_saved_checkpoints_on_send_failure():
     })
     sender = MagicMock()
     sender.build_items.side_effect = lambda task, message, _context, **_kwargs: [
+        WecomDeliveryItem("text:0", "text", "A"),
         WecomDeliveryItem("image:1", "image", "url"),
     ]
-    sender.send = AsyncMock(return_value=False)
+    sender.send_receipt = AsyncMock(return_value="retryable")
 
     await WecomDeliveryWorker(db, sender).run_once()
 
@@ -160,13 +174,13 @@ async def test_worker_schedules_retry_with_saved_checkpoints_on_send_failure():
 async def test_worker_stops_when_checkpoint_ownership_is_lost():
     db = _DB({
         "claim_conversation_delivery": [_claim()],
-        "renew_conversation_delivery": [{"outcome": "ownership_lost"}],
+        "delivery_item_evidence": [{"outcome": "ownership_lost"}],
     })
     sender = MagicMock()
     sender.build_items.side_effect = lambda task, message, _context, **_kwargs: [
         WecomDeliveryItem("text:0", "text", "A"),
     ]
-    sender.send = AsyncMock(return_value=True)
+    sender.send_receipt = AsyncMock(return_value="accepted")
 
     await WecomDeliveryWorker(db, sender).run_once()
 
@@ -191,18 +205,19 @@ async def test_worker_loads_input_message_for_web_user_delivery():
         "renew_conversation_delivery": [{"outcome": "renewed"}],
         "complete_conversation_delivery": [{"outcome": "delivered"}],
     })
+    db.message["id"] = "input-message"
     sender = MagicMock()
     sender.build_items.return_value = [
         WecomDeliveryItem("web-user:text", "text", "来自 Web：\n天气")
     ]
-    sender.send = AsyncMock(return_value=True)
+    sender.send_receipt = AsyncMock(return_value="accepted")
 
     await WecomDeliveryWorker(db, sender).run_once()
 
     assert sender.build_items.call_args.kwargs == {
         "delivery_kind": "web_user_message"
     }
-    assert sender.build_items.call_args.args[1]["id"] == "message"
+    assert sender.build_items.call_args.args[1]["id"] == "input-message"
 
 
 def test_claim_rejects_unknown_delivery_kind():
@@ -245,3 +260,70 @@ async def test_worker_renew_rejects_lost_fencing_token():
         await worker._renew(claim)
 
     assert type(error.value).__name__ == "_DeliveryOwnershipLost"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reservation", [
+    {"outcome": "reserved"}, {"outcome": "reserved", "reservation_token": "bad"},
+    {"outcome": "ownership_lost"}, {"outcome": "conflict"}, {"outcome": "invalid"},
+    None,
+])
+async def test_no_send_without_current_reservation(reservation):
+    db = _DB({
+        "claim_conversation_delivery": [_claim()],
+        "delivery_item_evidence": [reservation],
+    })
+    sender = MagicMock()
+    sender.build_items.return_value = [WecomDeliveryItem("text", "text", "A")]
+    await WecomDeliveryWorker(db, sender).run_once()
+    sender.send_receipt.assert_not_called()
+    assert [name for name, _ in db.calls] == ["claim_conversation_delivery", "delivery_item_evidence"]
+
+
+@pytest.mark.asyncio
+async def test_lost_ack_does_not_submit_a_second_item_or_fail():
+    db = _DB({
+        "claim_conversation_delivery": [_claim()],
+        "delivery_item_evidence": [
+            {"outcome": "reserved", "reservation_token": "f040e969-e381-4182-b3cb-ea6320472e03"},
+            {"outcome": "ownership_lost"},
+        ],
+    })
+    sender = MagicMock()
+    sender.build_items.return_value = [WecomDeliveryItem(str(i), "text", "A") for i in range(2)]
+    sender.send_receipt = AsyncMock(return_value="accepted")
+    await WecomDeliveryWorker(db, sender).run_once()
+    sender.send_receipt.assert_awaited_once()
+    assert [p["p_state"] for _, p in db.calls[1:]] == ["reserved", "accepted"]
+
+
+@pytest.mark.asyncio
+async def test_permission_rechecked_per_item_and_error_text_not_stored(_authorize):
+    db = _DB({
+        "claim_conversation_delivery": [_claim()],
+        "fail_conversation_delivery": [{"outcome": "retry_scheduled"}],
+    })
+    sender = MagicMock()
+    sender.build_items.return_value = [WecomDeliveryItem(str(i), "text", "A") for i in range(2)]
+    sender.send_receipt = AsyncMock(return_value="accepted")
+    _authorize.side_effect = [None, PermissionError("private detail")]
+    await WecomDeliveryWorker(db, sender).run_once()
+    sender.send_receipt.assert_awaited_once()
+    assert db.calls[-1][1]["p_delivered_items"].obj == ["0"]
+    assert "private detail" not in db.calls[-1][1]["p_error"]
+
+
+def test_distinct_sources_versions_and_manifest():
+    from services.wecom.delivery_evidence import conversation_version, scheduled_version
+
+    task = {"id": "task"}
+    message = {"id": "m", "content": [{"type": "text", "text": "A"}]}
+    assert len({
+        conversation_version(task, "assistant_terminal", message),
+        conversation_version(task, "web_user_message", message),
+        conversation_version(task, "assistant_terminal", dict(message, content=[])),
+        conversation_version(task, "assistant_terminal", dict(message, context_revision=1)),
+        scheduled_version("task", "result", message),
+        scheduled_version("task", "owner_alert", message),
+        scheduled_version("task", "result", dict(message, content=[])),
+    }) == 7

@@ -49,12 +49,12 @@ def test_build_items_combines_stream_text_into_one_checkpoint():
     )
 
     assert items == [
+        WecomDeliveryItem("image:3", "image", "https://cdn/a.png"),
         WecomDeliveryItem(
             "stream:text",
             "text",
             "第一段\n\n第二段\n\n数据图表（原始数据）\n\n```json\n{}\n```",
         ),
-        WecomDeliveryItem("image:3", "image", "https://cdn/a.png"),
     ]
 
 

@@ -228,9 +228,28 @@
 
 **恢复帮助。** [错误案例](../../backend/services/handlers/chat/catalog_recovery.py)核对当前主体、输入版本、调用编号和当轮可用定义，再从 `ToolResult.business_facts()` 读取提交阶段。例如图片处理器报告未派发，但同时给出子任务编号，此时阶段为未知。模型收到的提示与[原回执](../../backend/services/tools/result.py)保持一致。提示仅用于解释，不能凭错误标识、调用编号或相同参数重发业务。参见[矛盾证据对照](../../backend/tests/test_arch_contracts.py)。
 
-**聊天与历史。** [聊天请求准备](../../backend/services/handlers/chat/stream_setup.py)在每次采样前复核当前权限，再由 `project_messages` 在请求副本中附上工具事实，核对 `platform_metadata.source=platform_tool_result` 与宿主原记录。工具正文即使仿写同样的标识，也不能作为平台证据。[步骤](../../backend/services/handlers/chat/tool_loop.py)经[消息结构](../../backend/schemas/message.py)保留 `business_facts`。[步骤卡](../../frontend/src/components/chat/message/ToolStepCard.tsx)结合已有执行标识显示查空、部分、等待等状态。[实时与回放合并](../../frontend/src/stores/slices/streamingUiActions.ts)可直接接收完整终态，迟到的运行通知不能使终态倒退。同号终态的可见来源不同则分别保留。完整受限回执会替换同名同号的旧步骤，移除旧输入和代码，后到的普通回放不能重新展示已撤销内容。核对无可见步骤的调用时，按[同次提议](../../backend/services/handlers/tool_digest.py)关联，跨尝试相同编号不能互相覆盖。
+**聊天与历史。** [聊天请求准备](../../backend/services/handlers/chat/stream_setup.py)在每次采样前复核当前权限，再由 `project_messages` 在请求副本中附上工具事实，核对 `platform_metadata.source=platform_tool_result` 与宿主原记录。工具正文即使仿写同样的标识，也不能作为平台证据。[步骤](../../backend/services/handlers/chat/tool_loop.py)经[消息结构](../../backend/schemas/message.py)保留 `business_facts`。[步骤卡](../../frontend/src/components/chat/message/ToolStepCard.tsx)结合已有执行标识显示查空、部分、等待等状态。[实时与回放合并](../../frontend/src/utils/toolStepProjection.ts)可直接接收完整终态，迟到的运行通知不能使终态倒退。同号终态的可见来源不同则分别保留。完整受限回执会替换同名同号的旧步骤，移除旧输入和代码，后到的普通回放不能重新展示已撤销内容。核对无可见步骤的调用时，按[同次提议](../../backend/services/handlers/tool_digest.py)关联，跨尝试相同编号不能互相覆盖。
 
 **通用循环与定时任务。** [通用循环](../../backend/services/agent/tool_loop_executor.py)在 `LoopResult.tool_outcomes` 中保留原工具名和状态，并按轮次、尝试和调用记录事实。本地调用沿用审计口径。供应商内置事件单列为 `origin=builtin`，只取同一次实际消费的托管结果及可公开来源。声明可用不能证明已执行，内置事件不计入本地成功工具。
+
+### 步骤、正文与成果展示
+
+[公开投影](../../backend/services/public_tool_steps.py)用于通知、恢复和历史展示，不改模型输入或原始执行记录。受限步骤只留结构信息和受限提示。未执行不展示结果，已受理仍可等待产物。失败提示不得透出内部路径或供应商诊断原文。生图步骤保留状态，图片由原图片块展示。
+
+[历史渲染](../../frontend/src/components/chat/message/MessageContentBlocks.tsx)在原消息内按工具名、调用编号和来源匹配，只有唯一且仍在运行的无来源预览可以补上来源。保留原块序号供引用。旧数据缺少身份或结果证据时不猜配。步骤协议没有通用的“被取代”标识，不能按同名工具、文字变化或用户改口推定旧操作失效。方法候选和变更单按各自版本与状态核对。
+
+**正文与引用（J16）。** 按结构化块识别真实表单和稿件。无表单时保留提及“任务预览”的正文，生图后也保留纠错说明。对照同一条消息的复制、选区引用、历史及已有分享入口，核对可见内容与原块归属。
+
+**流式表格（P10）。** 流式正文只更新有替换依据的块或已知的末尾草稿，不按相同文案去重。[表格导出](../../frontend/src/utils/tableExport.ts)按助手正文各自的 Markdown 块解析，代码围栏内的示例不导出。多个表按原顺序合并，保留每张表的表头和重复数据行。
+
+[工作区文件卡](../../frontend/src/components/chat/media/WorkspaceFileCard.tsx)预览和下载均重新核对当前文件权限。旧链接仅作定位，拒绝后不换路径重试。文件同址更新后不能据此还原历史内容，独立图片和视频的历史版本也须另有版本记录。Office 转换见[预览缓存隔离](TECH_预览适配器架构.md#工作区转换缓存隔离)。
+
+### 消息操作与专项反馈
+
+[消息操作](../../frontend/src/components/chat/message/MessageActions.tsx)按会话和消息隔离复制与分享状态，空内容不发起文字分享，身份失配时停止操作。普通消息没有通用点赞、点踩或朗读服务，不显示空入口。专项评分只更新原对象，不触发生成、重新投递或发布。
+
+- [聊天图片](../../backend/services/handlers/chat_image_controls.py)按当前用户、组织、个人会话、原助手消息和冻结请求核实图片任务。聊天卡带消息与会话编号时只允许当前版本。原任务入口仍可核验有版本关系的旧图，详情项目按原项目归属校验。同一版本相同评分不重复写入。
+- [方法反馈](../../frontend/src/services/skillCreation.ts)区分候选编号和试用记录编号，按原对象核对服务端保存结果。切换身份或对象时不能把迟到回执算到新对象。评分不能代替批准。
 
 ### 交付目标与证据核验
 
@@ -252,7 +271,7 @@
 | 来源与读取 | 搜索命中可证明定位，读取需另有读取回执。仅明确允许内置来源的目标可计入本次已核实、完成且有来源的托管结果。内置事件不能替代必需的本地方法。 |
 | 文件 | [沙盒回执](../../backend/services/sandbox/output_receipts.py)核对本次生成或变更及交付前的版本和内容摘要。XLSX 还要通过安全检查并能实际打开工作表。文件名、修改时间或模型声称已生成均不足。 |
 
-**部分与送达。** 默认全部达标。显式批准 `allow_partial` 后，至少一项完整，且缺口仅为未限定来源、新鲜度、期间或版本的普通结果目标时，才可保留部分交付资格。仍须满足必需方法、循环正常结束和非空最终综合等条件。[目标展示](../../frontend/src/components/scheduled-tasks/DeliveryGoals.tsx)区分覆盖情况与检查结论。检查失败不能按成功结果计费、投递。检查通过后仍查通知条件、[执行记录](../../backend/services/scheduler/task_executor.py)及[投递回执](../../backend/services/scheduler/delivery_worker.py)确认是否送达。
+**部分与送达。** 默认全部达标。显式批准 `allow_partial` 后，至少一项完整，且缺口仅为未限定来源、新鲜度、期间或版本的普通结果目标时，才可保留部分交付资格。仍须满足必需方法、循环正常结束和非空最终综合等条件。[目标展示](../../frontend/src/components/scheduled-tasks/DeliveryGoals.tsx)区分覆盖情况与检查结论。检查失败不能按成功结果计费、投递。检查通过后仍查通知条件、[执行记录](../../backend/services/scheduler/task_executor.py)及[分目标回执](TECH_定时任务可靠投递.md#分目标核对)区分网页保存、渠道受理与送达证据。
 
 对照用例见[聊天计数](../../backend/tests/test_task_requirement_coverage_31.py)、[定时目标](../../backend/tests/test_scheduled_goals_31.py)和[交付判定](../../backend/tests/test_scheduled_delivery_32.py)。
 

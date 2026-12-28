@@ -44,6 +44,30 @@ describe('streamingSlice - thinking methods', () => {
     expect(store.getState().optimisticMessages.get('conv_1')?.[0].content).toEqual([saved]);
   });
 
+  it('retains same-text independent blocks and folds only identical restored receipts', () => {
+    const state = store.getState();
+    state.startStreaming('conv_1', 'msg_1');
+    const receipt = { type: 'tool_step', tool_call_id: 'a', tool_name: 'search', status: 'completed' } as const;
+    const table = { type: 'text', text: '|方案|背景|\n|---|---|\n|二|浅灰色|\n' } as const;
+    state.restoreStreamingBlocks('conv_1', [table, receipt, receipt, table], '');
+    const saved = { ...table, content_artifact_id: 'another' };
+    state.appendContentBlock('conv_1', saved);
+    expect(store.getState().optimisticMessages.get('conv_1')?.[0].content).toEqual([table, receipt, table, saved]);
+  });
+
+  it('does not fold independent delivery IDs or replace their same-text prefixes', () => {
+    const state = store.getState();
+    state.startStreaming('conv_1', 'msg_1');
+    const first = { type: 'text', text: '相同前言', content_delivery_id: 'other' } as const;
+    const legacy = { type: 'text', text: first.text, content_artifact_id: 'old' } as const;
+    const second = { type: 'text', text: first.text + '\n\n后续正文', content_delivery_id: 'body',
+      content_replaces_text: first.text } as const;
+    state.restoreStreamingBlocks('conv_1', [first], '');
+    state.appendContentBlock('conv_1', legacy);
+    state.appendContentBlock('conv_1', second);
+    expect(store.getState().optimisticMessages.get('conv_1')?.[0].content).toEqual([first, legacy, second]);
+  });
+
   it('keeps saved content separate from later progress and deduplicates replay', () => {
     const state = store.getState();
     state.startStreaming('conv_1', 'msg_1');

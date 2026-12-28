@@ -17,6 +17,8 @@ from schemas.websocket import (
     build_stream_end,
     build_thinking_chunk,
 )
+from services.public_tool_steps import public_blocks, public_step
+from services.tools.resource_access import public_receipt
 from services.conversation_delivery_store import (
     ConversationDeliveryStore,
     DeliverySession,
@@ -27,6 +29,52 @@ from services.agent.observability.chat_stream import ChatStreamDiagnostics
 _PERSIST_EVERY_CHUNKS = 20
 _DELIVERY_RETRY_ATTEMPTS = 3
 _DELIVERY_RETRY_BASE_SECONDS = 0.05
+
+
+def _merge_tool_step(blocks, update):
+    """Mirror mergeToolStep for Actor snapshots and accepted stream events."""
+    def facts(step):
+        return step.get("business_facts") or {}
+
+    call_id, name = update.get("tool_call_id"), update.get("tool_name")
+    matches = [i for i, step in enumerate(blocks) if step.get("type") == "tool_step"
+               and call_id and name and step.get("tool_call_id") == call_id
+               and step.get("tool_name") == name]
+    if matches and facts(update).get("restricted"):
+        # Restriction covers every earlier receipt of this invocation.
+        blocks[matches[0]] = update
+        for index in reversed(matches[1:]):
+            del blocks[index]
+        return True
+    if any(facts(blocks[i]).get("restricted") for i in matches):
+        return False
+
+    source = facts(update).get("source_ref")
+    exact = [i for i in matches if facts(blocks[i]).get("source_ref") == source]
+    if len(exact) > 1:
+        return False
+    if not exact and len(matches) == 1:
+        previous = blocks[matches[0]]
+        if previous.get("status") == "running" and not facts(previous).get("source_ref"):
+            exact = matches
+    status = update.get("status")
+    if not exact:
+        if matches and not source and status == "running":
+            return False
+        blocks.append(update)
+        return True
+
+    index = exact[0]
+    previous = blocks[index]
+    if status == "running" and (previous.get("status") != "running"
+            or not previous.get("execution_status") and update.get("execution_status") == "not_started"):
+        return False
+    if status not in ("running", "completed", "error", "cancelled") and previous.get("status") not in (
+        "running", "unknown",
+    ):
+        return False
+    blocks[index] = update
+    return True
 
 
 @dataclass(frozen=True)
@@ -149,29 +197,34 @@ class ActorWebSink:
         )
 
     async def on_block(self, block: dict[str, Any]) -> None:
-        replacement = block.get('content_replaces_text')
-        text_index = next((i for i in range(len(self._blocks) - 1, -1, -1)
-                           if self._blocks[i].get('type') == 'text'), None)
-        if (not block.get('content_delivery_id') and block.get('content_artifact_id') and replacement and text_index is not None
-                and not self._blocks[text_index].get('content_artifact_id')
-                and self._blocks[text_index].get('text') == replacement
-                and block['text'].startswith(replacement + '\n\n')):
-            self._blocks.pop(text_index)
-        if block.get('content_artifact_id') and not block.get('content_delivery_id'):
-            if replacement and self._text.endswith(replacement):
-                self._text = self._text[:-len(replacement)] + block['text']
-            elif not self._text.endswith(block['text']):
-                self._text += block['text']
-        from .content_stream import upsert
-        updated = upsert(self._blocks, block, self._text, self._content_offsets)
-        if updated is not None:
-            self._text = updated
+        block = public_step(block)
+        if block.get("type") == "tool_step":
+            if not _merge_tool_step(self._blocks, block):
+                return
         else:
-            self._blocks.append(block)
-        if block.get('type') == 'content_text_delta':
-            await self.on_text(block['chunk'], content_delivery_id=block['content_delivery_id'],
-                               content_offset=block['content_offset'])
-            return
+            replacement = block.get('content_replaces_text')
+            text_index = next((i for i in range(len(self._blocks) - 1, -1, -1)
+                               if self._blocks[i].get('type') == 'text'), None)
+            if (not block.get('content_delivery_id') and block.get('content_artifact_id') and replacement and text_index is not None
+                    and not self._blocks[text_index].get('content_artifact_id')
+                    and self._blocks[text_index].get('text') == replacement
+                    and block['text'].startswith(replacement + '\n\n')):
+                self._blocks.pop(text_index)
+            if block.get('content_artifact_id') and not block.get('content_delivery_id'):
+                if replacement and self._text.endswith(replacement):
+                    self._text = self._text[:-len(replacement)] + block['text']
+                elif not self._text.endswith(block['text']):
+                    self._text += block['text']
+            from .content_stream import upsert
+            updated = upsert(self._blocks, block, self._text, self._content_offsets)
+            if updated is not None:
+                self._text = updated
+            else:
+                self._blocks.append(block)
+            if block.get('type') == 'content_text_delta':
+                await self.on_text(block['chunk'], content_delivery_id=block['content_delivery_id'],
+                                   content_offset=block['content_offset'])
+                return
         delivery_seq = await self._append_event(
             "content_block_add", {"block": block},
         )
@@ -193,37 +246,8 @@ class ActorWebSink:
 
     async def on_block_update(self, block: dict[str, Any]) -> None:
         """更新已投递的结构化 block，并通过同一交付会话持久化。"""
-        updated = dict(block)
-        tool_call_id = updated.get("tool_call_id")
-        if tool_call_id is None:
-            await self.on_block(updated)
-            return
-
-        for index, existing in enumerate(self._blocks):
-            if existing.get("tool_call_id") == tool_call_id:
-                self._blocks[index] = updated
-                break
-        else:
-            self._blocks.append(updated)
-
-        delivery_seq = await self._append_event(
-            "content_block_add", {"block": updated},
-        )
-        await self._send(
-            build_content_block_add(
-                task_id=self._delivery.push_task_id,
-                conversation_id=self._delivery.conversation_id,
-                message_id=self._delivery.message_id,
-                block=updated,
-                delivery_session_id=self._session.session_id if self._session else None,
-                stream_id=self._session.stream_id if self._session else None,
-                execution_attempt=(
-                    self._session.execution_attempt if self._session else None
-                ),
-                delivery_seq=delivery_seq,
-            )
-        )
-        await self._persist()
+        # Completed Actor calls have already passed project_workspace_receipts.
+        await self.on_block(public_receipt(block))
 
     async def on_tool_calls(
         self, _tool_calls: list[dict[str, Any]], _turn: int,
@@ -268,11 +292,15 @@ class ActorWebSink:
         """RESUME 时把 checkpoint 前已确认的 delivery 进度带入新 attempt。"""
         self._text = accumulated_content or ""
         self._content_offsets.clear()
-        from services.tools.resource_access import public_receipt
-        self._blocks = [
+        self._blocks = []
+        for block in public_blocks([
             public_receipt(block) for block in (accumulated_blocks or [])
             if isinstance(block, dict) and not block.get("internal_image_repair")
-        ]
+        ]):
+            if block.get("type") == "tool_step":
+                _merge_tool_step(self._blocks, block)
+            else:
+                self._blocks.append(block)
 
     async def _persist(self, *, required: bool = False) -> None:
         with self._diagnostics.measure("persist"):

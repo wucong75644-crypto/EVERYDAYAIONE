@@ -736,12 +736,13 @@ class TestPushToolStepUpdate:
         await ChatToolMixin._push_tool_step_update(
             mixin, "task1", "conv1", "msg1", "user1",
             "erp_agent", "tc_2",
-            success=False, output="连接超时", elapsed_ms=30000,
+            success=False, output="TimeoutError: /private/report upstream diagnostics", elapsed_ms=30000,
+            business_facts={"dispatch": "started", "business_status": "timeout", "coverage": "unknown"},
         )
 
         block = mock_ws.send_to_task_or_user.call_args[0][2]["payload"]["block"]
         assert block["status"] == "error"
-        assert block["output"] == "连接超时"
+        assert block["output"] == "工具执行超时"
 
     @pytest.mark.asyncio
     @patch("services.handlers.chat_tool_mixin.ws_manager")

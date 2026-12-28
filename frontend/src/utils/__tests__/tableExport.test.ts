@@ -138,3 +138,21 @@ describe('exportToCsv', () => {
     expect(createObjectURL).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('GFM table boundaries', () => {
+  const table = '|名称|管道|\n|---|---|\n|A\\|B|`cat a \\| sort`|';
+  it('resolves literal and inline code pipes without splitting cells', () => {
+    expect(extractTables(table)).toEqual([[['名称', '管道'], ['A|B', 'cat a | sort']]]);
+  });
+  it('keeps independent tables in order around a verbatim code example', () => {
+    const literal = '````markdown\n```\n' + table + '\n```\n````';
+    const body = [table, literal, '名称 | 管道\n--- | ---\nA | B'].join('\n\n');
+    expect(extractTables(body)).toEqual([
+      [['名称', '管道'], ['A|B', 'cat a | sort']], [['名称', '管道'], ['A', 'B']],
+    ]);
+    expect(body).toContain(literal);
+  });
+  it.each(['~~~\n' + table + '\n~~~', '```md\n' + table, '|a|b|', '    ' + table.replaceAll('\n', '\n    ')])(
+    'does not expose code or lone rows as tables: %s', text => expect(hasMarkdownTable(text)).toBe(false),
+  );
+});

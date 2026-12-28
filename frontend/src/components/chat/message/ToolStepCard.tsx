@@ -12,6 +12,7 @@ import { MESSAGE_CONTENT_LAYOUT } from './messageContentLayout';
 import type { ToolStepPart } from '../../../types/message';
 
 const receiptLabels: Partial<Record<NonNullable<ToolStepPart['execution_status']>, string>> = {
+  not_started: '未执行',
   uncertain: '状态未知',
   partial: '部分完成',
   accepted: '已受理',
@@ -20,6 +21,7 @@ const receiptLabels: Partial<Record<NonNullable<ToolStepPart['execution_status']
 };
 
 const businessLabels: Partial<Record<NonNullable<ToolStepPart['business_facts']>['business_status'], string>> = {
+  success: '已完成',
   error: '失败',
   empty: '查询为空',
   partial: '部分完成',
@@ -37,7 +39,7 @@ interface ToolStepCardProps {
   toolName: string;
   toolCallId: string;
   notStarted?: boolean;
-  status: 'running' | 'completed' | 'error' | 'cancelled';
+  status?: ToolStepPart['status'];
   code?: string;
   output?: string;
   input?: string;
@@ -75,30 +77,52 @@ export default memo(function ToolStepCard({
   toolCallId,
   executionStatus,
   businessFacts,
-  notStarted = executionStatus === 'not_started',
+  notStarted,
   status,
   code: streamedCode,
-  output,
+  output: streamedOutput,
   input: streamedInput,
   elapsedMs,
   displayLabel,
 }: ToolStepCardProps) {
   const [expanded, setExpanded] = useState(false);
   const label = displayLabel || getToolLabel(toolName);
-  // Merged stream previews may still carry arguments from before the approval gate.
-  const pendingApproval = status !== 'running' && executionStatus === 'confirmation_required';
-  const code = pendingApproval ? undefined : streamedCode;
-  const input = pendingApproval ? undefined : streamedInput;
-  const hasContent = !!(code || output || input);
-  // running 不可展开（无内容）；cancelled 即使无 output 也可展开（用户看输入参数）
-  const canExpand = hasContent && status !== 'running';
-  const businessStatus = businessFacts?.business_status;
-  const businessLabel = status !== 'running' && businessStatus && Object.hasOwn(businessLabels, businessStatus)
-    ? businessLabels[businessStatus] : undefined;
-  const completedLabel = status === 'completed' && !businessStatus ? '调用已返回' : undefined;
-  const receipt = executionStatus && Object.hasOwn(receiptLabels, executionStatus)
-    ? receiptLabels[executionStatus] : businessLabel ?? completedLabel;
-  const isCancelled = executionStatus === 'cancelled' || (!receipt && status === 'cancelled');
+  const business = businessFacts?.business_status;
+  const stage = businessFacts?.submission_state;
+  const restricted = businessFacts?.restricted === true;
+  const pending = executionStatus === 'confirmation_required' || stage === 'confirmation_required';
+  const isCancelled = executionStatus === 'cancelled' || business === 'cancelled' || status === 'cancelled';
+  const undispatched = notStarted || executionStatus === 'not_started' || business === 'not_started' || businessFacts?.dispatch === 'not_started'
+    || stage === 'not_dispatched' || stage === 'not_started' || stage === 'not_submitted';
+  const unknown = !status || status === 'unknown';
+  const canExpand = !restricted && !pending && !undispatched && !unknown && status !== 'running'
+    && !!(streamedCode || streamedOutput || streamedInput);
+  const receiptLabel = () => {
+    if (restricted) return '无权查看';
+    if (isCancelled) return '已取消';
+    if (pending) return '待确认';
+    if (executionStatus === 'uncertain' || stage === 'uncertain'
+        || stage === 'acceptance_unknown' || stage === 'outcome_unknown') return '状态未知';
+    if (undispatched) return status === 'running' && !executionStatus && !business ? '准备中' : '未执行';
+    if (stage === 'not_accepted') return '未受理';
+    if (stage === 'failed') return '失败';
+    if (stage === 'partial') return '部分完成';
+    if (business === 'error' || business === 'timeout' || business === 'plan') return businessLabels[business];
+    if (executionStatus && Object.hasOwn(receiptLabels, executionStatus)) return receiptLabels[executionStatus];
+    if (business === 'partial' || business === 'unknown') return businessLabels[business];
+    if (stage === 'accepted' || stage === 'submitted') return '已受理';
+    if (status === 'error') return '失败';
+    if (unknown) return '状态未知';
+    if (status === 'running') return '执行中';
+    if (business && Object.hasOwn(businessLabels, business)) return businessLabels[business];
+    return status === 'completed' ? '调用已返回' : '状态未知';
+  };
+  const receipt = receiptLabel();
+  const successful = status === 'completed' && business === 'success' && !executionStatus
+    && (!stage || stage === 'completed') && !undispatched && !restricted;
+  const code = streamedCode;
+  const input = streamedInput;
+  const output = streamedOutput;
 
   return (
     <div
@@ -112,8 +136,10 @@ export default memo(function ToolStepCard({
       {/* Header — 始终可见 */}
       <button
         type="button"
+        aria-expanded={canExpand ? expanded : undefined}
+        aria-disabled={!canExpand}
         onClick={() => canExpand && setExpanded((p) => !p)}
-        className={`flex w-full items-center gap-2 px-3 py-2 text-left ${
+        className={`flex w-full flex-wrap items-center gap-2 px-3 py-2 text-left ${
           canExpand ? 'cursor-pointer hover:bg-bg-subtle/80' : 'cursor-default'
         }`}
       >
@@ -137,54 +163,20 @@ export default memo(function ToolStepCard({
         </span>
 
         {/* 工具名 */}
-        <span className="font-medium text-text-secondary truncate flex-1">
+        <span className="font-medium text-text-secondary min-w-0 flex-auto basis-20 [overflow-wrap:anywhere]">
           {label}
         </span>
 
         {/* 状态标签 */}
-        {receipt && (
-          <span className="flex items-center gap-1 text-text-secondary shrink-0">
-            <span>{receipt}</span>
-            {elapsedMs != null && <span className="text-text-disabled">{formatElapsed(elapsedMs)}</span>}
-          </span>
-        )}
-        {!receipt && status === 'running' && (
-          <span className="flex items-center gap-1 text-text-tertiary shrink-0">
-            <span className="thinking-dots" style={{ fontSize: '8px' }}>
-              <span className="thinking-dot" />
-              <span className="thinking-dot" />
-              <span className="thinking-dot" />
-            </span>
-            <span>{notStarted ? '准备中' : '执行中'}</span>
-          </span>
-        )}
-        {!receipt && status === 'completed' && (
-          <span className="flex items-center gap-1 text-green-600 dark:text-green-400 shrink-0">
-            <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M5 13l4 4L19 7" />
-            </svg>
-            {elapsedMs != null && <span className="text-text-disabled">{formatElapsed(elapsedMs)}</span>}
-          </span>
-        )}
-        {!receipt && status === 'error' && (
-          <span className="flex items-center gap-1 text-red-500 shrink-0">
-            <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M6 18L18 6M6 6l12 12" />
-            </svg>
-            <span>{notStarted ? '未执行' : '失败'}</span>
-            {elapsedMs != null && <span className="text-text-disabled ml-0.5">{formatElapsed(elapsedMs)}</span>}
-          </span>
-        )}
-        {!receipt && status === 'cancelled' && (
-          <span className="flex items-center gap-1 text-yellow-600 dark:text-yellow-500 shrink-0">
-            <span className="text-[10px]">⏸</span>
-            <span>已中断</span>
-          </span>
-        )}
+        <span className={`flex min-w-0 flex-wrap items-center gap-1 ${successful
+          ? 'text-green-600 dark:text-green-400' : 'text-text-secondary'}`}>
+          <span>{receipt}</span>
+          {!restricted && elapsedMs != null && <span className="text-text-disabled">{formatElapsed(elapsedMs)}</span>}
+        </span>
       </button>
 
       {/* 折叠内容区：Input（调用参数）+ Result（返回结果），对齐 Claude 风格 */}
-      {expanded && hasContent && (
+      {expanded && canExpand && (
         <div className="border-t border-border-default/40 px-3 py-2 space-y-2">
           {/* Input：调用参数（code_execute 显示代码，其他工具显示 JSON 参数） */}
           {code && (
@@ -209,7 +201,7 @@ export default memo(function ToolStepCard({
             <div>
               <div className="text-[10px] font-medium text-text-tertiary mb-1 uppercase tracking-wider">Result</div>
               <pre className={`rounded-md p-2 overflow-x-auto text-[11px] leading-relaxed max-h-60 overflow-y-auto whitespace-pre-wrap ${
-                !receipt && status === 'error'
+                status === 'error'
                   ? 'bg-red-50 text-red-600 dark:bg-red-950/30 dark:text-red-400'
                   : 'bg-[var(--color-bg-primary)] border border-border-default/40 text-text-secondary'
               }`}>
@@ -221,7 +213,7 @@ export default memo(function ToolStepCard({
           {isCancelled && !output && (
             <div className="text-[11px] text-yellow-700 dark:text-yellow-500 flex items-center gap-1.5">
               <span>⏸</span>
-              <span>用户中断了执行（结果不可用）</span>
+              <span>已取消（结果不可用）</span>
             </div>
           )}
         </div>

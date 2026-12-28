@@ -8,6 +8,10 @@ from typing import Any, Mapping
 
 from loguru import logger
 
+from services.wecom.delivery_evidence import (
+    EvidenceStopped, RetryableSend, deliver_items, scheduled_version,
+)
+from services.wecom.delivery_scope import scheduled_scope, scheduled_web_scope
 from services.wecom.delivery_sender import WecomDeliveryItem, WecomDeliverySender
 
 
@@ -40,7 +44,9 @@ class ScheduledTaskDeliveryClaim:
             or kind not in {"result", "owner_alert"}
             or target.get("type") not in {"wecom_user", "wecom_group", "web"}
             or (target.get("type") == "web" and not (target.get("user_id") and target.get("conversation_id")))
-            or (target.get("type") != "web" and not target.get("chatid"))
+            or (target.get("type") != "web" and (
+                not target.get("chatid") or not isinstance(result.get("delivery_evidence"), dict)
+            ))
         ):
             raise RuntimeError("SCHEDULED_TASK_DELIVERY_CLAIM_INVALID")
         return cls(
@@ -157,19 +163,25 @@ class ScheduledTaskDeliveryWorker:
                     delivery_kind=claim.delivery_kind,
                 )
             else:
+                text = _format_payload(claim.payload)
+                if not text.strip():
+                    raise ValueError("EMPTY_DELIVERY")
                 items = [WecomDeliveryItem(
                     key=f"scheduled:{claim.delivery_id}",
                     kind="text",
-                    content=_format_payload(claim.payload),
+                    content=text,
                 )]
-            for item in items:
-                sent = await asyncio.wait_for(
-                    self._sender.send(context, item),
-                    timeout=self._send_timeout,
-                )
-                if not sent:
-                    raise RuntimeError("WECOM_WS_UNAVAILABLE")
+            await deliver_items(
+                self._rpc, "scheduled", claim,
+                scheduled_version(claim.run_id, claim.delivery_kind, claim.payload),
+                items, lambda: scheduled_scope(self._db, claim),
+                lambda item: asyncio.wait_for(
+                    self._sender.send_receipt(context, item), timeout=self._send_timeout,
+                ), set(),
+            )
             await self._complete(claim)
+        except EvidenceStopped:
+            logger.warning("scheduled_delivery_stopped | delivery_id={}", claim.delivery_id)
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -178,18 +190,18 @@ class ScheduledTaskDeliveryWorker:
     async def _deliver_web(self, claim):
         # Atomic, idempotent message insertion: a crash before lease completion
         # retries the same delivery ID without creating a second chat message.
-        result = await self._rpc("save_scheduled_web_delivery", {
-            "p_delivery_id": claim.delivery_id, "p_lease_token": claim.lease_token,
-        })
+        result = await scheduled_web_scope(self._db, claim, save=True)
         if result.get("outcome") not in {"saved", "existing"}:
             raise RuntimeError("SCHEDULED_WEB_DELIVERY_" + str(result.get("outcome")))
         from services.websocket_manager import ws_manager
         target = claim.target_context
         try:
+            await scheduled_web_scope(self._db, claim)
             await ws_manager.send_to_user(str(target["user_id"]), {
                 "type": "conversation_updated", "conversation_id": target["conversation_id"],
             }, org_id=claim.org_id)
             if result["outcome"] == "saved":
+                await scheduled_web_scope(self._db, claim)
                 await ws_manager.send_to_user(str(target["user_id"]), {
                     "type": "scheduled_task_result", "data": {
                         "run_id": claim.run_id, "message_id": result["message_id"],
@@ -227,7 +239,7 @@ class ScheduledTaskDeliveryWorker:
                 {
                     "p_delivery_id": claim.delivery_id,
                     "p_lease_token": claim.lease_token,
-                    "p_error": f"{type(error).__name__}: {error}",
+                    "p_error": "WECOM_WS_UNAVAILABLE" if isinstance(error, RetryableSend) else type(error).__name__,
                     "p_max_attempts": self._max_attempts,
                 },
             )
@@ -267,9 +279,9 @@ def _format_payload(payload: Mapping[str, Any]) -> str:
         return text
     lines = [text, "", "📎 **附件：**"]
     for file in files:
-        if not isinstance(file, Mapping):
+        if not isinstance(file, Mapping) or not file.get("url"):
             continue
         lines.append(
             f"- [{file.get('name', '附件')}]({file.get('url', '')})"
         )
-    return "\n".join(lines)
+    return "\n".join(lines) if len(lines) > 3 else text

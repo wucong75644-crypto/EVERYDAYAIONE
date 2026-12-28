@@ -35,6 +35,7 @@ function ImageAdapterComponent({
     <ImagePreviewModal
       imageUrl={imageUrl || null}
       filename={item.filename}
+      onDownload={item.onDownload}
       onClose={onClose}
       onPrev={() => onNavigate(index - 1)}
       onNext={() => onNavigate(index + 1)}

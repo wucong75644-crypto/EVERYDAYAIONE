@@ -13,6 +13,8 @@ import type { ComponentType, ExoticComponent } from 'react';
  * 预览项 — 统一的输入数据结构，所有调用方（工作区/聊天/输入框）都构造此类型。
  */
 export interface PreviewItem {
+  /** Reauthorize downloads independently of any cached preview. */
+  onDownload?: () => Promise<void>;
   /** CDN URL（首选）— 也可以是 blob URL（聊天输入框上传图） */
   url?: string;
   /** 图片缩略图 URL；仅用于列表/缩略条展示，不能用于下载或主体预览 */

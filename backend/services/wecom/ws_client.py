@@ -84,6 +84,7 @@ class WecomWSClient(WecomOutboundMixin):
         self.on_card_event = on_card_event
         self.org_id = org_id
 
+        self._pending_delivery: dict[str, tuple[object, asyncio.Future]] = {}
         self._ws: Optional[websockets.ClientConnection] = None
         self._is_connected = False
         self._should_run = True
@@ -366,7 +367,8 @@ class WecomWSClient(WecomOutboundMixin):
 
     async def _receive_loop(self) -> None:
         """接收并分发消息（不阻塞，消息处理在独立 task 中执行）"""
-        async for raw in self._ws:
+        socket = self._ws
+        async for raw in socket:
             self._last_recv_time = asyncio.get_event_loop().time()
             try:
                 data = json.loads(raw)
@@ -381,7 +383,9 @@ class WecomWSClient(WecomOutboundMixin):
                 asyncio.create_task(self._handle_msg_callback(data))
             elif cmd == WecomCommand.EVENT_CALLBACK:
                 asyncio.create_task(self._handle_event_callback(data))
-            elif not cmd and req_id.startswith("ping_"):
+            elif cmd is None and isinstance(req_id, str) and self._delivery_ack(socket, req_id, data):
+                continue
+            elif not cmd and isinstance(req_id, str) and req_id.startswith("ping_"):
                 # 心跳ACK：{"headers":{"req_id":"ping_xxx"},"errcode":0,"errmsg":"ok"}
                 self._hb_acked += 1
                 errcode = data.get("errcode")

@@ -24,7 +24,7 @@ describe('ToolStepCard', () => {
       rerender(<ToolStepCard {...props} status="error" executionStatus="confirmation_required" output="请确认" />);
       fireEvent.click(screen.getByRole('button'));
       expect(screen.getByText('待确认')).toBeDefined();
-      expect(screen.getByText('请确认')).toBeDefined();
+      expect(screen.queryByText('请确认')).toBeNull();
       expect(screen.queryByText('sensitive')).toBeNull();
     });
 
@@ -70,15 +70,15 @@ describe('ToolStepCard', () => {
       expect(screen.getByText(output)).toBeDefined();
     });
 
-    it('cancelled 状态显示"已中断"', () => {
+    it('cancelled 状态显示"已取消"', () => {
       render(<ToolStepCard {...baseProps} status="cancelled" output={undefined} input='{"x":1}' />);
-      expect(screen.getByText('已中断')).toBeDefined();
+      expect(screen.getByText('已取消')).toBeDefined();
     });
 
-    it('cancelled 状态无 output 时展开显示"用户中断了执行"', () => {
+    it('cancelled 状态无 output 时展开显示"已取消"', () => {
       render(<ToolStepCard {...baseProps} status="cancelled" output={undefined} input='{"x":1}' />);
       fireEvent.click(screen.getByRole('button'));
-      expect(screen.getByText('用户中断了执行（结果不可用）')).toBeDefined();
+      expect(screen.getByText('已取消（结果不可用）')).toBeDefined();
     });
 
     it('毫秒级耗时显示 ms 单位', () => {
@@ -156,4 +156,34 @@ describe('ToolStepCard', () => {
       expect(container.textContent).toContain('🔧');
     });
   });
+});
+
+it('removes even expanded previews on revocation, including stale code and output', () => {
+  const props = { toolName: 'code_execute', toolCallId: 'a', status: 'completed' as const,
+    code: 'private-code', input: 'private-input', output: 'private-output' };
+  const view = render(<ToolStepCard {...props} />);
+  fireEvent.click(screen.getByRole('button'));
+  expect(screen.getByText('private-output')).toBeVisible();
+  view.rerender(<ToolStepCard {...props} businessFacts={{
+    restricted: true, business_status: 'unknown', dispatch: 'unknown', coverage: 'unknown',
+  }} />);
+  expect(screen.getByText('无权查看')).toBeVisible();
+  fireEvent.click(screen.getByRole('button'));
+  expect(screen.queryByText(/private-/)).toBeNull();
+});
+
+it('keeps an explicit cancellation ahead of stale running and missing status neutral', () => {
+  const props = { toolName: 'file_search', toolCallId: 'b' };
+  const view = render(<ToolStepCard {...props} />);
+  expect(screen.getByText('状态未知')).toBeVisible();
+  view.rerender(<ToolStepCard {...props} executionStatus="cancelled" status="running" />);
+  expect(screen.getByText('已取消')).toBeVisible();
+  expect(screen.queryByText('执行中')).toBeNull();
+});
+
+it('does not reveal undispatched previews even when the invocation says completed', () => {
+  render(<ToolStepCard toolName="file_search" toolCallId="a" status="completed"
+    executionStatus="not_started" input="private-input" output="private-result" />);
+  fireEvent.click(screen.getByText('未执行'));
+  expect(screen.queryByText(/private-/)).toBeNull();
 });

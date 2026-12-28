@@ -299,3 +299,53 @@ async def test_progress_seed_omits_private_evidence_and_keeps_the_step():
     sink.seed_progress("", [internal])
     assert sink._blocks == [step]
     assert internal["_workspace_sources"] == {"list": ["internal"]}
+
+
+@pytest.mark.asyncio
+async def test_step_delivery_preserves_distinct_receipts_and_never_reopens_restricted_call():
+    store, ws = _DeliveryStore(), _WebSocket()
+    sink = ActorWebSink(_DB([]), _delivery(), asyncio.Event(), ws, store)
+    await sink.start()
+    preview = dict(type="tool_step", tool_name="read", tool_call_id="id", status="running")
+    first = dict(preview, status="completed", output="first", business_facts={"source_ref": "a" * 32})
+    second = dict(first, output="second", business_facts={"source_ref": "b" * 32})
+    other = dict(first, tool_name="other", output="independent")
+    await sink.on_block(preview)
+    await sink.on_block_update(first)
+    await sink.on_block_update(other)
+    await sink.on_block_update(second)
+    revised = dict(first, output="revised")
+    await sink.on_block_update(revised)
+    assert store.snapshots[-1][1] == [revised, other, second]
+    before = len(store.events)
+    await sink.on_block_update(preview)
+    await sink.on_block(dict(preview, business_facts=first["business_facts"]))
+    await sink.on_block_update(dict(first, status="unknown"))
+    assert len(store.events) == before == len(ws.messages)
+
+    await sink.on_block_update(dict(second, business_facts={"restricted": True}))
+    narrow, independent = store.snapshots[-1][1]
+    assert narrow["business_facts"]["restricted"] and "output" not in narrow
+    assert independent == other
+    assert store.events[-1][1]["block"] == ws.messages[-1][3]["payload"]["block"] == narrow
+    await sink.on_block_update(second)
+    await sink.on_block(revised)
+    assert len(store.events) == before + 1 == len(ws.messages)
+    assert store.snapshots[-1][1] == [narrow, other]
+
+
+@pytest.mark.asyncio
+async def test_resume_uses_same_step_merge_before_late_delivery():
+    store, ws = _DeliveryStore(), _WebSocket()
+    sink = ActorWebSink(_DB([]), _delivery(), asyncio.Event(), ws, store)
+    await sink.start()
+    pending = dict(type="tool_step", tool_name="read", tool_call_id="id", status="running")
+    started = dict(pending, execution_status="not_started")
+    final = dict(pending, status="completed", output="value", business_facts={"source_ref": "a" * 32})
+    sink.seed_progress("", [started, pending, final, pending])
+    assert sink._blocks == [final]
+    await sink.on_block_update(started)
+    assert sink._blocks == [final] and len(store.events) == 1
+    sink.seed_progress("", [pending])
+    await sink.on_block_update(started)
+    assert sink._blocks == [pending] and len(store.events) == 1

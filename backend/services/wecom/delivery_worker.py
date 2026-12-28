@@ -9,6 +9,10 @@ from typing import Any, Mapping
 from loguru import logger
 from psycopg.types.json import Jsonb
 
+from services.wecom.delivery_evidence import (
+    EvidenceStopped, RetryableSend, deliver_items, conversation_version,
+)
+from services.wecom.delivery_scope import conversation_scope
 from services.wecom.delivery_sender import WecomDeliverySender
 
 
@@ -33,7 +37,8 @@ class WecomDeliveryClaim:
             raise RuntimeError("WECOM_DELIVERY_CLAIM_INVALID")
         context = result.get("target_context")
         items = result.get("delivered_items")
-        if not isinstance(context, Mapping) or not isinstance(items, list):
+        if (not isinstance(context, Mapping) or not isinstance(items, list)
+                or not isinstance(result.get("delivery_evidence"), dict)):
             raise RuntimeError("WECOM_DELIVERY_CLAIM_INVALID")
         delivery_kind = str(
             result.get("delivery_kind") or "assistant_terminal"
@@ -133,19 +138,21 @@ class WecomDeliveryWorker:
         try:
             task = await self._load_row("tasks", claim.task_id)
             message = await self._load_message(task, claim.delivery_kind)
-            for item in self._sender.build_items(
-                task,
-                message,
-                claim.target_context,
-                delivery_kind=claim.delivery_kind,
-            ):
-                if item.key in checkpoints:
-                    continue
-                if not await self._send_with_lease(claim, item):
-                    raise RuntimeError(f"WECOM_SEND_FAILED:{item.key}")
-                checkpoints.add(item.key)
-                await self._checkpoint(claim, checkpoints)
+            version = conversation_version(task, claim.delivery_kind, message)
+            items = self._sender.build_items(
+                task, message, claim.target_context, delivery_kind=claim.delivery_kind,
+            )
+
+            async def authorize():
+                await conversation_scope(self._db, claim, task, message)
+
+            await deliver_items(
+                self._rpc, "conversation", claim, version, items, authorize,
+                lambda item: self._send_with_lease(claim, item), checkpoints,
+            )
             await self._complete(claim, checkpoints)
+        except EvidenceStopped:
+            logger.warning("wecom_delivery_stopped | delivery_id={}", claim.delivery_id)
         except _DeliveryOwnershipLost:
             logger.warning(
                 f"wecom_delivery_ownership_lost | delivery_id={claim.delivery_id}"
@@ -159,9 +166,9 @@ class WecomDeliveryWorker:
         self,
         claim: WecomDeliveryClaim,
         item: Any,
-    ) -> bool:
+    ) -> str:
         send_task = asyncio.create_task(
-            self._sender.send(claim.target_context, item)
+            self._sender.send_receipt(claim.target_context, item)
         )
         try:
             while True:
@@ -170,7 +177,7 @@ class WecomDeliveryWorker:
                     timeout=self._lease_seconds / 3,
                 )
                 if done:
-                    return bool(await send_task)
+                    return await send_task
                 await self._renew(claim)
         finally:
             if not send_task.done():
@@ -185,25 +192,6 @@ class WecomDeliveryWorker:
                 "p_lease_token": claim.lease_token,
                 "p_lease_seconds": self._lease_seconds,
                 "p_delivered_items": None,
-            },
-        )
-        if result.get("outcome") in _OWNERSHIP_LOST:
-            raise _DeliveryOwnershipLost
-        if result.get("outcome") != "renewed":
-            raise RuntimeError("WECOM_DELIVERY_RENEW_INVALID")
-
-    async def _checkpoint(
-        self,
-        claim: WecomDeliveryClaim,
-        checkpoints: set[str],
-    ) -> None:
-        result = await self._rpc(
-            "renew_conversation_delivery",
-            {
-                "p_delivery_id": claim.delivery_id,
-                "p_lease_token": claim.lease_token,
-                "p_lease_seconds": self._lease_seconds,
-                "p_delivered_items": Jsonb(sorted(checkpoints)),
             },
         )
         if result.get("outcome") in _OWNERSHIP_LOST:
@@ -240,7 +228,7 @@ class WecomDeliveryWorker:
             {
                 "p_delivery_id": claim.delivery_id,
                 "p_lease_token": claim.lease_token,
-                "p_error": f"{type(error).__name__}: {error}",
+                "p_error": "WECOM_WS_UNAVAILABLE" if isinstance(error, RetryableSend) else type(error).__name__,
                 "p_delivered_items": Jsonb(sorted(checkpoints)),
                 "p_max_attempts": self._max_attempts,
             },

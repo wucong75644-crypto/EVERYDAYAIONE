@@ -8,6 +8,7 @@
  * 壳逻辑（位置/ESC/外部关闭/样式）走 BaseContextMenu，这里只负责拼业务回调。
  */
 
+import { useActionScope } from '../message/useActionScope';
 import { useDraftScope } from '../../../hooks/useDraftSlot';
 import { bindQuote, type QuoteSelection } from '../message/textQuote';
 import { Quote, Copy } from 'lucide-react';
@@ -40,10 +41,12 @@ export default function TextContextMenu({
   onClose,
 }: TextContextMenuProps) {
   // 有选中片段就引用/复制片段，否则用全文
+  const { current: active, invalid } = useActionScope();
   const draft = useDraftScope();
   const effectiveText = selectedText.trim() ? selectedText : fullText;
 
   const handleQuote = async () => {
+    if (!active()) return;
     const slot = draft?.slot;
     const current = draft?.startQuote();
     onClose();
@@ -66,11 +69,12 @@ export default function TextContextMenu({
   };
 
   const handleCopy = async () => {
+    if (!active()) return;
     try {
       await navigator.clipboard.writeText(effectiveText);
-      toast.success('已复制到剪贴板');
+      if (active()) toast.success('已复制到剪贴板');
     } catch {
-      toast.error('复制失败');
+      if (active()) toast.error('复制失败');
     }
     onClose();
   };
@@ -80,5 +84,6 @@ export default function TextContextMenu({
     { label: '复制', icon: Copy, onClick: handleCopy, tone: 'secondary' },
   ];
 
+  if (invalid) return null;
   return <BaseContextMenu x={x} y={y} items={items} closing={closing} onClose={onClose} />;
 }

@@ -156,6 +156,15 @@ export default memo(function MessageItem({
     return null;
   }, [message.role, message.status, message.generation_params, hasImage, hasVideo, genParams]);
 
+  // Match MessageBubbleContent's Markdown boundaries. A fence in one
+  // independently rendered block cannot hide a table in the next.
+  const markdownBlocks = useMemo(() => {
+    if (isUser || chatImage || bubbleTextInfo || (isErrorMessage && !hasMultiBlocks)) return [];
+    return hasMultiBlocks
+      ? message.content.flatMap(part => part.type === 'text' && part.text ? [part.text] : [])
+      : [textContent];
+  }, [isUser, chatImage, bubbleTextInfo, isErrorMessage, hasMultiBlocks, message.content, textContent]);
+
   // 占位符信息（传给 MessageMedia，用于控制灰色占位符显示）
   const mediaPlaceholderInfo = useMemo(() => {
     if (message.role !== 'assistant' || message.status !== 'pending') return null;
@@ -207,7 +216,7 @@ export default memo(function MessageItem({
   }, [message.role, message.status, message.generation_params, hasImage, hasVideo, isStreaming]);
 
   const [textContextMenu, setTextContextMenu] = useState<{
-    x: number; y: number; selectedText: string; source: QuoteSelection | null;
+    origin: typeof message; x: number; y: number; selectedText: string; source: QuoteSelection | null;
   } | null>(null);
 
   const handleBubbleContextMenu = useCallback((e: React.MouseEvent) => {
@@ -220,7 +229,7 @@ export default memo(function MessageItem({
     if (!isUser && !range) return;
     const source = locateSelection(message, target, range);
     e.preventDefault();
-    setTextContextMenu({ x: e.clientX, y: e.clientY, selectedText: range?.toString() ?? '', source });
+    setTextContextMenu({ origin: message, x: e.clientX, y: e.clientY, selectedText: range?.toString() ?? '', source });
   }, [isUser, isStreaming, isRegenerating, textContent, message]);
 
   // 工具栏显示/隐藏状态
@@ -428,7 +437,7 @@ export default memo(function MessageItem({
         {!isUser && isMediaMessage && (
           <div ref={mediaCellRef} className="w-full min-w-0">
           {chatImage && typeof genParams.task_id === 'string' && genParams.task_id && (
-            <div className="mb-3"><ChatImageControls taskId={genParams.task_id} /></div>
+            <div className="mb-3"><ChatImageControls taskId={genParams.task_id} messageId={message.id} conversationId={message.conversation_id} /></div>
           )}
           <MessageMedia
             imageMaxWidth={imageGridCell ? mediaCellWidth : undefined}
@@ -473,7 +482,7 @@ export default memo(function MessageItem({
           isRegenerating={isRegenerating}
           isGenerating={isActuallyGenerating}
           visible={showToolbar}
-          markdownContent={!isUser ? textContent : undefined}
+          markdownBlocks={markdownBlocks}
           onRegenerate={onRegenerate}
           onResume={onResume}
           onDeleteClick={onDelete ? openDeleteModal : undefined}
@@ -503,7 +512,7 @@ export default memo(function MessageItem({
       />
 
       {/* 用户文字气泡右键菜单（Portal 到 body，避免被 overflow-hidden 裁剪） */}
-      {textContextMenu && createPortal(
+      {textContextMenu?.origin === message && message.status === 'completed' && !isRegenerating && !isStreaming && createPortal(
         <TextContextMenu
           x={textContextMenu.x}
           y={textContextMenu.y}

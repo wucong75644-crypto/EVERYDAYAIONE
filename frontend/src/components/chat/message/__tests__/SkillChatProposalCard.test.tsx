@@ -106,4 +106,20 @@ describe('SkillChatProposalCard', () => {
     expect(screen.getByText(/who ← actor_user_id/)).toBeVisible();
     expect(skillCreationService.confirmChatProposal).not.toHaveBeenCalled();
   });
+
+  it('prevents duplicate feedback and rejects late results after changing targets', async () => {
+    vi.mocked(skillCreationService.getChatProposal).mockResolvedValue({ ...makeProposal(), status:'committed' });
+    const pending = Promise.withResolvers<void>();
+    vi.mocked(skillCreationService.feedbackChatProposal).mockReturnValueOnce(pending.promise);
+    const view = render(<SkillChatProposalCard proposalId="proposal-1" />);
+    const button = await screen.findByRole('button', { name:'有帮助' });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect(skillCreationService.feedbackChatProposal).toHaveBeenCalledTimes(1);
+    vi.mocked(skillCreationService.getChatProposal).mockResolvedValue({ ...makeProposal(), id:'proposal-2', status:'committed' });
+    view.rerender(<SkillChatProposalCard proposalId="proposal-2" />);
+    pending.resolve();
+    expect(await screen.findByRole('button', { name:'有帮助' })).toHaveAttribute('aria-pressed','false');
+    expect(skillCreationService.confirmChatProposal).not.toHaveBeenCalled();
+  });
 });

@@ -8,11 +8,11 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { Loader2 } from 'lucide-react';
 import { toast } from 'react-hot-toast';
-import { extractTables, exportToCsv, exportToExcel } from '../../../utils/tableExport';
+import { exportToCsv, exportToExcel } from '../../../utils/tableExport';
 
 interface TableExportModalProps {
-  /** 消息的 Markdown 文本内容 */
-  markdownContent: string;
+  /** 按正文出现顺序解析的独立表格 */
+  tables: string[][][];
   /** 关闭回调 */
   onClose: () => void;
 }
@@ -27,7 +27,7 @@ function getDefaultFilename(): string {
 }
 
 export default function TableExportModal({
-  markdownContent,
+  tables,
   onClose,
 }: TableExportModalProps) {
   const [format, setFormat] = useState<ExportFormat>('excel');
@@ -42,15 +42,11 @@ export default function TableExportModal({
   }, []);
 
   const handleExport = useCallback(async () => {
-    const tables = extractTables(markdownContent);
     if (tables.length === 0) return;
 
     const name = filename.trim() || getDefaultFilename();
-    // 如果有多个表格，合并为一个（首行为表头，后续表格跳过重复表头）
-    let mergedTable = tables[0];
-    for (let i = 1; i < tables.length; i++) {
-      mergedTable = [...mergedTable, ...tables[i].slice(1)];
-    }
+    // Each independent table owns its header, even if two labels are identical.
+    const mergedTable = tables.flat();
 
     setExporting(true);
     try {
@@ -68,7 +64,7 @@ export default function TableExportModal({
       setExporting(false);
       setProgress('');
     }
-  }, [markdownContent, filename, format, onClose]);
+  }, [tables, filename, format, onClose]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {

@@ -108,10 +108,14 @@ class ChatToolResultMixin:
             is_cached=fields["cached"], execution=fields["execution"],
             mcp_audit=fields,
         )
-        await ChatToolResultMixin._send_tool_result(
-            self, context, not result.is_failure, display[:100],
-        )
         from services.handlers.tool_digest import execution_status
+        from services.public_tool_steps import public_step
+        preview = public_step(dict(type="tool_step", status="error" if result.is_failure else "completed",
+                                   output=display, execution_status=execution_status(result),
+                                   business_facts=facts))
+        await ChatToolResultMixin._send_tool_result(
+            self, context, not result.is_failure, preview.get("output", "")[:100],
+        )
         await ChatToolResultMixin._finish_tool_step(
             self, context, not result.is_failure, display, refinement=execution_status(result),
             business_facts=facts,
@@ -129,8 +133,7 @@ class ChatToolResultMixin:
         display = extract_display_text(result)
         ChatToolResultMixin._stage_change_set(self, result.metadata)
         await ChatToolResultMixin._send_tool_result(
-            self, context, not result.is_failure,
-            result.summary[:100] if result.summary else "",
+            self, context, not result.is_failure, "",
         )
         await ChatToolResultMixin._finish_tool_step(
             self, context, not result.is_failure, display, business_facts=result.business_facts(),
@@ -197,7 +200,7 @@ class ChatToolResultMixin:
 
         display = extract_display_text(result)
         await ChatToolResultMixin._send_tool_result(
-            self, context, True, result.text[:100] if result.text else "",
+            self, context, True, "",
         )
         await ChatToolResultMixin._finish_tool_step(
             self, context, True, display,
@@ -220,7 +223,6 @@ class ChatToolResultMixin:
         from services.handlers.chat_generate_mixin import extract_display_text
 
         display = extract_display_text(result)
-        raw_summary = result[:100] if result else ""
         wrapped = wrap_for_erp_agent(context.tool_name, result)
         truncated = bool(
             wrapped and (
@@ -229,7 +231,7 @@ class ChatToolResultMixin:
             )
         )
         await ChatToolResultMixin._send_tool_result(
-            self, context, True, raw_summary,
+            self, context, True, "",
         )
         await ChatToolResultMixin._finish_tool_step(
             self, context, True, display,
