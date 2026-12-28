@@ -106,7 +106,7 @@ describe('小蓝版本权限和发布流程', () => {
     fireEvent.change(input, { target: { value: sha256 } });
     fireEvent.click(screen.getByText('批准版本'));
     await waitFor(() => expect(api).toHaveBeenCalledTimes(3));
-    expect(api).toHaveBeenNthCalledWith(2, { url: url+'/'+version+'/approve', method: 'POST', data: { sha256 } });
+    expect(api).toHaveBeenNthCalledWith(2, { url: url+'/'+version+'/approve', method: 'POST', timeout: 180000, data: { sha256 } });
   });
 
   it.each(['approved', 'published'] as const)('blocks unauthorized %s actions', async status => {
@@ -147,7 +147,7 @@ describe('小蓝版本权限和发布流程', () => {
     fireEvent.click(button);
     await waitFor(() => expect(api).toHaveBeenCalledTimes(3));
     expect(api).toHaveBeenNthCalledWith(2, {
-      url: url+'/'+version+'/'+action, method: 'POST', data: publish ? {} : { reason: '回归问题' },
+      url: url+'/'+version+'/'+action, method: 'POST', timeout: 180000, data: publish ? {} : { reason: '回归问题' },
     });
   });
 });
