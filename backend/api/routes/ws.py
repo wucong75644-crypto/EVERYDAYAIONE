@@ -10,6 +10,7 @@ WebSocket 端点
 
 import asyncio
 import json
+import time
 import uuid
 from typing import Any, Dict, Optional
 
@@ -31,7 +32,6 @@ from schemas.websocket import (
 from services.websocket_manager import HEARTBEAT_INTERVAL, ws_manager
 from services.ws_ticket import consume_ws_ticket
 from core.database import get_db
-from core.database import get_async_db
 from services.conversation_command_store import DatabaseConversationCommandStore
 from services.conversation_commands import CommandType
 from services.conversation_control_router import ControlAction, ConversationControlRouter
@@ -319,59 +319,10 @@ async def _handle_message(
             await ws_manager.unsubscribe_task(conn_id, task_id)
             logger.info(f"Task unsubscribed | conn={conn_id} | task={task_id}")
 
-    elif msg_type == WSMessageType.TOOL_CONFIRM_RESPONSE.value:
-        tool_call_id = payload.get("tool_call_id")
-        approved = payload.get("approved")
-        task_id = payload.get("task_id")
-        conversation_id = payload.get("conversation_id")
-        if not isinstance(tool_call_id, str) or not tool_call_id:
-            await ws_manager.send_to_connection(conn_id, build_error(
-                "tool_call_id is required", code="MISSING_TOOL_CALL_ID"))
-            return
-        if type(approved) is not bool:
-            await ws_manager.send_to_connection(conn_id, build_error(
-                "approved must be a boolean", code="CONFIRM_RESPONSE_INVALID"))
-            return
-        if any(value is not None and (not isinstance(value, str) or not value)
-               for value in (task_id, conversation_id)):
-            await ws_manager.send_to_connection(conn_id, build_error(
-                "Confirmation scope is invalid", code="CONFIRM_SCOPE_INVALID"))
-            return
-        try:
-            local_scope = ws_manager.confirmation_scope(
-                tool_call_id, actor_user_id=user_id,
-                task_id=task_id, conversation_id=conversation_id,
-            )
-        except ValueError:
-            await ws_manager.send_to_connection(conn_id, build_error(
-                "Confirmation scope is invalid", code="CONFIRM_SCOPE_INVALID"))
-            return
-        if local_scope is not None:
-            task_id, conversation_id = local_scope
-        if not task_id or not conversation_id:
-            await ws_manager.send_to_connection(conn_id, build_error(
-                "Confirmation scope is required", code="CONFIRM_SCOPE_INVALID"))
-            return
-        persisted, error_code = await _persist_actor_tool_confirmation(
-            user_id=user_id, task_id=task_id, conversation_id=conversation_id,
-            tool_call_id=tool_call_id, approved=approved,
-        )
-        if not persisted and error_code != "CONFIRM_LEGACY":
-            await ws_manager.send_to_connection(conn_id, build_error(
-                "Confirmation scope is invalid or task is no longer running", code=error_code))
-            return
-        # Actor workers recover the validated durable event across processes.
-        # Non-Actor responses require the same bound local waiter.
-        resolved = ws_manager.resolve_confirm(
-            tool_call_id, approved, actor_user_id=user_id,
-            task_id=task_id, conversation_id=conversation_id,
-        )
-        if not persisted and not resolved:
-            await ws_manager.send_to_connection(conn_id, build_error(
-                "Confirmation is no longer pending", code="CONFIRM_SCOPE_INVALID"))
-        logger.info(
-            f"Tool confirm response | conn={conn_id} | tool_call_id={tool_call_id} | "
-            f"approved={approved} | resolved={resolved} | persisted={persisted}"
+    elif msg_type in (WSMessageType.TOOL_CONFIRM_RESPONSE.value, WSMessageType.TOOL_CONFIRM_QUERY.value):
+        await _handle_tool_confirmation(
+            conn_id, user_id, org_id, payload,
+            query=msg_type == WSMessageType.TOOL_CONFIRM_QUERY.value,
         )
 
     elif msg_type == WSMessageType.USER_STEER.value:
@@ -577,16 +528,15 @@ async def _handle_message(
         form_id = payload.get("form_id", "")
         action = payload.get("action", "submit")
         if (
-            form_type
+            all(isinstance(key, str) and key.strip() for key in (form_type, conversation_id, message_id, form_id))
+            and not {"approved", "org_id", "user_id", "idempotency_key", "change_set_id", "task_id", "_submission_mode"}.intersection(payload)
             and isinstance(form_data, dict)
-            and conversation_id
-            and message_id
-            and form_id
+            and isinstance(action, str)
             and action in {"submit", "cancel"}
         ):
             asyncio.create_task(_handle_form_submit(
                 conn_id, user_id, form_type, form_data, conversation_id,
-                message_id, form_id, action,
+                message_id, form_id, action, org_id=org_id,
             ))
         else:
             await ws_manager.send_to_connection(conn_id, build_error(
@@ -598,80 +548,59 @@ async def _handle_message(
         logger.warning(f"Unknown message type | conn={conn_id} | type={msg_type}")
 
 
-async def _persist_actor_tool_confirmation(
-    *,
-    user_id: str,
-    task_id: str,
-    conversation_id: str,
-    tool_call_id: str,
-    approved: bool,
-) -> tuple[bool, str]:
-    """校验审批归属并写入 PostgreSQL；非 Actor 任务不进入控制事件表。"""
-    if type(approved) is not bool:
-        return False, "CONFIRM_RESPONSE_INVALID"
-    try:
-        db = await get_async_db()
-        task = await _find_task_for_confirmation(db, task_id, user_id)
-        if not task:
-            return False, "CONFIRM_TASK_NOT_FOUND"
-        is_actor = (
-            task.get("type") == "chat"
-            and isinstance(task.get("delivery_context"), dict)
-            and task["delivery_context"].get("actor")
-        )
-        if task.get("conversation_id") != conversation_id:
-            return False, "CONFIRM_SCOPE_INVALID"
-        if task.get("status") != "running":
-            return False, "CONFIRM_SCOPE_INVALID"
-        if not is_actor:
-            return False, "CONFIRM_LEGACY"
+async def _handle_tool_confirmation(
+    conn_id: str, user_id: str, org_id: str | None, payload: dict, *, query: bool,
+) -> None:
+    """Query never submits a decision. Only a verified non-Actor can wake a local waiter."""
+    from services.tool_confirmation_receipts import ACTOR_CONFIRMATION_PREFIX, confirmation_receipt
 
-        result = await DatabaseConversationCommandStore(db).append(
-            conversation_id=conversation_id,
-            task_id=str(task["id"]),
-            turn_id=str(task["turn_id"]) if task.get("turn_id") else None,
-            command_type=CommandType.APPROVAL_RESULT,
-            dedupe_key=f"approval:{tool_call_id}",
-            payload={
-                "tool_call_id": tool_call_id,
-                "approved": approved,
-                "user_id": user_id,
-            },
-        )
-        # 第一个响应胜出；同值重试幂等，冲突响应不覆盖原决定。
-        if result.get("already_enqueued") is True:
-            existing = result.get("payload")
-            if not isinstance(existing, dict) or existing.get("approved") is not approved:
-                return False, "CONFIRM_SCOPE_INVALID"
-        return True, ""
+    if not isinstance(payload, dict):
+        await ws_manager.send_to_connection(conn_id, build_error(
+            "Invalid confirmation", code="CONFIRM_RESPONSE_INVALID"))
+        return
+    tool_call_id = payload.get("tool_call_id")
+    approved = payload.get("approved")
+    task_id, conversation_id = payload.get("task_id"), payload.get("conversation_id")
+    if not isinstance(tool_call_id, str) or not tool_call_id.strip():
+        await ws_manager.send_to_connection(conn_id, build_error(
+            "tool_call_id is required", code="MISSING_TOOL_CALL_ID"))
+        return
+    if (query and "approved" in payload) or (not query and type(approved) is not bool):
+        await ws_manager.send_to_connection(conn_id, build_error(
+            "Decision required only for responses", code="CONFIRM_RESPONSE_INVALID"))
+        return
+    if any(value is not None and (not isinstance(value, str) or not value.strip())
+           for value in (task_id, conversation_id)):
+        await ws_manager.send_to_connection(conn_id, build_error(
+            "Confirmation scope is invalid", code="CONFIRM_SCOPE_INVALID"))
+        return
+    result = {"status": "unconfirmed"}
+    try:
+        if not task_id or not conversation_id:
+            local_scope = ws_manager.confirmation_scope(
+                tool_call_id, actor_user_id=user_id, org_id=org_id,
+                task_id=task_id, conversation_id=conversation_id,
+            )
+            if local_scope:
+                task_id, conversation_id = local_scope
+        if task_id and conversation_id:
+            scope = dict(tool_call_id=tool_call_id, task_id=task_id,
+                         conversation_id=conversation_id, org_id=org_id, approved=approved)
+            receipt = await asyncio.to_thread(confirmation_receipt, user_id=user_id, **scope)
+            if receipt["status"] == "legacy":
+                if not tool_call_id.startswith(ACTOR_CONFIRMATION_PREFIX):
+                    result = ws_manager.local_confirmation_receipt(actor_user_id=user_id, **scope)
+            else:
+                result = receipt
     except Exception as error:
-        logger.warning(
-            "Actor tool confirmation persistence failed | "
-            f"task_id={task_id} | error={type(error).__name__}"
-        )
-        return False, "CONFIRM_PERSIST_FAILED"
-
-
-async def _find_task_for_confirmation(
-    db: Any,
-    task_id: str,
-    user_id: str,
-) -> Optional[Dict[str, Any]]:
-    """按前端可能使用的任务标识查找任务，避免直接把非 UUID cast 成 id。"""
-    for field in ("client_task_id", "external_task_id"):
-        result = await db.table("tasks").select("*").eq(
-            field, task_id
-        ).eq("user_id", user_id).maybe_single().execute()
-        if result and result.data:
-            return result.data
-    try:
-        uuid.UUID(task_id)
-    except (ValueError, AttributeError):
-        return None
-    result = await db.table("tasks").select("*").eq(
-        "id", task_id
-    ).eq("user_id", user_id).maybe_single().execute()
-    return result.data if result and result.data else None
+        logger.warning(f"Tool confirmation unavailable | error={type(error).__name__}")
+    await ws_manager.send_to_connection(conn_id, {
+        "type": WSMessageType.TOOL_CONFIRM_RECEIPT.value,
+        "timestamp": int(time.time() * 1000),
+        "task_id": task_id, "conversation_id": conversation_id,
+        "payload": {"task_id": task_id, "conversation_id": conversation_id,
+                    "tool_call_id": tool_call_id, **result},
+    })
 
 
 async def _handle_form_submit(
@@ -683,6 +612,7 @@ async def _handle_form_submit(
     message_id: str,
     form_id: str,
     action: str = "submit",
+    *, org_id: str | None = None,
 ) -> None:
     """处理持久化聊天表单交互；同一表单只允许一次有效状态转换。"""
     import time as _time
@@ -703,160 +633,32 @@ async def _handle_form_submit(
             "timestamp": int(_time.time() * 1000),
         })
 
-    def transition(
-        db: Any,
-        expected: str,
-        next_status: str,
-        *,
-        result_message: str | None = None,
-        next_form: Dict[str, Any] | None = None,
-        error_message: str | None = None,
-    ) -> Dict[str, Any]:
-        response = db.rpc("transition_chat_form_state", {
-            "p_message_id": message_id,
-            "p_conversation_id": conversation_id,
-            "p_form_id": form_id,
-            "p_expected_status": expected,
-            "p_next_status": next_status,
-            "p_result_message": result_message,
-            "p_next_form": next_form,
-            "p_error_message": error_message,
-        }).execute()
-        payload = response.data if response else None
-        if not isinstance(payload, dict):
-            raise RuntimeError("CHAT_FORM_STATE_RESULT_INVALID")
-        return payload
-
-    def attach_changeset(change_set_id: str, result_message: str) -> Dict[str, Any]:
-        """把已落库的 ChangeSet 作为消息展示引用持久化。
-
-        这里不把 ChangeSet 状态复制进聊天消息；消息只保存 ID，刷新和跨端
-        恢复时始终由卡片重新读取 ChangeSet 服务。
-        """
-        response = db.rpc("attach_chat_form_changeset", {
-            "p_message_id": message_id,
-            "p_conversation_id": conversation_id,
-            "p_org_id": org_id,
-            "p_form_id": form_id,
-            "p_change_set_id": change_set_id,
-            "p_result_message": result_message,
-        }).execute()
-        payload = response.data if response else None
-        if not isinstance(payload, dict):
-            raise RuntimeError("CHAT_FORM_CHANGESET_ATTACH_RESULT_INVALID")
-        return payload
-
-    db: Any | None = None
-    submission_claimed = False
+    from services.scheduler.chat_form_receipts import ChatForm, InvalidForm
+    if not org_id:
+        await send_result({"success": False, "status": "open", "message": "请先选择企业"})
+        return
+    form = ChatForm(user_id, org_id, conversation_id, message_id, form_id, form_type)
+    db = get_db()
+    claimed = False
     try:
-        db = get_db()
-
-        # 查用户的 org_id
-        member = db.table("org_members") \
-            .select("org_id") \
-            .eq("user_id", user_id) \
-            .eq("status", "active") \
-            .limit(1) \
-            .execute()
-        org_id = member.data[0]["org_id"] if member.data else None
-
-        if not org_id:
-            await send_result({"success": False, "message": "未找到企业信息"})
-            return
-
-        # 先验证用户是该对话的所有者，RPC 再验证消息与表单精确匹配。
-        from services.conversation_service import ConversationService
-        await ConversationService(db).get_conversation(conversation_id, user_id, org_id)
-
-        if action == "cancel":
-            cancellation = transition(db, "open", "cancelled")
-            if cancellation.get("outcome") == "state_conflict":
-                if cancellation.get("status") == "cancelled":
-                    await send_result({"success": True, "message": "表单已取消", "status": "cancelled"})
-                    return
-                await send_result({"success": False, "message": "表单状态已变化，请刷新后查看"})
-                return
-            if cancellation.get("outcome") != "transitioned":
-                await send_result({"success": False, "message": "取消失败：表单不存在或已失效"})
-                return
-            await send_result({"success": True, "message": "表单已取消", "status": "cancelled"})
-            return
-
-        claimed = transition(db, "open", "submitting")
-        if claimed.get("outcome") == "state_conflict":
-            status = claimed.get("status")
-            if status == "submitted":
-                await send_result({"success": True, "message": "该表单已提交", "status": status})
-            elif status == "submitting":
-                await send_result({"success": False, "message": "表单正在处理中，请稍候", "status": status})
-            else:
-                await send_result({"success": False, "message": "表单已取消，请重新发起任务", "status": status})
-            return
-        if claimed.get("outcome") != "transitioned":
-            await send_result({"success": False, "message": "提交失败：表单不存在或已失效"})
-            return
-        submission_claimed = True
-
-        idempotency_key = f"chat-form:{conversation_id}:{message_id}:{form_id}"
-        result = await handle_form_submit(
-            db, user_id, org_id, form_type, {**form_data, "_origin_conversation_id": conversation_id},
-            idempotency_key=idempotency_key,
-        )
-        if result.get("success"):
-            change_set_id = result.get("change_set_id")
-            if change_set_id:
-                resolved = attach_changeset(
-                    str(change_set_id), str(result.get("message") or ""),
-                )
-                expected_outcomes = {"transitioned", "existing"}
-            else:
-                resolved = transition(
-                    db,
-                    "submitting",
-                    "submitted",
-                    result_message=str(result.get("message") or ""),
-                    next_form=result.get("next_form") if isinstance(result.get("next_form"), dict) else None,
-                )
-                expected_outcomes = {"transitioned"}
-            if resolved.get("outcome") not in expected_outcomes:
-                raise RuntimeError("CHAT_FORM_STATE_COMMIT_FAILED")
-            submission_claimed = False
-        else:
-            final_status = result.get("status")
-            restored = transition(
-                db,
-                "submitting",
-                "cancelled" if final_status == "cancelled" else "open",
-                error_message=str(result.get("message") or "提交失败，请重试"),
+        result, values = await asyncio.to_thread(form.claim, db, action, form_data)
+        if values is not None:
+            claimed = True
+            decision = await handle_form_submit(
+                db, user_id, org_id, form_type, values, idempotency_key=form.key,
             )
-            if restored.get("outcome") != "transitioned":
-                raise RuntimeError("CHAT_FORM_STATE_RESTORE_FAILED")
-            submission_claimed = False
-
-        await send_result(result)
-
-        logger.info(
-            f"Form submitted | conn={conn_id} | type={form_type} | "
-            f"success={result.get('success')}"
-        )
-    except Exception as e:
-        logger.error(f"Form submit error | conn={conn_id} | type={form_type} | error={e}")
-        if db is not None and submission_claimed:
+            result = await asyncio.to_thread(form.finish, db, decision)
+    except Exception as exc:
+        # After a lost result, only reconcile this owner's persisted change.
+        # Never resubmit business work or reopen a claim on ambiguous evidence.
+        logger.warning("Form processing incomplete | error={}", type(exc).__name__)
+        result = dict(success=False, status="submitting", message="提交失败或结果未核实，请查看原表单")
+        if claimed and not isinstance(exc, InvalidForm):
             try:
-                transition(
-                    db,
-                    "submitting",
-                    "open",
-                    error_message="服务处理异常，请重试",
-                )
-            except Exception as transition_error:
-                logger.error(
-                    "Form state recovery failed | form={} | error={}",
-                    form_id,
-                    transition_error,
-                )
-        # 异常细节仅记录在服务端日志；聊天用户只能看到可安全重试的提示。
-        await send_result({"success": False, "message": "提交失败，请稍后重试"})
+                result = await asyncio.to_thread(form.finish, db, None)
+            except Exception as recovery:
+                logger.warning("Form result unavailable | error={}", type(recovery).__name__)
+    await send_result(result)
 
 
 async def _get_task_delivery_state(

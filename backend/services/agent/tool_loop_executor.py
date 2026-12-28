@@ -605,17 +605,14 @@ class ToolLoopExecutor:
 
         waiter = None
         try:
-            from schemas.websocket_builders import build_tool_confirm_request
+            from schemas.websocket_builders import build_tool_confirm_request, local_confirmation_window
             from services.websocket_manager import ws_manager
 
-            # 构建参数摘要供前端展示
-            args_summary = json.dumps(args, ensure_ascii=False)
-            if len(args_summary) > 200:
-                args_summary = args_summary[:200] + "..."
-
+            tool_call_id, expires_at = local_confirmation_window(60)
             waiter = asyncio.create_task(ws_manager.wait_for_confirm(
                 tool_call_id, timeout=60.0, task_id=hook_ctx.task_id,
                 conversation_id=hook_ctx.conversation_id, actor_user_id=hook_ctx.user_id,
+                org_id=hook_ctx.org_id or None, expires_at=expires_at, raise_on_timeout=True,
             ))
             await asyncio.sleep(0)  # register before publishing the request
             await ws_manager.send_to_task_or_user(
@@ -630,27 +627,31 @@ class ToolLoopExecutor:
                     arguments=args,
                     description=f"AI 要执行写操作: {tool_name}",
                     safety_level="dangerous",
-                    timeout=60,
+                    timeout=60, expires_at=expires_at,
                 ),
                 org_id=hook_ctx.org_id or None,
             )
 
             approved = await waiter
-            if approved:
+            if approved is True:
                 logger.info(
                     f"Tool confirm approved | tool={tool_name} | "
                     f"tool_call_id={tool_call_id}"
                 )
                 return None  # 继续执行
 
+            if approved is not False:
+                return "⚠ 无法核实确认结果，操作未执行。"
             logger.info(
-                f"Tool confirm rejected/timeout | tool={tool_name} | "
+                f"Tool confirm rejected | tool={tool_name} | "
                 f"tool_call_id={tool_call_id}"
             )
             return (
-                f"⚠ 用户拒绝或超时未确认写操作 {tool_name}。"
+                f"⚠ 用户已拒绝写操作 {tool_name}。"
                 f"请告知用户操作未执行，询问是否需要重新确认。"
             )
+        except asyncio.TimeoutError:
+            return "⚠ 确认已超时，操作未执行。"
         except Exception as e:
             logger.warning(
                 f"Tool confirm error | tool={tool_name} | error={e}"

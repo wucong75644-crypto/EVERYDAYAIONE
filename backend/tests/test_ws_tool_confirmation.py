@@ -9,33 +9,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from api.routes import ws
-from services.conversation_commands import CommandType, ConversationCommand
+from services.conversation_commands import CommandType
+from services import tool_confirmation_receipts as receipts
+from services.websocket_manager import WebSocketManager
 from services.handlers.chat_tool_mixin import ChatToolMixin
-
-
-class _Query:
-    def __init__(self, row):
-        self._row = row
-
-    def select(self, _fields):
-        return self
-
-    def eq(self, _field, _value):
-        return self
-
-    def maybe_single(self):
-        return self
-
-    async def execute(self):
-        return SimpleNamespace(data=self._row)
-
-
-class _DB:
-    def __init__(self, row):
-        self.row = row
-
-    def table(self, _name):
-        return _Query(self.row)
 
 
 def _task(*, actor: bool, conversation_id: str = "conversation-1"):
@@ -49,99 +26,109 @@ def _task(*, actor: bool, conversation_id: str = "conversation-1"):
     }
 
 
-@pytest.mark.asyncio
-async def test_actor_confirmation_is_persisted_with_scope():
-    db = _DB(_task(actor=True))
-    store = AsyncMock()
-    store.append.return_value = {
-        "outcome": "enqueued",
-        "already_enqueued": False,
-    }
-
-    with patch.object(ws, "get_async_db", new=AsyncMock(return_value=db)), \
-         patch.object(ws, "DatabaseConversationCommandStore", return_value=store):
-        persisted, code = await ws._persist_actor_tool_confirmation(
-            user_id="user-1",
-            task_id="task-1",
-            conversation_id="conversation-1",
-            tool_call_id="tool-1",
-            approved=True,
-        )
-
-    assert persisted is True
-    assert code == ""
-    store.append.assert_awaited_once()
-    kwargs = store.append.await_args.kwargs
-    assert kwargs["command_type"].value == "approval_result"
-    assert kwargs["dedupe_key"] == "approval:tool-1"
-    assert kwargs["payload"]["approved"] is True
-
-
-@pytest.mark.asyncio
-async def test_non_actor_confirmation_keeps_legacy_path():
-    db = _DB(_task(actor=False))
-
-    with patch.object(ws, "get_async_db", new=AsyncMock(return_value=db)):
-        persisted, code = await ws._persist_actor_tool_confirmation(
-            user_id="user-1",
-            task_id="task-1",
-            conversation_id="conversation-1",
-            tool_call_id="tool-1",
-            approved=False,
-        )
-
-    assert persisted is False
-    assert code == "CONFIRM_LEGACY"
-
-
-@pytest.mark.asyncio
-async def test_actor_confirmation_rejects_wrong_conversation():
-    db = _DB(_task(actor=True, conversation_id="conversation-1"))
-
-    with patch.object(ws, "get_async_db", new=AsyncMock(return_value=db)):
-        persisted, code = await ws._persist_actor_tool_confirmation(
-            user_id="user-1",
-            task_id="task-1",
-            conversation_id="conversation-evil",
-            tool_call_id="tool-1",
-            approved=True,
-        )
-
-    assert persisted is False
-    assert code == "CONFIRM_SCOPE_INVALID"
-
-
-@pytest.mark.asyncio
-async def test_durable_approval_returns_to_runtime_inbox_before_safe_point():
-    command = ConversationCommand(
-        command_id="event-1",
-        event_id="event-1",
-        command_type=CommandType.APPROVAL_RESULT,
-        conversation_id="conversation-1",
-        task_id="task-1",
-        payload={"tool_call_id": "tool-1", "approved": True, "user_id": "user-1"},
-    )
+@pytest.fixture
+def confirmation_socket(monkeypatch):
+    manager = WebSocketManager()
+    manager.send_to_connection = AsyncMock()
+    monkeypatch.setattr(ws, "ws_manager", manager)
     store = MagicMock()
-    store.load_pending = AsyncMock(return_value=[command])
-    store.acknowledge = AsyncMock()
-    runtime = MagicMock()
+    monkeypatch.setattr(receipts, "confirmation_receipt", store)
+
+    async def receive(kind, key, *, user="u", org="org", **payload):
+        manager.send_to_connection.reset_mock()
+        await ws._handle_message("conn", user, {
+            "type": "tool_confirm_" + kind,
+            "payload": dict(tool_call_id=key, task_id="t", conversation_id="c", **payload),
+        }, org_id=org)
+        manager.send_to_connection.assert_awaited_once()
+        return manager.send_to_connection.await_args.args[1]
+
+    return manager, store, receive
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice", [True, False])
+async def test_recorded_decision_readback_only_queries_original_scope(confirmation_socket, choice):
+    manager, store, receive = confirmation_socket
+    store.return_value = dict(status="recorded", approved=choice, expires_at="2026-01-01T00:00:00Z")
+    first = await receive("response", "approval2:issued", approved=choice)
+    again = await receive("query", "approval2:issued")
+    assert first["type"] == again["type"] == "tool_confirm_receipt"
+    assert first["payload"] == again["payload"] == dict(
+        tool_call_id="approval2:issued", task_id="t", conversation_id="c", **store.return_value)
+    assert [args.kwargs for args in store.call_args_list] == [
+        dict(tool_call_id="approval2:issued", task_id="t", conversation_id="c",
+             user_id="u", org_id="org", approved=value) for value in (choice, None)]
+    bad = await receive("query", "approval2:issued", approved=choice)
+    assert bad["type"] == "error"
+    assert store.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["recorded", "legacy", "unconfirmed", "expired"])
+async def test_actor_never_resolves_local_waiter(confirmation_socket, reply):
+    manager, store, receive = confirmation_socket
+    scope = dict(actor_user_id="u", task_id="t", conversation_id="c", org_id="org")
+    waiter = asyncio.create_task(manager.wait_for_confirm("approval2:issued", **scope))
+    await asyncio.sleep(0)
+    try:
+        store.return_value = dict(status=reply)
+        if reply == "recorded":
+            store.return_value["approved"] = True
+        response = await receive("response", "approval2:issued", approved=True)
+        assert response["payload"]["status"] == ("unconfirmed" if reply == "legacy" else reply)
+        assert not manager._pending_confirms["approval2:issued"].event.is_set()
+    finally:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice", [True, False])
+async def test_non_actor_read_only_until_response_and_unconfirmed_after_waiter_exit(confirmation_socket, choice):
+    manager, store, receive = confirmation_socket
+    store.return_value = dict(status="legacy")
+    scope = dict(actor_user_id="u", task_id="t", conversation_id="c", org_id="org")
+    waiter = asyncio.create_task(manager.wait_for_confirm("legacy:key", timeout=1, **scope))
+    await asyncio.sleep(0)
+    result = await receive("query", "legacy:key")
+    assert result["payload"]["status"] == "pending"
+    foreign = await receive("response", "legacy:key", org=None, approved=choice)
+    assert foreign["payload"]["status"] == "unconfirmed"
+    assert not manager._pending_confirms["legacy:key"].event.is_set()
+    result = await receive("response", "legacy:key", approved=choice)
+    assert result["payload"]["status"] == "recorded"
+    assert result["payload"]["approved"] is choice
+    assert await waiter is choice
+    lost = await receive("query", "legacy:key")
+    assert lost["payload"]["status"] == "unconfirmed"
+    assert "approved" not in lost["payload"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_lifetime_is_bounded_by_published_deadline():
+    manager = WebSocketManager()
+    with pytest.raises(asyncio.TimeoutError):
+        await manager.wait_for_confirm("legacy:expired", timeout=60, raise_on_timeout=True,
+                                        expires_at="2000-01-01T00:00:00+00:00")
+    assert not manager._pending_confirms
+
+
+@pytest.mark.asyncio
+async def test_durable_approval_uses_exact_event_without_duplicate_runtime_push():
     mixin = MagicMock()
     mixin._actor_cancellation_event = asyncio.Event()
-    mixin._tool_actor_user_id = "user-1"
-
-    approved = await ChatToolMixin._poll_durable_tool_confirmation(
-        mixin,
-        store=store,
-        token="token-1",
-        tool_call_id="tool-1",
-        task_id="task-1",
-        timeout=1.0,
-        runtime=runtime,
-    )
-
+    scope = dict(task_id="task-1", conversation_id="conversation-1", user_id="user-1", org_id=None)
+    with patch.object(receipts, "consume_confirmation", return_value=True) as consume:
+        approved = await ChatToolMixin._poll_durable_tool_confirmation(
+            mixin, scope=scope, token="token-1", tool_call_id="approval2:tool-1",
+            binding_digest="binding", timeout=1.0,
+        )
     assert approved is True
-    runtime.push.assert_called_once_with(command)
-    store.acknowledge.assert_not_awaited()
+    consume.assert_called_once_with(**scope, execution_token="token-1",
+                                    tool_call_id="approval2:tool-1", binding_digest="binding")
+    mixin._actor_runtime.push.assert_not_called()
+    mixin._actor_command_store.acknowledge.assert_not_called()
 
 
 @pytest.fixture
@@ -168,7 +155,6 @@ async def test_actor_steer_is_durable_and_wakes_conversation_worker(request_id, 
     wakeup.publish = AsyncMock()
 
     with patch.object(ws, "get_db", return_value=MagicMock()), \
-         patch.object(ws, "get_async_db", new=AsyncMock(return_value=MagicMock())), \
          patch.object(ws, "load_control_tasks", return_value=control_tasks), \
          patch.object(
              ws.ConversationControlRouter,
@@ -239,7 +225,6 @@ async def test_steer_completion_race_returns_closed_receipt_instead_of_disconnec
     store = MagicMock()
     store.append_locked.side_effect = RuntimeError('ACTOR_STEER_SCOPE_MISMATCH')
     with patch.object(ws, 'get_db', return_value=MagicMock()), \
-         patch.object(ws, 'get_async_db', new=AsyncMock(return_value=MagicMock())), \
          patch.object(ws, '_find_steer_receipt', return_value=None), \
          patch.object(ws, '_steer_window_closed', return_value=True), \
          patch.object(ws, 'load_control_tasks', return_value=control_tasks), \
@@ -265,7 +250,6 @@ async def test_steer_receipt_is_durable_before_best_effort_worker_wakeup(active_
         raise ConnectionError('wakeup unavailable')
     wakeup.publish = AsyncMock(side_effect=unavailable)
     with patch.object(ws, 'get_db', return_value=MagicMock()), \
-         patch.object(ws, 'get_async_db', new=AsyncMock(return_value=MagicMock())), \
          patch.object(ws, '_find_steer_receipt', return_value=None), \
          patch.object(ws, 'load_control_tasks', return_value=SimpleNamespace(running=task, paused=None, to_router_state=lambda: {})), \
          patch.object(ws.ConversationControlRouter, 'route', new=AsyncMock(return_value=SimpleNamespace(action=ws.ControlAction.NONE))), \

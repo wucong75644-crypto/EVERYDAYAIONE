@@ -416,28 +416,11 @@ class ChatToolMixin(ChatToolResultMixin):
         from dataclasses import asdict
         from services.tools.policy import _digest
         from services.tools.spec import thaw
-        # Existing WS fields are retained. The opaque confirmation identifier
-        # binds durable approval to the complete server-side call fingerprint.
-        confirmation_id = "tool-approval:" + _digest(asdict(decision.confirmation_binding))
-        self._tool_actor_user_id = context.actor_user_id
-        store = getattr(self, "_actor_command_store", None)
-        token = getattr(self, "_actor_execution_token", None)
-        if getattr(self, "_actor_enabled", False) is True and store is not None and token:
-            commands = await store.load_pending(task_id=context.task_id, execution_token=token)
-            for command in commands:
-                payload = command.payload or {}
-                if (command.command_type.value == "approval_result"
-                        and payload.get("tool_call_id") == confirmation_id
-                        and payload.get("user_id") == context.actor_user_id):
-                    return payload.get("approved") is True
-        waiter = asyncio.create_task(ChatToolMixin._wait_for_tool_confirmation(
-            self, tool_call_id=confirmation_id, task_id=context.task_id,
-            conversation_id=context.conversation_id, actor_user_id=context.actor_user_id,
-            timeout=min(60.0, context.budget.remaining) if context.budget else 60.0,
-        ))
-        try:
-            # Install the local listener before publishing the existing dialog.
-            await asyncio.sleep(0)
+        binding_digest = _digest(asdict(decision.confirmation_binding))
+        scope = dict(user_id=context.actor_user_id, org_id=context.org_id or None,
+                     task_id=context.task_id, conversation_id=context.conversation_id)
+
+        async def publish(request_id, expires_at, timeout):
             description = f"AI 要执行写操作: {call.name}"
             display_arguments=thaw(call.arguments)
             if call.name == "file_delete":
@@ -457,12 +440,32 @@ class ChatToolMixin(ChatToolResultMixin):
                 context.task_id, context.actor_user_id,
                 build_tool_confirm_request(
                     task_id=context.task_id, conversation_id=context.conversation_id,
-                    message_id=message_id, tool_call_id=confirmation_id, tool_name=call.name,
+                    message_id=message_id, tool_call_id=request_id, tool_name=call.name,
                     arguments=display_arguments, description=description,
-                    safety_level="dangerous",
+                    safety_level="dangerous", timeout=timeout, expires_at=expires_at,
                 ),
-                org_id=context.org_id,
+                org_id=scope["org_id"],
             )
+
+        timeout = min(60.0, context.budget.remaining) if context.budget else 60.0
+        if timeout <= 0:
+            raise asyncio.TimeoutError
+        if getattr(self, "_actor_enabled", False) is True:
+            return await ChatToolMixin._wait_for_tool_confirmation(
+                self, scope=scope, tool_call_id=call.call_id, binding_digest=binding_digest,
+                timeout=timeout, publish=publish,
+            )
+
+        from schemas.websocket_builders import local_confirmation_window
+        request_id, expires_at = local_confirmation_window(timeout)
+        waiter = asyncio.create_task(ws_manager.wait_for_confirm(
+            request_id, timeout=timeout, task_id=context.task_id,
+            conversation_id=context.conversation_id, actor_user_id=context.actor_user_id,
+            org_id=scope["org_id"], expires_at=expires_at, raise_on_timeout=True,
+        ))
+        try:
+            await asyncio.sleep(0)  # Install listener before publishing.
+            await publish(request_id, expires_at, timeout)
             return await waiter
         finally:
             if not waiter.done():
@@ -470,103 +473,78 @@ class ChatToolMixin(ChatToolResultMixin):
             await asyncio.gather(waiter, return_exceptions=True)
 
     async def _wait_for_tool_confirmation(
-        self,
-        *,
-        tool_call_id: str,
-        task_id: str,
-        conversation_id: str,
-        actor_user_id: str,
-        timeout: float,
+        self, *, scope, tool_call_id, binding_digest, timeout, publish,
     ) -> bool:
-        """等待确认；Actor 进程与 WebSocket 进程分离时以控制事件恢复。"""
-        store = getattr(self, "_actor_command_store", None)
+        """Actor decisions travel only through the owner-bound durable window."""
+        from datetime import datetime, timezone
+        from services import tool_confirmation_receipts as receipts
+        from services.conversation_state import ConversationState
+
         token = getattr(self, "_actor_execution_token", None)
-        if getattr(self, "_actor_enabled", False) is not True or store is None or not token:
-            return await ws_manager.wait_for_confirm(
-                tool_call_id,
-                timeout=timeout,
-                task_id=task_id,
-                conversation_id=conversation_id,
-                actor_user_id=actor_user_id,
-            )
-
+        if not token or not tool_call_id:
+            raise ValueError("confirmation_scope_missing")
         runtime = getattr(self, "_actor_runtime", None)
-        if runtime is not None:
-            from services.conversation_state import ConversationState
-            runtime.set_state(ConversationState.WAITING_APPROVAL)
-
-        local_wait = asyncio.create_task(
-            ws_manager.wait_for_confirm(
-                tool_call_id,
-                timeout=timeout,
-                task_id=task_id,
-                conversation_id=conversation_id,
-                actor_user_id=actor_user_id,
-            )
-        )
-        durable_wait = asyncio.create_task(
-            self._poll_durable_tool_confirmation(
-                store=store,
-                token=token,
-                tool_call_id=tool_call_id,
-                task_id=task_id,
-                timeout=timeout,
-                runtime=runtime,
-            )
-        )
-        waits = (local_wait, durable_wait)
+        # Cancelling to_thread does not stop a running transaction. Wait for the
+        # issued identifier on cancellation so no abandoned prompt remains live.
+        issuing = asyncio.create_task(asyncio.to_thread(
+            receipts.issue_confirmation, **scope, execution_token=token,
+            binding_digest=binding_digest, timeout=timeout,
+        ))
         try:
-            done, _ = await asyncio.wait(waits, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
-            if not done:
-                return False
-            # Any confirmation failure is closed, including simultaneous results.
-            return all(task.result() is True for task in done)
+            ticket = await asyncio.shield(issuing)
+        except asyncio.CancelledError:
+            try:
+                ticket = await issuing
+                await asyncio.to_thread(receipts.close_confirmation, **scope, execution_token=token,
+                                        tool_call_id=ticket["tool_call_id"])
+            except Exception as error:
+                logger.warning(f"Abandoned confirmation cleanup failed | error={type(error).__name__}")
+            raise
+        request_id = ticket["tool_call_id"]
+        owner = dict(**scope, execution_token=token, tool_call_id=request_id)
+        try:
+            # A resumed owner can already have the exact decision. Never consult
+            # an unrelated pending page or accept a local answer in its place.
+            decision = await asyncio.to_thread(
+                receipts.consume_confirmation, **owner, binding_digest=binding_digest,
+            )
+            if decision is not None:
+                return decision
+            expires_at = ticket["expires_at"]
+            remaining = (datetime.fromisoformat(expires_at) - datetime.now(timezone.utc)).total_seconds()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            if runtime is not None:
+                runtime.set_state(ConversationState.WAITING_APPROVAL)
+            await publish(request_id, expires_at, min(remaining, timeout))
+            return await ChatToolMixin._poll_durable_tool_confirmation(
+                self, scope=scope, token=token, tool_call_id=request_id,
+                binding_digest=binding_digest, timeout=min(remaining, timeout),
+            )
         finally:
-            for task in waits:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*waits, return_exceptions=True)
+            if runtime is not None and runtime.state == ConversationState.WAITING_APPROVAL:
+                runtime.set_state(ConversationState.RUNNING_MODEL)
+            await asyncio.to_thread(receipts.close_confirmation, **owner)
 
     async def _poll_durable_tool_confirmation(
-        self,
-        *,
-        store: Any,
-        token: str,
-        tool_call_id: str,
-        task_id: str,
-        timeout: float,
-        runtime: Any = None,
+        self, *, scope, token, tool_call_id, binding_digest, timeout,
     ) -> bool:
+        from services.tool_confirmation_receipts import consume_confirmation
+
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         cancellation_event = getattr(self, "_actor_cancellation_event", None)
         while loop.time() < deadline:
             if cancellation_event is not None and cancellation_event.is_set():
                 raise asyncio.CancelledError()
-            commands = await store.load_pending(
-                task_id=task_id,
-                execution_token=token,
+            decision = await asyncio.to_thread(
+                consume_confirmation, **scope, execution_token=token,
+                tool_call_id=tool_call_id, binding_digest=binding_digest,
             )
-            for command in commands:
-                if command.command_type.value != "approval_result":
-                    continue
-                payload = command.payload or {}
-                if payload.get("tool_call_id") != tool_call_id:
-                    continue
-                if payload.get("user_id") != getattr(self, "_tool_actor_user_id", None):
-                    continue
-                approved = payload.get("approved") is True
-                if runtime is not None:
-                    runtime.push(command)
-                elif command.event_id:
-                    await store.acknowledge(
-                        event_id=command.event_id,
-                        task_id=task_id,
-                        execution_token=token,
-                    )
-                return approved
-            await asyncio.sleep(min(0.5, max(0.05, deadline - loop.time())))
-        return False
+            if decision is not None:
+                return decision
+            await asyncio.sleep(min(0.5, max(0, deadline - loop.time())))
+        raise asyncio.TimeoutError
 
     async def _push_tool_step_update(
         self, task_id: str, conversation_id: str, message_id: str,

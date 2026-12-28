@@ -98,7 +98,7 @@ async def test_cold_actor_resumes_signed_target_without_second_dialog(fixture, m
     from services.tools.file_calls import resolve_file_call
     from services.tools.policy import _digest
     from services.tools.runtime_context import refresh_context
-    from services.conversation_commands import CommandType, ConversationCommand
+    from services import tool_confirmation_receipts as receipts
     from services.websocket_manager import WebSocketManager
     from tests.test_tool_production_integration import InvocationStore, actor_harness
     e, _, create = fixture
@@ -110,20 +110,26 @@ async def test_cold_actor_resumes_signed_target_without_second_dialog(fixture, m
     prepared = resolve_file_call(e, "file_delete", args)
     await prepared.prepare()
     decision = runtime.policy.decide("file_delete", replace(context, resource_versions=prepared.binding), prepared.arguments)
-    identifier = "tool-approval:" + _digest(asdict(decision.confirmation_binding))
+    digest = _digest(asdict(decision.confirmation_binding))
     # A fresh runtime has no pending task or receipt from the first process.
     e._tool_runtime = None
     store = InvocationStore()
     harness = actor_harness(store)
-    harness._actor_command_store = SimpleNamespace(load_pending=AsyncMock(return_value=[ConversationCommand(
-        command_id="approved", command_type=CommandType.APPROVAL_RESULT, conversation_id="c1",
-        task_id="task1", turn_id="turn", payload={"tool_call_id": identifier, "user_id": "u1", "approved": True},
-    )]))
+    ticket = dict(tool_call_id="approval2:signed-target", expires_at="2099-01-01T00:00:00+00:00")
+    issue, consume, close = Mock(return_value=ticket), Mock(return_value=True), Mock()
+    monkeypatch.setattr(receipts, "issue_confirmation", issue)
+    monkeypatch.setattr(receipts, "consume_confirmation", consume)
+    monkeypatch.setattr(receipts, "close_confirmation", close)
     manager = WebSocketManager()
     manager.send_to_task_or_user = AsyncMock()
     monkeypatch.setattr("services.handlers.chat_tool_mixin.ws_manager", manager)
     e.tool_confirmer = lambda call, ctx, decision: harness._confirm_tool_call(call, ctx, decision, "m1")
     await invoke("chat", e, [tc("file_delete", args)], monkeypatch, harness)
+    owner = dict(user_id="u1", org_id="o1", conversation_id="c1", task_id="task1", execution_token="lease")
+    issue.assert_called_once_with(**owner, binding_digest=digest, timeout=60.0)
+    consume.assert_called_once_with(**owner, tool_call_id=ticket["tool_call_id"], binding_digest=digest)
+    close.assert_called_once_with(**owner, tool_call_id=ticket["tool_call_id"])
+    assert not manager._pending_confirms
     assert not target.exists() and e._handlers["file_delete"].await_count == 1
     assert store.completed[0]["status"] == "succeeded"
     assert not [c for c in manager.send_to_task_or_user.call_args_list if c.args[-1]["type"] == "tool_confirm_request"]

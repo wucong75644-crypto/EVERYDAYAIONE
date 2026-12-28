@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from .dispatcher import ToolDispatcher
 from .execution import ToolExecutionService
+from .feedback import DuplicateInvocation
 from .legacy import LegacyAdvertisement, build_legacy_catalog
 from .legacy_handler import build_legacy_handlers
 from .policy import ToolCall, ToolConfirmation
@@ -43,8 +44,8 @@ class ToolRuntime:
                 self.context, db_provider=lambda: self.executor.db,
             )))
         self.policy = self.service.policy
-        self._confirmations = {}
-        self._pending = {}
+        self._refused_bindings = set()
+        self._pending_bindings = set()
         from .resource_access import ResourceSelections
         self.resource_selections = ResourceSelections()
         self.resource_stop_reason = ""
@@ -129,6 +130,7 @@ class ToolRuntime:
         context = self.context(call.call_id)
         original = context
         completed = None
+        confirmation_owner = None
         selections = self.resource_selections.snapshot()
         self.check_lifetime(context)
         decision = self.policy.decide(name, context, call.arguments)
@@ -263,12 +265,18 @@ class ToolRuntime:
                     decision = self.policy.decide(name, context, call.arguments)
                 if decision.outcome == "require_confirmation":
                     binding = decision.confirmation_binding
-                    receipt = self._confirmations.get(binding)
-                    if receipt is None:
-                        if binding not in self._pending:
-                            self._pending[binding] = asyncio.create_task(self._confirm(call, context, decision))
-                        receipt = await self._pending[binding]
-                        self._confirmations[binding] = receipt
+                    # Only this invocation may carry an approval across refresh
+                    # and admission. Never share its awaitable or positive answer.
+                    if binding in self._pending_bindings or self.service.is_reserved(call, context, binding):
+                        raise DuplicateInvocation(f"Tool call already claimed: {call.call_id}")
+                    if binding in self._refused_bindings:
+                        receipt = ToolConfirmation(binding, "rejected")
+                    else:
+                        self._pending_bindings.add(binding)
+                        confirmation_owner = binding
+                        receipt = await self._confirm(call, context, decision)
+                        if receipt.status == "rejected":
+                            self._refused_bindings.add(binding)
                     # Fresh identity, flags, mode, authorization and resource facts.
                     context = await refresh_context(self.executor, self.context(call.call_id), self.registry)
                     if file_call is not None:
@@ -417,7 +425,6 @@ class ToolRuntime:
                             yield
                             return
                         # 同轮调用也会排队。只在持有工作区写锁时核对、记录本次任务的执行事实。
-                        from .feedback import DuplicateInvocation
                         from .policy import _digest
                         if self._kernel_uncertain:
                             raise UncertainToolInvocationError("TASK_SANDBOX_PREVIOUS_EXECUTION_UNCERTAIN")
@@ -480,6 +487,9 @@ class ToolRuntime:
         except Exception as error:
             return self._observe_resource_result(ToolResult.from_exception(error, call=call, context=context,
                 decision=decision, handler_started=bool(completed and completed.execution.handler_started)), context)
+        finally:
+            if confirmation_owner is not None:
+                self._pending_bindings.discard(confirmation_owner)
 
     @staticmethod
     def _resource_key(context, code, target, version=None):
@@ -517,15 +527,19 @@ class ToolRuntime:
             done, _ = await asyncio.wait(waits, timeout=min(60.0, context.budget.remaining)
                                         if context.budget else 60.0, return_when=asyncio.FIRST_COMPLETED)
             self.check_lifetime(context)
-            approved = confirmation.result() if confirmation in done else False
+            if confirmation not in done:
+                raise asyncio.TimeoutError
+            answer = confirmation.result()
+            status = "approved" if answer is True else "rejected" if answer is False else "unconfirmed"
         except asyncio.CancelledError:
             raise
+        except asyncio.TimeoutError:
+            status = "expired"
         except Exception:
-            approved = False
+            status = "unconfirmed"
         finally:
             for task in waits:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*waits, return_exceptions=True)
-        return ToolConfirmation(decision.confirmation_binding,
-                                "approved" if approved is True else "rejected")
+        return ToolConfirmation(decision.confirmation_binding, status)

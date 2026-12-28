@@ -403,7 +403,8 @@ async function reconcileChatTaskStatesOnce(
     const current = useMessageStore.getState();
     // Unopened history belongs to the loader. Only reconcile background
     // chats that still have local work awaiting a durable receipt.
-    if (current.toolConfirmRequest?.conversationId === task.conversation_id) continue;
+    if (current.toolConfirmRequest?.conversationId === task.conversation_id
+        || current.toolConfirmRequest?.queuedConversationIds?.includes(task.conversation_id)) continue;
     if (!streamingId && current.currentConversationId !== task.conversation_id) {
       const rows = current.messages?.[task.conversation_id];
       if (!rows) continue;
@@ -448,7 +449,8 @@ async function reconcileChatTaskStatesOnce(
         { settlingStream: expectedStreamingId });
       const now = useMessageStore.getState();
       if (now.messages?.[conversationId] !== before || (!expectedStreamingId && now.currentConversationId !== foreground)
-          || now.toolConfirmRequest?.conversationId === conversationId) return;
+          || now.toolConfirmRequest?.conversationId === conversationId
+          || now.toolConfirmRequest?.queuedConversationIds?.includes(conversationId)) return;
       if (!currentScope() || !response?.messages) return;
 
       // A new send can start while either task or message reads are in flight.

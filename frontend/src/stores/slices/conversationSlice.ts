@@ -66,7 +66,7 @@ export interface ConversationSliceDeps {
   cacheAccessOrder: string[];
   optimisticMessages: Map<string, Message[]>;
   streamingMessages: Map<string, string>;
-  toolConfirmRequest: { conversationId: string } | null;
+  toolConfirmRequest: { conversationId: string; queuedConversationIds?: string[] } | null;
   tasks: Map<string, unknown>;  // 真实类型由 TaskSlice 提供,这里仅为跨 slice 依赖声明
   recentlyCompleted: Set<string>;
   forceRefreshConversations: Set<string>;
@@ -223,6 +223,7 @@ export const createConversationSlice: StateCreator<
         const victim = cacheAccessOrder.findIndex(id =>
           id !== state.currentConversationId && !state.streamingMessages.has(id)
           && id !== state.toolConfirmRequest?.conversationId
+          && !state.toolConfirmRequest?.queuedConversationIds?.includes(id)
           && !state.optimisticMessages.get(id)?.length
           && !messages[id]?.some(m => m.status === 'pending' || m.status === 'streaming'));
         // All slots are live. Decline speculative background fills. Live

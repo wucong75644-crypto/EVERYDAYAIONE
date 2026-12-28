@@ -1108,7 +1108,7 @@ async def _propose_form_change(
             "chat_task_manager changeset_propose_failed | operation={} | task_id={}",
             operation, task_id,
         )
-        return {"success": False, "message": "暂时无法生成变更方案，请稍后重试。"}
+        return {"success": False, "status": "submitting", "message": "暂时无法核实方案，请查看原表单。"}
 
     logger.info(
         "chat_task_manager changeset_proposed | change_set={} | operation={} | task_id={}",

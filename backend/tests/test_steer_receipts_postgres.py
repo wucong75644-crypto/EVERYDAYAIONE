@@ -162,7 +162,6 @@ async def test_actual_websocket_addition_and_duplicate(change_db, store, monkeyp
     db = AsyncLocalDBClient(psycopg.conninfo.make_conninfo(change_db, user='everydayai'))
     await db.open()
     monkeypatch.setattr(ws, 'get_db', lambda: store)
-    monkeypatch.setattr(ws, 'get_async_db', AsyncMock(return_value=db))
     route = AsyncMock(return_value=SimpleNamespace(action=ws.ControlAction.NONE))
     monkeypatch.setattr(ws.ConversationControlRouter, 'route', route)
     monkeypatch.setattr('services.conversation_worker.RedisConversationWakeup.publish', AsyncMock())

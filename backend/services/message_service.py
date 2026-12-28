@@ -159,7 +159,14 @@ class MessageService:
                 )
                 raise NotFoundError("消息不存在")
 
-            return format_message(result.data)
+            message = format_message(result.data)
+            if (org_id and result.data.get("org_id") == org_id and message["role"] == "assistant"
+                    and any(isinstance(block, dict) and block.get("type") == "form"
+                            for block in message["content"])):
+                import asyncio
+                from services.scheduler.chat_form_receipts import project_receipts
+                return await asyncio.to_thread(project_receipts, self.db, user_id, org_id, message)
+            return message
         except (NotFoundError, PermissionDeniedError):
             raise
         except Exception as e:

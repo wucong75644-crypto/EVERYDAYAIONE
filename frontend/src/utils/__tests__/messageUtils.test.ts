@@ -38,6 +38,14 @@ function createTestMessage(content: ContentPart[], overrides: Partial<Message> =
 }
 
 describe('applyFormSubmitResult', () => {
+  it('ignores a receipt that identifies multiple forms in a message', () => {
+    const form: FormPart = { type: 'form', form_type: 'sample', form_id: 'same', fields: [] };
+    const content = [{ ...form, next_form: form }];
+    expect(applyFormSubmitResult(content, {
+      formId: 'same', success: true, status: 'cancelled',
+    })).toBe(content);
+  });
+
   it('persists only the ChangeSet reference when a form result creates a draft', () => {
     const content: ContentPart[] = [{
       type: 'form', form_type: 'scheduled_task_create', form_id: 'form-1', fields: [],

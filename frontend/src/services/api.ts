@@ -17,7 +17,7 @@ import axios, { AxiosError, type AxiosInstance, type AxiosRequestConfig, type In
 import { toast } from 'react-hot-toast';
 import type { ApiErrorResponse } from '../types/auth';
 import { silentRefresh } from '../utils/tokenManager';
-import { isAccessTokenExpired } from '../utils/accessToken';
+import { isAccessTokenExpired, matchesStoredOwner } from '../utils/accessToken';
 
 // 优先使用环境变量，默认使用相对路径（适用于同域名部署）
 export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
@@ -83,15 +83,12 @@ const api: AxiosInstance = axios.create({
   },
 });
 
-function assertRequestOwner(config?: AxiosRequestConfig, received = false) {
+function assertRequestOwner(config?: AxiosRequestConfig, received = false, token?: string | null) {
   const code = received ? 'SESSION_RESPONSE_CHANGED' : 'SESSION_CHANGED';
   // A queued call (including a 401 refresh) must not inherit another session.
   const expected = (config as { expectedOwner?: RequestOwner })?.expectedOwner;
   if (expected) {
-    let account: string | null = null;
-    try { account = JSON.parse(localStorage.getItem('user') || 'null')?.id ?? null; }
-    catch { throw new ApiRequestError(code, '登录状态已改变，请重新核对。', 403); }
-    if (account !== expected.userId || localStorage.getItem('current_org_id') !== expected.orgId) {
+    if (!matchesStoredOwner(expected.userId, expected.orgId, token)) {
       throw new ApiRequestError(code, '账号或组织已切换，请重新核对。', 403);
     }
   }
@@ -110,7 +107,7 @@ api.interceptors.request.use(
         // 保留原 token，让响应拦截器按原有策略处理认证失败。
       }
     }
-    assertRequestOwner(config);
+    assertRequestOwner(config, false, token);
     if (token) {
       config.headers.Authorization = `Bearer ${token}`;
     }

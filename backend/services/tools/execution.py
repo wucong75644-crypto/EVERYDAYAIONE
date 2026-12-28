@@ -15,7 +15,7 @@ from dataclasses import replace
 from .feedback import BudgetExhausted, DuplicateInvocation, LeaseExpired
 from .context import ToolContext
 from .dispatcher import ToolDispatcher
-from .policy import ToolCall, ToolConfirmation, ToolPolicy
+from .policy import ConfirmationBinding, ToolCall, ToolConfirmation, ToolPolicy
 from .registry import ToolRegistry
 from .result import ToolResult
 
@@ -29,7 +29,15 @@ class ToolExecutionService:
         self.registry = registry
         self.policy = ToolPolicy(registry)
         self.dispatcher = dispatcher
-        self._consumed: set[tuple] = set()
+        self._consumed: dict[tuple, ConfirmationBinding | None] = {}
+
+    @staticmethod
+    def _invocation_key(call: ToolCall, context: ToolContext) -> tuple:
+        return (context.actor_user_id, context.workspace_owner_id, context.org_id,
+                context.conversation_id, context.task_id, call.call_id)
+
+    def is_reserved(self, call: ToolCall, context: ToolContext, binding: ConfirmationBinding) -> bool:
+        return self._consumed.get(self._invocation_key(call, context)) == binding
 
     @staticmethod
     def _check_cancelled(context: ToolContext) -> None:
@@ -103,14 +111,15 @@ class ToolExecutionService:
             except ValueError as error:
                 return ToolResult.from_exception(error, call=call, context=context,
                     decision=decision, handler_started=False)
-        key = (context.actor_user_id, context.workspace_owner_id, context.org_id,
-               context.conversation_id, context.task_id, call.call_id)
+        key = self._invocation_key(call, context)
         if key in self._consumed:
             return ToolResult.from_exception(
                 DuplicateInvocation(f"Tool call already dispatched: {call.call_id}"),
                 call=call, context=context, decision=decision, handler_started=False,
             )
-        self._consumed.add(key)  # reserve before the first await, including concurrent submissions
+        # Reserve before the first await. Keep only the binding for deduplication,
+        # never an approval that a subsequent dispatch could present.
+        self._consumed[key] = decision.confirmation_binding
         started = time.monotonic()
         # Trusted runtime hooks own the existing cache/invocation lifecycle.
         # They run only after the canonical Policy, never on rejection.

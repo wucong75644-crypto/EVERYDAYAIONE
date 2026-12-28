@@ -54,7 +54,9 @@ class ToolConfirmation:
     status: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.binding, ConfirmationBinding) or self.status not in {"approved", "rejected"}:
+        if not isinstance(self.binding, ConfirmationBinding) or self.status not in {
+            "approved", "rejected", "expired", "unconfirmed",
+        }:
             raise ValueError("Invalid trusted confirmation")
 
 
@@ -333,8 +335,12 @@ class ToolPolicy:
             return result("deny", "invalid_confirmation", binding)
         if confirmation.binding != binding:
             return result("deny", "confirmation_binding_mismatch", binding)
-        if confirmation.status != "approved":
+        if confirmation.status == "expired":
+            return result("deny", "confirmation_expired", binding)
+        if confirmation.status == "rejected":
             return result("deny", "confirmation_rejected", binding)
+        if confirmation.status != "approved":
+            return result("deny", "confirmation_unconfirmed", binding)
         return result("allow", "confirmed", binding)
 
     def plan_batches(

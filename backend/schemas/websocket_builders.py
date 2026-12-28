@@ -441,17 +441,27 @@ def build_content_block_add(
     )
 
 
+def local_confirmation_window(timeout: float) -> tuple[str, str]:
+    """A legacy waiter owns one random identifier, never a model-provided ID."""
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+
+    deadline = datetime.now(timezone.utc) + timedelta(seconds=timeout)
+    return f"legacy:{uuid4().hex}", deadline.isoformat()
+
+
 def build_tool_confirm_request(
     task_id: str, conversation_id: str, message_id: str,
     tool_call_id: str, tool_name: str, arguments: Dict[str, Any],
-    description: str, safety_level: str, timeout: int = 60,
+    description: str, safety_level: str, timeout: float = 60, expires_at: str | None = None,
 ) -> Dict[str, Any]:
     """构建工具确认请求（dangerous 级别）"""
     return _build_ws_message(
         WSMessageType.TOOL_CONFIRM_REQUEST,
         {"tool_call_id": tool_call_id, "tool_name": tool_name,
          "arguments": arguments, "description": description,
-         "safety_level": safety_level, "timeout": timeout},
+         "safety_level": safety_level, "timeout": timeout,
+         **({"expires_at": expires_at} if expires_at else {})},
         task_id=task_id, conversation_id=conversation_id, message_id=message_id,
     )
 

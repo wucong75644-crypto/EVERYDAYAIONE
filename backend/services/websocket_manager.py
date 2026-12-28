@@ -15,6 +15,7 @@ import os
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Set
 
 from fastapi import WebSocket
@@ -89,6 +90,8 @@ class PendingToolConfirmation:
     task_id: str | None
     conversation_id: str | None
     deadline: float
+    org_id: str | None = None
+    expires_at: str | None = None
     approved: bool | None = None
 
 
@@ -348,20 +351,26 @@ class WebSocketManager(RedisPubSubMixin):
         *, task_id: str | None = None,
         conversation_id: str | None = None,
         actor_user_id: str | None = None,
+        org_id: str | None = None,
+        expires_at: str | None = None,
+        raise_on_timeout: bool = False,
     ) -> bool:
-        """Wait for a single decision; every production caller binds actor/scope."""
+        """One live, non-Actor waiter. Bind its lifetime to the published deadline."""
         if tool_call_id in self._pending_confirms:
             raise ValueError("confirmation_already_pending")
+        if expires_at is not None:
+            timeout = min(timeout, datetime.fromisoformat(expires_at).timestamp() - time.time())
         pending = PendingToolConfirmation(
             asyncio.Event(), actor_user_id, task_id, conversation_id,
-            time.monotonic() + timeout,
+            time.monotonic() + timeout, org_id, expires_at,
         )
         self._pending_confirms[tool_call_id] = pending
         try:
             await asyncio.wait_for(pending.event.wait(), timeout=timeout)
             return pending.approved is True
         except asyncio.TimeoutError:
-            logger.info(f"Tool confirm timeout | tool_call_id={tool_call_id}")
+            if raise_on_timeout:
+                raise
             return False
         finally:
             self._pending_confirms.pop(tool_call_id, None)
@@ -369,37 +378,55 @@ class WebSocketManager(RedisPubSubMixin):
     def confirmation_scope(
         self, tool_call_id: str, *, actor_user_id: str,
         task_id: str | None, conversation_id: str | None,
+        org_id: str | None = None,
     ) -> tuple[str, str] | None:
-        """Complete old WS fields only from a live, fully bound local request.
-
-        None means another process may own the Actor waiter. Invalid local
-        bindings raise, so callers cannot fall through to a weaker path.
-        """
+        """Old clients may omit fields only when a fully bound local waiter exists."""
         pending = self._pending_confirms.get(tool_call_id)
         if pending is None:
             return None
         if (not pending.actor_user_id or not pending.task_id or not pending.conversation_id
-                or pending.actor_user_id != actor_user_id
-                or time.monotonic() >= pending.deadline
+                or pending.actor_user_id != actor_user_id or pending.org_id != org_id
+                or ((not task_id or not conversation_id) and time.monotonic() >= pending.deadline)
                 or (task_id is not None and task_id != pending.task_id)
                 or (conversation_id is not None and conversation_id != pending.conversation_id)):
             raise ValueError("confirmation_scope_invalid")
         return pending.task_id, pending.conversation_id
 
+    def local_confirmation_receipt(
+        self, tool_call_id: str, approved: bool | None, *,
+        task_id: str, conversation_id: str, actor_user_id: str, org_id: str | None,
+    ) -> dict:
+        """Read or settle a verified legacy scope without yielding between checks."""
+        scope = dict(task_id=task_id, conversation_id=conversation_id,
+                     actor_user_id=actor_user_id, org_id=org_id)
+        if self.confirmation_scope(tool_call_id, **scope) is None:
+            return {"status": "unconfirmed"}
+        pending = self._pending_confirms[tool_call_id]
+        result = {"expires_at": pending.expires_at} if pending.expires_at else {}
+        if pending.approved is None:
+            if time.monotonic() >= pending.deadline:
+                return {**result, "status": "expired"}
+            if approved is None:
+                return {**result, "status": "pending"}
+            if not self.resolve_confirm(tool_call_id, approved, **scope):
+                return {"status": "unconfirmed"}
+        conflict = approved is not None and approved is not pending.approved
+        return {**result, "status": "conflict" if conflict else "recorded",
+                "approved": pending.approved}
+
     def resolve_confirm(
         self, tool_call_id: str, approved: bool, *,
         task_id: str | None = None, conversation_id: str | None = None,
-        actor_user_id: str | None = None,
+        actor_user_id: str | None = None, org_id: str | None = None,
     ) -> bool:
         """First valid response wins. Missing scope never disables a binding."""
         pending = self._pending_confirms.get(tool_call_id)
         if pending is None or type(approved) is not bool or time.monotonic() >= pending.deadline:
             return False
         if (pending.actor_user_id != actor_user_id or pending.task_id != task_id
-                or pending.conversation_id != conversation_id):
+                or pending.conversation_id != conversation_id or pending.org_id != org_id):
             return False
-        # Unbound calls remain an in-process compatibility API only; WS rejects
-        # them in confirmation_scope before reaching this method.
+        # Unbound calls remain an in-process compatibility API only.
         if pending.approved is not None:
             return pending.approved is approved
         pending.approved = approved

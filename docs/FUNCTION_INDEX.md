@@ -45,6 +45,12 @@ rg -n 'prepare_tool_turn\(|tool_runtime\.execute\(|ToolRuntime\(' backend
 
 **暂停后仍有进度或继续后不能再停。** 先查[控制回执](../frontend/src/services/controlReceipt.ts)与[任务状态](document/TECH_用户中断与恢复机制.md#聊天任务控制)，再查[暂停周期与快照迁移](document/TECH_用户中断与恢复机制.md#暂停周期与快照迁移)。
 
+**工具确认后丢失回包。** 按[原决定查证](document/TECH_平台架构与职责边界.md#通用工具确认与原决定查证)核对 [WS 处理](../backend/api/routes/ws.py)和[确认窗口](../backend/services/tool_confirmation_receipts.py)。先查用户决定，再查实际执行结果。
+
+**确认弹窗未送出、等待核实或已到期。** 按[断线恢复](document/TECH_平台架构与职责边界.md#确认弹窗与断线恢复)查[队列](../frontend/src/contexts/toolConfirmationQueue.ts)与[连接归属](../frontend/src/contexts/WebSocketContext.tsx)。同号重试还需核对[执行预占](../backend/services/tools/execution.py)。
+
+**定时任务表单断线或缺少变更单号。** 按[原表单与迁移 401](document/TECH_平台架构与职责边界.md#定时任务表单提交与断线核对)查[提交和读回](../frontend/src/components/chat/message/useFormReceipt.ts)、[原单关联与重规划](../backend/services/scheduler/chat_form_receipts.py)。
+
 **追加要求有没有到达。** 从[追加命令](../frontend/src/components/chat/input/useSteerCommand.ts)按 `request_id` 对照 [WS 回执](../backend/api/routes/ws.py)和[追加与撤回记录](document/TECH_平台架构与职责边界.md#运行中追加与撤回)。沿原任务和事件查[安全点](../backend/services/conversation_turn_runtime.py)对 `STEER` 的消费，再查聊天引擎的 `_inject_runtime_steers` 和下一次实际模型请求。
 
 **当前资料为什么不能沿用。** 先对照[本轮输入](../backend/services/task_execution/request_window.py)的用户消息及已送达补充，再查实际发送的工具定义和读取权限。附件派生信息查 [project_derivatives](../backend/services/handlers/chat_context/attachments.py) 与[版本用例](../backend/tests/test_attachment_versions.py)。知识查询和导出分开核对已用来源与权限，见[跨轮知识用例](../backend/tests/test_knowledge_host_scope.py)。若只有个别调用失败，按[执行入口](../backend/services/handlers/chat/execution_engine.py)的依赖关系追踪同批其他调用，再用[进展判定](../backend/services/handlers/chat/tool_progress.py)区分重复周期与新输入、换页或版本变化。

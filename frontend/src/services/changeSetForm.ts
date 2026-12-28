@@ -45,17 +45,14 @@ export function buildScheduledTaskChangeRequest(
   identity: { conversationId: string; messageId: string; formId: string },
 ): ScheduledTaskChangeRequest {
   const definition = normalizeDefinition(formData);
-  const serialized = JSON.stringify({ formType, definition });
+  const taskId = formType === 'scheduled_task_update' && typeof formData.task_id === 'string'
+    ? formData.task_id : undefined;
+  const serialized = JSON.stringify({ formType, definition, taskId });
   const request: ScheduledTaskChangeRequest = {
     operation: formType === 'scheduled_task_update' ? 'update' : 'create',
     definition,
-    idempotency_key: `chat-form:${identity.conversationId}:${identity.messageId}:${identity.formId}:${shortHash(serialized)}`,
-    message_id: identity.messageId,
-    conversation_id: identity.conversationId,
-    form_id: identity.formId,
+    idempotency_key: `standalone-form:${identity.conversationId}:${identity.messageId}:${identity.formId}:${shortHash(serialized)}`,
   };
-  if (request.operation === 'update' && typeof formData.task_id === 'string' && formData.task_id) {
-    request.task_id = formData.task_id;
-  }
+  if (taskId) request.task_id = taskId;
   return request;
 }

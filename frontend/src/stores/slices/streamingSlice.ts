@@ -95,6 +95,7 @@ export interface StreamingSlice {
 
   // 工具写操作确认请求（Phase 3 B5）
   toolConfirmRequest: {
+    queuedConversationIds?: string[];
     toolCallId: string;
     taskId: string;
     conversationId: string;

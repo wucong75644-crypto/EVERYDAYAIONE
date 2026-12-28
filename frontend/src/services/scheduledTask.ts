@@ -3,7 +3,7 @@
  *
  * 后端路由: backend/api/routes/scheduled_tasks.py
  */
-import api from './api';
+import api, { request, type RequestOwner } from './api';
 import type {
   ScheduledTask,
   ScheduledSkillChoice,
@@ -45,7 +45,13 @@ export const scheduledTaskService = {
   },
 
   /** 第二批新入口：创建 ChangeSet，不写 scheduled_task_drafts。 */
-  async proposeChange(dto: ScheduledTaskChangeRequest): Promise<ChangeSet> {
+  async proposeChange(dto: ScheduledTaskChangeRequest, expectedOwner?: RequestOwner): Promise<ChangeSet> {
+    if (expectedOwner) {
+      const response = await request<ApiResponse<ChangeSet>>({
+        method: 'POST', url: `${BASE}/changesets`, data: dto, expectedOwner,
+      });
+      return response.data;
+    }
     const res = await api.post<ApiResponse<ChangeSet>>(`${BASE}/changesets`, dto);
     return res.data.data;
   },

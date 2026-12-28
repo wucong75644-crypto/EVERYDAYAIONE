@@ -79,7 +79,7 @@ class ScheduledTaskChangeError(ValueError):
         self.details = details or []
 
 
-def _idempotency_snapshot(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
+def task_request_from_snapshot(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
     """取幂等请求身份，不把模型每次生成的发布快照算作用户请求差异。"""
     value = dict(snapshot or {})
     value.pop("execution_policy", None)
@@ -103,8 +103,8 @@ def _same_idempotent_request(
         and str(existing.get("operation")) == operation
         and str(existing.get("base_revision")) == base_revision
         and (existing.get("base_snapshot") or {}) == dict(base)
-        and _idempotency_snapshot(existing.get("proposed_snapshot"))
-        == _idempotency_snapshot(normalized_snapshot)
+        and task_request_from_snapshot(existing.get("proposed_snapshot"))
+        == task_request_from_snapshot(normalized_snapshot)
     )
 
 

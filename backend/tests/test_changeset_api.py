@@ -127,6 +127,11 @@ def test_recover_failed_scheduled_creation_starts_planning_once():
         repo.list_events.return_value = [{"event_type": "planning_failed", "from_status": "resolving"}]
         repo.get_by_idempotency_key.return_value = None
         repo.create.side_effect = lambda data: dict(failed, **data, id="recovered", status="draft")
+        for key in ("chat-form:c:m:f", "chat-replan:cs-1:2"):
+            denied = client.post("/api/change-sets/cs-1/recover", json={"idempotency_key": key})
+            assert denied.status_code == 422
+        repo.create.assert_not_called()
+        complete.assert_not_awaited()
         response = client.post("/api/change-sets/cs-1/recover", json={})
         assert response.status_code == 200
         complete.assert_awaited_once_with("recovered")

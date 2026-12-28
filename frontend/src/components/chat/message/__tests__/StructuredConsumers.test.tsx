@@ -233,7 +233,7 @@ describe('structured message consumers', () => {
       formType: 'test', formData: { name: 'new' }, formId: 'submit',
       messageId: 'message-1', conversationId: 'conversation-1', action: 'submit',
     });
-    expect(screen.getByRole('button', { name: /提交中/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /等待结果/ })).toBeDisabled();
     fireEvent(window, new CustomEvent('chat:form-submit-result', { detail: {
       success: true, form_id: 'submit', message_id: 'message-1', conversation_id: 'conversation-1',
     } }));
@@ -249,7 +249,7 @@ describe('structured message consumers', () => {
     expect(screen.getByText('1. 填写配置')).toBeInTheDocument();
     expect(screen.getByText(/尚未创建任务/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '确认' }));
-    expect(screen.getByText('2. 规划与试跑')).toBeInTheDocument();
+    expect(screen.getByText('2. 等待结果')).toBeInTheDocument();
     fireEvent(window, new CustomEvent('chat:form-submit-result', { detail: {
       success: true,
       form_id: 'preflight', message_id: 'message-1', conversation_id: 'conversation-1',
@@ -293,7 +293,7 @@ describe('structured message consumers', () => {
     fireEvent(window, new CustomEvent('chat:form-submit-result', { detail: {
       success: true, form_id: 'other-form', message_id: 'message-1', conversation_id: 'conversation-1',
     } }));
-    expect(screen.getByRole('button', { name: /提交中/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /等待结果/ })).toBeDisabled();
 
     rerender(<FormBlock form={{ ...form, status: 'cancelled' }} messageId="message-1" conversationId="conversation-1" />);
     expect(screen.getByText('持久化测试 — 已取消')).toBeInTheDocument();

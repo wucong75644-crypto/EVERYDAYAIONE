@@ -287,6 +287,37 @@
 
 [通用循环回归测试](../../backend/tests/test_tool_loop_scope.py)覆盖正反序依赖、恢复后重复写入、并行尝试限额、停止后零派发和空回复。[进展与纠错对照](../../backend/tests/test_arch_loop_evidence.py)覆盖列表状态变化、重复轮询、转义、参数复用和混批耗尽。
 
+### 通用工具确认与原决定查证
+
+[聊天执行入口](../../backend/services/handlers/chat_tool_mixin.py)发出 `tool_confirm_request`，用服务端签发的 `tool_call_id` 标识本次确认，`expires_at` 给出截止时间。[WebSocket](../../backend/api/routes/ws.py) 按原会话、任务和确认编号核对。提交 `tool_confirm_response` 必须带布尔值 `approved`。丢回包时发 `tool_confirm_query`，不得携带决定或自动补发同意。
+
+`tool_confirm_receipt` 的 `pending` 表示仍在等待，`expired` 表示已过期，`unconfirmed` 表示无法核实。只有 `recorded` 或 `conflict` 返回的 `approved` 才表明原决定。同值重投沿用记录，反向提交保留先前决定。超时与失联均不能推定用户拒绝。工具执行结果另查[业务状态](#工具结果与业务状态)。
+
+- [Actor 确认](../../backend/services/tool_confirmation_receipts.py)在任务的 `delivery_context` 中暂存待答窗口。窗口绑定原任务、轮次、执行尝试、持有者和[调用参数及作用域](../../backend/services/tools/policy.py)的摘要。核对当前操作者、组织和会话归属后，按原号查 `conversation_control_events` 中的 `approval_result`。已消费或任务结束仍可查原决定。只有持有效租约的原执行方能在期限内消费一次，续接任务不能继承批准。
+- [非 Actor 等待](../../backend/services/websocket_manager.py)只认本进程仍在等待的同一请求。旧客户端缺少任务或会话编号时，仅可由已绑定的本地等待方补齐。等待方消失后无法核实，不能用本地决定替代 Actor 事件。
+
+[工具运行时](../../backend/services/tools/runtime.py)只允许原在途尝试使用批准。确认后刷新权限失败且尚未预占时，同号重试仍需重新确认。[执行服务](../../backend/services/tools/execution.py)预占后只保留调用绑定用于去重，同号同参不可再弹窗或重复派发。查询旧批准不能重新授权。
+
+无需新增迁移。切换版本前先处理在途确认，保留原事件，避免新旧服务混用同一批未决请求。回退后若无法查证，停止相应操作并核对原业务记录。
+
+### 确认弹窗与断线恢复
+
+[确认队列](../../frontend/src/contexts/toolConfirmationQueue.ts)按用户和组织隔离，以会话、任务和确认编号区分并发请求。[弹窗](../../frontend/src/components/chat/modals/ToolConfirmModal.tsx)可切换请求，按[脱敏规则](../../frontend/src/utils/confirmationDisplay.ts)展示全部参数项，账号和 `connection_id` 遮蔽显示。按服务端截止时间解除等待，包括未展示的请求。到期不发送拒绝，迟到的有效回执仍可核对原决定。
+
+同意和拒绝发送失败时保留选择，明确未送出才允许用户在有效期内重新选择。已发送但缺回执时只查原号，重连也不补发决定。当前标签页的 `sessionStorage` 仅保存三个编号和截止时间，刷新后仅供查询。存储不可用时只保留内存队列。[连接层](../../frontend/src/hooks/useWebSocket.ts)核对当前用户、组织与本地存储的身份，令牌能读出 `sub` 时还须与当前用户一致。身份失配或切换账号、组织时，关闭旧连接并清除待订阅项和原队列的恢复索引。服务端仍负责鉴权。
+
+### 定时任务表单提交与断线核对
+
+[表单](../../frontend/src/components/chat/message/useFormReceipt.ts)提交或取消未发出时保留当前页面的输入。发送后结果不明，等待 `form_submit_result`，超时、重连或手动核对时读取原消息，不自动重投。[回执处理](../../frontend/src/contexts/formReceipts.ts)按原会话、消息和表单定位，迟到的失败不能覆盖已提交或已取消的结果。
+
+[服务端](../../backend/services/scheduler/chat_form_receipts.py)在认证组织内核对当前权限、本人会话和原助手消息中的唯一表单，按原表单限定可编辑字段、更新目标和提交模式。仅 `open` 可首次提交或取消。先锁定原消息转入 `submitting`，再按原表单键核对变更单或下一张表单。`submitted` 只说明本步已提交，任务是否生效另查变更单。[原有直接提交](../../backend/services/scheduler/chat_task_manager.py)仍须原表单允许、开关开启且通过业务政策。普通提案不附带批准。
+
+若变更单已生成但回写中断，[单条消息 GET](../../backend/services/message_service.py)仅在原创建或更新表单仍为 `submitting`、无变更单引用和后续表单，且原单键、创建人、操作及更新目标均吻合时，在响应中展示已提交和原单号。读取不改库，证据不足继续待核。不得从最近一笔变更或相似参数推断关联。
+
+[独立提交接口](../../backend/api/routes/scheduled_tasks.py)使用独立请求号。旧客户端携聊天引用的普通提交应改走原表单 WebSocket。独立提交与[通用恢复](../../backend/api/routes/change_sets.py)均拒绝 `chat-form:` 和 `chat-replan:` 专用键。带完整聊天引用的显式重规划只接受已冲突、过期或被拒的原单，核对版本、目标和原快照，缺失的原引用经核实后在锁内补挂。按当前权限重新绑定选择，只生成新提案，不复用旧执行计划、策略或批准。
+
+**迁移 401**　先停表单写入并核对列类型及函数定义。`401_chat_form_jsonb.sql` 只修正 247 的状态转换和 250 的变更单关联在 JSONB 列上的写入，保留 TEXT 路径和原数据。用隔离库验证并发提交、关联重试及跨组织拒绝。回退脚本 `rollback/401_chat_form_jsonb_rollback.sql` 恢复原函数，JSONB 库会重现旧写入错误，保持相关写入暂停。
+
 ### 运行中追加与撤回
 
 聊天运行时，输入框的「追加」与回车共用[提交入口](../../frontend/src/components/chat/input/useInputSubmission.ts)，暂停独立。文字和已上传的工作区附件作为一个命令发送。无法定位任务、附件不完整、窗口关闭或不支持追加的输入应保留原稿并提示，不自动创建普通消息。追加内容不能替代正式审批、扩大费用授权或撤销已发生的操作。

@@ -316,7 +316,10 @@ async def recover_change_set(
         raise HTTPException(403, "只有变更发起人可以恢复 ChangeSet")
     # 仅恢复尚未生成计划的定时创建。提交失败不能当成规划失败重新派发。
     replan = False
+    from services.scheduler.chat_form_receipts import reserved_chat_key
     key = payload.idempotency_key
+    if reserved_chat_key(key):
+        raise HTTPException(422, "聊天表单专用请求标识，请从原表单提交")
     if (row["resource_type"] == "scheduled_task" and row["operation"] == "create"
             and row["status"] == "failed" and not row.get("plan_snapshot")):
         events = repo.list_events(change_set_id, org_id)

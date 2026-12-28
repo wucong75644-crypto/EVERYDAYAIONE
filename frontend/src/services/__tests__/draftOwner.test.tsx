@@ -9,7 +9,9 @@ import { createConversation } from '../conversation';
 import { getAvailableSkills } from '../skills';
 import api from '../api';
 
-vi.mock('../../utils/accessToken', () => ({ isAccessTokenExpired: vi.fn() }));
+vi.mock('../../utils/accessToken', async importOriginal => ({
+  ...await importOriginal<typeof import('../../utils/accessToken')>(), isAccessTokenExpired: vi.fn(),
+}));
 vi.mock('../../utils/tokenManager', () => ({ silentRefresh: vi.fn() }));
 const owner = {userId: 'alice', orgId: 'home'};
 const original = api.defaults.adapter;
