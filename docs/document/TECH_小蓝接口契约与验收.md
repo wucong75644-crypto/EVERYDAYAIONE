@@ -1,5 +1,11 @@
 # XL-01 小蓝接口契约与验收
 
+## v1.4 增量（优先于旧版示例）
+
+[第四轮步骤](TECH_小蓝联调交接.md)和 [OpenAPI](xiaolan-openapi.json) 同步新增 GET /api/desktop/requests/lookup 与 GET /api/v1/images/{request_id}。前者以企业、员工、原路径和幂等键摘要查账；后者只领取本人已确认且仍有权访问的原图，均不发单、不记账。图片 size=1024x1024 对应 1K 方图，实际像素由供应商决定，不做重采样。生成成功即结算，交付失败走原单恢复。客户端应兼容无响应头的网关断线。
+
+原 deepseek-v3.2 见[百炼下线公告](https://help.aliyun.com/zh/model-studio/model-depreciation)。仅桌面上游改用百炼 siliconflow/deepseek-v3.2，参考[百炼工具调用](https://help.aliyun.com/zh/model-studio/qwen-function-calling)，客户端别名和定价保持不变。
+
 ## v1.3 增量（本地，优先于原 v1.2 示例）
 
 蓝创有效成员可直接使用 xl-chat（qwen3.8-flash）、deepseek-v3.2、kimi-k2.5、everydayai-image-sunburst、everydayai-wan-3、everydayai-kling-4。按实际可用配置返回，禁止未授权模型直调。网站订阅与网站收费保持不变。视频目录项 capabilities.type 为 video，quote_required 为 true。bootstrap 中可选 video_generation 缺失或 false 时禁用新视频。新增三条视频接口，见[完整报文定义](xiaolan-openapi.json)和[视频联调步骤](TECH_小蓝联调交接.md)。验收须复核发单次数、原单余额差、退款、权限撤销及断线恢复。

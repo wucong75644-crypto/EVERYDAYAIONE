@@ -1,4 +1,5 @@
 """Explicit, server-owned assembly. The default website does not enable desktop access."""
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
@@ -11,7 +12,7 @@ from api.routes.desktop_auth import Limited, phone_router
 from api.routes.desktop_chat import chat_router
 from api.routes.desktop_images import image_router
 from services.desktop_inference import (
-    InferenceError, InferenceRoute, Principal, authorize, bind_inference,
+    _hash, _header, InferenceError, InferenceRoute, Principal, authorize, bind_inference,
 )
 from services.desktop_recovery import DesktopRecovery
 
@@ -47,6 +48,18 @@ def mount_desktop(app, config: DesktopServices):
     app.include_router(image_router(catalog=config.catalog, provider=config.images))
 
     receipts = APIRouter(route_class=InferenceRoute)
+
+    @receipts.get('/api/desktop/requests/lookup')
+    async def lookup(request: Request):
+        actor = await authorize(request)
+        key = _header(request, 'idempotency-key')
+        path = _header(request, 'x-original-path')
+        if not re.fullmatch(r'[!-~]{1,128}', key) or path not in (
+            '/api/v1/images/edits', '/api/v1/images/generations',
+            '/api/v1/chat/completions', '/api/v1/videos/generations',
+        ):
+            raise InferenceError(400, 'invalid_request', '请提供原请求路径和幂等键')
+        return await run_in_threadpool(config.ledger.lookup, actor, path, _hash(key))
 
     @receipts.get('/api/desktop/requests/{request_id}')
     async def receipt(request_id: UUID, request: Request):
@@ -88,7 +101,8 @@ def build_desktop(*, db, redis, enabled_orgs, public_origin, model_base_url,
 
     required = {'qr', 'bootstrap', 'logout', 'usage', 'start', 'send', 'verify', 'result', 'exchange', 'refresh', 'cancel',
                 '/api/v1/models', '/api/v1/chat/completions', '/api/v1/images/generations',
-                '/api/v1/images/edits', '/api/desktop/requests/{request_id}'}
+                '/api/v1/images/edits', '/api/v1/images/{request_id}',
+                '/api/desktop/requests/lookup', '/api/desktop/requests/{request_id}'}
     if videos is not None:
         required.update(('/api/v1/videos/estimate', '/api/v1/videos/generations', '/api/v1/videos/{request_id}'))
     if missing := required.difference(quotas):

@@ -20,6 +20,8 @@ QUOTAS = {
     'exchange': 60, 'refresh': 120, 'logout': 120, 'bootstrap': 120, 'usage': 30,
     '/api/v1/models': 120, '/api/v1/chat/completions': 60,
     '/api/v1/images/generations': 10, '/api/v1/images/edits': 10,
+    '/api/v1/images/{request_id}': 10,
+    '/api/desktop/requests/lookup': 60,
     '/api/desktop/requests/{request_id}': 120,
     '/api/v1/videos/estimate': 20, '/api/v1/videos/generations': 6,
     '/api/v1/videos/{request_id}': 120,

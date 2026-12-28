@@ -146,7 +146,8 @@ def test_parallel_tools_and_local_rejection(system, stream, chat, cost):
                      {'usage': USAGE}, '[DONE]']
     r = system.client.post(PATH, json=QUESTION | dict(model=chat.alias, stream=stream,
                                                       tools=TOOLS, tool_choice='auto', max_tokens=30000))
-    assert system.posted[0]['model'] == chat.model_id
+    expected = 'siliconflow/deepseek-v3.2' if chat.model_id == 'deepseek-v3.2' else chat.model_id
+    assert system.posted[0]['model'] == expected
     assert system.posted[0]['max_tokens'] == 30000
     assert system.ledger.finish.call_args.args[1:] == (cost, USAGE)
     assert r.status_code == 200, r.text
@@ -172,6 +173,7 @@ def test_parallel_tools_and_local_rejection(system, stream, chat, cost):
 
 @pytest.mark.parametrize('extra', [
     {'max_tokens': 100, 'max_completion_tokens': 100}, {'max_tokens': 131073},
+    {'desktop_sampling': True}, {'provider_model': 'siliconflow/deepseek-v3.2'},
     {'api_key': 'not-allowed'}, {'messages': [dict(role='tool', content='wrong', tool_call_id='bad')]},
     {'tools': TOOLS, 'tool_choice': dict(type='function', function={'name': 'unknown'})},
     {'messages': [dict(role='assistant', tool_calls=[dict(type='function', id='x',
@@ -303,3 +305,50 @@ def test_video_catalog_default_off_and_per_variant_policy(monkeypatch):
     allowed.clear()
     assert not live('company', 'employee')['capabilities']['video_generation']
     assert not live.permits('company', 'employee', 'kling-4.0/reference-to-video')
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_desktop_deepseek_wire_name_only(system, stream):
+    model = 'deepseek-v3.2'
+    system.allowed = {model}
+    body = dict(QUESTION, model=model, max_tokens=160, stream=stream)
+    system.events = [part('stop', content='你好'), {'usage': dict(
+        prompt_tokens=40000, completion_tokens=3, total_tokens=40003)}, '[DONE]']
+    result = system.client.post(PATH, json=body)
+    assert result.status_code == 200
+    assert (stream_events(result)[0] if stream else result.json())['model'] == model
+    assert 'siliconflow' not in result.text
+    assert len(system.posted) == 1
+    posted = system.posted[0]
+    assert posted['model'] == 'siliconflow/deepseek-v3.2'
+    assert posted['max_tokens'] == 160 and posted['enable_thinking'] is False
+    assert 'desktop_sampling' not in posted and posted['stream'] is True
+    assert system.ledger.reserve.call_args.args[4:6] == (model, model)
+    assert system.ledger.finish.call_args.args[1] == 1
+    assert system.client.post(PATH, json=dict(body, model=posted['model'])).status_code == 403
+    assert len(system.posted) == 1
+
+
+def test_website_deepseek_not_rerouted():
+    adapter = DashScopeChatAdapter('mock', 'deepseek-v3.2')
+    for kwargs in ({}, {'desktop_sampling': True}):
+        body = adapter._request_body(QUESTION['messages'], stream=True, reasoning_effort=None,
+                                     thinking_mode=None, max_tokens=160, **kwargs)
+        assert body['model'] == 'deepseek-v3.2' and 'max_tokens' not in body
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_desktop_deepseek_rejection_is_refunded_once(system, stream, monkeypatch):
+    system.allowed = {'deepseek-v3.2'}
+    system.status = 404
+    report = Mock()
+    monkeypatch.setattr('api.routes.desktop_chat.logger', report)
+    response = system.client.post(PATH, json=dict(QUESTION, model='deepseek-v3.2', stream=stream))
+    assert response.status_code == (200 if stream else 502)
+    assert 'upstream_error' in response.text and '[DONE]' not in response.text
+    assert len(system.posted) == 1
+    system.ledger.failed.assert_called_once()
+    system.ledger.finish.assert_not_called()
+    system.ledger.uncertain.assert_not_called()
+    assert report.warning.call_args.args[1:] == (
+        response.headers['x-request-id'], 'deepseek-v3.2', 404, True)

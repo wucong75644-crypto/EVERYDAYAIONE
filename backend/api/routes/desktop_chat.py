@@ -7,6 +7,7 @@ from contextlib import aclosing
 import anyio
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
+from loguru import logger
 from starlette.concurrency import run_in_threadpool
 
 from services.adapters.dashscope.chat_adapter import DashScopeAPIError
@@ -67,6 +68,11 @@ async def _sample(session, args, op, completion, maximum):
                     yield delta
         completion.verify()
     except (ProviderUnavailableError, ModelGatewayTimeoutError, DashScopeAPIError) as exc:
+        if isinstance(exc, DashScopeAPIError):
+            logger.warning(
+                'Desktop chat upstream failed | request_id={} model={} status={} rejected={}',
+                op.request_id, session.model_id, exc.status_code, exc.request_rejected,
+            )
         rejected = completion.first and (
             isinstance(exc, ProviderUnavailableError)
             or (isinstance(exc, ModelGatewayTimeoutError) and exc.phase == 'queue')

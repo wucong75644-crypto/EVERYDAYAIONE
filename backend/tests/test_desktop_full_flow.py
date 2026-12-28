@@ -25,6 +25,7 @@ ORIGIN = 'https://example.com'
 CALLBACK = '/api/auth/wecom/callback'
 ACTIONS = ('start send verify result exchange refresh cancel qr logout bootstrap usage '
            '/api/v1/models /api/v1/chat/completions /api/v1/images/generations '
+           '/api/v1/images/{request_id} /api/desktop/requests/lookup '
            '/api/v1/images/edits /api/desktop/requests/{request_id}').split()
 
 

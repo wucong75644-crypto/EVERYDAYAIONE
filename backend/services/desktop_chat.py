@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from services.adapters.dashscope.chat_adapter import DESKTOP_SAMPLING
 from services.desktop_inference import InferenceError
 
 
@@ -112,7 +113,7 @@ class ChatRequest(Input):
             'messages', 'temperature', 'tools', 'tool_choice',
         })
         args['max_tokens'] = max_tokens
-        args['desktop_output_cap'] = True
+        args['desktop_sampling'] = DESKTOP_SAMPLING
         return args
 
 

@@ -1,9 +1,7 @@
 """Desktop images: one Kie submission per reserved request, no website side effects."""
 
 import asyncio
-import base64
 import re
-import time
 from dataclasses import dataclass
 from io import BytesIO
 from uuid import UUID
@@ -159,22 +157,45 @@ class DesktopImages:
                     raise ValueError('Invalid result response')
                 if int(response.headers.get('content-length', 0)) > MAX_OUTPUT:
                     raise ValueError('Result too large')
-                data = bytearray()
+                data = BytesIO()
                 async for chunk in response.aiter_raw():
-                    if len(data) + len(chunk) > MAX_OUTPUT:
+                    if data.tell() + len(chunk) > MAX_OUTPUT:
                         raise ValueError('Result too large')
-                    data.extend(chunk)
+                    data.write(chunk)
                 mime = response.headers.get('content-type', '').partition(';')[0].lower()
-                return await asyncio.to_thread(checked_image, bytes(data), mime, MAX_OUTPUT)
+                return await asyncio.to_thread(checked_image, data.getvalue(), mime, MAX_OUTPUT)
             finally:
                 await response.aclose()
 
-    async def _check(self, op, provider_id, model_id, maximum):
+    async def _receipt(self, provider_id, model_id):
         # An authenticated query, not an untrusted callback body, is the receipt.
         receipt = await self.client.query_task(provider_id)
         if (not receipt.is_success or receipt.task_id != provider_id
                 or receipt.model not in (None, model_id)):
             raise ValueError('Invalid task receipt')
+        return receipt
+
+    async def _result(self, receipt):
+        results = receipt.result_urls
+        if not isinstance(results, list) or len(results) != 1:
+            raise ValueError('Expected one result')
+        return await self._download(results[0])
+
+    async def retrieve(self, provider_id, model_id):
+        # Read-only after original settlement. No Operation or task creation here.
+        try:
+            async with asyncio.timeout(self.wait):
+                receipt = await self._receipt(provider_id, model_id)
+                if receipt.state != TaskState.SUCCESS:
+                    raise ValueError('Result no longer available')
+                return await self._result(receipt)
+        except (TimeoutError, httpx.TimeoutException):
+            raise InferenceError(504, 'upstream_timeout', '原图取回超时，请稍后查原单') from None
+        except Exception:
+            raise InferenceError(502, 'image_result_unavailable', '原图暂不可取或已过期，请核对原单') from None
+
+    async def _check(self, op, provider_id, model_id, maximum):
+        receipt = await self._receipt(provider_id, model_id)
         if receipt.state == TaskState.FAIL:
             await op.failed()
         elif receipt.state == TaskState.SUCCESS:
@@ -203,6 +224,7 @@ class DesktopImages:
                     key = f'desktop-input/{UUID(str(op.request_id)).hex}/{index}'
                     keys.append(key)
                     urls.append(await self.storage.put(key, ref))
+                    del ref
                 prepared = _prepare(self.client, settings, prompt, urls)
                 await reauthorize()
                 submitting = True
@@ -229,15 +251,10 @@ class DesktopImages:
                         terminal = True
                         break
                     await asyncio.sleep(self.interval)
-                results = receipt.result_urls
-                if not isinstance(results, list) or len(results) != 1:
-                    raise ValueError('Expected one result')
-                image = await self._download(results[0])
+                image = await self._result(receipt)
                 await reauthorize()
                 await op.check()
-                return {'created': int(time.time()), 'data': [
-                    {'b64_json': base64.b64encode(image.content).decode('ascii')},
-                ]}
+                return image
         except (Exception, asyncio.CancelledError) as exc:
             if not submitting:
                 await op.failed()

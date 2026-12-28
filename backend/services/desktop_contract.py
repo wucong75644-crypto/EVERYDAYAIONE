@@ -59,7 +59,7 @@ def _responses():
 
 
 def export():
-    app = FastAPI(title='EverydayAi 小蓝', version='1.3')
+    app = FastAPI(title='EverydayAi 小蓝', version='1.4')
     # Generate schemas without constructing a provider or a DB connection.
     stub = SimpleNamespace(permits=None, redis=None)
     mount_desktop(app, DesktopServices(**{field: stub for field in DesktopServices.__annotations__}))
@@ -72,7 +72,9 @@ def export():
         for method, operation in methods.items():
             responses = operation['responses']
             name = path.rsplit('/', 1)[1]
-            if name in schemas and '/videos/' not in path:
+            if name == 'lookup':
+                name = '{request_id}'
+            if name in schemas and '/videos/' not in path and '/images/' not in path:
                 responses['200']['content']['application/json']['schema'] = schemas[name]
             admin = path.startswith('/api/org/')
             if not admin:
@@ -82,6 +84,15 @@ def export():
                 params = [p for p in operation.get('parameters', [])
                           if p['name'].lower() not in ('authorization', 'x-org-id')]
                 operation['parameters'] = params + [_header('X-Org-Id')]
+            if path == '/api/desktop/requests/lookup':
+                operation['parameters'].extend([_header('Idempotency-Key'), _header('X-Original-Path')])
+                operation['parameters'][-1]['schema']['enum'] = [
+                    '/api/v1/images/edits', '/api/v1/images/generations',
+                    '/api/v1/chat/completions', '/api/v1/videos/generations',
+                ]
+                operation['description'] = '按原 POST 的完整路径和幂等键找回本人原单，不发起推理。'
+            if path == '/api/v1/images/{request_id}':
+                operation['description'] = '限原员工已结算图片，重新取回临时结果，不提交任务或再次扣费。'
             if path.startswith('/api/v1/') and method == 'post':
                 operation['parameters'].extend([_header('Idempotency-Key'), _header('X-Task-Id', False)])
                 responses['202' if '202' in responses else '200']['headers'] = {'X-Request-Id': {'schema': {'type': 'string'}}}

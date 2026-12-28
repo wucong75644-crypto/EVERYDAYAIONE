@@ -227,3 +227,136 @@ async def test_recovery_cleanup_only_original_request(api):
     api.bucket.batch_delete_objects.assert_called_once_with([
         f'desktop-input/58d85214798f4f30811f1e774b40ce03/{i}' for i in range(16)
     ])
+
+
+ORIGINAL = '/api/v1/images/b331028f-5506-4429-8f4d-ad3e347e8fb6'
+
+
+def original_order(api, *, edit=True, phase='confirmed'):
+    from datetime import datetime, timezone
+    api.ledger.image_result.return_value = {
+        'created_at': datetime.fromtimestamp(1712345678, timezone.utc),
+        'model_id': f"gpt-image-2-5-sunburst-{'image' if edit else 'text'}-to-image",
+        'provider_id': 'task-1', 'alias': 'everydayai-image-sunburst',
+        'phase': phase, 'route': EDIT if edit else GENERATE,
+    }
+
+
+@pytest.mark.parametrize('edit', [True, False])
+def test_image_reattach_original_no_charge(api, edit):
+    original_order(api, edit=edit)
+    for _ in range(2):
+        res = api.http.get(ORIGINAL)
+        assert res.status_code == 200
+        assert res.json() == {'created': 1712345678, 'data': [{'b64_json': base64.b64encode(PNG).decode()}]}
+        assert res.headers['cache-control'] == 'no-store'
+        assert res.headers['x-request-id'] != ORIGINAL.rsplit('/', 1)[-1]
+        assert all(call.args[2] == api.ledger.image_result.return_value['model_id']
+                   for call in api.allow.call_args_list)
+    assert [call.args for call in api.client.query_task.await_args_list] == [('task-1',)] * 2
+    assert [call[0] for call in api.ledger.mock_calls] == ['image_result', 'image_result']
+    api.client.create_task_once.assert_not_called()
+    api.bucket.put_object.assert_not_called()
+
+
+@pytest.mark.parametrize('phase', ['reserved', 'submitting', 'accepted', 'unknown', 'refunded'])
+def test_image_reattach_not_confirmed(api, phase):
+    original_order(api, phase=phase)
+    res = api.http.get(ORIGINAL)
+    assert res.status_code == 409
+    assert res.json()['error']['code'] == ('image_refunded' if phase == 'refunded' else 'image_not_ready')
+    api.client.query_task.assert_not_called()
+    assert [call[0] for call in api.ledger.mock_calls] == ['image_result']
+
+
+@pytest.mark.parametrize('allowed', [[False], [True, False]])
+def test_image_reattach_rechecks_permission(api, allowed):
+    original_order(api)
+    api.allow.side_effect = allowed
+    res = api.http.get(ORIGINAL)
+    assert res.status_code == 403 and 'b64_json' not in res.text
+    assert api.client.query_task.await_count == len(allowed) - 1
+
+
+def test_image_reattach_rechecks_session(api):
+    from services.desktop_sessions import Denied
+    original_order(api)
+    api.http.app.state.desktop_inference.sessions.access.side_effect = ['employee', Denied()]
+    res = api.http.get(ORIGINAL)
+    assert res.status_code == 401 and 'b64_json' not in res.text
+
+
+@pytest.mark.parametrize('kind', ['wrong_model', 'wrong_task', 'bad_url', 'expired', 'timeout'])
+def test_image_reattach_invalid_receipt_never_resubmits(api, kind):
+    original_order(api)
+    if kind == 'wrong_model':
+        api.client.query_task.return_value.data['model'] = 'other'
+    elif kind == 'wrong_task':
+        api.client.query_task.return_value = receipt(task='another')
+    elif kind == 'bad_url':
+        api.client.query_task.return_value = receipt(url='https://untrusted.example.org/media')
+    elif kind == 'expired':
+        api.download.side_effect = lambda req: httpx.Response(403, stream=httpx.ByteStream(b''))
+    elif kind == 'timeout':
+        api.client.query_task.side_effect = TimeoutError()
+    res = api.http.get(ORIGINAL)
+    assert res.status_code == (504 if kind == 'timeout' else 502)
+    assert res.headers['x-request-id'] == res.json()['request_id']
+    assert all(token not in res.text for token in ('https://', 'task-1', 'b64_json'))
+    assert [call[0] for call in api.ledger.mock_calls] == ['image_result']
+    api.client.create_task_once.assert_not_called()
+
+
+@pytest.mark.parametrize('length', [49151, 49152, 49153, 98306])
+def test_image_response_no_intermediate_base64_padding(length):
+    from api.routes.desktop_images import _image_response
+    payload = b'\x83' * length
+    response = _image_response(payload, 123)
+    assert json.loads(response.body) == {
+        'created': 123, 'data': [{'b64_json': base64.b64encode(payload).decode('ascii')}],
+    }
+
+
+def test_uploaded_reference_released_before_provider_wait(api, monkeypatch):
+    import gc
+    import weakref
+
+    from api.routes import desktop_images as routes
+
+    observed = []
+    original = routes.checked_image
+
+    def track(*args):
+        value = original(*args)
+        observed.append(weakref.ref(value))
+        return value
+
+    async def query(task):
+        gc.collect()
+        assert len(observed) == 1 and observed[0]() is None
+        return receipt(task=task)
+
+    monkeypatch.setattr(routes, 'checked_image', track)
+    api.client.query_task.side_effect = query
+    buf = BytesIO()
+    Image.new('RGB', (1254, 1254), 'white').save(buf, 'PNG')
+    png = buf.getvalue()
+    api.download.side_effect = lambda req: httpx.Response(
+        200, headers={'content-type': 'image/png'}, stream=httpx.ByteStream(png),
+    )
+    params = FIELDS | {'model': 'everydayai-image-sunburst', 'size': '1024x1024'}
+    response = api.http.post(EDIT, data=params, files=[('image[]', ('reference.png', png, 'image/png'))])
+    assert response.status_code == 200, response.text
+    assert base64.b64decode(response.json()['data'][0]['b64_json'], validate=True) == png
+    assert api.client.create_task_once.await_args.args[0].input['aspect_ratio'] == '1:1'
+
+
+def test_low_memory_rejects_before_charge(api, monkeypatch):
+    monkeypatch.setattr('api.routes.desktop_images._low_memory', lambda: True)
+    for response in (api.http.post(EDIT, data=FIELDS, files=FILES),
+                     api.http.post(GENERATE, json=FIELDS)):
+        assert response.status_code == 503
+        assert response.json()['error']['code'] == 'image_capacity'
+        assert response.json()['request_id'] == response.headers['x-request-id']
+    api.ledger.reserve.assert_not_called()
+    api.client.create_task_once.assert_not_awaited()

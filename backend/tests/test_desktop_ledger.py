@@ -180,3 +180,24 @@ async def test_receipt_recovery_without_new_work(pool, subject):
     assert ledger.status(a,a.request_id)['actual'] == 6
     with pytest.raises(InferenceError):
         ledger.status(a,uuid4())
+
+
+def test_image_result_scoped_and_read_only(pool, subject):
+    ledger, actor = subject
+    ledger.reserve(actor, '/api/v1/images/edits', 'a'*64, 'e'*64, 'alias', 'model', 6, None)
+    ledger.dispatch(actor)
+    provider = str(uuid4())
+    ledger.accepted(actor, provider)
+    ledger.finish(actor, 6, {'images': 1})
+    assert ledger.image_result(actor, actor.request_id)['provider_id'] == provider
+    colleague = Principal(actor.org_id, str(uuid4()), str(uuid4()))
+    with pool.connection() as c:
+        c.execute('INSERT INTO users(id,credits) VALUES(%s,50)', (colleague.user_id,))
+        c.execute('INSERT INTO org_members(org_id,user_id) VALUES(%s,%s)', (actor.org_id,colleague.user_id))
+    reserve(ledger, colleague)
+    for key in (actor.request_id, colleague.request_id):
+        with pytest.raises(InferenceError) as error:
+            ledger.image_result(colleague, key)
+        assert error.value.status == 404
+    ledger.failed(colleague)
+    assert balance(pool,actor) == 94

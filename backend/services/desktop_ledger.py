@@ -34,6 +34,18 @@ class DesktopLedger:
         if not member or (admin and member['role'] not in ('owner', 'admin')):
             raise InferenceError(403, 'org_forbidden', '企业权限不足')
 
+    def lookup(self, actor, route, key_hash):
+        """Recover the original receipt without re-posting a paid request."""
+        with self._cursor(actor) as cur:
+            self._member(cur, actor)
+            cur.execute("""SELECT id AS request_id,phase,actual,usage FROM desktop_inference
+                        WHERE org_id=%s AND user_id=%s AND route=%s AND key_hash=%s""",
+                        (actor.org_id, actor.user_id, route, key_hash))
+            row = cur.fetchone()
+            if not row:
+                raise InferenceError(404, 'not_found', '未找到请求')
+            return row
+
     def reserve(self, actor, route, key, digest, alias, model_id, maximum, task_id):
         if type(maximum) is not int or not 0 < maximum <= 2147483647:
             raise InferenceError(400, 'unsupported_capability', '缺少可验证的价格上限')
@@ -185,6 +197,19 @@ class DesktopLedger:
             row = cur.fetchone()
             if not row:
                 raise InferenceError(404, 'not_found', '未找到请求')
+            return row
+
+    def image_result(self, actor, request_id):
+        """Scope original media to its employee. No locks are held during supplier I/O."""
+        with self._cursor(actor) as cur:
+            self._member(cur, actor)
+            cur.execute("""SELECT route,alias,model_id,provider_id,phase,created_at
+                        FROM desktop_inference WHERE id=%s AND org_id=%s AND user_id=%s
+                        AND route IN ('/api/v1/images/generations','/api/v1/images/edits')""",
+                        (request_id, actor.org_id, actor.user_id))
+            row = cur.fetchone()
+            if not row:
+                raise InferenceError(404, 'not_found', '未找到图片请求')
             return row
 
     def image_operation(self, provider_id):

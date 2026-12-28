@@ -27,6 +27,8 @@ from ..base import (
 )
 
 
+# An internal identity marker cannot be selected via JSON or website sampling options.
+DESKTOP_SAMPLING = object()
 STRICT_JSON_MODELS = frozenset({"qwen3.8-max", "qwen3.8-flash"})
 
 # ============================================================
@@ -205,7 +207,11 @@ class DashScopeChatAdapter(BaseChatAdapter):
                 body['tool_choice']=kwargs['tool_choice']
         if kwargs.get("temperature") is not None:
             body["temperature"] = kwargs["temperature"]
-        desktop_cap = kwargs.get("desktop_output_cap") is True and self._model_id in {"deepseek-v3.2", "kimi-k2.5"}
+        desktop = kwargs.get("desktop_sampling") is DESKTOP_SAMPLING
+        if desktop and self._model_id == "deepseek-v3.2":
+            # DashScope's hosted name is wire-only. Keep the original tariff and ledger ID.
+            body["model"] = "siliconflow/deepseek-v3.2"
+        desktop_cap = desktop and self._model_id in {"deepseek-v3.2", "kimi-k2.5"}
         if (desktop_cap or self._model_id in {"qwen3.8-max", "qwen3.8-flash"}) and kwargs.get("max_tokens") is not None:
             body["max_tokens"] = kwargs["max_tokens"]
         if self._model_id in STRICT_JSON_MODELS:
