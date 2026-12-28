@@ -9,6 +9,8 @@ import pytest
 
 SQL = Path(__file__).parents[1] / 'migrations'
 MIGRATION = SQL / '399_desktop_admission.sql'
+LOCK_CHANGE = SQL / '401_desktop_admission_lock.sql'
+LOCK_ROLLBACK = SQL / 'rollback/401_desktop_admission_lock_rollback.sql'
 
 
 @pytest.fixture(scope='module')
@@ -36,6 +38,7 @@ def cluster(chat_image_postgres_socket):
         db.execute((SQL / '116_wecom_dedup_root_fix.sql').read_text())
         db.execute(MIGRATION.read_text())
         db.execute((SQL / '400_desktop_sessions.sql').read_text())
+        db.execute(LOCK_CHANGE.read_text())
     return options
 
 
@@ -86,4 +89,5 @@ def test_admission_and_rollback(cluster):
         db.execute((SQL / 'rollback/399_desktop_admission_rollback.sql').read_text())
         assert db.execute("SELECT consumed_by FROM desktop_wecom_admissions").fetchone()[0] == results[0]
         db.execute(MIGRATION.read_text())
+        db.execute(LOCK_CHANGE.read_text())
         assert call(db) is None

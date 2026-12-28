@@ -6,6 +6,7 @@
 
 import json
 import secrets
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import quote
@@ -117,6 +118,7 @@ class WecomOAuthService:
         org_id: Optional[str] = None,
         corp_id: Optional[str] = None,
         agent_secret: Optional[str] = None,
+        *, on_identity_lookup: Callable[[], None] | None = None,
     ) -> dict:
         """
         用 OAuth code 换取企微 userid。
@@ -144,6 +146,8 @@ class WecomOAuthService:
         if not access_token:
             raise ExternalServiceError("企微", "企业微信服务暂时不可用")
 
+        if on_identity_lookup is not None:
+            on_identity_lookup()
         try:
             async with httpx.AsyncClient(timeout=10) as client:
                 resp = await client.get(

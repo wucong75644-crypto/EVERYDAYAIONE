@@ -3,13 +3,19 @@ import hashlib
 import json
 import re
 import secrets
+from dataclasses import dataclass
 from typing import Protocol
 from urllib.parse import urlencode, urlsplit
+
+from loguru import logger
+from psycopg import Error as DatabaseError
+from redis.exceptions import RedisError
 
 from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from core.db_scope import DatabaseAccessKind, DatabaseScope, _scoped_cursor
+from core.exceptions import ExternalServiceError, PermissionDeniedError
 from services.desktop_sessions import Denied, Forbidden
 from services.org.config_resolver import OrgConfigResolver
 
@@ -53,6 +59,40 @@ def _origin(value):
 _QR_ORIGINS = ('https://open.work.weixin.qq.com', 'https://login.work.weixin.qq.com')
 
 
+@dataclass
+class _CallbackTrace:
+    """Per request only. Never store provider data, state or principal here."""
+
+    stage: str = 'state'
+
+    def identity_lookup(self):
+        self.stage = 'provider_identity'
+
+    def failure(self, exc):
+        if isinstance(exc, RedisError):
+            return 'redis', 'wecom_service_unavailable'
+        if isinstance(exc, DatabaseError):
+            if exc.sqlstate == '55P03' and self.stage.startswith('admission_'):
+                return 'database', 'wecom_admission_busy'
+            return 'database', 'wecom_service_unavailable'
+        if isinstance(exc, ExternalServiceError):
+            return 'provider', 'wecom_exchange_failed'
+        if isinstance(exc, (PermissionDeniedError, Denied)):
+            return 'rejected', {
+                'state': 'wecom_state_invalid',
+                'attempt': 'wecom_attempt_invalid',
+                'configuration': 'wecom_configuration_unavailable',
+                'provider_identity': 'wecom_identity_unavailable',
+                'mapping': 'wecom_admission_denied',
+                'admission_mapped': 'wecom_admission_denied',
+                'admission_unmapped': 'wecom_admission_denied',
+                'admission_ambiguous': 'wecom_admission_denied',
+                'verification': 'wecom_verification_failed',
+                'grant': 'wecom_grant_failed',
+            }.get(self.stage, 'wecom_service_unavailable')
+        return 'internal', 'wecom_service_unavailable'
+
+
 class DesktopWecom:
     def __init__(self, sessions, oauth, *, public_origin, frame_origins, admission: Admission | None = None):
         self.sessions = sessions
@@ -88,13 +128,15 @@ class DesktopWecom:
             raise Denied()
         return ticket
 
-    def _take(self, kind, ticket):
+    def _take(self, kind, ticket, trace=None):
         if not re.fullmatch(r'[A-Za-z0-9_-]{43}', ticket):
             raise Denied()
         raw = self.redis.getdel(f'xl:desktop:{kind}:{ticket}')
         if not raw:
             raise Denied()
         data = json.loads(raw)
+        if trace is not None:
+            trace.stage = 'attempt'
         self.sessions.check_pending(data['aid'], data['method'], data['org'])
         return data
 
@@ -143,13 +185,19 @@ class DesktopWecom:
                      'Referrer-Policy': 'no-referrer'},
         )
 
-    def _finish(self, data, corp, userid):
+    def _finish(self, data, corp, userid, trace):
         org, aid, method = data['org'], data['aid'], data['method']
+        trace.stage = 'attempt'
         self.sessions.check_pending(aid, method, org)
+        trace.stage = 'configuration'
         self._current(data)
+        trace.stage = 'mapping'
         mappings = (self.oauth.db.table('wecom_user_mappings').select('user_id')
                     .eq('corp_id', corp).eq('wecom_userid', userid).limit(2).execute().data)
         if self.admission is not None:
+            # The pre-read is diagnostic only. The locked function decides eligibility.
+            trace.stage = ('admission_unmapped' if not mappings else
+                           'admission_mapped' if len(mappings) == 1 else 'admission_ambiguous')
             user = self.admission.provision_if_eligible(
                 org_id=org, corp_id=corp, userid=userid, attempt_id=aid,
             )
@@ -159,33 +207,53 @@ class DesktopWecom:
             raise Forbidden()
         if not user:
             raise Forbidden()
+        trace.stage = 'verification'
         self.sessions.verified(aid, method=method, org_id=org, user_id=str(user))
         if method == 'wecom_browser':
+            trace.stage = 'grant'
             uri, grant = self.sessions.browser_grant(aid)
             return RedirectResponse(uri + '?' + urlencode({'code': grant['code'], 'state': grant['state']}), 302)
         return HTMLResponse('授权成功，请返回小蓝。')
 
-    async def callback(self, state, code):
+    async def callback(self, state, code, *, trace=None):
+        trace = trace or _CallbackTrace()
         if not state.startswith('xl.') or not code or len(code) > 512:
             raise Denied()
-        data = await run_in_threadpool(self._take, 'oauth', state[3:])
+        data = await run_in_threadpool(self._take, 'oauth', state[3:], trace)
+        trace.stage = 'configuration'
         corp, _, secret = await run_in_threadpool(self._current, data)
         # Isolate the provider token cache by exact application configuration.
+        trace.stage = 'provider_token'
         info = await self.oauth.exchange_code(
             code, org_id=data['org'] + ':desktop:' + data['fingerprint'],
-            corp_id=corp, agent_secret=secret,
+            corp_id=corp, agent_secret=secret, on_identity_lookup=trace.identity_lookup,
         )
+        trace.identity_lookup()
         if not info.get('userid'):
             raise Forbidden()
-        return await run_in_threadpool(self._finish, data, corp, info['userid'])
+        return await run_in_threadpool(self._finish, data, corp, info['userid'], trace)
 
 
 async def callback_response(provider, state, code):
+    request_id = secrets.token_hex(16)
+    trace = _CallbackTrace()
     try:
         if provider is None:
+            trace.stage = 'configuration'
             raise Denied()
-        response = await provider.callback(state, code)
-    except Exception:
-        response = HTMLResponse('登录未完成，请返回小蓝重试。', status_code=400)
-    response.headers.update({'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer'})
+        response = await provider.callback(state, code, trace=trace)
+    except Exception as exc:
+        # No raw exception, identity, ticket, URL, SQL or third-party message.
+        kind, error = trace.failure(exc)
+        sqlstate = getattr(exc, 'sqlstate', None) if isinstance(exc, DatabaseError) else None
+        if sqlstate not in {'42501', '42703', '42P01', '42883', '55P03', '23503', '23505', '40P01'}:
+            sqlstate = '-'
+        logger.warning('Desktop WeCom | request_id={} stage={} kind={} error={} sqlstate={}',
+                       request_id, trace.stage, kind, error, sqlstate)
+        response = HTMLResponse(
+            f'登录未完成，请返回小蓝重试。<br>错误码 {error}<br>请求编号 {request_id}',
+            status_code=400, headers={'X-Error-Code': error},
+        )
+    response.headers.update({'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
+                             'X-Request-Id': request_id})
     return response

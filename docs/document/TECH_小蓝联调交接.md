@@ -8,6 +8,12 @@
 
 登录页优先以顶层窗口打开返回的 qr_page_url，跨源 iframe 未授权。亦可使用 wecom_browser 和本机环回。受控发布重载现有代理，不安装仓库的首次配置模板，实际日志及嵌入策略须独立核查。398 与 399 在迁移事务中临时补齐外键列授权，保留原有授权。真实客户端、供应商计费与企业扫码仍需联调。以下隔离操作约束仅适用于本地复验。
 
+### 2026-12-28 第二轮联调
+
+- 08:52:31 生产数据库记录了 desktop_admit_wecom 对 organizations 的行锁等待超时。已绑定员工不占用新名额，[401](../../backend/migrations/401_desktop_admission_lock.sql) 改为共享锁。首次入企仍独占核验容量、审批、移除记录和有效尝试。组织实际变更期间仍可能安全拒绝。[回退](../../backend/migrations/rollback/401_desktop_admission_lock_rollback.sql) 恢复 399 函数及原权限，不清表。
+- 桌面分支复用 GET /api/auth/wecom/callback。回调成功和失败均返回 X-Request-Id。失败保留 HTML 400，新增 X-Error-Code 和页面上的编号。wecom_admission_busy 表示准入锁繁忙，应重新发起扫码。wecom_state_invalid 表示状态已失效或已使用。wecom_admission_denied 需核对企业绑定或准入资格。只反馈时间、编号和错误码。原网站回调和 16 条客户端接口参数不变，该浏览器回调不在桌面 OpenAPI 清单内。
+- 回调页显示成功后，原客户端领取结果，校验 state 后换码，核实 bootstrap 员工身份、余额及能力，再查模型目录。重复回调必须拒绝。不要使用旧尝试或把浏览器地址发给后端。
+
 ### 2026-12-28 登录复验
 
 - 旧版 d0344947 的扫码页仅放行 login.work.weixin.qq.com，真实 Chrome 拦截了 SDK 首次加载。修订后桌面页 frame-src 与消息来源均限 HTTPS 的 open.work.weixin.qq.com 和 login.work.weixin.qq.com。消息必须来自本页二维码子窗口。原 frame-ancestors、nonce、一次性 state、PKCE 和发起方校验保留。
