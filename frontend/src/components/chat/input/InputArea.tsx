@@ -1,3 +1,4 @@
+import { SteerReceipts } from '../message/SteerReceipts';
 import { TextQuotePreview } from '../message/TextQuotePreview';
 import { useSubscriptionStore } from '../../../stores/useSubscriptionStore';
 import { useDraftScope, useDraftState } from '../../../hooks/useDraftSlot';
@@ -272,10 +273,10 @@ export default function InputArea({
     }
   };
 
-  const { handleStop, handlePause, sendSteer, hasPendingSteer } = useInputTaskControls({
+  const { handleStop, handlePause, pauseNotice, sendSteer, hasPendingSteer } = useInputTaskControls({
     conversationId,
     isStreaming,
-    streamingMessageId,
+    streamingMessageId, menuOpen: fileMention.showDropdown,
   });
   // 对话切换时重置提交状态
   useEffect(() => {
@@ -401,6 +402,8 @@ export default function InputArea({
   return (
     <div className="bg-surface-card">
       <div className={`${chatColumnLayout(compact)} pb-4`}>
+        {conversationId && <SteerReceipts key={conversationId} conversationId={conversationId} running={isStreaming} />}
+        {pauseNotice && <div role="status" className="px-3 py-1 text-sm text-text-secondary">{pauseNotice}</div>}
         <PendingSendReceipts conversationId={conversationId} />
         {draft?.saved && <div role="status" className="flex items-center justify-between gap-2 px-3 py-2 text-sm">
           <span>此会话有未发送的草稿</span>

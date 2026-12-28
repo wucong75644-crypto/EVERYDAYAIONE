@@ -41,7 +41,11 @@ rg -n 'prepare_tool_turn\(|tool_runtime\.execute\(|ToolRuntime\(' backend
 - 按会话、任务和确认请求的 `tool_call_id` 查 [WS 接收](../backend/api/routes/ws.py)。这个值来自 [确认绑定](../backend/services/handlers/chat_tool_mixin.py) 的摘要。Actor 路径查 `APPROVAL_RESULT` 原命令与 `_poll_durable_tool_confirmation` 的消费，冲突响应不能覆盖首次决定。即使客户端没看到结果也可能已入库。legacy 查 `resolve_confirm` 的本地等待方，不能套用持久恢复。见[确认边界测试](../backend/tests/test_tool_confirmation_boundary_08.py)。
 - 从绑定回到原调用，按[架构中的派发路径](document/TECH_平台架构与职责边界.md#从能力到真实调用)查策略、处理器、领域原单和 `ToolResult`。在[聊天引擎](../backend/services/handlers/chat/execution_engine.py)查 `apply_tool_results` 与下一轮实际消息、工具定义，向前追本轮输入和生成请求。决定已存仍需核实执行结果，未知时勿重派。
 
-**追加要求有没有到达。** 从[输入控制](../frontend/src/components/chat/input/useInputTaskControls.ts)按 `request_id` 对照 [WS 回执](../backend/api/routes/ws.py) `steer_result`。Actor 的 `enqueued` 只说明入队。沿原任务和事件查[安全点](../backend/services/conversation_turn_runtime.py)对 `STEER` 的消费，再查聊天引擎的 `_inject_runtime_steers` 和下一次实际模型请求。
+**追问后重新生成用错输入。** 按[原轮次](document/TECH_平台架构与职责边界.md#重试与重新生成的原轮次)查[回复来源](../frontend/src/services/replySource.ts)和[准入检查](../backend/api/routes/message_turn_anchors.py)。
+
+**暂停后仍有进度或继续后不能再停。** 先查[控制回执](../frontend/src/services/controlReceipt.ts)与[任务状态](document/TECH_用户中断与恢复机制.md#聊天任务控制)，再查[暂停周期与快照迁移](document/TECH_用户中断与恢复机制.md#暂停周期与快照迁移)。
+
+**追加要求有没有到达。** 从[追加命令](../frontend/src/components/chat/input/useSteerCommand.ts)按 `request_id` 对照 [WS 回执](../backend/api/routes/ws.py)和[追加与撤回记录](document/TECH_平台架构与职责边界.md#运行中追加与撤回)。沿原任务和事件查[安全点](../backend/services/conversation_turn_runtime.py)对 `STEER` 的消费，再查聊天引擎的 `_inject_runtime_steers` 和下一次实际模型请求。
 
 **当前资料为什么不能沿用。** 先对照[本轮输入](../backend/services/task_execution/request_window.py)的用户消息及已送达补充，再查实际发送的工具定义和读取权限。附件派生信息查 [project_derivatives](../backend/services/handlers/chat_context/attachments.py) 与[版本用例](../backend/tests/test_attachment_versions.py)。知识查询和导出分开核对已用来源与权限，见[跨轮知识用例](../backend/tests/test_knowledge_host_scope.py)。若只有个别调用失败，按[执行入口](../backend/services/handlers/chat/execution_engine.py)的依赖关系追踪同批其他调用，再用[进展判定](../backend/services/handlers/chat/tool_progress.py)区分重复周期与新输入、换页或版本变化。
 

@@ -65,7 +65,7 @@ export interface MessageStreamProjection {
     seq: number | undefined,
     snapshotApplied?: boolean,
   ) => void;
-  canProjectStreaming: (conversationId: string, messageId: string) => boolean;
+  canProjectStreaming: (conversationId: string, messageId: string, msg?: WSIncomingMessage) => boolean;
   ensureBinding: (conversationId: string, messageId: string) => void;
   ensureMessageBinding: (msg: WSIncomingMessage, conversationId?: string) => string | undefined;
   appendTextChunk: (conversationId: string, chunk: string, position?: ContentTextPosition) => void;
@@ -113,9 +113,15 @@ export function createMessageStreamProjection(deps: HandlerDeps): MessageStreamP
 
   const acceptDelivery = (msg: WSIncomingMessage): boolean => {
     const info = metadata(msg);
+    const taskId = msg.task_id || payloadString(msg.payload || {}, 'task_id');
+    const current = taskId && deps.deliveryCursorRef?.current.get(taskId);
+    const messageId = resolveMessageId(msg);
+    const existing = messageId && getStore().getMessage(messageId);
+    if (current && info.executionAttempt !== undefined && info.executionAttempt < current.executionAttempt) return false;
+    if (existing && info.executionAttempt !== undefined && existing.execution_attempt !== undefined
+        && existing.task_id === taskId && info.executionAttempt < existing.execution_attempt) return false;
     if (info.deliverySeq === undefined) return true;
 
-    const taskId = msg.task_id || payloadString(msg.payload || {}, 'task_id');
     if (taskId && info.streamId && info.executionAttempt !== undefined
       && deps.deliveryCursorRef?.current) {
       const cursors = deps.deliveryCursorRef.current;
@@ -199,13 +205,20 @@ export function createMessageStreamProjection(deps: HandlerDeps): MessageStreamP
     store.registerStreamingId?.(conversationId, messageId);
   };
 
-  const canProjectStreaming = (conversationId: string, messageId: string): boolean => {
+  const canProjectStreaming = (conversationId: string, messageId: string, msg?: WSIncomingMessage): boolean => {
     const store = getStore();
-    // 停止会先在本地把同一消息物化为 interrupted。浏览器已在队列中的
-    // 旧 stream 事件不能再把它注册回 streaming；用户明确继续后已重新
-    // 注册同一 messageId，因此允许新 attempt 的事件进入。
-    return store.getStreamingMessageId(conversationId) === messageId
-      || store.getMessage(messageId)?.status !== 'interrupted';
+    const source = store.getMessage(messageId);
+    const current = store.getStreamingMessageId(conversationId);
+    if (source?.status !== 'interrupted' || current === messageId) return true;
+    // A new claim on the paused owner can arrive before the resume HTTP
+    // response, including on another tab. Never infer it from an old chunk.
+    const taskId = msg?.task_id || msg?.payload?.task_id;
+    const attempt = msg && metadata(msg).executionAttempt;
+    if (current || !source.task_id || taskId !== source.task_id || attempt === undefined
+        || source.execution_attempt === undefined || attempt <= source.execution_attempt) return false;
+    store.beginResumedStreaming(conversationId, messageId);
+    store.updateMessage(messageId, { execution_attempt: attempt });
+    return true;
   };
 
   const ensureMessageBinding = (

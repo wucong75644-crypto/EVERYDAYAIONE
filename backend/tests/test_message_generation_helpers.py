@@ -588,21 +588,23 @@ class _TurnDB:
         self.updates = []
 
     def table(self, _name):
+        if _name == "tasks":
+            return _TurnQuery(_TurnDB({}), "previous")
         return _TurnQuery(self, self.next_operation)
 
 
 def test_resolve_existing_turn_anchor_uses_explicit_relation():
     db = _TurnDB({
-        "id": "a1", "conversation_id": "c1", "turn_id": "t1",
+        "id": "a1", "role": "assistant", "conversation_id": "c1", "turn_id": "t1",
         "reply_to_message_id": "u1", "created_at": "2026-01-01T00:00:01Z",
-    })
+    }, previous=[{"id": "u1", "turn_id": "t1"}])
 
     assert resolve_existing_turn_anchor(db, "c1", "a1") == ("u1", "t1")
 
 
 def test_resolve_existing_turn_anchor_reuses_persisted_user_turn():
     db = _TurnDB(
-        {"id": "a1", "conversation_id": "c1", "created_at": "2026-01-01T00:00:01Z"},
+        {"id": "a1", "role": "assistant", "conversation_id": "c1", "created_at": "2026-01-01T00:00:01Z"},
         previous=[{"id": "u1", "turn_id": "t1"}],
     )
 

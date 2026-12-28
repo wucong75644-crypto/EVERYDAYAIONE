@@ -103,6 +103,7 @@ async def finalize_stream_result(
             conversation_id=delivery.conversation_id,
             message_id=delivery.message_id,
         ),
+        org_id=delivery.org_id,
     )
     return StreamFinalizationResult(
         accumulated_text=state.accumulated_text,

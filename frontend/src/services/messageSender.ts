@@ -1,4 +1,4 @@
-import { checkSend, registerSend, releaseUnconfirmedSend, sameOwner, sendOwner, settleSend } from './sendReceipts';
+import { checkSend, pendingReply, registerSend, releaseUnconfirmedSend, sameOwner, sendOwner, settleSend } from './sendReceipts';
 import { startChatTiming, acceptChatTiming } from '../utils/chatTiming';
 /**
  * 统一消息发送器
@@ -74,6 +74,13 @@ export async function sendMessage(options: SendOptions): Promise<string> {
   const ordinary = operation === 'send' && (!generationType || generationType === 'chat');
   const owner = options.expectedOwner ?? sendOwner();
   if (!sameOwner(owner)) throw new ApiRequestError('SESSION_CHANGED', '账号或组织已切换，请重新核对。', 403);
+  if (operation !== 'send' && originalMessageId) {
+    const prior = pendingReply(conversationId, originalMessageId);
+    if (prior) {
+      if (await checkSend(prior, options)) return prior.clientTaskId;
+      throw new ApiRequestError('REPLY_UNCONFIRMED', '原请求待核实，请核对送达状态，未重复提交。', 409);
+    }
+  }
   // 生成上下文 ID 和时间戳
   const now = new Date();
   const identifiers = options.identifiers;
@@ -110,7 +117,9 @@ export async function sendMessage(options: SendOptions): Promise<string> {
     logger.info('messageSender', 'pre-subscribed to task', { clientTaskId: ctx.clientTaskId });
   }
 
-  const key = ordinary ? registerSend(conversationId, ctx, owner) : null;
+  const key = ordinary || operation !== 'send'
+    ? registerSend(conversationId, ctx, owner, operation !== 'send' ? originalMessageId : undefined)
+    : null;
   try {
     // Phase 2: 调用后端 API
     const config: GenerateRequestConfig = {

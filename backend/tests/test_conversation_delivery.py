@@ -223,3 +223,18 @@ async def test_wecom_terminal_releases_slot_and_notifies_web(monkeypatch):
 
     assert released == ["task-1"]
     assert websocket.messages[0][3]["type"] == "message_done"
+
+
+@pytest.mark.asyncio
+async def test_pause_notification_keeps_execution_owner(monkeypatch):
+    from unittest.mock import AsyncMock
+    release = AsyncMock()
+    monkeypatch.setattr("services.conversation_delivery.release_task_slot", release)
+    websocket = _WebSocket()
+    task = {**_task("paused"), "execution_attempt": 2}
+    delivery = ActorTerminalDelivery(_DB(task, _message("interrupted")), websocket)
+    await delivery.notify({**task, "execution_attempt": 1}, {"outcome": "paused"})
+    assert not websocket.messages
+    release.assert_not_awaited()
+    await delivery.notify(task, {"outcome": "paused"})
+    assert websocket.messages[0][3]["payload"]["execution_attempt"] == 2

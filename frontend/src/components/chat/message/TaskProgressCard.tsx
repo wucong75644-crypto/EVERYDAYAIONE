@@ -1,3 +1,4 @@
+import { controlNotice } from '../../../services/controlReceipt';
 import { GoalProgressList } from '../../scheduled-tasks/DeliveryGoals';
 import { useEffect, useRef, useState } from 'react';
 import { isAxiosError } from 'axios';
@@ -43,11 +44,9 @@ function ProgressView({ rootTaskId, messageId, presentation, onResume, requirePl
     controlling.current = true; setBusy(true); setNotice('');
     try {
       if (action === 'pause') {
-        await pauseTaskByMessageId(messageId);
-        setNotice('已提交暂停请求，等待安全保存。');
+        setNotice(controlNotice(action, await pauseTaskByMessageId(messageId)));
       } else if (action === 'cancel') {
-        await cancelTaskByMessageId(messageId);
-        setNotice('已提交停止请求。已有成果保留，已派发操作仍需核实。');
+        setNotice(controlNotice(action, await cancelTaskByMessageId(messageId)));
       } else if (onResume && await onResume()) {
         setNotice('继续请求已受理，保留原成果等待接续。');
       }
@@ -77,6 +76,7 @@ function ProgressView({ rootTaskId, messageId, presentation, onResume, requirePl
             ? previous.plan_only === true ? next : previous
             : next.revision >= previous.revision ? next : previous;
         latest.current = current;
+        if (['completed', 'cancelled', 'failed', 'paused'].includes(current.status)) setNotice('');
         setValue(current);
         setUnavailable(false);
         if (requirePlan && current.presentation === 'model_directed' && !current.working_plan?.steps.length) return;

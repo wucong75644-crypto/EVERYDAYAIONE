@@ -119,6 +119,7 @@ class WebSocketExecutionSink:
         message_id: str,
         user_id: str,
         model_id: str,
+        org_id: str | None = None,
         websocket: Any,
         save_content: Callable[[str, str], Awaitable[None]],
         save_blocks: Callable[[str, list[dict[str, Any]]], Awaitable[None]],
@@ -127,6 +128,7 @@ class WebSocketExecutionSink:
         self._conversation_id = conversation_id
         self._message_id = message_id
         self._user_id = user_id
+        self._org_id = org_id
         self._model_id = model_id
         self._websocket = websocket
         self._save_content = save_content
@@ -283,6 +285,7 @@ class WebSocketExecutionSink:
                 self._task_id,
                 self._user_id,
                 message,
+                org_id=self._org_id,
             )
         except Exception as error:
             logger.warning(

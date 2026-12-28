@@ -1,4 +1,5 @@
-import api from './api';
+import api, { request } from './api';
+import { sendOwner } from './sendReceipts';
 import type { ImagePart } from '../types/message';
 
 export interface ChatImageInput {
@@ -55,7 +56,8 @@ export const chatImageService = {
     return (await api.get<ChatImageDetails>(`/tasks/${taskId}/image`)).data;
   },
   async replay(taskId: string, requestId: string): Promise<ChatImageReceipt> {
-    return (await api.post<ChatImageReceipt>(`/tasks/${taskId}/image/replay`, { request_id: requestId })).data;
+    return request<ChatImageReceipt>({ method: 'POST', url: `/tasks/${taskId}/image/replay`,
+      expectedOwner: sendOwner(), data: { request_id: requestId } });
   },
   async stop(taskId: string): Promise<{ outcome: string; message?: string }> {
     return (await api.post(`/tasks/${taskId}/image/stop`)).data;

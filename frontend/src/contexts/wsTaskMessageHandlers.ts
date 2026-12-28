@@ -319,48 +319,28 @@ export function handleImagePartialUpdate(
   }
 }
 
-/** Apply the acknowledgement for a natural-language pause/cancel command. */
-export function handleControlResult(
-  deps: HandlerDeps,
-  msg: WSIncomingMessage,
-): void {
-  const payload = (msg.payload || {}) as {
-    action?: 'pause' | 'resume' | 'cancel';
-    outcome?: string;
-  };
-  const action = payload.action;
-  const conversationId = msg.conversation_id;
-  const messageId = msg.message_id
-    || (conversationId ? deps.getStore().getStreamingMessageId(conversationId) : undefined);
-  if (!action || !conversationId) return;
-
-  logger.info('ws:control', 'control_result', {
-    action,
-    outcome: payload.outcome,
-    taskId: msg.task_id,
-    messageId,
-  });
-
-  if (action === 'resume') return;
-  if (messageId) {
-    const existing = deps.getStore().getMessage(messageId);
-    const alreadyMarked = existing?.content.some((part) => part.type === 'interrupt_marker');
-    const reason = action === 'pause' ? 'user_pause' : 'user_cancel';
-    deps.getStore().updateMessage(messageId, {
-      status: 'interrupted',
-      content: alreadyMarked
-        ? existing!.content
-        : [
-            ...(existing?.content || []),
-            {
-              type: 'interrupt_marker',
-              interrupted_at: new Date().toISOString(),
-              reason,
-            },
-          ],
-    });
+/** A control receipt is not a message snapshot. Preserve the currently
+ * streaming message and its tools until the owner publishes real state. */
+export function handleControlResult(deps: HandlerDeps, msg: WSIncomingMessage): void {
+  const {action, outcome, execution_attempt: attempt} = msg.payload ?? {};
+  const {conversation_id: conversation, message_id: messageId, task_id: taskId} = msg;
+  if (!conversation || !messageId || !taskId || !action) return;
+  const store = deps.getStore();
+  const source = store.getMessage(messageId);
+  const cursor = deps.deliveryCursorRef?.current.get(taskId);
+  const active = store.getStreamingMessageId(conversation);
+  if (!source || source.conversation_id !== conversation || (active && active !== messageId)
+      || (source.task_id && source.task_id !== taskId)
+      || source.status === 'completed' || source.status === 'failed'
+      || isIndependentMediaChild(source.generation_params?.origin)
+      || (cursor && cursor.executionAttempt !== attempt)
+      || (source.execution_attempt !== undefined && source.execution_attempt !== attempt)) return;
+  if (outcome === 'requested') {
+    toast(action === 'pause' ? '已请求暂停，等待安全保存。' : '已请求停止，等待实际结果。');
+    return;
   }
-  if (msg.task_id) cleanupTaskSubscription(deps, msg.task_id);
-  deps.getStore().completeStreaming(conversationId);
-  deps.getStore().setIsSending(false);
+  // Subscription snapshots include delivery state and a monotonic attempt.
+  // Never synthesize an interrupt marker from a control command.
+  store.markForceRefresh(conversation);
+  deps.send({type:'subscribe', payload:{task_id: taskId}});
 }

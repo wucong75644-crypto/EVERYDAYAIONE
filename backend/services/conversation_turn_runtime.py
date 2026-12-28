@@ -287,12 +287,10 @@ class ConversationTurnRuntime:
                 self.push(command)
 
         for command in self.inbox.drain():
-            self.applied_commands.append(command)
             if command.command_type.value == "subtask_completed":
                 self._record_subtask_completion(command)
             captured_steer = False
             if command.command_type is CommandType.STEER:
-                self.knowledge_input_changed = True
                 message = (command.payload or {}).get("message")
                 if not isinstance(message, str) or not message.strip():
                     raise RuntimeError("ACTOR_STEER_PAYLOAD_INVALID")
@@ -301,10 +299,13 @@ class ConversationTurnRuntime:
                 if managed:
                     if self.task_user_change_capture is None or not command.event_id:
                         raise RuntimeError('TASK_USER_CHANGE_CAPTURE_REQUIRED')
-                    from services.task_execution.user_changes import merge
+                    from services.task_execution.user_changes import WithdrawnSteer, merge
                     root = self.task_execution_state.root_task_id if self.task_execution_state is not None else self.task_bootstrap.task_id
                     prior = {i.event_id for i in self.task_user_changes.items} if self.task_user_changes else set()
-                    inbox = await self.task_user_change_capture(command.event_id)
+                    try:
+                        inbox = await self.task_user_change_capture(command.event_id)
+                    except WithdrawnSteer:
+                        continue
                     merged = merge(self.task_user_changes, inbox, root_task_id=root)
                     if not any(str(item.event_id) == str(command.event_id)
                                and str(item.owner_task_id) == str(self.task_id) for item in merged.items):
@@ -316,6 +317,8 @@ class ConversationTurnRuntime:
                     if command.payload.get('attachments'):
                         raise RuntimeError('STEER_ATTACHMENT_CHECKPOINT_REQUIRED')
                     self._steer_messages.append(message.strip())
+                self.knowledge_input_changed = True
+            self.applied_commands.append(command)
             self.state = reduce_command(self.state, command)
             if self.state in {
                 ConversationState.CANCELLING,

@@ -118,6 +118,7 @@ async def _execute_stream(
         conversation_id=request.conversation_id,
         message_id=request.message_id,
         user_id=request.user_id,
+        org_id=handler.org_id,
         model_id=request.model_id,
         websocket=websocket,
         save_content=handler._save_accumulated_content,

@@ -11,7 +11,7 @@ WebSocket 端点
 import asyncio
 import json
 import uuid
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 from loguru import logger
@@ -40,7 +40,7 @@ from services.conversation_control_service import (
     load_control_tasks,
 )
 from services.conversation_task import is_actor_task
-from services.task_execution import steer_attachments
+from services.task_execution import steer_attachments, steer_admission
 
 router = APIRouter(tags=["WebSocket"])
 
@@ -106,19 +106,12 @@ async def websocket_endpoint(
         await websocket.close(code=code, reason=reason)
         return
 
-    # 1.5 验证 org_id 归属（防止伪造）
-    if org_id and not ticket:
-        try:
-            db = get_db()
-            member = db.table("org_members").select("status").eq(
-                "org_id", org_id
-            ).eq("user_id", user_id).maybe_single().execute()
-            if member and member.data and member.data.get("status") == "active":
-                verified_org_id = org_id
-            else:
-                logger.warning(f"WS org_id rejected | user={user_id} | org_id={org_id}")
-        except Exception as e:
-            logger.warning(f"WS org_id verify failed | error={e}")
+    if not ticket:
+        verified_org_id = org_id
+    if ((org_id is not None and org_id != verified_org_id)
+            or not await asyncio.to_thread(_live_subscription, user_id, verified_org_id)):
+        await websocket.close(code=4001, reason="Unauthorized")
+        return
 
     # 2. 注册连接
     conn_id = await ws_manager.connect(websocket, user_id, org_id=verified_org_id)
@@ -172,6 +165,24 @@ async def _heartbeat_loop(conn_id: str, websocket: WebSocket):
         pass
 
 
+def _actor_database(db, user_id, org_id):
+    """Use runtime scope for Actor rows protected by forced row policies."""
+    from core.db_scope import AsyncScopedDatabaseClient, ScopedDatabaseClient, DatabaseAccessKind, DatabaseScope
+    from core.local_db import LocalDBClient, AsyncLocalDBClient
+    if isinstance(db, (LocalDBClient, AsyncLocalDBClient)):
+        wrapper = AsyncScopedDatabaseClient if isinstance(db, AsyncLocalDBClient) else ScopedDatabaseClient
+        return wrapper(db, DatabaseScope(user_id, org_id, DatabaseAccessKind.RUNTIME))
+    return db
+
+
+def _live_subscription(user_id, org_id):
+    from services.websocket_manager import active_task_identity
+    try:
+        return active_task_identity(_actor_database(get_db(), user_id, org_id), user_id, org_id)
+    except Exception:
+        return False
+
+
 def _find_actor_steer_task(db, *, task_id, conversation_id, user_id, org_id):
     """Resolve only an exact owned Actor task, including a closed window."""
     aliases = ('client_task_id', 'external_task_id')
@@ -196,14 +207,25 @@ def _find_actor_steer_task(db, *, task_id, conversation_id, user_id, org_id):
 def _find_steer_receipt(db, *, task_id, conversation_id, user_id, org_id, request_id, message, attachments=()):
     task = _find_actor_steer_task(db, task_id=task_id, conversation_id=conversation_id, user_id=user_id, org_id=org_id)
     if task:
-        event = (db.table('conversation_control_events').select('id,payload,status')
-                 .eq('task_id', task['id']).eq('conversation_id', conversation_id)
-                 .eq('event_type', 'steer').eq('dedupe_key', f'steer:{request_id}')
-                 .maybe_single().execute())
-        data = event.data if event else None
-        if data is not None and data.get('status') in {'pending', 'applied'}:
-            if steer_attachments.matches(data.get('payload'), message.strip(), attachments):
+        event = (db.table('conversation_control_events').select('id,payload,status,task_id,event_type')
+                 .eq('conversation_id', conversation_id).eq('dedupe_key', f'steer:{request_id}')
+                 .limit(2).execute())
+        rows = event.data if event else None
+        if rows:
+            if len(rows) != 1 or str(rows[0]['task_id']) != str(task['id']):
+                return False
+            data = rows[0]
+            if data['event_type'] != 'steer':
+                payload = data.get('payload') or {}
+                return bool(not attachments and data['status'] == 'applied'
+                            and data['event_type'] in {'resume', 'pause', 'cancel'}
+                            and payload.get('outcome') in steer_admission.ACCEPTED
+                            and payload.get('message_sha256') == steer_admission.fingerprint(message))
+            if not steer_attachments.matches(data.get('payload'), message.strip(), attachments):
+                return False  # A conflicting request must not enter the control router.
+            if data.get('status') in {'pending', 'applied'}:
                 return str(data['id'])
+            return False  # Preserve an ignored event's identity; never submit it again.
     return None
 
 
@@ -243,6 +265,9 @@ async def _handle_message(
         task_id = payload.get("task_id")
 
         if task_id:
+            if not await asyncio.to_thread(_live_subscription, user_id, org_id):
+                await ws_manager.send_to_connection(conn_id, build_error("Unauthorized", code="UNAUTHORIZED"))
+                return
             success = await ws_manager.subscribe_task(conn_id, task_id)
 
             if success:
@@ -252,7 +277,7 @@ async def _handle_message(
                 except (TypeError, ValueError):
                     last_seq = 0
                 delivery_state = await _get_task_delivery_state(
-                    task_id, user_id, last_seq,
+                    task_id, user_id, last_seq, org_id,
                 )
                 accumulated = delivery_state.get("snapshot_content")
                 accumulated_blocks = delivery_state.get("snapshot_blocks")
@@ -275,7 +300,7 @@ async def _handle_message(
                 logger.info(f"Task subscribed | conn={conn_id} | task={task_id} | accumulated_len={len(accumulated or '')} | blocks={len(accumulated_blocks or [])}")
 
                 # 检查任务是否已完成（解决订阅晚于任务完成的问题）
-                await _check_and_send_completed_task(conn_id, task_id, user_id)
+                await _check_and_send_completed_task(conn_id, task_id, user_id, org_id)
             else:
                 await ws_manager.send_to_connection(conn_id, build_error(
                     "Connection not found",
@@ -364,6 +389,7 @@ async def _handle_message(
         if task_id and isinstance(message, str) and message.strip():
             conversation_id = payload.get("conversation_id")
 
+            actor_db = _actor_database(get_db(), user_id, org_id)
             async def reply(outcome, event_id=None):
                 if request_id and conversation_id:
                     await ws_manager.send_to_connection(conn_id, build_steer_result(
@@ -378,20 +404,33 @@ async def _handle_message(
                 except ValueError:
                     await reply('unconfirmed')
                     return
-            if request_id and conversation_id:
-                event_id = await asyncio.to_thread(
-                    _find_steer_receipt, get_db(), task_id=str(task_id),
+            async def replay():
+                if not await asyncio.to_thread(steer_admission.active_task_identity, actor_db, user_id, org_id):
+                    await reply('unconfirmed')
+                    return True
+                if not request_id or not conversation_id:
+                    return False
+                existing = await asyncio.to_thread(
+                    _find_steer_receipt, actor_db, task_id=str(task_id),
                     conversation_id=str(conversation_id), user_id=user_id, org_id=org_id,
                     request_id=request_id, message=message, attachments=attachments)
-                if event_id:
-                    await reply('enqueued', event_id)
-                    return
+                if existing is None:
+                    return False
+                if isinstance(existing, bool):
+                    await reply('control_applied' if existing else 'unconfirmed')
+                else:
+                    await reply('enqueued', existing)
+                return True
+
+            if await replay():
+                return
 
             control_tasks = None
             if conversation_id:
                 control_tasks = load_control_tasks(
-                    get_db(),
+                    actor_db,
                     conversation_id=str(conversation_id),
+                    task_id=str(task_id),
                     user_id=user_id,
                     org_id=org_id,
                 )
@@ -412,31 +451,22 @@ async def _handle_message(
                     org_id=org_id,
                 )
                 if decision is not None and decision.action is not ControlAction.NONE:
-                    result = execute_control_action(
-                        get_db(),
-                        tasks=control_tasks,
-                        action=decision.action,
-                        user_id=user_id,
-                        org_id=org_id,
-                    )
+                    def commit_control():
+                        with steer_admission.admission(actor_db, candidate_task, user_id, org_id, request_id) as tx:
+                            result = execute_control_action(tx, tasks=control_tasks, action=decision.action,
+                                                            user_id=user_id, org_id=org_id)
+                            steer_admission.record_control(tx, candidate_task, request_id, message,
+                                                           decision.action.value, result)
+                            return result
+                    try:
+                        result = await asyncio.to_thread(commit_control)
+                    except steer_admission.SteerConflict:
+                        if not await replay():
+                            await reply('unconfirmed')
+                        return
                     push_task_id = result.get("client_task_id") or result.get("external_task_id")
-                    if decision.action in {ControlAction.PAUSE, ControlAction.CANCEL} and push_task_id:
-                        ws_manager.cancel_task(str(push_task_id), org_id=org_id)
-                        await ws_manager.publish_cancelled_gate(
-                            str(push_task_id), org_id, action="set",
-                        )
-                    if decision.action is ControlAction.RESUME:
-                        if push_task_id:
-                            await ws_manager.clear_cancelled_gate(
-                                str(push_task_id), org_id=org_id,
-                            )
-                            await ws_manager.publish_cancelled_gate(
-                                str(push_task_id), org_id, action="clear",
-                            )
-                        from services.conversation_worker import RedisConversationWakeup
-                        await RedisConversationWakeup().publish(
-                            str(conversation_id), org_id,
-                        )
+                    from services.conversation_task import apply_control_delivery
+                    await apply_control_delivery(decision.action.value, result, org_id)
                     await ws_manager.send_to_connection(conn_id, build_control_result(
                         action=decision.action.value,
                         outcome=str(result.get("outcome") or "unknown"),
@@ -445,18 +475,16 @@ async def _handle_message(
                         message_id=result.get("assistant_message_id"),
                         client_task_id=result.get("client_task_id"),
                         external_task_id=result.get("external_task_id"),
+                        execution_attempt=result.get("execution_attempt"),
                     ))
-                    accepted_control = result.get('outcome') in {
-                        'requested', 'paused', 'already_paused', 'cancelled', 'already_cancelled',
-                        'resumed', 'already_pending', 'enqueued', 'already_enqueued',
-                    }
+                    accepted_control = result.get('outcome') in steer_admission.ACCEPTED
                     await reply('control_applied' if accepted_control else 'unconfirmed')
                     return
                 if is_actor_task(candidate_task) and candidate_task.get("status") == "running":
                     internal_task_id = str(candidate_task["id"])
                     command_input = {"message": message.strip()}
                     if attachments:
-                        conversation = (get_db().table('conversations').select('scope_type,user_id,org_id')
+                        conversation = (actor_db.table('conversations').select('scope_type,user_id,org_id')
                                         .eq('id', str(conversation_id)).maybe_single().execute())
                         current = conversation.data if conversation else None
                         if (not current or (current.get('scope_type') or 'user') != 'user'
@@ -470,31 +498,41 @@ async def _handle_message(
                         except (ValueError, PermissionError, OSError):
                             await reply('unconfirmed')
                             return
-                    async_db = await get_async_db()
+                    def commit_steer():
+                        with steer_admission.admission(actor_db, candidate_task, user_id, org_id, request_id) as tx:
+                            return DatabaseConversationCommandStore(tx).append_locked(
+                                conversation_id=str(candidate_task["conversation_id"]),
+                                task_id=internal_task_id, turn_id=candidate_task.get("turn_id"),
+                                command_type=CommandType.STEER,
+                                dedupe_key=f"steer:{request_id or uuid.uuid4()}",
+                                payload=command_input,
+                            )
                     try:
-                        steer_result = await DatabaseConversationCommandStore(
-                            async_db
-                        ).append(
-                            conversation_id=str(candidate_task["conversation_id"]),
-                            task_id=internal_task_id,
-                            turn_id=(
-                                str(candidate_task["turn_id"])
-                                if candidate_task.get("turn_id") else None
-                            ),
-                            command_type=CommandType.STEER,
-                            dedupe_key=f"steer:{request_id or uuid.uuid4()}",
-                            payload=command_input,
-                        )
+                        steer_result = await asyncio.to_thread(commit_steer)
+                    except steer_admission.SteerConflict:
+                        if not await replay():
+                            closed = request_id and await asyncio.to_thread(
+                                _steer_window_closed, actor_db, task_id=str(task_id), conversation_id=str(conversation_id),
+                                user_id=user_id, org_id=org_id, request_id=request_id)
+                            await reply('window_closed' if closed else 'unconfirmed')
+                        return
                     except Exception as error:
                         if not any(code in str(error) for code in (
                                 'ACTOR_STEER_SCOPE_MISMATCH', 'ACTOR_STEER_ATTACHMENT_WINDOW_CLOSED')):
                             raise
-                        closed = request_id and await asyncio.to_thread(_steer_window_closed, get_db(),
+                        closed = request_id and await asyncio.to_thread(_steer_window_closed, actor_db,
                             task_id=str(task_id), conversation_id=str(conversation_id), user_id=user_id,
                             org_id=org_id, request_id=request_id)
                         await reply('window_closed' if closed else 'unconfirmed')
                         return
                     if request_id:
+                        if steer_result.get('already_enqueued'):
+                            existing = await asyncio.to_thread(
+                                _find_steer_receipt, actor_db, task_id=str(task_id),
+                                conversation_id=str(conversation_id), user_id=user_id, org_id=org_id,
+                                request_id=request_id, message=message, attachments=attachments)
+                            await reply('enqueued' if existing else 'unconfirmed', existing or None)
+                            return
                         same_input = steer_result.get('payload') == command_input
                         await reply('enqueued' if same_input and steer_result.get('outcome') == 'enqueued'
                                     else 'unconfirmed', steer_result.get('event_id'))
@@ -513,7 +551,7 @@ async def _handle_message(
             if request_id:
                 # A current-protocol client can retain the draft for reconciliation.
                 # Do not fall through to an unscoped ephemeral waiter.
-                closed = await asyncio.to_thread(_steer_window_closed, get_db(), task_id=str(task_id),
+                closed = await asyncio.to_thread(_steer_window_closed, actor_db, task_id=str(task_id),
                     conversation_id=str(conversation_id), user_id=user_id, org_id=org_id, request_id=request_id)
                 await reply('window_closed' if closed else 'unconfirmed')
                 return
@@ -821,89 +859,53 @@ async def _handle_form_submit(
         await send_result({"success": False, "message": "提交失败，请稍后重试"})
 
 
-async def _get_task_accumulated_state(task_id: str, user_id: str) -> Tuple[Optional[str], Optional[list]]:
-    """
-    查询任务的累积内容和结构化内容块（用于 subscribe 时返回最新状态）
-
-    仅查询 running 状态的 chat 任务，已完成的由 _check_and_send_completed_task 处理
-
-    Returns:
-        (accumulated_content, accumulated_blocks)
-    """
-    try:
-        db = get_db()
-        for field in ["external_task_id", "client_task_id"]:
-            result = db.table("tasks").select(
-                "accumulated_content, accumulated_blocks"
-            ).eq(field, task_id).eq(
-                "user_id", user_id
-            ).eq("type", "chat").eq(
-                "status", "running"
-            ).maybe_single().execute()
-
-            if result and result.data:
-                content = result.data.get("accumulated_content")
-                blocks = result.data.get("accumulated_blocks")
-                if content or blocks:
-                    return content, blocks or []
-        return None, None
-    except Exception as e:
-        logger.warning(f"Failed to get accumulated_state | task_id={task_id} | error={e}")
-        return None, None
-
-
 async def _get_task_delivery_state(
     task_id: str,
     user_id: str,
     last_seq: int,
+    org_id: str | None = None,
 ) -> dict[str, Any]:
-    """读取交付会话快照；没有新协议数据时回退到 tasks 快照。"""
+    """Keep a stream and its attempt together, including during recovery."""
     try:
-        db = get_db()
-        task = await _find_task_by_any_id(db, task_id, user_id)
+        db = _actor_database(get_db(), user_id, org_id)
+        task = await _find_task_by_any_id(db, task_id, user_id, org_id)
         if not task or task.get("type") != "chat":
             return {}
+    except Exception as error:
+        logger.warning("Subscription lookup failed | error={}", type(error).__name__)
+        return {}
+
+    message_id = task.get("assistant_message_id") or task.get("placeholder_message_id")
+    attempt = task.get("execution_attempt")
+    try:
         response = db.rpc(
             "read_conversation_delivery_state",
-            {
-                "p_task_id": str(task["id"]),
-                "p_user_id": user_id,
-                "p_last_seq": last_seq,
-            },
+            {"p_task_id": str(task["id"]), "p_user_id": user_id, "p_last_seq": last_seq},
         ).execute()
         data = response.data if response else None
-        if isinstance(data, dict) and data.get("outcome") in {"found", "empty"}:
-            if data.get("outcome") == "found":
-                return {
-                    **data,
-                    "message_id": task.get("assistant_message_id")
-                    or task.get("placeholder_message_id"),
-                }
-            return {
-                "snapshot_content": task.get("accumulated_content") or "",
-                "snapshot_blocks": task.get("accumulated_blocks") or [],
-                "delivery_status": task.get("status"),
-                "message_id": task.get("assistant_message_id")
-                or task.get("placeholder_message_id"),
-            }
-        return {
-            "snapshot_content": task.get("accumulated_content") or "",
-            "snapshot_blocks": task.get("accumulated_blocks") or [],
-            "delivery_status": task.get("status"),
-            "message_id": task.get("assistant_message_id")
-            or task.get("placeholder_message_id"),
-        }
     except Exception as error:
-        logger.warning(
-            f"Failed to read delivery_state | task_id={task_id} | error={error}"
-        )
-        accumulated, blocks = await _get_task_accumulated_state(task_id, user_id)
-        return {
-            "snapshot_content": accumulated or "",
-            "snapshot_blocks": blocks or [],
-            "message_id": None,
-        }
-async def _check_and_send_completed_task(conn_id: str, task_id: str, user_id: str):
+        logger.warning("Delivery session unavailable | error={}", type(error).__name__)
+        data = None
+    if isinstance(data, dict):
+        if data.get("outcome") == "found":
+            if attempt is None or data.get("execution_attempt") == attempt:
+                return {**data, "message_id": message_id}
+            # Never attach the task's attempt to a session from another run.
+            if data.get("execution_attempt") is not None and data["execution_attempt"] > attempt:
+                return {}
+        elif data.get("outcome") != "empty":
+            return {}
+    # Only project fields from this single owned task row, never another alias lookup.
+    return {
+        "snapshot_content": task.get("accumulated_content") or "",
+        "snapshot_blocks": task.get("accumulated_blocks") or [],
+        "delivery_status": task.get("status"),
+        "execution_attempt": attempt,
+        "message_id": message_id,
+    }
+
+
+async def _check_and_send_completed_task(conn_id: str, task_id: str, user_id: str, org_id: str | None = None):
     """
     检查任务是否已完成，如果已完成则推送完成消息
 
@@ -913,10 +915,10 @@ async def _check_and_send_completed_task(conn_id: str, task_id: str, user_id: st
     解决问题：前端订阅时任务可能已完成，需要补发完成消息
     """
     try:
-        db = get_db()
+        db = _actor_database(get_db(), user_id, org_id)
 
         # 1. 查询任务（支持 id 或 external_task_id）
-        task = await _find_task_by_any_id(db, task_id, user_id)
+        task = await _find_task_by_any_id(db, task_id, user_id, org_id)
         if not task:
             logger.debug(f"Task not found for subscription check | task_id={task_id}")
             return
@@ -992,7 +994,7 @@ async def _check_and_send_completed_task(conn_id: str, task_id: str, user_id: st
         logger.warning(f"Failed to check completed task | task={task_id} | error={e}")
 
 
-async def _find_task_by_any_id(db, task_id: str, user_id: str) -> Optional[Dict[str, Any]]:
+async def _find_task_by_any_id(db, task_id: str, user_id: str, org_id: str | None = None) -> Optional[Dict[str, Any]]:
     """
     查询任务（支持 id、external_task_id 或 client_task_id）
 
@@ -1001,28 +1003,16 @@ async def _find_task_by_any_id(db, task_id: str, user_id: str) -> Optional[Dict[
     2. external_task_id（KIE 等第三方 API 返回的 ID）
     3. id（chat 任务的主键 ID）
     """
-    # 1. 先尝试用 client_task_id 查询（乐观订阅场景）
-    result = db.table("tasks").select("*").eq(
-        "client_task_id", task_id
-    ).eq("user_id", user_id).maybe_single().execute()
-
-    if result and result.data:
-        return result.data
-
-    # 2. 再尝试用 external_task_id 查询（image/video 任务）
-    result = db.table("tasks").select("*").eq(
-        "external_task_id", task_id
-    ).eq("user_id", user_id).maybe_single().execute()
-
-    if result and result.data:
-        return result.data
-
-    # 3. 最后尝试用 id 查询（chat 任务）
-    result = db.table("tasks").select("*").eq(
-        "id", task_id
-    ).eq("user_id", user_id).maybe_single().execute()
-
-    return result.data if (result and result.data) else None
+    for field in ("client_task_id", "external_task_id", "id"):
+        if field == "id":
+            try:
+                uuid.UUID(task_id)
+            except ValueError:
+                return None
+        result = db.table("tasks").select("*").eq(field, task_id).eq("user_id", user_id).maybe_single().execute()
+        if result and result.data and result.data.get("org_id") == org_id:
+            return result.data
+    return None
 
 
 async def _find_message_by_id(db, message_id: str) -> Optional[Dict[str, Any]]:

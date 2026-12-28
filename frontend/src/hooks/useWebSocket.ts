@@ -90,6 +90,7 @@ export type WSMessageType =
   | 'changeset_updated'
   // 用户打断
   | 'user_steer'
+  | 'control_result'
   | 'steer_result';
 
 export interface WSMessage {

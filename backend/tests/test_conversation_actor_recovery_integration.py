@@ -60,11 +60,11 @@ def _create_pending_task(cur):
         (
             input_message_id,
             conversation_id,
-            "recover",
+            '[{"type":"text","text":"recover"}]',
             turn_id,
             output_message_id,
             conversation_id,
-            "",
+            "[]",
             turn_id,
         ),
     )

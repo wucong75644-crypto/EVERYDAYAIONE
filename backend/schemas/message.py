@@ -459,6 +459,7 @@ class ConversationControlResponse(BaseModel):
     task_id: Optional[str] = None
     client_task_id: Optional[str] = None
     external_task_id: Optional[str] = None
+    execution_attempt: Optional[int] = None
     assistant_message_id: Optional[str] = None
 
 

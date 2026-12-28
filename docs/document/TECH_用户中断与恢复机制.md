@@ -1,4 +1,40 @@
-# TECH：用户中断与恢复机制（按停止按钮的全链路设计）
+# 聊天任务中断与恢复
+
+## 聊天任务控制
+
+**暂停当前执行。** 点击输入框暂停按钮或使用 Esc，调用[同一暂停入口](../../frontend/src/components/chat/input/useInputTaskControls.ts)。输入法组合、菜单和对话框占用键盘时保留原交互。暂停本次执行不更改后续定时计划。用户追加要求另见[运行中追加与撤回](TECH_平台架构与职责边界.md#运行中追加与撤回)。
+
+**辨认回执。** [前端请求](../../frontend/src/services/message.ts)调用 [任务接口](../../backend/api/routes/task.py)的 `POST /tasks/{action}-by-message/{message_id}`，动作是 `pause`、`resume` 或 `cancel`。有任务和执行尝试编号时带上 `task_id`、`execution_attempt`。以原会话、实际受控任务、回复和执行尝试核对逐项结果。多候选时应明确目标，不能用子任务或旧尝试的结果覆盖当前任务。
+
+| 收到的证据 | 用户能确认什么 |
+|---|---|
+| 请求发出、网络失败、计数为零或缺少匹配结果 | 状态尚未确认，核对原任务进度。保留消息与工具进展。 |
+| `requested` | 执行端收到请求后仍需到达安全点。页面不能提前关闭消息流或取消运行中的工具。 |
+| `paused`、`already_paused` 或匹配的暂停快照 | 已确认暂停。等待用户审批和任务已完成各有独立状态。 |
+| `cancelled` 或 `already_cancelled` | 对应任务已停止。外部已受理的业务另查原单。 |
+
+**继续与重连。** [继续原任务](../../frontend/src/services/taskResume.ts)按实际恢复回执订阅或重新加载。恢复入队只证明已受理。重新读取失败时保留原稿并核对历史，不重新发一份生成请求。[消息事件](../../frontend/src/contexts/wsMessageHandlers.ts)和[控制结果](../../frontend/src/contexts/wsTaskMessageHandlers.ts)按任务、执行尝试及可用的流编号和序号核实。若要主动换一个结果，见[原轮次与重新生成](TECH_平台架构与职责边界.md#重试与重新生成的原轮次)。
+
+**连接与撤权。** 订阅只用于路由。[本机任务推送](../../backend/services/websocket_manager.py)和 [Redis 转发](../../backend/services/websocket_redis.py)须匹配任务所属用户和组织，个人任务须明确组织为空。每帧投递前复核账号、所属组织及成员资格是否仍有效。归属缺失、撤权或复核失败均停止该范围的投递。排查漏收时，先核对当前连接身份，再按原任务查服务端状态。
+
+## 暂停周期与快照迁移
+
+在 399 后应用[迁移 400](../../backend/migrations/400_actor_pause_cycle.sql)。先停止控制写入和消费，核实函数所有者、执行权限、原定义和消息正文列类型。未知变体停止，禁止跳过校验。迁移保留原签名、所有者和授权，不删除历史事件。
+
+- 原固定暂停键会让恢复后的第二次暂停命中上一次已处理的事件。新逻辑在任务锁内核对调用方提供的执行尝试，复用仍待处理的命令，包括旧键和接管前留下的命令。恢复并重新领取后，新的暂停按新尝试入队。实际保存快照时在同一事务确认对应待处理事件。
+- `messages.content` 为 JSONB 时，取消和暂停快照直接写入结构化内容，回读旧消息时显式转换后沿用原解析器。TEXT 列保留原路径。已完成消息不得被较晚的中断覆盖。
+- [回退脚本](../../backend/migrations/rollback/400_actor_pause_cycle_rollback.sql)在锁内核查新增周期键。若仍有待处理的暂停，报 `ACTOR_PAUSE_CYCLE_PENDING` 并停止，须由正常执行路径处理后再评估回退。禁止删除历史或重放命令。按[受控恢复流程](../development/APPROVED_DELIVERY.md)核实旧版兼容性，回退后仍有旧版重复暂停与 JSONB 写入风险。已开放写入的实例不得用旧副本覆盖。
+
+验证入口见[暂停周期与权限](../../backend/tests/test_pause_cycle_400_postgres.py)、[暂停落库](../../backend/tests/test_conversation_actor_pause_snapshot_integration.py)和[执行权接管](../../backend/tests/test_conversation_actor_recovery_integration.py)。后两项需要显式指定隔离 PostgreSQL，默认跳过不能计入通过。
+
+## 工具整批返回时的取消检查
+
+当普通工具批次已经返回，[聊天引擎](../../backend/services/handlers/chat/execution_engine.py)先按原调用配对，写入消息和工具步骤，核对工作区可见范围，再检查 `post_tool` 取消信号。取消回调收到这些回执后按已有流程保存，尚未确认的调用才需要中断占位。未收到回执不能推断外部操作未执行。参见[改口和取消边界](TECH_平台架构与职责边界.md#用户改口与已执行回执)。
+
+<!-- docs:history -->
+## 历史方案
+
+以下保留 2026-06-05 的设计与对照证据。旧版丢弃模式、停止后重新发消息和本地提前标记中断等描述仅用于追溯。当前行为见[聊天任务控制](#聊天任务控制)。
 
 > **版本**：V1.0 | **日期**：2026-06-05 | **状态**：方案确认（用户已拍板"丢弃模式 + 大厂格式"）
 >
@@ -8,10 +44,6 @@
 > - 三者互不冲突，共享同一套 `ExecutionBudget` / `frozen_messages` / WS 基础设施
 
 ---
-
-## 工具整批返回时的取消检查
-
-当普通工具批次已经返回，[聊天引擎](../../backend/services/handlers/chat/execution_engine.py)先按原调用配对，写入消息和工具步骤，核对工作区可见范围，再检查 `post_tool` 取消信号。取消回调收到这些回执后按已有流程保存，尚未确认的调用才需要中断占位。未收到回执不能推断外部操作未执行。参见[改口和取消边界](TECH_平台架构与职责边界.md#用户改口与已执行回执)。
 
 ## 一、问题定义
 

@@ -150,7 +150,7 @@ export default function MessageActions({
 
   return (
     <div
-      className={`mt-1.5 flex items-center gap-1 transition-opacity duration-300 ${
+      className={`mt-1.5 flex min-w-0 max-w-full flex-wrap items-center gap-1 transition-opacity duration-300 ${
         MESSAGE_ALIGNMENT[isUser ? 'user' : 'assistant']
       } ${shouldShow ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
       onMouseEnter={onMouseEnter}
@@ -217,7 +217,7 @@ export default function MessageActions({
           onClick={() => onResume(messageId)}
           disabled={isRegenerating || isGenerating}
           className="p-1.5 text-text-tertiary hover:text-accent hover:bg-hover rounded-lg transition-base disabled:opacity-50 disabled:cursor-not-allowed"
-          title="继续"
+          title="继续原任务" aria-label="继续原任务"
         >
           <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 5v14l11-7L8 5z" />
@@ -230,9 +230,11 @@ export default function MessageActions({
         <button
           onClick={() => onRegenerate(messageId)}
           disabled={isRegenerating || isGenerating}
-          className="p-1.5 text-text-tertiary hover:text-accent hover:bg-hover rounded-lg transition-base disabled:opacity-50 disabled:cursor-not-allowed"
-          title={isGenerating ? '生成中...' : isRegenerating ? '处理中...' : isErrorMessage ? '重试' : '重新生成'}
+          className="inline-flex max-w-full items-center gap-1 whitespace-normal p-1.5 text-text-secondary hover:text-accent hover:bg-hover rounded-lg transition-base disabled:opacity-50 disabled:cursor-not-allowed"
+          aria-label="重新生成，新请求可能计费"
+          title={isGenerating ? '生成中...' : isRegenerating ? '处理中...' : '重新生成（新请求，可能计费）'}
         >
+          <span className="min-w-0 text-xs">重新生成（新请求，可能计费）</span>
           {isRegenerating ? (
             <svg className="w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24">
               <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />

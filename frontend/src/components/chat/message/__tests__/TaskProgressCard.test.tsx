@@ -111,7 +111,7 @@ it('detects a follow-up after completion and ignores lower-revision completion',
 });
 
 it('uses the original pause entry and preserves accepted work', async () => {
-  load.mockResolvedValue(base); vi.mocked(pauseTaskByMessageId).mockResolvedValue();
+  load.mockResolvedValue(base); vi.mocked(pauseTaskByMessageId).mockResolvedValue({success:true, requested_count:1, tasks:[{outcome:'requested'}]});
   render(<TaskProgressCard rootTaskId={root} messageId="source" />); await tick();
   fireEvent.click(screen.getByRole('button', { name: '暂停任务' })); await tick();
   expect(pauseTaskByMessageId).toHaveBeenCalledExactlyOnceWith('source');
@@ -136,7 +136,7 @@ it('submits resume once and keeps the original text and image visible', async ()
   expect(screen.getByRole('status')).toHaveTextContent('等待任务结果');
 });
 it('stops the logical task through the original entry without removing old output', async () => {
-  load.mockResolvedValue(base); vi.mocked(cancelTaskByMessageId).mockResolvedValue();
+  load.mockResolvedValue(base); vi.mocked(cancelTaskByMessageId).mockResolvedValue({success:true, cancelled_count:1, tasks:[{outcome:'cancelled'}]});
   render(<><p>原完整规划</p><TaskProgressCard rootTaskId={root} messageId="source" /></>); await tick();
   load.mockResolvedValue({ ...base, revision: 2, status: 'cancelled' });
   fireEvent.click(screen.getByRole('button', { name: '停止任务' })); await tick();

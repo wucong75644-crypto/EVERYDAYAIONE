@@ -24,6 +24,8 @@ import {
 } from '../../../services/message';
 import { useMessageStore, type Message, type ImageAsset, getTextContent, getImageAssets } from '../../../stores/useMessageStore';
 import MessageItem from './MessageItem';
+import { loadReplySource, localReplySource } from '../../../services/replySource';
+import { sendOwner, sameOwner } from '../../../services/sendReceipts';
 import { applyTaskResume } from '../../../services/taskResume';
 import { groupChatImages, isChatImage } from './chatImageDisplay';
 import EmptyState from '../layout/EmptyState';
@@ -315,10 +317,18 @@ export default function MessageArea({
     };
   }, [loadMessages, placeholdersReady, historyMissing]);
 
-  // 处理删除消息
+  const selected = useRef(conversationId);
+  useLayoutEffect(() => {
+    selected.current = conversationId;
+    return () => { selected.current = null; };
+  }, [conversationId]);
+  const deleting = useRef(new Set<string>());
   const handleDelete = useCallback(async (messageId: string) => {
+    const targetMsg = mergedMessages.find(m => m.id === messageId);
+    if (!targetMsg || targetMsg.conversation_id !== conversationId || deleting.current.has(messageId)) return;
+    deleting.current.add(messageId);
+    const owner = sendOwner();
     try {
-      const targetMsg = mergedMessages.find(m => m.id === messageId);
       const textContent = targetMsg ? getTextContent(targetMsg) : '';
       const isTemporaryMessage = messageId.startsWith('temp-') ||
                                  messageId.startsWith('error-') ||
@@ -331,11 +341,21 @@ export default function MessageArea({
 
       // 如果是 streaming/pending 占位符，取消后端关联的任务（防止刷新后重新出现）
       if (targetMsg?.status === 'streaming' || (targetMsg?.status === 'pending' && !textContent)) {
-        cancelTaskByMessageId(messageId).catch(() => {
-          // 静默失败：任务可能已完成或不存在，不影响删除操作
-        });
+        const receipt = await cancelTaskByMessageId(messageId);
+        if (!sameOwner(owner) || selected.current !== conversationId) return;
+        const current = useMessageStore.getState().getMessage(messageId);
+        if (!receipt?.success || !receipt.cancelled_count || receipt.requested_count
+            || current?.status === 'completed' || current?.status === 'failed'
+            || !receipt.tasks?.length || receipt.cancelled_count !== receipt.tasks.length
+            || receipt.tasks.some(task => !['cancelled', 'already_cancelled', 'stopped'].includes(task.outcome)
+              || (task.assistant_message_id && task.assistant_message_id !== messageId)
+              || (task.conversation_id && task.conversation_id !== conversationId))) {
+          toast.error('取消结果未确认，已保留消息，请核对原任务进度');
+          return;
+        }
       }
 
+      if (!sameOwner(owner) || selected.current !== conversationId) return;
       if (conversationId) {
         removeMessage(messageId);
         removeOptimisticMessage(conversationId, messageId);
@@ -350,7 +370,9 @@ export default function MessageArea({
       toast.success('消息已删除');
     } catch (error) {
       logger.error('messageArea', '删除消息失败', error);
-      toast.error('删除失败，请重试');
+      if (sameOwner(owner) && selected.current === conversationId) toast.error('删除失败，已保留消息，请核对原任务。');
+    } finally {
+      deleting.current.delete(messageId);
     }
   }, [conversationId, mergedMessages, removeMessage, removeOptimisticMessage, onDelete]);
 
@@ -364,38 +386,27 @@ export default function MessageArea({
     setMessages,
   });
 
-  // 查找 AI 消息及其对应的用户消息
-  const findMessagePair = useCallback((messageId: string): { target: Message; user: Message } | null => {
-    const target = mergedMessages.find((m) => m.id === messageId);
-    if (!target || target.role !== 'assistant') return null;
-    if (target.generation_params?.origin === 'chat_image') return { target, user: target };
-
-    const aiIndex = mergedMessages.findIndex((m) => m.id === messageId);
-    for (let i = aiIndex - 1; i >= 0; i--) {
-      if (mergedMessages[i].role === 'user') {
-        return { target, user: mergedMessages[i] };
-      }
+  const resolving = useRef(new Set<string>());
+  const regenerate = useCallback(async (messageId: string, imageIndex?: number) => {
+    const target = mergedMessages.find(row => row.id === messageId);
+    if (!conversationId || !target || target.role !== 'assistant'
+        || target.conversation_id !== conversationId || resolving.current.has(messageId)) return;
+    const owner = sendOwner();
+    resolving.current.add(messageId);
+    try {
+      const user = localReplySource(target, mergedMessages) ?? await loadReplySource(target, owner);
+      if (!sameOwner(owner) || selected.current !== conversationId) return;
+      if (imageIndex === undefined) await doRegenerate(target, user);
+      else await doRegenerateSingle(target, imageIndex, user);
+    } catch {
+      toast.error('无法核对原回复与输入，请重新选择原始输入后发送。');
+    } finally {
+      resolving.current.delete(messageId);
     }
-
-    toast.error('未找到对应的用户消息');
-    return null;
-  }, [mergedMessages]);
-
-  // 处理重新生成
-  const handleRegenerate = useCallback(async (messageId: string) => {
-    if (!conversationId) return;
-    const pair = findMessagePair(messageId);
-    if (!pair) return;
-    await doRegenerate(pair.target, pair.user);
-  }, [conversationId, findMessagePair, doRegenerate]);
-
-  // 处理单图重新生成
-  const handleRegenerateSingle = useCallback(async (messageId: string, imageIndex: number) => {
-    if (!conversationId) return;
-    const pair = findMessagePair(messageId);
-    if (!pair) return;
-    await doRegenerateSingle(pair.target, imageIndex, pair.user);
-  }, [conversationId, findMessagePair, doRegenerateSingle]);
+  }, [conversationId, mergedMessages, doRegenerate, doRegenerateSingle]);
+  const handleRegenerate = useCallback((messageId: string) => regenerate(messageId), [regenerate]);
+  const handleRegenerateSingle = useCallback((messageId: string, index: number) =>
+    regenerate(messageId, index), [regenerate]);
 
   const resuming = useRef(new Set<string>());
   const handleResume = useCallback(async (messageId: string): Promise<boolean> => {

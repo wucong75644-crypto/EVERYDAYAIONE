@@ -53,6 +53,7 @@ interface TaskRequestParams {
 }
 
 export interface PendingTask {
+  execution_attempt?: number;
   id: string;
   external_task_id: string;
   conversation_id: string;
@@ -510,7 +511,12 @@ function createChatPlaceholder(task: PendingTask) {
   store.markForceRefresh(task.conversation_id);
 
   // 创建 streaming 占位符（幂等）
+  const current = store.getMessage(streamingId);
+  const taskId = task.client_task_id || task.external_task_id || task.id;
+  if (current?.task_id && current.task_id !== taskId) return;
+  if (current?.execution_attempt !== undefined && (task.execution_attempt ?? -1) < current.execution_attempt) return;
   store.startStreaming(task.conversation_id, streamingId, { generationParams });
+  store.updateMessage(streamingId, {task_id: taskId, execution_attempt: task.execution_attempt});
 
   // 如果有累积内容，立即显示
   const accumulatedContent = parseProtocolString(

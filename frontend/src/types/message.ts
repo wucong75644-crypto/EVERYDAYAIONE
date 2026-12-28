@@ -332,6 +332,7 @@ export interface Message {
   content: ContentPart[];
   status: MessageStatus;
   task_id?: string;
+  execution_attempt?: number;
   generation_params?: GenerationParams;
   credits_cost?: number;
   error?: MessageError;

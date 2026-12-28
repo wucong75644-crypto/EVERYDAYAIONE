@@ -461,6 +461,7 @@ class ChatToolMixin(ChatToolResultMixin):
                     arguments=display_arguments, description=description,
                     safety_level="dangerous",
                 ),
+                org_id=context.org_id,
             )
             return await waiter
         finally:
@@ -604,6 +605,7 @@ class ChatToolMixin(ChatToolResultMixin):
                     message_id=message_id,
                     block=_step_update,
                 ),
+                org_id=self.org_id,
             )
         except Exception as e:
             logger.warning(f"tool_step update push failed | tc={tool_call_id} | {e}")

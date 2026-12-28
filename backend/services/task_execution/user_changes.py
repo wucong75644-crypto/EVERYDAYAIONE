@@ -87,6 +87,10 @@ def merge(previous, captured, *, root_task_id):
     return value.model_copy(update={'items': tuple(items)})
 
 
+class WithdrawnSteer(Exception):
+    """A previously read command was withdrawn before the atomic capture."""
+
+
 async def capture(db, *, actor_user_id, org_id, task_id, execution_token, event_id):
     from core.db_scope import AsyncScopedDatabaseClient, DatabaseScope, DatabaseAccessKind, database_scope_from_client
     from core.local_db import AsyncLocalDBClient
@@ -98,9 +102,24 @@ async def capture(db, *, actor_user_id, org_id, task_id, execution_token, event_
             raise TaskError('TASK_USER_CHANGE_DATABASE_SCOPE_MISMATCH')
     if current is None and isinstance(db, AsyncLocalDBClient):
         db = AsyncScopedDatabaseClient(db, expected)
-    response = await db.rpc('capture_agent_task_user_change', {
-        'p_task_id': str(task_id), 'p_execution_token': str(execution_token), 'p_event_id': str(event_id),
-    }).execute()
+    from psycopg.errors import InsufficientPrivilege
+    try:
+        response = await db.rpc('capture_agent_task_user_change', {
+            'p_task_id': str(task_id), 'p_execution_token': str(execution_token), 'p_event_id': str(event_id),
+        }).execute()
+    except InsufficientPrivilege as error:
+        # Capture already validated the claimant and lease before checking
+        # the locked source. Only suppress that exact conflict, and only
+        # after verifying the immutable withdrawal on this same event.
+        if error.diag.message_primary != 'TASK_USER_CHANGE_SOURCE_INVALID':
+            raise
+        check = await (db.table('conversation_control_events').select('applied_at,applied_execution_token')
+                       .eq('task_id', str(task_id)).eq('id', str(event_id))
+                       .eq('event_type', 'steer').eq('status', 'ignored').maybe_single().execute())
+        row = check.data if check else None
+        if row and row.get('applied_at') and row.get('applied_execution_token') is None:
+            raise WithdrawnSteer from None
+        raise
     result = response.data if response else None
     if not isinstance(result, dict) or result.get('outcome') != 'captured':
         raise TaskError('TASK_USER_CHANGE_CAPTURE_UNCONFIRMED')

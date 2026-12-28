@@ -67,7 +67,7 @@ vi.mock('../../utils/tabSync', () => ({
 }));
 
 vi.mock('react-hot-toast', () => ({
-  toast: { success: vi.fn(), error: vi.fn() },
+  toast: Object.assign(vi.fn(), { success: vi.fn(), error: vi.fn() }),
 }));
 
 // ============================================================
@@ -300,6 +300,25 @@ describe('wsMessageHandlers', () => {
   // ========================================
   // 2. message_start
   // ========================================
+
+  describe('control receipts', () => {
+    const source = { id:'msg_1', conversation_id:'conv_1', status:'streaming', task_id:'task_1', execution_attempt:4 } as Message;
+    it.each(['requested','terminal','paused','cancelled'])('does not derive execution state from %s', outcome => {
+      vi.mocked(store.getMessage).mockReturnValue(source);
+      handlers.control_result({task_id:'task_1', message_id:'msg_1', conversation_id:'conv_1',
+        payload:{action:outcome==='cancelled' ? 'cancel':'pause',outcome,execution_attempt:4}});
+      expect(store.completeStreaming).not.toHaveBeenCalled();
+      expect(store.updateMessage).not.toHaveBeenCalled();
+      expect(deps.unsubscribeTask).not.toHaveBeenCalled();
+      expect(deps.send).toHaveBeenCalledTimes(outcome==='requested'?0:1);
+    });
+    it.each([['task_1',3,'msg_1'],['child',4,'msg_1'],['task_1',4,'other']])('ignores stale snapshot %s/%i/%s',(task,attempt,id)=>{
+      vi.mocked(store.getMessage).mockReturnValue(source);
+      handlers.subscribed({payload:{task_id:task,message_id:id,execution_attempt:attempt,delivery_status:'paused'}});
+      expect(store.completeStreaming).not.toHaveBeenCalled();
+      expect(store.updateMessage).not.toHaveBeenCalled();
+    });
+  });
 
   describe('message_start', () => {
     it('should rebind the active stream before setting status', () => {

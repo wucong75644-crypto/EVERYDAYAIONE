@@ -193,7 +193,7 @@ async def test_real_confirmation_channel(setup, entry, outcome, monkeypatch):
     executor = MockHandlerExecutor(agent_domain="general", task_id="task1")
     executor.tool_confirmer = lambda call, ctx, decision: harness._confirm_tool_call(call, ctx, decision, "m1")
     sent = asyncio.Event()
-    async def send(*args):
+    async def send(*args, org_id):
         message = args[-1]
         if message["type"] != "tool_confirm_request": return
         sent.set()

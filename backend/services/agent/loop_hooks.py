@@ -121,6 +121,7 @@ class ProgressNotifyHook(LoopHook):
             )
             await ws_manager.send_to_task_or_user(
                 ctx.task_id, ctx.user_id, msg,
+                org_id=ctx.org_id or None,
             )
         except Exception as e:
             logger.debug(

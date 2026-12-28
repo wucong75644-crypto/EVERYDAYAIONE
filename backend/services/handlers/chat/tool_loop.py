@@ -127,6 +127,7 @@ async def begin_tool_calls(
             ],
             turn=turn + 1,
         ),
+        org_id=delivery.org_id,
     )
 
     start_times: dict[str, float] = {}
@@ -144,6 +145,7 @@ async def begin_tool_calls(
                     message_id=delivery.message_id,
                     block=block,
                 ),
+                org_id=delivery.org_id,
             )
         except Exception as error:
             logger.warning(
@@ -418,6 +420,7 @@ async def push_emit_payloads(
                 message_id=delivery.message_id,
                 block=block,
             ),
+            org_id=delivery.org_id,
         )
     asyncio.create_task(save_blocks(delivery.task_id, content_blocks))
     logger.info(
@@ -447,6 +450,7 @@ async def push_form_block(
             message_id=delivery.message_id,
             block=form,
         ),
+        org_id=delivery.org_id,
     )
     hint = "请在上方表单中确认信息后点击提交。"
     await websocket.send_to_task_or_user(
@@ -458,6 +462,7 @@ async def push_form_block(
             message_id=delivery.message_id,
             chunk=hint,
         ),
+        org_id=delivery.org_id,
     )
     asyncio.create_task(save_blocks(delivery.task_id, content_blocks))
     logger.info(f"FormBlock pushed + persisted | task={delivery.task_id}")

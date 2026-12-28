@@ -137,6 +137,16 @@
 - 唯一命中未过期的 `completed` 且原响应为 200 时返回 `status=accepted`。普通消息按返回的消息编号读回并核对归属，真实任务编号可用时一并返回。控制回执只带受理状态与 `kind=control`，不创建新消息。受理不能证明任务已完成。
 - 在有权访问的会话内，无匹配、处理未完、失败或过期时返回 `status=unknown`。核对失败或原消息无法完整读回时仍显示待核实。查询不创建任务、不补发、不把未知请求恢复成可重发草稿。
 
+### 重试与重新生成的原轮次
+
+用户在甲回复后又追问乙，再对甲点「重新生成」，仍以甲的原始输入为准。[消息区](../../frontend/src/components/chat/message/MessageArea.tsx)先核对明确的回复关系，当前分页无法证明唯一时由[来源查询](../../frontend/src/services/replySource.ts)调用 `GET /conversations/{conversation_id}/messages/{message_id}/source`。服务端在原会话内核对助手消息、`reply_to_message_id`、`turn_id` 和任务绑定。旧记录缺少关联时只接受可唯一还原的来源。冲突、歧义或权限变化时提示重新选择，禁止拿最近一条消息补位。
+
+| 用户意图 | 操作依据 |
+|---|---|
+| 核实上次是否已提交 | 按[原请求回执](#普通聊天草稿与送达核对)只读查询。失败消息本身不能证明未派发。兼容入口 `retry` 须有明确未派发证据，且通过[原轮次与参数检查](../../backend/api/routes/message_turn_anchors.py)。 |
+| 主动取得新结果 | [重新生成](../../frontend/src/hooks/useRegenerateHandlers.ts)使用新请求编号，可能另行计费。重新核对原消息内容、附件顺序、引用、来源版本与可用权限。原任务仍待核或禁止重放时停止本次操作。聊天内生成的图片沿[原图任务](../../frontend/src/services/chatImage.ts)核对冻结输入和 `can_replay`。 |
+| 继续原任务 | 只沿[暂停与继续](TECH_用户中断与恢复机制.md#聊天任务控制)恢复实际可继续的任务。保留原回执，已受理的业务仍查原单。 |
+
 ### 聊天录音与私有存储
 
 **使用条件**　查询 `GET /models?include_audio_input=true` 的 `audio_input`。当前仅 [Google 提供方且声明支持录音的模型](../../backend/services/chat_audio.py) 可用。每条聊天消息限一段，当前任务运行时先保留录音。按钮和回车走同一[发送入口](../../frontend/src/components/chat/input/useInputSubmission.ts)。浏览器将录音转成 16 kHz 单声道 PCM16 WAV，上传上限 12 MiB。说明文字独立提交，录音作为 `audio` 块传递，禁止附带转写内容。每次向模型提交前复核能力、权限和原录音，仅读取当前用户及组织名下的文件。
@@ -276,6 +286,15 @@
 [定时执行器](../../backend/services/agent/scheduled_task_agent.py)每次构造执行上下文，没有上述 Actor 原单凭证。同一请求恢复时，宿主记录可以保留待核操作、受阻调用和失败计数。旧记录中的普通列表查询失败不会生成待核写入。列表结果、模型消息、缓存和另一次操作成功都不能解除原单限制。没有可信终态时保留相关写入保护，允许按权限查询。模型未给出有效总结时，只按已有回执提示进度或说明尚无完整结论。
 
 [通用循环回归测试](../../backend/tests/test_tool_loop_scope.py)覆盖正反序依赖、恢复后重复写入、并行尝试限额、停止后零派发和空回复。[进展与纠错对照](../../backend/tests/test_arch_loop_evidence.py)覆盖列表状态变化、重复轮询、转义、参数复用和混批耗尽。
+
+### 运行中追加与撤回
+
+聊天运行时，输入框的「追加」与回车共用[提交入口](../../frontend/src/components/chat/input/useInputSubmission.ts)，暂停独立。文字和已上传的工作区附件作为一个命令发送。无法定位任务、附件不完整、窗口关闭或不支持追加的输入应保留原稿并提示，不自动创建普通消息。追加内容不能替代正式审批、扩大费用授权或撤销已发生的操作。
+
+- [追加命令](../../frontend/src/components/chat/input/useSteerCommand.ts)按会话、任务、草稿和 `request_id` 关联。同一条重投沿用原身份，用户独立提交的两条同文要求各有编号。超时后再次核对只读原回执，原操作未处理时保留草稿，重新发起须由用户明确操作。
+- [近期记录](../../frontend/src/components/chat/message/SteerReceipts.tsx)从 `GET /tasks/steer/receipts` 按 `conversation_id` 查询，可加 `request_id` 精查。[服务端](../../backend/services/task_execution/steer_receipts.py)按当前用户、组织、会话和原任务核验事件。入队只证明已收件。安全点保存的同一事件有送达证据时才显示已送达，处理游标证明该轮已处理时才显示已处理。已处理仍须分别核对业务结果。窗口结束时有明确未处理证据才显示未处理。
+- 同一编号重投时，[WS 入口](../../backend/api/routes/ws.py)核对原任务、原内容与附件，不能把原编号用于另一条要求。若原请求被识别为任务控制，按编号查询得到的 `control_accepted` 只证明控制已受理，结果仍按[控制回执](TECH_用户中断与恢复机制.md#聊天任务控制)核对。
+- 只有服务端返回 `can_withdraw` 才显示撤回。[撤回接口](../../backend/api/routes/task_steer.py) `POST /tasks/steer/withdraw` 核对 `conversation_id`、`task_id`、`request_id` 和 `event_id`。在支持原子捕获的任务上，依次锁定任务、检查点和事件，仍未捕获的待处理命令才可转为 `ignored`。原编号保留。若[安全点](../../backend/services/conversation_turn_runtime.py)已捕获，则不能撤回，按实际状态读回。撤回成功后即使工作进程先前读到了命令也不能让它改变原请求。
 
 ### 用户改口与已执行回执
 

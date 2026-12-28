@@ -6,6 +6,8 @@
  */
 
 import { request, type RequestOwner } from './api';
+import { useMessageStore } from '../stores/useMessageStore';
+import { useAuthStore } from '../stores/useAuthStore';
 import type { DeleteMessageResponse } from '../types/message';
 import type { RawApiMessage } from '../utils/messageUtils';
 import type {
@@ -140,46 +142,71 @@ export async function deleteMessage(messageId: string): Promise<DeleteMessageRes
   });
 }
 
-/**
- * 通过消息 ID 取消关联的后台任务
- * 用于删除 streaming/pending 占位符时清理后端 tasks 表中的记录
- * @param messageId 占位符消息 ID（对应 tasks 表的 placeholder_message_id 或 assistant_message_id）
- */
-export async function cancelTaskByMessageId(messageId: string): Promise<void> {
-  await request({
-    url: `/tasks/cancel-by-message/${messageId}`,
-    method: 'POST',
-  });
+export interface ControlReceipt {
+  outcome: string;
+  logical_task_id?: string;
+  task_id?: string;
+  client_task_id?: string;
+  external_task_id?: string;
+  conversation_id?: string;
+  assistant_message_id?: string;
+  execution_attempt?: number;
+  status?: string;
 }
 
-/** 请求暂停 Actor 任务；运行中任务由 Runtime 在安全点保存快照。 */
-export async function pauseTaskByMessageId(messageId: string): Promise<void> {
-  await request({
-    url: `/tasks/pause-by-message/${messageId}`,
-    method: 'POST',
-  });
-}
-
-export interface ResumeTaskResponse {
+export interface ControlResponse {
   success: boolean;
-  resumed_count: number;
-  tasks?: Array<{
-    outcome?: string;
-    logical_task_id?: string;
-    task_id?: string;
-    client_task_id?: string;
-    external_task_id?: string;
-    conversation_id?: string;
-    assistant_message_id?: string;
-  }>;
+  paused_count?: number;
+  requested_count?: number;
+  cancelled_count?: number;
+  tasks?: ControlReceipt[];
 }
 
-/** 从最近 ReplayCheckpoint 继续暂停的 Actor 任务。 */
-export async function resumeTaskByMessageId(
-  messageId: string,
-): Promise<ResumeTaskResponse> {
-  return request<ResumeTaskResponse>({
-    url: `/tasks/resume-by-message/${messageId}`,
-    method: 'POST',
+export interface ResumeTaskResponse extends ControlResponse {
+  resumed_count: number;
+}
+
+// A simultaneous click from the composer and the progress card must address
+// the same attempt. Never retain an acceptance as permission for a later one.
+const controls = new Map<string, Promise<ControlResponse>>();
+async function controlByMessage(action: 'cancel' | 'pause' | 'resume', messageId: string) {
+  const { user, currentOrgId } = useAuthStore.getState();
+  const expectedOwner = {userId: user?.id ?? null, orgId: currentOrgId};
+  const source = useMessageStore.getState().getMessage(messageId);
+  const params = source?.task_id
+    ? { task_id: source.task_id, execution_attempt: source.execution_attempt } : undefined;
+  const key = JSON.stringify([expectedOwner, messageId, params, action]);
+  const current = controls.get(key);
+  if (current) return current;
+  const pending = request<ControlResponse>({
+    url: `/tasks/${action}-by-message/${encodeURIComponent(messageId)}`,
+    method: 'POST', expectedOwner, params,
+  }).then(result => {
+    const latest = useMessageStore.getState().getMessage(messageId);
+    if (source && (source.task_id !== latest?.task_id || source.conversation_id !== latest?.conversation_id
+        || (source.execution_attempt !== undefined && source.execution_attempt !== latest?.execution_attempt))) {
+      throw new Error('任务已切换，请核对最新进度');
+    }
+    return result;
+  }).finally(() => {
+    controls.delete(key);
+    const identity = useAuthStore.getState();
+    if (source && identity.user?.id === expectedOwner.userId && identity.currentOrgId === expectedOwner.orgId) {
+      useMessageStore.getState().markForceRefresh(source.conversation_id);
+    }
   });
+  controls.set(key, pending);
+  return pending;
+}
+
+export function cancelTaskByMessageId(messageId: string) {
+  return controlByMessage('cancel', messageId);
+}
+
+export function pauseTaskByMessageId(messageId: string) {
+  return controlByMessage('pause', messageId);
+}
+
+export function resumeTaskByMessageId(messageId: string) {
+  return controlByMessage('resume', messageId) as Promise<ResumeTaskResponse>;
 }

@@ -338,7 +338,7 @@ export default function InputControls(props: InputControlsProps) {
           </div>
 
           {/* 右侧：计费提示、上传、发送/语音 */}
-          <div className="ml-auto flex items-center space-x-2">
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
             {/* 模式选择器（chat 模式）或 计费提示（图片/视频模式） */}
             {effectiveModelType === 'chat' && onPermissionModeChange ? (
               <Popover
@@ -424,7 +424,12 @@ export default function InputControls(props: InputControlsProps) {
             {/* 暂停按钮（生成中显示，保存 ReplayCheckpoint 后可通过“继续”恢复） */}
             {isStreaming && onStop ? (
               <div className="flex items-center gap-1">
-                <button
+                <button type="button" onClick={onSubmit}
+                  disabled={!canSubmit || isSubmitting}
+                  className="rounded-full bg-accent px-3 py-2 text-sm font-medium text-text-on-accent hover:bg-accent-hover disabled:opacity-50">
+                  追加
+                </button>
+                <button type="button"
                   onClick={onStop}
                   className="p-2.5 rounded-full bg-warning text-text-on-accent hover:bg-warning/90 shadow-md hover:shadow-lg transition-all"
                   title="暂停并保存进度"

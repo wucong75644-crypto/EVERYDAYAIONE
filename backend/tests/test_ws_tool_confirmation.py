@@ -144,17 +144,26 @@ async def test_durable_approval_returns_to_runtime_inbox_before_safe_point():
     store.acknowledge.assert_not_awaited()
 
 
+@pytest.fixture
+def active_steer(monkeypatch):
+    # Unit tests supply store doubles. Real row locks and revocation are
+    # exercised in test_steer_receipts_postgres with both database owners.
+    from contextlib import nullcontext
+    monkeypatch.setattr(ws.steer_admission, 'active_task_identity', lambda *_: True)
+    monkeypatch.setattr(ws.steer_admission, 'admission', lambda db, *_: nullcontext(db))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("request_id", [None, "fb7da576-4aef-4dc4-a5ff-a53728d3f460"])
-async def test_actor_steer_is_durable_and_wakes_conversation_worker(request_id):
+async def test_actor_steer_is_durable_and_wakes_conversation_worker(request_id, active_steer):
     task = _task(actor=True)
     control_tasks = SimpleNamespace(
         running=task,
         paused=None,
         to_router_state=lambda: {},
     )
-    store = AsyncMock()
-    store.append.return_value = {"outcome": "enqueued", "event_id": "saved-steer", "payload": {"message": "请改为简短回答"}}
+    store = MagicMock()
+    store.append_locked.return_value = {"outcome": "enqueued", "event_id": "saved-steer", "payload": {"message": "请改为简短回答"}}
     wakeup = MagicMock()
     wakeup.publish = AsyncMock()
 
@@ -188,8 +197,8 @@ async def test_actor_steer_is_durable_and_wakes_conversation_worker(request_id):
             org_id="org-1",
         )
 
-    store.append.assert_awaited_once()
-    kwargs = store.append.await_args.kwargs
+    store.append_locked.assert_called_once()
+    kwargs = store.append_locked.call_args.kwargs
     assert kwargs["command_type"] is CommandType.STEER
     assert kwargs["payload"] == {"message": "请改为简短回答"}
     wakeup.publish.assert_awaited_once_with("conversation-1", "org-1")
@@ -203,7 +212,7 @@ async def test_actor_steer_is_durable_and_wakes_conversation_worker(request_id):
 
 
 @pytest.mark.asyncio
-async def test_steer_retry_reads_original_receipt_after_task_has_ended():
+async def test_steer_retry_reads_original_receipt_after_task_has_ended(active_steer):
     request_id = "fb7da576-4aef-4dc4-a5ff-a53728d3f460"
     with patch.object(ws, "get_db", return_value=MagicMock()), \
          patch.object(ws, "_find_steer_receipt", return_value="saved-steer") as find, \
@@ -224,11 +233,11 @@ async def test_steer_retry_reads_original_receipt_after_task_has_ended():
 
 
 @pytest.mark.asyncio
-async def test_steer_completion_race_returns_closed_receipt_instead_of_disconnect():
+async def test_steer_completion_race_returns_closed_receipt_instead_of_disconnect(active_steer):
     task = _task(actor=True)
     control_tasks = SimpleNamespace(running=task, paused=None, to_router_state=lambda: {})
-    store = AsyncMock()
-    store.append.side_effect = RuntimeError('ACTOR_STEER_SCOPE_MISMATCH')
+    store = MagicMock()
+    store.append_locked.side_effect = RuntimeError('ACTOR_STEER_SCOPE_MISMATCH')
     with patch.object(ws, 'get_db', return_value=MagicMock()), \
          patch.object(ws, 'get_async_db', new=AsyncMock(return_value=MagicMock())), \
          patch.object(ws, '_find_steer_receipt', return_value=None), \
@@ -241,14 +250,14 @@ async def test_steer_completion_race_returns_closed_receipt_instead_of_disconnec
             'task_id': 'task-1', 'conversation_id': 'conversation-1', 'message': '补充：第5条改为海边灯塔。',
             'request_id': 'fb7da576-4aef-4dc4-a5ff-a53728d3f460'}}, org_id='org-1')
     assert send.await_args.args[1]['payload']['outcome'] == 'window_closed'
-    store.append.assert_awaited_once()
+    store.append_locked.assert_called_once()
 
 
 @pytest.mark.asyncio
-async def test_steer_receipt_is_durable_before_best_effort_worker_wakeup():
+async def test_steer_receipt_is_durable_before_best_effort_worker_wakeup(active_steer):
     task = _task(actor=True)
-    store = AsyncMock()
-    store.append.return_value = {'outcome': 'enqueued', 'event_id': 'saved', 'payload': {'message': '追加要求'}}
+    store = MagicMock()
+    store.append_locked.return_value = {'outcome': 'enqueued', 'event_id': 'saved', 'payload': {'message': '追加要求'}}
     wakeup = MagicMock()
     async def unavailable(*args):
         assert send.await_count == 1
@@ -266,7 +275,7 @@ async def test_steer_receipt_is_durable_before_best_effort_worker_wakeup():
         await ws._handle_message('conn-1', 'user-1', {'type': 'user_steer', 'payload': {
             'task_id': 'task-1', 'conversation_id': 'conversation-1', 'message': '追加要求',
             'request_id': 'fb7da576-4aef-4dc4-a5ff-a53728d3f460'}}, org_id='org-1')
-    store.append.assert_awaited_once()
+    store.append_locked.assert_called_once()
     assert send.await_count == 1
 
 

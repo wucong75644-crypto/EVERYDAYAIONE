@@ -8,6 +8,7 @@ import type { SendIdentifiers, SendOptions } from './messageSendLifecycle';
 
 interface ReceiptKey extends SendIdentifiers, RequestOwner {
   conversationId: string;
+  originalMessageId?: string;
 }
 type Tracking = Pick<SendOptions, 'subscribeTask' | 'unsubscribeTask'>;
 interface Receipt {
@@ -31,8 +32,9 @@ export function sameOwner(owner: RequestOwner, current = sendOwner()) {
 // A tab reload can interrupt the original POST before the catch block runs.
 const storageKey = 'chat.pending-receipts.v1';
 function identity({ userId, orgId, conversationId, clientRequestId, userMessageId,
-  assistantMessageId, clientTaskId }: ReceiptKey): ReceiptKey {
-  return { userId, orgId, conversationId, clientRequestId, userMessageId, assistantMessageId, clientTaskId };
+  assistantMessageId, clientTaskId, originalMessageId }: ReceiptKey): ReceiptKey {
+  return { userId, orgId, conversationId, clientRequestId, userMessageId, assistantMessageId, clientTaskId,
+    ...(originalMessageId ? { originalMessageId } : {}) };
 }
 
 function readSession(): ReceiptKey[] {
@@ -72,8 +74,13 @@ function publish() {
   usePendingReceipts.setState(saved.filter(row => !active.has(row)), true);
 }
 
-export function registerSend(conversationId: string, ids: SendIdentifiers, owner = sendOwner()) {
-  const key = identity({ ...ids, conversationId, ...owner });
+export function pendingReply(conversationId: string, originalMessageId: string) {
+  return saved.find(row => sameOwner(row) && row.conversationId === conversationId
+    && (row.originalMessageId === originalMessageId || row.assistantMessageId === originalMessageId));
+}
+
+export function registerSend(conversationId: string, ids: SendIdentifiers, owner = sendOwner(), originalMessageId?: string) {
+  const key = identity({ ...ids, conversationId, ...owner, originalMessageId });
   active.add(key);
   saved.push(key);
   publish();
@@ -123,6 +130,20 @@ async function reconcile(key: ReceiptKey, tracking: Tracking): Promise<boolean> 
     if (receipt.kind === 'control') {
       releaseUnconfirmedSend(key);
       tracking.unsubscribeTask?.(key.clientTaskId);
+    } else if (key.originalMessageId === key.assistantMessageId) {
+      // An in-place regeneration has no new user row. Never let a delayed
+      // receipt overwrite a newer execution that now owns this slot.
+      if (receipt.assistant_message_id !== key.assistantMessageId) return false;
+      const assistant = await getMessage(conversationId, key.assistantMessageId, owner);
+      if (!sameOwner(key) || assistant.id !== key.assistantMessageId ||
+          assistant.conversation_id !== conversationId || assistant.role !== 'assistant') return false;
+      if (assistant.task_id === key.clientTaskId || (receipt.task_id && assistant.task_id === receipt.task_id)) {
+        const store = useMessageStore.getState();
+        store.addMessage(conversationId, normalizeMessage(assistant));
+        if (assistant.status === 'streaming' || assistant.status === 'pending') {
+          tracking.subscribeTask?.(key.clientTaskId, conversationId);
+        }
+      }
     } else {
       if (!receipt.user_message_id || receipt.assistant_message_id !== key.assistantMessageId) return false;
       const [user, assistant] = await Promise.all([

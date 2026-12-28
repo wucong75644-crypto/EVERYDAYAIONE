@@ -1,3 +1,4 @@
+import { resumeOutcomes } from './controlReceipt';
 /** 消息发送的乐观状态、响应替换和错误回滚。 */
 
 import type { KnowledgeReference } from './knowledgeReferences';
@@ -168,12 +169,16 @@ export function processApiResponse(
     store.removeMessage(ctx.assistantMessageId);
     store.removeOptimisticMessage(conversationId, ctx.userMessageId);
     store.removeOptimisticMessage(conversationId, ctx.assistantMessageId);
-    store.completeStreaming(conversationId);
-    store.setIsSending(false);
+    const active = store.getStreamingMessageId(conversationId);
+    if (active === ctx.assistantMessageId) {
+      store.completeStreaming(conversationId);
+      store.setIsSending(false);
+    }
     unsubscribeTask?.(ctx.clientTaskId);
 
-    if (response.action === 'resume' && response.assistant_message_id) {
-      store.beginResumedStreaming(conversationId, response.assistant_message_id);
+    if (response.conversation_id !== conversationId || (active && active !== ctx.assistantMessageId)) return;
+    store.markForceRefresh(conversationId);
+    if (response.action === 'resume' && resumeOutcomes.has(response.outcome) && response.assistant_message_id) {
       const taskId = response.client_task_id
         || response.external_task_id
         || response.task_id;
@@ -273,7 +278,8 @@ export function rollbackOnError(
     store.setIsSending(false);
   }
 
-  if (operation === 'send' && (!generationType || generationType === 'chat')) {
+  if ((operation === 'send' && (!generationType || generationType === 'chat'))
+      || (operation === 'regenerate' && apiError.code !== 'IMAGE_GENERATION_FAILED')) {
     store.removeOptimisticMessage(conversationId, ctx.userMessageId);
     store.removeOptimisticMessage(conversationId, ctx.assistantMessageId);
     return;

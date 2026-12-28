@@ -28,7 +28,7 @@ def admission_db(latency_db):
           ADD COLUMN IF NOT EXISTS context_summary text,
           ADD COLUMN IF NOT EXISTS context_summary_revision bigint DEFAULT 0,
           ADD COLUMN IF NOT EXISTS context_summary_through_revision bigint DEFAULT 0''')
-        c.execute('ALTER TABLE messages ADD COLUMN IF NOT EXISTS client_request_id text, ADD COLUMN IF NOT EXISTS knowledge_refs jsonb DEFAULT \'[]\'')
+        c.execute('ALTER TABLE messages ADD COLUMN IF NOT EXISTS task_id text, ADD COLUMN IF NOT EXISTS client_request_id text, ADD COLUMN IF NOT EXISTS knowledge_refs jsonb DEFAULT \'[]\'')
         c.execute((Path(__file__).parents[1]/'migrations/119_message_generation_idempotency.sql').read_text())
         c.execute('GRANT SELECT,INSERT,UPDATE ON message_generation_requests TO everydayai')
         c.execute((Path(__file__).parents[1]/'migrations/127_actor_tenant_rpc_contract.sql').read_text())
@@ -169,5 +169,73 @@ async def test_http_auth_tenant_admission_idempotency_and_real_anchored_history(
                                      status=%s,response_status=%s,expires_at=now()+make_interval(secs=>%s)
                                  WHERE conversation_id=%s""", (status, code, lifetime, conv))
                 assert await receipt() == expected
+            await check_replay_source(client, conv, headers, body, first.json(), admission_db, task, other)
     finally:
         db.close();await redis.aclose()
+
+
+async def check_replay_source(client, conv, headers, body, first, dsn, task, other):
+    from core.security import create_access_token
+    origin = first['user_message']['id']
+    reply = first['assistant_message']['id']
+    base = f'/api/conversations/{conv}/messages'
+    source_url = f'{base}/{reply}/source'
+    with psycopg.connect(dsn) as c:
+        followup = str(uuid4())
+        c.execute("INSERT INTO messages(id,conversation_id,role,content,status,turn_id,message_kind) "
+                  "VALUES(%s,%s,'user',%s,'completed',%s,'conversation')",
+                  (followup, conv, json.dumps(body['content']), str(uuid4())))
+        c.execute("UPDATE messages SET status='completed' WHERE id=%s", (reply,))
+        c.execute("UPDATE tasks SET status='completed' WHERE id=%s", (task['id'],))
+    foreign = await client.get(source_url, headers={'Authorization': 'Bearer ' + create_access_token({'sub': other})})
+    assert foreign.status_code in (403, 404)
+    source = await client.get(source_url, headers=headers)
+    assert source.status_code == 200, source.text
+    assert source.json() == {'id': origin, 'turn_id': str(task['turn_id'])}
+    assert source.headers['cache-control'] == 'no-store'
+
+    def new_request():
+        return {**body, 'operation': 'regenerate', 'original_message_id': reply,
+                'params': {'_reply_source': {'id': origin, 'turn': str(task['turn_id'])}},
+                'assistant_message_id': str(uuid4()), 'client_task_id': str(uuid4()),
+                'client_request_id': str(uuid4())}
+
+    for changes in ({'params': {'_reply_source': {'id': followup}}},
+                    {'content': [{'type':'text','text':'改动原文'}]},
+                    {'operation': 'retry'}):
+        attempt = {**new_request(), **changes}
+        refused = await client.post(base+'/generate', json=attempt, headers=headers)
+        assert refused.status_code == 409, refused.text
+    with psycopg.connect(dsn) as c:
+        assert c.execute('SELECT count(*) FROM messages WHERE conversation_id=%s',(conv,)).fetchone()[0] == 4
+        assert c.execute('SELECT count(*) FROM tasks WHERE conversation_id=%s',(conv,)).fetchone()[0] == 1
+    attempt = new_request()
+    again = await client.post(base+'/generate', json=attempt, headers=headers)
+    assert again.status_code == 200, again.text
+    assert again.json()['user_message']['id'] not in (origin, followup)
+    assert again.json()['assistant_message']['id'] == attempt['assistant_message_id']
+    assert again.json()['user_message']['turn_id'] != source.json()['turn_id']
+    duplicate = await client.post(base+'/generate', json=attempt, headers=headers)
+    assert duplicate.json() == again.json()
+    with psycopg.connect(dsn) as c:
+        assert c.execute('SELECT count(*) FROM tasks WHERE conversation_id=%s',(conv,)).fetchone()[0] == 2
+        assert c.execute('SELECT count(*) FROM messages WHERE conversation_id=%s',(conv,)).fetchone()[0] == 6
+
+    # Older replies may have a turn but no explicit reply ID. Prove
+    # uniqueness from stored rows even if a page only showed one candidate.
+    legacy = str(uuid4())
+    with psycopg.connect(dsn) as c:
+        c.execute("INSERT INTO messages(id,conversation_id,role,content,status,turn_id,message_kind) "
+                  "VALUES(%s,%s,'assistant','[]','completed',%s,'conversation')",
+                  (legacy, conv, task['turn_id']))
+    legacy_url = f'{base}/{legacy}/source'
+    resolved = await client.get(legacy_url, headers=headers)
+    assert resolved.status_code == 200 and resolved.json() == source.json()
+    with psycopg.connect(dsn) as c:
+        c.execute("INSERT INTO messages(id,conversation_id,role,content,status,turn_id,message_kind) "
+                  "VALUES(%s,%s,'user',%s,'completed',%s,'conversation')",
+                  (str(uuid4()), conv, json.dumps(body['content']), task['turn_id']))
+    ambiguous = await client.get(legacy_url, headers=headers)
+    assert ambiguous.status_code == 409
+    # The explicit original still has a single target after the ambiguity.
+    assert (await client.get(source_url, headers=headers)).json() == source.json()

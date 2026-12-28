@@ -286,12 +286,12 @@ class MessageMixin:
         return extra
 
     async def _push_ws_message(
-        self, client_task_id: str, user_id: str, ws_msg: Dict[str, Any]
+        self, client_task_id: str, user_id: str, ws_msg: Dict[str, Any], org_id: str | None
     ) -> None:
         """推送 WebSocket 消息（Chat 走 task 订阅，Media 走 user 投递）"""
         from services.websocket_manager import ws_manager
 
-        await ws_manager.send_to_task_or_user(client_task_id, user_id, ws_msg)
+        await ws_manager.send_to_task_or_user(client_task_id, user_id, ws_msg, org_id=org_id)
 
     def _close_task_turn(
         self,
@@ -371,7 +371,7 @@ class MessageMixin:
             message=msg_data,
             credits_consumed=actual_credits,
         )
-        await self._push_ws_message(client_task_id, task["user_id"], done_msg)
+        await self._push_ws_message(client_task_id, task["user_id"], done_msg, task["org_id"])
 
         # 更新任务状态 + 对话预览（复用已查询的 task 数据，省去重复 SELECT）
         self._complete_task(task_id, task=task)
@@ -594,7 +594,7 @@ class MessageMixin:
                 error_code=error_code,
                 error_message=error_message,
             )
-            await self._push_ws_message(client_task_id, task["user_id"], error_msg)
+            await self._push_ws_message(client_task_id, task["user_id"], error_msg, task["org_id"])
         except Exception as ws_err:
             logger.warning(f"Error WS push failed | task_id={task_id} | error={ws_err}")
 

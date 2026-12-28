@@ -154,42 +154,51 @@ export function useInputSubmission(options: UseInputSubmissionOptions) {
       return path ? [{ kind: item.kind, workspace_path: path }] : [];
     }) : undefined;
     const steerMessage = message || '请将本条附件用于当前任务。';
-    if ((message || hasAttachments) && canSteer
-        && (options.isStreaming || options.hasPendingSteer?.(steerMessage, steerAttachments))) {
+    if (options.isStreaming || options.hasPendingSteer?.(steerMessage, steerAttachments)) {
+      if (!canSteer || (!message && !hasAttachments)) {
+        options.setSendError('当前内容无法追加，输入已保留。请在任务结束后另行发送。');
+        return;
+      }
       if (hasAttachments && (steerAttachments?.length !== attachments.attachments.length
           || steerAttachments.length > 16)) {
         options.setSendError('追加素材需要已上传的工作区文件，每次最多 16 个。');
         return;
       }
+      const transaction = draft?.begin();
+      if (transaction === null) return;
       const receipt = steerAttachments
         ? options.sendSteer(steerMessage, steerAttachments) : options.sendSteer(steerMessage);
-      if (receipt) {
-        const transaction = hasAttachments ? options.detachAttachmentsForSubmission() : null;
-        let windowClosed = false;
-        options.setIsSubmitting(true);
-        try {
-          const accepted = await receipt;
-          windowClosed = accepted === 'window_closed';
-          if (accepted !== true) transaction?.restore();
-          if (currentConversation.current !== options.conversationId) return;
-          if (accepted === true) {
-            options.clearConfirmedSteer(message, options.conversationId);
-            options.setSendError(null);
-          } else if (!windowClosed) {
-            options.setSendError('补充要求的送达状态未确认，输入已保留。可重试发送这条补充。');
-          } else {
-            options.setSendError(null);
-          }
-        } finally {
-          if (currentConversation.current === options.conversationId) options.setIsSubmitting(false);
-        }
-        // A scoped server receipt proves this input was never enqueued. Use
-        // the normal new-message path; unknown receipts keep the original ID.
-        if (!windowClosed) return;
-      } else if (hasAttachments) {
-        options.setSendError('尚未找到可接收素材的当前任务，输入已保留。');
+      if (!receipt) {
+        transaction?.settle(true);
+        options.setSendError('尚未找到可接收追加的当前任务，输入已保留。');
         return;
       }
+      const detached = !transaction && hasAttachments ? options.detachAttachmentsForSubmission() : null;
+      if (!transaction) options.setIsSubmitting(true);
+      let accepted: SteerReceipt = 'unknown';
+      try {
+        accepted = await receipt;
+      } catch {
+        // A transport failure gives no evidence of admission or rejection.
+      } finally {
+        transaction?.settle(accepted !== true);
+        if (accepted !== true) detached?.restore();
+        if (!transaction && currentConversation.current === options.conversationId) options.setIsSubmitting(false);
+      }
+      if (transaction ? !transaction.mounted() : currentConversation.current !== options.conversationId) return;
+      if (accepted === true) {
+        if (!transaction) options.clearConfirmedSteer(message, options.conversationId);
+        options.setSendError(null);
+      } else {
+        const reason = accepted === 'window_closed' ? '原任务已关闭，未追加。'
+          : accepted === 'changed' ? '当前任务已变化，请核对后再追加。'
+          : accepted === 'withdrawn' ? '追加已撤回。'
+          : accepted === 'unprocessed' ? '原追加未处理。再次提交将发起新操作。'
+          : accepted === 'unknown' ? '暂未收到即时回执，再次提交只核对原追加。'
+          : '补充要求的送达状态未确认，请检查连接。';
+        options.setSendError(reason + '输入已保留。');
+      }
+      return;
     }
     const imageInputs = attachments.imageInputs.length ? attachments.imageInputs : null;
     const fileData = attachments.files.length ? attachments.files : null;

@@ -202,6 +202,7 @@ def build_control_result(
     task_id: Optional[str] = None,
     message_id: Optional[str] = None,
     client_task_id: Optional[str] = None,
+    execution_attempt: Optional[int] = None,
     external_task_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build the acknowledgement for a natural-language control command."""
@@ -211,6 +212,7 @@ def build_control_result(
             "action": action,
             "outcome": outcome,
             "client_task_id": client_task_id,
+            **({"execution_attempt": execution_attempt} if execution_attempt is not None else {}),
             "external_task_id": external_task_id,
         },
         task_id=task_id,

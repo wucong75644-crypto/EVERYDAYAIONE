@@ -42,7 +42,7 @@ from api.routes.message_generation_helpers import (
     finalize_image_request_failure,
     prepare_assistant_message,
 )
-from api.routes.message_turn_anchors import resolve_existing_turn_anchor
+from api.routes.message_turn_anchors import resolve_existing_turn_anchor, validate_replay
 from api.routes.message_request_preparation import (
     prepare_generation_request,
     resolve_generation_context,
@@ -266,26 +266,8 @@ async def _do_generate_message(
                         user_id=user_id,
                         org_id=ctx.org_id,
                     )
-                    task_id = result.get("client_task_id") or result.get("external_task_id")
-                    if decision.action in {ControlAction.PAUSE, ControlAction.CANCEL} and task_id:
-                        from services.websocket_manager import ws_manager
-                        ws_manager.cancel_task(str(task_id), org_id=ctx.org_id)
-                        await ws_manager.publish_cancelled_gate(
-                            str(task_id), ctx.org_id, action="set",
-                        )
-                    if decision.action is ControlAction.RESUME:
-                        if task_id:
-                            from services.websocket_manager import ws_manager
-                            await ws_manager.clear_cancelled_gate(
-                                str(task_id), org_id=ctx.org_id,
-                            )
-                            await ws_manager.publish_cancelled_gate(
-                                str(task_id), ctx.org_id, action="clear",
-                            )
-                        from services.conversation_worker import RedisConversationWakeup
-                        await RedisConversationWakeup().publish(
-                            conversation_id, ctx.org_id,
-                        )
+                    from services.conversation_task import apply_control_delivery
+                    await apply_control_delivery(decision.action.value, result, ctx.org_id)
                     return ConversationControlResponse(
                         action=decision.action.value,
                         outcome=str(result.get("outcome") or "unknown"),
@@ -297,6 +279,7 @@ async def _do_generate_message(
                         ),
                         client_task_id=result.get("client_task_id"),
                         external_task_id=result.get("external_task_id"),
+                        execution_attempt=result.get("execution_attempt"),
                         assistant_message_id=result.get("assistant_message_id"),
                     )
 
@@ -314,7 +297,13 @@ async def _do_generate_message(
             source, _ = await asyncio.to_thread(read_reply, db, user_id, ctx.org_id, conversation_id,
                                                 body.params.pop('skill_draft_source_message_id'))
             body.params[SOURCE] = source
+    replay_source = None
     if body.operation in (MessageOperation.RETRY, MessageOperation.REGENERATE, MessageOperation.REGENERATE_SINGLE):
+        await get_conversation_service(db).get_conversation(conversation_id, user_id, ctx.org_id)
+        try:
+            replay_source = await asyncio.to_thread(validate_replay, db, conversation_id, body)
+        except HTTPException as error:
+            raise AppException("REPLAY_SOURCE_UNAVAILABLE", str(error.detail), error.status_code) from None
         if body.params is None:
             body.params = {}
         skill_intent = await original_intent(
@@ -325,7 +314,8 @@ async def _do_generate_message(
         body.selected_skill = skill_intent.selected_skill
         body.skill_task_mode = skill_intent.task_mode
     from services.knowledge_workspace.message_intent import prepare_knowledge_intent
-    await prepare_knowledge_intent(db, body, user_id, ctx.org_id, conversation_id, gen_type)
+    await prepare_knowledge_intent(db, body, user_id, ctx.org_id, conversation_id, gen_type,
+                                   replay_source=replay_source)
     skill_task_mode = resolve_task_mode(gen_type.value, body.skill_task_mode, body.content)
     requested_turn_id = str(uuid.uuid4())
 
@@ -378,16 +368,13 @@ async def _do_generate_message(
         body.params['_ecom_workflow'] = restored_workflow
 
     # 5. 处理助手消息（根据操作类型）
-    assistant_message_id, assistant_message = await prepare_assistant_message(
-        db, conversation_id, body, gen_type,
-    )
-
     if user_message:
         input_message_id, turn_id = user_message.id, requested_turn_id
     else:
-        input_message_id, turn_id = resolve_existing_turn_anchor(
-            db, conversation_id, assistant_message_id,
-        )
+        input_message_id, turn_id = replay_source["id"], replay_source["turn_id"]
+    assistant_message_id, assistant_message = await prepare_assistant_message(
+        db, conversation_id, body, gen_type, input_message_id=input_message_id, turn_id=turn_id,
+    )
     if user_message:
         user_message.turn_id = turn_id
     assistant_message.turn_id = turn_id
@@ -519,6 +506,16 @@ async def search_messages(
         org_id=ctx.org_id,
     )
     return result
+
+
+@router.get("/{message_id}/source", summary="核对原回复对应的用户消息")
+async def get_reply_source(
+    conversation_id: uuid.UUID, message_id: uuid.UUID, response: Response, ctx: OrgCtx, db: ScopedDB,
+) -> dict[str, str]:
+    response.headers["Cache-Control"] = "no-store"
+    await get_conversation_service(db).get_conversation(str(conversation_id), ctx.user_id, ctx.org_id)
+    source, turn = await asyncio.to_thread(resolve_existing_turn_anchor, db, str(conversation_id), str(message_id))
+    return {"id": source, "turn_id": turn}
 
 
 @router.get("/receipt", summary="只读核对原消息请求是否已受理")

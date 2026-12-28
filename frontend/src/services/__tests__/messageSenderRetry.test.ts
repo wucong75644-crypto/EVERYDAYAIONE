@@ -197,3 +197,17 @@ it('keeps media Skill selection and mode separate from content and generation se
     selected_skill: { skill_id: 'white-background', revision: 'v1' },
   }) }));
 });
+
+it('queries the original receipt after a lost regeneration instead of creating another request', async () => {
+  vi.clearAllMocks();
+  requestMock.mockRejectedValueOnce(new ApiRequestError('NETWORK_ERROR', '断线', undefined, {}, 'network'))
+    .mockResolvedValue({ status: 'unknown' });
+  const command = {
+    operation: 'regenerate' as const, originalMessageId: 'original', conversationId: 'lost-conversation',
+    content: [{ type: 'text' as const, text: '甲' }], generationType: 'chat' as const, identifiers,
+  };
+  await expect(sendMessage(command)).rejects.toMatchObject({sendDisposition: 'uncertain'});
+  await expect(sendMessage(command)).rejects.toMatchObject({code: 'REPLY_UNCONFIRMED'});
+  expect(requestMock.mock.calls.map(([config]) => config.method)).toEqual(['POST', 'GET', 'GET']);
+  expect(requestMock.mock.calls[2][0].params).toEqual(requestMock.mock.calls[1][0].params);
+});

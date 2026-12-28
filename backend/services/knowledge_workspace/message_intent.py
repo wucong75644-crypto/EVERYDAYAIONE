@@ -6,11 +6,14 @@ from schemas.knowledge_reference import KnowledgeReference
 from schemas.message import MessageOperation, GenerationType
 from .chat import repository, validate
 
-async def prepare_knowledge_intent(db, body, actor, org, conversation, gen_type):
+async def prepare_knowledge_intent(db, body, actor, org, conversation, gen_type, *, replay_source=None):
     if body.params:
         for key in list(body.params):
             if key.startswith('_knowledge') or key=='knowledge_refs':body.params.pop(key)
-    if body.operation!=MessageOperation.SEND:
+    if replay_source is not None:
+        body.knowledge_refs = [KnowledgeReference.model_validate(r)
+                               for r in replay_source.get('knowledge_refs') or []]
+    elif body.operation!=MessageOperation.SEND:
         result=db.table('messages').select('id,role,reply_to_message_id,knowledge_refs').eq('id',body.original_message_id).eq('conversation_id',conversation).maybe_single().execute()
         original=result.data if result else None
         if original:

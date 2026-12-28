@@ -632,6 +632,7 @@ class ToolLoopExecutor:
                     safety_level="dangerous",
                     timeout=60,
                 ),
+                org_id=hook_ctx.org_id or None,
             )
 
             approved = await waiter

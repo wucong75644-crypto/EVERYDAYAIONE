@@ -45,6 +45,7 @@ def create_batch_task(
         "image_index": index,
         "status": status,
         "user_id": user_id,
+        "org_id": None,
         "conversation_id": conversation_id,
         "placeholder_message_id": message_id,
         "model_id": model_id,
