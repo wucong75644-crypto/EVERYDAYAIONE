@@ -459,7 +459,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
         """记录请求校验失败的详细信息"""
         errors = exc.errors()
-        if is_auth(request) or request.url.path.startswith(('/api/agent-reach', '/api/admin/kuaimai/login')):
+        if is_auth(request) or request.url.path.startswith(('/api/agent-reach', '/api/admin/kuaimai/login', '/api/admin/xiaolan/releases')):
             # Validation inputs may contain credentials, including malformed bodies.
             errors = [{'type': 'invalid_request', 'loc': ('body',), 'msg': '请求字段不合法'}]
         if is_auth(request):
@@ -638,6 +638,8 @@ def register_routers(app: FastAPI) -> None:
 
     # 管理员用户管理面板（仅 super_admin）
     app.include_router(admin_users.router, prefix="/api")
+    from api.routes import xl_updates
+    app.include_router(xl_updates.router)
 
     # 快麦 Web 数据接入（智库 + viperp）
     app.include_router(kuaimai_external.router, prefix="/api")

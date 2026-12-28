@@ -1,0 +1,26 @@
+[Unit]
+Description=Xiaolan scoped update signature refresh
+After=time-sync.target
+
+[Service]
+Type=oneshot
+User=xiaolan-signer
+Group=xiaolan-delivery
+ExecStart=/var/www/everydayai/backend/venv/bin/python -I -B /opt/xiaolan-signer/signer.py
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX
+PrivateNetwork=true
+ReadWritePaths=/var/lib/xiaolan-signer /var/lib/xiaolan-outbox
+InaccessiblePaths=-/var/www/everydayai/backend/.env -/var/lib/everydayai
+TimeoutStartSec=60
+MemoryMax=128M
+LimitCORE=0

@@ -264,6 +264,8 @@ sync_backend() {
         --exclude 'coverage/' \
         --exclude 'tmp/' \
         --exclude 'outputs/' \
+        --exclude 'scripts/xl_update_lab.*' \
+        --exclude 'scripts/xl_update_store.py' \
         --exclude 'external/mediacrawler' \
         backend/ \
         ${SERVER_USER}@${SERVER_HOST}:${REMOTE_BACKEND_DIR}/
@@ -744,6 +746,13 @@ EOF
         apply_migrations
         echo "DEPLOY_STAGE stage=services_and_readiness"
         deploy_backend
+        # After readiness, within the verified production release lock only.
+        if [[ -n "${XL_INITIAL_OWNER_DIGEST:-}" && "$FRONTEND_ONLY" != true && "$BACKEND_ONLY" != true ]]; then
+            [[ "$XL_INITIAL_OWNER_DIGEST" =~ ^[a-f0-9]{64}$ || "$XL_INITIAL_OWNER_DIGEST" == existing ]] || return 1
+            remote_exec /var/www/everydayai/backend/venv/bin/python -IB \
+                /var/www/everydayai/deploy/xiaolan/provision.py \
+                "$EVERYDAYAI_RELEASE_LOCK_TOKEN" "${XL_INITIAL_OWNER_DIGEST:-existing}"
+        fi
     fi
 
     # 显示状态

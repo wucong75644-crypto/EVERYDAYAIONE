@@ -1,0 +1,49 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>小蓝 · 本地发布中心</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f7fa;color:#162943;font:15px/1.6 system-ui}main{max-width:1040px;margin:auto;padding:5vw 20px}header,section{display:flex;flex-wrap:wrap;gap:12px;align-items:center}header{justify-content:space-between}b{color:#006556;background:#def5ed;border-radius:24px;padding:6px 14px}section,article{background:white;padding:22px;margin:18px 0;border:1px solid #dde4ec;border-radius:16px}input,button,textarea{font:inherit;padding:9px;border-radius:8px;border:1px solid #bdcbd8;max-width:100%}input,textarea{flex:auto;min-width:0}button{cursor:pointer;background:#1656ab;color:white;border:none;padding-inline:18px}button:hover{background:#103d77}button:disabled{opacity:.5}textarea,output{width:100%}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px}small,output{color:#526480}h1{font-size:28px}h2{font-size:18px}#withdraw{background:#a03934}
+</style>
+<main><header><h1>小蓝发布中心</h1><b>本机测试 · Windows x64</b></header>
+<small>仅使用模拟文件。操作不会向员工推送。切换角色时请重新输入对应的本地凭据。</small>
+<section><input type="password" id="token" placeholder="角色凭据" autocomplete="off"><button id="connect">读取记录</button><output id="msg" aria-live="polite">等待连接</output></section>
+<section><input id="version" placeholder="版本号，如 0.1.1"><textarea id="notes" placeholder="纯文本更新说明"></textarea>
+<input type="file" id="file" accept=".exe"><input id="digest" placeholder="独立核对的 SHA-256" maxlength="64"><input id="reason" placeholder="撤回原因">
+<div id="actions"></div></section>
+<article><h2>版本记录</h2><pre id="versions">请先读取记录</pre></article>
+<article><h2>操作记录 · 最近 100 条</h2><pre id="audit"></pre></article></main>
+<script>
+const el=id=>document.getElementById(id), api='/admin/releases';
+const actions={editor:{create:'创建草稿',edit:'保存说明',upload:'上传文件',submit:'提交审批'},reviewer:{approve:'核对摘要并批准'},owner:{publish:'发布到本机',withdraw:'撤回'}};
+async function call(action){
+ const version=el('version').value.trim(), file=el('file').files[0];
+ const headers={Authorization:'Bearer '+el('token').value.trim()};
+ const init={headers};let url=api;
+ if(action){
+  if(!/^\d+\.\d+\.\d+$/.test(version))throw Error('请填写版本号');
+  if(action!=='create')url+='/'+version+'/'+action;
+  if(action==='upload'){
+   if(!file)throw Error('请选择模拟文件');
+   init.method='PUT';init.body=file;headers['X-Filename']=file.name;headers['X-Sha256']=el('digest').value.trim();
+  }else{
+   if(['approve','publish','withdraw'].includes(action)&&!confirm('确认执行 '+action+' · '+version+'？')){el('msg').textContent='已取消操作';return}
+   init.method='POST';headers['Content-Type']='application/json';
+   init.body=JSON.stringify({version,notes:el('notes').value,reason:el('reason').value,sha256:el('digest').value.trim()});
+  }
+ }
+ const res=await fetch(url,init);const data=await res.json();
+ if(!res.ok)throw Error('操作失败 '+res.status+' · '+data.request_id);
+ if(action)return call();
+ el('actions').replaceChildren();
+ for(const [key,name] of Object.entries(actions[data.role])){
+  const button=document.createElement('button');button.id=key;button.textContent=name;button.onclick=()=>run(key);el('actions').append(button,' ');
+ }
+ for(const k of ['versions','audit'])el(k).textContent=data[k].map(x=>JSON.stringify(x,null,2)).join('\n')||'暂无记录';
+ el('msg').textContent='当前角色 '+data.role+' · 已同步';
+}
+async function run(action){
+ el('msg').textContent='处理中…';
+ try{await call(action)}catch(e){el('msg').textContent=e.message}
+}
+el('connect').onclick=()=>run();
+el('token').oninput=()=>{el('actions').replaceChildren();el('versions').textContent=el('audit').textContent='';el('msg').textContent='请重新读取记录'};
+</script></html>

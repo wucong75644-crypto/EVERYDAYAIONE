@@ -74,6 +74,10 @@ def test_proxy_headers_and_failure_logs(tmp_path):
         assert page.getheader('Content-Security-Policy') == 'frame-ancestors https://approved.invalid'
         assert page.getheader('X-Test-Client') == '127.0.0.1'
         assert page.getheader('Referrer-Policy') == 'no-referrer'
+        for resource in ('stable.json','EverydayAi-0.1.1-win32-x64.exe'):
+            release = get('/xiaolan/releases/'+resource)
+            assert release.status == 200 and release.getheader('X-Test-Client') == '127.0.0.1'
+            assert not release.getheader('Content-Encoding') and not release.getheader('Location')
         for path in (callback, '/auth/wecom/callback'):
             response = get(path)
             assert response.status == 200 and response.getheader('Referrer-Policy') == 'no-referrer'
