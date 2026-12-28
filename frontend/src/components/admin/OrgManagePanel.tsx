@@ -22,6 +22,7 @@ import {
 } from '../../services/org';
 import AiConfigSection from './AiConfigSection';
 import { MemberAssignmentsSection } from './MemberAssignmentsSection';
+import ManagedMcpSection from './ManagedMcpSection';
 import McpConnectorSection from './McpConnectorSection';
 
 // ERP 凭证的 key 列表和中文标签
@@ -63,13 +64,13 @@ export default function OrgManagePanel({ orgId, allowMcpManagement = false }: Or
   return (
     <div className="space-y-4">
       {/* 子 Tab */}
-      <div className="flex space-x-1 bg-hover rounded-lg p-1">
+      <div className="flex flex-wrap gap-1 bg-hover rounded-lg p-1">
         {tabs.map((tab) => (
           <button
             key={tab.key}
             type="button"
             aria-pressed={subTab === tab.key}
-            className={`flex-1 py-1.5 text-sm rounded-md transition-base ${
+            className={`flex-auto px-2 py-1.5 text-sm rounded-md transition-base ${
               subTab === tab.key
                 ? 'bg-surface-card text-text-primary shadow-sm'
                 : 'text-text-tertiary hover:text-text-secondary'
@@ -84,7 +85,10 @@ export default function OrgManagePanel({ orgId, allowMcpManagement = false }: Or
       {subTab === 'erp' && <ErpConfigSection orgId={orgId} />}
       {subTab === 'wecom' && <WecomConfigSection orgId={orgId} />}
       {subTab === 'ai' && <AiConfigSection orgId={orgId} />}
-      {subTab === 'mcp' && allowMcpManagement && <McpConnectorSection key={orgId} orgId={orgId} />}
+      {subTab === 'mcp' && allowMcpManagement && <>
+        <McpConnectorSection key={orgId} orgId={orgId} />
+        <ManagedMcpSection orgId={orgId} />
+      </>}
       {subTab === 'skills' && <SkillCreationSettingsSection orgId={orgId} />}
       {subTab === 'members' && <MembersSection orgId={orgId} />}
       {subTab === 'assignments' && <MemberAssignmentsSection orgId={orgId} />}

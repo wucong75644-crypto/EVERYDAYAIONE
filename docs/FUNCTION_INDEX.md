@@ -24,6 +24,8 @@ rg -n 'prepare_tool_turn\(|tool_runtime\.execute\(|ToolRuntime\(' backend
 
 **切换消息后操作状态或评分异常。** 按[消息操作与专项反馈](document/TECH_平台架构与职责边界.md#消息操作与专项反馈)分别查[消息归属](../frontend/src/components/chat/message/useActionScope.ts)、图片任务版本和方法候选或试用编号。
 
+**组织 MCP 安装、测试与审核。** 先查[管理范围与迁移 403](document/TECH_受管MCP连接器.md)，再按请求号核对[页面状态](../frontend/src/components/admin/useManagedMcp.ts)与[管理接口](../backend/api/routes/org_mcp.py)。
+
 **重连后步骤重复、正文或表格不一致。** 从[展示边界](document/TECH_平台架构与职责边界.md#步骤正文与成果展示)核对[公开回执](../backend/services/public_tool_steps.py)、[调用与来源](../frontend/src/utils/toolStepProjection.ts)及[正文分块](../frontend/src/components/chat/message/MessageItem.tsx)。工作区文件另核[当前权限与定位](../backend/api/routes/file_common.py)和[转换缓存](../backend/api/routes/file_office_convert.py)。
 
 **工具卡显示结束，业务是否成功。** 先锁定同一请求、同一次采样和同一条提议，再按 `tool_call_id` 对照[启动通知](../backend/services/handlers/chat/tool_loop.py)、[步骤展示](../frontend/src/components/chat/message/ToolStepCard.tsx)和[历史投影](../backend/services/handlers/chat_context/history_outcomes.py)。按[业务状态说明](document/TECH_平台架构与职责边界.md#工具结果与业务状态)分别核对 `execution_status`、`business_facts` 和原单。通用循环查 [tool_outcomes](../backend/services/agent/tool_loop_executor.py)，定时任务再查 [completion_gate](../backend/services/scheduler/scheduled_task_workflow.py)。同号重试、隐藏步骤或旧记录缺证时对照[回执回归](../backend/tests/test_result_facts_26.py)，不能仅凭编号或正文补出业务成功。

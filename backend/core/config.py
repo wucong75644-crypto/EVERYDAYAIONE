@@ -7,7 +7,7 @@
 from functools import lru_cache
 from typing import Literal, Optional
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -325,6 +325,10 @@ class Settings(BaseSettings):
 
     # Skill 控制面与 Actor Turn Runtime，均默认关闭。
     mcp_connectors_enabled: bool = False
+    # Independent of the fixed test-readonly connector. Only operator-managed
+    # destinations can be installed. The JSON and its endpoints are private.
+    mcp_management_enabled: bool = False
+    mcp_management_profiles_json: SecretStr = Field(default=SecretStr("[]"), repr=False, exclude=True)
     skill_catalog_enabled: bool = False
     skill_runtime_enabled: bool = False
     skill_recommendations_enabled: bool = False

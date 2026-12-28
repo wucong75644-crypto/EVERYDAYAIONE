@@ -306,6 +306,10 @@
 
 [通用循环回归测试](../../backend/tests/test_tool_loop_scope.py)覆盖正反序依赖、恢复后重复写入、并行尝试限额、停止后零派发和空回复。[进展与纠错对照](../../backend/tests/test_arch_loop_evidence.py)覆盖列表状态变化、重复轮询、转义、参数复用和混批耗尽。
 
+### 受管 MCP 服务的管理边界
+
+[组织管理与配置预览](TECH_受管MCP连接器.md)按实例、操作者、凭证和配置版本核对工具资料。定义审核只记录当前快照的批准范围。远端说明与注解不能授予权限，启用不会向模型注册业务工具。原只读样例沿用独立入口。
+
 ### 通用工具确认与原决定查证
 
 [聊天执行入口](../../backend/services/handlers/chat_tool_mixin.py)发出 `tool_confirm_request`，用服务端签发的 `tool_call_id` 标识本次确认，`expires_at` 给出截止时间。[WebSocket](../../backend/api/routes/ws.py) 按原会话、任务和确认编号核对。提交 `tool_confirm_response` 必须带布尔值 `approved`。丢回包时发 `tool_confirm_query`，不得携带决定或自动补发同意。
