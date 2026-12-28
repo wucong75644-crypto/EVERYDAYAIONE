@@ -21,7 +21,7 @@ from tests.test_desktop_sessions import LOOPBACK, START, VERIFIER
 cluster = test_desktop_admission.cluster
 isolated_redis = test_sms_delivery.isolated_redis
 PREFIX = '/api/desktop/auth/'
-ORIGIN = 'https://example.com'
+ORIGIN = 'https://everydayai.com.cn'
 CALLBACK = '/api/auth/wecom/callback'
 ACTIONS = ('start send verify result exchange refresh cancel qr logout bootstrap usage '
            '/api/v1/models /api/v1/chat/completions /api/v1/images/generations '
@@ -56,7 +56,7 @@ def test_approved_first_login_and_revocation(cluster, database, isolated_redis, 
 
     deps = build_desktop(db=database, redis=isolated_redis, enabled_orgs=[org],
                          public_origin=ORIGIN, model_base_url=ORIGIN+'/api/v1',
-                         frame_origins=['http://127.0.0.1:5000'], quotas=dict.fromkeys(ACTIONS, 12),
+                         frame_origins=[ORIGIN], quotas=dict.fromkeys(ACTIONS, 12),
                          access_seconds=60, family_seconds=600, price_version='test',
                          enterprise_grant=lambda o, u, m: o == org and m == CHAT.model_id,
                          chat_models=[CHAT], chat=Mock(), images=Mock(), sms=Mock())
@@ -74,9 +74,22 @@ def test_approved_first_login_and_revocation(cluster, database, isolated_redis, 
         attempt = client.post(PREFIX+'start', json=start).json()
         page = client.get(attempt['authorization_url' if browser else 'qr_page_url'])
         assert page.status_code == 200 and attempt['attempt_secret'] not in page.text
+        parents = ORIGIN if browser else ORIGIN + ' http://127.0.0.1:18797'
+        assert f'frame-ancestors {parents};' in page.headers['content-security-policy']
         state = re.search(r'"state": "(xl\.[\w-]+)"', page.text)[1]
         response = client.get(CALLBACK, params=dict(code='fake', state=state))
         assert response.headers['cache-control'] == 'no-store'
+        if browser:
+            assert response.headers['x-frame-options'] == 'SAMEORIGIN'
+            assert '18797' not in response.headers['content-security-policy']
+        else:
+            assert 'x-frame-options' not in response.headers
+            assert response.headers.get_list('content-security-policy') == [
+                "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors " + parents + ";"
+            ]
+            replay = client.get(CALLBACK, params=dict(code='fake', state=state))
+            assert replay.status_code == 400 and replay.headers['x-frame-options'] == 'SAMEORIGIN'
+            assert '18797' not in replay.headers['content-security-policy']
         exchange = dict(client_id=start['client_id'], code_verifier=VERIFIER)
         if browser:
             assert response.status_code == 302
