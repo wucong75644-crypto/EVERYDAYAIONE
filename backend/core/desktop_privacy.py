@@ -1,6 +1,12 @@
 """Do not export login material or desktop inference content via diagnostics."""
 import logging
 
+# Fixed parent origins for the company QR flow only. Never derive from request headers.
+QR_SITE = 'https://everydayai.com.cn'
+QR_PARENTS = QR_SITE + ' http://127.0.0.1:18797'
+QR_SUCCESS_POLICY = ("default-src 'none'; base-uri 'none'; form-action 'none'; "
+                     f"frame-ancestors {QR_PARENTS};")
+
 
 def _sensitive(target):
     return isinstance(target, str) and any(part in target for part in (

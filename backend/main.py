@@ -28,7 +28,7 @@ from core.local_db import RowNotFoundError
 from core.limiter import limiter
 from core.redis import RedisClient
 from core.logging_config import setup_logging
-from core.desktop_privacy import filter_event, protect_access_log, protect_http_logs
+from core.desktop_privacy import QR_SUCCESS_POLICY, filter_event, protect_access_log, protect_http_logs
 from services.background_task_worker import BackgroundTaskWorker
 from services.websocket_manager import ws_manager
 
@@ -174,12 +174,14 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
                 "frame-ancestors 'none'; "
                 "upgrade-insecure-requests;"
             )
-        # Only the server-rendered, nonce-protected desktop login page may
-        # specify its own explicit embedding allowlist.
+        # Only preserve policies set by the QR renderer or its verified HTML completion.
         page_policy = response.headers.get("Content-Security-Policy", "")
-        if (request.url.path == "/api/desktop/auth/qr" and response.status_code == 200
-                and response.headers.get("Content-Type", "").startswith("text/html")
-                and "frame-ancestors " in page_policy and "script-src 'nonce-" in page_policy):
+        qr_page = (request.url.path == "/api/desktop/auth/qr"
+                   and "frame-ancestors " in page_policy and "script-src 'nonce-" in page_policy)
+        qr_success = (request.url.path == "/api/auth/wecom/callback"
+                      and page_policy == QR_SUCCESS_POLICY)
+        if ((qr_page or qr_success) and response.status_code == 200
+                and response.headers.get("Content-Type", "").startswith("text/html")):
             del response.headers["X-Frame-Options"]
         else:
             response.headers["Content-Security-Policy"] = csp_policy

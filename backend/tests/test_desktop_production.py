@@ -70,10 +70,16 @@ def test_company_production_routes_and_tenant_boundary(monkeypatch, cluster, dat
         assert url.startswith(ORIGIN+flow.PREFIX+'qr?ticket=')
         page = client.get(url)
         assert page.status_code == 200
-        assert 'frame-ancestors' in page.headers['content-security-policy']
+        policies = page.headers.get_list('content-security-policy')
+        assert len(policies) == 1
+        assert [x.strip() for x in policies[0].split(';') if 'frame-ancestors' in x] == [
+            'frame-ancestors https://everydayai.com.cn http://127.0.0.1:18797'
+        ]
         assert 'x-frame-options' not in page.headers
         assert 'untrusted.invalid' not in page.text
-        assert client.get(url).status_code == 400
+        replay = client.get(url)
+        assert replay.status_code == 400 and replay.headers['x-frame-options'] == 'SAMEORIGIN'
+        assert '18797' not in replay.headers['content-security-policy']
     finally:
         client.close()
 
