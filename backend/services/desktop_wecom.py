@@ -15,6 +15,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from core.db_scope import DatabaseAccessKind, DatabaseScope, _scoped_cursor
+from core.desktop_privacy import QR_PARENTS, QR_SITE, QR_SUCCESS_POLICY
 from core.exceptions import ExternalServiceError, PermissionDeniedError
 from services.desktop_sessions import Denied, Forbidden
 from services.org.config_resolver import OrgConfigResolver
@@ -158,6 +159,9 @@ class DesktopWecom:
             raise Forbidden()
         return corp, agent, secret
 
+    def _company_qr(self, data):
+        return data['method'] == 'wecom_qr' and self.origin == self.frames == QR_SITE
+
     def page(self, ticket):
         data = self._take('page', ticket)
         corp, agent, _ = self._current(data)
@@ -167,8 +171,9 @@ class DesktopWecom:
         config = json.dumps(dict(id='qr', appid=corp, agentid=agent,
                                  redirect_uri=params['redirect_uri'], state=state, lang='zh')).replace('<', r'\u003c')
         nonce = secrets.token_urlsafe(24)
+        parents = QR_PARENTS if self._company_qr(data) else self.frames
         csp = ("default-src 'none'; base-uri 'none'; form-action 'none'; "
-               f"frame-ancestors {self.frames}; script-src 'nonce-{nonce}'; "
+               f"frame-ancestors {parents}; script-src 'nonce-{nonce}'; "
                f"frame-src {' '.join(_QR_ORIGINS)}; style-src 'unsafe-inline'")
         return HTMLResponse(
             '<!doctype html><html lang="zh"><meta charset="UTF-8"><title>企业微信登录</title>'
@@ -213,7 +218,8 @@ class DesktopWecom:
             trace.stage = 'grant'
             uri, grant = self.sessions.browser_grant(aid)
             return RedirectResponse(uri + '?' + urlencode({'code': grant['code'], 'state': grant['state']}), 302)
-        return HTMLResponse('授权成功，请返回小蓝。')
+        headers = {'Content-Security-Policy': QR_SUCCESS_POLICY} if self._company_qr(data) else {}
+        return HTMLResponse('授权成功，请返回小蓝。', headers=headers)
 
     async def callback(self, state, code, *, trace=None):
         trace = trace or _CallbackTrace()

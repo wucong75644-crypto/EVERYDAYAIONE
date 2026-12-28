@@ -49,7 +49,8 @@
 
 ### 2026-12-28 登录复验
 
-- 旧版 d0344947 的扫码页仅放行 login.work.weixin.qq.com，真实 Chrome 拦截了 SDK 首次加载。修订后桌面页 frame-src 与消息来源均限 HTTPS 的 open.work.weixin.qq.com 和 login.work.weixin.qq.com。消息必须来自本页二维码子窗口。原 frame-ancestors、nonce、一次性 state、PKCE 和发起方校验保留。
+- 公司站点的 `wecom_qr` 成功页和已验证的扫码成功回调仅允许 `https://everydayai.com.cn` 和 `http://127.0.0.1:18797` 作为祖先。Windows 固定绑定该回环端口，端口占用时请报错，不换用其他端口或 localhost。使用原始 iframe 地址，保留企微脚本权限和足够显示空间。由原客户端轮询 result 并换码，不依赖 iframe 消息作为授权。刷新先取消旧尝试再 start，过期重新申请，不复用旧票据。外部浏览器方式、网站回调及错误页没有新增放行。
+- 旧版 d0344947 的扫码页仅放行 login.work.weixin.qq.com，真实 Chrome 拦截了 SDK 首次加载。修订后桌面页 frame-src 与消息来源均限 HTTPS 的 open.work.weixin.qq.com 和 login.work.weixin.qq.com。消息必须来自本页二维码子窗口。nonce、一次性 state、PKCE 和发起方校验保留。
 - 新建尝试并顶层打开一次性页面，核对最终响应头和可识别的二维码。员工确认后原发起端轮询 result，校验 state，使用原 verifier 换码并请求 bootstrap。不能复用旧窗口、页面票据或已取消的尝试。浏览器能识别二维码不代表已完成员工确认。
 - Redis 6.2 不支持 PEXPIRE LT。授权码改为在原事务内检查剩余毫秒数并只缩短到最多 60 秒。密码或短信登录验证成功后都经过此步骤。
 - 短信发送和登录须沿用同一尝试及密钥，验证码按六位字符串保留前导零。不要预先核销，使用最新发送的登录码。旧日志缺少细分原因，400 不能直接认定输错。复验失败只回传请求号、接口、时间与错误码，后端按请求号查阶段，禁止转发原始 URL、授权码、短信、手机号、密码或令牌。
