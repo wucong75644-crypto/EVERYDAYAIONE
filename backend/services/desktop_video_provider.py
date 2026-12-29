@@ -45,7 +45,7 @@ class VideoReceipt:
     url: str | None = field(default=None, repr=False)
 
 
-def _probe(asset):
+def probe_reference(asset, *, chat=False):
     # Force a single demuxer, never allow playlists, external tracks or network I/O.
     video = asset.kind == 'reference_video'
     formats = {'video/mp4': 'mov'} if video else {'audio/mpeg': 'mp3', 'audio/wav': 'wav'}
@@ -58,7 +58,12 @@ def _probe(asset):
                    '-max_alloc', '67108864', '-f', formats[asset.mime]]
         if video:
             command += ['-enable_drefs', '0']
-        output = subprocess.run(command + ['-show_entries', 'stream=codec_type:format=duration',
+        entries = 'stream=codec_type:format=duration'
+        if chat:
+            # Exclude cover art, require a playable video track with actual packets.
+            command += ['-select_streams', 'V', '-count_packets']
+            entries = 'stream=codec_type,width,height,nb_read_packets:format=duration:format_tags=major_brand'
+        output = subprocess.run(command + ['-show_entries', entries,
                                 '-of', 'json', media.name], capture_output=True, check=True,
                                 timeout=6, stdin=subprocess.DEVNULL)
     result = json.loads(output.stdout)
@@ -67,6 +72,16 @@ def _probe(asset):
     if (not duration.is_finite() or duration <= 0 or
             ('video' not in kinds if video else kinds != {'audio'})):
         raise ValueError('Invalid reference media')
+    if chat:
+        tracks = result['streams']
+        brand = result['format']['tags']['major_brand']
+        if (brand not in {'isom', 'iso2', 'iso4', 'iso5', 'iso6', 'iso8', 'iso9', 'mp41',
+                          'mp42', 'avc1', 'dash', 'MSNV', 'M4V ', 'mp4v'}
+                or len(tracks) != 1 or int(tracks[0]['nb_read_packets']) < 1 or duration > 60):
+            raise ValueError('Invalid MP4')
+        width, height = tracks[0]['width'], tracks[0]['height']
+        if min(width, height) < 1 or max(width, height) > 3840 or width * height > 3840 * 2160:
+            raise ValueError('Invalid dimensions')
     return duration
 
 
@@ -94,9 +109,9 @@ def prepare_video(request: VideoRequest, assets: list[VideoAsset]) -> PreparedVi
     try:
         for asset in assets:
             if asset.kind == 'reference_video':
-                durations.append(_probe(asset))
+                durations.append(probe_reference(asset))
             elif asset.kind == 'reference_audio':
-                _probe(asset)
+                probe_reference(asset)
             else:
                 if asset.mime not in ('image/png', 'image/jpeg'):
                     raise ValueError('Unsupported image')

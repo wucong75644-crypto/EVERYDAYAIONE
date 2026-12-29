@@ -446,6 +446,25 @@
         "title": "ImageOutput",
         "type": "object"
       },
+      "ImagePart": {
+        "additionalProperties": false,
+        "properties": {
+          "image_url": {
+            "$ref": "#/components/schemas/InlineMedia"
+          },
+          "type": {
+            "const": "image_url",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "image_url"
+        ],
+        "title": "ImagePart",
+        "type": "object"
+      },
       "ImageResponse": {
         "description": "返回供应商原图，实际像素以解码结果为准。1024x1024 表示 1K 方图，不裁切或缩放。",
         "properties": {
@@ -468,6 +487,21 @@
         "title": "ImageResponse",
         "type": "object"
       },
+      "InlineMedia": {
+        "additionalProperties": false,
+        "properties": {
+          "url": {
+            "minLength": 1,
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "title": "InlineMedia",
+        "type": "object"
+      },
       "Message": {
         "additionalProperties": false,
         "properties": {
@@ -475,6 +509,32 @@
             "anyOf": [
               {
                 "type": "string"
+              },
+              {
+                "items": {
+                  "discriminator": {
+                    "mapping": {
+                      "image_url": "#/components/schemas/ImagePart",
+                      "text": "#/components/schemas/TextPart",
+                      "video_url": "#/components/schemas/VideoPart"
+                    },
+                    "propertyName": "type"
+                  },
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/TextPart"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ImagePart"
+                    },
+                    {
+                      "$ref": "#/components/schemas/VideoPart"
+                    }
+                  ]
+                },
+                "maxItems": 64,
+                "minItems": 1,
+                "type": "array"
               },
               {
                 "type": "null"
@@ -702,6 +762,27 @@
         "title": "StreamOptions",
         "type": "object"
       },
+      "TextPart": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "minLength": 1,
+            "title": "Text",
+            "type": "string"
+          },
+          "type": {
+            "const": "text",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "text"
+        ],
+        "title": "TextPart",
+        "type": "object"
+      },
       "Tool": {
         "additionalProperties": false,
         "properties": {
@@ -920,6 +1001,25 @@
         "title": "VideoInput",
         "type": "object"
       },
+      "VideoPart": {
+        "additionalProperties": false,
+        "properties": {
+          "type": {
+            "const": "video_url",
+            "title": "Type",
+            "type": "string"
+          },
+          "video_url": {
+            "$ref": "#/components/schemas/InlineMedia"
+          }
+        },
+        "required": [
+          "type",
+          "video_url"
+        ],
+        "title": "VideoPart",
+        "type": "object"
+      },
       "VideoQuote": {
         "properties": {
           "expires_in": {
@@ -1009,7 +1109,7 @@
   },
   "info": {
     "title": "EverydayAi 小蓝",
-    "version": "1.4"
+    "version": "1.5"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -2309,6 +2409,7 @@
     },
     "/api/v1/chat/completions": {
       "post": {
+        "description": "UTF-8 JSON 整包最多 4194304 字节，必须提供 Content-Length。保留字符串正文。仅 user 可传 1–64 段内容数组。按目录 vision / video_input 分别授权。全历史共至多 8 张 PNG/JPEG/WebP 和 1 个 MP4，使用标准 Base64 data URI。只按聊天实际用量结算。新一轮工具结果使用新幂等键。",
         "operationId": "chat_api_v1_chat_completions_post",
         "parameters": [
           {
@@ -2938,8 +3039,25 @@
                         "properties": {
                           "capabilities": {
                             "properties": {
+                              "stream": {
+                                "type": "boolean"
+                              },
                               "thinking": {
                                 "description": "千问 4 当前是否启用深度思考，按模型选择，不在请求体中设置",
+                                "type": "boolean"
+                              },
+                              "tools": {
+                                "type": "boolean"
+                              },
+                              "type": {
+                                "type": "string"
+                              },
+                              "video_input": {
+                                "description": "当前员工可输入 MP4，独立于图片理解及视频生成",
+                                "type": "boolean"
+                              },
+                              "vision": {
+                                "description": "当前员工可输入图片，缺失按关闭处理",
                                 "type": "boolean"
                               }
                             },

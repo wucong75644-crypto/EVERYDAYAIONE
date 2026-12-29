@@ -35,6 +35,14 @@ class ChatModel:
     max_output_tokens: int
     stream: bool = True
     tools: bool = True
+    vision: bool = False
+    video_input: bool = False
+
+    def allows_media(self, kind: str) -> bool:
+        if self.model_id not in DESKTOP_QWEN:
+            return False
+        return ((kind == 'image_url' and self.vision is True)
+                or (kind == 'video_url' and self.video_input is True))
 
     def available(self) -> bool:
         # Other adapters need their own token cap, pricing and local-tool wire tests.
@@ -140,7 +148,11 @@ class DesktopCatalog:
                 ))
                 if chat.model_id in DESKTOP_QWEN:
                     items[-1]['display_name'] = get_model_config(chat.model_id).display_name
-                    items[-1]['capabilities']['thinking'] = chat.model_id == 'qwen4-max'
+                    items[-1]['capabilities'].update(
+                        thinking=chat.model_id == 'qwen4-max',
+                        vision=chat.allows_media('image_url'),
+                        video_input=chat.allows_media('video_url'),
+                    )
         for alias, pair in IMAGE_ALIASES.items():
             generation, edit = (self._image_allowed(org_id, user_id, model) for model in pair)
             if generation or edit:

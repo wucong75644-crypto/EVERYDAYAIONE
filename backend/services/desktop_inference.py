@@ -72,6 +72,9 @@ async def authorize(request):
 
 
 class InferenceRoute(APIRoute):
+    async def before_body(self, request, length):
+        """Optional admission check after authentication, before JSON parsing."""
+
     def get_route_handler(self):
         handle = super().get_route_handler()
 
@@ -111,6 +114,7 @@ class InferenceRoute(APIRoute):
                         return error(400, 'invalid_request', '请提供限制内的请求长度')
                     receive = request.receive
                     remaining = int(length)
+                    await self.before_body(request, remaining)
 
                     async def bounded():
                         nonlocal remaining

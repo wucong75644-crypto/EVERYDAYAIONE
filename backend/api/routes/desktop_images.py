@@ -6,7 +6,6 @@ import json
 import time
 from contextlib import asynccontextmanager
 from io import BytesIO
-from pathlib import Path
 from threading import BoundedSemaphore
 from typing import Literal
 from uuid import UUID
@@ -17,7 +16,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 
 from services.desktop_images import (
-    MAX_BODY, MAX_FILES, MAX_REFERENCE, checked_image, quote_image,
+    MAX_BODY, MAX_FILES, MAX_REFERENCE, checked_image, low_memory as _low_memory, quote_image,
 )
 from services.desktop_inference import InferenceError, InferenceRoute, _identity, authorize, reserve
 
@@ -106,18 +105,6 @@ def _body(edit):
         schema['required'].append('image[]')
     media = 'multipart/form-data' if edit else 'application/json'
     return {'requestBody': {'required': True, 'content': {media: {'schema': schema}}}}
-
-
-def _low_memory():
-    # Allow headroom for two workers decoding 16 MP images, upload buffers and JSON.
-    try:
-        with Path('/proc/meminfo').open() as stats:
-            for line in stats:
-                if line.startswith('MemAvailable:'):
-                    return int(line.split()[1]) < 384 * 1024
-    except (OSError, ValueError, IndexError):
-        pass  # Systems without Linux memory stats still have the worker limit.
-    return False
 
 
 def image_router(*, catalog, provider):

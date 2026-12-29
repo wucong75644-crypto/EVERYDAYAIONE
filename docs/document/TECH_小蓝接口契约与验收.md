@@ -1,8 +1,39 @@
 # XL-01 小蓝接口契约与验收
 
+## v1.5 千问附件理解
+
+`GET /api/v1/models` 只向有权访问的员工列出模型。分别读取 capabilities.vision 与 capabilities.video_input，仅布尔 true 可用。两者均开启才允许混合输入。不要从模型名、bootstrap 的生图或视频生成权限推断输入能力。别名、工具、思考模式和原有订阅规则不变。其余模型未新增视觉能力。能力变化后须重新检查整段历史。
+
+`POST /api/v1/chat/completions` 沿用公司登录、组织头、幂等键和 JSON。仅 user 可将 content 改为 1–64 段数组。以下为结构示意，尖括号替换为完整标准 Base64，无空白、换行或外部 URL。
+
+```json
+{
+  "model": "xl-chat",
+  "stream": true,
+  "stream_options": {"include_usage": true},
+  "max_tokens": 512,
+  "messages": [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,<PNG>"}},
+    {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,<MP4>"}},
+    {"type": "text", "text": "比较主图和视频中的商品颜色"}
+  ]}]
+}
+```
+
+| 对象 | 单次请求限制（含全部历史） |
+|---|---|
+| 整包 | UTF-8 序列化后最多 4,194,304 字节，含文本、工具定义、历史、Base64 和 JSON。必须带准确 Content-Length。Base64 长度为 4 × ceil(原字节数 / 3)，净附件总量严格小于 3 MiB |
+| 图片 | 最多 8 张静态 image/png、image/jpeg、image/webp。每张至多 4,000,000 像素且长边不超过 8192 像素 |
+| 视频 | 至多 1 个 video/mp4，单视频轨，最长 60 秒，长边不超过 3840 像素且不超过 8,294,400 像素。服务端检查 MP4 容器、轨道、包和时长，不保证上游接受任意编码 |
+| 并发 | 每个应用工作进程同时处理 1 个附件请求或 ≥512 KiB 的聊天包（含大文本），直到响应结束。Linux 可用内存低于 384 MiB 时拒绝此类新请求 |
+
+附件按原顺序转交百炼。仅作理解，不走生成订单。预留沿用下表，结算按上游 prompt_tokens（含视觉输入）和 completion_tokens，不能再加子项或按 Base64 字符收费。工具续传连同原消息、assistant.tool_calls 和匹配的 tool 消息作为新一轮发起，计入该轮上下文。断流先按原请求号或原路径与原键查账，不换键重放。附件参与请求指纹，账务不保存附件原文。
+
+预扣前拒绝包括 400 invalid_request（结构、长度）、400 invalid_media（附件、数量）、400 unsupported_capability（能力不符）、403 model_forbidden（模型不可用）、503 media_capacity（资源繁忙）。读取 X-Request-Id 和 JSON request_id。已开始 SSE 后按流错误和原单终态核对。不得记录原始附件、凭据或含附件的请求正文。
+
 ## 千问 4 双模式（本地候选，优先于历史示例）
 
-GET /api/v1/models 以 id 作为调用值，新增可选 display_name 和 capabilities.thinking。生产配置齐备时共七个别名，四款聊天为 xl-chat、qwen4-max、deepseek-v4-pro、kimi-k2.5。聊天仍为文本输入，普通、SSE 与本地工具沿用同一个接口。网站订阅不新增千问 4，旧客户端继续用 xl-chat。
+GET /api/v1/models 以 id 作为调用值，新增可选 display_name 和 capabilities.thinking。生产配置齐备时共七个别名，四款聊天为 xl-chat、qwen4-max、deepseek-v4-pro、kimi-k2.5。文本仍可直接发送，千问附件按 v1.5 能力位开放，普通、SSE 与本地工具沿用同一个接口。网站订阅不新增千问 4，旧客户端继续用 xl-chat。
 
 | 选择 | 百炼模型 | 思考 | 上下文 / 输出上限 | 每百万输入 / 输出积分 | 输出上限设 160 时预留 |
 |---|---|---|---|---|---|
@@ -274,7 +305,7 @@ GET /api/v1/models 示例（节选）
       "object": "model",
       "created": 0,
       "owned_by": "everydayai",
-      "capabilities": { "type": "chat", "stream": true, "tools": true, "vision": false },
+      "capabilities": { "type": "chat", "stream": true, "tools": true, "vision": true, "video_input": true, "thinking": false },
       "context_window": 1000000,
       "max_output_tokens": 131072
     },
