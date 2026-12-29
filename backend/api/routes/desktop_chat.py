@@ -10,6 +10,7 @@ from fastapi.responses import StreamingResponse
 from loguru import logger
 from starlette.concurrency import run_in_threadpool
 
+from services import desktop_chat_media
 from services.adapters.dashscope.chat_adapter import DashScopeAPIError
 from services.adapters.types import ProviderUnavailableError
 from services.adapters.factory import get_model_config
@@ -17,6 +18,18 @@ from services.desktop_chat import ChatRequest, Completion, actual_credits, estim
 from services.desktop_inference import InferenceError, InferenceRoute, authorize, reserve
 from services.desktop_sessions import AccessExpired, Denied, Forbidden
 from services.model_gateway import ModelCallRequest, ModelGatewayTimeoutError
+
+
+class _ChatRoute(InferenceRoute):
+    async def before_body(self, request, length):
+        if length >= 512 << 10:
+            await desktop_chat_media.admit(request.scope)
+
+    async def handle(self, scope, receive, send):
+        try:
+            await super().handle(scope, receive, send)
+        finally:
+            desktop_chat_media.release(scope)
 
 
 class _EventStream(StreamingResponse):
@@ -133,7 +146,7 @@ async def _events(session, args, op, completion, maximum, include_usage):
 
 def chat_router(*, catalog, provider):
     """provider is a ModelGateway instance with a trusted one-attempt adapter factory."""
-    router = APIRouter(prefix='/api/v1', route_class=InferenceRoute)
+    router = APIRouter(prefix='/api/v1', route_class=_ChatRoute)
 
     @router.get('/models')
     async def models(request: Request):
@@ -144,6 +157,7 @@ def chat_router(*, catalog, provider):
     async def chat(body: ChatRequest, request: Request):
         actor = await authorize(request)
         model = await run_in_threadpool(catalog.chat, actor.org_id, actor.user_id, body.model)
+        payload = await desktop_chat_media.billing_payload(request.scope, body, model)
         args = body.sampling(model)
         async def recheck():
             try:
@@ -174,7 +188,7 @@ def chat_router(*, catalog, provider):
             if type(maximum) is not int or maximum <= 0:
                 raise InferenceError(503, 'service_unavailable', '模型费用上限不可用')
             op = await reserve(request, actor, model.alias, model.model_id,
-                               body.model_dump(exclude_none=True), maximum)
+                               payload, maximum)
             completion = Completion(op.request_id, body)
             await op.dispatch()
             completion.awaiting_admission = True

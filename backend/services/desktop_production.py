@@ -1,7 +1,10 @@
 """Server-owned company policy. Never infer the tenant or origins from requests."""
+import shutil
+from dataclasses import replace
 from urllib.parse import urlsplit
 
 import oss2
+from PIL import features
 
 from api.routes.desktop import build_desktop
 from services.adapters.kie.client import KieClient
@@ -40,6 +43,28 @@ def _storage(settings):
     bucket = oss2.Bucket(auth, 'https://' + endpoint.hostname, settings.oss_bucket_name)
     return PrivateReferences(bucket, host=settings.oss_bucket_name + '.' + endpoint.hostname,
                              ttl_seconds=900)
+
+
+def _chat_models(settings):
+    # Missing configuration or missing local validators must never enable attachments.
+    endpoint = getattr(settings, 'dashscope_base_url', None)
+    if (not isinstance(endpoint, str)
+            or endpoint.rstrip('/') != 'https://dashscope.aliyuncs.com/compatible-mode/v1'):
+        return DESKTOP_CHATS
+    names = {'qwen4-35b-a3b': 'desktop_qwen_fast', 'qwen4-max': 'desktop_qwen_max'}
+    models = []
+    for chat in DESKTOP_CHATS:
+        prefix = names.get(chat.model_id)
+        if prefix:
+            chat = replace(
+                chat,
+                vision=(getattr(settings, prefix + '_vision', False) is True
+                        and features.check('webp')),
+                video_input=(getattr(settings, prefix + '_video_input', False) is True
+                             and shutil.which('ffprobe') is not None),
+            )
+        models.append(chat)
+    return tuple(models)
 
 
 def build_production(settings):
@@ -82,6 +107,6 @@ def build_production(settings):
         public_origin=origin, model_base_url=origin+'/api/v1', frame_origins=[origin],
         quotas=QUOTAS, access_seconds=900, family_seconds=30*86400,
         enterprise_grant=grant, price_version='xl-v1',
-        chat_models=DESKTOP_CHATS, require_subscription=False,
+        chat_models=_chat_models(settings), require_subscription=False,
         chat=get_model_gateway(), images=images, sms=get_sms_service(), videos=videos,
     )

@@ -4,6 +4,7 @@ import asyncio
 import re
 from dataclasses import dataclass
 from io import BytesIO
+from pathlib import Path
 from uuid import UUID
 
 import httpx
@@ -35,13 +36,25 @@ class Reference:
     mime: str
 
 
-def checked_image(data: bytes, mime: str, maximum: int) -> Reference:
+def low_memory():
+    # Allow headroom for two workers decoding 16 MP images, upload buffers and JSON.
+    try:
+        with Path('/proc/meminfo').open() as stats:
+            for line in stats:
+                if line.startswith('MemAvailable:'):
+                    return int(line.split()[1]) < 384 * 1024
+    except (OSError, ValueError, IndexError):
+        pass  # Systems without Linux memory stats still have the worker limit.
+    return False
+
+
+def checked_image(data: bytes, mime: str, maximum: int, *,
+                  formats=('JPEG', 'PNG'), max_pixels=MAX_PIXELS) -> Reference:
     """Validate the actual image, including compressed pixels, before any reservation."""
     if not data or len(data) > maximum:
         raise ValueError('Invalid image length')
-    formats = ('JPEG', 'PNG')
     with Image.open(BytesIO(data), formats=formats) as image:
-        if (max(image.size) > MAX_EDGE or image.width * image.height > MAX_PIXELS
+        if (max(image.size) > MAX_EDGE or image.width * image.height > max_pixels
                 or getattr(image, 'n_frames', 1) != 1):
             raise ValueError('Invalid image dimensions')
         actual = Image.MIME[image.format]

@@ -3,7 +3,7 @@
 import json
 import math
 import time
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -46,9 +46,31 @@ class ToolCall(Input):
     function: CallArguments
 
 
+class TextPart(Input):
+    type: Literal['text']
+    text: str = Field(min_length=1)
+
+
+class InlineMedia(Input):
+    url: str = Field(min_length=1, repr=False)
+
+
+class ImagePart(Input):
+    type: Literal['image_url']
+    image_url: InlineMedia
+
+
+class VideoPart(Input):
+    type: Literal['video_url']
+    video_url: InlineMedia
+
+
+ContentPart = Annotated[TextPart | ImagePart | VideoPart, Field(discriminator='type')]
+
+
 class Message(Input):
     role: Literal['system', 'user', 'assistant', 'tool']
-    content: str | None = None
+    content: str | Annotated[list[ContentPart], Field(min_length=1, max_length=64)] | None = None
     tool_calls: list[ToolCall] | None = Field(default=None, min_length=1)
     tool_call_id: str | None = Field(default=None, min_length=1, max_length=256)
 
@@ -83,6 +105,8 @@ class ChatRequest(Input):
             raise ValueError('Unlisted tool')
         pending, seen = set(), set()
         for msg in self.messages:
+            if isinstance(msg.content, list) and msg.role != 'user':
+                raise ValueError('Only user messages accept content parts')
             if msg.role == 'tool':
                 if msg.tool_call_id not in pending or msg.content is None or msg.tool_calls:
                     raise ValueError('Unmatched tool result')

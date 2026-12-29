@@ -254,7 +254,9 @@ class DashScopeChatAdapter(BaseChatAdapter):
                 if kwargs.get("max_tokens") is not None:
                     body["max_tokens"] = kwargs["max_tokens"]
         from services.agent.observability.model_request import record_request
-        record_request(body, 'dashscope.chat_completions')
+        # Avoid re-encoding inline desktop media for telemetry or capturing schemas.
+        if not (desktop and any(isinstance(m.get('content'), list) for m in messages)):
+            record_request(body, 'dashscope.chat_completions')
         return body
 
     def _transport_options(self, body):

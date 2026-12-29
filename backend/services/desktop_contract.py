@@ -35,6 +35,9 @@ def _responses():
                     capabilities={'type': 'object'})
     model['properties'].update(context_window=number, max_output_tokens=number, display_name=text)
     model['properties']['capabilities']['properties'] = {
+        'type': text, 'stream': flag, 'tools': flag,
+        'vision': dict(type='boolean', description='当前员工可输入图片，缺失按关闭处理'),
+        'video_input': dict(type='boolean', description='当前员工可输入 MP4，独立于图片理解及视频生成'),
         'thinking': dict(type='boolean', description='千问 4 当前是否启用深度思考，按模型选择，不在请求体中设置'),
     }
     message = _object(role=text, content=optional_text)
@@ -62,7 +65,7 @@ def _responses():
 
 
 def export():
-    app = FastAPI(title='EverydayAi 小蓝', version='1.4')
+    app = FastAPI(title='EverydayAi 小蓝', version='1.5')
     # Generate schemas without constructing a provider or a DB connection.
     stub = SimpleNamespace(permits=None, redis=None)
     mount_desktop(app, DesktopServices(**{field: stub for field in DesktopServices.__annotations__}))
@@ -100,6 +103,12 @@ def export():
                 operation['parameters'].extend([_header('Idempotency-Key'), _header('X-Task-Id', False)])
                 responses['202' if '202' in responses else '200']['headers'] = {'X-Request-Id': {'schema': {'type': 'string'}}}
                 if path.endswith('completions'):
+                    operation['description'] = (
+                        'UTF-8 JSON 整包最多 4194304 字节，必须提供 Content-Length。保留字符串正文。'
+                        '仅 user 可传 1–64 段内容数组。按目录 vision / video_input 分别授权。'
+                        '全历史共至多 8 张 PNG/JPEG/WebP 和 1 个 MP4，使用标准 Base64 data URI。'
+                        '只按聊天实际用量结算。新一轮工具结果使用新幂等键。'
+                    )
                     responses['200']['content']['text/event-stream'] = {'schema': {'type': 'string'}}
             if not admin:
                 responses['default'] = {
