@@ -6,6 +6,7 @@ set -euo pipefail
 
 source_root=$(cd "$(dirname "$0")/../.." && pwd -P)
 tmp_root=$(mktemp -d "${TMPDIR:-/tmp}/everydayai-release-lifecycle-test.XXXXXX")
+tmp_root=$(cd "$tmp_root" && pwd -P)
 
 cleanup() {
     if [[ "${KEEP_TEST_ARTIFACTS:-}" == true ]]; then
@@ -56,7 +57,7 @@ run git init "$seed"
 run git -C "$seed" config user.name lifecycle-test
 run git -C "$seed" config user.email lifecycle-test@example.invalid
 mkdir -p "$seed/deploy" "$seed/scripts/testing"
-cp "$source_root/deploy/release_compatibility.py" "$source_root/deploy/release-compatibility.sh" "$seed/deploy/"
+cp "$source_root/deploy/recover-release.py" "$source_root/deploy/release_compatibility.py" "$source_root/deploy/release-compatibility.sh" "$seed/deploy/"
 cp "$source_root/deploy/release.sh" "$seed/deploy/release.sh"
 cp "$source_root/deploy/release-coordination.sh" "$seed/deploy/release-coordination.sh"
 cp "$source_root/deploy/verify-production-database.py" "$seed/deploy/verify-production-database.py"
@@ -85,16 +86,13 @@ load_release_coordination_config deploy/config.env
 release_lock_token=$EVERYDAYAI_RELEASE_LOCK_TOKEN
 source "$EVERYDAYAI_RELEASE_CALLER/deploy/release-compatibility.sh"
 release_compatibility_final "$@"
-release_remote_state begin "$EVERYDAYAI_RELEASE_COMMIT" "$EVERYDAYAI_RELEASE_SOURCE"
-release_remote_state invalidate
-release_maintenance drain
-if [[ " $* " != *" --frontend-only "* ]]; then release_maintenance start; fi
+release_online warm
 DISPATCH
 chmod +x "$seed/deploy/release.sh" "$seed/deploy/deploy.sh" "$seed/scripts/task-worktree.sh"
 printf 'base\n' > "$seed/product.txt"
 printf 'other-base\n' > "$seed/other-product.txt"
 printf 'deploy/config.env\n' > "$seed/.gitignore"
-run git -C "$seed" add deploy/release_compatibility.py deploy/release-compatibility.sh deploy/verify-production-database.py deploy/release.sh deploy/release-coordination.sh deploy/deploy.sh scripts/task-worktree.sh product.txt other-product.txt .gitignore
+run git -C "$seed" add deploy/recover-release.py deploy/release_compatibility.py deploy/release-compatibility.sh deploy/verify-production-database.py deploy/release.sh deploy/release-coordination.sh deploy/deploy.sh scripts/task-worktree.sh product.txt other-product.txt .gitignore
 # Only the fixture trusts the throwaway key and targets the temporary directory.
 ssh-keygen -q -t ed25519 -N '' -f "$tmp_root/test_key"
 test_fp=$(ssh-keygen -lf "$tmp_root/test_key.pub" | awk '{print $2}')
@@ -182,24 +180,9 @@ if "root@everydayai-production" in sys.argv:
     with open(os.environ["CLOUD_TRACE"], "a") as trace:
         print(os.path.dirname(sys.argv[2]), file=trace)
     sys.argv[sys.argv.index("root@everydayai-production")] = "test@example.invalid"
-# The newer release entry validates DB identity before calling the executor.
-# Only accept this exact mocked host + interpreter + exact checked-in guard.
-if sys.argv[-3:] == ["test@example.invalid", "/var/www/everydayai/backend/venv/bin/python", "-"]:
-    from pathlib import Path
-    expected = Path(os.environ["TEST_DATABASE_GUARD"]).read_text()
-    if sys.stdin.read() != expected:
-        raise SystemExit("数据库核验 fixture 不匹配")
-    raise SystemExit(0)
-if sys.argv[-2:] == ["test@example.invalid", "/usr/local/libexec/everydayai-release-maintenance-v1"]:
-    raise SystemExit(subprocess.run([sys.executable, os.environ["TEST_MAINTENANCE"]]).returncode)
-if sys.argv[-2:] == ["test@example.invalid", "/usr/local/libexec/everydayai-release-compatibility-v1"]:
-    raise SystemExit(subprocess.run([sys.executable, os.environ["TEST_C1"]]).returncode)
-command = shlex.split(sys.argv[-1])
-if (sys.argv[-2] != "test@example.invalid"
-        or command[:3] != ["bash", "-s", "--"]
-        or command[3] != os.environ["FAKE_PRODUCTION"]):
-    raise SystemExit("拒绝测试目录以外的 SSH 请求")
-raise SystemExit(subprocess.run(command).returncode)
+    os.environ["FAKE_DEST"]="everydayai-production:22"
+remote=sys.argv[sys.argv.index("test@example.invalid")+1:]
+os.execv(sys.executable,[sys.executable,"-IB",os.environ["TEST_ONLINE"],*remote])
 FAKE_SSH
 chmod +x "$fake_bin/ssh"
 printf '#!/bin/sh\nexit 1\n' > "$fake_bin/rsync"
@@ -212,9 +195,15 @@ cloud_release() (
 )
 export PATH="$fake_bin:$PATH"
 export FAKE_PRODUCTION="$fake_production"
-export TEST_MAINTENANCE="$source_root/scripts/testing/release_maintenance_fixture.py"
-export TEST_C1="$source_root/scripts/testing/release_compatibility_fixture.py"
-export TEST_DATABASE_GUARD="$source_root/deploy/verify-production-database.py"
+export TEST_ONLINE="$source_root/scripts/testing/release_online_fixture.py"
+recover_fixture() {
+    local source_log=$1 log
+    grep -F 'reason=executor_unconfirmed' "$source_log" >/dev/null || fail "失败未保留锁"
+    log=$(sed -n 's/^.*本次私有发布日志：//p' "$source_log" | head -1)
+    [[ -f "$log" && -s "$fake_production.release-lock/baseline" && -s "$fake_production.release-lock/attempt" ]] || fail "检查点证据缺失"
+    python3 -IB "$TEST_ONLINE" fixture-recover "$log"
+    [[ ! -e "$fake_production.release-lock" && -s "$fake_production/.release-recovery" ]] || fail "原锁未归档"
+}
 
 if (
     cd "$candidate"
@@ -238,12 +227,18 @@ candidate_sha=$(git -C "$candidate" rev-parse HEAD)
 printf 'commit=%s\nsource=origin/main\n' "$main_before_candidate_deploy" > "$fake_production/.release-provenance"
 
 migration_deploy_args="$tmp_root/migration-deploy-args.txt"
-(
+cp "$fake_production/.release-provenance" "$tmp_root/prior"
+if (
     cd "$candidate"
     DEPLOY_ARGS_FILE="$migration_deploy_args" \
         ./deploy/release.sh --deploy-task "$candidate_sha" \
         --migration-file backend/migrations/242_delivery_outbox.sql
-) > "$tmp_root/migration-retry.log"
+) > "$tmp_root/migration-retry.log" 2>&1; then
+    fail "兼容发布错误允许数据库迁移"
+fi
+cmp "$fake_production/.release-provenance" "$tmp_root/prior"
+grep -F '"unsupported"' "$fake_production/protocol-$(cat "$fake_production.release-lock/owner")" >/dev/null
+recover_fixture "$tmp_root/migration-retry.log"
 candidate_sha=$(git -C "$candidate" rev-parse HEAD)
 git -C "$candidate" merge-base --is-ancestor "$main_before_candidate_deploy" "$candidate_sha" \
     || fail "任务部署前未自动同步最新 main"
@@ -255,6 +250,11 @@ rg -Fx -- 'backend/migrations/242_delivery_outbox.sql' "$migration_deploy_args" 
 if rg -Fx -- '--skip-test' "$migration_deploy_args" >/dev/null; then
     fail "默认发布不应跳过测试"
 fi
+# A separate full candidate removes the synthetic migration before handoff.
+run git -C "$candidate" rm backend/migrations/242_delivery_outbox.sql
+run git -C "$candidate" commit -m 'full candidate without migration'
+run git -C "$candidate" push origin HEAD
+candidate_sha=$(git -C "$candidate" rev-parse HEAD)
 (
     cd "$candidate"
     DEPLOY_ARGS_FILE="$migration_deploy_args" cloud_release --deploy-task "$candidate_sha" --full-test
@@ -296,7 +296,7 @@ done
 [[ ! -e "$other/AGENTS.md" ]] || fail "验收覆盖了旧任务的工作文件"
 (
     cd "$other"
-    ./scripts/task-worktree.sh rules
+    LC_ALL=C ./scripts/task-worktree.sh rules
 ) > "$tmp_root/rules"
 grep -F "stable_main=$stable_main checkout=$other_head" "$tmp_root/rules" >/dev/null || fail "未区分主线与旧任务"
 for rule in "${rules[@]:0:3}"; do
@@ -432,10 +432,24 @@ git -C "$normal" merge-base --is-ancestor "$main_before_normal_deploy" "$normal_
 grep -Fx "scripts/ci/release_tests.py full auto --base $main_before_normal_deploy --commit $normal_sha" "$tmp_root/normal-deploy-args.txt.tests"
 grep -Fx '' "$tmp_root/normal-deploy-args.txt.docs"
 for option in --enable-agent-task-execution --enable-knowledge --enable-oss-internal --full-test; do
-    (
+    cp "$fake_production/.release-provenance" "$tmp_root/prior"
+    if (
         cd "$normal"
         DEPLOY_ARGS_FILE="$tmp_root/option" ./deploy/release.sh --deploy-task "$normal_sha" "$option"
-    ) > "$tmp_root/option.log"
+    ) > "$tmp_root/option.log" 2>&1; then
+        [[ "$option" == --full-test ]] || fail "兼容发布错误允许 $option"
+    else
+        [[ "$option" != --full-test ]] || fail "全测发布被错误拒绝"
+        cmp "$fake_production/.release-provenance" "$tmp_root/prior"
+        python3 -IB - "$fake_production/protocol-$(cat "$fake_production.release-lock/owner")" "$option" <<'CHECK'
+import json,sys
+s=json.load(open(sys.argv[1]))
+assert s['events']==['checkpoint','rejected'] and s['request']['options']==[sys.argv[2]]
+assert s['request']['full_test']=='false' and s['request']['build'] is None
+CHECK
+        recover_fixture "$tmp_root/option.log"
+        continue
+    fi
     grep -Fx 'scripts/ci/release_tests.py full run' "$tmp_root/option.tests"
     grep -Fx "$main_before_normal_deploy" "$tmp_root/option.docs"
 done

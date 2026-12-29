@@ -727,6 +727,14 @@ EOF
 
     echo "DEPLOY_STAGE stage=tests_and_build"
     [ "$SKIP_BUILD" != true ] || exit 1
+    if [[ "${EVERYDAYAI_DELIVERY_PATH:?}" == prepare ]]; then
+        export PYTHONDONTWRITEBYTECODE=1
+        source "${EVERYDAYAI_RELEASE_CALLER:?}/deploy/release-compatibility.sh" || exit 1
+        [[ "$(release_first_config)" == "${EVERYDAYAI_FIRST_PIN:?}" ]] || exit 1
+        [[ "$(release_first_request before "${compatibility_args[@]}")" == "${EVERYDAYAI_FIRST_REQUEST:?}" ]] || exit 1
+        [[ "$EVERYDAYAI_RELEASE_MODE" == preview && "$FRONTEND_ONLY" == false && "$BACKEND_ONLY" == false &&
+           "$SKIP_TEST" == false && -z "${EVERYDAYAI_TEST_BASE:-}" && "$EVERYDAYAI_RELEASE_C1_FULL" == true ]] || exit 1
+    fi
     prepare_dependencies
     run_release_tests
     # Complete all selected local tests/builds before any production mutation.
@@ -736,7 +744,14 @@ EOF
     if [ "$FRONTEND_ONLY" != true ]; then
         build_backend
     fi
-    source "${EVERYDAYAI_RELEASE_CALLER:?}/deploy/release-compatibility.sh" || exit 1
+    if [[ "$EVERYDAYAI_DELIVERY_PATH" == prepare ]]; then
+        local cached
+        cached=$(find deploy \( -name __pycache__ -o -name '*.pyc' -o -name '*.pyo' \) -print) || exit 1
+        [[ -z "$cached" ]] || { log_error "首次维护构建含 deploy Python 缓存，停止发布并保留原锁"; exit 1; }
+        release_first_gate "${compatibility_args[@]}" || exit 1
+    else
+        source "${EVERYDAYAI_RELEASE_CALLER:?}/deploy/release-compatibility.sh" || exit 1
+    fi
     release_compatibility_final "${compatibility_args[@]}" || {
         log_error "C1 最终复核失败，保留当前应用"
         exit 1

@@ -831,5 +831,8 @@ def legacy_knowledge_compatibility(monkeypatch):
     """Exercise retained compatibility only; production defaults are tested separately."""
     from core.config import get_settings
     settings = get_settings()
+    from services import knowledge_service
+    # A prior import can retain another test's temporary settings provider.
+    monkeypatch.setattr(knowledge_service, "get_settings", lambda: settings)
     for name in ('kb_legacy_search_enabled', 'kb_legacy_extraction_enabled', 'kb_legacy_scoring_enabled', 'kb_legacy_seed_enabled'):
         monkeypatch.setattr(settings, name, True)

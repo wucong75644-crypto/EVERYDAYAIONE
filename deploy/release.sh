@@ -564,6 +564,7 @@ verify_local_production() {
     git merge-base --is-ancestor "$current" "$commit_sha" || fail "候选未包含已核查的失败版本"
 }
 
+first_pid=''
 release_worktree=''
 integration_worktree=''
 release_executor_state=not_started
@@ -572,6 +573,10 @@ acceptance_state_write_unconfirmed=false
 source "$repo_root/deploy/release-coordination.sh"
 cleanup_temp_worktrees() {
     local operation_exit=$?
+    if [[ -n "$first_pid" ]]; then
+        kill -TERM "$first_pid" 2>/dev/null || true
+        wait "$first_pid" 2>/dev/null || true
+    fi
     [[ -z "$release_worktree" ]] \
         || git -C "$main_repo_root" worktree remove --force "$release_worktree" >/dev/null 2>&1 || true
     [[ -z "$integration_worktree" ]] \
@@ -835,6 +840,7 @@ release_lock_purpose=compatible
 if [[ "$first_maintenance" == true ]]; then
     [[ "$release_mode" == preview ]] || fail "首次维护仅用于受控完整任务"
     release_lock_purpose=prepare
+    full_test=true
 fi
 export EVERYDAYAI_DELIVERY_PATH="$release_lock_purpose"
 acquire_release_lock "$release_config" \
@@ -944,9 +950,21 @@ export EVERYDAYAI_RELEASE_COMMIT="$commit_sha"
 source "$repo_root/deploy/release-compatibility.sh"
 EVERYDAYAI_RELEASE_ORIGINAL=$(release_current_identity) || fail '无法确认当前发布版本'
 export EVERYDAYAI_RELEASE_ORIGINAL
-EVERYDAYAI_RELEASE_DECISION=$(release_compatibility_check before "${deploy_command[@]:2}") \
-    || fail 'C1 发布兼容性缺证或目标不兼容，未启动部署'
-export EVERYDAYAI_RELEASE_DECISION
+if [[ "$first_maintenance" == true ]]; then
+    unset EVERYDAYAI_RELEASE_DECISION
+    EVERYDAYAI_FIRST_CONFIG=$release_config
+    EVERYDAYAI_FIRST_DIR=$(mktemp -d "$(cd "$log_root" && pwd -P)/first.XXXXXXXX") || fail "无法建立私有交接目录"
+    export EVERYDAYAI_FIRST_CONFIG EVERYDAYAI_FIRST_DIR
+    EVERYDAYAI_FIRST_PIN=$(release_first_config) || fail "首次维护配置或控制脚本不一致"
+    EVERYDAYAI_FIRST_REQUEST=$(release_first_request before "${deploy_command[@]:2}") || fail "首次维护本地清单无法核实"
+    export EVERYDAYAI_FIRST_PIN EVERYDAYAI_FIRST_REQUEST
+    printf 'FIRST_MAINTENANCE_DIR=%s\n' "$EVERYDAYAI_FIRST_DIR"
+    info "请等待私有日志 FIRST_MAINTENANCE_WAIT，核实现场和 final.json 摘要后，在交接目录原子放置 0600 的 ready 文件（摘要加换行，限 900 秒）"
+else
+    EVERYDAYAI_RELEASE_DECISION=$(release_compatibility_check before "${deploy_command[@]:2}") \
+        || fail 'C1 发布兼容性缺证或目标不兼容，未启动部署'
+    export EVERYDAYAI_RELEASE_DECISION
+fi
 executor_context=release.sh-legacy-executor
 if grep -q '^# TASK_DEPLOY_PROTOCOL=2$' deploy/deploy.sh; then
     executor_context=release.sh
@@ -963,7 +981,42 @@ ssh -p "$SERVER_PORT" -o ConnectTimeout=30 -o BatchMode=yes \
 # FD 3 carries only structured plans from the locked test runner. Keep executor
 # stdout/stderr private, including failures and anything printed by tests.
 release_executor_state=in_flight
-if ! EVERYDAYAI_RELEASE_PLAN_FD=3 \
+if [[ "$first_maintenance" == true ]]; then
+    # The controller keeps the C1 decision in its own shell. Never recover it
+    # from a child receipt or untrusted test output.
+    (umask 077; mkfifo "$EVERYDAYAI_FIRST_DIR/pipe") || fail "首次维护通信创建失败"
+    exec 8<>"$EVERYDAYAI_FIRST_DIR/pipe"
+    exec 9<"$EVERYDAYAI_FIRST_DIR/pipe"
+    unlink "$EVERYDAYAI_FIRST_DIR/pipe"
+    EVERYDAYAI_FIRST_PARENT=$$ \
+    EVERYDAYAI_RELEASE_PLAN_FD=3 \
+        EVERYDAYAI_RELEASE_CONTEXT="$executor_context" \
+        EVERYDAYAI_RELEASE_PROTOCOL=2 \
+        EVERYDAYAI_RELEASE_LOCK_TOKEN="$release_lock_token" \
+        EVERYDAYAI_RELEASE_COMMIT="$commit_sha" \
+        EVERYDAYAI_DOCUMENT_BASE="$document_base" \
+        EVERYDAYAI_TEST_BASE="" \
+        EVERYDAYAI_RELEASE_MODE="$release_mode" \
+        EVERYDAYAI_DEPLOY_STATUS_FILE="$deploy_status_file" \
+        "${deploy_command[@]}" 8>&- 3>&1 >>"$release_log" 2>&1 &
+    first_pid=$!
+    exec 9<&-
+    while [[ ! -e "$EVERYDAYAI_FIRST_DIR/gated" ]] && kill -0 "$first_pid" 2>/dev/null; do
+        sleep 1
+    done
+    first_ok=false
+    if [[ -e "$EVERYDAYAI_FIRST_DIR/gated" ]] && kill -0 "$first_pid" 2>/dev/null &&
+        release_first_before "${deploy_command[@]:2}" >>"$release_log" 2>&1; then
+        first_ok=true
+    fi
+    exec 8>&-
+    wait "$first_pid" || first_ok=false
+    first_pid=''
+    if [[ "$first_ok" != true ]]; then
+        release_executor_state=unconfirmed
+        fail "首次维护执行或授权未确认，保留原锁和证据，查看私有日志 $release_log"
+    fi
+elif ! EVERYDAYAI_RELEASE_PLAN_FD=3 \
     EVERYDAYAI_RELEASE_CONTEXT="$executor_context" \
     EVERYDAYAI_RELEASE_PROTOCOL=2 \
     EVERYDAYAI_RELEASE_LOCK_TOKEN="$release_lock_token" \
@@ -1021,6 +1074,13 @@ fi
 # Keep the lock and maintenance fence on every failure until confirmed resume.
 release_executor_state=unconfirmed
 release_maintenance_manifest "${deploy_command[@]:2}" || fail "无法重建发布清单，保留维护状态"
+if [[ "$first_maintenance" == true ]]; then
+    [[ "$maintenance_request" == "$first_final" ]] || fail "首次维护构建漂移，保留原锁"
+    release_first_io compare "$first_final" || fail "首次维护交接材料变更，保留原锁"
+    # The original provenance has been invalidated by this point.
+    [[ "$(release_first_config)" == "$EVERYDAYAI_FIRST_PIN" ]] || fail "首次维护配置变更，保留原锁"
+    [[ "$(release_first_request before "${deploy_command[@]:2}")" == "$EVERYDAYAI_FIRST_REQUEST" ]] || fail "首次维护清单变更，保留原锁"
+fi
 if [[ "$release_lock_purpose" == compatible ]]; then
     release_online switch || fail "兼容切换未确认，禁止停机回退，保留交接证据"
 else
