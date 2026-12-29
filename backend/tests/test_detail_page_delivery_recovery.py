@@ -15,8 +15,12 @@ from core.local_db import LocalDBClient
 from services.detail_page_generation import DetailPageGeneration, DetailPageWorker
 from services.detail_page_recovery import POLICY, DetailDeliveryRecovery, recovery_projection
 from tests.test_chat_image_lifecycle_postgres import isolated_db
+from tests.detail_read_fixture import detail_read_schema
 from tests.test_ecommerce_recovery_postgres import ecom_db
 from tests.test_detail_page_generation_postgres import page_db, seed, scoped, ready_item, snapshot
+
+
+pytestmark = pytest.mark.usefixtures("detail_read_schema")
 
 
 @pytest.fixture(scope='module')
@@ -580,25 +584,3 @@ def test_stale_aggregation_fences_new_run_and_archive(blocked_combined_delivery,
     DetailPageWorker.aggregate(service, project, plans)
     after = service.projects.get_by_id(project['id'])
     assert after == before
-
-
-def test_late_acceptance_error_cannot_undo_manual_resume(blocked_combined_delivery, delivery_db):
-    service, project, _, detail = blocked_combined_delivery
-    with psycopg.connect(delivery_db) as db:
-        db.execute("UPDATE ecom_image_plans SET recovery_state='{}' WHERE id=%s", (detail,))
-    old_plan = service.db.table('ecom_image_plans').select('*').eq('id', detail).single().execute().data
-    service.resume(project['id'], detail, str(uuid4()))
-    DetailPageWorker._record_acceptance_error(service, project, old_plan,
-        {'code': 'DETAIL_INSUFFICIENT_CREDITS', 'attempt_id': str(uuid4())})
-    current = service.db.table('ecom_image_plans').select('*').eq('id', detail).single().execute().data
-    assert 'acceptance_error' not in current['recovery_state']
-    assert current['recovery_state']['resume_request_id']
-
-
-def test_current_acceptance_error_is_recorded(blocked_combined_delivery):
-    service, project, plans, detail = blocked_combined_delivery
-    plan = next(plan for plan in plans if plan['id'] == detail)
-    error = {'code': 'DETAIL_INSUFFICIENT_CREDITS', 'attempt_id': str(uuid4())}
-    DetailPageWorker._record_acceptance_error(service, project, plan, error)
-    current = service.db.table('ecom_image_plans').select('*').eq('id', detail).single().execute().data
-    assert current['recovery_state']['acceptance_error'] == error

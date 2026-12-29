@@ -75,6 +75,8 @@ def test_executor_cuts_over_after_local_checks_and_before_backend_sync():
     assert positions == sorted(positions)
     assert "< deploy/scheduled-task-drain.py" in script
     assert "backend/migrations/264_scheduled_skill_snapshots.sql" in script
+    assert "backend/migrations/403_detail_execution_guard.sql" in script
+    assert "backend/migrations/404_detail_runtime_summary.sql" in script
 
 
 def service_state(monkeypatch, tmp_path, **overrides):

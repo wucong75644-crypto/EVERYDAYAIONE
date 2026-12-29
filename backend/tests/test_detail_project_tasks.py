@@ -17,11 +17,15 @@ from services.detail_project_service import DetailProjectService
 from services.detail_project_tasks import DetailProjectTasks, execution_state
 from services.handlers.chat_image_lifecycle import ChatImageLifecycle
 from tests.test_chat_image_lifecycle_postgres import isolated_db
+from tests.detail_read_fixture import detail_read_schema
 from tests.test_ecommerce_recovery_postgres import ecom_db
 from tests.test_detail_page_generation_postgres import page_db, seed, scoped, ready_item
 from tests.test_detail_page_delivery_recovery import delivery_db, opt_in, job_claim, due, settle
 
 ROOT=Path(__file__).parents[1]
+pytestmark = pytest.mark.usefixtures("detail_read_schema")
+
+
 @pytest.fixture(scope='module')
 def multi_db(delivery_db):
     with psycopg.connect(delivery_db) as db:

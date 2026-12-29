@@ -19,8 +19,9 @@ from services.agent.image.ecommerce_planner.prompt_resources import MAIN_LAYOUT_
 from services.agent.image.ecommerce_planner.position_delivery import POSITION_VERSION, POSITION_PROFILE
 from services.agent.image.ecommerce_planner.service import EcommerceImagePlanner, PlannerStreamBudget, _digest
 from services.detail_project_service import DetailProjectService
-from services.detail_project_tasks import execution_state
-from services.detail_page_recovery import POLICY, DetailDeliveryRecovery, recovery_projection, latest_tasks
+from services.detail_page_maintenance import MaintenanceRound, latest_run_tasks
+from services.detail_project_tasks import PLAN_PROJECTION, execution_state
+from services.detail_page_recovery import POLICY, DetailDeliveryRecovery, execution_active, recovery_projection, latest_tasks
 from services.handlers.chat_image_request import freeze_image_request, chat_image_acceptance_allowed, validate_single_image_request
 
 
@@ -78,6 +79,8 @@ def can_resume_plan(row):
     expires = row.get('lease_expires_at')
     if isinstance(expires, str):
         expires = datetime.fromisoformat(expires.replace('Z', '+00:00'))
+    if not execution_active(row) or row.get('recovery_state', {}).get('unresolved'):
+        return False
     if row['status'] != 'failed' or (expires and expires > datetime.now(timezone.utc)):
         return False
     return not any(a.get('outcome') == 'started' or (a.get('outcome') == 'uncertain' and not closed_timeout(a))
@@ -168,7 +171,7 @@ class DetailPageGeneration:
         # Project only display/recovery fields; snapshots include large media references.
         plans = self.db.table('ecom_image_plans').select(
             "id,generation_run_id,status,current_stage,image_count,items,created_at,lease_expires_at,"
-            "model_settings,recovery_state,delivery_recovery,jsonb_array_length(stage_attempts) AS attempt_count,"
+            f"model_settings,execution_guard,delivery_recovery,{PLAN_PROJECTION},"
             "input_snapshot->>'task_type' AS task_type,input_snapshot->'messages' AS messages,"
             "stage_outputs->(current_stage::text)->'questions' AS questions").eq('project_id', project_id)
         if current_only:
@@ -182,9 +185,6 @@ class DetailPageGeneration:
         if current_only:
             tasks = tasks.eq("request_params->'_media_request_v1'->'origin'->>'generation_run_id'", current_run)
         tasks = tasks.order('created_at').order('id').execute().data or []
-        # Preserve the shared recovery helpers' input contract, as task summaries do.
-        for row in plans:
-            row['stage_attempts'] = [None] * row.pop('attempt_count')
         tasks_by_plan = {}
         for task in tasks:
             origin = task.pop('origin')
@@ -192,7 +192,11 @@ class DetailPageGeneration:
             task['result'] = {'fail_code': task.pop('fail_code')}
             tasks_by_plan.setdefault(origin['plan_source']['plan_id'], []).append(task)
         groups = [{
-            'plan_id': row['id'], 'kind': row['task_type'], 'status': row['status'],
+            'plan_id': row['id'], 'run_id': str(row['generation_run_id']),
+            'execution_guard': {key: row.get('execution_guard', {}).get(key, default)
+                                for key, default in [('state', 'active'), ('epoch', 0), ('reason', None)]}
+                | {'unresolved': bool(row.get('recovery_state', {}).get('unresolved'))},
+            'kind': row['task_type'], 'status': row['status'],
             'execution_state': execution_state(row),
             'stage': row['current_stage'], 'count': row['image_count'], 'items': row['items'],
             'error': plan_error(row),
@@ -300,11 +304,43 @@ class DetailPageGeneration:
     async def accept(self, plan):
         # Group acceptance is atomic. Once all items have tasks, the scanner must
         # not revalidate mutable source files or resubmit an already accepted group.
-        tasks = await asyncio.to_thread(lambda:self.db.table('tasks').select('request_params').eq('user_id',self.user_id).eq(
+        if 'item_ids' in plan or 'acceptance_guard' in plan:
+            token = str(uuid4())
+            claim = await asyncio.to_thread(lambda: self.db.rpc('claim_detail_acceptance', {
+                'p_plan_id':plan['id'], 'p_token':token,
+                'p_expected_epoch':plan['execution_guard'].get('epoch',0)}).execute().data)
+            if claim['outcome'] != 'execute':
+                return claim
+            try:
+                rows = await asyncio.to_thread(lambda: self.db.table('ecom_image_plans').select(
+                    'id,project_id,generation_run_id,plan_revision,items,target_size,input_snapshot,model_settings,execution_guard'
+                ).eq('id',plan['id']).eq('generation_run_id',plan['generation_run_id'])
+                    .eq('status','ready').eq("acceptance_guard->>'token'",token).execute().data)
+                if not rows or not execution_active(rows[0]):
+                    return
+                return await self._accept_group(rows[0], token)
+            except Exception as error:
+                # Timeout cancellation or process loss leaves the expiring claim
+                # counted, and a committed receipt always fences late failure.
+                await asyncio.to_thread(self._record_acceptance_error, plan['id'], token,
+                    {'code':page_error(error).code,'attempt_id':str(uuid4())})
+                raise
+        # Legacy full-plan callers still work until the first acceptance claim.
+        # Drain old writers before rollout. Once claimed, the DB fences stale orders.
+        tasks = await asyncio.to_thread(lambda:self.db.table('tasks').select(
+            "request_params->'_media_request_v1'->'origin'->'plan_source'->>'item_id' AS item_id"
+        ).eq('user_id',self.user_id).eq(
             "request_params->'_media_request_v1'->'origin'->'plan_source'->>'plan_id'",plan['id']).execute().data or [])
-        accepted = {task['request_params']['_media_request_v1']['origin']['plan_source']['item_id'] for task in tasks}
+        accepted = {task['item_id'] for task in tasks}
         if plan['items'] and {item['item_id'] for item in plan['items']} <= accepted:
             return {'outcome':'replay'}
+        return await self._accept_group(plan, None)
+
+    def _record_acceptance_error(self, plan_id, token, error):
+        return self.db.rpc('finish_detail_acceptance_error', {
+            'p_plan_id':plan_id, 'p_token':token, 'p_error':error}).execute().data
+
+    async def _accept_group(self, plan, token):
         refs=plan['input_snapshot']['resolved_references']
         budget=plan['model_settings']['image_budget']
         resolver=PageImageInputResolver(page_owner(self.db,self.user_id,self.org_id,plan['project_id']))
@@ -320,8 +356,12 @@ class DetailPageGeneration:
                 {'mode':'image_to_image','prompt':item['request_text'],'aspect_ratio':item['aspect_ratio'],
                  'resolution':plan['target_size']['resolution']},refs,origin=origin,
                  max_requests=budget['max_requests'],max_credits=budget['max_credits'])})
-        return await asyncio.to_thread(lambda:self.db.rpc('accept_detail_page_group',{
-            'p_project_id':plan['project_id'],'p_plan_id':plan['id'],'p_snapshots':snapshots,'p_org_id':self.org_id}).execute().data)
+        params = {'p_project_id':plan['project_id'],'p_plan_id':plan['id'],
+                  'p_snapshots':snapshots,'p_org_id':self.org_id}
+        if token:
+            params['p_token'] = token
+        rpc = 'accept_claimed_detail_group' if token else 'accept_detail_page_group'
+        return await asyncio.to_thread(lambda:self.db.rpc(rpc,params).execute().data)
 
 
 class DetailPageWorker:
@@ -329,9 +369,11 @@ class DetailPageWorker:
         self.db=db
         from services.background_jobs import FairBackgroundJobs
         settings = get_settings()
-        self._planning = FairBackgroundJobs('detail-plan', settings.detail_page_planning_concurrency)
+        self._planning = FairBackgroundJobs('detail-plan', settings.detail_page_planning_concurrency,
+                                            admission='detail-plan')
         self._maintenance = FairBackgroundJobs('detail-maintenance',
-            settings.detail_page_maintenance_concurrency, settings.detail_page_maintenance_timeout_seconds)
+            settings.detail_page_maintenance_concurrency, settings.detail_page_maintenance_timeout_seconds,
+            admission='detail-maintenance')
         self.jobs = self._planning.jobs
 
     @staticmethod
@@ -362,17 +404,24 @@ class DetailPageWorker:
                 service = None
                 try:
                     service = DetailPageGeneration(self.db, project['user_id'], org)
-                    plans = await asyncio.to_thread(lambda: service.db.table('ecom_image_plans').select('*').eq(
-                        'project_id', project['id']).execute().data or [])
-                    plans = [plan for plan in plans if str(plan['generation_run_id']) == project['run_state']['run_id']]
+                    run_id = project['run_state']['run_id']
+                    plans = await asyncio.to_thread(lambda: service.db.table('ecom_image_plans').select(
+                        "id,status,lease_expires_at,generation_run_id,execution_guard"
+                    ).eq('generation_run_id', run_id).eq('project_id', project['id']).execute().data or [])
                     owner = (org, project['user_id'])
+                    batch = MaintenanceRound(service, project)
                     for plan in plans:
-                        if plan['status'] == 'planning':
+                        if not execution_active(plan):
+                            continue
+                        if plan['status'] == 'planning' and execution_state(plan) == 'waiting':
                             planning.append((plan['id'], owner, project['id'],
                                 lambda service=service, plan=plan: self.run(service, plan)))
                         maintenance.append((plan['id'], owner, project['id'],
-                            lambda service=service, project=project, plans=plans, plan=plan:
-                                self._maintain_group(service, project, plans, plan)))
+                            lambda batch=batch, plan=plan: batch.maintain(self, plan)))
+                    if plans and not any(execution_active(plan) for plan in plans):
+                        # Keep settlement visible, but never schedule a disabled group.
+                        maintenance.append((project['id'], owner, project['id'],
+                            lambda service=service, project=project: asyncio.to_thread(self.aggregate, service, project, None)))
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
@@ -391,45 +440,35 @@ class DetailPageWorker:
         self._planning.dispatch(planning)
         self._maintenance.dispatch(maintenance)
 
-    async def _maintain_group(self, service, project, plans, plan):
+    @staticmethod
+    def _maintenance_plans(service, project):
+        rows = service.db.table('ecom_image_plans').select(
+            "id,project_id,generation_run_id,status,row_version,execution_guard,current_stage,"
+            f"model_settings,delivery_recovery,{PLAN_PROJECTION},"
+            "jsonb_path_query_array(items,'$[*].item_id') AS item_ids"
+        ).eq('generation_run_id', project['run_state']['run_id']).eq('project_id', project['id']).execute().data
+        return {plan['id']: plan for plan in rows or []}
+
+    async def _maintain_group(self, service, project, plan, tasks):
         from loguru import logger
-        tasks = await asyncio.to_thread(lambda: service.db.table('tasks').select('*').eq(
-            'user_id', project['user_id']).eq("request_params->'_media_request_v1'->'origin'->>'generation_run_id'",
-            project['run_state']['run_id']).execute().data or [])
         try:
             if plan['status'] == 'ready' and not plan.get('recovery_state', {}).get('acceptance_error'):
-                try:
-                    await service.accept(plan)
-                except Exception as error:
-                    logger.warning('detail_image_acceptance_pending | plan={} error_type={} db={}',
-                        plan['id'], type(error).__name__, acceptance_diagnostics(error))
-                    public_error = page_error(error)
-                    await asyncio.to_thread(self._record_acceptance_error, service, project, plan,
-                        {'code': public_error.code, 'attempt_id': str(uuid4())})
+                accepted = set(latest_tasks(tasks))
+                if plan.get('item_ids') and set(plan['item_ids']) <= accepted:
+                    if all(task['status'] == 'completed' for task in tasks):
+                        return
+                else:
+                    try:
+                        await service.accept(plan)
+                    except Exception as error:
+                        logger.warning('detail_image_acceptance_pending | plan={} error_type={} db={}',
+                            plan['id'], type(error).__name__, acceptance_diagnostics(error))
             if plan['id'] not in self.jobs:
-                await DetailDeliveryRecovery(service).advance(plan, project, [task for task in tasks if
-                    task['request_params']['_media_request_v1']['origin']['plan_source']['plan_id'] == plan['id']])
+                await DetailDeliveryRecovery(service).advance(plan, project, tasks)
         except asyncio.CancelledError:
             raise
         except Exception as error:
             logger.warning('detail_delivery_recovery_pending | plan={} error_type={}', plan['id'], type(error).__name__)
-        await asyncio.to_thread(self.aggregate, service, project, plans)
-
-    @staticmethod
-    def _record_acceptance_error(service, project, plan, error):
-        # A late failed acceptance must not undo a concurrent manual resume.
-        scope = DatabaseScope(service.user_id, service.org_id, DatabaseAccessKind.WORKER)
-        with service.db.pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
-            cur.execute(SET_DATABASE_SCOPE_SQL, scope.settings)
-            cur.execute("""UPDATE public.ecom_image_plans p SET recovery_state=
-                p.recovery_state || jsonb_build_object('acceptance_error',%s::jsonb)
-                WHERE p.id=%s AND p.project_id=%s AND p.user_id=%s AND p.org_id IS NOT DISTINCT FROM %s
-                AND p.status='ready' AND p.generation_run_id=%s AND p.recovery_state=%s
-                AND EXISTS(SELECT 1 FROM public.detail_projects d WHERE d.id=p.project_id
-                    AND d.user_id=p.user_id AND d.org_id IS NOT DISTINCT FROM p.org_id
-                    AND d.run_state->>'run_id'=%s AND d.status IN ('analyzing','plan_ready','generating'))""",
-                (Jsonb(error), plan['id'], project['id'], service.user_id, service.org_id,
-                    project['run_state']['run_id'], Jsonb(plan.get('recovery_state', {})), project['run_state']['run_id']))
 
     @staticmethod
     def aggregate(service, project, plans):
@@ -439,7 +478,7 @@ class DetailPageWorker:
         scope = DatabaseScope(service.user_id, service.org_id, DatabaseAccessKind.WORKER)
         with service.db.pool.connection() as conn, conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
             cur.execute(SET_DATABASE_SCOPE_SQL, scope.settings)
-            cur.execute("""SELECT * FROM public.detail_projects WHERE id=%s AND user_id=%s
+            cur.execute("""SELECT id,status,run_state,title FROM public.detail_projects WHERE id=%s AND user_id=%s
                 AND org_id IS NOT DISTINCT FROM %s AND run_state->>'run_id'=%s
                 AND status IN ('analyzing','plan_ready','generating') FOR UPDATE""",
                 (project['id'], service.user_id, service.org_id, run_id))
@@ -447,17 +486,19 @@ class DetailPageWorker:
             current = _serialize_row(current) if current else None
             if not current:
                 return
-            cur.execute("""SELECT * FROM public.ecom_image_plans WHERE project_id=%s
+            cur.execute(f"""SELECT id,image_count,status,current_stage,lease_expires_at,model_settings,execution_guard,delivery_recovery,
+                {PLAN_PROJECTION},jsonb_path_query_array(items,'$[*].item_id') AS item_ids,
+                stage_outputs->'1'->'product'->>'name' AS product_name
+                FROM public.ecom_image_plans WHERE project_id=%s
                 AND user_id=%s AND org_id IS NOT DISTINCT FROM %s AND generation_run_id=%s""",
                 (current['id'], service.user_id, service.org_id, run_id))
             current_plans = [_serialize_row(row) for row in cur.fetchall()]
             if not current_plans:
                 return
-            cur.execute("""SELECT id,status,result,error_message,request_params,created_at FROM public.tasks
-                WHERE user_id=%s AND org_id IS NOT DISTINCT FROM %s
-                AND request_params->'_media_request_v1'->'origin'->>'generation_run_id'=%s
-                ORDER BY created_at,id""", (service.user_id, service.org_id, run_id))
-            updates = DetailPageWorker._aggregate_updates(current, current_plans, [_serialize_row(row) for row in cur.fetchall()])
+            tasks = latest_run_tasks(cur, service, current['id'], run_id)
+            updates = DetailPageWorker._aggregate_updates(current, current_plans, tasks)
+            if current['status'] == updates['status'] and 'title' not in updates:
+                return
             if 'title' in updates:
                 cur.execute("""UPDATE public.detail_projects SET status=%s,updated_at=%s,title=%s
                     WHERE id=%s""", (updates['status'], updates['updated_at'], updates['title'], current['id']))
@@ -474,20 +515,26 @@ class DetailPageWorker:
             for plan in plans)
         accepted_items = {(task['request_params']['_media_request_v1']['origin']['plan_source']['plan_id'],
             task['request_params']['_media_request_v1']['origin']['plan_source']['item_id']) for task in latest.values()}
+        active = [plan for plan in plans if execution_active(plan)]
         pending_acceptance = any(plan['status'] == 'ready'
             and not plan.get('recovery_state', {}).get('acceptance_error')
-            and any((plan['id'], item['item_id']) not in accepted_items for item in plan['items'])
-            for plan in plans)
-        if recovering:
-            status='analyzing' if any(plan['status']!='ready' for plan in plans) else 'generating'
+            and any((plan['id'], item_id) not in accepted_items
+                    for item_id in plan.get('item_ids', [i['item_id'] for i in plan.get('items', [])]))
+            for plan in active)
+        if any(execution_state(p) == 'running' for p in plans):
+            # Pausing forbids new permissions but a committed reservation still
+            # owns its existing lease and must be able to record the receipt.
+            status='analyzing'
+        elif recovering:
+            status='analyzing' if any(plan['status']!='ready' for plan in active) else 'generating'
         elif pending_acceptance:
             # A sibling may still be waiting for a maintenance slot. Keep it
             # discoverable until all of its items have durable image tasks.
-            status='analyzing' if any(plan['status']=='planning' for plan in plans) else 'generating' if tasks else 'plan_ready'
+            status='analyzing' if any(plan['status']=='planning' for plan in active) else 'generating' if tasks else 'plan_ready'
         elif len(latest)==expected and all(t['status'] in ('completed','failed','cancelled') for t in latest.values()):
             status='completed' if all(t['status']=='completed' for t in latest.values()) else 'failed'
-        elif any(p['status']=='planning' for p in plans): status='analyzing'
-        elif any(p['status'] in ('failed','cancelled','needs_input','insufficient') or p.get('recovery_state',{}).get('acceptance_error') for p in plans):
+        elif any(p['status']=='planning' for p in active): status='analyzing'
+        elif len(active) != len(plans) or any(p['status'] in ('failed','cancelled','needs_input','insufficient') or p.get('recovery_state',{}).get('acceptance_error') for p in plans):
             # Already accepted image work must settle even when another group failed.
             status='generating' if any(t['status'] not in ('completed','failed','cancelled') for t in latest.values()) else 'failed'
         else: status='generating' if tasks else 'plan_ready'
@@ -495,28 +542,43 @@ class DetailPageWorker:
         if not project.get('title'):
             for plan in plans:
                 stage=plan.get('stage_outputs',{}).get('1')
-                name=stage.get('product',{}).get('name') if isinstance(stage,dict) else None
+                name=plan.get('product_name') or (stage.get('product',{}).get('name') if isinstance(stage,dict) else None)
                 if isinstance(name,str) and name.strip():
                     updates['title']=name.strip()[:120]
                     break
         return updates
 
     async def run(self, service, row):
+        if 'input_snapshot' not in row:
+            rows = await asyncio.to_thread(lambda: service.db.table('ecom_image_plans').select(
+                'id,project_id,generation_run_id,row_version,plan_revision,parent_task_id,current_stage,input_snapshot,'
+                f'model_settings,execution_guard,prompt_versions,{PLAN_PROJECTION}'
+            ).eq('id', row['id']).eq('generation_run_id', row['generation_run_id']).eq('status', 'planning').execute().data)
+            if not rows or not execution_active(rows[0]):
+                return
+            row = rows[0]
+        try:
+            frozen, remaining, refs, messages = self._planning_inputs(row)
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+            await asyncio.to_thread(self._fail_preparation, service, row, 'DETAIL_PLAN_SNAPSHOT_INVALID')
+            return
+        try:
+            bodies, schema = plan_resources(row)
+        except ValueError as error:
+            if str(error) not in {'PLANNER_RESOURCE_VERSION_MISMATCH', 'PLANNER_SCHEMA_VERSION_MISMATCH',
+                                  'PLANNER_INTEGRATION_REFERENCE_VERSION_MISMATCH', 'PLANNER_RESOURCE_FRONTMATTER_INVALID',
+                                  'ECOM_IMAGE_PLAN_ARGUMENTS_INVALID'}:
+                raise
+            await asyncio.to_thread(self._fail_preparation, service, row, 'PLANNER_RESOURCE_VERSION_MISMATCH')
+            return
         owner=page_owner(service.db,service.user_id,service.org_id,row['project_id'])
         owner.task_id=row['id']
         owner.cancellation_event=asyncio.Event()
-        frozen=SimpleNamespace(**row['model_settings']['profile'])
-        remaining=frozen.wall_seconds
-        saved_deadline=row.get('recovery_state',{}).get('deadline')
-        if saved_deadline:
-            remaining=min(remaining,max(0,(datetime.fromisoformat(saved_deadline.replace('Z','+00:00'))-datetime.now(timezone.utc)).total_seconds()))
         owner.execution_budget=PlannerStreamBudget(None,remaining+5)
         planner=EcommerceImagePlanner(owner,execution_profile=frozen)
-        refs=row['input_snapshot']['resolved_references']
         resolver=PageImageInputResolver(owner)
         try:
             urls=[]
-            bodies,schema=plan_resources(row)
             # Core owns the claim. Renewal retains its exact token and never resets attempt deadlines.
             async def heartbeat():
                 while True:
@@ -541,7 +603,7 @@ class DetailPageWorker:
                         deadline=time.monotonic()+owner.execution_budget.remaining,
                         memory_mb=getattr(frozen,'ecom_analysis_memory_mb',384),api_key=get_settings().kie_api_key))
                     urls.extend(prepared)
-                try: await planner.execute(row,refs,urls,row['input_snapshot']['messages'],schema,bodies,preflight=preflight)
+                try: await planner.execute(row,refs,urls,messages,schema,bodies,preflight=preflight)
                 finally:
                     urls.clear()
                     renewal.cancel()
@@ -550,3 +612,52 @@ class DetailPageWorker:
         except Exception as error:
             from loguru import logger
             logger.warning('detail_planning_failed | plan={} error_type={}',row['id'],type(error).__name__)
+
+    @staticmethod
+    def _planning_inputs(row):
+        # Only parse the frozen snapshot here. A transient I/O failure must
+        # never be reclassified as invalid user data.
+        frozen = SimpleNamespace(**row['model_settings']['profile'])
+        remaining = frozen.wall_seconds
+        snapshot = row['input_snapshot']
+        refs, messages = snapshot['resolved_references'], snapshot['messages']
+        if (not isinstance(remaining, (int, float)) or remaining <= 0
+                or not isinstance(row['prompt_versions'], dict)
+                or any(not isinstance(row['prompt_versions'].get(key), (str, type(None)))
+                       for key in ('stage_three_delivery_version','prompt_profile'))
+                or snapshot['task_type'] not in ('main_images','detail_page')
+                or not isinstance(refs, list) or not isinstance(messages, list)
+                or not all(isinstance(item, dict) for item in refs + messages)):
+            raise ValueError('DETAIL_PLAN_SNAPSHOT_INVALID')
+        deadline = row.get('recovery_state', {}).get('deadline')
+        if deadline:
+            remaining = min(remaining, max(0, (datetime.fromisoformat(deadline.replace('Z', '+00:00'))
+                                               - datetime.now(timezone.utc)).total_seconds()))
+        return frozen, remaining, refs, messages
+
+    @staticmethod
+    def _fail_preparation(service, row, code):
+        # A worker can discover a bad snapshot before the planner has enough
+        # inputs to run its normal claim. Reuse that claim in a short transaction.
+        scope = DatabaseScope(service.user_id, service.org_id, DatabaseAccessKind.RUNTIME)
+        with service.db.pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            cur.execute(SET_DATABASE_SCOPE_SQL, scope.settings)
+            cur.execute("""SELECT 1 FROM public.lock_ecom_format_plan(%s) p
+                WHERE p.status='planning' AND p.row_version=%s AND p.generation_run_id=%s
+                AND p.execution_guard=%s AND p.input_snapshot=%s AND p.model_settings=%s
+                AND p.prompt_versions=%s""", (row['id'],row['row_version'],row['generation_run_id'],
+                    Jsonb(row['execution_guard']),Jsonb(row['input_snapshot']),Jsonb(row['model_settings']),
+                    Jsonb(row['prompt_versions'])))
+            if not cur.fetchone():
+                return
+            lease = uuid4()
+            cur.execute('SELECT public.claim_ecom_image_plan(%s,NULL,%s,600) AS claim', (row['id'], lease))
+            claim = cur.fetchone()["claim"]
+            if not claim['claimed']:
+                return
+            cur.execute("SELECT public.fail_ecom_plan(%s,%s,%s,'failed',%s)",
+                        (row['id'], lease, claim['current_stage'], Jsonb({'code':code,'category':'business'})))
+            cur.execute("""UPDATE public.ecom_image_plans SET execution_guard=execution_guard||
+                        jsonb_build_object('state','manual','reason',%s::text,
+                            'epoch',COALESCE((execution_guard->>'epoch')::bigint,0)+1)
+                        WHERE id=%s""", (code, row['id']))

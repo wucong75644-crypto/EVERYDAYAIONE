@@ -182,64 +182,69 @@ class BackgroundTaskWorker:
         await asyncio.gather(self._chat_images.close(), self._detail_pages.close(),self._native_videos.close())
         logger.info("BackgroundTaskWorker stopped")
 
+    def _pending_pages(self, *, media_only=False):
+        """Keyset pages keep memory bounded even as settlement removes rows."""
+        after = None
+        size = 128
+        columns = "id,type,model_id,external_task_id,request_params"
+        if not media_only:
+            columns += (",status,started_at,delivery_context,user_id,conversation_id,org_id,"
+                        "credit_transaction_id,accumulated_content,accumulated_blocks,"
+                        "placeholder_message_id,client_task_id")
+        total = 0
+        while True:
+            try:
+                query = self.db.table("tasks").select(
+                    columns, count="exact" if media_only and after is None else None
+                ).in_("status", ["pending", "running"])
+                if media_only:
+                    query = query.in_("type", ["image", "video"])
+                if after is not None:
+                    query = query.gt("id", after)
+                page = query.order("id").limit(size).execute()
+            except Exception as error:
+                logger.warning("pending_page_failed | media={} error_type={}", media_only, type(error).__name__)
+                return
+            if not page or not page.data:
+                return
+            if media_only and after is None:
+                total = page.count if isinstance(page.count, int) else len(page.data)
+            after = page.data[-1].get("id")
+            yield page.data, total
+            if len(page.data) < size:
+                return
+
     async def poll_pending_tasks(self):
-        """
-        轮询所有 pending/running 的 image/video 任务
+        """Bound both loaded rows and waiting coroutines. Keep the existing 60s spread."""
+        limit = max(1, int(getattr(self.settings, 'kie_qps_limit', 50)))
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        offset = 0
 
-        Chat 任务由流式处理管理，不参与轮询。
-        使用随机抖动避免惊群效应。
-        """
-        try:
-            response = self.db.table("tasks").select("*").in_(
-                "status", ["pending", "running"]
-            ).in_(
-                "type", ["image", "video"]
-            ).execute()
-        except Exception as e:
-            logger.warning(f"Failed to query pending tasks (DB connection error) | error={e}")
-            return
+        async def process(task, due):
+            await asyncio.sleep(max(0, due - loop.time()))
+            try:
+                await self.query_and_process(task)
+            except Exception as error:
+                logger.error("poll_failed | error_type={}", type(error).__name__)
 
-        if not response or not response.data:
-            return
-
-        # Provider 提交前的本地任务没有 external_task_id，不能拿本地 ID 去查询 Provider。
-        pollable_tasks = [
-            task for task in response.data
-            if task.get("external_task_id") and (
-                not (task.get("request_params") or {}).get("_media_request_v1")
-                or (task.get("request_params") or {}).get("_media_lifecycle_v1", {}).get("phase") in {"accepted", "uncertain"}
-            )
-        ]
-        if not pollable_tasks:
-            return
-
-        logger.debug(f"Polling {len(pollable_tasks)} tasks (fallback)")
-
-        tasks_shuffled = random.sample(pollable_tasks, len(pollable_tasks))
-        kie_qps_limit = getattr(self.settings, 'kie_qps_limit', 50)
-        semaphore = asyncio.Semaphore(kie_qps_limit)
-
-        async def process_task_with_jitter(task: dict, index: int):
-            # 在 60 秒窗口内均匀分布
-            jitter_delay = (index / len(tasks_shuffled)) * 60.0
-            await asyncio.sleep(jitter_delay)
-
-            async with semaphore:
-                try:
-                    await self.query_and_process(task)
-                except Exception as e:
-                    logger.error(
-                        f"Failed to process task | "
-                        f"task_id={task.get('external_task_id')} | error={e}",
-                        exc_info=True
-                    )
-
-        await asyncio.gather(*[
-            process_task_with_jitter(task, i)
-            for i, task in enumerate(tasks_shuffled)
-        ])
-
-        logger.info(f"Polled {len(pollable_tasks)} tasks (fallback)")
+        for page, total in self._pending_pages(media_only=True):
+            candidates = [
+                task for task in page
+                if task.get("external_task_id") and (
+                    not (task.get("request_params") or {}).get("_media_request_v1")
+                    or (task.get("request_params") or {}).get("_media_lifecycle_v1", {}).get("phase")
+                    in {"accepted", "uncertain"}
+                )
+            ]
+            random.shuffle(candidates)
+            for base in range(0, len(candidates), limit):
+                batch = candidates[base:base + limit]
+                await asyncio.gather(*(process(task, start + (offset + i) * 60 / max(1, total))
+                                       for i, task in enumerate(batch)))
+                offset += len(batch)
+        if offset:
+            logger.info("Polled {} tasks (fallback)", offset)
 
     async def query_and_process(self, task: dict):
         """
@@ -335,20 +340,9 @@ class BackgroundTaskWorker:
         """清理超时任务（包括 chat 类型）"""
         now = datetime.now(timezone.utc)
 
-        try:
-            response = self.db.table("tasks").select("*").in_(
-                "status", ["pending", "running"]
-            ).execute()
-        except Exception as e:
-            logger.warning(f"Failed to query stale tasks (DB connection error) | error={e}")
-            return
-
-        if not response or not response.data:
-            return
-
         cleaned_count = 0
 
-        for task in response.data:
+        for task in (row for page, _ in self._pending_pages() for row in page):
             from services.handlers.chat_image_lifecycle import is_chat_image
             from services.handlers.native_video_queue import is_native_video
             if is_chat_image(task) or is_native_video(task):

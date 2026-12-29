@@ -242,7 +242,8 @@ async def test_main_and_detail_groups_of_same_project_do_not_block_each_other(mo
         assert len(worker._maintenance.jobs) <= 2
         gate.set()
         await drain(worker._maintenance)
-        assert worker.aggregate.call_count == 2
+        # Both group operations ran independently, with one fenced readback for this run.
+        worker.aggregate.assert_called_once()
     finally: await worker.close()
 
 

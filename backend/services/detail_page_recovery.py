@@ -8,6 +8,10 @@ from loguru import logger
 POLICY = {"version": 1, "retry_cost": "platform"}
 
 
+def execution_active(plan):
+    return plan.get("execution_guard", {}).get("state", "active") == "active"
+
+
 def delivery_enabled(plan, project=None):
     return (plan.get("model_settings", {}).get("delivery_policy") == POLICY
         and not (project or {}).get("run_state", {}).get("delivery_stopped", False))
@@ -23,9 +27,11 @@ def plan_blocked(plan):
         return True
     code = plan.get("recovery_state", {}).get("last_error", {}).get("code", "")
     if code in {"ECOM_PLAN_INSUFFICIENT_CREDITS", "IMAGE_REFERENCE_CHANGED", "ANALYSIS_IMAGE_INVALID",
-            'PLANNER_DELIVERY_REPAIR_EXHAUSTED', 'PLANNER_RESOURCE_VERSION_MISMATCH',
+            'PLANNER_DELIVERY_REPAIR_EXHAUSTED', 'PLANNER_RESOURCE_VERSION_MISMATCH', 'DETAIL_PLAN_SNAPSHOT_INVALID',
             "ANALYSIS_IMAGE_FORMAT", "ANALYSIS_IMAGE_DIMENSIONS", "ANALYSIS_IMAGE_TOO_LARGE",
             "ANALYSIS_IMAGE_ENCODING_TOO_LARGE", "ANALYSIS_IMAGE_TOTAL_TOO_LARGE", "RESOURCE_ACCESS_DENIED"}:
+        return True
+    if plan.get("recovery_state", {}).get("safety_blocked"):
         return True
     attempts = plan.get("recovery_state", {}).get("attempts", {}).values()
     return any(a.get("usage", {}).get("finish_reason") in {"content_filter", "safety", "SAFETY"} for a in attempts)
@@ -54,12 +60,17 @@ def job_blocked(plan, key, source):
 
 def plan_source(plan):
     window = plan.get('recovery_state', {}).get('window_task_id', 'initial')
-    return f"{window}:{len(plan.get('stage_attempts', []))}:{plan['current_stage']}"
+    count = plan.get("recovery_state", {}).get("attempt_count",
+        plan.get("attempt_count", len(plan.get("stage_attempts", []))))
+    return f"{window}:{count}:{plan['current_stage']}"
 
 
 def recovery_projection(plan, project, tasks):
     if not delivery_enabled(plan, project):
         return None
+    if not execution_active(plan):
+        return {"enabled": False, "status": "blocked", "items": {}, "retry_cost": "platform",
+                "platform_attention": True}
     jobs = plan.get("delivery_recovery", {})
     def state(key, blocked):
         job = jobs.get(key, {})
@@ -119,7 +130,7 @@ class DetailDeliveryRecovery:
             p_token=token, p_status=status, p_reason=reason)
 
     async def advance(self, plan, project, tasks):
-        if not delivery_enabled(plan, project):
+        if not execution_active(plan) or not delivery_enabled(plan, project):
             return
         if plan["status"] == "failed":
             source = plan_source(plan)

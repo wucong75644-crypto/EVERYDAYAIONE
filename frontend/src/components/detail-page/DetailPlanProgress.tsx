@@ -25,7 +25,9 @@ export function DetailPlanProgress({ group, readOnly=false }: { group: DetailGro
   const uncertain = !readOnly && group.status === 'failed' && !group.can_resume && (
     group.error?.category === 'uncertain' || group.error?.code === 'ECOM_PLAN_EXECUTION_UNCERTAIN'
   );
-  const activeState: StepState = recovering ? 'running' : uncertain ? 'uncertain' : needsInput ? 'paused'
+  const guard = group.execution_guard;
+  const held = guard && guard.state !== 'active';
+  const activeState: StepState = held ? 'cancelled' : recovering ? 'running' : uncertain ? 'uncertain' : needsInput ? 'paused'
     : group.status === 'failed' ? 'failed' : group.status === 'cancelled' ? 'cancelled'
     : group.status === 'planning' && group.execution_state !== 'waiting' ? 'running' : 'pending';
   const latestTasks = group.items.map(item => detailTaskFor(group, item.item_id)).filter(task => !!task);
@@ -77,6 +79,17 @@ export function DetailPlanProgress({ group, readOnly=false }: { group: DetailGro
       : '已完成阶段保留，系统会从未完成阶段继续；失败重试的额外成本由平台承担。';
   }
 
+  if (held) {
+    tone = guard.state === 'terminated' ? 'cancelled' : 'paused';
+    status = guard.state === 'terminated' ? '已终止后续执行' : guard.state === 'paused' ? '已暂停' : '等待人工处理';
+    const reasons: Record<string, string> = {
+      ECOM_PLAN_EXECUTION_UNCERTAIN: '原请求的受理结果待核对，暂时不能重发。',
+      DETAIL_RETRY_LIMIT: '已达到自动恢复次数上限。',
+      DETAIL_NO_PROGRESS: '多次尝试未取得新结果。',
+      DETAIL_RETRY_DEADLINE: '已达到自动恢复时限。',
+    };
+    description = (guard.unresolved ? reasons.ECOM_PLAN_EXECUTION_UNCERTAIN : reasons[guard.reason ?? ''] ?? '') + '已保留成果。已预约的调用仍可能发出，已受理的任务继续结算。';
+  }
   return <div className={styles.progress}>
     <div className={styles.header}>
       <h2 className="font-semibold">{group.kind === 'main_images' ? '主图' : '详情图'} · {group.count}张</h2>
