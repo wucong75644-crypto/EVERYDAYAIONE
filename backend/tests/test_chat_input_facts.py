@@ -1273,7 +1273,7 @@ def install_image_acceptance(monkeypatch, r, h):
     from services.task_execution.image_binding import bind_image_call
 
     r.task_operation_store = SimpleNamespace(registry=build_capability_catalog())
-    prepare = AsyncMock(side_effect=lambda args, *_a, **_kw: (args, [], None))
+    prepare = AsyncMock(side_effect=lambda args, *_a, **_kw: (args, [dict(content_index=1,content_sha256='a'*64)] if args.get('mode') == 'image_to_image' else [], None))
     monkeypatch.setattr('services.task_execution.image_resources.create_resolver',
                         lambda *_: SimpleNamespace(prepare_request=prepare))
 

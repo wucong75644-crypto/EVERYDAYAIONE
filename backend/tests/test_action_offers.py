@@ -25,6 +25,8 @@ CHANGES = {'create', 'update', 'pause', 'resume', 'delete'}
 
 def request(action):
     args = dict(action=action, task='查询')
+    if action == 'set_like':
+        args['liked'] = False
     if action == 'search':
         args['query'] = '新闻'
     if action in WRITE_ACTIONS:

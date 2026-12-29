@@ -27,6 +27,8 @@ from ..base import (
 )
 
 
+# An internal identity marker cannot be selected via JSON or website sampling options.
+DESKTOP_SAMPLING = object()
 STRICT_JSON_MODELS = frozenset({"qwen3.8-max", "qwen3.8-flash"})
 
 # ============================================================
@@ -192,6 +194,11 @@ class DashScopeChatAdapter(BaseChatAdapter):
     # 统一接口实现
     # ============================================================
 
+    def _check_desktop_access(self, kwargs):
+        from services.adapters.factory import DESKTOP_QWEN
+        if self._model_id in DESKTOP_QWEN and kwargs.get('desktop_sampling') is not DESKTOP_SAMPLING:
+            raise ValueError('Desktop-only model')
+
     def _request_body(self, messages, *, stream, reasoning_effort, thinking_mode, **kwargs):
         from services.model_reasoning import validate_reasoning
         validate_reasoning(self._model_id, 'dashscope', thinking_mode)
@@ -205,7 +212,15 @@ class DashScopeChatAdapter(BaseChatAdapter):
                 body['tool_choice']=kwargs['tool_choice']
         if kwargs.get("temperature") is not None:
             body["temperature"] = kwargs["temperature"]
-        if self._model_id in {"qwen3.8-max", "qwen3.8-flash"} and kwargs.get("max_tokens") is not None:
+        desktop = kwargs.get("desktop_sampling") is DESKTOP_SAMPLING
+        if desktop and self._model_id in {"qwen4-35b-a3b", "qwen4-max"}:
+            body["max_completion_tokens"] = kwargs["max_tokens"]
+            if self._model_id == "qwen4-max":
+                body["reasoning_effort"] = "high"
+                # Desktop tool continuations carry only messages and tool results.
+                body["preserve_thinking"] = False
+        desktop_cap = desktop and self._model_id in {"deepseek-v4-pro", "kimi-k2.5"}
+        if (desktop_cap or self._model_id in {"qwen3.8-max", "qwen3.8-flash"}) and kwargs.get("max_tokens") is not None:
             body["max_tokens"] = kwargs["max_tokens"]
         if self._model_id in STRICT_JSON_MODELS:
             response_format = kwargs.get("response_format")
@@ -239,7 +254,9 @@ class DashScopeChatAdapter(BaseChatAdapter):
                 if kwargs.get("max_tokens") is not None:
                     body["max_tokens"] = kwargs["max_tokens"]
         from services.agent.observability.model_request import record_request
-        record_request(body, 'dashscope.chat_completions')
+        # Avoid re-encoding inline desktop media for telemetry or capturing schemas.
+        if not (desktop and any(isinstance(m.get('content'), list) for m in messages)):
+            record_request(body, 'dashscope.chat_completions')
         return body
 
     def _transport_options(self, body):
@@ -263,6 +280,7 @@ class DashScopeChatAdapter(BaseChatAdapter):
     ) -> AsyncIterator[StreamChunk]:
         """流式聊天（统一接口）"""
 
+        self._check_desktop_access(kwargs)
         tools = kwargs.get("tools")
         # Only replace the search function actually offered for this attempt.
         if kwargs.get("enable_builtin_tools", False) and self.supports_builtin_search and any(
@@ -385,7 +403,7 @@ class DashScopeChatAdapter(BaseChatAdapter):
         except httpx.TimeoutException as e:
             raise DashScopeAPIError(f"Request timeout: {e}") from e
         except Exception as e:
-            logger.error(f"DashScope stream error | model={self._model_id} | error={e}")
+            logger.error(f"DashScope stream error | model={self._model_id} | kind={type(e).__name__}")
             raise DashScopeAPIError(f"Stream failed: {e}") from e
 
     @with_response_offer
@@ -397,6 +415,7 @@ class DashScopeChatAdapter(BaseChatAdapter):
         **kwargs,
     ) -> ChatResponse:
         """非流式聊天（统一接口）"""
+        self._check_desktop_access(kwargs)
         request_body = self._request_body(messages, stream=False, reasoning_effort=reasoning_effort,
             thinking_mode=thinking_mode, **kwargs)
 
@@ -563,3 +582,14 @@ class DashScopeAPIError(Exception):
 
 class DashScopeStreamProtocolError(DashScopeAPIError):
     """A partial response is not a completed model/tool proposal."""
+
+
+# Only these implementations are known to defer both HTTP paths to stream_with_offer.
+_NATIVE_STREAM = DashScopeChatAdapter.stream_chat
+_NATIVE_RESPONSES = DashScopeChatAdapter._stream_responses
+
+
+def uses_deferred_dispatch(adapter):
+    return (type(adapter) is DashScopeChatAdapter
+            and getattr(adapter.stream_chat, '__func__', None) is _NATIVE_STREAM
+            and getattr(adapter._stream_responses, '__func__', None) is _NATIVE_RESPONSES)

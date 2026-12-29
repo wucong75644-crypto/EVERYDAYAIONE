@@ -76,12 +76,9 @@ async def conversation_scope(db, claim, task, message):
           Jsonb(source.get("content")), source.get("context_revision")))
 
 
-async def scheduled_scope(db, claim):
-    from services.scheduler.task_executor import ScheduledTaskExecutor
-
-    target = claim.target_context
-    row = await _authorized_row(db, """
-        SELECT t.id::text, t.user_id::text, t.push_target, r.definition_snapshot
+_SCHEDULED_TARGET = """
+        SELECT t.id::text, t.user_id::text, t.push_target, r.definition_snapshot,
+               d.org_id, d.status, d.lease_token, d.lease_expires_at, d.delivery_evidence
         FROM scheduled_task_deliveries d
         JOIN scheduled_task_runs r ON r.id=d.run_id AND r.task_id=d.task_id AND r.org_id=d.org_id
         JOIN scheduled_tasks t ON t.id=r.task_id AND t.org_id=r.org_id
@@ -101,8 +98,70 @@ async def scheduled_scope(db, claim):
               WHERE m.org_id=o.id AND m.wecom_userid=d.target_context->>'chatid'
               AND coalesce(o.wecom_corp_id,'')=m.corp_id
               AND (d.delivery_kind='result' OR m.user_id=t.user_id))))
-    """, (claim.delivery_id, claim.run_id, claim.org_id, claim.delivery_kind,
-          Jsonb(target), Jsonb(claim.payload)))
+    """
+
+
+def _scheduled_params(claim):
+    return (claim.delivery_id, claim.run_id, claim.org_id, claim.delivery_kind,
+            Jsonb(claim.target_context), Jsonb(claim.payload))
+
+
+async def scheduled_scope(db, claim):
+    row = await _authorized_row(db, _SCHEDULED_TARGET, _scheduled_params(claim))
+    _check_scheduled_target(row, claim)
+
+
+async def scheduled_video_scope(db, claim, item, parts):
+    """Use one statement snapshot for the lease, recipient and registered output.
+
+    The scalar subquery requires one source per reference, including old
+    snapshots without task_id. Never validate several assets in separate snapshots.
+    """
+    row = await _authorized_row(db, "WITH target AS (" + _SCHEDULED_TARGET + """)
+        SELECT t.*, ARRAY(
+          SELECT (
+            SELECT jsonb_build_object('child_id',child.id,'output',child.request_params->'_agent_video_output_v1')
+            FROM user_assets asset
+            JOIN user_asset_refs ref ON ref.asset_id=asset.id AND ref.org_id=t.org_id
+              AND ref.actor_user_id::text=t.user_id AND ref.source_type='generated'
+              AND ref.source_kind='video_task' AND ref.ref_kind='task' AND ref.content_index=0
+            JOIN tasks child ON child.id=ref.source_task_id AND child.org_id=t.org_id
+              AND child.user_id=ref.actor_user_id AND child.conversation_id=ref.conversation_id
+              AND child.assistant_message_id=ref.source_message_id
+              AND child.type='video' AND child.status='completed'
+              AND child.request_params#>>'{_agent_video_lifecycle_v1,phase}'='published'
+              AND child.request_params#>>'{_agent_video_output_v1,asset_id}'=asset.id::text
+              AND child.request_params#>>'{_agent_video_output_v1,object_key}'=asset.storage_key
+              AND child.request_params#>>'{_agent_video_output_v1,url}'=asset.original_url
+              AND child.request_params#>>'{_agent_video_output_v1,content_sha256}'=asset.content_sha256
+              AND child.result_data->>'asset_id'=asset.id::text
+              AND child.result_data->>'url'=asset.original_url
+              AND child.result_data->>'content_sha256'=asset.content_sha256
+            WHERE asset.id=(part->>'asset_id')::uuid AND asset.org_id=t.org_id
+              AND asset.storage_scope='user' AND asset.storage_owner_key=t.user_id
+              AND asset.media_type='video' AND asset.status='ready' AND asset.storage_provider='oss'
+              AND asset.original_url=part->>'url' AND asset.download_url=asset.original_url
+              AND asset.content_sha256=part->>'content_sha256'
+          ) FROM jsonb_array_elements(%s) AS refs(part)
+        ) AS videos
+        FROM target t
+        WHERE t.status='delivering' AND t.lease_token=%s AND t.lease_expires_at>clock_timestamp()
+          AND t.delivery_evidence->>'state'='reserved' AND t.delivery_evidence->>'item_key'=%s
+    """, (*_scheduled_params(claim), Jsonb(parts), claim.lease_token, item.key))
+    _check_scheduled_target(row, claim)
+    videos = []
+    for part, source in zip(parts, row["videos"], strict=True):
+        if not source or part.get("task_id", source["child_id"]) != source["child_id"]:
+            raise PermissionError
+        task = dict(id=source["child_id"], user_id=row["user_id"], org_id=claim.org_id)
+        videos.append((task, source["output"]))
+    return videos
+
+
+def _check_scheduled_target(row, claim):
+    from services.scheduler.task_executor import ScheduledTaskExecutor
+
+    target = claim.target_context
     snapshot = row["definition_snapshot"] or {}
     if snapshot and (snapshot.get("user_id") != row["user_id"]
                      or snapshot.get("org_id") != claim.org_id or snapshot.get("id") != row["id"]):

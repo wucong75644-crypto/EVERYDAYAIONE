@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -453,23 +454,19 @@ class QueryBuilder:
         sql, params = self.build_statement()
         if not sql:
             return QueryResponse(data=[])
-
-        total_count = None
-
         with self._pool.connection() as conn:
             conn.autocommit = True
             with conn.cursor(row_factory=dict_row) as cur:
-                cur.execute(sql, params)
-                if cur.description:
-                    rows = cur.fetchall()
-                else:
-                    rows = []
+                return self._execute_on(cur, sql, params)
 
-                # count 模式：额外查询总数
-                if self._count_mode == "exact" and self._operation == "select":
-                    count_sql, count_params = self._build_count_query()
-                    cur.execute(count_sql, count_params)
-                    total_count = cur.fetchone()["count"]
+    def _execute_on(self, cur, sql, params) -> QueryResponse:
+        """Execute on a caller-owned cursor without committing its transaction."""
+        cur.execute(sql, params)
+        rows = cur.fetchall() if cur.description else []
+        total_count = None
+        if self._count_mode == "exact" and self._operation == "select":
+            cur.execute(*self._build_count_query())
+            total_count = cur.fetchone()["count"]
 
         # PostgreSQL 返回原生类型（UUID、datetime 等），
         # 统一转为字符串以兼容 Supabase SDK 的行为
@@ -549,6 +546,9 @@ class RpcCaller:
         with self._pool.connection() as conn:
             conn.autocommit = True
             with conn.cursor(row_factory=dict_row) as cur:
+                if self._func_name.startswith("claim_"):
+                    from core.release_gate import require_permit
+                    require_permit()
                 cur.execute(sql, params)
                 if cur.description:
                     rows = cur.fetchall()
@@ -571,6 +571,25 @@ class RpcCaller:
 # 主客户端类
 # ============================================================
 
+class _TransactionQuery(QueryBuilder):
+    def __init__(self, pool, table_name, cursor):
+        super().__init__(pool, table_name)
+        self._cursor = cursor
+
+    def execute(self) -> QueryResponse:
+        sql, params = self.build_statement()
+        return self._execute_on(self._cursor, sql, params) if sql else QueryResponse(data=[])
+
+
+class _Transaction:
+    def __init__(self, pool, cursor):
+        self._pool = pool
+        self.cursor = cursor
+
+    def table(self, table_name: str) -> QueryBuilder:
+        return _TransactionQuery(self._pool, table_name, self.cursor)
+
+
 class LocalDBClient:
     """
     本地 PostgreSQL 客户端，兼容 Supabase SDK 的链式查询接口。
@@ -582,7 +601,14 @@ class LocalDBClient:
     """
 
     def __init__(self, database_url: str, *, min_size: int = 2, max_size: int = 10):
+        from core.release_gate import pool_lease
+        lease = pool_lease()
+        options = {}
+        if lease is not None:
+            from core.release_pool import configure
+            options["configure"] = configure(lease)
         self._pool = ConnectionPool(
+            **options,
             conninfo=database_url,
             min_size=min_size,
             max_size=max_size,
@@ -597,6 +623,12 @@ class LocalDBClient:
             open=True,
         )
         logger.info(f"LocalDB 连接池已创建 | min={min_size} max={max_size} | tz=Asia/Shanghai")
+
+    @contextmanager
+    def transaction(self):
+        """Bind all queries to one connection, including pools in autocommit mode."""
+        with self._pool.connection() as conn, conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
+            yield _Transaction(self._pool, cur)
 
     def table(self, table_name: str) -> QueryBuilder:
         return QueryBuilder(self._pool, table_name)
@@ -677,6 +709,9 @@ class AsyncRpcCaller(RpcCaller):
         async with self._pool.connection() as conn:
             await conn.set_autocommit(True)
             async with conn.cursor(row_factory=dict_row) as cur:
+                if self._func_name.startswith("claim_"):
+                    from core.release_gate import require_permit
+                    require_permit()
                 await cur.execute(sql, params)
                 if cur.description:
                     rows = await cur.fetchall()
@@ -710,7 +745,14 @@ class AsyncLocalDBClient:
     """
 
     def __init__(self, database_url: str, *, min_size: int = 2, max_size: int = 10):
+        from core.release_gate import pool_lease
+        lease = pool_lease()
+        options = {}
+        if lease is not None:
+            from core.release_pool import configure_async
+            options["configure"] = configure_async(lease)
         self._pool = AsyncConnectionPool(
+            **options,
             conninfo=database_url,
             min_size=min_size,
             max_size=max_size,

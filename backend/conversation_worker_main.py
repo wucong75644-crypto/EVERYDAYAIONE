@@ -13,6 +13,11 @@ from core.logging_config import setup_logging
 
 
 async def _run() -> None:
+    from core.release_gate import run_worker
+    await run_worker("actor", _run_admitted)
+
+
+async def _run_admitted() -> None:
     settings = get_settings()
     if not settings.conversation_actor_worker_enabled:
         raise RuntimeError(

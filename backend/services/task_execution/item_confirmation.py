@@ -102,9 +102,10 @@ def offer_proposal(tools, runtime, request, state):
         return
     source = _proposal_source(runtime, request)
     if source:
+        from .chat_grant import selection_hint
         tool['parameters']['properties']['confirmation_proposal'] = {
             'type': 'string', 'enum': [source],
-            'description': '仅在最新用户消息明确确认已有等待项时引用该消息，配合对应版本的content_source逐项提议。同一消息确认多项时在同一批逐项调用，不重复询问。'}
+            'description': '仅在最新用户消息明确确认已有等待项时引用该消息，配合对应版本的content_source逐项提议。同一消息确认多项时在同一批逐项调用，不重复询问。' + selection_hint(runtime, request)}
 
 
 def check_proposal(runtime, request, call, gate):
@@ -192,7 +193,7 @@ def resolve_proposals(runtime, request, calls, gates):
         if not any(_check_directive(c, state, decision) for c in cleaned.values()):
             try:
                 if runtime.task_execution_state is not None:
-                    record_decision(runtime, request, state, decision)
+                    record_decision(runtime, request, state, decision, proposed=True)
             except TaskError as error:
                 invalid = (str(error), '本次确认与已记录的条目不一致。')
             else:
@@ -216,7 +217,7 @@ def directive(request, runtime):
     return revised_approval(runtime, request, value)
 
 
-def record_decision(runtime, request, state, value):
+def record_decision(runtime, request, state, value, *, proposed=False):
     """Bind a validated semantic decision to an authenticated, delivered event."""
     from . import content_objects as content
     from .contracts import TaskError
@@ -246,6 +247,14 @@ def record_decision(runtime, request, state, value):
         proof['recipes'] = recipe_identity(record, sorted(value.approved))
     ledger = runtime.checkpoint_base.setdefault('_media_decisions_v1', {'version':1, 'items':[]})
     previous = next((p for p in ledger['items'] if p['event_id']==proof['event_id']), None)
+    if proposed:
+        proof['proposed_items'] = proof.pop('approved_items')
+    if previous is not None and 'proposed_items' in previous and not proposed:
+        comparable = dict(previous)
+        comparable['approved_items'] = comparable.pop('proposed_items')
+        if comparable == proof:
+            previous.update(proof)
+            del previous['proposed_items']
     if previous is not None and previous!=proof:
         raise TaskError('CONTENT_CONFIRMATION_DECISION_CHANGED')
     if previous is None:
@@ -265,8 +274,11 @@ def record_slot(runtime, state, call, reference, *, compiled=None):
         from .content_blocks import recipe_identity
         from .reducer import digest
         proof['recipes'] = recipe_identity(record, [reference['item_index']])
-        if compiled is not None:
-            proof['compiled_arguments_sha256'] = digest({k:v for k,v in compiled.items() if k != 'source_prompt'})
+    if compiled is not None and (record.version == 3 or call['name'] == 'generate_image'):
+        from .reducer import digest
+        proof['compiled_arguments_sha256'] = digest({k:v for k,v in compiled.items() if k != 'source_prompt'})
+    if call['name'] == 'generate_image' and reference['item_index'] not in record.confirmation_items:
+        proof['requires_review'] = False
     bindings = ledger.setdefault('bindings', {})
     previous = bindings.get(call['id'])
     if previous is not None and previous!=proof:
@@ -313,6 +325,13 @@ def _check_directive(call, state, value, *, allow_new=False):
 MEDIA = frozenset({'generate_image', 'generate_video'})
 def text(request):
     return '\n'.join(part.text for part in request.content if getattr(part, 'type', None) == 'text')
+
+
+def requires_review(state, tool, reference):
+    from .content_objects import _load_record
+    selection = {key: reference[key] for key in ('artifact_id', 'item_index', 'sha256') if key in reference}
+    _, record, _ = _load_record(state, selection)
+    return record.confirmation_tool == tool and selection['item_index'] in record.confirmation_items
 
 
 def slot(state, tool, reference):

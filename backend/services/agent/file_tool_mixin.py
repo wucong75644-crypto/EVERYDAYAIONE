@@ -23,17 +23,20 @@ from loguru import logger
 from services.agent.crawler_tool_mixin import CrawlerToolMixin
 from services.agent.file_delete_mixin import FileDeleteMixin
 from services.agent.file_describe_mixin import FileDescribeMixin
+from services.agent.file_listing_archive import listing_index
 
 
 __all__ = ["FileToolMixin", "CrawlerToolMixin"]
 
 
-def _listing_facts(data, sources):
+def _listing_facts(data, sources, rows=(), total=0):
     """Keep the enumerator's explicit limit flag independent of row count."""
     truncated = data.get("truncated")
     facts = {"workspace_sources": sources}
     if type(truncated) is bool:
         facts.update(coverage="partial" if truncated else "complete", truncated=truncated)
+    if rows:
+        facts["file_listing_archive"] = listing_index(rows, total, scope="workspace", truncated=truncated)
     return facts
 
 
@@ -185,7 +188,8 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
                 status="empty",
                 metadata={"resource_scope": "current"},
             )
-        if path and path != "." and not path.endswith("/") and len(assets) == 1:
+        if (path and path != "." and not path.endswith("/") and len(assets) == 1
+                and not executor.resolve_safe_path(path).is_dir()):
             try:
                 target = executor.resolve_safe_path(assets[0].workspace_path)
             except (FileNotFoundError, PermissionError, ValueError) as error:
@@ -200,18 +204,21 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
         cache = get_file_cache(self.conversation_id)
         lines = [f"当前任务资源 | 共 {len(assets)} 项", "─" * 50]
         sources = {}
-        for asset in assets:
+        rows = []
+        for position, asset in enumerate(assets, 1):
             target = executor.resolve_safe_path(asset.workspace_path)
             if not target.is_file():
                 lines.append(f"  [不可用] {asset.workspace_path}（文件不存在）")
                 continue
             lines.append(self._file_reference_line(executor, target, sources=sources))
+            rows.append((position, asset.workspace_path, sources["list"][-1]))
         return AgentResult(
             summary="\n".join(lines),
             status="success",
             metadata={
                 "resource_scope": "current",
                 "workspace_sources": sources,
+                "file_listing_archive": listing_index(rows, len(assets), scope="current", truncated=False),
                 "asset_ids": [asset.asset_id for asset in assets],
             },
         )
@@ -274,12 +281,15 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
         for d in data["dirs"]:
             lines.append(f"  [目录] {d['name']}/")
 
-        for f in data["files"]:
-            lines.append(self._file_reference_line(executor, Path(f["abs_path"]), sources=sources))
+        rows = []
+        for position, entry in enumerate(data["files"], len(data["dirs"]) + 1):
+            path = Path(entry["abs_path"])
+            lines.append(self._file_reference_line(executor, path, sources=sources))
+            rows.append((position, str(path.relative_to(executor.workspace_root)), sources["list"][-1]))
 
         if data["truncated"]:
             lines.append("结果不完整，请缩小搜索范围；不能据此断言目标唯一。")
-        return AgentResult(summary="\n".join(lines), status="success", metadata=_listing_facts(data, sources))
+        return AgentResult(summary="\n".join(lines), status="success", metadata=_listing_facts(data, sources, rows, total))
 
     async def _search_files(self, executor: Any, args: Dict[str, Any]) -> Any:
         from services.agent.agent_result import AgentResult
@@ -302,17 +312,20 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
         sources = self._directory_sources(executor, [
             Path(hit["abs_path"]) for hit in data["entries"] if hit["is_dir"]
         ])
-        for hit in data["entries"]:
+        rows = []
+        total = len(data["entries"])
+        for position, hit in enumerate(data["entries"], 1):
             if hit["is_dir"]:
                 lines.append(f"  [目录] {hit['path']}")
             else:
                 lines.append(self._file_reference_line(executor, Path(hit["abs_path"]), sources=sources))
+                rows.append((position, hit["path"], sources["list"][-1]))
                 if hit["preview"] is not None:
                     sources.setdefault("read", []).append(sources["list"][-1])
                     lines.append(f"    行 {hit['line']}: {hit['preview']}")
         if data["truncated"]:
             lines.append("结果不完整，请缩小搜索范围；不能据此断言目标唯一。")
-        return AgentResult(summary="\n".join(lines), status="success", metadata=_listing_facts(data, sources))
+        return AgentResult(summary="\n".join(lines), status="success", metadata=_listing_facts(data, sources, rows, total))
 
     # ================================================================
     # file_analyze：数据文件结构读取（Excel/CSV → prescan → Parquet）

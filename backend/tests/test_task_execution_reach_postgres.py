@@ -55,7 +55,7 @@ def scoped(f):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mode',['returned','legacy_collision','domain_unknown','lost_return','lost_receipt','legacy_unlinked','partial','missing_receipt','empty_receipt','not_dispatched','retry_exhausted','retry_wait','failed_after_dispatch'])
+@pytest.mark.parametrize('mode',['like_on','like_off','like_unknown','like_target_only','returned','legacy_collision','domain_unknown','lost_return','lost_receipt','legacy_unlinked','partial','missing_receipt','empty_receipt','not_dispatched','retry_exhausted','retry_wait','failed_after_dispatch'])
 async def test_native_domain_receipt_survives_checkpoint_and_never_resends_for_new_call_id(reach_db,request,mode):
     import asyncio
     from psycopg_pool import ConnectionPool
@@ -63,6 +63,15 @@ async def test_native_domain_receipt_survives_checkpoint_and_never_resends_for_n
     from services.agent.agent_reach.connections import Connections
     f=seed(reach_db);f['org']=str(uuid4())
     runtime,handler,context,call,service,io,_=case()
+    like=mode.startswith('like_')
+    if like:
+        liked=mode!='like_off'
+        args=dict(call.arguments,action='set_like',task='设置点赞',liked=liked)
+        args.pop('content')
+        call=ToolCall(call.call_id,call.name,args)
+        decision=service.policy.decide(call.name,context,call.arguments)
+        assert (decision.outcome,decision.risk_level,decision.replay_requirement)==('allow','safe','record_required')
+        mode='domain_unknown' if mode=='like_unknown' else mode
     raw=task_payload(f)['_task_execution']
     raw.update(org_id=f['org'],image_binding_version=3,steps=[s.model_dump(mode='json') for s in runtime.task_execution_state.steps])
     raw['requirements'][0]['artifact_kind']='receipt'
@@ -88,6 +97,9 @@ async def test_native_domain_receipt_survives_checkpoint_and_never_resends_for_n
     store=TaskOperationStore(DB(),task_id=f['task'],execution_token=f['token'],turn_id=f['turn'],registry=service.registry)
     runtime.task_operation_store=store
     receipt={'action':'create_comment','remote_id':'native-platform-comment','target':call.arguments['url']}
+    if like:
+        receipt={'action':'set_like','target':call.arguments['url']}
+        if mode!='like_target_only':receipt['liked']=liked
     if mode=='missing_receipt':receipt.pop('remote_id')
     if mode=='empty_receipt':receipt={}
     pool=ConnectionPool(psycopg.conninfo.make_conninfo(reach_db,user='everydayai'),min_size=1,max_size=2)
@@ -96,7 +108,8 @@ async def test_native_domain_receipt_survives_checkpoint_and_never_resends_for_n
     if mode=='legacy_collision':
         previous,_=native.reserve(call.call_id,{'id':connection_id,'credential_version':1},'a'*64)
         native.settle(previous,'succeeded',{**receipt,'remote_id':'older-unrelated-operation'})
-    async def platform_fake(_):
+    async def platform_fake(sent):
+        if like:assert sent['liked'] is liked and sent['url']==call.arguments['url']
         from services.tools.dispatcher import current_dispatch_call_id
         native_call_id=current_dispatch_call_id()
         options={} if mode=='legacy_unlinked' else {'native_owner':{'task_id':f['task'],'execution_token':f['token']}}
@@ -115,10 +128,34 @@ async def test_native_domain_receipt_survives_checkpoint_and_never_resends_for_n
         if mode=='lost_receipt':return AgentResult('本地模拟返回缺少receipt字段')
         return AgentResult('本地平台模拟响应',status='partial' if mode=='partial' else 'success',metadata={'platform':'twitter','receipt':receipt})
     io.side_effect=platform_fake
-    result=await execute(runtime,handler,context,call,service)
+    if like:
+        # Replaying directly through the service skips ToolRuntime's admission
+        # selection. Exercise the actual entry and inspect both durable ledgers.
+        from unittest.mock import patch
+        from core.config import get_settings
+        from tests.tool_runtime_support import MockHandlerExecutor
+        async def dispatch(_name,arguments):
+            return await io(arguments)
+        with patch.object(get_settings(),'agent_reach_enabled',True):
+            executor=MockHandlerExecutor(user_id=f['user'],org_id=f['org'],conversation_id=f['conv'],
+                task_id=f['task'],agent_domain='general',allowed_tool_names={call.name},
+                tool_policy_snapshot={'allowed_tools':[call.name]})
+            executor.handler.side_effect=dispatch
+            rt=executor.tool_runtime
+            async def invoke(call_id):
+                life=lifecycle_for(handler,rt.context(call_id),rt.registry,call.name)
+                return await rt.execute(call.name,dict(call.arguments),call_id=call_id,lifecycle=life)
+            result=await invoke(call.call_id)
+            assert runtime.task_execution_state.operations, result.exception
+            if mode!='domain_unknown':
+                again=await invoke('runtime-replay')
+                assert again.execution.replayed and not again.execution.handler_started
+            io.assert_awaited_once()
+    else:
+        result=await execute(runtime,handler,context,call,service)
     if mode not in {'lost_return','legacy_unlinked'}:assert result.exception is None,result.exception
     current=runtime.task_execution_state;op=current.operations[-1]
-    confirmed=mode in {'returned','legacy_collision','lost_return','lost_receipt'}
+    confirmed=mode in {'like_on','like_off','like_target_only','returned','legacy_collision','lost_return','lost_receipt'}
     safe_retry=mode in {'not_dispatched','retry_exhausted','retry_wait'}
     assert op.status==('completed' if confirmed else 'failed_before_dispatch' if safe_retry else 'uncertain')
     if mode=='lost_return':
@@ -150,6 +187,16 @@ async def test_native_domain_receipt_survives_checkpoint_and_never_resends_for_n
     runtime.task_execution_state=restored
     new=ToolCall('new-model-id',call.name,dict(call.arguments));context=replace(context,call_id=new.call_id)
     lifecycle=lifecycle_for(handler,context,service.registry,new.name)
+    if like:
+        from services.task_execution.contracts import TaskError
+        from services.tool_invocation_store import hash_tool_arguments
+        assert proof['args_hash']==hash_tool_arguments(dict(call.arguments))
+        if confirmed:assert proof['receipt']==receipt
+        for change in ({'liked':not liked},{'connection_id':str(uuid4())},{'url':'https://x.com/i/status/456'}):
+            changed=ToolCall('different',call.name,{**dict(call.arguments),**change})
+            with pytest.raises(TaskError,match='ARGUMENTS_CHANGED'):
+                await execute(runtime,handler,replace(context,call_id=changed.call_id),changed,service)
+        io.assert_awaited_once()
     if safe_retry:
         from services.task_execution.contracts import TaskError
         new=ToolCall('corrected-attempt',call.name,{**dict(call.arguments),'content':'已重新确认的最终内容'})

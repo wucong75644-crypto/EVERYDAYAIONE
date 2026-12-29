@@ -147,9 +147,10 @@ def project_messages(messages):
     """Attach facts to this sampling copy only. Compact history may have removed the body."""
     projected = []
     for message in messages:
-        if '_business_facts' in message:
+        if '_business_facts' in message or '_file_listing_archive' in message:
             message = dict(message)
-            facts = message.pop('_business_facts')
+            message.pop('_file_listing_archive', None)
+            facts = message.pop('_business_facts', None)
             if message.get('role') == 'tool' and isinstance(facts, dict):
                 message['content'] = with_facts(message.get('content') or '', facts)
         projected.append(message)

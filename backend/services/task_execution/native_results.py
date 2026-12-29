@@ -104,6 +104,10 @@ class ManagedInvocationLifecycle(ActorToolLifecycle):
         return await super().replay(call,context,decision)
 
     def requires_admission(self, decision):
+        # Reach writes own both the Actor record and the domain receipt.
+        # Generic admission would skip replay() and the operation reservation.
+        if self.spec.name == 'agent_reach' and decision.operation == 'business_write':
+            return False
         return supports_read(self.spec, decision) or decision.replay_requirement == "record_required"
 
     async def lookup(self, call, context, decision, *, executor=None, original_call=None):

@@ -135,6 +135,11 @@ class ResourceSelections:
             if explicit not in {"current", "workspace"}:
                 raise ResourceAccessError("RESOURCE_SCOPE_INVALID", "scope 只能是 current 或 workspace。",
                                           recovery="select_scope")
+            if (explicit == "current" and name in {"file_search", "file_analyze"}
+                    and getattr(owner, "resource_manifest", None) is None):
+                raise ResourceAccessError("RESOURCE_SCOPE_UNAVAILABLE",
+                    "缺少本轮资源清单，请重新附加文件或明确选择 workspace。",
+                    recovery="select_scope", scope="current")
             return explicit
         if name == "file_search" and getattr(owner, "execution_mode", "interactive") == "interactive":
             # Chat uploads (including earlier attachments) live in the same
@@ -176,6 +181,9 @@ class ResourceSelections:
             raise ResourceAccessError("RESOURCE_SCOPE_AMBIGUOUS",
                 "本轮存在多个浏览范围，请明确选择 current（本轮附件）或 workspace（工作区）；没有扩大权限。",
                 recovery="select_scope")
+        if origins == {"current"} and manifest is None:
+            raise ResourceAccessError("RESOURCE_SCOPE_UNAVAILABLE", "本轮附件清单已失效，请重新选择文件。",
+                                      recovery="select_scope", scope="current")
         return next(iter(origins), "current")
 
     def record(self, operation):
@@ -231,13 +239,15 @@ def manifest_matches(manifest, args, access):
     pattern = str(args.get("file_pattern") or "").strip()
     assets = [a for a in manifest.assets if access.permits("list", a.workspace_path)]
     if path and path != ".":
-        matched = [a for a in assets if path in {a.workspace_path, a.name}
-                   or (path.endswith("/") and a.workspace_path.startswith(path))]
+        prefix = str(PurePosixPath(path)).rstrip("/") + "/"
+        matched = [a for a in assets if a.workspace_path.startswith(prefix)]
+        if not matched and not path.endswith("/"):
+            matched = [a for a in assets if path in {a.workspace_path, a.name}]
         if not matched and PurePosixPath(path).parent == PurePosixPath(".") and not path.endswith("/"):
             matched = [a for a in assets if path.lower() in a.name.lower()]
         assets = matched
     if keyword:
-        assets = [a for a in assets if keyword in a.name.lower() or keyword in a.workspace_path.lower()]
+        assets = [a for a in assets if keyword in a.name.lower()]
     if pattern:
         assets = [a for a in assets if fnmatch(a.name, pattern) or fnmatch(a.workspace_path, pattern)]
     return assets
@@ -310,7 +320,7 @@ class WorkspaceReceipts:
 
 
 def public_receipt(item):
-    return {k: v for k, v in item.items() if k not in ('_workspace_sources', '_workspace_requires_boundary')}
+    return {k: v for k, v in item.items() if k not in ('_workspace_sources', '_workspace_requires_boundary', '_file_listing_archive')}
 
 
 def receipt_copy(items, views, *, public=False):
@@ -325,6 +335,7 @@ def receipt_copy(items, views, *, public=False):
             item = public_receipt(item) if public else dict(item)
             if view.replacement is not None:
                 replacement = view.replacement
+                item.pop("_file_listing_archive", None)
                 if not view.verified_empty:
                     item.pop("_business_facts", None)
                     if item.get('type') == 'tool_step':

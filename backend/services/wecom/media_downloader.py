@@ -10,6 +10,7 @@
 自建应用模式下，URL 可直接访问（无 aeskey）。
 """
 
+from core.release_gate import require_permit
 import asyncio
 import base64
 from dataclasses import dataclass, replace
@@ -75,6 +76,7 @@ class WecomMediaDownloader:
 
             # 上传到 OSS
             oss_svc = get_oss_service()
+            require_permit()
             result = await asyncio.to_thread(
                 oss_svc.upload_bytes,
                 content=media.data,
@@ -127,6 +129,7 @@ class WecomMediaDownloader:
         """流式下载，限制 10MB"""
         try:
             async with httpx.AsyncClient(timeout=DOWNLOAD_TIMEOUT) as client:
+                require_permit()
                 async with client.stream("GET", url) as resp:
                     if resp.status_code != 200:
                         logger.warning(

@@ -189,6 +189,11 @@ def get_ws_client(org_id: str | None = None) -> WecomWSClient | None:
 
 
 async def main() -> None:
+    from core.release_gate import run_worker
+    await run_worker("wecom", _run_admitted)
+
+
+async def _run_admitted() -> None:
     setup_logging()
 
     db = get_db()

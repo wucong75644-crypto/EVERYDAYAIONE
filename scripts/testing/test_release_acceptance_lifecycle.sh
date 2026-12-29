@@ -56,6 +56,7 @@ run git init "$seed"
 run git -C "$seed" config user.name lifecycle-test
 run git -C "$seed" config user.email lifecycle-test@example.invalid
 mkdir -p "$seed/deploy" "$seed/scripts/testing"
+cp "$source_root/deploy/release_compatibility.py" "$source_root/deploy/release-compatibility.sh" "$seed/deploy/"
 cp "$source_root/deploy/release.sh" "$seed/deploy/release.sh"
 cp "$source_root/deploy/release-coordination.sh" "$seed/deploy/release-coordination.sh"
 cp "$source_root/deploy/verify-production-database.py" "$seed/deploy/verify-production-database.py"
@@ -66,16 +67,34 @@ printf '%s\n' \
 # Keep the legacy option surface but exercise current test dispatch with a trace-only Python.
 sed -n '/^run_release_tests() {/,/^}/p' "$source_root/deploy/deploy.sh" >> "$seed/deploy/deploy.sh"
 cat >> "$seed/deploy/deploy.sh" <<'DISPATCH'
+# TASK_RELEASE_COMPATIBILITY=1
+# TASK_RELEASE_MAINTENANCE=1
+# TASK_DEPLOY_INVALIDATION_PROTOCOL=1
+# TASK_DEPLOY_RESULT_PROTOCOL=1
+set -e
 echo "$EVERYDAYAI_DOCUMENT_BASE" > "$DEPLOY_ARGS_FILE.docs"
 python3() { echo "$*" > "$DEPLOY_ARGS_FILE.tests"; }
 FRONTEND_ONLY=false BACKEND_ONLY=false SKIP_TEST=false
 run_release_tests
+unset -f python3
+mkdir -p frontend/dist backend
+echo fixture > frontend/dist/index.html
+echo fixture > backend/fixture.txt
+source deploy/release-coordination.sh
+load_release_coordination_config deploy/config.env
+release_lock_token=$EVERYDAYAI_RELEASE_LOCK_TOKEN
+source "$EVERYDAYAI_RELEASE_CALLER/deploy/release-compatibility.sh"
+release_compatibility_final "$@"
+release_remote_state begin "$EVERYDAYAI_RELEASE_COMMIT" "$EVERYDAYAI_RELEASE_SOURCE"
+release_remote_state invalidate
+release_maintenance drain
+if [[ " $* " != *" --frontend-only "* ]]; then release_maintenance start; fi
 DISPATCH
 chmod +x "$seed/deploy/release.sh" "$seed/deploy/deploy.sh" "$seed/scripts/task-worktree.sh"
 printf 'base\n' > "$seed/product.txt"
 printf 'other-base\n' > "$seed/other-product.txt"
 printf 'deploy/config.env\n' > "$seed/.gitignore"
-run git -C "$seed" add deploy/verify-production-database.py deploy/release.sh deploy/release-coordination.sh deploy/deploy.sh scripts/task-worktree.sh product.txt other-product.txt .gitignore
+run git -C "$seed" add deploy/release_compatibility.py deploy/release-compatibility.sh deploy/verify-production-database.py deploy/release.sh deploy/release-coordination.sh deploy/deploy.sh scripts/task-worktree.sh product.txt other-product.txt .gitignore
 # Only the fixture trusts the throwaway key and targets the temporary directory.
 ssh-keygen -q -t ed25519 -N '' -f "$tmp_root/test_key"
 test_fp=$(ssh-keygen -lf "$tmp_root/test_key.pub" | awk '{print $2}')
@@ -171,6 +190,10 @@ if sys.argv[-3:] == ["test@example.invalid", "/var/www/everydayai/backend/venv/b
     if sys.stdin.read() != expected:
         raise SystemExit("数据库核验 fixture 不匹配")
     raise SystemExit(0)
+if sys.argv[-2:] == ["test@example.invalid", "/usr/local/libexec/everydayai-release-maintenance-v1"]:
+    raise SystemExit(subprocess.run([sys.executable, os.environ["TEST_MAINTENANCE"]]).returncode)
+if sys.argv[-2:] == ["test@example.invalid", "/usr/local/libexec/everydayai-release-compatibility-v1"]:
+    raise SystemExit(subprocess.run([sys.executable, os.environ["TEST_C1"]]).returncode)
 command = shlex.split(sys.argv[-1])
 if (sys.argv[-2] != "test@example.invalid"
         or command[:3] != ["bash", "-s", "--"]
@@ -189,6 +212,8 @@ cloud_release() (
 )
 export PATH="$fake_bin:$PATH"
 export FAKE_PRODUCTION="$fake_production"
+export TEST_MAINTENANCE="$source_root/scripts/testing/release_maintenance_fixture.py"
+export TEST_C1="$source_root/scripts/testing/release_compatibility_fixture.py"
 export TEST_DATABASE_GUARD="$source_root/deploy/verify-production-database.py"
 
 if (

@@ -21,6 +21,9 @@ from schemas.message import (
 from config.smart_model_config import get_image_to_video_model
 from services.adapters.factory import DEFAULT_VIDEO_MODEL_ID
 from services.handlers.base import BaseHandler, TaskMetadata
+from services.handlers.media_dispatch import (
+    close_adapter, fail_unsubmitted, submit_once, supports_video_duration,
+)
 
 
 class VideoHandler(BaseHandler):
@@ -58,6 +61,10 @@ class VideoHandler(BaseHandler):
         4. 调用视频生成 API
         5. 将 Provider ID 回填到同一条任务记录
         """
+        # A lost acknowledgement must leave a usable client subscription.
+        if not metadata.client_task_id:
+            metadata.client_task_id = str(uuid.uuid4())
+
         # 1. 提取参数
         prompt = self._extract_text_content(content)
         image_url = self._extract_image_url(content)
@@ -83,6 +90,9 @@ class VideoHandler(BaseHandler):
         n_frames_int = int(n_frames) if isinstance(n_frames, str) else n_frames
         duration_seconds = 10 if n_frames_int <= 125 else 15
 
+        if not supports_video_duration(model_id, duration_seconds):
+            raise ValueError("Unsupported legacy video model or duration")
+
         cost_result = calculate_video_cost(
             model_name=model_id,
             duration_seconds=duration_seconds,
@@ -94,19 +104,12 @@ class VideoHandler(BaseHandler):
 
         # 本地 task.id 是任务生命周期的稳定身份；Provider ID 只在提交成功后回填。
         local_task_id = str(uuid.uuid4())
-        transaction_id = self._lock_credits(
-            task_id=local_task_id,
-            user_id=user_id,
-            amount=credits_to_lock,
-            reason=f"Video: {model_id}",
-            org_id=self.org_id,
-        )
-
         from services.adapters.factory import create_video_adapter
 
         adapter = create_video_adapter(model_id)
 
         generate_kwargs = {
+            "duration_seconds": duration_seconds,
             "prompt": prompt,
             "image_urls": [image_url] if image_url else None,
             "aspect_ratio": aspect_ratio,
@@ -114,6 +117,18 @@ class VideoHandler(BaseHandler):
             "callback_url": self._build_callback_url(adapter.provider.value),
             "wait_for_result": False,
         }
+
+        try:
+            transaction_id = self._lock_credits(
+                task_id=local_task_id,
+                user_id=user_id,
+                amount=credits_to_lock,
+                reason=f"Video: {model_id}",
+                org_id=self.org_id,
+            )
+        except Exception:
+            await close_adapter(adapter)
+            raise
 
         # Provider 调用前先落库，保证 Turn 绑定失败时不会遗留一个已提交但无本地记录的任务。
         try:
@@ -143,12 +158,14 @@ class VideoHandler(BaseHandler):
                     f"Video pre-save refund also failed | tx={transaction_id} | "
                     f"error={refund_err}"
                 )
-            await adapter.close()
+            await close_adapter(adapter)
             raise
 
         try:
-            result = await adapter.generate(**generate_kwargs)
-            external_task_id = result.task_id
+            await submit_once(
+                self.db, adapter, generate_kwargs, local_task_id, model_id, transaction_id,
+            )
+            return metadata.client_task_id
         except Exception as e:
             # API 调用失败，退回积分
             try:
@@ -157,67 +174,26 @@ class VideoHandler(BaseHandler):
                 logger.critical(f"Video refund also failed | tx={transaction_id} | error={refund_err}")
 
             # Smart mode 重试
-            retry_result = await self._attempt_video_sync_retry(
-                prompt=prompt, model_id=model_id, error=str(e),
-                params=params, generate_kwargs=generate_kwargs,
-                user_id=user_id, credits_to_lock=credits_to_lock,
-                message_id=message_id, conversation_id=conversation_id,
-                metadata=metadata, local_task_id=local_task_id,
-            )
+            try:
+                retry_result = await self._attempt_video_sync_retry(
+                    prompt=prompt, model_id=model_id, error=str(e),
+                    params=params, generate_kwargs=generate_kwargs,
+                    user_id=user_id, credits_to_lock=credits_to_lock,
+                    message_id=message_id, conversation_id=conversation_id,
+                    metadata=metadata, local_task_id=local_task_id,
+                )
+            except Exception as retry_err:
+                logger.warning(
+                    f"Video sync retry setup failed | local_task_id={local_task_id} | "
+                    f"error={type(retry_err).__name__}"
+                )
+                retry_result = None
             if retry_result:
                 return retry_result
-            self._update_task_by_id(
-                local_task_id,
-                {
-                    "status": "failed",
-                    "error_message": str(e),
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                },
-            )
+            fail_unsubmitted(self.db, local_task_id, e)
             raise e
         finally:
-            await adapter.close()
-
-        # Provider 成功后只更新预先创建的本地任务，不再插入第二条任务。
-        try:
-            self._update_task_by_id(
-                local_task_id,
-                {
-                    "external_task_id": external_task_id,
-                    "error_message": None,
-                },
-            )
-        except Exception as update_err:
-            logger.critical(
-                f"Video external task binding failed, refunding | "
-                f"local_task_id={local_task_id} | external_task_id={external_task_id} | "
-                f"transaction_id={transaction_id} | error={update_err}"
-            )
-            try:
-                self._refund_credits(transaction_id)
-            except Exception as refund_err:
-                logger.critical(
-                    f"Video external task binding refund also failed | tx={transaction_id} | "
-                    f"error={refund_err}"
-                )
-            self._update_task_by_id(
-                local_task_id,
-                {
-                    "status": "failed",
-                    "error_message": str(update_err),
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                },
-            )
-            raise update_err
-
-        logger.info(
-            f"Video task started | external_task_id={external_task_id} | "
-            f"client_task_id={metadata.client_task_id} | message_id={message_id} | "
-            f"model={model_id} | credits_locked={credits_to_lock}"
-        )
-
-        # 返回 client_task_id（与前端订阅匹配）
-        return metadata.client_task_id or external_task_id
+            await close_adapter(adapter)
 
     async def _attempt_video_sync_retry(
         self,
@@ -258,23 +234,38 @@ class VideoHandler(BaseHandler):
                 f"{model_id} → {new_model}"
             )
 
+            from config.kie_models import calculate_video_cost
             from services.adapters.factory import create_video_adapter
 
+            duration = generate_kwargs["duration_seconds"]
+            if not supports_video_duration(new_model, duration):
+                return None
+            cost = calculate_video_cost(new_model, duration_seconds=duration)
+            if cost["user_credits"] != credits_to_lock:
+                return None
+
             new_adapter = create_video_adapter(new_model)
-            new_tx = self._lock_credits(
-                task_id=local_task_id,
-                user_id=user_id,
-                amount=credits_to_lock,
-                reason=f"Video retry: {new_model}",
-                org_id=self.org_id,
-            )
+            try:
+                new_tx = self._lock_credits(
+                    task_id=local_task_id,
+                    user_id=user_id,
+                    amount=credits_to_lock,
+                    reason=f"Video retry: {new_model}",
+                    org_id=self.org_id,
+                )
+            except BaseException:
+                await close_adapter(new_adapter)
+                raise
 
             try:
                 new_kwargs = {**generate_kwargs}
                 new_kwargs["callback_url"] = self._build_callback_url(
                     new_adapter.provider.value
                 )
-                result = await new_adapter.generate(**new_kwargs)
+                await submit_once(
+                    self.db, new_adapter, new_kwargs, local_task_id, new_model, new_tx, retry=True,
+                )
+                return metadata.client_task_id
             except Exception as retry_err:
                 try:
                     self._refund_credits(new_tx)
@@ -287,54 +278,7 @@ class VideoHandler(BaseHandler):
                 )
                 continue
             finally:
-                await new_adapter.close()
-
-            # API 成功 → 更新同一条预先创建的本地 task。
-            try:
-                retry_params = {
-                    **params,
-                    "_retried": True,
-                    "_retry_from_model": model_id,
-                }
-                self._update_task_by_id(
-                    local_task_id,
-                    {
-                        "external_task_id": result.task_id,
-                        "model_id": new_model,
-                        "status": "pending",
-                        "request_params": {
-                            "prompt": prompt,
-                            "model": new_model,
-                            **self._serialize_params(retry_params),
-                        },
-                        "credits_locked": credits_to_lock,
-                        "credit_transaction_id": new_tx,
-                        "error_message": None,
-                        "completed_at": None,
-                        "started_at": datetime.now(timezone.utc).isoformat(),
-                    },
-                )
-            except Exception as update_err:
-                logger.critical(
-                    f"Video retry task update failed, refunding | "
-                    f"local_task_id={local_task_id} | external_task_id={result.task_id} | "
-                    f"tx={new_tx} | error={update_err}"
-                )
-                try:
-                    self._refund_credits(new_tx)
-                except Exception as refund_err:
-                    logger.critical(
-                        f"Video retry _save_task refund also failed | tx={new_tx} | "
-                        f"error={refund_err}"
-                    )
-                ctx.add_failure(new_model, f"task_update_failed: {update_err}")
-                return None
-
-            logger.info(
-                f"Video retry succeeded | task_id={result.task_id} | "
-                f"model={new_model}"
-            )
-            return metadata.client_task_id or result.task_id
+                await close_adapter(new_adapter)
 
         return None
 
@@ -443,4 +387,5 @@ class VideoHandler(BaseHandler):
             task_data["started_at"] = datetime.now(timezone.utc).isoformat()
 
         # 3. 保存到数据库
+        task_data["request_params"].pop("_legacy_dispatch_v1", None)
         self._insert_task_with_turn_binding(task_data, metadata)

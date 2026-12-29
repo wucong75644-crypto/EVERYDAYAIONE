@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Xiaolan signature expiry hourly
+
+[Timer]
+OnCalendar=hourly
+OnBootSec=2min
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

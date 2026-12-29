@@ -510,6 +510,11 @@ async def test_real_bound_image_entry_activates_before_model_and_blocks_diy_text
             (json.dumps([p.model_dump(mode='json') for p in content],ensure_ascii=False),f['message']))
     db=LocalDBClient(psycopg.conninfo.make_conninfo(ecom_db,user='everydayai'),min_size=1,max_size=3)
     h=handler();h.db=db;h.org_id=None;h._actor_execution_token=f['token']
+    # The live turn rechecks image rollout before disclosing planner tools.
+    from core.config import get_settings
+    settings = get_settings().model_copy(update=dict(chat_image_async_enabled=True,
+        chat_image_allowed_user_ids=f['user'], ecom_image_planning_enabled=True))
+    monkeypatch.setattr("core.config.get_settings", lambda: settings)
     p=prepared();p.stream_kwargs={}
     p.execution_context=replace(p.execution_context,org_id=None,context_scope='user',execution_mode='interactive',
         actor_user_id=f['user'], workspace_owner_id=f['user'], conversation_id=f['conv'], task_id=f['task'],

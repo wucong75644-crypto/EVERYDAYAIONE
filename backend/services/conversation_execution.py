@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from core.release_gate import require_permit
 import asyncio
 from dataclasses import dataclass
 from typing import Any, Mapping, Protocol
@@ -137,6 +138,7 @@ class ConversationExecutionService:
 
     async def claim_serial(self, conversation_id: str) -> GenerationClaim | None:
         from time import monotonic_ns
+        require_permit()
         rpc_started_ns = monotonic_ns()
         data = await self._rpc(
             "claim_next_serial_generation_turn",
@@ -158,6 +160,7 @@ class ConversationExecutionService:
         conversation_id: str,
     ) -> GenerationClaim | None:
         from time import monotonic_ns
+        require_permit()
         rpc_started_ns = monotonic_ns()
         data = await self._rpc(
             "claim_branch_generation_turn",

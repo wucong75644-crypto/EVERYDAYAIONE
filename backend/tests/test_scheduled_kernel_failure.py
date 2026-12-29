@@ -105,4 +105,6 @@ async def test_real_kernel_partial_effect_and_corrected_code(scheduled, km, monk
     assert (await run(code, "original")).outcome == "failed"
     assert (await run(code, "duplicate")).error.kind == "TOOL_DUPLICATE_INVOCATION"
     corrected = await run("print(len(items))", "corrected")
-    assert corrected.status == "success" and corrected.raw.summary.strip() == "1"
+    assert corrected.status == "success"
+    assert corrected.raw.metadata["kernel_session"] == "reused"
+    assert corrected.raw.summary.strip().splitlines() == ["已复用当前内核。", "1"]

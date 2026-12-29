@@ -661,7 +661,7 @@ async def ensure_parquet_cache(
     # V2.2 #20: lazy staging 清理（每目录最多 1h 一次）
     _maybe_cleanup_staging(staging_dir)
 
-    if _snapshot_matches_fp(cache_path, snapshot_path, fingerprint):
+    if await finish_file_io(_snapshot_matches_fp, cache_path, snapshot_path, fingerprint):
         return str(cache_path), None
 
     # V2.2 #12: 软熔断 — 同 fingerprint 文件 5 分钟内不重跑（避免 AI 反复失败烧钱）
@@ -701,7 +701,7 @@ async def ensure_parquet_cache(
         AI/清洗/写盘任意环节失败,df 内存也立刻释放。
         """
         # 双重检查
-        if _snapshot_matches_fp(cache_path, snapshot_path, fingerprint):
+        if await finish_file_io(_snapshot_matches_fp, cache_path, snapshot_path, fingerprint):
             return str(cache_path), None
 
         from services.agent.file_scanners import make_scanner
@@ -864,6 +864,10 @@ async def ensure_parquet_cache(
         strategy = CleaningStrategy.from_decision(decision)
         adapter = _AIDecisionAdapter(decision)
 
+        # The fingerprint is the publication marker. Invalidate under both
+        # existing locks before replacing either part of the cache.
+        snapshot_path.unlink(missing_ok=True)
+        cache_path.with_suffix(".meta.json").unlink(missing_ok=True)
         # 线程池中执行 Excel → Parquet 转换
         # V3.1: scanner 作为最后一个参数传入,复用 _cached_df / _cached_sheet_dfs
         if evidence.path_type == "D":
@@ -903,6 +907,7 @@ async def ensure_parquet_cache(
             schema_fp,
         )
 
+        await finish_file_io(_publish_cache, excel_path, cache_path, snapshot_path, fingerprint)
         logger.info(
             f"file_analyze stage | meta_write_done | src={_fn} "
             f"| elapsed={time.monotonic()-_stage_t:.1f}s "
@@ -953,7 +958,7 @@ async def ensure_parquet_cache_csv(
     流程：
       1. 检测编码（utf-8 / gbk / gb2312 等）
       2. pandas.read_csv 加载
-      3. 写 Parquet + snapshot + 简化 meta.json
+      3. 写 Parquet 和简化 meta.json，验证通过后发布 snapshot
       4. 不调 AI（CSV 结构简单，列名第一行清晰）
 
     返回 (parquet_path, None) — sheet_names 始终为 None
@@ -974,7 +979,7 @@ async def ensure_parquet_cache_csv(
     # V2.2 #20: lazy staging 清理
     _maybe_cleanup_staging(staging_dir)
 
-    if _snapshot_matches_fp(cache_path, snapshot_path, fingerprint):
+    if await finish_file_io(_snapshot_matches_fp, cache_path, snapshot_path, fingerprint):
         return str(cache_path), None
 
     # 新锁协议（与 ensure_parquet_cache 一致）
@@ -994,8 +999,6 @@ async def ensure_parquet_cache_csv(
         except Exception:
             Path(tmp_path).unlink(missing_ok=True)
             raise
-        # v2.2: snapshot 原子写 + 内容指纹
-        _write_snapshot_atomic(snapshot_path, _compute_file_fingerprint(csv_path))
         # 生成简化 meta.json
         from services.agent.file_meta import generate_file_meta, write_file_meta
         from services.agent.excel_cleaner import CleaningReport
@@ -1011,14 +1014,16 @@ async def ensure_parquet_cache_csv(
             formula_skip_reason="csv_no_formulas",
         )
         write_file_meta(str(cache_path), file_meta)
+        _publish_cache(csv_path, cache_path, snapshot_path, fingerprint)
         return len(df)
 
     entry = await _acquire_convert_lock(lock_key)
     try:
         async with entry.lock:
             async with _FileLock(lock_file_path):
-                if _snapshot_matches_fp(cache_path, snapshot_path, fingerprint):
+                if await finish_file_io(_snapshot_matches_fp, cache_path, snapshot_path, fingerprint):
                     return str(cache_path), None
+                snapshot_path.unlink(missing_ok=True)
                 rows = await finish_file_io(_do_convert)
                 logger.info(
                     f"CSV→Parquet | src={Path(csv_path).name} | rows={rows:,}"
@@ -1044,8 +1049,7 @@ def _enrich_meta_v2(
 
     meta = read_file_meta(cache_path)
     if meta is None:
-        logger.debug(f"V2 enrich skipped: meta not found for {cache_path}")
-        return
+        raise OSError("Excel 缓存元数据缺失，未发布快照")
 
     meta.ai_decision = asdict(decision)
     meta.cleaning_strategy = asdict(strategy)
@@ -1113,6 +1117,29 @@ def _snapshot_matches(
         return False
 
 
+def _cache_complete(cache_path: Path) -> bool:
+    from services.agent.file_meta import read_file_meta
+    import pyarrow.parquet as pq
+
+    meta = read_file_meta(str(cache_path))
+    if not (meta and isinstance(meta.summary, dict) and isinstance(meta.schema, dict)
+            and meta.schema and meta.version):
+        return False
+    try:
+        footer = pq.read_metadata(cache_path)
+        columns = {name for name in footer.schema.to_arrow_schema().names if not name.startswith("_is_")}
+        return (footer.num_rows == meta.summary.get("row_count") and columns == set(meta.schema)
+                and all(isinstance(entry, dict) for entry in meta.schema.values()))
+    except (OSError, ValueError):
+        return False
+
+
+def _publish_cache(source, cache_path, snapshot_path, fingerprint):
+    if not _cache_complete(cache_path) or _compute_file_fingerprint(source) != fingerprint:
+        raise OSError("缓存不完整或源文件已变化，未发布快照")
+    _write_snapshot_atomic(snapshot_path, fingerprint)
+
+
 def _snapshot_matches_fp(
     cache_path: Path, snapshot_path: Path, fingerprint: str,
 ) -> bool:
@@ -1120,7 +1147,7 @@ def _snapshot_matches_fp(
     if not cache_path.exists() or not snapshot_path.exists():
         return False
     try:
-        return snapshot_path.read_text().strip() == fingerprint
+        return _cache_complete(cache_path) and snapshot_path.read_text().strip() == fingerprint
     except OSError:
         return False
 
@@ -1129,8 +1156,11 @@ def _write_snapshot_atomic(snapshot_path, content: str) -> None:
     """tmp + rename 原子写入，避免中途崩溃留下半截 snapshot。"""
     snap_str = str(snapshot_path)
     tmp_path = snap_str + ".tmp"
-    Path(tmp_path).write_text(content)
-    os.rename(tmp_path, snap_str)
+    try:
+        Path(tmp_path).write_text(content)
+        os.replace(tmp_path, snap_str)
+    finally:
+        Path(tmp_path).unlink(missing_ok=True)
 
 
 # ── 文件级跨进程锁（fcntl）+ 进程内 refcount 协议 ──
@@ -1633,7 +1663,7 @@ def _convert_excel_to_parquet_with_reader(
             _ai_decision = getattr(ai_decision, "_d", None) if ai_decision else None
             convert_multi_region(
                 excel_path, str(cache_path), regions, sheet_names,
-                resolved_name, src_mtime, src_size, str(snapshot_path),
+                resolved_name, src_mtime, src_size, None,
                 column_mapping=_col_mapping,
                 decision=_ai_decision,
                 strategy=strategy,
@@ -1958,8 +1988,6 @@ def _convert_excel_to_parquet_with_reader(
             f"| chunks={_chunks} | chunk_size={_CHUNK_SIZE:,} | engine=calamine"
         )
 
-    # v2.2: snapshot 原子写 + 内容指纹（tmp+rename，避免中途崩溃留半截）
-    _write_snapshot_atomic(snapshot_path, _compute_file_fingerprint(excel_path))
     logger.info(
         f"Excel→Parquet cache | src={Path(excel_path).name} "
         f"sheet={sheet or 'default'} | rows={row_count:,} "
@@ -2162,8 +2190,6 @@ def _convert_all_sheets_to_parquet_with_reader(
         source_file=excel_path,
     )
 
-    # v2.2: snapshot 原子写 + 内容指纹（tmp+rename，避免中途崩溃留半截）
-    _write_snapshot_atomic(snapshot_path, _compute_file_fingerprint(excel_path))
     logger.info(
         f"Excel→Parquet merge-all | src={Path(excel_path).name} "
         f"| sheets={len(frames)} | rows={len(merged):,} "

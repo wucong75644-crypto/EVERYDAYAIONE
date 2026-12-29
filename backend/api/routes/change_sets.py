@@ -25,6 +25,7 @@ from services.changeset.repository import (
     ChangeSetIdempotencyConflict,
     ChangeSetNotFound,
     ChangeSetRepository,
+    require_commit_row,
 )
 from services.changeset.service import ChangeSetService
 from services.scheduler.scheduled_task_change_adapter import (
@@ -200,6 +201,7 @@ async def confirm_change_set(
             _org_admin(db, str(user_id), org_id)
         except PermissionError:
             raise HTTPException(403, "仅组织管理员可创建 Skill 草稿") from None
+        original = row
         if row.get("status") == "awaiting_approval":
             try:
                 row = repo.transition(
@@ -212,10 +214,12 @@ async def confirm_change_set(
                 row = repo.get(change_set_id, org_id)
                 if row.get("status") == "applied":
                     return {"success": True, "data": _to_dto(row, repo.list_checks(change_set_id, org_id))}
-                if row.get("status") != "committing":
-                    raise HTTPException(409, "Skill 候选状态已变化") from None
-        elif row.get("status") != "committing":
-            raise HTTPException(409, "Skill 候选当前不能创建草稿")
+        try:
+            require_commit_row(row, change_set_id, org_id, original=original)
+        except ChangeSetConcurrencyError as exc:
+            raise HTTPException(409, "Skill 候选状态已变化") from exc
+        if row.get("revision") != confirmation.expected_change_set_revision + 1:
+            raise HTTPException(409, "Skill 候选版本与本次提交不一致")
         repository = SkillRepository(db.pool, DatabaseScope(
             actor_user_id=str(user_id), org_id=org_id, access_kind=DatabaseAccessKind.RUNTIME_ADMIN,
             request_id=str(uuid4()),

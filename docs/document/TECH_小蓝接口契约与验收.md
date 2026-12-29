@@ -1,0 +1,582 @@
+# XL-01 小蓝接口契约与验收
+
+## v1.5 千问附件理解
+
+`GET /api/v1/models` 只向有权访问的员工列出模型。分别读取 capabilities.vision 与 capabilities.video_input，仅布尔 true 可用。两者均开启才允许混合输入。不要从模型名、bootstrap 的生图或视频生成权限推断输入能力。别名、工具、思考模式和原有订阅规则不变。其余模型未新增视觉能力。能力变化后须重新检查整段历史。
+
+`POST /api/v1/chat/completions` 沿用公司登录、组织头、幂等键和 JSON。仅 user 可将 content 改为 1–64 段数组。以下为结构示意，尖括号替换为完整标准 Base64，无空白、换行或外部 URL。
+
+```json
+{
+  "model": "xl-chat",
+  "stream": true,
+  "stream_options": {"include_usage": true},
+  "max_tokens": 512,
+  "messages": [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,<PNG>"}},
+    {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,<MP4>"}},
+    {"type": "text", "text": "比较主图和视频中的商品颜色"}
+  ]}]
+}
+```
+
+| 对象 | 单次请求限制（含全部历史） |
+|---|---|
+| 整包 | UTF-8 序列化后最多 4,194,304 字节，含文本、工具定义、历史、Base64 和 JSON。必须带准确 Content-Length。Base64 长度为 4 × ceil(原字节数 / 3)，净附件总量严格小于 3 MiB |
+| 图片 | 最多 8 张静态 image/png、image/jpeg、image/webp。每张至多 4,000,000 像素且长边不超过 8192 像素 |
+| 视频 | 至多 1 个 video/mp4，单视频轨，最长 60 秒，长边不超过 3840 像素且不超过 8,294,400 像素。服务端检查 MP4 容器、轨道、包和时长，不保证上游接受任意编码 |
+| 并发 | 每个应用工作进程同时处理 1 个附件请求或 ≥512 KiB 的聊天包（含大文本），直到响应结束。Linux 可用内存低于 384 MiB 时拒绝此类新请求 |
+
+附件按原顺序转交百炼。仅作理解，不走生成订单。预留沿用下表，结算按上游 prompt_tokens（含视觉输入）和 completion_tokens，不能再加子项或按 Base64 字符收费。工具续传连同原消息、assistant.tool_calls 和匹配的 tool 消息作为新一轮发起，计入该轮上下文。断流先按原请求号或原路径与原键查账，不换键重放。附件参与请求指纹，账务不保存附件原文。
+
+预扣前拒绝包括 400 invalid_request（结构、长度）、400 invalid_media（附件、数量）、400 unsupported_capability（能力不符）、403 model_forbidden（模型不可用）、503 media_capacity（资源繁忙）。读取 X-Request-Id 和 JSON request_id。已开始 SSE 后按流错误和原单终态核对。不得记录原始附件、凭据或含附件的请求正文。
+
+## 千问 4 双模式（本地候选，优先于历史示例）
+
+GET /api/v1/models 以 id 作为调用值，新增可选 display_name 和 capabilities.thinking。生产配置齐备时共七个别名，四款聊天为 xl-chat、qwen4-max、deepseek-v4-pro、kimi-k2.5。文本仍可直接发送，千问附件按 v1.5 能力位开放，普通、SSE 与本地工具沿用同一个接口。网站订阅不新增千问 4，旧客户端继续用 xl-chat。
+
+| 选择 | 百炼模型 | 思考 | 上下文 / 输出上限 | 每百万输入 / 输出积分 | 输出上限设 160 时预留 |
+|---|---|---|---|---|---|
+| xl-chat 默认快速 | [qwen4-35b-a3b](https://help.aliyun.com/zh/model-studio/qwen4-35b-a3b) | 关闭 | 1,000,000 / 131,072 | 6 / 34 | 6 |
+| qwen4-max 手动选择 | [qwen4-max](https://help.aliyun.com/zh/model-studio/qwen4-max) | high | 1,000,000 / 262,144 | 142 / 425 | 142 |
+
+按照服务端上下文和输出上限预留。未指定输出上限时分别预留 10、253 分。结算优先采用有效供应商积分，否则按实际用量分方向截断后相加，思考消耗计入供应商输出用量。不额外加 1 分。快速版不可用时不自动改用 Max。
+
+## DeepSeek V4 Pro（本地候选，优先于下方历史说明）
+
+小蓝目录返回 deepseek-v4-pro，仍使用公司百炼接入，默认模型仍为 xl-chat。旧输入 deepseek-v3.2 仅作兼容，按 V4 权限校验、出站和记账；响应 model 沿用请求名称。已保存的 V3.2 原单沿原编号查询，不重放。上下文 1,000,000，输出最多 65,536 token，非思考模式，支持普通、流式及本地工具。参考[百炼思考参数](https://help.aliyun.com/zh/model-studio/deep-thinking)与[函数调用](https://help.aliyun.com/zh/model-studio/qwen-function-calling)。
+
+员工估价沿用输入 29、输出 113 积分/百万 token，分方向截断。按完整上下文和请求输出上限预留，max_tokens=160 预留 29，默认最大输出预留 36。余额不足返回 402。实际优先采用有效供应商积分，否则按实际 token 计算，结算释放差额。网站计价保持原状。
+
+## v1.4 增量（优先于旧版示例）
+
+[第四轮步骤](TECH_小蓝联调交接.md)和 [OpenAPI](xiaolan-openapi.json) 同步新增 GET /api/desktop/requests/lookup 与 GET /api/v1/images/{request_id}。前者以企业、员工、原路径和幂等键摘要查账；后者只领取本人已确认且仍有权访问的原图，均不发单、不记账。图片 size=1024x1024 对应 1K 方图，实际像素由供应商决定，不做重采样。生成成功即结算，交付失败走原单恢复。客户端应兼容无响应头的网关断线。
+
+原 deepseek-v3.2 见[百炼下线公告](https://help.aliyun.com/zh/model-studio/model-depreciation)。历史 v1.4 桌面上游曾改用百炼 siliconflow/deepseek-v3.2，参考[百炼工具调用](https://help.aliyun.com/zh/model-studio/qwen-function-calling)，客户端别名和定价保持不变。
+
+## v1.3 增量（本地，优先于原 v1.2 示例）
+
+蓝创有效成员可直接使用 xl-chat（qwen3.8-flash）、deepseek-v3.2、kimi-k2.5、everydayai-image-sunburst、everydayai-wan-3、everydayai-kling-4。按实际可用配置返回，禁止未授权模型直调。网站订阅与网站收费保持不变。视频目录项 capabilities.type 为 video，quote_required 为 true。bootstrap 中可选 video_generation 缺失或 false 时禁用新视频。新增三条视频接口，见[完整报文定义](xiaolan-openapi.json)和[视频联调步骤](TECH_小蓝联调交接.md)。验收须复核发单次数、原单余额差、退款、权限撤销及断线恢复。
+
+**成本与有效期**　[Wan 3.0](https://kie.ai/wan3.0-video) 按输入视频总秒数加输出秒数计，480p、720p、1080p 每秒 8、16、32 点。[Kling 4.0](https://kie.ai/kling-4-0) 的 720p、1080p、4k 无视频参考每输出秒 28.5、42.5、99 点，有视频参考按输出秒数加输入总秒数与输出秒数的较大值，每秒 17、25.5、59 点。1080p、4k HDR 每输出秒另计 8.5、14 点。1 KIE 点按 1 员工积分折算，每单只在最后向上取整，无平台加价。报价窗口从北京时间 2026-12-28 至 2027-01-27 零点前，需重新核价才能续开，既有订单可继续查询。
+
+**账务边界**　[402 迁移](../../backend/migrations/402_desktop_video.sql) 扩展原单路由，需已有 video_generation_cost 枚举。[回退](../../backend/migrations/rollback/402_desktop_video_rollback.sql) 遇视频历史会拒绝，保留原单，不删历史。成功、可信成片和有效正费用三者齐全才按 creditsConsumed 结算，释放差额。明确未受理或失败且零费用退回。受理不明、缺费、超额、成功零费、异常链接均不交付、不猜扣，保留原单待核。后台仅查原任务，不重发，无供应商编号须人工核账。
+
+[主管开发方案](TECH_小蓝公司后端接口开发方案.md) · 交接单 v1.2（2026-12-27） · 基线 `eefb7fc6` · 隔离开发版
+
+### 当前实现范围（A–E）
+
+桌面扫码浏览器回调失败时，记录 X-Request-Id 与 X-Error-Code 即可。[第二轮联调说明](TECH_小蓝联调交接.md)列出可重试条件，客户端仍通过原尝试领取授权。
+
+下文保留 v1.2 目标和验收样例。实际字段以[导出契约](xiaolan-openapi.json)和[联调交接](TECH_小蓝联调交接.md)为准。非生产默认关闭，生产由[服务端装配](../../backend/api/routes/desktop.py)。扫码页与复用的网站回调另计。
+
+- [身份服务](../../backend/services/desktop_identity.py) 仅允许受信企业。首次企微自动加入须有公司批准且未被移除的证据，缺证拒绝。手机登录不自动入企。模型按蓝创授权过滤。
+- [设备会话](../../backend/services/desktop_sessions.py) 使用 PostgreSQL 和 Redis。尝试最长 300 秒，临时码最长 60 秒。仅原发起方凭密钥区分 cancelled 和 expired。刷新不延长设备最长寿命。
+- 纯聊天仅按实际推理费用结算，不另加 1 积分。图片沿用模型定价。未知结果按原请求对账。
+
+- [共享短信](../../backend/services/sms_service.py) 改为按版本激活、原子核销。旧进程无法读取新格式，切换须先验证所有读写端一致，并处理存量验证码或等待有效期结束。回退同样要处理在途短信，不能恢复已消费的验证码。网站开发模拟值不供桌面使用。禁止把调试模式当作实发成功。
+- [认证异常](../../backend/main.py) 不记录认证请求校验原文。可选错误追踪、代理层日志和企业环境仍需单独核实。网站忘密仅在 reset-password 时核销验证码，前端首步只校验格式。企微绑定遇受保护的旧账号时，返回 merge_blocked 和恢复提示，不发登录令牌。
+
+**复验入口**　在已配置的隔离测试环境进入 backend，使用 Python 3.12 和临时 Unix socket Redis，禁止加载真实短信或数据库配置。以下为 A 批本地选择集，执行后检查跳过数，缺 redis-server 时不能据跳过宣称通过。
+
+```sh
+python -m pytest -q tests/test_auth_service.py tests/test_auth_me_endpoint.py tests/test_auth_refresh_route.py tests/test_security_refresh.py tests/test_error_handlers.py tests/test_wecom_oauth_service.py tests/test_wecom_auth_route.py tests/test_sms_delivery.py tests/test_desktop_identity.py tests/test_desktop_phone.py tests/test_desktop_sessions.py tests/test_dependency_manifest.py
+```
+
+## 1. 首期边界
+
+**首版验收目标**　打开小蓝默认显示企业微信登录二维码，首次扫码按准入规则关联或创建公司账号。另支持手机号短信验证码和手机号密码登录。登录后无需填供应商密钥就能对话、调用本机工具、通过文字生成图片、上传参考图生成新图。公司后台能按员工核算用量。禁用成员后停止新调用。原网站登录、聊天和扣费保持可用。
+
+| 组件                      | 本次职责                                                                                |
+| ------------------------- | --------------------------------------------------------------------------------------- |
+| EverydayAi 后端           | 验证身份和企业资格、签发桌面会话、筛选模型、转发模型请求、限流及结算                    |
+| 小蓝本地 Gateway 和客户端 | 发起登录、保护设备凭据、保存会话和记忆、管理个人知识库与 Skills、获取本机授权并执行工具 |
+| 模型供应商                | 根据授权请求生成文本、工具调用建议或图片。密钥只保存在公司服务端                        |
+
+Mac、Windows 与本机浏览器共用本机 Gateway 的公司会话。浏览器不持有公司刷新令牌。未来云端版可复用用户和模型权限，另设网页登录回调。首版不建设云端 OpenClaw、同步聊天库、Skills 商店或个人知识库服务。现有网站的这些功能继续保留。模型请求会携带本次必要上下文，不能承诺内容完全不离开电脑。
+
+## 2. 与网站现状的差异
+
+| 已核入口 | 实施约束 | 回归证据 |
+| --- | --- | --- |
+| [企微路由](../../backend/api/routes/wecom_auth.py) 与 [网站调用](../../frontend/src/services/auth.ts) 使用二维码参数 | 公司页承载扫码，start 默认返回受信扫码页入口，另支持系统浏览器。扩展 [validate_state](../../backend/services/wecom_oauth_service.py) 对应的存储结构，分离身份关联和签发。login_or_create 会登录且可能补成员，禁止直接套用 | 原网站扫码、绑定、取消各跑一遍。桌面回调后查网站 refresh_tokens 无新增 |
+| [刷新服务](../../backend/services/auth_service.py) 返回 token 嵌套对象，检测到已撤销记录重用可按用户全撤。[退出](../../backend/api/routes/auth.py) 仅按提交的刷新凭据哈希撤销 | 见 3.5 的桌面专用提案。网站不改回包或撤销范围 | 两设备加网站同时在线，退出一台后用原访问令牌再调须返回 401 session_revoked，另两端仍可用 |
+| 网站公开模型、会话 generate、WS 票据和 Agent 执行各有宿主 | 新路由只代理推理。目录、直调共用同一授权判定；禁用后的首次新调用不得到达供应商 | 比较前后网站会话、消息、工作区计数与供应商模拟调用数 |
+| [全局校验异常](../../backend/main.py) 通常返回 422 并记录错误详情 | 桌面及 v1 路由在记录前过滤输入并映射为 400。共享企微回调同样保护查询串 | 注入虚构标记到非法输入，扫描响应、代理、应用、追踪，均不得出现原值 |
+
+### 图片链路复用清单
+
+后端相对路径如下。优先提取领域方法，网站整条处理链不可直接当成桌面入口。
+
+| 现有代码 | 直接复用的能力与边界 |
+| --- | --- |
+| config/kie_models.py、services/adapters/kie/configs.py、services/adapters/factory.py、services/subscription_service.py | 读取已有模型注册、订阅和能力限制。只增加小蓝别名映射，不另建供应商模型表 |
+| services/adapters/kie/image_adapter.py、services/adapters/kie/client.py | 复用 generate、参考图 input_urls 转换、单次提交 create_task_once 与 query_task；默认 create_task 重试不能直接沿用。不要重写 Kie 客户端或在桌面端配置 KIE_API_KEY |
+| services/handlers/image_request_settings.py、POST /api/tasks/image/estimate | 复用尺寸归一化、费用预估及当前价格来源。后端直接调用共享逻辑，不必让客户端额外请求预估接口 |
+| services/handlers/image_handler.py、api/routes/webhook.py、services/handlers/chat_image_lifecycle.py | 核对任务提交、回调、结果提取、冻结和成功扣费或失败退款。已有处理器部分路径要求 conversation_id、消息或父任务，优先复用独立入口，否则仅提取公共步骤。禁止伪造网站会话或触发网站 Agent |
+| api/routes/image.py、POST /api/images/upload | 现有上传在工作区开启时会双写网站工作区和 OSS。复用文件校验和受控上传逻辑，避免直接触发网站工作区写入。若需要临时存储，沿用已批准的访问和清理策略 |
+
+### 拟新增路由
+
+| 阶段 | 方法及路径 | 调用方和用途 |
+| --- | --- | --- |
+| P0 | POST /api/desktop/auth/start | 本地 Gateway 发起桌面登录，默认企微 |
+| P0 | POST /api/desktop/auth/exchange | 本地 Gateway 用一次性授权码换取会话 |
+| P0 | GET /api/desktop/bootstrap | 初始化员工、组织、余额、能力及默认模型 |
+| P0 | GET /api/v1/models | 按员工授权发现模型 |
+| P0 | POST /api/v1/chat/completions | 文本、流式输出、工具调用和工具结果续传 |
+| P0 | POST /api/v1/images/generations | 文生图 |
+| P0 | POST /api/v1/images/edits | 图生图（上传参考图生成新图） |
+| P1 | POST /api/v1/embeddings | 本地检索确实需要公司向量模型时接入 |
+
+下列为对七条首期基础路由的补充建议。路径和字段待小蓝确认，交接单要求三种登录可用，未指定必须增加多少条路由。
+
+| 候选 POST 路径（均以 `/api/desktop/auth` 为前缀） | 适用条件 |
+| --- | --- |
+| `/send-code`、`/login/phone`、`/login/password` | 复用网站认证服务并隔离桌面身份，见 3.4 |
+| `/result`、`/cancel` | 默认扫码由事件通知或轮询后通过 result 一次取码，各方式用 cancel 终止旧尝试。若实测可安全直交临时码，须双方改约后才可省略 result |
+| `/refresh`、`/logout` | 原网站撤销语义不足以隔离设备，见 3.5 |
+
+## 3. 企业微信扫码、手机验证码与密码登录（均为 P0）
+
+### 3.1 默认展示二维码
+
+小蓝进入登录页立即调用 start，在原登录页加载公司受信页承载的官方组件，不要求先点按钮。禁止把普通授权链接转成二维码、让手机访问电脑回环地址或把加载完成视为登录成功。
+
+**已核**　[WecomQrLogin.tsx](../../frontend/src/components/auth/WecomQrLogin.tsx) 加载 wwLogin-1.2.7.js，以 id、appid、agentid、编码后的 redirect_uri、state 和 lang 初始化 WwLogin。当前调用未注册直接交给小蓝的成功事件。[企微路由](../../backend/api/routes/wecom_auth.py) 提供公司回调，尚未证实存在可供桌面安全取回结果的会话。先用锁定版本实测 Mac、Windows、本机浏览器的来源、窗口层级、嵌入许可、导航与回调。受限时保留兼容入口，默认直扫仍属未通过。
+
+**拟议报文**　所有方式共用 client_id、platform、org_id、client_state 和 PKCE S256。method 可取 wecom_qr（默认）、wecom_browser、sms、password。仅 wecom_browser 带回环 redirect_uri，其余由受信渠道返回。每次新尝试独立生成 verifier、state，服务端使用短期 attempt_id 绑定方法、组织与 challenge，另发仅 Gateway 保管的领取凭据。以下示例依次为默认 start、响应和取回请求。
+
+```json
+{"client_id":"everydayai-desktop","platform":"windows","org_id":"org_demo","method":"wecom_qr","client_state":"<随机状态>","code_challenge":"<挑战值>","code_challenge_method":"S256"}
+```
+
+```json
+{"attempt_id":"attempt_demo","attempt_secret":"<仅原发起端保存>","qr_page_url":"https://login.example.com/desktop/qr/<单次页面票据>","expires_in":300}
+```
+
+```json
+{"attempt_id":"attempt_demo","attempt_secret":"<仅原发起端保存>"}
+```
+
+1. 企微始终回调公司 HTTPS。默认直扫验证成功后，由公司页向已校验来源及窗口发就绪通知，或 Gateway 限频查询 result。事件仅提示状态，无权直接建立会话。领取凭据不得放入页面、URL、日志或浏览器持久存储。
+2. 优先复用经验证的扫码会话。取回模式按上例 POST result，等待返回 `{"status":"pending"}` 并遵守服务端重查间隔，成功仅向原发起端一次返回 `{"status":"ready","code":"<临时码>","state":"<原客户端状态>"}`。Gateway 校验 state 后走 3.3。取消和过期分别返回 cancelled、expired，停止轮询。领取响应丢失则重开，不重复签发。
+3. 刷新二维码、取消、切换方式时 Gateway 先使旧尝试本地失效，再按取回报文 POST cancel。服务端按尝试原子竞争取消和换码，已取消不可领取或换码。回调在建号前也查有效性。客户端只接纳当前尝试的结果，迟到会话隔离后立即撤销，取消请求失败时仍丢弃旧结果并按过期策略清理。不同设备互不取消。
+
+### 3.1.1 同机系统浏览器兼容入口
+
+客户端先在 127.0.0.1 的随机空闲端口监听固定路径 /oauth/callback，生成独立随机 client_state、code_verifier 和对应的 code_challenge。POST /api/desktop/auth/start 无需登录，按来源限流。下列尖括号均为占位符，域名和 ID 均为示例。
+
+```json
+{
+  "client_id": "everydayai-desktop",
+  "platform": "macos",
+  "method": "wecom_browser",
+  "org_id": "<企业内部组织ID>",
+  "redirect_uri": "http://127.0.0.1:49152/oauth/callback",
+  "client_state": "<客户端随机值>",
+  "code_challenge": "<BASE64URL(SHA256(code_verifier))>",
+  "code_challenge_method": "S256"
+}
+```
+
+platform 允许 macos、windows，Linux 联调可使用 linux。首版组织由公司发行配置预置或服务端映射，用户无需输入。org_id 仅用于定位企业，不能凭它取得成员身份。校验企业启用状态、企微应用配置和小蓝准入策略。只接受上述回环地址、合法动态端口及固定路径，拒绝其他主机、用户信息、查询串、片段和任意跳转。
+
+```json
+{ "attempt_id":"browser_demo", "attempt_secret":"<仅原发起端保存>", "authorization_url": "https://login.example.com/<单次授权入口>", "expires_in": 300 }
+```
+
+返回可在系统浏览器打开的地址。若现有 qr-url 返回二维码组件参数，由公司网页承载该组件。服务端把 desktop 类型、企业、回调、客户端状态和 PKCE challenge 关联到独立的一次性企微 state。复用现有 Redis 原子消费逻辑，建议 5 分钟过期。桌面端不接触企微应用 Secret。
+
+### 3.2 修改现有企微回调
+
+1. 先验证并消费服务端 state，仅由服务端保存的流程类型决定走网站登录、账号绑定还是桌面授权。保留原有网站和绑定行为。
+2. 按原企业配置换取已验证的企微身份。以企业 CorpID 和成员 UserID 关联内部账号。首次登录依照现有准入规则建号。明确禁用、移除或不在授权范围的人员不能通过自动加入逻辑恢复权限。确认最终返回组织与发起组织一致。若 start 后企业应用配置变更或缺失，拒绝本轮并重新发起，禁止回退到全局凭据。仅在权威准入记录能区分首次加入与移除后重登时允许自动补员，无法区分则拒绝并提示联系管理员。
+3. 桌面分支生成随机、一次性、建议 60 秒有效的桌面授权码，绑定用户、组织、客户端、attempt_id 和 challenge，仅系统浏览器入口另绑定精确回环地址。尽量在换码成功时才创建持久会话，避免复用旧流程时额外签发网站刷新令牌。
+4. 默认扫码按 3.1 交付。仅系统浏览器兼容入口 302 到已验证的回环地址，例如 `http://127.0.0.1:49152/oauth/callback?code=<临时码>&state=<client_state>`。客户端校验 state。不得将 access_token、refresh_token、用户资料或企微原始授权码传入此地址。失败只返回安全错误码和原客户端状态。无有效 state 时停留在公司错误页。
+5. 登录响应禁止缓存，代理、应用和监控日志屏蔽授权回调查询串与请求体。浏览器关闭、用户取消或超时后允许重新发起。
+
+### 3.3 换取会话
+
+POST /api/desktop/auth/exchange。下例为浏览器入口。其余三种方式以 attempt_id 代替 redirect_uri，校验原尝试标识及绑定方法，禁止客户端改选回调。
+
+```json
+{
+  "client_id": "everydayai-desktop",
+  "code": "<桌面一次性授权码>",
+  "redirect_uri": "http://127.0.0.1:49152/oauth/callback",
+  "code_verifier": "<客户端保存的原始随机值>"
+}
+```
+
+验证 PKCE、客户端及绑定的返回方式（浏览器精确比对回调地址），原子地一次性兑换。重新确认用户、组织和成员状态。首版设备会话由服务器生成 session_id。示例响应为 200，有效期沿用经确认的公司策略，单位为秒。
+
+```json
+{
+  "access_token": "<短期访问令牌>",
+  "refresh_token": "<仅存于受保护凭据存储>",
+  "token_type": "Bearer",
+  "expires_in": 900,
+  "session_id": "session_demo",
+  "user_id": "user_demo",
+  "org_id": "org_demo"
+}
+```
+
+桌面凭据只授权必要的个人信息、模型调用和会话操作。验证既有网站管理接口不会误认桌面令牌为管理员会话。每次新调用复核会话、企业、成员及模型权限。管理员需核对企微 HTTPS 回调域、可信域、应用可见范围、CorpID 映射及离职同步来源。企业侧离职到成员表更新的时延待测，分别记录事件、落库、首次拒绝时间，不能承诺外部事件即时生效。
+
+### 3.4 两种手机登录
+
+[网站路由](../../backend/api/routes/auth.py)、[请求模型](../../backend/schemas/auth.py)、[账号服务](../../backend/services/auth_service.py) 与 [短信服务](../../backend/services/sms_service.py) 在本树的行为如下。所有路径为 POST，前缀 /api/auth。
+
+| 网站路径 | 实际字段 | 桌面处理 |
+| --- | --- | --- |
+| /send-code | phone、purpose，登录用 login | 复用发送服务，服务端固定用途。基线网站路由未判断 false，缺配置有模拟成功分支；本批已在认证服务拦截 false，桌面不得据此报告真实发送 |
+| /verify-code | phone、code、purpose | 原用于忘记密码第一步，尽管注释称不消费，实际经 _verify_code 成功即删除，登录前禁止调用 |
+| /login/phone | phone、code | 复用登录验证码核销和已绑定账号查找，不自动注册 |
+| /login/password | phone、password | 复用密码校验和账号状态检查，补企业验证 |
+| /login/org | org_name、phone、password | 复用企业与成员有效性规则，组织从受信配置确定。原流程写 current_org_id，桌面不得切换网站当前企业 |
+
+**候选桌面调用**　用 3.1 公共字段调用 start，选择 sms 或 password，仅返回 attempt_id、attempt_secret、expires_in。下面依次为短信发送、短信登录和独立的密码登录请求。示例均为占位，phone 按网站大陆手机号格式，code 为 4–6 字符串，普通与企业密码均为 6–32 字符，企业全称在网站模型为 1–100 字符。
+
+```json
+{"attempt_id":"sms_demo","attempt_secret":"<原端凭据>","phone":"<已绑定手机号>"}
+```
+
+```json
+{"attempt_id":"sms_demo","attempt_secret":"<原端凭据>","phone":"<已绑定手机号>","code":"<短信码>"}
+```
+
+```json
+{"attempt_id":"pwd_demo","attempt_secret":"<原端凭据>","phone":"<已绑定手机号>","password":"<仅本次输入>"}
+```
+
+- send-code 仅在短信服务确认受理后返回 `{"message":"验证码已发送"}`，不承诺已送达。Redis 有效期 300 秒。基线成功路径分步读取和删除，本批网站和桌面共享同一原子比较并消费操作，防止并发双用或误删新码。重发覆盖及失败清理要按版本核对。核实来源、手机号、组织、尝试次数和发送成本限制，未核实限额前不启用真实短信。
+- 两种登录只复用认证步骤，不执行网站签发、记录网站成功或写入全局组织。拒绝未绑定、成员无效、跨企业和身份冲突，不自动加企或合并。通过后返回与 3.1 ready 同形的一次性码并核对 state。两种方式均如下换码，响应同 3.3。原始密码及短信码只供当次认证，清除输入并屏蔽应用、代理和错误追踪中的手机号、验证码和密码，包括开发调试日志。
+
+```json
+{"client_id":"everydayai-desktop","attempt_id":"sms_demo","code":"<桌面临时码>","code_verifier":"<本次原值>"}
+```
+
+- 格式不符返回 400 invalid_request，验证码错误、过期或密码不匹配返回 400 invalid_grant，统一文案避免暴露账户是否存在。身份已证实但无准入资格按 403 处理。限流返回 429 rate_limited 和 Retry-After 秒数，客户端倒计时，不自动重发。发送服务不可用返回 503 service_unavailable，结果不明先等待。
+
+### 3.5 设备会话差异提案（待双方确认）
+
+- `POST /api/desktop/auth/refresh` 提交 `{"refresh_token":"<设备当前凭据>"}`，按服务端凭据记录识别设备，原子轮换并返回 3.3 同形对象。保留 session_id、组织和权限上限，重新查实时资格。客户端串行刷新，旧值重放只能影响本设备会话族。
+- `POST /api/desktop/auth/logout` 带访问头与组织头，提交同形请求，校验同一设备后撤销整条设备会话，返回 `{"message":"已退出登录"}`。本机清理凭据，网络失败不得显示服务端已撤销。访问已过期时先按策略刷新，刷新失效走重新登录或管理员撤销。
+- 服务端每次检查会话撤销状态。刷新与退出并发时，退出后不得残留有效子令牌。桌面凭据不能用于网站管理、WS 票据、网站刷新，网站凭据也不能兑换桌面权限。若决定共用旧路径，须先证明上述隔离并对齐嵌套回包。
+
+## 4. 员工初始化及模型目录
+
+所有公司 API 均走 HTTPS，仅同机兼容回环回调使用 HTTP。除登录前的授权尝试、发码、认证、取回、取消、换码和刷新外，受保护接口使用 HTTPS、`Authorization: Bearer <access_token>` 和 `X-Org-Id: <org_id>`。企业上下文必须与当前会话匹配。用户、角色、可用余额、价格和供应商均从服务端解析。限制请求体大小和并发，不能接受客户端指定供应商密钥、任意上游 URL 或扣费账户。
+
+GET /api/desktop/bootstrap 示例
+
+```json
+{
+  "user": { "id": "user_demo", "display_name": "测试员工" },
+  "org": { "id": "org_demo", "name": "示例企业" },
+  "credits": { "balance": 1200, "unit": "积分" },
+  "model_base_url": "https://api.example.com/api/v1",
+  "default_model": "xl-chat",
+  "capabilities": {
+    "chat": true,
+    "image_generation": true,
+    "image_edit": true,
+    "embeddings": false
+  }
+}
+```
+
+model_base_url 使用已批准的公司 HTTPS 来源，客户端固定信任范围。无可用聊天模型时 default_model 为 null，chat 为 false，仍可登录查看原因。余额沿用现有计费精度和账户归属。初始化和查询模型不扣费。
+
+**积分展示和刷新**　小蓝复用 OpenClaw 账号菜单、设置、模型选择和对话生图，在会话右上角“会话访问权限”旁展示 credits.balance。后端优先调用 [CreditService.get_balance](../../backend/services/credit_service.py)，不新增余额账本或查询路由。现有锁定会先扣减 users.credits，显示可用余额，冻结变化不能当作最终费用。
+
+登录后首次读取，每轮聊天和图片结算提交后重新读取 bootstrap。断流或超时尚未确认时显示“结算中”，按受限退避重查，恢复前台再同步。余额变化不能证明某一笔已结算，若无法获知终态，先对齐按原请求号返回状态的机制。失败保留最近值并标记待更新，零余额正常显示，退出清空；按会话、组织和请求顺序丢弃迟到响应。联调记录冻结、结算或退款提交时间和首次新值可见时间，覆盖多端并发、断线恢复及切换账号，交接实测时延。
+
+GET /api/v1/models 示例（节选）
+
+```json
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "xl-chat",
+      "object": "model",
+      "created": 0,
+      "owned_by": "everydayai",
+      "capabilities": { "type": "chat", "stream": true, "tools": true, "vision": true, "video_input": true, "thinking": false },
+      "context_window": 1000000,
+      "max_output_tokens": 131072
+    },
+    {
+      "id": "everydayai-image-sunburst",
+      "object": "model",
+      "created": 0,
+      "owned_by": "everydayai",
+      "capabilities": { "type": "image", "generation": true, "edit": true }
+    }
+  ]
+}
+```
+
+模型 ID 是稳定的公司别名。用同一份服务端策略计算目录、默认模型与实际授权。仅发布已验证支持的能力和真实限制。企业策略或模型状态改变时，旧客户端绕过列表直接请求也要重新验证。无权限时不能静默改用更贵的模型。
+
+## 5. 模型请求与返回契约
+
+采用 OpenAI Chat Completions 兼容子集。模型基址以 /api/v1 结束，客户端拼接 /models 或 /chat/completions。无需首版实现 Responses API。成功响应直接返回下列结构，不加网站统一业务包裹。
+
+每次生成携带 `Idempotency-Key`（客户端为单次推理生成的唯一值，重试不变）和可选 `X-Task-Id`（关联同一小蓝任务的多次推理）。服务端返回 `X-Request-Id`，用于脱敏排障。小蓝适配器负责注入这些头，不能依赖通用 SDK 默认发送。
+
+**客户端约定**　ID 和令牌均按字符串传递，时间戳和秒数为整数，能力开关为布尔值。文本上限两个字段互斥，temperature 按目标模型范围校验。登录、bootstrap 及 v1 的成功示例均为拟议顶层 JSON；回调走 302，流使用 SSE。服务端拒绝未知的提权参数，网关不得转发任意上游头。
+
+### 5.1 文本及工具调用
+
+POST /api/v1/chat/completions，Content-Type 为 application/json。基础支持 model、messages、stream、temperature、max_tokens 或 max_completion_tokens、tools、tool_choice、stream_options.include_usage。默认 stream 为 false。明确不支持的能力返回可识别的 400，不能悄悄丢弃工具定义。至少验证一个可流式调用工具的模型。
+
+```json
+{
+  "model": "xl-chat",
+  "messages": [
+    { "role": "system", "content": "按需使用工具。" },
+    { "role": "user", "content": "查询演示设备状态" }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "device_status",
+        "description": "查询演示状态",
+        "parameters": { "type": "object", "properties": {}, "additionalProperties": false }
+      }
+    }
+  ],
+  "tool_choice": "auto",
+  "stream": false
+}
+```
+
+普通回答返回 assistant.content 和 finish_reason 为 stop 或 length。工具调用示例
+
+```json
+{
+  "id": "chatcmpl-demo",
+  "object": "chat.completion",
+  "created": 1800000000,
+  "model": "xl-chat",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "call_demo",
+            "type": "function",
+            "function": { "name": "device_status", "arguments": "{}" }
+          }
+        ]
+      },
+      "finish_reason": "tool_calls"
+    }
+  ],
+  "usage": { "prompt_tokens": 40, "completion_tokens": 12, "total_tokens": 52 }
+}
+```
+
+公司服务仅转发结构化工具调用。由本机小蓝批准并执行，拒绝或失败也由本机报告。下一次推理保留原消息、assistant.tool_calls 和对应的 tool_call_id，使用新幂等键。支持多工具时按 ID 准确关联。示例为追加的两条消息。
+
+```json
+[
+  {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+      {
+        "id": "call_demo",
+        "type": "function",
+        "function": { "name": "device_status", "arguments": "{}" }
+      }
+    ]
+  },
+  { "role": "tool", "tool_call_id": "call_demo", "content": "在线" }
+]
+```
+
+### 5.2 流式响应
+
+stream 为 true 时返回 text/event-stream，UTF-8，每个事件以两个换行结束。禁用该路由代理缓冲，验证首条增量在生成结束前抵达。以下为请求 include_usage 时的最小示例。
+
+```text
+data: {"id":"chatcmpl-demo","object":"chat.completion.chunk","created":1800000000,"model":"xl-chat","choices":[{"index":0,"delta":{"role":"assistant","content":"你好"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-demo","object":"chat.completion.chunk","created":1800000000,"model":"xl-chat","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-demo","object":"chat.completion.chunk","created":1800000000,"model":"xl-chat","choices":[],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}}
+
+data: [DONE]
+
+```
+
+工具流通过 choices[].delta.tool_calls[] 传递 index、首次出现的 id、type、function.name 和分段的 function.arguments 字符串。客户端按 index 拼接，结束原因为 tool_calls。不得把工具调用塞进普通文本。流开始后发生错误时发送结构化 error 事件并关闭，不能伪造成功结束或从头重复生成。
+
+工具分片示例（仅展示 choices，完整事件沿用上面的外层字段）。客户端按同一 index 拼出 `{}`，收到结束事件后才交本机审批。
+
+```text
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_demo","type":"function","function":{"name":"device_status","arguments":"{"}}]},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+```
+
+### 5.3 文生图与图生图（均为 P0）
+
+客户端只选择公司模型别名。有参考图调用 edits，无参考图调用 generations。服务端先按下表解析现有模型 ID，再校验该具体模型的企业授权、参数和价格。模型列表中的 generation 和 edit 单独计算，bootstrap 对应字段表示至少有一个模型可用。两项都无权使用时隐藏该别名。
+
+| 公司别名 | generations 文生图 | edits 图生图 |
+| --- | --- | --- |
+| everydayai-image-sunburst | gpt-image-2-5-sunburst-text-to-image | gpt-image-2-5-sunburst-image-to-image |
+
+两个接口都使用第 4、5 节的身份和幂等请求头。首版 n 默认且仅支持 1，表示输出一张，与参考图数量无关。size 支持 auto 和 1024x1024，后者映射到 1:1、1K。其他尺寸和背景参数根据现有适配器及计费能力开放。不能准确映射时返回 400，禁止静默改变计价档位。
+
+#### 文生图
+
+POST /api/v1/images/generations，Content-Type 为 application/json。要求非空 prompt，不接受参考图。
+
+```json
+{
+  "model": "everydayai-image-sunburst",
+  "prompt": "画一只蓝色长耳兔，白色背景",
+  "size": "1024x1024",
+  "n": 1,
+  "response_format": "b64_json"
+}
+```
+
+#### 图生图
+
+POST /api/v1/images/edits，Content-Type 为 multipart/form-data。按交接单引用的 OpenClaw extensions/openai/image-generation-provider.runtime.ts 格式（待小蓝提供锁定版本抓包复核），文件字段使用重复的 `image[]`，标量字段按字符串解析。以下是表单示意，实际发送时由 HTTP 库生成 boundary。
+
+```text
+model=everydayai-image-sunburst
+prompt=保留参考图中兔子的轮廓，将背景改成浅蓝色
+size=1024x1024
+n=1
+response_format=b64_json
+image[]=@reference.png
+```
+
+至少接收一张有效参考图，首版覆盖 PNG 和 JPEG。按已注册模型和服务端现有限制校验数量、真实格式、大小与尺寸，在联调说明中写明上限。按输入顺序将已验证文件转换成供应商可读取的受控短期地址，由现有适配器填充 input_urls。只处理本次获授权上传的文件，不接受任意外部 URL 或本机路径。缺图、超限、无效文件必须在提交及扣费前拒绝，不降级为文生图。首期范围为参考图生成，未验证的 mask 局部重绘返回 400 unsupported_capability。
+
+**基线限制与实现检查**　[适配配置](../../backend/services/adapters/kie/configs.py) 两个编辑模型均列出 16 张、单张 30 MB、提示词 20000 字符。[网站上传](../../backend/api/routes/image.py) 的 100 MiB 不直接继承。联调前确认 MB 换算、总请求字节、解码像素、边长和输出上限，取代理、服务和模型可承受值中最严者。逐项测上限和上限加一，限制解码资源并清理失败残留。
+
+[resolve_image_generation_settings](../../backend/services/handlers/image_request_settings.py) 与 build_image_generate_kwargs 负责归一化入口核对。[图片适配器](../../backend/services/adapters/kie/image_adapter.py) 的 generate 仅在有图时调用 validate_image_urls，故 edits 必须先验非空。复用 _build_input_params、query_task 和 parse_callback 的语义，抽出单次提交边界。检查 [create_task_once](../../backend/services/adapters/kie/client.py) 的调试日志、默认重试和旁路上传路径，禁止发送未批准副本或记录 prompt_preview。Sunburst 两条映射在[注册配置](../../backend/config/kie_models.py)的 1K 用户价均为 6 积分，仅作基线对照，测试按同版本实际定价断言。
+
+#### 两个接口的共同返回与结算
+
+未传 response_format 时默认 b64_json。成功时均返回 HTTP 200 和实际图片，供小蓝本地保存。
+
+```json
+{ "created": 1800000000, "data": [{ "b64_json": "<图片内容的Base64占位符>" }] }
+```
+
+若支持 url，仅返回短时有效、由公司控制的 HTTPS 下载地址。明确过期时间与大小限制。不得把 Kie 任务 ID 或网站消息 ID 当成图片返回。
+
+- 对外首选同步 HTTP，对内复用 Kie 异步任务。关联公司请求标识、供应商任务和原积分交易。沿用已有回调或查询机制，回调和轮询同时到达时只结算一次。
+- 提交结果不确定、客户端断开或网关超时后，先按原任务对账。同一幂等键不能再次创建任务或重复扣费。图生图的请求比对应包含参考图内容和顺序，不依赖随机表单边界或临时 URL。
+- 复用现有成功确认、失败退款逻辑。若需绕开网站处理器，须验证提取后的路径仍覆盖授权、结算及异常恢复。不能只调供应商绕过计费，也不能在已有扣费路径外再扣一次。
+- 实测生成耗时若超过代理或客户端等待上限，先报告数据并与小蓝项目约定恢复方式。不得擅自把成功响应改成异步任务格式。
+
+### 5.4 向量检索（P1）
+
+向量接口接受 model 与 input，返回带 index 的 embedding 数组。未实现时 embeddings 保持 false。个人知识库和 Skills 不依赖该接口上线。
+
+## 6. 计费、异常和数据边界
+
+1. 明确现有网站按个人还是企业账户结算、模型别名映射、图片单价、文本用量算法。沿用原方案，不另建积分余额。若网站业务包含额外 Agent 费用，先分清哪些适用于纯推理。由服务端记录实际供应商用量，禁止客户端上报价格。
+2. 先验授权、余额和请求参数，再进入现有计费流程。按原有预扣或冻结机制结算实际用量，处理差额。确认未产生费用的失败释放冻结，桌面聊天按下述证据判定。已产生用量的取消、断流、上游超时按核实后的原规则结算，无法确认时进入对账流程。避免重试后重复计费或永久冻结。
+3. 用现有持久化任务或交易机制保证同一企业、用户、接口、幂等键最多一次有效结算。相同键不同请求返回 409。相同请求处理中返回 409 request_in_progress。已完成可安全重放则返回原结果，否则返回 409 request_already_completed 和原请求标识。不得为重放新增长期聊天内容存储。跨进程并发、进程重启和上游重试均需测试。一个任务内不同模型轮次允许分别计费。
+4. 日志保留请求标识、来源应用、模型别名、用量、延迟、结算状态和脱敏错误。排除访问凭据、授权码、原始消息、工具参数及结果、图片和文件内容。检查中间件、代理日志、错误追踪和模型观测链路。不得自动把小蓝请求写入现有网站聊天记录或知识库。
+5. 仅以服务端批准的组织和设备会话调用模型。本地文件权限由小蓝控制。撤销公司访问不会自动清除员工电脑的个人文件。禁用公司账号后不允许自动回退到共享密钥。
+
+**桌面聊天单次传输（JSON 与 SSE）**　[聊天入口](../../backend/api/routes/desktop_chat.py)在派发前复核会话、组织和模型授权。通过复核只允许继续。[网关](../../backend/services/model_gateway.py)为本次调用传递独立的[派发记录](../../backend/services/model_dispatch.py)，不交给模型。原生 DashScope 两条流路径在调用 `client.stream` 前标记可能已发。其他适配器或覆盖实现从调用前就按可能已发处理。标记不能证明上游收件。
+
+结算在首次等待前同步尝试封闭发送路径。只有原生网关会话与本次请求持有同一记录，且封闭先于发送标记成功，才可据此认定未发，迟到的发送也会被拦下。可信用量优先按原单结算，金额异常或超出预留转待核。没有用量时，仅首片前明确拒绝或已证未发才释放一次。其余保留预留并查原单。超时、取消、断流、没有首字或未观察到网络请求都不足以单独退款或重发。
+
+此判断限同一事件循环内的单次采样。历史未决单和进程中断后缺证的请求仍须对账。新增传输路径、跨线程或多次采样需另核。隔离传输替身不能证明真实供应商收件或覆盖所有断线时序。
+
+错误响应示例，异常信息不透传供应商内部请求或密钥。
+
+```json
+{
+  "error": {
+    "message": "当前积分不足",
+    "type": "billing_error",
+    "code": "insufficient_credits",
+    "param": null
+  },
+  "request_id": "req_demo"
+}
+```
+
+| HTTP | 建议 code | 客户端动作 |
+| --- | --- | --- |
+| 400 | invalid_grant、invalid_request、unsupported_capability | 授权过期或已使用时重新发起登录，参数错误提示修正 |
+| 401 | token_expired、session_revoked | 仅过期时刷新一次，撤销或刷新失败则重新登录 |
+| 402 | insufficient_credits | 提示余额不足，停止重试 |
+| 403 | org_forbidden、user_disabled、model_forbidden | 停止访问，提示联系管理员 |
+| 409 | idempotency_conflict、request_in_progress、request_already_completed | 不自动换新键重发，显示请求标识 |
+| 429 | rate_limited | 返回 Retry-After，按等待时间重试 |
+| 502 / 503 / 504 | upstream_error、service_unavailable、upstream_timeout | 只在未收到有效输出且可确认重试时沿用原幂等键 |
+
+旧网站路由保持原错误契约。新增路由统一使用上述错误结构，联调说明写明两者差异。
+
+### 6.1 持久化和故障注入
+
+建议以组织、员工、规范化路由、幂等键建立持久唯一约束，记录 request_id、请求摘要、定价版本、交易引用、供应商引用和状态。摘要覆盖规范化参数及有序文件内容摘要，不落原文。先核对现有表能否表达，新增列、索引、保留期和清理任务须单独审定。
+
+| 故障注入点 | 恢复依据 | 必须满足 |
+| --- | --- | --- |
+| 两进程同时抢占 | 唯一写入获胜方才允许预扣，重复方读取原状态 | 受理一次，原交易唯一，变更图片顺序返回冲突 |
+| 冻结后进程退出 | 按原交易核对，有明确未发出证据才允许续跑或释放 | 不二次冻结。提交前持久标记提交中 |
+| 提交后丢响应或落库失败 | 已知任务号则查原任务，未知则挂起核账并告警，交账务负责人查供应商记录 | 无依据不重发、不擅自退款，超期未决可定位 |
+| 重复回调与轮询竞争 | 核实来源及任务归属，条件更新抢占结算，账本按操作号去重，崩溃后从原流水恢复 | 成功净扣等于核准价格，明确无用量失败净扣零，终态冻结归零 |
+| 已计费但响应未送达 | 可安全恢复时仅向原授权主体交付，不能恢复则回原请求号与 409 | 不以客户端超时推定供应商失败，不新建长期内容库 |
+
+## 7. 实施顺序与交付验收
+
+| 批次 | 先交付的可用路径 | 必测场景 |
+| --- | --- | --- |
+| A | 默认企微扫码、短信、密码 → 换码 → bootstrap → 退出 | 二维码首屏加载和过期刷新、错误验证码和密码、切换后旧扫码迟到、首次建号、老账号、扫码取消、授权码重放、错误 PKCE、回调不匹配、禁用用户、跨企业、刷新及单设备退出 |
+| B | 模型目录 → 非流式聊天 → 积分流水 | 授权模型过滤、禁用模型直调、余额不足、正常扣费、重复请求、并发和重启后的账务一致性 |
+| C | 流式聊天 → 工具调用 → 本机回传结果 | 普通文本、中文分片、参数分片、多工具 ID、拒绝执行、断流、取消、超时、用量及退款 |
+| D | 文生图和图生图 → 本地保存 | Sunburst 跑文生图和图生图，验证两条映射并拒绝 Flare、输入顺序、输出可解码、按模型分别授权、费用与原价格一致 |
+| E | 图片异常恢复及网站回归 | 缺图、格式错误、超限、无权限均不提交或扣费。验证超时重试、重复回调、轮询竞态、失败退款。小蓝不新增网站会话或工作区文件，原网站上传与生图保持可用 |
+
+**A 批补充验收**　对同一个已绑定员工，Mac、Windows、本机浏览器分别走三种方式，逐次比对 user_id、org_id、权限、账本归属，固定账本快照时余额一致。另测未绑定、已移除、配置丢失、重复领码、假来源消息、跨设备领取、短信限流、并发核销、取消与换码竞争。旧网站找回密码、扫码绑定、企业登录必须回归。测试仅用模拟短信，真实发送另行授权。B–E 各测右上角余额在确认、退款、断流后与服务端一致。
+
+**核算验收样例**　同一组织下员工甲发起两轮工具对话，第二轮重复一次；乙发起一次 1K 生图。按 org_id、user_id、来源、request_id 关联用量与原流水，甲仅两笔有效推理，乙仅一笔。按使用时价格核对每笔净额和账户总差，汇总不含网站或其他组织记录。先验证现有管理端查询能否按员工归集，缺维度时提交最小扩展评审，不默认新建报表系统。
+
+**隔离回归入口**　在依赖及测试配置就绪的隔离后端执行以下既有用例，先检查旧行为。新增 A–E 套件须另交命令、候选 SHA、失败样本与复验结果。
+
+```sh
+cd backend
+python -m pytest -q tests/test_auth_service.py tests/test_wecom_oauth_service.py tests/test_kie_image_25.py tests/test_kie_image_fallback.py
+```
+
+先用模拟企微和供应商、隔离数据库与 Redis 跑自动化测试。真实企业登录及计费模型联调另行安排获准的测试账号、测试额度与环境。禁止以模拟通过代替真机联调。
+
+D、E 均为首期验收项。实施后由文档负责人整理以下联调包，另获授权再外发。
+
+- 三端扫码录屏与回调证据、组件版本和可信来源、取消与过期事件、原端领取示例、手机字段及限流、同账号比对、积分刷新时延。
+- 图片复用清单，标明具体复用函数、必要改动及理由。提供两种 HTTP 请求样例、两条 Sunburst 映射和 Flare 拒绝的测试结果、图像限制、超时和结算说明。
+
+- 实际路由、OpenAPI 文件、字段类型、响应包裹、凭据刷新与注销样例、模型别名及支持能力。全部使用虚构数据。
+- 不含密钥的测试环境接入说明、可执行的接口测试命令、SSE 文本和工具调用分片样例、计费前后断言。
+- 需要企业管理员配置的回调域名、可信域和应用可见范围，列出已有配置与待办。说明设备撤销和员工离职生效方式。
+- 改动文件、测试结果、未覆盖项、兼容性差异、上线和回滚步骤。若需新增表、迁移或改变计费，单独列出待确认事项。不要自行发布。

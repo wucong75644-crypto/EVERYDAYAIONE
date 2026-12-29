@@ -741,6 +741,12 @@ async def run_tools(read_db,monkeypatch,tmp_path,tool,order,point,*,selected=Non
             for m in messages if m.get('role')=='tool'])))
         assert sorted(starts)==sorted(entered)
 
+        if tool == 'joint' and rejected == 'generate_image':
+            assert sorted(entered) == ['code_execute','file_search']
+            assert sorted(rows) == [('code_execute','succeeded'),('file_search','succeeded')]
+            assert [op['status'] for op in operations] == ['completed']
+            assert not children and not fees
+            return
         if rejected:
             expected_names = [n for n in names if n != rejected]
             assert sorted(entered) == sorted(expected_names)
@@ -846,7 +852,7 @@ async def run_tools(read_db,monkeypatch,tmp_path,tool,order,point,*,selected=Non
             assert [o['status'] for o in operations]==['completed']
         elif tool in ('file_search','web_search','knowledge_discover'):
             assert rows==[(tool,'succeeded')]
-    chain=SimpleNamespace(control=control,reverse=reverse,cut_transfer=point.endswith('_cut'),name=names[0],arguments=ALL_ARGUMENTS[names[0]],instruction='，'.join(INSTRUCTION[n] for n in names),
+    chain=SimpleNamespace(decline_image=tool == "joint" and rejected == "generate_image",control=control,reverse=reverse,cut_transfer=point.endswith('_cut'),name=names[0],arguments=ALL_ARGUMENTS[names[0]],instruction='，'.join(INSTRUCTION[n] for n in names),
         batch=[(n,ALL_ARGUMENTS[n]) for n in names],
         db=lambda t:ScopedDatabaseClient(client,DatabaseScope(t['user'],None,DatabaseAccessKind.RUNTIME)),attach=attach,execute=execute,verify=verify)
     try:
@@ -875,7 +881,8 @@ async def run_tools(read_db,monkeypatch,tmp_path,tool,order,point,*,selected=Non
         elif order.startswith('transfer:'):
             route=order.split(':',1)[1]
             await exercise_transfer(read_db,monkeypatch,route+'/'+point.removesuffix('_cut'),read_chain=chain)
-            assert sorted(entered)==([] if 'rpc' in point or 'conflict' in order or 'ambiguous' in order else sorted(names))
+            expected = [name for name in names if name != rejected]
+            assert sorted(entered)==([] if 'rpc' in point or 'conflict' in order or 'ambiguous' in order else sorted(expected))
         elif order.startswith('patch'):
             await exercise_transfer(read_db,monkeypatch,order+'/'+point,read_chain=chain)
         else:
@@ -989,6 +996,10 @@ async def test_chain(read_db,monkeypatch,tmp_path,case):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case',range(211,385),ids=lambda n:f'sel{n:04}')
 async def test_joint_calls(read_db,monkeypatch,tmp_path,case):
+    # Supply the user decision only for this transfer fixture. The real
+    # proposal, grant lookup, input guard and dispatch still run.
+    decision = AsyncMock(return_value=True)
+    monkeypatch.setattr('services.task_execution.image_batch.request_confirmation', decision)
     reverse=False
     if case<361:
         group,i=divmod(case-211,25)
@@ -1011,6 +1022,16 @@ async def test_joint_calls(read_db,monkeypatch,tmp_path,case):
     prefix=('', 'restartpost-', 'lostref-', '', '', 'restartprecheck-', 'restartrefused-')[cut]
     await run_tools(read_db,monkeypatch,tmp_path,'joint','transfer:'+prefix+scenario,
                     route+('_cut' if cut==3 else ''),selected=selected,reverse=reverse)
+
+
+@pytest.mark.asyncio
+async def test_transfer_declined(read_db, monkeypatch, tmp_path):
+    decision = AsyncMock(return_value=False)
+    monkeypatch.setattr('services.task_execution.image_batch.request_confirmation', decision)
+    await run_tools(read_db, monkeypatch, tmp_path, 'joint', 'transfer:combogqs0',
+                    'direct', selected=['generate_image','file_search','code_execute'],
+                    rejected='generate_image')
+    decision.assert_awaited_once()
 
 
 def bound_only(body):

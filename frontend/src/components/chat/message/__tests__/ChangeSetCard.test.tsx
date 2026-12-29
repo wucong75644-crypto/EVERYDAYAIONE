@@ -116,7 +116,7 @@ describe('ChangeSetCard', () => {
     render(<ChangeSetCard changeSetId="change-1" />);
     fireEvent.click(await screen.findByRole('button', { name: '确认提交' }));
 
-    await waitFor(() => expect(changeSetService.confirm).toHaveBeenCalledWith('change-1'));
+    await waitFor(() => expect(changeSetService.confirm).toHaveBeenCalledWith('change-1', undefined, { userId: null, orgId: null }));
     expect(await screen.findByText('变更已提交并记录完成结果。')).toBeInTheDocument();
   });
 
@@ -252,4 +252,37 @@ describe('ChangeSetCard', () => {
     expect(screen.queryByText(/正在检查创建请求/)).not.toBeInTheDocument();
   });
 
+
+  it('checks the original order after losing confirmation and blocks writes while offline', async () => {
+    const order = makeChangeSet({ operation: 'delete' });
+    const service = vi.mocked(changeSetService);
+    service.get.mockResolvedValueOnce(order).mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ ...order, status: 'applied', revision: 3 });
+    service.confirm.mockRejectedValueOnce(new Error('response lost'));
+    render(<ChangeSetCard changeSetId="change-1" />);
+    fireEvent.click(await screen.findByText('确认删除'));
+    expect(await screen.findByText(/暂时无法核实操作结果/)).toBeVisible();
+    expect(screen.queryByText('确认删除')).toBeNull();
+    expect(screen.queryByText('保留任务')).toBeNull();
+    fireEvent.click(screen.getByText('核对结果'));
+    expect(await screen.findByText('变更已提交并记录完成结果。')).toBeVisible();
+    expect(service.get.mock.calls.map(([id]) => id)).toEqual(['change-1', 'change-1', 'change-1']);
+    expect(service.confirm).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores a delayed pre-confirmation read including its host callback', async () => {
+    const update = vi.fn();
+    const service = vi.mocked(changeSetService);
+    render(<ChangeSetCard changeSetId="change-1" onChangeSetUpdated={update} />);
+    await screen.findByText('确认提交');
+    let finish!: (value: ChangeSet) => void;
+    service.get.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    update.mockClear();
+    fireEvent.click(screen.getByText('确认提交'));
+    await screen.findByText('变更已提交并记录完成结果。');
+    await act(async () => { finish(makeChangeSet()); });
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('确认提交')).toBeNull();
+  });
 });

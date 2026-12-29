@@ -88,6 +88,8 @@ class ScheduledTaskScanner:
             with self.db.pool.connection() as conn:
                 conn.autocommit = True
                 with conn.cursor() as cur:
+                    from core.release_gate import require_permit
+                    require_permit()
                     cur.execute(
                         "SELECT * FROM claim_due_tasks(%s, %s)",
                         [now, int(limit)],

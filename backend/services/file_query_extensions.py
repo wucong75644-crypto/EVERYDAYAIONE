@@ -68,6 +68,9 @@ class FileQueryExtensionsMixin:
                     continue
                 try:
                     st = item.stat()
+                    if count >= _MAX_LIST_ENTRIES:
+                        truncated = True
+                        break
                     entry = {
                         "name": item.name,
                         "size": st.st_size,
@@ -83,9 +86,6 @@ class FileQueryExtensionsMixin:
                 except (PermissionError, OSError):
                     continue
                 count += 1
-                if count >= _MAX_LIST_ENTRIES:
-                    truncated = True
-                    break
         except PermissionError:
             return {"path": path, "dirs": [], "files": [], "error": f"无权限访问目录: {path}", "truncated": False}
 

@@ -272,22 +272,29 @@ async def test_image_handler_stops_before_credit_lock_and_provider_on_missing_in
 
 async def test_video_handler_uses_method_without_changing_duration_or_model(execution, monkeypatch):
     from services.handlers.video_handler import VideoHandler
-    handler = VideoHandler(execution[-1].db)
+    from services.adapters.types import ModelProvider
+    from tests.test_kie_cdn_chain_simulation import Database
+
+    db = Database()
+    db.tables["users"][0]["id"] = str(ACTOR)
+    handler = VideoHandler(db)
     handler.org_id = str(ORG)
-    for name in ('_check_balance', '_save_task', '_update_task_by_id'):
-        setattr(handler, name, Mock())
-    handler._lock_credits = Mock(return_value='tx')
+    handler._save_task = Mock(wraps=handler._save_task)
     handler._build_callback_url = Mock(return_value='https://callback.test/video')
-    adapter = SimpleNamespace(provider=SimpleNamespace(value='kie'), close=AsyncMock(),
+    adapter = SimpleNamespace(provider=ModelProvider.KIE, close=AsyncMock(),
                               generate=AsyncMock(return_value=SimpleNamespace(task_id='provider-video')))
     factory = Mock(return_value=adapter)
     monkeypatch.setattr('services.adapters.factory.create_video_adapter', factory)
     cost = Mock(return_value={'user_credits': 10})
     monkeypatch.setattr('config.kie_models.calculate_video_cost', cost)
-    params = {'model': 'sora-2-text-to-video', 'n_frames': '150', 'aspect_ratio': 'portrait', 'remove_watermark': False,
+    params = {'_org_id': str(ORG), 'model': 'sora-2-text-to-video', 'n_frames': '150', 'aspect_ratio': 'portrait', 'remove_watermark': False,
               '_selected_skill': {'skill_id': 'report', 'revision': 'v1'}}
     assert await handler.start('m', 'conv', str(ACTOR), [TextPart(text='')], params,
                                TaskMetadata(client_task_id='task', turn_id='turn')) == 'task'
+    task, = db.tables["tasks"]
+    assert task["external_task_id"] == "provider-video" and task["credits_locked"] == 10
+    assert task["request_params"]["_legacy_dispatch_v1"]["duration_seconds"] == 15
+    assert adapter.generate.await_args.kwargs["duration_seconds"] == 15
     factory.assert_called_once_with('sora-2-text-to-video')
     cost.assert_called_once_with(model_name='sora-2-text-to-video', duration_seconds=15)
     assert adapter.generate.await_args.kwargs['prompt'] == 'white background'

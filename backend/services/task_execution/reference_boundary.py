@@ -11,11 +11,12 @@ import json
 from .contracts import TaskError
 
 
+MATERIAL_EXAMPLE = '图片素材填写{"reference":{"image_ref":"当前目录编号"},"role":"底图","usage":"input"}；'
 REFERENCE_GUIDANCE = (
     '引用协议：稿件选择使用content_ref，图片选择使用image_ref；两者不能互换。'
     '从本次目录或读取回执原样复制引用，不沿用其他输入的编号。'
     '稿件条目编号、版本和来源轮次分别保留；短引用不代表执行授权。'
-    '图片素材填写{"reference":{"image_ref":"当前目录编号"},"role":"底图","usage":"input"}；'
+    + MATERIAL_EXAMPLE +
     '读稿填写{"content_source":{"content_ref":"当前目录编号","item_index":3}}；'
     '历史图片使用所属来源的image_ref。'
     '示例只说明结构，引用必须取自实际候选。'
@@ -109,8 +110,10 @@ class ModelReferenceBoundary:
 
     def model_input(self, messages, tools, *, plain_text_registration=False):
         if self.catalog:
-            wire = self.catalog.messages(messages)
             offer = self.catalog.tools(tools, plain_text_registration=plain_text_registration)
+            shared = any(t.get('function', {}).get('name') == 'save_task_text'
+                         and 'shared_input' in t['function']['parameters'].get('properties', {}) for t in offer)
+            wire = self.catalog.messages(messages, shared_input=True) if shared else self.catalog.messages(messages)
         else:
             wire, offer = messages, self.schema(tools)
         from .control_hints import project_control_hints

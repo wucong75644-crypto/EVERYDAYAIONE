@@ -832,6 +832,15 @@ async def test_actor_skill_candidate_result_does_not_enter_mcp_checkpoint(setup,
     assert harness._actor_runtime.mcp_invocations == {}
 
 
+async def test_current_search_missing_manifest_stops_before_dispatch(setup, monkeypatch):
+    executor = MockHandlerExecutor(agent_domain="general", tool_entrypoint="model")
+    executor.tool_confirmer = AsyncMock(return_value=True)
+    result, = await invoke("chat", executor, [tc("file_search", {"scope": "current"})], monkeypatch)
+    assert "RESOURCE_SCOPE_UNAVAILABLE" in result.model_content("chat")
+    executor.handler.assert_not_awaited()
+    executor.tool_confirmer.assert_not_awaited()
+
+
 @pytest.mark.parametrize("entry", ["chat", "loop"])
 @pytest.mark.parametrize(("tool", "raw", "issue_path"), [
     ("web_search", '{"query":"x","query":"y"}', "$"),
@@ -849,8 +858,15 @@ async def test_actor_skill_candidate_result_does_not_enter_mcp_checkpoint(setup,
 async def test_reviewed_model_arguments_fail_without_dispatch(setup, entry, tool, raw, issue_path, monkeypatch):
     _, root = setup
     existing_files(root, "test.txt")
+    # Explicit current scope needs a trusted manifest before argument validation.
+    # A present, empty manifest grants no access to previously uploaded files.
+    manifest = None
+    if tool == "file_search" and issue_path == "$.file_filter":
+        from services.handlers.resource_manifest import ResourceManifest
+        manifest = ResourceManifest("task1", "m1", (), "input")
     executor = MockHandlerExecutor(
-        agent_domain="erp" if tool.startswith("erp_") else "general", tool_entrypoint="model")
+        agent_domain="erp" if tool.startswith("erp_") else "general", tool_entrypoint="model",
+        resource_manifest=manifest)
     executor.tool_confirmer = AsyncMock(return_value=True)
     if tool == "erp_trade_query":
         from services.kuaimai.registry import TRADE_REGISTRY

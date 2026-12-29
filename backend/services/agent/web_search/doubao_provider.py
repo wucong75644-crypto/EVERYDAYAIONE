@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .contracts import SearchProviderError, SearchResponse, SearchSource
+from .contracts import SearchProviderError, SearchResponse, SearchSource, record_attempt
 
 _INSTRUCTIONS = """你是一个严谨的网页资料搜索助手。围绕用户的完整任务检索公开网页：
 先识别用户要求查清的事项、对象、地区和时间；必要时拆分搜索并核对直接来源。
@@ -96,7 +96,7 @@ def _response_parts(payload: dict[str, Any]) -> tuple[str, list[dict[str, Any]],
     # Some compatible gateways expose output_text at the response root.
     if not answer_parts and isinstance(payload.get("output_text"), str):
         answer_parts.append(payload["output_text"].strip())
-    answer = "\n\n".join(answer_parts)[:_MAX_TEXT_CHARS]
+    answer = "\n\n".join(answer_parts)
     return answer, annotations, list(dict.fromkeys(q.strip() for q in queries if q.strip()))[:8], search_calls
 
 
@@ -233,6 +233,7 @@ class DoubaoSearchProvider:
                 },
                 timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
             ) as client:
+                record_attempt()
                 response = await client.post("/responses", json=request)
         except httpx.TimeoutException as error:
             raise SearchProviderError("豆包搜索请求超时", retryable=True, status="timeout") from error
@@ -259,6 +260,8 @@ class DoubaoSearchProvider:
             raise SearchProviderError("豆包搜索未能完成本次请求", retryable=True)
 
         answer, annotations, queries, search_calls = _response_parts(payload)
+        answer_truncated = len(answer) > _MAX_TEXT_CHARS
+        answer = answer[:_MAX_TEXT_CHARS]
         sources, sources_truncated = _sources_from_annotations(annotations, answer)
         usage = payload.get("usage")
         usage = usage if isinstance(usage, dict) else {}
@@ -277,9 +280,10 @@ class DoubaoSearchProvider:
             raise SearchProviderError("豆包搜索没有返回可用内容", retryable=True)
 
         spans_supported = sources and all(source.citation_spans for source in sources)
-        status = "success" if spans_supported and not sources_truncated and not response_incomplete else "partial"
+        status = "success" if spans_supported and not answer_truncated and not sources_truncated and not response_incomplete else "partial"
         reason = (
             "response_incomplete" if response_incomplete else
+            "answer_limit" if answer_truncated else
             "source_limit" if sources_truncated else
             "" if status == "success" else
             "sources_unmapped" if sources else "no_citations"
@@ -292,6 +296,7 @@ class DoubaoSearchProvider:
             search_requests=metered_calls,
             status=status,
             status_reason=reason,
+            answer_truncated=answer_truncated,
             sources_truncated=sources_truncated,
             usage=usage,
         )

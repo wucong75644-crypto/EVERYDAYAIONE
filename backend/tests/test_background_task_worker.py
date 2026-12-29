@@ -17,7 +17,9 @@ if str(backend_dir) not in sys.path:
     sys.path.insert(0, str(backend_dir))
 
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
+
+from services.adapters.types import ImageGenerateResult, VideoGenerateResult, TaskStatus, ModelProvider
 
 from services.background_task_worker import BackgroundTaskWorker, _resolve_poll_interval
 
@@ -36,6 +38,7 @@ class FakeMockDB:
         self._table_mock.update.return_value = self._table_mock
         self._table_mock.eq.return_value = self._table_mock
         self._table_mock.in_.return_value = self._table_mock
+        self._table_mock.is_.return_value = self._table_mock
         self._table_mock.execute.return_value = MagicMock(data=[])
 
     def table(self, name: str):
@@ -148,35 +151,50 @@ class TestRefundCredits:
 class TestHandleTimeout:
 
     @pytest.mark.asyncio
-    async def test_unbound_kie_first_submission_keeps_existing_timeout_cleanup(self, worker, db):
+    async def test_unbound_kie_submission_records_manual_review_without_refund(self, worker, db):
         task = self._make_task("image", model_id="gpt-image-2-image-to-image", external_task_id=None)
         with patch("services.background_task_worker.TaskCompletionService") as service, \
              patch.object(worker, "_refund_credits", new_callable=AsyncMock) as refund, \
              patch.object(worker, "_release_task_slot", new_callable=AsyncMock) as release:
-            service.return_value.process_result = AsyncMock(return_value=False)
             await worker._handle_timeout(task, 10)
-        refund.assert_awaited_once_with("tx-1")
-        release.assert_awaited_once_with(task)
-        assert db._table_mock.update.call_args.args[0]["status"] == "failed"
+        service.assert_not_called()
+        refund.assert_not_awaited()
+        release.assert_not_awaited()
+        query = db._table_mock
+        query.update.assert_called_once_with({"error_message": "供应商受理情况待核对，请勿重复提交"})
+        assert query.eq.call_args_list == [call("id", "task-1"), call("version", 5)]
+        query.in_.assert_called_once_with("status", ["pending", "running"])
+        assert query.is_.call_args_list == [call("error_message", "null"), call("external_task_id", "null")]
+        query.execute.assert_called_once_with()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("error", [False, True])
-    async def test_kie_timeout_never_directly_refunds_stale_snapshot(self, worker, error):
-        task = self._make_task("image", model_id="gpt-image-2-image-to-image")
+    @pytest.mark.parametrize("overrides", [{"version": None}, {"error_message": "existing review"}])
+    async def test_unbound_timeout_preserves_existing_review_or_missing_version(self, worker, db, overrides):
+        task = self._make_task("image", external_task_id=None, **overrides)
+        await worker._handle_timeout(task, 10)
+        db._table_mock.update.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("external", ["ext-1", None])
+    async def test_kie_timeout_never_directly_refunds_stale_snapshot(self, worker, db, external):
+        task = self._make_task("image", model_id="gpt-image-2-image-to-image", external_task_id=external)
+        db._table_mock.execute.side_effect = RuntimeError("DB unavailable")
         with patch("services.background_task_worker.TaskCompletionService") as service, \
              patch.object(worker, "_refund_credits", new_callable=AsyncMock) as refund, \
              patch.object(worker, "_release_task_slot", new_callable=AsyncMock) as release:
-            service.return_value.process_result = AsyncMock(
-                side_effect=RuntimeError("DB unavailable") if error else None, return_value=False,
-            )
             await worker._handle_timeout(task, 10)
+        if external is None:
+            db._table_mock.execute.assert_called_once_with()
+        else:
+            db._table_mock.update.assert_not_called()
+        service.assert_not_called()
         refund.assert_not_awaited()
         release.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_waiting_fallback_poll_resumes_without_provider_query(self, worker):
         task = self._make_task("image", model_id="gpt-image-2-image-to-image", request_params={
-            "_kie_image_fetch_fallback": {"phase": "waiting"},
+            "_kie_image_fetch_fallback": {"phase": "waiting", "original_task_id": "ext-1"},
         })
         with patch("services.background_task_worker.TaskCompletionService") as service, \
              patch("services.background_task_worker.create_image_adapter") as adapter:
@@ -184,10 +202,25 @@ class TestHandleTimeout:
             await worker.query_and_process(task)
         adapter.assert_not_called()
         service.return_value.process_result.assert_awaited_once()
+        order, receipt = service.return_value.process_result.await_args.args
+        assert order == receipt.task_id == "ext-1"
+        assert receipt.status == TaskStatus.FAILED and receipt.fail_code == "400"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("state", [{"phase": "waiting"}, {"phase": "waiting", "original_task_id": "other"}])
+    async def test_waiting_needs_bound_original(self, worker, state):
+        task = self._make_task("image", model_id="gpt-image-2-image-to-image",
+                               request_params={"_kie_image_fetch_fallback": state})
+        with patch("services.background_task_worker.TaskCompletionService") as service, \
+             patch("services.background_task_worker.create_image_adapter") as adapter:
+            await worker.query_and_process(task)
+        adapter.assert_not_called()
+        service.assert_not_called()
 
     def _make_task(self, task_type: str = "chat", **overrides) -> dict:
         base = {
-            "id": "task-1",
+            "id": "task-1", "org_id": "org-1", "user_id": "user-1",
+            "status": "running", "version": 5,
             "type": task_type,
             "external_task_id": "ext-1",
             "credit_transaction_id": "tx-1",
@@ -242,92 +275,43 @@ class TestHandleTimeout:
 
     @pytest.mark.asyncio
     @patch("services.task_utils.save_accumulated_to_message")
-    async def test_timeout_fallback_saves_with_actual_task_type(self, mock_save, worker, db):
-        """fallback 路径超时回写时 task_type 应为实际任务类型（非硬编码 chat）"""
-        mock_save.return_value = True
-        # image 任务走 service 失败后 fallback
-        with patch("services.background_task_worker.TaskCompletionService") as MockService:
-            mock_instance = AsyncMock()
-            mock_instance.process_result.side_effect = Exception("service error")
-            MockService.return_value = mock_instance
+    async def test_media_timeout_does_not_publish_partial_content(self, mock_save, worker, db):
+        task = self._make_task("image", accumulated_content="partial", placeholder_message_id="msg-2",
+                               conversation_id="conv-2", model_id="flux-pro", client_task_id="client-2")
+        await worker._handle_timeout(task, 30)
+        mock_save.assert_not_called()
+        db._table_mock.update.assert_not_called()
 
-            task = self._make_task("image",
-                accumulated_content="fallback内容",
-                placeholder_message_id="msg-2",
-                conversation_id="conv-2",
-                model_id="flux-pro",
-                client_task_id="client-2",
-            )
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kind,receipt_type", [("image", ImageGenerateResult), ("video", VideoGenerateResult)])
+    @pytest.mark.parametrize("outcome", ["accepted", "declined", "error"])
+    async def test_timeout_waits_for_original_receipt(self, worker, db, kind, receipt_type, outcome):
+        task = self._make_task(kind, model_id="test-model")
+        receipt = receipt_type(task_id="ext-1", status=TaskStatus.FAILED, fail_code="400", fail_msg="Rejected")
+        adapter = AsyncMock(provider=ModelProvider.KIE)
+        adapter.query_task.return_value = receipt
+        process = AsyncMock(return_value=outcome == "accepted")
+        with patch(f"services.background_task_worker.create_{kind}_adapter", return_value=adapter), \
+             patch("services.background_task_worker.TaskCompletionService") as service, \
+             patch.object(worker, "_refund_credits") as refund, patch.object(worker, "_release_task_slot") as release:
+            service.return_value.process_result = process
             await worker._handle_timeout(task, 30)
-
-        mock_save.assert_called_once()
-        call_kwargs = mock_save.call_args
-        assert call_kwargs[1]["task_type"] == "image"
-
-    @pytest.mark.asyncio
-    @patch("services.background_task_worker.TaskCompletionService")
-    async def test_image_timeout_via_service(self, MockService, worker):
-        """image 超时：通过 TaskCompletionService 处理"""
-        mock_instance = AsyncMock()
-        mock_instance.process_result.return_value = True
-        MockService.return_value = mock_instance
-
-        task = self._make_task("image")
-        await worker._handle_timeout(task, 30)
-
-        mock_instance.process_result.assert_called_once()
-        call_args = mock_instance.process_result.call_args
-        assert call_args[0][0] == "ext-1"
-        assert call_args[0][1].status.value == "failed"
-
-    @pytest.mark.asyncio
-    @patch("services.background_task_worker.TaskCompletionService")
-    async def test_video_timeout_via_service(self, MockService, worker):
-        """video 超时：通过 TaskCompletionService 处理"""
-        mock_instance = AsyncMock()
-        mock_instance.process_result.return_value = True
-        MockService.return_value = mock_instance
-
-        task = self._make_task("video")
-        await worker._handle_timeout(task, 60)
-
-        mock_instance.process_result.assert_called_once()
-
-    @pytest.mark.asyncio
-    @patch("services.background_task_worker.TaskCompletionService")
-    async def test_image_timeout_service_fails_fallback(self, MockService, worker, db):
-        """image 超时：服务处理失败时 fallback 到直接更新"""
-        mock_instance = AsyncMock()
-        mock_instance.process_result.side_effect = Exception("service error")
-        MockService.return_value = mock_instance
-
-        db.set_rpc_result("atomic_refund_credits", {
-            "refunded": True, "user_id": "u1", "amount": 5
-        })
-
-        task = self._make_task("image")
-        await worker._handle_timeout(task, 30)
-
-        # fallback：task 表被直接更新
-        db._table_mock.update.assert_called()
-
-    @pytest.mark.asyncio
-    @patch("services.background_task_worker.TaskCompletionService")
-    async def test_image_timeout_service_returns_false(self, MockService, worker, db):
-        """image 超时：服务返回 False 时 fallback"""
-        mock_instance = AsyncMock()
-        mock_instance.process_result.return_value = False
-        MockService.return_value = mock_instance
-
-        db.set_rpc_result("atomic_refund_credits", {
-            "refunded": True, "user_id": "u1", "amount": 5
-        })
-
-        task = self._make_task("image")
-        await worker._handle_timeout(task, 30)
-
-        # fallback 触发
-        db._table_mock.update.assert_called()
+            db._table_mock.update.assert_not_called()
+            service.assert_not_called()
+            if outcome == "error":
+                process.side_effect = RuntimeError("completion unavailable")
+                with pytest.raises(RuntimeError, match="completion unavailable"):
+                    await worker.query_and_process(task)
+            else:
+                await worker.query_and_process(task)
+            process.assert_awaited_once_with("ext-1", receipt)
+            adapter.query_task.assert_awaited_once_with("ext-1")
+            adapter.close.assert_awaited_once_with()
+            adapter.generate.assert_not_awaited()
+            refund.assert_not_awaited()
+            release.assert_not_awaited()
+            db._table_mock.update.assert_called_once()
+            assert set(db._table_mock.update.call_args.args[0]) == {"last_polled_at"}
 
 
 # ── cleanup_stale_tasks 测试 ────────────────────────────────
@@ -482,17 +466,40 @@ class TestTimeoutSlotRelease:
 
     @pytest.mark.asyncio
     @patch("services.task_limit_service.release_task_slot", new_callable=AsyncMock)
-    @patch("services.background_task_worker.TaskCompletionService")
-    async def test_image_timeout_fallback_releases_slot(self, MockService, mock_release, worker, db):
-        """image 超时 service 失败后 fallback 释放 slot"""
-        mock_instance = AsyncMock()
-        mock_instance.process_result.side_effect = Exception("service error")
-        MockService.return_value = mock_instance
+    async def test_image_timeout_holds_slot_until_definitive_failure(self, mock_release, worker, db):
+        from services.handlers.image_handler import ImageHandler
+        from services.task_completion_service import TaskCompletionService
 
-        task = self._make_task("image")
+        task = self._make_task("image", status="running", version=5, org_id="org-1",
+                               placeholder_message_id="msg-1", model_id="flux-pro")
         await worker._handle_timeout(task, 30)
+        mock_release.assert_not_awaited()
+        db._table_mock.update.assert_not_called()
 
-        mock_release.assert_awaited_once_with(task)
+        service = TaskCompletionService(db)
+        service.get_task = MagicMock(return_value=task)
+        db._table_mock.execute.return_value.data = [{"version": 6}]
+        handler = ImageHandler(db)
+        handler._get_task_context = MagicMock(return_value=task)
+        handler._check_idempotency = MagicMock(return_value=None)
+        handler._upsert_assistant_message = MagicMock(return_value=(MagicMock(), {}))
+        handler._push_ws_message = AsyncMock()
+        handler._record_knowledge_metric = AsyncMock()
+        handler._extract_failure_knowledge = AsyncMock()
+        handler._refund_credits = MagicMock()
+        handler._fail_task = MagicMock(side_effect=lambda *a, **kw: task.update(status="failed"))
+        service._create_handler = MagicMock(return_value=handler)
+        receipt = ImageGenerateResult(task_id="ext-1", status=TaskStatus.FAILED,
+                                      fail_code="400", fail_msg="Provider rejected")
+        with patch("services.async_retry_service.AsyncRetryService.attempt_retry", return_value=False):
+            assert await service._process_result_locked("ext-1", receipt)
+            mock_release.assert_awaited_once_with(task)
+            assert task["status"] == "failed"
+            # 终态重复通知允许幂等释放槽位，不得再次退款或结算。
+            assert await service._process_result_locked("ext-1", receipt)
+        handler._refund_credits.assert_called_once_with("tx-1")
+        handler._fail_task.assert_called_once_with("ext-1", "Provider rejected", task=task)
+        service._create_handler.assert_called_once_with("image", org_id="org-1")
 
     @pytest.mark.asyncio
     @patch("services.task_limit_service.release_task_slot", new_callable=AsyncMock)

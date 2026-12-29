@@ -160,7 +160,7 @@ async def test_three_images_revise_only_invalid_after_checkpoint(media, isolated
 
 
 @pytest.mark.parametrize("subject", ["电商笔记本主图", "湖畔音乐节海报"])
-@pytest.mark.parametrize("mode", ["read", "draft", "generate", "missing", "fault"])
+@pytest.mark.parametrize("mode", ["read", "draft", "generate", "missing", "fault", "fault_no_proof"])
 async def test_draft_limit_before_native_dispatch(monkeypatch, subject, mode):
     from services.task_execution import content_objects as co, item_confirmation
     from tests.test_content_objects import ref
@@ -195,8 +195,18 @@ async def test_draft_limit_before_native_dispatch(monkeypatch, subject, mode):
     source = dict(content_source=ref(saved))
     if mode == "missing":
         source = dict(mode="text_to_image", prompt=subject)
-    if mode == "fault":
+    if mode in {"fault", "fault_no_proof"}:
         monkeypatch.setattr(item_confirmation, "check", lambda *a, **kw: None)
+    if mode == "fault":
+        # Isolate the item gate from the separate batch approval at dispatch.
+        capture(actor, change(actor, "先别提交，等我确认。"))
+        await engine._inject_runtime_steers(actor, prepared)
+        actor.task_direct_seen = tuple(str(e.event_id) for e in actor.task_user_changes.items)
+        proposal = item_confirmation.MediaDirective(tool="generate_image", approved=[1], confirmation_only=True)
+        item_confirmation.record_decision(actor, request, actor.task_execution_state, proposal, proposed=True)
+        assert actor.checkpoint_base["_media_decisions_v1"]["items"][-1]["proposed_items"] == [1]
+        approval = AsyncMock(return_value=True)
+        monkeypatch.setattr("services.task_execution.image_batch.request_confirmation", approval)
 
     async def dispatch(calls, *a, **kw):
         raw, = calls
@@ -211,6 +221,7 @@ async def test_draft_limit_before_native_dispatch(monkeypatch, subject, mode):
         assert handler._execute_tool_calls.await_count == 0, "draft reached image dispatch"
 
     if mode == "fault":
+        approval.assert_awaited_once()
         with pytest.raises(AssertionError, match="draft reached image dispatch"):
             check_no_generation()
     if mode in {"generate", "fault"}:
@@ -219,5 +230,6 @@ async def test_draft_limit_before_native_dispatch(monkeypatch, subject, mode):
         check_no_generation()
         reply = prepared.messages[-1]
         assert reply["role"] == "tool" and reply["tool_call_id"] == "draw"
-        expected = "等待用户确认" if mode == "draft" else "确认必须绑定真实已保存条目"
+        expected = {"draft": "等待用户确认", "missing": "确认必须绑定真实已保存条目",
+                    "fault_no_proof": "本批图片未确认或内容已变化，未提交"}[mode]
         assert expected in reply["content"][0]["text"]

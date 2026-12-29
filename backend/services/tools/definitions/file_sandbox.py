@@ -53,7 +53,7 @@ def build_specs():
             exposure=Exposure.PUBLIC,
             source="services.tools.definitions.file_sandbox.build_specs", definition_kind="explicit",
             catalog_order=19, catalog_groups=('file_tools',), core=True, legacy_plan_visible=True,
-            compatibility_notes=('scope defaults to current without a bound browse; explicit scope remains a narrowing selection, never authorization',),
+            compatibility_notes=('interactive search defaults to the authorized workspace; scope=current restricts to current attachments; scope never grants access',),
             legacy_validation_schema=file_schemas.FILE_TOOL_SCHEMAS.get('file_search'),
             policy_rules=ToolPolicyRules(
                 operation='read',

@@ -13,6 +13,8 @@ from services.handlers.context_compressor.tokens import (
 )
 from services.handlers.context_compressor.archive import (
     _identify_tool_turns,
+    _build_tc_name_map,
+    archive_receipt,
 )
 
 
@@ -34,13 +36,12 @@ def _build_loop_summary_input(
     lines: List[str] = []
     from services.handlers.chat.managed_receipts import KEY, declarations, controls
     from services.handlers.chat.content_tools import DISCOVER
-    from .archive import _build_tc_name_map
     managed = declarations(messages)
     names = _build_tc_name_map(messages)
     for idx in stale_indices:
         msg = messages[idx]
         if (KEY in msg or controls.KEY in msg or msg.get('tool_call_id') in managed
-                or names.get(msg.get('tool_call_id')) == DISCOVER):
+                or names.get(msg.get('tool_call_id')) in (DISCOVER, 'file_search')):
             continue
         role = msg.get("role", "")
         content = _extract_text(msg.get("content", "") or "")
@@ -110,6 +111,25 @@ async def compact_loop_with_summary(
 
     if not stale_indices:
         return False
+
+    # Keep one bounded listing in its original call batch. Sending signed
+    # references to a summarizer would detach them from permission evidence.
+    names = _build_tc_name_map(messages)
+    for turn in reversed(turns[:-2]):
+        if not any(names.get(messages[i].get("tool_call_id")) == "file_search" and (
+                "_file_listing_archive" in messages[i] or
+                _extract_text(messages[i].get("content") or "").startswith("[已归档] file_search "))
+                for i in turn):
+            continue
+        for i in turn:
+            item = messages[i]
+            name = names.get(item.get("tool_call_id"), "")
+            text = _extract_text(item.get("content") or "")
+            if not text.startswith("[已归档") and (name == "file_search" or len(text) > 2000):
+                item["content"] = archive_receipt(item, text, name)
+        batch = {turn[0] - 1, *turn}
+        stale_indices = [i for i in stale_indices if i not in batch]
+        break
 
     # 构建摘要输入
     summary_input = _build_loop_summary_input(messages, stale_indices)

@@ -30,6 +30,7 @@ def _make_db_mock():
 
     db.table = MagicMock(side_effect=_table)
     db._table_mocks = table_mocks
+    db.transaction.return_value.__enter__.return_value = db
     return db
 
 
@@ -53,6 +54,7 @@ class TestMergeUsers:
          .eq.return_value.eq.return_value.limit.return_value
          .execute.return_value) = MagicMock(data=[])
 
+        db.cursor.fetchall.side_effect = [[{}, {}], [{"user_id": "remove-uid", "wecom_userid": "wecom_test", "corp_id": "ww_corp"}]]
         await merge_users(
             db=db,
             keep_user_id="keep-uid",
@@ -91,6 +93,7 @@ class TestMergeUsers:
          .eq.return_value.eq.return_value.limit.return_value
          .execute.return_value) = MagicMock(data=[])
 
+        db.cursor.fetchall.side_effect = [[{}, {}], [{"user_id": "remove", "wecom_userid": "wecom_1", "corp_id": "corp_1"}]]
         await merge_users(
             db=db, keep_user_id="keep", remove_user_id="remove",
             wecom_userid="wecom_1", corp_id="corp_1", nickname="nick",

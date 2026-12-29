@@ -346,6 +346,13 @@ async def prepare_chat_stream(
             handler, user_id=user_id, conversation_id=conversation_id, task_id=task_id,
             permission_mode=permission_mode, budget=budget, cancellation=cancellation_event,
         )
+        runtime = getattr(handler, '_actor_runtime', None)
+        claim = getattr(runtime, '__dict__', {}).get('web_host_claim')
+        if claim is not None:
+            from services.task_execution.host_action import bind_limit
+            execution_context = await asyncio.to_thread(
+                bind_limit, claim=claim, context=execution_context, replay=replay_context is not None,
+            )
         # Core candidates and Skill ceilings must survive temporary identity failures.
         # The first live read happens at tool assembly, just like subsequent rounds.
         permission, core_tools = _prepare_permission_and_tools(

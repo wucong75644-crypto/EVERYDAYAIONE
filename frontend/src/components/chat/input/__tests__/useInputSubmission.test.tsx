@@ -741,3 +741,71 @@ it('does not label a pending receipt as a rejected draft', async () => {
   expect(result.current.prompt).toBe('');
   expect(result.current.scope.saved).toBe(false);
 });
+
+describe('one-message image grant', () => {
+  const id = 'f1000000-1234-4000-8000-000000000001';
+  const row = { id, role: 'assistant', status: 'completed', conversation_id: 'conversation-1',
+    created_at:'2026-01-01', content:[{type:'text',text:'稿件一'}] } as const;
+  beforeEach(() => {
+    useMessageStore.setState({messages:{'conversation-1':[{...row,content:[...row.content]}]},optimisticMessages:new Map()});
+  });
+  const grant = {items: [2, 4], max_images: 2, max_credits: 60};
+  const smart = () => makeOptions({selectedModel: {id:'auto', type:'chat'} as UnifiedModel, permissionMode:'auto'});
+  it('blocks a stale grant if a newer answer arrives before dispatch', async () => {
+    const options = smart();
+    const {result} = renderHook(() => useInputSubmission(options));
+    const send = result.current.sendWithImageGrant;
+    act(() => useMessageStore.setState({messages:{'conversation-1':[{...row,content:[...row.content],id:crypto.randomUUID()}]}}));
+    await act(() => send(grant));
+    expect(options.handleChatMessage).not.toHaveBeenCalled();
+    expect(options.setSendError).toHaveBeenCalledWith(expect.stringContaining('出稿'));
+  });
+  it('uses HTTP params only for the grant send', async () => {
+    const options = smart();
+    const {result} = renderHook(() => useInputSubmission(options));
+    await act(() => result.current.sendWithImageGrant(grant));
+    expect(options.handleChatMessage).toHaveBeenCalledWith(options.prompt, options.conversationId, null, null, {image_grant: {...grant,source_message_id:id}}, [], undefined);
+    await act(() => result.current.handleSubmit());
+    expect(options.handleChatMessage).toHaveBeenLastCalledWith(options.prompt, options.conversationId, null, null);
+  });
+  it.each([{isStreaming:true}, {hasPendingSteer:()=>true}])('blocks grants instead of falling back to steer %o', async state => {
+    const options = {...smart(), ...state};
+    const {result} = renderHook(() => useInputSubmission(options));
+    expect(result.current.canGrantImage).toBe(false);
+    await act(() => result.current.sendWithImageGrant({...grant,items:[]}));
+    expect(options.sendSteer).not.toHaveBeenCalled();
+    expect(options.handleChatMessage).not.toHaveBeenCalled();
+    await act(() => result.current.handleSubmit());
+    expect(options.sendSteer).toHaveBeenCalledExactlyOnceWith(options.prompt);
+  });
+  it('rechecks streaming on click and only delegates over HTTP when idle', async () => {
+    const options = smart();
+    const {result} = renderHook(() => useInputSubmission(options));
+    const delegated = {...grant,items:[]};
+    const initial = useMessageStore.getState().streamingMessages;
+    try {
+      act(() => useMessageStore.setState({streamingMessages:new Map([['conversation-1','task']])}));
+      await act(() => result.current.sendWithImageGrant(delegated));
+      expect(options.handleChatMessage).not.toHaveBeenCalled();
+      expect(options.sendSteer).not.toHaveBeenCalled();
+    } finally {
+      act(() => useMessageStore.setState({streamingMessages:initial}));
+    }
+    await act(() => result.current.sendWithImageGrant(delegated));
+    expect(options.handleChatMessage).toHaveBeenCalledWith(options.prompt, options.conversationId,
+      null, null, {image_grant:{...delegated,source_message_id:id}}, [], undefined);
+  });
+  it.each([
+    {permissionMode:'plan'}, {isEcomMode:true}, {smartSubMode:'image-i2i'},
+    {smartSubMode:'image-t2i'}, {hasImages:true}, {hasFiles:true},
+    {recording:true}, {conversationId:null}, {isUploading:true}, {skillScopeBlocked:true},
+  ])('does not dispatch a grant outside ordinary text chat %o', async overrides => {
+    const options = {...smart(), ...overrides};
+    const {result} = renderHook(() => useInputSubmission(options));
+    expect(result.current.canGrantImage).toBe(false);
+    await act(() => result.current.sendWithImageGrant(grant));
+    expect(options.handleChatMessage).not.toHaveBeenCalled();
+    expect(options.sendSteer).not.toHaveBeenCalled();
+    expect(options.handleImageGeneration).not.toHaveBeenCalled();
+  });
+});

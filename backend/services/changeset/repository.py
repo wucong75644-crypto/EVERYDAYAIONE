@@ -30,6 +30,22 @@ class ChangeSetConcurrencyError(ChangeSetRepositoryError):
         self.current = dict(current or {})
 
 
+def require_commit_row(
+    row: Mapping[str, Any], change_set_id: str, org_id: str, *,
+    original: Mapping[str, Any] | None = None,
+) -> None:
+    """Only the original request in committing state can authorize a write."""
+    if str(row.get("id")) != change_set_id or str(row.get("org_id")) != org_id:
+        raise ChangeSetConcurrencyError("ChangeSet 提交记录不匹配")
+    if row.get("status") != "committing":
+        raise ChangeSetConcurrencyError("ChangeSet 未进入提交状态", current=row)
+    if original is not None:
+        fields = ("id", "org_id", "resource_type", "resource_id", "operation",
+                  "base_revision", "idempotency_key", "proposed_snapshot", "created_by")
+        if any(original.get(key) != row.get(key) for key in fields):
+            raise ChangeSetConcurrencyError("ChangeSet 提交目标已变化")
+
+
 def _response_dict(response: Any, error_code: str) -> dict[str, Any]:
     data = response.data if response else None
     if not isinstance(data, dict):
@@ -197,6 +213,10 @@ class ChangeSetRepository:
         data = _response_dict(response, "CHANGESET_TRANSITION_RESULT_INVALID")
         if data.get("outcome") == "missing":
             raise ChangeSetNotFound("ChangeSet 不存在")
+        # Older databases return expired directly. Newer databases also
+        # preserve the expired row but report a conflict to old clients.
+        if next_status == "committing" and data.get("outcome") == "expired":
+            raise ChangeSetConcurrencyError("ChangeSet 已过期", current=data.get("change_set"))
         if data.get("outcome") == "state_conflict":
             raise ChangeSetConcurrencyError(
                 "ChangeSet 状态已被其他请求改变", current=data.get("change_set"),
@@ -211,6 +231,10 @@ class ChangeSetRepository:
         change_set = data.get("change_set")
         if not isinstance(change_set, dict):
             raise ChangeSetRepositoryError("CHANGESET_TRANSITION_ROW_INVALID")
+        if next_status == "committing":
+            if data.get("outcome") != "transitioned":
+                raise ChangeSetRepositoryError("CHANGESET_TRANSITION_RESULT_INVALID")
+            require_commit_row(change_set, change_set_id, org_id)
         return change_set
 
     def record_check(

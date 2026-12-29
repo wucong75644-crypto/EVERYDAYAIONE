@@ -108,6 +108,9 @@ def _resolve_analysis_path(
         if prepared is not None:
             target = prepared.targets[0]
         else:
+            if args.get("scope") is not None:
+                from services.tools.resource_access import ResourceSelections
+                ResourceSelections().scope(owner, "file_analyze", args, executor)
             resolver = FileTargetResolver(owner, executor, scope=args.get("scope") or "current")
             selectors = [args.get("resource_ref"), args.get("file_id"), args.get("path")]
             targets = [resolver.resolve(value) for value in selectors if value]

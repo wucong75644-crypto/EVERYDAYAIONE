@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from core.release_gate import require_permit
 import asyncio
+import re
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -11,7 +13,7 @@ from loguru import logger
 from services.wecom.delivery_evidence import (
     EvidenceStopped, RetryableSend, deliver_items, scheduled_version,
 )
-from services.wecom.delivery_scope import scheduled_scope, scheduled_web_scope
+from services.wecom.delivery_scope import scheduled_scope, scheduled_video_scope, scheduled_web_scope
 from services.wecom.delivery_sender import WecomDeliveryItem, WecomDeliverySender
 
 
@@ -110,6 +112,7 @@ class ScheduledTaskDeliveryWorker:
         self._wake_event.set()
 
     async def run_once(self) -> bool:
+        require_permit()
         result = await self._rpc(
             "claim_scheduled_task_delivery",
             {
@@ -144,6 +147,7 @@ class ScheduledTaskDeliveryWorker:
             pass
 
     async def _process(self, claim: ScheduledTaskDeliveryClaim) -> None:
+        check_error = None
         try:
             if claim.target_context.get("type") == "web":
                 await self._deliver_web(claim)
@@ -171,21 +175,79 @@ class ScheduledTaskDeliveryWorker:
                     kind="text",
                     content=text,
                 )]
+
+            async def send(item):
+                nonlocal check_error
+                if item.kind in {"video", "text"}:
+                    try:
+                        async with asyncio.timeout(self._send_timeout):
+                            await self._verify_videos(claim, item)
+                    except PermissionError:
+                        return "rejected"
+                    except Exception as exc:
+                        check_error = exc
+                        logger.warning("scheduled_video_check_unavailable | error={}", type(exc).__name__)
+                        return "retryable"
+                # No new task or intervening await after final authorization.
+                # Only failures after this point carry uncertain send effects.
+                async with asyncio.timeout(self._send_timeout):
+                    return await self._sender.send_receipt(context, item)
+
             await deliver_items(
                 self._rpc, "scheduled", claim,
                 scheduled_version(claim.run_id, claim.delivery_kind, claim.payload),
                 items, lambda: scheduled_scope(self._db, claim),
-                lambda item: asyncio.wait_for(
-                    self._sender.send_receipt(context, item), timeout=self._send_timeout,
-                ), set(),
+                send, set(),
             )
             await self._complete(claim)
+        except RetryableSend as exc:
+            await self._fail(claim, check_error or exc)
         except EvidenceStopped:
             logger.warning("scheduled_delivery_stopped | delivery_id={}", claim.delivery_id)
         except asyncio.CancelledError:
             raise
         except Exception as error:
             await self._fail(claim, error)
+
+    async def _verify_videos(self, claim, item):
+        parts = _referenced_videos(claim.payload, item)
+        if not parts:
+            return
+        from oss2.exceptions import NoSuchKey
+        from services.assets.asset_identity import is_allowed_asset_url
+        from services.handlers.native_video_storage import verify
+        from services.oss_service import get_oss_service
+
+        if claim.delivery_kind != "result":
+            raise PermissionError
+        for part in parts:
+            url = part["url"]
+            # Native storage issues fixed URLs only. A temporary address or
+            # missing proof may be retried within the existing attempt limit.
+            if not is_allowed_asset_url(url):
+                raise PermissionError
+            if ("?" in url or "#" in url
+                    or not isinstance(part.get("asset_id"), str)
+                    or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", part["asset_id"])
+                    or not isinstance(part.get("content_sha256"), str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", part["content_sha256"])):
+                raise VideoProofUnavailable
+
+        videos = await scheduled_video_scope(self._db, claim, item, parts)
+        try:
+            oss = get_oss_service()
+            for task, output in videos:
+                try:
+                    require_permit()
+                    await verify(oss, task, output)
+                except (NoSuchKey, ValueError) as exc:
+                    raise InvalidVideoObject from exc
+        except InvalidVideoObject as exc:
+            raise PermissionError from exc
+        except Exception as exc:
+            raise VideoProofUnavailable from exc
+        if videos != await scheduled_video_scope(self._db, claim, item, parts):
+            raise PermissionError
 
     async def _deliver_web(self, claim):
         # Atomic, idempotent message insertion: a crash before lease completion
@@ -270,6 +332,51 @@ class ScheduledTaskDeliveryWorker:
         if not response or not isinstance(response.data, dict):
             raise RuntimeError(f"SCHEDULED_TASK_DELIVERY_RPC_INVALID:{name}")
         return response.data
+
+
+class VideoProofUnavailable(Exception):
+    """No dispatch. The existing outbox retry limit applies."""
+
+
+class InvalidVideoObject(Exception):
+    """A trusted object lookup contradicted the registered output."""
+
+
+def _video_attachment(file):
+    for field in ("kind", "type", "mime_type", "mime", "content_type"):
+        value = str(file.get(field) or "").strip().lower()
+        if value == "video" or value.startswith("video/"):
+            return True
+    return any(re.search(r"\.(?:mp4|m4v|mov|webm|avi|mkv|mpeg|mpg|wmv|flv|3gp)$",
+                         str(file.get(k) or "").strip(), re.I)
+               for k in ("name", "filename", "file_name"))
+
+
+def _referenced_videos(payload, item):
+    """Bind only structured references included in this reserved item."""
+    parts = payload.get("content")
+    if item.kind == "video":
+        key = re.fullmatch(r"video:(0|[1-9][0-9]*)", item.key)
+        if not key or not isinstance(parts, list) or int(key[1]) >= len(parts):
+            raise PermissionError
+        part = parts[int(key[1])]
+        if (not isinstance(part, dict) or part.get("type") != "video"
+                or part.get("url") != item.content):
+            raise PermissionError
+        return [part]
+    refs = []
+    for entries, legacy in ((parts, False), (payload.get("files"), True)):
+        if not isinstance(entries, list):
+            continue
+        for part in entries:
+            if not isinstance(part, dict):
+                continue
+            url = part.get("url")
+            if not isinstance(url, str) or not url or url not in item.content:
+                continue
+            if (_video_attachment(part) if legacy else part.get("type") == "video"):
+                refs.append(part)
+    return refs
 
 
 def _format_payload(payload: Mapping[str, Any]) -> str:

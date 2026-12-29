@@ -118,8 +118,8 @@ async def test_generated_workbook_must_survive_same_call_and_terminal_checks(set
     monkeypatch.setattr(ToolExecutor, "_record_sandbox_metric", Mock())
     monkeypatch.setattr(ToolExecutor, "_record_sandbox_knowledge", Mock())
     relative = "下载/receipt.xlsx" if case != "foreign" else "../u2/下载/receipt.xlsx"
-    monkeypatch.setattr("services.file_upload.upload_to_payload", AsyncMock(
-        return_value=dict(url="https://cdn.test/f", workspace_path=relative)))
+    upload = AsyncMock(return_value=dict(url="https://cdn.test/f", workspace_path=relative))
+    monkeypatch.setattr("services.file_upload.upload_to_payload", upload)
     loop, ctx = loop_for(scheduled("code_execute", mode="preflight"))
     loop.executor.scheduled_file_sources = (relative,)
     call = tc("code_execute", {"code": "print(1)", "description": "write"})
@@ -130,6 +130,13 @@ async def test_generated_workbook_must_survive_same_call_and_terminal_checks(set
     elif case == "changed":
         path.write_text("changed")
     row = await finish(loop, ctx, call)
+    if case == "link":
+        # 越界链接在上传之前即被工作区校验拒绝。
+        upload.assert_not_awaited()
+        assert row["dispatch"] == "started" and row["business_status"] == "error"
+        assert "evidence" not in row
+        return
+    upload.assert_awaited_once()
     assert row["business_status"] == "success"
     if case != "new":
         assert "evidence" not in row

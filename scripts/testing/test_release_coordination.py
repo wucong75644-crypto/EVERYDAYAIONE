@@ -48,6 +48,12 @@ class ReleaseCoordinationTests(unittest.TestCase):
             "    script = sys.stdin.read()\n"
             "    assert 'verify_identity' in script, script\n"
             "    sys.exit(0)\n"
+            "if remote_arguments == ['/usr/local/libexec/everydayai-release-maintenance-v1']:\n"
+            f"    sys.exit(subprocess.run([sys.executable,{str(SOURCE / 'scripts/testing/release_maintenance_fixture.py')!r}]).returncode)\n"
+            "if remote_arguments == ['/usr/local/libexec/everydayai-release-compatibility-v1']:\n"
+            f"    sys.exit(subprocess.run([sys.executable,{str(SOURCE / 'scripts/testing/release_compatibility_fixture.py')!r}]).returncode)\n"
+            "if remote_arguments == ['/usr/local/libexec/everydayai-release-compatibility-v1', '--current']:\n"
+            "    print(os.environ['TEST_C1_RECOVERED']);sys.exit(0)\n"
             "args = shlex.split(remote_arguments[-1])\n"
             "assert args[:3] == ['bash', '-s', '--'], args\n"
             "assert args[3] == os.environ['FAKE_PRODUCTION'], args\n"
@@ -73,6 +79,7 @@ class ReleaseCoordinationTests(unittest.TestCase):
         (self.repository / "deploy").mkdir()
         (self.repository / "scripts").mkdir()
         for name in (
+            "deploy/release_compatibility.py", "deploy/release-compatibility.sh",
             "deploy/release.sh", "deploy/release-coordination.sh",
             "deploy/verify-production-database.py", "deploy/verify_migration_executor.py",
             "scripts/task-worktree.sh",
@@ -83,6 +90,7 @@ class ReleaseCoordinationTests(unittest.TestCase):
         executor = self.repository / "deploy/deploy.sh"
         executor.write_text(
             "#!/usr/bin/env bash\n# TASK_DEPLOY_RESULT_PROTOCOL=1\n# TASK_DEPLOY_INVALIDATION_PROTOCOL=1\nset -euo pipefail\n"
+            "# TASK_RELEASE_COMPATIBILITY=1\n# TASK_RELEASE_MAINTENANCE=1\n"
             "source deploy/config.env\n"
             'if [[ "${FAIL_PREFLIGHT:-}" == true ]]; then\n'
             '  printf "preflight_failed\\n" > "$EVERYDAYAI_DEPLOY_STATUS_FILE"\n'
@@ -91,7 +99,15 @@ class ReleaseCoordinationTests(unittest.TestCase):
             'source deploy/release-coordination.sh\n'
             'load_release_coordination_config deploy/config.env\n'
             'release_lock_token=$EVERYDAYAI_RELEASE_LOCK_TOKEN\n'
+            'mkdir -p frontend/dist backend\n'
+            'echo fixture > frontend/dist/index.html\n'
+            'echo fixture > backend/fixture.txt\n'
+            'source "$EVERYDAYAI_RELEASE_CALLER/deploy/release-compatibility.sh"\n'
+            'release_compatibility_final "$@"\n'
+            'release_remote_state begin "$EVERYDAYAI_RELEASE_COMMIT" "$EVERYDAYAI_RELEASE_SOURCE"\n'
             'release_remote_state invalidate\n'
+            'release_maintenance drain\n'
+            'if [[ " $* " != *" --frontend-only "* ]]; then release_maintenance start; fi\n'
             '[[ ! -e "$REMOTE_APP_DIR/.release-provenance" ]] || exit 93\n'
             'if [[ -n "${FAKE_REMOTE_WRITER_LAUNCHER:-}" ]]; then\n'
             '  "$FAKE_PYTHON" "$FAKE_REMOTE_WRITER_LAUNCHER"\n'
@@ -406,8 +422,8 @@ class ReleaseCoordinationTests(unittest.TestCase):
         a = self.task("a")
         result = self.deploy(a, "record-failed", extra_env={"FAKE_SSH_FAIL_BEFORE": "record"}, check=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("executor_state=completed", result.stdout)
-        self.assertIn("reason=production_state_unconfirmed", result.stdout)
+        self.assertIn("executor_state=unconfirmed", result.stdout)
+        self.assertIn("reason=executor_unconfirmed", result.stdout)
         self.assertTrue((self.production / "written").exists())
         self.assertFalse(self.marker.exists())
         self.assertTrue(self.lock.exists())
@@ -551,6 +567,7 @@ cp "$PUBLIC" "$FAKE_PRODUCTION/before-mutation"
         import json
         a, b = self.task("recover-a"), self.task("recover-b")
         self.marker.unlink()
+        self.env["TEST_C1_RECOVERED"] = self.base
         receipt = self.production / '.release-recovery'
         receipt.write_text(json.dumps({'failed_commit': self.base,
             'source': self.git('branch','--show-current',cwd=a).stdout.strip(),

@@ -824,7 +824,15 @@ async def test_task_dispatch(request_case, monkeypatch, name, args, change, tmp_
             assert expected in checkpoint["messages"][0]["content"]
             assert checkpoint["content_blocks"][0]["output"] == display
             assert case.handlers[-1]._push_tool_step_update.await_args.kwargs["output"] == display
-            assert ws_manager.send_to_task_or_user.await_args.args[2]["payload"]["summary"] == display[:100]
+            # A stopped operation keeps the explanation in the private
+            # checkpoint. The public summary must not leak it.
+            from services.public_tool_steps import public_step
+            step = public_step(checkpoint["content_blocks"][0])
+            assert step["execution_status"] == "not_started"
+            assert "output" not in step
+            receipt = ws_manager.send_to_task_or_user.await_args.args[2]["payload"]
+            assert receipt["success"] is False and receipt["summary"] == ""
+            assert receipt["tool_name"] == name
             for text in (str(encode_result(result)), str(checkpoint), result.error.message, display):
                 assert "PL/pgSQL" not in text and "identity_or_authorization_unavailable" not in text
                 assert "TASK_REVISION_SCOPE_DENIED" not in text
@@ -1053,7 +1061,7 @@ async def test_reach_final_gate(request_case, monkeypatch, point):
         monkeypatch.setattr(handler, "ToolRunner", lambda *_: SimpleNamespace(run=identify))
         args = dict(task="post", platform="twitter", action="create_post", content="example")
     else:
-        args = dict(task="like", platform="xiaohongshu", action="set_like",
+        args = dict(task="like", platform="xiaohongshu", action="set_like", liked=True,
                     url="https://www.xiaohongshu.com/explore/abc?xsec_token=dummy")
     run = handler.execute_reach(case.executor, dict(args, connection_id=str(uuid4())))
     if point == "cancel":

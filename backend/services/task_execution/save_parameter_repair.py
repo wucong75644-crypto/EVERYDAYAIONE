@@ -192,7 +192,9 @@ def validate_arguments(arguments, parameters):
     items = document.get('properties', {}).get('items', {})
 
     def collect(location):
-        if (len(location) >= 4 and location[:2] == ('document', 'items')
+        if location[:1] == ('shared_input',) and 'shared_input' in parameters['properties']:
+            affected.add('/shared_input')
+        elif (len(location) >= 4 and location[:2] == ('document', 'items')
                 and isinstance(location[2], int) and location[2] < items.get('maxItems', 0)
                 and location[3] in ITEM_METADATA):
             affected.add(f'/document/items/{location[2]}/{location[3]}')
@@ -201,6 +203,9 @@ def validate_arguments(arguments, parameters):
         elif len(blocked) < 16:
             blocked.append(location[0][:80] if len(location) == 1 else '')
 
+    if 'shared_input' in parameters.get('properties', {}):
+        from .reference_prompt_format import without_duplicate_materials
+        arguments = without_duplicate_materials(arguments)
     public = _issues(arguments, parameters, image_hints=False, on_issue=collect)
     return public, (affected, blocked) if public else None
 
@@ -263,6 +268,7 @@ def arm(runtime, request, blocks, parameters, *, issues=None, proposal_arguments
         args = {'document': {}}  # Freeze and stop an unsafe visible authoring error.
     if sum(k in args for k in ('text', 'document')) != 1:
         return
+    shared = parameters['properties'].get('shared_input')
     body_hash, paths, removals, definitions, status = None, {}, {}, {}, 'blocked'
     try:
         body = _body(args)
@@ -284,6 +290,9 @@ def arm(runtime, request, blocks, parameters, *, issues=None, proposal_arguments
             fields = {k: copy.deepcopy(props[k]) for k in ITEM_METADATA if k in props}
             paths = {f'/document/items/{i}/{k}': node for i in range(len(args.get('document', {}).get('items', [])))
                      for k, node in fields.items()}
+            if shared and issues and '/shared_input' in issues[0]:
+                # Pin repairs to this snapshot and leave the visible draft immutable.
+                paths['/shared_input'] = copy.deepcopy(shared)
             removals = {f'/{k}': k for k in extra if k in fields}
             definitions = copy.deepcopy(parameters.get('$defs', {}))
             if paths or removals:
@@ -302,6 +311,8 @@ def arm(runtime, request, blocks, parameters, *, issues=None, proposal_arguments
         fields = {k: copy.deepcopy(props[k]) for k in ITEM_METADATA if k in props}
         paths = {f'/document/items/{i}/{k}': node
                  for i in range(len(items)) for k,node in fields.items()}
+        if shared and 'shared_input' not in args:
+            paths['/shared_input'] = copy.deepcopy(shared)
         removals = {f'/{k}': k for k in extra if k in fields}
         definitions = copy.deepcopy(parameters.get('$defs', {}))
         status = 'ready' if continuation else 'blocked'
@@ -461,6 +472,8 @@ def expand(runtime, request, raw):
         parts = path.split('/')[1:]
         if patch['op'] == 'remove':
             removed.append((repair['removals'][path], candidate.pop(parts[0], None)))
+        elif path == '/shared_input':
+            candidate['shared_input'] = copy.deepcopy(patch['value'])
         else:
             candidate['document']['items'][int(parts[2])][parts[3]] = copy.deepcopy(patch['value'])
     for field, value in removed:

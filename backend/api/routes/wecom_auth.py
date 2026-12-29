@@ -8,13 +8,14 @@ import base64
 import json
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
 from loguru import logger
 
 from api.deps import CurrentUserId, Database, OptionalUserId
 from core.config import get_settings
 from services.wecom_oauth_service import WecomOAuthService
+from services.wecom_account_merge import MergeBlocked
 
 router = APIRouter(prefix="/auth/wecom", tags=["企微登录"])
 
@@ -80,6 +81,7 @@ async def get_qr_url(
 
 @router.get("/callback", summary="企微 OAuth 回调")
 async def oauth_callback(
+    request: Request = None,
     code: str = Query(..., description="企微授权码"),
     state: str = Query(..., description="防 CSRF state token"),
     svc: WecomOAuthService = Depends(_get_oauth_service),
@@ -92,6 +94,13 @@ async def oauth_callback(
     3. 登录或创建用户
     4. 302 重定向到前端回调页（带 token 或 error）
     """
+    # Desktop tickets are consumed in a separate namespace; never fall back
+    # to the website login/create path on missing state or provider failure.
+    if state.startswith("xl."):
+        from services.desktop_wecom import callback_response
+        provider = getattr(request.app.state, "desktop_wecom", None) if request else None
+        return await callback_response(provider, state, code)
+
     settings = get_settings()
     frontend_url = settings.frontend_url or ""
 
@@ -151,7 +160,7 @@ async def oauth_callback(
     except ValueError as e:
         # 业务错误 → 重定向到前端（带 error）
         error_msg = str(e)
-        error_code = _classify_error(error_msg)
+        error_code = "merge_blocked" if isinstance(e, MergeBlocked) else _classify_error(error_msg)
         params = urlencode({"error": error_code, "message": error_msg})
         redirect_url = f"{frontend_url}/auth/wecom/callback?{params}"
         logger.warning(f"Wecom OAuth callback failed | error={error_msg}")

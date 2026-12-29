@@ -276,3 +276,116 @@ def test_web_explicit_recipient_and_owner_origin_are_independent():
     assert not _web_recipient_allowed(row, dict(target, conversation_id="other"))
     assert not _web_recipient_allowed(dict(row, push_target={}), target)
     assert _web_recipient_allowed(row, dict(target, user_id="owner", conversation_id="owner-chat"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,expected", [
+    ("valid", "accepted"), ("legacy", "accepted"), ("accepted", None),
+    ("no_ref", "retryable"), ("untrusted", "rejected"), ("query", "retryable"),
+    ("oss_denied", "retryable"), ("text_video", "accepted"), ("text_revoked", "rejected"),
+    ("file_video", "accepted"), ("multi_revoked", "rejected"),
+    ("index", "rejected"), ("wrong_url", "rejected"), ("wrong_task", "rejected"),
+    ("changed", "rejected"), ("revoked", "rejected"), ("checksum", "rejected"),
+    ("offline", "retryable"), ("after_send", "unknown"),
+])
+async def test_reserved_video_checks_origin_and_live_object(monkeypatch, mode, expected):
+    from uuid import uuid4
+    from core.config import settings
+    from services.handlers.native_video_storage import object_key
+
+    monkeypatch.setattr(settings, "oss_cdn_domain", "owned.invalid")
+    claim = _claim()
+    claim["org_id"] = str(uuid4())
+    task = dict(id=str(uuid4()), user_id=str(uuid4()), org_id=claim["org_id"])
+    key = object_key(task)
+    url = "https://owned.invalid/" + key
+    if mode == "query":
+        url += "?Expires=9999999999"
+    if mode == "untrusted":
+        url = url.replace("owned.invalid", "other.invalid")
+    output = dict(asset_id=str(uuid4()), object_key=key, url=url, content_sha256="a"*64,
+                  etag="one", size=42, name=task["id"]+".mp4", mime_type="video/mp4")
+    part = dict(type="video", task_id=task["id"], url=url, asset_id=output["asset_id"],
+                content_sha256=output["content_sha256"])
+    if mode == "legacy":
+        del part["task_id"]
+    if mode == "no_ref":
+        del part["asset_id"]
+    if mode == "wrong_task":
+        part["task_id"] = str(uuid4())
+    claim["payload"]["content"] = [part]
+    db = _DB({
+        "claim_scheduled_task_delivery": [claim],
+        "complete_scheduled_task_delivery": [{"outcome": "delivered"}],
+        "fail_scheduled_task_delivery": [{"outcome": "retry_scheduled"}],
+    })
+    if mode == "accepted":
+        db.accepted.append("video:0")
+    source = dict(child_id=task["id"], output=output)
+    row = dict(videos=[source], user_id=task["user_id"], id="schedule",
+               definition_snapshot=None, push_target=claim["target_context"])
+    latest = dict(row, videos=[dict(source, output=dict(output, etag="changed"))]) if mode == "changed" else row
+    if mode == "text_revoked":
+        latest = dict(row, videos=[None])
+    if mode == "multi_revoked":
+        row["videos"] = [source, source]
+        latest = dict(row, videos=[None, source])
+    scope = AsyncMock(side_effect=[row, PermissionError() if mode == "revoked" else latest])
+    monkeypatch.setattr("services.wecom.delivery_scope._authorized_row", scope)
+    oss = MagicMock()
+    oss.get_url.return_value = url
+    oss.bucket.head_object.return_value = SimpleNamespace(
+        etag="one", content_length=42,
+        headers={"x-oss-meta-source-task": task["id"],
+                 "x-oss-meta-content-sha256": ("b" if mode == "checksum" else "a")*64},
+    )
+    if mode == "oss_denied":
+        oss.bucket.head_object.side_effect = PermissionError()
+    if mode == "offline":
+        oss.bucket.head_object.side_effect = TimeoutError()
+    monkeypatch.setattr("services.oss_service.get_oss_service", lambda: oss)
+    sender = MagicMock()
+    sender.build_items.return_value = [WecomDeliveryItem(
+        "video:1" if mode == "index" else "video:0", "video",
+        url + "other" if mode == "wrong_url" else url,
+    )]
+    if mode in {"text_video", "text_revoked", "file_video", "multi_revoked"}:
+        text = f"[clip]({url})"
+        block = dict(type="text", text=text)
+        claim["payload"]["content"] = [block, part]
+        if mode == "file_video":
+            claim["payload"]["files"] = [dict(part, type="file", name="a.MP4")]
+            claim["payload"]["content"] = [block]
+        if mode == "multi_revoked":
+            claim["payload"]["files"] = [dict(part)]
+        sender.build_items.return_value = [WecomDeliveryItem("text:0", "text", text)]
+    sender.send_receipt = AsyncMock(side_effect=[TimeoutError() if mode == "after_send" else "accepted"])
+    await ScheduledTaskDeliveryWorker(db, sender).run_once()
+    states = [p["p_state"] for name, p in db.calls if name == "delivery_item_evidence"]
+    assert states == (["reserved", expected] if expected else ["reserved"])
+    assert sender.send_receipt.await_count == int(expected in {"accepted", "unknown"})
+    assert (db.calls[-1][0] == "complete_scheduled_task_delivery") == (expected in {None, "accepted"})
+    if mode == "accepted":
+        scope.assert_not_called()
+        oss.bucket.head_object.assert_not_called()
+    if mode == "offline":
+        assert db.calls[-1][1]["p_error"] == "VideoProofUnavailable"
+
+
+@pytest.mark.parametrize("metadata,video", [
+    (dict(kind="video"), True), (dict(type="video"), True), (dict(mime_type="video/mp4"), True),
+    (dict(name="CLIP.MOV"), True), (dict(name="video.mp4.pdf"), False), (dict(name="sheet.xlsx"), False),
+])
+async def test_legacy_files_never_send_unverified_video(monkeypatch, metadata, video):
+    claim = _claim()
+    claim["payload"]["files"] = [dict(metadata, url="https://owned.invalid/path")]
+    monkeypatch.setattr("core.config.settings.oss_cdn_domain", "owned.invalid")
+    db = _DB({"claim_scheduled_task_delivery": [claim],
+              "fail_scheduled_task_delivery": [{"outcome": "retry_scheduled"}],
+              "complete_scheduled_task_delivery": [{"outcome": "delivered"}]})
+    sender = MagicMock()
+    sender.send_receipt = AsyncMock(return_value="accepted")
+    await ScheduledTaskDeliveryWorker(db, sender).run_once()
+    assert sender.send_receipt.await_count == int(not video)
+    assert db.calls[1][1]["p_item_key"] == "scheduled:delivery"
+    assert db.calls[2][1]["p_state"] == ("retryable" if video else "accepted")

@@ -136,6 +136,8 @@ class ImageOperationLifecycle(ActorToolLifecycle):
         self.verify(call, decision)
         async with self.coordinator.runtime.task_operation_lock:
             self.check_task_lifetime(context)
+            from .image_batch import require_approval
+            require_approval(self.coordinator, call.call_id)
             write = await self._begin(call)
             self.check_task_lifetime(context)
             if write.outcome != 'execute':

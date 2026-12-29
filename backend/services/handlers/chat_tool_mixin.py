@@ -10,7 +10,7 @@ import json
 from typing import Any, Dict, List, Optional
 
 from loguru import logger
-from services.conversation_state import ConversationPauseRequested
+from services.conversation_state import ConversationPauseRequested, ConversationStopRequested
 
 from schemas.websocket import (
     build_tool_result,
@@ -27,6 +27,27 @@ from services.handlers.chat_tool_result_mixin import (
     ChatToolResultMixin,
     ToolResultContext,
 )
+
+
+def _sync_serial_commit(executor, runtime, bootstrap, task_id):
+    """Advance only between batches, never under an in-flight parallel reader."""
+    old = executor._task_execution_state
+    current = getattr(runtime, "task_execution_state", None)
+    if current is old:
+        return
+    origin = old if old is not None else bootstrap
+    if (origin is None or current is None or str(runtime.task_id) != str(task_id)
+            or current.revision != getattr(runtime, "committed_task_execution_revision", None)
+            or current.root_task_id != (old.root_task_id if old is not None else bootstrap.task_id)
+            or current.source_message_ids != (old.source_message_ids if old is not None else (bootstrap.input_message_id,))
+            or current.requirements_revision != (old.requirements_revision if old is not None else 0)
+            or (old is not None and current.revision <= old.revision)
+            or any(getattr(current, key) != getattr(origin, key) for key in (
+                "conversation_id", "actor_user_id", "org_id", "branch_id", "execution_identity"))):
+        raise ConversationStopRequested("task_operation_revision_changed")
+    if executor.check_input is not None:
+        executor.check_input()
+    executor._task_execution_state = current
 
 
 def _collect_interactive_agent_payloads(
@@ -145,11 +166,13 @@ class ChatToolMixin(ChatToolResultMixin):
         selected = getattr(self, '_skill_draft_source', None)
         executor.skill_draft_source = selected[1] if isinstance(selected, tuple) and selected[0] == task_id else None
         executor.action_limit = action_limit
-        executor.check_input = input_guard(getattr(self, '_actor_runtime', None))
+        runtime = getattr(self, "_actor_runtime", None)
+        bootstrap = getattr(runtime, "task_bootstrap", None)
+        executor.check_input = input_guard(runtime)
         executor.knowledge_candidates = knowledge_candidates
         executor._chat_input_facts = getattr(getattr(self, '_actor_runtime', None), 'chat_input_facts', None)
         executor._task_image_operations = task_image_operations
-        executor._task_execution_state = getattr(getattr(self,'_actor_runtime',None),'task_execution_state',None)
+        executor._task_execution_state = getattr(runtime, "task_execution_state", None)
         executor._task_user_changes = getattr(getattr(self,'_actor_runtime',None),'task_user_changes',None)
         executor._task_recovery_ids = frozenset(
             call['id'] for call in tool_calls if recovery_only and call['id'] not in prepared_inline_ids
@@ -212,7 +235,15 @@ class ChatToolMixin(ChatToolResultMixin):
                 if tc["id"] in image_predecessors:
                     image_predecessors[tc["id"]][1].set()
 
+        after_serial = False
         for use_tasks, calls in batches:
+            # A serial operation may have published a new committed state.
+            # Keep the original input guard and executor for the entire round.
+            if after_serial and runtime is not None:
+                if getattr(self, "_actor_runtime", None) is not runtime:
+                    raise ConversationStopRequested("task_operation_revision_changed")
+                _sync_serial_commit(executor, runtime, bootstrap, task_id)
+            after_serial = not use_tasks
             batch = [originals[id(call)] for call in calls]
             if use_tasks:
                 # 只读工具：并行执行

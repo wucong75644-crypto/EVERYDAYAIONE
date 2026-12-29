@@ -405,7 +405,8 @@ class SkillRuntime:
 
     def model_candidates(self):
         return [c for c in self.directory.values()
-                if c.catalog_metadata.model_selectable and not self._retired(c.skill_key)]
+                if c.catalog_metadata.model_selectable and not self._retired(c.skill_key)
+                and c.skill_key != getattr(self, "selection_completed_method", None)]
 
     def activation_candidates(self):
         """One candidate set for the model catalog, tool schema and new activation."""

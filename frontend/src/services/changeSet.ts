@@ -37,7 +37,14 @@ export const changeSetService = {
     return res.data.data;
   },
 
-  async confirm(id: string, confirmation?: { expected_change_set_revision: number; content_sha256: string }): Promise<ChangeSet> {
+  async confirm(id: string, confirmation?: { expected_change_set_revision: number; content_sha256: string }, expectedOwner?: RequestOwner): Promise<ChangeSet> {
+    if (expectedOwner) {
+      const result = await request<ApiResponse<ChangeSet>>({
+        method: 'POST', url: `${BASE}/${encodeURIComponent(id)}/confirm`, data: confirmation, expectedOwner,
+      });
+      if (!result.success || result.data.id !== id) throw new Error('确认结果未核实');
+      return result.data;
+    }
     const res = await api.post<ApiResponse<ChangeSet>>(`${BASE}/${id}/confirm`, confirmation);
     return res.data.data;
   },

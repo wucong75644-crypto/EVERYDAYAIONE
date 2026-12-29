@@ -46,6 +46,22 @@ def get_redis_client() -> redis.Redis:
 
 def get_db():
     """获取数据库客户端（单例模式，LocalDBClient）"""
+    from core.release_gate import pool_lease
+    lease = pool_lease()
+    if lease is not None:
+        if lease.revoked.is_set() or lease.stop.is_set():
+            raise RuntimeError("managed database unavailable")
+        if lease.role == "api":
+            # A deferred callback must never initialize or replace the pool.
+            # defer_kie maps unavailable storage to reconciliation pending/503.
+            db = _local_db_client
+            if not lease.pool_ready or db is None:
+                raise RuntimeError("managed database warming")
+            return db
+    return _local_singleton()
+
+
+def _local_singleton():
     global _local_db_client
     if _local_db_client is None:
         from core.local_db import LocalDBClient
@@ -65,6 +81,10 @@ async def get_async_db():
     必须在 async 上下文中调用。首次调用会创建连接池并 open。
     """
     global _async_db_client
+    from core.release_gate import pool_lease
+    lease = pool_lease()
+    if lease is not None and (lease.revoked.is_set() or lease.stop.is_set()):
+        raise RuntimeError("managed database unavailable")
     if _async_db_client is None:
         from core.local_db import AsyncLocalDBClient
         settings = get_settings()
@@ -95,3 +115,42 @@ async def close_async_db() -> None:
     if _async_db_client is not None:
         await _async_db_client.close()
         _async_db_client = None
+
+
+async def prepare_release_pool(role):
+    """Warm the business singleton in this process before any normal startup."""
+    import asyncio
+    if _local_db_client is not None or _async_db_client is not None:
+        raise RuntimeError("database initialized before release binding")
+    if role == "api":
+        db = _local_singleton()
+        # Sync pool initialization runs in its own workers. Keep the ASGI
+        # loop responsive while every minimum connection is being checked.
+        await asyncio.to_thread(_wait_sync_pool, db.pool)
+    elif role == "wecom":
+        db = await get_async_db()
+        await db.pool.wait(timeout=20)
+        async with db.pool.connection(timeout=10):
+            pass
+    else:
+        raise RuntimeError("unexpected pool owner")
+
+
+def _wait_sync_pool(pool):
+    pool.wait(timeout=20)
+    with pool.connection(timeout=10):
+        pass
+
+
+async def close_release_pools():
+    """Cancel a partial startup and remove both references before rebinding."""
+    import asyncio
+    global _local_db_client, _async_db_client
+    local, peer = _local_db_client, _async_db_client
+    _local_db_client = _async_db_client = None
+    try:
+        if peer is not None:
+            await peer.close()
+    finally:
+        if local is not None:
+            await asyncio.to_thread(local.close)

@@ -234,6 +234,14 @@ async def _do_generate_message(
 ) -> GenerateResponse | ConversationControlResponse:
     """generate_message 的实际执行逻辑（拆分以支持 try/except 槽位释放）"""
 
+    # Take the grant out of general/model parameters before saving either message.
+    image_grant = image_target = None
+    if body.params is not None and 'image_grant' in body.params:
+        from core.config import get_settings
+        from services.task_execution.chat_grant import ImageGrant
+        if get_settings().new_chat_task_protocol != 'model_directed':
+            raise AppException('IMAGE_GRANT_UNAVAILABLE', '当前聊天无法授权本次生图。', 422)
+        image_grant = ImageGrant.model_validate(body.params.pop('image_grant'))
     from services.chat_audio import authorize_recording
     await authorize_recording(body, user_id, ctx.org_id)
 
@@ -258,8 +266,8 @@ async def _do_generate_message(
 
     # 控制语义不是新的业务 turn。先读取现有 Actor 状态，再让专用
     # Function Calling 路由器判断；普通消息继续沿用原生成链路。
-    # 仅已核实的卡片改稿是定向输入，避免草稿中的指令变成对话控制。
-    if body.operation == MessageOperation.SEND and not verified_replacement:
+    # 已核实的卡片改稿与明确生图授权属于定向输入，避免转为对话控制。
+    if body.operation == MessageOperation.SEND and not verified_replacement and image_grant is None:
         control_text = " ".join(
             str(getattr(part, "text", ""))
             for part in body.content
@@ -344,7 +352,23 @@ async def _do_generate_message(
         request_id=request.headers.get("X-Request-Id", ""),
     )
     async def prepare_skill_intent():
-        nonlocal skill_intent
+        nonlocal skill_intent, image_target
+        if image_grant is not None:
+            result = (db.table('conversations').select('scope_type,user_id,org_id')
+                      .eq('id', conversation_id).maybe_single().execute())
+            current = result.data if result else None
+            if (gen_type != GenerationType.CHAT or skill_task_mode != 'smart' or not current
+                    or current.get('scope_type') != 'user' or str(current.get('user_id')) != user_id
+                    or current.get('org_id') != ctx.org_id):
+                raise AppException('IMAGE_GRANT_SCOPE', '只能在本人智能聊天中授权。', 422)
+            from services.task_execution.chat_grant import snapshot
+            from services.task_execution.user_control import scope_database
+            try:
+                with scope_database(db, user_id, ctx.org_id).transaction() as tx:
+                    image_target = snapshot(tx._cursor, image_grant, user_id=user_id, org_id=ctx.org_id,
+                                            conversation_id=conversation_id)
+            except ValueError:
+                raise AppException('IMAGE_GRANT_TARGET_CHANGED', '生图方案已变化，请核对最新方案后重新授权。', 409) from None
         if skill_intent is None:
             try:
                 skill_intent = await capture_intent(
@@ -431,6 +455,7 @@ async def _do_generate_message(
             operation=body.operation,
             input_message_id=input_message_id,
             turn_id=turn_id,
+            **({'image_grant': image_grant, 'image_target': image_target} if image_grant is not None else {}),
         )
     except AppException as exc:
         if gen_type == GenerationType.IMAGE and exc.code == "IMAGE_GENERATION_FAILED":

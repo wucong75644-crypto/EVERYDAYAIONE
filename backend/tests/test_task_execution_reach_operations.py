@@ -264,3 +264,33 @@ async def test_upload_approval_binds_late_media_visibility_and_category(mode):
     io.assert_not_awaited()
     restored = ToolCall(ctx.call_id, original.name, dict(reversed(list(args.items()))))
     assert service.policy.decide(restored.name, ctx, restored.arguments, confirmation=approval).outcome == 'allow'
+
+@pytest.mark.asyncio
+async def test_like_requires_explicit_boolean_and_only_like_needs_safe_write_record():
+    runtime,handler,ctx,call,svc,io,store=case()
+    args=dict(call.arguments,action='set_like')
+    args.pop('content')
+    for extra in ({}, {'liked':None}, {'liked':1}, {'liked':0}, {'liked':'false'}):
+        bad=ToolCall(call.call_id,call.name,{**args,**extra})
+        result=await execute(runtime,handler,ctx,bad,svc)
+        assert result.decision.reason=='invalid_agent_reach_arguments'
+        assert not result.execution.handler_started
+    assert not runtime.task_execution_state.operations
+    io.assert_not_awaited()
+    for target in (False,True):
+        decision=svc.policy.decide(call.name,ctx,dict(args,liked=target))
+        assert (decision.risk_level,decision.replay_requirement,decision.outcome)==('safe','record_required','allow')
+        for mode in ('scheduled','preflight'):
+            assert svc.policy.decide(call.name,replace(ctx,execution_mode=mode),dict(args,liked=target)).outcome=='deny'
+    read=svc.policy.decide(call.name,ctx,dict(args,action='read'))
+    assert read.operation=='read' and read.replay_requirement!='record_required'
+
+
+@pytest.mark.parametrize('bad',[True,0,None,'false'])
+def test_like_receipt_must_match_explicit_boolean(bad):
+    from services.task_execution.reach_operations import validate_receipt
+    _,_,_,original,_,_,store=case()
+    call=ToolCall(original.call_id,original.name,dict(original.arguments,action='set_like',liked=False))
+    receipt=dict(action='set_like',target=call.arguments['url'],liked=bad)
+    with pytest.raises(TaskError,match='UNCONFIRMED'):
+        validate_receipt(dict(store.proof,receipt=receipt),call=call)

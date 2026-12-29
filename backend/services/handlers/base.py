@@ -43,6 +43,8 @@ class TaskMetadata:
     turn_id: Optional[str] = None
     execution_mode: str = "serial"
     context_anchor: Optional["ContextAnchor"] = None
+    image_grant: Any = None
+    image_target: Optional[Dict[str, Any]] = None
 
 
 class BaseHandler(TaskMixin, CreditMixin, MessageMixin, ABC):

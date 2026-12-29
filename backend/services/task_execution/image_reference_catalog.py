@@ -460,7 +460,7 @@ class ImageReferences:
                     + guidance + '不要重新编写或丢弃原稿。')
         return rejection
 
-    def messages(self, messages):
+    def messages(self, messages, *, shared_input=False):
         result = copy.deepcopy(messages)
         for message in result:
             message.pop('_visual_input_sources', None)
@@ -489,10 +489,15 @@ class ImageReferences:
                 for part in message['content']:
                     if isinstance(part, dict) and part.get('type') in {'text', 'input_text'} and isinstance(part.get('text'), str):
                         part['text'] = self.text(part['text'])
-        from .reference_boundary import REFERENCE_GUIDANCE
-        result.append({'role': 'system', 'content': REFERENCE_GUIDANCE +
+        from .reference_boundary import REFERENCE_GUIDANCE, MATERIAL_EXAMPLE
+        guidance = REFERENCE_GUIDANCE
+        material = '素材项的reference必须是对象{"image_ref":"当前目录编号"}，不能直接填编号字符串；'
+        if shared_input:
+            guidance = guidance.replace(MATERIAL_EXAMPLE, '')
+            material = '整组新稿的参考图只在 shared_input 中填写一次 image_ref 和 role。'
+        result.append({'role': 'system', 'content': guidance +
             '图片选择统一复制当前目录的image_ref；编辑用image_ref和edit_instruction，'
-            '素材项的reference必须是对象{"image_ref":"当前目录编号"}，不能直接填编号字符串；'
+            + material +
             '核图和展示是不同动作。不要填写图片消息ID和位置。'
             '后台还原真实身份并核验来源、权限和版本；短引用不代表执行授权。'
             '短引用仅用于工具参数，不向用户展示内部编号；用户看旧图时直接交付图片。'

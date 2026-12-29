@@ -997,12 +997,14 @@ async def test_ordinary_image_failure_then_new_input(monkeypatch, next_step, ini
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mode', ['ready', 'waiting', 'file', 'independent', 'independent_pick', 'independent_amb', 'independent_current', 'independent_request', 'wrong_source', 'revoked', 'no_proposal', 'pair', 'pair_stale', 'pair_wrong_version', 'revoke_waiting', 'refuse', 'quote'])
+@pytest.mark.parametrize('mode', ['ready', 'waiting', 'file', 'independent', 'independent_pick', 'independent_amb', 'independent_current', 'independent_request', 'wrong_source', 'revoked', 'no_proposal', 'pair', 'pair_declined', 'pair_stale', 'pair_wrong_version', 'revoke_waiting', 'refuse', 'quote'])
 async def test_explicit_saved_image_offer(monkeypatch, mode):
     await _explicit_saved_image_offer(monkeypatch, mode)
 
 
 async def _explicit_saved_image_offer(monkeypatch, mode):
+    review = AsyncMock(return_value=mode != 'pair_declined')
+    monkeypatch.setattr('services.task_execution.image_batch.request_confirmation', review)
     from core.config import get_settings
     from services.adapters.types import StreamChunk, ToolCallDelta
     from services.task_execution import content_objects as co
@@ -1098,7 +1100,13 @@ async def _explicit_saved_image_offer(monkeypatch, mode):
     await engine.execute_chat(handler=h, request=q, runtime=r)
     assert emitted==[co.SAVE,*(['find_available_tools'] if pick else []),'answer' if mode in ('refuse','quote') else 'generate_image']
     ledger = r.checkpoint_base['_media_decisions_v1']['items']
-    if mode == 'independent':
+    if mode == 'pair_declined':
+        review.assert_awaited_once()
+        assert not r.task_execution_state.operations
+        assert [entry['proposed_items'] for entry in ledger] == [[2, 4]]
+        assert 'approved_items' not in ledger[0]
+        assert all(not call.args[0] for call in h._execute_tool_calls.await_args_list)
+    elif mode == 'independent':
         assert rr.KEY not in r.checkpoint_base
         h._execute_tool_calls.assert_awaited_once()
         assert not ledger and len(r.task_execution_state.operations) == 1
@@ -1109,14 +1117,16 @@ async def _explicit_saved_image_offer(monkeypatch, mode):
         assert h._execute_tool_calls.await_count == 1
         assert len(r.task_execution_state.operations) == len(expected), str(p.messages[-3:])[:900]
         assert all(op.status == 'accepted' for op in r.task_execution_state.operations)
+        assert review.await_count == int(waiting)
         assert [entry['approved_items'] for entry in ledger] == ([expected] if waiting else [])
     else:
         assert not r.task_execution_state.operations
         if mode.startswith('pair_'):
             h._execute_tool_calls.assert_not_awaited()
             assert not ledger
-        # Confirmation records the user choice. Revoked tool access still prevents dispatch.
-        assert [entry['approved_items'] for entry in ledger] == ([[2]] if mode == 'revoke_waiting' else [])
+        # An unavailable tool cannot promote a model proposal into user approval.
+        assert not any('approved_items' in entry for entry in ledger)
+        assert [entry['proposed_items'] for entry in ledger] == ([[2]] if mode == 'revoke_waiting' else [])
         h._execute_tool_calls.assert_not_awaited()
     return r
 
@@ -1157,7 +1167,7 @@ async def _exercise_approved_slots(r, p, q, latest, decision, h, monkeypatch):
     r.task_operation_store = store
     r.task_execution_state, errors = direct_loop.stage_native_calls(r, p, batch, store.registry, media_slots=slots)
     assert not errors
-    prepare = AsyncMock(side_effect=lambda args, *_a, **_kw: (args, [], None))
+    prepare = AsyncMock(side_effect=lambda args, *_a, **_kw: (args, [dict(content_index=1,content_sha256='a'*64)], None))
     r.task_image_resource_resolver = SimpleNamespace(prepare_request=prepare)
     r.task_execution_state, errors = await direct_loop.bind_image_recipes(r, batch, store.registry)
     assert not errors and prepare.await_count == 2
@@ -1165,6 +1175,11 @@ async def _exercise_approved_slots(r, p, q, latest, decision, h, monkeypatch):
     assert not errors
     handler = SimpleNamespace(_actor_enabled=True, _actor_invocation_store=object(),
         _actor_turn_id=r.turn_id, _actor_execution_token=str(uuid4()))
+    from services.task_execution import image_batch
+    approval = AsyncMock(return_value=True)
+    monkeypatch.setattr(image_batch, 'request_confirmation', approval)
+    await image_batch.confirm(handler, q, r, batch, coordinator, set(slots), None)
+    approval.assert_awaited_once()
     io = AsyncMock(side_effect=[AgentResult('隔离受理', metadata=dict(accepted=True, completed=False,
         task_id=str(uuid4()), message_id=str(uuid4()), submission_state='queued')) for _ in batch])
     service = ToolExecutionService(store.registry, ToolDispatcher({('legacy', 'generate_image'): io}))
@@ -1273,7 +1288,8 @@ def _verify_confirmation_handoff(runtime, request, latest):
     r.task_direct_seen = (str(event.event_id),)
     resolve(restored)
     proof, = r.checkpoint_base['_media_decisions_v1']['items']
-    assert proof['approved_items'] == [2, 4] and proof['event_id'] == str(event.event_id)
+    assert 'approved_items' not in proof
+    assert proof['proposed_items'] == [2, 4] and proof['event_id'] == str(event.event_id)
 
 
 @pytest.mark.asyncio
@@ -1283,7 +1299,14 @@ async def test_revision_chain(monkeypatch, photo, read_other, discover, planner)
     await _revision_chat(monkeypatch, photo, read_other, discover, planner)
 
 
-async def _revision_chat(monkeypatch, photo, read_other, discover, planner, *, resumed=None):
+@pytest.mark.asyncio
+async def test_six_images_keep_reference_after_one_edit(monkeypatch):
+    await _revision_chat(monkeypatch, True, False, False, 'off', six=True)
+
+
+async def _revision_chat(monkeypatch, photo, read_other, discover, planner, *, resumed=None, six=False):
+    count = 6 if six else 5
+    chosen = list(range(1, 7)) if six else [2, 4]
     from core.config import get_settings
     from services.adapters.types import StreamChunk, ToolCallDelta
     from services.task_execution import content_objects as co
@@ -1302,7 +1325,7 @@ async def _revision_chat(monkeypatch, photo, read_other, discover, planner, *, r
     else:
         monkeypatch.setattr('services.agent.image.ecommerce_planner.workflow.classify_current_window',
                             AsyncMock(side_effect=AssertionError('ordinary request entered planner')))
-    r, p, h, q, row = resumed.host if resumed else fresh_host('列五项，等我确认')
+    r, p, h, q, row = resumed.host if resumed else fresh_host(f'列{count}项，等我确认' if six else '列五项，等我确认')
     prior_messages = [x.message for x in r.task_user_changes.items] if r.task_user_changes else []
     if photo:
         q = replace(q, content=[*q.content, ImagePart(url='https://invalid/photo.png', workspace_path='images/photo.png')])
@@ -1330,6 +1353,8 @@ async def _revision_chat(monkeypatch, photo, read_other, discover, planner, *, r
     p.execution_context = replace(p.execution_context, feature_flags={**p.execution_context.feature_flags,
         'chat_image_async_enabled': True, 'ecom_image_planning_enabled': planner == 'on'})
     install_image_acceptance(monkeypatch, r, h)
+    review = AsyncMock(return_value=True)
+    monkeypatch.setattr('services.task_execution.image_batch.request_confirmation', review)
     # None isolates display after acceptance, without the revision step.
     full = photo and read_other is True
     if full:
@@ -1339,7 +1364,7 @@ async def _revision_chat(monkeypatch, photo, read_other, discover, planner, *, r
         steps = ['save', 'inspect', 'generate']
     if photo:
         steps += (['discover'] if discover else []) + ['show']
-    events = {'save': '只改第三项的背景', 'revise': '只生成新版第二和第四项', 'generate': '看原图'}
+    events = {'save': '只改第三项的背景', 'revise': '新版六项全部生成' if six else '只生成新版第二和第四项', 'generate': '看原图'}
     if read_other is None:
         events['save'] = '只生成第二和第四项'
     if full:
@@ -1386,7 +1411,7 @@ async def _revision_chat(monkeypatch, photo, read_other, discover, planner, *, r
         if full and action == 'show':
             await history['recover']()
         if action in ('show', 'discover'):
-            assert len(r.task_execution_state.operations) == 2, str(p.messages[-3:])[:400]
+            assert len(r.task_execution_state.operations) == len(chosen), str(p.messages[-3:])[:400]
         if action == 'compute':
             name = 'sum_values'
             batch = [dict(numbers=[10, 20, 30])]
@@ -1399,7 +1424,7 @@ async def _revision_chat(monkeypatch, photo, read_other, discover, planner, *, r
         elif action == 'save':
             name = co.SAVE
             batch = [dict(document=dict(items=[dict(title=f'方案{i}', blocks=[dict(text=f'第{i}项山水图', purpose='input')])
-                for i in range(1, 6)]), confirmation=dict(tool='generate_image', wait_all=True), continue_execution=True)]
+                for i in range(1, count + 1)]), confirmation=dict(tool='generate_image', wait_all=True), continue_execution=True)]
             if photo:
                 for item in batch[0]['document']['items']:
                     item['materials'] = [dict(reference=for_runtime(r).encode(ref), role='产品图', usage='input')]
@@ -1439,13 +1464,13 @@ async def _revision_chat(monkeypatch, photo, read_other, discover, planner, *, r
                         block_id=item.blocks[0].id, text='第三项背景换成湖景', purpose='input')])], continue_execution=True)]
                 else:
                     if read_other is not None:
-                        assert [i.blocks[0].text for i in doc.items] == ['第三项背景换成湖景' if i == 3 else f'第{i}项山水图' for i in range(1, 6)]
+                        assert [i.blocks[0].text for i in doc.items] == ['第三项背景换成湖景' if i == 3 else f'第{i}项山水图' for i in range(1, count + 1)]
                     if photo:
                         assert all(len(i.materials) == 1 and i.materials[0].reference.message_id == ref['message_id'] for i in doc.items)
                     assert not r.task_execution_state.operations
                     name = 'generate_image'
                     batch = [dict(content_source=dict(base, item_index=i, block_ids=[doc.items[i-1].blocks[0].id]),
-                        confirmation_proposal=props['confirmation_proposal']['enum'][0]) for i in (2, 4)]
+                        confirmation_proposal=props['confirmation_proposal']['enum'][0]) for i in chosen]
         for args in batch:
             error = offered_argument_error(name, args, offered[name])
             assert not error, (action, error, args)
@@ -1453,10 +1478,16 @@ async def _revision_chat(monkeypatch, photo, read_other, discover, planner, *, r
             ToolCallDelta(index=i, id=f'{action}-{i}', name=name, arguments_delta=json.dumps(a)) for i, a in enumerate(batch)])
     p.adapter.stream_chat = model
     await engine.execute_chat(handler=h, request=q, runtime=r)
-    assert not steps and len(r.task_execution_state.operations) == (3 if resumed else 2), str(p.messages[-3:])[:500]
+    assert not steps and len(r.task_execution_state.operations) == (3 if resumed else len(chosen)), str(p.messages[-3:])[:500]
     assert [ev.message for ev in r.task_user_changes.items if ev.delivered] == prior_messages + expected_messages
     proof = r.checkpoint_base['_media_decisions_v1']['items'][0]
-    assert proof['approved_items'] == [2, 4] and proof['revision'] == (1 if read_other is None else 2)
+    assert proof['approved_items'] == chosen and proof['revision'] == (1 if read_other is None else 2)
+    if six:
+        review.assert_awaited_once()
+        assert '共 6 张' in review.await_args.args[3]
+        shown = review.await_args.args[4]
+        assert len(shown) == 6 and '第三项背景换成湖景' in shown['方案 3']
+        assert len({op.invocation_id for op in r.task_execution_state.operations}) == 6
     if photo:
         assert display.call_count == 1, str(p.messages[-3:])[:500]
         assert display.call_args_list[0].args[-1] == ref
@@ -1518,8 +1549,8 @@ def _chain_io(monkeypatch, r, p, h, q, *, resumed=None):
             await service.execute(tools.ToolCall(raw['id'], raw['name'], json.loads(raw['arguments'])), context)
             assert sums == [60]
             return [(raw, '60', False, '60')]
-        coordinator, errors = prepare_image_operations(r, batch, store.registry)
-        assert not errors and len(batch) in ((1, 2) if resumed else (2,))
+        coordinator = kwargs['task_image_operations']
+        assert coordinator and len(batch) in ((1, 2) if resumed else (2,))
         if resumed:
             resumed.check_confirmation([2, 4] if len(batch)==2 else [2])
         results = []
@@ -1584,11 +1615,17 @@ def _chain_io(monkeypatch, r, p, h, q, *, resumed=None):
 @pytest.mark.parametrize('route', [
     'view', 'result', 'bad_sha', 'denied_result', 'preload', 'preload_update', 'video_pick',
     'corrupt_same', 'corrupt_direct', 'corrupt_switch', 'corrupt_reselect',
-    'task_only', 'explicit_base', 'confirm', 'new_draft', 'same_draft', 'video', 'redo',
+    'grant_hint', 'compact_selection', 'task_only', 'explicit_base', 'confirm', 'new_draft', 'same_draft', 'video', 'redo',
     'same', 'direct', 'reselect', 'switch', 'pick', 'discover', 'orders',
     'unread', 'conflict', 'bad_root', 'corrupt_pick', 'wrong_user', 'stale', 'switch_restored', 'withdrawn',
 ])
 async def test_adopted_choice(monkeypatch, route):
+    compact = route == 'compact_selection'
+    hint = route == 'grant_hint' or compact
+    if hint:
+        route = 'confirm'
+    review = AsyncMock(return_value=True)
+    monkeypatch.setattr('services.task_execution.image_batch.request_confirmation', review)
     from services.task_execution import content_objects as co, followup, replay, direct_loop
     from services.handlers.chat import content_tools
     from services.adapters.types import StreamChunk, ToolCallDelta
@@ -1612,7 +1649,7 @@ async def test_adopted_choice(monkeypatch, route):
     state = old.task_execution_state
     assert len(state.operations) == (2 if result_route or route in ('orders','confirm','redo','view') else 0)
     saved, = co.catalog(state)
-    text = {'confirm':'确认生成第一项', 'redo':'按第二项相同方案重新生成一张新图',
+    text = {'confirm':'开始生成' if hint else '确认生成第一项', 'redo':'按第二项相同方案重新生成一张新图',
             'same_draft':'定位第三项，另存独立方案'}.get(route, '继续改第三项')
     if result_route:
         text = '查看第二项的图片成果'
@@ -1670,6 +1707,10 @@ async def test_adopted_choice(monkeypatch, route):
         return dict(outcome='saved', delivery_context=json.loads(json.dumps(merged)))
 
     r.task_followup_adopt = adopt
+    if hint:
+        from services.task_execution.chat_grant import envelope, _target
+        r.image_selection = envelope(dict(source_message_id=str(uuid4()),items=[1],max_images=1,max_credits=88),
+            task_id=r.task_id, input_message_id=row['message_id'], message=text, target=_target(state) if compact else {'revision':saved['revision']})
     steps = {'task_only':['resume'], 'explicit_base':['read','save'], 'confirm':['image']}.get(
         route, ['select','resume'])
     sent = []
@@ -1705,8 +1746,13 @@ async def test_adopted_choice(monkeypatch, route):
                 assert sent.count('image') == 1
                 steps.insert(0,'image')
                 name, args = 'find_available_tools', dict(query=name)
+            elif compact:
+                assert set(offered[name]['properties']) == {'action'}
+                args = dict(action='execute_authorized_selection')
             else:
                 props = offered[name]['properties']
+                if hint:
+                    assert '仅第1稿，各一张，最多1张，总计不超过88积分' in props['confirmation_proposal']['description']
                 n = 2 if result_route or route == 'redo' else 1
                 block = co.load(state, dict(artifact_id=saved['artifact_id'],item_index=n))[2].blocks[0]
                 ref = props['content_source']['properties']['content_ref']['enum'][0]

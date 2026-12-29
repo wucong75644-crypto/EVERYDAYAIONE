@@ -91,6 +91,7 @@ class ChatGenerationExecutor:
         replay_context = await self._load_replay_context(task, claim, store=replay_store)
         from services.task_execution.request_resolution import missing_catalog
         delivery = task.get('delivery_context') or {}
+        runtime.image_selection = delivery.get('image_grant')
         is_continuation = delivery.get('input_kind') == 'agent_task_continuation'
         orphaned = not is_continuation and missing_catalog(
             replay_context, protocol=delivery.get('task_protocol'), scope=execution_scope)
@@ -263,6 +264,8 @@ class ChatGenerationExecutor:
             return _generation_outcome_from_replay(replay_context)
         handler = self._handler_factory(self._handler_db_factory())
         # Actor 运行时上下文供跨进程审批等待器使用；普通 ChatHandler 不依赖这些字段。
+        if delivery.get('channel') == 'web' and execution_scope.context_scope == 'user':
+            runtime.web_host_claim = claim
         handler._actor_runtime = runtime
         handler._actor_command_store = self._command_store
         handler._actor_execution_token = claim.execution_token

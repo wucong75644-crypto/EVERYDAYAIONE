@@ -275,6 +275,7 @@ def apply_tool_results(
         ):
             image_urls.append(result.image_url)
         raw = result.raw if isinstance(result, ToolResult) else result
+        from services.agent.file_listing_archive import archive_field
         from services.file_resources import result_sources
         sources = result_sources(raw)
         if isinstance(raw, FileReadResult) and (raw._resource_ref or workspace_result(call['name'])):
@@ -301,6 +302,7 @@ def apply_tool_results(
                 "role": "tool",
                 "tool_call_id": call["id"],
                 "content": content,
+                **archive_field(call["name"], raw),
                 **({"_business_facts": facts} if facts else {}),
                 **({'_workspace_sources': sources} if sources is not None else {}),
             })

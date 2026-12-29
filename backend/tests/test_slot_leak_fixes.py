@@ -362,7 +362,7 @@ class TestTaskCompletionTerminalRelease:
 # ============================================================
 
 class TestImageHandlerSaveTaskFailure:
-    """image_handler 主路径 + retry 路径 _save_task 失败时退积分"""
+    """派发前写入失败退款，派发后未确认绑定则保留原单待核。"""
 
     def _make_handler(self):
         """构造一个最小可用的 ImageHandler mock，跳过基类初始化"""
@@ -404,14 +404,16 @@ class TestImageHandlerSaveTaskFailure:
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_retry_path_task_update_failure_refunds_and_returns_none(self):
-        """retry 路径回填外部 ID 失败 → 退积分 + return None"""
+    @pytest.mark.parametrize("stage", ["before_send", "bind_receipt"])
+    async def test_retry_persistence_failure_preserves_dispatch_boundary(self, stage):
+        from services.adapters.types import ModelProvider
+        from services.handlers import media_dispatch
+
         h = self._make_handler()
-        h._update_task_by_id = MagicMock(side_effect=RuntimeError("DB update failed"))
         h._route_retry = AsyncMock(return_value=MagicMock(recommended_model="flux-retry"))
 
         retry_adapter = MagicMock()
-        retry_adapter.provider = MagicMock(value="kie")
+        retry_adapter.provider = ModelProvider.KIE
         retry_adapter.generate = AsyncMock(return_value=MagicMock(task_id="kie-retry-1"))
         retry_adapter.close = AsyncMock()
         retry_adapter.supports_resolution = False
@@ -434,12 +436,29 @@ class TestImageHandlerSaveTaskFailure:
             def add_failure(self, *_args, **_kwargs):
                 self.failed_attempts.append(_args)
 
-        with patch("services.adapters.factory.create_image_adapter", return_value=retry_adapter), \
-             patch("services.intent_router.RetryContext", FakeRetryCtx):
+        task = {
+            "id": "local-task-1", "client_task_id": "ct1", "version": 3,
+            "model_id": "flux-retry", "credit_transaction_id": "tx-retry",
+            "external_task_id": None, "request_params": {
+                media_dispatch.KEY: {"phase": "submitting", "tx": "tx-retry", "model": "flux-retry"},
+            },
+        }
+        with (
+            patch("services.adapters.factory.create_image_adapter", return_value=retry_adapter),
+            patch("services.adapters.factory.get_image_model_config", return_value={"provider": ModelProvider.KIE}),
+            patch("config.kie_models.get_model_config", return_value={"provider": "kie"}),
+            patch("config.kie_models.calculate_image_cost", return_value={"user_credits": 10}),
+            patch("services.intent_router.RetryContext", FakeRetryCtx),
+            patch.object(media_dispatch, "_reserve", return_value=task) as reserve,
+            patch.object(media_dispatch, "_task", return_value=task) as reload_task,
+            patch.object(media_dispatch, "_update", side_effect=[RuntimeError("bind failed"), task]) as update,
+        ):
+            if stage == "before_send":
+                reserve.side_effect = RuntimeError("reservation failed")
             result = await h._attempt_image_sync_retry(
                 prompt="a cat", model_id="flux-pro", error="orig fail",
                 params={"_is_smart_mode": True},
-                generate_kwargs={"prompt": "a cat"},
+                generate_kwargs={"prompt": "a cat", "wait_for_result": False},
                 user_id="u1", per_image_credits=10,
                 index=0, batch_id="b1",
                 message_id="msg1", conversation_id="c1",
@@ -447,10 +466,27 @@ class TestImageHandlerSaveTaskFailure:
                 local_task_id="local-task-1",
             )
 
-        # 外部 ID 回填失败后必须退 retry 锁的积分
-        h._refund_credits.assert_any_call("tx-retry")
-        # 返回 None（修复关键：原本会 return result.task_id 泄漏 slot）
-        assert result is None
+        reserve.assert_called_once_with(h.db, "local-task-1", "flux-retry", "tx-retry", True, None)
+        retry_adapter.close.assert_awaited_once_with()
+        if stage == "before_send":
+            retry_adapter.generate.assert_not_awaited()
+            update.assert_not_called()
+            h._refund_credits.assert_called_once_with("tx-retry")
+            assert result is None
+        else:
+            retry_adapter.generate.assert_awaited_once()
+            assert retry_adapter.generate.await_args.kwargs["_legacy_single_submit"] is True
+            reload_task.assert_called_once_with(h.db, "local-task-1")
+            assert update.call_count == 2
+            accepted, held = [c.kwargs for c in update.call_args_list]
+            assert accepted["external_task_id"] == "kie-retry-1"
+            assert accepted["request_params"][media_dispatch.KEY]["phase"] == "accepted"
+            assert held["external_task_id"] is None
+            marker = held["request_params"][media_dispatch.KEY]
+            assert marker["phase"] == "uncertain" and marker["receipt"] == "kie-retry-1"
+            assert marker["tx"] == "tx-retry"
+            h._refund_credits.assert_not_called()
+            assert result == "ct1"
 
 
 # ============================================================

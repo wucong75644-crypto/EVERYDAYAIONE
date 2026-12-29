@@ -13,10 +13,11 @@ from inspect import isawaitable
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, AsyncIterator, Callable
+from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable
 from uuid import uuid4
 from weakref import WeakSet
 
+from services.model_dispatch import DispatchEvidence, bind_dispatch
 from services.model_tool_offer import ModelToolOffer, OfferCapture, capture_offer
 from services.model_gateway_concurrency import ModelConcurrencyGate, ModelConcurrencyLease
 
@@ -98,6 +99,8 @@ class ModelCallRequest:
     budget: Any = None
     idle_timeout: float | None = None
     prepare_stream: Callable[[Any, dict[str, Any]], Any] | None = None
+    before_provider: Callable[[], Awaitable[None]] | None = None
+    dispatch_evidence: DispatchEvidence | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         if self.idle_timeout is not None:
@@ -460,12 +463,20 @@ class ModelGatewaySession:
             finally:
                 queue_wait_ms = (loop.time() - wait_started) * 1000
             # 创建会话和实际开始调用之间可能已被同 Provider 的其他请求熔断。
-            if self._closed:
-                raise asyncio.CancelledError
             self._check_provider_available()
+            # Neither preparation nor admission renews the first-chunk budget.
+            def check_dispatch() -> float:
+                _raise_if_cancelled(self.request.cancel_token, self.task_id)
+                if self._closed:
+                    raise asyncio.CancelledError
+                remaining = self._remaining_timeout(deadline)
+                if remaining <= 0:
+                    raise ModelGatewayTimeoutError(self.model_id, stream_timeout, "first_chunk")
+                return remaining
+
             # The lease wait can outlive a grant. Prepare the entire outgoing
             # request from the original turn on each attempt, including fallback.
-            _raise_if_cancelled(self.request.cancel_token, self.task_id)
+            check_dispatch()
             outgoing = {**kwargs, "messages": messages}
             # Retry projection runs first. The host's authorization boundary
             # also covers single-attempt requests without a routing policy.
@@ -479,13 +490,29 @@ class ModelGatewaySession:
                         outgoing = await asyncio.wait_for(outgoing, timeout=self._remaining_timeout(deadline))
                     except asyncio.TimeoutError as error:
                         raise ModelGatewayTimeoutError(self.model_id, stream_timeout, "first_chunk") from error
-                    _raise_if_cancelled(self.request.cancel_token, self.task_id)
-                    if self._closed:
-                        raise asyncio.CancelledError
+                check_dispatch()
             if skill_context:
                 from services.skills.context_budget import assess_context
                 assess_context(outgoing["messages"], outgoing.get("tools"),
                                self.effective_context_window, outgoing.get("max_tokens"))
+
+            remaining = check_dispatch()
+            if self.request.before_provider is not None:
+                self._check_provider_available()
+                try:
+                    async with asyncio.timeout(remaining):
+                        await self.request.before_provider()
+                except asyncio.TimeoutError as error:
+                    raise ModelGatewayTimeoutError(self.model_id, stream_timeout, "first_chunk") from error
+                check_dispatch()
+                self._check_provider_available()
+            evidence = self.request.dispatch_evidence
+            if evidence is not None:
+                from services.adapters.dashscope.chat_adapter import uses_deferred_dispatch
+                if not uses_deferred_dispatch(self._adapter):
+                    # An opaque factory may send synchronously, even before __aiter__.
+                    evidence.mark_possible()
+                    evidence = None
             provider_stream = self._adapter.stream_chat(
                 reasoning_effort=reasoning_effort,
                 thinking_mode=thinking_mode,
@@ -506,7 +533,7 @@ class ModelGatewaySession:
                         "first_chunk" if not first_chunk_emitted else "stream",
                     )
 
-                with capture_offer(capture):
+                with capture_offer(capture), bind_dispatch(evidence):
                     next_chunk = asyncio.create_task(provider_iterator.__anext__())
                 self._next_chunk = next_chunk
                 cancel_waiter = _create_cancel_waiter(

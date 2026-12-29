@@ -68,7 +68,7 @@ def model_messages(messages, tools, active, instructions, *, pending_assets=Fals
     if 'save_task_text' in names:
         from services.task_execution.content_block_contract import guidance
         function = next(t['function'] for t in tools if t['function']['name'] == 'save_task_text')
-        specific_contract = bool({'repair', 'continuation', 'reply_text'} & function.get('parameters', {}).get('properties', {}).keys())
+        specific_contract = bool({'repair', 'continuation', 'reply_text', 'shared_input'} & function.get('parameters', {}).get('properties', {}).keys())
         content += ('\n[当前平台成果交付规则] Skill要求的内容完整保留；通过当前保存合同交付只改变承载方式。'
                     + (function['description'] if specific_contract else guidance()))
     if not names:

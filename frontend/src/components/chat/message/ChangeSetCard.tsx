@@ -1,5 +1,5 @@
 import { ApprovedGoals, DeliveryCoverage } from '../../scheduled-tasks/DeliveryGoals';
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -20,7 +20,8 @@ import type {
   ChangeSetStatus,
 } from '../../../types/changeset';
 import { changeSetService } from '../../../services/changeSet';
-import { ApiRequestError } from '../../../services/api';
+import { useAuthStore } from '../../../stores/useAuthStore';
+import { ApiRequestError, type RequestOwner } from '../../../services/api';
 import {
   CHANGESET_UPDATED_EVENT,
   dispatchChangeSetAction,
@@ -276,14 +277,40 @@ function Checks({ checks, nonExecutionPreflightLabel }: {
   );
 }
 
-export default function ChangeSetCard({
+function sameRequest(before: ChangeSet, next: ChangeSet) {
+  return next.id === before.id && next.org_id === before.org_id
+    && next.resource_type === before.resource_type && next.resource_id === before.resource_id
+    && next.operation === before.operation && next.created_by === before.created_by
+    && next.idempotency_key === before.idempotency_key && next.revision >= before.revision;
+}
+
+function confirmEnabled(order: ChangeSet) {
+  return Date.parse(order.expires_at) > Date.now()
+    && order.approval_actions?.some(item => item.action === 'confirm' && item.enabled === true);
+}
+
+function stillApprovable(before: ChangeSet, next: ChangeSet) {
+  return next.status === 'awaiting_approval' && next.revision === before.revision
+    && next.base_revision === before.base_revision && next.expires_at === before.expires_at
+    && confirmEnabled(next);
+}
+
+export default function ChangeSetCard(props: ChangeSetCardProps) {
+  const userId = useAuthStore(state => state.user?.id ?? null);
+  const orgId = useAuthStore(state => state.currentOrgId);
+  const owner = useMemo(() => ({ userId, orgId }), [userId, orgId]);
+  return <CardInstance key={JSON.stringify([userId, orgId, props.changeSetId])} {...props} owner={owner} />;
+}
+
+function CardInstance({
+  owner,
   changeSetId,
   fallbackTitle,
   resourceType,
   adapter: providedAdapter,
   actionHandlers,
   onChangeSetUpdated,
-}: ChangeSetCardProps) {
+}: ChangeSetCardProps & { owner: RequestOwner }) {
   const [activeId, setActiveId] = useState(changeSetId);
   const [changeSet, setChangeSet] = useState<ChangeSet | null>(null);
   const [events, setEvents] = useState<ChangeEvent[]>([]);
@@ -292,45 +319,75 @@ export default function ChangeSetCard({
   const [pendingAction, setPendingAction] = useState<ChangeSetAction | null>(null);
   const [actionNotice, setActionNotice] = useState('');
 
-  useEffect(() => {
-    setActiveId(changeSetId);
-  }, [changeSetId]);
+  const [checking, setChecking] = useState(false);
+  const [needsCheck, setNeedsCheck] = useState(false);
+  const unresolved = useRef<{ order: ChangeSet; conflict: boolean } | null>(null);
+  const latest = useRef<ChangeSet | null>(null);
+  const sequence = useRef(0);
+  const writing = useRef(false);
+  const reading = useRef(false);
+  const onUpdatedRef = useRef(onChangeSetUpdated);
+  useLayoutEffect(() => { onUpdatedRef.current = onChangeSetUpdated; }, [onChangeSetUpdated]);
+  useLayoutEffect(() => () => { sequence.current += 1; }, []);
 
-  const loadSequence = useRef(0);
-  const inFlight = useRef(0);
-  const currentId = useRef(activeId);
-  currentId.current = activeId;
+  const isCurrent = useCallback((ticket: number) => {
+    const auth = useAuthStore.getState();
+    return ticket === sequence.current && (auth.user?.id ?? null) === owner.userId
+      && auth.currentOrgId === owner.orgId;
+  }, [owner]);
+
   const load = useCallback(async (quiet = false) => {
-    if (!activeId || (quiet && inFlight.current > 0)) return;
-    const sequence = ++loadSequence.current;
-    inFlight.current += 1;
-    const isCurrent = () => sequence === loadSequence.current && currentId.current === activeId;
+    if (!activeId || writing.current || (quiet && reading.current)) return;
+    const ticket = ++sequence.current;
+    reading.current = true;
+    const original = unresolved.current?.order;
+    const conflict = unresolved.current?.conflict;
+    if (original) {
+      setChecking(true);
+      setActionNotice(conflict ? '任务已被更新，正在核对原单。' : original.operation === 'delete' ? '正在核对删除结果。' : '正在核对确认结果。');
+    }
     if (!quiet) setLoading(true);
     try {
-      const next = await changeSetService.get(activeId);
-      if (!isCurrent()) return;
+      const next = await changeSetService.get(activeId, owner);
+      if (!isCurrent(ticket)) return;
+      if (next.id !== activeId || (owner.orgId && next.org_id !== owner.orgId)
+          || (original && !sameRequest(original, next))) throw new Error('原单不匹配');
+      const last = latest.current;
+      if (last?.id === next.id && last.revision > next.revision) throw new Error('旧版记录');
+      if (original) {
+        if (terminalStatuses.has(next.status) || (!conflict && owner.userId && stillApprovable(original, next))) {
+          unresolved.current = null;
+          setNeedsCheck(false);
+          setActionNotice('');
+        } else {
+          setActionNotice(conflict ? '任务已被更新，请基于最新版本重新规划。' : next.status === 'committing' ? '服务端正在处理，请稍后核对结果。' : '尚未核实原单的确认资格，请核对结果。');
+        }
+      } else if (!quiet) setActionNotice('');
       setLoadError(false);
-      setChangeSet((previous) => previous?.id === next.id && previous.revision > next.revision ? previous : next);
-      onChangeSetUpdated?.(next);
-      if (!quiet) setActionNotice('');
+      latest.current = next;
+      setChangeSet(next);
+      onUpdatedRef.current?.(next);
+      setChecking(false);
       try {
         const timeline = await changeSetService.timeline(activeId);
-        if (isCurrent()) setEvents(timeline.events || []);
+        if (isCurrent(ticket)) setEvents(timeline.events || []);
       } catch {
-        if (isCurrent() && !quiet) setEvents([]);
+        if (isCurrent(ticket) && !quiet) setEvents([]);
       }
     } catch {
-      if (isCurrent() && !quiet) setLoadError(true);
+      if (!isCurrent(ticket)) return;
+      if (original) setActionNotice(conflict ? '任务已被更新，暂时无法核实原单。' : '暂时无法核实操作结果，请稍后核对原单。');
+      else if (!quiet) setLoadError(true);
     } finally {
-      inFlight.current -= 1;
-      if (isCurrent()) setLoading(false);
+      if (isCurrent(ticket)) {
+        reading.current = false;
+        setChecking(false);
+        setLoading(false);
+      }
     }
-  }, [activeId, onChangeSetUpdated]);
+  }, [activeId, owner, isCurrent]);
 
-  useEffect(() => {
-    void load();
-    return () => { loadSequence.current += 1; };
-  }, [load]);
+  useEffect(() => { void load(); }, [load]);
 
   useEffect(() => {
     const onUpdated = (event: Event) => {
@@ -365,7 +422,17 @@ export default function ChangeSetCard({
   );
 
   const handleAction = useCallback(async (action: ChangeSetAction) => {
-    if (!changeSet || pendingAction) return;
+    if (!changeSet || pendingAction || writing.current || unresolved.current || latest.current !== changeSet) return;
+    if (changeSet.status === 'committing') return;
+    if (action === 'confirm' && changeSet.approval_actions !== undefined && !confirmEnabled(changeSet)) {
+      unresolved.current = { order: changeSet, conflict: false };
+      setNeedsCheck(true);
+      void load();
+      return;
+    }
+    const ticket = ++sequence.current;
+    writing.current = true;
+    reading.current = false;
     setPendingAction(action);
     setActionNotice('');
     try {
@@ -373,28 +440,48 @@ export default function ChangeSetCard({
       if (actionHandlers?.[action]) result = await actionHandlers[action]!(changeSet);
       else if (action === 'cancel') result = await changeSetService.cancel(changeSet.id, '用户取消');
       else if (action === 'retry') result = await changeSetService.recover(changeSet.id);
-      else if (action === 'confirm') result = await changeSetService.confirm(changeSet.id);
+      else if (action === 'confirm') result = await changeSetService.confirm(changeSet.id, undefined, owner);
       else {
         dispatchChangeSetAction({ action, changeSetId: changeSet.id, revision: changeSet.revision });
         setActionNotice('操作请求已发送，等待最新状态。');
         return;
       }
-      if (result?.id && result.id !== activeId) setActiveId(result.id);
+      if (!isCurrent(ticket)) return;
+      if (action === 'confirm' && result && !sameRequest(changeSet, result)) throw new Error('确认回复不匹配');
       if (result) {
+        if (result.id !== activeId) {
+          setActiveId(result.id);
+          setEvents([]);
+        }
+        latest.current = result;
         setChangeSet(result);
-        onChangeSetUpdated?.(result);
+        onUpdatedRef.current?.(result);
       }
     } catch (error) {
-      if (isVersionConflict(error)) {
-        await load();
+      if (!isCurrent(ticket)) return;
+      writing.current = false;
+      setPendingAction(null);
+      if (action === 'confirm') {
+        unresolved.current = { order: changeSet, conflict: isVersionConflict(error) };
+        setNeedsCheck(true);
+        if (error instanceof ApiRequestError && [400, 401, 403, 404, 422].includes(error.status ?? 0)) {
+          setActionNotice('确认请求被拒绝，请核对原单或权限。');
+        } else {
+          void load();
+        }
+      } else if (isVersionConflict(error)) {
+        void load(true);
         setActionNotice('任务已被更新，请基于最新版本重新规划。');
       } else {
         setActionNotice('操作未完成，请稍后重试。');
       }
     } finally {
-      setPendingAction(null);
+      if (isCurrent(ticket)) {
+        writing.current = false;
+        setPendingAction(null);
+      }
     }
-  }, [actionHandlers, activeId, changeSet, load, onChangeSetUpdated, pendingAction]);
+  }, [actionHandlers, activeId, changeSet, load, pendingAction, owner, isCurrent]);
 
   if (loading && !changeSet) {
     return <div className={`${MESSAGE_CONTENT_LAYOUT.fill} my-3 rounded-[var(--s-radius-card)] border border-border-default bg-surface p-4`} role="status" aria-live="polite"><Loader2 className="h-4 w-4 animate-spin text-accent" aria-hidden="true" /><span className="sr-only">正在读取变更状态</span></div>;
@@ -412,9 +499,9 @@ export default function ChangeSetCard({
   const title = adapter?.getTitle?.(changeSet) || fallbackTitle || '变更方案';
   const summary = adapter?.getSummary?.(changeSet);
   const presentation = adapter?.getPresentation?.(changeSet);
-  const canCancel = !terminalStatuses.has(status);
+  const canCancel = !terminalStatuses.has(status) && status !== 'committing';
   const isConflict = status === 'conflicted';
-  const hasApproval = status === 'awaiting_approval';
+  const hasApproval = status === 'awaiting_approval' && (changeSet.approval_actions === undefined || confirmEnabled(changeSet));
   const canRetry = status === 'failed';
   const canReplan = isConflict || status === 'rejected' || status === 'expired';
   const hasActions = canCancel || hasApproval || canRetry || canReplan;
@@ -471,7 +558,11 @@ export default function ChangeSetCard({
         </div>
       )}
 
-      {hasActions && <footer className="flex flex-wrap items-center gap-2 border-t border-border-default bg-surface-elevated px-4 py-3">
+      {needsCheck && <footer className="flex flex-wrap items-center gap-2 border-t border-border-default px-4 py-3">
+        <span role="status" className="text-sm text-text-secondary">{actionNotice}</span>
+        <Button size="sm" variant="secondary" disabled={checking} loading={checking} onClick={() => void load()}>核对结果</Button>
+      </footer>}
+      {!needsCheck && hasActions && <footer className="flex flex-wrap items-center gap-2 border-t border-border-default bg-surface-elevated px-4 py-3">
         {hasApproval && <Button size="sm" variant={presentation?.mode === 'destructive' ? 'danger' : 'accent'} onClick={() => void handleAction('confirm')} loading={pendingAction === 'confirm'} disabled={!!pendingAction} icon={<CheckCircle2 className="h-3.5 w-3.5" />}>{presentation?.confirmationLabel || actionLabel('confirm')}</Button>}
         {canRetry && <Button size="sm" onClick={() => void handleAction('retry')} loading={pendingAction === 'retry'} disabled={!!pendingAction} icon={<RefreshCw className="h-3.5 w-3.5" />}>{actionLabel('retry')}</Button>}
         {canReplan && <Button size="sm" onClick={() => void handleAction('replan')} loading={pendingAction === 'replan'} disabled={!!pendingAction} icon={<RefreshCw className="h-3.5 w-3.5" />}>{actionLabel('replan')}</Button>}
@@ -479,7 +570,7 @@ export default function ChangeSetCard({
         {canCancel && <Button size="sm" variant="secondary" onClick={() => void handleAction('cancel')} loading={pendingAction === 'cancel'} disabled={!!pendingAction} icon={<X className="h-3.5 w-3.5" />}>{presentation?.cancellationLabel || actionLabel('cancel')}</Button>}
         {actionNotice && <span className="basis-full break-words text-xs text-text-secondary" role="status" aria-live="polite">{actionNotice}</span>}
       </footer>}
-      {!hasActions && !directTask && <div className="flex items-center gap-2 border-t border-border-default bg-surface-elevated px-4 py-3 text-xs text-text-tertiary"><CheckCircle2 className="h-4 w-4" aria-hidden="true" />流程已结束</div>}
+      {!needsCheck && !hasActions && !directTask && terminalStatuses.has(status) && <div className="flex items-center gap-2 border-t border-border-default bg-surface-elevated px-4 py-3 text-xs text-text-tertiary"><CheckCircle2 className="h-4 w-4" aria-hidden="true" />流程已结束</div>}
       <span className="sr-only">ChangeSet ID: {activeId}{resourceType ? `，资源类型：${resourceType}` : ''}</span>
     </section>
   );

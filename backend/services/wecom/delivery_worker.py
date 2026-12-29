@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from core.release_gate import require_permit
 import asyncio
 from dataclasses import dataclass
 from typing import Any, Mapping
@@ -98,6 +99,7 @@ class WecomDeliveryWorker:
         self._wake_event.set()
 
     async def run_once(self) -> bool:
+        require_permit()
         result = await self._rpc(
             "claim_conversation_delivery",
             {

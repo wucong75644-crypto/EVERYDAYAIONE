@@ -77,6 +77,9 @@ class PreparedFileCall:
         from .resource_access import resource_boundary, ResourceAccessError
         access = resource_boundary(self.resolver.owner)
         manifest = getattr(self.resolver.owner, "resource_manifest", None)
+        if (self.name in {"file_search", "file_analyze"} and self.resolver.scope == "current"
+                and manifest != self.resolver.manifest):
+            raise ResourceAccessError("RESOURCE_ACTION_DENIED", "本轮附件清单已变化，请重新选择文件。")
         changed = access != self.resolver.access or manifest != self.resolver.manifest
         if not (force or changed or access.unavailable_reason):
             return

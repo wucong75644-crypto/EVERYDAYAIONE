@@ -82,6 +82,7 @@ class TestCompleteCommonMetricParams:
 
         task_data = {
             "external_task_id": "task_123",
+            "org_id": "org_123",
             "status": "running",
             "version": 1,
             "type": "image",
@@ -163,7 +164,10 @@ class TestCompleteCommonMetricParams:
                 }],
             )
 
+            mock_ws.send_to_task_or_user.assert_awaited_once()
+            assert mock_ws.send_to_task_or_user.await_args.kwargs == {"org_id": "org_123"}
             mock_metric.assert_called_once()
+            assert mock_metric.call_args.kwargs["org_id"] == "org_123"
             call_kwargs = mock_metric.call_args[1]
             assert call_kwargs["retried"] is False
             assert call_kwargs["retry_from_model"] is None
@@ -193,7 +197,10 @@ class TestCompleteCommonMetricParams:
                 }],
             )
 
+            mock_ws.send_to_task_or_user.assert_awaited_once()
+            assert mock_ws.send_to_task_or_user.await_args.kwargs == {"org_id": "org_123"}
             mock_metric.assert_called_once()
+            assert mock_metric.call_args.kwargs["org_id"] == "org_123"
             call_kwargs = mock_metric.call_args[1]
             assert call_kwargs["retried"] is True
             assert call_kwargs["retry_from_model"] == "original-model"
@@ -213,6 +220,7 @@ class TestErrorCommonMetricParams:
 
         task_data = {
             "external_task_id": "task_123",
+            "org_id": "org_123",
             "status": "running",
             "version": 1,
             "type": "image",
@@ -308,7 +316,10 @@ class TestErrorCommonMetricParams:
                 error_message="测试错误",
             )
 
+            mock_ws.send_to_task_or_user.assert_awaited_once()
+            assert mock_ws.send_to_task_or_user.await_args.kwargs == {"org_id": "org_123"}
             mock_metric.assert_called_once()
+            assert mock_metric.call_args.kwargs["org_id"] == "org_123"
             call_kwargs = mock_metric.call_args[1]
             assert call_kwargs["retried"] is True
             assert call_kwargs["retry_from_model"] == "failed-model"
@@ -335,7 +346,10 @@ class TestErrorCommonMetricParams:
                 error_message="API 失败",
             )
 
+            mock_ws.send_to_task_or_user.assert_awaited_once()
+            assert mock_ws.send_to_task_or_user.await_args.kwargs == {"org_id": "org_123"}
             mock_metric.assert_called_once()
+            assert mock_metric.call_args.kwargs["org_id"] == "org_123"
             call_kwargs = mock_metric.call_args[1]
             assert call_kwargs["retried"] is False
             assert call_kwargs["retry_from_model"] is None

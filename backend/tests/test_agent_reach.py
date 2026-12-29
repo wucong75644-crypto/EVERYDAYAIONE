@@ -130,6 +130,7 @@ def test_new_tool_policy(action, outcome):
         call_id='call', confirmation_available=True, feature_flags={'agent_reach_enabled':True})
     args = {'task':'test', 'platform':'twitter','action':action,'url':'https://x.com/i/status/123',
             'content':'body', 'connection_id':'00000000-0000-0000-0000-000000000001'}
+    if action=='set_like': args['liked']=False
     decision = ToolPolicy(build_legacy_catalog()).decide('agent_reach', context, args)
     assert decision.outcome == outcome
 
@@ -155,7 +156,7 @@ async def test_xhs_identity_mismatch_prevents_write():
         calls.append(path)
         return {'is_logged_in':True,'user_id':'other'}
     adapter.call = call
-    request = ReachRequest(task='like', platform='xiaohongshu', action='set_like',
+    request = ReachRequest(task='like', platform='xiaohongshu', action='set_like', liked=True,
         connection_id='00000000-0000-0000-0000-000000000001',
         url='https://www.xiaohongshu.com/explore/abc?xsec_token=dummy')
     with pytest.raises(ReachError) as error:

@@ -12,6 +12,7 @@ class ActionFacts:
     risk_level: str
     denied_reason: str | None = None
     derived_effects: tuple[str, ...] = ()
+    record_required: bool = False
 
 
 def direct_task_management(context) -> bool:
@@ -34,7 +35,9 @@ def action_facts(spec, action, context, *, platform=None):
                 context.entrypoint == 'social_ops_scheduled' and platform == 'xiaohongshu'
                 and action == 'create_post' and context.scheduled_publish_grant is not None):
                 return ActionFacts('business_write', 'dangerous', 'agent_reach_background_write_forbidden')
-            return ActionFacts('business_write', 'safe' if action == 'set_like' else 'dangerous')
+            if action == 'set_like':
+                return ActionFacts('business_write', 'safe', record_required=True)
+            return ActionFacts('business_write', 'dangerous')
     elif rule == 'scheduled_task':
         if action == 'list':
             return ActionFacts('read', spec.risk_level)

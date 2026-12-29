@@ -340,6 +340,17 @@ async def _handle_message(
         if task_id and isinstance(message, str) and message.strip():
             conversation_id = payload.get("conversation_id")
 
+            # 授权只能在方案完成后随独立聊天消息发送，禁止通过执行中追加或其重放授权。
+            if 'image_grant' in payload:
+                if request_id and conversation_id:
+                    await ws_manager.send_to_connection(conn_id, build_steer_result(
+                        request_id=request_id, outcome='unconfirmed', task_id=str(task_id),
+                        conversation_id=str(conversation_id)))
+                else:
+                    await ws_manager.send_to_connection(conn_id, build_error(
+                        "请在方案完成后单独授权生图。", code="IMAGE_GRANT_REQUIRES_COMPLETED_DRAFT"))
+                return
+
             actor_db = _actor_database(get_db(), user_id, org_id)
             async def reply(outcome, event_id=None):
                 if request_id and conversation_id:

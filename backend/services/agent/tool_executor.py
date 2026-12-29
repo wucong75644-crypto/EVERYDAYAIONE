@@ -334,7 +334,8 @@ class ToolExecutor(
                          "不能据此判断资料是否存在，也不能推测产品新旧或网络故障原因。"),
                 status=error.status,
                 error_message=str(error),
-                metadata={"retryable": error.retryable},
+                metadata={"retryable": error.retryable, "logical_calls": 1,
+                          "provider_attempts": error.provider_attempts},
             )
         summary, metadata = present_search_response(result, query=query)
         return AgentResult(summary=summary, status=result.status, source="web_search", metadata=metadata)

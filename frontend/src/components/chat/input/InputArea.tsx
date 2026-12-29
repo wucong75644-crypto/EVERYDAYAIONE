@@ -31,6 +31,7 @@ import ConflictAlert from './ConflictAlert';
 import InputControls from './InputControls';
 import UploadErrorBar from './UploadErrorBar';
 import { useInputTaskControls } from './useInputTaskControls';
+import ImageGrantSend from './ImageGrantSend';
 import { useInputSubmission } from './useInputSubmission';
 import { useInputExternalEvents } from './useInputExternalEvents';
 import { useInputDraftTransaction } from './useInputDraftTransaction';
@@ -330,7 +331,8 @@ export default function InputArea({
   const audioEnabled = useSubscriptionStore(s => s.modelInfoMap[selectedModel.id]?.audio_input === true)
     && effectiveModelType === 'chat' && !isEcomMode;
   const recording = recordingState === 'recording' || recordingState === 'paused';
-  const { handleSubmit } = useInputSubmission({
+  const { handleSubmit, sendWithImageGrant, grantSource, waitingForSource, canGrantImage } = useInputSubmission({
+    permissionMode: chatSettings.permissionMode,
     recording, audioEnabled, quote,
     knowledgeRefs: effectiveModelType === 'chat' ? knowledgeRefs : [],
     takeSelectedSkill: turnSkill.take,
@@ -433,6 +435,13 @@ export default function InputArea({
             onClick={() => setKnowledgeDraft(previous => previous.filter(x => x.ref !== ref))}
             className="text-sm border rounded px-2 py-1">◇ {title} ×</button>)}
         </div>}
+        {isSmart && effectiveModelType === 'chat' && conversationId && <ImageGrantSend
+          key={JSON.stringify([referenceKey, chatSettings.permissionMode])}
+          draftId={JSON.stringify([streamingMessageId, prompt, turnSkill.selected?.skill_id, grantSource])}
+          waitingForSource={waitingForSource}
+          enabled={canGrantImage || waitingForSource}
+          onSend={sendWithImageGrant}
+        />}
         <InputControls
           skillBindingsState={skillBindings}
           skillSelector={skillUiVisible ? {

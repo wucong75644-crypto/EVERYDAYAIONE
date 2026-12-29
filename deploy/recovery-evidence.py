@@ -94,7 +94,7 @@ def before_attempt(repo, owner, failed, previous, previous_source):
                 baseline_commit=main, push=pushes[0], files=files)
 
 
-def evidence(repo, owner, failed, previous):
+def evidence(repo, owner, failed, previous, previous_source=None):
     base=git(repo,'merge-base','origin/main',failed).decode().strip()
     paths=git(repo,'diff','--name-only','--diff-filter=AM',base,failed,'--','backend/','deploy/').decode().splitlines()
     candidate={p:hashlib.sha256(git(repo,'show',failed+':'+p)).hexdigest() for p in paths}
@@ -110,6 +110,9 @@ def evidence(repo, owner, failed, previous):
         raise RuntimeError('Private release log ownership or permissions invalid')
     raw=log.read_bytes()
     stages=re.findall(rb'^DEPLOY_STAGE stage=([^\r\n ]+)',raw,re.M)
+    journaled = stages[:1]==[b'checkpoint']
+    if len(stages)>1 and journaled:
+        stages=stages[1:]
     if not candidate and stages == [b'preflight', b'tests_and_build', b'remote_mutation', b'frontend_sync',
                                     b'backend_sync', b'database_migrations', b'services_and_readiness']:
         check_publishers(int(match[1]))
@@ -124,13 +127,16 @@ def evidence(repo, owner, failed, previous):
         refs = git(repo, 'ls-remote', '--refs', 'origin', 'refs/heads/main', 'refs/heads/'+branch)
         if set(refs.decode().splitlines()) != {base+'\trefs/heads/main', failed+'\trefs/heads/'+branch}:
             raise RuntimeError('Remote task or main baseline mismatch')
-        return dict(recovery_mode='synced_docs', owner=owner, failed_commit=failed,
+        current = b'--operation checkpoint' in git(repo,'show',failed+':deploy/release.sh')
+        if current != journaled:
+            raise RuntimeError('Docs checkpoint inconsistent with release version')
+        return dict(recovery_mode='synced_docs_v2' if journaled else 'synced_docs', owner=owner, failed_commit=failed,
                     branch=branch, baseline_commit=base, files=files,
                     local_log=dict(name=log.name, sha256=hashlib.sha256(raw).hexdigest(),
                                    stages=[v.decode() for v in stages]))
     partial_sync = stages in ([b'preflight', b'tests_and_build', b'remote_mutation', b'frontend_sync'],
                               [b'preflight', b'tests_and_build', b'remote_mutation', b'frontend_sync', b'backend_sync'])
-    if not partial_sync and stages not in ([b'preflight'],[b'preflight',b'tests_and_build']):
+    if not partial_sync and stages not in ([b'checkpoint'],[b'preflight'],[b'preflight',b'tests_and_build']):
         return candidate  # Later or unknown stages require complete candidate files.
     if partial_sync:
         changed=git(repo,'diff','--name-only',base,failed,'--','backend/migrations/').decode().splitlines()
@@ -147,24 +153,47 @@ def evidence(repo, owner, failed, previous):
                     local_log=dict(name=log.name,sha256=hashlib.sha256(raw).hexdigest(),stages=[v.decode() for v in stages]))
     if not re.fullmatch('[a-f0-9]{40}',previous or ''):
         raise RuntimeError('Pre-mutation recovery requires the unchanged production commit')
-    for descendant in ('origin/main',failed):
-        subprocess.run(['git','-C',str(repo),'merge-base','--is-ancestor',previous,descendant],check=True)
+    ancestry=['git','-C',str(repo),'merge-base','--is-ancestor',previous]
+    subprocess.run(ancestry+[failed],check=True)
+    main_status=subprocess.run(ancestry+['origin/main']).returncode
+    if main_status not in (0,1):
+        raise RuntimeError('Unknown main ancestry')
+    if main_status:
+        branch=git(repo,'symbolic-ref','--short','HEAD').decode().strip()
+        if not re.fullmatch(r'codex/task/[A-Za-z0-9_.-]+',branch) or previous_source!=branch:
+            raise RuntimeError('Unaccepted baseline belongs to another task')
     baseline={}
     for name in paths:
         exists=subprocess.run(['git','-C',str(repo),'cat-file','-e',previous+':'+name],capture_output=True).returncode==0
         baseline[name]=hashlib.sha256(git(repo,'show',previous+':'+name)).hexdigest() if exists else None
+    if not baseline and journaled:
+        # A docs or frontend-only change has no changed backend/deploy files.
+        # Anchor this early, unchanged-state proof in the previous Git tree.
+        # Missing anchors are fatal. The host independently compares the whole
+        # deployment (including the frontend), original marker and ledger.
+        for name in ('backend/main.py', 'deploy/release.sh', 'deploy/deploy.sh'):
+            baseline[name]=hashlib.sha256(git(repo,'show',previous+':'+name)).hexdigest()
     return dict(recovery_mode='pre_mutation',previous_commit=previous,files=baseline,
+                previous_source=previous_source if main_status else None,
                 local_log=dict(name=log.name,sha256=hashlib.sha256(raw).hexdigest(),
                                stages=[v.decode() for v in stages]))
 
 
 if __name__=='__main__':
+    import sys
+    if len(sys.argv)==3 and sys.argv[1]=='--check-publisher':
+        task=re.fullmatch(r'\d{14}-(\d+)-\d+-\d+',sys.argv[2])
+        if not task:
+            raise SystemExit('Invalid publisher identity')
+        check_publishers(int(task[1]))
+        raise SystemExit(0)
     parser=argparse.ArgumentParser()
     for name in ('repo','owner','failed','previous'):parser.add_argument(name)
+    parser.add_argument('--previous-source')
     parser.add_argument('--before-attempt', metavar='PREVIOUS_SOURCE')
     args=parser.parse_args()
     if args.before_attempt is not None:
         result = before_attempt(Path(args.repo), args.owner, args.failed, args.previous, args.before_attempt)
     else:
-        result = evidence(Path(args.repo),args.owner,args.failed,args.previous)
+        result = evidence(Path(args.repo),args.owner,args.failed,args.previous,args.previous_source)
     print(base64.b64encode(json.dumps(result).encode()).decode())

@@ -21,6 +21,7 @@ from loguru import logger
 
 from services.agent.erp_agent_types import is_context_length_error
 from services.agent import scheduled_evidence
+from services.agent.file_listing_archive import archive_field
 from services.agent.loop_hooks import LoopHook, ToolAuditHook
 from services.agent.loop_types import (
     HookContext, LoopConfig, LoopResult, LoopStrategy,
@@ -40,8 +41,9 @@ def _model_messages(messages):
 
     projected = []
     for message in messages:
-        if '_retain_receipt' in message or '_business_facts' in message or '_loop_guard' in message:
+        if '_file_listing_archive' in message or '_retain_receipt' in message or '_business_facts' in message or '_loop_guard' in message:
             message = message.copy()
+            message.pop('_file_listing_archive', None)
             message.pop('_retain_receipt', None)
             message.pop('_loop_guard', None)
             facts = message.pop('_business_facts', None)
@@ -946,6 +948,7 @@ class ToolLoopExecutor:
                 if isinstance(result, ToolResult):
                     # Preserve the original model projection, including any
                     # recovery locator. Never infer acceptance from stdout.
+                    message.update(archive_field(tool_name, result.raw))
                     artifacts = result.artifacts
                     if (artifacts.emit_payloads or artifacts.file_ref or guards[tc["id"]].get("pending")
                             or result.metadata.get("accepted") is True):

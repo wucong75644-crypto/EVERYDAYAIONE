@@ -1134,24 +1134,32 @@ async def _run_loop(
         if (request_resolution.context(runtime) is None
                 or content_tools.requires_continued_delivery(request, runtime)):
             return False
-        target = request_resolution.binding(runtime)
-        state = runtime.task_execution_state
-        if (not target or target['input_revision'] != input_revision(runtime, request)
-                or state is None):
+        from services.task_execution.selection_offer import accepted_receipt, owns_receipt
+        batch = accepted_receipt(runtime, request)
+        if batch:
+            status_key, status_text = batch
+        elif owns_receipt(runtime):
             return False
-        from services.task_execution.reducer import digest
-        record = inline_image_action.read_record(runtime)
-        single_saved = target['target']['kind'] == 'content' and len(target['target']['item_indices']) == 1
-        calls = [b for b in state.call_bindings if b.tool_name == 'generate_image'
-                 and b.input_sha256 == digest(sorted(getattr(runtime, 'task_direct_seen', ())))
-                 and (record is not None and b.call_id == record.call_id or single_saved)]
-        accepted = [op for op in state.operations if op.step_id in {b.step_id for b in calls} and op.status == 'accepted'
-                    and str(op.owner_task_id) == target['execution_task_id'] and op.receipt_ref]
-        if len(accepted) != 1:
-            return False
-        status_key = accepted[0].id
+        else:
+            target = request_resolution.binding(runtime)
+            state = runtime.task_execution_state
+            if (not target or target['input_revision'] != input_revision(runtime, request)
+                    or state is None):
+                return False
+            from services.task_execution.reducer import digest
+            record = inline_image_action.read_record(runtime)
+            single_saved = target['target']['kind'] == 'content' and len(target['target']['item_indices']) == 1
+            calls = [b for b in state.call_bindings if b.tool_name == 'generate_image'
+                     and b.input_sha256 == digest(sorted(getattr(runtime, 'task_direct_seen', ())))
+                     and (record is not None and b.call_id == record.call_id or single_saved)]
+            accepted = [op for op in state.operations if op.step_id in {b.step_id for b in calls} and op.status == 'accepted'
+                        and str(op.owner_task_id) == target['execution_task_id'] and op.receipt_ref]
+            if len(accepted) != 1:
+                return False
+            status_key = accepted[0].id
+            status_text = request_resolution.image_status_reply(runtime, request)
         if not any(block.get('image_receipt_status') == status_key for block in blocks):
-            notice = {'type': 'text', 'text': request_resolution.image_status_reply(runtime, request),
+            notice = {'type': 'text', 'text': status_text,
                       'image_receipt_status': status_key}
             blocks.append(notice); totals.text += notice['text']
             await sink.on_block(notice)
@@ -1484,6 +1492,8 @@ async def _run_loop(
             permission=prepared.permission,
             execution_context=turn_context,
         )
+        from services.task_execution.selection_offer import phase
+        phase(runtime, request)
         if (runtime and runtime.skill_runtime is not None and runtime.skill_runtime.allows_dynamic_activation
                 and (activation_schema := runtime.skill_runtime.activation_schema())):
             tools.append(activation_schema)
@@ -1587,6 +1597,8 @@ async def _run_loop(
                 tools = revision_offer(runtime, request, tools)
             from services.task_execution.save_parameter_repair import offer as repair_offer
             tools = repair_offer(runtime, request, tools)
+            from services.task_execution.content_block_contract import offer_reference_drafts
+            tools = offer_reference_drafts(runtime, request, tools)
             from services.task_execution.content_delivery import current as current_delivery, inherited_receipt
             from services.task_execution.content_blocks import authoring_format
             current_response = current_delivery(runtime, request)
@@ -1767,6 +1779,8 @@ async def _run_loop(
             pending_batch.resolve_revisions(runtime, calls, choices, prepared.model_visible_tools, sampled_revision)
             runtime._sampled_proposals = pending_batch.sampled_proposals(
                 runtime, request, calls, sampled_revision, prepared.model_visible_tools, proposal_arguments=proposal_arguments) or {}
+        from services.task_execution.selection_offer import expand
+        calls = expand(runtime, request, prepared, calls, proposal_arguments)
         if not calls and read_save_repair(runtime, request) is not None:
             if await stop_parameter_repair(turn, model_round, exhausted=True):
                 return None
@@ -2540,6 +2554,8 @@ async def _read_turn_impl(
     if stream_narrative:
         model_messages.append({'role': 'system', 'content': content_tools.ORDINARY_DRAFT_INSTRUCTION})
         tools = content_tools.ordinary_draft_tools(tools)
+    from services.task_execution.selection_offer import aggregate, project
+    tools, model_messages = project(runtime, request, prepared, tools, aggregate(runtime, model_messages))
     stream_kwargs = {
         "messages": model_messages,
         "tools": tools,
@@ -3252,7 +3268,9 @@ async def _execute_tools_impl(
     offered_tools = public_tools if model_offer else native_tools
     contract_errors = {
         call['id']: {'code': model_offer.unavailable, 'stage': 'validate', 'submission_state': 'not_dispatched',
-                     'message': '本轮未提供可用的工具定义，未执行。'}
+                     'message': ('本轮批次未提交。仅按当前工具参数单独提议一次，指定稿不得改选，委托选稿必须在可选范围内且不重复。'
+                                 if model_offer.unavailable == 'IMAGE_SELECTION_INVALID'
+                                 else '本轮未提供可用的工具定义，未执行。')}
         for call in calls if model_offer and call['name'] not in offered_tools
     }
     for key in denied_dependents:
@@ -5035,6 +5053,31 @@ async def _execute_tools_impl(
             ready_calls = []
             if terminal:
                 handler._tool_result_stop_reason = message
+    # Never let native prechecks silently shrink a paid selection.
+    batch_keys = set()
+    if direct_enabled(runtime):
+        from services.task_execution import image_batch
+        from services.task_execution.contracts import TaskError
+        slots = runtime.checkpoint_base.get('_media_decisions_v1', {}).get('bindings', {})
+        batch_keys = {c['id'] for c in calls if c['name'] == 'generate_image'
+                      and (c['id'] in media_slots or c['id'] in slots)
+                      and slots.get(c['id'], {}).get('requires_review', True)} - recorded_recovery_ids
+        if batch_keys:
+            try:
+                await image_batch.confirm(handler, request, runtime, ready_calls, image_operations,
+                                          batch_keys, prepared.budget)
+            except (ValueError, KeyError, TypeError, TimeoutError, PermissionError) as exc:
+                from services.agent.agent_result import AgentResult
+                message = {
+                    'IMAGE_GRANT_OUT_OF_SCOPE': '选稿、张数或预计积分与本条授权不符，未提交。请核对后重新发送。',
+                    'IMAGE_GRANT_USED': '本条生图授权已使用，请先核对原任务。',
+                    'IMAGE_GRANT_STALE': '本条生图授权已失效，未提交。请核对后重新发送。',
+                }.get(str(exc), '本批图片未确认或内容已变化，未提交。请核对选稿后再继续。')
+                handler._tool_result_stop_reason = message
+                rejected.extend((c, AgentResult(message, status='error', error_message='IMAGE_BATCH_NOT_APPROVED'),
+                                 True, message) for c in ready_calls if c['name'] == 'generate_image')
+                ready_calls = [c for c in ready_calls if c['name'] != 'generate_image']
+                batch_keys.clear()
     if guard:
         guard.reserve_dispatch([c for c in ready_calls if c['id'] not in recorded_recovery_ids], proposal=proposal_arguments)
         if guard.repair and guard.repair.get("dispatch_reserved") and runtime is None:
@@ -5118,6 +5161,12 @@ async def _execute_tools_impl(
                 rejected.extend((c, AgentResult(notice, status='error', error_message='CHAT_PROPOSAL_CHANGED'), True, notice)
                                 for c in check if c['id'] in invalid)
                 ready_calls = [c for c in ready_calls if c['id'] not in invalid]
+    if batch_keys and {c['id'] for c in ready_calls if c['name'] == 'generate_image'} != batch_keys:
+        from services.agent.agent_result import AgentResult
+        notice = '本批图片的执行条件发生变化，未派发。'
+        rejected.extend((c, AgentResult(notice, status='error', error_message='IMAGE_BATCH_CHANGED'),
+                         True, notice) for c in ready_calls if c['id'] in batch_keys)
+        ready_calls = [c for c in ready_calls if c['id'] not in batch_keys]
     limit = chat_action_limit(runtime, request, prepared)
     from .tool_loop import call_order, ordered_receipts
     original_order = call_order(calls)
@@ -5807,6 +5856,13 @@ async def _consume_emit_payloads(
         if (block and block.get("type") == "ecom_plan" and block.get("plan_id") and block.get("revision")
                 and any(b.get("type") == "ecom_plan" and b.get("plan_id") == block["plan_id"]
                         and b.get("revision") == block["revision"] for b in blocks)):
+            continue
+        if (block and block.get("type") == "file" and block.get("workspace_path")
+                and block.get("delivery_version") and any(
+                    b.get("type") == "file" and not b.get("failed")
+                    and b.get("workspace_path") == block["workspace_path"]
+                    and b.get("delivery_version") == block["delivery_version"]
+                    for b in blocks)):
             continue
         if block:
             blocks.append(block)

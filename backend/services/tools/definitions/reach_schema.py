@@ -74,7 +74,7 @@ def build_schema():
                 'original': {'type':'boolean','description':'B站视频投稿必填：是否声明原创，须由操作者确认；非原创需source_url'},
                 'source_url': {'type':'string','maxLength':2048,'description':'B站转载视频的来源链接'},
                 'tags': {'type':'array','maxItems':10,'items':{'type':'string','maxLength':50}},
-                'liked': {'type': 'boolean', 'description': '期望点赞状态；不是切换当前状态'},
+                'liked': {'type': 'boolean', 'description': 'set_like 必填。true 表示点赞，false 表示取消点赞，不切换当前状态'},
             }}}}
 
 

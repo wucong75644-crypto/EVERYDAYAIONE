@@ -22,7 +22,7 @@ from services.handlers.context_compressor.tokens import (
 )
 from services.handlers.context_compressor.archive import (
     _build_tc_name_map,
-    _extract_archive_meta,
+    archive_receipt,
     _identify_tool_turns,
 )
 
@@ -107,11 +107,16 @@ def enforce_budget(
 
     # 切点之前的非 system 消息归档
     compacted = 0
+    names = _build_tc_name_map(messages)
     for i in range(cut_point):
         msg = messages[i]
         if msg.get("role") == "system":
             continue  # system 消息始终保留
         if _is_archived(msg):
+            continue
+        if msg.get("role") == "tool" and names.get(msg.get("tool_call_id")) == "file_search":
+            msg["content"] = archive_receipt(msg, msg.get("content"), "file_search")
+            compacted += 1
             continue
         messages[i]["content"] = (
             archived_outcome_content(msg.get("content"))
@@ -186,7 +191,7 @@ def enforce_tool_budget(
             old = messages[idx].get("content", "")
             saved = _msg_tokens(messages[idx])
             tool_name = tc_id_to_name.get(messages[idx].get("tool_call_id", ""), "")
-            messages[idx]["content"] = _extract_archive_meta(old, tool_name)
+            messages[idx]["content"] = archive_receipt(messages[idx], old, tool_name)
             tool_tokens -= max(0, saved - _msg_tokens(messages[idx]))
             compacted += 1
 

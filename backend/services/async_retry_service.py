@@ -42,12 +42,19 @@ class AsyncRetryService:
         尝试 smart_mode 异步重试
 
         Returns:
-            True = 重试已提交，False = 不重试
+            True = 已重新提交或待核，禁止旧单结算；False = 继续原失败处理
         """
         request_params = self._request_params(task)
 
+        if (request_params.get("_legacy_dispatch_v1") or {}).get("phase") == "retry_rejected":
+            return False
         if not request_params.get("_is_smart_mode"):
             return False
+
+        if (not task.get("external_task_id") or result.task_id != task["external_task_id"]
+                or result.fail_code in ("TIMEOUT", "NO_RESULT", "EMPTY_RESULT", "INVALID_RESULT_JSON")):
+            logger.warning("Smart retry needs original receipt | id={}", task["id"])
+            return True
 
         retry_count = request_params.get("_retry_count", 0)
         if retry_count >= 2:
@@ -56,6 +63,13 @@ class AsyncRetryService:
         task_type = task["type"]
         if task_type not in ("image", "video"):
             return False
+
+        if task_type == "video":
+            from services.handlers.media_dispatch import bound_video_duration
+
+            # An older attempt may have billed 15 seconds but submitted 10.
+            if bound_video_duration(request_params) is None:
+                return False
 
         model_id = task.get("model_id", "")
         error_msg = result.fail_msg or "unknown error"
@@ -73,26 +87,12 @@ class AsyncRetryService:
             f"retry_count={retry_count + 1}"
         )
 
-        # 重新提交
         try:
-            new_ext_id = await self._resubmit(
-                task, new_model, request_params, retry_count,
-            )
-        except Exception as e:
-            logger.warning(
-                f"Async retry resubmit failed | "
-                f"task_id={task['external_task_id']} | error={e}"
-            )
-            return False
-
-        if not new_ext_id:
-            return False
-
-        logger.info(
-            f"Async retry submitted | old={task['external_task_id']} | "
-            f"new={new_ext_id} | model={new_model}"
-        )
-        return True
+            return await self._resubmit(task, new_model, request_params, retry_count)
+        except Exception as error:
+            logger.error("Async retry requires review | id={} error={}",
+                         task["id"], type(error).__name__)
+            return True
 
     async def _get_retry_model(
         self,
@@ -146,23 +146,52 @@ class AsyncRetryService:
         new_model: str,
         request_params: Dict[str, Any],
         retry_count: int,
-        retry_reason: str = "Retry",
-    ) -> Optional[str]:
-        """用新模型重新提交生成任务，更新 task 记录"""
+    ) -> bool:
+        """Only a same-cost replacement can use the existing credit reservation."""
+        from config.kie_models import calculate_image_cost, calculate_video_cost
+        from services.handlers.media_dispatch import close_adapter, retry_bound_order
+
         task_type = task["type"]
         user_id = task["user_id"]
 
-        # 1. 创建适配器
-        if task_type == "image":
-            from services.adapters.factory import create_image_adapter
-            adapter = create_image_adapter(
-                new_model, shadow_user_id=user_id, shadow_org_id=task.get("org_id"),
-            )
-        else:
-            from services.adapters.factory import create_video_adapter
-            adapter = create_video_adapter(new_model)
+        try:
+            if task_type == "image":
+                from services.adapters.factory import create_image_adapter, get_image_model_config
+                if not get_image_model_config(new_model):
+                    return False
+                cost = calculate_image_cost(new_model, resolution=request_params.get("resolution"))
+                factory = create_image_adapter
+                options = {"shadow_user_id": user_id, "shadow_org_id": task["org_id"]}
+            else:
+                from services.adapters.factory import create_video_adapter
+                from services.handlers.media_dispatch import bound_video_duration, supports_video_duration
 
-        # 2. 构建生成参数
+                duration = bound_video_duration(request_params)
+                if not supports_video_duration(new_model, duration):
+                    return False
+                cost = calculate_video_cost(new_model, duration_seconds=duration)
+                factory = create_video_adapter
+                options = {}
+            if not task.get("credits_locked") or cost["user_credits"] != task["credits_locked"]:
+                return False
+            adapter = factory(new_model, **options)
+        except Exception as error:
+            logger.warning("Retry preparation refused | error={}", type(error).__name__)
+            return False
+
+        try:
+            kwargs = self._generation_kwargs(task_type, request_params, adapter)
+            if task_type == "video":
+                kwargs["duration_seconds"] = duration
+            return await retry_bound_order(
+                self.db, task, new_model, request_params, retry_count, adapter, kwargs,
+            )
+        finally:
+            await close_adapter(adapter)
+
+    @staticmethod
+    def _generation_kwargs(task_type, request_params, adapter):
+        # 构建生成参数
         prompt = request_params.get("prompt", "")
         from services.handlers.base import BaseHandler
         callback_url = BaseHandler._build_callback_url(
@@ -189,58 +218,7 @@ class AsyncRetryService:
                 generate_kwargs["image_urls"] = image_urls
         elif task_type == "video":
             generate_kwargs["aspect_ratio"] = request_params.get(
-                "aspect_ratio", "16:9"
+                "aspect_ratio", "landscape"
             )
 
-        # 3. 先结束旧的积分锁定，再为同一条本地任务创建新的 pending 事务。
-        # credit_transactions 允许保留历史事务，但同一任务不能同时存在两个 pending 锁定。
-        from services.handlers.mixins import CreditMixin
-
-        credit_helper = CreditMixin()
-        credit_helper.db = self.db
-        old_tx = task.get("credit_transaction_id")
-        if old_tx:
-            credit_helper._refund_credits(old_tx)
-
-        # 4. 锁定新积分
-        old_credits = task.get("credits_locked", 0)
-        new_tx = credit_helper._lock_credits(
-            task_id=task["id"],
-            user_id=user_id,
-            amount=old_credits,
-            reason=f"{retry_reason}[{task_type}]: {new_model}",
-            org_id=task.get("org_id"),
-        )
-
-        # 5. 提交 API 请求
-        try:
-            api_result = await adapter.generate(**generate_kwargs)
-            new_ext_id = api_result.task_id
-        except Exception:
-            credit_helper._refund_credits(new_tx)
-            raise
-        finally:
-            await adapter.close()
-
-        # 6. 更新 task 记录（复用同一条记录，新 ext_id）
-        updated_params = {
-            **request_params,
-            "_retry_count": retry_count + 1,
-            "_failed_models": (
-                request_params.get("_failed_models", [])
-                + [task.get("model_id", "")]
-            ),
-        }
-
-        self.db.table("tasks").update({
-            "external_task_id": new_ext_id,
-            "model_id": new_model,
-            "status": "pending",
-            "request_params": updated_params,
-            "credit_transaction_id": new_tx,
-            "credits_locked": old_credits,
-            "version": 1,
-            "error_message": None,
-        }).eq("id", task["id"]).execute()
-
-        return new_ext_id
+        return generate_kwargs

@@ -47,6 +47,15 @@ lock_dir="${app_dir}.release-lock"
 marker="$app_dir/.release-provenance"
 [[ "$owner" =~ ^[a-zA-Z0-9-]+$ ]] || { echo '无效的发布锁所有者' >&2; exit 1; }
 
+# Serialize lock publication with the lease controller. The release lock
+# itself remains exclusive and is never reclaimed on timeout.
+control=/var/lib/everydayai-release/control
+if [[ "$action" == acquire || "$action" == release ]]; then
+    if [[ -d "$control" ]]; then
+        exec 8<"$control"
+        flock -x -w 30 8 || exit 1
+    fi
+fi
 if [[ "$action" == acquire ]]; then
     if ! mkdir -- "$lock_dir" 2>/dev/null; then
         echo "生产发布/验收锁忙或无法建立：${lock_dir}；保留现状，不自动抢锁" >&2
@@ -58,6 +67,12 @@ if [[ "$action" == acquire ]]; then
         echo '无法记录发布锁所有者，停止操作' >&2
         exit 1
     fi
+    if [[ -d "$control" ]]; then
+        if ! /usr/local/libexec/everydayai-release-maintenance-v1 register "${4:-unknown}" "$owner"; then
+            [[ "$(cat "$lock_dir/owner")" == "$owner" ]] && rm -- "$lock_dir/owner" && rmdir -- "$lock_dir"
+            exit 1
+        fi
+    fi
     exit 0
 fi
 
@@ -65,10 +80,6 @@ fi
     || { echo "发布锁所有权无法确认：${lock_dir}；停止操作" >&2; exit 1; }
 case "$action" in
     assert) ;;
-    begin)
-        [[ "${4:-}" =~ ^[0-9a-f]{40}$ && "${5:-}" =~ ^codex/task/[A-Za-z0-9_.-]+$ ]] || exit 1
-        printf 'commit=%s\nsource=%s\n' "$4" "$5" > "$lock_dir/attempt"
-        ;;
     read-recovery)
         if [[ "${4:-}" == optional && ! -e "$app_dir/.release-recovery" && ! -L "$app_dir/.release-recovery" ]]; then
             exit 0
@@ -82,7 +93,17 @@ print(r['failed_commit']); print(r['source'])
 READ_RECOVERY
         ;;
     release)
-        rm -f -- "$lock_dir/attempt"
+        if [ "${4:-}" = handoff ]; then
+            [[ -f "$control/intent-$owner" && ! -L "$control/intent-$owner" ]] || exit 1
+            archive="${lock_dir}.retired-$owner"
+            [[ ! -e "$archive" && ! -L "$archive" ]] || exit 1
+            chmod 0700 "$lock_dir"
+            mv -T -- "$lock_dir" "$archive"
+            sync -f "$archive"
+            exit 0
+        fi
+        test ! -e "$lock_dir/rescue" || exit 1
+        rm -f -- "$lock_dir/attempt" "$lock_dir/baseline" "$lock_dir/mutation"
         rm -- "$lock_dir/owner"
         rmdir -- "$lock_dir"
         ;;
@@ -124,13 +145,16 @@ REMOTE_STATE
 
 acquire_release_lock() {
     load_release_coordination_config "$1" || return 1
+    if [[ "${release_lock_purpose:-}" == prepare ]]; then
+        remote_exec /usr/local/libexec/everydayai-release-install-v1 check || return 1
+    fi
     release_lock_token="$(date -u +%Y%m%d%H%M%S)-$$-$RANDOM-$RANDOM"
-    release_remote_state acquire || return 1
+    release_remote_state acquire "${release_lock_purpose:-unknown}" || return 1
     release_lock_owned=true
 }
 
 release_owned_lock() {
     [[ "$release_lock_owned" == true ]] || return 0
-    release_remote_state release || return 1
+    release_remote_state release "$@" || return 1
     release_lock_owned=false
 }

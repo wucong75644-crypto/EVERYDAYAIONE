@@ -6,12 +6,17 @@ DECLARE
     installed record;
     message_type oid;
     definition text;
+    expected_append_hash text;
 BEGIN
 
     SELECT oid, pg_get_userbyid(proowner) AS owner_name, prosrc, prosecdef INTO STRICT installed
       FROM pg_proc WHERE oid = 'public.append_conversation_control_command(uuid,uuid,uuid,text,text,jsonb)'::regprocedure;
+    expected_append_hash := CASE md5(installed.prosrc)
+        WHEN '113b15c8b03dee2d245da22b18df4bdf' THEN '4ef57f43fb70a0a5419d9d1cbb39295c'
+        WHEN 'aabef64cdeb49e790084b3228176413f' THEN '56e17a2c6cb64cc1a0eb62865496796f'
+    END;
     IF installed.owner_name NOT IN ('everydayai', 'everydayai_owner')
-       OR installed.prosecdef OR md5(installed.prosrc) NOT IN ('113b15c8b03dee2d245da22b18df4bdf') THEN
+       OR installed.prosecdef OR expected_append_hash IS NULL THEN
         RAISE EXCEPTION 'ACTOR_PAUSE_CYCLE_UNSUPPORTED: append_conversation_control_command';
     END IF;
     definition := pg_get_functiondef(installed.oid);
@@ -47,7 +52,7 @@ BEGIN
     EXECUTE format('SET LOCAL ROLE %I', installed.owner_name);
     EXECUTE definition;
     RESET ROLE;
-    IF (SELECT md5(prosrc) FROM pg_proc WHERE oid = installed.oid) NOT IN ('4ef57f43fb70a0a5419d9d1cbb39295c') THEN
+    IF (SELECT md5(prosrc) FROM pg_proc WHERE oid = installed.oid) IS DISTINCT FROM expected_append_hash THEN
         RAISE EXCEPTION 'ACTOR_PAUSE_CYCLE_REWRITE_FAILED';
     END IF;
 

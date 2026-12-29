@@ -120,7 +120,8 @@ class TaskCompletionService:
         if is_chat_image(existing_task):
             from core.config import get_settings
             lifecycle = ChatImageLifecycle(self.db, get_settings())
-            if result.status == TaskStatus.FAILED and result.fail_code == "TIMEOUT":
+            from services.handlers.chat_fetch import applies
+            if result.status == TaskStatus.FAILED and result.fail_code == "TIMEOUT" and not applies(existing_task):
                 state = existing_task["request_params"]["_media_lifecycle_v1"]
                 await lifecycle.rpc(existing_task, "mark_chat_image_uncertain",
                     p_claim_token=state["claim_token"],
@@ -234,12 +235,22 @@ class TaskCompletionService:
             )
             return False
 
-        # 4. 乐观锁抢占：通过 version 字段原子更新
-        # 旧超时快照不能结束已经重新计时的 KIE 图片任务。
-        if result.status == TaskStatus.FAILED and result.fail_code == "TIMEOUT":
-            from services.kie_image_fallback_service import defer_stale_timeout
-            if defer_stale_timeout(task):
-                return True
+        # 旁路派发后，原单的晚到成功、失败和计时器都不代表新单结果。
+        # 在持锁重读之后、抢版本之前拦截，避免抢走仍在提交者的绑定资格。
+        from services.kie_image_fallback_service import fallback_needs_review
+        if fallback_needs_review(task):
+            logger.warning("KIE fallback awaiting reconciliation | local_task_id={}", task["id"])
+            return True
+        if result.task_id != external_task_id:
+            logger.warning("KIE receipt identity mismatch | local_task_id={}", task["id"])
+            return False
+
+        # A local timeout or parse failure is not a provider failure receipt.
+        if result.status == TaskStatus.FAILED and result.fail_code in (
+            "TIMEOUT", "EMPTY_RESULT", "INVALID_RESULT_JSON", "NO_RESULT"
+        ):
+            logger.warning("MEDIA_RESULT_PENDING | local_task_id={}", task["id"])
+            return False
 
         # 只有version未变化的任务才会被更新（防止并发冲突）
         current_version = task.get('version', 1)
@@ -306,9 +317,8 @@ class TaskCompletionService:
                 f"No result content | task_id={external_task_id} | "
                 f"raw_urls={raw_urls}"
             )
-            return await self._handle_failure(task, _empty_result(
-                result, "NO_RESULT", "生成结果为空",
-            ))
+            # Provider success with an unavailable output must not create a second job.
+            return False
 
         # Register outputs before either batch or legacy completion publishes them.
         # The registry is idempotent by task ID and content index.
@@ -343,7 +353,13 @@ class TaskCompletionService:
         task_type = task["type"]
 
         from services.kie_image_fallback_service import FallbackOutcome, KieImageFallbackService
-        outcome = await KieImageFallbackService(self.db).handle_failure(task, result)
+        from services.handlers.media_dispatch import KEY
+        from services.kie_image_fallback_request import request_params
+        dispatch = request_params(task).get(KEY) or {}
+        if dispatch.get("phase") == "retry_rejected":
+            outcome = FallbackOutcome.FINAL_FAILURE
+        else:
+            outcome = await KieImageFallbackService(self.db).handle_failure(task, result)
         if outcome == FallbackOutcome.PROCESSING:
             return True
         if outcome == FallbackOutcome.NOT_APPLICABLE:
@@ -632,21 +648,3 @@ class TaskCompletionService:
             raise ValueError(f"Unknown task type: {task_type}")
         h.org_id = org_id
         return h
-
-
-def _empty_result(original: TaskResult, fail_code: str, fail_msg: str) -> TaskResult:
-    """将成功结果转换为失败结果（用于空结果场景）"""
-    if isinstance(original, ImageGenerateResult):
-        return ImageGenerateResult(
-            task_id=original.task_id,
-            status=TaskStatus.FAILED,
-            fail_code=fail_code,
-            fail_msg=fail_msg,
-        )
-    else:
-        return VideoGenerateResult(
-            task_id=original.task_id,
-            status=TaskStatus.FAILED,
-            fail_code=fail_code,
-            fail_msg=fail_msg,
-        )

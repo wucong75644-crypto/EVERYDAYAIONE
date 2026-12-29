@@ -112,3 +112,29 @@ class TestGenericExceptionHandler:
         body = resp.json()
         assert "unexpected bug" not in str(body)
         assert "Traceback" not in str(body)
+
+
+def test_auth_errors_do_not_log_credentials(monkeypatch):
+    from unittest.mock import Mock
+    from core.exceptions import AuthenticationError
+    import main
+
+    app = _build_app()
+    log = Mock()
+    monkeypatch.setattr(main, "logger", log)
+    marker = "sensitive-test-value"
+
+    @app.post("/api/auth/login/phone")
+    def login(body: dict):
+        if body.get("unexpected"):
+            raise RuntimeError(marker)
+        raise AuthenticationError(details={"phone": marker})
+
+    client = TestClient(app, raise_server_exceptions=False)
+    invalid = client.post("/api/auth/login/phone", json=[marker])
+    assert invalid.status_code == 422
+    assert marker not in invalid.text
+    assert client.post("/api/auth/login/phone", json={}).status_code == 401
+    assert client.post("/api/auth/login/phone", json={"unexpected": True}).status_code == 500
+    assert marker not in str(log.mock_calls)
+    log.exception.assert_not_called()

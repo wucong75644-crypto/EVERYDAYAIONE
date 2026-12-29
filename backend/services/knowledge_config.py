@@ -58,7 +58,14 @@ async def _get_pg_pool():
         try:
             from psycopg_pool import AsyncConnectionPool
 
+            from core.release_gate import pool_lease
+            lease = pool_lease()
+            options = {}
+            if lease is not None:
+                from core.release_pool import configure_async
+                options["configure"] = configure_async(lease, kind="knowledge")
             _pg_pool = AsyncConnectionPool(
+                **options,
                 conninfo=db_url,
                 min_size=1,
                 max_size=3,

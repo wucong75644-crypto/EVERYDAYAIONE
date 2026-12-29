@@ -368,6 +368,8 @@ async def start_generation_task(
     input_message_id: str,
     turn_id: str,
     execution_mode: str = "serial",
+    image_grant=None,
+    image_target=None,
 ) -> str:
     """
     启动生成任务
@@ -405,6 +407,8 @@ async def start_generation_task(
         input_message_id=input_message_id,
         turn_id=turn_id,
         execution_mode=execution_mode,
+        image_grant=image_grant,
+        image_target=image_target,
     )
 
     # 构建纯业务参数（排除元数据字段）

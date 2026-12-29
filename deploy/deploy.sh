@@ -6,6 +6,8 @@
 # 使用方法：./deploy/deploy.sh [选项]
 # TASK_TEST_EVIDENCE=1
 # TASK_DEPLOY_PROTOCOL=2
+# TASK_RELEASE_COMPATIBILITY=1
+# TASK_RELEASE_MAINTENANCE=1
 # TASK_DEPLOY_RESULT_PROTOCOL=1
 # TASK_DEPLOY_INVALIDATION_PROTOCOL=1
 ###############################################################################
@@ -249,7 +251,8 @@ sync_frontend() {
 sync_backend() {
     log_info "同步后端文件到服务器..."
 
-    rsync -avz --delete \
+    # Preserve the receiving host ownership policy. Do not import workstation uid/gid.
+    rsync -rlptDvz --delete \
         -e "ssh -p ${SERVER_PORT}" \
         --exclude 'venv' \
         --exclude '__pycache__' \
@@ -264,12 +267,14 @@ sync_backend() {
         --exclude 'coverage/' \
         --exclude 'tmp/' \
         --exclude 'outputs/' \
+        --exclude 'scripts/xl_update_lab.*' \
+        --exclude 'scripts/xl_update_store.py' \
         --exclude 'external/mediacrawler' \
         backend/ \
         ${SERVER_USER}@${SERVER_HOST}:${REMOTE_BACKEND_DIR}/
 
     # 同步部署配置（sandbox.cfg 等）
-    rsync -avz \
+    rsync -rlptDvz \
         -e "ssh -p ${SERVER_PORT}" \
         --exclude '.env*' \
         --exclude 'config.env' \
@@ -477,6 +482,7 @@ ENDSSH
     remote_exec /var/www/everydayai/backend/venv/bin/python \
         /var/www/everydayai/deploy/configure-kie-mcp.py --lock-token "$EVERYDAYAI_RELEASE_LOCK_TOKEN"
     configure_agent_task_execution
+    release_maintenance start || exit 1
     if [[ "$ENABLE_OSS_INTERNAL" == true ]]; then
         remote_exec /var/www/everydayai/backend/venv/bin/python \
             /var/www/everydayai/deploy/enable-oss-internal.py --lock-token "$EVERYDAYAI_RELEASE_LOCK_TOKEN"
@@ -484,7 +490,6 @@ ENDSSH
     remote_exec bash << 'ENDSSH'
         set -e
         cd /var/www/everydayai/backend
-        pkill -f kernel_worker 2>/dev/null || true
         services=(
             everydayai-backend
             everydayai-sync
@@ -612,6 +617,7 @@ ENDSSH
 
 # 主函数
 main() {
+    local compatibility_args=("$@")
     echo -e "${GREEN}"
     cat << 'EOF'
 ╔═══════════════════════════════════════════════╗
@@ -697,6 +703,10 @@ EOF
     [[ "$ENABLE_OSS_INTERNAL" == false || "$FRONTEND_ONLY" == false ]] || { log_error "内网上传需要后端发布"; exit 1; }
     # 检查配置和依赖
     check_config
+    if [[ -n "${XL_INITIAL_OWNER_DIGEST:-}" ]]; then
+        log_error "本次维护窗口不允许搭载小蓝初始化或重配"
+        exit 1
+    fi
     require_controlled_release
     check_dependencies
     if [ "$FRONTEND_ONLY" != true ]; then
@@ -724,9 +734,39 @@ EOF
     if [ "$FRONTEND_ONLY" != true ]; then
         build_backend
     fi
+    source "${EVERYDAYAI_RELEASE_CALLER:?}/deploy/release-compatibility.sh" || exit 1
+    release_compatibility_final "${compatibility_args[@]}" || {
+        log_error "C1 最终复核失败，保留当前应用"
+        exit 1
+    }
+    case "${EVERYDAYAI_DELIVERY_PATH:?}" in
+        compatible)
+            # Do not invalidate, drain, migrate or overwrite the running tree.
+            release_online warm || exit 1
+            deploy_phase=completed
+            return 0 ;;
+        prepare)
+            # Register the window before any stop. Keep the existing marker
+            # until the controller confirms empty processes, pools and queues.
+            deploy_phase=remote_mutation
+            echo "DEPLOY_STAGE stage=first_maintenance"
+            release_online first || exit 1 ;;
+        *) exit 1 ;;
+    esac
     echo "DEPLOY_STAGE stage=remote_mutation"
     deploy_phase=remote_mutation
+    if [[ "$EVERYDAYAI_RELEASE_MODE" == preview ]]; then
+        bound_request=$(printf %s "$maintenance_request" | python3 -I -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())') || exit 1
+        remote_exec /var/www/everydayai/backend/venv/bin/python - --operation mutation "$release_lock_token" \
+            "$EVERYDAYAI_RELEASE_COMMIT" "$EVERYDAYAI_RELEASE_SOURCE" "$bound_request" \
+            < "$EVERYDAYAI_RELEASE_CALLER/deploy/recover-release.py" || exit 1
+    fi
     release_remote_state invalidate || exit 1
+    release_maintenance drain || exit 1
+    # Drain may take time. Do not send artifacts that drifted during it.
+    approved_request=$maintenance_request
+    release_maintenance_manifest "${compatibility_args[@]}" || exit 1
+    [[ "$maintenance_request" == "$approved_request" ]] || exit 1
     if [ "$SETUP_MODE" = true ]; then
         setup_server
     fi
@@ -744,6 +784,13 @@ EOF
         apply_migrations
         echo "DEPLOY_STAGE stage=services_and_readiness"
         deploy_backend
+        # After readiness, within the verified production release lock only.
+        if [[ -n "${XL_INITIAL_OWNER_DIGEST:-}" && "$FRONTEND_ONLY" != true && "$BACKEND_ONLY" != true ]]; then
+            [[ "$XL_INITIAL_OWNER_DIGEST" =~ ^[a-f0-9]{64}$ || "$XL_INITIAL_OWNER_DIGEST" == existing ]] || return 1
+            remote_exec /var/www/everydayai/backend/venv/bin/python -IB \
+                /var/www/everydayai/deploy/xiaolan/provision.py \
+                "$EVERYDAYAI_RELEASE_LOCK_TOKEN" "${XL_INITIAL_OWNER_DIGEST:-existing}"
+        fi
     fi
 
     # 显示状态

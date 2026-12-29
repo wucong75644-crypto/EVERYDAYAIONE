@@ -10,6 +10,7 @@ const TOOL_LABELS: Record<string, string> = {
   erp_execute: 'ERP 写操作',
   trigger_erp_sync: 'ERP 数据同步',
   file_delete: '文件删除',
+  generate_image: '按选定方案生成图片',
 };
 
 export interface ToolConfirmRequest {
@@ -85,7 +86,7 @@ function Confirmation({
 
   return (
     <Modal
-      isOpen title="写操作确认"
+      isOpen title={request.toolName === 'generate_image' ? '确认生图方案和费用' : '写操作确认'}
       onClose={() => { if (canDismiss) onDismiss(id); }}
       closeOnOverlay={false} closeOnEsc={canDismiss} showCloseButton={false}
       footer={

@@ -6,6 +6,10 @@
 
 set +x
 set -euo pipefail
+if [[ -n "${XL_INITIAL_OWNER_DIGEST:-}" ]]; then
+    echo '本次维护窗口不允许搭载小蓝初始化或重配' >&2
+    exit 1
+fi
 # Keep the vault value out of Git, build and test child environments.
 export -n CODEX_CLOUD_SSH_KEY
 cloud=false
@@ -31,8 +35,9 @@ usage() {
   ./deploy/release.sh --message "type: description" --file path/to/file --migration-file backend/migrations/NNN_name.sql
   ./deploy/release.sh --message "type: description" --file-list /tmp/release-files.txt
   ./deploy/release.sh --deploy-task <commit-sha> [--migration-file backend/migrations/NNN_name.sql]
-  ./deploy/release.sh --recover-lock <old-owner> --failed-commit <full-sha> [--before-attempt-docs]
+  ./deploy/release.sh --recover-lock <old-owner> --failed-commit <full-sha> [--before-attempt-docs | --paused-recovery | --recover-retired]
   ./deploy/release.sh --accept-and-close
+  ./deploy/release.sh --reference-skill-switch v7|v5
   ./deploy/release.sh --deploy-main <commit-sha>
   ./deploy/release.sh --rollback <commit-sha>
 
@@ -53,6 +58,9 @@ usage() {
   --enable-agent-task-execution 开启新编排入口，保持新增ERP写适配关闭
   --chat-image-skill-target PATH 从本地清单更新指定个人编排 Skill（包含后端发布）
   --publish-reference-prompts-skill 发布并启用已确认的参考图提示词 v5（沿用原组织分配）
+  --reference-skill-switch v7|v5 仅本机独立执行，同版完整任务切到 v7 或按原回执恢复 v5
+  --recover-retired      原锁已退且旧许可失效时，凭双重独立核验恢复同一构建
+  --first-maintenance    仅首次维护窗口，主机还须独立授权，禁止失败时自动转入
   --full-test            强制重新执行发布端全量测试
   --skip-test            请求复用匹配的完整测试，未命中照常测试；保留构建/迁移/健康检查
   --rollback SHA         从 origin/main 历史中的提交回滚应用版本，不回滚数据库迁移
@@ -68,6 +76,9 @@ main_repo_root=$(git -C "$repo_root" worktree list --porcelain \
 [[ -n "$main_repo_root" ]] || fail "无法确定仓库主工作树"
 cd "$repo_root"
 
+first_maintenance=false
+recover_retired=false
+paused_recovery=false
 before_attempt_docs=false
 recover_owner=''
 failed_commit=''
@@ -91,8 +102,26 @@ declare -a task_files=()
 declare -a source_only_files=()
 declare -a migration_files=()
 
+# Reserve the entire invocation before parsing. A combined action must never
+# fall through to the default submit/deploy path.
+reference_switch=''
+for option in "$@"; do
+    if [[ "$option" == --reference-skill-switch ]]; then
+        [[ $# -eq 2 && "$1" == --reference-skill-switch && ( "$2" == v7 || "$2" == v5 ) ]] \
+            || fail "--reference-skill-switch v7 或 v5 必须单独执行"
+        [[ "$repo_root" != "$main_repo_root" && "${GITHUB_ACTIONS:-}" != true && -z "${CODEX_CLOUD_SSH_KEY:-}" ]] \
+            || fail "技能切换仅限本机独立任务工作树"
+        reference_switch=$2
+        shift 2
+        break
+    fi
+done
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --recover-retired) recover_retired=true; shift ;;
+        --first-maintenance) first_maintenance=true; shift ;;
+        --paused-recovery) paused_recovery=true; shift ;;
         --before-attempt-docs)
             before_attempt_docs=true; shift ;;
         --recover-lock)
@@ -218,6 +247,26 @@ fi
 if [[ "$enable_oss_internal" == true ]]; then
     [[ "$frontend_only" == false && "$accept_and_close" == false && -z "$rollback_sha" && -z "$recover_owner" && -z "$deploy_main_sha" ]] || fail "--enable-oss-internal 只用于包含后端的任务发布"
 fi
+if [[ "$first_maintenance" == true ]]; then
+    [[ "$frontend_only" == false && "$backend_only" == false && "$accept_and_close" == false &&
+       "$skip_test" == false && "$enable_knowledge" == false && "$enable_agent_task_execution" == false &&
+       "$enable_oss_internal" == false && "$publish_reference_prompts_skill" == false &&
+       -z "$rollback_sha$recover_owner$deploy_main_sha$chat_image_skill_target" ]] || fail "首次维护仅用于独立完整任务发布"
+fi
+if [[ "$recover_retired" == true ]]; then
+    [[ "$recover_owner" =~ ^[0-9]{14}-[0-9]+-[0-9]+-[0-9]+$ && "$paused_recovery" == false && "$before_attempt_docs" == false ]] || fail "退锁恢复要求指定原锁且独立执行"
+fi
+rescue_host() {
+    local quoted value command='/opt/everydayai-release/venv/bin/python3 -IB /usr/local/libexec/everydayai-release/rescue.py'
+    for value in "$@"; do
+        printf -v quoted '%q' "$value"
+        command="$command $quoted"
+    done
+    remote_exec "$command"
+}
+if [[ "$paused_recovery" == true && ( -z "$recover_owner" || "$before_attempt_docs" == true ) ]]; then
+    fail "--paused-recovery 仅限独立暂停恢复"
+fi
 if [[ "$before_attempt_docs" == true && -z "$recover_owner" ]]; then
     fail "--before-attempt-docs 仅限显式恢复原锁"
 fi
@@ -265,6 +314,23 @@ if [[ -n "$recover_owner" ]]; then
     source "$repo_root/deploy/release-coordination.sh"
     load_release_coordination_config "$repo_root/deploy/config.env" || fail "恢复配置缺失"
     release_lock_token=$recover_owner
+    if [[ "$recover_retired" == true ]]; then
+        python3 "$repo_root/deploy/recovery-evidence.py" --check-publisher "$recover_owner" || fail "发布进程未排除"
+        remote_exec /usr/local/libexec/everydayai-release-install-v1 check || fail "控制程序未就绪"
+        release_lock_token="$(date -u +%Y%m%d%H%M%S)-$$-$RANDOM-$RANDOM"
+        rescue_host recover "$recover_owner" "$failed_commit" "$branch" "$release_lock_token" || fail "恢复未确认，保留现场"
+        release_lock_owned=true
+        release_owned_lock handoff || fail "恢复锁交接未确认，保留现场"
+        rescue_host confirm "$release_lock_token" "$failed_commit" "$branch" || fail "恢复后续期未确认，保留现场"
+        echo "RELEASE_RECOVERY status=renewed owner=$release_lock_token"
+        exit 0
+    fi
+    if [[ "$paused_recovery" == true ]]; then
+        python3 "$repo_root/deploy/recovery-evidence.py" --check-publisher "$recover_owner" || fail "发布进程未排除"
+        remote_exec /var/www/everydayai/backend/venv/bin/python - --operation paused "$recover_owner" "$failed_commit" "$branch" \
+            < "$repo_root/deploy/recover-release.py"
+        exit $?
+    fi
     previous_commit=$(release_remote_state read 2>/dev/null || true)
     evidence_args=("$repo_root" "$recover_owner" "$failed_commit" "$previous_commit")
     if [[ "$before_attempt_docs" == true ]]; then
@@ -274,6 +340,9 @@ if [[ -n "$recover_owner" ]]; then
             "refs/heads/$branch:refs/remotes/origin/$branch" \
             "refs/heads/$previous_source:refs/remotes/origin/$previous_source" || fail "无法核验远程任务及基座"
         evidence_args+=(--before-attempt "$previous_source")
+    elif [[ -n "$previous_commit" ]]; then
+        previous_source=$(release_remote_state read-source) || fail "原版本来源无法核实"
+        evidence_args+=(--previous-source "$previous_source")
     fi
     manifest=$(python3 "$repo_root/deploy/recovery-evidence.py" "${evidence_args[@]}") \
         || fail "无法核验失败候选及发布前阶段证据"
@@ -313,7 +382,7 @@ elif [[ -n "$deploy_task_sha" || -n "$deploy_main_sha" ]]; then
 elif [[ -n "$rollback_sha" ]]; then
     [[ -z "$message" && ${#task_files[@]} -eq 0 && ${#source_only_files[@]} -eq 0 && ${#migration_files[@]} -eq 0 ]] \
         || fail "回滚目标不能同时提交新文件或执行迁移"
-else
+elif [[ -z "$reference_switch" ]]; then
     [[ -n "$message" ]] || fail "提交部署必须提供 --message"
     [[ $((${#task_files[@]} + ${#source_only_files[@]})) -gt 0 ]] || fail "提交部署必须至少提供一个 --file 或 --source-only-file"
 fi
@@ -530,6 +599,35 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
+if [[ -n "$reference_switch" ]]; then
+    branch=$(git symbolic-ref --quiet --short HEAD) || fail "技能切换需要任务分支"
+    candidate_sha=$(git rev-parse --verify HEAD) || fail "技能切换需要完整提交"
+    ensure_supported_release_tree "$candidate_sha"
+    switch_validator="$repo_root/deploy/release_compatibility.py"
+    python3 -IB "$switch_validator" switch-check "$candidate_sha" "$branch" "$reference_switch" \
+        || fail "请核对任务目录、远端分支及 Skill 发布材料"
+    load_release_coordination_config "$release_config" || fail "无法加载发布配置"
+    [[ "$REMOTE_APP_DIR" == /var/www/everydayai ]] || fail "技能切换主机目录不符"
+    remote_exec /usr/local/libexec/everydayai-release-install-v1 check >/dev/null || fail "控制程序未就绪"
+    release_lock_purpose=skill
+    release_executor_state=in_flight
+    acquire_release_lock "$release_config" || fail "无法取得技能切换锁"
+    release_remote_state assert || fail "未确认原锁，保留现场"
+    # Revalidate the remote task head and complete marker under this lock.
+    # Never send a partial request on a failed marker read.
+    payload=$({ printf '%s\n' "$release_lock_token"; remote_exec cat /var/www/everydayai/.release-provenance; } | \
+        python3 -IB "$switch_validator" switch-request "$candidate_sha" "$branch" "$reference_switch") \
+        || fail "锁内任务或完整预览标记核对失败，保留现场"
+    printf '%s\n' "$payload" | \
+        remote_exec /opt/everydayai-release/venv/bin/python3 -IB /usr/local/libexec/everydayai-release/skill_switch.py | \
+        python3 -IB "$switch_validator" switch-ack "$candidate_sha" "$reference_switch" \
+        || fail "技能切换未确认，保锁查账，禁止自动重试"
+    release_owned_lock || fail "技能已切换，退锁未确认，保留现场"
+    release_executor_state=completed
+    echo "SKILL_SWITCH_CONFIRMED $candidate_sha $reference_switch"
+    exit 0
+fi
+
 require_clean_primary_main() {
     local git_dir state changes hidden
     [[ "$(git rev-parse --show-toplevel)" == "$(pwd -P)" ]] || fail "主工作树路径不符"
@@ -567,6 +665,7 @@ accept_and_close_task() {
     [[ -z "$(git status --porcelain --untracked-files=all)" ]] \
         || fail "当前任务工作树不干净，不能清理"
 
+    release_lock_purpose=accept
     acquire_release_lock "$release_config" \
         || fail "无法取得生产发布/验收锁，任务工作树保留"
 
@@ -726,6 +825,12 @@ else
     info "回滚目标确认：$commit_sha"
 fi
 
+release_lock_purpose=compatible
+if [[ "$first_maintenance" == true ]]; then
+    [[ "$release_mode" == preview ]] || fail "首次维护仅用于受控完整任务"
+    release_lock_purpose=prepare
+fi
+export EVERYDAYAI_DELIVERY_PATH="$release_lock_purpose"
 acquire_release_lock "$release_config" \
     || fail "无法取得生产发布/验收锁，已创建的任务提交保留"
 sync_task_branch_with_latest_main
@@ -736,10 +841,6 @@ fi
 ensure_supported_release_tree "$commit_sha"
 verify_reviewed_release
 verify_local_production
-if [[ "$release_mode" == preview ]]; then
-    release_remote_state begin "$commit_sha" "$branch" || fail "无法记录本次发布归属"
-fi
-
 set +u
 for migration_file in "${migration_files[@]}"; do
     git cat-file -e "${commit_sha}:${migration_file}" \
@@ -748,9 +849,11 @@ done
 set -u
 
 release_worktree=$(mktemp -d "${TMPDIR:-/tmp}/everydayai-release.XXXXXX")
-git worktree add --detach "$release_worktree" "$commit_sha" >/dev/null
+# Only tracked code inside the private mktemp directory is checked out
+# with service-readable modes. Credentials are copied separately.
+(umask 022; git worktree add --detach "$release_worktree" "$commit_sha" >/dev/null)
 if [[ -f "$release_config" ]]; then
-    cp "$release_config" "$release_worktree/deploy/config.env"
+    (umask 077; cp "$release_config" "$release_worktree/deploy/config.env")
 else
     fail "缺少 deploy/config.env，不能执行生产发布"
 fi
@@ -762,6 +865,12 @@ release_log="$log_root/$(date -u +%Y%m%dT%H%M%SZ)-${commit_sha}-$$.log"
 (umask 077; : > "$release_log")
 chmod 600 "$release_log"
 info "本次私有发布日志：$release_log"
+if [[ "$release_mode" == preview ]]; then
+    release_executor_state=unconfirmed
+    printf 'DEPLOY_STAGE stage=checkpoint\n' >> "$release_log"
+    remote_exec /var/www/everydayai/backend/venv/bin/python - --operation checkpoint "$release_lock_token" "$commit_sha" "$release_source" \
+        < "$repo_root/deploy/recover-release.py" || fail "发布尝试未能确认，保留原锁"
+fi
 deploy_status_file="$release_worktree/.deploy-execution-status"
 pushd "$release_worktree" >/dev/null
 chmod +x deploy/deploy.sh
@@ -815,8 +924,23 @@ else
     deploy_command=(bash deploy/deploy.sh)
 fi
 set -u
-# Older executors must not independently establish provenance. Their application
-# code can still be deployed from an exact rollback/retry commit under this lock.
+# All modes and scopes require the same two checks. The caller supplies
+# the policy, including for a deployment targeting an older commit.
+export EVERYDAYAI_RELEASE_C1_CHAT="$chat_image_skill_target"
+export EVERYDAYAI_RELEASE_C1_REFERENCE="$publish_reference_prompts_skill"
+export EVERYDAYAI_RELEASE_C1_FULL="$full_test"
+EVERYDAYAI_RELEASE_C1_SKILLS=$(python3 -I "$repo_root/deploy/release_compatibility.py" skills) || fail '附加发布内容无法核实'
+export EVERYDAYAI_RELEASE_C1_SKILLS
+export EVERYDAYAI_RELEASE_CALLER="$repo_root"
+export EVERYDAYAI_RELEASE_SOURCE="$release_source"
+export EVERYDAYAI_RELEASE_MODE="$release_mode"
+export EVERYDAYAI_RELEASE_COMMIT="$commit_sha"
+source "$repo_root/deploy/release-compatibility.sh"
+EVERYDAYAI_RELEASE_ORIGINAL=$(release_current_identity) || fail '无法确认当前发布版本'
+export EVERYDAYAI_RELEASE_ORIGINAL
+EVERYDAYAI_RELEASE_DECISION=$(release_compatibility_check before "${deploy_command[@]:2}") \
+    || fail 'C1 发布兼容性缺证或目标不兼容，未启动部署'
+export EVERYDAYAI_RELEASE_DECISION
 executor_context=release.sh-legacy-executor
 if grep -q '^# TASK_DEPLOY_PROTOCOL=2$' deploy/deploy.sh; then
     executor_context=release.sh
@@ -830,9 +954,6 @@ database_guard=deploy/verify-production-database.py
 ssh -p "$SERVER_PORT" -o ConnectTimeout=30 -o BatchMode=yes \
     "$SERVER_USER@$SERVER_HOST" /var/www/everydayai/backend/venv/bin/python - \
     < "$database_guard" || fail '生产数据库身份核验失败，保留原生产候选，未启动部署'
-if ! grep -q '^# TASK_DEPLOY_INVALIDATION_PROTOCOL=1$' deploy/deploy.sh; then
-    release_remote_state invalidate || fail "无法使旧生产候选失效，未启动部署"
-fi
 # FD 3 carries only structured plans from the locked test runner. Keep executor
 # stdout/stderr private, including failures and anything printed by tests.
 release_executor_state=in_flight
@@ -845,14 +966,16 @@ if ! EVERYDAYAI_RELEASE_PLAN_FD=3 \
     EVERYDAYAI_TEST_BASE="$release_test_base" \
     EVERYDAYAI_RELEASE_MODE="$release_mode" \
     EVERYDAYAI_DEPLOY_STATUS_FILE="$deploy_status_file" \
-    "${deploy_command[@]}" 3>&1 >"$release_log" 2>&1; then
+    "${deploy_command[@]}" 3>&1 >>"$release_log" 2>&1; then
     release_executor_state=unconfirmed
-    if grep -q '^# TASK_DEPLOY_RESULT_PROTOCOL=1$' deploy/deploy.sh \
+    if [[ "$release_mode" == preview ]]; then
+        echo "预检或执行中断，保留原锁及真实阶段证据，需显式核查" >&2
+    elif grep -q '^# TASK_DEPLOY_RESULT_PROTOCOL=1$' deploy/deploy.sh \
         && [[ -f "$deploy_status_file" ]] \
         && [[ "$(cat "$deploy_status_file")" == preflight_failed ]]; then
         release_executor_state=failed_safe
     fi
-    if [[ "$release_executor_state" != failed_safe ]]; then
+    if [[ "$release_mode" != preview && "$release_executor_state" != failed_safe ]]; then
         release_remote_state invalidate \
         || echo 'RELEASE_CANDIDATE_RESULT status=unknown; 无法确认失败部署后的候选已清除，禁止验收' >&2
     fi
@@ -860,12 +983,10 @@ if ! EVERYDAYAI_RELEASE_PLAN_FD=3 \
     exit 1
 fi
 if [[ -n "$chat_image_skill_target" ]]; then
-    skill_source=examples/skills/catalog/platform/chat-image-orchestration/v3/SKILL.md
     if ! (
         set -e
         echo 'DEPLOY_STAGE stage=chat_image_skill'
-        python3 -c 'import json, pathlib, sys; print(json.dumps({"target": json.loads(pathlib.Path(sys.argv[1]).read_text()), "source": pathlib.Path(sys.argv[2]).read_bytes().decode("utf-8")}))' \
-            "$chat_image_skill_target" "$skill_source" \
+        python3 -I "$repo_root/deploy/release_compatibility.py" send chat \
             | ssh -p "$SERVER_PORT" -o ConnectTimeout=10 -o BatchMode=yes "$SERVER_USER@$SERVER_HOST" \
                 /var/www/everydayai/backend/venv/bin/python \
                 /var/www/everydayai/deploy/publish-chat-image-skill.py --lock-token "$release_lock_token"
@@ -880,10 +1001,10 @@ if [[ "$publish_reference_prompts_skill" == true ]]; then
     if ! (
         set -e
         echo 'DEPLOY_STAGE stage=reference_prompts_skill'
-        ssh -p "$SERVER_PORT" -o ConnectTimeout=10 -o BatchMode=yes "$SERVER_USER@$SERVER_HOST" \
+        python3 -I "$repo_root/deploy/release_compatibility.py" send reference \
+            | ssh -p "$SERVER_PORT" -o ConnectTimeout=10 -o BatchMode=yes "$SERVER_USER@$SERVER_HOST" \
             /var/www/everydayai/backend/venv/bin/python \
-            /var/www/everydayai/deploy/publish-reference-prompts-skill.py --lock-token "$release_lock_token" \
-            < examples/skills/catalog/platform/reference-image-prompts/v5/SKILL.md
+            /var/www/everydayai/deploy/publish-reference-prompts-skill.py --lock-token "$release_lock_token"
     ) >>"$release_log" 2>&1; then
         release_executor_state=unconfirmed
         echo "RELEASE_RESULT status=failed stage=reference_prompts_skill commit=$commit_sha log=$release_log" >&2
@@ -891,8 +1012,15 @@ if [[ "$publish_reference_prompts_skill" == true ]]; then
     fi
 fi
 
-release_executor_state=completed
-popd >/dev/null
+# Keep the lock and maintenance fence on every failure until confirmed resume.
+release_executor_state=unconfirmed
+release_maintenance_manifest "${deploy_command[@]:2}" || fail "无法重建发布清单，保留维护状态"
+if [[ "$release_lock_purpose" == compatible ]]; then
+    release_online switch || fail "兼容切换未确认，禁止停机回退，保留交接证据"
+else
+    release_maintenance verify || fail "同版健康及原单核账未确认，保留维护状态"
+    rescue_host arm || fail "续期服务未就绪，保留维护状态"
+fi
 
 acceptance_candidate=false
 status_after=DEPLOYED_PARTIAL
@@ -901,8 +1029,25 @@ if [[ "$frontend_only" == false && "$backend_only" == false ]]; then
         || fail "部署已完成，但无法建立可验收候选；任务保留，禁止验收"
     acceptance_candidate=true
     status_after=DEPLOYED_PENDING_ACCEPTANCE
-    if [[ "$release_mode" == preview ]]; then
-        record_local_deployed_candidate "$commit_sha"
-    fi
+fi
+if [[ "$release_lock_purpose" == compatible ]]; then
+    release_online confirm || fail "新代服务及在途核账未确认，保留原锁"
+elif ! release_maintenance resume; then
+    release_remote_state invalidate || echo '候选清除未确认，禁止验收' >&2
+    fail "入口恢复未确认，保留发布锁并查明实际状态"
+fi
+# Never let the EXIT trap retire an uncertain lock a second time.
+if [[ "$release_lock_purpose" == prepare ]]; then
+    rescue_host intent "$release_lock_token" "$commit_sha" "$release_source" || fail "交接记录未确认，保留发布锁"
+    release_owned_lock handoff || fail "退锁未确认，保留现场"
+    rescue_host confirm "$release_lock_token" "$commit_sha" "$release_source" || fail "首次续期未确认，需受控恢复"
+else
+    release_owned_lock || fail "退锁未确认，保留现场"
+    remote_exec /opt/everydayai-release/venv/bin/python3 -IB /usr/local/libexec/everydayai-release/maintenance.py confirmed "$release_lock_token" || fail "首次续期未确认"
+fi
+release_executor_state=completed
+popd >/dev/null
+if [[ "$acceptance_candidate" == true && "$release_mode" == preview ]]; then
+    record_local_deployed_candidate "$commit_sha"
 fi
 echo "RELEASE_RESULT status=success commit=$commit_sha source=$release_source mode=$release_mode status_after=$status_after acceptance_candidate=$acceptance_candidate"

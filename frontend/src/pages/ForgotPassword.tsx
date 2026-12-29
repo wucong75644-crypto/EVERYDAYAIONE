@@ -3,15 +3,13 @@
  *
  * 两步流程：
  * 1. 输入手机号，获取验证码
- * 2. 验证成功后设置新密码
+ * 2. 提交新密码时由服务端核销验证码
  */
 
 import { useState, useRef } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { sendCode } from '../services/auth';
-import { request } from '../services/api';
-import type { ApiErrorResponse } from '../types/auth';
-import { AxiosError } from 'axios';
+import { request, ApiRequestError } from '../services/api';
 import { useCountdown } from '../hooks/useCountdown';
 import Footer from '../components/Footer';
 
@@ -93,14 +91,13 @@ export default function ForgotPassword() {
       await sendCode({ phone, purpose: 'reset_password' });
       startCountdown();
     } catch (err) {
-      const error = err as AxiosError<ApiErrorResponse>;
-      setError(error.response?.data?.error?.message || '发送验证码失败');
+      setError(err instanceof ApiRequestError ? err.message : '发送验证码失败');
     } finally {
       setSendingCode(false);
     }
   };
 
-  const handleVerify = async (e: React.FormEvent) => {
+  const handleVerify = (e: React.FormEvent) => {
     e.preventDefault();
 
     if (!validatePhone(phone)) {
@@ -108,30 +105,14 @@ export default function ForgotPassword() {
       return;
     }
 
-    if (!code || code.length !== 6) {
+    if (!/^\d{6}$/.test(code)) {
       setError('请输入6位验证码');
       return;
     }
 
-    setLoading(true);
+    // The server consumes the single-use code only when resetting the password.
     setError('');
-
-    try {
-      // 验证验证码
-      await request({
-        method: 'POST',
-        url: '/auth/verify-code',
-        data: { phone, code, purpose: 'reset_password' },
-      });
-
-      // 验证成功，进入设置新密码步骤
-      setStep('reset');
-    } catch (err) {
-      const error = err as AxiosError<ApiErrorResponse>;
-      setError(error.response?.data?.error?.message || '验证码错误');
-    } finally {
-      setLoading(false);
-    }
+    setStep('reset');
   };
 
   const handleResetPassword = async (e: React.FormEvent) => {
@@ -163,8 +144,7 @@ export default function ForgotPassword() {
         navigate('/');
       }, 3000);
     } catch (err) {
-      const error = err as AxiosError<ApiErrorResponse>;
-      setError(error.response?.data?.error?.message || '重置密码失败');
+      setError(err instanceof ApiRequestError ? err.message : '重置密码失败');
     } finally {
       setLoading(false);
     }
@@ -227,7 +207,7 @@ export default function ForgotPassword() {
               >
                 {step === 'verify' ? '1' : '✓'}
               </div>
-              <span className="ml-2 text-sm text-text-tertiary">验证手机</span>
+              <span className="ml-2 text-sm text-text-tertiary">填写验证码</span>
             </div>
             <div className="w-12 h-0.5 bg-active mx-3" />
             <div className="flex items-center">
@@ -250,7 +230,7 @@ export default function ForgotPassword() {
             </div>
           )}
 
-          {/* 步骤1：验证手机号 */}
+          {/* 步骤1：填写验证码号 */}
           {step === 'verify' && (
             <form onSubmit={handleVerify} onKeyDown={handleVerifyKeyDown} className="space-y-5">
               <div>
@@ -306,10 +286,10 @@ export default function ForgotPassword() {
               <button
                 ref={verifySubmitRef}
                 type="submit"
-                disabled={loading}
+                disabled={sendingCode}
                 className="w-full py-2.5 px-4 bg-accent text-text-on-accent rounded-lg hover:bg-accent-hover focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-focus-ring disabled:opacity-50 disabled:cursor-not-allowed transition-base font-medium"
               >
-                {loading ? '验证中...' : '下一步'}
+                下一步
               </button>
             </form>
           )}
@@ -378,6 +358,22 @@ export default function ForgotPassword() {
                   <p className="mt-1 text-xs text-error">两次输入的密码不一致</p>
                 )}
               </div>
+
+              <button
+                type="button"
+                disabled={loading}
+                className="text-sm text-text-secondary hover:underline"
+                onClick={() => {
+                  setError('');
+                  setCode('');
+                  setPassword('');
+                  setConfirmPassword('');
+                  setShowPassword(false);
+                  setStep('verify');
+                }}
+              >
+                返回修改手机号或验证码
+              </button>
 
               <button
                 ref={resetSubmitRef}

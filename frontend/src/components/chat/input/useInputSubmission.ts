@@ -1,9 +1,11 @@
+import { isSmartModel } from '../../../constants/smartModel';
+import { validImageGrant, type ImageGrant, type ImageGrantOptions } from './imageGrant';
 import { sendOwner } from '../../../services/sendReceipts';
 import type { AudioPart, TextQuote } from '../../../types/message';
 import { useDraftScope } from '../../../hooks/useDraftSlot';
 import { getAvailableSkills, type SkillSummary } from '../../../services/skills';
 import type { KnowledgeReference } from '../../../services/knowledgeReferences';
-import { useCallback, useRef, type Dispatch, type SetStateAction } from 'react';
+import { useCallback, useMemo, useRef, type Dispatch, type SetStateAction } from 'react';
 import { toast } from 'react-hot-toast';
 import { uploadAudio } from '../../../services/audio';
 import type { SkillSelection, SkillTaskMode } from '../../../services/skills';
@@ -11,7 +13,8 @@ import { ApiRequestError } from '../../../services/api';
 import { createConversation, type ChatSettings } from '../../../services/conversation';
 import type { ModelType, UnifiedModel } from '../../../constants/models';
 import type { ImageInputInfo, OrderedAttachmentInput } from '../../../services/messageSender';
-import type { Message } from '../../../stores/useMessageStore';
+import { imageGrantSource } from './imageGrantSource';
+import { useMessageStore, type Message } from '../../../stores/useMessageStore';
 import { logger } from '../../../utils/logger';
 import type {
   AttachmentDraftTransaction,
@@ -76,6 +79,7 @@ export interface UseInputSubmissionOptions {
   effectiveModelType: ModelType;
   smartSubMode: string;
   isStreaming: boolean;
+  permissionMode?: string;
   sendSteer: (message: string, attachments?: SteerAttachment[]) => Promise<SteerReceipt> | null;
   hasPendingSteer?: (message: string, attachments?: SteerAttachment[]) => boolean;
   clearConfirmedSteer: (message: string, conversationId: string | null) => void;
@@ -87,12 +91,42 @@ export interface UseInputSubmissionOptions {
   detachAttachmentsForSubmission: () => AttachmentDraftTransaction;
 }
 
+export function canGrantImage(options: UseInputSubmissionOptions) {
+  return Boolean(options.conversationId && options.prompt.trim() && isSmartModel(options.selectedModel.id)
+    && options.smartSubMode === 'chat' && options.effectiveModelType === 'chat' && !options.isEcomMode
+    && (options.permissionMode === 'auto' || options.permissionMode === 'ask')
+    && !options.recording && !options.audioBlob && !options.quote && !options.isSubmitting && !options.isUploading
+    && !options.knowledgeRefs?.length && !options.hasImages && !options.hasFiles
+    && !options.attachmentSnapshot.attachments.length && !options.attachmentSnapshot.orderedAttachments.length
+    && !options.attachmentSnapshot.files.length && !options.attachmentSnapshot.imageInputs.length
+    && !options.draftSkill && !options.isStreaming && !options.hasPendingSteer?.(options.prompt.trim()) && !options.skillScopeBlocked);
+}
+
 export function useInputSubmission(options: UseInputSubmissionOptions) {
   const draft = useDraftScope();
   const owner = draft?.owner ?? sendOwner();
   const currentConversation = useRef(options.conversationId);
   currentConversation.current = options.conversationId;
-  const handleSubmit = useCallback(async () => {
+  const conversation = canGrantImage(options) ? options.conversationId : null;
+  const persisted = useMessageStore(state => conversation ? state.messages[conversation] : undefined);
+  const optimistic = useMessageStore(state => conversation ? state.optimisticMessages.get(conversation) : undefined);
+  const grantSource = useMemo(() => imageGrantSource(conversation, persisted, optimistic),
+    [conversation, persisted, optimistic]);
+  const submit = useCallback(async (limits?: ImageGrantOptions) => {
+    let grant: ImageGrant | undefined;
+    if (limits) {
+      const state = useMessageStore.getState();
+      if (!conversation || state.streamingMessages.has(conversation) || !grantSource || grantSource !== imageGrantSource(conversation,
+        state.messages[conversation], state.optimisticMessages.get(conversation))) {
+        options.setSendError('请等助手完整出稿后再授权生图，若稿件已变更，请核对最新内容。');
+        return;
+      }
+      grant = { ...limits, source_message_id: grantSource };
+    }
+    if (grant && (!canGrantImage(options) || !validImageGrant(grant))) {
+      options.setSendError('本次生图授权无效，消息未发送。请核对稿号、张数和积分上限。');
+      return;
+    }
     if (options.skillScopeBlocked || draft?.pending || options.actorCurrent?.() === false) return;
     if (options.recording || options.isSubmitting) return;
     const recording = options.audioBlob;
@@ -155,6 +189,10 @@ export function useInputSubmission(options: UseInputSubmissionOptions) {
     }) : undefined;
     const steerMessage = message || '请将本条附件用于当前任务。';
     if (options.isStreaming || options.hasPendingSteer?.(steerMessage, steerAttachments)) {
+      if (grant) {
+        options.setSendError('请等当前任务和追加消息处理完毕后再授权生图。');
+        return;
+      }
       if (!canSteer || (!message && !hasAttachments)) {
         options.setSendError('当前内容无法追加，输入已保留。请在任务结束后另行发送。');
         return;
@@ -207,7 +245,7 @@ export function useInputSubmission(options: UseInputSubmissionOptions) {
     const transaction = draft?.begin();
     if (transaction === null) return;
     const chosen = options.draftSkill;
-    const selectedSkill = transaction
+    const selectedSkill = grant ? undefined : transaction
       ? chosen && { skill_id: chosen.skill_id, revision: chosen.revision }
       : options.takeSelectedSkill?.();
     const attachmentTransaction = transaction ? null : options.detachAttachmentsForSubmission();
@@ -246,7 +284,9 @@ export function useInputSubmission(options: UseInputSubmissionOptions) {
           await options.handleImageGeneration(currentId, message, imageInputs, params);
         }
       } else if (options.effectiveModelType === 'chat') {
-        if (recording || options.quote) {
+        if (grant) {
+          await options.handleChatMessage(message, currentId, null, null, { image_grant: grant }, [], selectedSkill);
+        } else if (recording || options.quote) {
           const uploaded = recording ? await uploadAudio(recording, owner) : null;
           if (options.actorCurrent?.() === false || transaction?.mounted() === false) return;
           await options.handleChatMessage(message, currentId, imageInputs, fileData,
@@ -314,7 +354,16 @@ export function useInputSubmission(options: UseInputSubmissionOptions) {
         transaction.settle(rejected);
       } else if (currentConversation.current === options.conversationId) options.setIsSubmitting(false);
     }
-  }, [draft, owner, options]);
+  }, [draft, owner, options, conversation, grantSource]);
 
-  return { handleSubmit };
+  // Ordinary clicks and Enter must not forward DOM events as authorization.
+  const handleSubmit = useCallback(() => submit(), [submit]);
+  const sendWithImageGrant = useCallback(async (limits: ImageGrantOptions) => {
+    if (limits) await submit(limits);
+  }, [submit]);
+  return {
+    handleSubmit, sendWithImageGrant, grantSource,
+    waitingForSource: Boolean(conversation && !grantSource),
+    canGrantImage: Boolean(conversation && grantSource),
+  };
 }

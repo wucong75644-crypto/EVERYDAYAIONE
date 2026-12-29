@@ -14,6 +14,7 @@
 调用方应该自行兜底。
 """
 from __future__ import annotations
+from core.release_gate import require_permit
 from typing import Optional
 
 import httpx
@@ -84,6 +85,7 @@ async def fetch_wecom_real_name(
     # 3. 调 user/get
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
+            require_permit()
             resp = await client.get(
                 USER_GET_URL,
                 params={"access_token": token, "userid": wecom_userid},

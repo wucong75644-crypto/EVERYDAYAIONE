@@ -49,13 +49,17 @@ def validate_receipt(proof,*,result=None,call=None):
         if action not in {'create_post','create_comment','set_like','upload_video'}:raise ValueError()
         if receipt.get('stage')=='backend_submitted':raise ValueError()
         if action!='set_like' and not receipt.get('remote_id') and not (proof['platform']=='xiaohongshu' and action=='create_comment' and receipt.get('confirmed') is True):raise ValueError()
-        if action=='set_like' and not receipt.get('target'):raise ValueError()
+        if action=='set_like':
+            if not receipt.get('target'):raise ValueError()
+            if 'liked' in receipt and type(receipt['liked']) is not bool:raise ValueError()
+            if result is not None and result.metadata.get('receipt',{}).get('liked') is not receipt.get('liked'):
+                raise ValueError()
         if call is not None:
             args=thaw(call.arguments)
             if (args.get('connection_id')!=proof['connection_id'] or args.get('platform')!=proof['platform']
                 or args.get('action')!=action):raise ValueError()
             if action in {'set_like','create_comment'} and args.get('url') is not None and args['url']!=receipt.get('target'):raise ValueError()
-            if action=='set_like' and 'liked' in receipt and args.get('liked')!=receipt['liked']:raise ValueError()
+            if action=='set_like' and 'liked' in receipt and args.get('liked') is not receipt['liked']:raise ValueError()
         if result is not None:
             if (result.kind!='agent' or result.status!='success' or result.error is not None or result.exception is not None
                 or result.execution.status!='succeeded' or result.execution.cancelled
@@ -115,7 +119,7 @@ class ReachOperationLifecycle(ActorToolLifecycle):
             from dataclasses import replace
             from services.agent.agent_result import AgentResult
             from services.tools import ToolCall,ToolResult
-            proof=validate_receipt(write.receipt)
+            proof=validate_receipt(write.receipt,call=call)
             original=ToolCall(write.operation.invocation_id,call.name,thaw(call.arguments))
             source=replace(context,task_id=str(write.operation.owner_task_id))
             result=ToolResult.wrap(AgentResult('已核实原平台操作回执，复用原结果继续任务。',source='native_reach_reconciliation',

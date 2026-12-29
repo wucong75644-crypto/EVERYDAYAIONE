@@ -9,6 +9,7 @@
 - 去重机制：LRU 缓存已处理 msgid
 """
 
+from core.release_gate import require_permit
 import asyncio
 import json
 import time
@@ -43,6 +44,7 @@ def _gen_req_id(prefix: str = "") -> str:
 async def verify_bot_credentials(bot_id: str, secret: str) -> tuple[bool, str]:
     """验证企微机器人凭证（连接 WSS → subscribe → 检查 errcode → 断开）"""
     try:
+        require_permit()
         async with websockets.connect(
             WSS_URL, compression=None, ping_interval=None, open_timeout=10,
         ) as ws:
@@ -51,6 +53,7 @@ async def verify_bot_credentials(bot_id: str, secret: str) -> tuple[bool, str]:
                 "headers": {"req_id": _gen_req_id("verify")},
                 "body": {"bot_id": bot_id, "secret": secret},
             }
+            require_permit()
             await ws.send(json.dumps(msg))
             raw = await asyncio.wait_for(ws.recv(), timeout=10)
             resp = json.loads(raw)
@@ -234,6 +237,7 @@ class WecomWSClient(WecomOutboundMixin):
 
         while self._should_run:
             try:
+                require_permit()
                 async with websockets.connect(
                     WSS_URL,
                     ping_interval=None,  # 企微服务器不支持WS Ping/Pong帧（返回protocol error）
@@ -309,6 +313,7 @@ class WecomWSClient(WecomOutboundMixin):
             "headers": {"req_id": _gen_req_id("aibot_subscribe")},
             "body": {"bot_id": self.bot_id, "secret": self.secret},
         }
+        require_permit()
         await self._ws.send(json.dumps(msg))
 
         # 等待订阅响应（errcode 可能在顶层或 body 内）

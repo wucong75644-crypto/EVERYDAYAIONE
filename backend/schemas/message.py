@@ -424,6 +424,21 @@ class GenerateRequest(BaseModel):
 
     def model_post_init(self, __context) -> None:
         """验证操作参数完整性"""
+        if self.params and 'image_grant' in self.params:
+            from services.task_execution.chat_grant import ImageGrant
+            chat_options = {'image_grant', 'permission_mode', 'thinking_effort', 'thinking_mode',
+                            'temperature', 'top_p', 'top_k', 'max_output_tokens'}
+            if (self.operation != MessageOperation.SEND or self.generation_type != GenerationType.CHAT
+                    or self.skill_task_mode not in (None, 'smart')
+                    or not self.client_request_id or not self.client_task_id or self.original_message_id
+                    or self.knowledge_refs or self.selected_skill
+                    or self.params.get('permission_mode') not in ('auto', 'ask')
+                    or self.params.keys() - chat_options
+                    or len(self.content) != 1 or not isinstance(self.content[0], TextPart)
+                    or self.content[0].model_dump(exclude_none=True).keys() - {'type', 'text'}
+                    or not self.content[0].text.strip()):
+                raise ValueError('IMAGE_GRANT_REQUIRES_CURRENT_CHAT_TEXT')
+            ImageGrant.model_validate(self.params['image_grant'])
         if self.operation == MessageOperation.SEND:
             if not self.content:
                 raise ValueError('send 操作必须提供 content')

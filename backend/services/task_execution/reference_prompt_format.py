@@ -100,12 +100,42 @@ def _bounded(text, field, path):
     return text
 
 
+def without_duplicate_materials(value):
+    """Accept exact duplicate bindings only. Keep the sampled call immutable."""
+    if not isinstance(value, dict) or not isinstance(value.get('shared_input'), dict):
+        return value
+    document = value.get('document')
+    if not isinstance(document, dict) or not isinstance(document.get('items'), list):
+        return value
+    ref = value['shared_input'].copy()
+    role = ref.pop('role', None)
+    binding = [{'reference': ref, 'role': role, 'usage': 'input'}]
+    items = []
+    for item in document['items']:
+        if isinstance(item, dict) and item.get('materials') == binding:
+            item = item.copy()
+            del item['materials']
+        items.append(item)
+    return {**value, 'document': {**document, 'items': items}}
+
+
 def decode_save(value, item_title):
     """Only explicit wire fields are transformed; native saved records stay unchanged."""
     if not isinstance(value, dict):
         return value  # Native argument validation owns malformed root objects.
-    result = copy.deepcopy(value)
+    result = copy.deepcopy(without_duplicate_materials(value))
     document = result.get('document')
+    if 'shared_input' in result:
+        shared = result.pop('shared_input')
+        if (not isinstance(shared, dict) or not isinstance(document, dict)
+                or not isinstance(document.get('items'), list)
+                or any(not isinstance(item, dict) or 'materials' in item for item in document['items'])
+                or set(result) != {'document'}):
+            raise FormatArgumentsError([{'path': '$.shared_input', 'reason': '整组共享原图仅用于新稿，不能混填单稿素材或其他协议。'}])
+        role = shared.pop('role', None)
+        for item in document['items']:
+            item['materials'] = [{'reference': shared.copy(), 'role': role, 'usage': 'input'}]
+        result['confirmation'] = {'tool': 'generate_image', 'wait_all': True}
     if isinstance(document, dict) and 'reference_analysis' in document:
         if 'display_prefix' in document:
             raise FormatArgumentsError([{'path': '$.document.display_prefix', 'reason': '不可混用原生Markdown与结构化章节'}])

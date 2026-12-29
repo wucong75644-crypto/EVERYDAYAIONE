@@ -79,6 +79,8 @@ def record_proposals(runtime, request, calls, offers, *, proposal_arguments=None
     # The executor and input exist before a logical root. Bind the exact offer
     # consumed by the model. Adoption verifies its own root and reference set.
     definitions = {c['id']:digest(offers[c['name']]) for c in calls if c['name'] in offers}
+    from .selection_offer import bind_public_offer
+    bind_public_offer(runtime, calls, definitions)
     # Re-key only calls proven by the locked handoff. The post-transfer
     # catalog controls eligibility, never evidence of the initial model offer.
     from .reference_boundary import NativeToolCall

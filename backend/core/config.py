@@ -145,6 +145,11 @@ class Settings(BaseSettings):
     # DashScope（阿里云灵积）配置
     dashscope_builtin_tools_enabled: bool = True
     dashscope_session_cache_enabled: bool = True
+    # Independent kill switches. The desktop assembly also pins the verified channel.
+    desktop_qwen_fast_vision: bool = True
+    desktop_qwen_fast_video_input: bool = True
+    desktop_qwen_max_vision: bool = True
+    desktop_qwen_max_video_input: bool = True
     dashscope_api_key: Optional[str] = None
     dashscope_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 

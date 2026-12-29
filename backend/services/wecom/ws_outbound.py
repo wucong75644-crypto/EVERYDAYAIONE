@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from core.release_gate import require_permit
 import asyncio
 import json
 import time
@@ -104,6 +105,7 @@ class WecomOutboundMixin:
         ack = asyncio.get_running_loop().create_future()
         self._pending_delivery[req_id] = (socket, ack)
         try:
+            require_permit()
             await socket.send(json.dumps({
                 "cmd": WecomCommand.SEND_MSG,
                 "headers": {"req_id": req_id},
@@ -128,6 +130,7 @@ class WecomOutboundMixin:
     async def _safe_send(self, msg: dict) -> None:
         try:
             if self._ws and self.is_connected:
+                require_permit()
                 await self._ws.send(json.dumps(msg))
         except Exception as error:
             logger.warning(f"Wecom WS send failed: {error}")

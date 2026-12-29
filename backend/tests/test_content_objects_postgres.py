@@ -2355,6 +2355,10 @@ async def test_sql_delivered_media_evidence(content_db,monkeypatch,mode):
     "before_forged","before_phase","before_stale","twice_only:after_tool","only:after_model","only:before_tool","only:after_tool","only:rpc","only:captured",
     "resume_only:after_tool","resume_only:rpc","resume_only:captured","resume_interrupt:after_model","resume_interrupt:after_tool"])
 async def test_direct_confirmation_transfer(content_db,monkeypatch,route):
+    from unittest.mock import AsyncMock
+    # These transfer cases exercise the database checkpoint with a simulated user.
+    # The real, single-use approval window is checked in test_image_batch_review.
+    monkeypatch.setattr('services.task_execution.image_batch.request_confirmation', AsyncMock(return_value=True))
     await exercise_transfer(content_db,monkeypatch,route)
 
 
@@ -3134,6 +3138,12 @@ async def exercise_transfer(content_db,monkeypatch,route, *, read_chain=None):
             assert sum('REQUEST_TARGET_ACTION_REQUIRED' in str(m) for m in receipts(p.messages))==1
         elif scenario.startswith('combo'):
             expected.insert(0,'code_execute')
+        if getattr(read_chain, 'decline_image', False):
+            assert scenario.startswith('combo')
+            assert sorted(actual) == ['code_execute', 'file_search']
+            assert [op.status for op in r.task_execution_state.operations] == ['completed']
+            read_chain.verify(new, actual, receipts(p.messages))
+            return
         assert sorted(actual)==expected
         if read_chain:
             read_chain.verify(new, expected, receipts(p.messages))

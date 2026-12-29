@@ -269,6 +269,7 @@ class ToolPolicy:
         risk = spec.risk_level if spec else "unknown"
 
         effects = spec.effects if spec else ("unknown",)
+        replay = spec.replay_requirement if spec else "unspecified"
 
         def result(outcome: str, reason: str, binding: ConfirmationBinding | None = None) -> ToolDecision:
             parallel = bool(spec and outcome == "allow" and self._parallelizable(spec, operation, risk))
@@ -277,7 +278,7 @@ class ToolPolicy:
                 bool(spec and spec.cacheable_for(operation) and not spec.policy_rules.optional_effects and not (
                     spec.policy_rules.action_rule == "scheduled_task" and direct_task_management(context)
                 )), effects,
-                spec.replay_requirement if spec else "unspecified", binding,
+                replay, binding,
             )
 
         if name == "activate_skill" and context.execution_mode in {"scheduled", "preflight"}:
@@ -294,6 +295,8 @@ class ToolPolicy:
             return result("deny", "invalid_normalized_arguments")
         facts = resolve_action(spec, arguments, context=context)
         operation, risk = facts.operation, facts.risk_level
+        if facts.record_required:
+            replay = "record_required"
         if facts.derived_effects:
             effects = tuple(e for e in effects if e != "none") + facts.derived_effects
             if context.execution_mode == "preflight":
