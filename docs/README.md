@@ -23,6 +23,7 @@
 | 本地验证、影响分析 | [测试记录与复用](development/APPROVED_DELIVERY.md#本地测试记录)、[检查与离线回放](development/PRE_RELEASE_CHECKS.md) | [脚本入口](../scripts/README.md)、[前端测试](../frontend/TESTING.md)、[检查脚本](../scripts/ci/) 和 [隔离测试](../scripts/testing/) |
 | 云端环境、开发库 | [云端开发](development/CLOUD.md)、[开发库初始化](development/CLOUD_SCHEMA_BOOTSTRAP.md) | [开发环境脚本](../scripts/cloud/) |
 | 生产发布、恢复和验收 | [受控发布](development/APPROVED_DELIVERY.md) | [唯一发布入口](../deploy/release.sh) |
+| 详情页恢复、暂停与后台内存 | [执行约束与测试](document/TECH_详情页恢复与后台内存治理.md) | [线上止损预案（待审核）](runbooks/detail-execution-containment.md) |
 | 特定集成或故障 | [KIE MCP](development/KIE_MCP.md)、[专项手册](runbooks/)、[问题记录](CURRENT_ISSUES.md) | 先对照适用版本、开关和原始复现 |
 
 <!-- docs:history -->

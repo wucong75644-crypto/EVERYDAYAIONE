@@ -37,3 +37,22 @@ export const listDetailProjects = async (cursor?: string) =>
   (await request<{data:{items:DetailTaskSummary[];next_cursor:string|null}}>({url:'/detail-projects',params:cursor?{cursor}:undefined})).data;
 export const refreshDetailTaskStatuses = async (ids:string[]) =>
   (await request<{data:{items:DetailTaskSummary[]}}>({url:'/detail-projects/status',params:{ids:ids.join(',')}})).data.items;
+
+export type ExecutionAction = 'pause' | 'resume' | 'terminate';
+export interface HistoryPage {
+  items: {ordinal: number; stage?: number; status?: string; code?: string; attempt_count?: number}[];
+  next_before: number | null;
+  total: number;
+}
+
+export async function controlDetailExecution(project: string, plan: string, data: {
+  run_id: string; expected_epoch: number; request_id: string; action: ExecutionAction;
+}) {
+  await request({method: 'POST', url: `/detail-projects/${project}/plans/${plan}/control`, data});
+}
+
+export async function detailHistory(project: string, plan: string, kind: 'windows' | 'stages', before?: number) {
+  return (await request<{data: HistoryPage}>({
+    url: `/detail-projects/${project}/plans/${plan}/history`, params: {kind, before, limit: 20},
+  })).data;
+}

@@ -14,12 +14,16 @@ from core.exceptions import AppException
 from services.detail_page_generation import DetailPageGeneration
 from services.detail_project_service import DetailProjectService
 from tests.test_chat_image_lifecycle_postgres import isolated_db
+from tests.detail_read_fixture import detail_read_schema
 from tests.test_ecommerce_recovery_postgres import ecom_db
 from tests.test_detail_page_generation_postgres import page_db, ready_item, scoped, snapshot
 from tests.test_detail_page_delivery_recovery import delivery_db, settle
 from tests.test_detail_project_tasks import multi_db
 
 ROOT = Path(__file__).parents[1]
+
+
+pytestmark = pytest.mark.usefixtures("detail_read_schema")
 
 
 @pytest.fixture(scope='module')

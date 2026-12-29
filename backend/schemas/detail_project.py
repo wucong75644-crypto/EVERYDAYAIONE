@@ -55,3 +55,12 @@ class DetailImageCategoryPatch(DetailProjectVersionRequest):
 
 class DetailImageOrderRequest(DetailProjectVersionRequest):
     image_ids: list[str] = Field(min_length=1, max_length=9)
+
+
+class DetailExecutionControl(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    run_id: UUID
+    request_id: UUID
+    expected_epoch: int = Field(strict=True, ge=0, le=2**63 - 1)
+    action: Literal["pause", "terminate", "resume"]

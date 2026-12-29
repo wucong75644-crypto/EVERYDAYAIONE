@@ -2,12 +2,13 @@
 
 from fastapi import APIRouter, Depends, Query
 from uuid import UUID
+from typing import Literal
 from loguru import logger
 
 from api.deps import OrgCtx, ScopedDB
 from core.exceptions import AppException
 from schemas.detail_project import (
-    DetailImageAttachRequest, DetailImageCategoryPatch, DetailImageOrderRequest,
+    DetailExecutionControl, DetailImageAttachRequest, DetailImageCategoryPatch, DetailImageOrderRequest,
     DetailProjectCreateRequest, DetailProjectEnvelope, DetailProjectSettingsPatch, DetailProjectVersionRequest, DetailRunRequest, DetailResumeRequest,
 )
 from services.detail_project_service import DetailProjectService
@@ -155,3 +156,48 @@ def reorder_detail_project_images(
 ) -> DetailProjectEnvelope:
     project = service.reorder_images(project_id, body.version, body.image_ids)
     return DetailProjectEnvelope(data={"project": project})
+
+
+@router.post("/{project_id}/plans/{plan_id}/control", response_model=DetailProjectEnvelope)
+def control_detail_execution(
+    project_id: UUID, plan_id: UUID, body: DetailExecutionControl,
+    service: DetailProjectService = Depends(get_detail_project_service),
+) -> DetailProjectEnvelope:
+    from services.detail_page_generation import page_error
+
+    try:
+        guard = service._runtime().rpc("control_detail_execution", {
+            "p_project_id": str(project_id), "p_plan_id": str(plan_id),
+            "p_run_id": str(body.run_id), "p_action": body.action,
+            "p_request_id": str(body.request_id), "p_expected_epoch": body.expected_epoch,
+        }).execute().data
+    except Exception as error:
+        for code, message in (
+            ("DETAIL_CONTROL_CONFLICT", "执行状态已变更，请刷新后再操作"),
+            ("DETAIL_EXECUTION_BLOCKED", "当前任务不能继续执行，请核对任务状态"),
+        ):
+            if code in str(error):
+                raise AppException(code, message, 409) from error
+        raise page_error(error) from error
+    return DetailProjectEnvelope(data={
+        "execution_guard": {key: guard.get(key) for key in ("state", "epoch", "reason")}
+    })
+
+
+@router.get("/{project_id}/plans/{plan_id}/history", response_model=DetailProjectEnvelope)
+def read_detail_plan_history(
+    project_id: UUID, plan_id: UUID, kind: Literal["stages", "windows"],
+    before: int | None = Query(None, ge=1, le=2**31 - 1),
+    limit: int = Query(30, ge=1, le=50),
+    service: DetailProjectService = Depends(get_detail_project_service),
+) -> DetailProjectEnvelope:
+    from services.detail_page_generation import page_error
+
+    try:
+        page = service._runtime().rpc("read_detail_plan_history", {
+            "p_project_id": str(project_id), "p_plan_id": str(plan_id),
+            "p_kind": kind, "p_before": before, "p_limit": limit,
+        }).execute().data
+    except Exception as error:
+        raise page_error(error) from error
+    return DetailProjectEnvelope(data=page)

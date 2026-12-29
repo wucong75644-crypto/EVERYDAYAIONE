@@ -34,6 +34,9 @@ class FakeMockDB:
         self._rpc_results = {}
         self._table_mock = MagicMock()
         # 链式调用默认返回自身
+        self._table_mock.order.return_value = self._table_mock
+        self._table_mock.limit.return_value = self._table_mock
+        self._table_mock.gt.return_value = self._table_mock
         self._table_mock.select.return_value = self._table_mock
         self._table_mock.update.return_value = self._table_mock
         self._table_mock.eq.return_value = self._table_mock

@@ -7,7 +7,12 @@ from uuid import UUID
 from psycopg.rows import dict_row
 from core.db_scope import SET_DATABASE_SCOPE_SQL, DatabaseScope, DatabaseAccessKind
 from core.exceptions import AppException
-from services.detail_page_recovery import latest_tasks, recovery_projection
+from services.detail_page_recovery import execution_active, latest_tasks, recovery_projection
+
+
+# Keep original arrays inside PostgreSQL. COALESCE only reads them on unbackfilled rows.
+PLAN_PROJECTION = ("COALESCE(detail_runtime_summary,"
+                   "public.detail_plan_projection(recovery_state,stage_attempts)) AS recovery_state")
 
 
 def execution_state(plan):
@@ -31,6 +36,7 @@ def summarize(project, plans, tasks):
     if project['status']=='draft': display='draft'
     elif completed==expected and expected>0: display='completed'
     elif recovery_waiting: display='recovering'
+    elif any(not execution_active(p) for p in plans): display='needs_attention'
     elif project['status']=='failed' or any(r and r['status']=='blocked' for r in recoveries): display='needs_attention'
     elif any(p['status']=='planning' and execution_state(p)=='running' for p in plans):
         stage=min(p['current_stage'] for p in plans if p['status']=='planning' and execution_state(p)=='running')
@@ -89,8 +95,8 @@ class DetailProjectTasks:
         with self.projects.db.pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
             cur.execute(SET_DATABASE_SCOPE_SQL,scope.settings)
             cur.execute('''SELECT p.id,p.project_id,p.generation_run_id,p.status,p.current_stage,p.image_count,
-                p.lease_expires_at,p.model_settings,p.recovery_state,p.delivery_recovery,
-                jsonb_array_length(p.stage_attempts) AS attempt_count,
+                p.lease_expires_at,p.model_settings,p.execution_guard,p.delivery_recovery,
+                COALESCE(p.detail_runtime_summary,public.detail_plan_projection(p.recovery_state,p.stage_attempts)) AS recovery_state,
                 p.stage_outputs->'1'->'product'->>'name' AS product_name
                 FROM public.ecom_image_plans p JOIN public.detail_projects d ON d.id=p.project_id
                 WHERE d.id=ANY(%s::uuid[]) AND d.user_id=%s AND d.org_id IS NOT DISTINCT FROM %s
@@ -113,7 +119,6 @@ class DetailProjectTasks:
                 WHERE project_id=ANY(%s::uuid[]) AND user_id=%s AND org_id IS NOT DISTINCT FROM %s
                 ORDER BY project_id,(category='product') DESC,sort_order''',(ids,self.projects.user_id,self.projects.org_id))
             images={str(i['project_id']):i for i in cur.fetchall()}
-        for p in plans: p['stage_attempts']=[None]*p.pop('attempt_count')
         for row in rows:
             image=images.get(str(row['id']))
             row['thumbnail_url']=self.projects._serialize_image(image)['thumbnail_url'] if image else None

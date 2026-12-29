@@ -162,7 +162,7 @@ async def test_accepted_group_is_not_reverified_or_resubmitted(monkeypatch):
     generation=object.__new__(page.DetailPageGeneration)
     generation.db=MagicMock();generation.user_id='user-1'
     generation.db.table.return_value.select.return_value.eq.return_value.eq.return_value.execute.return_value.data=[{
-        'request_params':{'_media_request_v1':{'origin':{'plan_source':{'item_id':'item-1'}}}}}]
+        'item_id':'item-1'}]
     resolver=MagicMock(side_effect=AssertionError('accepted inputs should not be resolved again'))
     monkeypatch.setattr(page,'PageImageInputResolver',resolver)
     assert await generation.accept({'id':'plan-1','items':[{'item_id':'item-1'}]})=={'outcome':'replay'}
