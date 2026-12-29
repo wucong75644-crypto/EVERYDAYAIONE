@@ -20,6 +20,19 @@ from .registry import ToolRegistry
 from .result import ToolResult
 
 
+def completion_result(original: ToolResult, reported: ToolResult | None) -> ToolResult:
+    """A trusted lifecycle may refine this receipt, never substitute another call."""
+    # Existing observer hooks can return unrelated acknowledgements.
+    if not isinstance(reported, ToolResult) or reported is original:
+        return original
+    if (not original.receipt_id
+            or reported.receipt_id != original.receipt_id
+            or reported.decision is not original.decision or reported.execution is not original.execution):
+        from services.conversation_state import ConversationStopRequested
+        raise ConversationStopRequested("tool_completion_receipt_mismatch")
+    return reported
+
+
 class _AdmissionDenied(Exception):
     """Roll back a reservation before delivering a denial."""
 
@@ -160,7 +173,7 @@ class ToolExecutionService:
         from .mcp_audit import decorate_result
         result = decorate_result(result, self.registry.get(call.name))
         if on_result is not None:
-            await on_result(result)
+            result = completion_result(result, await on_result(result))
         return result
 
     async def execute_legacy(self, call: ToolCall, context: ToolContext, **kwargs):

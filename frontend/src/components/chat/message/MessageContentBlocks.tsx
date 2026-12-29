@@ -323,7 +323,9 @@ export default function MessageContentBlocks({
         if (part.type === 'skill_proposal') {
           const proposal = part as import('../../../types/message').SkillProposalPart;
           return <SkillChatProposalCard key={JSON.stringify(['proposal', message.conversation_id, message.id, proposal.proposal_id, idx])}
-            proposalId={proposal.proposal_id} fallbackTitle={proposal.title} />;
+            proposalId={proposal.proposal_id} fallbackTitle={proposal.title}
+            conversationId={message.conversation_id}
+            messageId={message.role === 'assistant' && message.status === 'completed' ? message.id : undefined} />;
         }
         if (part.type === 'ecom_plan') {
           const ep = part as import('../../../types/message').EcomPlanPart;

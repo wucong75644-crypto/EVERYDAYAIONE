@@ -22,7 +22,7 @@
 | 中断后怎样查原结果、恢复接回或回退 398 | [原结果恢复与复用](document/TECH_平台架构与职责边界.md#原结果恢复与复用) | [宿主事件迁移与回退](document/TECH_平台架构与职责边界.md#宿主事件迁移与回退) 和 [聊天排查](FUNCTION_INDEX.md#从界面反查) |
 | 本地验证、影响分析 | [测试记录与复用](development/APPROVED_DELIVERY.md#本地测试记录)、[检查与离线回放](development/PRE_RELEASE_CHECKS.md) | [脚本入口](../scripts/README.md)、[前端测试](../frontend/TESTING.md)、[检查脚本](../scripts/ci/) 和 [隔离测试](../scripts/testing/) |
 | 云端环境、开发库 | [云端开发](development/CLOUD.md)、[开发库初始化](development/CLOUD_SCHEMA_BOOTSTRAP.md) | [开发环境脚本](../scripts/cloud/) |
-| 生产发布、恢复和验收 | [本地受控发布](development/APPROVED_DELIVERY.md) | [唯一发布入口](../deploy/release.sh) |
+| 生产发布、恢复和验收 | [受控发布](development/APPROVED_DELIVERY.md) | [唯一发布入口](../deploy/release.sh) |
 | 特定集成或故障 | [KIE MCP](development/KIE_MCP.md)、[专项手册](runbooks/)、[问题记录](CURRENT_ISSUES.md) | 先对照适用版本、开关和原始复现 |
 
 <!-- docs:history -->

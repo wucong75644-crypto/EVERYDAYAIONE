@@ -125,8 +125,8 @@ vi.mock('../DiagramBlock', () => ({
 }));
 
 vi.mock('../SkillChatProposalCard', () => ({
-  default: ({ proposalId, fallbackTitle }: { proposalId: string; fallbackTitle?: string }) => (
-    <div data-testid="skill-proposal-card">{proposalId}:{fallbackTitle}</div>
+  default: ({ proposalId, fallbackTitle, messageId, conversationId }: { proposalId: string; fallbackTitle?: string; messageId?: string; conversationId?: string }) => (
+    <div data-testid="skill-proposal-card" data-source={messageId} data-conversation={conversationId}>{proposalId}:{fallbackTitle}</div>
   ),
 }));
 
@@ -170,6 +170,8 @@ describe('MessageContentBlocks Skill proposals', () => {
 
     expect(screen.getByTestId('skill-proposal-card'))
       .toHaveTextContent('proposal-1:商品图风格拆解');
+    expect(screen.getByTestId("skill-proposal-card")).toHaveAttribute("data-source", "proposal-message");
+    expect(screen.getByTestId("skill-proposal-card")).toHaveAttribute("data-conversation", "proposal-conversation");
   });
 });
 

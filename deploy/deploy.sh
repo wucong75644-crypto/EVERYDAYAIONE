@@ -757,9 +757,11 @@ EOF
     # 完成提示
     echo ""
     log_success "========== 部署完成 =========="
-    log_info "前端访问地址: https://${DOMAIN}"
-    log_info "后端API地址: https://${DOMAIN}/api"
-    log_info "查看实时日志: ssh ${SERVER_USER}@${SERVER_HOST} -p ${SERVER_PORT} 'sudo journalctl -u everydayai-backend -f'"
+    if [[ -n "${DOMAIN:-}" ]]; then
+        log_info "前端访问地址: https://${DOMAIN}"
+        log_info "后端API地址: https://${DOMAIN}/api"
+        log_info "查看实时日志: ssh ${SERVER_USER}@${SERVER_HOST} -p ${SERVER_PORT} 'sudo journalctl -u everydayai-backend -f'"
+    fi
     echo ""
 }
 

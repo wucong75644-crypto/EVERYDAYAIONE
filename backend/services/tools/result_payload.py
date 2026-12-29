@@ -103,6 +103,29 @@ def _agent_value(raw, boundary):
     return _JSONBoundary().copy(value, "$.raw")
 
 
+def legacy_agent_requires_record(raw, facts):
+    """The rollback reader treats every status except error/timeout as success."""
+    stage = facts.get("submission_state")
+    if stage in ("accepted", "submitted", "partial", "acceptance_unknown",
+                 "outcome_unknown", "uncertain", "confirmation_required"):
+        return True
+    # A partial page without an outstanding submission remains a usable result.
+    return not raw.is_failure and facts["business_status"] in (
+        "waiting", "unknown", "not_started", "cancelled", "error", "timeout",
+    )
+
+
+def legacy_agent_shell(raw, facts):
+    """Project sanitized values only. An unreadable receipt is not a failed operation."""
+    if legacy_agent_requires_record(raw, facts):
+        message = "旧版本无法确认本次操作结果。请核对原单，不要重复提交。"
+        return {"kind": "agent_result", "summary": message, "status": "error",
+                "error_message": message, "emit_payloads": []}
+    return {"kind": "agent_result", "summary": raw.to_tool_content(),
+            "status": raw.status, "error_message": raw.error_message,
+            "emit_payloads": raw.emit_payloads}
+
+
 def encode_result(result: ToolResult) -> dict:
     boundary = _JSONBoundary()
     if result.kind == "agent":
@@ -148,10 +171,7 @@ def encode_result(result: ToolResult) -> dict:
     # The rollback reader cdba58f9 still understands this shell. Its historical
     # projection is deliberately lossy; it is not a full-fidelity rollback.
     if result.kind == "agent":
-        restored = decode_raw(extension)
-        shell = {"kind": "agent_result", "summary": restored.to_tool_content(),
-                 "status": restored.status, "error_message": restored.error_message,
-                 "emit_payloads": restored.emit_payloads}
+        shell = legacy_agent_shell(decode_raw(extension), result.business_facts())
     elif result.kind == "string":
         shell = {"kind": "scalar", "value": raw}
     else:

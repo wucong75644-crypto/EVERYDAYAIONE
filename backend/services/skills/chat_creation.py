@@ -204,7 +204,7 @@ def source_message_digest(content) -> str:
 
 
 def _source_message_refs(db, *, actor_id: str, org_id: str | None, conversation_id: str,
-                         requested_message_ids: tuple[UUID, ...] = ()) -> list[dict[str, str]]:
+                         requested_message_ids: tuple[UUID, ...] = (), personal=False) -> list[dict[str, str]]:
     conversation = db.table('conversations').select(
         'id,user_id,org_id,scope_type',
     ).eq('id', conversation_id).maybe_single().execute()
@@ -213,7 +213,7 @@ def _source_message_refs(db, *, actor_id: str, org_id: str | None, conversation_
             or str(row.get('org_id') or '') != str(org_id or '')
             or row.get('scope_type', 'user') != 'user'):
         raise PermissionError('SKILL_ORG_CONVERSATION_REQUIRED')
-    query = db.table('messages').select('id,role,content,turn_id,reply_to_message_id').eq(
+    query = db.table('messages').select('id,role,content,turn_id,reply_to_message_id,status').eq(
         'conversation_id', conversation_id,
     )
     if requested_message_ids:
@@ -233,13 +233,13 @@ def _source_message_refs(db, *, actor_id: str, org_id: str | None, conversation_
         related_rows = []
         if turn_ids:
             related_rows.extend(db.table('messages').select(
-                'id,role,content,turn_id,reply_to_message_id',
+                'id,role,content,turn_id,reply_to_message_id,status',
             ).eq('conversation_id', conversation_id).in_(
                 'role', ['user', 'assistant'],
             ).in_('turn_id', turn_ids).execute().data or [])
         if related_ids:
             related_rows.extend(db.table('messages').select(
-                'id,role,content,turn_id,reply_to_message_id',
+                'id,role,content,turn_id,reply_to_message_id,status',
             ).eq('conversation_id', conversation_id).in_(
                 'role', ['user', 'assistant'],
             ).in_('id', related_ids).execute().data or [])
@@ -251,6 +251,11 @@ def _source_message_refs(db, *, actor_id: str, org_id: str | None, conversation_
         ).limit(40).execute()
     refs = []
     for message in reversed(messages.data or []):
+        # The current assistant placeholder will later contain the proposal itself.
+        if personal and message.get('role') == 'assistant' and message.get('status') in ('pending', 'running', 'streaming'):
+            if str(message.get('id')) in {str(key) for key in requested_message_ids}:
+                raise ValueError('SKILL_SOURCE_MESSAGE_UNAVAILABLE')
+            continue
         refs.append({
             'message_id': str(message.get('id') or ''),
             'role': str(message.get('role') or ''),
@@ -449,7 +454,8 @@ def replace_candidate(db, settings, *, actor_id: str, org_id: str,
 
 def create_proposal(db, settings, *, actor_id: str, org_id: str | None,
                     conversation_id: str | None, arguments: dict,
-                    source_message_ids: tuple[UUID, ...] = (), source_sha256: str | None = None) -> AgentResult:
+                    source_message_ids: tuple[UUID, ...] = (), source_sha256: str | None = None,
+                    replacement: dict | None = None) -> AgentResult:
     """Create a private preview candidate; never saves or publishes a Skill."""
     if (settings.skill_catalog_enabled is not True
             or getattr(settings, 'skill_chat_creation_enabled', False) is not True):
@@ -469,9 +475,19 @@ def create_proposal(db, settings, *, actor_id: str, org_id: str | None,
         if not member or not member.data or member.data.get('status') != 'active':
             raise PermissionError('SKILL_ORG_MEMBERSHIP_REQUIRED')
     candidate = ChatSkillCandidate.model_validate(arguments)
+    if replacement is not None:
+        from services.skills.chat_replacement import SelectionRejected, selection_feedback, validate_selection
+        try:
+            validate_selection(candidate, replacement, current_dispatch_call_id())
+        except SelectionRejected:
+            return selection_feedback()
+    elif candidate.supersedes_change_set_id and not candidate.target_skill_name:
+        from services.skills.chat_replacement import selection_feedback
+        return selection_feedback()
     source_message_refs = _source_message_refs(
         db, actor_id=actor_id, org_id=org_id, conversation_id=conversation_id,
         requested_message_ids=source_message_ids or candidate.source_message_ids,
+        personal=not candidate.target_skill_name,
     )
     if source_message_ids or source_sha256 is not None:
         selected = [ref for ref in source_message_refs if ref['role'] == 'assistant'
@@ -485,7 +501,20 @@ def create_proposal(db, settings, *, actor_id: str, org_id: str | None,
     is_personal_update = any(value is not None for value in personal_target_fields)
     if is_personal_update and (not all(value is not None for value in personal_target_fields)
                                or candidate.target_skill_name):
+        if replacement is not None:
+            return selection_feedback()
         raise ValueError('SKILL_EDIT_TARGET_REQUIRED')
+    if replacement is not None:
+        from services.skills.chat_replacement import replace_personal
+        repository = SkillRepository(db.pool, DatabaseScope(
+            actor_user_id=actor_id, org_id=org_id,
+            access_kind=DatabaseAccessKind.RUNTIME_ADMIN, request_id=str(uuid4()),
+        ), owner_scope='personal')
+        try:
+            return replace_personal(SkillAuthoring(repository, settings), conversation_id,
+                                    candidate, replacement, current_dispatch_call_id(), source_message_refs)
+        except SelectionRejected:
+            return selection_feedback()
     if is_personal_update:
         personal_repository = SkillRepository(db.pool, DatabaseScope(
             actor_user_id=actor_id, org_id=org_id,
@@ -540,7 +569,13 @@ def create_proposal(db, settings, *, actor_id: str, org_id: str | None,
                 cursor.execute('''SELECT id, version, status, content_sha256, source_message_refs, operation,
                     target_package_id, target_revision, target_draft_version
                     FROM public.skill_chat_proposals WHERE actor_user_id = %s::uuid
-                    AND conversation_id = %s::uuid AND idempotency_key = %s''',
+                    AND conversation_id = %s::uuid AND idempotency_key = %s
+                    AND NOT EXISTS (
+                        SELECT 1 FROM public.skill_chat_proposals prior
+                        WHERE prior.actor_user_id = skill_chat_proposals.actor_user_id
+                        AND prior.conversation_id = skill_chat_proposals.conversation_id
+                        AND prior.result #>> '{superseded_by,proposal_id}' = skill_chat_proposals.id::text
+                    )''',
                     (actor_id, conversation_id, idempotency_key))
                 proposal = cursor.fetchone()
                 if (not proposal or proposal['content_sha256'] != digest
@@ -576,7 +611,13 @@ def create_proposal(db, settings, *, actor_id: str, org_id: str | None,
             proposal = cursor.fetchone()
             if not proposal:
                 cursor.execute('''SELECT id, version, status, content_sha256, source_message_refs, operation FROM public.skill_chat_proposals
-                    WHERE actor_user_id = %s::uuid AND conversation_id = %s::uuid AND idempotency_key = %s''',
+                    WHERE actor_user_id = %s::uuid AND conversation_id = %s::uuid AND idempotency_key = %s
+                    AND NOT EXISTS (
+                        SELECT 1 FROM public.skill_chat_proposals prior
+                        WHERE prior.actor_user_id = skill_chat_proposals.actor_user_id
+                        AND prior.conversation_id = skill_chat_proposals.conversation_id
+                        AND prior.result #>> '{superseded_by,proposal_id}' = skill_chat_proposals.id::text
+                    )''',
                     (actor_id, conversation_id, idempotency_key))
                 proposal = cursor.fetchone()
                 if (not proposal or proposal['content_sha256'] != digest or proposal['operation'] != 'create'

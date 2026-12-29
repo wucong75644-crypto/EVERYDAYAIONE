@@ -132,7 +132,7 @@ class Settings(BaseSettings):
     app_port: int = 8000
     conversation_actor_web_enabled: bool = False
     conversation_actor_worker_enabled: bool = False
-    # R1 e097e392 readers were deployed before this writer rollout; 0 stops new v1 writes.
+    # Version 0 still writes v1 for record_required and ToolResults unsafe to project to legacy AgentResult alone.
     tool_result_payload_write_version: int = Field(default=1, ge=0, le=1)
 
     # CORS 允许的域名（逗号分隔，生产环境必须配置）

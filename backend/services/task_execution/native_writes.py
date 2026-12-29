@@ -1,5 +1,6 @@
 """Native business dispatch proof, independent of response/UI formatting."""
 import asyncio
+from dataclasses import replace
 from uuid import UUID
 
 from services.conversation_state import ConversationStopRequested
@@ -157,6 +158,28 @@ def validate_proof(state,operation,proof):
     return observed
 
 
+def _with_native_evidence(result, status):
+    """Project only the phase proved by this operation, including historical replays."""
+    if status == "failed_before_dispatch" or result.exception is not None:
+        return result
+    if result.kind != "agent":
+        if status != "completed":
+            raise ConversationStopRequested("native_write_receipt_unrepresentable")
+        return result
+    metadata = dict(result.metadata)
+    if status == "uncertain":
+        metadata.update(submission_state="acceptance_unknown", completed=False, retryable=False)
+        metadata.pop("accepted", None)
+    elif status == "accepted":
+        metadata.update(submission_state="accepted", accepted=True, completed=False, retryable=False)
+    elif status == "completed" and result.status == "success":
+        metadata.update(submission_state="completed", accepted=True, completed=True)
+    else:
+        return result
+    return replace(result, raw=replace(result.raw, metadata=metadata),
+                   audit={**result.audit, "metadata": metadata})
+
+
 class NativeWriteLifecycle(ScheduledOperationLifecycle):
     proof_phase=staticmethod(validate_proof)
     permitted_operations=frozenset({'business_write'})
@@ -193,7 +216,6 @@ class NativeWriteLifecycle(ScheduledOperationLifecycle):
         if not hasattr(self.runtime,'task_operation_lock'):self.runtime.task_operation_lock=asyncio.Lock()
 
     async def replay(self,call,context,decision):
-        from dataclasses import replace
         from services.tools.result import UncertainToolInvocationError
         if decision.outcome not in {'allow','require_confirmation'}:raise PermissionError('TASK_OPERATION_ACTOR_REQUIRED')
         self.verify(call,replace(decision,outcome='allow'))
@@ -218,6 +240,10 @@ class NativeWriteLifecycle(ScheduledOperationLifecycle):
             return None
         return await super().replay(call,context,decision)
 
+    def replay_result(self, write, call, context, decision):
+        result = super().replay_result(write, call, context, decision)
+        return _with_native_evidence(result, write.operation.status)
+
     async def begin(self,call,context,decision):
         if call.name=='erp_execute':require_erp_write_dispatch()
         return await super().begin(call,context,decision)
@@ -236,11 +262,13 @@ class NativeWriteLifecycle(ScheduledOperationLifecycle):
         except TaskError as error:
             if str(error)!='TASK_NATIVE_WRITE_PROOF_UNCONFIRMED':raise
         except TaskOperationPersistenceError:raise ConversationStopRequested('task_operation_completion_unconfirmed') from None
+        result = _with_native_evidence(result, status)
         async with self.runtime.task_operation_lock:
             try:write=await self.operation_store().complete_invocation(self.runtime.task_execution_state,operation_id=self.operation_id,
                 result=result,status=status,receipt_ref=reference)
             except (TaskError,TaskOperationPersistenceError):raise ConversationStopRequested('task_operation_completion_unconfirmed') from None
             self.adopt(write)
+        return result
 
 
 def receipt_artifact(state,operation,proof,*,owner_task_id,validator=validate_proof,validation=VALIDATOR):

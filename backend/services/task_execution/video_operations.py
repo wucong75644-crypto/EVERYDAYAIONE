@@ -105,7 +105,7 @@ class VideoLifecycle(NativeWriteLifecycle):
                     operation_id=self.operation_id,result=result,status='failed_before_dispatch'))
                 except (TaskError,TaskOperationPersistenceError):raise ConversationStopRequested('task_operation_completion_unconfirmed') from None
             return
-        await super().complete(result)
+        return await super().complete(result)
 
 
 def receipt_artifact(state,operation,proof,*,owner_task_id):

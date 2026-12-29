@@ -12,11 +12,11 @@
 
 ## 发布和验收
 
-先读 [本地受控发布与失败恢复](docs/development/APPROVED_DELIVERY.md)。生产发布、验收、故障恢复只走本地 `deploy/release.sh`，禁止直接运行 `deploy/deploy.sh`。GitHub 只托管与可选检查，不创建 production/accept/verification 请求标签。
+先读 [受控发布与失败恢复](docs/development/APPROVED_DELIVERY.md)。本地和个人云端的生产发布、验收只走 `deploy/release.sh`，禁止直接运行 `deploy/deploy.sh`。GitHub 只托管与可选检查，不创建 production/accept/verification 请求标签。
 
 - “提交部署”授权提交推送本任务、合入最新 main 到任务分支、验证最终候选并默认完整发布供测试，禁止合入 main 或清理。部分发布须明确授权，无完整验收资格。失败或状态不明时停下保留现场，禁止绕过锁、测试、迁移与健康检查或覆盖其他未验收任务。
 - 仅明确“清理工作树”才按 [验收关闭](docs/development/APPROVED_DELIVERY.md#验收关闭) 核验已发布任务并合并关闭。单说“清理”“完成”“测试好了”、询问或引用命令均不构成授权。取消空任务须明确取消且核实独立取消入口、创建记录和空任务证据，否则保留，禁止用验收或强删代替。
 
 ## 云端
 
-按 [云端开发](docs/development/CLOUD.md) 加 `--development-only`。仅开发、测试，获授权后推送任务分支，交付完整 SHA、验证与未完成项，由本地接续。禁止读取生产凭据、直连生产或上传敏感配置、私钥和生产数据。禁止自动迁移、导入或播种，完整原生模式仅按 [开发 bootstrap](docs/development/CLOUD_SCHEMA_BOOTSTRAP.md) 初始化本任务已核验的全新 loopback 开发库。
+按 [云端开发](docs/development/CLOUD.md) 加 `--development-only`。此参数仅隔离建树配置。受信的个人 EVERYDAYAIONE-dev 任务按上述同等授权执行 `bash deploy/release.sh --cloud` 发布或验收关闭。故障恢复仍由本地受控入口处理。开发、测试、环境启动不得连接生产，不得将私钥、敏感配置或生产数据写入仓库、日志或对话。开发库禁止自动迁移、导入或播种，完整原生模式仅按 [开发 bootstrap](docs/development/CLOUD_SCHEMA_BOOTSTRAP.md) 初始化本任务已核验的全新 loopback 开发库。

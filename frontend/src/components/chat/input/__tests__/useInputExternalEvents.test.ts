@@ -1,7 +1,7 @@
 import { act, renderHook } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { createAttachmentSubmissionSnapshot } from '../../attachments/attachmentSubmission';
-import { useInputExternalEvents } from '../useInputExternalEvents';
+import { requestSkillReplacement, useInputExternalEvents } from '../useInputExternalEvents';
 
 describe('useInputExternalEvents', () => {
   it('外部电商生成事件使用统一快照中的工作区原图', async () => {
@@ -63,4 +63,16 @@ it('整理回复只携带本会话来源，不发授权语句或内部工具指�
   expect(handleChatMessage).toHaveBeenCalledTimes(1);
   expect(handleChatMessage).toHaveBeenCalledWith('把这条回复整理成可编辑的 Skill 候选。', 'active',
     null, null, { skill_draft_source_message_id: 'reply-b' });
+});
+
+it('sends a replacement once in the active conversation with no quote or draft attachments', async () => {
+  const handleChatMessage = vi.fn(async () => undefined);
+  const options = { conversationId: 'c', prompt: '未发送的选文',
+    attachmentSnapshot: createAttachmentSubmissionSnapshot([]), handleImageGeneration: vi.fn(), handleChatMessage };
+  renderHook(() => useInputExternalEvents(options));
+  renderHook(() => useInputExternalEvents(options));
+  const selection = { proposal_id: 'A', version: 3, content_sha256: 'a'.repeat(64), message_id: 'm' };
+  expect(() => requestSkillReplacement('other', '改稿', selection)).toThrow();
+  await requestSkillReplacement('c', ' 修改要求 ', selection);
+  expect(handleChatMessage).toHaveBeenCalledExactlyOnceWith(' 修改要求 ', 'c', null, null, { skill_draft_replacement: selection });
 });

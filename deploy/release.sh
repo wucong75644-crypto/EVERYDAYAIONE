@@ -4,7 +4,11 @@
 # 部署前同步任务分支。验收时核实远端合并，再快进本机主目录、同步基座并关闭任务。
 # TASK_RELEASE_PROTOCOL=2
 
+set +x
 set -euo pipefail
+# Keep the vault value out of Git, build and test child environments.
+export -n CODEX_CLOUD_SSH_KEY
+cloud=false
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -52,6 +56,7 @@ usage() {
   --full-test            强制重新执行发布端全量测试
   --skip-test            请求复用匹配的完整测试，未命中照常测试；保留构建/迁移/健康检查
   --rollback SHA         从 origin/main 历史中的提交回滚应用版本，不回滚数据库迁移
+  --cloud                从个人云端任务工作树受控发布或验收，使用临时 SSH 配置
   -h, --help             显示帮助
 EOF
 }
@@ -180,6 +185,7 @@ while [[ $# -gt 0 ]]; do
             accept_and_close=true
             shift
             ;;
+        --cloud) cloud=true; shift ;;
         -h|--help)
             usage
             exit 0
@@ -215,8 +221,34 @@ fi
 if [[ "$before_attempt_docs" == true && -z "$recover_owner" ]]; then
     fail "--before-attempt-docs 仅限显式恢复原锁"
 fi
-# Configuration stays local; never copy application .env into a release tree.
-if [[ ! -f "$repo_root/deploy/config.env" && -f "$main_repo_root/deploy/config.env" ]]; then
+release_config="$repo_root/deploy/config.env"
+cloud_dir=''
+cleanup_cloud() {
+    if [[ -n "$cloud_dir" ]]; then
+        rm -rf -- "$cloud_dir"
+    fi
+}
+if [[ "$cloud" == true ]]; then
+    [[ "${GITHUB_ACTIONS:-}" != true && -z "$recover_owner$rollback_sha$deploy_main_sha" ]] \
+        || fail "云端仅支持个人任务发布和验收"
+    [[ "$repo_root" != "$main_repo_root" && "$(git branch --show-current)" == codex/task/* ]] \
+        || fail "云端发布需要独立任务工作树"
+    [[ -n "${CODEX_CLOUD_SSH_KEY:-}" && -n "${EVERYDAYAI_PROD_KNOWN_HOST:-}" ]] \
+        || fail "缺少云端 SSH 密钥或服务器公钥记录"
+    if [[ "$accept_and_close" == false ]]; then
+        command -v rsync >/dev/null || fail "云端发布需要 rsync"
+    fi
+    cloud_dir=$(mktemp -d /tmp/everydayai-cloud.XXXXXXXX)
+    trap cleanup_cloud EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    printf '%s' "$CODEX_CLOUD_SSH_KEY" | python3 -I "$repo_root/deploy/cloud_transport.py" "$cloud_dir" \
+        || fail "云端 SSH 初始化失败"
+    unset CODEX_CLOUD_SSH_KEY EVERYDAYAI_PROD_KNOWN_HOST
+    export PATH="$cloud_dir/bin:$PATH"
+    release_config="$cloud_dir/config.env"
+elif [[ ! -f "$repo_root/deploy/config.env" && -f "$main_repo_root/deploy/config.env" ]]; then
     cp "$main_repo_root/deploy/config.env" "$repo_root/deploy/config.env"
     chmod 600 "$repo_root/deploy/config.env"
 fi
@@ -251,7 +283,7 @@ if [[ -n "$recover_owner" ]]; then
 fi
 [[ -z "$failed_commit" ]] || fail "--failed-commit 必须与 --recover-lock 配合"
 # Retain one local production route, including historical task CLIs.
-[[ "${GITHUB_ACTIONS:-}" != true ]] || fail "生产发布统一在本地受控入口执行"
+[[ "${GITHUB_ACTIONS:-}" != true ]] || fail "GitHub Actions 不允许执行生产发布"
 
 if [[ -n "$reviewed_sha" ]]; then
     [[ "$reviewed_sha" =~ ^[0-9a-f]{40}$ && -n "$deploy_task_sha" ]] \
@@ -481,12 +513,16 @@ cleanup_temp_worktrees() {
     fi
     if [[ "$release_lock_owned" == true && -n "$retained_reason" ]]; then
         echo "RELEASE_LOCK_RESULT status=retained reason=$retained_reason executor_state=$release_executor_state main_write_unconfirmed=$acceptance_state_write_unconfirmed operation_exit=$operation_exit path=${REMOTE_APP_DIR}.release-lock; 远端操作可能仍在执行，核验停止后才可恢复，禁止自动重跑" >&2
+        cleanup_cloud
         [[ "$operation_exit" -ne 0 ]] || exit 1
         return
     fi
     if ! release_owned_lock; then
         echo "RELEASE_LOCK_RESULT status=retained operation_exit=$operation_exit path=${REMOTE_APP_DIR}.release-lock; 已完成步骤不撤销，需核验锁所有者后恢复" >&2
+        cleanup_cloud
         [[ "$operation_exit" -ne 0 ]] || exit 1
+    else
+        cleanup_cloud
     fi
 }
 trap cleanup_temp_worktrees EXIT
@@ -531,7 +567,7 @@ accept_and_close_task() {
     [[ -z "$(git status --porcelain --untracked-files=all)" ]] \
         || fail "当前任务工作树不干净，不能清理"
 
-    acquire_release_lock "$repo_root/deploy/config.env" \
+    acquire_release_lock "$release_config" \
         || fail "无法取得生产发布/验收锁，任务工作树保留"
 
     git fetch --prune origin main "$branch" >/dev/null \
@@ -690,7 +726,7 @@ else
     info "回滚目标确认：$commit_sha"
 fi
 
-acquire_release_lock "$repo_root/deploy/config.env" \
+acquire_release_lock "$release_config" \
     || fail "无法取得生产发布/验收锁，已创建的任务提交保留"
 sync_task_branch_with_latest_main
 collect_task_branch_migrations
@@ -713,8 +749,8 @@ set -u
 
 release_worktree=$(mktemp -d "${TMPDIR:-/tmp}/everydayai-release.XXXXXX")
 git worktree add --detach "$release_worktree" "$commit_sha" >/dev/null
-if [[ -f "$repo_root/deploy/config.env" ]]; then
-    cp "$repo_root/deploy/config.env" "$release_worktree/deploy/config.env"
+if [[ -f "$release_config" ]]; then
+    cp "$release_config" "$release_worktree/deploy/config.env"
 else
     fail "缺少 deploy/config.env，不能执行生产发布"
 fi

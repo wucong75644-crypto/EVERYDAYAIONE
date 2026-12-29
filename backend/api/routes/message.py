@@ -237,9 +237,29 @@ async def _do_generate_message(
     from services.chat_audio import authorize_recording
     await authorize_recording(body, user_id, ctx.org_id)
 
+    from services.skills.message_source import SOURCE, REPLACEMENT, read_reply, read_replacement
+    verified_replacement = False
+    if body.params is not None:
+        body.params.pop(SOURCE, None)
+        if REPLACEMENT in body.params:
+            gen_type = await resolve_generation_context(request, body)
+            if (body.operation != MessageOperation.SEND or gen_type != GenerationType.CHAT
+                    or 'skill_draft_source_message_id' in body.params
+                    or not any(getattr(part, 'text', '').strip() for part in body.content
+                               if getattr(part, 'type', None) == 'text')):
+                raise AppException('SKILL_REPLACEMENT_INVALID', '请在聊天中单独说明如何修改所选候选', 422)
+            try:
+                source, _ = await asyncio.to_thread(read_replacement, db, user_id, ctx.org_id,
+                                                    conversation_id, body.params.pop(REPLACEMENT))
+            except HTTPException as exc:
+                raise AppException('SKILL_REPLACEMENT_UNAVAILABLE', str(exc.detail), exc.status_code) from None
+            body.params[SOURCE] = source
+            verified_replacement = True
+
     # 控制语义不是新的业务 turn。先读取现有 Actor 状态，再让专用
     # Function Calling 路由器判断；普通消息继续沿用原生成链路。
-    if body.operation == MessageOperation.SEND:
+    # 仅已核实的卡片改稿是定向输入，避免草稿中的指令变成对话控制。
+    if body.operation == MessageOperation.SEND and not verified_replacement:
         control_text = " ".join(
             str(getattr(part, "text", ""))
             for part in body.content
@@ -284,13 +304,12 @@ async def _do_generate_message(
                     )
 
     # 1.5+2. 解析生成类型与请求位置上下文
-    gen_type = await resolve_generation_context(request, body)
+    if not verified_replacement:
+        gen_type = await resolve_generation_context(request, body)
     from services.skills.media import resolve_task_mode
     from services.skills.retry import original_intent, capture_intent
     skill_intent = None
-    from services.skills.message_source import SOURCE, read_reply
     if body.params is not None:
-        body.params.pop(SOURCE, None)
         if 'skill_draft_source_message_id' in body.params:
             if body.operation != MessageOperation.SEND or gen_type != GenerationType.CHAT:
                 raise HTTPException(422, '请从聊天回复发起整理')

@@ -125,6 +125,12 @@
 
 **Skill 范围声明与编辑**　[元数据](../../backend/services/skills/contracts.py)的 `tool_scope` 缺省时沿用原版本的工具策略、名称和能力回退规则，不重算历史摘要。新声明中 `inherit` 继承当前宿主上限，`subset` 仅保留 `names` 列出的业务工具，`none` 不使用业务工具。三者都不能扩权。必需能力单独校验，缺项拒绝该方法，不强制调用工具。未知模式、显式空值和新旧范围混填均不按继承处理。激活、恢复和定时读取沿用 [范围求交](../../backend/services/skills/resolver.py)，不跳过版本、组织、当前授权或真实审批。编辑器与聊天候选共用声明，旧稿未指定变更时保留原限制。用户选中的回复只作为助手资料，服务端核对会话归属和正文摘要。模型提出候选，平台展示范围、必要能力、模板与附件摘要，确认时核对版本和清单。个人确认按既有权限生效，组织保存草稿，平台申请走审核。
 
+**个人 Skill 待确认候选改稿。** 在当前会话的[候选卡](../../frontend/src/components/chat/message/SkillChatProposalCard.tsx)点「修改这份候选」，填写并发送修改要求。发送前「取消修改」只退出编辑，原候选仍在。该次聊天只提交用户原文及 `skill_draft_replacement` 中的候选号、版本、内容摘要和助手消息号，不与普通选文或附件混用。[宿主](../../backend/services/skills/message_source.py)核对主体、组织、会话、原消息中的结构化卡片、候选状态和策略。模型根据原话决定是否提案，普通选文、相邻卡片或模型自报的 `supersedes_change_set_id` 均不能授权替换。
+
+[个人换稿事务](../../backend/services/skills/chat_replacement.py)锁定所选原件，复核权限、来源、操作和目标版本。同一事务创建新号待确认候选，并将原件标为 `expired`，以 `superseded` 和替换回执留痕。任一步失败一并回滚。旧卡不能再确认，新卡须独立确认，取消新卡也不会恢复旧卡。其他独立候选及组织 ChangeSet 各按原流程处理。
+
+[调用入口](../../backend/services/skills/chat_creation.py)对可确定尚未提交的选卡错误（如提案所指前件与所选卡不符）提示重新选卡，返回 `not_dispatched`，不自动重试或另建。提交结果不明时仍须核查原单。恢复同次调用须重验原选择、来源和替换回执，匹配才复用已有候选，冲突时停止。重新发送或重试不继承换稿选择。历史候选缺少替换凭据时不推定关联，不自动作废或撤销已发布内容。
+
 **运行时资源已实现。** [静态层](../../backend/services/prompt_builder/layers/static_layer.py) 读取 [提示模板](../../backend/services/prompt_builder/templates/)。[策划资源加载器](../../backend/services/agent/image/ecommerce_planner/prompt_resources.py) 按版本读取并核验 [策划资源包](../../backend/config/ecommerce_planner_prompts/)。修改其中的 Markdown 会改变应用输入，需按实际消费方验证。
 
 ### 普通聊天草稿与送达核对
@@ -231,11 +237,32 @@
 | 范围与缺口 | `coverage` 记录完整、部分或未知。查 `has_more`、截断和续页依据。[文件搜索](../../backend/services/agent/file_tool_mixin.py)在已核范围内返回有效空结果。若仍有后页或结果被截断，保留部分覆盖，不能从页长推断全量。[工作区空结果](../../backend/services/file_resources.py)按检索范围核对。只有当前授权与原范围吻合时才保留查空事实。范围变化时由[资源校验](../../backend/services/tools/resource_access.py)重新核实可见来源。原范围无法核实时，受限步骤标记 `restricted=true`，去掉旧来源和产物引用，不再沿用原结果与覆盖结论。 |
 | 来源与产物 | [结果存储](../../backend/services/tools/result_payload.py)在 v1 扩展中保留原回执的 `receipt_id`。公开的 `source_ref` 和 `artifact_ref` 只供关联，不授予读取权限。旧回执缺少标识时不补造，产物是否可读仍须按当前授权查验。 |
 
+**原单与旧版读取。** [原生写入](../../backend/services/task_execution/native_writes.py)按同一操作的证据判定业务阶段。已受理为 `waiting`，结果不确定为 `unknown`，完成须有可核证明。调用结束、入库及回放核对同一回执和执行身份，技术状态 `succeeded` 不能代替业务完成。
+
+[写入器](../../backend/services/tool_invocation_store.py)保留 v1 事实。即使 `TOOL_RESULT_PAYLOAD_WRITE_VERSION=0`，要求 `record_required` 或仅存旧版 AgentResult 会丢失关键状态的 ToolResult 仍写完整记录。旧读者可能把未决当成功，因此[兼容层](../../backend/services/tools/result_payload.py)对这类结果仅在旧格式中给出 `error` 和核对原单提示，不带产物。此处表示旧版无法确认，不能据此认定业务失败、重发或退款。普通终态及没有未决提交的部分查询页保留原语义。裸 AgentResult 只作安全转换，不补造执行身份。
+
+**降版前**暂停写入和消费，逐原单核对审批、调用身份、实际操作、账本、已存外层字段及目标旧读者。新写入规则不会修复历史，受理后查询仍为受理也可能不重写。未决旧记录或证据不全时，须隔离旧读者，由当前版本沿原单核实。不能隔离则停止降版。仅切换写入版本不能保证安全。
+
 **恢复帮助。** [错误案例](../../backend/services/handlers/chat/catalog_recovery.py)核对当前主体、输入版本、调用编号和当轮可用定义，再从 `ToolResult.business_facts()` 读取提交阶段。例如图片处理器报告未派发，但同时给出子任务编号，此时阶段为未知。模型收到的提示与[原回执](../../backend/services/tools/result.py)保持一致。提示仅用于解释，不能凭错误标识、调用编号或相同参数重发业务。参见[矛盾证据对照](../../backend/tests/test_arch_contracts.py)。
 
 **聊天与历史。** [聊天请求准备](../../backend/services/handlers/chat/stream_setup.py)在每次采样前复核当前权限，再由 `project_messages` 在请求副本中附上工具事实，核对 `platform_metadata.source=platform_tool_result` 与宿主原记录。工具正文即使仿写同样的标识，也不能作为平台证据。[步骤](../../backend/services/handlers/chat/tool_loop.py)经[消息结构](../../backend/schemas/message.py)保留 `business_facts`。[步骤卡](../../frontend/src/components/chat/message/ToolStepCard.tsx)结合已有执行标识显示查空、部分、等待等状态。[实时与回放合并](../../frontend/src/utils/toolStepProjection.ts)可直接接收完整终态，迟到的运行通知不能使终态倒退。同号终态的可见来源不同则分别保留。完整受限回执会替换同名同号的旧步骤，移除旧输入和代码，后到的普通回放不能重新展示已撤销内容。核对无可见步骤的调用时，按[同次提议](../../backend/services/handlers/tool_digest.py)关联，跨尝试相同编号不能互相覆盖。
 
 **通用循环与定时任务。** [通用循环](../../backend/services/agent/tool_loop_executor.py)在 `LoopResult.tool_outcomes` 中保留原工具名和状态，并按轮次、尝试和调用记录事实。本地调用沿用审计口径。供应商内置事件单列为 `origin=builtin`，只取同一次实际消费的托管结果及可公开来源。声明可用不能证明已执行，内置事件不计入本地成功工具。
+
+### 消息正文写入与视频结算
+
+[图片 406](TECH_聊天图片失败原位重试.md)与[视频 408](../../backend/migrations/408_agent_video_message_content.sql)分别修正写入 `public.messages.content` 的函数。先核两份 397 和 398 至 406 的完整历史及[407 证据保护](../../backend/migrations/407_restore_execution_evidence.sql)，禁止从单链 406 直接升级。停应用写入、队列消费、回调与恢复，核验 `public.publish_agent_video(uuid,jsonb,text,text,boolean,uuid)` 唯一定义、摘要、所有者和权限。TEXT 保留原定义，JSONB 直接写数组，其他列型或定义漂移即停。保持原消息、任务与交易同事务提交。
+
+遇到 `42804` 时保留原任务、消息、外部单号、资产与交易，修复后沿原单恢复。成功只确认一次，失败或未知到期只退一次，未知未到期不可提前退款。并发重放须核对消息、任务费用与原交易一致，禁止重发或批量解冻。[回退 408](../../backend/migrations/rollback/408_agent_video_message_content_rollback.sql)仅在隔离副本停写演练，恢复旧定义会重新引入 JSONB 故障，继续暂停消费、回调和写入。再退 407 会撤去证据保护，仍含 398 至 406，不能作为原库重开。
+
+在 `backend/` 用测试环境执行下列回归。第二条仅可在已核验的完整 408 本机隔离测试库上运行，预先安全设置 `CONVERSATION_ACTOR_TEST_DATABASE_URL`，禁止使用业务库或生产连接。缺少开关或地址会跳过目录核验。
+
+```sh
+python -m pytest -q tests/test_legacy_pending_408.py tests/test_native_proof_408.py tests/test_message_storage_contract_408.py
+RUN_CONVERSATION_ACTOR_DB_TEST=1 python -m pytest -q tests/test_message_writer_catalog_408.py
+```
+
+[目录测试](../../backend/tests/test_message_writer_catalog_408.py)只读核对可能写消息的函数、触发器关联和动态 SQL 入口。签名或摘要变化须先审查写入位置并按实际列型执行事务回归，再更新[清单](../../backend/tests/fixtures/message_writers.json)。清单匹配不能证明每条路径都已实跑。
 
 ### 步骤、正文与成果展示
 

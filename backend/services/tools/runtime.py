@@ -6,7 +6,7 @@ from dataclasses import replace
 from uuid import uuid4
 
 from .dispatcher import ToolDispatcher
-from .execution import ToolExecutionService
+from .execution import ToolExecutionService, completion_result
 from .feedback import DuplicateInvocation
 from .legacy import LegacyAdvertisement, build_legacy_catalog
 from .legacy_handler import build_legacy_handlers
@@ -414,13 +414,16 @@ class ToolRuntime:
                 # Completion is independent of display/audit delivery. A failure
                 # writing/consuming a completed result never redoes business IO.
                 if lifecycle is not None:
-                    await lifecycle.complete(result)
+                    result = completion_result(result, await lifecycle.complete(result))
+                    completed = result
                 if cache is not None and result.exception is None and result.decision.cacheable:
                     try:
                         cache.put(name, admitted_cache_args or cache_arguments(call, context), result)
                     except Exception as error:
                         from loguru import logger
                         logger.warning(f"tool_cache_write_failed | error={type(error).__name__}")
+
+                return result
 
             def cache_arguments(call, context):
                 args = thaw(call.arguments)

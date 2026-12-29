@@ -56,6 +56,8 @@ export interface SkillTrialHistory {
 }
 
 export interface SkillChatProposal {
+  conversation_id?: string;
+  decision_reason?: string | null;
   id: string;
   skill_key: string;
   operation?: 'create' | 'update';
@@ -96,8 +98,12 @@ export const skillCreationService = {
     return response.data.data;
   },
 
-  async cancelChatProposal(proposalId: string): Promise<void> {
-    await api.post(`/skills/authoring/proposals/chat/${proposalId}/cancel`);
+  async cancelChatProposal(proposalId: string): Promise<boolean> {
+    const response = await request<ApiResponse<{ proposal_id: string; cancelled: boolean }>>({
+      method: 'POST', url: `/skills/authoring/proposals/chat/${encodeURIComponent(proposalId)}/cancel`,
+      expectedOwner: sendOwner(),
+    });
+    return response.success && response.data.proposal_id === proposalId && response.data.cancelled === true;
   },
 
   async feedbackChatProposal(proposalId: string, rating: 'helpful' | 'not_helpful', feedback_text = ''): Promise<void> {

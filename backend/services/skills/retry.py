@@ -79,7 +79,8 @@ async def original_intent(db, *, user_id, org_id, conversation_id, message_id, t
             from services.skills.message_source import SOURCE
             params_to_restore.pop(SOURCE, None)
             previous = _object(rows[0].get('request_params')) if rows else {}
-            if SOURCE in previous:
+            # A new retry/regeneration is not a fresh click on an editable card.
+            if SOURCE in previous and not (isinstance(previous[SOURCE], dict) and 'replacement' in previous[SOURCE]):
                 params_to_restore[SOURCE] = previous[SOURCE]
         if params_to_restore is not None and (saved.task_mode if saved else task_mode) == 'image-ecom':
             original_params = _object(rows[0].get('request_params')) if rows else {}

@@ -130,7 +130,7 @@ async def test_executor_uses_actor_scoped_store_for_both_bootstrap_read_and_save
     executor = ChatGenerationExecutor(
         _DB({'id':'input-1','conversation_id':'conv-1','turn_id':'turn-1','role':'user',
              'content':[{'type':'text','text':'写方案'}]}),
-        lambda _: SimpleNamespace(org_id=None), replay_checkpoint_store=raw)
+        lambda _: SimpleNamespace(org_id=None), handler_db_factory=object, replay_checkpoint_store=raw)
     await executor.execute(_task(), _claim(), asyncio.Event())
     assert scopes == [{'actor_user_id':'user-1', 'org_id':'org-1'}]
     assert bound.read_calls and len(bound.calls) == 2

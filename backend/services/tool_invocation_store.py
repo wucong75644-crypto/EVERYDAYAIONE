@@ -228,15 +228,18 @@ def serialize_tool_result(result: Any) -> dict[str, Any]:
 
     if isinstance(result, ToolResult):
         from core.config import get_settings
-        from services.tools.result_payload import encode_result, decode_raw
+        from services.tools.result_payload import encode_result, decode_raw, legacy_agent_requires_record
         payload = encode_result(result)
         if (get_settings().tool_result_payload_write_version == 1
-                or result.decision.replay_requirement == "record_required"):
-            # Remote results need durable invocation/audit identity even while
-            # the legacy payload rollout is disabled.
+                or result.decision.replay_requirement == "record_required"
+                or (result.kind == "agent" and legacy_agent_requires_record(result.raw, result.business_facts()))):
+            # Remote identity and unresolved operations require lossless replay
+            # even when ordinary writes are configured to use only the old shell.
             return payload
         # Apply the same safety boundary in the reader-first release, while
         # retaining the legacy outer format and projections for rollback readers.
+        if result.kind == "agent":
+            return {k: v for k, v in payload.items() if k != "tool_result"}
         result = (result.legacy_persistence_value() if result.exception is not None
                   else decode_raw(payload["tool_result"]))
 
@@ -249,13 +252,9 @@ def serialize_tool_result(result: Any) -> dict[str, Any]:
         # The raw compatibility API has the same safety rules: no runtime handles
         # may leak through AgentResult.to_tool_content or default=str.
         safe = decode_raw({"kind": "agent", "raw": _agent_value(result, _JSONBoundary())})
-        return validate_payload({
-            "kind": "agent_result",
-            "summary": safe.to_tool_content(),
-            "status": str(safe.status),
-            "error_message": safe.error_message,
-            "emit_payloads": safe.emit_payloads,
-        })
+        from services.tools.business_facts import agent_facts
+        from services.tools.result_payload import legacy_agent_shell
+        return validate_payload(legacy_agent_shell(safe, agent_facts(safe)))
     if isinstance(result, (str, int, float, bool)) or result is None:
         return validate_payload({"kind": "scalar", "value": result})
     if isinstance(result, (FileReadResult, FormBlockResult)):
