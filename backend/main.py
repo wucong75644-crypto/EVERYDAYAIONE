@@ -23,7 +23,7 @@ from api.routes import (
     wecom_chat_targets, ws, skills, skill_admin, skill_creation, ecommerce_image_plans, agent_reach,
 )
 from core.config import get_settings
-from core.release_gate import ReleaseMiddleware, api_lifespan, require_permit
+from core.database_guard import DatabaseReadyMiddleware, api_lifespan, require_database_ready
 from core.exceptions import AppException
 from core.local_db import RowNotFoundError
 from core.limiter import limiter
@@ -293,7 +293,7 @@ async def _running_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             f"OrgScopedDB schema reflection failed (non-critical) | error={e}"
         )
 
-    require_permit()
+    require_database_ready()
     await _recover_startup_tasks(db)
 
     # NAS 替代后不再需要 staging 文件清理（NAS 容量充足）
@@ -441,7 +441,7 @@ def create_app(*, desktop=None) -> FastAPI:
 
     # 安全响应头
     app.add_middleware(SecurityHeadersMiddleware)
-    app.add_middleware(ReleaseMiddleware)
+    app.add_middleware(DatabaseReadyMiddleware)
 
     # 限流配置
     app.state.limiter = limiter

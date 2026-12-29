@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import os
-import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -45,7 +44,26 @@ class ReleaseCoordinationTests(unittest.TestCase):
             "arguments = sys.argv[1:]\n"
             "host_index = arguments.index('test@example.invalid')\n"
             "remote_arguments = arguments[host_index + 1:]\n"
-            f"os.execv(sys.executable,[sys.executable,'-IB',{str(SOURCE / 'scripts/testing/release_online_fixture.py')!r},*remote_arguments])\n"
+            "if remote_arguments and remote_arguments[0].endswith('/python') and remote_arguments[-1] == '-':\n"
+            "    script = sys.stdin.read()\n"
+            "    assert 'verify_identity' in script, script\n"
+            "    sys.exit(0)\n"
+            "args = shlex.split(remote_arguments[-1])\n"
+            "assert args[:3] == ['bash', '-s', '--'], args\n"
+            "assert args[3] == os.environ['FAKE_PRODUCTION'], args\n"
+            "action = args[4]\n"
+            "with open(os.environ['FAKE_SSH_LOG'], 'a') as log: log.write(action + '\\n')\n"
+            "if os.environ.get('FAKE_SSH_FAIL_BEFORE') == action: sys.exit(90)\n"
+            "gate = os.environ.get('FAKE_READ_GATE')\n"
+            "if action == 'read' and gate:\n"
+            "    pathlib.Path(gate + '.entered').touch()\n"
+            "    deadline = time.monotonic() + 15\n"
+            "    while not pathlib.Path(gate + '.release').exists():\n"
+            "        if time.monotonic() > deadline: sys.exit(92)\n"
+            "        time.sleep(0.02)\n"
+            "result = subprocess.run(args).returncode\n"
+            "if os.environ.get('FAKE_SSH_FAIL_AFTER') == action: sys.exit(91)\n"
+            "sys.exit(result)\n"
         )
         ssh.chmod(0o755)
         self.git("init", "--bare", str(self.remote), cwd=self.root)
@@ -55,8 +73,7 @@ class ReleaseCoordinationTests(unittest.TestCase):
         (self.repository / "deploy").mkdir()
         (self.repository / "scripts").mkdir()
         for name in (
-            "deploy/release_compatibility.py", "deploy/release-compatibility.sh",
-            "deploy/recover-release.py", "deploy/release.sh", "deploy/release-coordination.sh",
+            "deploy/release.sh", "deploy/release-coordination.sh",
             "deploy/verify-production-database.py", "deploy/verify_migration_executor.py",
             "scripts/task-worktree.sh",
         ):
@@ -66,7 +83,6 @@ class ReleaseCoordinationTests(unittest.TestCase):
         executor = self.repository / "deploy/deploy.sh"
         executor.write_text(
             "#!/usr/bin/env bash\n# TASK_DEPLOY_RESULT_PROTOCOL=1\n# TASK_DEPLOY_INVALIDATION_PROTOCOL=1\nset -euo pipefail\n"
-            "# TASK_RELEASE_COMPATIBILITY=1\n# TASK_RELEASE_MAINTENANCE=1\n"
             "source deploy/config.env\n"
             'if [[ "${FAIL_PREFLIGHT:-}" == true ]]; then\n'
             '  printf "preflight_failed\\n" > "$EVERYDAYAI_DEPLOY_STATUS_FILE"\n'
@@ -75,19 +91,15 @@ class ReleaseCoordinationTests(unittest.TestCase):
             'source deploy/release-coordination.sh\n'
             'load_release_coordination_config deploy/config.env\n'
             'release_lock_token=$EVERYDAYAI_RELEASE_LOCK_TOKEN\n'
-            'mkdir -p frontend/dist backend\n'
-            'echo fixture > frontend/dist/index.html\n'
-            'echo fixture > backend/fixture.txt\n'
-            'source "$EVERYDAYAI_RELEASE_CALLER/deploy/release-compatibility.sh"\n'
-            'printf "%s\\n" "$@" > "$REMOTE_APP_DIR/executor-args"\n'
-            'release_compatibility_final "$@"\n'
-            'release_online warm\n'
+            'release_remote_state invalidate\n'
+            '[[ ! -e "$REMOTE_APP_DIR/.release-provenance" ]] || exit 93\n'
             'if [[ -n "${FAKE_REMOTE_WRITER_LAUNCHER:-}" ]]; then\n'
             '  "$FAKE_PYTHON" "$FAKE_REMOTE_WRITER_LAUNCHER"\n'
             '  exit 94\n'
             'fi\n'
             'printf "%s\\n" "$EVERYDAYAI_RELEASE_COMMIT" > "$REMOTE_APP_DIR/written"\n'
             'printf "%s\\n" "$EVERYDAYAI_RELEASE_CONTEXT" > "$REMOTE_APP_DIR/executor-context"\n'
+            'printf "%s\\n" "$@" > "$REMOTE_APP_DIR/executor-args"\n'
             '# Simulate a legacy executor that records too early and then fails.\n'
             'if [[ "${FAIL_AFTER_WRITE:-}" == true ]]; then\n'
             '  printf "commit=%s\\n" "$EVERYDAYAI_RELEASE_COMMIT" > "$REMOTE_APP_DIR/.release-provenance"\n'
@@ -144,38 +156,14 @@ class ReleaseCoordinationTests(unittest.TestCase):
     def lock(self) -> Path:
         return Path(f"{self.production}.release-lock")
 
-    def pending(self, phase):
-        token=(self.lock/'owner').read_text().strip()
-        state=json.loads((self.production/('protocol-'+token)).read_text())
-        self.assertEqual(state['events'][-1],phase)
-        self.assertEqual(state['owner'],token)
-        self.assertEqual((self.lock/'attempt').read_text(),
-                         f"commit={state['target']}\nsource={state['source']}\n")
-        self.assertEqual(json.loads((self.lock/'baseline').read_text())['owner'],token)
-        return state
-
-    def recover_fixture(self, task):
-        state=self.pending('before')
-        log=max((self.repository/'.git/release-logs').glob('*-'+state['target']+'-*.log'),
-                key=lambda f:f.stat().st_mtime_ns)
-        path=SOURCE/'scripts/testing/release_online_fixture.py'
-        self.run_command([sys.executable,'-IB',str(path),'fixture-recover',str(log)],cwd=task)
-        self.assertFalse(self.lock.exists())
-        receipt=json.loads((self.production/'.release-recovery').read_text())
-        self.assertEqual(receipt['failed_commit'],state['target'])
-        self.assertTrue((Path(receipt['evidence'])/'release-lock'/'baseline').is_file())
-
     def test_explicit_agent_task_activation_is_forwarded_under_release_lock(self):
         task = self.task("activation")
-        old=self.marker.read_bytes()
-        result = self.deploy(task, "enable", "--enable-agent-task-execution",check=False)
-        self.assertNotEqual(result.returncode,0)
-        state=self.pending('rejected')
-        self.assertEqual(state['request']['options'],['--enable-agent-task-execution'])
-        self.assertEqual(old,self.marker.read_bytes())
-        self.assertFalse((self.production/'written').exists())
+        result = self.deploy(task, "enable", "--enable-agent-task-execution")
+        self.assertIn("status=success", result.stdout)
+        self.assertIn("--enable-agent-task-execution", (self.production / "executor-args").read_text().splitlines())
+        self.assertFalse(self.lock.exists())
 
-    def test_partial_publish_preserves_previous_candidate_and_blocks_acceptance(self) -> None:
+    def test_partial_publish_invalidates_previous_candidate_and_blocks_acceptance(self) -> None:
         a, b = self.task("a"), self.task("b")
         self.deploy(a, "a")
         candidate = self.git("rev-parse", "HEAD", cwd=a).stdout.strip()
@@ -184,25 +172,23 @@ class ReleaseCoordinationTests(unittest.TestCase):
         blocked = self.deploy(b, "b", "--frontend-only", check=False)
         self.assertNotEqual(blocked.returncode, 0)
         self.assertIn(f"commit={candidate}", self.marker.read_text())
-        result = self.deploy(a, "partial", "--frontend-only", check=False)
-        self.assertNotEqual(result.returncode,0)
-        state=self.pending('rejected')
-        self.assertEqual(state['request']['scope'],'frontend')
-        self.assertEqual(state['request']['options'],['--frontend-only'])
-        self.assertIn(f"commit={candidate}",self.marker.read_text())
+        result = self.deploy(a, "partial", "--frontend-only")
+        self.assertIn("acceptance_candidate=false", result.stdout)
+        self.assertIn("status_after=DEPLOYED_PARTIAL", result.stdout)
+        self.assertFalse(self.marker.exists())
         result = self.run_command(["bash", "deploy/release.sh", "--accept-and-close"], cwd=a, check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(a.exists())
         self.assertEqual(self.git("rev-parse", "origin/main").stdout.strip(), self.base)
-        self.assertTrue(self.lock.exists())
+        self.assertFalse(self.lock.exists())
 
-    def test_failure_after_production_write_retains_even_legacy_candidate_evidence(self) -> None:
+    def test_failure_after_production_write_removes_even_legacy_candidate(self) -> None:
         a = self.task("a")
         self.marker.write_text(f"commit={self.base}\n")
         result = self.deploy(a, "failed", extra_env={"FAIL_AFTER_WRITE": "true"}, check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue((self.production / "written").exists())
-        self.assertIn("commit="+self.pending("warm")["target"],self.marker.read_text())
+        self.assertFalse(self.marker.exists())
         self.assertTrue(self.lock.exists())
         self.assertIn("reason=executor_unconfirmed", result.stdout)
         self.assertTrue(a.exists())
@@ -237,7 +223,7 @@ class ReleaseCoordinationTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("生产发布/验收锁", result.stdout)
             self.assertFalse((self.production / "written").exists())
-            self.assertIn(f"commit={self.base}",self.marker.read_text())
+            self.assertFalse(self.marker.exists())
         finally:
             (self.production / "allow-late-write").touch()
             deadline = time.monotonic() + 5
@@ -248,7 +234,7 @@ class ReleaseCoordinationTests(unittest.TestCase):
         self.assertEqual((self.production / "written").read_text().strip(),
                          self.git("rev-parse", "HEAD", cwd=a).stdout.strip())
         self.assertTrue(self.lock.exists())
-        self.assertIn(f"commit={self.base}",self.marker.read_text())
+        self.assertFalse(self.marker.exists())
 
     def test_acceptance_holds_same_lock_until_main_is_stable(self) -> None:
         a, b = self.task("a"), self.task("b")
@@ -394,13 +380,12 @@ class ReleaseCoordinationTests(unittest.TestCase):
         shutil.rmtree(self.lock)
         result = self.deploy(a, "release-failure", extra_env={"FAKE_SSH_FAIL_BEFORE": "release"}, check=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn("RELEASE_RESULT status=success", result.stdout)
-        self.assertIn("RELEASE_LOCK_RESULT status=retained", result.stdout)
-        self.pending('confirm')
+        self.assertIn("RELEASE_RESULT status=success", result.stdout)
+        self.assertIn("RELEASE_LOCK_RESULT status=retained operation_exit=0", result.stdout)
         self.assertTrue(self.marker.exists())
         self.assertTrue((self.lock / "owner").exists())
 
-    def test_unknown_owner_is_never_released_and_warm_failure_never_deploys(self) -> None:
+    def test_unknown_owner_is_never_released_and_invalidation_failure_never_deploys(self) -> None:
         a = self.task("a")
         self.lock.mkdir()
         (self.lock / "owner").write_text("another-operation\n")
@@ -410,7 +395,7 @@ class ReleaseCoordinationTests(unittest.TestCase):
         self.assertFalse((self.production / "written").exists())
         shutil.rmtree(self.lock)
         self.marker.write_text(f"commit={self.base}\n")
-        result = self.deploy(a, "invalidate-failed", extra_env={"FAKE_SSH_FAIL_BEFORE": "warm"}, check=False)
+        result = self.deploy(a, "invalidate-failed", extra_env={"FAKE_SSH_FAIL_BEFORE": "invalidate"}, check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.production / "written").exists())
         self.assertEqual(self.marker.read_text(), f"commit={self.base}\n")
@@ -421,10 +406,10 @@ class ReleaseCoordinationTests(unittest.TestCase):
         a = self.task("a")
         result = self.deploy(a, "record-failed", extra_env={"FAKE_SSH_FAIL_BEFORE": "record"}, check=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("executor_state=unconfirmed", result.stdout)
-        self.assertIn("reason=executor_unconfirmed", result.stdout)
+        self.assertIn("executor_state=completed", result.stdout)
+        self.assertIn("reason=production_state_unconfirmed", result.stdout)
         self.assertTrue((self.production / "written").exists())
-        self.assertIn(f"commit={self.base}",self.marker.read_text())
+        self.assertFalse(self.marker.exists())
         self.assertTrue(self.lock.exists())
 
     def test_main_push_uncertainty_keeps_acceptance_lock_and_task(self) -> None:
@@ -526,10 +511,9 @@ cp "$PUBLIC" "$FAKE_PRODUCTION/before-mutation"
             self.assertNotIn('private-test-noise', text)
             self.assertEqual(text.count('RELEASE_PLAN docs=review '), 1, text)
             self.assertIn('docs/development/COLLABORATION.md', text)
-            self.assertEqual(self.lock.exists(),failure)
+            self.assertFalse(self.lock.exists())
             if failure:
-                self.assertIn('executor_state=unconfirmed', text)
-                self.pending('before')
+                self.assertIn('executor_state=failed_safe', text)
                 self.assertIn('missing-entry', text)
                 self.assertFalse(before.exists())
             else:
@@ -542,7 +526,6 @@ cp "$PUBLIC" "$FAKE_PRODUCTION/before-mutation"
         release('--deploy-task', good, '--full-test')
         (task / 'AGENTS.md').write_text('no direct link\n')
         bad = release('--message', 'broken', '--file', 'AGENTS.md', failure=True)
-        self.recover_fixture(task)
         release('--deploy-task', bad, '--full-test', failure=True)
         self.assertEqual((self.production / 'written').read_text().strip(), good)
         self.assertIn(f'commit={good}', self.marker.read_text())
@@ -553,18 +536,12 @@ cp "$PUBLIC" "$FAKE_PRODUCTION/before-mutation"
             self.assertIn('private-test-noise', log.read_text())
             self.assertIn('docs/development/COLLABORATION.md', log.read_text())
 
-    def test_preview_preflight_failure_retains_lock_until_explicit_recovery(self) -> None:
+    def test_confirmed_preflight_failure_releases_lock_without_production_write(self) -> None:
         a = self.task("preflight")
         result = self.deploy(a, "failed", extra_env={"FAIL_PREFLIGHT": "true"}, check=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("executor_state=unconfirmed", result.stdout)
-        state=self.pending('before')
-        evidence={p:p.read_bytes() for p in self.lock.iterdir()}
-        blocked=self.run_command(['bash','deploy/release.sh','--deploy-task',state['target']],cwd=a,check=False)
-        self.assertNotEqual(blocked.returncode,0)
-        self.assertIn("生产发布/验收锁",blocked.stdout)
-        self.assertEqual(evidence,{p:p.read_bytes() for p in self.lock.iterdir()})
-        self.recover_fixture(a)
+        self.assertIn("executor_state=failed_safe", result.stdout)
+        self.assertFalse(self.lock.exists())
         self.assertFalse((self.production / "written").exists())
         self.assertTrue(self.marker.exists())
         self.deploy(a, "retry")
@@ -574,7 +551,6 @@ cp "$PUBLIC" "$FAKE_PRODUCTION/before-mutation"
         import json
         a, b = self.task("recover-a"), self.task("recover-b")
         self.marker.unlink()
-        self.env["TEST_C1_RECOVERED"] = self.base
         receipt = self.production / '.release-recovery'
         receipt.write_text(json.dumps({'failed_commit': self.base,
             'source': self.git('branch','--show-current',cwd=a).stdout.strip(),

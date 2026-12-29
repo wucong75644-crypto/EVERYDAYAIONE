@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from loguru import logger
 
-from core.release_gate import require_permit
+from core.database_guard import require_database_ready
 from services.adapters.base import TaskStatus
 from services.adapters.kie.chat_shadow import WINDOW_SECONDS
 from services.adapters.kie.client import KieAPIError, KieClient
@@ -146,7 +146,7 @@ async def _restage(worker, task, recovery, cache):
         if cache and (cache.get('request') != request.model_dump(mode='json', exclude={'callBackUrl'})
                       or cache.get('source_urls') != KieClient._extract_shadow_image_urls(request)):
             return await _step(worker, task, 'fail')
-        require_permit()
+        require_database_ready()
         if await _step(worker, task, 'restage') != 'restaging':
             return
         hashes = [ref['content_sha256'] for ref in snapshot['references']]
@@ -210,11 +210,11 @@ async def advance(worker, task):
         except (ValueError, TypeError, KeyError, PermissionError, FileNotFoundError) as exc:
             logger.warning('CHAT_FETCH_INVALID stage=prepare error_type={}', type(exc).__name__)
             return await _step(worker, task, 'fail')
-        require_permit()
+        require_database_ready()
         if await _step(worker, task, 'send', seconds=SUBMIT_SECONDS) != 'sending':
             return
         try:
-            require_permit()
+            require_database_ready()
             if not enabled() or not is_provider_available(ModelProvider.KIE):
                 return await _step(worker, task, 'reject')
             async with asyncio.timeout(SUBMIT_SECONDS):

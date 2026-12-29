@@ -46,19 +46,17 @@ def get_redis_client() -> redis.Redis:
 
 def get_db():
     """获取数据库客户端（单例模式，LocalDBClient）"""
-    from core.release_gate import pool_lease
-    lease = pool_lease()
-    if lease is not None:
-        return _managed_client(lease, _local_db_client)
+    from core.database_guard import current_guard
+    guard = current_guard()
+    if guard is not None:
+        return _managed_client(guard, _local_db_client)
     return _local_singleton()
 
 
-def _managed_client(lease, client):
-    # No request (including a deferred callback) can race warmup or replace
-    # a closed singleton. Only the generation's startup owns pool creation.
-    if lease.revoked.is_set() or lease.stop.is_set():
-        raise RuntimeError("managed database unavailable")
-    if not lease.pool_ready or client is None:
+def _managed_client(guard, client):
+    # Only startup may initialize the production pools.
+    guard.check_ready()
+    if client is None:
         raise RuntimeError("managed database warming")
     return client
 
@@ -82,10 +80,10 @@ async def get_async_db():
 
     必须在 async 上下文中调用。首次调用会创建连接池并 open。
     """
-    from core.release_gate import pool_lease
-    lease = pool_lease()
-    if lease is not None:
-        return _managed_client(lease, _async_db_client)
+    from core.database_guard import current_guard
+    guard = current_guard()
+    if guard is not None:
+        return _managed_client(guard, _async_db_client)
     return await _async_singleton()
 
 
@@ -126,11 +124,11 @@ async def close_async_db() -> None:
 async def prepare_release_pool(role):
     """Warm the business singleton in this process before any normal startup."""
     import asyncio
-    from core.release_gate import MANAGED_ROLES
-    if role not in MANAGED_ROLES:
+    from core.database_guard import SERVICE_ROLES
+    if role not in SERVICE_ROLES:
         raise RuntimeError("unexpected pool owner")
     if _local_db_client is not None or _async_db_client is not None:
-        raise RuntimeError("database initialized before release binding")
+        raise RuntimeError("database initialized before pool validation")
     # All four processes use both singletons. The actor dispatches synchronous
     # tools even though its conversation runtime starts on the async client.
     db = _local_singleton()

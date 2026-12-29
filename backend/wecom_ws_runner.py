@@ -189,7 +189,7 @@ def get_ws_client(org_id: str | None = None) -> WecomWSClient | None:
 
 
 async def main() -> None:
-    from core.release_gate import run_worker
+    from core.database_guard import run_worker
     await run_worker("wecom", _run_admitted)
 
 
@@ -200,8 +200,6 @@ async def _run_admitted() -> None:
 
     global _manager
     _manager = WecomWSManager(db)
-    from services.wecom.maintenance_intake import drain
-    await drain()
     await _manager.start()
 
     async_db = await get_async_db()

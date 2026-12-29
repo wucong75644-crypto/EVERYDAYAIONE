@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from core.release_gate import require_permit
+from core.database_guard import require_database_ready
 import asyncio
 import re
 from dataclasses import dataclass
@@ -112,7 +112,7 @@ class ScheduledTaskDeliveryWorker:
         self._wake_event.set()
 
     async def run_once(self) -> bool:
-        require_permit()
+        require_database_ready()
         result = await self._rpc(
             "claim_scheduled_task_delivery",
             {
@@ -238,7 +238,7 @@ class ScheduledTaskDeliveryWorker:
             oss = get_oss_service()
             for task, output in videos:
                 try:
-                    require_permit()
+                    require_database_ready()
                     await verify(oss, task, output)
                 except (NoSuchKey, ValueError) as exc:
                     raise InvalidVideoObject from exc

@@ -7,7 +7,7 @@
 - API 文档：https://developer.work.weixin.qq.com/document/path/91039
 """
 
-from core.release_gate import require_permit
+from core.database_guard import require_database_ready
 from typing import Optional
 
 import httpx
@@ -47,13 +47,13 @@ async def get_access_token(
     # 1. 尝试从 Redis 读取
     key = _redis_key(org_id)
     try:
-        require_permit()
+        require_database_ready()
     except RuntimeError:
         return None
     redis = await get_redis()
     if redis:
         try:
-            require_permit()
+            require_database_ready()
             cached = await redis.get(key)
             if cached:
                 return cached
@@ -77,9 +77,9 @@ async def _fetch_and_cache_token(
 
     for attempt in range(1, retries + 1):
         try:
-            require_permit()
+            require_database_ready()
             async with httpx.AsyncClient(timeout=10) as client:
-                require_permit()
+                require_database_ready()
                 resp = await client.get(
                     TOKEN_URL,
                     params={"corpid": corp_id, "corpsecret": agent_secret},
@@ -100,11 +100,11 @@ async def _fetch_and_cache_token(
             # 缓存到 Redis（提前 5 分钟过期）
             key = _redis_key(org_id)
             ttl = max(expires_in - REFRESH_MARGIN, 60)
-            require_permit()
+            require_database_ready()
             redis = await get_redis()
             if redis:
                 try:
-                    require_permit()
+                    require_database_ready()
                     await redis.set(key, token, ex=ttl)
                 except Exception:
                     logger.warning(f"Wecom token: Redis write failed | org_id={_log_scope(org_id)}")

@@ -547,8 +547,8 @@ class RpcCaller:
             conn.autocommit = True
             with conn.cursor(row_factory=dict_row) as cur:
                 if self._func_name.startswith("claim_"):
-                    from core.release_gate import require_permit
-                    require_permit()
+                    from core.database_guard import require_database_ready
+                    require_database_ready()
                 cur.execute(sql, params)
                 if cur.description:
                     rows = cur.fetchall()
@@ -601,12 +601,12 @@ class LocalDBClient:
     """
 
     def __init__(self, database_url: str, *, min_size: int = 2, max_size: int = 10):
-        from core.release_gate import pool_lease
-        lease = pool_lease()
+        from core.database_guard import current_guard
+        guard = current_guard()
         options = {}
-        if lease is not None:
+        if guard is not None:
             from core.release_pool import configure
-            options["configure"] = configure(lease)
+            options["configure"] = configure(guard)
         self._pool = ConnectionPool(
             **options,
             conninfo=database_url,
@@ -710,8 +710,8 @@ class AsyncRpcCaller(RpcCaller):
             await conn.set_autocommit(True)
             async with conn.cursor(row_factory=dict_row) as cur:
                 if self._func_name.startswith("claim_"):
-                    from core.release_gate import require_permit
-                    require_permit()
+                    from core.database_guard import require_database_ready
+                    require_database_ready()
                 await cur.execute(sql, params)
                 if cur.description:
                     rows = await cur.fetchall()
@@ -745,12 +745,12 @@ class AsyncLocalDBClient:
     """
 
     def __init__(self, database_url: str, *, min_size: int = 2, max_size: int = 10):
-        from core.release_gate import pool_lease
-        lease = pool_lease()
+        from core.database_guard import current_guard
+        guard = current_guard()
         options = {}
-        if lease is not None:
+        if guard is not None:
             from core.release_pool import configure_async
-            options["configure"] = configure_async(lease)
+            options["configure"] = configure_async(guard)
         self._pool = AsyncConnectionPool(
             **options,
             conninfo=database_url,

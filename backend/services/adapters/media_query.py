@@ -1,7 +1,7 @@
 """Observe a previously bound KIE order without issuing another generation."""
 
 from core.config import get_settings
-from core.release_gate import require_permit
+from core.database_guard import require_database_ready
 from services.adapters.factory import get_image_model_config, get_video_model_config
 from services.adapters.types import ModelProvider
 
@@ -25,7 +25,7 @@ async def query_bound_media(task: dict) -> str:
     if not key:
         raise ValueError("KIE query unavailable")
     async with KieClient(key) as client:
-        require_permit()
+        require_database_ready()
         response = await client.query_task(external)
         if response.task_id != external or not response.state:
             raise ValueError("Unconfirmed media receipt")

@@ -7,7 +7,7 @@
 API 文档：https://developer.work.weixin.qq.com/document/path/90236
 """
 
-from core.release_gate import require_permit
+from core.database_guard import require_database_ready
 from dataclasses import dataclass
 from typing import Optional
 
@@ -131,7 +131,7 @@ async def upload_temp_media(
 
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
-            require_permit()
+            require_database_ready()
             dl_resp = await client.get(file_url)
             dl_resp.raise_for_status()
             file_bytes = dl_resp.content
@@ -141,7 +141,7 @@ async def upload_temp_media(
             )
             filename = f"media.{ext}"
 
-            require_permit()
+            require_database_ready()
             upload_resp = await client.post(
                 UPLOAD_MEDIA_URL,
                 params={"access_token": token, "type": media_type},
@@ -189,9 +189,9 @@ async def send_result_file(userid: str, creds: OrgWecomCreds, load_file) -> str:
     sending = False
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            require_permit()
+            require_database_ready()
             content = await load_file()
-            require_permit()
+            require_database_ready()
             response = await client.post(
                 UPLOAD_MEDIA_URL, params={"access_token": token, "type": "file"},
                 files={"media": ("result.txt", content, "text/plain")},
@@ -203,7 +203,7 @@ async def send_result_file(userid: str, creds: OrgWecomCreds, load_file) -> str:
                     or not isinstance(data.get("media_id"), str) or not data["media_id"].strip()):
                 return "retryable"
             # The upload is temporary storage, never acceptance by a recipient.
-            require_permit()
+            require_database_ready()
             if await load_file() != content:
                 return "rejected"
             sending = True
@@ -231,7 +231,7 @@ async def send_app_receipt(payload: dict, creds: OrgWecomCreds) -> str:
 
 async def _post_receipt(payload, token, client):
     try:
-        require_permit()
+        require_database_ready()
         resp = await client.post(
             SEND_MSG_URL, params={"access_token": token}, json=payload,
         )

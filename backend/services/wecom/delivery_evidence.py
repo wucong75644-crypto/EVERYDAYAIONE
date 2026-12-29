@@ -1,6 +1,6 @@
 """One durable reservation per delivery item; only a proven non-send can retry."""
 
-from core.release_gate import require_permit
+from core.database_guard import require_database_ready
 import hashlib
 import json
 from uuid import UUID
@@ -59,7 +59,7 @@ async def deliver_items(rpc, stream, claim, version, items, authorize, send, acc
         "p_target_context": Jsonb(dict(claim.target_context)), "p_items": Jsonb(keys),
     }
     for item in items:
-        require_permit()
+        require_database_ready()
         await authorize()
         params["p_item_key"] = item.key
         result = await _record(rpc, params, "reserved")
@@ -74,7 +74,7 @@ async def deliver_items(rpc, stream, claim, version, items, authorize, send, acc
         except ValueError as exc:
             raise EvidenceStopped from exc
         try:
-            require_permit()
+            require_database_ready()
             state = await send(item)
         except Exception:
             state = "unknown"

@@ -13,7 +13,7 @@ from core.logging_config import setup_logging
 
 
 async def _run() -> None:
-    from core.release_gate import run_worker
+    from core.database_guard import run_worker
     await run_worker("actor", _run_admitted)
 
 

@@ -5,9 +5,8 @@
 # 用途：将前后端代码部署到阿里云ECS服务器
 # 使用方法：./deploy/deploy.sh [选项]
 # TASK_TEST_EVIDENCE=1
+# TASK_STOPPED_CUTOVER=1
 # TASK_DEPLOY_PROTOCOL=2
-# TASK_RELEASE_COMPATIBILITY=1
-# TASK_RELEASE_MAINTENANCE=1
 # TASK_DEPLOY_RESULT_PROTOCOL=1
 # TASK_DEPLOY_INVALIDATION_PROTOCOL=1
 ###############################################################################
@@ -236,7 +235,7 @@ build_backend() {
 sync_frontend() {
     log_info "同步前端文件到服务器..."
 
-    rsync -avz --delete \
+    rsync -rlptDvz --delete \
         -e "ssh -p ${SERVER_PORT}" \
         --exclude 'node_modules' \
         --exclude '.env' \
@@ -251,7 +250,6 @@ sync_frontend() {
 sync_backend() {
     log_info "同步后端文件到服务器..."
 
-    # Preserve the receiving host ownership policy. Do not import workstation uid/gid.
     rsync -rlptDvz --delete \
         -e "ssh -p ${SERVER_PORT}" \
         --exclude 'venv' \
@@ -424,6 +422,16 @@ configure_agent_task_execution() {
             /var/www/everydayai/deploy/env-patch.py --lock-token "$EVERYDAYAI_RELEASE_LOCK_TOKEN"
 }
 
+maintenance_services() {
+    remote_exec sudo -n /var/www/everydayai/backend/venv/bin/python -IB - "$1" \
+        "$EVERYDAYAI_RELEASE_LOCK_TOKEN" "$EVERYDAYAI_RELEASE_COMMIT" < deploy/maintenance-services.py
+}
+
+verify_cutover() {
+    remote_exec /var/www/everydayai/backend/venv/bin/python - "$1" \
+        "$cutover_digest" "${MIGRATION_FILES[@]}" < deploy/verify-cutover.py
+}
+
 deploy_backend() {
     log_info "在服务器上部署后端..."
 
@@ -484,10 +492,13 @@ ENDSSH
     remote_exec /var/www/everydayai/backend/venv/bin/python \
         /var/www/everydayai/deploy/configure-kie-mcp.py --lock-token "$EVERYDAYAI_RELEASE_LOCK_TOKEN"
     configure_agent_task_execution
-    release_maintenance start || exit 1
     if [[ "$ENABLE_OSS_INTERNAL" == true ]]; then
         remote_exec /var/www/everydayai/backend/venv/bin/python \
             /var/www/everydayai/deploy/enable-oss-internal.py --lock-token "$EVERYDAYAI_RELEASE_LOCK_TOKEN"
+    fi
+    if [[ "$cutover" == true ]]; then
+        maintenance_services start
+        return
     fi
     remote_exec bash << 'ENDSSH'
         set -e
@@ -578,48 +589,13 @@ ENDSSH
     log_success "服务器初始化完成"
 }
 
-# 显示部署状态
+# Keep raw process arguments and application journals out of deployment logs.
 show_status() {
-    log_info "检查部署状态..."
-
-    remote_exec bash << 'ENDSSH'
-        echo "========== 服务状态 =========="
-
-        echo -e "\n【后端服务】"
-        sudo systemctl status everydayai-backend --no-pager | head -n 10
-
-        echo -e "\n【同步服务】"
-        if systemctl is-enabled everydayai-sync &>/dev/null; then
-            sudo systemctl status everydayai-sync --no-pager | head -n 10
-        else
-            echo "（未安装）"
-        fi
-
-        echo -e "\n【企微与 Actor】"
-        sudo systemctl status everydayai-wecom --no-pager | head -n 10
-        sudo systemctl status everydayai-conversation-actor --no-pager | head -n 10
-
-        echo -e "\n【Nginx服务】"
-        sudo systemctl status nginx --no-pager | head -n 10
-
-        echo -e "\n【磁盘使用】"
-        df -h /var/www/everydayai
-
-        echo -e "\n【最近日志】"
-        echo "后端日志（最后10行）:"
-        sudo journalctl -u everydayai-backend -n 10 --no-pager
-        if systemctl is-enabled everydayai-sync &>/dev/null; then
-            echo -e "\n同步日志（最后10行）:"
-            sudo journalctl -u everydayai-sync -n 10 --no-pager
-        fi
-ENDSSH
-
-    log_success "状态检查完成"
+    log_success "所选组件的部署与就绪检查已完成"
 }
 
 # 主函数
 main() {
-    local compatibility_args=("$@")
     echo -e "${GREEN}"
     cat << 'EOF'
 ╔═══════════════════════════════════════════════╗
@@ -705,10 +681,6 @@ EOF
     [[ "$ENABLE_OSS_INTERNAL" == false || "$FRONTEND_ONLY" == false ]] || { log_error "内网上传需要后端发布"; exit 1; }
     # 检查配置和依赖
     check_config
-    if [[ -n "${XL_INITIAL_OWNER_DIGEST:-}" ]]; then
-        log_error "本次维护窗口不允许搭载小蓝初始化或重配"
-        exit 1
-    fi
     require_controlled_release
     check_dependencies
     if [ "$FRONTEND_ONLY" != true ]; then
@@ -725,16 +697,22 @@ EOF
             < deploy/verify_migration_executor.py
     fi
 
+    local cutover=false cutover_digest migration
+    for migration in "${MIGRATION_FILES[@]}"; do
+        if [[ "$migration" == backend/migrations/410_change_set_commit_gate.sql ]]; then
+            cutover=true
+        fi
+    done
+    if [[ "$cutover" == true ]]; then
+        [[ "$RUN_MIGRATIONS" == true && "$SETUP_MODE" == false &&
+           "$FRONTEND_ONLY" == false && "$BACKEND_ONLY" == false && "$SKIP_TEST" == false &&
+           "$EVERYDAYAI_RELEASE_MODE" == preview && -z "${EVERYDAYAI_TEST_BASE:-}" &&
+           -z "${XL_INITIAL_OWNER_DIGEST:-}" ]] || { log_error "410 切换必须完整测试并整包发布"; exit 1; }
+        cutover_digest=$(python3 deploy/verify-cutover.py manifest "${MIGRATION_FILES[@]}") || exit 1
+        [[ "$cutover_digest" =~ ^[0-9a-f]{64}$ ]] || exit 1
+    fi
     echo "DEPLOY_STAGE stage=tests_and_build"
     [ "$SKIP_BUILD" != true ] || exit 1
-    if [[ "${EVERYDAYAI_DELIVERY_PATH:?}" == prepare ]]; then
-        export PYTHONDONTWRITEBYTECODE=1
-        source "${EVERYDAYAI_RELEASE_CALLER:?}/deploy/release-compatibility.sh" || exit 1
-        [[ "$(release_first_config)" == "${EVERYDAYAI_FIRST_PIN:?}" ]] || exit 1
-        [[ "$(release_first_request before "${compatibility_args[@]}")" == "${EVERYDAYAI_FIRST_REQUEST:?}" ]] || exit 1
-        [[ "$EVERYDAYAI_RELEASE_MODE" == preview && "$FRONTEND_ONLY" == false && "$BACKEND_ONLY" == false &&
-           "$SKIP_TEST" == false && -z "${EVERYDAYAI_TEST_BASE:-}" && "$EVERYDAYAI_RELEASE_C1_FULL" == true ]] || exit 1
-    fi
     prepare_dependencies
     run_release_tests
     # Complete all selected local tests/builds before any production mutation.
@@ -744,46 +722,28 @@ EOF
     if [ "$FRONTEND_ONLY" != true ]; then
         build_backend
     fi
-    if [[ "$EVERYDAYAI_DELIVERY_PATH" == prepare ]]; then
-        local cached
-        cached=$(find deploy \( -name __pycache__ -o -name '*.pyc' -o -name '*.pyo' \) -print) || exit 1
-        [[ -z "$cached" ]] || { log_error "首次维护构建含 deploy Python 缓存，停止发布并保留原锁"; exit 1; }
-        release_first_gate "${compatibility_args[@]}" || exit 1
-    else
-        source "${EVERYDAYAI_RELEASE_CALLER:?}/deploy/release-compatibility.sh" || exit 1
+    if [[ "$cutover" == true ]]; then
+        release_remote_state assert || exit 1
+        if [[ -n "${EVERYDAYAI_RESUME_NONCE:-}" ]]; then
+            release_remote_state resume "$EVERYDAYAI_RESUME_NONCE"
+            maintenance_services stopped
+            verify_cutover resume
+        else
+            verify_cutover before
+            maintenance_services preflight
+        fi
     fi
-    release_compatibility_final "${compatibility_args[@]}" || {
-        log_error "C1 最终复核失败，保留当前应用"
-        exit 1
-    }
-    case "${EVERYDAYAI_DELIVERY_PATH:?}" in
-        compatible)
-            # Do not invalidate, drain, migrate or overwrite the running tree.
-            release_online warm || exit 1
-            deploy_phase=completed
-            return 0 ;;
-        prepare)
-            # Register the window before any stop. Keep the existing marker
-            # until the controller confirms empty processes, pools and queues.
-            deploy_phase=remote_mutation
-            echo "DEPLOY_STAGE stage=first_maintenance"
-            release_online first || exit 1 ;;
-        *) exit 1 ;;
-    esac
     echo "DEPLOY_STAGE stage=remote_mutation"
     deploy_phase=remote_mutation
-    if [[ "$EVERYDAYAI_RELEASE_MODE" == preview ]]; then
-        bound_request=$(printf %s "$maintenance_request" | python3 -I -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())') || exit 1
-        remote_exec /var/www/everydayai/backend/venv/bin/python - --operation mutation "$release_lock_token" \
-            "$EVERYDAYAI_RELEASE_COMMIT" "$EVERYDAYAI_RELEASE_SOURCE" "$bound_request" \
-            < "$EVERYDAYAI_RELEASE_CALLER/deploy/recover-release.py" || exit 1
+    if [[ -n "${EVERYDAYAI_RESUME_NONCE:-}" ]]; then
+        [[ "$cutover" == true ]] || exit 1
+        release_remote_state resume "$EVERYDAYAI_RESUME_NONCE"
+    else
+        release_remote_state invalidate || exit 1
+        if [[ "$cutover" == true ]]; then
+            maintenance_services stop
+        fi
     fi
-    release_remote_state invalidate || exit 1
-    release_maintenance drain || exit 1
-    # Drain may take time. Do not send artifacts that drifted during it.
-    approved_request=$maintenance_request
-    release_maintenance_manifest "${compatibility_args[@]}" || exit 1
-    [[ "$maintenance_request" == "$approved_request" ]] || exit 1
     if [ "$SETUP_MODE" = true ]; then
         setup_server
     fi
@@ -798,7 +758,14 @@ EOF
         echo "DEPLOY_STAGE stage=backend_sync"
         sync_backend
         echo "DEPLOY_STAGE stage=database_migrations"
+        if [[ "$cutover" == true ]]; then
+            maintenance_services stopped
+            verify_cutover synced
+        fi
         apply_migrations
+        if [[ "$cutover" == true ]]; then
+            verify_cutover after
+        fi
         echo "DEPLOY_STAGE stage=services_and_readiness"
         deploy_backend
         # After readiness, within the verified production release lock only.

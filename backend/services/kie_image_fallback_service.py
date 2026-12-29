@@ -8,7 +8,7 @@ from enum import Enum
 
 from loguru import logger
 
-from core.release_gate import require_permit
+from core.database_guard import require_database_ready
 from core.task_config import IMAGE_TASK_TIMEOUT_MINUTES
 from services.adapters.base import ImageGenerateResult, TaskStatus
 from services.adapters.kie.client import KieAPIError
@@ -199,7 +199,7 @@ class KieImageFallbackService:
             return self._fail(task, state, "prepare", exc)
 
         try:
-            require_permit()
+            require_database_ready()
             if not is_provider_available(ModelProvider.KIE):
                 return FallbackOutcome.PROCESSING
             state = {**state, "phase": "submitting"}
@@ -207,7 +207,7 @@ class KieImageFallbackService:
                 return FallbackOutcome.PROCESSING
             self._log(task, "SUBMITTING")
             try:
-                require_permit()
+                require_database_ready()
                 if not is_provider_available(ModelProvider.KIE):
                     return self._review(task, state, "admission_changed")
                 async with asyncio.timeout(SUBMIT_SECONDS):

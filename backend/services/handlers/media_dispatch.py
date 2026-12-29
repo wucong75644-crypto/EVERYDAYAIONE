@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 from loguru import logger
 
-from core.release_gate import require_permit
+from core.database_guard import require_database_ready
 from services.adapters.types import ModelProvider
 
 
@@ -173,7 +173,7 @@ async def submit_once(db, adapter, kwargs, local_id, model, tx_id, *, retry=Fals
                 return current["client_task_id"]
         raise
     try:
-        require_permit()
+        require_database_ready()
         result = await adapter.generate(**kwargs, _legacy_single_submit=True)
     except asyncio.CancelledError:
         _hold(db, task)
@@ -259,7 +259,7 @@ async def retry_bound_order(db, original, model, params, count, adapter, kwargs)
 
     task = _reserve_async_retry(db, original, model, params, count, kwargs.get("duration_seconds"))
     try:
-        require_permit()
+        require_database_ready()
         result = await adapter.generate(**kwargs, _legacy_single_submit=True)
     except asyncio.CancelledError:
         _hold(db, task)

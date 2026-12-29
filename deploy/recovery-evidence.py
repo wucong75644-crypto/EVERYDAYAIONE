@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 
 def git(repo, *args):
@@ -94,7 +95,7 @@ def before_attempt(repo, owner, failed, previous, previous_source):
                 baseline_commit=main, push=pushes[0], files=files)
 
 
-def evidence(repo, owner, failed, previous, previous_source=None):
+def evidence(repo, owner, failed, previous):
     base=git(repo,'merge-base','origin/main',failed).decode().strip()
     paths=git(repo,'diff','--name-only','--diff-filter=AM',base,failed,'--','backend/','deploy/').decode().splitlines()
     candidate={p:hashlib.sha256(git(repo,'show',failed+':'+p)).hexdigest() for p in paths}
@@ -110,9 +111,6 @@ def evidence(repo, owner, failed, previous, previous_source=None):
         raise RuntimeError('Private release log ownership or permissions invalid')
     raw=log.read_bytes()
     stages=re.findall(rb'^DEPLOY_STAGE stage=([^\r\n ]+)',raw,re.M)
-    journaled = stages[:1]==[b'checkpoint']
-    if len(stages)>1 and journaled:
-        stages=stages[1:]
     if not candidate and stages == [b'preflight', b'tests_and_build', b'remote_mutation', b'frontend_sync',
                                     b'backend_sync', b'database_migrations', b'services_and_readiness']:
         check_publishers(int(match[1]))
@@ -127,16 +125,13 @@ def evidence(repo, owner, failed, previous, previous_source=None):
         refs = git(repo, 'ls-remote', '--refs', 'origin', 'refs/heads/main', 'refs/heads/'+branch)
         if set(refs.decode().splitlines()) != {base+'\trefs/heads/main', failed+'\trefs/heads/'+branch}:
             raise RuntimeError('Remote task or main baseline mismatch')
-        current = b'--operation checkpoint' in git(repo,'show',failed+':deploy/release.sh')
-        if current != journaled:
-            raise RuntimeError('Docs checkpoint inconsistent with release version')
-        return dict(recovery_mode='synced_docs_v2' if journaled else 'synced_docs', owner=owner, failed_commit=failed,
+        return dict(recovery_mode='synced_docs', owner=owner, failed_commit=failed,
                     branch=branch, baseline_commit=base, files=files,
                     local_log=dict(name=log.name, sha256=hashlib.sha256(raw).hexdigest(),
                                    stages=[v.decode() for v in stages]))
     partial_sync = stages in ([b'preflight', b'tests_and_build', b'remote_mutation', b'frontend_sync'],
                               [b'preflight', b'tests_and_build', b'remote_mutation', b'frontend_sync', b'backend_sync'])
-    if not partial_sync and stages not in ([b'checkpoint'],[b'preflight'],[b'preflight',b'tests_and_build']):
+    if not partial_sync and stages not in ([b'preflight'],[b'preflight',b'tests_and_build']):
         return candidate  # Later or unknown stages require complete candidate files.
     if partial_sync:
         changed=git(repo,'diff','--name-only',base,failed,'--','backend/migrations/').decode().splitlines()
@@ -153,47 +148,65 @@ def evidence(repo, owner, failed, previous, previous_source=None):
                     local_log=dict(name=log.name,sha256=hashlib.sha256(raw).hexdigest(),stages=[v.decode() for v in stages]))
     if not re.fullmatch('[a-f0-9]{40}',previous or ''):
         raise RuntimeError('Pre-mutation recovery requires the unchanged production commit')
-    ancestry=['git','-C',str(repo),'merge-base','--is-ancestor',previous]
-    subprocess.run(ancestry+[failed],check=True)
-    main_status=subprocess.run(ancestry+['origin/main']).returncode
-    if main_status not in (0,1):
-        raise RuntimeError('Unknown main ancestry')
-    if main_status:
-        branch=git(repo,'symbolic-ref','--short','HEAD').decode().strip()
-        if not re.fullmatch(r'codex/task/[A-Za-z0-9_.-]+',branch) or previous_source!=branch:
-            raise RuntimeError('Unaccepted baseline belongs to another task')
+    for descendant in ('origin/main',failed):
+        subprocess.run(['git','-C',str(repo),'merge-base','--is-ancestor',previous,descendant],check=True)
     baseline={}
     for name in paths:
         exists=subprocess.run(['git','-C',str(repo),'cat-file','-e',previous+':'+name],capture_output=True).returncode==0
         baseline[name]=hashlib.sha256(git(repo,'show',previous+':'+name)).hexdigest() if exists else None
-    if not baseline and journaled:
-        # A docs or frontend-only change has no changed backend/deploy files.
-        # Anchor this early, unchanged-state proof in the previous Git tree.
-        # Missing anchors are fatal. The host independently compares the whole
-        # deployment (including the frontend), original marker and ledger.
-        for name in ('backend/main.py', 'deploy/release.sh', 'deploy/deploy.sh'):
-            baseline[name]=hashlib.sha256(git(repo,'show',previous+':'+name)).hexdigest()
     return dict(recovery_mode='pre_mutation',previous_commit=previous,files=baseline,
-                previous_source=previous_source if main_status else None,
                 local_log=dict(name=log.name,sha256=hashlib.sha256(raw).hexdigest(),
                                stages=[v.decode() for v in stages]))
 
 
+def resume_cutover(repo, owner, failed):
+    match = re.fullmatch(r'([0-9]{14})-([1-9][0-9]*)-[0-9]+-[0-9]+', owner)
+    if not match or not re.fullmatch('[0-9a-f]{40}', failed):
+        raise RuntimeError('Original lock and full candidate required')
+    check_publishers(int(match[2]))
+    branch = git(repo, 'symbolic-ref', '--short', 'HEAD').decode().strip()
+    if (not re.fullmatch(r'codex/task/[A-Za-z0-9_.-]+', branch)
+            or git(repo, 'status', '--porcelain', '--untracked-files=all')
+            or git(repo, 'rev-parse', 'HEAD', 'refs/remotes/origin/'+branch).decode().splitlines()
+               != [failed, failed]):
+        raise RuntimeError('Clean original task candidate required')
+    common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').decode().strip())
+    root = common / 'release-logs'
+    logs = list(root.glob('*-'+failed+'-'+match[2]+'.log'))
+    if (len(logs) != 1 or root.is_symlink() or root.stat().st_uid != os.getuid()
+            or root.stat().st_mode & 0o077):
+        raise RuntimeError('Unique private release log required')
+    log = logs[0]
+    if (log.is_symlink() or not log.is_file() or log.stat().st_nlink != 1
+            or log.stat().st_uid != os.getuid() or log.stat().st_mode & 0o077
+            or not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z', log.name.split('-')[0])
+            or log.name.split('-')[1:] != [failed, match[2]+'.log']
+            or log.name[:15].replace('T', '') < match[1]):
+        raise RuntimeError('Unsafe or unrelated original log')
+    raw = log.read_bytes()
+    stages = [line for line in raw.splitlines() if line.startswith(b'DEPLOY_STAGE')]
+    expected = [b'DEPLOY_STAGE stage='+stage for stage in (
+        b'preflight', b'tests_and_build', b'remote_mutation', b'frontend_sync',
+        b'backend_sync', b'database_migrations', b'services_and_readiness')]
+    if (len(stages) < 3 or stages != expected[:len(stages)]
+            or re.search(rb'^(?:RELEASE|DEPLOY)_RESULT .*status=(?:success|completed)\b', raw, re.M)):
+        raise RuntimeError('Original incomplete cutover stages required')
+    check_publishers(int(match[2]))
+    return hashlib.sha256(raw).hexdigest()
+
+
 if __name__=='__main__':
-    import sys
-    if len(sys.argv)==3 and sys.argv[1]=='--check-publisher':
-        task=re.fullmatch(r'\d{14}-(\d+)-\d+-\d+',sys.argv[2])
-        if not task:
-            raise SystemExit('Invalid publisher identity')
-        check_publishers(int(task[1]))
+    if sys.argv[1:2] == ['--resume-cutover']:
+        if len(sys.argv) != 4:
+            raise SystemExit('Expected original owner and candidate')
+        print(resume_cutover(Path(__file__).resolve().parents[1], *sys.argv[2:]))
         raise SystemExit(0)
     parser=argparse.ArgumentParser()
     for name in ('repo','owner','failed','previous'):parser.add_argument(name)
-    parser.add_argument('--previous-source')
     parser.add_argument('--before-attempt', metavar='PREVIOUS_SOURCE')
     args=parser.parse_args()
     if args.before_attempt is not None:
         result = before_attempt(Path(args.repo), args.owner, args.failed, args.previous, args.before_attempt)
     else:
-        result = evidence(Path(args.repo),args.owner,args.failed,args.previous,args.previous_source)
+        result = evidence(Path(args.repo),args.owner,args.failed,args.previous)
     print(base64.b64encode(json.dumps(result).encode()).decode())

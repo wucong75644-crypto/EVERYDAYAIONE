@@ -84,7 +84,7 @@ if _settings.sentry_dsn:
 
 
 async def _run() -> None:
-    from core.release_gate import run_worker
+    from core.database_guard import run_worker
     await run_worker("sync", _run_admitted)
 
 

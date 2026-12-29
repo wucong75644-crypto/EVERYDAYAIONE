@@ -412,8 +412,8 @@ class KieClient:
 
         payload = request.model_dump(exclude_none=True)
         if strict:
-            from core.release_gate import require_permit
-            require_permit()
+            from core.database_guard import require_database_ready
+            require_database_ready()
             try:
                 response = await client.post(self.TASK_CREATE_ENDPOINT, json=payload)
                 data = response.json()

@@ -44,7 +44,7 @@ def test_activation_remains_explicit_and_precedes_backend_restart():
     root=Path(__file__).resolve().parents[2]
     script=(root/'deploy/deploy.sh').read_text()
     start = script.index('deploy_backend() {')
-    end = script.index('release_maintenance start || exit 1', start)
+    end = script.index('maintenance_services start', start)
     assert script.index('ENABLE_KNOWLEDGE=false') < script.index('--enable-knowledge)') < script.index('ENABLE_KNOWLEDGE=true')
     gate = script.index('if [ "$ENABLE_KNOWLEDGE" = true ]; then', start, end)
     assert gate < script.index('enable-knowledge.py --lock-token', gate, end) < script.index('    fi', gate, end)

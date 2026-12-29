@@ -7,6 +7,7 @@ import oss2
 from PIL import features
 
 from api.routes.desktop import build_desktop
+from core import database
 from services.adapters.kie.client import KieClient
 from services.desktop_catalog import DESKTOP_CHATS, DESKTOP_CHAT_IDS, IMAGE_ALIASES
 from services.desktop_images import DesktopImages, PrivateReferences
@@ -67,8 +68,23 @@ def _chat_models(settings):
     return tuple(models)
 
 
+class _DesktopPool:
+    def connection(self, *args, **kwargs):
+        return database.get_db().pool.connection(*args, **kwargs)
+
+
+class _DesktopDatabase:
+    """Routes capture the pool at import time. Resolve the singleton only on use."""
+    pool = _DesktopPool()
+
+    def table(self, *args, **kwargs):
+        return database.get_db().table(*args, **kwargs)
+
+    def rpc(self, *args, **kwargs):
+        return database.get_db().rpc(*args, **kwargs)
+
+
 def build_production(settings):
-    from core.database import get_db, get_redis_client
 
     if not settings.is_production:
         raise ValueError('Desktop production assembly requires production settings')
@@ -103,7 +119,7 @@ def build_production(settings):
         return bool(kie_key and (storage or not model.endswith('-image-to-image')))
 
     return build_desktop(
-        db=get_db(), redis=get_redis_client(), enabled_orgs={COMPANY},
+        db=_DesktopDatabase(), redis=database.get_redis_client(), enabled_orgs={COMPANY},
         public_origin=origin, model_base_url=origin+'/api/v1', frame_origins=[origin],
         quotas=QUOTAS, access_seconds=900, family_seconds=30*86400,
         enterprise_grant=grant, price_version='xl-v1',

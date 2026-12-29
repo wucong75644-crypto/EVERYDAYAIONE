@@ -10,7 +10,7 @@
 通用媒体超时保留原单查证，不能仅凭本地时钟判定供应商拒绝。
 """
 
-from core.release_gate import require_permit
+from core.database_guard import require_database_ready
 import asyncio
 from contextlib import suppress
 import random
@@ -107,7 +107,7 @@ class BackgroundTaskWorker:
         """Independent discovery loops; one subsystem cannot stall the other."""
         last_error = None
         while self.is_running:
-            require_permit()
+            require_database_ready()
             try:
                 await service.scan()
                 last_error = None
@@ -125,7 +125,7 @@ class BackgroundTaskWorker:
         """Bounded schedule maintenance independent of the 120s fallback poll."""
         last_error = None
         while self.is_running:
-            require_permit()
+            require_database_ready()
             try:
                 await self._social_ops.poll_publish()
                 last_error = None
@@ -167,7 +167,7 @@ class BackgroundTaskWorker:
         )
 
         while self.is_running:
-            require_permit()
+            require_database_ready()
             try:
                 if self._poll_lock.locked():
                     logger.warning("Previous polling not finished, skipping this round")
@@ -247,7 +247,7 @@ class BackgroundTaskWorker:
         async def process(task, due):
             await asyncio.sleep(max(0, due - loop.time()))
             try:
-                require_permit()
+                require_database_ready()
                 await self.query_and_process(task)
             except Exception as error:
                 logger.error("poll_failed | error_type={}", type(error).__name__)
@@ -275,7 +275,7 @@ class BackgroundTaskWorker:
 
         if not pollable(task):
             return
-        require_permit()
+        require_database_ready()
         external_task_id = task["external_task_id"]
         task_type = task["type"]
         model_id = task.get("model_id")
@@ -321,7 +321,7 @@ class BackgroundTaskWorker:
             except Exception as error:
                 logger.warning(f"[POLL] Original order unavailable | error={type(error).__name__}")
                 return
-            require_permit()
+            require_database_ready()
             logger.info(f"[POLL] Original order observed | local_task_id={task['id']} | state={observed}")
             self.db.table("tasks").update({
                 "last_polled_at": datetime.now(timezone.utc).isoformat(),
@@ -333,7 +333,7 @@ class BackgroundTaskWorker:
 
         try:
             try:
-                require_permit()
+                require_database_ready()
                 query_result = await adapter.query_task(external_task_id)
                 if query_result.task_id != external_task_id:
                     raise ValueError("Unconfirmed media receipt")
@@ -348,7 +348,7 @@ class BackgroundTaskWorker:
                 await adapter.close()
 
         except Exception as e:
-            require_permit()
+            require_database_ready()
             logger.error(
                 f"[POLL] Provider query failed | task_id={external_task_id} | "
                 f"model={model_id} | error={e}",
@@ -359,7 +359,7 @@ class BackgroundTaskWorker:
             }).eq("external_task_id", external_task_id).execute()
             return
 
-        require_permit()
+        require_database_ready()
         # 更新 last_polled_at 用于监控
         self.db.table("tasks").update({
             "last_polled_at": datetime.now(timezone.utc).isoformat(),
@@ -448,7 +448,7 @@ class BackgroundTaskWorker:
                     or task.get("error_message") is not None):
                 return
             try:
-                require_permit()
+                require_database_ready()
                 query = (self.db.table("tasks")
                          .update({"error_message": "供应商受理情况待核对，请勿重复提交"})
                          .eq("id", task["id"]).eq("version", task["version"])
