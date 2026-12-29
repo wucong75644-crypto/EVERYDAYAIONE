@@ -403,6 +403,7 @@ def verify_paused(owner, request, generation):
             and gate['open'] is False and gate['generation']==generation and gate['build']==request['build']
             and gate['processes']==pids, 'Gate does not match live services')
     fresh(proof)
+    return proof
 
 
 def paused_recovery(owner, failed, branch, app=APP):
@@ -483,9 +484,12 @@ def recover(owner, failed_commit, branch, manifest, app=APP):
                     'Failed candidate migration was already applied')
         switched = manifest.get('recovery_mode')=='synced_docs_v2' or not (pre_mutation or docs)
         if switched:
+            require(not partial_sync and files and all(isinstance(v,str) for v in files.values()),
+                    'Partial installation requires separately reviewed repair under the existing lock')
+            require(not os.path.lexists(app/'.release-recovery'), 'Prior recovery marker needs separate review')
             request = candidate(app,owner,failed_commit,branch)
             prepare = paused('prepare',owner,request)
-            verify_paused(owner,request,prepare['generation'])
+            initial_verify = verify_paused(owner,request,prepare['generation'])
         else:
             healthy()
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
@@ -502,7 +506,14 @@ def recover(owner, failed_commit, branch, manifest, app=APP):
         receipt = dict(owner=owner, failed_commit=failed_commit, source=branch,
                        recovered_at=stamp, manifest=manifest, observed_files=files, migrations=ledger,
                        evidence=str(evidence), status='recovered_not_deployed')
-        (evidence / 'recovery.json').write_text(json.dumps(receipt, indent=2))
+        if switched:
+            digest_file = hashlib.sha256()
+            with (evidence/'files.tar.gz').open('rb') as bundle:
+                for chunk in iter(lambda: bundle.read(1024*1024), b''):
+                    digest_file.update(chunk)
+                os.fsync(bundle.fileno())
+            receipt['bundle_sha256']=digest_file.hexdigest()
+        once(evidence/'recovery.json',json.dumps(receipt, indent=2).encode())
         for item in evidence.iterdir():
             item.chmod(0o600)
         check_owner(lock, owner)
@@ -516,14 +527,28 @@ def recover(owner, failed_commit, branch, manifest, app=APP):
             healthy()
         if switched:
             require(candidate(app,owner,failed_commit,branch)==request, 'Candidate changed before archive')
-            verify_paused(owner,request,prepare['generation'])
+            final_verify = verify_paused(owner,request,prepare['generation'])
+            require(initial_verify['processes']==final_verify['processes']
+                    and initial_verify['challenge']['nonce']!=final_verify['challenge']['nonce'],
+                    'Changed processes or repeated pause proof')
+            receipt['archive_verify']=final_verify
         check_owner(lock, owner)
         require(not active_writers(), 'Writer appeared during recovery')
-        temporary = app / ('.release-recovery.tmp.' + owner)
-        temporary.write_text(json.dumps(receipt))
-        temporary.chmod(0o600)
-        os.replace(temporary, app / '.release-recovery')
+        if switched:
+            fresh(final_verify)
+            once(app / '.release-recovery', json.dumps(receipt).encode())
+            fresh(final_verify)
+        else:
+            temporary = app / ('.release-recovery.tmp.' + owner)
+            once(temporary, json.dumps(receipt).encode())
+            os.replace(temporary, app / '.release-recovery')
         os.rename(lock, evidence / 'release-lock')
+        for directory in (app, evidence, lock.parent):
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         print('RELEASE_RECOVERY_RESULT status=success failed_commit=' + failed_commit + ' evidence=' + str(evidence))
 
 

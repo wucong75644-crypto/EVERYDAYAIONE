@@ -200,6 +200,8 @@ async def _run_admitted() -> None:
 
     global _manager
     _manager = WecomWSManager(db)
+    from services.wecom.maintenance_intake import drain
+    await drain()
     await _manager.start()
 
     async_db = await get_async_db()

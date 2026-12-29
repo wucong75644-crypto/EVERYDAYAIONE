@@ -35,7 +35,7 @@ usage() {
   ./deploy/release.sh --message "type: description" --file path/to/file --migration-file backend/migrations/NNN_name.sql
   ./deploy/release.sh --message "type: description" --file-list /tmp/release-files.txt
   ./deploy/release.sh --deploy-task <commit-sha> [--migration-file backend/migrations/NNN_name.sql]
-  ./deploy/release.sh --recover-lock <old-owner> --failed-commit <full-sha> [--before-attempt-docs | --paused-recovery | --recover-retired]
+  ./deploy/release.sh --recover-lock <old-owner> --failed-commit <full-sha> [--before-attempt-docs | --paused-recovery | --recover-retired | --recover-archive]
   ./deploy/release.sh --accept-and-close
   ./deploy/release.sh --reference-skill-switch v7|v5
   ./deploy/release.sh --deploy-main <commit-sha>
@@ -59,6 +59,7 @@ usage() {
   --chat-image-skill-target PATH 从本地清单更新指定个人编排 Skill（包含后端发布）
   --publish-reference-prompts-skill 发布并启用已确认的参考图提示词 v5（沿用原组织分配）
   --reference-skill-switch v7|v5 仅本机独立执行，同版完整任务切到 v7 或按原回执恢复 v5
+  --recover-archive      凭已核验的暂停归档重建同版运行许可
   --recover-retired      原锁已退且旧许可失效时，凭双重独立核验恢复同一构建
   --first-maintenance    仅首次维护窗口，主机还须独立授权，禁止失败时自动转入
   --full-test            强制重新执行发布端全量测试
@@ -77,6 +78,7 @@ main_repo_root=$(git -C "$repo_root" worktree list --porcelain \
 cd "$repo_root"
 
 first_maintenance=false
+recover_archive=false
 recover_retired=false
 paused_recovery=false
 before_attempt_docs=false
@@ -119,6 +121,7 @@ done
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --recover-archive) recover_archive=true; shift ;;
         --recover-retired) recover_retired=true; shift ;;
         --first-maintenance) first_maintenance=true; shift ;;
         --paused-recovery) paused_recovery=true; shift ;;
@@ -253,7 +256,8 @@ if [[ "$first_maintenance" == true ]]; then
        "$enable_oss_internal" == false && "$publish_reference_prompts_skill" == false &&
        -z "$rollback_sha$recover_owner$deploy_main_sha$chat_image_skill_target" ]] || fail "首次维护仅用于独立完整任务发布"
 fi
-if [[ "$recover_retired" == true ]]; then
+if [[ "$recover_retired" == true || "$recover_archive" == true ]]; then
+    [[ "$recover_retired" != "$recover_archive" && "$enable_knowledge" == false && "$enable_agent_task_execution" == false && "$enable_oss_internal" == false && "$publish_reference_prompts_skill" == false && -z "$chat_image_skill_target" ]] || fail "恢复方式互斥，禁止混入配置和 Skill 切换"
     [[ "$recover_owner" =~ ^[0-9]{14}-[0-9]+-[0-9]+-[0-9]+$ && "$paused_recovery" == false && "$before_attempt_docs" == false ]] || fail "退锁恢复要求指定原锁且独立执行"
 fi
 rescue_host() {
@@ -314,11 +318,13 @@ if [[ -n "$recover_owner" ]]; then
     source "$repo_root/deploy/release-coordination.sh"
     load_release_coordination_config "$repo_root/deploy/config.env" || fail "恢复配置缺失"
     release_lock_token=$recover_owner
-    if [[ "$recover_retired" == true ]]; then
+    if [[ "$recover_retired" == true || "$recover_archive" == true ]]; then
         python3 "$repo_root/deploy/recovery-evidence.py" --check-publisher "$recover_owner" || fail "发布进程未排除"
         remote_exec /usr/local/libexec/everydayai-release-install-v1 check || fail "控制程序未就绪"
         release_lock_token="$(date -u +%Y%m%d%H%M%S)-$$-$RANDOM-$RANDOM"
-        rescue_host recover "$recover_owner" "$failed_commit" "$branch" "$release_lock_token" || fail "恢复未确认，保留现场"
+        rescue_action=recover
+        if [[ "$recover_archive" == true ]]; then rescue_action=recover-archive; fi
+        rescue_host "$rescue_action" "$recover_owner" "$failed_commit" "$branch" "$release_lock_token" || fail "恢复未确认，保留现场"
         release_lock_owned=true
         release_owned_lock handoff || fail "恢复锁交接未确认，保留现场"
         rescue_host confirm "$release_lock_token" "$failed_commit" "$branch" || fail "恢复后续期未确认，保留现场"
