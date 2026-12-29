@@ -1,15 +1,19 @@
 """Bounded local dispatch; durable claims and recovery remain owned by callers."""
 import asyncio
+import os
 import time
 from collections import defaultdict, deque
 
 from loguru import logger
 
+from services.background_admission import HostAdmission
+
 
 class FairBackgroundJobs:
-    def __init__(self, name, concurrency, timeout=None):
+    def __init__(self, name, concurrency, timeout=None, *, admission=None):
         self.name, self.concurrency, self.timeout = name, concurrency, timeout
         self.jobs = {}
+        self.admission = HostAdmission(admission, concurrency) if admission else None
         self._owner_turn = {}
         self._project_turn = {}
         self._item_turn = {}
@@ -25,6 +29,10 @@ class FairBackgroundJobs:
         """
         if self._closed:
             return
+        if self.admission:
+            self.admission.refresh()
+            if not self.admission.limit:
+                return
         now = time.monotonic()
         if now >= self._next_prune:
             # Keep fairness across paginated scans without retaining retired
@@ -53,6 +61,9 @@ class FairBackgroundJobs:
             for owner in list(owner_keys):
                 if len(self.jobs) >= self.concurrency:
                     break
+                slot = self.admission.acquire() if self.admission else None
+                if self.admission and slot is None:
+                    return
                 projects = owners[owner]
                 project = min(projects, key=lambda project:self._project_turn[(owner, project)][0])
                 key, operation = projects[project].popleft()
@@ -64,7 +75,15 @@ class FairBackgroundJobs:
                 self._owner_turn[owner] = (self._turn, now)
                 self._project_turn[(owner, project)] = (self._turn, now)
                 self._item_turn[key] = (self._turn, now)
-                job = asyncio.create_task(self._run(key, operation), name=f'{self.name}:{key}')
+                try:
+                    job = asyncio.create_task(self._run(key, operation), name=f'{self.name}:{key}')
+                except BaseException:
+                    if slot is not None:
+                        os.close(slot)
+                    raise
+                # A cancelled task may never enter its coroutine.
+                if slot is not None:
+                    job.add_done_callback(lambda done, fd=slot: os.close(fd))
                 self.jobs[key] = job
                 job.add_done_callback(lambda done, key=key: self._finished(key, done))
         logger.debug('background_dispatch | kind={} active={} limit={} candidates={}',

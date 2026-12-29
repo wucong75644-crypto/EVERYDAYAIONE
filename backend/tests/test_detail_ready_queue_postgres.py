@@ -13,13 +13,22 @@ from core.db_scope import DatabaseScope, DatabaseAccessKind, ScopedDatabaseClien
 from services.detail_page_generation import DetailPageGeneration, DetailPageWorker, PageImageInputResolver, page_owner
 from services.detail_page_recovery import POLICY
 from tests.test_chat_image_lifecycle_postgres import isolated_db
+from pathlib import Path
 from tests.test_ecommerce_recovery_postgres import ecom_db
 from tests.test_detail_page_generation_postgres import page_db, seed, scoped, snapshot
 from tests.test_detail_page_delivery_recovery import delivery_db, settle
 
 
+@pytest.fixture(scope='module')
+def ready_schema(delivery_db):
+    migrations = Path(__file__).parents[1] / 'migrations'
+    with psycopg.connect(delivery_db) as db:
+        for number in (286, 287, 288, 289, 290, 301, '303_detail', 375, 403, 404):
+            db.execute(next(migrations.glob(f'{number}_*.sql')).read_text())
+
+
 @pytest.fixture
-def ready_sibling(delivery_db):
+def ready_sibling(delivery_db, ready_schema):
     user, project, run, _ = seed(delivery_db, combined=True)
     raw = LocalDBClient(psycopg.conninfo.make_conninfo(delivery_db, user='everydayai'), min_size=1, max_size=4)
     service = DetailPageGeneration(raw, user, None)
@@ -120,3 +129,69 @@ def test_pending_ready_items_are_distinguished_from_settled_items(accepted):
         for i in range(accepted)]
     status = DetailPageWorker._aggregate_updates(project, [blocked, ready], tasks)['status']
     assert status == ('failed' if accepted == 7 else 'generating' if accepted else 'plan_ready')
+
+
+def acceptance_token(service, detail):
+    token = str(uuid4())
+    claim = service.db.rpc('claim_detail_acceptance',
+        {'p_plan_id':detail, 'p_token':token, 'p_expected_epoch':0}).execute().data
+    assert claim['outcome']=='execute'
+    return token
+
+
+def test_late_acceptance_error_cannot_undo_manual_resume(ready_sibling):
+    service, project, _, _, detail = ready_sibling
+    token = acceptance_token(service, detail)
+    service.resume(project,detail,str(uuid4()))
+    assert not service._record_acceptance_error(detail,token,
+        {'code':'DETAIL_INSUFFICIENT_CREDITS','attempt_id':str(uuid4())})
+    current = service.db.table('ecom_image_plans').select('recovery_state').eq('id',detail).single().execute().data
+    assert 'acceptance_error' not in current['recovery_state']
+    assert current['recovery_state']['resume_request_id']
+
+
+def test_current_acceptance_error_is_recorded(ready_sibling):
+    service, _, _, _, detail = ready_sibling
+    token = acceptance_token(service,detail)
+    error = {'code':'DETAIL_INSUFFICIENT_CREDITS','attempt_id':str(uuid4())}
+    assert service._record_acceptance_error(detail,token,error)
+    current = service.db.table('ecom_image_plans').select('recovery_state').eq('id',detail).single().execute().data
+    assert current['recovery_state']['acceptance_error'] == error
+
+
+async def test_cancelled_verification_consumes_durable_slot_before_new_work(
+        ready_sibling, delivery_db, monkeypatch):
+    import threading
+
+    service, project, run, _, plan = ready_sibling
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def wait_for_verification(*_):
+        calls.append(1)
+        entered.set()
+        release.wait(5)
+
+    monkeypatch.setattr(PageImageInputResolver, 'verify', wait_for_verification)
+    candidate = {'id':plan,'generation_run_id':run,'execution_guard':{},'item_ids':[]}
+    for number in range(3):
+        entered.clear()
+        operation = asyncio.create_task(service.accept(candidate))
+        try:
+            assert await asyncio.to_thread(entered.wait,2)
+            assert (await service.accept(candidate))['outcome']=='waiting'
+        finally:
+            operation.cancel()
+            await asyncio.gather(operation,return_exceptions=True)
+        with psycopg.connect(delivery_db) as db:
+            result = db.execute("""UPDATE ecom_image_plans SET acceptance_guard=jsonb_set(
+                acceptance_guard,'{lease_expires_at}',to_jsonb(clock_timestamp()-interval '1 second'))
+                WHERE id=%s RETURNING acceptance_guard""",(plan,)).fetchone()[0]
+            assert result['attempts']==number+1
+    assert (await service.accept(candidate))['outcome']=='blocked'
+    release.set()
+    assert len(calls)==3
+    with psycopg.connect(delivery_db) as db:
+        assert db.execute("SELECT execution_guard->>'state' FROM ecom_image_plans WHERE id=%s",
+                          (plan,)).fetchone()[0]=='manual'
+        assert not db.execute("SELECT 1 FROM tasks WHERE user_id=%s",(service.user_id,)).fetchone()

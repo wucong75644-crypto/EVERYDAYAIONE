@@ -82,6 +82,8 @@ export interface DetailImageTask {
   error_message?: string; credits_used?: number; retry_of_task_id?: string;
 }
 export interface DetailGroup {
+  run_id?: string;
+  execution_guard?: {state: 'active' | 'manual' | 'paused' | 'terminated'; epoch: number; unresolved?: boolean; reason?: string | null};
   execution_state?: 'waiting' | 'running';
   plan_id: string; kind: 'main_images' | 'detail_page'; status: string; stage: number; count: number;
   error?: {code?: string; message?: string; category?: string}; questions?: unknown[];

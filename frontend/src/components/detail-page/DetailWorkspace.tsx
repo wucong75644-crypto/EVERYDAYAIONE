@@ -14,6 +14,7 @@ import { getImagePlaceholderSize } from '../../utils/settingsStorage';
 import { detailImageDownloads, detailTaskFor as taskFor } from '../../utils/detailPageImages';
 import { downloadWorkspaceZip } from '../../services/workspace';
 import { Button } from '../ui/Button';
+import { DetailExecutionControls } from './DetailExecutionControls';
 import { DetailPlanProgress } from './DetailPlanProgress';
 import progressStyles from './DetailPlanProgress.module.css';
 
@@ -28,7 +29,8 @@ function Group({group,onRefresh,projectId,readOnly=false,showTaskControls,onPrev
     if(group.resume_request_id&&requestIds.current.get(group.plan_id)===group.resume_request_id)
       requestIds.current.delete(group.plan_id);
   },[group.plan_id,group.resume_request_id]);
-  const recovering=group.auto_recovery?.status==='waiting';
+  const held=!!group.execution_guard && group.execution_guard.state!=='active';
+  const recovering=!held && group.auto_recovery?.status==='waiting';
   const failed=!recovering&&(['failed','cancelled','needs_input','insufficient'].includes(group.status)||!!group.acceptance_error);
   async function retry(task:DetailImageTask){
     if(retrying)return;setRetrying(task.id);
@@ -39,7 +41,10 @@ function Group({group,onRefresh,projectId,readOnly=false,showTaskControls,onPrev
   }
   return <section className="rounded-2xl border border-[var(--s-border-subtle)] p-4 sm:p-5" aria-label={group.kind==='main_images'?'主图工作区':'详情图工作区'}>
     <DetailPlanProgress group={group} readOnly={readOnly}/>
-    {failed&&<div className="mb-4 rounded-xl bg-[var(--s-surface-secondary)] p-3 text-sm" role="alert">
+    {projectId && group.execution_guard && <DetailExecutionControls
+      key={group.plan_id + '-' + group.execution_guard.epoch} group={group} project={projectId}
+      readOnly={readOnly} refresh={onRefresh}/>}
+    {!held&&failed&&<div className="mb-4 rounded-xl bg-[var(--s-surface-secondary)] p-3 text-sm" role="alert">
       {group.status==='needs_input'||group.status==='insufficient'?'需要补充产品信息，请根据提示完善要求后重新开始。':group.acceptance_error?
         `图片任务尚未受理：${group.acceptance_error.code??'提交失败'}`:`策划未完成：${group.error?.message??group.error?.code??'服务调用失败'}`}
       {!!group.questions?.length&&<pre className="mt-2 whitespace-pre-wrap text-xs">{JSON.stringify(group.questions,null,2)}</pre>}
@@ -65,13 +70,13 @@ function Group({group,onRefresh,projectId,readOnly=false,showTaskControls,onPrev
         const task=taskFor(group,item.item_id);
         const [w,h]=item.aspect_ratio.split(':').map(Number);const size={width:previewWidth,height:previewWidth*h/w};
         const result=task?.result_data;const url=result?.url??result?.original_url;
-        const retryPending=group.auto_recovery?.items[item.item_id]?.status==='waiting';
+        const retryPending=!held&&group.auto_recovery?.items[item.item_id]?.status==='waiting';
         const blocked=group.auto_recovery?.items[item.item_id]?.status==='blocked';
         const isFailed=task&&['failed','cancelled'].includes(task.status)&&!retryPending;
         return <article key={item.item_id} className={`min-w-0 overflow-hidden ${task?.submission_state==='uncertain'?progressStyles.staticPreview:''}`}>
           <h3 className="mb-1 truncate text-sm">{item.position}. {item.name}</h3>
-          {showTaskControls&&task&&<ChatImageControls taskId={task.id}/>}
-          {isFailed?<div className="mt-3"><FailedMediaPlaceholder type="image" aspectRatio={w/h} errorMessage={group.auto_recovery?.items[item.item_id]?.message||task.error_message||'生成失败'} onRetry={blocked||readOnly?undefined:()=>void retry(task)} retryLabel={retrying===task.id?'正在受理…':'重新生成'}/></div>:
+          {showTaskControls&&!held&&task&&<ChatImageControls taskId={task.id}/>}
+          {isFailed?<div className="mt-3"><FailedMediaPlaceholder type="image" aspectRatio={w/h} errorMessage={group.auto_recovery?.items[item.item_id]?.message||task.error_message||'生成失败'} onRetry={held||blocked||readOnly?undefined:()=>void retry(task)} retryLabel={retrying===task.id?'正在受理…':'重新生成'}/></div>:
           <AiGeneratedImage fitContainer lazyLoad renderId={task?.id??item.item_id} imageAsset={url?{originalUrl:url,thumbnailUrl:result?.thumbnail_url}:null}
             placeholderSize={size} isGenerating={task?.status!=='completed'} onImageClick={()=>{if(url&&task)onPreview(task.id);}}/>}
           <p className="mt-2 text-xs text-[var(--s-text-tertiary)]">{retryPending?'自动恢复中，正在补齐此图片':isFailed?'生成失败':task?.status==='completed'?'已完成':(!task||task.submission_state==='queued')?'排队中':task?.submission_state==='uncertain'?'正在核实供应商受理结果':'生成中'}</p>
