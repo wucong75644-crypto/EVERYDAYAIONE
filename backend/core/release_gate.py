@@ -24,6 +24,9 @@ def _unique(pairs):
     return result
 
 
+MANAGED_ROLES = frozenset({"api", "actor", "sync", "wecom"})
+
+
 class Admission:
     def __init__(self, role):
         self.role = role
@@ -98,7 +101,7 @@ class Admission:
                     and doc["build"] == self.build and type(start) is int
                     and type(end) is int and 0 < start <= now < end <= start + 60
                     and isinstance(members, dict) and (not members or (
-                        set(members) == {"api", "actor", "sync", "wecom"}
+                        set(members) == MANAGED_ROLES
                         and all(isinstance(ids, list) and ids
                                 and all(type(pid) is int and pid > 0 for pid in ids)
                                 for ids in members.values())
@@ -196,9 +199,11 @@ def bind(role):
         return None
     if _current is not None:
         raise RuntimeError("process already bound")
+    if role not in MANAGED_ROLES:
+        raise RuntimeError("unknown release process")
     _current = Admission(role)
     _current.production = production
-    _current.probing = role in ("api", "wecom") and (production or _current.boot is not None)
+    _current.probing = production or _current.boot is not None
     return _current
 
 
