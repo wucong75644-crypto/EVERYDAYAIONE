@@ -90,6 +90,13 @@ def confirmation_rows(runtime, state=None):
     return groups(runtime) or (catalog(state, for_model=True) if state else [])
 
 
+PROPOSAL_GUIDANCE = (
+    '仅当用户本条消息明确要求执行对应待确认项时，同时提交 content_source 和顶层 confirmation_proposal。'
+    '原样复制当前工具 confirmation_proposal.enum 中的唯一值，不拼接消息编号，不猜测。'
+    '没有明确确认时保持等待，不重复提交。'
+)
+
+
 def offer_proposal(tools, runtime, request, state):
     """Only an existing waiting image item needs a confirmation proposal."""
     rows = confirmation_rows(runtime, state)
@@ -103,6 +110,9 @@ def offer_proposal(tools, runtime, request, state):
     source = _proposal_source(runtime, request)
     if source:
         from .chat_grant import selection_hint
+        description = tool.get('description', '')
+        if not description.startswith(PROPOSAL_GUIDANCE):
+            tool['description'] = PROPOSAL_GUIDANCE + description
         tool['parameters']['properties']['confirmation_proposal'] = {
             'type': 'string', 'enum': [source],
             'description': '仅在最新用户消息明确确认已有等待项时引用该消息，配合对应版本的content_source逐项提议。同一消息确认多项时在同一批逐项调用，不重复询问。' + selection_hint(runtime, request)}
@@ -319,7 +329,10 @@ def _check_directive(call, state, value, *, allow_new=False):
         if len(peers)!=1 or peers[0]['artifact_id']!=artifact.id or value.revision is not None and record.revision!=value.revision:
             return ('CONTENT_CONFIRMATION_AMBIGUOUS', '确认对象或版本不能唯一匹配当前待确认方案。')
     if (value.tool==call['name'] and (value.wait_all or index in value.wait_for) or index in record.confirmation_items) and index not in approval:
-        return ('CHAT_MEDIA_AWAITING_USER', f'第 {index} 项在等待用户确认，本次未派发。')
+        message = f'第 {index} 项在等待用户确认，本次未派发。'
+        if call['name'] == 'generate_image':
+            message += '如本轮工具提供确认提议字段，' + PROPOSAL_GUIDANCE
+        return ('CHAT_MEDIA_AWAITING_USER', message)
     return None
 
 MEDIA = frozenset({'generate_image', 'generate_video'})

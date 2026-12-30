@@ -14,6 +14,7 @@ from .reducer import digest
 
 FIELD = 'parameter_repair'
 ITEM_METADATA = ('materials', 'options')
+ROOT_METADATA = ('shared_input', 'method_skill_id')
 CONTINUATION_GUIDANCE = ('原始保存参数未闭合，已显示原稿由后台保留。仅调用continuation，复制proposal_ref，'
     'patches按所附路径append未写完的末段或后续板块/方案；append字符串只填末尾新增部分，append数组只填新增条目。'
     '已有正文不能替换、重交或重复追加；素材/规格仅用所列set/remove路径修正。'
@@ -37,22 +38,26 @@ def read(runtime, request=None):
             or repair.get('version') not in (1, 2) or repair.get('source_sha256') != digest(source)
             or repair.get('status') not in {'ready', 'blocked'}
             or not continuation and repair.get('status') == 'ready'
-                and repair.get('body_sha256') != digest(_body(repair['arguments']))
+                and repair.get('body_sha256') != digest(_body(repair['arguments'], repair['removals']))
             or repair.get('display_sha256') != digest(repair.get('display_text'))):
         raise TaskError('CONTENT_REPAIR_PROPOSAL_CHANGED')
     return repair
 
 
-def _body(args):
+def _body(args, removals=()):
     if 'text' in args and 'document' not in args:
         co.SaveContent.model_validate({'text': args['text']})
         return {'text': args['text']}
     if 'document' not in args or any(k in args for k in ('text', 'base', 'message_source')):
         raise ValueError('not a complete authoring proposal')
     document = copy.deepcopy(args['document'])
-    for item in document['items']:
+    for index, item in enumerate(document['items']):
         for key in ITEM_METADATA:
             item.pop(key, None)
+        # Only approved metadata locations are excluded from the visible-body digest.
+        for key in ROOT_METADATA:
+            if f'/document/items/{index}/{key}' in removals:
+                item.pop(key, None)
     co.ContentDocument.model_validate(document)
     return {'document': document}
 
@@ -197,6 +202,40 @@ def _document_arguments(value):
     return value
 
 
+PURPOSE_GUIDANCE = ('原稿已保留。仅用 repair 引用 proposal_ref，按回执中的稿号和块提示选择需要修改的 purpose。'
+                    '每稿必须同时有 display（只展示）和 input（用于执行）。按原意判断，禁止改写正文、顺序、素材或授权。'
+                    '逐块核对完整执行内容，正向提示词、负面提示词及实际执行限制都应为 input，不能只修一块满足最低数量。'
+                    'patches 只用 set，path 复制允许的完整路径，value 填 display 或 input，不重交正文。')
+
+
+def _purpose_paths(arguments, parameters):
+    """Only an otherwise valid new document failing the two-purpose rule qualifies."""
+    from .content_block_contract import purpose_requirements
+    from services.tools.argument_validation import _issues
+    if (not isinstance(arguments, dict) or not isinstance(arguments.get('document'), dict)
+            or set(arguments) - {'document', *ROOT_METADATA}
+            or 'base' in parameters.get('properties', {})):
+        return set()
+    def block_schema(schema):
+        return (schema.get('properties', {}).get('document', {}).get('properties', {}).get('items', {})
+                .get('items', {}).get('properties', {}).get('blocks', {}))
+
+    blocks = block_schema(parameters)
+    block = blocks.get('items', {})
+    purposes = block.get('properties', {}).get('purpose', {}).get('enum', [])
+    if (set(purposes) != {'input', 'display'} or blocks.get('allOf') != purpose_requirements(purposes)
+            or blocks.get('minItems', 0) < 2 or not {'purpose', 'text'} <= set(block.get('required', ()))):
+        return set()
+    relaxed = copy.deepcopy(parameters)
+    del block_schema(relaxed)['allOf']
+    if _issues(arguments, relaxed, image_hints=False):
+        return set()
+    return {f'/document/items/{i}/blocks/{j}/purpose'
+            for i, item in enumerate(arguments['document']['items'])
+            if len({block['purpose'] for block in item['blocks']}) == 1
+            for j in range(len(item['blocks']))}
+
+
 def validate_arguments(arguments, parameters):
     """Collect one repair location per editable field in the wire validation pass."""
     from services.tools.argument_validation import _issues
@@ -206,14 +245,21 @@ def validate_arguments(arguments, parameters):
     document = parameters.get('properties', {}).get('document', {})
     items = document.get('properties', {}).get('items', {})
 
+    def editable_item_field(location):
+        if (len(location) < 4 or location[:2] != ('document', 'items')
+                or not isinstance(location[2], int) or location[2] >= items.get('maxItems', 0)):
+            return False
+        key = location[3]
+        return key in ITEM_METADATA or (
+            len(location) == 4 and key in ROOT_METADATA and key in parameters['properties']
+            and key not in _item_properties(parameters))
+
     def collect(location):
         if location == ('method_skill_id',) and 'method_skill_id' in parameters['properties']:
             affected.add('/method_skill_id')
         elif location[:1] == ('shared_input',) and 'shared_input' in parameters['properties']:
             affected.add('/shared_input')
-        elif (len(location) >= 4 and location[:2] == ('document', 'items')
-                and isinstance(location[2], int) and location[2] < items.get('maxItems', 0)
-                and location[3] in ITEM_METADATA):
+        elif editable_item_field(location):
             affected.add(f'/document/items/{location[2]}/{location[3]}')
         elif len(location) == 1 and location[0] in ITEM_METADATA:
             affected.add('/' + location[0])
@@ -224,7 +270,31 @@ def validate_arguments(arguments, parameters):
         from .reference_prompt_format import without_duplicate_materials
         arguments = without_duplicate_materials(arguments)
     public = _issues(arguments, parameters, image_hints=False, on_issue=collect)
+    if public and blocked and not affected:
+        paths = _purpose_paths(arguments, parameters)
+        if paths:
+            return public, (paths, [])
     return public, (affected, blocked) if public else None
+
+
+def _root_removals(args, parameters, affected):
+    """Only identical, contract-valid metadata can share one root destination."""
+    from services.tools.argument_validation import _issues
+    removals = {}
+    values = {key: args[key] for key in ROOT_METADATA if key in args}
+    for index, item in enumerate(args.get('document', {}).get('items', [])):
+        for key in ROOT_METADATA:
+            path = f'/document/items/{index}/{key}'
+            if path not in affected:
+                continue
+            value = item[key]
+            if key in values and values[key] != value:
+                raise ValueError('Conflicting metadata at a shared destination')
+            if _issues(value, parameters['properties'][key], image_hints=False):
+                raise ValueError('Invalid metadata cannot be moved without a change')
+            values[key] = value
+            removals[path] = key
+    return removals
 
 
 def arm(runtime, request, blocks, parameters, *, issues=None, proposal_arguments=None):
@@ -291,7 +361,9 @@ def arm(runtime, request, blocks, parameters, *, issues=None, proposal_arguments
     body_hash, paths, removals, definitions, status = None, {}, {}, {}, 'blocked'
     display = None
     try:
-        body = _body(args)
+        if issues and not continuation:
+            removals = _root_removals(args, parameters, issues[0])
+        body = _body(args, removals)
         body_hash = digest(body)
         document = co.SaveContent.model_validate({'text': body['text']}).document if 'text' in body else co.ContentDocument.model_validate(body['document'])
         structured = bool(document.shared_blocks or any(item.blocks for item in document.items))
@@ -310,10 +382,13 @@ def arm(runtime, request, blocks, parameters, *, issues=None, proposal_arguments
             fields = {k: copy.deepcopy(props[k]) for k in ITEM_METADATA if k in props}
             paths = {f'/document/items/{i}/{k}': node for i in range(len(args.get('document', {}).get('items', [])))
                      for k, node in fields.items()}
+            if issues and not continuation and not from_reply and any(p.endswith('/purpose') for p in issues[0]):
+                paths = {path: {'type': 'string', 'enum': ['display', 'input']}
+                         for path in _purpose_paths(args, parameters)}
             if shared and issues and '/shared_input' in issues[0]:
                 # Pin repairs to this snapshot and leave the visible draft immutable.
                 paths['/shared_input'] = copy.deepcopy(shared)
-            removals = {f'/{k}': k for k in extra if k in fields}
+            removals.update({f'/{k}': k for k in extra if k in fields})
             definitions = copy.deepcopy(parameters.get('$defs', {}))
             if paths or removals:
                 status = 'ready'
@@ -360,7 +435,7 @@ def arm(runtime, request, blocks, parameters, *, issues=None, proposal_arguments
         affected, blocked = issues
         if blocked or not affected.issubset(paths.keys() | removals.keys()):
             repair.update(status='blocked', blocked_fields=blocked)
-        elif not removals:
+        elif not any(key in ITEM_METADATA for key in removals.values()):
             # A misplaced field may need several destinations to preserve its value.
             repair['paths'] = {key: node for key, node in paths.items() if key in affected}
     if not (paths or removals or repair.get('append_paths')):
@@ -414,6 +489,16 @@ def schema(runtime, request=None):
     return result
 
 
+def _purpose_repair(repair):
+    return any(p.endswith('/purpose') for p in repair['paths'])
+
+
+def _guidance(repair):
+    if repair.get('kind') == 'continuation':
+        return CONTINUATION_GUIDANCE
+    return PURPOSE_GUIDANCE if _purpose_repair(repair) else GUIDANCE
+
+
 def offer(runtime, request, tools):
     parameters = schema(runtime, request)
     if parameters is None:
@@ -421,7 +506,7 @@ def offer(runtime, request, tools):
     result = copy.deepcopy(tools)
     for tool in result:
         if tool.get('function', {}).get('name') == co.SAVE:
-            tool['function'].update(description=(CONTINUATION_GUIDANCE if read(runtime, request).get('kind') == 'continuation' else GUIDANCE), parameters=parameters)
+            tool['function'].update(description=_guidance(read(runtime, request)), parameters=parameters)
     return result
 
 
@@ -436,6 +521,22 @@ def feedback(runtime, request, result):
     repair = read(runtime, request)
     continuation = repair.get('kind') == 'continuation'
     extra = {}
+    if _purpose_repair(repair):
+        extra['purpose_items'] = [
+            {'item': i + 1, 'required': ['display', 'input'],
+             'blocks': [{'index': j, 'purpose': block['purpose'], 'preview': block['text'][:80]}
+                        for j, block in enumerate(item['blocks'])]}
+            for i, item in enumerate(repair['arguments']['document']['items'])
+            if f'/document/items/{i}/blocks/0/purpose' in repair['paths']]
+    nested = {path: '/' + key for path, key in repair['removals'].items() if key in ROOT_METADATA}
+    if nested:
+        extra['metadata_destinations'] = nested
+        extra['original_values'] = {
+            '/' + key: copy.deepcopy(item[key])
+            for index, item in enumerate(repair['arguments']['document']['items'])
+            for key in ROOT_METADATA if f'/document/items/{index}/{key}' in nested}
+        extra['mapping_rule'] = ('逐项 remove 所列错位路径。目标缺失时，同一批补丁用 set 在目标路径填入完整原值。'
+                                 '相同目标只填一次，禁止变更原值。')
     if continuation:
         args = repair['arguments']
         items = args.get('document', {}).get('items', [])
@@ -450,7 +551,7 @@ def feedback(runtime, request, result):
                     'blocks':len(v.get('blocks',[]))} for i,v in enumerate(items) if isinstance(v,dict)],
                  'continuation_rules': '未闭合的是正文text时必须先补完该末段，不能跳过并把截断正文当完整稿。append只提交新增内容，不重复原稿。补末段只追加缺少的文字；新增方案用/document/items数组追加。当前方案的错误素材可set对应materials完整数组。不要自行新增原稿没有的说明段落或输出参数。'}
     return {**{k: v for k, v in result.items() if k not in ('parameters', 'required_fields', 'allowed_forms', 'message')},
-        'message': CONTINUATION_GUIDANCE if continuation else GUIDANCE, 'parameters': parameters, 'proposal_ref': repair['proposal_ref'],
+        'message': _guidance(repair), 'parameters': parameters, 'proposal_ref': repair['proposal_ref'],
         'recovery': {'action': 'continue_arguments' if continuation else 'repair_parameters'},
         'allowed_repairs': list(repair['paths']) + list(repair['removals']), **extra}
 
@@ -499,12 +600,26 @@ def expand(runtime, request, raw):
             continue
         parts = path.split('/')[1:]
         if patch['op'] == 'remove':
-            removed.append((repair['removals'][path], candidate.pop(parts[0], None)))
-        elif path in {'/shared_input', '/method_skill_id'}:
+            field = repair['removals'][path]
+            if field in ROOT_METADATA:
+                original = candidate['document']['items'][int(parts[2])].pop(field)
+            else:
+                original = candidate.pop(parts[0], None)
+            removed.append((field, original))
+        elif path.endswith('/purpose'):
+            candidate['document']['items'][int(parts[2])]['blocks'][int(parts[4])]['purpose'] = patch['value']
+        elif len(parts) == 1 and parts[0] in ROOT_METADATA:
             candidate[parts[0]] = copy.deepcopy(patch['value'])
         else:
             candidate['document']['items'][int(parts[2])][parts[3]] = copy.deepcopy(patch['value'])
+    for path, field in repair['removals'].items():
+        if field in ROOT_METADATA and path not in seen:
+            raise TaskError('CONTENT_REPAIR_MAPPING_REQUIRED')
     for field, value in removed:
+        if field in ROOT_METADATA:
+            if field not in candidate or candidate[field] != value:
+                raise TaskError('CONTENT_REPAIR_MAPPING_REQUIRED')
+            continue
         targets = [item.get(field) for item in candidate.get('document', {}).get('items', [])]
         if not _preserved(value, targets):
             raise TaskError('CONTENT_REPAIR_MAPPING_REQUIRED')
@@ -514,7 +629,17 @@ def expand(runtime, request, raw):
             from .reference_prompt_format import FormatArgumentsError
             path = '$' + ''.join(f'[{k}]' if isinstance(k,int) else '.'+k for k in error.absolute_path)
             raise FormatArgumentsError([{'path':path,'reason':error.message[:250]}], code=co.INVALID_OBJECT)
-    if not continuation and digest(_body(candidate)) != repair['body_sha256']:
+    # Compare every original field except the precise labels the model patched.
+    checked = candidate
+    if _purpose_repair(repair):
+        checked = copy.deepcopy(candidate)
+        for i, item in enumerate(checked['document']['items']):
+            if {block['purpose'] for block in item['blocks']} != {'display', 'input'}:
+                raise TaskError('CONTENT_REPAIR_MAPPING_REQUIRED')
+            for j, block in enumerate(item['blocks']):
+                if f'/document/items/{i}/blocks/{j}/purpose' in seen:
+                    block['purpose'] = repair['arguments']['document']['items'][i]['blocks'][j]['purpose']
+    if not continuation and digest(_body(checked)) != repair['body_sha256']:
         raise TaskError('CONTENT_REPAIR_BODY_CHANGED')
     return candidate
 

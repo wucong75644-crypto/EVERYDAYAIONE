@@ -202,6 +202,9 @@ def _rejection(name, issues, parameters):
     fields = (parameters or {}).get('properties', {})
     if name == 'generate_image' and 'content_source' in fields:
         from services.task_execution.content_objects import image_call_guidance
+        if 'confirmation_proposal' in fields:
+            from services.task_execution.item_confirmation import PROPOSAL_GUIDANCE
+            guidance += PROPOSAL_GUIDANCE
         guidance += image_call_guidance(inline='draft' in fields)
     if name == 'generate_image' and 'edit_instruction' in (parameters or {}).get('properties', {}):
         from services.task_execution.inline_image_action import EDIT_GUIDANCE

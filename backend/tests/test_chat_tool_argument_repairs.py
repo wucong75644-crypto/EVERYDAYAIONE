@@ -579,3 +579,49 @@ async def test_working_note_does_not_extend_argument_repair(monkeypatch, raw, th
         handler._execute_tool_calls.assert_awaited_once()
         assert [c['id'] for c in handler._execute_tool_calls.await_args.args[0]] == ['valid']
         assert not repairs.stopped(runtime, request)
+
+
+@pytest.mark.parametrize('code,action', [
+    ('CONTENT_BLOCK_DISPLAY_ONLY', 'repair_arguments'),
+    ('CONTENT_IMAGE_PROMPT_SELECTION_INCOMPLETE', 'repair_arguments'),
+    ('CONTENT_IMAGE_MATERIAL_SELECTION_CHANGED', 'reload_source'),
+])
+def test_saved_image_preflight_recovery_is_limited_to_the_rejected_call(code, action):
+    import json
+    runtime, prepared, _, request = setup()
+    calls = [call('generate_image', {}, key) for key in ('rejected', 'accepted', 'unknown')]
+    calls.append(call('generate_video', {}, 'other-tool'))
+    errors = {'rejected': (code, ''), 'unknown': ('CHAT_IMAGE_STATUS_UNKNOWN', ''),
+              'other-tool': (code, '')}
+    batch = repairs.Batch.with_sources(runtime, request, calls, errors)
+    assert set(batch.rejections) == {'rejected'}
+    batch.record(runtime, prepared.messages, [])
+    detail = json.loads(prepared.messages[-1]['content'])
+    assert detail['recovery']['action'] == action
+    assert detail['code'] == code and detail['submission_state'] == 'not_dispatched'
+    assert prepared.messages[-1]['tool_call_id'] == 'rejected'
+    assert not repairs.stopped(runtime, request)
+
+
+@pytest.mark.parametrize('purpose,code', [
+    ('display', 'CONTENT_BLOCK_DISPLAY_ONLY'),
+    ('input', 'CONTENT_IMAGE_PROMPT_SELECTION_INCOMPLETE'),
+])
+async def test_saved_image_input_rejection_is_recorded_before_dispatch(purpose, code):
+    from services.task_execution import content_objects as co
+    from tests.test_content_objects import ref
+    runtime, prepared, handler, request = case()
+    prepared.content_controls_available = True
+    document = {'items': [{'blocks': [
+        {'text': '主图', 'purpose': purpose}, {'text': '白色背景', 'purpose': 'input'}]}]}
+    await execute(runtime, prepared, handler, request, [call(co.SAVE, {'document': document}, 'save')])
+    row, = co.catalog(runtime.task_execution_state)
+    _, _, item = co.load(runtime.task_execution_state, ref(row))
+    source = dict(ref(row), block_ids=[item.blocks[0].id])
+    await execute(runtime, prepared, handler, request, [
+        call('generate_image', {'content_source': source}, 'bad-image')])
+    detail = parse_json_tool_content(prepared.messages[-1]['content'])
+    assert detail['code'] == code, detail
+    assert detail['submission_state'] == 'not_dispatched'
+    assert detail['recovery']['action'] == 'repair_arguments'
+    handler._execute_tool_calls.assert_not_awaited()

@@ -75,10 +75,25 @@ def project_completed_assistant(content: Any, digest=None) -> str:
             facts = {**facts, **previous}
         outcomes[key] = (label, facts)
 
-    for block in content_blocks(content):
+    blocks = content_blocks(content)
+    incomplete = any(b.get('type') == 'text' and b.get('content_incomplete') is True for b in blocks)
+    for block in blocks:
         kind = block.get("type")
-        if kind == "text" and block.get('content_incomplete') is True:
+        if (kind == 'skill_step' and incomplete and block.get('step_id') == 'manual-skill'
+                and block.get('status') == 'completed'):
+            # Public facts only. A prior turn's selection never activates a method here.
+            facts = _fields(block, 'name', 'revision')
+            if 'name' in facts:
+                add(kind, '该轮用户手选并启用的 Skill，仅为历史记录，不代表当前启用或授权', facts)
+        elif kind == "text" and block.get('content_incomplete') is True:
             add('content_delivery', '正文未完整交付，不能据说明认定已保存或执行', {})
+            # A preview or question alone does not establish a failed save.
+            delivery = block.get('content_delivery_id')
+            if (isinstance(delivery, str) and delivery.startswith('content-delivery:')
+                    and ':save-status:' in delivery and not block.get('content_artifact_id')):
+                from services.task_execution.reducer import digest
+                if delivery.endswith(':save-status:' + digest(block.get('text', ''))[:20]):
+                    add('content_delivery', '本次正文保存失败，该稿未完成交付', {})
         elif kind == "text" and block.get('content_artifact_id'):
             add('content_delivery', '已登记并展示正文', _fields(block, 'content_artifact_id'))
         elif kind == "form":

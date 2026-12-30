@@ -234,11 +234,21 @@ async def exercise_reference_chain(monkeypatch, skill, marker, first_saved, sele
         assert '新格式图片执行须显式填写block_ids' not in wire
         assert '方案自身有purpose=input板块时可省略block_ids' in wire
         attempt = sampled_attempt(kwargs['tools'], kwargs.get('tool_choice'))
-        if proposed:
+        if proposed and (selection != 'review' or len(proposed) > 2):
             yield StreamChunk(attempt_context=attempt, content='尚未执行。', finish_reason='stop')
             return
         args = dict(content_source=dict(content_ref=selected['content_ref'], item_index=2))
-        if selection not in {'automatic', 'shared'}:
+        if selection == 'review':
+            from services.task_execution.item_confirmation import PROPOSAL_GUIDANCE
+            assert PROPOSAL_GUIDANCE in tools['generate_image']['description']
+            if proposed:
+                assert PROPOSAL_GUIDANCE in str(kwargs['messages'])
+            source, = tools['generate_image']['parameters']['properties']['confirmation_proposal']['enum']
+            if proposed:
+                args['confirmation_proposal'] = source if len(proposed) == 2 else 'input_expired'
+            if len(proposed) == 2:
+                assert 'not_dispatched' in str(kwargs['messages'])
+        if selection not in {'automatic', 'shared', 'review'}:
             # The overview never registered five items. Try an invalid second item on the old draft.
             target = selected['items'][0 if selection == 'overview' else 1]
             purpose = 'display' if selection == 'display' else 'input'
@@ -246,7 +256,8 @@ async def exercise_reference_chain(monkeypatch, skill, marker, first_saved, sele
                 block['block_id'] for block in target['blocks'] if block['purpose'] == purpose]
         proposed.append(args)
         yield StreamChunk(attempt_context=attempt, finish_reason='tool_calls', tool_calls=[
-            ToolCallDelta(index=0, id='generate', name='generate_image', arguments_delta=json.dumps(args))])
+            ToolCallDelta(index=0, id=f'generate{len(proposed)}' if selection == 'review' else 'generate', name='generate_image',
+                          arguments_delta=json.dumps(args))])
     p.adapter.stream_chat = evaluator.stream("choose") if evaluator else generate
     try:
         await engine.execute_chat(handler=h, request=q, runtime=r)
@@ -288,6 +299,10 @@ async def exercise_reference_chain(monkeypatch, skill, marker, first_saved, sele
     p.adapter.stream_chat = finish
     r._replay_checkpoint_callback = AsyncMock(return_value={'outcome':'saved'})
     await engine.execute_chat(handler=h, request=replace(q, replay_context=saved), runtime=r)
+    if selection == 'review':
+        assert len(proposed) == 3
+        if not h._execute_tool_calls.await_count:
+            return None
     assert h._execute_tool_calls.await_count == 1, [m['content'][:360] for m in p.messages if m.get('role') == 'tool'][-2:]
     raw, = h._execute_tool_calls.await_args.args[0]
     assert raw['name'] == 'generate_image'
@@ -354,3 +369,29 @@ async def _recover_overview(monkeypatch, r, p, h, q, view, old, original, *, pri
     assert actual['prompt'] == prompt
     assert actual['references'] == [{**original, 'role': '原产品'}]
     return r.task_execution_state
+
+
+@pytest.mark.parametrize('decision', ['missing', 'declined', 'approved'])
+async def test_corrected_proposal_keeps_second_item_review_required(monkeypatch, decision):
+    from services.task_execution import image_batch
+    from services.skills.resolver import SkillResolver
+    from tests.test_reference_prompts_v6 import KEY, read_skill
+    from tests.test_skill_resolver import candidate, context
+    package = read_skill('v7')
+    skill = candidate(skill_key=KEY, revision=package.revision, description=package.summary,
+                      catalog_metadata=package.catalog_metadata)
+    body = package.body.strip().splitlines()[0]
+    source = Source(SkillResolver().select(context(), [skill]))
+    source.load.side_effect = None
+    source.load.return_value = package
+    monkeypatch.setattr('services.skills.runtime_source.ActorSkillSource', lambda *_: source)
+    # No Actor confirmation scope is installed in this isolated handler.
+    review = (AsyncMock(wraps=image_batch.request_confirmation) if decision == 'missing'
+              else AsyncMock(return_value=decision == 'approved'))
+    monkeypatch.setattr(image_batch, 'request_confirmation', review)
+    state = await exercise_reference_chain(monkeypatch, skill, body, True, 'review', direct_pair=True)
+    review.assert_awaited_once()
+    assert list(review.await_args.args[4]) == ['方案 2']
+    if decision == 'missing':
+        assert not getattr(review.await_args.args[0], '_actor_execution_token', None)
+    assert (state is not None) == (decision == 'approved')

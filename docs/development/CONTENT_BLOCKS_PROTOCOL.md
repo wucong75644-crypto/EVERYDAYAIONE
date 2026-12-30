@@ -18,6 +18,10 @@
 
 同批提案中，原始调用对象、工具名、调用编号和完整参数串均未改变时，可复用[严格参数解码](../../backend/services/tools/argument_validation.py)结果。参数变化或从持久记录恢复时按对应版本重新解析。解码成功不授予保存或执行权限。
 
+**新稿参数错层。** 以本轮实际提供的保存定义为准。若顶层声明了 `shared_input` 或 `method_skill_id`，单稿未声明该字段，模型却将有效值放进 `document.items[i]`，则[修参机制](../../backend/services/task_execution/save_parameter_repair.py)核对同名值是否一致。原稿可冻结且其余错误均可修正时，回执提供错位路径、目标位置及原值。模型按原 `proposal_ref` 显式移除每个错位字段，若顶层缺失，在同批补丁中设一次原值。平台校验映射和原文，不代填或改选方法。值冲突、引用失效、正文结构损坏时不走这条路径。参见[共享原图错层与反例](../../backend/tests/test_reference_prompts_v7.py)和[多方法绑定](../../backend/tests/test_multi_method_binding.py)。
+
+**修正块用途。** 当新稿定义要求每稿兼有 `display` 和 `input`，且唯一问题是某些稿件的所有块都标成同一种用途时，模型可按 `purpose_items` 的提示，仅对这些稿件中列出的 `purpose` 路径提交修正。稿号从 1 起算，块索引从 0 起算。正文、顺序、已符合要求的稿件及确认条件保持不变。修正后每稿仍须同时具备两种用途。
+
 [暂存](../../backend/services/task_execution/content_delivery.py)按当次实际发给模型的参数定义核验。[登记前](../../backend/services/handlers/chat/execution_engine.py)跨过异步边界后重新核对当前定义。新增必填项未满足时返回当前缺失字段，不登记稿件。若暂存时已经拒绝，之后放宽定义也不能补办原登记。排查时对照[提案复用](../../backend/tests/test_proposal_arguments.py)和[定义切换测试](../../backend/tests/test_structure_boundaries.py)，同时检查公开参数、原生解析和最终成果目录。
 
 ## 严格正文的澄清与登记
@@ -91,6 +95,8 @@ replace 可以改 title/text，或用clear_title=true明确清除标题；不能
 默认开启完整 Markdown 写入时，新稿由宿主标记 `document.text_format=markdown_complete_v1`，模型不填写该字段。新格式直接按共享块、方案及块的存档顺序拼接完整text；主标题用普通首块保存，副标题在对应text中，均由Skill和用户决定，不要求无标题内容新增章节。document/item/block.title不参与显示；索引晚到、改名或clear_title不改变正文和标题层级。可见标题修改必须编辑对应text。
 
 图片执行以 `compile_input` 为准。正常新调用先校验当前版本。若所选方案自身有 `purpose=input`，可省略 `block_ids`，宿主会取该方案和共享区的全部 input 块。显式选择时必须与这组 ID 一致。没有这类方案标记的完整 Markdown 稿仍须显式选块。历史 `allow_old` 路径不套用新调用的自动补齐与集合等值规则。
+
+无需确认的选稿生图只传 `content_source`，待确认项仅在用户本条消息明确要求执行该项且当前工具提供确认字段时，才一并在顶层填写 `confirmation_proposal`，原样复制该字段枚举中的唯一值，不能拼接消息编号或沿用过期引用。
 
 显式选块只允许所选方案和同存档共享块，必须非空、无重复，不能含 `purpose=display`。按存档顺序组装，引用列表不重排正文。见 [展示块拒绝用例](../../backend/tests/test_structured_skill_reply.py)。普通问答仍走聊天文字路径。
 

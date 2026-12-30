@@ -135,8 +135,44 @@ def _operation(args, parameters):
     return action if isinstance(action, str) and action in actions else None
 
 
+# Only a current, verified selection may be corrected in the same window.
+_SELECTION_RECOVERY = {
+    'IMAGE_SELECTION_BATCH_INVALID': ('repair_arguments', '本批未提交。一次只提交一个整批选稿调用，不与其他工具并发。'),
+    'IMAGE_SELECTION_ARGUMENTS_INVALID': ('repair_arguments',
+        '本批未提交。按当前定义填写 action 和必填字段。指定稿已绑定，不传 items；仅委托选稿才提供 items。'),
+    'IMAGE_SELECTION_ITEMS_INVALID': ('repair_arguments',
+        '本批未提交。items 只能使用本轮候选中的整数稿号，不得为空、重复或超出张数上限。'),
+}
+
+
+_SELECTION_TERMINAL = {
+    'IMAGE_SELECTION_OFFER_CHANGED': ('stop', '本批未提交。无法核实本轮选稿工具定义，不要沿用旧调用。'),
+    'IMAGE_SELECTION_STALE': ('stop', '本批未提交。当前选稿、版本或授权已失效，核对最新状态，不得沿用旧授权。'),
+}
+
+
+def unavailable_feedback(code):
+    action, message = _SELECTION_TERMINAL.get(code) or _SELECTION_RECOVERY.get(code) or (
+        None, '本轮未提供可用的工具定义，未执行。')
+    result = dict(code=code, stage='validate', submission_state='not_dispatched', message=message)
+    if action:
+        result['recovery'] = {'action': action}
+    return result
+
+
+_IMAGE_INPUT_RECOVERY = {
+    **_SELECTION_RECOVERY,
+    'CONTENT_BLOCK_DISPLAY_ONLY': ('repair_arguments', '所选板块只供展示。使用所选稿件和共享内容中全部且仅限 purpose=input 的板块。'),
+    'CONTENT_IMAGE_PROMPT_SELECTION_INCOMPLETE': ('repair_arguments',
+        '使用所选方案和共享块中全部 purpose=input 的板块。可省略 block_ids 由后台按存档组装。'),
+    'CONTENT_IMAGE_MATERIAL_SELECTION_CHANGED': ('reload_source',
+        '核对所选方案绑定的参考图。用户明确换图时先按要求修订素材，否则保留原图，不改稿件。'),
+}
+
+
 # These errors come from the host's pre-dispatch source projection.
 _SOURCE_RECOVERY = {
+    **_IMAGE_INPUT_RECOVERY,
     'CONTENT_MATERIAL_SELECTION_CONFLICT': ('repair_arguments',
         '素材参数与当前编辑请求不一致。对照已确认的素材及input/analysis用途修正完整materials；不重写正文，不静默省略图片。'),
     'CONTENT_IMAGE_INPUT_REQUIRED': ('reload_source',
@@ -166,10 +202,21 @@ _SOURCE_RECOVERY = {
 }
 
 
+def selection_rejections(calls, errors):
+    return {call['id']: (error['code'], error['message']) for call in calls
+            if call['name'] == 'generate_image' and (error := errors.get(call['id']))
+            and error.get('code') in _SELECTION_RECOVERY}
+
+
+def source_guidance(code):
+    return _IMAGE_INPUT_RECOVERY[code][1] if code in _IMAGE_INPUT_RECOVERY else '本次未派发，输入核验失败：' + code
+
+
 def source_rejections(calls, errors):
     return {call['id']: _SOURCE_RECOVERY[errors[call['id']][0]] for call in calls
             if call['id'] in errors and errors[call['id']][0] in _SOURCE_RECOVERY
-            and call['name'] in {'generate_image', 'generate_video', 'code_execute'}}
+            and call['name'] in {'generate_image', 'generate_video', 'code_execute'}
+            and (call['name'] == 'generate_image' or errors[call['id']][0] not in _IMAGE_INPUT_RECOVERY)}
 
 
 def owns(name, offer, repair_chat_images, registry=None):

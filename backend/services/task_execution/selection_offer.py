@@ -130,12 +130,20 @@ def expand(runtime, request, prepared, calls, arguments):
     except (ValueError, TypeError, RecursionError):
         proposal = {}
     indices = proposal.get('items', list(entries))
-    if (len(calls) != 1 or visible.get('parameters') != schema or not current(runtime, request)
-            or digest(runtime.image_selection) != fingerprint or set(proposal) != set(schema['required'])
-            or proposal.get('action') not in (REPORT, ACTION) or not isinstance(indices, list)
-            or not 0 < len(indices) <= runtime.image_selection['scope']['max_images']
-            or not all(type(i) is int and i in entries for i in indices) or len(set(indices)) != len(indices)):
-        prepared.model_offer = replace(prepared.model_offer, functions={}, unavailable='IMAGE_SELECTION_INVALID')
+    failure = None
+    if visible.get('parameters') != schema:
+        failure = 'IMAGE_SELECTION_OFFER_CHANGED'
+    elif not current(runtime, request) or digest(runtime.image_selection) != fingerprint:
+        failure = 'IMAGE_SELECTION_STALE'
+    elif len(calls) != 1:
+        failure = 'IMAGE_SELECTION_BATCH_INVALID'
+    elif set(proposal) != set(schema['required']) or proposal.get('action') not in (REPORT, ACTION):
+        failure = 'IMAGE_SELECTION_ARGUMENTS_INVALID'
+    elif (not isinstance(indices, list) or not 0 < len(indices) <= runtime.image_selection['scope']['max_images']
+          or not all(type(i) is int and i in entries for i in indices) or len(set(indices)) != len(indices)):
+        failure = 'IMAGE_SELECTION_ITEMS_INVALID'
+    if failure:
+        prepared.model_offer = replace(prepared.model_offer, functions={}, unavailable=failure)
         prepared.model_visible_tools = {}
         return calls
     parent = calls[0]

@@ -51,6 +51,31 @@ def _surface(tools):
     return None
 
 
+def _call_digest(value):
+    if isinstance(value, str) and value:
+        return hashlib.sha256(value.encode('utf-8', errors='surrogatepass')).hexdigest()
+    return None
+
+
+def _feedback_fingerprints(messages):
+    """Correlate tool outputs on the serialized wire without retaining any content."""
+    receipts = []
+    for message in reversed(messages):
+        if not isinstance(message, dict):
+            continue
+        if message.get('role') == 'tool':
+            key, result = message.get('tool_call_id'), message.get('content')
+        elif message.get('type') == 'function_call_output':
+            key, result = message.get('call_id'), message.get('output')
+        else:
+            continue
+        if digest := _call_digest(key):
+            receipts.append({'call_sha256': digest, 'result_sha256': hashlib.sha256(_encoded(result)).hexdigest()})
+            if len(receipts) == 16:
+                break
+    return receipts[::-1]
+
+
 def checkpoint_requests(checkpoint, rows, model_round, mode, effort):
     checkpoint['_model_wire_v1'] = [
         {**row, 'requested_mode': mode, 'requested_effort': effort} for row in rows]
@@ -58,7 +83,7 @@ def checkpoint_requests(checkpoint, rows, model_round, mode, effort):
     for row in rows:
         history.append({'round': model_round, **{key: row.get(key) for key in (
             'protocol', 'tool_bytes', 'tool_sha256', 'image_parts', 'function_tools',
-            'image_surface', 'schema_omitted')}})
+            'image_surface', 'schema_omitted', 'tool_feedback')}})
     del history[:-24]
 
 
@@ -82,6 +107,7 @@ def record_request(body, protocol):
         if attempt is not None:
             metrics.update(task_id=attempt.task_id, request_id=attempt.request_id, attempt_id=attempt.attempt_id)
         if isinstance(messages, list):
+            metrics["tool_feedback"] = _feedback_fingerprints(messages)
             sizes = [len(_encoded(m)) for m in messages]
             metrics['role_bytes'] = {role: sum(size for m, size in zip(messages, sizes)
                                               if isinstance(m, dict) and m.get('role') == role)
@@ -126,13 +152,22 @@ def record_response(runtime, model_round, finish_reason, calls, *, proposal_argu
     """Bounded per-round evidence; content remains in its private proposal ledger."""
     if runtime is None:
         return
+    from services.adapters.dashscope.call_identity import wire_call_id
     from services.tools.argument_validation import decode_tool_arguments
     values = []
     for call in calls:
         raw = call.get('arguments', '')
         encoded = raw.encode('utf-8', errors='surrogatepass')
-        value = {'name':call.get('name'), 'argument_bytes':len(encoded),
+        value = {'name':call.get('name'), 'call_sha256': _call_digest(call.get('id')), 'argument_bytes':len(encoded),
                  'argument_sha256':hashlib.sha256(encoded).hexdigest()}
+        if value['call_sha256']:
+            try:
+                wire = wire_call_id(call['id'])
+            except UnicodeError:
+                pass  # Invalid transport identities must not break diagnostics.
+            else:
+                if wire != call['id']:
+                    value['wire_call_sha256'] = _call_digest(wire)
         try:
             decode_tool_arguments(raw, proposal=proposal_arguments, call=call)
             value['json_valid'] = True

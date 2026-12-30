@@ -572,7 +572,7 @@ def selection_parameters(model=ContentReference):
 
 def image_call_guidance(*, inline):
     saved = (
-        '执行选定方案只传content_source，复制对应目录引用。顶层和content_source内均不允许options。'
+        '执行无需确认的选定方案只传content_source，复制对应目录引用。顶层和content_source内均不允许options。'
         '原稿已有规格时以原稿为准，未指定的新创作默认1K。用户未修改该条内容或规格时无需重新保存。仅改规格时先读取原options，'
         '用save_task_text的base和updates只改options，保留全部未改规格、板块和素材，再用新回执的content_source执行。'
     )
