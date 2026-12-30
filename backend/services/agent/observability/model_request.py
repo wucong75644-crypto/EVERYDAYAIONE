@@ -158,9 +158,10 @@ def record_response(runtime, model_round, finish_reason, calls, *, proposal_argu
     for call in calls:
         raw = call.get('arguments', '')
         encoded = raw.encode('utf-8', errors='surrogatepass')
-        value = {'name':call.get('name'), 'call_sha256': _call_digest(call.get('id')), 'argument_bytes':len(encoded),
+        value = {'name':call.get('name'), 'argument_bytes':len(encoded),
                  'argument_sha256':hashlib.sha256(encoded).hexdigest()}
-        if value['call_sha256']:
+        if call_digest := _call_digest(call.get('id')):
+            value['call_sha256'] = call_digest
             try:
                 wire = wire_call_id(call['id'])
             except UnicodeError:
