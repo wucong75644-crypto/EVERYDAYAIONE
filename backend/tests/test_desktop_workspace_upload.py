@@ -1,5 +1,6 @@
 """Website and desktop employees share real workspace and isolated SQL registrations."""
 import asyncio
+import base64
 import hashlib
 import io
 from pathlib import Path
@@ -8,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from tests.test_desktop_multimodal import clip  # noqa: F401
 from services.desktop_inference import InferenceError, Principal
 from services.desktop_workspace_upload import resolve, upload
 from tests.test_desktop_workspace_storage import api, database, png  # noqa: F401
@@ -155,3 +157,86 @@ async def test_size_one_byte_over_is_rejected_before_decoding(api):
         await upload(ws, actor, upload_file, '0' * 64)
     assert rejected.value.status == 413 and rejected.value.code == 'file_too_large'
     assert not ws.registry.query(actor)
+
+
+@pytest.mark.parametrize('system_mime', [None, 'application/octet-stream'])
+async def test_webp_digest_survives_missing_system_mapping(api, monkeypatch, system_mime):
+    from PIL import Image
+    from services import desktop_workspace_browse as browse
+    from uuid import uuid4
+
+    client, actor, _, ws = api
+    del client.headers['Idempotency-Key']
+    monkeypatch.setattr(browse.mimetypes, 'guess_type', lambda *a, **kw: (system_mime, None))
+    buf = io.BytesIO()
+    Image.new('RGB', (48, 36), 'navy').save(buf, 'WEBP')
+    data = buf.getvalue()
+    facts = {'sha256': digest(data), 'size': len(data)}
+    base = '/api/desktop/workspace/'
+    result = await client.post(base + 'upload', data={'sha256': facts['sha256']},
+                               files={'file': ('test.webp', data, 'image/webp')})
+    assert result.status_code == 200
+    item = result.json()['asset']
+    assert item['mime'] == 'image/webp'
+    assert (await client.post(base + 'resolve', json=facts)).json() == {'asset': item}
+    fresh = Principal(actor.org_id, actor.user_id, str(uuid4()))
+    assert await resolve(ws, fresh, **facts) == item
+    repeated = await asyncio.gather(*(put(ws, fresh, data, name='test.webp', mime='image/webp')
+                                      for _ in range(3)))
+    assert all(x == item for x in repeated)
+    assert len(ws.registry.query(actor, sha256=facts['sha256'], limit=10)) == 1
+    root = Path(ws._executor(actor).workspace_root)
+    (root / 'existing.WEBP').write_bytes(data)
+    manual = dict(facts, target_dir='.', name='existing.WEBP')
+    legacy = await resolve(ws, actor, **manual)
+    assert legacy['mime'] == 'image/webp' and legacy['asset_id'] != item['asset_id']
+    assert await resolve(ws, fresh, **manual) == legacy
+
+
+async def test_existing_webp_file_registration_repaired_in_place(api, database):
+    from PIL import Image
+    _, actor, other, ws = api
+    root = Path(ws._executor(actor).workspace_root)
+    root.mkdir(exist_ok=True, parents=True)
+    path = root / 'legacy.webp'
+    Image.new('RGB', (32, 32), 'blue').save(path, 'WEBP')
+    data = path.read_bytes()
+    sha = digest(data)
+    ws.registry.register(actor, 'desktop:existing:legacy', None, 'file', path.name,
+                         ws._executor(actor).get_cdn_url(path.name), path.name,
+                         ('application/octet-stream', len(data), sha))
+    row, = ws.registry.query(actor, storage_key=path.name)
+    assert await resolve(ws, other, sha, len(data)) is None
+    item = await resolve(ws, actor, sha, len(data))
+    assert item['asset_id'] == str(row['id']) and item['mime'] == 'image/webp'
+    # A second reader may have selected the old file row before the first repair.
+    assert ws.registry.backfill(actor, row, ('image/webp', len(data), sha), repair_webp=True)
+    assert not ws.registry.backfill(actor, row, ('image/webp', len(data), '0' * 64), repair_webp=True)
+    saved, = ws.registry.query(actor, sha256=sha, kind='image')
+    assert saved['id'] == row['id'] and path.read_bytes() == data
+    with database.pool.connection() as conn:
+        conn.execute("UPDATE user_assets SET status='deleted' WHERE id=%s", (row['id'],))
+    assert await resolve(ws, actor, sha, len(data)) is None
+
+
+async def test_png_with_webp_name_does_not_satisfy_digest_lookup(api):
+    _, actor, _, ws = api
+    root = Path(ws._executor(actor).workspace_root)
+    root.mkdir(exist_ok=True, parents=True)
+    (root / 'wrong.webp').write_bytes(png())
+    assert await resolve(ws, actor, digest(png()), len(png())) is None
+
+
+async def test_supported_media_dedup_without_host_mapping(api, clip, monkeypatch):
+    from PIL import Image
+    from services import desktop_workspace_browse as browse
+
+    _, actor, _, ws = api
+    monkeypatch.setattr(browse.mimetypes, 'guess_type', lambda *a, **kw: (None, None))
+    buf = io.BytesIO()
+    Image.new('RGB', (40, 40), 'green').save(buf, 'JPEG')
+    mp4 = base64.b64decode(clip['video_url']['url'].split(',')[1])
+    for name, data, mime in [('a.png', png(), 'image/png'), ('b.JPEG', buf.getvalue(), 'image/jpeg'),
+                             ('c.mp4', mp4, 'video/mp4')]:
+        item = await put(ws, actor, data, name=name, folder='.', mime=mime)
+        assert await resolve(ws, actor, digest(data), len(data)) == item

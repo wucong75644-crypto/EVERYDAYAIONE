@@ -67,10 +67,18 @@ def _entry(workspace, executor, relpath):
     return path
 
 
+# System MIME databases differ across hosts. Only use this map for routing,
+# never as proof of the original bytes.
+_MEDIA_TYPES = {ext: mime for mime, ext in EXTENSIONS.items()} | {'.jpeg': 'image/jpeg'}
+
+
 def _facts(path, kind):
-    mime = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
+    mime = _MEDIA_TYPES.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
     if kind in ('image', 'video') and mime in EXTENSIONS:
-        return inspect_file(path, kind)
+        facts = inspect_file(path, kind)
+        if facts[0] != mime:
+            raise InferenceError(400, 'invalid_asset', '素材与文件格式不一致')
+        return facts
     with open(path, 'rb', opener=lambda name, flags: os.open(
             name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
         return mime, os.fstat(f.fileno()).st_size, hashlib.file_digest(f, 'sha256').hexdigest()
@@ -86,14 +94,19 @@ async def ensure(workspace, actor, executor, relpath: str, *, listing=False):
     row = rows[0] if rows else None
     if not row and await io(registry.occupied, actor, relpath):
         return None
-    mime = mimetypes.guess_type(path.name)[0]
+    mime = _MEDIA_TYPES.get(path.suffix.lower())
     kind = row['media_type'] if row else (mime.split('/')[0] if mime in EXTENSIONS else 'file')
+    # Older listings on hosts without a WebP mapping registered these as files.
+    repair = bool(row and kind == 'file' and mime == 'image/webp'
+                  and row['mime_type'] in (None, 'application/octet-stream', mime))
+    if repair:
+        kind = 'image'
     if not listing and (kind not in ('image', 'video') or mime not in EXTENSIONS):
         return None
     try:
         # Existing entries only require an integrity check while browsing. Re-run
         # full format validation on every deduplication and model use.
-        facts = await io(_facts, path, 'file' if listing and row else kind)
+        facts = await io(_facts, path, 'file' if listing and row and not repair else kind)
     except InferenceError as exc:
         if exc.code == 'asset_not_found':
             return None
@@ -108,7 +121,11 @@ async def ensure(workspace, actor, executor, relpath: str, *, listing=False):
     if row:
         if row['size'] not in (None, size) or row['content_sha256'] not in (None, digest):
             return None
-        if not all(row[k] is not None for k in ('content_sha256', 'size', 'mime_type')):
+        if repair and kind == 'image':
+            if not await io(registry.backfill, actor, row, facts, True):
+                return None
+            row.update(size=size, content_sha256=digest, mime_type=mime, media_type=kind)
+        elif not all(row[k] is not None for k in ('content_sha256', 'size', 'mime_type')):
             if not await io(registry.backfill, actor, row, facts):
                 return None
             row.update(size=size, content_sha256=digest, mime_type=row['mime_type'] or mime)

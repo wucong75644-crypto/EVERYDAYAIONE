@@ -83,23 +83,31 @@ class Registry:
                         (actor.org_id, actor.user_id, storage_key))
             return cur.fetchone() is not None
 
-    def backfill(self, actor, row, facts):
+    def backfill(self, actor, row, facts, repair_webp=False):
         """Bind missing facts only for the same still-live website object."""
         mime, size, digest = facts
+        if repair_webp and (mime != 'image/webp' or row['media_type'] != 'file'):
+            return False
         with _scoped(self.db, actor).transaction() as tx:
             cur = tx._cursor
             DesktopLedger._member(cur, actor)
             cur.execute("""UPDATE user_assets a SET content_sha256=%s, size=%s,
-                        mime_type=COALESCE(mime_type, %s),updated_at=now()
+                        media_type=CASE WHEN %s THEN 'image' ELSE media_type END,
+                        mime_type=CASE WHEN %s THEN 'image/webp' ELSE COALESCE(mime_type, %s) END,
+                        updated_at=now()
                         WHERE id=%s AND org_id=%s AND storage_owner_key=%s
                         AND storage_scope='user' AND storage_provider='workspace' AND storage_key=%s
+                        AND (NOT %s OR (media_type='file' AND
+                             COALESCE(mime_type,'application/octet-stream') IN ('application/octet-stream','image/webp'))
+                             OR (media_type='image' AND mime_type='image/webp'
+                                 AND content_sha256 IS NOT NULL AND size IS NOT NULL))
                         AND status='ready' AND (content_sha256 IS NULL OR content_sha256=%s)
                         AND (size IS NULL OR size=%s)
                         AND (metadata->>'storage_class') IS DISTINCT FROM 'knowledge_private'
                         AND EXISTS (SELECT 1 FROM user_asset_refs r WHERE r.asset_id=a.id
                                     AND r.org_id=a.org_id AND r.actor_user_id=%s)""",
-                        (digest, size, mime, row['id'], actor.org_id, actor.user_id, row['storage_key'],
-                         digest, size, actor.user_id))
+                        (digest, size, repair_webp, repair_webp, mime, row['id'], actor.org_id,
+                         actor.user_id, row['storage_key'], repair_webp, digest, size, actor.user_id))
             return cur.rowcount == 1
 
     def register(self, actor, ref, order, kind, relpath, url, name, facts):
