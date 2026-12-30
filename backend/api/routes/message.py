@@ -249,6 +249,7 @@ async def _do_generate_message(
     verified_replacement = False
     if body.params is not None:
         body.params.pop(SOURCE, None)
+        body.params.pop('_regenerated_input_id', None)
         if REPLACEMENT in body.params:
             gen_type = await resolve_generation_context(request, body)
             if (body.operation != MessageOperation.SEND or gen_type != GenerationType.CHAT
@@ -333,6 +334,8 @@ async def _do_generate_message(
             raise AppException("REPLAY_SOURCE_UNAVAILABLE", str(error.detail), error.status_code) from None
         if body.params is None:
             body.params = {}
+        if body.operation == MessageOperation.REGENERATE and gen_type == GenerationType.CHAT:
+            body.params['_regenerated_input_id'] = replay_source['id']
         skill_intent = await original_intent(
             db, user_id=user_id, org_id=ctx.org_id, conversation_id=conversation_id,
             message_id=body.original_message_id,

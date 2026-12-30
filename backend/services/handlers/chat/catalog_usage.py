@@ -80,7 +80,9 @@ def usage(context, args, *, scope, registry, offers, hosted, blocked, restricted
             if sample is not None:
                 page.update(example_status='verified', examples={'untrusted_data': True, 'valid': sample})
         else:
-            guide = checked_guide(name, action, parameters, version=version, version_of=discovery.definition_version)
+            from .media_usage import projected_guide
+            guide = checked_guide(name, action, parameters, version=version,
+                                  version_of=discovery.definition_version, projection=projected_guide)
             if guide:
                 page.update(guide, example_status='verified')
     else:

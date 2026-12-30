@@ -29,7 +29,7 @@ from tests.tool_runtime_support import IdentityDB, sampled_attempt
     (True, 'input', False), (False, 'input', False), (True, 'input', True),
     (True, 'display', False), (True, 'overview', False), (True, 'recover', True),
     (True, 'automatic', False), (True, 'automatic', True), (False, 'automatic', False),
-    (True, 'shared', False),
+    (True, 'shared', False), (True, 'regenerated', True),
 ])
 async def test_reference_five_then_second(monkeypatch, first_saved, selection, custom):
     skill = item('reference-image-prompts', revision='v5', tools=(), model_selectable=False)
@@ -40,7 +40,8 @@ async def test_reference_five_then_second(monkeypatch, first_saved, selection, c
     source = Source([skill], body=body)
     monkeypatch.setattr('services.skills.runtime_source.ActorSkillSource', lambda *_: source)
     marker = body if custom else '本方法负责输出提示词。用户随后要求执行已有方案时'
-    await exercise_reference_chain(monkeypatch, skill, marker, first_saved, selection)
+    await exercise_reference_chain(monkeypatch, skill, marker, first_saved, selection,
+                                   direct_pair=selection == 'regenerated')
     source.load.assert_awaited_once()
 
 
@@ -93,7 +94,17 @@ async def exercise_reference_chain(monkeypatch, skill, marker, first_saved, sele
                 source_owner_task_id=str(prior.root_task_id), source_sha256='a' * 64)
             if turn == len(requests) and len(states) > 1:
                 r.task_content_groups = [first_group]
-        revision = 2 * (turn - 1)
+        if selection == 'regenerated' and turn == 2:
+            # The regenerated answer has the same titles, but no saved content.
+            older = history[0]
+            newer = dict(older, task_id=str(uuid4()), root_task_id=str(uuid4()),
+                         message_id=str(uuid4()), task_status='completed', turn_number=2)
+            history.insert(0, newer)
+            row['turn_number'] = 3
+            p.messages[-1:-1] = [dict(role='user', content=requests[0]),
+                                 dict(role='assistant', content='方案1：海边。方案2：山间。')]
+            rr.context(r)['regenerated_source_tasks'] = [older['task_id']]
+        revision = 2 * (row['turn_number'] - 1)
         q = replace(q, context_anchor=type(q.context_anchor)(input_message_id=row['message_id'], base_revision=revision))
         rr.context(r).update(requests=[row, *history], context_revision=revision)
         r.chat_input_facts = chat_input(r, q, p.execution_context)
@@ -241,7 +252,7 @@ async def exercise_reference_chain(monkeypatch, skill, marker, first_saved, sele
         await engine.execute_chat(handler=h, request=q, runtime=r)
     except FollowupRestart:
         pass
-    if selection in {'display', 'overview'}:
+    if selection in {'display', 'overview', 'regenerated'}:
         r.task_followup_adopt.assert_not_awaited()
         h._execute_tool_calls.assert_not_awaited()
         assert 'not_dispatched' in str(p.messages)

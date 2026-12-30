@@ -137,7 +137,7 @@ def saved_status(block):
     return {'type': 'content_delivery_status',
             'content_bytes': len(block['text'].encode('utf-8')),
             **{key: block[key] for key in ('content_delivery_id', 'content_artifact_id',
-                'content_incomplete', 'content_append_only', 'content_delivery_final') if key in block}}
+                'content_incomplete', 'content_append_only', 'content_delivery_final', 'image_confirmation_pending') if key in block}}
 
 
 def closed_json_tail(raw):

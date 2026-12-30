@@ -746,7 +746,7 @@ it('does not label a pending receipt as a rejected draft', async () => {
 describe('one-message image grant', () => {
   const id = 'f1000000-1234-4000-8000-000000000001';
   const row = { id, role: 'assistant', status: 'completed', conversation_id: 'conversation-1',
-    created_at:'2026-01-01', content:[{type:'text',text:'稿件一'}] } as const;
+    created_at:'2026-01-01', content:[{type:'text',text:'稿件一',content_artifact_id:'art',image_confirmation_pending:true}] } as const;
   beforeEach(() => {
     useMessageStore.setState({messages:{'conversation-1':[{...row,content:[...row.content]}]},optimisticMessages:new Map()});
   });
@@ -763,8 +763,7 @@ describe('one-message image grant', () => {
         <textarea name="chat-input" value={prompt} onChange={e => setPrompt(e.target.value)} />
         <button onClick={submit.handleSubmit}>发送</button>
         <ImageGrantSend draftId={JSON.stringify([prompt, submit.grantSource])}
-          enabled={submit.canGrantImage || submit.waitingForSource}
-          waitingForSource={submit.waitingForSource} onSend={submit.sendWithImageGrant} />
+          enabled={submit.canGrantImage} onSend={submit.sendWithImageGrant} />
       </>;
     }
     const mount = () => render(<DraftProvider conversationId="conversation-1"><Composer /></DraftProvider>);

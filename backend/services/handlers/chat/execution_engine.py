@@ -2284,8 +2284,8 @@ async def _read_turn(
             if runtime is not None and rows:
                 # Only bounded tool schemas enter the private checkpoint.
                 # Scalar logs retain digests/sizes, never prompts or schemas.
-                runtime.checkpoint_base['_model_wire_v1'] = [
-                    {**row, 'requested_mode': thinking_mode, 'requested_effort': thinking_effort} for row in rows]
+                from services.agent.observability.model_request import checkpoint_requests
+                checkpoint_requests(runtime.checkpoint_base, rows, model_round, thinking_mode, thinking_effort)
 
 
 async def _read_turn_impl(
@@ -4335,6 +4335,11 @@ async def _execute_tools_impl(
                 if original_reply or not value.continue_execution or value.show_content:
                     saved_block = {'type': 'text', 'text': display_text,
                                    'content_artifact_id': artifact.id}
+                    saved_object = result['object']
+                    if saved_object.get('confirmation_tool') == 'generate_image' and any(
+                            item.get('awaiting_confirmation') and not item.get('image_status')
+                            for item in saved_object['items']):
+                        saved_block['image_confirmation_pending'] = True
             except (ValueError,TypeError,KeyError,PermissionError) as error:
                 code = str(error)
                 result = {'ok':False,'code':code if isinstance(error,TaskError) or code.startswith(

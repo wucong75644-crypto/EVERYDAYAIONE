@@ -14,6 +14,16 @@
 
 新建聊天候选时省略工具范围按 `inherit` 处理。编辑旧稿时省略则保留已有声明，包括旧版的能力回退规则。显式改用新范围才替换 `tool_policy`、`allowed_tool_names` 和 `allowed_capabilities`。新旧字段混填、空值和未知模式按[元数据契约](../../backend/services/skills/contracts.py)拒绝。旧版直接发布路径不接受新声明，使用经过核验的草稿流程。参见[兼容性与发布测试](../../backend/tests/test_skill_scope_contract.py)。
 
+## 聊天创建与运行预览
+
+[候选工具](../../backend/services/tools/definitions/skills.py)与[候选构造](../../backend/services/skills/chat_creation.py)共用[上限定义](../../backend/services/skills/contracts.py)。聊天新建、读回、编辑和替换的正文上限均按 50,000 个字符计算。工具请求整体大小和运行时上下文预算另行检查。
+
+- 普通指导类新建时省略 `workflow_output_profile`，不声明依赖或传空列表。需要逐项保存、改稿与选稿时，可用 `content-blocks-v1`。原图参与生成须绑定运行时提供的真实图片引用并声明 `usage=input`，仅分析的资料用 `analysis`。
+- 非空 `required_skills` 要求有工作流协议。编辑已有工作流时可以沿用原协议。显式移除协议时清除依赖。单轮共四个激活位置，流程本身占一个，新声明最多三个不同的依赖。存量记录不自动改写。
+- [候选卡](../../frontend/src/components/chat/message/SkillChatProposalCard.tsx)按适用场景展示用途。仅定时或预检的候选不显示聊天可用。个人智能聊天预览复用[入口条件](../../backend/services/skills/resolver.py)，核对权限、开关和工具范围，列出需同时启用的依赖。超出激活上限会提示受限。预览不能保证依赖已启用，也不预授生图额度。
+
+核对[聊天创建测试](../../backend/tests/test_skill_chat_creation.py)和[候选卡测试](../../frontend/src/components/chat/message/__tests__/SkillChatProposalCard.test.tsx)。
+
 ## 从选中回复到确认
 
 用户选中的助手回复只提供编写材料。[服务端](../../backend/services/skills/message_source.py)核对归属和内容摘要，模型提供的消息引用不能替换用户选择。确认前检查[候选摘要](../../frontend/src/components/SkillScopeSummary.tsx)中的工具范围、必要能力以及已有附件、模板变量。修改现有方法时，服务端从可信版本读取原资源，确认时复核版本和清单，来源过期或清单不一致时须重新核实。核对[来源测试](../../backend/tests/test_skill_message_source_20.py)和[候选测试](../../backend/tests/test_skill_chat_20.py)。

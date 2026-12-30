@@ -83,6 +83,7 @@ async def test_plans_save_separately_without_parser_or_extra_model_and_compile_e
         assert native['mode'] == 'image_to_image'
         assert native['references'] == [{'message_id': message, 'content_index': 1, 'role': '原图参考'}]
     shown, = [b for b in blocks if b['type'] == 'text']
+    assert 'image_confirmation_pending' not in shown
     assert shown['content_artifact_id'] and shown['text'] == co.render(document) == totals.text
     assert not any(b.get('tool_name') == co.SAVE for b in blocks)
     assert not r.task_execution_state.operations
@@ -94,7 +95,10 @@ async def test_each_plan_keeps_its_own_specs_and_waiting_condition():
         {'scope': 'items', 'item_indices': [2], 'size': {'aspect_ratio': '3:4', 'resolution': '2K'}}])
     async def model(**kwargs):
         for chunk in delivery_chunks(delivery_document(TEXTS[:2])): yield chunk
-    await run_content_loop(r, p, h, q, model)
+    _, blocks, _ = await run_content_loop(r, p, h, q, model)
+    from services.handlers.chat.content_stream import saved_status
+    shown, = [b for b in blocks if b['type'] == 'text']
+    assert saved_status(shown)['image_confirmation_pending'] is True
     row, = co.catalog(r.task_execution_state)
     artifact, _, _ = co.load(r.task_execution_state, ref(row))
     record = co.ContentRecord.model_validate_json(artifact.inline_text)

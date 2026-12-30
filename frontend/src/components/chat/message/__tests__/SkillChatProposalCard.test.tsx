@@ -64,6 +64,26 @@ describe('SkillChatProposalCard', () => {
     expect(screen.getByText('核对完整内容，选择 Skill 的保存范围。确认前不会保存或发布。')).toBeInTheDocument();
   });
 
+  it.each([['scheduled', '定时任务'], ['preflight', '预检']])(
+    'does not offer interactive activation or chat access for %s-only proposals',
+    async (mode, label) => {
+      const draft = makeProposal();
+      draft.content.catalog_metadata = { execution_modes: [mode], task_modes: ['smart'] };
+      vi.mocked(skillCreationService.getChatProposal).mockResolvedValue({
+        ...draft, access_preview: { image: '当前可申请生图', warnings: [] },
+      });
+      render(<SkillChatProposalCard proposalId="proposal-1" />);
+      expect(await screen.findByText('使用入口 · ' + label)).toBeVisible();
+      expect(screen.getByText(/智能聊天中无法使用/)).toBeVisible();
+      expect(screen.queryByText(/当前可申请生图/)).toBeNull();
+      expect(screen.queryByRole('checkbox')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: '确认并继续' }));
+      await waitFor(() => expect(skillCreationService.confirmChatProposal).toHaveBeenCalled());
+      expect(vi.mocked(skillCreationService.confirmChatProposal).mock.calls[0][1])
+        .not.toHaveProperty('allow_model_selection');
+    },
+  );
+
   it('shows scheduled use before confirmation without publishing automatically', async () => {
     const proposal = makeProposal();
     proposal.content.catalog_metadata = { execution_modes: ['interactive', 'scheduled', 'preflight'] };

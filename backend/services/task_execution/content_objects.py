@@ -563,12 +563,25 @@ def selection_parameters(model=ContentReference):
     return parameters
 
 
-IMAGE_REVISION_GUIDANCE = (
-    ' 原样执行已保存方案直接传content_source，不重新整理或保存。'
-    + IMAGE_BLOCK_GUIDANCE +
-    '仅改输出规格时读取原options，再用base和updates只改options，保留全部未改规格、板块和素材。'
+def image_call_guidance(*, inline):
+    saved = (
+        '执行选定方案只传content_source，复制对应目录引用。顶层和content_source内均不允许options。'
+        '原稿已有规格时以原稿为准，未指定的新创作默认1K。用户未修改该条内容或规格时无需重新保存。仅改规格时先读取原options，'
+        '用save_task_text的base和updates只改options，保留全部未改规格、板块和素材，再用新回执的content_source执行。'
+    )
+    if not inline:
+        return saved
+    return saved + (
+        '仅创作全新单图时只传draft，完整要求填draft.body或非空draft.blocks，二选一。'
+        '明确的输出规格填draft.options。draft与content_source互斥，不能混传。'
+    )
+
+
+IMAGE_REVISION_DETAILS = (
+    IMAGE_BLOCK_GUIDANCE +
     '改内容时先读取所改板块，按稳定plan_id和block_id提交block_ops，提交成功后执行新回执。'
     '默认规格解析不算改稿。参数不重复写入板块text。确认和执行权限以真实用户请求及后台账本为准。')
+IMAGE_REVISION_GUIDANCE = image_call_guidance(inline=False) + IMAGE_REVISION_DETAILS
 
 
 

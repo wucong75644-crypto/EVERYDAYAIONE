@@ -38,6 +38,11 @@ class InlineRequest(Fact):
         definitions = draft.pop('$defs', {})
         properties = draft['properties']
         properties.pop('display_prefix', None)
+        properties['body']['description'] = '创作单张新图的完整要求。若按结构填写非空blocks，省略body。'
+        draft['oneOf'] = [
+            {'required': ['body'], 'properties': {'body': {'pattern': r'\S'}, 'blocks': {'maxItems': 0}}},
+            {'required': ['blocks'], 'properties': {'blocks': {'minItems': 1}, 'body': {'maxLength': 0}}},
+        ]
         properties['options'] = image_draft_options_schema(base)
         return draft, definitions
 

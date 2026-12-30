@@ -91,7 +91,7 @@ def _native_accepts(name, args, parameters):
     return offered_argument_error(name, decoded, parameters) is None
 
 
-def checked_guide(name, action, parameters, *, version, version_of):
+def checked_guide(name, action, parameters, *, version, version_of, projection=None):
     if name not in _OWNERS:
         return None
     # The owner's native schema can change between requests when settings change.
@@ -99,6 +99,10 @@ def checked_guide(name, action, parameters, *, version, version_of):
     if version_of(reviewed) != version:
         return None
     native = reviewed.to_schema()['function']['parameters']
+    if projection and name in {'generate_image', 'generate_video'} and parameters != native:
+        guide = projection(reviewed, parameters)
+        if guide:
+            return guide
     sample = _sample(name, action, native)
     if not sample:
         return None
@@ -116,15 +120,18 @@ def checked_guide(name, action, parameters, *, version, version_of):
     return guide
 
 
-def _checked_sample(name, parameters, native, sample):
+def _checked_sample(name, parameters, native, sample, *, accepts=None):
     rejection = offered_argument_error(name, sample.invalid, parameters, public=True)
     if not rejection or offered_argument_error(name, sample.valid, parameters, public=True):
         return None
     issue = json.loads(rejection)
-    field = '$.' + sample.field
+    field = '$' if sample.field == '$' else '$.' + sample.field
     if not any(item['path'] == field for item in issue['issues']):
         return None
-    if not _native_accepts(name, sample.valid, native) or _native_accepts(name, sample.invalid, native):
+    if accepts is None:
+        def accepts(args):
+            return _native_accepts(name, args, native)
+    if not accepts(sample.valid) or accepts(sample.invalid):
         return None
     return {'condition': sample.condition, 'returns': sample.returns,
             'examples': {'synthetic': True, 'valid': sample.valid,

@@ -58,15 +58,17 @@ it('keeps only delegated limits in this conversation and requires a new click', 
   expect(screen.queryByText(/委托选稿并授权发送/)).toBeNull();
 });
 
-it('waits for a persisted draft and hides the grant editor', () => {
-  render(<ImageGrantSend waitingForSource onSend={vi.fn()}/>);
-  expect(screen.getByText(/完整出稿/)).toBeDisabled();
+it('hides the grant editor without a pending draft', () => {
+  render(<ImageGrantSend enabled={false} onSend={vi.fn()}/>);
   expect(screen.queryByText('本条授权生图')).toBeNull();
 });
 it('uses display ordering, ignores internal and user rows, and never authorizes optimistic or unfinished text', () => {
   const row: Message = {id:crypto.randomUUID(), conversation_id:'c', role:'assistant', status:'completed',
-    created_at:'2026-01-01',content:[{type:'text',text:'提示词'}]};
+    created_at:'2026-01-01',content:[{type:'text',text:'提示词',content_artifact_id:'art',image_confirmation_pending:true}]};
   const next: Message = {...row,id:crypto.randomUUID(),created_at:'2026-01-02'};
+  expect(imageGrantSource('c',[row,{...next,content:[{type:'text',text:'普通回答'}]}])).toBeNull();
+  expect(imageGrantSource('c',[row,{...next,content:[{type:'text',text:'普通稿',content_artifact_id:'b'}]}])).toBeNull();
+  expect(imageGrantSource('c',[{...row,content:[...row.content,...row.content]}])).toBeNull();
   expect(imageGrantSource('c',[next,row])).toBe(next.id);
   expect(imageGrantSource('c',[row,{...next,message_kind:'tool_internal'},{...next,role:'user'}])).toBe(row.id);
   expect(imageGrantSource('c',[row],[next])).toBeNull();

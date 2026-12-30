@@ -79,6 +79,18 @@ async def original_intent(db, *, user_id, org_id, conversation_id, message_id, t
             from services.skills.message_source import SOURCE
             params_to_restore.pop(SOURCE, None)
             previous = _object(rows[0].get('request_params')) if rows else {}
+            if task_mode == 'smart' and rows and rows[0].get('type') == 'chat':
+                # Web regeneration omits most chat settings. Replay only model controls,
+                # never the previous grant, execution identity or private workflow state.
+                for key in ('thinking_effort', 'thinking_mode', 'temperature', 'top_p', 'top_k', 'max_output_tokens'):
+                    if key in previous:
+                        params_to_restore[key] = previous[key]
+                modes = ('auto', 'ask', 'plan')
+                original = previous.get('permission_mode')
+                requested = params_to_restore.get('permission_mode')
+                if original in modes:
+                    params_to_restore['permission_mode'] = (requested if requested in modes
+                        and modes.index(requested) > modes.index(original) else original)
             # A new retry/regeneration is not a fresh click on an editable card.
             if SOURCE in previous and not (isinstance(previous[SOURCE], dict) and 'replacement' in previous[SOURCE]):
                 params_to_restore[SOURCE] = previous[SOURCE]

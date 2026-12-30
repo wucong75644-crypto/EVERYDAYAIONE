@@ -343,3 +343,20 @@ async def test_ecom_confirmed_retry_checks_required_skill_without_replanning(mon
     with pytest.raises(HTTPException):
         await handler.start('message', 'conv', 'user', [], params, TaskMetadata())
     generate.assert_not_awaited()
+
+
+@pytest.mark.parametrize('original_mode,requested,expected', [
+    ('ask', 'auto', 'ask'), ('plan', 'ask', 'plan'), ('auto', 'plan', 'plan'), ('auto', None, 'auto')])
+async def test_chat_regenerate_restores_only_owned_settings(authority, original_mode, requested, expected):
+    controls = dict(thinking_effort='high', thinking_mode='default', temperature=0, top_p=.8,
+                    top_k=10, max_output_tokens=8192)
+    intent = {**INTENT, 'task_mode': 'smart'}
+    previous = dict(**controls, permission_mode=original_mode, image_grant={'items': [2]},
+                    _task_slot_id='old', operation='send', _regenerated_input_id='earlier')
+    db = History({'_skill_intent': intent}, tasks=[{'type': 'chat', 'request_params': previous}])
+    params = {'temperature': .9, '_regenerated_input_id': 'verified'}
+    if requested:
+        params['permission_mode'] = requested
+    await original_intent(db, user_id=str(ACTOR), org_id=str(ORG), conversation_id='conv',
+                          message_id='old', task_mode='smart', params_to_restore=params)
+    assert params == {**controls, 'permission_mode': expected, '_regenerated_input_id': 'verified'}

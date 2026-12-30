@@ -107,16 +107,13 @@ def _argument_case(page, usage, receipt):
     page['guidance'] = '未派发。核对原错误字段与当前定义，保留用户原始条件。暂无匹配案例。'
     if usage['status'] != 'ready' or usage.get('example_status') != 'verified':
         return
-    examples = usage['examples']
-    if 'invalid' not in examples:
-        return
-    invalid = examples['invalid']
     paths = {issue['path'] for issue in receipt.get('issues', ())}
-    if '$.' + invalid['field'] not in paths and usage.get('create'):
-        usage = usage['create']
-        examples = usage['examples']
-        invalid = examples['invalid']
-    if invalid['code'] != page['error_code'] or '$.' + invalid['field'] not in paths:
-        return
-    page.update(example_status='verified', examples=examples,
-                guidance='未派发。合成案例仅供核对字段，保留用户原始条件。' + usage['condition'])
+    for case in (usage, usage.get('mixed'), usage.get('create')):
+        if not case or 'invalid' not in case['examples']:
+            continue
+        invalid = case['examples']['invalid']
+        path = '$' if invalid['field'] == '$' else '$.' + invalid['field']
+        if invalid['code'] == page['error_code'] and path in paths:
+            page.update(example_status='verified', examples=case['examples'],
+                        guidance='未派发。合成案例仅供核对字段，保留用户原始条件。' + case['condition'])
+            return

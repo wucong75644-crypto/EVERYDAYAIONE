@@ -12,6 +12,7 @@
 | 如何区分内容、索引和展示 | [内容块协议](development/CONTENT_BLOCKS_PROTOCOL.md) | [内容块实现](../backend/services/task_execution/content_blocks.py) 和前端消费者 |
 | 产品能力、模型和页面 | [项目概览](PROJECT_OVERVIEW.md)、[前端入口](../frontend/README.md)、[消息处理](../frontend/src/hooks/handlers/README.md) | [模型接口](../backend/api/routes/models.py)、[页面路由](../frontend/src/App.tsx) |
 | Skill 如何限制工具、怎样从回复整理候选 | [Skill 工具范围与编辑](document/TECH_Skill聊天编辑.md#工具范围与必要能力) | [选中回复的来源校验](document/TECH_ARCHITECTURE.md#从聊天回复整理-skill) |
+| 选稿生图、重新生成后核对版本、授权入口 | [普通发送与选稿](document/TECH_智能聊天单次授权与技能读取.md#员工如何操作) | [动态参数与请求排查](document/TECH_工具可见性与发现盘点.md#选稿生图与逐轮排查) |
 | 工具能查到却不能直接调用、目录翻页失效 | [查找与浏览复核](document/TECH_工具可见性与发现盘点.md#查找与浏览复核) | [从能力到真实调用](document/TECH_平台架构与职责边界.md#从能力到真实调用) |
 | 工具报错后能否改参、怎样核实原单 | [按公开错误查恢复案例](document/TECH_工具可见性与发现盘点.md#按公开错误查恢复案例) | [回执关联](../backend/services/handlers/chat/catalog_recovery.py) 和 [纠错记录](../backend/services/handlers/chat/tool_argument_repairs.py) |
 | 聊天扣费能否追到工具调用 | [工具审计与聊天积分](document/TECH_平台架构与职责边界.md#工具审计与聊天积分) | [审计缺行与扣费排查](FUNCTION_INDEX.md#从界面反查) |

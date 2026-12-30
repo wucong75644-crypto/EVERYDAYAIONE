@@ -5,7 +5,7 @@ import json
 import math
 import re
 
-from services.skills.contracts import SkillError
+from services.skills.contracts import MAX_ACTIVE_SKILLS as MAX_ACTIVE_SKILLS, SkillError
 from services.skills.assets import MAX_ASSET_BYTES, public_assets, verify_asset
 
 # Legacy low-level defaults; production entry points pass configured UTF-8 budgets.
@@ -16,7 +16,6 @@ MAX_RENDERED_BYTES = 24_576
 MAX_TURN_RENDERED_BYTES = 49_152
 MAX_DIRECTORY_BYTES = 12_288
 MAX_DIRECTORY_ENTRIES = 32
-MAX_ACTIVE_SKILLS = 4
 MAX_ARGUMENTS = 16
 _VARIABLE = re.compile(r"\{\{args\.([a-z][a-z0-9_]{0,31})\}\}")
 _ASSET_REFERENCE = re.compile(r'\[\[asset:([a-z][a-z0-9_-]{0,63})\]\]')

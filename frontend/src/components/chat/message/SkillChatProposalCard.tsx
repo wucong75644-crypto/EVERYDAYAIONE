@@ -116,6 +116,15 @@ function Proposal({ proposalId, fallbackTitle, conversationId, messageId }: Prop
     } finally { setBusy(false); }
   };
 
+  const executionModes = proposal?.content.catalog_metadata?.execution_modes;
+  const modes = Array.isArray(executionModes) ? executionModes : ['interactive'];
+  const interactive = modes.includes('interactive');
+  const scheduled = modes.includes('scheduled');
+  const scenarios = [
+    ...(interactive ? ['聊天'] : []), ...(scheduled ? ['定时任务'] : []),
+    ...(!interactive && !scheduled && modes.includes('preflight') ? ['预检'] : []),
+  ].join('与') || '无可用入口';
+
   const act = async (operation: 'confirm' | 'cancel') => {
     if (!current() || !proposal || busy) return;
     setBusy(true); setError('');
@@ -123,7 +132,7 @@ function Proposal({ proposalId, fallbackTitle, conversationId, messageId }: Prop
       if (operation === 'confirm') {
         const result = await skillCreationService.confirmChatProposal(proposalId, {
           expected_version: proposal.version, content_sha256: proposal.content_sha256, target_scope: target,
-          ...(allowModelSelection ? { allow_model_selection: true } : {}),
+          ...(interactive && allowModelSelection ? { allow_model_selection: true } : {}),
         });
         if (!current()) return;
         generation.current++;
@@ -184,10 +193,11 @@ function Proposal({ proposalId, fallbackTitle, conversationId, messageId }: Prop
     </header>
     <div className="space-y-3 px-4 py-4">
       <div><p className="text-xs font-medium text-text-secondary">用途</p><p className="mt-1 whitespace-pre-wrap text-sm text-text-primary">{proposal.content.description || '未填写用途说明'}</p></div>
-      <p className="text-xs text-text-secondary">适用场景：{Array.isArray(metadata.execution_modes) && metadata.execution_modes.includes('scheduled') ? '聊天与定时任务；发布后可在任务确认表单选择固定版本。' : '聊天使用。'}</p>
+      <p className="text-xs text-text-secondary">适用场景：{scenarios}{scheduled ? '；发布后可在任务确认表单选择固定版本。' : '使用。'}</p>
       <div className="space-y-1 break-words text-xs leading-5">
-        <p>使用入口 · {entries.map(mode => entryLabels[mode] || mode).join('、')}</p>
-        {!entries.includes('smart') ? <p className="text-amber-700">智能聊天中无法使用此 Skill。{awaiting && '如果希望在聊天中使用，请先修改候选，加入智能聊天入口。'}</p>
+        <p>使用入口 · {interactive ? entries.map(mode => entryLabels[mode] || mode).join('、') : scenarios}</p>
+        {!interactive ? <p className="text-amber-700">智能聊天中无法使用此 Skill。</p>
+          : !entries.includes('smart') ? <p className="text-amber-700">智能聊天中无法使用此 Skill。{awaiting && '如果希望在聊天中使用，请先修改候选，加入智能聊天入口。'}</p>
           : access ? <>
             <p>智能聊天 · {access.image}</p>
             {access.warnings.map(reason => <p className="text-amber-700" key={reason}>{reason}</p>)}
@@ -219,7 +229,7 @@ function Proposal({ proposalId, fallbackTitle, conversationId, messageId }: Prop
         {!targetAvailable && <p role="alert" className="mt-2 text-xs text-amber-700">当前组织已关闭此发布范围，请选择其他范围或联系组织管理员。</p>}
         {Object.values(proposal.available_targets || {}).every(value => value === false) && <p role="alert" className="mt-2 text-xs text-amber-700">当前组织已关闭 AI Skill 创建权限，此候选无法确认。</p>}
       </fieldset>}
-      {awaiting && <label className="flex items-center gap-2 text-xs text-text-secondary">
+      {awaiting && interactive && <label className="flex items-center gap-2 text-xs text-text-secondary">
         <input type="checkbox" checked={allowModelSelection} disabled={busy || !targetAvailable}
           onChange={event => setAllowModelSelection(event.target.checked)} />
         允许 AI 在相关任务中按需使用此 Skill

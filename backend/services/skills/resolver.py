@@ -12,6 +12,15 @@ from services.skills.contracts import (
 from services.skills.discovery_policy import discoverable
 
 
+def matches_skill_entry(metadata: SkillCatalogMetadata, *, conversation_scope: ConversationScope,
+                        task_mode: SkillTaskMode, agent_domain: AgentDomain, execution_mode: ExecutionMode,
+                        actor_user_id: UUID | str) -> bool:
+    """Only static applicability. Permissions, assignments and feature gates remain separate."""
+    return (conversation_scope in metadata.conversation_scopes and task_mode in metadata.task_modes
+            and agent_domain in metadata.agent_domains and execution_mode in metadata.execution_modes
+            and (not metadata.actor_user_ids or any(str(uid) == str(actor_user_id) for uid in metadata.actor_user_ids)))
+
+
 class SkillSummary(Contract):
     """The complete public allowlist; never serialize a package/revision row."""
 
@@ -128,11 +137,9 @@ class SkillResolver:
                     continue
                 if candidate.scope_kind == "platform" and candidate.package_org_id is not None:
                     continue
-            if (context.conversation_scope not in metadata.conversation_scopes
-                    or context.task_mode not in metadata.task_modes
-                    or context.agent_domain not in metadata.agent_domains
-                    or context.execution_mode not in metadata.execution_modes
-                    or (metadata.actor_user_ids and context.actor_user_id not in metadata.actor_user_ids)
+            if (not matches_skill_entry(metadata, conversation_scope=context.conversation_scope,
+                                        task_mode=context.task_mode, agent_domain=context.agent_domain,
+                                        execution_mode=context.execution_mode, actor_user_id=context.actor_user_id)
                     or not set(metadata.required_permissions) <= context.permissions
                     or not set(metadata.required_feature_flags) <= context.enabled_feature_flags):
                 continue

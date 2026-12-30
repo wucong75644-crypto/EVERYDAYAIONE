@@ -192,3 +192,37 @@ async def test_explicit_saved_content_can_still_adopt_its_exact_version(resoluti
         owner = c.execute('SELECT owner_task_id FROM agent_task_states WHERE root_task_id=%s', (old['task'],)).fetchone()[0]
         assert str(owner) == (current if fault == 'valid' else old)['task']
         assert not c.execute('SELECT count(*) FROM credit_transactions WHERE task_id=%s', (current['task'],)).fetchone()[0]
+
+
+async def test_regeneration_scope_survives_actor_checkpoint(resolution_db):
+    from types import SimpleNamespace
+    from core.local_db import AsyncLocalDBClient
+    from services.task_execution.database_scope import task_database
+    from services.task_execution.request_catalog import bind_regeneration
+
+    old, new, current, source, _ = chain(resolution_db)
+    with psycopg.connect(resolution_db) as c:
+        c.execute('UPDATE messages SET content=(SELECT content FROM messages WHERE id=%s) WHERE id=%s',
+                  (old['message'], new['message']))
+        c.execute('UPDATE tasks SET request_params=%s WHERE id=%s',
+                  (Jsonb(dict(operation='regenerate', _regenerated_input_id=old['message'])), new['task']))
+    with connect(current) as c:
+        snapshot = c.execute('SELECT read_agent_request_context(%s,%s)', (current['task'], current['token'])).fetchone()[0]
+    client = AsyncLocalDBClient(psycopg.conninfo.make_conninfo(resolution_db, user='everydayai'),
+                                min_size=1, max_size=1)
+    await client.open()
+    try:
+        scoped = task_database(client, SimpleNamespace(actor_user_id=current['user'], org_id=None))
+        await bind_regeneration(scoped, snapshot, dict(user_id=current['user'], conversation_id=current['conv']))
+    finally:
+        await client.close()
+    assert snapshot['regenerated_source_tasks'] == [old['task']]
+    fresh = {'messages': [{'role': 'user', 'content': source['message']}], rr.CONTEXT: snapshot}
+    with connect(current) as c:
+        c.execute("SELECT save_generation_checkpoint(%s,%s,'after_tool',%s)", (current['task'], current['token'], Jsonb(fresh)))
+        persisted = c.execute('SELECT state FROM conversation_turn_checkpoints WHERE task_id=%s',
+                              (current['task'],)).fetchone()[0]
+    assert persisted[rr.CONTEXT] == snapshot
+    merged = payload(source, persisted, task_id=current['task'], turn_id=current['turn'], model_round=1,
+                     usage={}, observation=FollowupObservation(relation='continue', evidence=(source['message'],)))
+    assert merged[rr.CONTEXT] == merged['_task_followup_input_checkpoint'][rr.CONTEXT] == snapshot

@@ -22,6 +22,19 @@
 - 再看 `example_status`。仅 `verified` 返回[合成正反例](../../backend/services/tools/definitions/usage.py)。核对当前公开结构与隔离的原生参数校验，正例应通过，反例应被拒绝。验证不执行示例，也不能证明真实业务已完成。`missing` 时没有适用专例，不能照搬旧版本。托管工具标为 `hosted`。
 - 对照[用法测试](../../backend/tests/test_catalog_usage_24.py)，把网页搜索反例中的 `q` 与正例的 `query` 对比，日期和来源应保持一致。文件检索用 `keyword`。反例的 `MODEL_TOOL_ARGUMENTS_INVALID` 和 `not_dispatched` 描述示例预期，不能据此对用户请求自动改参、重试或判定执行结果。
 
+## 选稿生图与逐轮排查
+
+先通过 `find_available_tools` 查询 `{"mode":"usage","tool":"generate_image"}`。[动态用法](../../backend/services/handlers/chat/media_usage.py)核对当轮投放的参数和实际解析器。短引用示例只用于说明格式，合成引用不可执行，示例中的选项不代表用户选择。执行时按用户要求从当前目录复制对应引用，不能跨轮沿用示例。对照[动态用法测试](../../backend/tests/test_dynamic_media_usage.py)。
+
+| 用户要求 | 模型按当前定义提交 |
+| --- | --- |
+| 按第二稿原样出图 | 只传所选稿件的 `content_source`。若投放短引用，使用当轮 `content_ref` 和实际稿号 `item_index`。不混填 `draft`，顶层和引用内部均不传 `options`。后台按所选版本组装正文、素材和规格。 |
+| 明确改变已有稿件规格 | 先核对已存规格和默认值。确有变化时，用 `save_task_text` 的 `base` 和 `updates` 更新规格，执行新回执所指版本。默认规格不变时无需另存。 |
+| 独立创作一张新图 | 仅在本轮开放 `draft` 时使用。正文用 `draft.body` 或非空 `draft.blocks`，二选一。用户明确指定的规格放在 `draft.options`。 |
+| 编辑所选图片或执行已有原生策划 | 单图编辑使用当轮 `image_ref` 和编辑指令。仅在投放原始定位字段时改用底图消息和从零起算的内容索引定位。只开放 `plan_source` 时，使用相应的真实策划条目。两个入口的参数不能互换。 |
+
+核对[重新生成后的稿件归属](TECH_智能聊天单次授权与技能读取.md#重新生成回复后如何选稿)后，再对照[请求记录](../../backend/services/agent/observability/model_request.py)。私有检查点 `_model_wire_v1` 保留最近一轮的请求信息。单次工具定义超过 64 KiB 时省略完整定义，`schema_omitted=true` 不能据此判断工具未投放。`_model_wire_history_v1` 最多保留最近 24 条请求摘要，可按轮号核对协议、工具摘要、图片输入数量及生图参数结构。结构摘要限用白名单字段，不含用户正文、示例值或图片地址。用 `_model_responses_v1` 对照模型返回的调用，再查工具校验和实际受理回执。请求记录只能说明准备发送的内容，不能证明供应商已执行或图片已送达。见[协议测试](../../backend/tests/test_model_reasoning_contract.py)。
+
 ## 按公开错误查恢复案例
 
 例如网页搜索收到参数错误，模型可以直接核对当前定义，也可以向 `find_available_tools` 传 `{"mode":"recovery","tool":"web_search","error_code":"MODEL_TOOL_ARGUMENTS_INVALID"}`。有动作时带原 `action`，同码有多笔时可带宿主回传的原调用 `call_id`。不混传查找、分类或分页条件，不接受自报的提交状态。

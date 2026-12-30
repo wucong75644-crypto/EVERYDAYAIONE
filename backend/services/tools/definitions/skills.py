@@ -1,5 +1,7 @@
 """Tools that prepare reviewable Skill candidates; none can save or publish."""
 
+from services.skills.contracts import MAX_CHAT_SKILL_BODY_CHARS, MAX_CHAT_SKILL_DEPENDENCIES
+
 from ..spec import DiscoveryEntry, Exposure, ToolAvailability, ToolPolicyRules, ToolSpec
 
 
@@ -93,15 +95,19 @@ def _schema_prepare_skill_draft():
             'parameters': {
                 'type': 'object', 'additionalProperties': False,
                 'required': ['name', 'description', 'body'],
-                'if': {'required': ['workflow_output_profile'],
-                       'properties': {'workflow_output_profile': {'type': 'null'}}},
+                'if': {'anyOf': [
+                    {'required': ['workflow_output_profile'],
+                     'properties': {'workflow_output_profile': {'type': 'null'}}},
+                    {'not': {'anyOf': [{'required': [key]} for key in (
+                        'workflow_output_profile', 'target_package_id', 'target_skill_name')]}},
+                ]},
                 'then': {'properties': {'required_skills': {'maxItems': 0}}},
                 'dependentRequired': {key: [other for other in personal if other != key] for key in personal},
                 'not': {'required': ['target_skill_name', 'target_package_id']},
                 'properties': {
                     'name': {'type': 'string', 'minLength': 1, 'maxLength': 200},
                     'description': {'type': 'string', 'minLength': 1, 'maxLength': 2000, 'pattern': r'\S'},
-                    'body': {'type': 'string', 'minLength': 1, 'maxLength': 50000, 'pattern': r'\S',
+                    'body': {'type': 'string', 'minLength': 1, 'maxLength': MAX_CHAT_SKILL_BODY_CHARS, 'pattern': r'\S',
                              'description': 'Skill 的可复用正文，写明步骤、约束和缺项处理。需要原图参与生成时，逐项绑定运行时提供的真实图片引用和角色，materials 中 usage=input；仅供理解的资料用 analysis。不要写死图片地址或引用编号。'},
                     'intended_use': {'type': 'string', 'enum': ['chat', 'scheduled_task'],
                                      'description': '明确用于持续或定时任务时选 scheduled_task；普通新建默认 chat，修改省略保留原用途。'},
@@ -122,9 +128,9 @@ def _schema_prepare_skill_draft():
                         'description': '仅列出当前平台已登记且执行此方法必需的能力标识。声明不授予权限。'},
                     'workflow_output_profile': {'enum': ['content-blocks-v1', 'reference-prompts-v1', 'ecommerce-image-plan-v1', None],
                         'description': '需要分项保存、修改或选稿接续的图像方案用 content-blocks-v1，数量和版式按用户要求。仅原生电商策划流程用 ecommerce-image-plan-v1。旧稿修改省略可保留原协议。普通指导类省略，移除时传 null 并清除依赖。声明输出不授予工具权限。'},
-                    'required_skills': {'type': 'array', 'maxItems': 4, 'uniqueItems': True,
+                    'required_skills': {'type': 'array', 'maxItems': MAX_CHAT_SKILL_DEPENDENCIES, 'uniqueItems': True,
                         'items': {'type': 'string', 'pattern': '^[a-z][a-z0-9_-]{0,63}$'},
-                        'description': '只填写已知且确需共同使用的 Skill 标识。缺少依赖时无法激活该流程。'},
+                        'description': '仅工作流可声明依赖。新建时须同时填写 workflow_output_profile。只填写已知且确需共同使用的 Skill 标识。缺少依赖时无法激活该流程。'},
                     'source_message_ids': {'type': 'array', 'maxItems': 40, 'uniqueItems': True,
                                            'description': '按用户当前要求新建时省略，平台自动关联对话。仅明确引用本会话已完成的历史助手回复且已知真实消息 ID 时填写。不得填用户消息、任务号、未完成回复或猜测的 ID。',
                                            'items': {'type': 'string', 'format': 'uuid'}},

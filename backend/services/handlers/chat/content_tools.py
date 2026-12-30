@@ -158,6 +158,18 @@ def bind_image_selection(runtime, request, state, reference):
     evidence = selection.regenerate
     from services.task_execution.request_resolution import ordinary_chat
     if ordinary_chat(runtime):
+        from services.task_execution.request_resolution import context, groups
+        replaced = (context(runtime) or {}).get('regenerated_source_tasks')
+        if replaced and (any(a.id == selection.artifact_id and str(a.source_task_id) in replaced
+                             for a in getattr(state, 'artifacts', ())) or any(
+                g['artifact_id'] == selection.artifact_id and g.get('creation_task_id') in replaced
+                for g in groups(runtime))):
+            from services.chat_quotes import text_quotes
+            from services.task_execution.selection_offer import current
+            grant = current(runtime, request)
+            if not ((grant and grant[2].id == selection.artifact_id)
+                    or any(q.source_artifact_id == selection.artifact_id for q in text_quotes(request.content))):
+                raise ValueError('CONTENT_REGENERATED_SOURCE_AMBIGUOUS')
         if evidence is None:
             return reference, {}
         receipt = content_objects.content_image_receipts(state).get((selection.artifact_id, selection.item_index))
@@ -553,12 +565,15 @@ CATALOG_READERS = {'browse': _browse, 'usage': _usage, 'recovery': _recovery}
 DISCOVERY_SCHEMA = schema(
     DISCOVER,
     '查找当前可用工具。单传 query（精确工具名或简短目标）查找候选。'
+    '未命中时缩短为动作和对象，或改用分类浏览。check_next_turn 需等待下一轮定义，不能直接调用。'
     '只读浏览用 mode=browse，省略 category 列分类，传返回的分类列工具。'
     '续页保持原分类并传 next_cursor 为 cursor。'
     '查用法与示例用 mode=usage、tool（工具名），可指定 action（动作名）。'
+    '同名工具在不同轮次的字段可能变化。以当前parameters为准，示例中的合成引用不能照抄。'
     '工具名用于调用和工具范围，capability 是已登记能力标识，仅在方法确实依赖时填写，不可猜测。'
     '本轮控制工具可用精确名称查询当前参数。查询不会授予权限。'
     '查恢复案例用 mode=recovery、tool、error_code（公开错误标识），可指定 action 和原调用 call_id。'
+    '未派发的参数错误按回执修正；已受理、状态未知或纠错次数耗尽时不要重新提交。'
     '分开查询。浏览和查例不加载工具、不查单、不重发，调用以实际提供的定义为准。',
     {'query': {'type': 'string', 'minLength': 1, 'maxLength': 160},
      'mode': {'type': 'string', 'enum': list(CATALOG_READERS)},
@@ -633,7 +648,6 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
     """Project the one entry contract selected by the current workflow."""
     from services.task_execution.reference_boundary import ModelReferenceBoundary
     from services.task_execution.content_objects import ContentReference, ImageContentReference, selection_parameters
-    from services.handlers.image_size_requirements import SIZE_GUIDANCE
     result=[]
     for original in tools:
         name=original.get('function',{}).get('name')
@@ -705,7 +719,7 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
                         function['description'] += ' 结构案例不替用户选图；各方案显式materials为完整集合，按真实用途填写，风格图需用于生图时也是input。'
             if saved_text_available:
                 from services.task_execution.content_objects import IMAGE_REVISION_GUIDANCE
-                function['description'] += IMAGE_REVISION_GUIDANCE
+                function['description'] += ' 调用generate_image时，' + IMAGE_REVISION_GUIDANCE
             for key in excluded:
                 parameters['properties'].pop(key, None)
             forms = [rule for rule in parameters.pop('oneOf', ())
@@ -768,20 +782,18 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
                 'properties': {'content_source': parameters['properties']['content_source']}, 'required': ['content_source']}
             media = '一张图片' if name == 'generate_image' else '一段短视频'
             tool['function']['description'] = (
-                f'异步生成{media}。执行已有稿件时，按标题、序号或最近修订从成果目录选中条目，'
-                '直接把该条的content_source作为同名参数提交，无需重新保存。'
+                f'异步生成{media}。执行已有稿件时，按标题、序号或最近修订从成果目录选中条目。'
                 '后台逐字读取选中条目的原文及已确定的执行规格；受理后由页面展示进度和结果。'
                 + (' 已绑定的图自动复用。继续其余条目时跳过已有受理或结果的项；用户明确换图时只替换此次参考图。'
                    '用户明确要求重做已完成项时，使用同一 content_source 并在 regenerate 填写重做要求。查询或重试原单时省略。'
-                   '每次调用处理一张图。多张已选且相互独立的图片按条目顺序在同一轮提交各自的调用。' + SIZE_GUIDANCE
-                   if name == 'generate_image' else ' 仅接受文字脚本，不传图片素材；不支持视频剪辑。')
+                   '每次调用处理一张图。多张已选且相互独立的图片按条目顺序在同一轮提交各自的调用。'
+                   if name == 'generate_image' else '直接把该条的content_source作为同名参数提交，无需重新保存。仅接受文字脚本，不传图片素材；不支持视频剪辑。')
             )
             if name == 'generate_image':
-                from services.task_execution.content_objects import IMAGE_REVISION_GUIDANCE
-                tool['function']['description'] = tool['function']['description'].replace(
-                    '直接把该条的content_source作为同名参数提交，无需重新保存。',
-                    '用户未修改该条内容或规格时，直接把该条的content_source作为同名参数提交，无需重新保存。')
-                tool['function']['description'] += IMAGE_REVISION_GUIDANCE
+                from services.task_execution.content_objects import IMAGE_REVISION_DETAILS, image_call_guidance
+                tool['function']['description'] = (
+                    image_call_guidance(inline=inline_image) + IMAGE_REVISION_DETAILS
+                    + tool['function']['description'])
             if name == 'generate_image' and reuse_source:
                 tool['function']['description'] += (
                     ' 这轮要沿用已有原稿。目录未定位时先查会话原文；'
@@ -819,12 +831,12 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
                 if definitions:
                     projected['$defs'] = definitions
                 tool['function']['description'] += (
-                    ' 创作单张新图时用 draft 提供创作要求。'
                     '用户指定已有提示词时先定位原稿，找不到就请用户补充。'
-                    '填写完整创作要求body，并按draft.materials的字段说明绑定所用图片。'
+                    '按draft.materials的字段说明绑定所用图片。'
                     '画布与分辨率由后台依据用户明确要求、编辑底图和默认规则确定；'
-                    '用户未明确规格时，不在body或options自行声明比例、像素或分辨率。'
-                    '系统保存原稿并提交，不需要先调用save_task_text。'
+                    '用户未明确规格时，不在draft.body或draft.options自行声明比例、像素或分辨率。'
+                    '尺寸字段仅按draft.options定义填写。'
+                    '新图由系统保存原稿并提交，不需要先调用save_task_text。'
                     '只改提示词时使用保存工具；多张图或已有策划继续用content_source。'
                 )
 
@@ -970,6 +982,7 @@ def discover_by_key(context, query: str, blocked=(), *, registry=None, offers=No
         if exact:
             exact_matches.append({'name': spec.name, 'description': offer_summary(description)})
             continue
+        rank = score = 0
         if spec.discovery:
             entries = registry.discovery_entries(spec, context, actions=actions)
             if properties is not None and spec.policy_rules.optional_effects:
@@ -977,8 +990,9 @@ def discover_by_key(context, query: str, blocked=(), *, registry=None, offers=No
             rank = max((_reviewed_rank(entry, term) for entry in entries for term in terms), default=0)
             if rank:
                 rank += 1  # Reviewed matches precede both legacy tiers.
-            score = 0
-        else:
+        # Existing single-action aliases retain their prefix and negation handling.
+        if not spec.discovery or (not rank and spec.name in _LEGACY_ALIASES and actions is None
+                                  and not spec.policy_rules.optional_effects):
             rank, score = _legacy_score(spec, description, query, words, actions, terms)
             leading_alias |= rank == 2
         if rank:

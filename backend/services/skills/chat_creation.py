@@ -19,6 +19,7 @@ from services.changeset.service import ChangeSetService
 from services.skills.authoring import SkillAuthoring
 from services.skills.authoring_contracts import DraftContent
 from services.skills.contracts import (
+    MAX_CHAT_SKILL_BODY_CHARS, MAX_CHAT_SKILL_DEPENDENCIES,
     CapabilityKey, Contract, CoordinationContract, SkillCatalogMetadata, SkillError, SkillKey, SkillToolScope, TaskStageContract,
 )
 from services.skills.creation_policy import for_organization
@@ -30,7 +31,7 @@ class ChatSkillCandidate(Contract):
     """Model-editable fields only. The server reads trusted drafts separately."""
     name: str = Field(min_length=1, max_length=200)
     description: str = Field(min_length=1, max_length=2000)
-    body: str = Field(min_length=1, max_length=50_000)
+    body: str = Field(min_length=1, max_length=MAX_CHAT_SKILL_BODY_CHARS)
     task_modes: tuple[Literal['smart', 'image-i2i', 'image-t2i', 'image-ecom', 'video'], ...] | None = Field(
         default=None, min_length=1, max_length=5,
     )
@@ -46,7 +47,7 @@ class ChatSkillCandidate(Contract):
 
     required_capabilities: tuple[CapabilityKey, ...] | None = Field(default=None, max_length=64)
     workflow_output_profile: Literal['reference-prompts-v1', 'content-blocks-v1', 'ecommerce-image-plan-v1'] | None = None
-    required_skills: tuple[SkillKey, ...] | None = Field(default=None, max_length=4)
+    required_skills: tuple[SkillKey, ...] | None = Field(default=None, max_length=MAX_CHAT_SKILL_DEPENDENCIES)
     intended_use: Literal['chat', 'scheduled_task'] | None = None
 
     tool_scope: SkillToolScope | None = None
@@ -90,10 +91,11 @@ class ChatSkillCandidate(Contract):
             registration['task_stage'] = TaskStageContract(output_profile=profile, restriction_scope='phase') if profile else None
         if self.required_skills is not None and 'workflow_output_profile' not in self.model_fields_set:
             coordination = base_metadata.coordination
-            if coordination is None or coordination.kind != 'workflow':
-                raise ValueError('SKILL_WORKFLOW_PROFILE_REQUIRED')
-            registration['coordination'] = CoordinationContract(kind='workflow', claims=coordination.claims,
-                requires=self.required_skills)
+            if coordination and coordination.kind == 'workflow':
+                registration['coordination'] = CoordinationContract(
+                    kind='workflow', claims=coordination.claims, requires=self.required_skills)
+            elif self.required_skills:
+                raise _DeclarationError('声明依赖前请填写 workflow_output_profile。普通指导类请省略 required_skills。')
         if self.required_capabilities is not None:
             registration['required_capabilities'] = self.required_capabilities
         if self.required_capabilities is not None or self.tool_scope is not None:
@@ -420,7 +422,7 @@ def read_personal_skill_for_edit(db, settings, *, actor_id: str, org_id: str | N
     if current_draft and current_draft.get('status') != 'published':
         raise ValueError('SKILL_EDIT_DRAFT_CONFLICT')
     base = authoring.read_revision_for_chat_edit(package_id, detail['available_revision'])
-    if len(base['content'].body.encode('utf-8')) > 50_000:
+    if len(base['content'].body) > MAX_CHAT_SKILL_BODY_CHARS:
         raise ValueError('SKILL_CHAT_EDIT_BODY_TOO_LARGE')
     content = base['content']
     editable_data = {
@@ -596,7 +598,7 @@ def create_proposal(db, settings, *, actor_id: str, org_id: str | None,
         base = personal_authoring.read_revision_for_chat_edit(
             candidate.target_package_id, candidate.expected_target_revision,
         )
-        if len(base['content'].body.encode('utf-8')) > 50_000:
+        if len(base['content'].body) > MAX_CHAT_SKILL_BODY_CHARS:
             raise ValueError('SKILL_CHAT_EDIT_BODY_TOO_LARGE')
     if not candidate.target_skill_name:
         try:
@@ -878,7 +880,7 @@ async def chat_access_preview(db, actor, org, conversation, raw_metadata, settin
     from services.permissions.checker import PermissionChecker
     from services.permissions.permission_points import PERMISSIONS
     from services.skills.recommendation_service import available_capabilities
-    from services.skills.resolver import skill_tool_ceiling
+    from services.skills.resolver import matches_skill_entry, skill_tool_ceiling
     from services.tools.catalog import build_capability_catalog, request_catalog
     from services.tools.runtime_context import catalog_context
 
@@ -893,11 +895,20 @@ async def chat_access_preview(db, actor, org, conversation, raw_metadata, settin
     required = set(metadata.required_permissions)
     permissions = await PermissionChecker(db).check_many(actor, org, required & PERMISSIONS.keys())
     warnings = []
+    if not matches_skill_entry(metadata, conversation_scope='user', task_mode='smart',
+                               agent_domain='general', execution_mode='interactive', actor_user_id=actor):
+        warnings.append('当前 Skill 不适用于此账号的个人智能聊天')
     if required - permissions:
         warnings.append('当前账号缺少必要权限')
     if any(getattr(settings, key, False) is not True for key in metadata.required_feature_flags):
         warnings.append('必要功能开关未开启')
     restricted = bool(warnings)
+    dependencies = metadata.coordination.requires if metadata.coordination else ()
+    if dependencies:
+        warnings.append('需同时启用依赖 Skill · ' + '、'.join(dependencies))
+    if len(dependencies) > MAX_CHAT_SKILL_DEPENDENCIES:
+        warnings.append('当前流程与依赖数量超过单轮激活上限')
+        restricted = True
     declared = metadata.tool_scope.names if metadata.tool_scope else metadata.allowed_tool_names
     unresolved = sorted(set(declared) - available)
     if unresolved:
@@ -919,6 +930,8 @@ async def chat_access_preview(db, actor, org, conversation, raw_metadata, settin
         image = '当前工具范围或能力限制了生图'
     elif 'generate_image' not in available:
         image = '当前工具策略限制了生图'
+    elif dependencies:
+        image = '需先核对依赖 Skill 是否已启用，执行时仍需核验授权和额度'
     else:
         image = '当前可申请生图，执行时仍需核验授权和额度'
     return {'warnings': warnings, 'image': image}

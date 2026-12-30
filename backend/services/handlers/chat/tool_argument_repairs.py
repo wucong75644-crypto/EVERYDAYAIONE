@@ -144,6 +144,8 @@ _SOURCE_RECOVERY = {
     'CONTENT_MATERIAL_ROLE_TOO_LONG': ('reload_source',
         '同图输入用途合并超过200字。读取所选稿件并精简材料role，保留原图、usage与正文。'),
     'IMAGE_CANVAS_BINDING_INVALID': ('stop', CANVAS_STOP),
+    'CONTENT_REGENERATED_SOURCE_AMBIGUOUS': ('reload_source',
+        '未提交。所选是重新生成前的旧稿。请读取对应新稿并核对来源，不能按标题或序号替代；无法核实时请用户引用具体方案。'),
     'CONTENT_IMAGE_REGENERATION_UNCONFIRMED': ('repair_arguments',
         'regenerate只用于按原稿再生成。修改图片时填写底图 source_message_id、source_content_index 及 edit_instruction；不重新执行旧提示词。'),
     'CHAT_INLINE_IMAGE_SELECTION_CONFLICT': (
