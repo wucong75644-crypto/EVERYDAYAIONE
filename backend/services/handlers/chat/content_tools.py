@@ -347,6 +347,9 @@ def ordinary_draft_tools(tools):
         function = tool['function']
         function['description'] = ORDINARY_DRAFT_INSTRUCTION + '\n' + function['description']
         parameters = function['parameters']
+        if 'method_skill_id' in parameters['properties']:
+            result.append(tool)
+            continue
         parameters['examples'] = [
             {'text': '## 产品静物图提示词\n\n米白色手账本置于窗边，柔和侧光，保留封面真实结构与文字。',
              'delivery_complete': True, 'continue_execution': False},

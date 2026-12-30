@@ -305,9 +305,8 @@ async def _publish_and_verify(monkeypatch, raw_db, settings, facts, state, *, ev
 
 
 @pytest.mark.asyncio
-async def test_session_rejects_second_declared_image_method(monkeypatch, environment):
+async def test_session_allows_two_compatible_declared_image_methods(monkeypatch, environment):
     from services.skills.binding_repository import SkillBindingRepository
-    from services.skills.coordination import CompositionConflict
 
     actor = str(environment.actor)
     repository = SkillBindingRepository(environment.pool, DatabaseScope(
@@ -315,8 +314,6 @@ async def test_session_rejects_second_declared_image_method(monkeypatch, environ
     created = [await _create_from_chat(monkeypatch, environment, 'content-blocks-v1') for _ in range(2)]
     first, second = [skill for _, skill, _ in created]
     first_id = repository.add_binding(environment.conversation, first)
-    with pytest.raises(CompositionConflict, match='SKILL_WORKFLOW_CONFLICT') as rejected:
-        repository.add_binding(environment.conversation, second)
-    assert set(rejected.value.keys) == {first.skill_key, second.skill_key}
-    remaining, = repository.bindings(environment.conversation)
-    assert remaining['id'] == first_id and remaining['available']
+    second_id = repository.add_binding(environment.conversation, second)
+    bindings = repository.bindings(environment.conversation)
+    assert {row['id'] for row in bindings if row['available']} == {first_id, second_id}

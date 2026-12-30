@@ -1062,8 +1062,10 @@ def test_chat_plan_contract_preserves_user_method_without_granting_execution():
     metadata = draft.catalog_metadata
     assert metadata.task_stage.output_profile == 'content-blocks-v1'
     assert metadata.task_stage.restriction_scope == 'phase'
-    claim, = metadata.coordination.claims
-    assert (claim.scope, claim.method, claim.actions) == ('image.prompting', 'image.prompt', ('plan',))
+    assert metadata.coordination.kind == 'guidance' and not metadata.coordination.claims
+    for profile in ('reference-prompts-v1', 'ecommerce-image-plan-v1'):
+        alternate = ChatSkillCandidate(**method, workflow_output_profile=profile).draft_content()
+        assert alternate.catalog_metadata.coordination == metadata.coordination
     assert metadata.tool_scope.mode == 'inherit'
     assert not metadata.model_selectable and not metadata.required_capabilities
     assert draft.body == method['body']

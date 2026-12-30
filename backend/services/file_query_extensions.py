@@ -30,6 +30,10 @@ _SKIP_SEARCH_DIRS = frozenset({
 })
 
 
+def listing_count(total: int, truncated: bool) -> str:
+    return f"仅显示 {total} 项（结果不完整）" if truncated else f"共 {total} 项"
+
+
 class FileQueryExtensionsMixin:
     """文件查询 + 编辑操作扩展"""
 
@@ -107,7 +111,7 @@ class FileQueryExtensionsMixin:
             return f"目录为空: {path}"
 
         total = len(data["dirs"]) + len(data["files"])
-        lines = [f"目录: {path} | 共 {total} 项"]
+        lines = [f"目录: {path} | {listing_count(total, data['truncated'])}"]
         lines.append("─" * 60)
         for d in data["dirs"]:
             lines.append(f"  [目录] {d['name']}/\t\t{d['modified']}")

@@ -107,6 +107,17 @@ def checked_guide(name, action, parameters, *, version, version_of, projection=N
     if not sample:
         return None
     guide = _checked_sample(name, parameters, native, sample)
+    if guide and name == 'file_search':
+        path = '报表/销售明细.xlsx'
+        for key, example in (
+            ('path', Example({'path': path}, {'path': [path]}, 'path',
+                             '完整相对路径用单个字符串，原样保留文件名。', '文件定位信息，不代表已读取表格内容')),
+            ('query_correction', Example(sample.valid, {'query': sample.valid['keyword']}, 'query',
+                                         '按名称搜索使用 keyword，不接受 query。', '仅在本次搜索范围内定位候选')),
+        ):
+            checked = _checked_sample(name, parameters, native, example)
+            if checked:
+                guide[key] = checked
     if guide and name == 'prepare_skill_draft':
         new = dict(name='两稿选用', description='根据素材提出两个可选方案。',
                    body='结合用户素材分项保存两份完整稿件，选定后再按要求执行。', intended_use='chat',

@@ -18,9 +18,10 @@
 
 [候选工具](../../backend/services/tools/definitions/skills.py)与[候选构造](../../backend/services/skills/chat_creation.py)共用[上限定义](../../backend/services/skills/contracts.py)。聊天新建、读回、编辑和替换的正文上限均按 50,000 个字符计算。工具请求整体大小和运行时上下文预算另行检查。
 
-- 普通指导类新建时省略 `workflow_output_profile`，不声明依赖或传空列表。需要逐项保存、改稿与选稿时，可用 `content-blocks-v1`。原图参与生成须绑定运行时提供的真实图片引用并声明 `usage=input`，仅分析的资料用 `analysis`。
+- 聊天新建默认提交名称、描述、可复用正文和实际需要的输出协议。没有明确的工具限制时省略 `tool_scope`。默认省略 `required_capabilities`，仅填写平台明确提供且执行必需的已登记标识，不从工具名或业务步骤推测。
+- 普通指导类新建时省略 `workflow_output_profile`，不声明依赖或传空列表。图像方案需要逐项保存、改稿或选稿接续时，指定 `workflow_output_profile`（例如 `content-blocks-v1`），并在正文写明用 `save_task_text` 分项保存。新建时仅声明输出格式不会取得独占策划权。编辑已有方法时保留其显式职责。原图参与生成须绑定运行时提供的真实图片引用并声明 `usage=input`，仅分析的资料用 `analysis`。
 - 非空 `required_skills` 要求有工作流协议。编辑已有工作流时可以沿用原协议。显式移除协议时清除依赖。单轮共四个激活位置，流程本身占一个，新声明最多三个不同的依赖。存量记录不自动改写。
-- [候选卡](../../frontend/src/components/chat/message/SkillChatProposalCard.tsx)按适用场景展示用途。仅定时或预检的候选不显示聊天可用。个人智能聊天预览复用[入口条件](../../backend/services/skills/resolver.py)，核对权限、开关和工具范围，列出需同时启用的依赖。超出激活上限会提示受限。预览不能保证依赖已启用，也不预授生图额度。
+- [候选卡](../../frontend/src/components/chat/message/SkillChatProposalCard.tsx)按适用场景展示用途。仅定时或预检的候选不显示聊天可用。个人智能聊天预览复用[入口条件](../../backend/services/skills/resolver.py)，核对权限、开关和工具范围，核对直接依赖。能读取目录时，预览会提示已固定的版本、可随本轮启用的依赖、须先固定的仅手选方法或当前不可用项。超出激活上限会提示受限。预览不能保证依赖已启用，也不预授生图额度。
 
 核对[聊天创建测试](../../backend/tests/test_skill_chat_creation.py)和[候选卡测试](../../frontend/src/components/chat/message/__tests__/SkillChatProposalCard.test.tsx)。
 
@@ -45,6 +46,8 @@
 
 ## 激活、退出与定时执行
 
+- **手选依赖**　在允许动态激活的智能聊天中，手选主方法会按声明递归核对所需方法。会话已固定的版本优先。其余依赖须在当轮有权激活且允许模型选择的目录中，仅手选的依赖需要用户先固定。系统按依赖顺序加载，检查工具交集与总容量。依赖缺失、循环或超限时停止本次组合，不以半套方法继续。随本轮启用的依赖不写入会话绑定，定时和恢复不据此补入其他版本。模型自行选择时，激活工具只列出当前可见的依赖关系，由模型先提议激活所需方法。参见[依赖用例](../../backend/tests/test_skill_declared_dependencies.py)。
+- **多方法写稿**　多个兼容方法可以共同提供思路。模型从本次 `save_task_text` 定义列出的 `method_skill_id` 中选择新稿采用的方法。工具定义未列出此字段时省略。多方法新稿漏选时应由模型补全，平台不默认选择首项。修订沿用原稿绑定。通用分项稿的普通选稿先出稿，等用户选定后再执行，不额外附加批次确认。仅有一个生图方法且采用参考图协议的单图新稿，若使用 `shared_input` 共享原图保存，整组仍按原协议等待用户确认。用户或所选方法明确要求先审稿、等批准时，保留原有确认条件。选稿后按保存的执行正文、素材与规格生成，仍要核对版本、授权和额度。旧服务端独占策划不参与合写。参见[绑定与改稿反例](../../backend/tests/test_multi_method_binding.py)和[双方法交付用例](../../backend/tests/test_multi_skill_delivery.py)。
 - **交互执行**　加载正文、工具上限和模型当轮收到的定义分别核对。退出临时方法前核查固定绑定、依赖和工作流。退出后按当前宿主与剩余方法重新求交，不能恢复已经撤销的工具。方法退出后，迟到的附件不得重新装入。见[运行时](../../backend/services/skills/runtime.py)、[退出测试](../../backend/tests/test_skill_lifecycle_18.py)和[资源恢复测试](../../backend/tests/test_skill_resource_recovery_18.py)。
 - **定时任务**　[候选和绑定](../../backend/services/skills/scheduled.py)按执行人核对已审核的固定版本，多方法在最终交集上检查必要能力。预检使用服务端身份及执行策略。仅工具名排列不同不构成绑定变化，换版和解绑须重新审批。恢复时保持方法依赖顺序，重核授权。空快照不补入会话绑定或目录。见[变更与预检](../../backend/tests/test_scheduled_entry_19.py)、[范围测试](../../backend/tests/test_scheduled_scope_19.py)和[恢复测试](../../backend/tests/test_scheduled_recovery_19.py)。
 
