@@ -1,10 +1,12 @@
 """Resolve only validated desktop asset references, never client-supplied URLs."""
+from time import monotonic
 from typing import Annotated
 from uuid import UUID
 
 from pydantic import AfterValidator, Field
 
 from services.desktop_inference import InferenceError
+from services.desktop_chat_media import consume_visual
 
 
 def _canonical(value: str) -> str:
@@ -25,9 +27,16 @@ def _workspace(request):
     return workspace
 
 
+def check_deadline(request):
+    deadline = request.scope.get('desktop.chat_media_deadline')
+    if deadline is not None and monotonic() >= deadline:
+        raise InferenceError(503, 'media_capacity', '素材处理耗时过长，请稍后重试')
+
+
 async def resolve_chat(request, actor, messages):
     """Rewrite the sampling copy only. Keep order, keyed by validated ID and kind."""
     resolved = {}
+    sizes = {}
     for message in messages:
         if not isinstance(message.get('content'), list):
             continue
@@ -38,7 +47,20 @@ async def resolve_chat(request, actor, messages):
             asset_id = part[field]['asset_id']
             kind = field.removesuffix('_url')
             if (asset_id, kind) not in resolved:
-                resolved[asset_id, kind] = await _workspace(request).resolve(actor, asset_id, kind)
+                workspace = _workspace(request)
+                # Leave headroom for the 300 s reverse proxy and signed URL expiry.
+                ttl = getattr(getattr(workspace, 'storage', None), 'ttl', None)
+                budget = min(240, ttl * 0.8) if type(ttl) is int else 240
+                request.scope.setdefault('desktop.chat_media_deadline', monotonic() + budget)
+                check_deadline(request)
+                sizes[asset_id, kind] = []
+                if hasattr(type(workspace), 'resolve_chat_media'):
+                    url = await workspace.resolve_chat_media(actor, asset_id, kind, sizes[asset_id, kind])
+                else:
+                    url = await workspace.resolve(actor, asset_id, kind)
+                resolved[asset_id, kind] = url
+                check_deadline(request)
+            consume_visual(request.scope, sizes[asset_id, kind])
             part[field] = {'url': resolved[asset_id, kind]}
     return tuple(resolved)
 

@@ -67,6 +67,7 @@ def _chat_models(settings):
         if prefix:
             chat = replace(
                 chat,
+                **{key: getattr(settings, prefix + '_' + key, None) for key in chat.media_limits()},
                 vision=(getattr(settings, prefix + '_vision', False) is True
                         and features.check('webp')),
                 video_input=(getattr(settings, prefix + '_video_input', False) is True
