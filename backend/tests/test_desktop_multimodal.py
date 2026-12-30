@@ -79,7 +79,10 @@ def test_independent_permissions(system, model, vision, video):
     listing = system.client.get('/api/v1/models').json()['data']
     item = next(entry for entry in listing if entry['id'] == model.alias)
     assert item['capabilities'] == dict(type='chat', stream=True, tools=True, vision=vision,
-                                        video_input=video, thinking=model is MAX)
+                                        video_input=video, thinking=model is MAX,
+                                        max_workspace_images=(2048 if model is MAX else 250) if vision else 0,
+                                        max_inline_images=250 if vision else 0,
+                                        max_workspace_videos=64 if video else 0, max_inline_videos=64 if video else 0)
     if not vision:
         blocked(system, question(image(), model=model), 'unsupported_capability')
     if not video:
@@ -101,7 +104,9 @@ def test_default_and_revocation(system):
 def test_other_models_remain_text_only(system, model):
     system.allowed.add(model.model_id)
     entry = system.client.get('/api/v1/models').json()['data'][-1]
-    assert entry['capabilities'] == dict(type='chat', stream=True, tools=True, vision=False)
+    assert entry['capabilities'] == dict(type='chat', stream=True, tools=True, vision=False,
+                                         max_workspace_images=0, max_inline_images=0,
+                                         max_workspace_videos=0, max_inline_videos=0)
     blocked(system, question(image(), model=model), 'unsupported_capability')
 
 
@@ -211,6 +216,7 @@ def test_actual_image_and_history_limits(system):
     blocked(system, question(spoof), 'invalid_media')
     blocked(system, question(image(dimensions=(2001, 2000))), 'invalid_media')
     blocked(system, question(image(dimensions=(8193, 64))), 'invalid_media')
+    enable(system, replace(FAST, max_inline_images=None))
     body = question(image())
     body['messages'][:0] = [dict(role='user', content=[image()] * 8), dict(role='assistant', content='ok')]
     blocked(system, body, 'invalid_media')
@@ -219,6 +225,7 @@ def test_actual_image_and_history_limits(system):
 def test_video_format_and_history_limit(system, clip):
     enable(system)
     blocked(system, question(attachment('video/mp4', b'\x00\x00\x00\x18ftypisom')), 'invalid_media')
+    enable(system, replace(FAST, max_inline_videos=-1))
     body = question(clip)
     body['messages'][:0] = [dict(role='user', content=[clip]), dict(role='assistant', content='ok')]
     blocked(system, body, 'invalid_media')
@@ -380,3 +387,17 @@ def test_telemetry_and_error_frames_omit_inline_and_credentials(system):
         assert len(system.posted) == 1
     finally:
         logger.remove(sink)
+
+
+@pytest.mark.parametrize('value,expected', [('0', 0), ('27', 27), ('false', 8), ('-2', 8),
+                                           ('1.5', 8), ('9007199254740992', 8), ('3000', 250)])
+def test_server_configuration_limits(monkeypatch, value, expected):
+    from core.config import Settings
+    from services.desktop_production import _chat_models
+
+    monkeypatch.setenv('DESKTOP_QWEN_FAST_MAX_WORKSPACE_IMAGES', value)
+    monkeypatch.setenv('DESKTOP_QWEN_MAX_MAX_INLINE_VIDEOS', '1.0')
+    monkeypatch.setattr('services.desktop_production.shutil.which', lambda _: '/test/ffprobe')
+    fast, deep, *_ = _chat_models(Settings(_env_file=None))
+    assert fast.media_limits()['max_workspace_images'] == expected
+    assert deep.media_limits()['max_inline_videos'] == 1

@@ -77,7 +77,7 @@ def test_sensitive_provider_urls(caplog):
 def test_image_queue_contract():
     doc = export()
     paths = doc['paths']
-    assert doc['info']['version'] == '1.8.0-rc.1'
+    assert doc['info']['version'] == '1.9.0-rc.1'
     assert doc['x-desktop-websocket']['event'] == 'desktop.image.updated'
     bootstrap = paths['/api/desktop/bootstrap']['get']['responses']['200']['content']['application/json']
     flags = bootstrap['schema']['properties']['capabilities']['properties']

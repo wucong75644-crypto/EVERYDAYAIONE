@@ -40,6 +40,9 @@ def _responses():
         'max_concurrent_tasks': number, 'image_claim_per_minute': number,
         'image_claim_concurrency': number,
         'async_queue': dict(type='boolean', description='图片模型支持 Prefer: respond-async，缺失按关闭处理'),
+        **{f'max_{mode}_{kind}': dict(type='integer', minimum=0, maximum=2**53-1,
+              description='单次全历史按出现次数计数，0 禁用。缺失或非法回退图片 8、视频 1。')
+           for mode in ('workspace', 'inline') for kind in ('images', 'videos')},
         'vision': dict(type='boolean', description='当前员工可输入图片，缺失按关闭处理'),
         'video_input': dict(type='boolean', description='当前员工可输入 MP4，独立于图片理解及视频生成'),
         'thinking': dict(type='boolean', description='千问 4 当前是否启用深度思考，按模型选择，不在请求体中设置'),
@@ -120,7 +123,7 @@ def _queue_contract(operation, responses, path):
 
 
 def export():
-    app = FastAPI(title='EverydayAi 小蓝', version='1.8.0-rc.1')
+    app = FastAPI(title='EverydayAi 小蓝', version='1.9.0-rc.1')
     # Generate schemas without constructing a provider or a DB connection.
     stub = SimpleNamespace(permits=None, redis=None, archive_outputs=False)
     mount_desktop(app, DesktopServices(**{field: stub for field in DesktopServices.__annotations__}))
@@ -183,7 +186,7 @@ def export():
                     operation['description'] = (
                         'UTF-8 JSON 整包最多 4194304 字节，必须提供 Content-Length。保留字符串正文。'
                         '仅 user 可传 1–64 段内容数组。按目录 vision / video_input 分别授权。'
-                        '全历史共至多 8 张 PNG/JPEG/WebP 和 1 个 MP4，每段仅允许标准 Base64 data URI 或本人当前企业工作区的 asset_id，二者互斥。'
+                        '全历史按模型 max_workspace_images/videos 与 max_inline_images/videos 分项计数，混合时同类总数不超过两上限较大值。每段仅允许标准 Base64 data URI 或本人当前企业工作区的 asset_id，二者互斥。'
                         '只按聊天实际用量结算。新一轮工具结果使用新幂等键。'
                     )
                     responses['200']['content']['text/event-stream'] = {'schema': {'type': 'string'}}

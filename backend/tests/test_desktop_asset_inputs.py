@@ -73,6 +73,7 @@ def test_chat_permissions_and_limits_before_billing(system):
     both['image_url']['url'] = 'https://untrusted.invalid/x'
     mm.blocked(system, mm.question(both), 'invalid_request')
     mm.blocked(system, mm.question(ref('https://untrusted.invalid/x')), 'invalid_request')
+    mm.enable(system, mm.replace(mm.FAST, max_workspace_images=8, max_inline_images=8))
     mm.blocked(system, mm.question(*([ref()] * 8), mm.image()), 'invalid_media')
     mm.blocked(system, mm.question(ref(), {'type': 'text', 'text': 'x' * (4 << 20)}), 'invalid_request')
     mm.enable(system, video=False)
@@ -137,3 +138,31 @@ def test_edit_no_fallback_when_inaccessible_or_revoked(api):
     assert api.http.post(images.EDIT, json=body).status_code == 404
     api.ledger.failed.assert_called_once()
     api.client.create_task_once.assert_not_called()
+
+
+def test_attachment_deadline_before_debit(system, monkeypatch):
+    mm.enable(system)
+    ws = attach(system.client)
+    clock = iter((0, 1, 241))
+    monkeypatch.setattr('services.desktop_workspace_inputs.monotonic', lambda: next(clock))
+    mm.blocked(system, mm.question(ref()), 'media_capacity', 503)
+    ws.resolve.assert_awaited_once()
+
+
+def test_unmounted_workspace_preserves_inline_only(system):
+    mm.enable(system)
+    ws = attach(system.client)
+    system.catalog._workspace_ready = lambda: False
+    item, = system.client.get('/api/v1/models').json()['data']
+    caps = item['capabilities']
+    assert caps['max_workspace_images'] == caps['max_workspace_videos'] == 0
+    assert caps['max_inline_images'] == 250
+    mm.blocked(system, mm.question(ref()), 'invalid_media')
+    ws.resolve.assert_not_called()
+
+
+def test_image_token_estimate_before_debit(system):
+    mm.enable(system, mm.replace(mm.FAST, context_window=131072))
+    # Repeated image IDs or data URIs still consume context per occurrence.
+    part = mm.image(dimensions=(1600, 1600))
+    mm.blocked(system, mm.question(*([part] * 50)), 'invalid_media')

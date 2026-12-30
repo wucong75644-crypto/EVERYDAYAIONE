@@ -1,5 +1,48 @@
 # XL-01 小蓝联调交接
 
+## v1.9.0-rc.1 小蓝多轮视觉输入（隔离候选，未部署）
+
+本节覆盖旧版聊天媒体数量规则。继续使用小蓝 Bearer、X-Org-Id 和每次推理独立 Idempotency-Key。无需改变 OpenClaw 的上下文管理、工具和附件格式。不要为了满足数量限制静默移除、缩放或截断历史。
+
+### 读取模型能力
+
+GET /api/v1/models 的 data 条目示例，展示四项上限均开放时的默认配置，其他字段省略。
+
+```json
+{"data":[
+  {"id":"xl-chat","context_window":1000000,"capabilities":{"type":"chat","stream":true,"tools":true,"thinking":false,"vision":true,"video_input":true,"max_workspace_images":250,"max_workspace_videos":64,"max_inline_images":250,"max_inline_videos":64}},
+  {"id":"qwen4-max","context_window":1000000,"capabilities":{"type":"chat","stream":true,"tools":true,"thinking":true,"vision":true,"video_input":true,"max_workspace_images":2048,"max_workspace_videos":64,"max_inline_images":250,"max_inline_videos":64}}
+]}
+```
+
+- 先核对模型权限、vision 或 video_input。工作区另需 bootstrap.workspace 和 workspace_chat 为 true。未开放模态返回 0，工作区关闭时只关闭对应工作区配额。切换组织、模型或权限后重新读取。文本模型不启用媒体。
+- Windows、Mac、网页均按每个字段独立校验 Number.isSafeInteger(v) && v >= 0。0 禁用，不得用 v || 8。仅在对应模态获准且字段缺失或非法时分别回退到图片 8、视频 1。旧后端未提供分项时，全历史合计仍按 8 和 1。
+- 两个新增字段 max_inline_images、max_inline_videos 用于 Base64 data URI。每类先分别检查工作区和内联，再校验该类合计不超过两个上限的较大值。例：快速版 249 个图片引用和 1 张内联图能通过数量检查，250 个引用再加 1 张内联图会超限。深度版 300 个引用加 1 张内联图不退回 8 张。
+- 服务端分别读取 DESKTOP_QWEN_FAST_ 和 DESKTOP_QWEN_MAX_ 加 MAX_WORKSPACE_IMAGES、MAX_WORKSPACE_VIDEOS、MAX_INLINE_IMAGES、MAX_INLINE_VIDEOS，可独立调低。无须客户端设置。调整后重启服务并重新读取目录。
+
+### 聊天与恢复
+
+POST /api/v1/chat/completions 示例，跨消息相同素材计两次，校验原件和临时授权只执行一次。替换为本人有效 UUID。示例不构成付费测试授权。
+
+```json
+{"model":"xl-chat","stream":true,"max_tokens":512,"messages":[
+  {"role":"user","content":[{"type":"image_url","image_url":{"asset_id":"4c328dd8-203d-4331-8978-f340abe92fab"}},{"type":"text","text":"识别按钮"}]},
+  {"role":"assistant","content":"在右上角。"},
+  {"role":"user","content":[{"type":"image_url","image_url":{"asset_id":"4c328dd8-203d-4331-8978-f340abe92fab"}},{"type":"text","text":"再核对一次"}]}
+]}
+```
+
+- 全历史按出现次数计算，保留每处位置和顺序。单条用户内容数组仍为 1–64 段，整包 4 MiB。图片 400 万像素、长边 8192，MP4 最长 60 秒、长边 3840、最多 8,294,400 像素。延续原格式校验，禁止任意外链。模型实际视频时长还受上游规则约束。
+- 超数量在读取工作区、签发、预扣及供应商请求前返回 HTTP 400。例如 error.code 为 invalid_media，error.message 为“工作区图片数量 251，允许上限 250”。保留 X-Request-Id。不要用相同请求循环重试。权限关闭可返回 unsupported_capability 或 model_forbidden。请求体超限沿用 invalid_request。资源不足或素材准备超时按 503 media_capacity 退避，订单受理不明时先找回原单。
+- 数量检查通过仍需满足输入与输出合计窗口。服务端按历史文本、工具参数、图片尺寸、视频时长和输出预算预估。视频只按时长粗估，无法预测实际抽帧。预估可能偏高或偏低，不等于精确分词。视觉预算检查可能在签发部分原件后拒绝，但在预扣前执行。精确 Token 及最终受理由百炼决定，积分仍按原有上游用量结算。重复引用不免推理费。
+- 多轮截图推荐只传 asset_id。工作区原件逐个处理，不长期占用解码资源。素材准备按 300 秒代理等待预留余量，工作区解析时检查 240 秒和签名寿命 80% 的较小值。过期不会继续使用旧地址。工具结果避免附带重复 Base64。保持原 15 个任务名额、16 张 Sunburst 参考图、上传及领取契约不变。
+
+### 选值依据与验收边界
+
+两款均走百炼 OpenAI 兼容调用。[快速模型](https://help.aliyun.com/zh/model-studio/qwen4-35b-a3b) 与[深度模型](https://help.aliyun.com/zh/model-studio/qwen4-max) 均有百万上下文。[视觉输入说明](https://help.aliyun.com/zh/model-studio/vision)列出 Max 的 URL 图片 2048、通用 Base64 图片 250、视频文件 64。快速版 URL 未单列，以通用内联图片数量 250 作为可下调的候选保护值，未证实为服务商硬上限。两款的多视频及混合边界尚未在正式账号验证。项目 MP4 60 秒是本地校验值，官方对未单列模型给出的通用时长为 2–40 秒，先用短片联调。
+
+隔离验收先检查目录及权限降级，再模拟 8、9、16、30、64、100 轮截图、工具续传、超限与退款。用小图验证超长重复引用，不能把重复 ID 测量等同于大量独立原件。真实调用、生产网络和并发承载另行授权。
+
 ## v1.8 工作区与异步队列整合联调（本地候选）
 
 参见[素材、聊天和图生图样例](TECH_小蓝接口契约与验收.md)及[整合版 OpenAPI](xiaolan-openapi.json)。尚未发布。本次基于 2f4f9c7a，包含两轮功能，沿用 411 和 412 两个迁移。按编号顺序执行，回退前停止相关写入并核实待处理订单，按相反顺序检查回滚条件。

@@ -1623,7 +1623,7 @@
   },
   "info": {
     "title": "EverydayAi 小蓝",
-    "version": "1.8.0-rc.1"
+    "version": "1.9.0-rc.1"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -4117,7 +4117,7 @@
     },
     "/api/v1/chat/completions": {
       "post": {
-        "description": "UTF-8 JSON 整包最多 4194304 字节，必须提供 Content-Length。保留字符串正文。仅 user 可传 1–64 段内容数组。按目录 vision / video_input 分别授权。全历史共至多 8 张 PNG/JPEG/WebP 和 1 个 MP4，每段仅允许标准 Base64 data URI 或本人当前企业工作区的 asset_id，二者互斥。只按聊天实际用量结算。新一轮工具结果使用新幂等键。",
+        "description": "UTF-8 JSON 整包最多 4194304 字节，必须提供 Content-Length。保留字符串正文。仅 user 可传 1–64 段内容数组。按目录 vision / video_input 分别授权。全历史按模型 max_workspace_images/videos 与 max_inline_images/videos 分项计数，混合时同类总数不超过两上限较大值。每段仅允许标准 Base64 data URI 或本人当前企业工作区的 asset_id，二者互斥。只按聊天实际用量结算。新一轮工具结果使用新幂等键。",
         "operationId": "chat_api_v1_chat_completions_post",
         "parameters": [
           {
@@ -5044,6 +5044,30 @@
                                 "type": "integer"
                               },
                               "max_concurrent_tasks": {
+                                "type": "integer"
+                              },
+                              "max_inline_images": {
+                                "description": "单次全历史按出现次数计数，0 禁用。缺失或非法回退图片 8、视频 1。",
+                                "maximum": 9007199254740991,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "max_inline_videos": {
+                                "description": "单次全历史按出现次数计数，0 禁用。缺失或非法回退图片 8、视频 1。",
+                                "maximum": 9007199254740991,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "max_workspace_images": {
+                                "description": "单次全历史按出现次数计数，0 禁用。缺失或非法回退图片 8、视频 1。",
+                                "maximum": 9007199254740991,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "max_workspace_videos": {
+                                "description": "单次全历史按出现次数计数，0 禁用。缺失或非法回退图片 8、视频 1。",
+                                "maximum": 9007199254740991,
+                                "minimum": 0,
                                 "type": "integer"
                               },
                               "realtime_notification": {

@@ -97,14 +97,14 @@ class DesktopWorkspace:
         await self._find(actor, asset_id, kind)
 
     @asynccontextmanager
-    async def _read(self, actor, asset_id, kind=None, *, edit=False):
+    async def _read(self, actor, asset_id, kind=None, *, edit=False, dimensions=None):
         executor = await io(self._executor, actor)
         async with media_slot(), workspace_lock(executor.workspace_root):
             row = await self._find(actor, asset_id, kind)
             path = await io(self._path, executor, row['storage_key'])
             if not await io(path.is_file):
                 raise unavailable()
-            mime, size, digest = await io(inspect_file, path, row['media_type'], edit=edit, chat=kind is not None and not edit)
+            mime, size, digest = await io(inspect_file, path, row['media_type'], edit=edit, chat=kind is not None and not edit, dimensions=dimensions)
             if (row['content_sha256'] not in (None, digest) or row['size'] not in (None, size)
                     or row['mime_type'] not in (None, 'application/octet-stream', mime)):
                 raise unavailable()
@@ -126,11 +126,14 @@ class DesktopWorkspace:
         async with self._read(actor, asset_id) as (path, size, mime, _):
             return await io(path.open, 'rb'), size, mime
 
-    async def resolve(self, actor, asset_id, kind, *, edit=False, expected_sha256=None):
+    async def resolve_chat_media(self, actor, asset_id, kind, dimensions):
+        return await self.resolve(actor, asset_id, kind, dimensions=dimensions)
+
+    async def resolve(self, actor, asset_id, kind, *, edit=False, expected_sha256=None, dimensions=None):
         if not (self.edit if edit else self.chat):
             raise InferenceError(400, 'unsupported_capability', '素材引用尚未开放')
         # Give the provider a private immutable snapshot, never a mutable website URL.
-        async with self._read(actor, asset_id, kind, edit=edit) as (path, size, mime, digest):
+        async with self._read(actor, asset_id, kind, edit=edit, dimensions=dimensions) as (path, size, mime, digest):
             # Even legacy rows without indexed digests must still reference the
             # exact bytes accepted when queued. Keep the lease through OSS copy.
             if expected_sha256 is not None and digest != expected_sha256:

@@ -148,7 +148,7 @@ def build_desktop(*, db, redis, enabled_orgs, public_origin, model_base_url,
 
     catalog = DesktopCatalog(allow=allow, chats=chat_models, videos=videos is not None,
                              async_queue=True, claim_rate=quotas['/api/v1/images/{request_id}'],
-                             workspace_chat=getattr(workspace, 'chat', True),
+                             workspace_chat=workspace is not None and getattr(workspace, 'chat', True),
                              workspace_edit=getattr(workspace, 'edit', True),
                              workspace_ready=workspace.available if workspace is not None else None,
                              workspace_outputs_ready=outputs_ready if outputs_enabled else None)
