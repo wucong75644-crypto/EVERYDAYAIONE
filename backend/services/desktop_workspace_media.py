@@ -31,19 +31,21 @@ async def media_slot():
         _SLOTS.release()
 
 
-def inspect_file(path: Path, kind: str, *, edit=False, chat=False):
+def inspect_file(path: Path, kind: str, *, edit=False, chat=False, dimensions=None):
     try:
         size = path.stat().st_size
         limit = MAX_VIDEO if kind == 'video' else (MAX_REFERENCE if edit else MAX_UPLOAD)
         if not 0 < size <= limit:
             raise ValueError
         if kind == 'video':
-            probe_workspace_video(path, chat=chat)
+            duration = probe_workspace_video(path, chat=chat)
+            if dimensions is not None:
+                dimensions.append(duration)
             mime = 'video/mp4'
         elif kind == 'image':
             formats = ('JPEG', 'PNG') if edit else ('JPEG', 'PNG', 'WEBP')
             mime = inspect_image_source(path, 'application/octet-stream', formats=formats,
-                                        max_pixels=4_000_000 if chat else MAX_PIXELS)
+                                        max_pixels=4_000_000 if chat else MAX_PIXELS, dimensions=dimensions)
         else:
             raise ValueError
         with path.open('rb') as source:

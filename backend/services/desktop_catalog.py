@@ -1,6 +1,6 @@
 """Shared, read-time authorization for desktop discovery and inference."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable
 
 from config.kie_models import KIE_MODEL_CONFIGS
@@ -40,6 +40,26 @@ class ChatModel:
     vision: bool = False
     video_input: bool = False
 
+    max_workspace_images: int = 8
+    max_workspace_videos: int = 1
+    max_inline_images: int = 8
+    max_inline_videos: int = 1
+
+    def media_limits(self):
+        """Same normalized limits for discovery and preflight, before any asset I/O."""
+        limits = {}
+        for kind, fallback in (('image', 8), ('video', 1)):
+            enabled = self.allows_media(kind + '_url')
+            for mode in ('workspace', 'inline'):
+                key = f'max_{mode}_{kind}s'
+                value = getattr(self, key, None)
+                if type(value) is not int or not 0 <= value <= 2**53 - 1:
+                    value = fallback
+                ceiling = 64 if kind == 'video' else (
+                    2048 if mode == 'workspace' and self.model_id == 'qwen4-max' else 250)
+                limits[key] = min(value, ceiling) if enabled else 0
+        return limits
+
     def allows_media(self, kind: str) -> bool:
         if self.model_id not in DESKTOP_QWEN:
             return False
@@ -62,8 +82,10 @@ class ChatModel:
 
 
 DESKTOP_CHATS = (
-    ChatModel('xl-chat', 'qwen4-35b-a3b', 1_000_000, 131072),
-    ChatModel('qwen4-max', 'qwen4-max', 1_000_000, 262144),
+    ChatModel('xl-chat', 'qwen4-35b-a3b', 1_000_000, 131072,
+              max_workspace_images=250, max_workspace_videos=64, max_inline_images=250, max_inline_videos=64),
+    ChatModel('qwen4-max', 'qwen4-max', 1_000_000, 262144,
+              max_workspace_images=2048, max_workspace_videos=64, max_inline_images=250, max_inline_videos=64),
     ChatModel(DEEPSEEK, DEEPSEEK, 1_000_000, 65536),
     ChatModel('kimi-k2.5', 'kimi-k2.5', 262_144, 32768),
 )
@@ -140,11 +162,16 @@ class DesktopCatalog:
             return pair[edit]
         raise InferenceError(403, 'model_forbidden', '当前图片模型或操作不可用')
 
+    def _effective_chat(self, chat):
+        if not self._workspace_chat or (self._workspace_ready is not None and self._workspace_ready() is not True):
+            return replace(chat, max_workspace_images=0, max_workspace_videos=0)
+        return chat
+
     def chat(self, org_id, user_id, alias) -> ChatModel:
         # Cached v1.4 clients retain the old input spelling, never the old permission.
         chat = self._chats.get(DEEPSEEK if alias == 'deepseek-v3.2' else alias)
         if chat and self._chat_allowed(org_id, user_id, chat):
-            return chat
+            return self._effective_chat(chat)
         raise InferenceError(403, 'model_forbidden', '当前聊天模型不可用')
 
     def models(self, org_id, user_id):
@@ -155,7 +182,8 @@ class DesktopCatalog:
                 items.append(dict(
                     **common, id=chat.alias, context_window=chat.context_window,
                     max_output_tokens=chat.max_output_tokens,
-                    capabilities=dict(type='chat', stream=chat.stream, tools=chat.tools, vision=False),
+                    capabilities=dict(type='chat', stream=chat.stream, tools=chat.tools,
+                                      vision=False, **self._effective_chat(chat).media_limits()),
                 ))
                 if chat.model_id in DESKTOP_QWEN:
                     items[-1]['display_name'] = get_model_config(chat.model_id).display_name
@@ -199,7 +227,7 @@ class DesktopCatalog:
         capabilities.update(
             workspace=enabled,
             workspace_chat=enabled and self._workspace_chat and any(
-                m['capabilities'].get('vision') or m['capabilities'].get('video_input') for m in items
+                m['capabilities'].get('max_workspace_images') or m['capabilities'].get('max_workspace_videos') for m in items
             ),
             workspace_edit=enabled and self._workspace_edit and capabilities['image_edit'],
             workspace_outputs=(enabled and can_generate and self._workspace_outputs_ready is not None

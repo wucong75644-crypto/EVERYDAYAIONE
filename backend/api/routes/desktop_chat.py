@@ -212,6 +212,7 @@ def chat_router(*, catalog, provider):
             try:
                 await op.check()
                 await desktop_workspace_inputs.recheck_assets(request, actor, assets)
+                desktop_workspace_inputs.check_deadline(request)
                 if await run_in_threadpool(catalog.chat, actor.org_id, actor.user_id, body.model) != model:
                     raise InferenceError(403, 'model_forbidden', '模型权限已变更')
             except Forbidden:
@@ -238,6 +239,7 @@ def chat_router(*, catalog, provider):
             )
             if type(maximum) is not int or maximum <= 0:
                 raise InferenceError(503, 'service_unavailable', '模型费用上限不可用')
+            desktop_workspace_inputs.check_deadline(request)
             op = await reserve(request, actor, model.alias, model.model_id,
                                payload, maximum)
             completion = Completion(op.request_id, body)

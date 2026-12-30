@@ -57,7 +57,7 @@ def checked_image(data: bytes, mime: str, maximum: int, *,
     return Reference(data, actual)
 
 
-def inspect_image_source(source, mime, *, formats, max_pixels):
+def inspect_image_source(source, mime, *, formats, max_pixels, dimensions=None):
     """Check inline buffers and locked workspace paths using identical decoder rules."""
     with Image.open(source, formats=formats) as image:
         if (max(image.size) > MAX_EDGE or image.width * image.height > max_pixels
@@ -66,6 +66,8 @@ def inspect_image_source(source, mime, *, formats, max_pixels):
         actual = Image.MIME[image.format]
         if mime not in (actual, 'application/octet-stream'):
             raise ValueError('Invalid image type')
+        if dimensions is not None:
+            dimensions.append(image.size)
         image.verify()
     with Image.open(source, formats=formats) as image:
         image.load()

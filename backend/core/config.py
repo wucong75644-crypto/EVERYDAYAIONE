@@ -150,6 +150,27 @@ class Settings(BaseSettings):
     desktop_workspace_chat: bool = True
     desktop_workspace_edit: bool = True
     desktop_workspace_outputs: bool = True
+    desktop_qwen_fast_max_workspace_images: int = 250
+    desktop_qwen_fast_max_workspace_videos: int = 64
+    desktop_qwen_fast_max_inline_images: int = 250
+    desktop_qwen_fast_max_inline_videos: int = 64
+    desktop_qwen_max_max_workspace_images: int = 2048
+    desktop_qwen_max_max_workspace_videos: int = 64
+    desktop_qwen_max_max_inline_images: int = 250
+    desktop_qwen_max_max_inline_videos: int = 64
+
+    @field_validator('desktop_qwen_fast_max_workspace_images', 'desktop_qwen_fast_max_workspace_videos',
+                     'desktop_qwen_fast_max_inline_images', 'desktop_qwen_fast_max_inline_videos',
+                     'desktop_qwen_max_max_workspace_images', 'desktop_qwen_max_max_workspace_videos',
+                     'desktop_qwen_max_max_inline_images', 'desktop_qwen_max_max_inline_videos', mode='before')
+    @classmethod
+    def desktop_media_count(cls, value, info):
+        if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 16:
+            value = int(value)
+        if type(value) is int and 0 <= value <= 2**53 - 1:
+            return value
+        return 8 if info.field_name.endswith('images') else 1
+
     desktop_qwen_fast_vision: bool = True
     desktop_qwen_fast_video_input: bool = True
     desktop_qwen_max_vision: bool = True
