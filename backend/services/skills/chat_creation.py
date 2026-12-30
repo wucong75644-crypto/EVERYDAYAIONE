@@ -82,18 +82,19 @@ class ChatSkillCandidate(Contract):
         registration = {}
         if 'workflow_output_profile' in self.model_fields_set:
             profile = self.workflow_output_profile
-            claim = ('image.prompting', 'image.prompt') if profile in {'reference-prompts-v1', 'content-blocks-v1'} else (
-                'image.planning', 'ecommerce.inline')
-            registration['coordination'] = CoordinationContract(kind='workflow', claims=(
-                {'scope': claim[0], 'method': claim[1], 'actions': ('plan',)},
-            ), requires=(self.required_skills if self.required_skills is not None else
-                         base_metadata.coordination.requires if base_metadata.coordination else ())) if profile else None
+            # A draft format declares no exclusive workflow ownership.
+            # Preserve existing explicit protocols and dependencies on edits.
+            coordination = base_metadata.coordination or CoordinationContract(kind='guidance')
+            registration['coordination'] = CoordinationContract(
+                kind=coordination.kind, claims=coordination.claims,
+                requires=self.required_skills if self.required_skills is not None else coordination.requires,
+            ) if profile else None
             registration['task_stage'] = TaskStageContract(output_profile=profile, restriction_scope='phase') if profile else None
         if self.required_skills is not None and 'workflow_output_profile' not in self.model_fields_set:
             coordination = base_metadata.coordination
-            if coordination and coordination.kind == 'workflow':
+            if coordination and (coordination.kind == 'workflow' or base_metadata.task_stage):
                 registration['coordination'] = CoordinationContract(
-                    kind='workflow', claims=coordination.claims, requires=self.required_skills)
+                    kind=coordination.kind, claims=coordination.claims, requires=self.required_skills)
             elif self.required_skills:
                 raise _DeclarationError('声明依赖前请填写 workflow_output_profile。普通指导类请省略 required_skills。')
         if self.required_capabilities is not None:
@@ -905,7 +906,26 @@ async def chat_access_preview(db, actor, org, conversation, raw_metadata, settin
     restricted = bool(warnings)
     dependencies = metadata.coordination.requires if metadata.coordination else ()
     if dependencies:
-        warnings.append('需同时启用依赖 Skill · ' + '、'.join(dependencies))
+        # Project metadata from the same entrypoint as execution. Do not read a
+        # body or treat a catalog revision as overriding a session pin.
+        if db is None:
+            warnings.append('依赖 Skill 需在执行时核对 · ' + '、'.join(dependencies))
+        else:
+            from services.skills.runtime_source import ActorSkillSource
+            source = ActorSkillSource(SimpleNamespace(db=db), context, settings)
+            pins = {c.skill_key: c for c in await source.session_bindings()}
+            catalog = {c.skill_key: c for c in await source.discover()}
+            for key in dependencies:
+                if key in pins:
+                    warnings.append(f'依赖 {key} 已固定到会话，优先核对固定版本 {pins[key].revision}')
+                elif key not in catalog:
+                    warnings.append(f'依赖 {key} 当前不可用，请核对分配和权限')
+                    restricted = True
+                elif not catalog[key].catalog_metadata.model_selectable:
+                    warnings.append(f'依赖 {key} 仅可手选，请先固定到会话')
+                    restricted = True
+                else:
+                    warnings.append(f'手选本方法时将尝试按本轮目录同时启用依赖 {key}，不会固定到会话')
     if len(dependencies) > MAX_CHAT_SKILL_DEPENDENCIES:
         warnings.append('当前流程与依赖数量超过单轮激活上限')
         restricted = True
@@ -931,7 +951,7 @@ async def chat_access_preview(db, actor, org, conversation, raw_metadata, settin
     elif 'generate_image' not in available:
         image = '当前工具策略限制了生图'
     elif dependencies:
-        image = '需先核对依赖 Skill 是否已启用，执行时仍需核验授权和额度'
+        image = '生图取决于依赖 Skill 共同启用后的工具范围，执行时仍需核验授权和额度'
     else:
         image = '当前可申请生图，执行时仍需核验授权和额度'
     return {'warnings': warnings, 'image': image}

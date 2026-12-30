@@ -33,14 +33,14 @@ def instruction_message(active, candidate, *, manual: bool, context_version: int
                 'loaded': list(active.loaded_asset_ids),
                 'pending': [key for key in active.deferred_asset_ids if key not in active.loaded_asset_ids],
             }) + '\n已加载正文在上方，每份只提供一次；未加载附件不能据摘要编造内容。')
-    if active.skill_key == 'reference-image-prompts':
-        from services.handlers.image_size_requirements import SIZE_GUIDANCE
-        from services.task_execution.methods import REFERENCE_PROMPTS_PROFILE, profile_for
+    from services.task_execution.methods import REFERENCE_PROMPTS_PROFILE, profile_for
 
-        profile = profile_for(candidate, active)
-        if profile and profile[0] == REFERENCE_PROMPTS_PROFILE:
-            content += ('\n\n[当前平台执行尺寸规则] 以下只覆盖本方法正文中关于输出画布和像素的要求。'
-                        + SIZE_GUIDANCE)
+    profile = profile_for(candidate, active)
+    if profile and profile[0] == REFERENCE_PROMPTS_PROFILE:
+        from services.handlers.image_size_requirements import SIZE_GUIDANCE
+
+        content += ('\n\n[当前平台执行尺寸规则] 以下只覆盖本方法正文中关于输出画布和像素的要求。'
+                    + SIZE_GUIDANCE)
     return {'role': 'system', 'content': content}
 
 
@@ -69,7 +69,7 @@ def model_messages(messages, tools, active, instructions, *, pending_assets=Fals
     if 'save_task_text' in names:
         from services.task_execution.content_block_contract import guidance
         function = next(t['function'] for t in tools if t['function']['name'] == 'save_task_text')
-        specific_contract = bool({'repair', 'continuation', 'reply_text', 'shared_input'} & function.get('parameters', {}).get('properties', {}).keys())
+        specific_contract = bool({'repair', 'continuation', 'reply_text', 'shared_input', 'method_skill_id'} & function.get('parameters', {}).get('properties', {}).keys())
         content += ('\n[当前平台成果交付规则] Skill要求的内容完整保留；通过当前保存合同交付只改变承载方式。'
                     + (function['description'] if specific_contract else guidance()))
     if not names:

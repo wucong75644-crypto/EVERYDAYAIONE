@@ -8,6 +8,7 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 from pydantic import Field, field_validator, model_serializer, model_validator
 from pydantic.json_schema import SkipJsonSchema
+from services.skills.contracts import SkillKey
 from .reference_prompt_format import ReferenceSectionPatch, RENDERED_LIMITS
 from .contracts import Artifact, Fact, Key, TaskError, MAX_INLINE_TEXT_CHARS
 from .item_confirmation import MediaDirective
@@ -399,6 +400,8 @@ class MessageContentSource(Fact):
 
 
 class SaveContent(Fact):
+    # Projected only for a fresh draft with multiple authorized methods.
+    method_skill_id: SkipJsonSchema[SkillKey | None] = None
     model_config = {**Fact.model_config, 'json_schema_extra': {'oneOf': [
         {'required': ['document']}, {'required': ['base', 'updates']}, {'required': ['message_source']},
     ], 'allOf': [{'if': {'required': ['new_content'], 'properties': {'new_content': {'const': True}}},
@@ -413,7 +416,7 @@ class SaveContent(Fact):
     delivery_complete: bool = Field(default=True, description='本轮文字已完整交付时为true。仍需继续保存其他稿件时为false；这只控制文字交付结束，不授权图片或其他执行。')
     continue_execution: bool = Field(default=False, description='仅在本轮还要求实际执行时设为 true。保存成功后仍需调用目标工具。')
     confirmation: MediaDirective | None = Field(
-        default=None, description='仅当用户设置了后续确认条件时填写tool、wait_for或wait_all。不是审批开关，不能填approved来批准刚写出的稿件。普通方案不新增确认。')
+        default=None, description='仅当用户或已选方法明确设置后续确认条件时填写tool、wait_for或wait_all。不是审批开关，不能填approved来批准刚写出的稿件。普通方案不新增确认。')
     new_content: Literal[True] | None = Field(
         default=None, description='仅当本轮已明确要求实际执行且 continue_execution=true 时，随 document 标记新的执行正文。仅撰写文字、方案或新系列设计必须省略本字段，不能因内容是新作就填写。每个条目的图片放 document.items[].materials，顶层没有materials。修订已有文字用 base 和 updates。')
     show_content: bool | None = Field(default=None, description=(
@@ -422,6 +425,8 @@ class SaveContent(Fact):
     @model_serializer(mode='wrap')
     def stored_fields(self, handler):
         result = handler(self)
+        if self.method_skill_id is None:
+            result.pop('method_skill_id', None)  # Preserve historical call fingerprints.
         if self.text is None:
             result.pop('text', None)
         if self.shared_block_ops is None:
@@ -458,6 +463,8 @@ class SaveContent(Fact):
             raise ValueError('CONTENT_SAVE_FORM_INVALID')
         if self.message_source is not None and (not self.continue_execution or self.show_content):
             raise ValueError('CONTENT_MESSAGE_SOURCE_REQUIRES_EXECUTION')
+        if self.method_skill_id is not None and self.document is None:
+            raise ValueError('CONTENT_METHOD_REBIND_FORBIDDEN')
         if self.new_content is not None and (self.document is None or not self.continue_execution):
             raise ValueError('CONTENT_NEW_SOURCE_INVALID')
         return self
@@ -602,9 +609,44 @@ SCHEMA = {'type': 'function', 'function': {'name': SAVE,
     'parameters': save_parameters()}}
 
 
+def offer_draft_method(runtime, function):
+    """Offer a selection only for authoring, never for a repair or revision."""
+    from .direct_loop import active_image_methods
+    parameters = function['parameters']
+    fields = parameters['properties']
+    if 'method_skill_id' in fields:
+        return True
+    if 'document' not in fields and 'text' not in fields:
+        return False
+    methods = active_image_methods(runtime)
+    if len(methods) < 2:
+        return False
+    choices = sorted(methods)
+    profiles = '、'.join(f'{key} ({methods[key][0]})' for key in choices)
+    function['description'] = (
+        '多个方法已加载。提交新稿时，在顶层填写 method_skill_id，按用户要求选择本稿采用的方法，'
+        '可同时参考其他方法。修改原稿或引用原文时省略。可选方法：' + profiles + '。\n'
+        + function.get('description', ''))
+    fields['method_skill_id'] = {
+        'type': 'string', 'enum': choices,
+        'description': '新稿必填，从当前方法中选一个作为本稿执行依据。修订或引用原文时省略。'}
+    if 'base' in fields or 'message_source' in fields:
+        parameters.setdefault('allOf', []).append({
+            'if': {'anyOf': [{'required': [key]} for key in ('text', 'document') if key in fields]},
+            'then': {'required': ['method_skill_id']},
+            'else': {'not': {'required': ['method_skill_id']}}})
+    else:
+        parameters.setdefault('required', []).append('method_skill_id')
+    # Examples of new drafts must never silently nominate a default method.
+    parameters.pop('examples', None)
+    return True
+
+
 def save_schema(runtime):
     from .content_block_contract import save_schema as unified_schema
-    return unified_schema()
+    schema = unified_schema()
+    offer_draft_method(runtime, schema['function'])
+    return schema
 
 
 def objects(state):
@@ -984,7 +1026,7 @@ def registration_source_images(request, runtime, *, semantic_context=None, docum
 def save(runtime, call, registry, *, has_image_attachments=False, source_images=(), checked_message=None,
          display_gaps=(), author_request=None, allow_implicit_execution_materials=False, confirmation_items=(),
          confirmation_tool=None, request_context=None, waiting_conditions=None, execution_override=None,
-         image_plan=False, repair_image_boundary=False, current_images=()):
+         image_plan=False, repair_image_boundary=False, current_images=(), inline_execution=False):
     from services.tools import ToolCall
     from .model_directed import record_calls, call_binding
     from .direct_loop import active_image_methods
@@ -1097,11 +1139,15 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
     revision = 1
     # Importing a completed message supplies an execution source without
     # claiming to have run any currently active authoring method.
-    methods = active_image_methods(runtime) if value.message_source is None else {}
-    if len(methods) > 1:
-        raise TaskError('CONTENT_METHOD_CONFLICT')
-    presentation_profile = next((method[0] for method in methods.values()
-                                 if method[0] == REFERENCE_PROMPTS_PROFILE), None)
+    methods = active_image_methods(runtime) if value.document is not None and not inline_execution else {}
+    method_key = value.method_skill_id
+    if method_key is not None and method_key not in methods:
+        raise TaskError('CONTENT_METHOD_NOT_ACTIVE')
+    if method_key is None and methods:
+        if len(methods) > 1:
+            raise TaskError('CONTENT_METHOD_SELECTION_REQUIRED')
+        method_key, = methods
+    presentation_profile = REFERENCE_PROMPTS_PROFILE if method_key and methods[method_key][0] == REFERENCE_PROMPTS_PROFILE else None
     if legacy_prompt_items:
         presentation_profile = None
     if base_record is not None:
@@ -1219,10 +1265,11 @@ def save(runtime, call, registry, *, has_image_attachments=False, source_images=
     step, requirement = call_binding(state, parsed)
     from .contracts import MethodBinding
     method=None
-    if methods:
-        key,(profile,retire,source)=next(iter(methods.items()))
-        selected=runtime.skill_runtime.directory[key];active=runtime.skill_runtime.active[key]
-        method=MethodBinding(package_id=selected.package_id,skill_key=key,revision=active.revision,
+    if method_key is not None:
+        profile, retire, source = methods[method_key]
+        selected = runtime.skill_runtime.directory[method_key]
+        active = runtime.skill_runtime.active[method_key]
+        method=MethodBinding(package_id=selected.package_id,skill_key=method_key,revision=active.revision,
             body_sha256=active.body_sha256,profile_id=profile,contract_source=source,
             requirement_ids=(requirement.id,),image_count=len(document.items),retire_on_complete=retire)
     elif base_record and base_record[0].image_method is not None:

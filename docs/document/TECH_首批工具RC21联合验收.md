@@ -29,7 +29,23 @@
 | 83 | 根据本条授权投放简化工具。模型主动提议，平台核对整批稿号、金额、版本与时效，受理事务内消费授权。 | `test_rc21_selection.py` 的委托反例、`test_authorized_chat_batch.py`、`test_batch_admission.py` |
 | 84 | 沿用原有子单和已发布结果复用，断线先核实原单。未知、已受理或已复用的条目不得按新购处理。 | `test_task_execution_saved_image_reuse.py`、`test_saved_image_dispatch_postgres.py` |
 
+## 后续接入范围与复验
+
+本节说明 RC21 之后的调用变化。原候选的用例和外部证据只对应其当时版本。
+
+| 项目 | 当前行为与核对位置 |
+| --- | --- |
+| 41 | [网页搜索定义](../../backend/services/tools/definitions/general.py)提醒模型外部查询仅包含必要公开信息，保留来源、时间和地点等条件。核对[工具定义](../../backend/tests/test_tool_definitions_07.py)。这项提示不能替代数据权限校验。 |
+| 42–44 | [文件检索](../../backend/services/tools/definitions/file_schemas.py)按路径列一层，指定 `keyword` 则在范围内递归匹配文件名。[工具用法](../../backend/services/tools/definitions/usage.py)提供路径示例及误用 `query` 的纠正示例。截断时标题只报已展示数量并提示结果不完整。 |
+| 45、49 | [请求范围对照](../../backend/tests/test_file_offer_scope_39.py)在 `read` 和 `partial_read` 下分别提议全表分析、通用代码计算普通算术、显式导出与自动发现导出。四种请求均须在派发前被拒绝。无限制对照只检查策略准入。未新增按单元格限定读取或独立纯计算权限。 |
+| 79 | 单一生图方法采用 `reference-prompts-v1` 且满足单图新稿条件时，[简化保存定义](../../backend/services/task_execution/content_block_contract.py)按协议提供共享原图。尺寸说明也按协议提供。核对 v6、v7 的手选与自动加载，以及关闭完整 Markdown 时的逐项素材格式。 |
+| 80、82、85 | [交互方法选择](TECH_Skill聊天编辑.md#激活退出与定时执行)分别核对当轮依赖与本稿绑定。复验时固定一个方法、手选另一个，上传一图出两稿，选第二稿后检查执行输入、交付回执和保存消息。 |
+
+[双方法交付测试](../../backend/tests/test_multi_skill_delivery.py)在[聊天验收夹具](../../backend/tests/test_chat_skill_trial.py)中用正式用户消息构造器传入测试图及其消息编号和内容位置。在出稿与选稿两轮核对图片和视觉输入回执，不在请求发出前临时补图。模型未提出工具调用时报告阶段和结束原因。首稿没有提交回执或尚未提交时，报告保存阶段及可用错误码，停止验收，不代填选择或补存。脚本回复只验证接线和断言，不能证明真实模型或线上供应商已完成执行。
+
 ## 两处模型交互变化
+
+以下记录 RC21 当时的行为，后续适用范围见[后续接入范围与复验](#后续接入范围与复验)。
 
 **保存稿件。** [简化保存定义](../../backend/services/task_execution/content_block_contract.py)仅用于已激活 `reference-image-prompts` v7 的单张当前参考图新稿，且当前提供内容块写稿能力、无立即执行或分项授权。旧上下文版本 1、多图、改稿等继续走原协议。模型调用 `save_task_text` 填 `shared_input` 与 `document`。每稿用 `display` 说明方案，用 `input` 交付实际正负提示词，要求保留两段标题。保存后全组待确认。平台不猜写负面含义。
 

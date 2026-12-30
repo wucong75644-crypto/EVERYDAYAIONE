@@ -46,6 +46,8 @@ def test_v6_visibility_does_not_extend_to_direct_image_modes():
 @pytest.mark.asyncio
 @pytest.mark.parametrize('manual,count', [(True, 5), (False, 6)])
 async def test_reference_prompts_v6_activation_and_draft_delivery(monkeypatch, manual, count):
+    # Exercise the legacy per-item wire independently of the installed revision.
+    monkeypatch.setenv('CONTENT_MARKDOWN_COMPLETE_ENABLED', 'false')
     skill = read_skill('v6')
     item = candidate(skill_key=KEY, revision=skill.revision, description=skill.summary,
                      catalog_metadata=skill.catalog_metadata)

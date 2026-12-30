@@ -61,23 +61,27 @@ class CompositionConflict(SkillError):
 
 
 def owners_for(participants, action: ActionContext):
-    owners = {}
+    # Only a unique owner can control an action. Multiple compatible writers
+    # provide advice until the model names the method for an individual draft.
+    claims = {}
     keys = {p.skill_key for p in participants}
     for p in participants:
         contract = p.contract
         if contract is None:
-            continue  # Unclassified legacy content retains its existing ceiling.
+            continue
         if not set(contract.requires) <= keys:
             raise CompositionConflict([p.skill_key, *contract.requires], 'SKILL_DEPENDENCY_UNAVAILABLE')
-        if p.phase_resident:
-            continue
-        for claim in contract.claims:
-            if action.action not in claim.actions:
-                continue
-            previous = owners.get(claim.scope)
-            if previous is not None and previous != p.skill_key:
-                raise CompositionConflict([previous, p.skill_key])
-            owners[claim.scope] = p.skill_key
+        if not p.phase_resident:
+            for claim in contract.claims:
+                if action.action in claim.actions:
+                    claims.setdefault(claim.scope, {})[p.skill_key] = claim.method
+    owners = {}
+    for scope, writers in claims.items():
+        if len(writers) == 1:
+            owners[scope], = writers
+        elif (action.action != 'plan' or set(writers.values()) - {'image.prompt', 'ecommerce.inline'}
+              or any('scheduled' in p.sources for p in participants)):
+            raise CompositionConflict(writers)
     return owners
 
 
@@ -85,6 +89,12 @@ def method_for(composition: Composition | None, scope: str):
     if composition is None:
         return None
     key = composition.owners.get(scope)
+    if key is None:
+        # Compatible co-authors still constrain the protocol, even when
+        # there is no single owner. Never infer an owner from load order.
+        methods = {c.method for p in composition.participants if p.contract and not p.phase_resident
+                   for c in p.contract.claims if c.scope == scope and composition.action_context.action in c.actions}
+        return next(iter(methods)) if len(methods) == 1 else None
     for p in composition.participants:
         if p.skill_key == key and p.contract and not p.phase_resident:
             return next(c.method for c in p.contract.claims
@@ -109,6 +119,6 @@ def build_composition(*, turn_id, action, participants, tools, previous=None, wo
 
 
 def validate_configuration(participants):
-    """A fixed set must support every action it declares without two owners."""
+    """A fixed set must support every action it declares."""
     for action in ('plan', 'execute_ready', 'execute_prompt', 'edit', 'explain', 'other'):
         owners_for(participants, ActionContext(action=action))

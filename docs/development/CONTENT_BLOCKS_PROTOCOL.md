@@ -6,7 +6,7 @@
 
 沿用 `save_task_text`、Artifact、proposal journal 和原提交检查点。模型在一次创作中按 Skill 完整写出多个方案及板块，后台确定性组装；不再按中文标题识别章节，也不再追加模型调用整理。会话上下文、图片供应商 HTTP、媒体队列与计费不迁移。原服务器电商策划的事实、连续性及 `plan_source` 保持原生结构。
 
-存储形态为 document → items（方案）→ blocks（板块）。每个方案及板块有宿主分配的稳定 ID；每个不可变 Artifact 对应一个文档 revision。新格式以板块 text 为完整可见内容的唯一权威源；可选 title 仅用于索引。旧格式仍按原标题拼接规则读取，正文不另存第二份。`shared_blocks` 只用于整组共同要求，限制作用范围的要求放各方案自己的 blocks。产品实际尺寸、主体占比、光效、构图和负面限制保留在 text；输出比例、清晰度等工具规格放 options，素材放 materials。不对自由文字做猜测删除。
+存储形态为 document → items（方案）→ blocks（板块）。每个方案及板块有宿主分配的稳定 ID；每个不可变 Artifact 对应一个文档 revision。新格式以板块 text 为完整可见内容的唯一权威源；可选 title 仅用于索引。旧格式仍按原标题拼接规则读取，正文不另存第二份。`shared_blocks` 只用于整组共同要求，限制作用范围的要求放各方案自己的 blocks。产品实际尺寸、主体占比、光效、构图和负面限制保留在 text；输出比例、清晰度等工具规格放 options，素材放 materials。新建图片稿时，只将用户明确指定的输出比例、像素或清晰度填入各稿的 `options`，不写进展示正文或生图提示词，未指定项留给后台确定默认值。不对自由文字做猜测删除。
 
 ## 从提案到登记
 
@@ -34,7 +34,13 @@
 
 下文描述 `save_task_text` 分支。[结构化 Skill 回复](../../backend/services/task_execution/structured_skill_reply.py) 等路径有自己的输入形态，排查时以该轮最终提供的参数和回复格式为准。
 
-公开调用保留原工具名。Skill及用户要求决定内容、顺序和Markdown，JSON字段不是创作清单。单段无分组文字可以直接提交 `{"text":"完整原文"}`，与document/base/message_source互斥；接收器只将它包装为一个无标题方案的一个无标题板块，不解析或拆分正文。新建的文档、方案及板块title均可省略；提供时为有效非空文字，公开输入不使用null。宿主仍分配稳定ID，目录可用“第N项”作为定位标签，但该标签不写回正文、不进入生图提示词。普通问答仍按原聊天路径回复。
+**多方法新稿。** 本轮同时激活至少两个可用于生图稿件的方法，且保存定义允许 `text` 或 `document` 新稿时，[保存工具](../../backend/services/task_execution/content_objects.py)提供顶层 `method_skill_id` 枚举。模型可以参考多个方法，但须从枚举中选一个作为整组新稿的执行依据。[聊天入口](../../backend/services/handlers/chat/execution_engine.py)此时不切换到无法携带该选择的纯正文登记。平台按所选方法校验并保存绑定，不按加载顺序选取。单方法仍自动绑定。未提供该字段时省略，修订沿用原绑定，引用已有消息不附加当前创作方法。
+
+**缺稿提示。** 当前目标已核实、需要交付新稿但仍缺稿时，[动作反馈](../../backend/services/task_execution/content_action.py)提示按本轮实发定义提交原稿。单段用 `text`，多稿用 `document.items`，提供方法枚举时同时选定本稿方法。普通选稿不追加批次确认。已有明确审稿或批准要求时保留等待条件，`confirmation` 不能用来批准执行。共享原图简化协议仍按[原有整组等待规则](../document/TECH_Skill聊天编辑.md#激活退出与定时执行)处理。
+
+**修正选择。** 漏选或选到枚举外的方法时，只有[修参定义](../../backend/services/task_execution/save_parameter_repair.py)开放 `/method_skill_id` 才能按当前提案引用用 `set` 补选。除允许续写的情形外，须有正文摘要、展示内容与预览一致且响应未截断。修正其他参数不得更换有效选择。修参后仍须通过登记校验，保存本身不授权生图。见[多方法绑定测试](../../backend/tests/test_multi_method_binding.py)。
+
+公开调用保留原工具名。Skill及用户要求决定内容、顺序和Markdown，JSON字段不是创作清单。未要求选择方法时，单段无分组文字可以直接提交 `{"text":"完整原文"}`，与document/base/message_source互斥；接收器只将它包装为一个无标题方案的一个无标题板块，不解析或拆分正文。新建的文档、方案及板块title均可省略；提供时为有效非空文字，公开输入不使用null。宿主仍分配稳定ID，目录可用“第N项”作为定位标签，但该标签不写回正文、不进入生图提示词。普通问答仍按原聊天路径回复。
 
 shared_blocks、options、materials有实际需要才提交；字段说明明确缺省行为和执行影响。shared_blocks 展示一次，图片执行按下文的用途和选块规则处理。没有共享内容不创建它，不能让第二个方案引用第一个方案的局部板块。options复用实际工具输出规格Schema，拒绝配色、包装盒型等业务内容混入参数；视觉要求必须保留在text。新建与修订使用同一规格约束；文件/视频仍通过原适配器在实际调用时填写其工具参数。
 

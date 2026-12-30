@@ -581,6 +581,7 @@ async def execute_chat(
                     repeated_tool_call_guard=repeated_tool_call_guard,
                 ),
             )
+        dependency_ids = ()
         if skills is not None:
             # Freeze configuration before loading bodies; activate the complete
             # locked set together, including when resuming its initial snapshot.
@@ -588,11 +589,14 @@ async def execute_chat(
             if skills.checkpoint_version == 2 and not manual_finished:
                 required = await skills.activate_required(**(
                     {'completed_phase_ids': completed_phase_ids} if completed_phase_ids else {}))
+                dependency_ids = required.get('dependency_ids', ())
                 if not required['ok']:
                     reason = skill_step(required, skills, step_id='required-skills')['reason']
                     if skills.session_skill_ids:
                         raise SkillBindingError('会话固定的 Skill 无法启用：' + reason)
-                    if required.get('code') in {'SKILL_WORKFLOW_CONFLICT', 'SKILL_DEPENDENCY_UNAVAILABLE'}:
+                    if required.get('dependency_failed') or required.get('code') in {
+                        'SKILL_WORKFLOW_CONFLICT', 'SKILL_DEPENDENCY_UNAVAILABLE',
+                    }:
                         raise SkillBindingError(reason)
                     # Preserve the existing safe manual-selection feedback. A
                     # failed load must not be retried or silently called active.
@@ -634,6 +638,13 @@ async def execute_chat(
             result = selection_error or control_result("SKILL_RUNTIME_DISABLED")
             if skills is not None and selection_error is None:
                 result = await skills.activate_manual(request.selected_skill)
+            # Commit the complete selection and its public steps in one checkpoint.
+            dependency_steps = [
+                skill_step(control_result('SKILL_ALREADY_ACTIVE', ok=True, skill_id=key), skills,
+                           step_id='dependency-skill:' + key)
+                for key in dependency_ids if result.get('ok')
+            ]
+            blocks.extend(dependency_steps)
             block = skill_step(result, skills, step_id="manual-skill")
             blocks.append(block)
             if skills is not None:
@@ -655,6 +666,8 @@ async def execute_chat(
                         repeated_tool_call_guard=repeated_tool_call_guard,
                     ),
                 )
+            for dependency_step in dependency_steps:
+                await output.on_block(dependency_step)
             await output.on_block(block)
         workflow = getattr(prepared, "ecom_workflow", None)
         if workflow and workflow.requires_server_binding():
@@ -884,7 +897,7 @@ async def _content_offer(tools, prepared, runtime, request, handler, outputs, li
     first_delivery = (getattr(request.context_anchor, 'base_revision', None) == 0
                       and not content_objects.objects(content_state)
                       and not getattr(runtime, 'task_content_groups', ()))
-    inline_image = allowed_for_offer(runtime, server_image_plan=server_image_plan, reuse_source=reuse_source)
+    inline_image = allowed_for_offer(runtime, request=request, server_image_plan=server_image_plan, reuse_source=reuse_source)
     from core.config import get_settings
     single_image_edit = (inline_image and get_settings().chat_single_image_edit_enabled
                          and not content_tools.has_newer_image_input(runtime)
@@ -1580,12 +1593,15 @@ async def _run_loop(
             tools = repair_offer(runtime, request, tools)
             from services.task_execution.content_block_contract import offer_reference_drafts
             tools = offer_reference_drafts(runtime, request, tools)
+            # Text-only registration cannot carry the model's per-draft selection.
+            method_choice = any(content_objects.offer_draft_method(runtime, tool['function'])
+                                for tool in tools if tool['function']['name'] == content_objects.SAVE)
             from services.task_execution.content_delivery import current as current_delivery, inherited_receipt
             from services.task_execution.content_blocks import authoring_format
             current_response = current_delivery(runtime, request)
             from services.task_execution import reply_content_source
             from .content_stream import is_reply_source
-            if ((reply_content_source.enabled() or is_reply_source(runtime, request)) and authoring_format() and not server_image_plan and not reuse_source
+            if (not method_choice and (reply_content_source.enabled() or is_reply_source(runtime, request)) and authoring_format() and not server_image_plan and not reuse_source
                     and selected_context is not None and (prepared.image_plan_authoring
                         or getattr(getattr(runtime, 'skill_runtime', None), 'has_active_skills', False))
                     and content_tools.semantic_intent(request, runtime) in {'write', 'write_then_submit_images'}
@@ -4634,7 +4650,7 @@ async def _execute_tools_impl(
                         properties = offer.get('parameters', {}).get('properties', {})
                         input_type = inline_image_action.request_type(properties, draft_args)
                         if (not scoped_content or input_type is None
-                                or not inline_image_action.allowed_for_offer(runtime, server_image_plan=server_image_plan,
+                                or not inline_image_action.allowed_for_offer(runtime, request=request, server_image_plan=server_image_plan,
                                     reuse_source=content_tools.selects_previous_item(request, runtime))):
                             raise PermissionError('CHAT_INLINE_IMAGE_UNAVAILABLE')
                         version = inline_image_action.input_version(runtime, request)

@@ -68,7 +68,7 @@ def build_file_tools() -> List[Dict[str, Any]]:
                     "在指定范围定位文件或发现候选，返回 resource_ref 和兼容 file_id；不转换文件。\n"
                     "- 用户给出完整文件名或完整相对路径：通过 path 原样复制，不增删空格或改写标点。\n"
                     "- 只知道关键词：使用 keyword；按类型查找使用 file_pattern（如 *.csv）。\n"
-                    "- 列目录：使用 path 指定目录，根目录为 .。\n"
+                    "- 工作区内仅用 path 列目录时只列一层，根目录为 .。加 keyword 或 file_pattern 会递归查找获准的子目录。\n"
                     "普通聊天默认检索获准工作区，其中包含本轮和历史聊天上传文件。只有用户明确限定本轮附件时才用 scope=current。"
                     "多个候选先选择完整路径；找到后将 resource_ref 原样传给分析或删除工具，"
                     "已有附件 ID 则直接使用 ID，不再拼写文件名。"
