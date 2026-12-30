@@ -4445,7 +4445,7 @@ async def _execute_tools_impl(
                 if result['code'] in {'CONTENT_EXECUTION_SOURCE_REQUIRED', 'CONTENT_MESSAGE_SOURCE_ALREADY_REGISTERED'}:
                     result['message'] = (
                         '执行已有方案请从成果目录选择；尚无成果时，读取并登记原消息整组。'
-                        '只有本轮明确独立制作才用 document 和 new_content=true。'
+                        '只有本轮明确独立制作才用 document。'
                     )
                 if result['code'] in {'CONTENT_OBJECT_TOO_LARGE', 'TASK_INLINE_ARTIFACT_BUDGET'}:
                     result.update(stage='save', recovery={'action': 'retain_draft'},
@@ -4460,9 +4460,6 @@ async def _execute_tools_impl(
                     )
                 if hasattr(error,'errors'):
                     result['issues']=error.errors(include_input=False,include_url=False,include_context=False)[:12]
-                    if any('CONTENT_NEW_SOURCE_INVALID' in issue.get('msg', '') for issue in result['issues']):
-                        result['message'] = ('本轮仅交付文字时必须删除 new_content 字段；它只用于明确获准的后续执行。'
-                                             '保持 document 的全部原文不变，重新登记；不要改成 continue_execution=true。')
                     if any('materials' in issue['loc'] for issue in result['issues']):
                         result['message'] += content_objects.MATERIAL_GUIDANCE
                 from services.task_execution.image_reference_catalog import for_runtime

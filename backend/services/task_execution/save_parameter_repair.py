@@ -14,6 +14,8 @@ from .reducer import digest
 
 FIELD = 'parameter_repair'
 ITEM_METADATA = ('materials', 'options')
+RETIRED_MARKER = 'new_content'
+RETIRED_METADATA = {f'/{RETIRED_MARKER}': RETIRED_MARKER}
 ROOT_METADATA = ('shared_input', 'method_skill_id')
 CONTINUATION_GUIDANCE = ('原始保存参数未闭合，已显示原稿由后台保留。仅调用continuation，复制proposal_ref，'
     'patches按所附路径append未写完的末段或后续板块/方案；append字符串只填末尾新增部分，append数组只填新增条目。'
@@ -270,6 +272,13 @@ def validate_arguments(arguments, parameters):
         from .reference_prompt_format import without_duplicate_materials
         arguments = without_duplicate_materials(arguments)
     public = _issues(arguments, parameters, image_hints=False, on_issue=collect)
+    # Prove that deleting only the obsolete marker resolves the whole wire
+    # error (legacy conditional or unknown property). Never submit this probe.
+    if (public and isinstance(arguments, dict) and arguments.get(RETIRED_MARKER) is True
+            and 'document' in arguments and not {'base', 'message_source'} & arguments.keys()):
+        probe = {k: v for k, v in arguments.items() if k != RETIRED_MARKER}
+        if not _issues(probe, parameters, image_hints=False):
+            return public, (set(RETIRED_METADATA), [])
     if public and blocked and not affected:
         paths = _purpose_paths(arguments, parameters)
         if paths:
@@ -388,6 +397,10 @@ def arm(runtime, request, blocks, parameters, *, issues=None, proposal_arguments
             if shared and issues and '/shared_input' in issues[0]:
                 # Pin repairs to this snapshot and leave the visible draft immutable.
                 paths['/shared_input'] = copy.deepcopy(shared)
+            if (issues == (set(RETIRED_METADATA), []) and not continuation and not from_reply
+                    and args.get(RETIRED_MARKER) is True):
+                removals = RETIRED_METADATA.copy()
+                paths = {}
             removals.update({f'/{k}': k for k in extra if k in fields})
             definitions = copy.deepcopy(parameters.get('$defs', {}))
             if paths or removals:
@@ -431,6 +444,12 @@ def arm(runtime, request, blocks, parameters, *, issues=None, proposal_arguments
         repair.update(version=2, kind='continuation', raw_arguments=raw, source_sha256=digest(raw),
                       original_parameters=copy.deepcopy(parameters), parameters_sha256=digest(parameters),
                       parsed_sha256=digest(args), append_paths=_append_paths(args, parameters, raw))
+        # Append and set cannot remove an undeclared root key. A closed
+        # schema will reject every continuation if no remove path exists.
+        if (parameters.get('additionalProperties') is False
+                and not parameters.get('patternProperties')
+                and any('/' + key not in removals for key in extra)):
+            repair.update(status='blocked', append_paths={})
     if issues and not continuation:
         affected, blocked = issues
         if blocked or not affected.issubset(paths.keys() | removals.keys()):
@@ -494,6 +513,11 @@ def _purpose_repair(repair):
 
 
 def _guidance(repair):
+    if repair['removals'] == RETIRED_METADATA:
+        patches = [{'op': 'remove', 'path': path} for path in repair['removals']]
+        return (f'原稿已冻结。请调用{co.SAVE}，在repair参数中复制当前proposal_ref，'
+                f'patches只提交{json.dumps(patches)}，移除已停用的可选标记。'
+                '不重交正文，不改变执行或授权。收到成功回执才表示已保存。')
     if repair.get('kind') == 'continuation':
         return CONTINUATION_GUIDANCE
     return PURPOSE_GUIDANCE if _purpose_repair(repair) else GUIDANCE
@@ -616,6 +640,12 @@ def expand(runtime, request, raw):
         if field in ROOT_METADATA and path not in seen:
             raise TaskError('CONTENT_REPAIR_MAPPING_REQUIRED')
     for field, value in removed:
+        if field == RETIRED_MARKER and repair['removals'] == RETIRED_METADATA:
+            original = repair['arguments']
+            if (value is not True or digest(candidate) != digest(
+                    {k: v for k, v in original.items() if k != field})):
+                raise TaskError('CONTENT_REPAIR_BODY_CHANGED')
+            continue
         if field in ROOT_METADATA:
             if field not in candidate or candidate[field] != value:
                 raise TaskError('CONTENT_REPAIR_MAPPING_REQUIRED')
