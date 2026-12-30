@@ -14,7 +14,6 @@ from starlette.concurrency import run_in_threadpool
 
 from api.deps import CurrentUserId, Database
 from services.xl_signing import LocalSigning
-from services.xl_local import RemoteStore, call
 from core.config import get_settings
 from services.xl_update_protocol import require
 from services.xl_updates import CHUNK, ReleaseStore
@@ -40,13 +39,10 @@ def configured_store(root, pem, outbox):
 
 
 def get_store():
-    if CONFIG == Path("/etc/xiaolan-update"):
-        require(get_settings().is_production, 503)
-        return RemoteStore()
     require(
         get_settings().is_production and bound_owner() and PUBLIC_KEY.is_file(), 503
     )
-    pem = PUBLIC_KEY.read_bytes() if PUBLIC_KEY.exists() else None
+    pem = PUBLIC_KEY.read_bytes()
     store = configured_store(ROOT, pem, OUTBOX)
     store.sync()
     return store
@@ -61,12 +57,7 @@ class Form(BaseModel):
 
 
 def bound_owner():
-    if CONFIG == Path("/etc/xiaolan-update"):
-        if get_settings().is_production:
-            try:
-                return call("owner")
-            except HTTPException:
-                return ""
+    if not get_settings().is_production:
         return ""
     try:
         return (CONFIG / "owner").read_text().strip()
@@ -98,7 +89,7 @@ def admin(user: CurrentUserId, permission=Depends(access)):
 
 @router.get(ADMIN)
 def history(actor=Depends(admin), store=Depends(get_store)):
-    return store.history(actor) if isinstance(store, RemoteStore) else store.history()
+    return store.history()
 
 
 @router.post(ADMIN)
@@ -152,11 +143,8 @@ def headers():
 
 @router.get(PUBLIC + "stable.json")
 def manifest(store=Depends(get_store)):
-    if isinstance(store, RemoteStore):
-        body = store.manifest()
-    else:
-        with store.transaction(False) as db:
-            body, _, _ = store.current(db)
+    with store.transaction(False) as db:
+        body, _, _ = store.current(db)
     return Response(
         body, media_type="application/json; charset=utf-8", headers=headers()
     )

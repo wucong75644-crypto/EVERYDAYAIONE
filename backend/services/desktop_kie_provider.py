@@ -1,0 +1,102 @@
+"""Single-attempt KIE desktop transport. No prompt, link or response logging."""
+import json
+from contextlib import aclosing
+from decimal import Decimal, InvalidOperation
+
+from services.adapters.kie.client import KieClient
+from services.adapters.types import StreamChunk
+from services.desktop_kie_messages import build_payload
+from services.desktop_kie_output import ClaudeOutput, GeminiOutput, ResponsesOutput
+from services.model_tool_offer import stream_with_offer
+
+_ROUTES = {
+    'claude-haiku-5-5': ('/claude/v1/messages', ClaudeOutput),
+    'claude-sonnet-5-6': ('/claude/v1/messages', ClaudeOutput),
+    'gpt-6-1-terra': ('/codex/v1/responses', ResponsesOutput),
+    'gemini-4-hydrogen': ('/gemini-4-hydrogen-openai/v1/chat/completions', GeminiOutput),
+}
+_REJECTED = {400, 401, 402, 403, 404, 413, 415, 422, 429}
+
+
+class KieRejected(Exception):
+    """Explicit pre-execution refusal. Network or billing ambiguity must never map here."""
+
+
+def _json(raw):
+    # Preserve the decimal spelling of the cost, without changing numeric tool args.
+    event = json.loads(raw, parse_float=Decimal)
+    if not isinstance(event, dict):
+        raise ValueError('Invalid KIE event')
+    return event
+
+
+async def _events(response):
+    if 'text/event-stream' not in response.headers.get('content-type', ''):
+        yield _json(await response.aread())
+        return
+    fields = []
+    async for line in response.aiter_lines():
+        if line.startswith('data:'):
+            fields.append(line[5:].lstrip())
+        elif not line and fields:
+            raw = '\n'.join(fields)
+            fields.clear()
+            if raw == '[DONE]':
+                return
+            yield _json(raw)
+    if fields and fields != ['[DONE]']:
+        yield _json('\n'.join(fields))
+
+
+def _charge(value):
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation:
+        raise ValueError('Invalid KIE credits') from None
+    if not amount.is_finite() or amount < 0:
+        raise ValueError('Invalid KIE credits')
+    return amount
+
+
+def _check_event(event, first):
+    if first and event.get('code') in _REJECTED and not any(
+            k in event for k in ('usage', 'credits_consumed', 'output', 'choices', 'content')):
+        raise KieRejected()
+    if event.get('error') or event.get('type') in ('error', 'response.failed', 'response.incomplete'):
+        raise ValueError('KIE generation failed')
+
+
+async def stream_kie(model_id, api_key, args):
+    payload = build_payload(model_id, args)
+    path, output_type = _ROUTES[model_id]
+    headers = {'anthropic-version': '2023-06-01'} if output_type is ClaudeOutput else {}
+    output = output_type()
+    first = True
+    amount = None
+    async with KieClient(api_key, timeout=KieClient.STREAM_TIMEOUT) as kie:
+        client = await kie._get_client()
+        async with stream_with_offer(client, output.protocol, 'POST', path, json=payload,
+                                     headers=headers) as response:
+            if response.status_code in _REJECTED:
+                raise KieRejected()
+            if response.status_code != 200:
+                raise ValueError('KIE response unavailable')
+            async with aclosing(_events(response)) as events:
+                async for event in events:
+                    _check_event(event, first)
+                    first = False
+                    for chunk in output.consume(event):
+                        yield chunk
+                    for obj in (event, event.get('response'), event.get('message'), event.get('usage')):
+                        if isinstance(obj, dict) and 'credits_consumed' in obj:
+                            charge = _charge(obj['credits_consumed'])
+                            if amount is not None and amount != charge:
+                                raise ValueError('Conflicting KIE credits')
+                            amount = charge
+    if amount is None or not output.finish:
+        raise ValueError('Missing KIE receipt')
+    prompt, completion = output.tokens()
+    if any(type(n) is not int or n < 0 for n in (prompt, completion)) or not prompt + completion:
+        raise ValueError('Invalid KIE usage')
+    yield StreamChunk(finish_reason=output.finish, prompt_tokens=prompt,
+                      completion_tokens=completion, credits_consumed=amount)
