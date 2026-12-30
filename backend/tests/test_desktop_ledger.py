@@ -1,6 +1,7 @@
 """Socket-only cluster; exercise actual migrations, accounts, RLS and cleanup."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
+from decimal import Decimal
 import getpass
 from pathlib import Path
 from uuid import uuid4
@@ -17,6 +18,9 @@ SQL = Path(__file__).parents[1] / 'migrations'
 UP = (SQL / '398_desktop_inference.sql').read_text()
 DOWN = (SQL / 'rollback/398_desktop_inference_rollback.sql').read_text()
 ROUTE = '/api/v1/chat/completions'
+CARRY = (SQL / '413_desktop_kie_carry.sql').read_text()
+CARRY_DOWN = (SQL / 'rollback/413_desktop_kie_carry_rollback.sql').read_text()
+KIE = ('claude-haiku-5-5', 'gpt-6-1-terra', 'gemini-4-hydrogen', 'claude-sonnet-5-6')
 
 
 @pytest.fixture(scope='module')
@@ -47,6 +51,11 @@ def pool(chat_image_postgres_socket):
         c.execute((SQL/'rollback/411_desktop_image_queue_rollback.sql').read_text())
         c.execute(queue)
         c.execute(queue)
+
+        c.execute(CARRY)
+        c.execute(CARRY_DOWN)
+        c.execute(CARRY)
+        c.execute(CARRY)
 
     def role(conn):
         conn.execute('SET ROLE everydayai')
@@ -207,3 +216,137 @@ def test_image_result_scoped_and_read_only(pool, subject):
         assert error.value.status == 404
     ledger.failed(colleague)
     assert balance(pool,actor) == 94
+
+
+def kie_order(ledger, who, model=KIE[0], maximum=2):
+    actor = Principal(who.org_id, who.user_id, str(uuid4()))
+    ledger.reserve(actor, ROUTE, actor.request_id.replace('-', '') * 2, 'c'*64,
+                   model, model, maximum, None)
+    ledger.dispatch(actor)
+    return actor
+
+
+def test_kie_fractional_receipts_with_restart_and_refund(pool, subject):
+    ledger, a = subject
+    first = kie_order(ledger, a)
+    assert ledger.finish(first, Decimal('0.02'), {'total_tokens': 988})
+    receipt = ledger.lookup(a, ROUTE, first.request_id.replace('-', '') * 2)
+    assert receipt['phase'] == 'confirmed' and receipt['actual'] == 0
+    assert receipt['usage'] == dict(total_tokens=988, kie_cost_micros=20000, kie_carry_micros=20000)
+    assert not ledger.finish(first, Decimal('0.02'), {})
+    assert not ledger.failed(first)
+    restored = DesktopLedger(pool, price_version='test')
+    second = kie_order(restored, a, KIE[1])
+    restored.uncertain(second)
+    restored.finish(second, Decimal('0.01'), {})
+    assert ledger.status(a, second.request_id)['usage']['kie_carry_micros'] == 30000
+    failed = kie_order(ledger, a, KIE[2])
+    assert ledger.failed(failed)
+    assert not ledger.finish(failed, Decimal('1'), {})
+    assert balance(pool, a) == 100
+    third = kie_order(ledger, a, KIE[2])
+    ledger.finish(third, Decimal('0.969999'), {})
+    assert balance(pool, a) == 100
+    fourth = kie_order(ledger, a, KIE[3])
+    ledger.finish(fourth, Decimal('1.000001'), {})
+    assert ledger.status(a, fourth.request_id) == dict(
+        phase='confirmed', actual=2, usage=dict(kie_cost_micros=1000001, kie_carry_micros=0))
+    assert ledger.status(a, first.request_id)['usage']['kie_carry_micros'] == 20000
+    assert balance(pool, a) == 98
+
+
+def test_kie_parallel_settlement_and_idempotence(pool, subject):
+    ledger, a = subject
+    orders = [kie_order(ledger, a, model) for model in KIE * 3]
+    with ThreadPoolExecutor(6) as workers:
+        assert sum(workers.map(lambda p: ledger.finish(p, Decimal('0.31'), {}), orders * 2)) == 12
+    assert balance(pool, a) == 97
+    with pool.connection() as c:
+        assert c.execute('SELECT sum(change_amount) FROM credits_history WHERE user_id=%s',
+                         (a.user_id,)).fetchone()[0] == -3
+    last = kie_order(ledger, a)
+    assert ledger.finish(last, Decimal('0.28'), {})
+    assert balance(pool, a) == 96
+
+
+def test_kie_scope_and_rollback_protection(pool, subject):
+    ledger, a = subject
+    colleague = Principal(a.org_id, str(uuid4()), str(uuid4()))
+    other_org = Principal(str(uuid4()), a.user_id, str(uuid4()))
+    with pool.connection() as c:
+        c.execute('INSERT INTO users(id,credits) VALUES(%s,100)', (colleague.user_id,))
+        c.execute('INSERT INTO organizations(id) VALUES(%s)', (other_org.org_id,))
+        for p in (colleague, other_org):
+            c.execute('INSERT INTO org_members(org_id,user_id) VALUES(%s,%s)', (p.org_id, p.user_id))
+    for p in (a, colleague, other_org):
+        order = kie_order(ledger, p)
+        assert ledger.finish(order, Decimal('0.60'), {})
+        assert balance(pool, p) == 100
+        with ledger._cursor(p) as cur:
+            cur.execute('SELECT org_id,user_id,carry_micros FROM desktop_kie_carry')
+            rows = cur.fetchall()
+            assert len(rows) == 1 and rows[0]['carry_micros'] == 600000
+            assert (str(rows[0]['org_id']), str(rows[0]['user_id'])) == (p.org_id, p.user_id)
+    with ledger._cursor(a) as cur:
+        cur.execute('UPDATE desktop_kie_carry SET carry_micros=0 WHERE user_id=%s', (colleague.user_id,))
+        assert cur.rowcount == 0
+    with pool.connection() as c:
+        assert c.execute('SELECT count(*) FROM desktop_kie_carry').fetchone() == (0,)
+        with pytest.raises(psycopg.errors.RaiseException, match='preserve the carry'), c.transaction():
+            c.execute(CARRY_DOWN)
+
+
+def test_kie_unavailable_before_reserve_and_atomic_rollback(pool, subject):
+    ledger, a = subject
+    with pool.connection() as c:
+        c.execute('RESET ROLE')
+        try:
+            c.execute('ALTER TABLE desktop_kie_carry RENAME TO missing_carry')
+            with pytest.raises(InferenceError) as exc:
+                kie_order(ledger, a)
+            assert exc.value.status == 503
+        finally:
+            c.execute('ALTER TABLE missing_carry RENAME TO desktop_kie_carry')
+            c.execute('SET ROLE everydayai')
+    assert balance(pool, a) == 100
+    first = kie_order(ledger, a)
+    assert ledger.finish(first, Decimal('0.6'), {})
+    order = kie_order(ledger, a)
+    for bad in [0, 0.01, Decimal('NaN'), Decimal('Infinity'), Decimal('-1'),
+                Decimal('0.0000001'), Decimal('2.01')]:
+        with pytest.raises(ValueError):
+            ledger.finish(order, bad, {})
+    with pool.connection() as c:
+        c.execute("ALTER TABLE credits_history ADD CONSTRAINT fail_kie CHECK (change_amount<>-1) NOT VALID")
+        try:
+            with pytest.raises(psycopg.errors.CheckViolation):
+                ledger.finish(order, Decimal('0.5'), {})
+        finally:
+            c.execute('ALTER TABLE credits_history DROP CONSTRAINT fail_kie')
+    assert balance(pool, a) == 98
+    assert ledger.status(a, order.request_id)['actual'] is None
+    assert ledger.finish(order, Decimal('0.5'), {})
+    assert ledger.status(a, order.request_id)['usage']['kie_carry_micros'] == 100000
+    assert balance(pool, a) == 99
+
+
+def test_kie_schema_probe_and_permission_loss_before_dispatch(pool, subject, monkeypatch):
+    from services.desktop_kie_gateway import carry_ready
+
+    ledger, actor = subject
+    assert carry_ready(pool)
+    with pool.connection() as c:
+        c.execute('RESET ROLE')
+        try:
+            c.execute('REVOKE UPDATE (carry_micros) ON desktop_kie_carry FROM everydayai')
+            # A previously cached positive probe must never authorize a paid dispatch.
+            with pytest.raises(InferenceError) as exc:
+                kie_order(ledger, actor)
+            assert exc.value.status == 503
+            monkeypatch.setattr(pool, '_kie_ready_until', 0)
+            assert not carry_ready(pool)
+        finally:
+            c.execute('GRANT UPDATE (carry_micros) ON desktop_kie_carry TO everydayai')
+            c.execute('SET ROLE everydayai')
+    assert balance(pool, actor) == 100
+    assert carry_ready(pool)

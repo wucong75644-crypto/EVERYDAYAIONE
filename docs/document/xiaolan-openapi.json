@@ -1623,7 +1623,7 @@
   },
   "info": {
     "title": "EverydayAi 小蓝",
-    "version": "1.9.0-rc.1"
+    "version": "1.10.0-rc.1"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -2678,7 +2678,7 @@
     },
     "/api/desktop/requests/lookup": {
       "get": {
-        "description": "按原 POST 的完整路径和幂等键找回本人原单，不发起推理。图片队列订单返回 queued / running 和 actual=null，或 confirmed / released / refunded 和实际积分。",
+        "description": "按原 POST 的完整路径和幂等键找回本人原单，不发起推理。actual 是本次从余额扣除的整数积分，未结算为 null。KIE 聊天按供应商实耗 1:1 累计，满 1 分才扣整分。confirmed 且 actual=0 也可能产生费用，详见 usage 中两个可选的 KIE 字段。图片队列订单返回 queued / running 和 actual=null，或 confirmed / released / refunded 和实际积分。",
         "operationId": "lookup_api_desktop_requests_lookup_get",
         "parameters": [
           {
@@ -2731,6 +2731,19 @@
                       "type": "string"
                     },
                     "usage": {
+                      "properties": {
+                        "kie_carry_micros": {
+                          "description": "该笔结算后同企业同员工四款 KIE 聊天共享的余数快照，1,000,000 单位为 1 积分。",
+                          "maximum": 999999,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "kie_cost_micros": {
+                          "description": "该笔 KIE 聊天的实际费用，1,000,000 单位为 1 积分。",
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
                       "type": "object"
                     }
                   },
@@ -2794,7 +2807,7 @@
     },
     "/api/desktop/requests/{request_id}": {
       "get": {
-        "description": "图片队列订单返回 queued / running 和 actual=null，或 confirmed / released / refunded 和实际积分。",
+        "description": "actual 是本次从余额扣除的整数积分，未结算为 null。KIE 聊天按供应商实耗 1:1 累计，满 1 分才扣整分。confirmed 且 actual=0 也可能产生费用，详见 usage 中两个可选的 KIE 字段。图片队列订单返回 queued / running 和 actual=null，或 confirmed / released / refunded 和实际积分。",
         "operationId": "receipt_api_desktop_requests__request_id__get",
         "parameters": [
           {
@@ -2835,6 +2848,19 @@
                       "type": "string"
                     },
                     "usage": {
+                      "properties": {
+                        "kie_carry_micros": {
+                          "description": "该笔结算后同企业同员工四款 KIE 聊天共享的余数快照，1,000,000 单位为 1 积分。",
+                          "maximum": 999999,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "kie_cost_micros": {
+                          "description": "该笔 KIE 聊天的实际费用，1,000,000 单位为 1 积分。",
+                          "minimum": 0,
+                          "type": "integer"
+                        }
+                      },
                       "type": "object"
                     }
                   },
@@ -4117,7 +4143,7 @@
     },
     "/api/v1/chat/completions": {
       "post": {
-        "description": "UTF-8 JSON 整包最多 4194304 字节，必须提供 Content-Length。保留字符串正文。仅 user 可传 1–64 段内容数组。按目录 vision / video_input 分别授权。全历史按模型 max_workspace_images/videos 与 max_inline_images/videos 分项计数，混合时同类总数不超过两上限较大值。每段仅允许标准 Base64 data URI 或本人当前企业工作区的 asset_id，二者互斥。只按聊天实际用量结算。新一轮工具结果使用新幂等键。",
+        "description": "UTF-8 JSON 整包最多 4194304 字节，必须提供 Content-Length。保留字符串正文。仅 user 可传 1–64 段内容数组。按目录 vision / video_input 分别授权。全历史按模型 max_workspace_images/videos 与 max_inline_images/videos 分项计数，混合时同类总数不超过两上限较大值。每段仅允许标准 Base64 data URI 或本人当前企业工作区的 asset_id，二者互斥。仅 tools=true 时提交工具定义、调用和续传结果。新一轮工具结果使用新幂等键。只按聊天实际用量结算。KIE 聊天的费用和余数见原订单查询，不从聊天 Token 数推算实扣。",
         "operationId": "chat_api_v1_chat_completions_post",
         "parameters": [
           {
@@ -5008,6 +5034,7 @@
     },
     "/api/v1/models": {
       "get": {
+        "description": "按当前企业、员工和后端配置返回可选模型。蓝创可选 KIE 聊天 ID 包括 claude-haiku-5-5、claude-sonnet-5-6、gpt-6-1-terra、gemini-4-hydrogen。以实时目录和 capabilities 为准。",
         "operationId": "models_api_v1_models_get",
         "parameters": [
           {
@@ -5077,7 +5104,7 @@
                                 "type": "boolean"
                               },
                               "thinking": {
-                                "description": "千问 4 当前是否启用深度思考，按模型选择，不在请求体中设置",
+                                "description": "当前是否启用深度思考，按模型选择，不在请求体中设置",
                                 "type": "boolean"
                               },
                               "tools": {

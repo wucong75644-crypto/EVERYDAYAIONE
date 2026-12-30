@@ -199,6 +199,14 @@ build_frontend() {
     fi
 
     cd ..
+    # OpenRSYNC on macOS does not support --chmod. Normalize only the public
+    # build tree before release invalidation, keeping private files untouched.
+    # Personal cloud transport supplies the SSH alias but no public domain.
+    frontend_host=${DOMAIN:-everydayai.com.cn}
+    [[ "$frontend_host" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && ! -L frontend ]] || return 1
+    local probes
+    probes=$("${EVERYDAYAI_PYTHON_BIN:-python3}" deploy/frontend-static.py prepare frontend/dist) || return 1
+    read -r -a frontend_probes <<< "$probes"
     log_success "前端构建完成"
 }
 
@@ -565,6 +573,7 @@ deploy_frontend() {
         sudo systemctl status nginx --no-pager
 ENDSSH
 
+    remote_exec bash -s -- "$frontend_host" "${frontend_probes[@]}" < deploy/verify-frontend.sh
     log_success "前端部署完成"
 }
 

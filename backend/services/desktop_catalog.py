@@ -6,6 +6,7 @@ from typing import Callable
 from config.kie_models import KIE_MODEL_CONFIGS
 from services.adapters.dashscope.chat_adapter import DASHSCOPE_PRICING, DashScopeModelPricing
 from services.adapters.factory import DESKTOP_QWEN, get_model_config
+from services.desktop_kie_models import KIE_CHATS
 from services.desktop_inference import InferenceError
 from services.desktop_claims import CLAIM_PARALLEL, CLAIM_RATE
 from core.config import settings
@@ -61,12 +62,18 @@ class ChatModel:
         return limits
 
     def allows_media(self, kind: str) -> bool:
+        if self.model_id in KIE_CHATS:
+            return kind == 'image_url' and self.vision is True
         if self.model_id not in DESKTOP_QWEN:
             return False
         return ((kind == 'image_url' and self.vision is True)
                 or (kind == 'video_url' and self.video_input is True))
 
     def available(self) -> bool:
+        if spec := KIE_CHATS.get(self.model_id):
+            return (self.alias == self.model_id and self.context_window == spec.context
+                    and self.max_output_tokens == spec.output and self.tools == spec.tools
+                    and not self.video_input)
         # Other adapters need their own token cap, pricing and local-tool wire tests.
         config = get_model_config(self.model_id)
         price = DESKTOP_PRICES.get(self.model_id) or DASHSCOPE_PRICING.get(self.model_id)
@@ -185,7 +192,12 @@ class DesktopCatalog:
                     capabilities=dict(type='chat', stream=chat.stream, tools=chat.tools,
                                       vision=False, **self._effective_chat(chat).media_limits()),
                 ))
-                if chat.model_id in DESKTOP_QWEN:
+                if spec := KIE_CHATS.get(chat.model_id):
+                    items[-1]['display_name'] = spec.name
+                    items[-1]['capabilities'].update(
+                        thinking=spec.thinking, vision=chat.allows_media('image_url'), video_input=False,
+                    )
+                elif chat.model_id in DESKTOP_QWEN:
                     items[-1]['display_name'] = get_model_config(chat.model_id).display_name
                     items[-1]['capabilities'].update(
                         thinking=chat.model_id == 'qwen4-max',
@@ -212,7 +224,7 @@ class DesktopCatalog:
     def __call__(self, org_id, user_id):
         items = self.models(org_id, user_id)['data']
         chats = [m['id'] for m in items if m['capabilities']['type'] == 'chat']
-        default = next((alias for alias in chats if alias != 'qwen4-max'), None)
+        default = next((alias for alias in chats if alias != 'qwen4-max' and alias not in KIE_CHATS), None)
         capabilities = dict(
             chat=bool(chats),
             image_generation=any(m['capabilities'].get('generation') for m in items),

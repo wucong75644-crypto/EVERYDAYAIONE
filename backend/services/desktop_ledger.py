@@ -1,17 +1,51 @@
 """One debit per desktop inference; no provider I/O inside database transactions."""
 from uuid import uuid4
 
+from psycopg.errors import InsufficientPrivilege, UndefinedColumn, UndefinedTable
 from psycopg.types.json import Jsonb
 
 from core.config import settings
 from core.db_scope import DatabaseAccessKind as Kind, DatabaseScope, _scoped_cursor
 from services.desktop_image_events import image_statuses, publish_image, recover_images
 from services.desktop_inference import InferenceError, Principal
-
+from services.desktop_kie_models import KIE_CHATS, valid_cost
 from services.desktop_video_price import VERSION as VIDEO_VERSION
 
 METRICS = frozenset(('videos', 'images', 'prompt_tokens', 'completion_tokens', 'total_tokens',
                      'input_tokens', 'output_tokens'))
+_MICROS = 1_000_000
+
+
+def _prepare_carry(cur, actor):
+    """Reserve only after the fractional account exists and is writable under RLS."""
+    try:
+        cur.execute("""INSERT INTO public.desktop_kie_carry (org_id,user_id) VALUES (%s,%s)
+                    ON CONFLICT (org_id,user_id) DO NOTHING""", (actor.org_id, actor.user_id))
+        cur.execute("""SELECT carry_micros FROM public.desktop_kie_carry
+                    WHERE org_id=%s AND user_id=%s FOR UPDATE""", (actor.org_id, actor.user_id))
+        if not cur.fetchone():
+            raise InferenceError(503, 'service_unavailable', '计费服务暂不可用')
+    except (UndefinedTable, UndefinedColumn, InsufficientPrivilege):
+        raise InferenceError(503, 'service_unavailable', '计费服务暂不可用') from None
+
+
+def _apply_carry(cur, actor, cost, maximum, usage):
+    """Called only after locking the wallet and an unsettled order, in that order."""
+    if not valid_cost(cost, maximum):
+        raise ValueError('Invalid KIE cost')
+    micros = int(cost * _MICROS)
+    cur.execute("""SELECT carry_micros FROM public.desktop_kie_carry
+                WHERE org_id=%s AND user_id=%s FOR UPDATE""", (actor.org_id, actor.user_id))
+    account = cur.fetchone()
+    if not account:
+        raise RuntimeError('Missing KIE fractional account')
+    debit, carry = divmod(account['carry_micros'] + micros, _MICROS)
+    cur.execute("""UPDATE public.desktop_kie_carry SET carry_micros=%s
+                WHERE org_id=%s AND user_id=%s RETURNING carry_micros""",
+                (carry, actor.org_id, actor.user_id))
+    if not cur.fetchone():
+        raise RuntimeError('KIE carry update failed')
+    return debit, dict(usage, kie_cost_micros=micros, kie_carry_micros=carry)
 
 
 def _public(row):
@@ -110,6 +144,8 @@ class DesktopLedger:
                 code = ('idempotency_conflict' if digest != old['payload_hash'] else
                         'request_in_progress' if old['actual'] is None else 'request_already_completed')
                 raise InferenceError(409, code, '请核对原请求', request_id=str(old['id']))
+            if route == '/api/v1/chat/completions' and model_id in KIE_CHATS:
+                _prepare_carry(cur, actor)
             cur.execute("""UPDATE users SET credits=credits-%s,updated_at=now()
                          WHERE id=%s AND credits>=%s RETURNING credits""",
                         (maximum, actor.user_id, maximum))
@@ -251,6 +287,9 @@ class DesktopLedger:
             return False
         if phase == 'confirmed' and row['phase'] == 'reserved':
             raise ValueError('No dispatch evidence')
+        if (phase == 'confirmed' and row['route'] == '/api/v1/chat/completions'
+                and row['model_id'] in KIE_CHATS):
+            actual, usage = _apply_carry(cur, actor, actual, row['maximum'], usage)
         if type(actual) is not int or not 0 <= actual <= row['maximum']:
             raise ValueError('Usage outside approved bounds; reconcile original transaction')
         cur.execute("""UPDATE credit_transactions SET status=%s,confirmed_at=now(),

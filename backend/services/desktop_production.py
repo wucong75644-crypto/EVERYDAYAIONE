@@ -12,7 +12,9 @@ from services.desktop_workspace import build_workspace
 from services.desktop_claims import CLAIM_PATH, CLAIM_RATE, CLAIM_IP_RATE
 from core import database
 from services.adapters.kie.client import KieClient
-from services.desktop_catalog import DESKTOP_CHATS, DESKTOP_CHAT_IDS, IMAGE_ALIASES
+from services.desktop_kie_models import KIE_CHATS
+from services.desktop_kie_gateway import DesktopGateway, carry_ready
+from services.desktop_catalog import ChatModel, DESKTOP_CHATS, DESKTOP_CHAT_IDS, IMAGE_ALIASES
 from services.desktop_images import DesktopImages, PrivateReferences
 from services.desktop_video_price import VIDEO_MODELS
 from services.desktop_video_provider import DesktopVideoProvider
@@ -118,9 +120,22 @@ def build_production(settings):
 
     videos = DesktopVideoProvider(kie_key, storage) if kie_key and storage else None
 
+    chats = _chat_models(settings)
+    gateway = get_model_gateway()
+    kie_enabled = (getattr(settings, 'desktop_kie_chat_enabled', False) is True
+                   and bool(kie_key) and getattr(settings, 'kie_base_url', '').rstrip('/')
+                   in {'https://api.kie.ai', 'https://api.kie.ai/v1'})
+    if kie_enabled:
+        chats += tuple(ChatModel(name, name, spec.context, spec.output, tools=spec.tools,
+                                 vision=features.check('webp'))
+                       for name, spec in KIE_CHATS.items())
+        gateway = DesktopGateway(gateway, kie_key)
+
     def grant(org, user, model):
         if org != COMPANY or not user:
             return False
+        if model in KIE_CHATS:
+            return kie_enabled and carry_ready(db.pool)
         if model in DESKTOP_CHAT_IDS:
             return bool((settings.dashscope_api_key or '').strip())
         if any(model in variants for variants in VIDEO_MODELS.values()):
@@ -136,6 +151,6 @@ def build_production(settings):
         public_origin=origin, model_base_url=origin+'/api/v1', frame_origins=[origin],
         quotas=QUOTAS, access_seconds=900, family_seconds=30*86400,
         enterprise_grant=grant, price_version='xl-v1',
-        chat_models=_chat_models(settings), require_subscription=False,
-        chat=get_model_gateway(), images=images, sms=get_sms_service(), videos=videos,
+        chat_models=chats, require_subscription=False,
+        chat=gateway, images=images, sms=get_sms_service(), videos=videos,
     )
