@@ -267,10 +267,7 @@ async def preview_workspace_file(
         )
 
     media_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-    logger.info(
-        f"Workspace preview | user={ctx.user_id} | "
-        f"file={target.name} | disposition={disposition}"
-    )
+    logger.info("Workspace preview")
     return FileResponse(
         path=str(target),
         media_type=media_type,

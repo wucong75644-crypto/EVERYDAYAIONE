@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from services.adapters.dashscope.chat_adapter import DESKTOP_SAMPLING
 from services.desktop_catalog import DESKTOP_PRICES
 from services.desktop_inference import InferenceError
+from services.desktop_workspace_inputs import AssetId
 
 
 class Input(BaseModel):
@@ -55,14 +56,18 @@ class InlineMedia(Input):
     url: str = Field(min_length=1, repr=False)
 
 
+class WorkspaceMedia(Input):
+    asset_id: AssetId
+
+
 class ImagePart(Input):
     type: Literal['image_url']
-    image_url: InlineMedia
+    image_url: InlineMedia | WorkspaceMedia
 
 
 class VideoPart(Input):
     type: Literal['video_url']
-    video_url: InlineMedia
+    video_url: InlineMedia | WorkspaceMedia
 
 
 ContentPart = Annotated[TextPart | ImagePart | VideoPart, Field(discriminator='type')]

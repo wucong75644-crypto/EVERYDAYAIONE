@@ -1,5 +1,150 @@
 # XL-01 小蓝接口契约与验收
 
+## v1.8 工作区和异步图片队列 · 隔离联调
+
+本地候选 1.8.0-rc.1 包含工作区、异步排队、实时通知、批量恢复及免费领取。尚未发布。生产未返回能力时按 v1.7 的兼容逻辑降级。
+
+所有接口沿用小蓝 Authorization: Bearer 和 X-Org-Id。只访问当前组织下该员工本人的工作区，不复用网站 Cookie。GET /api/desktop/bootstrap 响应片段如下。
+
+```json
+{"capabilities":{"workspace":true,"workspace_chat":true,"workspace_edit":true,"workspace_outputs":true}}
+```
+
+字段缺失或非 true 时关闭该功能。workspace 取决于存储配置和工作区根目录。workspace_chat 还要求至少一个允许视觉输入的模型，workspace_edit 要求有权编辑图片，workspace_outputs 要求有权生成或编辑且归档数据库可用。每次调用仍按当前员工与模型校验。继续查询 GET /api/v1/models，分别判断 vision、video_input、edit。
+
+### 工作区接口与客户端样例
+
+以下路径相对 /api/desktop/workspace。所有请求带小蓝 Bearer 和 X-Org-Id，保留响应 X-Request-Id。素材编号由服务端返回，当前为 UUID。客户端按不透明字符串存储，按企业和员工隔离缓存。示例摘要、字节数和编号仅演示格式，联调须换成合成文件实值。
+
+**目录与搜索**　GET /list?path=.&limit=24，GET /search?path=商品素材&q=主图&limit=24。传输时 URL 编码，根为点，目录用斜线。limit 为 1–100，默认 24。搜索在当前目录递归查找文件，额外返回 workspace_path。下一页原样附加 cursor，不能跨目录、关键词和身份复用。游标失效刷新首页。保留网站目录与同内容不同条目，历史文件按需登记，不搬动文件。
+
+```json
+{"path":".","items":[{"name":"商品素材","is_dir":true}],"next_cursor":null}
+```
+
+```json
+{"path":"商品素材","items":[{"name":"主图.png","is_dir":false,"workspace_path":"商品素材/主图.png","asset_id":"4c328dd8-203d-4331-8978-f340abe92fab","mime_type":"image/png","size":87123,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","source":"upload"}],"next_cursor":null}
+```
+
+**查重与上传**　客户端草稿不上传。发送时 POST /resolve，Content-Type 为 application/json。下列两行分别为自动附件和指定位置上传。前者按本人原始内容查重，后者还要匹配目录和文件名。仅成功响应中的 asset 为 null 时执行上传，查询错误不得当作未命中。
+
+```json
+{"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":87123}
+```
+```json
+{"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":87123,"target_dir":"商品素材","name":"主图.png"}
+```
+
+POST /upload 使用 multipart/form-data，file 为单个原件，sha256 为小写摘要，手动上传另传 target_dir，根目录传点。带 Content-Length。两种新请求均无需 Idempotency-Key。命中与上传成功共用以下响应。以服务端返回文件名为准，同名不同内容保留双方。
+
+```json
+{"asset":{"asset_id":"4c328dd8-203d-4331-8978-f340abe92fab","name":"主图.png","mime":"image/png","size":87123,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","source":"upload"}}
+```
+
+单文件最多 32,000,000 字节，支持 PNG、JPEG、WebP、MP4，校验原始格式、声明和摘要。面板 16,000,000 字节及 Gateway 更小限制仍由客户端执行。生成素材 source 为 generated。旧版 GET /assets 仍返回 data 和 has_more，旧上传仅 file 加 Idempotency-Key 返回原对象。统一执行本轮上传上限。
+
+**原件与缩略图**　GET /assets/4c328dd8-203d-4331-8978-f340abe92fab/content?offset=0&limit=524288，按解码后长度递增 offset，最终核对 size 和 SHA-256。每块最多 512 KiB，超过 128 MiB 请用网站。下面只示意三个字节。
+
+```json
+{"asset_id":"4c328dd8-203d-4331-8978-f340abe92fab","offset":0,"data":"YWJj"}
+```
+
+无分块参数沿用二进制 200 或单段 Range 206，不可混用。列表不内联可选 thumbnail，按需 GET /assets/{asset_id}/thumbnail 获取 JPEG 二进制，最多 24 KiB。需要裸 Base64 的客户端自行编码。非媒体文件不参与模型调用。
+
+**异常与资源**　沿用标准 error.code、error.message 和请求编号。400 invalid_request、invalid_media 或旧校验 invalid_asset，404 asset_not_found 可含不可见文件，413 file_too_large，429 按 Retry-After，503 media_capacity 或 workspace_unavailable 退避。每进程上传最多 3、原件和缩略图合计最多 4，媒体校验另限 1，低内存可提前拒绝。优先顺序传输。素材失败不能新建付费单，先查原单。
+
+```json
+{"error":{"code":"asset_not_found","message":"素材不可用"}}
+```
+
+### 聊天和图片编辑
+
+POST /api/v1/chat/completions，整包仍为 4 MiB。每个媒体对象内 asset_id 与 url 二选一。url 只允许旧版 Base64 data URI，不接受网页链接、OSS 地址或签名链接。以下示例需替换为当前用户真实素材 UUID。
+
+```json
+{"model":"xl-chat","stream":true,"messages":[{"role":"user","content":[{"type":"text","text":"比较主图与视频中的商品"},{"type":"image_url","image_url":{"asset_id":"4c328dd8-203d-4331-8978-f340abe92fab"}},{"type":"video_url","video_url":{"asset_id":"92b215e2-d5a1-48aa-b223-e94b4e73bbbc"}}]}]}
+```
+
+同一请求全历史合计最多 8 图和 1 个 MP4，单图最多 400 万像素、最长边 8192，视频最长 60 秒、最长边 3840、最多 8,294,400 像素。每条消息 1–64 段。模型请求使用后端短期私有只读签名，最长 900 秒。历史消息保留 ID，不缓存签名。文字、工具续传、SSE 和按实际用量计费沿用原规则。
+
+POST /api/v1/images/edits 新增 application/json，最多 256000 字节。image_asset_ids 按传入顺序使用 1–16 个 JPEG 或 PNG 素材。每张 n=1，原 multipart 的 image[] 保持兼容。两种请求不要混用。
+
+```json
+{"model":"everydayai-image-sunburst","prompt":"保留第一张的商品，参考第二张的背景","image_asset_ids":["4c328dd8-203d-4331-8978-f340abe92fab","b3dc5f10-e257-43ad-bf8c-41d014347040"],"n":1,"size":"1024x1024"}
+```
+
+当 workspace_edit 和模型的 edit、async_queue 均为 true 时，上述 JSON 可带 Prefer: respond-async。服务端先验证原件，再按 ID、顺序和每份原件的内容摘要登记，返回 202，客户端用原单 UUID 订阅和补查。开工时重新核对权限、文件及订单，生成临时只读地址。排队期间不保存签名链接。即使历史素材未登记摘要，开工前也须与入队时读取的实际内容摘要一致。素材删除、无权限或内容校验失败导致开工被拒时按原单退回预扣。短暂存储不可用或处理繁忙时保留排队，超时按排队规则处理。未带 Prefer 时保留同步响应。
+
+confirmed 且 result_ready=true 即可尝试免费领取。该通知不代表工作区归档已完成。workspace_outputs 开启时后台独立写入，归档失败只补归档。客户端勿将领取文件再自动上传一遍。
+
+推理仍须 Idempotency-Key，同键不得更换素材、顺序或提示词。服务端按原订单结算，归档和读取不额外收取生成费用。指定目录上传保留目标目录。自动上传进入网站“上传/年月”，生成结果进入“下载”，生成文件名由服务端生成。confirmed 表示已结算，归档异步完成。归档未出现时照常领取原结果，禁止重复下单。
+
+## v1.7 图片状态通知与恢复（本地候选）
+
+Windows、Mac、网页共用本协议。HTTP 沿用 Authorization: Bearer 和 X-Org-Id。先看 GET /api/v1/models 中对应图片模型的 capabilities，以下是默认示例。
+
+```json
+{"async_queue":true,"realtime_notification":true,"batch_status":true,"max_concurrent_tasks":15,"image_claim_per_minute":30,"image_claim_concurrency":2}
+```
+
+缺少能力时逐项降级。无通知用批查，无批查用原单查询，无异步用同步。15 是同员工跨端共享的活跃名额，聊天照常占位。每张提交规则见 v1.6。
+
+### 连接与通知
+
+1. POST /api/desktop/ws-ticket 空请求体，无需幂等键。返回 `{"ticket":"<一次性票据>","expires_in":60}`。仅将 URL 编码后的票据传给 `wss://everydayai.com.cn/api/ws?ticket=<ticket>`。不传其他参数，不记录连接地址。
+2. 每条连接订阅 1 至 50 个不同原单 UUID，每次全量替换。收到确认后接收逐张快照及变化。未知和无权访问的订单省略。以下三行为独立消息，首行由客户端发送。
+```jsonl
+{"type":"desktop.image.subscribe","request_ids":["3e9546bb-75b5-4729-86d5-7ccbc667cab0"]}
+{"type":"desktop.image.subscribed","request_ids":["3e9546bb-75b5-4729-86d5-7ccbc667cab0"]}
+{"type":"desktop.image.updated","request_id":"3e9546bb-75b5-4729-86d5-7ccbc667cab0","phase":"confirmed","actual":6,"result_ready":true,"sequence":3,"updated_at":"2026-12-30T12:00:00Z"}
+```
+3. 每单独立存最大 sequence，只应用更大的值。1 queued 排队、2 running 生成、3 confirmed 已结算或 refunded 已退款。允许跳级。前两项 actual=null，退款为 0。取消成功和已退款的失败都沿用 refunded，不从退款推断原因。未确定是否受理时继续等待原单。终态后独立追踪文件保存状态，重复快照不重复入领取队列。
+4. 建议每 20–25 秒发送 `{"type":"ping"}`，返回 `{"type":"pong"}`。每连接每分钟最多 60 条入站消息，单条最多 4096 字符。同进程每员工每企业最多 8 条连接。断线指数退避加随机延时，重新取票、全量订阅并批查。4001 重新核实登录，4002 刷新令牌，1008 修正消息，1013 稍后重连。服务端约每 15 秒核对活动订阅。
+
+### 批量补偿和免费领取
+
+POST /api/desktop/images/status，application/json，最多 4096 字节，无需幂等键。按编号查询或恢复二选一。
+
+```json
+{"request_ids":["3e9546bb-75b5-4729-86d5-7ccbc667cab0"]}
+```
+```json
+{"recover":true}
+```
+返回 HTTP 200。按编号查询限 1–50 项，按首次出现顺序去重，仅含本人本企业异步图片，缺项不能当作失败。恢复模式按创建时间倒序返回最近 50 张进行中或已确认但服务端尚未完成发送的图片。更多历史用本地原单编号分批查。
+```json
+{"data":[{"request_id":"3e9546bb-75b5-4729-86d5-7ccbc667cab0","phase":"confirmed","actual":6,"result_ready":true,"sequence":3,"updated_at":"2026-12-30T12:00:00Z"}]}
+```
+
+confirmed 且 result_ready=true 表示可尝试 GET /api/v1/images/{request_id}。成功发送响应后服务端登记交付，无法证明本地保存成功。跨设备或写盘失败仍可凭原单免费重领。账本无固定自动删除期限。临时文件依赖[供应商任务说明](https://docs.kie.ai/market/common/get-task-detail)的 14 天保留期，平台不承诺全期可用，请及时保存。502 image_result_unavailable（含结果为空或过期）、504 upstream_timeout 建议在 5、15、60 秒后各重试领取一次，仍失败则保留原编号供人工找回，不再自动重试。文件失效后禁止自动重新下单。
+
+默认每分钟员工/IP 上限分别为取票 30/180、批查 60/360、领取 30/180。领取每员工最多 2 路，全局 4 路，单进程仍受图片处理资源及低内存保护。429 按 Retry-After 秒等待，窗口限流向上取整，并发忙建议 1 秒后再试。503 image_capacity 降为串行并退避。通知和批查不传图片或签名链接，不扣积分。
+
+## v1.6 异步图片订单
+
+本节优先于历史同步示例。沿用桌面 Bearer、X-Org-Id 和原企业授权。先读 GET /api/v1/models，仅当对应图片模型的 capabilities.async_queue 严格为 true 且 generation 或 edit 允许时使用对应操作。每张独立 n=1。新能力不改变模型、原图尺寸语义、报价和积分算法。
+
+| 请求 | 约定 |
+|---|---|
+| POST /api/v1/images/generations | JSON，原 model、prompt、size、response_format 等字段不变。增加 Prefer: respond-async |
+| POST /api/v1/images/edits | multipart/form-data，按选择顺序重复 image[]，原提示词与参数不变。同样加 Prefer |
+| GET /api/desktop/requests/lookup | 使用原 Idempotency-Key 与 X-Original-Path（原 POST 路径），本人找回原单 |
+| GET /api/desktop/requests/{request_id} | 轮询原单，actual 未结算时为 null，已结算为整数 |
+| POST /api/desktop/requests/{request_id}/cancel | 无请求体，不用另传新键。仅本人未开工图片可取消。开工后 409 task_already_running。终态重试返回原结果，非本人或非队列图片返回 404 |
+| GET /api/v1/images/{request_id} | confirmed 后按原编号免费领取临时结果。下载失败重试领取，不重做图片 |
+
+提交前在客户端保存原路径与每张独立的随机幂等键。服务端先校验输入、暂存私有参考图，再在同一数据库事务中创建订单和预扣。返回 HTTP 202 时无需等供应商。
+
+```json
+{"request_id":"3e9546bb-75b5-4729-86d5-7ccbc667cab0","phase":"queued","actual":null}
+```
+
+- queued 代表等待，running 代表已开工或受理待核，两者均未结算。confirmed 按原价结算。当前系统以 refunded、actual=0 表示取消、未提交释放或确认失败退款，客户端也应识别 released。使用响应体 request_id 作为原订单号。图片 POST 同键重放的 X-Request-Id 也返回原订单号。GET 查询头标识查询本身。
+- 同组织、员工、路径、键及相同参数重发，未终结返回 202，终态返回 200 原单。改变提示词或参考图顺序返回 409 idempotency_conflict。不换键处理丢包。提交结果未知先 lookup，不能凭一次 404 认定前一请求已结束。
+- 无 Prefer 的旧客户端沿用同步 200 图片回包，内部仍排队。同步等待超时返回 504，可用原路径与键找回。断开客户端不撤销任务。供应商受理结果不明时保留原单核查，不盲目重新生成。
+- 名额按组织与真实员工共享，默认 15。网站聊天、小蓝聊天和普通图片共用；聊天满额按网站规则拒绝，小蓝返回 429 task_queue_full。图片满额保留 queued，不消耗活跃位。等待超出网站队列时限（默认 600 秒）未开工按原单退回。运行结束由后台归还名额并调度下一项。无需靠客户端轮询驱动。
+- 生产默认限频按 IP 和员工双维度。异步两接口合计员工 50 次/IP 150 次每分钟，同步各 10 次/分钟，订单查询 120、找回 60、取消 60、领取按 v1.7 执行。客户端按所有会话合并限速，429 遵循 Retry-After。503 image_capacity 时保留本地任务，不同时重传整批。
+
 ## v1.5 千问附件理解
 
 `GET /api/v1/models` 只向有权访问的员工列出模型。分别读取 capabilities.vision 与 capabilities.video_input，仅布尔 true 可用。两者均开启才允许混合输入。不要从模型名、bootstrap 的生图或视频生成权限推断输入能力。别名、工具、思考模式和原有订阅规则不变。其余模型未新增视觉能力。能力变化后须重新检查整段历史。

@@ -5,10 +5,14 @@ from services.desktop_inference import Operation
 
 
 class DesktopRecovery:
-    def __init__(self, ledger, images, videos=None):
+    def __init__(self, ledger, images, videos=None, *, workspace=None, enabled_orgs=(), catalog=None):
         self.videos = videos
         self.ledger = ledger
         self.images = images
+        self.archive = None
+        if workspace is not None and catalog is not None and ledger.archive_outputs and enabled_orgs:
+            from services.desktop_output_archive import DesktopOutputArchive
+            self.archive = DesktopOutputArchive(ledger, images, videos, workspace, enabled_orgs, catalog)
 
     async def notification(self, provider_id):
         # The callback is only a hint. Never use its asserted price, user or result.
@@ -16,6 +20,10 @@ class DesktopRecovery:
         if not found:
             return False
         actor, row = found
+        if row.get('image_async'):
+            # The authenticated callback woke the existing image lifecycle. Let
+            # its durable claim serialize provider polling and release the slot.
+            return True
         return await self.images.reconcile(Operation(self.ledger, actor), provider_id,
                                            row['model_id'], row['maximum'])
 
@@ -48,6 +56,12 @@ class DesktopRecovery:
 
     async def run(self):
         """Use the same authenticated task query after interruption; never resubmit."""
+        async with asyncio.TaskGroup() as tasks:
+            if self.archive is not None:
+                tasks.create_task(self.archive.run())
+            await self._run_orders()
+
+    async def _run_orders(self):
         while True:
             try:
                 await self.sweep(300)

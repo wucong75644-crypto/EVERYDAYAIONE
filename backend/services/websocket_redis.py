@@ -58,6 +58,9 @@ class RedisPubSubMixin:
 
     def _init_redis_state(self) -> None:
         """初始化 Redis 相关状态（由主类 __init__ 调用）"""
+        # (org, employee) -> per-device coalescing signals. No desktop socket
+        # is a website connection or may receive website task/user broadcasts.
+        self.desktop_signals = {}
         self._pubsub = None
         self._listener_task = None
         self._redis_available = False
@@ -225,6 +228,13 @@ class RedisPubSubMixin:
         message = data.get("message")
 
         if not message:
+            return
+
+        if target_type == 'desktop_image':
+            key = (data.get('org_id'), target_id)
+            for signal, subscribed in self.desktop_signals.get(key, {}).items():
+                if message.get('request_id') in subscribed:
+                    signal.set()
             return
 
         if target_type == "cancelled_gate":

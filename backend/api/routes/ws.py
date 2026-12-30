@@ -29,7 +29,7 @@ from schemas.websocket import (
     build_steer_result,
 )
 from services.websocket_manager import HEARTBEAT_INTERVAL, ws_manager
-from services.ws_ticket import consume_ws_ticket
+from services.ws_ticket import DESKTOP_PREFIX, consume_ws_ticket
 from core.database import get_db
 from core.database import get_async_db
 from services.conversation_command_store import DatabaseConversationCommandStore
@@ -87,6 +87,9 @@ async def websocket_endpoint(
     """
     # 1. 认证：新客户端使用一次性 ticket；token 仅保留给旧版本客户端平滑升级。
     verified_org_id = None
+    if isinstance(ticket, str) and ticket.startswith(DESKTOP_PREFIX):
+        from api.routes.desktop_ws import serve_desktop
+        return await serve_desktop(websocket, ticket, ws_manager)
     if ticket:
         try:
             ticket_data = await consume_ws_ticket(ticket)

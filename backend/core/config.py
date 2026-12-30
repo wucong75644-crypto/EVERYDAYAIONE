@@ -146,6 +146,10 @@ class Settings(BaseSettings):
     dashscope_builtin_tools_enabled: bool = True
     dashscope_session_cache_enabled: bool = True
     # Independent kill switches. The desktop assembly also pins the verified channel.
+    desktop_workspace_enabled: bool = True
+    desktop_workspace_chat: bool = True
+    desktop_workspace_edit: bool = True
+    desktop_workspace_outputs: bool = True
     desktop_qwen_fast_vision: bool = True
     desktop_qwen_fast_video_input: bool = True
     desktop_qwen_max_vision: bool = True

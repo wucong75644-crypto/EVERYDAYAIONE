@@ -288,6 +288,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # removed table during startup or recreate it in development bootstraps.
 
     worker = BackgroundTaskWorker(db)
+    desktop_images = getattr(app.state, "desktop_image_queue", None)
+    if desktop_images is not None:
+        worker.bind_desktop_images(desktop_images)
     worker_task = asyncio.create_task(worker.start())
     logger.info("BackgroundTaskWorker started")
     from services.knowledge_workspace.derivation_jobs import DerivationWorker
@@ -340,9 +343,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 desktop_worker.cancel()
                 with suppress(asyncio.CancelledError):
                     await desktop_worker
-            image_client = getattr(app.state, "desktop_image_client", None)
-            if image_client is not None:
-                await image_client.close()
             if personal_worker:
                 personal_worker.cancel()
                 with suppress(asyncio.CancelledError):
@@ -363,6 +363,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     # 停止后台工作器
     await worker.stop()
+    image_client = getattr(app.state, "desktop_image_client", None)
+    if image_client is not None:
+        await image_client.close()
     worker_task.cancel()
     try:
         await worker_task

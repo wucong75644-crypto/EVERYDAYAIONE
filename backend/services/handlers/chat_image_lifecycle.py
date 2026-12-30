@@ -55,6 +55,7 @@ def inspect_transparent_result(owner, workspace_path, *, files=None):
 class ChatImageLifecycle:
     def __init__(self, db, settings):
         self.db, self.settings = db, settings
+        self.desktop_queue = None
         self._cursors = {}
         self._slot_cursor = 0
         self._slot_keys = deque()
@@ -106,6 +107,11 @@ class ChatImageLifecycle:
                 raise
             except Exception as error:
                 logger.warning('chat_image_scan_pending | org={} error_type={}', org, type(error).__name__)
+        if self.desktop_queue is not None:
+            try:
+                candidates.extend(await self.desktop_queue.candidates(limit))
+            except Exception as error:
+                logger.warning('Desktop image discovery deferred | error_type={}', type(error).__name__)
         self._work.dispatch(candidates)
         try:
             async with asyncio.timeout(5):

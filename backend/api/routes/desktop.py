@@ -29,13 +29,23 @@ class DesktopServices:
     chat: object
     images: object
     videos: object = None
+    image_queue: object = None
+    workspace: object = None
 
 
 def mount_desktop(app, config: DesktopServices):
-    if any(value is None for k, value in vars(config).items() if k != 'videos'):
+    if any(value is None for k, value in vars(config).items() if k not in ('videos', 'image_queue', 'workspace')):
         raise ValueError('Incomplete desktop configuration')
+    app.state.desktop_image_queue = config.image_queue
     app.state.desktop_wecom = config.wecom
-    app.state.desktop_recovery = DesktopRecovery(config.ledger, config.images, config.videos)
+    app.state.desktop_workspace = config.workspace
+    app.state.desktop_recovery = DesktopRecovery(
+        config.ledger, config.images, config.videos, workspace=config.workspace, catalog=config.catalog,
+        enabled_orgs=getattr(config.sessions, 'enabled_orgs', frozenset()),
+    )
+    if config.workspace is not None:
+        from api.routes.desktop_workspace import workspace_router
+        app.include_router(workspace_router(config.workspace))
     if config.videos is not None:
         from services.desktop_video import video_router
         app.include_router(video_router(config.catalog, config.videos, config.sessions.redis))
@@ -67,6 +77,17 @@ def mount_desktop(app, config: DesktopServices):
         result = await run_in_threadpool(config.ledger.status, actor, request_id)
         return {'request_id': str(request_id), **result}
 
+    @receipts.post('/api/desktop/requests/{request_id}/cancel')
+    async def cancel_image(request_id: UUID, request: Request):
+        actor = await authorize(request)
+        if config.image_queue is None:
+            raise InferenceError(400, 'unsupported_capability', '暂不支持图片任务取消')
+        return await run_in_threadpool(config.ledger.cancel_image, actor, request_id)
+
+    from api.routes.desktop_ws import bind_desktop_ws
+    from api.routes.desktop_image_status import image_status_router
+    bind_desktop_ws(app, receipts, config)
+    app.include_router(image_status_router(config.ledger))
     app.include_router(receipts)
 
     @app.get('/api/org/desktop/usage')
@@ -89,12 +110,13 @@ def mount_desktop(app, config: DesktopServices):
 def build_desktop(*, db, redis, enabled_orgs, public_origin, model_base_url,
                   frame_origins, quotas, access_seconds, family_seconds,
                   enterprise_grant, price_version, chat_models, chat, images, sms,
-                  require_subscription=True, videos=None):
+                  require_subscription=True, videos=None, workspace=None):
     """Explicit composition root. Never derive enterprise policy from incoming requests."""
     from api.routes.desktop_auth import RedisDesktopLimit
     from services.desktop_catalog import DesktopCatalog, SubscribedModels
     from services.desktop_identity import DesktopIdentity
     from services.desktop_ledger import DesktopLedger
+    from services.desktop_image_queue import DesktopImageQueue
     from services.desktop_sessions import PersistentDesktopSessions
     from services.desktop_wecom import DesktopAdmission, DesktopWecom
     from services.wecom_oauth_service import WecomOAuthService
@@ -105,6 +127,9 @@ def build_desktop(*, db, redis, enabled_orgs, public_origin, model_base_url,
                 '/api/desktop/requests/lookup', '/api/desktop/requests/{request_id}'}
     if videos is not None:
         required.update(('/api/v1/videos/estimate', '/api/v1/videos/generations', '/api/v1/videos/{request_id}'))
+    if workspace is not None:
+        from api.routes.desktop_workspace import WORKSPACE_QUOTAS
+        required.update(WORKSPACE_QUOTAS)
     if missing := required.difference(quotas):
         raise ValueError(f'Missing desktop quotas: {sorted(missing)}')
     orgs = frozenset(enabled_orgs)
@@ -114,7 +139,26 @@ def build_desktop(*, db, redis, enabled_orgs, public_origin, model_base_url,
     wecom = DesktopWecom(sessions, WecomOAuthService(db), public_origin=public_origin,
                           frame_origins=frame_origins, admission=DesktopAdmission(db))
     allow = enterprise_grant if require_subscription is False else SubscribedModels(db, enterprise_grant)
-    catalog = DesktopCatalog(allow=allow, chats=chat_models, videos=videos is not None)
-    return DesktopServices(sessions, identity, sms, wecom, catalog,
-                           DesktopLedger(db.pool, price_version=price_version),
-                           RedisDesktopLimit(redis, quotas), chat, images, videos)
+
+    outputs_enabled = workspace is not None and getattr(workspace, 'outputs', True)
+
+    def outputs_ready():
+        from services.desktop_output_archive import archive_available
+        return archive_available(db.pool)
+
+    catalog = DesktopCatalog(allow=allow, chats=chat_models, videos=videos is not None,
+                             async_queue=True, claim_rate=quotas['/api/v1/images/{request_id}'],
+                             workspace_chat=getattr(workspace, 'chat', True),
+                             workspace_edit=getattr(workspace, 'edit', True),
+                             workspace_ready=workspace.available if workspace is not None else None,
+                             workspace_outputs_ready=outputs_ready if outputs_enabled else None)
+    ledger = DesktopLedger(db.pool, price_version=price_version, redis=redis,
+                           archive_outputs=outputs_enabled)
+    queue = DesktopImageQueue(ledger, catalog, images, workspace=workspace)
+    quotas = dict(quotas)
+    quotas.setdefault('/api/desktop/ws-ticket', 30)
+    quotas.setdefault('/api/desktop/images/status', 60)
+    quotas.setdefault('/api/desktop/requests/{request_id}/cancel',
+                      quotas['/api/desktop/requests/{request_id}'])
+    return DesktopServices(sessions, identity, sms, wecom, catalog, ledger,
+                           RedisDesktopLimit(redis, quotas), chat, images, videos, queue, workspace)

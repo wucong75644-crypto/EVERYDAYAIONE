@@ -45,7 +45,7 @@ class VideoReceipt:
     url: str | None = field(default=None, repr=False)
 
 
-def probe_reference(asset, *, chat=False):
+def probe_reference(asset, *, chat=False, workspace=False):
     # Force a single demuxer, never allow playlists, external tracks or network I/O.
     video = asset.kind == 'reference_video'
     formats = {'video/mp4': 'mov'} if video else {'audio/mpeg': 'mp3', 'audio/wav': 'wav'}
@@ -54,30 +54,42 @@ def probe_reference(asset, *, chat=False):
     with tempfile.NamedTemporaryFile() as media:
         media.write(asset.content)
         media.flush()
-        command = ['ffprobe', '-v', 'error', '-protocol_whitelist', 'file',
-                   '-max_alloc', '67108864', '-f', formats[asset.mime]]
-        if video:
-            command += ['-enable_drefs', '0']
-        entries = 'stream=codec_type:format=duration'
-        if chat:
-            # Exclude cover art, require a playable video track with actual packets.
-            command += ['-select_streams', 'V', '-count_packets']
-            entries = 'stream=codec_type,width,height,nb_read_packets:format=duration:format_tags=major_brand'
-        output = subprocess.run(command + ['-show_entries', entries,
-                                '-of', 'json', media.name], capture_output=True, check=True,
-                                timeout=6, stdin=subprocess.DEVNULL)
+        return _probe_file(media.name, formats[asset.mime], video=video, chat=chat, workspace=workspace)
+
+
+def probe_workspace_video(path, *, chat):
+    """Use the locked, server-resolved NAS path. No second video file in /tmp."""
+    with path.open('rb') as stream:
+        if stream.read(8)[4:8] != b'ftyp':
+            raise ValueError('Invalid media type')
+    return _probe_file(path, 'mov', video=True, chat=chat, workspace=True)
+
+
+def _probe_file(path, demuxer, *, video, chat, workspace):
+    command = ['ffprobe', '-v', 'error', '-protocol_whitelist', 'file',
+               '-max_alloc', '67108864', '-f', demuxer]
+    if video:
+        command += ['-enable_drefs', '0']
+    entries = 'stream=codec_type:format=duration'
+    if chat or workspace:
+        # Exclude cover art, require a playable video track with actual packets.
+        command += ['-select_streams', 'V', '-count_packets']
+        entries = 'stream=codec_type,width,height,nb_read_packets:format=duration:format_tags=major_brand'
+    output = subprocess.run(command + ['-show_entries', entries,
+                            '-of', 'json', str(path)], capture_output=True, check=True,
+                            timeout=6, stdin=subprocess.DEVNULL)
     result = json.loads(output.stdout)
     kinds = {stream['codec_type'] for stream in result['streams']}
     duration = Decimal(result['format']['duration'])
     if (not duration.is_finite() or duration <= 0 or
             ('video' not in kinds if video else kinds != {'audio'})):
         raise ValueError('Invalid reference media')
-    if chat:
+    if chat or workspace:
         tracks = result['streams']
         brand = result['format']['tags']['major_brand']
         if (brand not in {'isom', 'iso2', 'iso4', 'iso5', 'iso6', 'iso8', 'iso9', 'mp41',
                           'mp42', 'avc1', 'dash', 'MSNV', 'M4V ', 'mp4v'}
-                or len(tracks) != 1 or int(tracks[0]['nb_read_packets']) < 1 or duration > 60):
+                or len(tracks) != 1 or int(tracks[0]['nb_read_packets']) < 1 or (chat and duration > 60)):
             raise ValueError('Invalid MP4')
         width, height = tracks[0]['width'], tracks[0]['height']
         if min(width, height) < 1 or max(width, height) > 3840 or width * height > 3840 * 2160:
@@ -142,6 +154,10 @@ class DesktopVideoProvider:
             raise ValueError('Missing KIE video configuration')
         self._key, self.storage = api_key, storage
         self._hosts, self._transport = frozenset(result_hosts), transport
+
+    @property
+    def result_hosts(self):
+        return self._hosts
 
     async def _call(self, method, endpoint, **kwargs):
         async with httpx.AsyncClient(transport=self._transport, trust_env=False,

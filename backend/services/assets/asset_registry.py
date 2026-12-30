@@ -120,6 +120,7 @@ def register_web_upload_best_effort(
     size: Optional[int] = None,
     workspace_path: Optional[str] = None,
     thumbnail_url: Optional[str] = None,
+    content_sha256: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     """登记 Web 上传；索引失败不把已持久化文件改判为上传失败。"""
     if not url:
@@ -140,6 +141,7 @@ def register_web_upload_best_effort(
         name=name,
         mime_type=mime_type,
         size=size,
+        content_sha256=content_sha256,
     )
     ref = AssetRefDraft(
         ref_key=f"upload:user:{user_id}:{source_identity}",

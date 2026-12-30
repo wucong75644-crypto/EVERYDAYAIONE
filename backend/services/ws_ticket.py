@@ -14,21 +14,34 @@ from core.redis import get_redis
 
 WS_TICKET_PREFIX = "auth:ws-ticket:"
 WS_TICKET_TTL_SECONDS = 60
+DESKTOP_PREFIX = 'xl.'
+_DESKTOP_STORE = 'xl:desktop:ws-ticket:'
 
 
 async def issue_ws_ticket(user_id: str, org_id: Optional[str] = None) -> str:
     """为已认证用户签发一次性 WebSocket ticket。"""
+    return await _issue({"user_id": str(user_id), "org_id": org_id}, WS_TICKET_PREFIX)
+
+
+async def issue_desktop_ticket(user_id, org_id, session_id, access_hash):
+    # Older website workers must fail closed even during a rolling deployment.
+    return DESKTOP_PREFIX + await _issue(dict(
+        user_id=str(user_id), org_id=str(org_id), session_id=session_id, access_hash=access_hash,
+    ), _DESKTOP_STORE)
+
+
+async def _issue(payload, prefix):
     redis = await get_redis()
     if redis is None:
         raise RuntimeError("Redis 不可用，无法创建 WebSocket ticket")
 
     ticket = secrets.token_urlsafe(32)
     value = json.dumps(
-        {"user_id": str(user_id), "org_id": org_id},
+        payload,
         separators=(",", ":"),
     )
     stored = await redis.set(
-        f"{WS_TICKET_PREFIX}{ticket}",
+        f"{prefix}{ticket}",
         value,
         ex=WS_TICKET_TTL_SECONDS,
         nx=True,
@@ -40,6 +53,16 @@ async def issue_ws_ticket(user_id: str, org_id: Optional[str] = None) -> str:
 
 async def consume_ws_ticket(ticket: str) -> Optional[dict[str, Any]]:
     """原子消费 WebSocket ticket，返回用户与组织上下文。"""
+    return await _consume(ticket, WS_TICKET_PREFIX)
+
+
+async def consume_desktop_ticket(ticket):
+    if not ticket.startswith(DESKTOP_PREFIX):
+        return None
+    return await _consume(ticket[len(DESKTOP_PREFIX):], _DESKTOP_STORE)
+
+
+async def _consume(ticket, prefix):
     if not ticket or len(ticket) > 256:
         return None
 
@@ -47,7 +70,7 @@ async def consume_ws_ticket(ticket: str) -> Optional[dict[str, Any]]:
     if redis is None:
         raise RuntimeError("Redis 不可用，无法验证 WebSocket ticket")
 
-    value = await redis.getdel(f"{WS_TICKET_PREFIX}{ticket}")
+    value = await redis.getdel(f"{prefix}{ticket}")
     if not value:
         return None
 
@@ -58,6 +81,11 @@ async def consume_ws_ticket(ticket: str) -> Optional[dict[str, Any]]:
 
     user_id = payload.get("user_id") if isinstance(payload, dict) else None
     if not user_id:
+        return None
+    if prefix == _DESKTOP_STORE:
+        if all(isinstance(payload.get(k), str) and payload[k]
+               for k in ('user_id', 'org_id', 'session_id', 'access_hash')):
+            return payload
         return None
     return {
         "user_id": str(user_id),

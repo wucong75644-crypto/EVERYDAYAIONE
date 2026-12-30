@@ -5,6 +5,8 @@
 注：图像生成功能已迁移到统一消息 API (/messages/generate)
 """
 
+import hashlib
+
 from services.workspace_coordination import workspace_lock, receive_workspace_upload
 
 from pathlib import Path
@@ -110,8 +112,9 @@ async def upload_image(
             target = executor.resolve_safe_path(upload_path)
             async with workspace_lock(executor.workspace_root, write=True):
                 target = executor.resolve_safe_path(upload_path)
+                digest = hashlib.sha256()
                 total_size = await receive_workspace_upload(
-                    file, target, max_bytes=_IMAGE_MAX_FILE_SIZE,
+                    file, target, digest=digest, max_bytes=_IMAGE_MAX_FILE_SIZE,
                     too_large=lambda size: ValidationError(
                         message=f"图片过大: {size / 1024 / 1024:.1f}MB，上限 100MB"),
                 )
@@ -125,16 +128,13 @@ async def upload_image(
                     cdn_url = await oss.sync_workspace_file(target, rel_path)
                     thumbnail_url = await oss.sync_workspace_thumbnail(target, rel_path) if cdn_url else None
                 except Exception as e:
-                    logger.warning(f"Image OSS sync failed | file={filename} | error={e}")
+                    logger.warning("Image OSS sync failed | type={}", type(e).__name__)
                     thumbnail_url = None
                 if not cdn_url:
                     cdn_url = executor.get_cdn_url(upload_path)
 
             mime_type = file.content_type or f"image/{ext if ext != 'jpg' else 'jpeg'}"
-            logger.info(
-                f"Image upload | user={user_id} | file={filename} | "
-                f"size={total_size} | path={upload_path}"
-            )
+            logger.info("Image upload")
             record_user_activity(
                 db,
                 user_id=user_id,
@@ -153,6 +153,7 @@ async def upload_image(
                 name=unique_name,
                 mime_type=mime_type,
                 size=total_size,
+                content_sha256=digest.hexdigest(),
                 workspace_path=upload_path,
                 thumbnail_url=thumbnail_url,
             )
@@ -210,10 +211,7 @@ async def upload_image(
     except PermissionError as e:
         raise ValidationError(message=str(e))
     except Exception as e:
-        logger.error(
-            f"Upload image failed | user_id={user_id} | "
-            f"file={file.filename if file else 'base64'} | error={str(e)}"
-        )
+        logger.error("Upload image failed | type={}", type(e).__name__)
         raise AppException(
             code="UPLOAD_IMAGE_ERROR",
             message="图片上传失败",

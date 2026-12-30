@@ -52,7 +52,7 @@ async def drain_file_task(task):
         task.exception()  # observe failure; caller preserves its cancellation
 
 
-async def receive_workspace_upload(upload, target, *, max_bytes, too_large):
+async def receive_workspace_upload(upload, target, *, max_bytes, too_large, digest=None):
     """Publish a complete upload without overwriting an existing source.
 
     Caller holds the workspace write lease through subsequent OSS publication.
@@ -68,6 +68,8 @@ async def receive_workspace_upload(upload, target, *, max_bytes, too_large):
             total += len(chunk)
             if total > max_bytes:
                 raise too_large(total)
+            if digest is not None:
+                digest.update(chunk)
             await finish_file_io(stream.write, chunk)
         await finish_file_io(stream.close)
         os.link(temporary, target)

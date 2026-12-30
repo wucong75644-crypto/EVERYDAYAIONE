@@ -26,7 +26,7 @@ async def _oss_sync(local_path: Path, workspace_base: Path) -> None:
         rel_path = str(local_path.relative_to(workspace_base))
         await oss.sync_workspace_file(local_path, rel_path)
     except Exception as e:
-        logger.warning(f"OSS sync failed | path={local_path} | error={e}")
+        logger.warning("OSS sync failed | type={}", type(e).__name__)
 
 
 async def _oss_delete(target: Path, workspace_base: Path) -> None:
@@ -37,7 +37,27 @@ async def _oss_delete(target: Path, workspace_base: Path) -> None:
         rel_path = str(target.relative_to(workspace_base))
         await oss.delete_workspace_object(rel_path)
     except Exception as e:
-        logger.warning(f"OSS delete failed | path={target} | error={e}")
+        logger.warning("OSS delete failed | type={}", type(e).__name__)
+
+
+async def relocate_object(old: Path, new: Path, base: Path) -> None:
+    """Keep private objects private even if the previous ACL cannot be read."""
+    if not new.is_file() or new.is_symlink():
+        return
+    try:
+        from services.oss_service import get_oss_service
+        from services.workspace_coordination import finish_file_io
+        oss = get_oss_service()
+        key = "workspace/" + old.relative_to(base).as_posix()
+        try:
+            acl = (await finish_file_io(oss.bucket.get_object_acl, key)).acl
+        except Exception:
+            acl = 'private'
+        if await oss.sync_workspace_file(new, new.relative_to(base).as_posix(),
+                                         private=acl not in ('default', 'public-read')):
+            await _oss_delete(old, base)
+    except Exception as exc:
+        logger.warning("Workspace relocation failed | type={}", type(exc).__name__)
 
 
 class FileWriteExtensionsMixin:
@@ -73,7 +93,7 @@ class FileWriteExtensionsMixin:
             action = "覆盖写入" if existed else "创建"
 
         size = target.stat().st_size
-        logger.info(f"FileExecutor write | path={path} | mode={mode} | size={size}")
+        logger.info("FileExecutor write")
         await _oss_sync(target, self._workspace_base)
         return f"已{action}: {path}（{self._format_size(size)}）"
 
@@ -88,7 +108,7 @@ class FileWriteExtensionsMixin:
         if target.is_file():
             await _oss_delete(target, self._workspace_base)
             target.unlink()
-            logger.info(f"FileExecutor delete file | path={path}")
+            logger.info("FileExecutor delete file")
             return f"已删除文件: {path}"
 
         if target.is_dir():
@@ -96,7 +116,7 @@ class FileWriteExtensionsMixin:
             if children:
                 return f"目录不为空（{len(children)} 项），请先清空内容: {path}"
             target.rmdir()
-            logger.info(f"FileExecutor delete dir | path={path}")
+            logger.info("FileExecutor delete dir")
             return f"已删除目录: {path}"
 
         return f"无法删除: {path}"
@@ -112,7 +132,7 @@ class FileWriteExtensionsMixin:
             return f"同名文件已存在，无法创建目录: {path}"
 
         target.mkdir(parents=True, exist_ok=True)
-        logger.info(f"FileExecutor mkdir | path={path}")
+        logger.info("FileExecutor mkdir")
         return f"已创建目录: {path}"
 
     @coordinated_file_write
@@ -131,9 +151,8 @@ class FileWriteExtensionsMixin:
             return f"目标已存在: {new_path}"
 
         old_target.rename(new_target)
-        logger.info(f"FileExecutor rename | {old_path} → {new_path}")
-        await _oss_delete(old_target, self._workspace_base)
-        await _oss_sync(new_target, self._workspace_base)
+        logger.info("FileExecutor rename")
+        await relocate_object(old_target, new_target, self._workspace_base)
         return f"已重命名: {old_path} → {new_path}"
 
     @coordinated_file_write
@@ -155,7 +174,6 @@ class FileWriteExtensionsMixin:
 
         src_target.rename(new_target)
         new_rel = str(new_target.relative_to(self._root))
-        logger.info(f"FileExecutor move | {src_path} → {new_rel}")
-        await _oss_delete(src_target, self._workspace_base)
-        await _oss_sync(new_target, self._workspace_base)
+        logger.info("FileExecutor move")
+        await relocate_object(src_target, new_target, self._workspace_base)
         return f"已移动: {src_path} → {new_rel}"
