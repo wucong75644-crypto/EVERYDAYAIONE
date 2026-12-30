@@ -17,6 +17,10 @@ from services.adapters.types import ProviderUnavailableError
 from services.adapters.factory import get_model_config
 from services.desktop_chat import ChatRequest, Completion, actual_credits, estimate_credits
 from services.desktop_inference import InferenceError, InferenceRoute, authorize, reserve
+from services.desktop_kie_gateway import KieSession
+from services.desktop_kie_messages import build_payload
+from services.desktop_kie_models import KIE_CHATS, valid_cost
+from services.desktop_kie_provider import KieRejected
 from services.desktop_sessions import AccessExpired, Denied, Forbidden
 from services.model_dispatch import DispatchEvidence
 from services.model_gateway import ModelCallRequest, ModelGatewaySession, ModelGatewayTimeoutError
@@ -138,14 +142,14 @@ async def _sample(session, args, op, completion, maximum):
                 if delta:
                     yield delta
         completion.verify()
-    except (ProviderUnavailableError, ModelGatewayTimeoutError, DashScopeAPIError) as exc:
+    except (ProviderUnavailableError, ModelGatewayTimeoutError, DashScopeAPIError, KieRejected) as exc:
         if isinstance(exc, DashScopeAPIError):
             logger.warning(
                 'Desktop chat upstream failed | request_id={} model={} status={} rejected={} code={} hint={}',
                 op.request_id, session.model_id, exc.status_code, exc.request_rejected, *_safe_rejection(exc),
             )
         rejected = completion.first and (
-            isinstance(exc, ProviderUnavailableError)
+            isinstance(exc, (ProviderUnavailableError, KieRejected))
             or (isinstance(exc, ModelGatewayTimeoutError) and exc.phase == 'queue')
             or (isinstance(exc, DashScopeAPIError) and exc.request_rejected)
         )
@@ -160,8 +164,13 @@ async def _sample(session, args, op, completion, maximum):
                 evidence = completion.dispatch_evidence
                 unsent = evidence is not None and evidence.seal_if_unsent()
                 if completion.usage:
-                    actual = actual_credits(session, completion.usage, completion.api_credits)
-                    if type(actual) is not int or not 0 <= actual <= maximum:
+                    if session.model_id in KIE_CHATS:
+                        actual = completion.api_credits
+                        valid = valid_cost(actual, maximum)
+                    else:
+                        actual = actual_credits(session, completion.usage, completion.api_credits)
+                        valid = type(actual) is int and 0 <= actual <= maximum
+                    if not valid:
                         await op.uncertain()
                         raise InferenceError(503, 'service_unavailable', '费用待核对')
                     await op.finish(actual, completion.usage)
@@ -208,6 +217,12 @@ def chat_router(*, catalog, provider):
         await _acquire_chat_slot(request, actor)
         assets = await desktop_workspace_inputs.resolve_chat(request, actor, args['messages'])
 
+        kie = KIE_CHATS.get(model.model_id)
+        if kie:
+            args['stream'] = body.stream
+            # Check all wire constraints before touching the balance.
+            build_payload(model.model_id, args)
+
         async def recheck():
             try:
                 await op.check()
@@ -233,7 +248,7 @@ def chat_router(*, catalog, provider):
                 raise InferenceError(503, 'service_unavailable', '模型配置异常')
             # Bound native token pricing against the configured provider window.
             # Never estimate a lower limit from untrusted client token counts.
-            maximum = estimate_credits(session,
+            maximum = kie.hold(args['max_tokens']) if kie else estimate_credits(session,
                 input_tokens=get_model_config(model.model_id).context_window,
                 output_tokens=args['max_tokens'],
             )
@@ -244,7 +259,7 @@ def chat_router(*, catalog, provider):
                                payload, maximum)
             completion = Completion(op.request_id, body)
             await op.dispatch()
-            if type(session) is ModelGatewaySession and session.request.dispatch_evidence is evidence:
+            if type(session) in (ModelGatewaySession, KieSession) and session.request.dispatch_evidence is evidence:
                 completion.dispatch_evidence = evidence
         except (Exception, asyncio.CancelledError):
             with anyio.CancelScope(shield=True):

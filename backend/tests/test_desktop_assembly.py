@@ -77,7 +77,7 @@ def test_sensitive_provider_urls(caplog):
 def test_image_queue_contract():
     doc = export()
     paths = doc['paths']
-    assert doc['info']['version'] == '1.9.0-rc.1'
+    assert doc['info']['version'] == '1.10.0-rc.1'
     assert doc['x-desktop-websocket']['event'] == 'desktop.image.updated'
     bootstrap = paths['/api/desktop/bootstrap']['get']['responses']['200']['content']['application/json']
     flags = bootstrap['schema']['properties']['capabilities']['properties']
@@ -98,3 +98,17 @@ def test_image_queue_contract():
     assert 'requestBody' not in cancel
     assert '409' in cancel['responses']
     assert 'Idempotency-Key' not in {param['name'] for param in cancel['parameters']}
+
+
+def test_kie_receipt_contract():
+    paths = export()['paths']
+    for endpoint in ('lookup', '{request_id}'):
+        response = paths['/api/desktop/requests/' + endpoint]['get']['responses']['200']
+        receipt = response['content']['application/json']['schema']
+        assert receipt['properties']['actual']['type'] == ['integer', 'null']
+        usage = receipt['properties']['usage']
+        assert not usage.get('required')
+        for key in ('kie_cost_micros', 'kie_carry_micros'):
+            field = usage['properties'][key]
+            assert field['type'] == 'integer' and field['minimum'] == 0
+        assert usage['properties']['kie_carry_micros']['maximum'] == 999999

@@ -45,7 +45,7 @@ def _responses():
            for mode in ('workspace', 'inline') for kind in ('images', 'videos')},
         'vision': dict(type='boolean', description='当前员工可输入图片，缺失按关闭处理'),
         'video_input': dict(type='boolean', description='当前员工可输入 MP4，独立于图片理解及视频生成'),
-        'thinking': dict(type='boolean', description='千问 4 当前是否启用深度思考，按模型选择，不在请求体中设置'),
+        'thinking': dict(type='boolean', description='当前是否启用深度思考，按模型选择，不在请求体中设置'),
     }
     message = _object(role=text, content=optional_text)
     message['properties']['tool_calls'] = _array(
@@ -53,6 +53,15 @@ def _responses():
     caps = _object(chat=flag, image_generation=flag, image_edit=flag, embeddings=flag)
     caps['properties'].update(video_generation=flag, workspace=flag, workspace_edit=flag,
                               workspace_chat=flag, workspace_outputs=flag)
+    receipt_usage = {
+        'type': 'object',
+        'properties': {
+            'kie_cost_micros': dict(type='integer', minimum=0,
+                                    description='该笔 KIE 聊天的实际费用，1,000,000 单位为 1 积分。'),
+            'kie_carry_micros': dict(type='integer', minimum=0, maximum=999999,
+                                     description='该笔结算后同企业同员工四款 KIE 聊天共享的余数快照，1,000,000 单位为 1 积分。'),
+        },
+    }
     return {
         'start': attempt, 'result': {'oneOf': [grant, status]}, 'cancel': _object(status={'const': 'cancelled'}),
         'phone': grant, 'password': grant, 'send-code': _object(message=text),
@@ -65,7 +74,7 @@ def _responses():
                                usage=_object(prompt_tokens=number, completion_tokens=number,
                                              total_tokens=number),
                                choices=_array(_object(index=number, message=message, finish_reason=text))),
-        '{request_id}': _object(request_id=text, phase=text, actual=optional_int, usage={'type': 'object'}),
+        '{request_id}': _object(request_id=text, phase=text, actual=optional_int, usage=receipt_usage),
         'usage': _object(data=_array(_object(user_id=text, alias=text, model_id=text, phase=text,
                                              requests=number, credits=optional_int, tokens=optional_int,
                                              videos=optional_int, images=optional_int))),
@@ -116,6 +125,8 @@ def _queue_contract(operation, responses, path):
         }
     elif path in ('/api/desktop/requests/{request_id}', '/api/desktop/requests/lookup'):
         operation['description'] = operation.get('description', '') + (
+            'actual 是本次从余额扣除的整数积分，未结算为 null。KIE 聊天按供应商实耗 1:1 累计，满 1 分才扣整分。'
+            'confirmed 且 actual=0 也可能产生费用，详见 usage 中两个可选的 KIE 字段。'
             '图片队列订单返回 queued / running 和 actual=null，或 confirmed / released / refunded 和实际积分。'
         )
         schema = responses['200']['content']['application/json']['schema']
@@ -123,7 +134,7 @@ def _queue_contract(operation, responses, path):
 
 
 def export():
-    app = FastAPI(title='EverydayAi 小蓝', version='1.9.0-rc.1')
+    app = FastAPI(title='EverydayAi 小蓝', version='1.10.0-rc.1')
     # Generate schemas without constructing a provider or a DB connection.
     stub = SimpleNamespace(permits=None, redis=None, archive_outputs=False)
     mount_desktop(app, DesktopServices(**{field: stub for field in DesktopServices.__annotations__}))
@@ -155,6 +166,11 @@ def export():
                 params = [p for p in operation.get('parameters', [])
                           if p['name'].lower() not in ('authorization', 'x-org-id')]
                 operation['parameters'] = params + [_header('X-Org-Id')]
+            if path == '/api/v1/models':
+                operation['description'] = (
+                    '按当前企业、员工和后端配置返回可选模型。蓝创可选 KIE 聊天 ID 包括 claude-haiku-5-5、'
+                    'claude-sonnet-5-6、gpt-6-1-terra、gemini-4-hydrogen。以实时目录和 capabilities 为准。'
+                )
             if path == '/api/desktop/requests/lookup':
                 operation['parameters'].extend([_header('Idempotency-Key'), _header('X-Original-Path')])
                 operation['parameters'][-1]['schema']['enum'] = [
@@ -187,7 +203,8 @@ def export():
                         'UTF-8 JSON 整包最多 4194304 字节，必须提供 Content-Length。保留字符串正文。'
                         '仅 user 可传 1–64 段内容数组。按目录 vision / video_input 分别授权。'
                         '全历史按模型 max_workspace_images/videos 与 max_inline_images/videos 分项计数，混合时同类总数不超过两上限较大值。每段仅允许标准 Base64 data URI 或本人当前企业工作区的 asset_id，二者互斥。'
-                        '只按聊天实际用量结算。新一轮工具结果使用新幂等键。'
+                        '仅 tools=true 时提交工具定义、调用和续传结果。新一轮工具结果使用新幂等键。'
+                        '只按聊天实际用量结算。KIE 聊天的费用和余数见原订单查询，不从聊天 Token 数推算实扣。'
                     )
                     responses['200']['content']['text/event-stream'] = {'schema': {'type': 'string'}}
             if not admin:
