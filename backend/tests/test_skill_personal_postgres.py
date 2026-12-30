@@ -79,9 +79,13 @@ def environment(postgres_socket, tmp_path):
 
 
 def proposal(environment, *, actor=None, scope_org='conversation', name='个人步骤', **registration):
+    content = ChatSkillCandidate(name=name, description='用户确认的方法说明。', body='按用户确认的步骤执行。', **registration).draft_content()
+    return _insert_proposal(environment, content, actor=actor, scope_org=scope_org)
+
+
+def _insert_proposal(environment, content, *, actor=None, scope_org='conversation'):
     actor = actor or environment.actor
     if scope_org == 'conversation': scope_org = environment.org
-    content = ChatSkillCandidate(name=name, description='用户确认的方法说明。', body='按用户确认的步骤执行。', **registration).draft_content()
     proposal_id = uuid4()
     with environment.pool.connection(privileged=True) as conn:
         conn.execute('''INSERT INTO skill_chat_proposals
@@ -272,14 +276,27 @@ def test_org_confirmation_creates_review_request_and_platform_confirmation_waits
     assert bool(published['result'].get('model_selectable')) is allow_model_selection
 
 
+def test_new_chat_workflow_rejects_unknown_capability_before_insert(environment):
+    with pytest.raises(ValueError, match='必要能力未登记'):
+        proposal(environment, required_capabilities=['platform.not_registered'],
+                 workflow_output_profile='reference-prompts-v1')
+    with environment.pool.connection(privileged=True) as conn:
+        assert conn.execute('SELECT count(*) FROM skill_chat_proposals').fetchone()[0] == 0
+
+
 def test_chat_confirm_validates_workflow_capability_before_enabling_auto_selection(environment):
     service = environment.service(org_id=environment.org)
-    bad_id, bad = proposal(environment, required_capabilities=['platform.not_registered'],
-        workflow_output_profile='reference-prompts-v1')
+    # Historical pending rows predate capability validation at creation.
+    good_id, good = proposal(environment, workflow_output_profile='reference-prompts-v1')
+    legacy = good.model_dump(mode='json')
+    legacy['catalog_metadata']['required_capabilities'] = ['platform.not_registered']
+    bad_id, bad = _insert_proposal(environment, DraftContent.model_validate(legacy))
     with pytest.raises(ValueError, match='SKILL_UNKNOWN_CAPABILITY'):
         service.commit_chat_proposal(proposal_id=bad_id, expected_version=1,
             content_sha256=content_digest(bad), target_scope='personal', allow_model_selection=True)
-    good_id, good = proposal(environment, workflow_output_profile='reference-prompts-v1')
+    with environment.pool.connection(privileged=True) as conn:
+        assert conn.execute('SELECT status FROM skill_chat_proposals WHERE id=%s', (bad_id,)).fetchone() == (
+            'awaiting_confirmation',)
     result = service.commit_chat_proposal(proposal_id=good_id, expected_version=1,
         content_sha256=content_digest(good), target_scope='personal', allow_model_selection=True)
     package = next(c for c in service.repository.catalog_candidates() if str(c.package_id) == result['package_id'])

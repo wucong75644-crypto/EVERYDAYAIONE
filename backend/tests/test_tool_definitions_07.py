@@ -21,6 +21,8 @@ PRESENTATION_UPGRADE = json.loads((Path(__file__).parent / 'fixtures/message_pre
 # Keep the captured inputs immutable and pin each changed line independently.
 CODE_DELIVERY_UPGRADE = deepcopy(PRESENTATION_UPGRADE)
 for before, after in (
+    ('cwd=/workspace,执行超时 120 秒。',
+     'cwd=/workspace,可用执行时间受沙盒配置、单工具时限和本轮剩余预算共同限制，长任务请分步执行。'),
     ('同一内核中变量、import、DataFrame 跨调用保留。',
      '同一内核中变量、import、DataFrame 跨调用保留。新建或重建后请从已有文件恢复所需数据，不要重复执行已交付的操作。'),
     ("  下载卡片对应实际生成的文件。写到 '下载/' 目录的任何文件 → 自动检测 + 上传 OSS + 前端下载卡片/预览",

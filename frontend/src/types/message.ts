@@ -43,6 +43,7 @@ export interface TextPart {
   quote?: TextQuote;
   type: 'text';
   text: string;
+  image_confirmation_pending?: boolean;
   content_artifact_id?: string;
   content_replaces_text?: string;
   content_incomplete?: boolean;

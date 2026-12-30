@@ -149,3 +149,24 @@ async def test_gateway_never_switches_to_fixed_reasoning_when_router_ignores_off
         await session.close()
     assert factory.call_count == 1
     second.stream_chat.assert_not_called()
+
+
+@pytest.mark.parametrize('nested', [True, False])
+def test_oversize_wire_keeps_private_bounded_round_shapes(nested):
+    from services.agent.observability.model_request import checkpoint_requests
+    fn = {'name': 'generate_image', 'description': 'private' * 12000,
+          'parameters': {'oneOf': [{'properties': {'content_source': {'properties': {
+              'item_index': {'enum': ['secret']}, 'personal_field': {}}}}},
+              {'properties': {'draft': {}}, 'required': ['draft', 'personal_field']}]}}
+    tool = {'type': 'function', **({'function': fn} if nested else fn)}
+    with capture_requests(rows := []):
+        record_request({'tools': [tool]}, 'test')
+    checkpoint = {}
+    for n in range(29):
+        checkpoint_requests(checkpoint, rows, n, None, None)
+    history = checkpoint['_model_wire_history_v1']
+    assert [r['round'] for r in history] == list(range(5, 29))
+    assert history[-1]['schema_omitted']
+    assert history[-1]['image_surface']['oneOf'] == [
+        {'content_source': {'item_index': {}}}, {'draft': {}, 'required': ['draft']}]
+    assert not any(value in json.dumps(checkpoint) for value in ('secret', 'personal_field', 'private'))

@@ -61,6 +61,11 @@ async def test_root_string_materials_repair_has_no_second_body_and_saves_first_d
             args={'document':first,'materials':json.dumps([material],ensure_ascii=False)}
         else:
             assert set(offered['parameters']['properties'])=={'repair'}
+            assert 'set' in offered['description'] and 'remove' in offered['description']
+            assert 'purpose' in offered['description']
+            invalid=patches(r,material=material)
+            invalid['repair']['patches'][1].update(path='/document/items/0/blocks/0/purpose',value='input')
+            assert not Draft202012Validator(offered['parameters']).is_valid(invalid)
             assert 'ContentDocument' not in offered['parameters'].get('$defs',{})
             args=patches(r,material=material)
             Draft202012Validator(offered['parameters']).validate(args)

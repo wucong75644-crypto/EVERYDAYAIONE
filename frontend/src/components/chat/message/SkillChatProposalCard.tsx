@@ -6,6 +6,9 @@ import { skillCreationService, type SkillChatProposal } from '../../../services/
 import { requestSkillReplacement } from '../input/useInputExternalEvents';
 import { Button } from '../../ui/Button';
 
+const entryLabels: Record<string, string> = {
+  smart: '智能聊天', 'image-i2i': '图生图', 'image-t2i': '文生图', 'image-ecom': '电商图', video: '视频',
+};
 type Target = 'personal' | 'org' | 'platform';
 type RefreshOptions = { preserveError?: boolean };
 const targetLabels: Record<Target, string> = {
@@ -113,6 +116,15 @@ function Proposal({ proposalId, fallbackTitle, conversationId, messageId }: Prop
     } finally { setBusy(false); }
   };
 
+  const executionModes = proposal?.content.catalog_metadata?.execution_modes;
+  const modes = Array.isArray(executionModes) ? executionModes : ['interactive'];
+  const interactive = modes.includes('interactive');
+  const scheduled = modes.includes('scheduled');
+  const scenarios = [
+    ...(interactive ? ['聊天'] : []), ...(scheduled ? ['定时任务'] : []),
+    ...(!interactive && !scheduled && modes.includes('preflight') ? ['预检'] : []),
+  ].join('与') || '无可用入口';
+
   const act = async (operation: 'confirm' | 'cancel') => {
     if (!current() || !proposal || busy) return;
     setBusy(true); setError('');
@@ -120,7 +132,7 @@ function Proposal({ proposalId, fallbackTitle, conversationId, messageId }: Prop
       if (operation === 'confirm') {
         const result = await skillCreationService.confirmChatProposal(proposalId, {
           expected_version: proposal.version, content_sha256: proposal.content_sha256, target_scope: target,
-          ...(allowModelSelection ? { allow_model_selection: true } : {}),
+          ...(interactive && allowModelSelection ? { allow_model_selection: true } : {}),
         });
         if (!current()) return;
         generation.current++;
@@ -159,8 +171,12 @@ function Proposal({ proposalId, fallbackTitle, conversationId, messageId }: Prop
   const updating = proposal.operation === 'update';
   const awaiting = proposal.status === 'awaiting_confirmation';
   const complete = proposal.status === 'committed';
+  const entries = Array.isArray(metadata.task_modes) ? metadata.task_modes.map(String) : ['smart'];
+  const access = proposal.access_preview;
+  const orgReview = complete && proposal.result?.status === 'in_review';
   const targetAvailable = proposal.available_targets?.[target] !== false;
   const message = proposal.status === 'awaiting_review' ? '已提交平台审核，平台管理员审核后发布。'
+    : orgReview ? '已提交组织审核，管理员发布后才可使用。'
     : complete ? (proposal.result?.message || (updating ? '个人 Skill 已更新，原有版本保留。' : 'Skill 已创建。'))
       : proposal.status === 'cancelled' ? '已取消此候选。'
         : proposal.status === 'rejected' ? '平台审核未通过。'
@@ -173,11 +189,20 @@ function Proposal({ proposalId, fallbackTitle, conversationId, messageId }: Prop
     <header className="flex items-start gap-3 border-b border-border-default bg-surface-elevated px-4 py-3">
       <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent/10 text-accent"><BookOpen className="h-4 w-4" aria-hidden="true" /></span>
       <div className="min-w-0 flex-1"><h3 className="break-words text-sm font-semibold text-text-primary">{name}</h3><p className="mt-1 text-xs text-text-secondary">{message}</p></div>
-      <span className="shrink-0 rounded-full bg-active px-2 py-1 text-[11px] font-medium text-text-secondary">{awaiting ? '待你确认' : complete ? (updating ? '已更新' : '已创建') : proposal.status === 'awaiting_review' ? '待平台审核' : proposal.status}</span>
+      <span className="shrink-0 rounded-full bg-active px-2 py-1 text-[11px] font-medium text-text-secondary">{awaiting ? '待你确认' : orgReview ? '待组织审核' : complete ? (updating ? '已更新' : '已创建') : proposal.status === 'awaiting_review' ? '待平台审核' : proposal.status}</span>
     </header>
     <div className="space-y-3 px-4 py-4">
       <div><p className="text-xs font-medium text-text-secondary">用途</p><p className="mt-1 whitespace-pre-wrap text-sm text-text-primary">{proposal.content.description || '未填写用途说明'}</p></div>
-      <p className="text-xs text-text-secondary">适用场景：{Array.isArray(metadata.execution_modes) && metadata.execution_modes.includes('scheduled') ? '聊天与定时任务；发布后可在任务确认表单选择固定版本。' : '聊天使用。'}</p>
+      <p className="text-xs text-text-secondary">适用场景：{scenarios}{scheduled ? '；发布后可在任务确认表单选择固定版本。' : '使用。'}</p>
+      <div className="space-y-1 break-words text-xs leading-5">
+        <p>使用入口 · {interactive ? entries.map(mode => entryLabels[mode] || mode).join('、') : scenarios}</p>
+        {!interactive ? <p className="text-amber-700">智能聊天中无法使用此 Skill。</p>
+          : !entries.includes('smart') ? <p className="text-amber-700">智能聊天中无法使用此 Skill。{awaiting && '如果希望在聊天中使用，请先修改候选，加入智能聊天入口。'}</p>
+          : access ? <>
+            <p>智能聊天 · {access.image}</p>
+            {access.warnings.map(reason => <p className="text-amber-700" key={reason}>{reason}</p>)}
+          </> : <p>暂未核实当前账号的工具权限与功能开关。</p>}
+      </div>
       <SkillScopeSummary metadata={metadata} assets={proposal.content.asset_summaries} variables={proposal.content.template_variables} />
       {updating && <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-default bg-surface-elevated px-3 py-2 text-xs">
         <span className="font-medium text-text-primary">修改目标：个人 Skill · 仅你本人</span>
@@ -204,7 +229,7 @@ function Proposal({ proposalId, fallbackTitle, conversationId, messageId }: Prop
         {!targetAvailable && <p role="alert" className="mt-2 text-xs text-amber-700">当前组织已关闭此发布范围，请选择其他范围或联系组织管理员。</p>}
         {Object.values(proposal.available_targets || {}).every(value => value === false) && <p role="alert" className="mt-2 text-xs text-amber-700">当前组织已关闭 AI Skill 创建权限，此候选无法确认。</p>}
       </fieldset>}
-      {awaiting && <label className="flex items-center gap-2 text-xs text-text-secondary">
+      {awaiting && interactive && <label className="flex items-center gap-2 text-xs text-text-secondary">
         <input type="checkbox" checked={allowModelSelection} disabled={busy || !targetAvailable}
           onChange={event => setAllowModelSelection(event.target.checked)} />
         允许 AI 在相关任务中按需使用此 Skill

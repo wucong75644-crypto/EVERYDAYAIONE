@@ -168,6 +168,7 @@ class ModelReferenceBoundary:
         from .content_reference_catalog import ContentReferenceError
         from .reference_prompt_format import FormatArgumentsError
         from .content_block_contract import guidance
+        from .content_blocks import IMAGE_BLOCK_GUIDANCE
         from .content_source import ContentSourceError
         if isinstance(error, ContentSourceError):
             result = error.repair()
@@ -176,7 +177,7 @@ class ModelReferenceBoundary:
             result = {'ok': False, 'accepted': False, 'code': str(error),
                 'submission_state': 'not_dispatched',
                 'recovery': {'action': 'verify_source_then_read', 'tool': 'read_conversation_text'},
-                'message': '本次未派发。读取用户指定方案的真实板块目录，在content_source.block_ids中选择需要的提示词、限制及共享要求。'
+                'message': '本次未派发。读取用户指定方案的真实板块目录，核对content_source。' + IMAGE_BLOCK_GUIDANCE +
                     '只使用同一版本该方案及共享内容的真实ID，不重新抄写正文，不自动改选其他方案。'}
         elif isinstance(error, ArgumentSyntaxError):
             result = {'ok': False, 'accepted': False, 'code': str(error),

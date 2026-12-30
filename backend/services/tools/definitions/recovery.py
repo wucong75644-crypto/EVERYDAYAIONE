@@ -37,8 +37,12 @@ def _description(name, code):
         return '格式不支持。仅适用 Excel、CSV、TSV，核对原目标的格式，不凭扩展名替换用户文件。'
     if name in FILE_ACTIONS and code in _FILE:
         return _FILE[code]
-    if name == 'save_task_text' and code == 'CONTENT_OBJECT_INVALID':
-        return '稿件保存字段不符合当前定义；未知字段不等于用户需求缺失。无合法修正项时说明限制。'
+    if name == 'save_task_text':
+        return {
+            'CONTENT_OBJECT_INVALID': '稿件保存字段不符合当前定义，未知字段不等于用户需求缺失。单段用 text，分项用 document。只按本轮允许的修正项处理。',
+            'CONTENT_REPAIR_BODY_CHANGED': '保存稿与已展示正文不一致。保留已展示的原文，不得改写后冒充原稿执行。',
+            'CONTENT_OUTPUT_INCOMPLETE': '输出未完整结束。只根据真实续写回执处理，不从片段推断已经保存。'
+        }.get(code, _PUBLIC.get(code))
     return _PUBLIC.get(code)
 
 
@@ -103,12 +107,13 @@ def _argument_case(page, usage, receipt):
     page['guidance'] = '未派发。核对原错误字段与当前定义，保留用户原始条件。暂无匹配案例。'
     if usage['status'] != 'ready' or usage.get('example_status') != 'verified':
         return
-    examples = usage['examples']
-    if 'invalid' not in examples:
-        return
-    invalid = examples['invalid']
     paths = {issue['path'] for issue in receipt.get('issues', ())}
-    if invalid['code'] != page['error_code'] or '$.' + invalid['field'] not in paths:
-        return
-    page.update(example_status='verified', examples=examples,
-                guidance='未派发。合成案例仅供核对字段，保留用户原始条件。' + usage['condition'])
+    for case in (usage, usage.get('mixed'), usage.get('create')):
+        if not case or 'invalid' not in case['examples']:
+            continue
+        invalid = case['examples']['invalid']
+        path = '$' if invalid['field'] == '$' else '$.' + invalid['field']
+        if invalid['code'] == page['error_code'] and path in paths:
+            page.update(example_status='verified', examples=case['examples'],
+                        guidance='未派发。合成案例仅供核对字段，保留用户原始条件。' + case['condition'])
+            return

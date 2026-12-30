@@ -6,14 +6,11 @@ type Send = (grant: ImageGrant) => Promise<void>;
 
 // The parent keys this component by account, organization, conversation and mode.
 // Only remember numeric limits in memory. Ordinary send never reads these limits.
-export default function ImageGrantSend({ onSend, enabled = true, draftId, waitingForSource }: {
-  onSend: Send; enabled?: boolean; draftId?: string; waitingForSource?: boolean;
+export default function ImageGrantSend({ onSend, enabled = true, draftId }: {
+  onSend: Send; enabled?: boolean; draftId?: string;
 }) {
   const [limits, setLimits] = useState<Pick<ImageGrant, 'max_images' | 'max_credits'> | null>(null);
   if (!enabled) return null;
-  if (waitingForSource) return <button type="button" disabled className="px-3 py-1.5 text-xs text-text-secondary">
-    请等助手完整出稿后再授权生图
-  </button>;
   return <GrantEditor key={draftId} limits={limits} clear={() => setLimits(null)} onSend={grant => {
     if (!grant.items.length) setLimits({max_images: grant.max_images, max_credits: grant.max_credits});
     return onSend(grant);

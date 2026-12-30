@@ -199,6 +199,10 @@ def _rejection(name, issues, parameters):
         from services.handlers.chat.content_tools import READ_MODE_GUIDANCE
 
         guidance += READ_MODE_GUIDANCE
+    fields = (parameters or {}).get('properties', {})
+    if name == 'generate_image' and 'content_source' in fields:
+        from services.task_execution.content_objects import image_call_guidance
+        guidance += image_call_guidance(inline='draft' in fields)
     if name == 'generate_image' and 'edit_instruction' in (parameters or {}).get('properties', {}):
         from services.task_execution.inline_image_action import EDIT_GUIDANCE
         guidance += EDIT_GUIDANCE

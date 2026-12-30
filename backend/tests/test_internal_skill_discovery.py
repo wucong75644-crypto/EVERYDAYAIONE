@@ -34,15 +34,30 @@ def test_test_methods_never_offered_but_pinned_history_can_restore(key):
         assert SkillResolver().select(ctx, [item], restoring=True) == [item]
 
 
-@pytest.mark.parametrize('key', ['ecommerce-main-images', 'ecommerce-image-prompts',
+def test_platform_planner_hidden_from_new_chat_but_kept_for_authorized_history():
+    resolver = SkillResolver()
+    legacy = candidate(skill_key='ecommerce-main-images', catalog_metadata={
+        'task_modes': ['smart', 'image-ecom'], 'required_permissions': ['order.view']})
+    permitted = context(permissions={'order.view'})
+    assert resolver.select(permitted, [legacy]) == []
+    assert resolver.select(permitted, [legacy], restoring=True) == [legacy]
+    assert resolver.select(permitted, [legacy], bound_server_planning=True) == [legacy]
+    assert resolver.select(context(), [legacy], restoring=True) == []
+    assert resolver.select(context(), [legacy], bound_server_planning=True) == []
+    workbench = context(task_mode='image-ecom', permissions={'order.view'})
+    assert resolver.select(workbench, [legacy]) == [legacy]
+
+
+@pytest.mark.parametrize('key', ['ecommerce-image-prompts',
                                'reference-image-prompts', 'taobao-product-white-background'])
 def test_user_entry_points_remain_available(key):
     item = candidate(skill_key=key)
     assert SkillResolver().select(context(), [item]) == [item]
 
 
-def test_personal_methods_are_not_reclassified_by_name():
-    item = candidate(skill_key='test-daily-report', scope_kind='personal',
+@pytest.mark.parametrize('key', ['test-daily-report', 'ecommerce-main-images'])
+def test_personal_methods_are_not_reclassified_by_name(key):
+    item = candidate(skill_key=key, scope_kind='personal',
                      package_user_id=ACTOR, package_org_id=None, assignment_org_id=None)
     assert SkillResolver().select(context(), [item]) == [item]
 

@@ -99,7 +99,7 @@ async def test_unbound_invalid_key_never_prepares_workflow(monkeypatch, raw):
     runtime.skill_coordination = True
     await runtime.skill_runtime.initialize()
     planner = AsyncMock()
-    monkeypatch.setattr(execution_engine, '_planner_candidate', planner)
+    monkeypatch.setattr(execution_engine, '_prepare_planner', planner)
     await execution_engine._execute_skill_batch(
         prepared=p, calls=[dict(id='test', name='activate_skill', arguments=raw)],
         runtime=runtime, blocks=[], sink=CollectingExecutionSink(), start_times={}, turn=0,

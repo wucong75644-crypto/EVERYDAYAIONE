@@ -44,6 +44,7 @@ def browse(context, args, *, scope, registry, offers, hosted, blocked, restricte
         status = discovery.offer_status(spec, offers, hosted, pending_revision)
         groups.setdefault(category_of(spec), []).append({
             'name': spec.name, 'description': offer_summary(description), 'status': status,
+            **discovery.capability_fields(spec, status),
         })
         versions.append((spec, actions, description, status))
 

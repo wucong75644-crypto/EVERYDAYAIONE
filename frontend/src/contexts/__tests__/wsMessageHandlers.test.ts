@@ -366,7 +366,7 @@ describe('wsMessageHandlers', () => {
       expect(store.appendStreamingContent).toHaveBeenNthCalledWith(2, 'conv_1', '# 方案一',
         { content_delivery_id: 'body', content_offset: 0 });
       const status = { type: 'content_delivery_status', content_delivery_id: 'body',
-        content_artifact_id: 'artifact', content_incomplete: false, content_bytes: 11 };
+        content_artifact_id: 'artifact', image_confirmation_pending: true, content_incomplete: false, content_bytes: 11 };
       handlers.content_block_add({ type: 'content_block_add', conversation_id: 'conv_1',
         message_id: 'msg_1', payload: { block: status } });
       expect(store.commitContentDelivery).toHaveBeenCalledWith('conv_1', status);

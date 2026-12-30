@@ -9,7 +9,7 @@ from services.agent.agent_result import AgentResult
 from services.skills.chat_creation import (
     _canonical, _clicked_sources, _new_key, chat_preview, preview_digest, source_message_digest,
 )
-from services.skills.contracts import SkillRevision
+from services.skills.contracts import MAX_CHAT_SKILL_BODY_CHARS, SkillRevision
 from services.skills.creation_policy import from_features
 
 
@@ -95,7 +95,7 @@ def _edit_base(cursor, authoring, candidate, previous):
             or (draft and draft['status'] != 'published')):
         raise SelectionRejected('SKILL_PROPOSAL_STALE')
     base = authoring._revision_content_for_edit(package, SkillRevision.model_validate(revision))
-    if len(base.body.encode('utf-8')) > 50_000:
+    if len(base.body) > MAX_CHAT_SKILL_BODY_CHARS:
         raise ValueError('SKILL_CHAT_EDIT_BODY_TOO_LARGE')
     return base
 

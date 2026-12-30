@@ -151,6 +151,7 @@ def test_actual_shell_preflight_preserves_candidate_when_database_mismatches(tmp
     setup = '''set -eu
 SERVER_PORT=22; SERVER_USER=fixture; SERVER_HOST=fixture
 repo_root=$1; marker=$2; guard_status=$3
+platform_skill_target=''
 fail() { exit 1; }
 ssh() { return "$guard_status"; }
 release_remote_state() { rm -- "$marker"; }

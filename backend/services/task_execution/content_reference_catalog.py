@@ -2,6 +2,7 @@
 import hashlib
 
 from .contracts import TaskError
+from .content_blocks import MARKDOWN_FORMAT, has_image_input
 
 
 class ContentReferenceError(TaskError):
@@ -21,6 +22,7 @@ class ContentReferences:
         self.profiles, self.authored_calls = {}, set()
         self.plans = {}
         self.text_formats = {}
+        self.input_by_item = {}
 
     def add(self, group, *, current=True):
         from .reference_boundary import require_native
@@ -30,7 +32,9 @@ class ContentReferences:
         if handle in self.references and self.references[handle] != identity:
             raise TaskError('CONTENT_REFERENCE_COLLISION')
         self.references[handle], self.reverse[identity] = identity, handle
-        object_key, revision = group.get('object_key'), group.get('revision')
+        # A summary of the same immutable artifact can omit provenance and blocks.
+        object_key = group.get('object_key') or self.objects.get(handle)
+        revision = group.get('revision') or self.revisions.get(handle)
         peers = [ref for ref in self.selectable if object_key and self.objects.get(ref) == object_key]
         if current and type(revision) is int:
             newer = any(self.revisions.get(ref, 0) > revision for ref in peers)
@@ -40,11 +44,18 @@ class ContentReferences:
         elif current:
             self.selectable.add(handle)
         self.objects[handle] = object_key
-        self.origins[handle] = [group.get(k) for k in ('root_task_id', 'creation_task_id', 'sha256')]
-        self.text_formats[handle] = (group.get('format_contract') or {}).get('text_format')
+        origin = self.origins.setdefault(handle, [None, None, None])
+        for position, field in enumerate(('root_task_id', 'creation_task_id', 'sha256')):
+            if group.get(field) is not None:
+                origin[position] = group[field]
+        if text_format := (group.get('format_contract') or {}).get('text_format'):
+            self.text_formats[handle] = text_format
         if type(revision) is int:
             self.revisions[handle] = revision
+        entries = self.input_by_item.setdefault(handle, {})
         for item in group.get('items', ()):
+            index = item['item_index']
+            entries[index] = entries.get(index, False) or has_image_input(item.get('blocks') or ())
             if item.get('plan_id'):
                 self.plans[(identity, item['plan_id'])] = item['item_index']
             if item.get('title'):
@@ -122,14 +133,38 @@ class ContentReferences:
             for branch in schema.get('oneOf', ()):
                 branch['required'] = ['content_ref' if k == 'artifact_id' else k for k in branch.get('required', ())]
             if 'block_ids' in props and 'regenerate' in props:
-                from .content_blocks import MARKDOWN_FORMAT
-                markdown = [handle for handle in self.available() if self.text_formats.get(handle) == MARKDOWN_FORMAT]
-                if markdown:
+                manual = self._manual_block_conditions()
+                if manual:
                     schema.setdefault('allOf', []).append({
-                        'if': {'required': ['content_ref'], 'properties': {'content_ref': {'enum': markdown}}},
+                        'if': {'required': ['content_ref'], 'anyOf': manual},
                         'then': {'required': ['block_ids'], 'properties': {'block_ids': {
                             'type': 'array', 'minItems': 1, 'maxItems': 200, 'uniqueItems': True}}}})
         return schema
+
+    def _manual_block_conditions(self):
+        # One condition for all unmarked documents. Only mixed documents need
+        # selectors; a shared input never substitutes for an item's own prompt.
+        whole, mixed = [], []
+        for handle in self.available():
+            if self.text_formats.get(handle) != MARKDOWN_FORMAT:
+                continue
+            entries = self.input_by_item.get(handle, {})
+            if not any(entries.values()):
+                whole.append(handle)
+                continue
+            indices = [index for index, automatic in entries.items() if not automatic]
+            if not indices:
+                continue
+            identity = self.references[handle]
+            plans = [plan for (artifact, plan), index in self.plans.items()
+                     if artifact == identity and index in indices]
+            choices = [{'required': ['item_index'], 'properties': {'item_index': {'enum': indices}}}]
+            if plans:
+                choices.append({'required': ['plan_id'], 'properties': {'plan_id': {'enum': plans}}})
+            mixed.append({'properties': {'content_ref': {'const': handle}}, 'anyOf': choices})
+        if whole:
+            mixed.append({'properties': {'content_ref': {'enum': whole}}})
+        return mixed
 
     def repair(self, error):
         reason = {'CONTENT_REFERENCE_IDENTITY_CONFLICT': 'content_ref不可与artifact_id混用',

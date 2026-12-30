@@ -62,7 +62,8 @@ def model_messages(messages, tools, active, instructions, *, pending_assets=Fals
         removable = [a['skill_id'] for a in active if a['selection'] == 'model'
                      and (allowed is None or a['skill_id'] in allowed)]
         if removable:
-            content += '自动加载的方法不适用时可调用 deactivate_skill 退出，当前可退出的方法为' + encoded(removable)
+            content += ('自动加载的方法不适用时可调用 deactivate_skill 退出，当前可退出的方法为' + encoded(removable)
+                        + '。若误把用户要编写的 Skill 当成当前要执行的业务，先退出误选方法，再核对下一轮实际提供的创建工具。')
     if pending_assets and 'read_skill_asset' in names:
         content += '未加载的附件可按需调用 read_skill_asset 读取。'
     if 'save_task_text' in names:

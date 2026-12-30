@@ -152,7 +152,7 @@ def test_edit_target_is_pinned_and_published_once(environment):
     prior = _seed(env)
     service = env.service()
     package = service.create(CreateSkill(skill_key='edit-target', content=DraftContent(
-        description='original', body='steps')))['package_id']
+        description='original', body='steps', catalog_metadata={'tool_scope': {'mode': 'none'}})))['package_id']
     published = service.transition(package, TransitionDraft(expected_version=1, action='publish_private'))
     revision, version = published['available_revision'], published['draft']['version']
     with env.pool.connection(privileged=True) as conn:
@@ -164,6 +164,11 @@ def test_edit_target_is_pinned_and_published_once(environment):
     candidate = chat.ChatSkillCandidate(name='edit', description='new description', body='revised',
         supersedes_change_set_id=prior['proposal_id'], target_package_id=package,
         expected_target_revision=revision, expected_target_draft_version=version)
+
+    incompatible = candidate.model_copy(update={'required_capabilities': ('platform.generate_image',)})
+    with pytest.raises(ValueError, match='未覆盖'):
+        replace_personal(env.service(org_id=env.org), str(env.conversation), incompatible,
+                         prior, 'edit-call', [])
 
     def write():
         return replace_personal(env.service(org_id=env.org), str(env.conversation), candidate,
