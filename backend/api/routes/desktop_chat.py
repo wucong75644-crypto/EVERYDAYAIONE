@@ -10,7 +10,8 @@ from fastapi.responses import StreamingResponse
 from loguru import logger
 from starlette.concurrency import run_in_threadpool
 
-from services import desktop_chat_media
+from core.exceptions import TaskQueueFullError
+from services import desktop_chat_media, desktop_workspace_inputs
 from services.adapters.dashscope.chat_adapter import DashScopeAPIError
 from services.adapters.types import ProviderUnavailableError
 from services.adapters.factory import get_model_config
@@ -19,6 +20,37 @@ from services.desktop_inference import InferenceError, InferenceRoute, authorize
 from services.desktop_sessions import AccessExpired, Denied, Forbidden
 from services.model_dispatch import DispatchEvidence
 from services.model_gateway import ModelCallRequest, ModelGatewaySession, ModelGatewayTimeoutError
+
+
+async def _renew_chat_slot(limiter, args):
+    while True:
+        await asyncio.sleep(45)
+        try:
+            if not await limiter.renew_desktop_chat(*args):
+                return
+        except Exception:
+            logger.warning('Desktop chat lease renewal pending | request_id={}', args[-1])
+
+
+async def _acquire_chat_slot(request, actor):
+    """Use the authenticated employee's website limit before any ledger operation."""
+    if getattr(request.app.state, 'desktop_image_queue', None) is None:
+        return
+    from api.deps import get_task_limit_service
+    try:
+        limiter = await get_task_limit_service()
+        if limiter is None:
+            raise RuntimeError('No shared task limiter')
+        # The request UUID is server-generated. Register cleanup before Redis I/O
+        # so even loss of the acquire reply cannot strand a successful allocation.
+        args = (str(actor.user_id), 'desktop-chat', str(actor.org_id), actor.request_id)
+        request.scope['desktop.chat_slot'] = (limiter, args)
+        await limiter.acquire_image_slot(args[0], args[1], args[3], args[2])
+        request.scope['desktop.chat_heartbeat'] = asyncio.create_task(_renew_chat_slot(limiter, args))
+    except TaskQueueFullError:
+        raise InferenceError(429, 'task_queue_full', '员工活跃任务已满，请稍后再试') from None
+    except Exception:
+        raise InferenceError(503, 'service_unavailable', '任务计数暂不可用') from None
 
 
 class _ChatRoute(InferenceRoute):
@@ -31,6 +63,15 @@ class _ChatRoute(InferenceRoute):
             await super().handle(scope, receive, send)
         finally:
             desktop_chat_media.release(scope)
+            held = scope.pop('desktop.chat_slot', None)
+            if held:
+                limiter, args = held
+                with anyio.CancelScope(shield=True):
+                    heartbeat = scope.pop('desktop.chat_heartbeat', None)
+                    if heartbeat:
+                        heartbeat.cancel()
+                        await asyncio.gather(heartbeat, return_exceptions=True)
+                    await limiter.release(*args)
 
 
 class _EventStream(StreamingResponse):
@@ -164,9 +205,13 @@ def chat_router(*, catalog, provider):
         model = await run_in_threadpool(catalog.chat, actor.org_id, actor.user_id, body.model)
         payload = await desktop_chat_media.billing_payload(request.scope, body, model)
         args = body.sampling(model)
+        await _acquire_chat_slot(request, actor)
+        assets = await desktop_workspace_inputs.resolve_chat(request, actor, args['messages'])
+
         async def recheck():
             try:
                 await op.check()
+                await desktop_workspace_inputs.recheck_assets(request, actor, assets)
                 if await run_in_threadpool(catalog.chat, actor.org_id, actor.user_id, body.model) != model:
                     raise InferenceError(403, 'model_forbidden', '模型权限已变更')
             except Forbidden:

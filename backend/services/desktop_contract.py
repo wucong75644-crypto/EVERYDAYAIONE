@@ -36,6 +36,10 @@ def _responses():
     model['properties'].update(context_window=number, max_output_tokens=number, display_name=text)
     model['properties']['capabilities']['properties'] = {
         'type': text, 'stream': flag, 'tools': flag,
+        'realtime_notification': flag, 'batch_status': flag,
+        'max_concurrent_tasks': number, 'image_claim_per_minute': number,
+        'image_claim_concurrency': number,
+        'async_queue': dict(type='boolean', description='图片模型支持 Prefer: respond-async，缺失按关闭处理'),
         'vision': dict(type='boolean', description='当前员工可输入图片，缺失按关闭处理'),
         'video_input': dict(type='boolean', description='当前员工可输入 MP4，独立于图片理解及视频生成'),
         'thinking': dict(type='boolean', description='千问 4 当前是否启用深度思考，按模型选择，不在请求体中设置'),
@@ -44,7 +48,8 @@ def _responses():
     message['properties']['tool_calls'] = _array(
         _object(id=text, type=text, function=_object(name=text, arguments=text)))
     caps = _object(chat=flag, image_generation=flag, image_edit=flag, embeddings=flag)
-    caps['properties']['video_generation'] = flag
+    caps['properties'].update(video_generation=flag, workspace=flag, workspace_edit=flag,
+                              workspace_chat=flag, workspace_outputs=flag)
     return {
         'start': attempt, 'result': {'oneOf': [grant, status]}, 'cancel': _object(status={'const': 'cancelled'}),
         'phone': grant, 'password': grant, 'send-code': _object(message=text),
@@ -64,14 +69,71 @@ def _responses():
     }
 
 
+def _queue_contract(operation, responses, path):
+    receipt = _object(
+        request_id={'type': 'string', 'format': 'uuid'},
+        phase={'enum': ['queued', 'running']},
+        actual={'type': 'null'},
+    )
+    terminal = _object(
+        request_id={'type': 'string', 'format': 'uuid'},
+        phase={'enum': ['confirmed', 'released', 'refunded']},
+        actual={'type': 'integer', 'minimum': 0},
+    )
+    if path == '/api/desktop/requests/{request_id}/cancel':
+        operation['description'] = '仅本人取消尚未开工的图片订单。无请求体。已结束时返回原终态，不重复退款。'
+        responses['200']['content']['application/json']['schema'] = terminal
+        responses['409'] = dict(responses['default'], description='task_already_running，继续查询原订单')
+    elif path in ('/api/v1/images/generations', '/api/v1/images/edits'):
+        header = _header('Prefer', False)
+        header['schema']['enum'] = ['respond-async']
+        operation['parameters'].append(header)
+        operation['description'] = (
+            '仅 async_queue=true 时使用 Prefer: respond-async。每张 n=1 并独立使用一个幂等键。'
+            '202 表示订单已持久化。轮询原单，confirmed 后按 request_id 免费领取。'
+            '不传 Prefer 沿用同步回包。'
+        )
+        if path.endswith('/edits'):
+            operation['description'] += (
+                'workspace_edit=true 时也可用 JSON image_asset_ids 按顺序引用 1–16 张本人 JPEG/PNG，'
+                '不可与 multipart 混传。开工前验证员工权限与素材，成功后按原单独立归档。'
+            )
+        ok = responses['200']['content']['application/json']
+        ok['schema'] = {'oneOf': [ok['schema'], terminal]}
+        responses['202'] = {
+            'description': '已排队或已开工，actual 为 null',
+            'headers': dict(responses['200']['headers'], **{
+                'Preference-Applied': {'schema': {'const': 'respond-async'}},
+            }),
+            'content': {'application/json': {
+                'schema': receipt,
+                'example': dict(request_id='3e9546bb-75b5-4729-86d5-7ccbc667cab0',
+                                phase='queued', actual=None),
+            }},
+        }
+    elif path in ('/api/desktop/requests/{request_id}', '/api/desktop/requests/lookup'):
+        operation['description'] = operation.get('description', '') + (
+            '图片队列订单返回 queued / running 和 actual=null，或 confirmed / released / refunded 和实际积分。'
+        )
+        schema = responses['200']['content']['application/json']['schema']
+        schema['required'] = ['request_id', 'phase', 'actual']
+
+
 def export():
-    app = FastAPI(title='EverydayAi 小蓝', version='1.5')
+    app = FastAPI(title='EverydayAi 小蓝', version='1.8.0-rc.1')
     # Generate schemas without constructing a provider or a DB connection.
-    stub = SimpleNamespace(permits=None, redis=None)
+    stub = SimpleNamespace(permits=None, redis=None, archive_outputs=False)
     mount_desktop(app, DesktopServices(**{field: stub for field in DesktopServices.__annotations__}))
     doc = app.openapi()
     doc['components']['securitySchemes'] = {
         name: dict(type='http', scheme='bearer') for name in ['DesktopSession', 'WebsiteAdmin']
+    }
+    doc['x-desktop-websocket'] = {
+        'path': '/api/ws?ticket={ticket}', 'ticket': 'POST /api/desktop/ws-ticket',
+        'subscription': {'type': 'desktop.image.subscribe', 'request_ids': ['<UUID>']},
+        'ack': 'desktop.image.subscribed', 'event': 'desktop.image.updated',
+        'payload': {'$ref': '#/components/schemas/DesktopImageSnapshot'},
+        'description': '每次重连需要新票据。1–50 个不同 UUID，替换订阅。按订单只应用更大的 sequence。',
     }
     schemas = _responses()
     for path, methods in doc['paths'].items():
@@ -99,6 +161,21 @@ def export():
                 operation['description'] = '按原 POST 的完整路径和幂等键找回本人原单，不发起推理。'
             if path == '/api/v1/images/{request_id}':
                 operation['description'] = '限原员工已结算图片，重新取回临时结果，不提交任务或再次扣费。'
+            if path == '/api/desktop/workspace/assets/{asset_id}/content':
+                operation['parameters'].append(_header('Range', False))
+                for status in ('200', '206'):
+                    responses[status]['content'] = {
+                        mime: {'schema': {'type': 'string', 'format': 'binary'}}
+                        for mime in ('image/png', 'image/jpeg', 'image/webp', 'video/mp4')
+                    }
+                for status in ('206', '416'):
+                    responses[status]['headers'] = {'Content-Range': {'schema': {'type': 'string'}}}
+                from api.routes.desktop_workspace import Chunk
+                responses['200']['content']['application/json'] = {'schema': Chunk.model_json_schema()}
+                operation['description'] = 'offset 或 limit 使用原始字节偏移、裸 Base64 JSON，单块最大 524288 字节。无参数时保留原二进制及 Range。'
+            if path == '/api/desktop/workspace/upload':
+                operation['parameters'].append(_header('Idempotency-Key', False))
+                operation['description'] = '单文件最多 32000000 字节。新版 file + sha256，可加 target_dir，返回 asset。旧版仅 file 需幂等键，返回原对象。'
             if path.startswith('/api/v1/') and method == 'post':
                 operation['parameters'].extend([_header('Idempotency-Key'), _header('X-Task-Id', False)])
                 responses['202' if '202' in responses else '200']['headers'] = {'X-Request-Id': {'schema': {'type': 'string'}}}
@@ -106,7 +183,7 @@ def export():
                     operation['description'] = (
                         'UTF-8 JSON 整包最多 4194304 字节，必须提供 Content-Length。保留字符串正文。'
                         '仅 user 可传 1–64 段内容数组。按目录 vision / video_input 分别授权。'
-                        '全历史共至多 8 张 PNG/JPEG/WebP 和 1 个 MP4，使用标准 Base64 data URI。'
+                        '全历史共至多 8 张 PNG/JPEG/WebP 和 1 个 MP4，每段仅允许标准 Base64 data URI 或本人当前企业工作区的 asset_id，二者互斥。'
                         '只按聊天实际用量结算。新一轮工具结果使用新幂等键。'
                     )
                     responses['200']['content']['text/event-stream'] = {'schema': {'type': 'string'}}
@@ -121,6 +198,14 @@ def export():
                         }},
                     }}},
                 }
+                _queue_contract(operation, responses, path)
+                if path == '/api/desktop/ws-ticket':
+                    operation['description'] = '空 POST，沿用小蓝登录和组织头，申请一次性 60 秒图片通知票据。'
+                if path == '/api/desktop/images/status':
+                    operation['description'] = '只读批量补查本人图片。request_ids 最多 50 项，或传 recover=true 恢复最近 50 张未终结或未交付的成功订单。'
+                if path == '/api/v1/images/{request_id}':
+                    responses['429'] = dict(responses['default'], description='领取限频或并发繁忙',
+                                            headers={'Retry-After': {'schema': {'type': 'integer', 'minimum': 1}}})
     return doc
 
 

@@ -80,11 +80,13 @@ class InferenceRoute(APIRoute):
 
         async def guarded(request: Request):
             request.state.desktop_id = str(uuid4())
-            headers = {'Cache-Control': 'no-store', 'X-Request-Id': request.state.desktop_id}
+            headers = {'Cache-Control': 'no-store'}
+
+            def response_id():
+                return getattr(request.state, 'desktop_receipt_id', request.state.desktop_id)
 
             def error(status, code, message, request_id=None):
-                if request_id:
-                    headers['X-Request-Id'] = request_id
+                headers['X-Request-Id'] = request_id or response_id()
                 kind = {400: 'invalid_request_error', 401: 'authentication_error',
                         402: 'billing_error', 403: 'permission_error',
                         409: 'conflict_error', 429: 'rate_limit_error'}.get(status, 'server_error')
@@ -93,18 +95,28 @@ class InferenceRoute(APIRoute):
                                     status_code=status, headers=headers)
             try:
                 await authorize(request)
-                if request.method == 'POST':
+                if (request.method == 'POST'
+                        and self.path in ('/api/desktop/requests/{request_id}/cancel',
+                                          '/api/desktop/ws-ticket')):
+                    if _header(request, 'content-length') not in ('', '0'):
+                        return error(400, 'invalid_request', '该请求不接受请求体')
+                    async for chunk in request.stream():
+                        if chunk:
+                            return error(400, 'invalid_request', '该请求不接受请求体')
+                elif request.method == 'POST':
+                    batch = self.path in ('/api/desktop/images/status', '/api/desktop/workspace/resolve')
+                    upload = self.path == '/api/desktop/workspace/upload'
                     key = _header(request, 'idempotency-key')
-                    if not re.fullmatch(r'[!-~]{1,128}', key):
+                    if not batch and (key or not upload) and not re.fullmatch(r'[!-~]{1,128}', key):
                         return error(400, 'invalid_request', '请提供有效幂等键')
                     task = _header(request, 'x-task-id')
                     if task and not re.fullmatch(r'[!-~]{1,128}', task):
                         return error(400, 'invalid_request', '任务编号无效')
                     limit = request.app.state.desktop_inference.body_limit
-                    if request.url.path.endswith('/chat/completions'):
+                    if batch or request.url.path.endswith('/chat/completions'):
                         if _header(request, 'content-type').partition(';')[0].strip().lower() != 'application/json':
                             return error(400, 'invalid_request', '请使用 JSON')
-                        limit = min(limit, 4 << 20)
+                        limit = min(limit, 4096 if batch else 4 << 20)
                     if '/videos/' in request.url.path:
                         if _header(request, 'content-type').partition(';')[0].strip().lower() != 'application/json':
                             return error(400, 'invalid_request', '请使用 JSON')
@@ -140,6 +152,7 @@ class InferenceRoute(APIRoute):
                 return error(400, 'invalid_request', '请求格式错误')
             except Exception:
                 return error(503, 'service_unavailable', '服务暂不可用')
+            headers['X-Request-Id'] = response_id()
             response.headers.update(headers)
             return response
         return guarded
@@ -149,7 +162,8 @@ def _hash(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-async def reserve(request, principal, alias, model_id, payload, maximum):
+async def reserve(request, principal, alias, model_id, payload, maximum, *, enqueue_image=False,
+                  asset_sha256=None):
     deps = request.app.state.desktop_inference
     key = _header(request, 'idempotency-key')
     task = _header(request, 'x-task-id')
@@ -157,8 +171,15 @@ async def reserve(request, principal, alias, model_id, payload, maximum):
                       separators=(',', ':'), allow_nan=False)
     op = Operation(deps.ledger, principal, request, model_id)
     await op.check()
-    await run_in_threadpool(deps.ledger.reserve, principal, request.url.path, _hash(key),
-                            _hash(data), alias, model_id, maximum, _hash(task) if task else None)
+    args = (principal, request.url.path, _hash(key), _hash(data),
+            alias, model_id, maximum, _hash(task) if task else None)
+    if enqueue_image:
+        # The order owns this immutable server snapshot. Keep the idempotency
+        # key tied to the client's ordered asset IDs, not later file changes.
+        if asset_sha256 is not None:
+            payload = dict(payload, asset_sha256=asset_sha256)
+        return await run_in_threadpool(deps.ledger.enqueue_image, *args, payload)
+    await run_in_threadpool(deps.ledger.reserve, *args)
     return op
 
 

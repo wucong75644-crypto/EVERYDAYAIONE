@@ -108,3 +108,71 @@ def test_all_read_and_logout_limits(isolated_redis):
         deps.wecom.page.assert_called_once()
     finally:
         client.close()
+
+
+def test_image_submission_quotas_share_async_window_across_routes(isolated_redis):
+    from services.desktop_production import QUOTAS
+    from api.routes.desktop_auth import Limited
+    from starlette.requests import Request
+
+    isolated_redis.flushdb()
+    limiter = RedisDesktopLimit(isolated_redis, QUOTAS)
+    routes = ('/api/v1/images/generations', '/api/v1/images/edits')
+    caller = {'type': 'http', 'client': ('127.0.0.1', 31234)}
+    queued = Request({**caller, 'headers': [(b'prefer', b'Respond-Async')]})
+    sync = Request({**caller, 'headers': []})
+    for employee in ('a', 'b', 'c'):
+        for i in range(50):
+            limiter(queued, routes[i % 2], employee)
+        with pytest.raises(Limited):
+            limiter(queued, routes[0], employee)
+    with pytest.raises(Limited):
+        limiter(queued, routes[0], 'fourth')
+    for route in routes:
+        for _ in range(10):
+            limiter(sync, route, 'employee')
+        with pytest.raises(Limited):
+            limiter(sync, route, 'employee')
+
+
+def test_download_rate_shared_office_and_retry_delay(isolated_redis):
+    from api.routes.desktop_auth import Limited
+    from services.desktop_production import QUOTAS
+    from services.desktop_claims import CLAIM_PATH
+    from starlette.requests import Request
+
+    isolated_redis.flushdb()
+    limiter = RedisDesktopLimit(isolated_redis, QUOTAS)
+    request = Request({'type': 'http', 'client': ('127.0.0.1', 31234), 'headers': []})
+    for employee in range(6):
+        for _ in range(30):
+            limiter(request, CLAIM_PATH, str(employee))
+        with pytest.raises(Limited) as caught:
+            limiter(request, CLAIM_PATH, str(employee))
+        assert 58 <= caught.value.seconds <= 60
+    with pytest.raises(Limited):
+        limiter(request, CLAIM_PATH, 'seventh')
+    for key in isolated_redis.scan_iter('xl:desktop:limit:*:ip:*'):
+        isolated_redis.pexpire(key, 1750)
+    with pytest.raises(Limited) as caught:
+        limiter(request, CLAIM_PATH, 'seventh')
+    assert caught.value.seconds == 2
+
+
+def test_shared_download_leases_and_recovery(isolated_redis):
+    from services.desktop_inference import Principal
+    from services.desktop_claims import ClaimLease
+
+    isolated_redis.flushdb()
+    def lease(user):
+        return ClaimLease(isolated_redis, Principal('org', user, str(uuid4())), 10)
+    a, b, c, d, e = [lease(name) for name in ('a', 'a', 'b', 'b', 'c')]
+    assert a.acquire() == b.acquire() == 0
+    assert lease('a').acquire() == 1
+    assert c.acquire() == d.acquire() == 0
+    assert e.acquire() == 2
+    a.release()
+    assert e.acquire() == 0
+    for key in e.keys:
+        isolated_redis.zadd(key, {e.token: 1})
+    assert lease('c').acquire() == 0

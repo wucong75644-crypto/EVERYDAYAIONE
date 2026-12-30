@@ -7,6 +7,9 @@ import oss2
 from PIL import features
 
 from api.routes.desktop import build_desktop
+from api.routes.desktop_workspace import WORKSPACE_QUOTAS
+from services.desktop_workspace import build_workspace
+from services.desktop_claims import CLAIM_PATH, CLAIM_RATE, CLAIM_IP_RATE
 from core import database
 from services.adapters.kie.client import KieClient
 from services.desktop_catalog import DESKTOP_CHATS, DESKTOP_CHAT_IDS, IMAGE_ALIASES
@@ -20,11 +23,16 @@ from services.sms_service import get_sms_service
 # Existing company identity used by the website's enterprise integration.
 COMPANY = 'eadc4c11-7e83-4279-a849-cfe0cbf6982b'
 QUOTAS = {
+    **WORKSPACE_QUOTAS,
     'start': 60, 'qr': 120, 'result': 600, 'cancel': 60, 'send': 5, 'verify': 20,
     'exchange': 60, 'refresh': 120, 'logout': 120, 'bootstrap': 120, 'usage': 30,
     '/api/v1/models': 120, '/api/v1/chat/completions': 60,
     '/api/v1/images/generations': 10, '/api/v1/images/edits': 10,
-    '/api/v1/images/{request_id}': 10,
+    CLAIM_PATH: CLAIM_RATE, CLAIM_PATH + ':ip': CLAIM_IP_RATE,
+    '/api/desktop/ws-ticket': 30, '/api/desktop/ws-ticket:ip': 180,
+    '/api/desktop/images/status': 60, '/api/desktop/images/status:ip': 360,
+    'image_async': 50, 'image_async:ip': 150,
+    '/api/desktop/requests/{request_id}/cancel': 60,
     '/api/desktop/requests/lookup': 60,
     '/api/desktop/requests/{request_id}': 120,
     '/api/v1/videos/estimate': 20, '/api/v1/videos/generations': 6,
@@ -102,7 +110,9 @@ def build_production(settings):
         # Disable edits without impacting website login or ordinary generation.
         storage = None
     kie_key = (settings.kie_api_key or '').strip()
+    from services.provider_callback import provider_callback_url
     images = DesktopImages(client=KieClient(kie_key), storage=storage,
+                           callback_url=provider_callback_url(settings, 'kie'),
                            result_hosts={'tempfile.aiquickdraw.com'})
 
     videos = DesktopVideoProvider(kie_key, storage) if kie_key and storage else None
@@ -118,8 +128,10 @@ def build_production(settings):
             return False
         return bool(kie_key and (storage or not model.endswith('-image-to-image')))
 
+    db = _DesktopDatabase()
     return build_desktop(
-        db=_DesktopDatabase(), redis=database.get_redis_client(), enabled_orgs={COMPANY},
+        workspace=build_workspace(storage, settings=settings, db=db) if storage else None,
+        db=db, redis=database.get_redis_client(), enabled_orgs={COMPANY},
         public_origin=origin, model_base_url=origin+'/api/v1', frame_origins=[origin],
         quotas=QUOTAS, access_seconds=900, family_seconds=30*86400,
         enterprise_grant=grant, price_version='xl-v1',

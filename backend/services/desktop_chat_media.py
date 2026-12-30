@@ -72,6 +72,8 @@ async def billing_payload(scope, body, model):
     if (sum(p['type'] == 'image_url' for p in parts) > 8
             or sum(p['type'] == 'video_url' for p in parts) > 1):
         raise InferenceError(400, 'invalid_media', '全部消息最多包含 8 张图片和 1 个视频')
-    await admit(scope)
-    await run_in_threadpool(_fingerprints, parts)
+    inline = [p for p in parts if 'url' in p[p['type']]]
+    if inline:
+        await admit(scope)
+        await run_in_threadpool(_fingerprints, inline)
     return payload

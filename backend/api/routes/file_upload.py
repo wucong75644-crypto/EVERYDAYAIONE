@@ -5,6 +5,8 @@
 - POST /workspace/upload: 上传到 workspace 指定子目录（用户主动选目录的场景）
 """
 
+import hashlib
+
 from services.workspace_coordination import workspace_lock, receive_workspace_upload
 
 import mimetypes
@@ -89,8 +91,9 @@ async def upload_file(
         target = executor.resolve_safe_path(upload_path)
         async with workspace_lock(executor.workspace_root, write=True):
             target = executor.resolve_safe_path(upload_path)
+            digest = hashlib.sha256()
             total_size = await receive_workspace_upload(
-                file, target, max_bytes=WORKSPACE_MAX_FILE_SIZE,
+                file, target, digest=digest, max_bytes=WORKSPACE_MAX_FILE_SIZE,
                 too_large=lambda size: ValidationError(
                     message=f"文件过大: {size / 1024 / 1024:.1f}MB，上限 100MB"),
             )
@@ -105,16 +108,13 @@ async def upload_file(
                 if (file.content_type or "").startswith("image/"):
                     await oss.sync_workspace_thumbnail(target, rel_path)
             except Exception as e:
-                logger.warning(f"Upload OSS sync failed | file={filename} | error={e}")
+                logger.warning("Upload OSS sync failed | type={}", type(e).__name__)
             if not cdn_url:
                 cdn_url = executor.get_cdn_url(upload_path)
 
         mime_type = file.content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
 
-        logger.info(
-            f"Upload | user={user_id} | file={filename} | "
-            f"size={total_size} | path={upload_path}"
-        )
+        logger.info("Upload")
         record_user_activity(
             db,
             user_id=user_id,
@@ -133,6 +133,7 @@ async def upload_file(
             name=unique_name,
             mime_type=mime_type,
             size=total_size,
+            content_sha256=digest.hexdigest(),
             workspace_path=upload_path,
         )
 
@@ -149,10 +150,7 @@ async def upload_file(
     except PermissionError as e:
         raise ValidationError(message=str(e))
     except Exception as e:
-        logger.error(
-            f"Upload failed | user={user_id} | "
-            f"file={filename} | error={e}"
-        )
+        logger.error("Upload failed | type={}", type(e).__name__)
         raise AppException(
             code="UPLOAD_FILE_ERROR",
             message="文件上传失败",
@@ -217,8 +215,9 @@ async def upload_to_workspace(
         target = executor.resolve_safe_path(upload_path)
         async with workspace_lock(executor.workspace_root, write=True):
             target = executor.resolve_safe_path(upload_path)
+            digest = hashlib.sha256()
             total_size = await receive_workspace_upload(
-                file, target, max_bytes=WORKSPACE_MAX_FILE_SIZE,
+                file, target, digest=digest, max_bytes=WORKSPACE_MAX_FILE_SIZE,
                 too_large=lambda size: ValidationError(
                     message=f"文件过大: {size / 1024 / 1024:.1f}MB，上限 100MB"),
             )
@@ -233,14 +232,11 @@ async def upload_to_workspace(
                 if (file.content_type or "").startswith("image/"):
                     await oss.sync_workspace_thumbnail(target, rel_path)
             except Exception as e:
-                logger.warning(f"Workspace OSS sync failed | file={filename} | error={e}")
+                logger.warning("Workspace OSS sync failed | type={}", type(e).__name__)
             if not cdn_url:
                 cdn_url = executor.get_cdn_url(upload_path)
 
-        logger.info(
-            f"Workspace upload | user={user_id} | file={filename} | "
-            f"size={total_size} | path={upload_path}"
-        )
+        logger.info("Workspace upload")
         record_user_activity(
             db,
             user_id=user_id,
@@ -252,6 +248,14 @@ async def upload_to_workspace(
             metadata={"filename": filename, "size": total_size},
         )
 
+        mime = file.content_type or mimetypes.guess_type(filename)[0]
+        if mime and mime.startswith(("image/", "video/")):
+            register_web_upload_best_effort(
+                db, user_id=user_id, org_id=org_id, url=cdn_url or "", name=unique_name,
+                mime_type=mime, size=total_size, workspace_path=upload_path,
+                content_sha256=digest.hexdigest(),
+            )
+
         return WorkspaceUploadResponse(
             filename=unique_name,
             path=upload_path,
@@ -262,10 +266,7 @@ async def upload_to_workspace(
     except PermissionError as e:
         raise ValidationError(message=str(e))
     except Exception as e:
-        logger.error(
-            f"Workspace upload failed | user={user_id} | "
-            f"file={filename} | error={e}"
-        )
+        logger.error("Workspace upload failed | type={}", type(e).__name__)
         raise AppException(
             code="WORKSPACE_UPLOAD_ERROR",
             message="文件上传失败",

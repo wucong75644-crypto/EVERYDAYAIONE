@@ -27,6 +27,20 @@ from core.exceptions import TaskQueueFullError
 _SET_TTL = 1800
 
 
+# A killed desktop SSE worker cannot run its ASGI finally. Expire those
+# individual slots even when image polls keep the shared employee SET alive.
+_DESKTOP_CHAT_TTL = 180
+_PRUNE_CHAT = """
+local now = tonumber(redis.call('TIME')[1])
+local expired = redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', now)
+for _, id in ipairs(expired) do
+    redis.call('SREM', KEYS[1], id)
+    redis.call('SREM', KEYS[4], id)
+    redis.call('ZREM', KEYS[3], id)
+end
+"""
+
+
 class TaskLimitService:
     """任务限制服务（基于 Redis SET）"""
 
@@ -50,17 +64,38 @@ class TaskLimitService:
         """单对话活跃任务 SET 键"""
         return f"task:conv_active:{self._org_prefix(org_id)}:{user_id}:{conversation_id}"
 
+    def _slot_keys(self, user_id, conversation_id, org_id):
+        global_key = self._global_key(user_id, org_id)
+        return (global_key, self._conversation_key(user_id, conversation_id, org_id),
+                'xl:lease:' + global_key, self._conversation_key(user_id, 'desktop-chat', org_id))
+
+    async def renew_desktop_chat(self, user_id, conversation_id, org_id, slot_id):
+        script = """
+        if redis.call('ZSCORE', KEYS[3], ARGV[1]) and
+           redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 1 then
+            redis.call('ZADD', KEYS[3], tonumber(redis.call('TIME')[1])+ARGV[2], ARGV[1])
+            for i=1,3 do redis.call('EXPIRE', KEYS[i], ARGV[3]) end
+            return 1
+        end
+        return 0
+        """
+        return await self.redis.eval(script, 4, *self._slot_keys(user_id, conversation_id, org_id),
+                                     slot_id, _DESKTOP_CHAT_TTL, _SET_TTL)
+
     async def acquire_image_slot(
         self, user_id: str, conversation_id: str, task_id: str,
         org_id: str | None = None,
-        *, detail_project: bool = False,
+        *, detail_project: bool = False, required_slots: tuple[str, ...] = (),
     ) -> str:
         """Atomic, fail-closed media acquisition; never borrow a chat slot.
 
         The persistent local image task ID is the independent slot identity.
         All task types use this atomic acquisition; Redis errors fail closed.
         """
-        script = """
+        script = _PRUNE_CHAT + """
+        for i = 6, #ARGV do
+            if redis.call('SISMEMBER', KEYS[1], ARGV[i]) == 0 then return 1 end
+        end
         if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 1 and
            redis.call('SISMEMBER', KEYS[2], ARGV[1]) == 1 then
             redis.call('EXPIRE', KEYS[1], ARGV[4])
@@ -73,6 +108,10 @@ class TaskLimitService:
         local adds_conv = 1 - redis.call('SISMEMBER', KEYS[2], ARGV[1])
         if global_count + adds_global > tonumber(ARGV[2]) then return 1 end
         if conv_count + adds_conv > tonumber(ARGV[3]) then return 2 end
+        if KEYS[2] == KEYS[4] then
+            redis.call('ZADD', KEYS[3], now + ARGV[5], ARGV[1])
+            redis.call('EXPIRE', KEYS[3], ARGV[4])
+        end
         redis.call('SADD', KEYS[1], ARGV[1])
         redis.call('SADD', KEYS[2], ARGV[1])
         redis.call('EXPIRE', KEYS[1], ARGV[4])
@@ -81,10 +120,9 @@ class TaskLimitService:
         """
         global_limit = self.detail_image_limit if detail_project else self.global_limit
         conversation_limit = self.detail_image_limit if detail_project else self.conversation_limit
-        result = await self.redis.eval(script, 2,
-            self._global_key(user_id, org_id),
-            self._conversation_key(user_id, conversation_id, org_id),
-            task_id, global_limit, conversation_limit, _SET_TTL)
+        result = await self.redis.eval(script, 4,
+            *self._slot_keys(user_id, conversation_id, org_id),
+            task_id, global_limit, conversation_limit, _SET_TTL, _DESKTOP_CHAT_TTL, *required_slots)
         if result:
             global_scope = result == 1
             limit = global_limit if global_scope else conversation_limit
@@ -138,6 +176,8 @@ class TaskLimitService:
             async with self.redis.pipeline() as pipe:
                 await pipe.srem(global_key, slot_id)
                 await pipe.srem(conv_key, slot_id)
+                if conversation_id == 'desktop-chat':
+                    await pipe.zrem('xl:lease:' + global_key, slot_id)
                 await pipe.execute()
 
             logger.debug(
@@ -156,6 +196,8 @@ class TaskLimitService:
         org_id: str | None = None,
     ) -> dict:
         """获取活跃任务数量"""
+        await self.redis.eval(_PRUNE_CHAT + 'return 0', 4,
+                              *self._slot_keys(user_id, conversation_id or 'desktop-chat', org_id))
         global_count = await self.redis.scard(self._global_key(user_id, org_id))
 
         conv_count = 0

@@ -94,6 +94,9 @@ class BackgroundTaskWorker:
         from services.detail_page_generation import DetailPageWorker
         self._detail_pages = DetailPageWorker(db)
 
+    def bind_desktop_images(self, queue):
+        self._chat_images.desktop_queue = queue
+
     async def _chat_image_loop(self):
         await self._recovery_loop(self._chat_images, 'Chat image')
 

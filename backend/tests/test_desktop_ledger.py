@@ -42,6 +42,12 @@ def pool(chat_image_postgres_socket):
         c.execute(video)
         c.execute(video)
 
+        queue = (SQL/'411_desktop_image_queue.sql').read_text()
+        c.execute(queue)
+        c.execute((SQL/'rollback/411_desktop_image_queue_rollback.sql').read_text())
+        c.execute(queue)
+        c.execute(queue)
+
     def role(conn):
         conn.execute('SET ROLE everydayai')
 

@@ -3,7 +3,9 @@ from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
+from core.config import settings
 from core.db_scope import DatabaseAccessKind as Kind, DatabaseScope, _scoped_cursor
+from services.desktop_image_events import image_statuses, publish_image, recover_images
 from services.desktop_inference import InferenceError, Principal
 
 from services.desktop_video_price import VERSION as VIDEO_VERSION
@@ -12,11 +14,24 @@ METRICS = frozenset(('videos', 'images', 'prompt_tokens', 'completion_tokens', '
                      'input_tokens', 'output_tokens'))
 
 
+def _public(row):
+    if row.pop('image_async') and row['actual'] is None:
+        row['phase'] = 'queued' if row['phase'] == 'reserved' else 'running'
+    return row
+
+
+def _receipt(row):
+    return _public(dict(request_id=str(row['id']), image_async=True,
+                        phase=row['phase'], actual=row['actual']))
+
+
 class DesktopLedger:
-    def __init__(self, pool, *, price_version):
+    def __init__(self, pool, *, price_version, redis=None, archive_outputs=False):
+        self.redis = redis
         if not price_version:
             raise ValueError('Missing price version')
         self.pool = pool
+        self.archive_outputs = archive_outputs
         self.price_version = price_version
 
     def _cursor(self, actor, kind=Kind.RUNTIME):
@@ -38,15 +53,39 @@ class DesktopLedger:
         """Recover the original receipt without re-posting a paid request."""
         with self._cursor(actor) as cur:
             self._member(cur, actor)
-            cur.execute("""SELECT id AS request_id,phase,actual,usage FROM desktop_inference
+            cur.execute("""SELECT id AS request_id,phase,actual,usage,image_async FROM desktop_inference
                         WHERE org_id=%s AND user_id=%s AND route=%s AND key_hash=%s""",
                         (actor.org_id, actor.user_id, route, key_hash))
             row = cur.fetchone()
             if not row:
                 raise InferenceError(404, 'not_found', '未找到请求')
-            return row
+            return _public(row)
 
-    def reserve(self, actor, route, key, digest, alias, model_id, maximum, task_id):
+    def image_statuses(self, actor, request_ids):
+        with self._cursor(actor) as cur:
+            self._member(cur, actor)
+            return image_statuses(cur, actor, request_ids)
+
+    def recover_images(self, actor):
+        with self._cursor(actor) as cur:
+            self._member(cur, actor)
+            return recover_images(cur, actor)
+
+    def mark_image_delivered(self, actor, original_id):
+        """First completed ASGI response, not a client-side disk acknowledgement."""
+        with self._cursor(actor) as cur:
+            self._member(cur, actor)
+            cur.execute("""UPDATE desktop_inference SET image_delivered_at=clock_timestamp()
+                        WHERE org_id=%s AND user_id=%s AND id=%s AND image_async
+                        AND phase='confirmed' AND image_delivered_at IS NULL""",
+                        (actor.org_id, actor.user_id, original_id))
+
+    def enqueue_image(self, actor, route, key, digest, alias, model_id, maximum, task_id, payload):
+        if route not in ('/api/v1/images/generations', '/api/v1/images/edits') or not isinstance(payload, dict):
+            raise ValueError('Invalid image order')
+        return self.reserve(actor, route, key, digest, alias, model_id, maximum, task_id, image=payload)
+
+    def reserve(self, actor, route, key, digest, alias, model_id, maximum, task_id, *, image=None):
         if type(maximum) is not int or not 0 < maximum <= 2147483647:
             raise InferenceError(400, 'unsupported_capability', '缺少可验证的价格上限')
         tx = uuid4()
@@ -55,15 +94,19 @@ class DesktopLedger:
             identity = (actor.org_id, actor.user_id, route, key)
             cur.execute("""INSERT INTO desktop_inference
                 (org_id,user_id,route,key_hash,id,payload_hash,task_hash,alias,model_id,
-                 price_version,maximum,tx_id,phase)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'reserved')
+                 price_version,maximum,tx_id,phase,image_async,image_input,image_due)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'reserved',%s,%s,
+                    CASE WHEN %s THEN clock_timestamp() END)
                 ON CONFLICT (org_id,user_id,route,key_hash) DO NOTHING RETURNING id""",
                         (*identity, actor.request_id, digest, task_id, alias, model_id,
-                         VIDEO_VERSION if '/videos/' in route else self.price_version, maximum, tx))
+                         VIDEO_VERSION if '/videos/' in route else self.price_version, maximum, tx,
+                         image is not None, Jsonb(image) if image is not None else None, image is not None))
             if not cur.fetchone():
-                cur.execute("""SELECT id,payload_hash,actual FROM desktop_inference
+                cur.execute("""SELECT id,payload_hash,actual,phase,image_async FROM desktop_inference
                     WHERE org_id=%s AND user_id=%s AND route=%s AND key_hash=%s""", identity)
                 old = cur.fetchone()
+                if image is not None and old['image_async'] and digest == old['payload_hash']:
+                    return _receipt(old)
                 code = ('idempotency_conflict' if digest != old['payload_hash'] else
                         'request_in_progress' if old['actual'] is None else 'request_already_completed')
                 raise InferenceError(409, code, '请核对原请求', request_id=str(old['id']))
@@ -77,6 +120,9 @@ class DesktopLedger:
                 (id,task_id,user_id,org_id,amount,type,status,reason,expires_at)
                 VALUES (%s,%s,%s,%s,%s,'lock','pending','Desktop inference',NULL)""",
                         (tx, actor.request_id, actor.user_id, actor.org_id, maximum))
+        if image is not None:
+            publish_image(self.redis, actor)
+            return dict(request_id=str(actor.request_id), phase='queued', actual=None)
 
     @staticmethod
     def _row(cur, actor):
@@ -88,17 +134,52 @@ class DesktopLedger:
             raise InferenceError(403, 'org_forbidden', '无权访问此交易')
         return row
 
-    def dispatch(self, actor):
+    def renew_image_claim(self, actor, claim):
+        """A slow signer may extend only a live lease, never the original queue deadline."""
+        with self._cursor(actor) as cur:
+            cur.execute("""SELECT id FROM desktop_inference
+                        WHERE id=%s AND org_id=%s AND user_id=%s AND image_async
+                        AND image_claim=%s AND phase='reserved' AND actual IS NULL FOR UPDATE""",
+                        (actor.request_id, actor.org_id, actor.user_id, claim))
+            if not cur.fetchone():
+                return 'lost'
+            cur.execute("""UPDATE desktop_inference SET
+                        image_due=clock_timestamp()+make_interval(secs=>%s)
+                        WHERE id=%s AND image_due>clock_timestamp()
+                        AND created_at>clock_timestamp()-make_interval(secs=>%s)""",
+                        (settings.chat_image_submission_lease_seconds, actor.request_id,
+                         settings.chat_image_queue_timeout_seconds))
+            if cur.rowcount:
+                return 'ok'
+            return 'timeout' if self._queue_timed_out(cur, actor) else 'expired'
+
+    @staticmethod
+    def _queue_timed_out(cur, actor):
+        cur.execute("""SELECT created_at<=clock_timestamp()-make_interval(secs=>%s) AS expired
+                    FROM desktop_inference WHERE id=%s""",
+                    (settings.chat_image_queue_timeout_seconds, actor.request_id))
+        return cur.fetchone()['expired']
+
+    def dispatch(self, actor, *, claim=None):
         try:
             with self._cursor(actor) as cur:
                 self._member(cur, actor)
                 row = self._row(cur, actor)
-                if row['phase'] != 'reserved':
+                if (row['phase'] != 'reserved' or row['image_async'] != (claim is not None)
+                        or row['image_claim'] != claim):
                     raise InferenceError(409, 'request_in_progress', '禁止重复提交')
-                cur.execute("""UPDATE desktop_inference SET phase='submitting',updated_at=now()
-                               WHERE id=%s""", (actor.request_id,))
+                cur.execute("""UPDATE desktop_inference SET phase='submitting',image_input=NULL,updated_at=now()
+                               WHERE id=%s AND (NOT image_async OR (image_due > clock_timestamp()
+                               AND created_at>clock_timestamp()-make_interval(secs=>%s)))""",
+                            (actor.request_id, settings.chat_image_queue_timeout_seconds))
+                if not cur.rowcount:
+                    if self._queue_timed_out(cur, actor):
+                        raise InferenceError(409, 'image_queue_timeout', '图片任务排队超时')
+                    raise InferenceError(409, 'image_claim_expired', '图片任务执行权已过期')
+            if claim is not None:
+                publish_image(self.redis, actor)
         except InferenceError as exc:
-            if exc.status == 403:
+            if exc.status == 403 and claim is None:
                 self.release_unsubmitted(actor)
             raise
 
@@ -125,10 +206,10 @@ class DesktopLedger:
     def failed(self, actor):
         return self._settle(actor, 0, {}, 'refunded')
 
-    def release_unsubmitted(self, actor):
-        return self._settle(actor, 0, {}, 'refunded', reserved_only=True)
+    def release_unsubmitted(self, actor, *, claim=None):
+        return self._settle(actor, 0, {}, 'refunded', reserved_only=True, claim=claim)
 
-    def _settle(self, actor, actual, usage, phase, *, reserved_only=False):
+    def _settle(self, actor, actual, usage, phase, *, reserved_only=False, claim=None):
         if not isinstance(usage, dict) or not usage.keys() <= METRICS or any(
                 type(v) is not int or v < 0 for v in usage.values()):
             raise ValueError('Invalid usage')
@@ -136,35 +217,66 @@ class DesktopLedger:
             # Keep lock order consistent with dispatch even for disabled employees.
             cur.execute("SELECT id FROM users WHERE id=%s FOR UPDATE", (actor.user_id,))
             row = self._row(cur, actor)
-            if row['actual'] is not None or (reserved_only and row['phase'] != 'reserved'):
+            if reserved_only and row['image_claim'] != claim:
                 return False
-            if phase == 'confirmed' and row['phase'] == 'reserved':
-                raise ValueError('No dispatch evidence')
-            if type(actual) is not int or not 0 <= actual <= row['maximum']:
-                raise ValueError('Usage outside approved bounds; reconcile original transaction')
-            cur.execute("""UPDATE credit_transactions SET status=%s,confirmed_at=now(),
-                        amount=CASE WHEN %s>0 THEN %s ELSE amount END
-                        WHERE id=%s AND task_id=%s AND user_id=%s AND org_id=%s
-                        AND status='pending' AND amount=%s RETURNING id""",
-                        (phase if actual else 'refunded', actual, actual, row['tx_id'],
-                         actor.request_id, actor.user_id, actor.org_id, row['maximum']))
-            if not cur.fetchone():
-                raise RuntimeError('Original reservation missing or inconsistent')
-            cur.execute("""UPDATE users SET credits=credits+%s,updated_at=now()
-                         WHERE id=%s RETURNING credits""", (row['maximum'] - actual, actor.user_id))
-            balance = cur.fetchone()['credits']
-            # History is net realized spend. Holds/releases are in credit_transactions.
-            if actual:
-                kind = 'image_generation_cost' if '/images/' in row['route'] else 'conversation_cost'
-                if '/videos/' in row['route']:
-                    kind = 'video_generation_cost'
-                cur.execute("""INSERT INTO credits_history
-                    (user_id,org_id,change_amount,balance_after,change_type,description,related_id)
-                    VALUES (%s,%s,%s,%s,%s::credits_change_type,'Desktop inference',%s)""",
-                            (actor.user_id, actor.org_id, -actual, balance, kind, actor.request_id))
-            cur.execute("""UPDATE desktop_inference SET phase=%s,actual=%s,usage=%s,updated_at=now()
-                        WHERE id=%s""", (phase, actual, Jsonb(usage), actor.request_id))
-            return True
+            settled = self._settle_row(cur, actor, row, actual, usage, phase, reserved_only)
+            if settled and self.archive_outputs and phase == 'confirmed':
+                from services.desktop_output_archive import schedule_archive
+                schedule_archive(cur, actor, row)
+        if settled and row['image_async']:
+            publish_image(self.redis, actor)
+        return settled
+
+    def cancel_image(self, actor, request_id):
+        with self._cursor(actor) as cur:
+            self._member(cur, actor)
+            cur.execute('''SELECT * FROM desktop_inference WHERE id=%s AND org_id=%s
+                        AND user_id=%s AND image_async FOR UPDATE''',
+                        (request_id, actor.org_id, actor.user_id))
+            row = cur.fetchone()
+            if not row:
+                raise InferenceError(404, 'not_found', '未找到图片任务')
+            if row['actual'] is not None:
+                return _receipt(row)
+            if row['phase'] != 'reserved':
+                raise InferenceError(409, 'task_already_running', '任务已开始', request_id=str(request_id))
+            order = Principal(actor.org_id, actor.user_id, str(request_id))
+            self._settle_row(cur, order, row, 0, {}, 'refunded', True)
+        publish_image(self.redis, order)
+        return dict(request_id=str(request_id), phase='refunded', actual=0)
+
+    @staticmethod
+    def _settle_row(cur, actor, row, actual, usage, phase, reserved_only):
+        if row['actual'] is not None or (reserved_only and row['phase'] != 'reserved'):
+            return False
+        if phase == 'confirmed' and row['phase'] == 'reserved':
+            raise ValueError('No dispatch evidence')
+        if type(actual) is not int or not 0 <= actual <= row['maximum']:
+            raise ValueError('Usage outside approved bounds; reconcile original transaction')
+        cur.execute("""UPDATE credit_transactions SET status=%s,confirmed_at=now(),
+                    amount=CASE WHEN %s>0 THEN %s ELSE amount END
+                    WHERE id=%s AND task_id=%s AND user_id=%s AND org_id=%s
+                    AND status='pending' AND amount=%s RETURNING id""",
+                    (phase if actual else 'refunded', actual, actual, row['tx_id'],
+                     actor.request_id, actor.user_id, actor.org_id, row['maximum']))
+        if not cur.fetchone():
+            raise RuntimeError('Original reservation missing or inconsistent')
+        cur.execute("""UPDATE users SET credits=credits+%s,updated_at=now()
+                     WHERE id=%s RETURNING credits""", (row['maximum'] - actual, actor.user_id))
+        balance = cur.fetchone()['credits']
+        # History is net realized spend. Holds/releases are in credit_transactions.
+        if actual:
+            kind = 'image_generation_cost' if '/images/' in row['route'] else 'conversation_cost'
+            if '/videos/' in row['route']:
+                kind = 'video_generation_cost'
+            cur.execute("""INSERT INTO credits_history
+                (user_id,org_id,change_amount,balance_after,change_type,description,related_id)
+                VALUES (%s,%s,%s,%s,%s::credits_change_type,'Desktop inference',%s)""",
+                        (actor.user_id, actor.org_id, -actual, balance, kind, actor.request_id))
+        cur.execute("""UPDATE desktop_inference SET phase=%s,actual=%s,usage=%s,updated_at=now(),
+                    image_input=NULL,image_due=CASE WHEN image_async THEN clock_timestamp() END
+                    WHERE id=%s""", (phase, actual, Jsonb(usage), actor.request_id))
+        return True
 
     def usage(self, actor, since, until):
         with self._cursor(actor, Kind.RUNTIME_ADMIN) as cur:
@@ -183,6 +295,7 @@ class DesktopLedger:
         with _scoped_cursor(self.pool, DatabaseScope(None, None, Kind.WORKER)) as cur:
             cur.execute("""SELECT id,user_id,org_id,phase,model_id,provider_id,maximum,route
                         FROM desktop_inference WHERE actual IS NULL
+                        AND (NOT image_async OR (phase IN ('unknown','submitting') AND provider_id IS NULL))
                         AND updated_at < now()-make_interval(secs=>%s)
                         ORDER BY updated_at,id LIMIT %s""", (seconds, limit))
             return [(Principal(str(r['org_id']), str(r['user_id']), str(r['id'])), r)
@@ -191,13 +304,13 @@ class DesktopLedger:
     def status(self, actor, request_id):
         with self._cursor(actor) as cur:
             self._member(cur, actor)
-            cur.execute("""SELECT phase,actual,usage FROM desktop_inference
+            cur.execute("""SELECT phase,actual,usage,image_async FROM desktop_inference
                         WHERE id=%s AND org_id=%s AND user_id=%s""",
                         (request_id, actor.org_id, actor.user_id))
             row = cur.fetchone()
             if not row:
                 raise InferenceError(404, 'not_found', '未找到请求')
-            return row
+            return _public(row)
 
     def image_result(self, actor, request_id):
         """Scope original media to its employee. No locks are held during supplier I/O."""
@@ -214,10 +327,16 @@ class DesktopLedger:
 
     def image_operation(self, provider_id):
         with _scoped_cursor(self.pool, DatabaseScope(None, None, Kind.WORKER)) as cur:
-            cur.execute("""SELECT id,user_id,org_id,model_id,maximum FROM desktop_inference
+            cur.execute("""SELECT id,user_id,org_id,model_id,maximum,image_async FROM desktop_inference
                         WHERE provider_id=%s AND route LIKE '/api/v1/images/%%'
-                        AND actual IS NULL""", (provider_id,))
+                        AND (actual IS NULL OR image_async)""", (provider_id,))
             row = cur.fetchone()
+            if row and row['image_async']:
+                # One scheduler owns the supplier query. A duplicate callback never
+                # bypasses the active SQL claim, resets a lease or reopens a result.
+                cur.execute("""UPDATE desktop_inference SET image_due=clock_timestamp()
+                            WHERE id=%s AND image_claim IS NULL AND actual IS NULL
+                            AND image_due>clock_timestamp()""", (row['id'],))
             if row:
                 return Principal(str(row['org_id']), str(row['user_id']), str(row['id'])), row
             return None
