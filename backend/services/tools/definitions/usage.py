@@ -1,6 +1,5 @@
 """Synthetic argument pairs tied to reviewed definitions. Never resolve sample targets."""
 from dataclasses import dataclass
-from functools import cache
 import json
 
 from ..model_contracts import decode_model_arguments, offered_argument_error
@@ -22,13 +21,6 @@ _OWNERS = {
     'web_search': general, 'file_search': file_sandbox, 'file_analyze': file_sandbox,
     'file_delete': file_sandbox, 'manage_scheduled_task': task, 'prepare_skill_draft': skills,
 }
-
-
-@cache
-def _reviewed_spec(name, version_of):
-    # Bounded to the definitions above. Never cache runtime permissions or samples.
-    spec = next(item for item in _OWNERS[name].build_specs() if item.name == name)
-    return spec, version_of(spec)
 
 
 def _sample(name, action, parameters):
@@ -102,8 +94,9 @@ def _native_accepts(name, args, parameters):
 def checked_guide(name, action, parameters, *, version, version_of):
     if name not in _OWNERS:
         return None
-    reviewed, approved_version = _reviewed_spec(name, version_of)
-    if approved_version != version:
+    # The owner's native schema can change between requests when settings change.
+    reviewed = next(item for item in _OWNERS[name].build_specs() if item.name == name)
+    if version_of(reviewed) != version:
         return None
     native = reviewed.to_schema()['function']['parameters']
     sample = _sample(name, action, native)

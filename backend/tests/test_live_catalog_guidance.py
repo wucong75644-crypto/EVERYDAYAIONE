@@ -76,6 +76,27 @@ def test_capability_uses_registered_visible_definition_and_history_rechecks_it(r
     assert 'capability' not in lookup(registry, name, hosted={name})
 
 
+def test_examples_recheck_live_definition_after_settings_change(monkeypatch):
+    from core.config import get_settings
+
+    settings = get_settings()
+    name = 'generate_image'
+    monkeypatch.setattr(settings, 'chat_image_transparent_enabled', True)
+    original = build_legacy_catalog()
+    first = lookup(original, name)
+    assert first['example_status'] == 'verified'
+    assert 'background' in first['parameters']['properties']
+
+    monkeypatch.setattr(settings, 'chat_image_transparent_enabled', False)
+    refreshed = lookup(build_legacy_catalog(), name)
+    assert 'background' not in refreshed['parameters']['properties']
+    assert refreshed['example_status'] == 'verified'
+    assert 'examples' not in lookup(original, name)
+
+    monkeypatch.setattr(settings, 'chat_image_transparent_enabled', True)
+    assert lookup(original, name)['example_status'] == 'verified'
+
+
 @pytest.mark.parametrize('name,action,field', [
     ('generate_image', None, 'mode'), ('generate_video', None, 'prompt'),
     ('manage_scheduled_task', 'create', 'definition'), ('manage_scheduled_task', 'resume', 'task_id'),

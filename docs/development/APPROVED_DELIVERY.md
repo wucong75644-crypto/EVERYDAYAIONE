@@ -153,10 +153,12 @@ bash deploy/release.sh --accept-and-close
 
 仅在明确授权的完整任务发布中，给正常 `bash deploy/release.sh` 命令追加 `--publish-platform-skill KEY/REV SHA256`。摘要对应候选目录 `examples/skills/catalog/platform/KEY/REV/SKILL.md` 的原始字节，文本附件另按清单核验。不能跳测、部分发布、同时切换其他 Skill，也不能与主线发布、回滚、锁恢复或验收关闭混用。未传入时不自动更新平台包。
 
-目标平台包必须已存在，当前草稿已发布，原修订已审核。默认沿用已有启用分配，全部须指向当前修订。仅当目标无任何分配，且来源平台包只有一条已启用的全局分配、无组织例外、关联版本已审核发布时，才可显式追加 `--inherit-platform-skill-scope KEY`。继承保留来源分配，按原优先级给目标新增全局分配。任务39的候选参数如下。v4 增加阶段声明后摘要已变，实际使用前须重新核对最终候选原文、附件及分配范围，不得复用旧摘要。
+目标平台包必须已存在，当前草稿已发布，原修订已审核。默认沿用已有启用分配，全部须指向当前修订。仅当目标无任何分配，且来源平台包只有一条已启用的全局分配、无组织例外、关联版本已审核发布时，才可显式追加 `--inherit-platform-skill-scope KEY`。继承保留来源分配，按原优先级给目标新增全局分配。
+
+任务39已核实 `ecommerce-image-prompts` 在两个组织启用，无全局分配。仅更新原有两个组织，禁止追加继承参数。首次误用继承时预检拒绝，原权限未变。以下参数已通过预检，整包尚未发布成功。v4 增加阶段声明后摘要已变，实际使用前须重新核对最终候选原文、附件及分配范围，不得复用旧摘要。
 
 ```text
---publish-platform-skill ecommerce-image-prompts/v4 747b2204698ac7b7c4c7f5a1bfa1b3ad289698fae5f4719578dac10f0cd2c3de --inherit-platform-skill-scope ecommerce-main-images
+--publish-platform-skill ecommerce-image-prompts/v4 747b2204698ac7b7c4c7f5a1bfa1b3ad289698fae5f4719578dac10f0cd2c3de
 ```
 
 同一发布锁内先预检并保存私有前态，预检失败不启动应用部署。应用部署成功后、记录完整候选前，经[平台包发布适配器](../../deploy/publish-platform-skill.py)使用原生审批发布流程，核对正文、附件、分配、目录发现和旧修订恢复能力。应用已更新但平台包执行失败时按状态未确认处理，停止并保留锁、前态和文件证据，不能宣称整包成功。
