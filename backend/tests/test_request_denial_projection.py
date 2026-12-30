@@ -50,6 +50,7 @@ async def test_actual_request_rejected_without_preview(monkeypatch):
     h._execute_tool_calls.assert_not_awaited()
     assert not any(c.args[0].get('status') == 'running' for c in sink.on_block.await_args_list)
     step, = [b for b in blocks if b['type'] == 'tool_step']
+    assert step['execution_status'] == 'not_started'
     assert step['tool_call_id'] in receipts and step['status'] == 'error'
     assert '未执行' in step['output'] and 'private-path' not in str(step)
     assert step in sink.blocks
@@ -72,6 +73,7 @@ async def test_repeated_rejections_and_history(monkeypatch):
     assert len(blocks) == 2 and '13' in blocks[0]['output']
     assert blocks == sink.blocks
     history = build_content_parts(blocks, fallback_text='')
+    assert all(x.execution_status == 'not_started' for x in history)
     assert [x.tool_call_id for x in history] == ['a0', 'b']
     assert all(x.status == 'error' and '未执行' in x.output and not x.input and not x.code for x in history)
     assert 'secret' not in str(history) and 'private' not in str(history)
@@ -90,19 +92,26 @@ async def test_actor_terminal_only_persists_once_and_replays(monkeypatch):
     await batch(case, [call('file_analyze', {'file_id':'private'}, str(i)) for i in range(13)]
                 + [call('code_execute', {'code':'secret'}, 'c')], blocks, sink)
     assert case[2].db.reads == ['conversations']
-    events = [data['block'] for kind, data in store.events if kind == 'content_block_add']
-    assert len(events) == 2 and events == blocks
-    assert [b['status'] for b in events] == ['error', 'error']
-    assert '13' in events[0]['output']
-    assert 'secret' not in str(ws.messages) and 'private' not in str(store.events)
-    await sink.on_block_update(events[0])
+    receipts = paired(case[1].messages)
+    assert list(receipts) == [str(i) for i in range(13)] + ['c']
+    assert all('REQUEST_ACTION_RESTRICTED' in str(value) for value in receipts.values())
+    # The internal denial summary retains the count. Public steps carry only the terminal state.
+    public = [dict(type='tool_step', tool_name=name, tool_call_id=key, status='error',
+                   execution_status='not_started') for name, key in [('file_analyze', '0'), ('code_execute', 'c')]]
+    assert [{k: v for k, v in block.items() if k != 'output'} for block in blocks] == public
+    assert '13' in blocks[0]['output'] and all('未执行' in block['output'] for block in blocks)
+    assert [data['block'] for kind, data in store.events if kind == 'content_block_add'] == public
+    await sink.on_block_update(blocks[0])
     await sink.flush_progress()
-    assert db.calls[-1][1]['p_accumulated_blocks'].obj == blocks
-    assert len(paired(case[1].messages)) == 14
+    replay = public + [public[0]]
+    assert [data['block'] for kind, data in store.events if kind == 'content_block_add'] == replay
+    assert [msg['payload']['block'] for *_, msg in ws.messages if msg['type'] == 'content_block_add'] == replay
+    assert db.calls[-1][1]['p_accumulated_blocks'].obj == store.snapshots[-1][1] == public
+    assert all(value not in str((ws.messages, store.events, blocks)) for value in ('secret', 'private'))
     case[2]._execute_tool_calls.assert_not_awaited()
 
 
-@pytest.mark.parametrize('boundary', ['success', 'other_error', 'permission', 'version', 'legacy', 'input'])
+@pytest.mark.parametrize('boundary', ['success', 'other_error', 'permission', 'version', 'workspace', 'legacy', 'input'])
 async def test_public_feedback_does_not_cross_boundary(monkeypatch, boundary):
     case = await setup(monkeypatch)
     r, p, h, q = case
@@ -115,6 +124,9 @@ async def test_public_feedback_does_not_cross_boundary(monkeypatch, boundary):
         p.execution_context = replace(p.execution_context, authorized_tool_names=frozenset({'file_analyze'}))
     elif boundary == 'input':
         q.context_anchor.base_revision += 1
+    elif boundary == 'workspace':
+        from services.tools.resource_access import ResourceAccessBoundary
+        p.execution_context = replace(p.execution_context, resource_access=ResourceAccessBoundary().as_dict())
     elif boundary == 'version':
         p.execution_context = replace(p.execution_context, resource_versions={'file':'v2'})
     else:
@@ -138,24 +150,27 @@ async def test_controls_and_revoked_access_never_expose_private_calls(monkeypatc
 
 
 @pytest.mark.parametrize('failed', [True, False])
-async def test_preview_terminal_and_mixed_dispatch(monkeypatch, failed):
+async def test_preview_terminal_and_mixed_dispatch(monkeypatch, failed, tmp_path):
     case = await setup(monkeypatch)
     r, p, h, q = case
     sink = CollectingExecutionSink()
     blocks = [dict(type='tool_step', tool_name='code_execute', tool_call_id='bad',
                    status='running', input='secret', code='secret')]
+    from tests.test_chat_tool_loop import workspace_search_fixture
+    search = await workspace_search_fixture(p, tmp_path, monkeypatch, 'sample')
+
     async def run(calls, *args, **kwargs):
         ok, = calls
         assert ok['id'] == 'good'
-        output = '定位失败' if failed else '定位成功'
-        return [(ok, output, failed, output)]
+        output = '定位失败' if failed else search.summary
+        return [(ok, output if failed else search, failed, output)]
     h._execute_tool_calls.side_effect = run
     await batch(case, [call('code_execute', {'code':'secret'}, 'bad'),
                       call('file_search', {'keyword':'sample'}, 'good')], blocks, sink)
     assert len(paired(p.messages)) == 2
     h._execute_tool_calls.assert_awaited_once()
     assert [(b['tool_call_id'], b['status']) for b in blocks] == [('bad', 'error'), ('good', 'error' if failed else 'completed')]
-    assert blocks[1]['output'] == ('定位失败' if failed else '定位成功')
+    assert blocks[1]['output'] == ('定位失败' if failed else search.summary)
     assert '未执行' in blocks[0]['output'] and 'secret' not in str(sink.blocks)
 
 

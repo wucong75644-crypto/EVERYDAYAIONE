@@ -1,223 +1,190 @@
-"""
-工具执行摘要（Tool Execution Digest）
-
-从当前工具循环提取结构化摘要，持久化到 generation_params.tool_digest。
-下轮闭合历史以此兼容摘要补齐缺少显式工具步骤的记录，不注入旧工具代码。
-展示产物的独立交付事实由 history_outcomes 从现有 blocks 投影。
-"""
+"""Compact host observations for closed turns. Never interpret tool prose as a receipt."""
 
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Optional
+from collections import Counter
 
-from loguru import logger
-
-
-# 当前执行循环保留完整 tool result；关闭 Turn 后加载交付事实和兼容摘要。
-# 文件资源位置必须由当前 ResourceManifest、附件或本轮 file_analyze 提供。
-
-# 错误标记（字面量匹配，不是正则）
-_ERROR_MARKERS = ("❌", "执行错误", "查询超时", "执行异常")
-
-# digest JSON 序列化最大字节数（超出则裁剪 hint）
 _MAX_DIGEST_BYTES = 800
-
-# 单条 hint 最大长度
-_HINT_MAX_LEN = 50
-
-# 最多保留的工具调用记录数
 _MAX_TOOL_ENTRIES = 8
+STATE_LABELS = {
+    'returned': '调用已返回',
+    'miss': '本次查找未匹配',
+    'error': '调用失败',
+    'cancelled': '已取消',
+    'not_dispatched': '未派发',
+    'accepted': '已受理',
+    'partial': '部分完成',
+    'confirmation_required': '待确认',
+    'unknown': '状态未知',
+    'empty': '查询为空',
+    'timeout': '执行超时',
+    'plan': '仅提供计划',
+    'waiting': '等待处理',
+}
 
 
-def build_tool_digest(
-    messages: List[Dict[str, Any]],
-    conversation_id: str,
-) -> Optional[Dict[str, Any]]:
-    """从工具循环 messages 中提取执行摘要。
+def step_state(block: dict) -> str:
+    execution = block.get('execution_status')
+    if execution == 'not_started':
+        return 'not_dispatched'
+    if execution == 'uncertain':
+        return 'unknown'
+    if execution in ('accepted', 'partial', 'confirmation_required', 'cancelled'):
+        return execution
+    facts = block.get('business_facts')
+    if facts is not None and not isinstance(facts, dict):
+        return 'unknown'
+    business = (facts or {}).get('business_status')
+    if business in ('empty', 'partial', 'timeout', 'plan', 'waiting', 'unknown', 'error', 'cancelled'):
+        return business
+    return {'completed': 'returned', 'error': 'error', 'cancelled': 'cancelled'}.get(
+        block.get('status'), 'unknown')
 
-    扫描 assistant(tool_calls) + 对应的 tool result,提取:
-    - 工具名 + 参数摘要
-    - 成功/失败状态
 
-    code_execute 不提取代码；任何工具都不从结果文本提取资源路径。
+def receipt_state(result) -> str:
+    """Keep the execution boundary distinct from the business outcome."""
+    facts = result.business_facts()
+    if facts.get('submission_state') == 'confirmation_required' or result.status == 'confirmation_required':
+        return 'confirmation_required'
+    if result.execution.cancelled:
+        return 'cancelled'
+    metadata = result.metadata
+    if not isinstance(metadata, dict):
+        return 'unknown'
+    outcome = result.outcome
+    if outcome == 'uncertain' or facts.get('submission_state') in ('uncertain', 'acceptance_unknown', 'outcome_unknown'):
+        return 'unknown'
+    if outcome in ('not_started', 'not_dispatched'):
+        return 'not_dispatched'
+    if facts['business_status'] == 'partial':
+        return 'partial'
+    if result.is_failure:
+        return 'error'
+    if facts.get('submission_state') == 'accepted' and facts['business_status'] == 'waiting':
+        return 'accepted'
+    return 'returned'
 
-    Args:
-        messages: 工具循环内的完整消息列表
-        conversation_id: 会话 ID
 
-    Returns:
-        摘要 dict 或 None(无工具调用时)
-    """
-    # 建立 tool_call_id → tool result 映射
-    result_map: Dict[str, str] = {}
-    for msg in messages:
-        if msg.get("role") == "tool":
-            tc_id = msg.get("tool_call_id", "")
-            if tc_id:
-                content = msg.get("content", "")
-                # content 可能是 list[dict]（AgentResult.to_message_content()），转为字符串
-                if isinstance(content, list):
-                    content = "\n".join(
-                        item.get("text", "") if isinstance(item, dict) else str(item)
-                        for item in content
-                    )
-                result_map[tc_id] = content if isinstance(content, str) else str(content)
+def execution_status(result) -> str | None:
+    """The same refinement goes to live and persisted tool steps."""
+    receipt = receipt_state(result)
+    if receipt == 'unknown':
+        return 'uncertain'
+    if receipt == 'not_dispatched':
+        return 'not_started'
+    return None if receipt in ('returned', 'error') else receipt
 
-    # 扫描所有 assistant 消息中的 tool_calls
-    entries: List[Dict[str, Any]] = []
-    for msg in messages:
-        if msg.get("role") != "assistant":
+
+def record_hidden_receipt(prepared, call, state):
+    """Host-owned results with no tool step can only appear in the digest."""
+    context = getattr(prepared, 'tool_context', None)
+    if not hasattr(prepared, 'messages'):
+        # Legacy isolated hosts have no live proposal object. Only unique IDs may match.
+        receipts = getattr(context, 'digest_receipts', None)
+        if isinstance(receipts, dict):
+            key = (call['name'], call['id'])
+            receipts[key] = 'unknown' if key in receipts else state
+        return
+    record_attempt(prepared.messages, context, call, state)
+
+
+def record_attempt(messages, tool_context, call, state):
+    """Bind to the actual assistant proposal. No persisted identifier is an attempt proof."""
+    receipts = getattr(tool_context, 'digest_receipts', None)
+    if not isinstance(receipts, dict):
+        return
+    for message in reversed(messages):
+        if message.get('role') != 'assistant':
             continue
-        tool_calls = msg.get("tool_calls", [])
-        if not tool_calls:
-            continue
+        candidates = [item for item in message.get('tool_calls') or ()
+                      if isinstance(item, dict) and item.get('id') == call['id']
+                      and isinstance(item.get('function'), dict) and item['function'].get('name') == call['name']]
+        if candidates:
+            if len(candidates) == 1:
+                item = candidates[0]
+                receipts[id(item)] = item, ('unknown' if id(item) in receipts else state)
+            return
 
-        for tc in tool_calls:
-            func = tc.get("function", {})
-            name = func.get("name", "unknown")
-            args_str = func.get("arguments", "{}")
 
-            # 仅提取安全的叙事参数；代码和文件路径不进入历史摘要。
-            hint = _extract_hint(name, args_str)
+def observed_state(step: str | None, receipt: str | None) -> str:
+    # A generic completed step records a return, not business success.
+    if receipt is None:
+        return step or 'unknown'
+    if step in (None, 'returned', receipt):
+        return receipt
+    if step == 'error' and receipt in ('not_dispatched', 'confirmation_required'):
+        return receipt
+    if step == 'not_dispatched' and receipt == 'confirmation_required':
+        return receipt
+    return 'unknown'
 
-            # V3.3: 只看状态,不提取 staging 路径
-            tc_id = tc.get("id", "")
-            result_text = result_map.get(tc_id, "")
-            ok = not _is_error(result_text)
 
-            entry: Dict[str, Any] = {"name": name, "hint": hint, "ok": ok}
-            entries.append(entry)
-
-    if not entries:
+def build_tool_digest(messages, conversation_id, *, blocks=(), receipts=None):
+    """One entry per proposal. Reused transport IDs alone cannot identify an attempt."""
+    calls = [(fn.get('name'), call.get('id'), call)
+             for msg in messages if msg.get('role') == 'assistant'
+             for call in msg.get('tool_calls') or () if isinstance(call, dict)
+             if isinstance(fn := call.get('function'), dict) and isinstance(fn.get('name'), str)]
+    if not calls:
         return None
+    counts = Counter((name, key) for name, key, _ in calls if isinstance(key, str))
+    steps = {}
+    for block in blocks:
+        if block.get('type') == 'tool_step':
+            key = block.get('tool_name'), block.get('tool_call_id')
+            steps[key] = step_state(block) if key not in steps else 'unknown'
 
-    # 去重：同名工具 + 相同 hint 只保留一条
-    entries = _deduplicate(entries)
-
-    # 截断
-    entries = entries[:_MAX_TOOL_ENTRIES]
-
-    digest: Dict[str, Any] = {
-        "tools": entries,
-    }
-
-    # 大小控制:超限则逐步裁剪 hint
-    _enforce_size_limit(digest)
-
+    entries = []
+    digest = {'version': 2, 'tools': entries}
+    for name, call_id, proposal in calls[:_MAX_TOOL_ENTRIES]:
+        entry = {'name': name, 'state': 'unknown'}
+        key = name, call_id
+        if isinstance(call_id, str) and call_id:
+            entry['call_id'] = call_id
+        bound = (receipts or {}).get(id(proposal))
+        receipt = bound[1] if bound and bound[0] is proposal else None
+        if 'call_id' in entry and counts[key] == 1:
+            entry['state'] = observed_state(steps.get(key), receipt or (receipts or {}).get(key))
+        elif receipt:
+            entry['state'] = receipt
+        entries.append(entry)
+        if len(json.dumps(digest, ensure_ascii=False).encode()) > _MAX_DIGEST_BYTES:
+            entries.pop()
+            break
+    if len(entries) < len(calls):
+        digest['truncated'] = True
+        while entries and len(json.dumps(digest, ensure_ascii=False).encode()) > _MAX_DIGEST_BYTES:
+            entries.pop()
     return digest
 
 
-def format_tool_digest(digest: Dict[str, Any]) -> str:
-    """将摘要格式化为 LLM 可读的文本注解。
-
-    注入到历史 assistant 消息尾部，让 LLM 知道上轮做了什么。
-
-    Args:
-        digest: build_tool_digest 返回的摘要 dict
-
-    Returns:
-        格式化文本
-    """
-    if not digest or not digest.get("tools"):
-        return ""
-
-    lines = ["\n\n[上轮工具执行记录]"]
-
-    for t in digest["tools"]:
-        status = "✓" if t.get("ok", True) else "✗"
-        line = f"- {status} {t['name']}"
-        hint = _safe_history_hint(t)
-        if hint:
-            line += f": {hint}"
-        lines.append(line)
-
-    return "\n".join(lines)
-
-
-# ============================================================
-# 内部函数
-# ============================================================
-
-
-def _extract_hint(tool_name: str, args_str: str) -> str:
-    """从工具参数 JSON 中提取关键字段作为摘要。"""
-    if tool_name == "code_execute":
-        return ""
-    try:
-        args = json.loads(args_str)
-    except (json.JSONDecodeError, TypeError):
-        return ""
-
-    for key in ("query", "question", "keyword", "prompt"):
-        val = args.get(key)
-        if val and isinstance(val, str):
-            return val[:_HINT_MAX_LEN]
-    return ""
-
-
-def _safe_history_hint(entry: Dict[str, Any]) -> str:
-    """兼容旧 Digest，同时阻止代码和历史资源路径回灌。"""
-    if entry.get("name") == "code_execute":
-        return ""
-    hint = entry.get("hint")
-    if not isinstance(hint, str):
-        return ""
-    if "staging/" in hint or "STAGING_DIR" in hint:
-        return ""
-    return hint
-
-
-def _is_error(result_text: str) -> bool:
-    """判断工具结果是否为错误。"""
-    if not result_text:
-        return False
-    # 归档消息不算错误
-    if result_text.startswith("[已归档]"):
-        return False
-    for marker in _ERROR_MARKERS:
-        if marker in result_text:
-            return True
-    return False
-
-
-def _deduplicate(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """去重：同名工具 + 相同 hint 只保留最后一条。"""
-    seen: Dict[str, int] = {}
-    result: List[Dict[str, Any]] = []
-    for entry in entries:
-        key = f"{entry['name']}:{entry.get('hint', '')}"
-        if key in seen:
-            # 替换为最新的（可能有更新的 staging 路径）
-            result[seen[key]] = entry
+def format_tool_digest(digest: dict | None) -> str:
+    if not isinstance(digest, dict) or not isinstance(digest.get('tools'), list):
+        return ''
+    lines = []
+    for entry in digest['tools']:
+        if not isinstance(entry, dict) or not isinstance(entry.get('name'), str):
+            continue
+        name = entry['name']
+        if digest.get('version') == 2:
+            state = entry.get('state')
+            label = STATE_LABELS.get(state, STATE_LABELS['unknown']) if isinstance(state, str) else STATE_LABELS['unknown']
+            call = entry.get('call_id')
+            suffix = f' (call_id={json.dumps(call, ensure_ascii=False)})' if isinstance(call, str) and call else ''
+            lines.append(f'- {label} {name}{suffix}')
         else:
-            seen[key] = len(result)
-            result.append(entry)
-    return result
+            # Legacy ok came from keyword matching. It cannot attest to a return.
+            hint = _safe_history_hint(entry)
+            lines.append(f'- 旧摘要，状态未知 {name}' + (f': {hint}' if hint else ''))
+    if digest.get('truncated') is True:
+        lines.append('- 工具摘要已截断')
+    return '\n\n[上轮工具执行记录]\n' + '\n'.join(lines) if lines else ''
 
 
-def _enforce_size_limit(digest: Dict[str, Any]) -> None:
-    """确保 digest JSON 序列化不超过 _MAX_DIGEST_BYTES。
-
-    超限时逐步裁剪 hint 字段。
-    """
-    serialized = json.dumps(digest, ensure_ascii=False)
-    if len(serialized.encode("utf-8")) <= _MAX_DIGEST_BYTES:
-        return
-
-    # 第一步：裁剪所有 hint 到 20 字符
-    for t in digest["tools"]:
-        if t.get("hint") and len(t["hint"]) > 20:
-            t["hint"] = t["hint"][:20]
-
-    serialized = json.dumps(digest, ensure_ascii=False)
-    if len(serialized.encode("utf-8")) <= _MAX_DIGEST_BYTES:
-        return
-
-    # 第二步：删除所有 hint
-    for t in digest["tools"]:
-        t.pop("hint", None)
-
-    logger.debug(
-        f"ToolDigest size enforced | final_size={len(json.dumps(digest, ensure_ascii=False))}"
-    )
+def _safe_history_hint(entry: dict) -> str:
+    hint = entry.get('hint')
+    if (entry.get('name') == 'code_execute' or not isinstance(hint, str)
+            or 'staging/' in hint or 'STAGING_DIR' in hint):
+        return ''
+    return hint[:50]

@@ -94,7 +94,7 @@ def test_legacy_digest_without_text_has_an_independent_history_message():
     _append_tool_digest(messages, {"role": "assistant", "content": [], "generation_params": {
         "tool_digest": {"tools": [{"name": "web_search", "ok": False, "hint": "检索关键词"}]}}})
     assert len(messages) == 1
-    assert "web_search" in messages[0]["content"] and "✗" in messages[0]["content"]
+    assert "web_search" in messages[0]["content"] and "状态未知" in messages[0]["content"]
 
 
 def test_explicit_step_state_is_not_duplicated_or_overruled_by_old_digest():

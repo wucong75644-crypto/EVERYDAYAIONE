@@ -91,4 +91,133 @@ describe('SkillChatProposalCard', () => {
     expect(await screen.findByText('个人 Skill 已更新，原有版本保留。')).toBeInTheDocument();
     expect(screen.getByText('已更新')).toBeInTheDocument();
   });
+  it('previews scope, capabilities and server resource summaries without publishing', async () => {
+    const proposal = makeProposal();
+    proposal.content.catalog_metadata = { tool_scope: { mode: 'subset', names: ['file_search'] },
+      required_capabilities: ['workspace.file.search'] };
+    proposal.content.asset_summaries = [{ id: 'guide', name: '核对表', kind: 'reference', bytes: 77,
+      summary: '逐项复查', format: 'txt', loading: 'on_demand' }];
+    proposal.content.template_variables = { who: { type: 'string', source: 'actor_user_id' } };
+    vi.mocked(skillCreationService.getChatProposal).mockResolvedValue(proposal);
+    render(<SkillChatProposalCard proposalId="proposal-1" />);
+    expect(await screen.findByText(/仅限指定工具.*file_search/)).toBeVisible();
+    expect(screen.getByText(/必要能力.*workspace.file.search/)).toBeVisible();
+    expect(screen.getByText(/核对表.*77 字节.*按需读取/)).toBeVisible();
+    expect(screen.getByText(/who ← actor_user_id/)).toBeVisible();
+    expect(skillCreationService.confirmChatProposal).not.toHaveBeenCalled();
+  });
+
+  it('prevents duplicate feedback and rejects late results after changing targets', async () => {
+    vi.mocked(skillCreationService.getChatProposal).mockResolvedValue({ ...makeProposal(), status:'committed' });
+    const pending = Promise.withResolvers<void>();
+    vi.mocked(skillCreationService.feedbackChatProposal).mockReturnValueOnce(pending.promise);
+    const view = render(<SkillChatProposalCard proposalId="proposal-1" />);
+    const button = await screen.findByRole('button', { name:'有帮助' });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect(skillCreationService.feedbackChatProposal).toHaveBeenCalledTimes(1);
+    vi.mocked(skillCreationService.getChatProposal).mockResolvedValue({ ...makeProposal(), id:'proposal-2', status:'committed' });
+    view.rerender(<SkillChatProposalCard proposalId="proposal-2" />);
+    pending.resolve();
+    expect(await screen.findByRole('button', { name:'有帮助' })).toHaveAttribute('aria-pressed','false');
+    expect(skillCreationService.confirmChatProposal).not.toHaveBeenCalled();
+  });
+});
+
+describe('personal proposal revision', () => {
+  const source = { conversationId: 'c', messageId: 'm' };
+  const initial = { ...makeProposal(), conversation_id: 'c' };
+  const old: SkillChatProposal = { ...initial, status: 'expired', decision_reason: 'superseded' };
+  const get = vi.mocked(skillCreationService.getChatProposal);
+  beforeEach(() => { get.mockResolvedValue(initial); });
+  afterEach(() => vi.clearAllMocks());
+
+  it('allows cancelling the edit without cancelling or confirming the candidate', async () => {
+    render(<SkillChatProposalCard {...source} proposalId={initial.id} />);
+    fireEvent.click(await screen.findByText('修改这份候选'));
+    expect(screen.getByText('发送修改要求')).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('修改要求'), { target: { value: '调整步骤' } });
+    fireEvent.click(screen.getByText('取消修改'));
+    expect(screen.queryByLabelText('修改要求')).toBeNull();
+    expect(skillCreationService.cancelChatProposal).not.toHaveBeenCalled();
+    expect(skillCreationService.confirmChatProposal).not.toHaveBeenCalled();
+    expect(get).toHaveBeenCalledTimes(1);
+  });
+
+  it('only submits the selected candidate and the unmodified input', async () => {
+    get.mockImplementation(async id => ({...initial, id}));
+    const sent = vi.fn((event: Event) => {
+      (event as CustomEvent).detail.sent = Promise.resolve();
+    });
+    window.addEventListener('chat:replace-skill', sent);
+    try {
+      render(<><SkillChatProposalCard {...source} proposalId="X" /><SkillChatProposalCard {...source} proposalId="A" /></>);
+      fireEvent.click((await screen.findAllByText('修改这份候选'))[1]);
+      fireEvent.change(screen.getByLabelText('修改要求'), {target:{value:'加一行\n原文保留'}});
+      fireEvent.click(screen.getByText('发送修改要求'));
+      await waitFor(() => expect(sent).toHaveBeenCalledTimes(1));
+      expect((sent.mock.calls[0][0] as CustomEvent).detail).toMatchObject({
+        conversationId: 'c', text: '加一行\n原文保留',
+        selection: { proposal_id: 'A', version: 1, content_sha256: 'a'.repeat(64), message_id: 'm' },
+      });
+      expect(screen.getAllByText('修改这份候选')).toHaveLength(2);
+    } finally { window.removeEventListener('chat:replace-skill', sent); }
+  });
+
+  it('rechecks on new card display and only retires a superseded candidate', async () => {
+    const a = <SkillChatProposalCard {...source} proposalId={initial.id} />;
+    const view = render(<>{a}</>);
+    await screen.findByText('修改这份候选');
+    get.mockImplementation(async id => id === initial.id ? old : { ...initial, id });
+    view.rerender(<>{a}<SkillChatProposalCard conversationId="c" messageId="new" proposalId="B" /></>);
+    await screen.findByText(/此版本已失效/);
+    expect(screen.getAllByText('修改这份候选')).toHaveLength(1);
+  });
+
+  it('does not report cancellation when the server rejected it', async () => {
+    render(<SkillChatProposalCard {...source} proposalId={initial.id} />);
+    await screen.findByText('修改这份候选');
+    vi.mocked(skillCreationService.cancelChatProposal).mockResolvedValueOnce(false);
+    get.mockResolvedValue(old);
+    fireEvent.click(screen.getByText('取消'));
+    await screen.findByText(/此版本已失效/);
+    expect(screen.queryByText('已取消此候选。')).toBeNull();
+  });
+
+  it('does not dispatch against changed candidate content', async () => {
+    const sent = vi.fn();
+    window.addEventListener('chat:replace-skill', sent);
+    try {
+      render(<SkillChatProposalCard {...source} proposalId={initial.id} />);
+      fireEvent.click(await screen.findByText('修改这份候选'));
+      fireEvent.change(screen.getByLabelText('修改要求'), {target:{value:'调整'}});
+      get.mockResolvedValue({...initial, version: 2});
+      fireEvent.click(screen.getByText('发送修改要求'));
+      await screen.findByText(/候选已变化/);
+      expect(sent).not.toHaveBeenCalled();
+    } finally { window.removeEventListener('chat:replace-skill', sent); }
+  });
+});
+
+it('does not dispatch if the preflight response arrives after a newer card superseded this one', async () => {
+  const sent = vi.fn();
+  window.addEventListener('chat:replace-skill', sent);
+  const a = { ...makeProposal(), conversation_id: 'c' };
+  const get = vi.mocked(skillCreationService.getChatProposal);
+  get.mockResolvedValue(a);
+  try {
+    const card = <SkillChatProposalCard conversationId="c" messageId="m" proposalId={a.id} />;
+    const view = render(<>{card}</>);
+    fireEvent.click(await screen.findByText('修改这份候选'));
+    fireEvent.change(screen.getByLabelText('修改要求'), {target:{value:'调整'}});
+    let resolve!: (value: SkillChatProposal) => void;
+    get.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    fireEvent.click(screen.getByText('发送修改要求'));
+    get.mockImplementation(async id => id === a.id ? {...a, status: 'expired', decision_reason: 'superseded'} : {...a, id});
+    view.rerender(<>{card}<SkillChatProposalCard conversationId="c" messageId="new" proposalId="B" /></>);
+    await screen.findByText(/此版本已失效/);
+    resolve(a);
+    await screen.findByText(/请核对后再发送/);
+    expect(sent).not.toHaveBeenCalled();
+  } finally { window.removeEventListener('chat:replace-skill', sent); }
 });

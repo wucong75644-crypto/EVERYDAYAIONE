@@ -46,6 +46,22 @@ def get_redis_client() -> redis.Redis:
 
 def get_db():
     """获取数据库客户端（单例模式，LocalDBClient）"""
+    from core.database_guard import current_guard
+    guard = current_guard()
+    if guard is not None:
+        return _managed_client(guard, _local_db_client)
+    return _local_singleton()
+
+
+def _managed_client(guard, client):
+    # Only startup may initialize the production pools.
+    guard.check_ready()
+    if client is None:
+        raise RuntimeError("managed database warming")
+    return client
+
+
+def _local_singleton():
     global _local_db_client
     if _local_db_client is None:
         from core.local_db import LocalDBClient
@@ -64,6 +80,14 @@ async def get_async_db():
 
     必须在 async 上下文中调用。首次调用会创建连接池并 open。
     """
+    from core.database_guard import current_guard
+    guard = current_guard()
+    if guard is not None:
+        return _managed_client(guard, _async_db_client)
+    return await _async_singleton()
+
+
+async def _async_singleton():
     global _async_db_client
     if _async_db_client is None:
         from core.local_db import AsyncLocalDBClient
@@ -95,3 +119,41 @@ async def close_async_db() -> None:
     if _async_db_client is not None:
         await _async_db_client.close()
         _async_db_client = None
+
+
+async def prepare_release_pool(role):
+    """Warm the business singleton in this process before any normal startup."""
+    import asyncio
+    from core.database_guard import SERVICE_ROLES
+    if role not in SERVICE_ROLES:
+        raise RuntimeError("unexpected pool owner")
+    if _local_db_client is not None or _async_db_client is not None:
+        raise RuntimeError("database initialized before pool validation")
+    # All four processes use both singletons. The actor dispatches synchronous
+    # tools even though its conversation runtime starts on the async client.
+    db = _local_singleton()
+    await asyncio.to_thread(_wait_sync_pool, db.pool)
+    peer = await _async_singleton()
+    await peer.pool.wait(timeout=20)
+    async with peer.pool.connection(timeout=10):
+        pass
+
+
+def _wait_sync_pool(pool):
+    pool.wait(timeout=20)
+    with pool.connection(timeout=10):
+        pass
+
+
+async def close_release_pools():
+    """Cancel a partial startup and remove both references before rebinding."""
+    import asyncio
+    global _local_db_client, _async_db_client
+    local, peer = _local_db_client, _async_db_client
+    _local_db_client = _async_db_client = None
+    try:
+        if peer is not None:
+            await peer.close()
+    finally:
+        if local is not None:
+            await asyncio.to_thread(local.close)

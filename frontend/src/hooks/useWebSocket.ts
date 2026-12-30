@@ -15,8 +15,8 @@ import { useEffect, useLayoutEffect, useRef, useCallback, useState } from 'react
 import { useAuthStore } from '../stores/useAuthStore';
 import { logger } from '../utils/logger';
 import { logoutOnce, silentRefresh } from '../utils/tokenManager';
-import api from '../services/api';
-import { isAccessTokenExpired } from '../utils/accessToken';
+import { request, type RequestOwner } from '../services/api';
+import { isAccessTokenExpired, matchesStoredOwner } from '../utils/accessToken';
 
 export { isAccessTokenExpired } from '../utils/accessToken';
 
@@ -80,6 +80,8 @@ export type WSMessageType =
   | 'tool_result'
   | 'tool_confirm_request'
   | 'tool_confirm_response'
+  | 'tool_confirm_query'
+  | 'tool_confirm_receipt'
   | 'content_block_add'
   | 'suggestions_ready'
   | 'thinking_chunk'
@@ -90,6 +92,7 @@ export type WSMessageType =
   | 'changeset_updated'
   // 用户打断
   | 'user_steer'
+  | 'control_result'
   | 'steer_result';
 
 export interface WSMessage {
@@ -112,6 +115,8 @@ type MessageHandler = (message: WSMessage) => void;
 // === Hook 返回类型 ===
 
 export interface UseWebSocketReturn {
+  sessionValid: boolean;
+  sessionEpoch: number;
   connectionState: ConnectionState;
   isConnected: boolean;
   isConnecting: boolean;
@@ -127,8 +132,12 @@ function getToken(): string | null {
   return localStorage.getItem('access_token');
 }
 
-function isAuthenticated(): boolean {
-  return !!getToken();
+function isAuthenticated(expected?: RequestOwner): boolean {
+  const { user, currentOrgId, isAuthenticated } = useAuthStore.getState();
+  const token = getToken();
+  return !!(token && isAuthenticated && user?.id &&
+    (!expected || (expected.userId === user.id && expected.orgId === currentOrgId)) &&
+    matchesStoredOwner(user.id, currentOrgId, token));
 }
 
 /**
@@ -138,6 +147,9 @@ function isAuthenticated(): boolean {
 // === Hook 实现 ===
 
 export function useWebSocket(): UseWebSocketReturn {
+  const [sessionEpoch, setSessionEpoch] = useState(0);
+  const [sessionValid, setSessionValid] = useState(() => isAuthenticated());
+  const generation = useRef(0);
   const wsRef = useRef<WebSocket | null>(null);
   const handlersRef = useRef<Map<WSMessageType, Set<MessageHandler>>>(new Map());
   const reconnectAttemptsRef = useRef(0);
@@ -157,6 +169,7 @@ export function useWebSocket(): UseWebSocketReturn {
 
   // 清理函数
   const cleanup = useCallback(() => {
+    generation.current++;
     isCleaningUpRef.current = true;
 
     if (reconnectTimeoutRef.current) {
@@ -196,7 +209,7 @@ export function useWebSocket(): UseWebSocketReturn {
     }
 
     heartbeatIntervalRef.current = setInterval(() => {
-      if (wsRef.current?.readyState === WebSocket.OPEN) {
+      if (isAuthenticated() && wsRef.current?.readyState === WebSocket.OPEN) {
         wsRef.current.send(
           JSON.stringify({
             type: 'pong',
@@ -235,8 +248,11 @@ export function useWebSocket(): UseWebSocketReturn {
 
   // 连接 WebSocket
   const connect = useCallback(async () => {
+    const beforeRefresh = generation.current;
+    const auth = useAuthStore.getState();
+    const expectedOwner = { userId: auth.user?.id ?? null, orgId: auth.currentOrgId };
     let token = getToken();
-    if (!token || !isAuthenticated()) {
+    if (!token || !isAuthenticated(expectedOwner)) {
       logger.info('ws:connection', 'Not authenticated, skip connection');
       return;
     }
@@ -261,26 +277,30 @@ export function useWebSocket(): UseWebSocketReturn {
           tokenRefreshRef.current = null;
         }
       }
-      if (!token || !isAuthenticated() || isCleaningUpRef.current) {
+      if (!token || !isAuthenticated(expectedOwner) || isCleaningUpRef.current) {
         return;
       }
     }
 
-    const orgId = localStorage.getItem('current_org_id');
+    if (beforeRefresh !== generation.current) return;
+    const orgId = expectedOwner.orgId;
     cleanup();
+    const attempt = generation.current;
     setConnectionState('connecting');
 
     let ticket: string;
     try {
-      const response = await api.post<{ ticket: string }>('/auth/ws-ticket');
-      ticket = response.data.ticket;
+      const response = await request<{ ticket: string }>({
+        url: '/auth/ws-ticket', method: 'POST', expectedOwner,
+      });
+      ticket = response.ticket;
     } catch (error) {
       logger.warn('ws:connection', 'Failed to create connection ticket', {
         reason: error instanceof Error ? error.message : String(error),
       });
       return;
     }
-    if (!isAuthenticated() || isCleaningUpRef.current) {
+    if (!isAuthenticated(expectedOwner) || isCleaningUpRef.current || generation.current !== attempt) {
       return;
     }
 
@@ -291,6 +311,7 @@ export function useWebSocket(): UseWebSocketReturn {
     wsRef.current = ws;
 
     ws.onopen = () => {
+      if (wsRef.current !== ws || generation.current !== attempt || !isAuthenticated(expectedOwner)) return;
       logger.info('ws:connection', 'Connected');
       isServerRestartingRef.current = false;
       setConnectionState('connected');
@@ -328,6 +349,7 @@ export function useWebSocket(): UseWebSocketReturn {
     };
 
     ws.onclose = (event) => {
+      if (wsRef.current !== ws || generation.current !== attempt || !isAuthenticated(expectedOwner)) return;
       logger.info('ws:connection', 'Closed', { code: event.code, reason: event.reason });
       setConnectionState('disconnected');
 
@@ -370,6 +392,7 @@ export function useWebSocket(): UseWebSocketReturn {
     };
 
     ws.onmessage = (event) => {
+      if (wsRef.current !== ws || generation.current !== attempt || !isAuthenticated(expectedOwner)) return;
       try {
         const message: WSMessage = JSON.parse(event.data);
 
@@ -419,6 +442,7 @@ export function useWebSocket(): UseWebSocketReturn {
 
   // 订阅任务（WS 未连接时入队列，连接后自动重发）
   const subscribeTask = useCallback((taskId: string, lastIndex: number = -1) => {
+    if (!isAuthenticated()) return;
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(
         JSON.stringify({
@@ -440,6 +464,7 @@ export function useWebSocket(): UseWebSocketReturn {
 
   // 取消订阅任务
   const unsubscribeTask = useCallback((taskId: string) => {
+    if (!isAuthenticated()) return;
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(
         JSON.stringify({
@@ -454,6 +479,7 @@ export function useWebSocket(): UseWebSocketReturn {
 
   // 发送消息
   const send = useCallback((message: Omit<WSMessage, 'timestamp'>) => {
+    if (!isAuthenticated()) return false;
     const socket = wsRef.current;
     if (socket?.readyState !== WebSocket.OPEN) return false;
     socket.send(JSON.stringify({ ...message, timestamp: Date.now() }));
@@ -497,20 +523,32 @@ export function useWebSocket(): UseWebSocketReturn {
 
   // 监听认证状态变化（Zustand 状态驱动，同 tab 登录/退出也能感知）
   useEffect(() => {
-    const unsubscribe = useAuthStore.subscribe((state, prevState) => {
-      if (state.isAuthenticated && !prevState.isAuthenticated) {
-        // 登录：建立 WS 连接
-        logger.info('ws:connection', 'Auth state changed to authenticated, connecting');
-        connect();
-      } else if (!state.isAuthenticated && prevState.isAuthenticated) {
-        // 退出：断开 WS 连接
-        logger.info('ws:connection', 'Auth state changed to unauthenticated, disconnecting');
-        cleanup();
-        setConnectionState('disconnected');
-      }
+    let valid = isAuthenticated();
+    const reconcile = (changed: boolean) => {
+      const next = isAuthenticated();
+      if (!changed && next === valid) return;
+      valid = next;
+      pendingSubscriptionsRef.current.clear();
+      cleanup();
+      setConnectionState('disconnected');
+      setSessionEpoch(n => n + 1);
+      setSessionValid(next);
+      if (next) void connect();
+    };
+    const unsubscribe = useAuthStore.subscribe((state, prev) => {
+      reconcile(state.user?.id !== prev.user?.id || state.currentOrgId !== prev.currentOrgId
+        || state.isAuthenticated !== prev.isAuthenticated);
     });
-
-    return unsubscribe;
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || ['access_token', 'user', 'current_org_id'].includes(event.key)) {
+        reconcile(event.key === null);
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      unsubscribe();
+    };
   }, [connect, cleanup]);
 
   // 自动连接
@@ -523,7 +561,7 @@ export function useWebSocket(): UseWebSocketReturn {
   }, [connect, cleanup]);
 
   return {
-    connectionState,
+    sessionValid, sessionEpoch, connectionState,
     isConnected: connectionState === 'connected',
     isConnecting: connectionState === 'connecting' || connectionState === 'reconnecting',
     subscribe,

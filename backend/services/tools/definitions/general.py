@@ -1,8 +1,18 @@
 """general ToolSpec ownership. Business handlers are unchanged."""
 
+from dataclasses import dataclass
+
 from ..spec import Exposure, ToolAvailability, ToolPolicyRules, ToolSpec
 from . import crawler_schemas
 from .reach_schema import build_schema as build_reach_schema
+
+
+@dataclass(frozen=True, kw_only=True)
+class ReachSpec(ToolSpec):
+    def describe_usage(self, context, actions, parameters=None):
+        from .reach_schema import describe_usage
+        return describe_usage(self, context, actions, parameters)
+
 
 def _schema_search_knowledge():
     return {
@@ -87,7 +97,7 @@ def build_specs():
     schemas = {}
     schemas.update((s["function"]["name"], s) for s in crawler_schemas.build_crawler_tools())
     return (
-        ToolSpec(
+        ReachSpec(
             name='agent_reach', capability='platform.agent_reach',
             schema=build_reach_schema(),
             domain='general', availability=ToolAvailability(feature_flags=('agent_reach_enabled',)),

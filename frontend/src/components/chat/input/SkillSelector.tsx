@@ -1,7 +1,8 @@
+import { useDraftScope } from '../../../hooks/useDraftSlot';
 import { useRef, useState } from 'react';
 import { BookOpen, X } from 'lucide-react';
 import { Popover } from '../../primitives/Popover';
-import { getAvailableSkills, skillVersion, supportsSkillMode, type SkillTaskMode, type SkillBinding, type SkillSummary } from '../../../services/skills';
+import { skillRequestScope, getAvailableSkills, skillVersion, supportsSkillMode, type SkillTaskMode, type SkillBinding, type SkillSummary } from '../../../services/skills';
 import SkillRecommendations from './SkillRecommendations';
 import { isSkillRecommendationsUiEnabled } from '../../../config/featureFlags';
 import { cn } from '../../../utils/cn';
@@ -19,6 +20,7 @@ export interface SkillSelectorProps {
 }
 
 export default function SkillSelector({ conversationId, ensureConversation, selected, onSelect, disabled, onSelectionComplete, permissionMode = 'auto', taskMode = 'smart', bindings = [] }: SkillSelectorProps) {
+  const owner = useDraftScope()?.owner;
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -38,7 +40,7 @@ export default function SkillSelector({ conversationId, ensureConversation, sele
         creatingConversation.current = ensureConversation().finally(() => { creatingConversation.current = null; });
       }
       const currentId = conversationId ?? await creatingConversation.current!;
-      const result = await getAvailableSkills(currentId, ...(taskMode !== 'smart' ? [taskMode] as const : []));
+      const result = await getAvailableSkills(currentId, ...skillRequestScope(taskMode, owner));
       if (id !== requestId.current) return;
       setCatalog({ conversationId: currentId, taskMode, skills: result });
     } catch {

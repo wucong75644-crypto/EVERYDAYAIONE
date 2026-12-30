@@ -11,7 +11,7 @@ def input_revision(runtime, request):
 
 KEY = '_content_revision_reads_v1'
 READ_GUIDANCE = (
-    '修改已有稿件必须先单独用read_conversation_text的content_source读取每个待修改条目。'
+    '修改已有稿件必须先按content_source单独读取每个待修改条目。'
     '读取回执同时给出完整item和format_contract；按旧稿要求修订，不以当前是否激活Skill决定旧稿格式。'
     'content_source绑定所选稿件及版本，后台按该来源解析原任务；读取其他稿件不改变本次选择。'
     '后台核验本次真实读取记录；历史摘要、示例和模型声称已读取均不能代替读取回执。'
@@ -241,17 +241,21 @@ def model_view(runtime, value):
 
 
 def offer(runtime, request, tools):
-    """Expose saved-text actions only after their actual prerequisites are met."""
+    """Offer independent actions. The explicit revision is checked by check_call."""
     from .content_objects import SAVE
     from .content_action import evaluate
     view = evaluate(runtime, request)
     needed = view.reads
     source_error = getattr(runtime, '_content_source_error', None)
     if source_error is not None:
+        from .request_resolution import ordinary_chat
+        # An expired selection is not a failure of every draft in the catalog.
+        # prepare_calls and check_call still validate each explicit reference.
+        scoped = ordinary_chat(runtime)
         result = []
         for original in tools:
             name = original.get('function', {}).get('name')
-            if name in {SAVE, 'generate_image'}:
+            if not scoped and name in {SAVE, 'generate_image'}:
                 continue
             tool = copy.deepcopy(original)
             if name == 'read_conversation_text':
@@ -264,7 +268,7 @@ def offer(runtime, request, tools):
     workflow = {'stage': 'read_required' if needed else 'revision_required',
         'read_required_for_revision': bool(needed),
         'read_calls': [{'tool': 'read_conversation_text', 'arguments': args} for args in needed],
-        'items': revisions, 'next_tool': 'read_conversation_text' if needed else SAVE,
+        'items': revisions,
         'steps': ['read_saved_item', 'save_revision', 'execute_saved_revision']}
     # Convert the complete object, not just field names embedded in prose.
     public = model_view(runtime, workflow)
@@ -277,7 +281,7 @@ def offer(runtime, request, tools):
     for original in tools:
         function = original.get('function', {})
         name = function.get('name')
-        if needed and name == SAVE:
+        if needed and name == SAVE and not getattr(runtime, 'chat_input_facts', None):
             continue
         if revisions and name == 'generate_image' and selected_indices <= blocked_indices:
             continue
@@ -288,7 +292,13 @@ def offer(runtime, request, tools):
             source['not'] = {'required': ['item_index'],
                 'properties': {'item_index': {'enum': sorted(blocked_indices)}}}
         if name == SAVE:
-            tool['function']['_content_workflow'] = {'revision_required': bool(revisions), 'state': public}
+            state = public
+            if needed and not any(t.get('function', {}).get('name') == 'read_conversation_text'
+                                  and 'content_source' in t['function']['parameters'].get('properties', {})
+                                  for t in tools):
+                state = dict(public)
+                state['required_sources'] = [row['arguments'] for row in state.pop('read_calls')]
+            tool['function']['_content_workflow'] = {'revision_required': bool(revisions), 'state': state}
         if name == 'read_conversation_text':
             if revisions:
                 tool['function']['description'] += (
@@ -306,7 +316,7 @@ def offer(runtime, request, tools):
     return result
 
 
-def materialize_sections(runtime, request, call):
+def materialize_sections(runtime, request, call, *, proposal_arguments=None):
     """Merge section deltas only after a server-observed read of this version."""
     from . import content_objects as co
     from .contracts import TaskError
@@ -315,8 +325,9 @@ def materialize_sections(runtime, request, call):
     if call['name'] != co.SAVE:
         return call
     try:
-        raw = json.loads(call['arguments'])
-    except (ValueError, TypeError):
+        from services.tools.argument_validation import proposal_input
+        raw = proposal_input(call, proposal_arguments)
+    except (ValueError, TypeError, RecursionError):
         return call  # Preserve the normal malformed-JSON repair contract.
     if isinstance(raw, dict) and raw.get('base') and any(update.get('plan_id') for update in raw.get('updates', ())):
         from .content_source import state_for
@@ -341,7 +352,7 @@ def materialize_sections(runtime, request, call):
         raise TaskError('CONTENT_BASE_VERSION_CHANGED')
     if record.presentation_profile != PROFILE:
         raise TaskError('CONTENT_SECTION_PROFILE_MISMATCH')
-    arguments = json.loads(call['arguments'])
+    arguments = raw
     for update, raw in zip(value.updates, arguments['updates']):
         patch = update.item.reference_sections
         if patch is None:

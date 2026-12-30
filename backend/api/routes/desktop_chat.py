@@ -18,7 +18,8 @@ from services.adapters.factory import get_model_config
 from services.desktop_chat import ChatRequest, Completion, actual_credits, estimate_credits
 from services.desktop_inference import InferenceError, InferenceRoute, authorize, reserve
 from services.desktop_sessions import AccessExpired, Denied, Forbidden
-from services.model_gateway import ModelCallRequest, ModelGatewayTimeoutError
+from services.model_dispatch import DispatchEvidence
+from services.model_gateway import ModelCallRequest, ModelGatewaySession, ModelGatewayTimeoutError
 
 
 async def _renew_chat_slot(limiter, args):
@@ -154,13 +155,17 @@ async def _sample(session, args, op, completion, maximum):
         # settle a partial generation. Unknown acceptance stays in reconciliation.
         with anyio.CancelScope(shield=True):
             try:
+                # Close an unused dispatch path before any settlement await, including
+                # explicit rejections. A cancelled child may still hold the same object.
+                evidence = completion.dispatch_evidence
+                unsent = evidence is not None and evidence.seal_if_unsent()
                 if completion.usage:
                     actual = actual_credits(session, completion.usage, completion.api_credits)
                     if type(actual) is not int or not 0 <= actual <= maximum:
                         await op.uncertain()
                         raise InferenceError(503, 'service_unavailable', '费用待核对')
                     await op.finish(actual, completion.usage)
-                elif rejected or completion.awaiting_admission:
+                elif rejected or unsent:
                     await op.failed()
                 else:
                     await op.uncertain()
@@ -215,9 +220,10 @@ def chat_router(*, catalog, provider):
                 raise InferenceError(401, 'token_expired', '请刷新凭据') from None
             except Denied:
                 raise InferenceError(401, 'session_revoked', '请重新登录') from None
-            completion.awaiting_admission = False
 
+        evidence = DispatchEvidence()
         session = provider.open_chat(ModelCallRequest(
+            dispatch_evidence=evidence,
             before_provider=recheck,
             model_id=model.model_id, org_id=actor.org_id, request_id=actor.request_id,
         ))
@@ -236,7 +242,8 @@ def chat_router(*, catalog, provider):
                                payload, maximum)
             completion = Completion(op.request_id, body)
             await op.dispatch()
-            completion.awaiting_admission = True
+            if type(session) is ModelGatewaySession and session.request.dispatch_evidence is evidence:
+                completion.dispatch_evidence = evidence
         except (Exception, asyncio.CancelledError):
             with anyio.CancelScope(shield=True):
                 await session.close()

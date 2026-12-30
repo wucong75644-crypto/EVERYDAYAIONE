@@ -18,6 +18,7 @@ async def test_subscribe_returns_message_id_without_closing_connection(monkeypat
         send_to_connection=AsyncMock(),
     )
     monkeypatch.setattr(ws, "ws_manager", manager)
+    monkeypatch.setattr(ws, "_live_subscription", lambda *_: True)
     monkeypatch.setattr(
         ws,
         "_get_task_delivery_state",
@@ -83,3 +84,24 @@ async def test_delivery_state_carries_task_message_id(monkeypatch):
     state = await ws._get_task_delivery_state("client-task-1", "user-1", 0)
 
     assert state["message_id"] == "assistant-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["empty", "unavailable", "stale"])
+async def test_delivery_bound_to_actual_task_attempt(kind, monkeypatch):
+    from unittest.mock import Mock
+    db = Mock()
+    db.rpc.return_value.execute.return_value.data = {
+        "outcome": "found" if kind == "stale" else "empty",
+        "snapshot_content": "old", "execution_attempt": 1, "stream_id": "old-stream",
+    }
+    if kind == "unavailable":
+        db.rpc.return_value.execute.side_effect = RuntimeError
+    monkeypatch.setattr(ws, "get_db", lambda: db)
+    monkeypatch.setattr(ws, "_find_task_by_any_id", AsyncMock(return_value={
+        "id": "t", "type": "chat", "status": "paused", "execution_attempt": 2,
+        "assistant_message_id": "m", "accumulated_content": "current",
+    }))
+    state = await ws._get_task_delivery_state("client", "user", 0)
+    assert state["execution_attempt"] == 2 and state["delivery_status"] == "paused"
+    assert state["snapshot_content"] == "current" and "stream_id" not in state

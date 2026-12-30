@@ -135,6 +135,11 @@ class ResourceSelections:
             if explicit not in {"current", "workspace"}:
                 raise ResourceAccessError("RESOURCE_SCOPE_INVALID", "scope 只能是 current 或 workspace。",
                                           recovery="select_scope")
+            if (explicit == "current" and name in {"file_search", "file_analyze"}
+                    and getattr(owner, "resource_manifest", None) is None):
+                raise ResourceAccessError("RESOURCE_SCOPE_UNAVAILABLE",
+                    "缺少本轮资源清单，请重新附加文件或明确选择 workspace。",
+                    recovery="select_scope", scope="current")
             return explicit
         if name == "file_search" and getattr(owner, "execution_mode", "interactive") == "interactive":
             # Chat uploads (including earlier attachments) live in the same
@@ -176,6 +181,9 @@ class ResourceSelections:
             raise ResourceAccessError("RESOURCE_SCOPE_AMBIGUOUS",
                 "本轮存在多个浏览范围，请明确选择 current（本轮附件）或 workspace（工作区）；没有扩大权限。",
                 recovery="select_scope")
+        if origins == {"current"} and manifest is None:
+            raise ResourceAccessError("RESOURCE_SCOPE_UNAVAILABLE", "本轮附件清单已失效，请重新选择文件。",
+                                      recovery="select_scope", scope="current")
         return next(iter(origins), "current")
 
     def record(self, operation):
@@ -185,13 +193,12 @@ class ResourceSelections:
             self.browses.add((operation.resolver.scope, operation.browse_directory))
 
     def record_image_result(self, owner, text):
-        import re
         from services.file_resources import FileReferenceCodec
         from services.agent.file_id import compute_fid
         codec = FileReferenceCodec(org_id=owner.org_id, owner_id=owner.workspace_user_id, scope=owner.context_scope)
         if not isinstance(text, str):
             return
-        for reference in re.findall(r"(?m)^\s*resource_ref:\s*(fref1_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\s*$", text)[:200]:
+        for reference in listing_references(text)[:200]:
             try:
                 path, _ = codec.decode(reference)
             except (ValueError, PermissionError):
@@ -232,13 +239,136 @@ def manifest_matches(manifest, args, access):
     pattern = str(args.get("file_pattern") or "").strip()
     assets = [a for a in manifest.assets if access.permits("list", a.workspace_path)]
     if path and path != ".":
-        matched = [a for a in assets if path in {a.workspace_path, a.name}
-                   or (path.endswith("/") and a.workspace_path.startswith(path))]
+        prefix = str(PurePosixPath(path)).rstrip("/") + "/"
+        matched = [a for a in assets if a.workspace_path.startswith(prefix)]
+        if not matched and not path.endswith("/"):
+            matched = [a for a in assets if path in {a.workspace_path, a.name}]
         if not matched and PurePosixPath(path).parent == PurePosixPath(".") and not path.endswith("/"):
             matched = [a for a in assets if path.lower() in a.name.lower()]
         assets = matched
     if keyword:
-        assets = [a for a in assets if keyword in a.name.lower() or keyword in a.workspace_path.lower()]
+        assets = [a for a in assets if keyword in a.name.lower()]
     if pattern:
         assets = [a for a in assets if fnmatch(a.name, pattern) or fnmatch(a.workspace_path, pattern)]
     return assets
+
+
+def listing_references(text):
+    import re
+    return re.findall(r"(?m)^\s*resource_ref:\s*(\S+)\s*$", text)
+
+
+def workspace_result(name):
+    return FILE_ACTIONS.get(name) in ('list', 'read')
+
+
+class WorkspaceReceipts:
+    """Collect call evidence before rendering any of the delivery copies."""
+
+    def __init__(self, messages, *copies):
+        self._sources = {}
+        self._requires_boundary = set()
+        names = {}
+        completed = set()
+        for message in messages:
+            if message.get('role') == 'assistant':
+                for call in message.get('tool_calls') or ():
+                    if isinstance(call, dict) and isinstance(call.get('function'), dict):
+                        names.setdefault(call.get('id'), set()).add(call['function'].get('name'))
+        for batch in (messages, *copies):
+            for item in batch or ():
+                if not isinstance(item, dict):
+                    continue
+                key = item.get('tool_call_id')
+                if item.get('type') == 'tool_step':
+                    if item.get('tool_name'):
+                        names.setdefault(key, set()).add(item['tool_name'])
+                    if item.get('status') == 'completed':
+                        completed.add(key)
+                elif item.get('role') != 'tool':
+                    continue
+                self._sources.setdefault(key, []).append(item)
+        for key, items in list(self._sources.items()):
+            if any(m.get('_workspace_requires_boundary') for m in items):
+                self._requires_boundary.add(key)
+            typed = [m['_workspace_sources'] for m in items if '_workspace_sources' in m]
+            tools = names.get(key, set())
+            if typed:
+                self._sources[key] = (typed[0] if key and len(tools) <= 1 and all(
+                    value == typed[0] for value in typed) else {}, False)
+            elif any(workspace_result(n) for n in tools):
+                # Old signed rows can locate individual files, never authorize a whole receipt.
+                refs = dict.fromkeys(ref for m in items for text in (m.get('output'), m.get('content'))
+                                     if isinstance(text, str) for ref in listing_references(text))
+                if key in completed or refs:
+                    self._sources[key] = ({'list': list(refs)} if tools == {'file_search'} else {}, True)
+                else:
+                    # A declaration and a handoff/denial receipt are not a tool result.
+                    del self._sources[key]
+            else:
+                del self._sources[key]
+
+    def __bool__(self):
+        return bool(self._sources)
+
+    def evaluate(self, context):
+        from services.file_resources import workspace_view
+        defaulted = (getattr(context, 'resource_access', None) or {}).get('source') == 'interactive_workspace'
+        return {key: workspace_view(None if defaulted and key in self._requires_boundary else context,
+                                    sources, legacy=legacy)
+                for key, (sources, legacy) in self._sources.items()}
+
+
+def public_receipt(item):
+    return {k: v for k, v in item.items() if k not in ('_workspace_sources', '_workspace_requires_boundary', '_file_listing_archive')}
+
+
+def receipt_copy(items, views, *, public=False):
+    """Keep private provenance on internal copies only. Never mutate the evidence."""
+    output = []
+    for item in items:
+        if not isinstance(item, dict):
+            output.append(item)
+            continue
+        view = views.get(item.get('tool_call_id'))
+        if view is not None and (item.get('role') == 'tool' or item.get('type') == 'tool_step'):
+            item = public_receipt(item) if public else dict(item)
+            if view.replacement is not None:
+                replacement = view.replacement
+                item.pop("_file_listing_archive", None)
+                if not view.verified_empty:
+                    item.pop("_business_facts", None)
+                    if item.get('type') == 'tool_step':
+                        from .business_facts import restricted_facts
+                        item['business_facts'] = restricted_facts()
+                        for key in ('input', 'code', 'emitted_kinds'):
+                            item.pop(key, None)
+                item['content' if item.get('role') == 'tool' else 'output'] = replacement
+        parts = item.get('content')
+        if isinstance(parts, list) and any(isinstance(p, dict) and '_workspace_image' in p for p in parts):
+            kept = []
+            for part in parts:
+                if not isinstance(part, dict) or '_workspace_image' not in part:
+                    kept.append(part)
+                    continue
+                source = part['_workspace_image']
+                if isinstance(source, list) and len(source) == 2 and all(isinstance(v, str) for v in source):
+                    bound = views.get(source[0])
+                    if bound and source[1] in bound.image_refs:
+                        kept.append({k:v for k,v in part.items() if k != '_workspace_image'} if public else part)
+            item = dict(item, content=kept)
+        output.append(item)
+    return output
+
+
+def project_workspace_receipts(context, messages, blocks, *, wire=False):
+    views = WorkspaceReceipts(messages, blocks).evaluate(context)
+    projected = receipt_copy(messages, views, public=wire), receipt_copy(blocks, views, public=wire)
+    # Remember the need to refresh a non-default scope, never the grant itself.
+    access = getattr(context, 'resource_access', None)
+    if not wire and access and access.get('source') != 'interactive_workspace':
+        for batch in projected:
+            for item in batch:
+                if '_workspace_sources' in item:
+                    item['_workspace_requires_boundary'] = True
+    return projected

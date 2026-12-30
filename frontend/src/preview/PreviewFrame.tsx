@@ -73,6 +73,7 @@ export default function PreviewFrame({
   }, [inline]);
 
   const handleDownload = async () => {
+    if (item.onDownload) return item.onDownload();
     if (onDownload) {
       await onDownload();
       return;

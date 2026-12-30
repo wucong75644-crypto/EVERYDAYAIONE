@@ -259,12 +259,16 @@ class RedisPubSubMixin:
             )
             return
 
-        if target_type == "task":
-            subscribers = self._task_subscribers.get(target_id, set())
-            for conn_id in list(subscribers):
-                await self.send_to_connection(conn_id, message)
+        if target_type == "task" or (target_type == "user" and "task_id" in data):
+            # Legacy envelopes without explicit ownership cannot prove personal scope.
+            owner = data.get("user_id") if target_type == "task" else target_id
+            if not task_id or not owner or "org_id" not in data:
+                return
+            await self._deliver_task(task_id, owner, data["org_id"], message,
+                                     subscribed_only=target_type == "task")
+            return
 
-        elif target_type == "user":
+        if target_type == "user":
             connections = self._connections.get(target_id, {})
             target_org_id = data.get("org_id")
             for conn_id, connection in list(connections.items()):
@@ -289,6 +293,7 @@ class RedisPubSubMixin:
         message: Dict[str, Any],
         org_id: str | None = None,
         task_id: str | None = None,
+        user_id: str | None = None,
     ) -> None:
         """发布消息到 Redis Channel，供其他 Worker 接收。
 
@@ -304,7 +309,9 @@ class RedisPubSubMixin:
                 "target_id": target_id,
                 "message": message,
             }
-            if org_id is not None:
+            if user_id is not None:
+                data["user_id"] = user_id
+            if org_id is not None or task_id is not None:
                 data["org_id"] = org_id
             if task_id is not None:
                 data["task_id"] = task_id

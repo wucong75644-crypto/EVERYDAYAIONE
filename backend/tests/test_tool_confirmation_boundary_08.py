@@ -1,43 +1,45 @@
 """F08-01: real WS → scoped waiter → Policy/Dispatcher; business IO is trapped."""
 import asyncio
-from types import SimpleNamespace
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from api.routes import ws
+from services import tool_confirmation_receipts as receipts
 from tests.test_tool_production_integration import ChatHarness, setup, existing_files
 from tests.tool_runtime_support import MockHandlerExecutor
 
 
-class TaskDB:
-    """Only the identity DB is fake; apply real query filters."""
-    def __init__(self, row):
-        self.row = row
-
-    def table(self, name):
-        assert name == "tasks"
-        return TaskQuery(self.row)
-
-
-class TaskQuery:
-    def __init__(self, row):
-        self.row, self.filters = row, {}
-
-    def select(self, _): return self
-    def maybe_single(self): return self
-    def eq(self, key, value):
-        self.filters[key] = value
-        return self
-    async def execute(self):
-        matches = self.row and all(self.row.get(k) == v for k, v in self.filters.items())
-        return SimpleNamespace(data=self.row if matches else None)
-
-
 def task_row(actor=False):
+    expiry = datetime.now(timezone.utc) + timedelta(minutes=1)
     return dict(id="00000000-0000-0000-0000-000000000001", client_task_id="task1",
                 user_id="u1", conversation_id="c1", status="running", type="chat",
-                delivery_context={"actor": actor}, turn_id="turn1")
+                delivery_context={"actor": actor}, turn_id="turn1", org_id="o1",
+                execution_token="token", execution_attempt=1, lease_expires_at=expiry,
+                generation="generation", scope="scope", windows={"approval2:test": {
+                    "generation": "generation", "binding": "digest", "expires_at": expiry.isoformat(),
+                }})
+
+
+def locked_task(monkeypatch, row, *, db_error=False):
+    """Only the DB lock is fake; exercise actual receipt and decision checks."""
+    tx = Mock()
+    tx._cursor.fetchone.return_value = None
+
+    @contextmanager
+    def locked(*, user_id, task_id, org_id, conversation_id):
+        if db_error:
+            raise RuntimeError("database unavailable")
+        if (not row or row["client_task_id"] != task_id or row["user_id"] != user_id
+                or row["org_id"] != org_id or row["conversation_id"] != conversation_id):
+            raise receipts.InvalidConfirmation
+        yield tx, row
+
+    monkeypatch.setattr(receipts, "_locked", locked)
+    monkeypatch.setattr(receipts, "_now", lambda _: datetime.now(timezone.utc))
+    return tx
 
 
 @pytest.mark.parametrize("scenario", [
@@ -55,11 +57,9 @@ async def test_confirmation_response_cannot_bypass_execution_boundary(setup, mon
     if scenario == "task_wrong_owner": row["user_id"] = "other-user"
     if scenario == "task_wrong_conversation": row["conversation_id"] = "other-conversation"
     if scenario == "task_stopped": row["status"] = "completed"
-    db = AsyncMock(return_value=TaskDB(row))
-    if scenario == "persist_failure": db.side_effect = RuntimeError("database unavailable")
-    monkeypatch.setattr(ws, "get_async_db", db)
-    persist = AsyncMock(wraps=ws._persist_actor_tool_confirmation)
-    monkeypatch.setattr(ws, "_persist_actor_tool_confirmation", persist)
+    locked_task(monkeypatch, row, db_error=scenario == "persist_failure")
+    persist = Mock(wraps=receipts.confirmation_receipt)
+    monkeypatch.setattr(receipts, "confirmation_receipt", persist)
     original_wait = manager.wait_for_confirm
     async def bounded_wait(call_id, **kw):
         kw["timeout"] = .05
@@ -73,7 +73,9 @@ async def test_confirmation_response_cannot_bypass_execution_boundary(setup, mon
     lifecycle = Mock(bind_resolved_arguments=None, replay=AsyncMock(return_value=None), begin=AsyncMock(return_value=None), complete=AsyncMock(),
         prepare_file_resume=None, requires_fresh_read=False, records_cache_consumption=False)
 
-    async def send(*items):
+    completed = []
+    async def send(*items, org_id):
+        assert org_id == "o1"
         request = items[-1]
         if request["type"] != "tool_confirm_request":
             return
@@ -92,8 +94,10 @@ async def test_confirmation_response_cannot_bypass_execution_boundary(setup, mon
         if scenario == "wrong_conversation": payload["conversation_id"] = "other-conversation"
         await ws._handle_message("test-connection", actor, {"type": "tool_confirm_response", "payload": payload}, org_id="o1")
 
+        completed.append(org_id)
     manager.send_to_task_or_user = AsyncMock(side_effect=send)
     result = await executor.tool_runtime.execute("file_delete", {"files": ["fixture.txt"]}, call_id="danger-call", cache=cache, lifecycle=lifecycle)
+    assert completed == ["o1"]
     approved = scenario in {"true", "legacy_true"}
     assert executor.handler.await_count == int(approved), repr(result.exception)
     assert lifecycle.begin.await_count == int(approved)
@@ -101,8 +105,8 @@ async def test_confirmation_response_cannot_bypass_execution_boundary(setup, mon
         cache.get.assert_not_called()
         assert not result.execution.handler_started
     if scenario == "legacy_true":
-        assert persist.await_args.kwargs["task_id"] == "task1"
-        assert persist.await_args.kwargs["conversation_id"] == "c1"
+        assert persist.call_args.kwargs["task_id"] == "task1"
+        assert persist.call_args.kwargs["conversation_id"] == "c1"
     assert (root / "org/o1/u1/fixture.txt").read_text() == "test"
     assert not manager._pending_confirms
 
@@ -181,41 +185,55 @@ async def test_remote_ws_requires_durable_actor_scope(monkeypatch, actor, case):
     row = task_row(actor=actor)
     if case == "stopped": row["status"] = "completed"
     if case == "wrong_conversation": row["conversation_id"] = "other"
-    get_db = AsyncMock(return_value=TaskDB(row))
-    if case == "db_error": get_db.side_effect = RuntimeError("db down")
-    monkeypatch.setattr(ws, "get_async_db", get_db)
-    store = SimpleNamespace(append=AsyncMock(return_value={"already_enqueued": False}))
-    monkeypatch.setattr(ws, "DatabaseConversationCommandStore", lambda _: store)
-    payload = dict(tool_call_id="opaque-approval", task_id="task1", conversation_id="c1", approved=case != "rejected")
-    if case == "missing_scope": payload.pop("conversation_id")
+    locked_task(monkeypatch, row, db_error=case == "db_error")
+    store = Mock()
+    store.append_locked.return_value = {"outcome": "enqueued", "already_enqueued": False}
+    monkeypatch.setattr(receipts, "DatabaseConversationCommandStore", lambda _: store)
+    payload = dict(tool_call_id="approval2:test" if actor else "legacy:test",
+                   task_id="task1", conversation_id="c1", approved=case != "rejected")
+    if case == "missing_scope":
+        payload.pop("conversation_id")
     user = "other-user" if case == "wrong_actor" else "u1"
     await ws._handle_message("connection", user, dict(type="tool_confirm_response", payload=payload), org_id="o1")
     expected = actor and case in {"approved", "rejected"}
-    assert store.append.await_count == int(expected)
+    assert store.append_locked.call_count == int(expected)
+    manager.send_to_connection.assert_awaited_once()
+    reply = manager.send_to_connection.await_args.args[1]
+    assert reply["type"] == "tool_confirm_receipt"
+    assert reply["payload"]["status"] == ("recorded" if expected else "unconfirmed")
     if expected:
-        from services.conversation_commands import CommandType, ConversationCommand
-        command = ConversationCommand(command_id="event", event_id="event", command_type=CommandType.APPROVAL_RESULT,
-                                      conversation_id="c1", task_id="task1", payload=store.append.await_args.kwargs["payload"])
-        inbox = SimpleNamespace(load_pending=AsyncMock(return_value=[command]), acknowledge=AsyncMock())
+        kwargs = store.append_locked.call_args.kwargs
+        assert kwargs["command_type"].value == "approval_result"
+        assert kwargs["dedupe_key"] == "approval:approval2:test"
+        assert kwargs["payload"]["approved"] is (case == "approved")
+        consume = Mock(return_value=kwargs["payload"]["approved"])
+        monkeypatch.setattr(receipts, "consume_confirmation", consume)
         harness = ChatHarness()
-        harness._tool_actor_user_id = "u1"
         harness._actor_cancellation_event = asyncio.Event()
-        decision = await harness._poll_durable_tool_confirmation(store=inbox, token="token", tool_call_id="opaque-approval",
-                                                                  task_id="task1", timeout=1, runtime=Mock())
+        scope = dict(user_id=user, org_id="o1", task_id="task1", conversation_id="c1")
+        decision = await harness._poll_durable_tool_confirmation(
+            scope=scope, token="token", tool_call_id="approval2:test",
+            binding_digest="digest", timeout=1)
         assert decision is (case == "approved")
-        inbox.acknowledge.assert_not_awaited()
-    else:
-        manager.send_to_connection.assert_awaited_once()
+        consume.assert_called_once_with(**scope, execution_token="token",
+                                        tool_call_id="approval2:test", binding_digest="digest")
 
 
 @pytest.mark.parametrize("existing", [True, False, "true", "false", 1, None])
 async def test_persisted_response_retries_compare_exact_boolean(monkeypatch, existing):
-    monkeypatch.setattr(ws, "get_async_db", AsyncMock(return_value=TaskDB(task_row(actor=True))))
-    store = SimpleNamespace(append=AsyncMock(return_value={"already_enqueued": True, "payload": {"approved": existing}}))
-    monkeypatch.setattr(ws, "DatabaseConversationCommandStore", lambda _: store)
-    accepted, _ = await ws._persist_actor_tool_confirmation(user_id="u1", task_id="task1", conversation_id="c1",
-                                                            tool_call_id="approval", approved=True)
-    assert accepted is (existing is True)
+    row = task_row(actor=True)
+    tx = locked_task(monkeypatch, row)
+    window = row["windows"]["approval2:test"]
+    tx._cursor.fetchone.return_value = dict(event_type="approval_result", status="applied", turn_id=row["turn_id"],
+        payload=dict(window, user_id="u1", scope="scope", turn_id=row["turn_id"],
+                     tool_call_id="approval2:test", approved=existing))
+    store = Mock()
+    monkeypatch.setattr(receipts, "DatabaseConversationCommandStore", store)
+    reply = receipts.confirmation_receipt(user_id="u1", org_id="o1", task_id="task1",
+                                           conversation_id="c1", tool_call_id="approval2:test", approved=True)
+    assert (reply["status"] == "recorded") is (existing is True)
+    assert (reply["status"] == "conflict") is (existing is False)
+    store.assert_not_called()
 
 
 async def test_legacy_loop_installs_actor_binding_before_publishing(monkeypatch):
@@ -225,8 +243,11 @@ async def test_legacy_loop_installs_actor_binding_before_publishing(monkeypatch)
     monkeypatch.setattr("services.websocket_manager.ws_manager", manager)
     helper = TestRequestUserConfirm()
     loop, context = helper._make_executor(), helper._make_hook_ctx("task1")
-    async def respond(*_):
-        assert manager.resolve_confirm("approval", True, actor_user_id=context.user_id,
+    async def respond(*_, org_id):
+        assert org_id == (context.org_id or None)
+        identifier = _[-1]["payload"]["tool_call_id"]
+        assert identifier != "approval"
+        assert manager.resolve_confirm(identifier, True, actor_user_id=context.user_id, org_id=org_id,
                                        task_id=context.task_id, conversation_id=context.conversation_id)
     manager.send_to_task_or_user = AsyncMock(side_effect=respond)
     assert await loop._request_user_confirm("erp_execute", {}, "approval", context) is None

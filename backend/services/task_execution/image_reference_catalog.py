@@ -10,6 +10,14 @@ import json
 from .contracts import TaskError
 
 
+class RejectedSyntax(dict):
+    """Ephemeral evidence on a history copy. JSON persistence drops the type."""
+
+    def __init__(self, function):
+        super().__init__(function)
+        self.original = function.copy()
+
+
 class ImageReferences:
     def __init__(self, snapshot):
         self.references = {}
@@ -268,12 +276,13 @@ class ImageReferences:
                 example = {'view_image': {'image_ref': message_handle}}
                 function['description'] += (' 当前可用核图参数示例（只说明字段，不替用户选图）：'
                     + json.dumps(example, ensure_ascii=False)
-                    + '。核图不等于展示，需展示时核对后单独选择目标。')
+                    + '。核图不会向用户展示图片。')
         selection_handle = next((handle for handle in self.references if 'message_id' in self.references[handle]
             and (self.ready_image_refs is None or handle in self.ready_image_refs)), None)
         if self.ready_image_refs is not None:
             selection_handle = self.example_image_ref if self.example_image_ref in self.ready_image_refs else None
-        if isinstance(function, dict) and function.get('name') == 'resolve_request_target' and selection_handle:
+        if (isinstance(function, dict) and function.get('name') == 'resolve_request_target' and selection_handle
+                and 'intent' in function['parameters']['properties']):
             from .image_history import selection_arguments
             purposes = ([self.selection_action] if self.selection_action else
                 [('edit', None), ('explain', 'display_existing'), ('explain', 'analyze'), ('write', None)])
@@ -308,7 +317,7 @@ class ImageReferences:
             parameters['examples'] = [example for example in parameters.get('examples', ())
                                      if not _issues(example, parameters, image_hints=False)]
             function['description'] += (' 图片目标只允许选择当前已满足前置条件的image_ref；'
-                '其他历史候选先按其next_step核图，下一次提供的选择合同会更新。没有可选图不等于没有候选；'
+                '其他需要核图的候选在核实前不可选。没有可选图不等于没有候选；'
                 '不要为了绕过核图改成其他目标，也不默认选择示例。')
         props = result.get('properties', {})
         if {'body', 'title'} <= props.keys():
@@ -451,7 +460,7 @@ class ImageReferences:
                     + guidance + '不要重新编写或丢弃原稿。')
         return rejection
 
-    def messages(self, messages):
+    def messages(self, messages, *, shared_input=False):
         result = copy.deepcopy(messages)
         for message in result:
             message.pop('_visual_input_sources', None)
@@ -473,34 +482,53 @@ class ImageReferences:
             for call in message.get('tool_calls', ()):
                 function = call.get('function', {})
                 if isinstance(function.get('arguments'), str):
-                    if function.get('name') == 'save_task_text':
-                        try:
-                            arguments = json.loads(function['arguments'])
-                            base = arguments.get('base') or {}
-                            if (call.get('id') in self.contents.authored_calls
-                                    or self.contents.profiles.get(base.get('artifact_id')) == 'reference-prompts-v1'):
-                                from .reference_prompt_format import encode_example
-                                from .content_update_wire import flat_examples
-                                function['arguments'] = json.dumps(flat_examples(encode_example(arguments)), ensure_ascii=False)
-                        except (ValueError, TypeError, AttributeError, KeyError):
-                            pass  # Failed/unknown historical forms remain evidence, never repaired by guessing.
-                    function['arguments'] = self.text(function['arguments'])
+                    call['function'] = {**function, 'arguments': self._history_arguments(call)}
             if message.get('role') in {'system', 'tool'} and isinstance(message.get('content'), str):
                 message['content'] = self.text(message['content'])
             elif message.get('role') in {'system', 'tool'} and isinstance(message.get('content'), list):
                 for part in message['content']:
                     if isinstance(part, dict) and part.get('type') in {'text', 'input_text'} and isinstance(part.get('text'), str):
                         part['text'] = self.text(part['text'])
-        from .reference_boundary import REFERENCE_GUIDANCE
-        result.append({'role': 'system', 'content': REFERENCE_GUIDANCE +
+        from .reference_boundary import REFERENCE_GUIDANCE, MATERIAL_EXAMPLE
+        guidance = REFERENCE_GUIDANCE
+        material = '素材项的reference必须是对象{"image_ref":"当前目录编号"}，不能直接填编号字符串；'
+        if shared_input:
+            guidance = guidance.replace(MATERIAL_EXAMPLE, '')
+            material = '整组新稿的参考图只在 shared_input 中填写一次 image_ref 和 role。'
+        result.append({'role': 'system', 'content': guidance +
             '图片选择统一复制当前目录的image_ref；编辑用image_ref和edit_instruction，'
-            '素材项的reference必须是对象{"image_ref":"当前目录编号"}，不能直接填编号字符串；'
-            'view_image、show_image填写对象中的image_ref。不要填写图片消息ID和位置。'
+            + material +
+            '核图和展示是不同动作。不要填写图片消息ID和位置。'
             '后台还原真实身份并核验来源、权限和版本；短引用不代表执行授权。'
             '短引用仅用于工具参数，不向用户展示内部编号；用户看旧图时直接交付图片。'
             '稿件从当前目录或读取回执复制content_ref和原条目编号，不能填写artifact_id；'
             'content_ref只定位稿件，image_ref只定位图片，后台保留真实ID、版本、轮次和权限校验。'})
         return result
+
+    def _history_arguments(self, call):
+        from services.tools.argument_validation import decode_tool_arguments
+        function = call['function']
+        raw = function['arguments']
+        if not raw or (isinstance(function, RejectedSyntax) and function == function.original):
+            return 'null'
+        try:
+            # Legacy histories may lack a paired syntax receipt. Never use a
+            # last-key-wins reader or interpret an authored string as host facts.
+            original = arguments = decode_tool_arguments(raw)
+            if function.get('name') == 'save_task_text':
+                base = arguments.get('base') or {}
+                if (call.get('id') in self.contents.authored_calls
+                        or (isinstance(base, dict) and self.contents.profiles.get(base.get('artifact_id')) == 'reference-prompts-v1')):
+                    from .reference_prompt_format import encode_example
+                    from .content_update_wire import flat_examples
+                    try:
+                        arguments = flat_examples(encode_example(arguments))
+                    except (ValueError, TypeError, AttributeError, KeyError, IndexError):
+                        pass  # Already public or incomplete drafts still need correction.
+            projected = self.encode(arguments)
+            return raw if projected == original else json.dumps(projected, ensure_ascii=False)
+        except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
+            return 'null'
 
     def text(self, text):
         # Host facts are JSON, sometimes preceded by a system instruction line.

@@ -36,6 +36,41 @@ def verify_mcp_audit(spec,audit):
         raise TaskError('TASK_NATIVE_MCP_IDENTITY_CHANGED')
 
 
+def _current_registry(registry, record, context):
+    """Rebuild only the journaled definition, never give the task a new capability."""
+    name = record.get("tool_name")
+    spec = registry.get(name)
+    if spec is not None and not getattr(spec, "managed_read", None):
+        return registry
+    from services.tools.result_payload import extension_of
+    audit = (extension_of(record.get("result")) or {}).get("audit") or {}
+    if not audit.get("credential_version"):
+        if spec is not None:
+            raise TaskError("TASK_NATIVE_MCP_IDENTITY_CHANGED")
+        return registry
+    if (str(record["task_id"]) != context.task_id or not context.org_id
+            or context.authorization_snapshot.get("access_denied_reason")
+            or context.feature_flags.get("mcp_connectors_enabled") is not True):
+        raise TaskError("TASK_NATIVE_RESULT_SCOPE_DENIED")
+    from core.database import get_db
+    from services.tools.mcp_grants import managed_tools, personal_read_scope
+    if not personal_read_scope(context, getattr(spec, "managed_read", None)):
+        raise TaskError("TASK_NATIVE_RESULT_SCOPE_DENIED")
+    from services.tools.mcp_spec import managed_spec
+    from services.tools.registry import ToolRegistry
+    try:
+        for binding, tool in managed_tools(get_db(), org_id=context.org_id, user_id=context.actor_user_id):
+            if personal_read_scope(context, binding) and binding.name == name and binding.digest == audit.get("capability"):
+                current = managed_spec(binding, tool)
+                verify_mcp_audit(current, audit)
+                if spec is not None and spec.managed_read != binding:
+                    break
+                return ToolRegistry([s for s in registry.specs() if s.name != name] + [current])
+    except Exception:
+        pass
+    raise TaskError("TASK_NATIVE_MCP_IDENTITY_CHANGED")
+
+
 def supports_read(spec,decision):
     return bool(spec is not None and decision.outcome=='allow' and decision.operation=='read'
         and (spec.name in PLAIN_READS or spec.policy_rules.action_rule in ACTION_READ_RULES or reviewed_mcp_read(spec)))
@@ -69,19 +104,23 @@ class ManagedInvocationLifecycle(ActorToolLifecycle):
         return await super().replay(call,context,decision)
 
     def requires_admission(self, decision):
+        # Reach writes own both the Actor record and the domain receipt.
+        # Generic admission would skip replay() and the operation reservation.
+        if self.spec.name == 'agent_reach' and decision.operation == 'business_write':
+            return False
         return supports_read(self.spec, decision) or decision.replay_requirement == "record_required"
 
-    async def lookup(self, call, context, decision, *, executor=None):
+    async def lookup(self, call, context, decision, *, executor=None, original_call=None):
         from .database_scope import task_database
         from services.tool_invocation_store import DatabaseToolInvocationStore
 
         if not self.requires_admission(decision):
             return await super().lookup(call, context, decision)
-        self.state = check_task_scope(self.handler, context)
+        identity, self.state = check_task_scope(self.handler, context)
         if executor is not None:
-            executor.db = task_database(executor.db, self.state)
+            executor.db = task_database(executor.db, identity)
         if isinstance(self.store, DatabaseToolInvocationStore):
-            self.store = self.store.for_task(self.state)
+            self.store = self.store.for_task(identity)
         # Ledger qualification alone never grants argument retention or import.
         self.importable_read = supports_read(self.spec, decision)
         if self.importable_read:
@@ -89,7 +128,20 @@ class ManagedInvocationLifecycle(ActorToolLifecycle):
             self.requires_fresh_read=(self.spec.name=='erp_product_query' and call.arguments.get('action')=='product_detail'
                 and any(op.tool_name=='erp_execute' and op.status in {'accepted','uncertain'}
                     for op in self.handler._actor_runtime.task_execution_state.operations))
-        return await super().lookup(call, context, decision)
+        row = await super().lookup(call, context, decision)
+        if (self.recovery_only and row is None and self.importable_read
+                and isinstance(self.store, DatabaseToolInvocationStore)):
+            # Only this lifecycle may resume. A database-backed managed read
+            # cannot reach its handler until begin commits the unique invocation.
+            # The same reservation arbitrates a concurrent start after lookup.
+            from .pending_batch import matches_proposal
+            from services.tools.spec import thaw
+            proposed = original_call or call
+            runtime = self.handler._actor_runtime
+            if (str(self.handler._actor_turn_id) == str(runtime.turn_id)
+                    and matches_proposal(runtime, proposed.call_id, proposed.name, thaw(proposed.arguments))):
+                self.recovery_only = False
+        return row
 
     @asynccontextmanager
     async def admission(self, executor, call, context, row, verify, cached_result):
@@ -200,11 +252,13 @@ class ManagedInvocationLifecycle(ActorToolLifecycle):
 
 def check_task_scope(handler, context):
     runtime=handler._actor_runtime;state=runtime.task_execution_state
-    if (context.task_id!=runtime.task_id or context.actor_user_id!=str(state.actor_user_id)
-        or context.workspace_owner_id!=state.execution_identity.workspace_owner_id
-        or context.org_id!=(str(state.org_id) if state.org_id else None)
-        or context.conversation_id!=str(state.conversation_id)):raise TaskError('TASK_READ_ARGUMENT_SCOPE_DENIED')
-    return state
+    identity = state or runtime.task_bootstrap
+    if (identity is None or (state is None and str(identity.task_id)!=str(runtime.task_id))
+        or context.task_id!=runtime.task_id or context.actor_user_id!=str(identity.actor_user_id)
+        or context.workspace_owner_id!=identity.execution_identity.workspace_owner_id
+        or context.org_id!=(str(identity.org_id) if identity.org_id else None)
+        or context.conversation_id!=str(identity.conversation_id)):raise TaskError('TASK_READ_ARGUMENT_SCOPE_DENIED')
+    return identity, state
 
 
 def remember_arguments(handler,call,context):
@@ -241,6 +295,11 @@ def restore_arguments(raw,*,task_id,turn_id):
 def lifecycle_for(handler,context,registry,name,*,recovery_only=False):
     state=getattr(getattr(handler,'_actor_runtime',None),'task_execution_state',None)
     spec=registry.get(name)
+    if getattr(spec, "managed_write", None) is not None:
+        from .mcp_writes import MCPOperationLifecycle
+        if not isinstance(state, TaskState) or state.image_binding_version < 3 or not state.model_directed:
+            raise TaskError("TASK_OPERATION_ACTOR_REQUIRED")
+        return MCPOperationLifecycle(handler, context, registry=registry, recovery_only=recovery_only)
     if isinstance(state,TaskState) and state.image_binding_version>=3 and name=='generate_video':
         from .video_operations import VideoLifecycle
         return VideoLifecycle(handler,context,registry=registry,recovery_only=recovery_only)
@@ -256,24 +315,82 @@ def lifecycle_for(handler,context,registry,name,*,recovery_only=False):
     if isinstance(state,TaskState) and state.image_binding_version>=3 and name=='code_execute':
         from .sandbox_operations import SandboxOperationLifecycle
         return SandboxOperationLifecycle(handler,context,registry=registry,recovery_only=recovery_only)
-    if (isinstance(state,TaskState) and state.image_binding_version>=3 and spec is not None
+    runtime = getattr(handler,'_actor_runtime',None)
+    from .request_resolution import ordinary_chat
+    # A planner projection changes the method, not the identity or replay
+    # requirements of independently authorized reads in the same chat.
+    chat_read = (getattr(runtime, 'chat_input_facts', None) and spec is not None
+                 and spec.name in PLAIN_READS)
+    managed = (isinstance(state,TaskState) and state.image_binding_version>=3 or
+               state is None and getattr(runtime,'task_bootstrap',None) and (chat_read or ordinary_chat(runtime)))
+    if (managed and spec is not None
             and (spec.replay_requirement == "record_required" or spec.name in PLAIN_READS
                  or spec.policy_rules.action_rule in ACTION_READ_RULES)):
         return ManagedInvocationLifecycle(handler,context,spec=spec,registry=registry,recovery_only=recovery_only)
     return ActorToolLifecycle(handler,context,recovery_only=recovery_only)
 
 
+def native_reference(artifact):
+    # Older same-task copies retained the locator but dropped the validation tag.
+    return VALIDATOR in artifact.validations or artifact.reference.startswith('task-native-result:')
+
+
+def _check_scope(state, context):
+    identity = state.execution_identity
+    if (context is None or context.actor_user_id != str(state.actor_user_id)
+            or context.org_id != (str(state.org_id) if state.org_id else None)
+            or context.workspace_owner_id != identity.workspace_owner_id
+            or context.context_scope != identity.context_scope
+            or context.personal_context_allowed != identity.personal_context_allowed
+            or context.conversation_id != str(state.conversation_id)):
+        raise TaskError('TASK_NATIVE_RESULT_SCOPE_DENIED')
+
+
+def _confirmed_read(record, call, context, decision, spec):
+    """Bind a consumption to its producer. A returned handler alone proves no delivery."""
+    from dataclasses import replace
+    from services.tools.result_payload import check_result_origin, restore_result
+    result = restore_result(record['result'], call=call, context=context, decision=decision)
+    check_result_origin(result, call, replace(context,task_id=str(record['task_id'])))
+    if getattr(spec, "managed_read", None):
+        from services.tools.mcp_audit import verify_managed_replay
+        if not verify_managed_replay(result, spec=spec, context=context, call_id=call.call_id,
+                                      arguments_hash=record["args_hash"]):
+            raise TaskError("TASK_NATIVE_MCP_IDENTITY_CHANGED")
+    facts = result.business_facts()
+    if (facts.get('truncated') or facts['coverage'] == 'partial'
+            or (result.kind != 'string' and facts['business_status'] not in ('success', 'empty'))):
+        raise ValueError()
+    from services.tools.resource_access import workspace_result
+    from services.file_resources import workspace_view
+    if workspace_result(call.name) or result.workspace_sources is not None:
+        view = workspace_view(context, result.workspace_sources)
+        if view.verified_empty:
+            # Empty search proves absence only within the original scope.
+            # Its original text, table columns and attachments are not evidence.
+            from services.agent.agent_result import AgentResult
+            result = replace(result, raw=AgentResult(view.replacement, status='empty'), model_overrides={})
+        elif view.replacement is not None:
+            raise TaskError('TASK_NATIVE_RESULT_SCOPE_DENIED')
+    return result
+
+
 def import_result(state,value,record,*,owner_task_id,context,registry):
     """The ledger supplies result + args hash; arguments are only a hash witness."""
     from services.tool_invocation_store import hash_tool_arguments
     from services.tools import ToolCall
-    from services.tools.result_payload import extension_of,restore_result
+    from services.tools.result_payload import extension_of
     from services.tools.runtime_context import check_result_resources
     from services.tools.spec import thaw
+    _check_scope(state,context)
+    if record.get('tool_call_id')!=value.tool_call_id:raise TaskError('TASK_NATIVE_RESULT_SCOPE_DENIED')
     step=next((s for s in ready_steps(state) if s.id==value.step_id),None)
     if step is None:raise TaskError('TASK_STEP_NOT_READY')
     if record.get('status')!='succeeded':raise TaskError('TASK_NATIVE_RESULT_NOT_CONFIRMED')
+    registry=_current_registry(registry,record,context)
     spec=registry.get(record.get('tool_name'))
+    if getattr(spec, "managed_read", None) and str(owner_task_id) != context.task_id:
+        raise TaskError("TASK_NATIVE_RESULT_SCOPE_DENIED")
     if spec is None or step.capability!=spec.capability:raise TaskError('TASK_NATIVE_RESULT_CAPABILITY_MISMATCH')
     arguments=thaw(value.arguments) if value.arguments is not None else record.get('arguments')
     if not isinstance(arguments,dict) or hash_tool_arguments(arguments)!=record.get('args_hash'):
@@ -294,7 +411,7 @@ def import_result(state,value,record,*,owner_task_id,context,registry):
             or audit.get('org_id')!=(str(state.org_id) if state.org_id else None)
             or audit.get('args_hash')!=record['args_hash']):raise ValueError()
         check_result_resources(scoped,payload)
-        result=restore_result(payload,call=call,context=scoped,decision=decision)
+        result=_confirmed_read(record,call,scoped,decision,spec)
         if result.status not in {'success','empty'} or result.error is not None or result.exception is not None or result.execution.status!='succeeded' or result.execution.cancelled:
             raise ValueError()
     except (ValueError,TypeError,KeyError,PermissionError):raise TaskError('TASK_NATIVE_RESULT_UNVERIFIED') from None
@@ -316,10 +433,13 @@ def import_result(state,value,record,*,owner_task_id,context,registry):
         checksum=hashlib.sha256(text.encode()).hexdigest()
         extra={'text':text,'cached':result.execution.cached,'replayed':result.execution.replayed}
     identity=digest([record['id'],value.step_id,value.kind,checksum])
+    from .native_files import workspace_file_key
     extra['result_status']=result.status
+    extra['business_facts']=result.business_facts()
     validations=('artifact.exists',VALIDATOR)+((EMPTY_VALIDATOR,) if result.status=='empty' else ())
     if spec.executor_type=='mcp':validations+=(MCP_VALIDATOR,)
     artifact=Artifact(id='native-read-'+identity[:32],kind=value.kind,reference='task-native-result:'+record['id'],
+        workspace_file_key=workspace_file_key(state, extra) if value.kind == 'file' else None,
         sha256=checksum,source_task_id=UUID(record['task_id']),delivery_task_id=UUID(str(owner_task_id)),
         source_call_id=record['tool_call_id'],step_id=step.id,validations=validations,inline_text=text)
     return artifact,extra
@@ -332,22 +452,26 @@ def read_result(state,artifact,record,*,context=None):
     try:
         extension=extension_of(record['result']);raw=decode_raw(extension)
         execution=extension['execution'];audit=extension['audit']
-        if MCP_VALIDATOR in artifact.validations:
-            from services.tools import ToolCall
-            from services.tools.catalog import build_capability_catalog
-            from services.tools.policy import ToolPolicy
-            registry=build_capability_catalog();spec=registry.get(record.get('tool_name'))
+        from services.tools import ToolCall
+        from services.tools.catalog import build_capability_catalog
+        from services.tools.policy import ToolPolicy
+        from services.tools.runtime_context import check_result_resources
+        from services.tool_invocation_store import hash_tool_arguments
+        _check_scope(state,context)
+        if (record['tool_call_id']!=artifact.source_call_id or str(record['task_id'])!=str(artifact.source_task_id)):
+            raise TaskError('TASK_NATIVE_RESULT_SCOPE_DENIED')
+        registry=_current_registry(build_capability_catalog(),record,context)
+        spec=registry.get(record.get('tool_name'))
+        if MCP_VALIDATOR in artifact.validations or getattr(spec,'executor_type',None)=='mcp':
             verify_mcp_audit(spec,audit)
-            if (context is None or context.actor_user_id!=str(state.actor_user_id)
-                or context.org_id!=(str(state.org_id) if state.org_id else None)
-                or context.workspace_owner_id!=state.execution_identity.workspace_owner_id
-                or context.conversation_id!=str(state.conversation_id)):raise TaskError('TASK_NATIVE_MCP_CONTEXT_REQUIRED')
-            args=record.get('arguments')
-            from services.tool_invocation_store import hash_tool_arguments
-            if not isinstance(args,dict) or hash_tool_arguments(args)!=record['args_hash']:raise TaskError('TASK_NATIVE_RESULT_ARGUMENTS_MISMATCH')
-            call=ToolCall(record['tool_call_id'],spec.name,args)
-            if not supports_read(spec,ToolPolicy(registry).decide(call.name,context,call.arguments)):
-                raise TaskError('TASK_NATIVE_RESULT_READ_REQUIRED')
+        args=record.get('arguments')
+        if not isinstance(args,dict) or hash_tool_arguments(args)!=record['args_hash']:
+            raise TaskError('TASK_NATIVE_RESULT_ARGUMENTS_MISMATCH')
+        call=ToolCall(record['tool_call_id'],record['tool_name'],args)
+        decision=ToolPolicy(registry).decide(call.name,context,call.arguments)
+        if not supports_read(spec,decision):raise TaskError('TASK_NATIVE_RESULT_READ_REQUIRED')
+        result=_confirmed_read(record,call,context,decision,spec)
+        if artifact.kind!='file':check_result_resources(context,record['result'])
         expected_status='empty' if EMPTY_VALIDATOR in artifact.validations else 'success'
         if (record['status']!='succeeded' or extension['status']!=expected_status
             or execution['status']!='succeeded' or execution['cancelled'] or extension['error'] is not None
@@ -358,26 +482,26 @@ def read_result(state,artifact,record,*,context=None):
             or audit.get('args_hash')!=record.get('args_hash')):raise ValueError()
         if extension['kind']=='agent' and raw.status!=expected_status:raise ValueError()
         if artifact.kind=='file':
-            from .native_files import verify_file
+            from .native_files import verify_file, workspace_file_key
             checksum,value=verify_file(state,extension,context)
-            if checksum!=artifact.sha256:raise ValueError()
+            if checksum != artifact.sha256 or (artifact.workspace_file_key
+                    and artifact.workspace_file_key != workspace_file_key(state, value)):
+                raise ValueError()
         elif artifact.kind=='data':
-            value={'data':raw.data,'columns':extension['raw'].get('columns')}
+            if result.artifacts.data is None:raise ValueError()
+            value={'data':result.artifacts.data,'columns':extension['raw'].get('columns')}
             if digest(value)!=artifact.sha256:raise ValueError()
         elif artifact.kind=='text':
             value={'text':artifact.inline_text}
             # Recompute the same native projection used at import. Checking
             # only the saved inline copy would miss a changed native receipt.
-            overrides=extension['model_overrides']
-            if 'tool_loop' in overrides:text=overrides['tool_loop']
-            elif extension['kind']=='agent':text=raw.to_tool_content()
-            elif extension['kind']=='file_read':text=raw.text
-            elif extension['kind']=='form':text=raw.llm_hint
-            else:text=str(raw)
+            text=result.model_content('tool_loop')
             if text!=artifact.inline_text or hashlib.sha256(text.encode()).hexdigest()!=artifact.sha256:raise ValueError()
         else:raise ValueError()
-    except (ValueError,KeyError,TypeError,AttributeError):raise TaskError('TASK_NATIVE_RESULT_CHANGED') from None
-    return {**value,'result_status':expected_status}
+    except TaskError:
+        raise
+    except (ValueError,KeyError,TypeError,AttributeError,PermissionError):raise TaskError('TASK_NATIVE_RESULT_CHANGED') from None
+    return {**value,'result_status':expected_status,'business_facts':result.business_facts()}
 
 
 def fact_sources(native,state,expected=None):
@@ -390,13 +514,21 @@ def fact_sources(native,state,expected=None):
         artifact=artifacts.get(key)
         if artifact is None:raise TaskError('TASK_NATIVE_RESULT_REFERENCE_INVALID')
         record_id=artifact.reference.removeprefix('task-native-result:')
-        row=native.owner.db.table('tool_invocations').select('id,task_id,conversation_id,tool_call_id,tool_name,args_hash,status,result').eq('id',record_id).single().execute().data
+        row=native.owner.db.table('tool_invocations').select('id,task_id,turn_id,conversation_id,tool_call_id,tool_name,args_hash,status,result').eq('id',record_id).single().execute().data
         if (not row or str(row['task_id'])!=str(artifact.source_task_id) or row['conversation_id']!=str(state.conversation_id)
                 or row['tool_call_id']!=artifact.source_call_id):raise TaskError('TASK_NATIVE_RESULT_SCOPE_DENIED')
         parent=native.owner.db.table('tasks').select('id,user_id,org_id,conversation_id').eq('id',row['task_id']).single().execute().data
         if (not parent or parent['user_id']!=str(state.actor_user_id) or parent.get('org_id')!=(str(state.org_id) if state.org_id else None)
                 or parent['conversation_id']!=str(state.conversation_id)):raise TaskError('TASK_NATIVE_RESULT_SCOPE_DENIED')
-        value=read_result(state,artifact,row)
+        checkpoint=native.owner.db.table('conversation_turn_checkpoints').select('state').eq('task_id',row['task_id']).single().execute().data
+        arguments=restore_arguments((checkpoint or {}).get('state',{}).get('_task_read_arguments'),
+                                    task_id=row['task_id'],turn_id=row['turn_id'])
+        witness=arguments['calls'].get(row['tool_call_id'],{})
+        if witness.get('tool_name')!=row['tool_name']:raise TaskError('TASK_NATIVE_RESULT_ARGUMENTS_MISMATCH')
+        value=read_result(state,artifact,{**row,'arguments':witness['arguments']},
+                          context=getattr(native,'result_context',None))
+        # Existing signed plan snapshots cover data, columns and status only.
+        value.pop('business_facts',None)
         body=json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':'))
         facts.append({'id':'tool:'+artifact.id,'artifact_id':artifact.id,'sha256':artifact.sha256,'tool_name':row['tool_name'],'text':body})
     return facts

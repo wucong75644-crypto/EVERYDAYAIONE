@@ -1,3 +1,4 @@
+import { useActionScope } from '../message/useActionScope';
 import { useEffect, useState } from 'react';
 import { toast } from 'react-hot-toast';
 import Modal from '../../common/Modal';
@@ -9,7 +10,12 @@ const phaseLabels: Record<string, string> = {
   settling: '正在保存与结算', published: '已完成结算',
 };
 
-export default function ChatImageControls({ taskId }: { taskId: string }) {
+interface Props { taskId: string; messageId?: string; conversationId?: string }
+export default function ChatImageControls(props: Props) {
+  return <ImageTask key={JSON.stringify([props.taskId, props.conversationId, props.messageId])} {...props} />;
+}
+function ImageTask({ taskId, messageId, conversationId }: Props) {
+  const { current, invalid } = useActionScope();
   const [open, setOpen] = useState(false);
   const [details, setDetails] = useState<ChatImageDetails>();
   const [previous, setPrevious] = useState<ChatImageDetails>();
@@ -18,21 +24,22 @@ export default function ChatImageControls({ taskId }: { taskId: string }) {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || !current() || invalid) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     let count = 0;
     async function refresh() {
       try {
         const result = await chatImageService.details(taskId);
-        if (!active) return;
+        if (!active || !current()) return;
+        if (result.task_id !== taskId || (messageId && result.message_id !== messageId)) throw new Error();
         setDetails(result); setError('');
         if (result.submission_state !== 'published' && ++count < 60) timer = setTimeout(refresh, 5000);
-      } catch { if (active) setError('暂时无法读取实际输入，请重新打开详情重试'); }
+      } catch { if (active) { setDetails(undefined); setError('暂时无法读取实际输入，请重新打开详情重试'); } }
     }
     void refresh();
     return () => { active = false; clearTimeout(timer); };
-  }, [open, taskId]);
+  }, [open, taskId, messageId, current, invalid]);
 
   const stop = async () => {
     setBusy(true);
@@ -45,13 +52,22 @@ export default function ChatImageControls({ taskId }: { taskId: string }) {
     } catch { toast.error('停止状态未确认，请刷新详情核实'); }
     finally { setBusy(false); }
   };
+  const canRate = details?.submission_state === 'published' && details.current_attempt !== false
+    && (messageId === undefined && conversationId === undefined
+      || !!messageId && !!conversationId && details.current_attempt === true && details.message_id === messageId);
   const feedback = async (rating: 'helpful' | 'not_helpful') => {
+    if (!current() || busy || !details || details.feedback?.rating === rating
+        || !canRate) return;
     setBusy(true);
     try {
-      await chatImageService.feedback(taskId, rating);
+      if (messageId && conversationId) {
+        await chatImageService.feedback(taskId, rating, { message_id: messageId, conversation_id: conversationId });
+      } else if (!messageId && !conversationId) await chatImageService.feedback(taskId, rating);
+      else return;
+      if (!current()) return;
       setDetails(current => current && { ...current, feedback: { rating } });
       toast.success('已记录该版本的反馈');
-    } catch { toast.error('反馈保存失败'); }
+    } catch { if (current()) toast.error('反馈保存失败'); }
     finally { setBusy(false); }
   };
   const compare = async () => {
@@ -78,7 +94,7 @@ export default function ChatImageControls({ taskId }: { taskId: string }) {
     finally { setBusy(false); }
   };
   const copyRecipe = async () => {
-    if (!details) return;
+    if (!current() || !details) return;
     const input = details.input;
     const recipe = { mode: input.mode, prompt: input.prompt,
       aspect_ratio: input.aspect_ratio, resolution: input.resolution, output_format: input.output_format,
@@ -91,8 +107,9 @@ export default function ChatImageControls({ taskId }: { taskId: string }) {
     catch { toast.error('复制失败，可直接选择下方提示词'); }
   };
 
+  if (invalid) return null;
   return <div className="mt-2 text-xs text-text-secondary">
-    <button type="button" onClick={() => setOpen(value => !value)} className="hover:text-text-primary underline">图片任务详情</button>
+    <button type="button" onClick={() => { setDetails(undefined); setPrevious(undefined); setEstimate(undefined); setError(''); setOpen(value => !value); }} className="hover:text-text-primary underline">图片任务详情</button>
     <Modal isOpen={open} onClose={() => setOpen(false)} title="图片任务详情" maxWidth="max-w-[1100px] h-[min(90dvh,600px)]">
     <div className="h-[min(calc(90dvh-120px),480px)] overflow-y-auto space-y-4 text-sm text-text-secondary break-words">
       {error && <p role="alert">{error}</p>}
@@ -131,7 +148,7 @@ export default function ChatImageControls({ taskId }: { taskId: string }) {
           <button type="button" onClick={() => void copyRecipe()}>复制配方</button>
           {previous?.result?.[0]?.workspace_path && details.result?.[0]?.workspace_path && <button type="button" disabled={busy} onClick={() => void downloadComparison()}>下载对比图 ZIP</button>}
           {details.input.origin.retry_of_task_id && <button type="button" disabled={busy} onClick={() => void compare()}>比较旧版本</button>}
-          {details.submission_state === 'published' && <>
+          {canRate && <>
             <button type="button" disabled={busy} aria-pressed={details.feedback?.rating === 'helpful'} onClick={() => void feedback('helpful')}>满意</button>
             <button type="button" disabled={busy} aria-pressed={details.feedback?.rating === 'not_helpful'} onClick={() => void feedback('not_helpful')}>需要改进</button>
           </>}

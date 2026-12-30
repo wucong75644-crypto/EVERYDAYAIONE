@@ -22,12 +22,12 @@ describe('Model-directed card presentation', () => {
     expect([...view.hidden]).toEqual([1, 2]);
     expect(view.hidden.has(4)).toBe(false);
   });
-  it('coalesces recovery cards without changing the stored transcript', () => {
+  it('keeps distinct recovery calls without changing the stored transcript', () => {
     const transcript = content([marker, step('find_task_text'), step('read_task_text'), step('reuse_task_image')]);
     const original = JSON.stringify(transcript);
     const view = taskStepPresentation(transcript);
-    expect([...view.hidden]).toEqual([1, 2]);
-    expect(view.recovery.has(3)).toBe(true);
+    expect([...view.hidden]).toEqual([]);
+    expect([...view.recovery]).toEqual([1, 2, 3]);
     expect(JSON.stringify(transcript)).toBe(original);
   });
 });
@@ -38,5 +38,5 @@ it('retains failed recovery and internal failures instead of coalescing them int
   const view = taskStepPresentation(transcript);
   expect(view.hidden.has(1)).toBe(false);
   expect(view.hidden.has(3)).toBe(false);
-  expect(view.hidden.has(2)).toBe(true);
+  expect(view.hidden.has(2)).toBe(false);
 });

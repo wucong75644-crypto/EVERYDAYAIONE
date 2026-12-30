@@ -95,13 +95,16 @@ async def test_remote_user_delivery_drops_cancelled_task() -> None:
 
 
 @pytest.mark.asyncio
-async def test_remote_user_delivery_allows_authoritative_paused_snapshot() -> None:
+async def test_remote_user_delivery_allows_authoritative_paused_snapshot(monkeypatch) -> None:
     """暂停终态必须穿透瞬态 gate，所有 Worker 才能收敛到数据库快照。"""
     manager = WebSocketManager()
     manager.send_to_connection = AsyncMock(return_value=True)
     manager._connections["user-1"] = {
         "conn-a": SimpleNamespace(org_id="org-a"),
     }
+    manager._connections["user-1"]["conn-a"].user_id = "user-1"
+    manager._conn_index["conn-a"] = manager._connections["user-1"]["conn-a"]
+    monkeypatch.setattr("services.websocket_manager._can_deliver_task", lambda *_: True)
     await manager.mark_cancelled_gate("task-1", "org-a")
     message = {
         "type": "stream_end",

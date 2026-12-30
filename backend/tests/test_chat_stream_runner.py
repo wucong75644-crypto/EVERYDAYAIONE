@@ -35,7 +35,7 @@ class _WebSocket:
     def check_steer(self, _task_id: str) -> str | None:
         return None
 
-    async def send_to_task_or_user(self, task_id, user_id, message) -> None:
+    async def send_to_task_or_user(self, task_id, user_id, message, *, org_id=None) -> None:
         self.messages.append((task_id, user_id, message))
 
 

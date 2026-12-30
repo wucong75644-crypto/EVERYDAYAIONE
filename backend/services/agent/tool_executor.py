@@ -156,9 +156,18 @@ class ToolExecutor(
     async def _prepare_skill_draft(self, args: Dict[str, Any]):
         from core.config import get_settings
         from services.skills.chat_creation import create_proposal
+        from uuid import UUID
+        source = getattr(self, 'skill_draft_source', None)
+        binding = {}
+        if source:
+            if 'replacement' in source:
+                binding = {'replacement': source['replacement']}
+            else:
+                binding = {'source_message_ids': (UUID(source['message_id']),), 'source_sha256': source['sha256']}
         return create_proposal(
             self.db, get_settings(), actor_id=self.user_id, org_id=self.org_id,
             conversation_id=self.conversation_id, arguments=args,
+            **binding,
         )
 
     async def _list_personal_skills_for_edit(self, args: Dict[str, Any]):
@@ -325,7 +334,8 @@ class ToolExecutor(
                          "不能据此判断资料是否存在，也不能推测产品新旧或网络故障原因。"),
                 status=error.status,
                 error_message=str(error),
-                metadata={"retryable": error.retryable},
+                metadata={"retryable": error.retryable, "logical_calls": 1,
+                          "provider_attempts": error.provider_attempts},
             )
         summary, metadata = present_search_response(result, query=query)
         return AgentResult(summary=summary, status=result.status, source="web_search", metadata=metadata)
@@ -556,12 +566,16 @@ class ToolExecutor(
                 metadata={"change_set": result.get("data") or {}},
             )
 
-        return AgentResult(
+        response = AgentResult(
             summary=result.get("text", str(result)),
             status="error" if result.get("success") is False else "success",
             error_message=result.get("text") if result.get("success") is False else None,
             metadata={"retryable": result.get("retryable", False)} if result.get("success") is False else {},
         )
+
+        # Keep the comparison token out of data, metadata, audit and model output.
+        response._observation_revision = getattr(manager, "list_revision", None)
+        return response
 
     # ========================================
     # 搜索工具（按需发现 API/模型文档）

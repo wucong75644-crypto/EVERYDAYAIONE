@@ -12,6 +12,9 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Set, Tuple
 
 from loguru import logger
+from psycopg.types.json import Jsonb
+
+from services.conversation_task import is_actor_task
 
 
 _INTERRUPTED_TOOL_PREFIX = "[系统: 用户在工具 '"
@@ -199,8 +202,8 @@ async def reconcile_interrupted_messages(
 ) -> Dict[str, int]:
     """Worker 启动时调用：自愈双轨持久化不一致问题。
 
-    扫描 messages.status='interrupted' 的近期消息，以 messages 表为
-    Single Source of Truth 重建 tasks.accumulated_blocks。
+    旧聊天中断可由消息重建。Actor 暂停和取消共享 interrupted 消息，
+    只有控制流程已确认取消时才校正正文，绝不由消息推导 Actor 状态。
 
     限制：
     - 默认仅扫描最近 1 小时（避免历史数据全表扫）
@@ -215,7 +218,8 @@ async def reconcile_interrupted_messages(
     try:
         interrupted = (
             db.table("messages")
-            .select("id, content, conversation_id")
+            .select("id, conversation_id, org_id")
+            .eq("role", "assistant")
             .eq("status", "interrupted")
             .gte("created_at", cutoff)
             .limit(limit)
@@ -231,41 +235,67 @@ async def reconcile_interrupted_messages(
 
     for msg in rows:
         msg_id = msg["id"]
-        msg_content = msg.get("content")
-
+        conversation_id = msg.get("conversation_id")
+        if not conversation_id:
+            continue
         try:
-            task_q = (
+            tasks = (
                 db.table("tasks")
-                .select("external_task_id, accumulated_blocks, status")
+                .select("id, type, status, delivery_context, execution_attempt, "
+                        "terminal_reason, accumulated_blocks, org_id")
                 .eq("assistant_message_id", msg_id)
-                .execute()
+                .eq("conversation_id", conversation_id)
+                .limit(2)
+                .execute().data
             )
-        except Exception:
-            continue
+            if not tasks or len(tasks) != 1:
+                continue
 
-        if not task_q.data:
-            continue
+            task = tasks[0]
+            context = task.get("delivery_context")
+            status = task.get("status")
+            if (task.get("type") != "chat" or task.get("org_id") != msg.get("org_id")
+                    or not isinstance(context, dict) or not isinstance(context.get("actor", False), bool)):
+                continue
+            if is_actor_task(task):
+                if status != "cancelled" or task.get("terminal_reason") != "user_cancelled":
+                    continue
+            elif status not in {"pending", "running", "cancelled"}:
+                continue
 
-        task = task_q.data[0]
-        if (task.get("accumulated_blocks") == msg_content
-                and task.get("status") == "cancelled"):
-            continue
-
-        try:
-            db.table("tasks").update({
-                "accumulated_blocks": msg_content,
-                "status": "cancelled",
-            }).eq("external_task_id", task["external_task_id"]).execute()
-            reconciled += 1
-            logger.info(
-                f"Reconciled task | ext_task_id={task['external_task_id']} | "
-                f"msg_id={msg_id}"
+            # 扫描后可能先暂停再取消，须读取取消后的正文，不能复制旧暂停快照。
+            current = (
+                db.table("messages").select("content, org_id")
+                .eq("id", msg_id).eq("conversation_id", conversation_id)
+                .eq("status", "interrupted").eq("role", "assistant").execute().data
             )
+            if not current or current[0].get("org_id") != task.get("org_id"):
+                continue
+            content = current[0]["content"]
+            if status == "cancelled" and task.get("accumulated_blocks") == content:
+                continue
+
+            changes = {"accumulated_blocks": content}
+            if status != "cancelled":
+                changes["status"] = "cancelled"
+            update = (
+                db.table("tasks").update(changes)
+                .eq("id", task["id"]).eq("type", "chat")
+                .eq("conversation_id", conversation_id).eq("assistant_message_id", msg_id)
+                .eq("delivery_context", Jsonb(context)).eq("status", status)
+                .eq("execution_attempt", task["execution_attempt"])
+            )
+            for field in ("org_id", "terminal_reason", "accumulated_blocks"):
+                value = task[field]
+                if value is None:
+                    update = update.is_(field, "null")
+                else:
+                    update = update.eq(field, Jsonb(value) if field == "accumulated_blocks" else value)
+            if update.execute().data:
+                reconciled += 1
+                logger.info(f"Reconciled task | id={task['id']} | msg_id={msg_id}")
         except Exception as e:
-            logger.warning(
-                f"Reconcile update failed | "
-                f"task={task['external_task_id']} | error={e}"
-            )
+            logger.warning(f"Reconcile failed | msg_id={msg_id} | error={e}")
 
     if scanned > 0:
         logger.info(

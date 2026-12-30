@@ -15,6 +15,7 @@ import os
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Set
 
 from fastapi import WebSocket
@@ -22,6 +23,44 @@ from loguru import logger
 
 from services.cancel_gate import CancelManager
 from services.websocket_redis import RedisPubSubMixin, is_pause_terminal_delivery
+
+
+def active_task_identity(db, user_id: str, org_id: str | None) -> bool:
+    """One fresh check per recipient scope. Reuse an existing transaction's locks."""
+    from contextlib import nullcontext
+    from core.db_scope import DatabaseAccessKind, DatabaseScope, ScopedDatabaseClient
+
+    if not user_id or org_id == "":
+        return False
+    try:
+        scope = DatabaseScope(user_id, org_id, DatabaseAccessKind.RUNTIME)
+        if isinstance(db, ScopedDatabaseClient) and db.scope != scope:
+            return False
+        database = ScopedDatabaseClient(db, scope)
+        with (nullcontext(database) if database._cursor is not None else database.transaction()) as tx:
+            tx._cursor.execute("""
+                SELECT 1 FROM users u
+                WHERE u.id = %(user)s AND u.status = 'active' AND (
+                    %(org)s::uuid IS NULL OR EXISTS (
+                        SELECT 1 FROM org_members m JOIN organizations o ON o.id=m.org_id
+                        WHERE m.user_id=u.id AND m.org_id=%(org)s::uuid
+                            AND m.status='active' AND o.status='active'
+                        FOR SHARE OF m, o
+                    )
+                ) FOR SHARE OF u
+            """, {"user": user_id, "org": org_id})
+            return tx._cursor.fetchone() is not None
+    except Exception as error:
+        logger.warning("WS delivery scope unavailable | error={}", type(error).__name__)
+        return False
+
+
+def _can_deliver_task(user_id, org_id):
+    from core.database import get_db
+    try:
+        return active_task_identity(get_db(), user_id, org_id)
+    except Exception:
+        return False
 
 
 # === 配置常量 ===
@@ -51,6 +90,8 @@ class PendingToolConfirmation:
     task_id: str | None
     conversation_id: str | None
     deadline: float
+    org_id: str | None = None
+    expires_at: str | None = None
     approved: bool | None = None
 
 
@@ -244,109 +285,48 @@ class WebSocketManager(RedisPubSubMixin):
 
         await self._publish("user", user_id, message, org_id=org_id)
 
-    async def send_to_task_subscribers(
-        self,
-        task_id: str,
-        message: Dict[str, Any],
-        org_id: str | None = None,
-    ) -> int:
-        """发送消息到任务的所有订阅者（本地 + 跨进程）。
-
-        Args:
-            org_id: 用于闸门复合 key 匹配（可选向后兼容）
-        """
-        # === Phase 1: WS 闸门 ===
-        if self.is_in_cancelled_gate(task_id, org_id) and not is_pause_terminal_delivery(message):
-            logger.debug(
-                f"Drop cancelled task message | task={task_id} | "
-                f"type={message.get('type')}"
-            )
+    async def _deliver_task(self, task_id, user_id, org_id, message, *, subscribed_only=False):
+        """Subscriptions are routing hints only. Recheck once per recipient scope and frame."""
+        connections = self._connections.get(user_id, {})
+        eligible = {
+            key: connection for key, connection in connections.items()
+            if connection.user_id == user_id and connection.org_id == org_id
+        }
+        subscribed = self._task_subscribers.get(task_id, set()).intersection(eligible)
+        recipients = subscribed if subscribed_only or subscribed else list(eligible)
+        if not recipients or not await asyncio.to_thread(_can_deliver_task, user_id, org_id):
             return 0
-
-        subscribers = self._task_subscribers.get(task_id, set())
-
-        logger.debug(
-            f"send_to_task_subscribers | task={task_id} | "
-            f"msg_type={message.get('type')} | "
-            f"local_subscribers={len(subscribers)}"
-        )
-
         delivered = 0
-        for conn_id in list(subscribers):
+        for conn_id in recipients:
             if self.is_in_cancelled_gate(task_id, org_id) and not is_pause_terminal_delivery(message):
-                logger.debug(
-                    f"Drop cancelled task message during local delivery | "
-                    f"task={task_id} | type={message.get('type')}"
-                )
-                return delivered
-            if await self.send_to_connection(conn_id, message):
-                delivered += 1
-
-        if self.is_in_cancelled_gate(task_id, org_id) and not is_pause_terminal_delivery(message):
-            return delivered
-        await self._publish("task", task_id, message, org_id=org_id)
-
+                break
+            if self._conn_index.get(conn_id) is eligible[conn_id]:
+                delivered += int(bool(await self.send_to_connection(conn_id, message)))
         return delivered
 
+    async def send_to_task_subscribers(
+        self, task_id: str, message: Dict[str, Any], org_id: str | None,
+        *, user_id: str | None = None,
+    ) -> int:
+        """Never infer ownership from a client-selected subscription."""
+        if not user_id or (self.is_in_cancelled_gate(task_id, org_id) and not is_pause_terminal_delivery(message)):
+            return 0
+        count = await self._deliver_task(task_id, user_id, org_id, message, subscribed_only=True)
+        if not self.is_in_cancelled_gate(task_id, org_id) or is_pause_terminal_delivery(message):
+            await self._publish("task", task_id, message, org_id=org_id, task_id=task_id, user_id=user_id)
+        return count
+
     async def send_to_task_or_user(
-        self,
-        task_id: str,
-        user_id: str,
-        message: Dict[str, Any],
-        org_id: str | None = None,
+        self, task_id: str, user_id: str, message: Dict[str, Any], org_id: str | None,
     ) -> None:
-        """
-        发送消息：优先走任务订阅，同时通过 Redis 确保跨进程送达。
-
-        多 Worker 场景下，本地可能没有任务订阅者（订阅在其他 Worker）。
-        因此始终通过 Redis 以 user 维度广播，确保消息不丢。
-
-        Args:
-            org_id: 用于闸门复合 key 匹配（可选向后兼容）
-        """
-        # === Phase 1: WS 闸门 ===
-        if self.is_in_cancelled_gate(task_id, org_id) and not is_pause_terminal_delivery(message):
-            logger.debug(
-                f"Drop cancelled task message | task={task_id} | "
-                f"type={message.get('type')}"
-            )
+        """A personal task requires explicit None. Deliver only to that owner in that scope."""
+        if not task_id or not user_id:
             return
-
-        local_subscribers = self._task_subscribers.get(task_id, set())
-        if local_subscribers:
-            logger.info(
-                f"send_to_task_or_user | task={task_id} | "
-                f"path=local_task | count={len(local_subscribers)}"
-            )
-            for conn_id in list(local_subscribers):
-                if self.is_in_cancelled_gate(task_id, org_id) and not is_pause_terminal_delivery(message):
-                    logger.debug(
-                        f"Drop cancelled task message during local delivery | "
-                        f"task={task_id} | type={message.get('type')}"
-                    )
-                    return
-                await self.send_to_connection(conn_id, message)
-        else:
-            local_conns = self._connections.get(user_id, {})
-            if local_conns:
-                logger.info(
-                    f"send_to_task_or_user | task={task_id} | "
-                    f"path=local_user | user={user_id}"
-                )
-                for conn_id in list(local_conns.keys()):
-                    if self.is_in_cancelled_gate(task_id, org_id) and not is_pause_terminal_delivery(message):
-                        logger.debug(
-                            f"Drop cancelled task message during local delivery | "
-                            f"task={task_id} | type={message.get('type')}"
-                        )
-                        return
-                    await self.send_to_connection(conn_id, message)
-
         if self.is_in_cancelled_gate(task_id, org_id) and not is_pause_terminal_delivery(message):
             return
-        await self._publish(
-            "user", user_id, message, org_id=org_id, task_id=task_id,
-        )
+        await self._deliver_task(task_id, user_id, org_id, message)
+        if not self.is_in_cancelled_gate(task_id, org_id) or is_pause_terminal_delivery(message):
+            await self._publish("user", user_id, message, org_id=org_id, task_id=task_id)
 
     async def broadcast_all(self, message: Dict[str, Any], org_id: str | None = None):
         """广播消息到所有连接（本地 + 跨进程）
@@ -371,20 +351,26 @@ class WebSocketManager(RedisPubSubMixin):
         *, task_id: str | None = None,
         conversation_id: str | None = None,
         actor_user_id: str | None = None,
+        org_id: str | None = None,
+        expires_at: str | None = None,
+        raise_on_timeout: bool = False,
     ) -> bool:
-        """Wait for a single decision; every production caller binds actor/scope."""
+        """One live, non-Actor waiter. Bind its lifetime to the published deadline."""
         if tool_call_id in self._pending_confirms:
             raise ValueError("confirmation_already_pending")
+        if expires_at is not None:
+            timeout = min(timeout, datetime.fromisoformat(expires_at).timestamp() - time.time())
         pending = PendingToolConfirmation(
             asyncio.Event(), actor_user_id, task_id, conversation_id,
-            time.monotonic() + timeout,
+            time.monotonic() + timeout, org_id, expires_at,
         )
         self._pending_confirms[tool_call_id] = pending
         try:
             await asyncio.wait_for(pending.event.wait(), timeout=timeout)
             return pending.approved is True
         except asyncio.TimeoutError:
-            logger.info(f"Tool confirm timeout | tool_call_id={tool_call_id}")
+            if raise_on_timeout:
+                raise
             return False
         finally:
             self._pending_confirms.pop(tool_call_id, None)
@@ -392,37 +378,55 @@ class WebSocketManager(RedisPubSubMixin):
     def confirmation_scope(
         self, tool_call_id: str, *, actor_user_id: str,
         task_id: str | None, conversation_id: str | None,
+        org_id: str | None = None,
     ) -> tuple[str, str] | None:
-        """Complete old WS fields only from a live, fully bound local request.
-
-        None means another process may own the Actor waiter. Invalid local
-        bindings raise, so callers cannot fall through to a weaker path.
-        """
+        """Old clients may omit fields only when a fully bound local waiter exists."""
         pending = self._pending_confirms.get(tool_call_id)
         if pending is None:
             return None
         if (not pending.actor_user_id or not pending.task_id or not pending.conversation_id
-                or pending.actor_user_id != actor_user_id
-                or time.monotonic() >= pending.deadline
+                or pending.actor_user_id != actor_user_id or pending.org_id != org_id
+                or ((not task_id or not conversation_id) and time.monotonic() >= pending.deadline)
                 or (task_id is not None and task_id != pending.task_id)
                 or (conversation_id is not None and conversation_id != pending.conversation_id)):
             raise ValueError("confirmation_scope_invalid")
         return pending.task_id, pending.conversation_id
 
+    def local_confirmation_receipt(
+        self, tool_call_id: str, approved: bool | None, *,
+        task_id: str, conversation_id: str, actor_user_id: str, org_id: str | None,
+    ) -> dict:
+        """Read or settle a verified legacy scope without yielding between checks."""
+        scope = dict(task_id=task_id, conversation_id=conversation_id,
+                     actor_user_id=actor_user_id, org_id=org_id)
+        if self.confirmation_scope(tool_call_id, **scope) is None:
+            return {"status": "unconfirmed"}
+        pending = self._pending_confirms[tool_call_id]
+        result = {"expires_at": pending.expires_at} if pending.expires_at else {}
+        if pending.approved is None:
+            if time.monotonic() >= pending.deadline:
+                return {**result, "status": "expired"}
+            if approved is None:
+                return {**result, "status": "pending"}
+            if not self.resolve_confirm(tool_call_id, approved, **scope):
+                return {"status": "unconfirmed"}
+        conflict = approved is not None and approved is not pending.approved
+        return {**result, "status": "conflict" if conflict else "recorded",
+                "approved": pending.approved}
+
     def resolve_confirm(
         self, tool_call_id: str, approved: bool, *,
         task_id: str | None = None, conversation_id: str | None = None,
-        actor_user_id: str | None = None,
+        actor_user_id: str | None = None, org_id: str | None = None,
     ) -> bool:
         """First valid response wins. Missing scope never disables a binding."""
         pending = self._pending_confirms.get(tool_call_id)
         if pending is None or type(approved) is not bool or time.monotonic() >= pending.deadline:
             return False
         if (pending.actor_user_id != actor_user_id or pending.task_id != task_id
-                or pending.conversation_id != conversation_id):
+                or pending.conversation_id != conversation_id or pending.org_id != org_id):
             return False
-        # Unbound calls remain an in-process compatibility API only; WS rejects
-        # them in confirmation_scope before reaching this method.
+        # Unbound calls remain an in-process compatibility API only.
         if pending.approved is not None:
             return pending.approved is approved
         pending.approved = approved

@@ -87,8 +87,8 @@ class LoopResult:
     """收尾详情（如 consecutive_failures=3）"""
     failure_message: str = ""
     """未形成最终结论时保留的最近工具失败原因，供 headless 调用方结算。"""
-    tool_outcomes: List[Dict[str, str]] = field(default_factory=list)
-    """每个实际工具调用的最终状态，供无交互任务的完成判定使用。"""
+    tool_outcomes: List[Dict[str, Any]] = field(default_factory=list)
+    """按尝试记录本地提议和内置事件。status 保留审计或供应商状态，业务事实独立传递。"""
 
 
 # ============================================================

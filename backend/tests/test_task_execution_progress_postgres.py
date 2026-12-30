@@ -72,7 +72,10 @@ def test_actual_progress_service_returns_allowlist_and_scope_revocation_hides_st
         value=read(db,root_task_id=f['task'],message_id=f['assistant'],user_id=f['user'],org_id=None)
         assert value['root_task_id']==f['task'] and value['status']=='active'
         assert set(value)=={'root_task_id','revision','status','steps','completed_steps','total_steps',
-            'completed_requirements','total_requirements','pending_results','unconfirmed_results'}
+            'completed_requirements','total_requirements','pending_results','unconfirmed_results','requirement_coverage'}
+        assert len(value['requirement_coverage']) == value['total_requirements']
+        assert all(set(item) == {'id', 'kind', 'status', 'matched', 'minimum'}
+                   for item in value['requirement_coverage'])
         assert 'original_goal' not in value and 'operations' not in value and 'execution_identity' not in value
         with pytest.raises(NotFoundError):read(db,root_task_id=f['task'],message_id=f['message'],user_id=f['user'],org_id=None)
     finally:db.pool.close()

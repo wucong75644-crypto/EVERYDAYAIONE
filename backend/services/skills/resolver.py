@@ -168,25 +168,34 @@ def skill_tool_ceiling(metadata: SkillCatalogMetadata, platform_tool_names, curr
                        available_tool_names=None):
     """Select the revision's contract, then narrow the existing host ceiling."""
     from services.skills.contracts import SkillError
-    if metadata.required_capabilities or metadata.allowed_capabilities:
+    scope = metadata.tool_scope
+    has_capabilities = metadata.required_capabilities or metadata.allowed_capabilities
+    if scope is None and not has_capabilities:
+        declared = platform_tool_names if metadata.tool_policy == 'platform' else metadata.allowed_tool_names
+        return effective_allowed_tool_names(platform_tool_names, current_ceiling, declared)
+
+    required = frozenset()
+    if scope is not None:
+        # A host may provide a one-shot iterable, also needed for availability.
+        if platform_tool_names is not None and not isinstance(platform_tool_names, (str, bytes)):
+            platform_tool_names = frozenset(platform_tool_names)
+        declared = platform_tool_names if scope.mode == 'inherit' else scope.names
+    if has_capabilities:
         if registry is None:
             from services.tools.catalog import build_capability_catalog
             registry = build_capability_catalog()
         try:
             required = registry.capability_tools(metadata.required_capabilities)
-            allowed = registry.capability_tools(metadata.allowed_capabilities or metadata.required_capabilities)
+            if scope is None:
+                # Only legacy declarations derive their ceiling from requirements.
+                declared = registry.capability_tools(metadata.allowed_capabilities or metadata.required_capabilities)
+                if metadata.allowed_tool_names:
+                    declared &= frozenset(metadata.allowed_tool_names)
         except ValueError:
             raise SkillError("SKILL_UNKNOWN_CAPABILITY") from None
-        # A capability declaration may replace the legacy name declaration, but
-        # simultaneous declarations intersect; neither can expand the host scope.
-        declared = allowed
-        if metadata.allowed_tool_names:
-            declared &= frozenset(metadata.allowed_tool_names)
-        ceiling = effective_allowed_tool_names(platform_tool_names, current_ceiling, declared)
-        if available_tool_names is not None:
-            ceiling &= effective_allowed_tool_names(platform_tool_names, available_tool_names, platform_tool_names)
-        if not required <= ceiling:
-            raise SkillError("SKILL_REQUIRED_CAPABILITY_UNAVAILABLE")
-        return ceiling
-    declared = platform_tool_names if metadata.tool_policy == 'platform' else metadata.allowed_tool_names
-    return effective_allowed_tool_names(platform_tool_names, current_ceiling, declared)
+    ceiling = effective_allowed_tool_names(platform_tool_names, current_ceiling, declared)
+    if available_tool_names is not None:
+        ceiling &= effective_allowed_tool_names(platform_tool_names, available_tool_names, platform_tool_names)
+    if not required <= ceiling:
+        raise SkillError("SKILL_REQUIRED_CAPABILITY_UNAVAILABLE")
+    return ceiling

@@ -357,6 +357,16 @@ def test_frozen_user_count_is_owned_by_server_and_is_not_a_second_model_argument
     assert native==before
 
 
+def _wire_tools(tool, adapter=None):
+    adapter = adapter or DashScopeChatAdapter(api_key='test', model='qwen3.8-flash')
+    body = adapter._request_body([], stream=True, reasoning_effort=None, thinking_mode=None, tools=[tool])
+    response, = response_tools([tool], ())
+    chat, = body['tools']
+    assert chat['type'] == response['type'] == 'function'
+    assert chat['function']['name'] == response['name'] == tool['function']['name']
+    return body['tools'], response
+
+
 def check_catalog(registry, *, activation=None):
     """Exercise both transports and actual admission. No handler coverage implied."""
     from services.agent.tool_args_validator import validate_tool_args
@@ -371,9 +381,8 @@ def check_catalog(registry, *, activation=None):
             continue
         seen.add(signature)
         tool = project_model_tool(definition)
-        body = adapter._request_body([], stream=True, reasoning_effort=None, thinking_mode=None, tools=[tool])
-        chat = body['tools'][0]['function']
-        response, = response_tools([tool], ())
+        offered, response = _wire_tools(tool, adapter)
+        chat = offered[0]['function']
         name, schema = chat['name'], chat['parameters']
         assert response['name'] == name and response['parameters'] == schema == tool['function']['parameters']
         Draft202012Validator.check_schema(schema)
@@ -407,7 +416,7 @@ def check_catalog(registry, *, activation=None):
             witness = next(filter(validator.is_valid, samples), None)
             assert witness is not None, (name, 'need a valid open-schema sample')
             assert offered_argument_error(name, witness, schema) is None, name
-            received, rejection = validate_tool_args(name, copy.deepcopy(witness), body['tools'], model_entrypoint=True)
+            received, rejection = validate_tool_args(name, copy.deepcopy(witness), offered, model_entrypoint=True)
             assert rejection is None and received == witness, (name, 'open field lost or rejected', extra)
         for key, field in fields.items():
             if 'default' in field:
@@ -429,7 +438,7 @@ def check_catalog(registry, *, activation=None):
                 assert model_argument_error(name, args, schema) == error, (name, key)
             if spec and schema.get('additionalProperties') is False:
                 original = copy.deepcopy(args)
-                received, rejection = validate_tool_args(name, args, body['tools'], model_entrypoint=True)
+                received, rejection = validate_tool_args(name, args, offered, model_entrypoint=True)
                 assert received == original and rejection, (name, key)
                 if name in REVIEWED_MODEL_TOOLS:
                     assert rejection == error, (name, key)
@@ -557,3 +566,143 @@ def test_catalog_detects_silent_loss_in_unlisted_open_tool(additional):
     isolated = replace(template, name='probe_autodiscovery', schema=schema, legacy_validation_schema=None)
     with pytest.raises(AssertionError, match='probe_autodiscovery.*open field lost or rejected'):
         check_catalog(ToolRegistry([isolated]))
+
+
+def test_control_sources_by_host():
+    from types import SimpleNamespace
+    from tests.test_task_execution_reducer import state
+    from services.skills.runtime import SKILL_CONTROL_TOOLS, READ_SKILL_ASSET_SCHEMA
+    from services.task_execution import model_bridge, request_resolution
+
+    def check(expected, definitions):
+        names = [item['function']['name'] for item in definitions]
+        assert sorted(names) == sorted(expected), (expected.symmetric_difference(names), names)
+
+    current = state(image_binding_version=3)
+    controls = controller.TaskController(current, owner_task_id=current.root_task_id, commit=AsyncMock()).schemas()
+    check(model_bridge.TASK_CONTROL_TOOLS, [*controls, bootstrap.START_TASK_SCHEMA, requirement_changes.SCHEMA])
+    assert direct_loop.READ_CONTROLS <= controller.CONTROL_INPUTS.keys()
+    check(SKILL_CONTROL_TOOLS, [ACTIVATE_SKILL_SCHEMA, DEACTIVATE_SKILL_SCHEMA, READ_SKILL_ASSET_SCHEMA])
+    ordinary = SimpleNamespace(chat_input_facts={'text': 'hello'})
+    common = [*content_tools.SCHEMAS, request_resolution.RESPONSE_SCHEMA]
+    check(content_tools.controls(ordinary), common)
+    check(content_tools.controls(None), [*common, request_resolution.selection_schema()])
+    check({'update_task_plan', 'resume_task_execution'}, [direct_loop.PLAN_SCHEMA, direct_loop.RESUME_SCHEMA])
+
+
+def test_builtin_search_displaces_only_the_local_search_function():
+    from services.adapters.dashscope.responses import BUILTIN_TOOLS
+
+    registry = build_legacy_catalog()
+    tools = [project_model_tool(registry.require(name).to_schema()) for name in ('web_search', 'file_search')]
+    assert 'qwen3.8-flash' in BUILTIN_TOOLS
+    for model, builtins in BUILTIN_TOOLS.items():
+        for enabled in (True, False):
+            adapter = DashScopeChatAdapter(api_key='test', model=model, builtin_tools_enabled=enabled)
+            assert adapter.supports_builtin_search is enabled, model
+            sent = response_tools(tools, builtins if adapter.supports_builtin_search else ())
+            assert [t['type'] for t in sent].count('web_search') == int(enabled), model
+            names = sorted(t['name'] for t in sent if t['type'] == 'function')
+            assert names == (['file_search'] if enabled else ['file_search', 'web_search']), model
+
+
+def test_action_surface_detects_forbidden_advertising():
+    from services.agent.agent_reach.contracts import READ_ACTIONS, WRITE_ACTIONS
+    from tests.test_action_offers import CHANGES, REACH, TASK, schemas, scope
+
+    registry = build_legacy_catalog()
+    domains = {'agent_reach': (REACH, READ_ACTIONS, WRITE_ACTIONS), 'scheduled_task': (TASK, {'list'}, CHANGES)}
+    actual = {(s.policy_rules.action_rule, s.name) for s in registry.specs()
+              if s.domain != 'erp' and s.policy_rules.action_rule}
+    assert actual == {(rule, target[0]) for rule, target in domains.items()}
+    for name, reads, writes in domains.values():
+        for ctx, allowed in [(scope(), reads | writes), (scope(action_limit='read'), reads)]:
+            tool = {'type': 'function', 'function': schemas(registry, ctx)[name]}
+
+            def check(function):
+                actions = function['parameters']['properties']['action']['enum']
+                assert sorted(actions) == sorted(allowed), (name, 'enum', actions)
+                for forbidden in writes - allowed:
+                    assert forbidden not in json.dumps(function), (name, 'guidance', forbidden)
+
+            offered, response = _wire_tools(tool)
+            for function in (offered[0]['function'], response):
+                check(function)
+                if allowed == reads:
+                    forbidden = sorted(writes)[0]
+                    changed = copy.deepcopy(function)
+                    changed['parameters']['properties']['action']['enum'].append(forbidden)
+                    with pytest.raises(AssertionError, match=f'{name}.*enum'):
+                        check(changed)
+                    with pytest.raises(AssertionError, match=f'{name}.*guidance.*{forbidden}'):
+                        check({**function, 'description': function['description'] + ' ' + forbidden})
+                    check(function)
+
+
+async def test_search_requires_query_before_dispatch():
+    from services.agent.agent_reach.contracts import ReachRequest
+    from services.tools import ToolCall
+    from services.tools.dispatcher import ToolDispatcher
+    from services.tools.execution import ToolExecutionService
+    from tests.test_action_offers import REACH, request, scope
+
+    receiver = AsyncMock(return_value='found')
+    service = ToolExecutionService(build_legacy_catalog(), ToolDispatcher({('legacy', REACH): receiver}))
+    valid = request('search')
+    missing = {key: value for key, value in valid.items() if key != 'query'}
+    with pytest.raises(ValidationError, match='query'):
+        ReachRequest.model_validate(missing)
+    for key, args in [('before', valid), ('missing', missing), ('after', valid)]:
+        receiver.reset_mock()
+        result = await service.execute(ToolCall(key, REACH, args), scope())
+        if key == 'missing':
+            assert result.execution.status == 'not_started'
+            assert result.decision.reason == 'invalid_agent_reach_arguments'
+            assert result.error.kind == 'TOOL_POLICY_DENIED'
+            receiver.assert_not_called()
+        else:
+            assert result.raw == 'found'
+            receiver.assert_awaited_once_with(valid)
+
+
+@pytest.mark.parametrize('materialize', [False, True])
+async def test_copy_effect_and_explicit_value_reach_receiver(materialize):
+    from services.agent.tool_args_validator import validate_tool_args
+    from services.tools import ToolCall
+    from services.tools.action_rules import resolve_action
+    from services.tools.dispatcher import ToolDispatcher
+    from services.tools.execution import ToolExecutionService
+    from tests.test_tool_policy import context
+
+    name = 'knowledge_read'
+    registry = build_legacy_catalog()
+    spec = registry.require(name)
+    ctx = context(feature_flags={'knowledge_refs_present': True})
+    receiver = AsyncMock(return_value='read')
+    service = ToolExecutionService(registry, ToolDispatcher({('legacy', name): receiver}))
+    tool = project_model_tool(spec.to_schema())
+    args = dict(root_handle='root', item_handles=['file'], materialize=materialize)
+
+    def check(declaration, received):
+        assert received.get('materialize') is materialize, 'knowledge_read.materialize'
+        assert resolve_action(declaration, received).derived_effects == (
+            ('workspace_artifacts',) if materialize else ()
+        ), 'knowledge_read.workspace_artifacts'
+
+    offered, response = _wire_tools(tool)
+    for index, offer in enumerate((offered, {response['name']: response})):
+        received, error = validate_tool_args(name, copy.deepcopy(args), offer, model_entrypoint=True)
+        assert error is None
+        check(spec, received)
+        if materialize:
+            drift = replace(spec, policy_rules=replace(spec.policy_rules, optional_effects=()))
+            with pytest.raises(AssertionError, match='knowledge_read.workspace_artifacts'):
+                check(drift, received)
+        else:
+            with pytest.raises(AssertionError, match='knowledge_read.materialize'):
+                check(spec, {k: v for k, v in received.items() if k != 'materialize'})
+        receiver.reset_mock()
+        result = await service.execute(ToolCall(str(index), name, received), ctx)
+        assert result.raw == 'read'
+        receiver.assert_awaited_once_with(args)
+        check(spec, receiver.await_args.args[0])

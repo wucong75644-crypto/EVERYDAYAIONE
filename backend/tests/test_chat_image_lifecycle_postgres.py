@@ -1121,6 +1121,9 @@ def test_size_budget_migration_rollback_and_forward_restore(facts):
     finally:
         with psycopg.connect(facts["dsn"]) as db:
             db.execute((ROOT/"migrations/278_chat_image_size_budget.sql").read_text())
+            # Restore the shared fixture's in-place retry semantics after 278
+            # replaces replay_chat_image_snapshot with its earlier definition.
+            db.execute((ROOT/"migrations/299_chat_image_retry_in_place.sql").read_text())
     assert accept(facts,snapshot)["outcome"]=="accepted"
 
 
@@ -1209,3 +1212,74 @@ async def test_actual_acceptance_uses_square_bytes_or_user_override_before_debit
     finally:
         _dispatch_call_id.reset(token)
         raw.close()
+
+
+@pytest.fixture
+def feedback_controls(facts):
+    from core.local_db import LocalDBClient
+    from core.db_scope import ScopedDatabaseClient, DatabaseScope, DatabaseAccessKind
+    from services.handlers.chat_image_controls import ChatImageControls
+    db = LocalDBClient(psycopg.conninfo.make_conninfo(facts["dsn"], user="everydayai"), min_size=1, max_size=3)
+    try:
+        scope = DatabaseScope(facts["user"], None, DatabaseAccessKind.RUNTIME)
+        yield ChatImageControls(ScopedDatabaseClient(db, scope), facts["user"], None)
+    finally:
+        db.pool.close()
+
+
+@pytest.mark.parametrize("change", ["inactive", "wrong_owner", "wrong_org", "forged_origin", "message", "unrelated"])
+async def test_image_feedback_checks_actual_published_origin(facts, feedback_controls, change):
+    from core.exceptions import NotFoundError, PermissionDeniedError
+    source = failed_source(facts)
+    with psycopg.connect(facts["dsn"]) as db:
+        if change == "inactive":
+            db.execute("UPDATE users SET status='disabled' WHERE id=%s", (facts["user"],))
+        elif change == "wrong_owner":
+            db.execute("UPDATE conversations SET user_id=gen_random_uuid() WHERE id=%s",
+                       (facts["snapshot"]["origin"]["conversation_id"],))
+        elif change == "wrong_org":
+            db.execute("UPDATE messages SET org_id=gen_random_uuid() WHERE id=(SELECT assistant_message_id FROM tasks WHERE id=%s)", (source,))
+        elif change == "forged_origin":
+            from services.handlers.chat_image_request import canonical_hash
+            snapshot = deepcopy(facts["snapshot"])
+            snapshot.pop("request_hash")
+            snapshot["origin"]["actor_user_id"] = str(uuid4())
+            snapshot["request_hash"] = canonical_hash(snapshot)
+            db.execute("UPDATE tasks SET request_params=jsonb_set(request_params,'{_media_request_v1}',%s) WHERE id=%s",
+                       (Jsonb(snapshot), source))
+        elif change == "message":
+            db.execute("UPDATE messages SET role='user' WHERE id=(SELECT assistant_message_id FROM tasks WHERE id=%s)", (source,))
+        else:
+            db.execute("UPDATE messages SET generation_params=jsonb_set(generation_params,'{task_id}',to_jsonb(gen_random_uuid())) WHERE id=(SELECT assistant_message_id FROM tasks WHERE id=%s)", (source,))
+    with pytest.raises((NotFoundError, PermissionDeniedError)):
+        await feedback_controls.feedback(source, "helpful")
+    with psycopg.connect(facts["dsn"]) as db:
+        assert db.execute("SELECT request_params->'_media_feedback_v1' FROM tasks WHERE id=%s", (source,)).fetchone()[0] is None
+
+
+async def test_image_feedback_same_rating_reuses_original_receipt(facts, feedback_controls):
+    source = failed_source(facts)
+    await feedback_controls.feedback(source, "helpful")
+    first = await feedback_controls.details(source)
+    await feedback_controls.feedback(source, "helpful")
+    assert (await feedback_controls.details(source))["feedback"] == first["feedback"]
+
+
+async def test_message_feedback_rejects_stale_version_and_unrelated_targets(facts, feedback_controls):
+    from core.exceptions import NotFoundError, ValidationError
+    source = failed_source(facts)
+    version = await feedback_controls.details(source)
+    scope = dict(message_id=version["message_id"], conversation_id=facts["snapshot"]["origin"]["conversation_id"])
+    with pytest.raises(ValidationError):
+        await feedback_controls.feedback(source, "helpful", message_id=scope["message_id"])
+    for field in scope:
+        with pytest.raises(NotFoundError):
+            await feedback_controls.feedback(source, "helpful", **{**scope, field: str(uuid4())})
+    assert await feedback_controls.feedback(source, "not_helpful", **scope) == {"rating": "not_helpful"}
+    assert await feedback_controls.feedback(source, "helpful", **scope) == {"rating": "helpful"}
+    replacement = replay_sql(facts, source, str(uuid4()))
+    assert replacement["message_id"] == version["message_id"]
+    with pytest.raises(NotFoundError):
+        await feedback_controls.feedback(source, "not_helpful", **scope)
+    assert (await feedback_controls.details(source))["feedback"]["rating"] == "helpful"
+    assert not (await feedback_controls.details(replacement["task_id"]))["feedback"]

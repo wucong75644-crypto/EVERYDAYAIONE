@@ -14,9 +14,10 @@
  */
 
 import { useState, useCallback, useRef } from 'react';
-import axios from 'axios';
+import { taskRecoveryContext } from '../utils/taskRestoration';
+import { mergeLatest, readLatestMessages } from '../utils/messageHistory';
 import { getMessages } from '../services/message';
-import { useMessageStore, type Message, normalizeMessage } from '../stores/useMessageStore';
+import { useMessageStore, normalizeMessage } from '../stores/useMessageStore';
 import { logger } from '../utils/logger';
 
 // ========== 配置常量 ==========
@@ -35,139 +36,51 @@ export function useMessageLoader({ conversationId, refreshTrigger = 0 }: UseMess
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const lastRefreshTriggerRef = useRef(refreshTrigger);
-  // 初始值为 null，确保首次渲染也会走"对话切换"分支
-  const previousConversationIdRef = useRef<string | null>(null);
+  const [failedId, setFailedId] = useState<string | null>(null);
+  const request = useRef(0);
 
-  // 注意：不在组件级别订阅 store 方法，而是在回调内部通过 getState() 获取
-  // 这样可以避免 store 状态变化导致 loadMessages 重建，进而触发 effect 反复执行
-
-  // 从后端加载消息
-  const fetchMessages = useCallback(
-    async (silent = false, signal?: AbortSignal): Promise<Message[] | null> => {
-      if (!conversationId) return null;
-
-      try {
-        if (!silent) setLoading(true);
-        const response = await getMessages(conversationId, INITIAL_LOAD_LIMIT, 0, undefined, signal);
-
-        if (signal?.aborted) {
-          return null;
-        }
-
-        // 使用 normalizeMessage 转换 API 格式为 Store 格式
-        return response.messages.map(normalizeMessage);
-      } catch (error) {
-        if (error instanceof Error && error.name === 'AbortError') {
-          return null;
-        }
-        if (axios.isCancel(error)) {
-          return null;
-        }
-        logger.error('messageLoader', '加载消息失败', error);
-        return null;
-      } finally {
-        if (!silent) setLoading(false);
-      }
-    },
-    [conversationId]
-  );
-
-  // 加载对话消息（带缓存逻辑）
-  // 通过 getState() 在回调内部获取 store 方法，避免依赖不稳定导致函数重建
-  const loadMessages = useCallback(
-    async (signal?: AbortSignal) => {
-      if (!conversationId) {
-        previousConversationIdRef.current = null;
+  const loadMessages = useCallback(async (signal?: AbortSignal) => {
+    if (!conversationId) return;
+    const id = conversationId;
+    const sequence = ++request.current;
+    const scope = taskRecoveryContext();
+    const store = useMessageStore.getState();
+    const cached = store.getCachedMessages(id);
+    const refresh = refreshTrigger !== lastRefreshTriggerRef.current;
+    lastRefreshTriggerRef.current = refreshTrigger;
+    setFailedId(null);
+    if (cached) {
+      store.touchCache(id);
+      setHasMore(cached.hasMore);
+      if (!refresh && !store.needsForceRefresh(id) && !store.isCacheExpired(id)) {
+        setLoading(false);
         return;
       }
-
-      // 在回调内部获取 store 方法（稳定，不会导致依赖变化）
-      const store = useMessageStore.getState();
-
-      // 检查是否需要强制刷新（任务恢复场景）
-      const forceRefresh = store.needsForceRefresh(conversationId);
-      if (forceRefresh) {
-        // 消费强制刷新标记，避免重复触发
-        store.clearForceRefresh(conversationId);
-      }
-
-      // 检测对话切换
-      if (previousConversationIdRef.current !== conversationId) {
-        previousConversationIdRef.current = conversationId;
-
-        // 强制刷新时跳过缓存
-        if (!forceRefresh) {
-          const cachedData = store.getCachedMessages(conversationId);
-          if (cachedData && cachedData.messages && cachedData.messages.length > 0) {
-            // 更新LRU访问顺序
-            store.touchCache(conversationId);
-
-            // 缓存已是 Message 格式，无需转换
-            setLoading(false);
-            setHasMore(cachedData.hasMore);
-            // 有缓存时提前返回，避免下面的逻辑覆盖
-            return;
-          }
-        }
-
-        // 无缓存或强制刷新时：显示加载中
-        setLoading(true);
-        // 继续执行下面的从后端加载逻辑
-      }
-
-      const currentConversationId = conversationId;
-      const isRefreshTriggered = refreshTrigger !== lastRefreshTriggerRef.current;
-      lastRefreshTriggerRef.current = refreshTrigger;
-
-      const cached = store.getCachedMessages(conversationId);
-      const cacheExpired = store.isCacheExpired(conversationId);
-
-      // 强制刷新时跳过缓存逻辑，直接从后端加载
-      if (cached && cached.messages && !isRefreshTriggered && !forceRefresh) {
-        // 更新LRU访问顺序
-        store.touchCache(conversationId);
-
-        setHasMore(cached.hasMore);
-        setLoading(false);
-
-        if (cacheExpired) {
-          const freshMessages = await fetchMessages(true, signal);
-
-          if (signal?.aborted || currentConversationId !== conversationId) {
-            return;
-          }
-
-          if (freshMessages && freshMessages.length > 0) {
-            // ✅ 后端返回降序（从新到旧），前端反转为升序（从旧到新）
-            const messagesAsc = [...freshMessages].reverse();
-            store.setMessagesForConversation(conversationId, messagesAsc, freshMessages.length >= INITIAL_LOAD_LIMIT);
-
-            // 标记对话有新消息（用于切换对话时决定滚动行为）
-            if (cached.messages && messagesAsc.length > cached.messages.length) {
-              store.markConversationUnread(conversationId);
-            }
-          }
-        }
-      } else {
-        setLoading(true);
-        const freshMessages = await fetchMessages(false, signal);
-
-        if (signal?.aborted || currentConversationId !== conversationId) {
-          setLoading(false);
-          return;
-        }
-
-        if (freshMessages) {
-          setHasMore(freshMessages.length >= INITIAL_LOAD_LIMIT);
-          // ✅ 后端返回降序（从新到旧），前端反转为升序（从旧到新）
-          const messagesAsc = [...freshMessages].reverse();
-          store.setMessagesForConversation(conversationId, messagesAsc, freshMessages.length >= INITIAL_LOAD_LIMIT);
-        }
-        setLoading(false);
-      }
-    },
-    [conversationId, refreshTrigger, fetchMessages]
-  );
+    }
+    setLoading(true);
+    // Chat publishes the route to Zustand in its parent effect, after the
+    // child can already have started loading. Validate against the target.
+    const current = () => !signal?.aborted && sequence === request.current &&
+      scope === taskRecoveryContext() && useMessageStore.getState().currentConversationId === id;
+    try {
+      const response = await readLatestMessages(id, scope, current, { signal });
+      if (!response || !current()) return;
+      const now = useMessageStore.getState();
+      if (now.messages[id] !== cached?.messages || now.streamingMessages.get(id) !== store.streamingMessages.get(id)
+          || (store.streamingMessages.has(id) && now.streamingMessages !== store.streamingMessages)) return;
+      const latest = response.messages.map(normalizeMessage).reverse();
+      const more = cached?.lastFetchedAt ? cached.hasMore : latest.length >= INITIAL_LOAD_LIMIT;
+      store.setMessagesForConversation(id, mergeLatest(cached?.messages, latest, store.streamingMessages.get(id)), more);
+      store.clearForceRefresh(id);
+      setHasMore(more);
+    } catch (error) {
+      if (!current()) return;
+      logger.error('messageLoader', '加载消息失败', error);
+      setFailedId(id);
+    } finally {
+      if (current()) setLoading(false);
+    }
+  }, [conversationId, refreshTrigger]);
 
   // 加载更多历史消息（向上滚动时触发）
   // 使用 cursor 分页（before_id），不再用 offset：
@@ -183,6 +96,7 @@ export function useMessageLoader({ conversationId, refreshTrigger = 0 }: UseMess
     // 没有缓存或没有更多消息时不加载
     if (!cached || !cached.hasMore || cached.messages.length === 0) return;
 
+    const scope = taskRecoveryContext();
     setLoadingMore(true);
 
     try {
@@ -198,6 +112,9 @@ export function useMessageLoader({ conversationId, refreshTrigger = 0 }: UseMess
         beforeId,
       );
 
+      const now = useMessageStore.getState();
+      if (scope !== taskRecoveryContext() || now.currentConversationId !== store.currentConversationId ||
+          now.getCachedMessages(conversationId)?.messages[0]?.id !== beforeId) return;
       // 检查是否还有更多
       const newHasMore = response.messages.length >= LOAD_MORE_LIMIT;
 
@@ -217,6 +134,7 @@ export function useMessageLoader({ conversationId, refreshTrigger = 0 }: UseMess
 
   return {
     loading,
+    failed: !!conversationId && failedId === conversationId,
     hasMore,
     loadMessages,
     loadMore,

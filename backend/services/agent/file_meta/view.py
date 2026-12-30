@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from tempfile import NamedTemporaryFile
 from pathlib import Path
 from typing import Any
 
@@ -29,21 +30,20 @@ _DUCKDB_TYPE_MAP: dict[str, str] = {
 
 def write_file_meta(cache_path: str, meta: FileMeta) -> None:
     """将 FileMeta 写入 .meta.json。"""
-    meta_path = cache_path.replace(".parquet", ".meta.json")
-    data = meta.to_dict()
-    try:
-        Path(meta_path).write_text(
-            json.dumps(data, ensure_ascii=False, default=str),
-            encoding="utf-8",
-        )
-    except Exception as e:
-        logger.warning(f"Failed to write file meta: {e}")
+    target = Path(cache_path).with_suffix(".meta.json")
+    with NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(meta.to_dict(), stream, ensure_ascii=False, default=str)
+            stream.close()
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def read_file_meta(cache_path: str) -> FileMeta | None:
     """读取 .meta.json，兼容新旧两种格式。"""
-    meta_path = cache_path.replace(".parquet", ".meta.json")
-    p = Path(meta_path)
+    p = Path(cache_path).with_suffix(".meta.json")
     if not p.exists():
         return None
     try:

@@ -1,3 +1,4 @@
+import { AudioMessage } from '../media/RecordingPlayer';
 import { observeChatBody } from '../../../utils/chatTiming';
 import { KnowledgeReferenceTags } from '../../knowledge/KnowledgeReferenceTags';
 /**
@@ -9,6 +10,8 @@ import { KnowledgeReferenceTags } from '../../knowledge/KnowledgeReferenceTags';
 
 import { memo, useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { createPortal } from 'react-dom';
+import { TextQuotePreview } from './TextQuotePreview';
+import { locateSelection, type QuoteSelection } from './textQuote';
 import TextContextMenu from '../menus/TextContextMenu';
 import { m } from 'framer-motion';
 import { getTextContent, getImageAssets, getVideoUrls, getFiles } from '../../../stores/useMessageStore';
@@ -153,6 +156,15 @@ export default memo(function MessageItem({
     return null;
   }, [message.role, message.status, message.generation_params, hasImage, hasVideo, genParams]);
 
+  // Match MessageBubbleContent's Markdown boundaries. A fence in one
+  // independently rendered block cannot hide a table in the next.
+  const markdownBlocks = useMemo(() => {
+    if (isUser || chatImage || bubbleTextInfo || (isErrorMessage && !hasMultiBlocks)) return [];
+    return hasMultiBlocks
+      ? message.content.flatMap(part => part.type === 'text' && part.text ? [part.text] : [])
+      : [textContent];
+  }, [isUser, chatImage, bubbleTextInfo, isErrorMessage, hasMultiBlocks, message.content, textContent]);
+
   // 占位符信息（传给 MessageMedia，用于控制灰色占位符显示）
   const mediaPlaceholderInfo = useMemo(() => {
     if (message.role !== 'assistant' || message.status !== 'pending') return null;
@@ -203,29 +215,22 @@ export default memo(function MessageItem({
     return true;
   }, [message.role, message.status, message.generation_params, hasImage, hasVideo, isStreaming]);
 
-  // 用户文字气泡右键菜单状态
-  const userBubbleRef = useRef<HTMLDivElement>(null);
-  const [textContextMenu, setTextContextMenu] = useState<{ x: number; y: number; selectedText: string } | null>(null);
+  const [textContextMenu, setTextContextMenu] = useState<{
+    origin: typeof message; x: number; y: number; selectedText: string; source: QuoteSelection | null;
+  } | null>(null);
 
-  const handleUserBubbleContextMenu = useCallback((e: React.MouseEvent) => {
-    if (!isUser) return;
-    // 没有可引用的文字（纯媒体消息）就让浏览器默认菜单接管
-    if (!textContent || !textContent.trim()) return;
-
-    // 仅当选区落在当前气泡内部时才作为"选中引用"
-    let selectedText = '';
-    const sel = window.getSelection();
-    if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
-      const range = sel.getRangeAt(0);
-      const bubble = userBubbleRef.current;
-      if (bubble && bubble.contains(range.commonAncestorContainer)) {
-        selectedText = sel.toString();
-      }
-    }
-
+  const handleBubbleContextMenu = useCallback((e: React.MouseEvent) => {
+    if (message.status !== 'completed' || isStreaming || isRegenerating || !textContent.trim()) return;
+    const target = (e.target as HTMLElement).closest<HTMLElement>('[data-quote-index]');
+    if (!target) return;
+    const selection = window.getSelection();
+    const range = selection?.rangeCount && !selection.isCollapsed ? selection.getRangeAt(0) : null;
+    if (range && !e.currentTarget.contains(range.commonAncestorContainer)) return;
+    if (!isUser && !range) return;
+    const source = locateSelection(message, target, range);
     e.preventDefault();
-    setTextContextMenu({ x: e.clientX, y: e.clientY, selectedText });
-  }, [isUser, textContent]);
+    setTextContextMenu({ origin: message, x: e.clientX, y: e.clientY, selectedText: range?.toString() ?? '', source });
+  }, [isUser, isStreaming, isRegenerating, textContent, message]);
 
   // 工具栏显示/隐藏状态
   const [showToolbar, setShowToolbar] = useState(false);
@@ -250,10 +255,8 @@ export default memo(function MessageItem({
     if (imageAssets.length === 0 || localIndex >= imageAssets.length) {
       return currentImageIndex;
     }
-    const targetUrl = imageAssets[localIndex].originalUrl;
-    const globalIndex = allImageAssets.findIndex((asset) => asset.originalUrl === targetUrl);
-    return globalIndex >= 0 ? globalIndex : currentImageIndex;
-  }, [imageAssets, allImageAssets, currentImageIndex]);
+    return currentImageIndex + localIndex;
+  }, [imageAssets, currentImageIndex]);
 
   // 图片点击回调（合并用户/AI 两处相同逻辑，稳定引用）
   const handleImageClick = useCallback((index?: number) => {
@@ -365,6 +368,8 @@ export default memo(function MessageItem({
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
       >
+        {isUser && Array.isArray(message.content) && message.content.map((part, i) => part.type === 'audio' &&
+          <AudioMessage key={`${message.id}-${i}-${part.url}`} part={part} />)}
         {/* 用户消息：图片在上，文字在下（因为上传时已获取 CDN URL，图片先准备好） */}
         {isUser && (hasImage || hasVideo || hasFiles) && (
           <div className="mb-3 flex w-full min-w-0 justify-end">
@@ -388,9 +393,8 @@ export default memo(function MessageItem({
         {/* 消息气泡：用户消息有气泡框，AI 消息无框直接铺开（对齐千问/豆包风格）
             V3：用户气泡加内高光 (inset 0 1px 0 rgba(255,255,255,0.2))，
             制造"半透明玻璃"的光感效果 */}
-        {!chatImage && (!isUser || textContent.trim() || !hasMedia) && <div
-          ref={isUser ? userBubbleRef : undefined}
-          onContextMenu={isUser ? handleUserBubbleContextMenu : undefined}
+        {!chatImage && (!isUser || textContent.trim() || (Array.isArray(message.content) && message.content.some(p => p.type === 'text' && p.quote)) || (!hasMedia && !(Array.isArray(message.content) && message.content.some(p => p.type === 'audio')))) && <div
+          onContextMenu={handleBubbleContextMenu}
           className={`${
             isUser
               ? 'rounded-2xl px-5 py-3 bg-[#6366f1] bg-gradient-to-r from-[var(--color-user-bubble-from)] to-[var(--color-user-bubble-to)] text-text-on-accent'
@@ -398,6 +402,9 @@ export default memo(function MessageItem({
           }`}
           style={isUser ? { boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.22), 0 4px 16px rgba(0,0,0,0.06)' } : undefined}
         >
+          {isUser && Array.isArray(message.content) && message.content.map((part, index) =>
+            part.type === 'text' && part.quote && typeof part.quote.excerpt === 'string'
+              ? <TextQuotePreview key={index} quote={part.quote} /> : null)}
           <KnowledgeReferenceTags references={message.knowledge_refs} />
           <MessageBubbleContent
             message={message}
@@ -430,7 +437,7 @@ export default memo(function MessageItem({
         {!isUser && isMediaMessage && (
           <div ref={mediaCellRef} className="w-full min-w-0">
           {chatImage && typeof genParams.task_id === 'string' && genParams.task_id && (
-            <div className="mb-3"><ChatImageControls taskId={genParams.task_id} /></div>
+            <div className="mb-3"><ChatImageControls taskId={genParams.task_id} messageId={message.id} conversationId={message.conversation_id} /></div>
           )}
           <MessageMedia
             imageMaxWidth={imageGridCell ? mediaCellWidth : undefined}
@@ -467,6 +474,7 @@ export default memo(function MessageItem({
 
         {/* 操作工具栏 */}
         <MessageActions
+          conversationId={message.conversation_id}
           messageId={message.id}
           content={textContent}
           isUser={isUser}
@@ -474,7 +482,7 @@ export default memo(function MessageItem({
           isRegenerating={isRegenerating}
           isGenerating={isActuallyGenerating}
           visible={showToolbar}
-          markdownContent={!isUser ? textContent : undefined}
+          markdownBlocks={markdownBlocks}
           onRegenerate={onRegenerate}
           onResume={onResume}
           onDeleteClick={onDelete ? openDeleteModal : undefined}
@@ -504,11 +512,13 @@ export default memo(function MessageItem({
       />
 
       {/* 用户文字气泡右键菜单（Portal 到 body，避免被 overflow-hidden 裁剪） */}
-      {textContextMenu && isUser && createPortal(
+      {textContextMenu?.origin === message && message.status === 'completed' && !isRegenerating && !isStreaming && createPortal(
         <TextContextMenu
           x={textContextMenu.x}
           y={textContextMenu.y}
-          fullText={textContent}
+          fullText={textContextMenu.source?.part.text ?? textContent}
+          conversationId={message.conversation_id}
+          source={textContextMenu.source}
           selectedText={textContextMenu.selectedText}
           messageId={message.id}
           onClose={() => setTextContextMenu(null)}

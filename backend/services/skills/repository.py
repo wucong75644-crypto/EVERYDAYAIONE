@@ -113,6 +113,7 @@ class SkillRepository:
 
     def publish_revision(self, package_id: UUID, validated: ValidatedSkill) -> SkillRevision:
         package = self.get_owned_package(package_id)
+        validated.catalog_metadata.require_writable_scope()
         if validated.skill_key != package.skill_key:
             raise SkillError("SKILL_FRONTMATTER_IDENTITY_MISMATCH")
         try:

@@ -14,8 +14,9 @@ from starlette.concurrency import run_in_threadpool
 
 from api.deps import CurrentUserId, Database
 from services.xl_signing import LocalSigning
+from services.xl_local import RemoteStore, call
 from core.config import get_settings
-from services.xl_update_protocol import require, verified_file
+from services.xl_update_protocol import require
 from services.xl_updates import CHUNK, ReleaseStore
 
 router = APIRouter(tags=["xiaolan-releases"])
@@ -39,6 +40,9 @@ def configured_store(root, pem, outbox):
 
 
 def get_store():
+    if CONFIG == Path("/etc/xiaolan-update"):
+        require(get_settings().is_production, 503)
+        return RemoteStore()
     require(
         get_settings().is_production and bound_owner() and PUBLIC_KEY.is_file(), 503
     )
@@ -57,6 +61,13 @@ class Form(BaseModel):
 
 
 def bound_owner():
+    if CONFIG == Path("/etc/xiaolan-update"):
+        if get_settings().is_production:
+            try:
+                return call("owner")
+            except HTTPException:
+                return ""
+        return ""
     try:
         return (CONFIG / "owner").read_text().strip()
     except OSError:
@@ -87,7 +98,7 @@ def admin(user: CurrentUserId, permission=Depends(access)):
 
 @router.get(ADMIN)
 def history(actor=Depends(admin), store=Depends(get_store)):
-    return store.history()
+    return store.history(actor) if isinstance(store, RemoteStore) else store.history()
 
 
 @router.post(ADMIN)
@@ -141,8 +152,11 @@ def headers():
 
 @router.get(PUBLIC + "stable.json")
 def manifest(store=Depends(get_store)):
-    with store.transaction(False) as db:
-        body, _, _ = store.current(db)
+    if isinstance(store, RemoteStore):
+        body = store.manifest()
+    else:
+        with store.transaction(False) as db:
+            body, _, _ = store.current(db)
     return Response(
         body, media_type="application/json; charset=utf-8", headers=headers()
     )
@@ -150,21 +164,15 @@ def manifest(store=Depends(get_store)):
 
 @router.get(PUBLIC + "{name}")
 def download(name: str, store=Depends(get_store)):
-    with store.transaction(False) as db:
-        _, _, row = store.current(db)
-        require(row and name == row["name"], 404)
-    f = verified_file(store.files / name, row)
+    f, size = store.download(name)
     try:
-        with store.transaction(False) as db:
-            _, _, active = store.current(db)
-            require(active and active["name"] == name, 404)
         return StreamingResponse(
             iter(lambda: f.read(1024 * 1024), b""),
             background=BackgroundTask(f.close),
             media_type="application/octet-stream",
             headers=headers()
             | {
-                "Content-Length": str(row["bytes"]),
+                "Content-Length": str(size),
                 "Content-Disposition": f'attachment; filename="{name}"',
             },
         )

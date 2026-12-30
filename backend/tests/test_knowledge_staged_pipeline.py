@@ -4,6 +4,7 @@ from pathlib import Path
 from uuid import uuid4
 import psycopg
 import pytest
+from tests.test_chat_gateway_retry_integration import environment
 from core.config import get_settings
 from services.knowledge_workspace import derivation,files,media
 from services.knowledge_workspace.extraction import config_for
@@ -474,3 +475,153 @@ async def test_merged_preparation_routes_named_hierarchical_sources_without_read
  step=prepared.knowledge_answer_plan['items'][0]['next_step']
  read=run.execute('read',{k:v for k,v in step.items() if k!='tool'})
  assert any(i['body']=='填写申请必须保留原始附件。' for i in read['items'])
+
+
+
+
+async def test_actor_restores_only_same_question_and_receipts_then_reopens(staged_db, tmp_path, monkeypatch, environment):
+    """A saved route is not a global stop, and a rendered checkpoint is not authority."""
+    from dataclasses import replace
+    from schemas.message import TextPart
+    from services.handlers.chat.execution_engine import _inject_steer_messages, _refresh_knowledge_after_steer
+    from services.handlers.chat.stream_setup import prepare_chat_stream
+    from services.handlers.chat.tool_loop import current_tool_context
+    from services.handlers.chat.content_tools import discover
+    from services.handlers.context_snapshot import ContextAnchor
+    from services.handlers.resource_manifest import ResourceManifest
+    from services.knowledge_workspace.answer_plan import collect, refresh_route, CHECKPOINT_PREFIX
+    from services.knowledge_workspace.input_facts import KnowledgeInputFacts, CHECKPOINT_KEY
+    from services.tools import build_legacy_catalog
+    from tests.test_chat_gateway_retry_integration import A, make_adapter
+    from tests.test_knowledge_chat_v3 import start, ref
+    from tests.tool_runtime_support import IdentityDB
+
+    repo = staged_db[0]()
+    node = create(repo, title='说明档案')
+    monkeypatch.setattr(get_settings(), 'file_workspace_root', str(tmp_path))
+    job = bind(repo, node, tmp_path, 'opaque.txt', '档案说明资料'.encode())
+    enqueue(repo, job)
+    await process_file(repo, job)
+    run, mid, cid = start(staged_db[0], repo, [ref(node)])
+    question = '档案说明内容是什么？'
+    plan = collect(run, question)
+    step = plan['items'][0]['next_step']
+    user, org = repo.scope.actor_user_id, repo.scope.org_id
+    anchor = ContextAnchor('task', cid, str(uuid4()), mid, 0, None, org)
+    monkeypatch.setattr('services.knowledge_workspace.runtime.repository', lambda *_: repo)
+    monkeypatch.setattr('api.routes.knowledge.enabled', lambda _: True)
+    monkeypatch.setattr('services.handlers.resource_manifest.build_resource_manifest',
+                        lambda *a, **kw: ResourceManifest('task', mid, (), 'test'))
+    monkeypatch.setattr('services.knowledge_workspace.directory._collect_path',
+                        lambda *_: pytest.fail('restoration cannot start a new search'))
+    registry = build_legacy_catalog()
+    for mode in ('incomplete', 'changed', 'wrong_question', 'complete'):
+        if mode == 'changed':
+            run.execute('read', {k:v for k,v in step.items() if k != 'tool'})
+        q = question + ('新版' if mode == 'wrong_question' else '')
+        facts = KnowledgeInputFacts(cid, mid, org, q, ('text',), False, changed=mode=='changed')
+        replay = {CHECKPOINT_KEY: facts.checkpoint(), 'messages': [
+            {'role':'system', 'content':CHECKPOINT_PREFIX+'旧状态'}, {'role':'user', 'content':q}]}
+        handler = environment.handler
+        handler.org_id = org
+        handler.db = IdentityDB(user, org)
+        environment.configure(make_adapter())
+        p = await prepare_chat_stream(handler=handler, content=[TextPart(text=q)], user_id=user,
+            conversation_id=cid, task_id='task', model_id=A, permission_mode='auto',
+            needs_google_search=False, params={'_knowledge_refs_required':True},
+            context_anchor=anchor, replay_context=replay)
+        try:
+            p.execution_context = replace(p.execution_context, feature_flags={
+                **p.execution_context.feature_flags, 'file_workspace_enabled':True,
+                'knowledge_auto_discovery':True})
+            for _ in range(2):
+                await refresh_route(p, handler._knowledge_run)
+                current = await current_tool_context(handler, p, registry)
+                assert discover(current, 'file_search')
+                for query in ('knowledge_read', 'knowledge_workspace.read', '知识快照'):
+                    found = [t for t in discover(current, query) if t['name'].startswith('knowledge_')]
+                    assert bool(found) == (mode != 'complete')
+                assert sum(m['content'].startswith(CHECKPOINT_PREFIX) for m in p.messages) == int(mode=='complete')
+            _inject_steer_messages(p.messages, ['请补查另一份档案'], prepared=p)
+            await _refresh_knowledge_after_steer(handler, None, p)
+            await refresh_route(p, handler._knowledge_run)
+            assert discover(await current_tool_context(handler, p, registry), 'knowledge_read')
+            assert sum(m['content'].startswith('知识画布运行快照：') for m in p.messages) == 1
+            if mode == 'complete':
+                assert handler._knowledge_run.execute('outline', {'root_handle':step['root_handle']})['items']
+        finally:
+            await p.model_gateway.close()
+
+
+@pytest.mark.parametrize('explicit', [True, False])
+async def test_followup_revalidates_previous_source_without_adopting_it(staged_db, monkeypatch, environment, explicit):
+    import json
+    from schemas.message import TextPart
+    from services.adapters.types import StreamChunk
+    from services.handlers.chat.stream_setup import prepare_chat_stream
+    from services.handlers.context_snapshot import ContextAnchor
+    from services.handlers.resource_manifest import ResourceManifest
+    from services.knowledge_workspace.input_facts import KnowledgeInputFacts, CHECKPOINT_KEY
+    from tests.test_chat_gateway_retry_integration import A, make_adapter
+    from tests.test_knowledge_chat_v3 import start, ref
+    from tests.tool_runtime_support import IdentityDB
+
+    repo = staged_db[0]()
+    node = create(repo, title='旧资料')
+    old, old_mid, cid = start(staged_db[0], repo, [ref(node)])
+    current, mid, _ = start(staged_db[0], repo, [ref(node)] if explicit else [], conversation_id=cid)
+    user, org = repo.scope.actor_user_id, repo.scope.org_id
+    anchor = ContextAnchor('task', cid, str(uuid4()), mid, 0, None, org)
+    old_facts = KnowledgeInputFacts(cid, old_mid, org, '查资料', ('text',), False, knowledge_used=True)
+    new_facts = KnowledgeInputFacts(cid, mid, org, '继续导出', ('text',), False)
+    old_packet = json.dumps(old.execute('outline', {'root_handle':old.snapshot['roots'][0]['handle']}))
+    messages = [
+        {'role':'assistant','tool_calls':[{'id':'old','type':'function','function':{'name':'knowledge_outline','arguments':'{}'}}]},
+        {'role':'tool','tool_call_id':'old','content':[{'type':'text','text':old_packet}]},
+        {'role':'user','content':'继续导出'}]
+    if current:
+        messages.append({'role':'system','content':'知识画布运行快照：'+json.dumps(current.introduction())})
+    replay = {CHECKPOINT_KEY:old_facts.checkpoint(), 'messages':messages,
+              '_task_followup_input_checkpoint':{CHECKPOINT_KEY:new_facts.checkpoint()}}
+    monkeypatch.setattr('services.knowledge_workspace.runtime.repository', lambda *_: repo)
+    monkeypatch.setattr('api.routes.knowledge.enabled', lambda _: True)
+    monkeypatch.setattr('services.handlers.resource_manifest.build_resource_manifest',
+                        lambda *a, **kw: ResourceManifest('task', mid, (), 'test'))
+    adapter = make_adapter(StreamChunk(content='ok'))
+    environment.configure(adapter)
+    handler = environment.handler
+    handler.org_id = org
+    handler.db = IdentityDB(user, org)
+    p = await prepare_chat_stream(handler=handler, content=[TextPart(text='继续导出')], user_id=user,
+        conversation_id=cid, task_id='task', model_id=A, permission_mode='auto',
+        needs_google_search=False, params={}, context_anchor=anchor, replay_context=replay)
+    try:
+        assert (handler._knowledge_run.id if handler._knowledge_run else None) == (current.id if current else None)
+        async for _ in p.model_gateway.stream_chat(messages=p.messages, tools=[]):
+            pass
+        adapter.stream_chat.assert_called_once()
+    finally:
+        await p.model_gateway.close()
+
+    # Adoption merges messages. The next safe point replaces top-level input
+    # facts with those of the new turn, but old evidence must remain checkable.
+    from services.conversation_turn_runtime import ConversationTurnRuntime
+    from services.conversation_commands import SafePoint
+    import asyncio
+    async def save(point, payload):
+        return {'outcome':'saved'}
+    runtime = ConversationTurnRuntime(conversation_id=cid, task_id='task', turn_id=anchor.turn_id,
+        cancellation_event=asyncio.Event(), replay_checkpoint_callback=save)
+    runtime.checkpoint_base = replay
+    runtime.knowledge_input_provider = new_facts.checkpoint
+    await runtime.safe_point(SafePoint.BEFORE_MODEL, replay_payload={'messages':p.messages})
+    from services.knowledge_workspace.runtime import previous_sources
+    for _ in range(2):
+        earlier = await previous_sources(handler, anchor, user, cid, runtime.checkpoint_base, {old.id})
+        assert [source.id for source in earlier] == [old.id]
+        await runtime.safe_point(SafePoint.AFTER_TOOL, replay_payload={'messages':p.messages})
+    handler._personal_context_allowed = False
+    from core.exceptions import AppException
+    with pytest.raises(AppException) as caught:
+        await previous_sources(handler, anchor, user, cid, runtime.checkpoint_base, {old.id})
+    assert caught.value.code == 'KNOWLEDGE_NOT_FOUND'

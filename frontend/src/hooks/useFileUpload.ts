@@ -1,3 +1,4 @@
+import { useDraftScope, useDraftState } from './useDraftSlot';
 /**
  * 文件上传 Hook（通用文档/数据/文本文件）
  *
@@ -6,7 +7,7 @@
  * 图片走 useImageUpload。
  */
 
-import { useState, type ChangeEvent } from 'react';
+import { type ChangeEvent } from 'react';
 import { uploadFile, type UploadFileResponse } from '../services/fileUpload';
 import { logger } from '../utils/logger';
 
@@ -40,8 +41,9 @@ export interface UploadedFile {
 }
 
 export function useFileUpload() {
-  const [files, setFiles] = useState<UploadedFile[]>([]);
-  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [files, setFiles] = useDraftState<UploadedFile[]>([]);
+  const owner = useDraftScope()?.owner;
+  const [uploadError, setUploadError] = useDraftState<string | null>(null, false);
 
   const validateFile = (file: File, maxSizeMB?: number): string | null => {
     const maxSize = maxSizeMB ? maxSizeMB * 1024 * 1024 : DEFAULT_MAX_SIZE;
@@ -86,7 +88,7 @@ export function useFileUpload() {
 
     for (const nf of newFiles) {
       try {
-        const result: UploadFileResponse = await uploadFile(nf.file);
+        const result: UploadFileResponse = await uploadFile(nf.file, owner);
         setFiles((prev) =>
           prev.map((f) =>
             f.id === nf.id

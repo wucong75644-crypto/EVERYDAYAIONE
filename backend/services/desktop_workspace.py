@@ -21,9 +21,8 @@ from services.file_executor import FileExecutor
 from services.workspace_coordination import drain_file_task, finish_file_io as io, workspace_lock
 
 
-def build_workspace(storage, *, settings=None):
+def build_workspace(storage, *, db, settings=None):
     from core.config import get_settings
-    from core.database import get_db
     from services.oss_service import get_oss_service
 
     settings = settings or get_settings()
@@ -34,7 +33,7 @@ def build_workspace(storage, *, settings=None):
         base = Path(settings.file_workspace_root)
         if not base.is_absolute() or base == Path('/'):
             return None
-        return DesktopWorkspace(base, Registry(get_db()), get_oss_service(), storage,
+        return DesktopWorkspace(base, Registry(db), get_oss_service(), storage,
                                 chat=getattr(settings, 'desktop_workspace_chat', True),
                                 edit=getattr(settings, 'desktop_workspace_edit', True),
                                 outputs=getattr(settings, 'desktop_workspace_outputs', True),

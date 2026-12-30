@@ -11,6 +11,9 @@ ImageHandler 多图批次生成单元测试
 """
 
 import pytest
+from contextlib import contextmanager
+from copy import deepcopy
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -22,6 +25,7 @@ backend_dir = Path(__file__).parent.parent
 if str(backend_dir) not in sys.path:
     sys.path.insert(0, str(backend_dir))
 
+from services.adapters.types import ModelProvider
 from services.handlers.image_handler import ImageHandler
 from services.handlers.base import TaskMetadata
 
@@ -41,10 +45,12 @@ class MockImageAdapter:
         self.fail_indices = fail_indices or set()
         self.call_count = 0
         self.generate_calls = []
-        self.provider = MagicMock(value="kie")
+        self.provider = ModelProvider.KIE
         self.supports_resolution = False
 
     async def generate(self, **kwargs):
+        assert kwargs["_legacy_single_submit"] is True
+        assert kwargs["wait_for_result"] is False
         index = self.call_count
         self.call_count += 1
         self.generate_calls.append(kwargs)
@@ -62,78 +68,92 @@ class MockImageDB:
     """简化 DB mock"""
 
     def __init__(self):
-        self._inserted_tasks = []
-        self._users = []
+        self.rows = {"tasks": [], "credit_transactions": [], "users": []}
+        self.updates = []
 
-    def table(self, name: str):
+    @property
+    def _inserted_tasks(self):
+        return self.rows["tasks"]
+
+    @contextmanager
+    def transaction(self):
+        before = deepcopy(self.rows)
+        try:
+            yield self
+        except BaseException:
+            self.rows = before
+            raise
+
+    def table(self, name):
         return MockImageTableChain(self, name)
 
-    def set_users(self, users: list):
-        self._users = users
+    def set_users(self, users):
+        self.rows["users"] = deepcopy(users)
 
-    def rpc(self, fn_name: str, params: dict = None):
-        mock = MagicMock()
-        if fn_name == "deduct_credits_atomic":
-            mock.execute.return_value = MagicMock(
-                data={"success": True, "new_balance": 90}
-            )
-        else:
-            mock.execute.return_value = MagicMock(data={"success": True})
-        return mock
+    def rpc(self, fn_name, params):
+        assert fn_name == 'atomic_refund_credits'
+
+        def execute():
+            debit, = [d for d in self.rows["credit_transactions"] if d["id"] == params["p_transaction_id"]]
+            assert debit["status"] == "pending"
+            debit["status"] = "refunded"
+            user, = [u for u in self.rows["users"] if u["id"] == debit["user_id"]]
+            user["credits"] += debit["amount"]
+            return SimpleNamespace(data={"refunded": True, "amount": debit["amount"], "user_id": user["id"]})
+
+        return SimpleNamespace(execute=execute)
 
 
 class MockImageTableChain:
-    """Mock 链式调用"""
+    """Apply the real dispatch filters and return snapshots, including task CAS updates."""
 
-    def __init__(self, db: MockImageDB, table_name: str):
-        self._db = db
-        self._table = table_name
-        self._filters = {}
+    def __init__(self, db, table_name):
+        self.db, self.name = db, table_name
+        self.filters = {}
+        self.one = False
+        self.changes = self.new = None
 
     def select(self, fields="*"):
         return self
 
     def insert(self, data):
-        if self._table == "tasks":
-            self._db._inserted_tasks.append(data)
+        self.new = deepcopy(data)
+        if self.name == "tasks":
+            self.new.setdefault("version", 1)
+        if self.name == "credit_transactions":
+            self.new.setdefault("expires_at", None)
         return self
 
     def update(self, data):
+        self.changes = deepcopy(data)
         return self
 
     def eq(self, field, value):
-        self._filters[field] = value
+        self.filters[field] = value
         return self
+
+    def is_(self, field, value):
+        assert value == "null"
+        return self.eq(field, None)
 
     def single(self):
-        self._single = True
-        return self
-
-    def maybe_single(self):
-        self._single = True
+        self.one = True
         return self
 
     def execute(self):
-        result = MagicMock()
-        if self._table == "users":
-            filtered = self._db._users
-            for f, v in self._filters.items():
-                filtered = [u for u in filtered if u.get(f) == v]
-            result.data = filtered[0] if filtered else None
-        elif self._table == "credit_transactions":
-            if hasattr(self, '_single') and self._single:
-                # maybe_single / single 返回单个 dict
-                result.data = {
-                    "id": self._filters.get("id", "tx_mock"),
-                    "user_id": "user_1",
-                    "amount": 5,
-                    "status": "pending",
-                }
-            else:
-                result.data = [{}]
-        else:
-            result.data = []
-        return result
+        rows = self.db.rows[self.name]
+        if self.new is not None:
+            rows.append(self.new)
+            return SimpleNamespace(data=[deepcopy(self.new)])
+        matches = [row for row in rows if all(row[k] == v for k, v in self.filters.items())]
+        if self.changes is not None:
+            for row in matches:
+                row.update(self.changes)
+                if self.name == "tasks":
+                    self.db.updates.append((row["id"], deepcopy(self.changes)))
+        if self.one:
+            assert len(matches) == 1
+        return SimpleNamespace(data=deepcopy(matches[0] if self.one else matches))
 
 
 # ============ 测试 ============
@@ -303,21 +323,33 @@ class TestImageHandlerPartialFailure:
 
         assert adapter.call_count == 4  # 全部尝试
         assert len(db._inserted_tasks) == 4  # 每个 Provider 尝试都先落本地 task
+        assert [row["external_task_id"] for row in db._inserted_tasks] == [
+            "ext_task_0", None, "ext_task_2", None,
+        ]
+        assert [row["status"] for row in db.rows["credit_transactions"]] == [
+            "pending", "refunded", "pending", "refunded",
+        ]
 
     @pytest.mark.asyncio
     async def test_local_task_is_saved_before_provider_and_then_bound(self, db, metadata):
         """Provider 返回的外部 ID 应回填同一条预先创建的本地 task。"""
         handler = ImageHandler(db)
         adapter = MockImageAdapter()
-        handler._lock_credits = MagicMock(return_value="tx_1")
-        handler._save_task = MagicMock()
-        handler._update_task_by_id = MagicMock()
+        handler._lock_credits = MagicMock(wraps=handler._lock_credits)
+        handler._save_task = MagicMock(wraps=handler._save_task)
+        before_send = []
+
+        async def send(**kwargs):
+            before_send.append(deepcopy(db._inserted_tasks))
+            return await MockImageAdapter.generate(adapter, **kwargs)
+
+        adapter.generate = send
 
         result = await handler._create_single_task(
             adapter=adapter,
             index=0,
             batch_id="batch_1",
-            generate_kwargs={"prompt": "test"},
+            generate_kwargs={"prompt": "test", "wait_for_result": False},
             message_id="msg_1",
             conversation_id="conv_1",
             user_id="user_1",
@@ -334,9 +366,13 @@ class TestImageHandlerPartialFailure:
         assert save_kwargs["local_task_id"] == local_task_id
         assert save_kwargs["task_id"] == local_task_id
         assert save_kwargs["defer_external_task_id"] is True
-        handler._update_task_by_id.assert_called_once()
-        assert handler._update_task_by_id.call_args.args[0] == local_task_id
-        assert handler._update_task_by_id.call_args.args[1]["external_task_id"] == "ext_task_0"
+        [saved], = before_send
+        assert saved["id"] == local_task_id and saved["external_task_id"] is None
+        assert saved["request_params"]["_legacy_dispatch_v1"]["phase"] == "submitting"
+        (bound_id, receipt), = [(key, row) for key, row in db.updates if row.get("external_task_id")]
+        assert bound_id == local_task_id
+        assert receipt["external_task_id"] == "ext_task_0"
+        assert receipt["request_params"]["_legacy_dispatch_v1"]["phase"] == "accepted"
 
     @pytest.mark.asyncio
     @patch("services.adapters.factory.create_image_adapter")
@@ -531,7 +567,7 @@ class TestImageHandlerErrorHandling:
             adapter=mock_adapter,
             index=0,
             batch_id="batch_1",
-            generate_kwargs={"prompt": "test"},
+            generate_kwargs={"prompt": "test", "wait_for_result": False},
             message_id="msg_1",
             conversation_id="conv_1",
             user_id="user_1",
@@ -553,16 +589,10 @@ class TestImageHandlerErrorHandling:
     @pytest.mark.asyncio
     async def test_refund_failure_in_api_error_path_no_crash(self):
         """API 失败 + refund 也失败 → 不崩溃"""
-        handler, db = self._make_handler()
-
-        # mock adapter.generate 失败
-        mock_adapter = MagicMock()
-        mock_adapter.generate = AsyncMock(side_effect=Exception("API timeout"))
-        mock_adapter.close = AsyncMock()
-        mock_adapter.provider = MagicMock(value="kie")
-
-        # _lock_credits 成功
-        handler._lock_credits = MagicMock(return_value="tx_1")
+        db = MockImageDB()
+        db.set_users([{"id": "user_1", "credits": 1000, "status": "active"}])
+        handler = ImageHandler(db)
+        mock_adapter = MockImageAdapter(fail_indices={0})
 
         # _refund_credits 也失败
         handler._refund_credits = MagicMock(side_effect=Exception("refund DB down"))
@@ -577,7 +607,7 @@ class TestImageHandlerErrorHandling:
             adapter=mock_adapter,
             index=0,
             batch_id="batch_1",
-            generate_kwargs={"prompt": "test"},
+            generate_kwargs={"prompt": "test", "wait_for_result": False},
             message_id="msg_1",
             conversation_id="conv_1",
             user_id="user_1",
@@ -589,6 +619,9 @@ class TestImageHandlerErrorHandling:
         )
 
         assert result is None
+        assert mock_adapter.call_count == 1
+        handler._refund_credits.assert_called_once_with(db._inserted_tasks[0]["credit_transaction_id"])
+        assert db._inserted_tasks[0]["status"] == "failed"
 
 
 if __name__ == "__main__":

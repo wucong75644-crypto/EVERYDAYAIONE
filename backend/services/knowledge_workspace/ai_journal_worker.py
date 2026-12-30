@@ -1,4 +1,5 @@
 """Recoverable personal-task consolidation; no journal writes in the answer path."""
+from core.database_guard import require_database_ready
 import asyncio
 import re
 from contextlib import suppress
@@ -76,6 +77,7 @@ class JournalWorker:
                 s = get_settings()
                 if s.knowledge_ai_journal_enabled and s.knowledge_workspace_enabled:
                     try:
+                        require_database_ready()
                         candidates = await asyncio.to_thread(self.candidates)
                         self.jobs.dispatch([(str(j['id']), str(j['actor_id']), str(j['org_id']),
                                              lambda j=j: self.execute(j)) for j in candidates])

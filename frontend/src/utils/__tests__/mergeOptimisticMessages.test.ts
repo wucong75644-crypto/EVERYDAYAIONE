@@ -243,3 +243,13 @@ describe('mergeOptimisticMessages', () => {
     expect(result[4].id).toBe('streaming-img');
   });
 });
+
+it('does not use equal content to substitute for an identified new send', () => {
+  const old = createMessage({ id: 'old', client_request_id: 'one' });
+  const same = createMessage({ id: 'temp-1', client_request_id: 'two' });
+  const ids = mergeOptimisticMessages([old], {
+    streamingMessageId: null,
+    optimisticMessages: [same, createMessage({ id: 'optimistic', client_request_id: 'one' })],
+  }).map(m => m.id);
+  expect(ids).toEqual(['old', 'temp-1']);
+});

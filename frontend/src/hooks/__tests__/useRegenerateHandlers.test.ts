@@ -17,7 +17,13 @@ import { toast } from 'react-hot-toast';
 // Mock sendMessage
 const mockSendMessage = vi.fn();
 const mockImageReplay = vi.fn();
-vi.mock('../../services/chatImage', () => ({ chatImageService: { replay: (...args: unknown[]) => mockImageReplay(...args) } }));
+const mockDetails = vi.fn();
+beforeEach(() => {
+  mockDetails.mockImplementation(async (id: string) => ({
+    can_replay: true, current_attempt: true, task_id: id, message_id: id === 'old' ? 'slot' : 'msg-1',
+  }));
+});
+vi.mock('../../services/chatImage', () => ({ chatImageService: { details: (...args: unknown[]) => mockDetails(...args), replay: (...args: unknown[]) => mockImageReplay(...args) } }));
 vi.mock('../../services/messageSender', async () => {
   const actual = await vi.importActual('../../services/messageSender');
   return {
@@ -135,7 +141,7 @@ describe('useRegenerateHandlers', () => {
     expect(mockSendMessage).not.toHaveBeenCalled();
   });
 
-  it('should call sendMessage with "retry" operation for error messages', async () => {
+  it('explicit regeneration creates a new request instead of inferring non-delivery from failure', async () => {
     const { result } = renderHook(() =>
       useRegenerateHandlers({
         conversationId: 'conv-1',
@@ -158,14 +164,14 @@ describe('useRegenerateHandlers', () => {
 
     expect(mockSendMessage).toHaveBeenCalledWith(
       expect.objectContaining({
-        operation: 'retry',
+        operation: 'regenerate',
         originalMessageId: 'failed-msg',
         conversationId: 'conv-1',
       })
     );
   });
 
-  it('should retry failed media messages without legacy is_error', async () => {
+  it('does not reset a failed media slot merely because its status is failed', async () => {
     const { result } = renderHook(() =>
       useRegenerateHandlers({ conversationId: 'conv-1', setMessages: vi.fn() })
     );
@@ -181,7 +187,7 @@ describe('useRegenerateHandlers', () => {
     });
 
     expect(mockSendMessage).toHaveBeenCalledWith(expect.objectContaining({
-      operation: 'retry',
+      operation: 'regenerate',
       originalMessageId: 'failed-image',
     }));
   });
@@ -366,6 +372,7 @@ describe('useRegenerateHandlers', () => {
     expect(mockSendMessage).toHaveBeenCalledWith(
       expect.objectContaining({
         params: {
+          _reply_source: { id: 'user-msg-1' },
           thinking_effort: 'high',
           thinking_mode: 'deep_think',
         },
@@ -399,7 +406,7 @@ describe('useRegenerateHandlers', () => {
     await act(async () => { await result.current.handleRegenerateSingle(target, 2, input); });
     expect(mockSendMessage).toHaveBeenCalledWith(expect.objectContaining({
       generationType: 'image_ecom', operation: 'regenerate_single', originalMessageId: target.id,
-      content: input.content, params: { image_index: 2 },
+      content: input.content, params: { image_index: 2, _reply_source: { id: input.id } },
     }));
   });
 
@@ -465,10 +472,38 @@ describe('chat image retry slot identity', () => {
     await act(async () => {
       const first = result.current.handleRegenerate(original, createUserMessage());
       const second = result.current.handleRegenerate(original, createUserMessage());
+      await Promise.resolve();
       expect(mockImageReplay).toHaveBeenCalledOnce();
       resolve({ task_id: 'retry', message_id: 'slot', submission_state: 'queued' });
       await Promise.all([first, second]);
     });
     expect(setMessages).toHaveBeenCalledOnce();
   });
+});
+
+it('checks replay permission before sending a frozen image', async () => {
+  vi.clearAllMocks();
+  sessionStorage.clear();
+  mockDetails.mockResolvedValueOnce({ task_id: 'old', message_id: 'slot', can_replay: false });
+  const { result } = renderHook(() => useRegenerateHandlers({ conversationId: 'conv-1', setMessages: vi.fn() }));
+  const target = createTestMessage({ id: 'slot', generation_params: { origin: 'chat_image', task_id: 'old' } });
+  await act(() => result.current.handleRegenerate(target, createUserMessage()));
+  expect(mockImageReplay).not.toHaveBeenCalled();
+  expect(mockSendMessage).not.toHaveBeenCalled();
+});
+
+it('refuses a conflicting turn or unknown submission and coalesces clicks on the same reply', async () => {
+  vi.clearAllMocks();
+  const { result } = renderHook(() => useRegenerateHandlers({ conversationId: 'conv-1', setMessages: vi.fn() }));
+  const target = createTestMessage({ reply_to_message_id: 'original', turn_id: 'turn' });
+  const source = createUserMessage({ id: 'original', turn_id: 'turn' });
+  await act(() => result.current.handleRegenerate(target, createUserMessage({ id: 'other', turn_id: 'turn' })));
+  await act(() => result.current.handleRegenerateSingle(target, 0, { ...source, turn_id: 'other' }));
+  await act(() => result.current.handleRegenerate({ ...target, generation_params: { submission_state: 'uncertain' } }, source));
+  expect(mockSendMessage).not.toHaveBeenCalled();
+  await act(async () => {
+    await Promise.all([result.current.handleRegenerate(target, source), result.current.handleRegenerate(target, source)]);
+  });
+  expect(mockSendMessage).toHaveBeenCalledOnce();
+  expect(mockSendMessage.mock.calls[0][0].params._reply_source).toMatchObject({ id: source.id, turn: source.turn_id });
 });

@@ -21,6 +21,7 @@ from schemas.message import (
     serialize_content_part,
 )
 from services.handlers.base import BaseHandler, TaskMetadata
+from services.handlers.media_dispatch import close_adapter, fail_unsubmitted, submit_once
 from services.handlers.image_request_settings import (
     build_image_generate_kwargs,
     resolve_image_generation_settings,
@@ -69,15 +70,17 @@ class ImageHandler(BaseHandler):
                 or owner.execution_mode != "interactive" or owner.workspace_user_id != owner.user_id):
             raise PermissionError("CHAT_IMAGE_TRUSTED_CONTEXT_REQUIRED")
         parent = await asyncio.to_thread(lambda: owner.db.table("tasks").select(
-            "id,user_id,org_id,conversation_id,turn_id,input_message_id,base_context_revision,request_params"
+            "id,user_id,org_id,conversation_id,turn_id,input_message_id,base_context_revision,request_params,delivery_context"
         ).eq("id",owner.task_id).single().execute().data)
         if (not parent or parent.get("user_id") != owner.user_id or parent.get("org_id") != owner.org_id
                 or parent.get("conversation_id") != owner.conversation_id
                 or parent.get("base_context_revision") is None):
             raise PermissionError("CHAT_IMAGE_PARENT_DENIED")
         scoped=ScopedDatabaseClient(self.db,DatabaseScope(owner.user_id,owner.org_id,DatabaseAccessKind.RUNTIME))
-        from services.agent.image.ecommerce_planner.workflow import binding, KEY
-        workflow = binding((parent.get("request_params") or {}).get(KEY))
+        from services.task_execution.chat_grant import guard_unbound
+        guard_unbound(owner, parent, call_id)
+        from services.handlers.chat_image_preparation import parent_binding
+        workflow = parent_binding(parent, owner)
         composition = (parent.get('request_params') or {}).get('_skill_composition')
         if composition is not None:
             from services.skills.coordination import Composition
@@ -108,6 +111,18 @@ class ImageHandler(BaseHandler):
                         raise ValueError('TASK_IMAGE_STATE_OWNER_CHANGED')
                     if managed and logical['state']['root_task_id']!=str(task_state.root_task_id):
                         raise ValueError('TASK_IMAGE_STATE_OWNER_CHANGED')
+                    # Bind only this verification to current access. The saved plan
+                    # and its original reviewer cannot authorize data reuse.
+                    if any('native.read.result' in a.get('validations', ())
+                           for a in logical['state'].get('artifacts', ())):
+                        provider = getattr(getattr(task_operations, 'runtime', None),
+                                           'task_result_context_provider', None)
+                        if callable(provider):
+                            resolver.result_context = await provider()
+                        else:
+                            from services.tools.runtime_context import refresh_context
+                            tools = owner.tool_runtime
+                            resolver.result_context = await refresh_context(owner, tools.context(), tools.registry)
                     await asyncio.to_thread(verify_native_resources,logical['state'],call_id,original_arguments,normalized,refs,native=resolver)
                 elif task_operations is not None or managed:
                     raise ValueError('TASK_IMAGE_STATE_OWNER_CHANGED')
@@ -164,7 +179,10 @@ class ImageHandler(BaseHandler):
             await predecessor[0].wait()
         if owner.cancellation_event is not None and owner.cancellation_event.is_set():
             raise asyncio.CancelledError()
-        if plan_proof:
+        from services.task_execution.batch_admission import accept_reviewed, needs_review
+        if needs_review(owner, call_id):
+            result = await asyncio.to_thread(accept_reviewed, scoped, owner, snapshot, normalized)
+        elif plan_proof:
             result=await asyncio.to_thread(lambda:scoped.rpc("accept_chat_ecom_plan_image",{
                 "p_parent_task_id":owner.task_id,"p_execution_token":token,"p_snapshot":snapshot,
                 "p_org_id":owner.org_id,"p_plan_id":plan_proof["plan_id"],
@@ -257,6 +275,10 @@ class ImageHandler(BaseHandler):
         3. 循环创建 N 个本地任务（绑定 Turn → 锁积分 → API 调用）
         4. 返回 client_task_id
         """
+        # A lost acknowledgement must leave a usable client subscription.
+        if not metadata.client_task_id:
+            metadata.client_task_id = str(uuid.uuid4())
+
         # 1. 提取参数
         prompt = self._extract_text_content(content)
         image_urls = self._extract_image_urls(content)
@@ -357,7 +379,7 @@ class ImageHandler(BaseHandler):
                 if ext_task_id:
                     tasks_created.append(ext_task_id)
         finally:
-            await adapter.close()
+            await close_adapter(adapter)
 
         if not tasks_created:
             from core.exceptions import AppException
@@ -394,7 +416,7 @@ class ImageHandler(BaseHandler):
         创建单个图片生成任务（创建并绑定本地 task → 锁积分 → API）
 
         Returns:
-            external_task_id 或 None（失败时）
+            供应商任务号或待核时的客户端订阅号，明确失败返回 None
         """
         local_task_id = str(uuid.uuid4())
         transaction_id = self._lock_credits(
@@ -438,8 +460,9 @@ class ImageHandler(BaseHandler):
             return None
 
         try:
-            result = await adapter.generate(**generate_kwargs)
-            external_task_id = result.task_id
+            return await submit_once(
+                self.db, adapter, generate_kwargs, local_task_id, model_id, transaction_id,
+            )
         except Exception as e:
             try:
                 self._refund_credits(transaction_id)
@@ -468,49 +491,8 @@ class ImageHandler(BaseHandler):
                 retry_result = None
             if retry_result:
                 return retry_result
-            self._update_task_by_id(
-                local_task_id,
-                {
-                    "status": "failed",
-                    "error_message": str(e),
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                },
-            )
+            fail_unsubmitted(self.db, local_task_id, e)
             return None
-
-        try:
-            self._update_task_by_id(
-                local_task_id,
-                {
-                    "external_task_id": external_task_id,
-                    "error_message": None,
-                },
-            )
-        except Exception as update_err:
-            logger.critical(
-                f"Image external task binding failed, refunding | "
-                f"local_task_id={local_task_id} | external_task_id={external_task_id} | "
-                f"batch_id={batch_id} | transaction_id={transaction_id} | "
-                f"error={update_err}"
-            )
-            try:
-                self._refund_credits(transaction_id)
-            except Exception as refund_err:
-                logger.critical(
-                    f"Image external task binding refund also failed | "
-                    f"tx={transaction_id} | error={refund_err}"
-                )
-            self._update_task_by_id(
-                local_task_id,
-                {
-                    "status": "failed",
-                    "error_message": str(update_err),
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                },
-            )
-            return None
-
-        return external_task_id
 
     async def _attempt_image_sync_retry(
         self,
@@ -553,25 +535,44 @@ class ImageHandler(BaseHandler):
                 f"{model_id} → {new_model}"
             )
 
-            from services.adapters.factory import create_image_adapter
+            from config.kie_models import calculate_image_cost, get_model_config
+            from services.adapters.factory import create_image_adapter, get_image_model_config
+            from services.adapters.types import ModelProvider
+
+            config = get_image_model_config(new_model)
+            if not config or config.get("provider") != ModelProvider.KIE:
+                return None
+            resolution = generate_kwargs.get("resolution")
+            pricing = get_model_config(new_model)
+            if not pricing or (resolution and resolution not in pricing.get("supported_resolutions", ())):
+                return None
+            cost = calculate_image_cost(new_model, image_count=1, resolution=resolution)
+            if cost["user_credits"] != per_image_credits:
+                return None
 
             new_adapter = create_image_adapter(
                 new_model, shadow_user_id=user_id, shadow_org_id=self.org_id,
             )
-            new_tx = self._lock_credits(
-                task_id=local_task_id,
-                user_id=user_id,
-                amount=per_image_credits,
-                reason=f"Image[{index}] retry: {new_model}",
-                org_id=self.org_id,
-            )
+            try:
+                new_tx = self._lock_credits(
+                    task_id=local_task_id,
+                    user_id=user_id,
+                    amount=per_image_credits,
+                    reason=f"Image[{index}] retry: {new_model}",
+                    org_id=self.org_id,
+                )
+            except BaseException:
+                await close_adapter(new_adapter)
+                raise
 
             try:
                 new_kwargs = {**generate_kwargs}
                 new_kwargs["callback_url"] = self._build_callback_url(
                     new_adapter.provider.value
                 )
-                result = await new_adapter.generate(**new_kwargs)
+                return await submit_once(
+                    self.db, new_adapter, new_kwargs, local_task_id, new_model, new_tx, retry=True,
+                )
             except Exception as retry_err:
                 try:
                     self._refund_credits(new_tx)
@@ -584,48 +585,7 @@ class ImageHandler(BaseHandler):
                 )
                 continue
             finally:
-                await new_adapter.close()
-
-            # API 成功 → 更新同一条本地 task。重试不创建第二条批次记录。
-            try:
-                retry_params = {
-                    **params,
-                    "_retried": True,
-                    "_retry_from_model": model_id,
-                }
-                self._update_task_by_id(
-                    local_task_id,
-                    {
-                        "external_task_id": result.task_id,
-                        "model_id": new_model,
-                        "status": "pending",
-                        "request_params": {
-                            "prompt": prompt,
-                            "model": new_model,
-                            **self._serialize_params(retry_params),
-                        },
-                        "credits_locked": per_image_credits,
-                        "credit_transaction_id": new_tx,
-                        "error_message": None,
-                        "completed_at": None,
-                        "started_at": datetime.now(timezone.utc).isoformat(),
-                    },
-                )
-            except Exception as save_err:
-                logger.critical(
-                    f"Image retry task update failed, refunding | index={index} | "
-                    f"local_task_id={local_task_id} | "
-                    f"external_task_id={result.task_id} | tx={new_tx} | error={save_err}"
-                )
-                try:
-                    self._refund_credits(new_tx)
-                except Exception as refund_err:
-                    logger.critical(
-                        f"Image retry _save_task refund also failed | tx={new_tx} | "
-                        f"error={refund_err}"
-                    )
-                return None
-            return result.task_id
+                await close_adapter(new_adapter)
 
         return None
 
@@ -734,6 +694,7 @@ class ImageHandler(BaseHandler):
             # 任务在 Provider 调用前已进入 pending，便于超时清理发现提交中断。
             task_data["started_at"] = datetime.now(timezone.utc).isoformat()
 
+        task_data["request_params"].pop("_legacy_dispatch_v1", None)
         self._insert_task_with_turn_binding(task_data, metadata)
 
         logger.info(

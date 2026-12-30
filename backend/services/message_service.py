@@ -159,7 +159,14 @@ class MessageService:
                 )
                 raise NotFoundError("消息不存在")
 
-            return format_message(result.data)
+            message = format_message(result.data)
+            if (org_id and result.data.get("org_id") == org_id and message["role"] == "assistant"
+                    and any(isinstance(block, dict) and block.get("type") == "form"
+                            for block in message["content"])):
+                import asyncio
+                from services.scheduler.chat_form_receipts import project_receipts
+                return await asyncio.to_thread(project_receipts, self.db, user_id, org_id, message)
+            return message
         except (NotFoundError, PermissionDeniedError):
             raise
         except Exception as e:
@@ -243,7 +250,11 @@ class MessageService:
             )
 
             result = query_builder.execute()
+            import json
             messages = [format_message(msg) for msg in result.data]
+            # SQL searches raw JSON. A private field alone must not disclose a hit.
+            messages = [msg for msg in messages if query_stripped.casefold() in
+                        json.dumps(msg["content"], ensure_ascii=False).casefold()]
 
             logger.info(
                 f"Messages searched | conversation_id={conversation_id} | "

@@ -96,12 +96,23 @@ function completeConversation(
   tabSync.broadcast('message_completed', { conversationId, messageId });
 }
 
-function notifyMessageDone(messageData: Record<string, unknown> | undefined, enabled: boolean): void {
-  if (!enabled) return;
-  const isFailed = messageData?.status === 'failed';
-  if (isFailed) toast.error('生成失败');
-  else if (!(messageData?.role === 'assistant'
-    && Array.isArray(messageData.content) && messageData.content.length === 0)) {
+function notifyMessageDone(message: Record<string, unknown> | undefined): void {
+  if (message?.status === 'failed') {
+    toast.error('生成失败');
+    return;
+  }
+  // message_done closes a chat turn even when its tools never ran.
+  // A media batch can also be marked completed with failed output slots.
+  if (message?.status !== 'completed' || !Array.isArray(message.content)) return;
+  const params = message.generation_params as Message['generation_params'];
+  const generationType = params?.type ?? (params?.origin === 'chat_image' ? 'image'
+    : params?.origin === 'agent_video' ? 'video' : undefined);
+  const type = generationType === 'image_ecom' ? 'image' : generationType;
+  if (type !== 'image' && type !== 'video' && type !== 'audio') return;
+  const outputs = message.content.filter(part => part?.type === type);
+  const expected = type === 'image' ? params?.num_images : 1;
+  if (outputs.length > 0 && (expected == null || outputs.length === expected)
+    && outputs.every(part => !part.failed && typeof part.url === 'string' && part.url.trim())) {
     toast.success('生成完成');
   }
 }
@@ -136,10 +147,10 @@ export function handleMessageDone(deps: HandlerDeps, msg: WSIncomingMessage): vo
   const effectiveMessageId = message_id
     || (typeof messageData?.id === 'string' ? messageData.id : undefined);
   const params = messageData?.generation_params as Record<string, unknown> | undefined;
+  const existing = effectiveMessageId ? deps.getStore().getMessage(effectiveMessageId) : undefined;
   const childMedia = isIndependentMediaChild(params?.origin)
-    || isIndependentMediaChild(effectiveMessageId
-      ? deps.getStore().getMessage(effectiveMessageId)?.generation_params?.origin : undefined);
-  if (staleImageAttempt(effectiveMessageId ? deps.getStore().getMessage(effectiveMessageId) : undefined, task_id, messageData)) {
+    || isIndependentMediaChild(existing?.generation_params?.origin);
+  if (staleImageAttempt(existing, task_id, messageData)) {
     if (task_id) cleanupTaskSubscription(deps, task_id);
     return;
   }
@@ -176,7 +187,9 @@ export function handleMessageDone(deps: HandlerDeps, msg: WSIncomingMessage): vo
   if (!childMedia) completeConversation(deps, effectiveConversationId, effectiveMessageId, isNewlyCompleted);
   // Child tasks have no input-operation callback to refresh their settled balance.
   if (childMedia && isNewlyCompleted) void useAuthStore.getState().refreshUser();
-  notifyMessageDone(messageData, isNewlyCompleted);
+  const replay = existing?.status === messageData?.status
+    && (!task_id || !existing?.generation_params?.task_id || existing.generation_params.task_id === task_id);
+  if (isNewlyCompleted && !replay) notifyMessageDone(messageData);
   notifyWorkspaceChanged(messageData);
 }
 
@@ -306,48 +319,28 @@ export function handleImagePartialUpdate(
   }
 }
 
-/** Apply the acknowledgement for a natural-language pause/cancel command. */
-export function handleControlResult(
-  deps: HandlerDeps,
-  msg: WSIncomingMessage,
-): void {
-  const payload = (msg.payload || {}) as {
-    action?: 'pause' | 'resume' | 'cancel';
-    outcome?: string;
-  };
-  const action = payload.action;
-  const conversationId = msg.conversation_id;
-  const messageId = msg.message_id
-    || (conversationId ? deps.getStore().getStreamingMessageId(conversationId) : undefined);
-  if (!action || !conversationId) return;
-
-  logger.info('ws:control', 'control_result', {
-    action,
-    outcome: payload.outcome,
-    taskId: msg.task_id,
-    messageId,
-  });
-
-  if (action === 'resume') return;
-  if (messageId) {
-    const existing = deps.getStore().getMessage(messageId);
-    const alreadyMarked = existing?.content.some((part) => part.type === 'interrupt_marker');
-    const reason = action === 'pause' ? 'user_pause' : 'user_cancel';
-    deps.getStore().updateMessage(messageId, {
-      status: 'interrupted',
-      content: alreadyMarked
-        ? existing!.content
-        : [
-            ...(existing?.content || []),
-            {
-              type: 'interrupt_marker',
-              interrupted_at: new Date().toISOString(),
-              reason,
-            },
-          ],
-    });
+/** A control receipt is not a message snapshot. Preserve the currently
+ * streaming message and its tools until the owner publishes real state. */
+export function handleControlResult(deps: HandlerDeps, msg: WSIncomingMessage): void {
+  const {action, outcome, execution_attempt: attempt} = msg.payload ?? {};
+  const {conversation_id: conversation, message_id: messageId, task_id: taskId} = msg;
+  if (!conversation || !messageId || !taskId || !action) return;
+  const store = deps.getStore();
+  const source = store.getMessage(messageId);
+  const cursor = deps.deliveryCursorRef?.current.get(taskId);
+  const active = store.getStreamingMessageId(conversation);
+  if (!source || source.conversation_id !== conversation || (active && active !== messageId)
+      || (source.task_id && source.task_id !== taskId)
+      || source.status === 'completed' || source.status === 'failed'
+      || isIndependentMediaChild(source.generation_params?.origin)
+      || (cursor && cursor.executionAttempt !== attempt)
+      || (source.execution_attempt !== undefined && source.execution_attempt !== attempt)) return;
+  if (outcome === 'requested') {
+    toast(action === 'pause' ? '已请求暂停，等待安全保存。' : '已请求停止，等待实际结果。');
+    return;
   }
-  if (msg.task_id) cleanupTaskSubscription(deps, msg.task_id);
-  deps.getStore().completeStreaming(conversationId);
-  deps.getStore().setIsSending(false);
+  // Subscription snapshots include delivery state and a monotonic attempt.
+  // Never synthesize an interrupt marker from a control command.
+  store.markForceRefresh(conversation);
+  deps.send({type:'subscribe', payload:{task_id: taskId}});
 }

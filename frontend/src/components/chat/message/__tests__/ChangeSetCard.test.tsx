@@ -62,6 +62,30 @@ describe('ChangeSetCard', () => {
     expect(screen.queryByText('流程已结束')).not.toBeInTheDocument();
   });
 
+  it('distinguishes approved sources without showing raw URLs or claiming a trial', async () => {
+    vi.mocked(changeSetService.get).mockResolvedValue(makeChangeSet({
+      plan_snapshot: { candidate: { output_contract: { evidence_version: 1, allow_partial: false,
+        goals: [{ id: 'secret', kind: 'file', format: 'xlsx', period: '2026-08',
+          sources: ['https://user:secret@a.example/private?token=secret', '/private/secret'] }] } } },
+      checks: [{ ...makeChangeSet().checks[0], status: 'skipped', result: { full_run: false } }],
+    }));
+    render(<ChangeSetCard changeSetId="change-1" />);
+    expect(await screen.findByText('执行范围检查')).toBeVisible();
+    expect(screen.getByText(/目标 1 · 文件至少 1 项.*来源 1（a.example）、来源 2.*期间 2026-08/)).toBeVisible();
+    expect(screen.queryByText(/private|secret|完整试跑/)).toBeNull();
+  });
+
+  it('shows missing evidence from a full trial', async () => {
+    vi.mocked(changeSetService.get).mockResolvedValue(makeChangeSet({
+      checks: [{ ...makeChangeSet().checks[0], status: 'failed', result: { full_run: true,
+        completion_gate: { passed: false, coverage: { status: 'missing',
+          goals: [{ kind: 'read', matched: 0, minimum: 1, status: 'missing', missing_sources: 1 }] } } } }],
+    }));
+    render(<ChangeSetCard changeSetId="change-1" />);
+    expect(await screen.findByText('完整试跑')).toBeVisible();
+    expect(screen.getByText(/还缺 1 个来源/)).toBeVisible();
+  });
+
   it('reads the current ChangeSet and renders generic sections plus scheduled-task labels', async () => {
     render(<ChangeSetCard changeSetId="change-1" />);
 
@@ -92,7 +116,7 @@ describe('ChangeSetCard', () => {
     render(<ChangeSetCard changeSetId="change-1" />);
     fireEvent.click(await screen.findByRole('button', { name: '确认提交' }));
 
-    await waitFor(() => expect(changeSetService.confirm).toHaveBeenCalledWith('change-1'));
+    await waitFor(() => expect(changeSetService.confirm).toHaveBeenCalledWith('change-1', undefined, { userId: null, orgId: null }));
     expect(await screen.findByText('变更已提交并记录完成结果。')).toBeInTheDocument();
   });
 
@@ -228,4 +252,37 @@ describe('ChangeSetCard', () => {
     expect(screen.queryByText(/正在检查创建请求/)).not.toBeInTheDocument();
   });
 
+
+  it('checks the original order after losing confirmation and blocks writes while offline', async () => {
+    const order = makeChangeSet({ operation: 'delete' });
+    const service = vi.mocked(changeSetService);
+    service.get.mockResolvedValueOnce(order).mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ ...order, status: 'applied', revision: 3 });
+    service.confirm.mockRejectedValueOnce(new Error('response lost'));
+    render(<ChangeSetCard changeSetId="change-1" />);
+    fireEvent.click(await screen.findByText('确认删除'));
+    expect(await screen.findByText(/暂时无法核实操作结果/)).toBeVisible();
+    expect(screen.queryByText('确认删除')).toBeNull();
+    expect(screen.queryByText('保留任务')).toBeNull();
+    fireEvent.click(screen.getByText('核对结果'));
+    expect(await screen.findByText('变更已提交并记录完成结果。')).toBeVisible();
+    expect(service.get.mock.calls.map(([id]) => id)).toEqual(['change-1', 'change-1', 'change-1']);
+    expect(service.confirm).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores a delayed pre-confirmation read including its host callback', async () => {
+    const update = vi.fn();
+    const service = vi.mocked(changeSetService);
+    render(<ChangeSetCard changeSetId="change-1" onChangeSetUpdated={update} />);
+    await screen.findByText('确认提交');
+    let finish!: (value: ChangeSet) => void;
+    service.get.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    update.mockClear();
+    fireEvent.click(screen.getByText('确认提交'));
+    await screen.findByText('变更已提交并记录完成结果。');
+    await act(async () => { finish(makeChangeSet()); });
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('确认提交')).toBeNull();
+  });
 });

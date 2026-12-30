@@ -8,6 +8,8 @@ from typing import Any, Literal
 
 import httpx
 
+from services.model_dispatch import mark_http_possible
+
 
 @dataclass(frozen=True)
 class ModelToolOffer:
@@ -99,6 +101,7 @@ def _dispatch(body, protocol, hosted_indices):
 @asynccontextmanager
 async def stream_with_offer(client, protocol, *args, hosted_indices=(), **kwargs):
     with _dispatch(kwargs["json"], protocol, hosted_indices) as offer:
+        mark_http_possible()
         async with client.stream(*args, **kwargs) as response:
             target = _capture.get()
             if target is not None:

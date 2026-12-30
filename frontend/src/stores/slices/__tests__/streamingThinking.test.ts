@@ -44,6 +44,30 @@ describe('streamingSlice - thinking methods', () => {
     expect(store.getState().optimisticMessages.get('conv_1')?.[0].content).toEqual([saved]);
   });
 
+  it('retains same-text independent blocks and folds only identical restored receipts', () => {
+    const state = store.getState();
+    state.startStreaming('conv_1', 'msg_1');
+    const receipt = { type: 'tool_step', tool_call_id: 'a', tool_name: 'search', status: 'completed' } as const;
+    const table = { type: 'text', text: '|方案|背景|\n|---|---|\n|二|浅灰色|\n' } as const;
+    state.restoreStreamingBlocks('conv_1', [table, receipt, receipt, table], '');
+    const saved = { ...table, content_artifact_id: 'another' };
+    state.appendContentBlock('conv_1', saved);
+    expect(store.getState().optimisticMessages.get('conv_1')?.[0].content).toEqual([table, receipt, table, saved]);
+  });
+
+  it('does not fold independent delivery IDs or replace their same-text prefixes', () => {
+    const state = store.getState();
+    state.startStreaming('conv_1', 'msg_1');
+    const first = { type: 'text', text: '相同前言', content_delivery_id: 'other' } as const;
+    const legacy = { type: 'text', text: first.text, content_artifact_id: 'old' } as const;
+    const second = { type: 'text', text: first.text + '\n\n后续正文', content_delivery_id: 'body',
+      content_replaces_text: first.text } as const;
+    state.restoreStreamingBlocks('conv_1', [first], '');
+    state.appendContentBlock('conv_1', legacy);
+    state.appendContentBlock('conv_1', second);
+    expect(store.getState().optimisticMessages.get('conv_1')?.[0].content).toEqual([first, legacy, second]);
+  });
+
   it('keeps saved content separate from later progress and deduplicates replay', () => {
     const state = store.getState();
     state.startStreaming('conv_1', 'msg_1');
@@ -275,6 +299,42 @@ describe('streamingSlice - suggestions', () => {
   });
 
   describe('updateContentBlock', () => {
+    it('同一调用的迟到预览不能覆盖启动或终态', () => {
+      const state = store.getState();
+      state.startStreaming('conv_1', 'msg_1');
+      const running = { type: 'tool_step', tool_name: 'x', tool_call_id: 'x', status: 'running' } as const;
+      const preview = { ...running, execution_status: 'not_started' } as const;
+      const blocks = () => store.getState().optimisticMessages.get('conv_1')![0].content.filter(b => b.type === 'tool_step');
+      for (const block of [preview, running, preview]) state.appendContentBlock('conv_1', block);
+      expect(blocks()).toEqual([running]);
+      state.updateContentBlock('conv_1', 'x', { ...running, status: 'error' });
+      state.appendContentBlock('conv_1', running);
+      expect(blocks()).toEqual([{ ...running, status: 'error' }]);
+    });
+
+    it('回放保留不同尝试的终态，迟到名称和重复回执不覆盖前项', () => {
+      const state = store.getState();
+      state.startStreaming('conv_1', 'msg_1');
+      const step = { type: 'tool_step', tool_name: 'x', tool_call_id: 'same', status: 'completed' } as const;
+      const first = { ...step, business_facts: { business_status: 'empty', dispatch: 'started', coverage: 'complete', source_ref: 'a' } } as const;
+      const next = { ...step, business_facts: { ...first.business_facts, source_ref: 'b', business_status: 'success' } } as const;
+      state.updateContentBlock('conv_1', 'same', first);
+      state.appendContentBlock('conv_1', next);
+      state.updateContentBlock('conv_1', 'same', next);
+      state.updateContentBlock('conv_1', 'same', { ...step, status: 'running', execution_status: 'not_started' });
+      const blocks = store.getState().optimisticMessages.get('conv_1')![0].content.filter(b => b.type === 'tool_step');
+      expect(blocks).toEqual([first, next]);
+      const denied = { ...step, status: 'error', execution_status: 'not_started' } as const;
+      state.updateContentBlock('conv_1', 'same', denied);
+      const restored = store.getState().optimisticMessages.get('conv_1')![0].content.filter(b => b.type === 'tool_step');
+      expect(restored).toEqual([first, next, denied]);
+      const narrowed = { ...step, business_facts: { business_status: 'unknown', dispatch: 'unknown', coverage: 'unknown', restricted: true } } as const;
+      state.updateContentBlock('conv_1', 'same', narrowed);
+      state.updateContentBlock('conv_1', 'same', { ...first, output: 'private' });
+      const safe = store.getState().optimisticMessages.get('conv_1')![0].content.filter(b => b.type === 'tool_step');
+      expect(safe).toEqual([narrowed]);
+    });
+
     it('should update matching tool_step block by tool_call_id', () => {
       const state = store.getState();
       state.startStreaming('conv_1', 'msg_1');
@@ -443,4 +503,24 @@ it('keeps already visible append-only drafts on stale or conflicting preview eve
   const saved = { ...draft, text: draft.text + '，以及后续内容。', content_incomplete: false, content_artifact_id: 'saved' };
   store.getState().appendContentBlock('c', saved);
   expect(store.getState().optimisticMessages.get('c')?.[0].content).toEqual([saved]);
+});
+
+it('seals anonymous text at each step and preserves equal independent segments after replay', () => {
+  const store = createTestStore();
+  const state = store.getState();
+  state.startStreaming('conv', 'msg');
+  const text = { type: 'text' as const, text: '继续。' };
+  const step = { type: 'tool_step' as const, tool_name: 'file_search', tool_call_id: 'one', status: 'running' as const };
+  state.appendStreamingContent('conv', '继');
+  state.appendStreamingContent('conv', '续。');
+  state.replaceLastTextBlock('conv', text);
+  state.appendContentBlock('conv', step);
+  state.replaceLastTextBlock('conv', { ...text });
+  const current = () => store.getState().optimisticMessages.get('conv')![0].content;
+  expect(current()).toEqual([text, step, text]);
+  state.restoreStreamingBlocks('conv', [text, step], '继');
+  state.replaceLastTextBlock('conv', { ...text });
+  state.appendStreamingContent('conv', '继续。');
+  state.replaceLastTextBlock('conv', { ...text });
+  expect(current()).toEqual([text, step, text, text]);
 });

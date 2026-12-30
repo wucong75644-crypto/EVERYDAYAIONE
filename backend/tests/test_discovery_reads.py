@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -6,12 +7,21 @@ import pytest
 
 from services.handlers.chat.content_tools import DISCOVER
 from services.tools import ToolPolicy
+from services.tools.runtime_context import chat_context
 from services.tools.catalog import build_tool_catalog
 from services.tools.spec import thaw
 from tests.test_tool_production_integration import ChatHarness, setup
 from services.agent.web_search.contracts import SearchResponse
 from services.file_executor import FileExecutor
 from tests.test_model_directed_loop import call, case, execute
+
+
+def bind_workspace(prepared, harness, request):
+    # Use the same authenticated interactive scope for execution and disclosure.
+    ctx = prepared.execution_context
+    actual = chat_context(harness, user_id=request.user_id, conversation_id=request.conversation_id,
+                          task_id=request.task_id, permission_mode=ctx.permission_mode)
+    prepared.execution_context = replace(ctx, resource_access=actual.resource_access)
 
 
 @pytest.mark.parametrize('reverse', [False, True])
@@ -41,6 +51,7 @@ async def test_discovery_read(setup, monkeypatch, reverse, name, args):
     (root / '报告.csv').write_text('test')
     harness = ChatHarness(h.db, org_id=None)
     harness._workspace_user_id = q.user_id
+    bind_workspace(p, harness, q)
     h._execute_tool_calls = AsyncMock(wraps=harness._execute_tool_calls)
     await execute(r, p, h, q, calls)
     receipts = {m['tool_call_id']: m['content'] for m in p.messages if m['role'] == 'tool'}
@@ -70,7 +81,7 @@ def mixed(monkeypatch, save=None):
     return r, p, h, q
 
 
-@pytest.mark.parametrize('query,status', [('搜索网页', 'check_next_turn'), ('zzzqqq', 'no_match')])
+@pytest.mark.parametrize('query,status', [('搜索网页', 'ready'), ('zzzqqq', 'no_match')])
 async def test_mixed_feedback(monkeypatch, query, status):
     from unittest.mock import Mock
     from services.handlers.chat import content_tools
@@ -252,6 +263,7 @@ async def test_literal_files_and_lookup_paths(setup, monkeypatch, provider):
         (root / filename).write_text('test')
     harness = ChatHarness(h.db, org_id=None)
     harness._workspace_user_id = q.user_id
+    bind_workspace(p, harness, q)
     h._execute_tool_calls = AsyncMock(wraps=harness._execute_tool_calls)
     paths = [provider + '.tools[0].name', DISCOVER + '.tools[0].name']
 
@@ -335,3 +347,116 @@ def test_direct_discovery_query_boundaries():
     assert discover(ctx, ' WEB_SEARCH ', blocked={'web_search'}) == []
     assert discover(ctx, 'ß' * 160) == []
     assert isinstance(discover(ctx, 'x'), list)
+
+
+@pytest.mark.parametrize('after_read', [False, True])
+async def test_pending_saved_revision_keeps_independent_file_search(setup, monkeypatch, after_read):
+    from tests.test_saved_revision_workflow import customer_case, tools_for
+    from tests.test_content_revision_contract import read
+    from services.handlers.chat import content_tools
+
+    r, p, h, q, row = await customer_case(size={'resolution': '2K'})
+    if after_read:
+        monkeypatch.setattr(content_tools, 'check_source_scope', lambda *args: None)
+        identity = h.db
+        receipt = await read(r, p, h, q, row, 3)
+        h.db = identity
+        assert receipt['ok']
+    p.content_visible_tools = tools_for(r, q)
+    assert 'generate_image' not in p.content_visible_tools
+    p.content_visible_tools['file_search'] = thaw(build_tool_catalog().require('file_search').schema)['function']
+    p.model_visible_tools = {**p.content_visible_tools, DISCOVER: {'name': DISCOVER}}
+    root = Path(FileExecutor(str(setup[1]), q.user_id, None).workspace_root)
+    root.mkdir(parents=True, exist_ok=True)
+    (root / '报告.csv').write_text('test')
+    harness = ChatHarness(h.db, org_id=None)
+    harness._workspace_user_id = q.user_id
+    bind_workspace(p, harness, q)
+    h._execute_tool_calls = AsyncMock(wraps=harness._execute_tool_calls)
+    monkeypatch.setattr('services.handlers.chat.execution_engine.compact_tool_context', AsyncMock())
+    search = call('file_search', {'keyword': '报告'}, 'independent')
+    await execute(r, p, h, q, [call(DISCOVER, {'query': 'generate_image'}, 'pending'), search])
+    receipts = {m['tool_call_id']: m['content'] for m in p.messages if m['role'] == 'tool'}
+    assert json.loads(receipts['pending']).get('status') == 'revision_before_execution', receipts['pending']
+    assert '报告.csv' in receipts['independent'][0]['text']
+    h._execute_tool_calls.assert_awaited_once()
+    dispatched, = h._execute_tool_calls.await_args.args[0]
+    assert (dispatched['name'], dispatched['id']) == ('file_search', 'independent')
+    assert json.loads(dispatched['arguments']) == {'keyword': '报告'}
+
+
+@pytest.mark.parametrize('fault', ['omit', 'grant'])
+async def test_discovery_across_actual_requests(setup, monkeypatch, fault):
+    """A new candidate is eligible only at the next sample and only while authorized."""
+    import asyncio
+    from services.handlers.chat.execution_engine import _run_loop
+    from services.handlers.chat.execution_sink import CollectingExecutionSink
+    from services.handlers.chat.stream_session import StreamTotals
+    from tests.test_consumed_dispatch import paired, sampling_session
+
+    async def run(damage=None, *, revoke=False):
+        r, p, h, q = mixed(monkeypatch)
+        r.wait_for_command = asyncio.Event().wait
+        p.core_tools = [build_tool_catalog().require('file_search').to_schema()]
+        root = Path(FileExecutor(str(setup[1]), q.user_id, None).workspace_root)
+        (root / 'report-40.csv').write_text('test')
+        harness = ChatHarness(h.db, org_id=None)
+        harness._workspace_user_id = q.user_id
+        bind_workspace(p, harness, q)
+        wire = []
+        calls = [('d', DISCOVER, {'query': 'web_search'}), ('w', 'web_search', {'query': 'news'}),
+                 ('f', 'file_search', {'keyword': 'report-40'})]
+        session = sampling_session(calls, wire, 'ordinary')
+        p.model_gateway, p.stream_kwargs = session, {}
+        prepare = session.request.retry_policy.prepare_stream
+
+        def outgoing(model, kwargs):
+            options = prepare(model, kwargs)
+            tools = options['tools']
+            if not wire and damage == 'omit':
+                tools.remove(next(t for t in tools if t['function']['name'] == 'file_search'))
+            if len(wire) == 1 and damage == 'grant':
+                tools.append(build_tool_catalog().require('web_search').to_schema())
+            return options
+
+        async def dispatch(batch, *args, **kwargs):
+            results = await harness._execute_tool_calls(batch, *args, **kwargs)
+            if revoke:
+                patch.setattr('services.tools.runtime_context._check_identity',
+                              Mock(side_effect=PermissionError('membership_revoked')))
+            return results
+
+        h._execute_tool_calls = AsyncMock(side_effect=dispatch)
+        session.request.retry_policy.prepare_stream = outgoing
+        with monkeypatch.context() as patch:
+            search = AsyncMock(return_value=SearchResponse(answer='unexpected'))
+            patch.setattr('services.agent.web_search.service.search_web', search)
+            try:
+                await _run_loop(handler=h, request=q, prepared=p, cancellation_event=r.cancellation_event,
+                                sink=CollectingExecutionSink(), totals=StreamTotals(), blocks=[], runtime=r)
+            finally:
+                await session.close()
+        search.assert_not_awaited()
+        first, second = wire
+        names = [t['function']['name'] for t in first['tools']]
+        assert names.count('file_search') == 1, 'request omitted file_search'
+        assert DISCOVER in names and 'web_search' not in names
+        batch, = h._execute_tool_calls.await_args_list
+        assert [c['name'] for c in batch.args[0]] == ['file_search']
+        receipts = paired(second['messages'])
+        assert len(receipts) == 3
+        by_name = {c['function']['name']: receipts[c['id']] for m in second['messages']
+                   for c in m.get('tool_calls', [])}
+        assert 'report-40.csv' in str(by_name['file_search'])
+        denied = str(by_name['web_search'])
+        assert 'CHAT_CONTENT_CONTROL_BARRIER' in denied or 'TOOL_NOT_OFFERED' in denied
+        assert 'check_next_turn' in str(by_name[DISCOVER])
+        offered = [t['function']['name'] for t in second['tools']]
+        assert offered.count('web_search') == int(not revoke), 'candidate grant web_search'
+
+    revoke = fault == 'grant'
+    await run(revoke=revoke)
+    expected = 'candidate grant web_search' if revoke else 'request omitted file_search'
+    with pytest.raises(AssertionError, match=expected):
+        await run(fault, revoke=revoke)
+    await run(revoke=revoke)

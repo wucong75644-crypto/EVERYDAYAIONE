@@ -24,10 +24,10 @@ def _hash(value):
                                    separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
-def _arguments(call):
+def _arguments(call, proposal):
     try:
-        return decode_image_arguments(call.get("arguments"))
-    except (ValueError, TypeError):
+        return decode_image_arguments(call.get("arguments"), proposal=proposal, call=call)
+    except (ValueError, TypeError, RecursionError):
         return {}
 
 
@@ -106,7 +106,7 @@ class ImageArgumentCorrection:
                 # failed business invocation or permission to resubmit.
                 self.repair["estimated_chat_credits"] = None
 
-    def filter_calls(self, calls, *, parameters=None, arguments=None):
+    def filter_calls(self, calls, *, parameters=None, arguments=None, proposal=None):
         repairing = self.repair and self.repair.get("used")
         if not repairing and parameters is None:
             return calls, []
@@ -129,7 +129,7 @@ class ImageArgumentCorrection:
             if not repairing:
                 ready.append(call)
                 continue
-            values = _protected(_arguments(call))
+            values = _protected(_arguments(call, proposal))
             matches = [index for index, original in enumerate(remaining)
                        if original and values and all(values.get(key) == digest for key, digest in original.items())]
             if not self.repair.get("done") and len(matches) == 1:
@@ -142,7 +142,7 @@ class ImageArgumentCorrection:
                 self.stop_message = _STOP
         return ready, rejected
 
-    def reserve_dispatch(self, calls):
+    def reserve_dispatch(self, calls, *, proposal=None):
         """Save before IO. Recovery must not ask the model for a new call ID.
 
         The existing invocation ledger remains authoritative for acceptance.
@@ -152,9 +152,9 @@ class ImageArgumentCorrection:
         if self.repair and self.repair.get("used") and calls:
             self.repair["dispatch_reserved"] = True
             self.repair["dispatch_calls"] = [{"id": c["id"], "name": c["name"],
-                                             "arguments_sha256": _hash(_arguments(c))} for c in calls]
+                                             "arguments_sha256": _hash(_arguments(c, proposal))} for c in calls]
 
-    def observe(self, results):
+    def observe(self, results, *, proposal=None):
         repairing = bool(self.repair and self.repair.get("used") and not self.repair.get("done"))
         image_results = []
         for call, result, _, display in results:
@@ -171,7 +171,7 @@ class ImageArgumentCorrection:
                     and not result.execution.handler_started):
                 error = result.exception
             invalid = isinstance(error, ToolArgumentValidationError)
-            protected = _protected(_arguments(call)) if invalid else None
+            protected = _protected(_arguments(call, proposal)) if invalid else None
             metadata = result.metadata if isinstance(result, ToolResult) else getattr(result, "metadata", {})
             facts = {"initial": not repairing, "invalid": invalid, "accepted": metadata.get("accepted") is True,
                      "repairable": invalid and bool(protected), "corrected": repairing and metadata.get("accepted") is True}

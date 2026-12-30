@@ -27,6 +27,7 @@ interface ImagePreviewModalProps {
   onClose: () => void;
   /** 文件名（用于下载） */
   filename?: string;
+  onDownload?: () => Promise<void>;
   /** 删除回调（可选，用于输入框图片预览） */
   onDelete?: () => void;
   /** 上一张回调 */
@@ -48,6 +49,7 @@ interface ImagePreviewModalProps {
 export default memo(function ImagePreviewModal({
   imageUrl,
   onClose,
+  onDownload,
   filename = 'image',
   onDelete,
   onPrev,
@@ -159,6 +161,7 @@ export default memo(function ImagePreviewModal({
 
     try {
       setIsDownloading(true);
+      if (onDownload) return await onDownload();
       await downloadImage(imageUrl, filename, { cors: false });
     } catch {
       // 下载失败时降级：直接打开链接让用户手动下载
@@ -166,7 +169,7 @@ export default memo(function ImagePreviewModal({
     } finally {
       setIsDownloading(false);
     }
-  }, [imageUrl, filename, isDownloading]);
+  }, [imageUrl, filename, isDownloading, onDownload]);
 
   // 键盘快捷键：ESC 关闭、左右箭头切换、Delete 删除
   useEffect(() => {

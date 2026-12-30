@@ -65,6 +65,13 @@
 
 网页表单展示计划、试跑结论与调用路径；聊天表单在试跑通过后追加“确认启用”表单。已有任务保持可运行，但其编辑、重新启用应迁移至预检流程。
 
+### 原草稿确认的时间校验
+
+`POST /api/scheduled-tasks/drafts/{draft_id}/confirm` 适用于新建和修订草稿。[确认接口](../../backend/api/routes/scheduled_tasks.py)核对归属、权限和配置指纹后，按预检时保存的频率和时区重新计算下次执行时间。保留原草稿及其指纹，不沿用试跑时算出的下次执行时间。
+
+- 每日、每周和每月草稿无须保存表单的 `time_str`。从 `cron_expr` [读取固定时分](../../backend/services/scheduler/task_definition_input.py)，按频率重建表达式并核对星期和月日。自定义 cron 仍按完整表达式解析。单次任务按 `run_at` 校验，保留 60 秒时钟误差余量。
+- 旧草稿仅在缺少 `timezone` 键或值为 JSON `null` 时沿用 `Asia/Shanghai`，与[确认事务](../../backend/migrations/264_scheduled_skill_snapshots.sql)一致。空字符串、非法时区名、非字符串值、频率与日期冲突或已过期的单次时间均返回 HTTP 409，提示重新规划并试跑，不调用确认事务。见[确认路由测试](../../backend/tests/test_scheduled_tasks_routes.py)。
+
 ---
 
 ## 二、架构设计

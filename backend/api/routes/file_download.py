@@ -19,7 +19,7 @@ from fastapi.responses import StreamingResponse
 from loguru import logger
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from api.deps import OrgCtx
+from api.deps import OrgCtx, ScopedDB
 from core.exceptions import AppException
 
 from .file_common import get_executor
@@ -240,3 +240,18 @@ async def download_workspace_zip(
         "Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded_name}",
     }
     return StreamingResponse(zs, media_type="application/zip", headers=headers)
+
+
+@router.get("/result/{ref}")
+def download_result_file(ref: str, ctx: OrgCtx, db: ScopedDB, conversation_id: str, call_id: str):
+    """Reopen an authorized tool attachment without issuing a transferable URL."""
+    from fastapi import Response
+    from services.tools.mcp_resource import load_result_file, MCPError
+    headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+    try:
+        data = load_result_file(db, ref, org_id=ctx.org_id, user_id=ctx.user_id,
+                                conversation_id=conversation_id, call_id=call_id)
+    except MCPError:
+        return Response(status_code=404, headers=headers)
+    headers["Content-Disposition"] = 'attachment; filename="result.txt"'
+    return Response(content=data, media_type="text/plain", headers=headers)

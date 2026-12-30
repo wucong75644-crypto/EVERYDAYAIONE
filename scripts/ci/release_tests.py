@@ -35,6 +35,7 @@ def environment(side, workspace='{workspace}'):
     if side == 'backend':
         tmp = Path(workspace)
         env.update(DATABASE_URL='postgresql://test', JWT_SECRET_KEY='test', APP_ENV='testing',
+                   PYTHONDONTWRITEBYTECODE='1',
                    DASHSCOPE_API_KEY='test', MPLCONFIGDIR=str(tmp / 'everydayai-mpl-cache'),
                    FILE_WORKSPACE_ROOT=str(tmp / 'everydayai-test-workspace'),
                    VIRTUAL_ENV=str(ROOT / side / 'venv'),

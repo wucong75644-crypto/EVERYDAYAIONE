@@ -6,14 +6,16 @@ import time
 from datetime import datetime, timezone
 from enum import Enum
 
-import httpx
 from loguru import logger
 
+from core.database_guard import require_database_ready
 from core.task_config import IMAGE_TASK_TIMEOUT_MINUTES
 from services.adapters.base import ImageGenerateResult, TaskStatus
+from services.adapters.kie.client import KieAPIError
 from services.adapters.kie.configs import IMAGE_MODEL_CONFIGS
-from services.adapters.kie.image_adapter import KieSubmissionUncertainError
 from services.adapters.kie.shadow_upload_store import get_overseas_shadow_upload
+from services.adapters.types import ModelProvider, ProviderUnavailableError
+from services.circuit_breaker import is_provider_available
 from services.kie_image_fallback_request import (
     legacy_generate_kwargs, replay_request, request_params, safe_error,
 )
@@ -39,6 +41,48 @@ def is_kie_image(task: dict) -> bool:
 def fallback_state(task: dict) -> dict:
     state = request_params(task).get(STATE_KEY, {})
     return state if isinstance(state, dict) else {}
+
+
+def _valid_receipt(task, params, order, original):
+    from services.handlers.media_dispatch import valid_new_order
+
+    return order != original and valid_new_order(task, order, params)
+
+
+def fallback_needs_review(task: dict) -> bool:
+    """原单回执无法证明一次已越过派发边界的旁路请求是否受理。"""
+    if task.get("type") != "image":
+        return False
+    try:
+        params = request_params(task)
+    except (TypeError, ValueError):
+        return True
+    if STATE_KEY not in params:
+        # 旧记录只有 attempted 时，已经切到新外单的仍可正常结算。
+        return bool(params.get(ATTEMPTED_KEY) and (
+            not params.get(FROM_KEY)
+            or not _valid_receipt(task, params, task.get("external_task_id"), params[FROM_KEY])
+        ))
+    state = params[STATE_KEY]
+    if not isinstance(state, dict) or not state.get("original_task_id"):
+        return True
+    if params.get(FROM_KEY, state["original_task_id"]) != state["original_task_id"]:
+        return True
+    phase = state.get("phase")
+    if phase == "submitted":
+        return (not state.get("retry_task_id")
+                or state["retry_task_id"] != task.get("external_task_id")
+                or not _valid_receipt(task, params, state["retry_task_id"], state["original_task_id"]))
+    if state["original_task_id"] != task.get("external_task_id") or state.get("retry_task_id"):
+        return True
+    if phase == "waiting":
+        return bool(params.get(ATTEMPTED_KEY))
+    if phase == "failed":
+        # 旧版本也会把响应丢失、绑定异常和重启时的 submitting 写成 failed。
+        return state.get("reason") not in (
+            "prepare", "shadow_upload_failed", "shadow_upload_wait_timeout", "provider_rejected",
+        )
+    return True
 
 
 def needs_fallback_resume(task: dict) -> bool:
@@ -103,6 +147,8 @@ class KieImageFallbackService:
             return FallbackOutcome.PROCESSING
         task = current
         state = fallback_state(task)
+        if fallback_needs_review(task):
+            return FallbackOutcome.PROCESSING
         if state.get("phase") in {"submitted", "failed"}:
             return FallbackOutcome.FINAL_FAILURE
         if not state and request_params(task).get(ATTEMPTED_KEY):
@@ -116,13 +162,12 @@ class KieImageFallbackService:
             if not self._save_state(task, state, started_at=self._now(), status="pending"):
                 return FallbackOutcome.PROCESSING
             self._log(task, "WAITING")
-        if state["phase"] == "submitting":
-            # 上一次已进入提交，不能用原任务的失败回调再次发起 POST。
-            return self._fail(task, state, "previous_submission_unfinished")
         return await self._wait_or_submit(task, state)
 
     async def _wait_or_submit(self, task: dict, state: dict) -> FallbackOutcome:
         cache = await get_overseas_shadow_upload(state["original_task_id"])
+        if not is_provider_available(ModelProvider.KIE):
+            return FallbackOutcome.PROCESSING
         if cache and cache["status"] == "failed":
             return self._fail(task, state, "shadow_upload_failed")
         # 上传在窗口内完成，即使恢复轮询较晚仍可使用；旧缓存没有时间则只在窗口内使用。
@@ -144,45 +189,71 @@ class KieImageFallbackService:
             callback = BaseHandler._build_callback_url(None, adapter.provider.value)
             prepared = replay_request(task, cache, callback)
             kwargs = legacy_generate_kwargs(task, cache, adapter, callback) if prepared is None else None
+        except ProviderUnavailableError:
+            if adapter:
+                await self._close_adapter(adapter, task)
+            return FallbackOutcome.PROCESSING
         except Exception as exc:
             if adapter:
                 await self._close_adapter(adapter, task)
             return self._fail(task, state, "prepare", exc)
 
-        retry_task_id = None
         try:
+            require_database_ready()
+            if not is_provider_available(ModelProvider.KIE):
+                return FallbackOutcome.PROCESSING
             state = {**state, "phase": "submitting"}
             if not self._save_state(task, state):
                 return FallbackOutcome.PROCESSING
             self._log(task, "SUBMITTING")
-            async with asyncio.timeout(SUBMIT_SECONDS):
-                if prepared is not None:
-                    response = await adapter.submit_prepared_fallback(prepared)
-                else:
-                    response = await adapter.generate(**kwargs)
-            if not response.task_id:
-                raise ValueError("Fallback response missing task id")
-            retry_task_id = response.task_id
+            try:
+                require_database_ready()
+                if not is_provider_available(ModelProvider.KIE):
+                    return self._review(task, state, "admission_changed")
+                async with asyncio.timeout(SUBMIT_SECONDS):
+                    if prepared is not None:
+                        response = await adapter.submit_prepared_fallback(prepared)
+                    else:
+                        response = await adapter.generate(**kwargs)
+                retry_task_id = response.task_id
+                if not _valid_receipt(task, request_params(task), retry_task_id, state["original_task_id"]):
+                    raise ValueError("Missing or ambiguous fallback receipt")
+            except Exception as exc:
+                # KIE 异常码可能取自响应体，不能单凭它证明 HTTP 层明确拒绝。
+                if isinstance(exc, KieAPIError) and getattr(exc, "definitive_rejection", False) is True:
+                    return self._fail(task, state, "provider_rejected")
+                return self._review(task, state, "submission_unconfirmed", exc)
             self._log(task, "ACCEPTED", retry_task_id=retry_task_id)
-            bound = self._save_state(
-                task, {**state, "phase": "submitted", "retry_task_id": retry_task_id},
-                external_task_id=retry_task_id, status="pending", started_at=self._now(),
-                error_message=None, completed_at=None,
-            )
-            self._log(task, "SUBMITTED" if bound else "BIND_NOT_APPLIED",
-                      retry_task_id=retry_task_id, manual_review=not bound)
+            receipt = {**state, "retry_task_id": retry_task_id}
+            try:
+                bound = self._save_state(
+                    task, {**receipt, "phase": "submitted"},
+                    external_task_id=retry_task_id, status="pending", started_at=self._now(),
+                    error_message=None, completed_at=None,
+                )
+            except Exception as exc:
+                return self._review(task, receipt, "bind", exc)
+            if not bound:
+                return self._review(task, receipt, "bind")
+            self._log(task, "SUBMITTED", retry_task_id=retry_task_id)
             return FallbackOutcome.PROCESSING
-        except Exception as exc:
-            if retry_task_id:
-                # 保留日志供人工核查，不增加回执缓存、补绑定或再次提交机制。
-                self._log(task, "BIND_FAILED", retry_task_id=retry_task_id,
-                          manual_review=True, error_type=type(exc).__name__, error=safe_error(exc))
-                return self._fail(task, {**state, "retry_task_id": retry_task_id}, "bind", exc)
-            if isinstance(exc, (httpx.RequestError, TimeoutError, KieSubmissionUncertainError)):
-                return self._fail(task, state, "submission_unconfirmed", exc)
-            return self._fail(task, state, "submit", exc)
         finally:
             await self._close_adapter(adapter, task)
+
+    def _review(self, task: dict, state: dict, reason: str, exc: Exception | None = None) -> FallbackOutcome:
+        self._log(task, "BIND_FAILED" if reason == "bind" else "UNCERTAIN",
+                  retry_task_id=state.get("retry_task_id"), manual_review=True,
+                  error_type=type(exc).__name__ if exc else "", reason=reason)
+        # 只允许改写同一版 submitting。绑定已提交但回包丢失时，CAS 不会覆盖新单。
+        # 数据库不可用时原提交标记仍阻断旧单结算、二次派单和超时退款。
+        try:
+            saved = self._save_state(task, {**state, "phase": "uncertain", "reason": reason})
+        except Exception:
+            saved = False
+        if not saved:
+            self._log(task, "REVIEW_NOT_CONFIRMED", retry_task_id=state.get("retry_task_id"),
+                      manual_review=True)
+        return FallbackOutcome.PROCESSING
 
     def _fail(self, task: dict, state: dict, reason: str, exc: Exception | None = None) -> FallbackOutcome:
         self._log(task, "FAILED", reason=reason, error_type=type(exc).__name__ if exc else "", error=safe_error(exc) if exc else "")

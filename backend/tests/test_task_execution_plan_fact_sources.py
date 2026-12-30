@@ -91,6 +91,7 @@ async def test_imported_native_data_can_support_plan_facts_and_changed_receipt_i
         'role':'user','status':'pending','context_revision':None,'content':[{'type':'text','text':state.original_goal}]}])
     stored={**copy.deepcopy(record),'conversation_id':str(state.conversation_id)}
     mock_db.set_table_data('tool_invocations',[stored])
+    mock_db.set_table_data('conversation_turn_checkpoints',[{'task_id':stored['task_id'],'state':{'_task_read_arguments':runtime.task_read_arguments}}])
     from core.config import get_settings
     monkeypatch.setattr(get_settings(),'file_workspace_root',str(tmp_path))
     handler=SimpleNamespace(db=mock_db,_actor_runtime=runtime)
@@ -101,6 +102,13 @@ async def test_imported_native_data_can_support_plan_facts_and_changed_receipt_i
     assert '8入' in snapshot['tool_facts'][0]['text']
     actual,_=await provider(snapshot=snapshot,images=False)
     assert actual==snapshot
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+    runtime.task_result_context_provider=AsyncMock(return_value=replace(context,authorized_tool_names=frozenset()))
+    for prior in (None,snapshot):
+        with pytest.raises(TaskError,match='READ_REQUIRED'):
+            await provider(snapshot=prior,images=False)
+    runtime.task_result_context_provider.return_value=context
     stored['result']['tool_result']['raw']['data'][0]['capacity']='12入'
     with pytest.raises(TaskError,match='RESULT_CHANGED'):
         await provider(snapshot=snapshot,images=False)

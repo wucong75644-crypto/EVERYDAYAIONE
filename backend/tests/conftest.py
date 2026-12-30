@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 
 # Registered globally because imported image fixtures are used by several
 # modules. This fixture starts only when explicitly requested, never autouse.
+from tests.directed_case_fixture import directed_host_scope  # noqa: F401
 from tests.test_scheduled_task_draft_delete_integration import (
     postgres_socket as chat_image_postgres_socket,  # noqa: F401
 )

@@ -6,7 +6,7 @@ import json
 from collections.abc import Iterable
 from uuid import UUID
 
-from .contracts import Artifact, NativeAttempt, Operation, StepResult, TaskError, TaskState, WorkPlan, verified_resources
+from .contracts import Artifact, NativeAttempt, Operation, StepResult, TaskError, TaskState, WorkPlan, requirement_coverage, verified_resources
 
 
 def digest(value) -> str:
@@ -65,6 +65,10 @@ def register_artifacts(state: TaskState, artifacts: Iterable[Artifact]) -> TaskS
         if artifact.step_id not in steps:
             raise TaskError('TASK_ARTIFACT_STEP_UNKNOWN')
         previous = by_id.get(artifact.id)
+        if previous is not None and previous.workspace_file_key is None and artifact.workspace_file_key:
+            # Do not rewrite an already registered pre-upgrade receipt on retry.
+            if previous == artifact.model_copy(update={'workspace_file_key': None}):
+                continue
         if previous is not None and previous != artifact:
             raise TaskError('TASK_ARTIFACT_ID_REUSED')
         by_id[artifact.id] = artifact
@@ -99,17 +103,7 @@ def complete_step(state: TaskState, step_id: str, artifact_ids: Iterable[str], *
 
 
 def missing_requirements(state: TaskState) -> tuple[str, ...]:
-    completed = {r.step_id: r for r in state.results}
-    artifacts = {a.id: a for a in state.artifacts}
-    missing = []
-    for requirement in state.requirements:
-        evidence = {key for step in state.steps if requirement.id in (*step.requirement_ids, *step.contributes_to)
-                    and step.id in completed for key in completed[step.id].artifact_ids}
-        # Distinct artifacts cannot inflate count by repeating the same resource.
-        resources = verified_resources(requirement, (artifacts[key] for key in evidence if key in artifacts))
-        if len(resources) < requirement.minimum:
-            missing.append(requirement.id)
-    return tuple(missing)
+    return tuple(row['id'] for row in requirement_coverage(state) if row['status'] != 'complete')
 
 
 def finish(state: TaskState) -> TaskState:
@@ -178,6 +172,10 @@ def record_operation(state: TaskState, operation_id: str, *, owner_task_id,
                    'completed': set(), 'failed_before_dispatch': set(), 'failed_after_dispatch': set()}
     if status == operation.status and receipt_ref == operation.receipt_ref:
         return state
+    # A synchronous, authoritative MCP failure can be the first reply.
+    from .mcp_write_proof import is_mcp_write
+    if is_mcp_write(operation):
+        transitions["reserved"].add("failed_after_dispatch")
     if status not in transitions[operation.status]:
         raise TaskError('TASK_EFFECT_TRANSITION_DENIED')
     if status in {'accepted', 'completed'} and not receipt_ref:

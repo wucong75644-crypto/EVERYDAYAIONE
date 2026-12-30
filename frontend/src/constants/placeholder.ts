@@ -228,9 +228,14 @@ const TOOL_CALL_MAP: Record<string, string> = {
   generate_video: '正在生成视频',
 };
 
+/** Only the display label changes. Requests and receipts keep the full installation alias. */
+export function publicToolName(name: string): string {
+  return /^mcp_[0-9a-f]{40}$/.test(name) ? '外部工具' : name;
+}
+
 /** 根据工具名获取工具调用展示文字 */
 export function getToolCallText(toolName: string): string {
-  return TOOL_CALL_MAP[toolName] || `正在执行 ${toolName}`;
+  return TOOL_CALL_MAP[toolName] || `正在执行 ${publicToolName(toolName)}`;
 }
 
 /**

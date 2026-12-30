@@ -88,6 +88,8 @@ class ScheduledTaskScanner:
             with self.db.pool.connection() as conn:
                 conn.autocommit = True
                 with conn.cursor() as cur:
+                    from core.database_guard import require_database_ready
+                    require_database_ready()
                     cur.execute(
                         "SELECT * FROM claim_due_tasks(%s, %s)",
                         [now, int(limit)],

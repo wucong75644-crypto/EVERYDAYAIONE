@@ -21,7 +21,7 @@ MODEL_GUIDANCE = (
     '后台按同一合同生成原版Markdown，执行只使用生成的完整提示词和负面提示词正文。'
     f'长度按后台渲染后的字符总数计算（包括固定标题和分隔）：prompt合计不超过{RENDERED_LIMITS["prompt"]}，'
     f'presentation合计不超过{RENDERED_LIMITS["presentation"]}，reference_analysis连同标题不超过{RENDERED_LIMITS["reference_analysis"]}；不是每个子字段各有总预算。'
-    '修改旧稿先单独调用read_conversation_text读取指定条目及format_contract；'
+    '修改旧稿须先单独读取指定条目及format_contract；'
     '复制读取回执content_source中的content_ref和item_index，用base和updates修订，不能重建另一组代替原稿。'
     '新建必须填写全部章节。修订updates只列用户指定条目；presentation和prompt是章节补丁，只填改变的子字段，'
     '省略的章节由后台从本次已读取且版本一致的原稿保留；传入章节必须给出该章节的完整新正文。'
@@ -100,12 +100,42 @@ def _bounded(text, field, path):
     return text
 
 
+def without_duplicate_materials(value):
+    """Accept exact duplicate bindings only. Keep the sampled call immutable."""
+    if not isinstance(value, dict) or not isinstance(value.get('shared_input'), dict):
+        return value
+    document = value.get('document')
+    if not isinstance(document, dict) or not isinstance(document.get('items'), list):
+        return value
+    ref = value['shared_input'].copy()
+    role = ref.pop('role', None)
+    binding = [{'reference': ref, 'role': role, 'usage': 'input'}]
+    items = []
+    for item in document['items']:
+        if isinstance(item, dict) and item.get('materials') == binding:
+            item = item.copy()
+            del item['materials']
+        items.append(item)
+    return {**value, 'document': {**document, 'items': items}}
+
+
 def decode_save(value, item_title):
     """Only explicit wire fields are transformed; native saved records stay unchanged."""
     if not isinstance(value, dict):
         return value  # Native argument validation owns malformed root objects.
-    result = copy.deepcopy(value)
+    result = copy.deepcopy(without_duplicate_materials(value))
     document = result.get('document')
+    if 'shared_input' in result:
+        shared = result.pop('shared_input')
+        if (not isinstance(shared, dict) or not isinstance(document, dict)
+                or not isinstance(document.get('items'), list)
+                or any(not isinstance(item, dict) or 'materials' in item for item in document['items'])
+                or set(result) != {'document'}):
+            raise FormatArgumentsError([{'path': '$.shared_input', 'reason': '整组共享原图仅用于新稿，不能混填单稿素材或其他协议。'}])
+        role = shared.pop('role', None)
+        for item in document['items']:
+            item['materials'] = [{'reference': shared.copy(), 'role': role, 'usage': 'input'}]
+        result['confirmation'] = {'tool': 'generate_image', 'wait_all': True}
     if isinstance(document, dict) and 'reference_analysis' in document:
         if 'display_prefix' in document:
             raise FormatArgumentsError([{'path': '$.document.display_prefix', 'reason': '不可混用原生Markdown与结构化章节'}])
@@ -233,6 +263,8 @@ def project_tool(function):
 
 def workflow_guidance(workflow):
     state = workflow['state']
+    if 'required_sources' in state:
+        return ' 当前修订所需的原稿来源（仍缺读取凭据）：' + json.dumps(state['required_sources'], ensure_ascii=False)
     if workflow['revision_required']:
         return (' 当前已选稿件的修订流程（后台核验状态，不是新的选图建议）：'
             + json.dumps(state, ensure_ascii=False)

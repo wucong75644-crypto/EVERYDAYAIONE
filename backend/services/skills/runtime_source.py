@@ -50,6 +50,7 @@ class ActorSkillSource:
             permissions = (await checker.check_many(
                 context.actor_user_id, context.org_id, required & PERMISSIONS.keys())
                 if context.org_id is not None and required & PERMISSIONS.keys() else frozenset())
+        from services.tools.mcp_grants import personal_read_scope
         return SkillResolutionContext(
             actor_user_id=context.actor_user_id, org_id=context.org_id,
             conversation_scope=context.context_scope, agent_domain=context.agent_domain,
@@ -60,7 +61,7 @@ class ActorSkillSource:
             ),
             available_capabilities=await asyncio.to_thread(
                 available_capability_names, self.handler.db, context.org_id,
-                self.settings, actor_user_id=context.actor_user_id,
+                self.settings, actor_user_id=context.actor_user_id, personal_scope=personal_read_scope(context),
             ),
         )
 

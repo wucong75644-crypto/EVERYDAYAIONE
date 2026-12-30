@@ -105,7 +105,9 @@ WorkspaceView / FileCard / ImagePreview / MessageItem
 
 ```ts
 export interface PreviewItem {
-  url?: string;              // CDN URL（首选）
+  previewBlob?: Blob;        // 仅供本次预览使用的已鉴权内容
+  onDownload?: () => Promise<void>; // 工作区文件卡下载原件时重新核权
+  url?: string;              // 普通资源地址或临时对象 URL
   workspacePath?: string;    // workspace 相对路径（fallback 后端代理）
   filename: string;          // 含扩展名
   mimeType?: string | null;
@@ -217,14 +219,11 @@ export function usePreview() {
 - 限制：复杂样式（如批注、嵌入图表）可能丢失；onError 显示「样式异常，可下载查看完整版」
 
 ### pptx 预览（PptxAdapter）
-- 前端：调后端 endpoint，得到 PDF URL → iframe 渲染
-- 后端新增 endpoint：`POST /files/workspace/preview/render`
-  - 入参：`{ workspace_path: string }`
-  - 出参：`{ pdf_url: string }` 或直接 stream PDF
-  - 实现：调用 `libreoffice --headless --convert-to pdf` 转换
-  - 缓存：OSS 上 `workspace/{path}_{mtime}.preview.pdf`，第二次直接命中缓存
-  - 生产部署需要：`apt install libreoffice`（约 500MB），第一次冷启动 ~3s
-- 同样适用于：`doc`、`ppt` 老格式（LibreOffice 都支持）→ 注册多个 ext 到同一 adapter
+[工作区转换接口](../../backend/api/routes/file_office_convert.py) `POST /files/workspace/preview/render` 支持 pptx、ppt 和 doc。请求只传 `workspace_path` 或工作区 `url` 之一。服务端对当前授权文件取快照，用 LibreOffice 转换并返回 PDF 字节流。转换失败时显示公开错误，下载原件需重新核权。
+
+### 工作区转换缓存隔离
+
+OSS 私有对象使用 `workspace-preview-cache/v2/{摘要}.pdf`。摘要覆盖用户、组织、工作区根目录、相对路径、文件版本和内容。命中缓存或完成转换后，返回前再查当前权限和源文件版本。旧缓存不复用，缓存失效不影响源文件。历史消息中的路径不能证明文件仍为当时版本。
 
 ### 修复 PDF "iframe 黑屏 + 自动下载" — PDF.js 自渲染
 
@@ -249,7 +248,15 @@ const { Document, Page, pdfjs } = await import('react-pdf');
 - `react-pdf@^9.x`（~10KB） + `pdfjs-dist@^4.x`（~300KB gzip，动态加载不进首屏）
 - 与 `xlsx`（~300KB，已用）同等量级
 
-### 架构：CDN 优先 + 后端兜底（沿用历史设计）+ 显式故障感知
+### 聊天工作区文件预览
+
+[工作区文件卡](../../frontend/src/components/chat/media/WorkspaceFileCard.tsx)每次打开都按原引用和当前用户、组织请求预览或转换接口。工作簿、文本和 DOCX 通过[共享读取函数](../../frontend/src/preview/fetchPreview.ts)直接读取本次返回的 `previewBlob`，来源标记为 `blob`。无需再次请求临时 URL，也无需放宽内容安全策略。临时 URL 仍供直接展示的适配器使用，关闭、切换主体或卸载时撤销。
+
+点击下载时，文件卡按原引用重新核权并读取原件。预览或下载被拒绝时，不补路径、不改用 CDN，也不能用任意外链要求服务端代取文件。重开历史消息展示当前可访问的版本。见[工作簿重开、拒绝与下载测试](../../frontend/src/components/chat/media/__tests__/WorkspaceFileCard.test.tsx)。
+
+### CDN 优先的历史设计
+
+以下是早期方案。未传入 `previewBlob` 的普通 URL 仍按原流程读取。
 
 OSS bucket CORS 已配置（允许 `*.everydayai.com.cn` + `cdn.*` + `localhost:*`），
 CORS 错误本不该发生；但 CDN 本身可能故障（实际遇到过 ERR_HTTP2_PROTOCOL_ERROR），
@@ -273,7 +280,7 @@ pptx 转换输出   →  后端 LibreOffice → inline PDF stream    ← 主路�
    FileResponse 默认 attachment 导致的 PDF "iframe 黑屏 + 触发下载" 隐患
 
 ### CDN 流量节省策略 100% 保留
-所有 adapter（含 PdfAdapter / DocxAdapter / SpreadsheetAdapter）首先 fetch CDN URL，
+早期方案要求所有 adapter（含 PdfAdapter / DocxAdapter / SpreadsheetAdapter）首先 fetch CDN URL，
 流量从 CDN 出。仅在 CDN 错误时才走后端代理（消耗 ECS 临时流量，但属于事故应对）。
 
 ## 9. 工作量估算
@@ -297,7 +304,7 @@ pptx 转换输出   →  后端 LibreOffice → inline PDF stream    ← 主路�
 | 风险 | 等级 | 对策 |
 |------|------|------|
 | 拆 FilePreviewModal 412 行漏细节 | 高 | 行号对照表逐条迁移；最终 diff 检查；adapter 单测覆盖每个分支 |
-| 后端 LibreOffice 部署/性能 | 中 | OSS 缓存（mtime key） + 大文件超时控制 + 失败 fallback 到下载 |
+| 后端 LibreOffice 部署/性能 | 中 | [隔离缓存](#工作区转换缓存隔离)、转换超时和原件下载核权 |
 | mammoth 不支持复杂样式 | 低 | onError 兜底文案 + 下载按钮 |
 | PptxAdapter 调用后端 失败 | 中 | FallbackAdapter 兜底（提示 + 下载）|
 | 迁移期间两套并存 | 低 | 不并存，一次性切完；中间 commit 不部署 |
@@ -339,8 +346,8 @@ pptx 转换输出   →  后端 LibreOffice → inline PDF stream    ← 主路�
 2. **mammoth.js 安全性**：加 DOMPurify 清洗输出 HTML（docx 内若嵌入恶意 HTML）
 3. **后端 LibreOffice subprocess**：
    - timeout（防大文件卡死，默认 60s）
-   - 转换失败 fallback：返回 4xx + 错误消息，前端 FallbackAdapter 兜底
-4. **pptx 转换缓存 key**：`workspace-preview-cache/{md5(file_content)}_{mtime}.pdf` —— 同内容秒开，文件改名/修改重新转
+   - 核对源文件变化、转换超时和转换失败的公开提示
+4. 按[工作区转换缓存隔离](#工作区转换缓存隔离)复验不同主体的同路径文件和版本变化。
 
 ## 14. 实施顺序（按依赖）
 

@@ -38,6 +38,8 @@ class WSMessageType(str, Enum):
     TOOL_RESULT = "tool_result"
     TOOL_CONFIRM_REQUEST = "tool_confirm_request"
     TOOL_CONFIRM_RESPONSE = "tool_confirm_response"
+    TOOL_CONFIRM_QUERY = "tool_confirm_query"
+    TOOL_CONFIRM_RECEIPT = "tool_confirm_receipt"
     CONTENT_BLOCK_ADD = "content_block_add"
     SUGGESTIONS_READY = "suggestions_ready"
 

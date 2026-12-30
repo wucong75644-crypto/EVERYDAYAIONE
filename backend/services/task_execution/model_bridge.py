@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from services.conversation_commands import SafePoint
 
-from .contracts import TaskError, TaskState
+from .contracts import TaskError, TaskState, requirement_coverage
 from .controller import CONTROL_INPUTS, TaskController
 from .reducer import consume_model_round, finish, missing_requirements
 from .bootstrap import START_TASK
@@ -203,6 +203,7 @@ async def review_model_completion(*, runtime, prepared, blocks, build_checkpoint
             'status': 'active' if again else 'partial'})
         prepared.messages.append({'role': 'system', 'content': '[Task completion check]\n'
             + json.dumps({'code': str(exc), 'missing_requirement_ids': missing_requirements(state),
+                'requirement_coverage': requirement_coverage(state),
                 'continue_task': again,
                 'instruction': '根据已保存成果继续剩余工作；不要重复已受理操作，不需要重复询问已有授权。'
                                if again else '本次达到执行预算，保留未完成项与已有成果。'}, ensure_ascii=False)})
@@ -251,7 +252,7 @@ def controller_for(runtime, *, state=None):
 
 async def execute_control_batch(*, prepared, runtime, calls, assistant, blocks,
                                 turn, next_model_round, build_checkpoint, sink,
-                                repeated_tool_call_guard=None, assistant_already_present=False):
+                                repeated_tool_call_guard=None, assistant_already_present=False, proposal_arguments=None):
     """Consume the whole batch as a barrier; paired rejected tools never dispatch.
 
     A private controller stages changes. The real checkpoint contains the new
@@ -325,7 +326,7 @@ async def execute_control_batch(*, prepared, runtime, calls, assistant, blocks,
             display = None
         else:
             try:
-                arguments = decode_tool_arguments(call.get('arguments', ''))
+                arguments = decode_tool_arguments(call.get('arguments', ''), proposal=proposal_arguments, call=call)
             except (ValueError, TypeError, RecursionError):
                 arguments = None
             display = None
@@ -380,11 +381,14 @@ async def execute_control_batch(*, prepared, runtime, calls, assistant, blocks,
             else:
                 outcome = await controller.control(call['name'], arguments, call_id=call['id'])
                 result, display = outcome.result, outcome.display_text
-        staged_messages.append({'role': 'tool', 'tool_call_id': call['id'],
-                                'content': json.dumps(result, ensure_ascii=False)})
+        from .control_receipts import protect
+        message = {'role': 'tool', 'tool_call_id': call['id'], 'content': json.dumps(result, ensure_ascii=False)}
+        if controller is not None and result.get('ok') and call['name'] in CONTROL_INPUTS:
+            protect(message, controller.state, call['name'], arguments, result)
+        staged_messages.append(message)
         block = {'type': 'tool_step', 'tool_name': call['name'],
                  'tool_call_id': call['id'], 'status': 'completed' if result['ok'] else 'error',
-                 'output': json.dumps(result, ensure_ascii=False)}
+                 'output': message['content']}
         for index, old in enumerate(staged_blocks):
             if old.get('tool_call_id') == call['id']:
                 staged_blocks[index] = block

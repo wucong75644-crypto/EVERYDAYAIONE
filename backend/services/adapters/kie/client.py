@@ -53,7 +53,12 @@ class KieAPIError(Exception):
         self.message = message
         self.status_code = status_code
         self.error_code = error_code
+        self.definitive_rejection = False
         super().__init__(message)
+
+
+class KieSubmissionUncertainError(KieAPIError):
+    """A creation request may have reached the provider. Never retry on this error."""
 
 
 class KieAuthenticationError(KieAPIError):
@@ -397,16 +402,48 @@ class KieClient:
         """创建主任务并保留原有网络重试行为。"""
         return await self.create_task_once(request)
 
-    async def create_task_once(self, request: CreateTaskRequest) -> CreateTaskResponse:
-        """复用正常 API 出口，仅提交一次，不启动旁路或重发受理不确定的请求。"""
+    async def create_task_once(
+        self, request: CreateTaskRequest, *, strict: bool = False,
+    ) -> CreateTaskResponse:
+        """One POST. For a bound attempt, require an unambiguous receipt."""
         client = await self._get_client()
 
         logger.info(f"Creating task for model: {request.model}")
 
-        response = await client.post(
-            self.TASK_CREATE_ENDPOINT,
-            json=request.model_dump(exclude_none=True),
-        )
+        payload = request.model_dump(exclude_none=True)
+        if strict:
+            from core.database_guard import require_database_ready
+            require_database_ready()
+            try:
+                response = await client.post(self.TASK_CREATE_ENDPOINT, json=payload)
+                data = response.json()
+                code = data.get("code")
+                body = data.get("data")
+            except Exception as exc:
+                raise KieSubmissionUncertainError("Cannot confirm provider acceptance") from exc
+            # Only an explicit rejection can be used to settle or change models.
+            if (
+                type(code) is int and code in (400, 401, 402, 403, 422, 429)
+                and response.status_code in (200, code) and body in (None, {})
+            ):
+                try:
+                    self._handle_error_response(code, data, request.model)
+                except KieAPIError as exc:
+                    exc.definitive_rejection = True
+                    raise
+            try:
+                if response.status_code != 200 or type(code) is not int or code != 200:
+                    raise ValueError("Conflicting receipt")
+                receipt = CreateTaskResponse(**data)
+                order = receipt.task_id
+                if (not order or len(order) > 256 or not order.strip()
+                        or order != order.strip() or order == "unknown"):
+                    raise ValueError("Missing order identity")
+                return receipt
+            except Exception as exc:
+                raise KieSubmissionUncertainError("Cannot confirm provider acceptance") from exc
+
+        response = await client.post(self.TASK_CREATE_ENDPOINT, json=payload)
 
         try:
             response_data = response.json()

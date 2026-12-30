@@ -4,11 +4,22 @@
 
 ## 按问题找入口
 
+新主管接手先读[主管选人与调度规范](development/SUPERVISOR.md)，按[岗位与技能索引](development/ROLE_DIRECTORY.md)核对可用能力。
+
 | 要查什么 | 优先读 | 核对依据 |
 | --- | --- | --- |
 | 服务组成、接口、数据、运行依赖 | [技术导航](document/TECH_ARCHITECTURE.md) | [代码定位](FUNCTION_INDEX.md) 和实际调用方 |
 | 如何区分内容、索引和展示 | [内容块协议](development/CONTENT_BLOCKS_PROTOCOL.md) | [内容块实现](../backend/services/task_execution/content_blocks.py) 和前端消费者 |
 | 产品能力、模型和页面 | [项目概览](PROJECT_OVERVIEW.md)、[前端入口](../frontend/README.md)、[消息处理](../frontend/src/hooks/handlers/README.md) | [模型接口](../backend/api/routes/models.py)、[页面路由](../frontend/src/App.tsx) |
+| Skill 如何限制工具、怎样从回复整理候选 | [Skill 工具范围与编辑](document/TECH_Skill聊天编辑.md#工具范围与必要能力) | [选中回复的来源校验](document/TECH_ARCHITECTURE.md#从聊天回复整理-skill) |
+| 工具能查到却不能直接调用、目录翻页失效 | [查找与浏览复核](document/TECH_工具可见性与发现盘点.md#查找与浏览复核) | [从能力到真实调用](document/TECH_平台架构与职责边界.md#从能力到真实调用) |
+| 工具报错后能否改参、怎样核实原单 | [按公开错误查恢复案例](document/TECH_工具可见性与发现盘点.md#按公开错误查恢复案例) | [回执关联](../backend/services/handlers/chat/catalog_recovery.py) 和 [纠错记录](../backend/services/handlers/chat/tool_argument_repairs.py) |
+| 聊天扣费能否追到工具调用 | [工具审计与聊天积分](document/TECH_平台架构与职责边界.md#工具审计与聊天积分) | [审计缺行与扣费排查](FUNCTION_INDEX.md#从界面反查) |
+| 工具步骤已结束，怎样判断查空、部分完成、待审批或结果未知 | [工具结果与业务状态](document/TECH_平台架构与职责边界.md#工具结果与业务状态) | [聊天与循环排查](FUNCTION_INDEX.md#从界面反查) 和 [原单拒绝核证](document/TECH_平台架构与职责边界.md#原单拒绝核证) |
+| 查单何时停止、超时后能否重发 | [循环进展与两种恢复入口](document/TECH_平台架构与职责边界.md#通用工具循环的局部失败与安全恢复) | [调用与恢复排查](FUNCTION_INDEX.md#从界面反查) |
+| 一个工具失败，其他查询能否继续 | [聊天局部失败与停止范围](document/TECH_平台架构与职责边界.md#聊天局部失败与停止范围) | [调用与恢复排查](FUNCTION_INDEX.md#从界面反查) |
+| 用户插话或停止后，怎么核对已完成项 | [按原调用核对](document/TECH_平台架构与职责边界.md#用户改口与已执行回执) | [中断与恢复](document/TECH_用户中断与恢复机制.md) |
+| 中断后怎样查原结果、恢复接回或回退 398 | [原结果恢复与复用](document/TECH_平台架构与职责边界.md#原结果恢复与复用) | [宿主事件迁移与回退](document/TECH_平台架构与职责边界.md#宿主事件迁移与回退) 和 [聊天排查](FUNCTION_INDEX.md#从界面反查) |
 | 本地验证、影响分析 | [测试记录与复用](development/APPROVED_DELIVERY.md#本地测试记录)、[检查与离线回放](development/PRE_RELEASE_CHECKS.md) | [脚本入口](../scripts/README.md)、[前端测试](../frontend/TESTING.md)、[检查脚本](../scripts/ci/) 和 [隔离测试](../scripts/testing/) |
 | 云端环境、开发库 | [云端开发](development/CLOUD.md)、[开发库初始化](development/CLOUD_SCHEMA_BOOTSTRAP.md) | [开发环境脚本](../scripts/cloud/) |
 | 生产发布、恢复和验收 | [受控发布](development/APPROVED_DELIVERY.md) | [唯一发布入口](../deploy/release.sh) |

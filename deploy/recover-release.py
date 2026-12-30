@@ -161,6 +161,56 @@ def verify_before_attempt(app, lock, owner, failed, branch, proof):
             'Previous production identity mismatch')
 
 
+def resume_cutover(owner, failed, branch, nonce, app=APP):
+    """Reserve one continuation of the original lock. Never restart or unlock."""
+    require(os.geteuid() == 0, 'Existing management connection required')
+    require(re.fullmatch(r'[0-9]{14}-[1-9][0-9]*-[0-9]+-[0-9]+', owner)
+            and re.fullmatch('[a-f0-9]{40}', failed)
+            and re.fullmatch(r'codex/task/[A-Za-z0-9_.-]+', branch)
+            and re.fullmatch('[a-f0-9]{64}', nonce), 'Invalid cutover identity')
+    lock = Path(str(app) + '.release-lock')
+
+    def verify():
+        require(not lock.is_symlink() and lock.is_dir()
+                and set(lock.iterdir()) == {lock/'owner', lock/'attempt'}, 'Unexpected lock contents')
+        for name, text in (('owner', owner+'\n'), ('attempt', f'commit={failed}\nsource={branch}\n')):
+            path = lock / name
+            require(not path.is_symlink() and path.is_file() and path.stat().st_nlink == 1
+                    and path.read_bytes() == text.encode(), 'Original lock or attempt mismatch')
+        for marker in ('.release-provenance', '.release-recovery'):
+            require(not os.path.lexists(app/marker) and not any(app.glob(marker+'.tmp.*')),
+                    'Existing or pending release result')
+        require(not active_writers(), 'Deployment writer still active')
+
+    with open('/tmp/everydayai-release-recovery.lock', 'a') as gate, open('/tmp/everydayai-schema-migrations.lock', 'a') as migration:
+        fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(migration, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        verify()
+        from dotenv import dotenv_values
+        import psycopg
+        identity = json.loads((app/'.production-database-identity.json').read_text())
+        with psycopg.connect(dotenv_values(app/'backend/.env')['DATABASE_URL'], connect_timeout=10) as conn:
+            conn.execute('SET TRANSACTION READ ONLY')
+            conn.execute("SET LOCAL statement_timeout = '5s'")
+            row = conn.execute("""SELECT current_database(), oid, current_user, session_user,
+                pg_try_advisory_xact_lock(hashtextextended('everydayai:migrations', 0))
+                FROM pg_database WHERE datname=current_database()""").fetchone()
+            require(row == (identity['database'], identity['database_oid'], 'everydayai', 'everydayai', True),
+                    'Database mismatch or migration active')
+            verify()
+            directory = os.open(lock, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+            try:
+                fd = os.open('resume', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o600, dir_fd=directory)
+                with os.fdopen(fd, 'wb') as stream:
+                    stream.write((nonce+'\n').encode())
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+
+
 def recover(owner, failed_commit, branch, manifest, app=APP):
     require(os.geteuid() == 0, 'Recovery requires the existing management connection')
     require(re.fullmatch(r'[A-Za-z0-9-]+', owner), 'Invalid owner')
@@ -179,6 +229,7 @@ def recover(owner, failed_commit, branch, manifest, app=APP):
     with open('/tmp/everydayai-release-recovery.lock', 'a') as gate, open('/tmp/everydayai-schema-migrations.lock', 'a') as migration:
         fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fcntl.flock(migration, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(not os.path.lexists(lock/'resume'), 'Cutover already reserved')
         require(not active_writers(), 'Deployment writer still active')
         marker = app / '.release-provenance'
         pre_mutation = manifest.get('recovery_mode') == 'pre_mutation'
@@ -247,10 +298,14 @@ def recover(owner, failed_commit, branch, manifest, app=APP):
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('--resume-cutover', action='store_true')
     parser.add_argument('owner'); parser.add_argument('failed_commit'); parser.add_argument('branch'); parser.add_argument('manifest')
     args = parser.parse_args()
     try:
-        recover(args.owner, args.failed_commit, args.branch, json.loads(base64.b64decode(args.manifest)))
+        if args.resume_cutover:
+            resume_cutover(args.owner, args.failed_commit, args.branch, args.manifest)
+        else:
+            recover(args.owner, args.failed_commit, args.branch, json.loads(base64.b64decode(args.manifest)))
     except Exception as error:
         raise SystemExit('RELEASE_RECOVERY_FAILED ' + str(error))

@@ -68,7 +68,7 @@ async def test_actual_read_is_journaled_imported_and_reused_without_a_second_bus
     assert body['data']==[{'product':'风琴包','capacity':'8入'}]
     completed=complete_step(register_artifacts(state,[artifact]),'query',[artifact.id])
     assert finish(completed).status=='completed'
-    assert read_result(completed,artifact,record)['data']==body['data']
+    assert read_result(completed,artifact,record,context=context)['data']==body['data']
     replay=await lifecycle_for(handler,context,service.registry,call.name).replay(call,context,
         service.policy.decide(call.name,context,call.arguments))
     assert replay.execution.replayed and not replay.execution.handler_started
@@ -90,7 +90,7 @@ async def test_unknown_failed_forged_or_wrong_capability_result_cannot_complete_
     if damage=='changed_data':
         artifact,_=import_result(state,value,record,owner_task_id=state.root_task_id,context=context,registry=service.registry)
         record['result']['tool_result']['raw']['data'][0]['capacity']='fake'
-        with pytest.raises(TaskError,match='RESULT_CHANGED'):read_result(state,artifact,record)
+        with pytest.raises(TaskError,match='RESULT_CHANGED'):read_result(state,artifact,record,context=context)
     else:
         with pytest.raises(TaskError):import_result(state,value,record,owner_task_id=state.root_task_id,context=context,registry=service.registry)
 
@@ -174,10 +174,10 @@ async def test_empty_result_is_real_delivery_and_its_status_cannot_change_after_
     artifact,body=import_result(state,ImportNativeResult(expected_revision=state.revision,step_id='query',tool_call_id=call.call_id,kind=kind),
         record,owner_task_id=state.root_task_id,context=context,registry=service.registry)
     assert result.status==body['result_status']=='empty'
-    assert read_result(state,artifact,record)['result_status']=='empty'
+    assert read_result(state,artifact,record,context=context)['result_status']=='empty'
     record['result']['tool_result']['status']='success'
     record['result']['tool_result']['raw']['status']='success'
-    with pytest.raises(TaskError,match='RESULT_CHANGED'):read_result(state,artifact,record)
+    with pytest.raises(TaskError,match='RESULT_CHANGED'):read_result(state,artifact,record,context=context)
 
 
 @pytest.mark.asyncio
@@ -196,7 +196,7 @@ async def test_restored_read_revalidates_native_text_and_execution_facts(damage)
     state,context,_,_,service,call,_,_,_,record=await execute_case()
     value=ImportNativeResult(expected_revision=state.revision,step_id='query',tool_call_id=call.call_id,kind='text')
     artifact,_=import_result(state,value,record,owner_task_id=state.root_task_id,context=context,registry=service.registry)
-    assert read_result(state,artifact,record)['text']==artifact.inline_text
+    assert read_result(state,artifact,record,context=context)['text']==artifact.inline_text
     extension=record['result']['tool_result']
     if damage=='text':extension['raw']['summary']='替换后的查询结果'
     if damage=='execution':extension['execution']['status']='uncertain'
@@ -204,7 +204,7 @@ async def test_restored_read_revalidates_native_text_and_execution_facts(damage)
     if damage=='error':extension['error']={'message':'failed'}
     if damage=='actor':extension['audit']['actor_user_id']=str(uuid4())
     if damage=='raw_status':extension['raw']['status']='error'
-    with pytest.raises(TaskError,match='RESULT_CHANGED'):read_result(state,artifact,record)
+    with pytest.raises(TaskError,match='RESULT_CHANGED'):read_result(state,artifact,record,context=context)
 
 
 @pytest.mark.asyncio
@@ -232,7 +232,7 @@ async def test_registered_local_and_knowledge_reads_keep_native_scope_results_an
     record['arguments']=runtime.task_read_arguments['calls'][call.call_id]['arguments']
     value=ImportNativeResult(expected_revision=state.revision,step_id='query',tool_call_id=call.call_id,kind=kind)
     artifact,body=import_result(state,value,record,owner_task_id=state.root_task_id,context=context,registry=registry)
-    assert read_result(state,artifact,record)['result_status']=='success'
+    assert read_result(state,artifact,record,context=context)['result_status']=='success'
     assert body['data']==[{'product':'风琴包','capacity':'8入'}] if kind=='data' else bool(body['text'])
     assert finish(complete_step(register_artifacts(state,[artifact]),'query',[artifact.id])).status=='completed'
     replay=await lifecycle_for(handler,context,registry,name).replay(call,context,decision)
@@ -240,3 +240,17 @@ async def test_registered_local_and_knowledge_reads_keep_native_scope_results_an
     with pytest.raises(TaskError,match='READ_REQUIRED'):
         import_result(state,value,record,owner_task_id=state.root_task_id,
             context=replace(context,authorized_tool_names=frozenset()),registry=registry)
+
+
+@pytest.mark.parametrize('projection', [None, {'kind':'main_images'}])
+def test_chat_read_ledger_is_independent_of_planner_activation(projection):
+    from services.task_execution.native_results import ManagedInvocationLifecycle
+
+    runtime = SimpleNamespace(task_execution_state=None, task_bootstrap=object(),
+                              chat_input_facts=True, workflow_projection=projection)
+    handler = SimpleNamespace(_actor_runtime=runtime)
+    registry = build_capability_catalog()
+    assert isinstance(lifecycle_for(handler, None, registry, 'file_search'), ManagedInvocationLifecycle)
+    assert not isinstance(lifecycle_for(handler, None, registry, 'plan_ecommerce_images'), ManagedInvocationLifecycle)
+    runtime.task_bootstrap = None
+    assert not isinstance(lifecycle_for(handler, None, registry, 'file_search'), ManagedInvocationLifecycle)

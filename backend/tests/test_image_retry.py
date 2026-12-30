@@ -19,7 +19,11 @@ B. 异步重试（AsyncRetryService — Webhook 报告失败时）
 """
 
 import json
-import os
+from copy import deepcopy
+
+from services.adapters.types import ModelProvider
+from services.adapters.kie.client import KieAPIError
+from tests.test_kie_cdn_chain_simulation import Database
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -35,54 +39,37 @@ from services.intent_router import RetryContext, RoutingDecision
 # Fixtures
 # ============================================================
 
+def pending_lock(tx_id):
+    return dict(id=tx_id, type="lock", amount=5, status="pending", task_id="local_task_1",
+                user_id="user_1", org_id="org_1", expires_at=None)
+
+
 @pytest.fixture
 def mock_db():
-    """简化的 mock DB"""
-    db = MagicMock()
-    # tasks table chain
-    task_chain = MagicMock()
-    task_chain.insert.return_value = task_chain
-    task_chain.update.return_value = task_chain
-    task_chain.eq.return_value = task_chain
-    task_chain.execute.return_value = MagicMock(data=[])
-    db.table.return_value = task_chain
-
-    # users lookup (for _check_balance)
-    def table_dispatch(name):
-        if name == "users":
-            user_chain = MagicMock()
-            user_chain.select.return_value = user_chain
-            user_chain.eq.return_value = user_chain
-            user_chain.single.return_value = user_chain
-            user_chain.maybe_single.return_value = user_chain
-            user_chain.execute.return_value = MagicMock(
-                data={"id": "user_1", "credits": 1000, "status": "active"}
-            )
-            return user_chain
-        if name == "credit_transactions":
-            tx_chain = MagicMock()
-            tx_chain.insert.return_value = tx_chain
-            tx_chain.update.return_value = tx_chain
-            tx_chain.select.return_value = tx_chain
-            tx_chain.eq.return_value = tx_chain
-            tx_chain.single.return_value = tx_chain
-            tx_chain.maybe_single.return_value = tx_chain
-            tx_chain.execute.return_value = MagicMock(
-                data={"id": "tx_mock", "status": "pending", "amount": 5}
-            )
-            return tx_chain
-        return task_chain
-
-    db.table.side_effect = table_dispatch
-    db.rpc.return_value.execute.return_value = MagicMock(
-        data={"success": True, "new_balance": 90}
-    )
+    # 同步重试仅在前一单明确拒绝且退款后取得新锁。
+    db = Database()
+    db.tables["tasks"] = [dict(id="local_task_1", external_task_id=None, version=1,
+        client_task_id="client_1", status="pending", type="image", model_id="nano-banana",
+        user_id="user_1", org_id="org_1", credit_transaction_id="old_tx", credits_locked=5,
+        request_params={"_legacy_dispatch_v1": {"phase":"rejected", "tx":"old_tx"}})]
+    db.tables["credit_transactions"] = [dict(pending_lock("old_tx"), status="refunded")]
     return db
+
+
+def reserve_retry(handler):
+    def reserve(**kwargs):
+        assert kwargs["task_id"] == "local_task_1" and kwargs["amount"] == 5
+        assert kwargs["user_id"] == "user_1" and kwargs["org_id"] == "org_1"
+        handler.db.tables["credit_transactions"].append(pending_lock("tx_new"))
+        return "tx_new"
+    return reserve
 
 
 @pytest.fixture
 def handler(mock_db):
-    return ImageHandler(mock_db)
+    instance = ImageHandler(mock_db)
+    instance.org_id = "org_1"
+    return instance
 
 
 # ============================================================
@@ -96,12 +83,12 @@ class TestImageSyncRetry:
         """smart_mode + API 失败 → 换模型重试 → 返回 ext_task_id"""
         decision = RoutingDecision(
             generation_type=GenerationType.IMAGE,
-            recommended_model="flux-1-schnell",
+            recommended_model="google/nano-banana",
             routed_by="model",
         )
 
         mock_new_adapter = AsyncMock()
-        mock_new_adapter.provider = MagicMock(value="kie")
+        mock_new_adapter.provider = ModelProvider.KIE
         mock_new_adapter.generate = AsyncMock(
             return_value=MagicMock(task_id="new_ext_123")
         )
@@ -109,15 +96,14 @@ class TestImageSyncRetry:
         with patch.object(handler, "_route_retry", new_callable=AsyncMock, return_value=decision), \
              patch("services.adapters.factory.create_image_adapter", return_value=mock_new_adapter), \
              patch.object(handler, "_build_callback_url", return_value="http://cb"), \
-             patch.object(handler, "_lock_credits", return_value="tx_new"), \
-             patch.object(handler, "_update_task_by_id"):
+             patch.object(handler, "_lock_credits", side_effect=reserve_retry(handler)):
 
             result = await handler._attempt_image_sync_retry(
                 prompt="画一只猫",
                 model_id="nano-banana",
-                error="API timeout",
+                error="provider rejected",
                 params={"_is_smart_mode": True},
-                generate_kwargs={"prompt": "画一只猫", "size": "1:1"},
+                generate_kwargs={"wait_for_result": False, "prompt": "画一只猫", "size": "1:1"},
                 user_id="user_1",
                 per_image_credits=5,
                 index=0,
@@ -129,6 +115,8 @@ class TestImageSyncRetry:
             )
 
             assert result == "new_ext_123"
+            saved, = handler.db.tables["tasks"]
+            assert saved["external_task_id"] == result and saved["credit_transaction_id"] == "tx_new"
             mock_new_adapter.generate.assert_awaited_once()
             mock_new_adapter.close.assert_awaited_once()
 
@@ -137,12 +125,12 @@ class TestImageSyncRetry:
         """smart_mode + 重试也失败 → 返回 None"""
         decision = RoutingDecision(
             generation_type=GenerationType.IMAGE,
-            recommended_model="flux-1-schnell",
+            recommended_model="google/nano-banana",
             routed_by="model",
         )
 
         mock_new_adapter = AsyncMock()
-        mock_new_adapter.provider = MagicMock(value="kie")
+        mock_new_adapter.provider = ModelProvider.KIE
         mock_new_adapter.generate = AsyncMock(
             side_effect=Exception("retry also failed")
         )
@@ -151,15 +139,15 @@ class TestImageSyncRetry:
         with patch.object(handler, "_route_retry", new_callable=AsyncMock, side_effect=[decision, None]), \
              patch("services.adapters.factory.create_image_adapter", return_value=mock_new_adapter), \
              patch.object(handler, "_build_callback_url", return_value="http://cb"), \
-             patch.object(handler, "_lock_credits", return_value="tx_new"), \
+             patch.object(handler, "_lock_credits", side_effect=reserve_retry(handler)), \
              patch.object(handler, "_refund_credits") as mock_refund:
 
             result = await handler._attempt_image_sync_retry(
                 prompt="画一只猫",
                 model_id="nano-banana",
-                error="API timeout",
+                error="provider rejected",
                 params={"_is_smart_mode": True},
-                generate_kwargs={"prompt": "画一只猫", "size": "1:1"},
+                generate_kwargs={"wait_for_result": False, "prompt": "画一只猫", "size": "1:1"},
                 user_id="user_1",
                 per_image_credits=5,
                 index=0,
@@ -180,9 +168,9 @@ class TestImageSyncRetry:
         result = await handler._attempt_image_sync_retry(
             prompt="画一只猫",
             model_id="nano-banana",
-            error="API timeout",
+            error="provider rejected",
             params={},  # 无 _is_smart_mode
-            generate_kwargs={"prompt": "画一只猫"},
+            generate_kwargs={"wait_for_result": False, "prompt": "画一只猫"},
             user_id="user_1",
             per_image_credits=5,
             index=0,
@@ -202,9 +190,9 @@ class TestImageSyncRetry:
             result = await handler._attempt_image_sync_retry(
                 prompt="画一只猫",
                 model_id="nano-banana",
-                error="API timeout",
+                error="provider rejected",
                 params={"_is_smart_mode": True},
-                generate_kwargs={"prompt": "画一只猫"},
+                generate_kwargs={"wait_for_result": False, "prompt": "画一只猫"},
                 user_id="user_1",
                 per_image_credits=5,
                 index=0,
@@ -222,12 +210,12 @@ class TestImageSyncRetry:
         """重试时 adapter 应被关闭（无论成功还是失败）"""
         decision = RoutingDecision(
             generation_type=GenerationType.IMAGE,
-            recommended_model="flux-1-schnell",
+            recommended_model="google/nano-banana",
             routed_by="model",
         )
 
         mock_new_adapter = AsyncMock()
-        mock_new_adapter.provider = MagicMock(value="kie")
+        mock_new_adapter.provider = ModelProvider.KIE
         mock_new_adapter.generate = AsyncMock(
             side_effect=Exception("fail")
         )
@@ -235,15 +223,15 @@ class TestImageSyncRetry:
         with patch.object(handler, "_route_retry", new_callable=AsyncMock, side_effect=[decision, None]), \
              patch("services.adapters.factory.create_image_adapter", return_value=mock_new_adapter), \
              patch.object(handler, "_build_callback_url", return_value="http://cb"), \
-             patch.object(handler, "_lock_credits", return_value="tx_new"), \
+             patch.object(handler, "_lock_credits", side_effect=reserve_retry(handler)), \
              patch.object(handler, "_refund_credits"):
 
             await handler._attempt_image_sync_retry(
                 prompt="画一只猫",
                 model_id="nano-banana",
-                error="timeout",
+                error="provider rejected",
                 params={"_is_smart_mode": True},
-                generate_kwargs={"prompt": "画一只猫", "size": "1:1"},
+                generate_kwargs={"wait_for_result": False, "prompt": "画一只猫", "size": "1:1"},
                 user_id="user_1",
                 per_image_credits=5,
                 index=0,
@@ -265,17 +253,17 @@ class TestAsyncRetryService:
 
     @pytest.fixture
     def retry_db(self):
-        """AsyncRetryService 用的 mock DB"""
-        db = MagicMock()
-        task_chain = MagicMock()
-        task_chain.update.return_value = task_chain
-        task_chain.eq.return_value = task_chain
-        task_chain.execute.return_value = MagicMock(data=[])
-        db.table.return_value = task_chain
-        db.rpc.return_value.execute.return_value = MagicMock(
-            data={"success": True}
-        )
-        return db
+        return Database()
+
+    def claim(self, svc, task):
+        # 完成服务已占有 version+1，数据库 JSON 列保持解析后的对象。
+        current = deepcopy(task)
+        current["version"] += 1
+        if isinstance(current["request_params"], str):
+            current["request_params"] = json.loads(current["request_params"])
+        svc.db.tables["tasks"] = [current]
+        svc.db.tables["credit_transactions"] = [pending_lock("old_tx")]
+        return current
 
     @pytest.fixture
     def svc(self, retry_db):
@@ -286,6 +274,7 @@ class TestAsyncRetryService:
         task = {
             "id": "local_task_1",
             "external_task_id": "ext_001",
+            "org_id": "org_1", "version": 1, "status": "pending", "client_task_id": "client_1",
             "type": "image",
             "user_id": "user_1",
             "model_id": "nano-banana",
@@ -317,12 +306,12 @@ class TestAsyncRetryService:
 
         decision = RoutingDecision(
             generation_type=GenerationType.IMAGE,
-            recommended_model="flux-1-schnell",
+            recommended_model="google/nano-banana",
             routed_by="model",
         )
 
         mock_adapter = AsyncMock()
-        mock_adapter.provider = MagicMock(value="kie")
+        mock_adapter.provider = ModelProvider.KIE
         mock_adapter.generate = AsyncMock(
             return_value=MagicMock(task_id="new_ext_002")
         )
@@ -337,9 +326,13 @@ class TestAsyncRetryService:
             mock_router.route_retry = AsyncMock(return_value=decision)
             MockRouter.return_value = mock_router
 
+            current = self.claim(svc, task)
             retried = await svc.attempt_retry(task, result)
 
             assert retried is True
+            assert current["external_task_id"] == mock_adapter.generate.return_value.task_id
+            assert current["credit_transaction_id"] == "old_tx"
+            assert current["request_params"]["_legacy_dispatch_v1"]["prior_orders"] == ["ext_001"]
             mock_adapter.generate.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -384,6 +377,7 @@ class TestAsyncRetryService:
             mock_router.route_retry = AsyncMock(return_value=None)
             MockRouter.return_value = mock_router
 
+            self.claim(svc, task)
             retried = await svc.attempt_retry(task, result)
             assert retried is False
 
@@ -400,26 +394,28 @@ class TestAsyncRetryService:
             )
             MockRouter.return_value = mock_router
 
+            self.claim(svc, task)
             retried = await svc.attempt_retry(task, result)
             assert retried is False
 
     @pytest.mark.asyncio
-    async def test_resubmit_fails(self, svc):
-        """重提交失败 → 返回 False"""
+    @pytest.mark.parametrize("definite", [True, False])
+    async def test_resubmit_fails(self, svc, definite):
+        """明确拒绝可结算旧单，其他异常保持待核。"""
         task = self._make_task()
         result = self._make_fail_result()
 
         decision = RoutingDecision(
             generation_type=GenerationType.IMAGE,
-            recommended_model="flux-1-schnell",
+            recommended_model="google/nano-banana",
             routed_by="model",
         )
 
         mock_adapter = AsyncMock()
-        mock_adapter.provider = MagicMock(value="kie")
-        mock_adapter.generate = AsyncMock(
-            side_effect=Exception("adapter error")
-        )
+        mock_adapter.provider = ModelProvider.KIE
+        rejection = KieAPIError("invalid image", status_code=400)
+        rejection.definitive_rejection = True
+        mock_adapter.generate = AsyncMock(side_effect=rejection if definite else Exception("adapter error"))
 
         with patch("services.intent_router.IntentRouter") as MockRouter, \
              patch("services.adapters.factory.create_image_adapter", return_value=mock_adapter), \
@@ -431,8 +427,17 @@ class TestAsyncRetryService:
             mock_router.route_retry = AsyncMock(return_value=decision)
             MockRouter.return_value = mock_router
 
+            current = self.claim(svc, task)
             retried = await svc.attempt_retry(task, result)
+            mock_adapter.generate.assert_awaited_once()
+            assert svc.db.tables["credit_transactions"] == [pending_lock("old_tx")]
+            if not definite:
+                assert retried is True and current["external_task_id"] is None
+                assert current["request_params"]["_legacy_dispatch_v1"]["phase"] == "uncertain"
+                return
             assert retried is False
+            assert current["external_task_id"] == "ext_001"
+            assert current["request_params"]["_legacy_dispatch_v1"]["phase"] == "retry_rejected"
 
     @pytest.mark.asyncio
     async def test_string_request_params_parsed(self, svc):
@@ -446,12 +451,12 @@ class TestAsyncRetryService:
 
         decision = RoutingDecision(
             generation_type=GenerationType.IMAGE,
-            recommended_model="flux-1-schnell",
+            recommended_model="google/nano-banana",
             routed_by="model",
         )
 
         mock_adapter = AsyncMock()
-        mock_adapter.provider = MagicMock(value="kie")
+        mock_adapter.provider = ModelProvider.KIE
         mock_adapter.generate = AsyncMock(
             return_value=MagicMock(task_id="new_ext")
         )
@@ -466,5 +471,9 @@ class TestAsyncRetryService:
             mock_router.route_retry = AsyncMock(return_value=decision)
             MockRouter.return_value = mock_router
 
+            current = self.claim(svc, task)
             retried = await svc.attempt_retry(task, result)
             assert retried is True
+            assert current["external_task_id"] == mock_adapter.generate.return_value.task_id
+            assert current["credit_transaction_id"] == "old_tx"
+            assert current["request_params"]["_legacy_dispatch_v1"]["prior_orders"] == ["ext_001"]

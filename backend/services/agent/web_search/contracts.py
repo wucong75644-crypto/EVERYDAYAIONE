@@ -2,8 +2,24 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
+
+
+@dataclass
+class SearchAttempts:
+    count: int = 0
+
+
+# wait_for creates a child task. A per-call mutable counter also survives timeout.
+attempts: ContextVar[SearchAttempts | None] = ContextVar("search_attempts", default=None)
+
+
+def record_attempt() -> None:
+    counter = attempts.get()
+    if counter is not None:
+        counter.count += 1
 
 
 @dataclass(frozen=True)
@@ -38,6 +54,8 @@ class SearchResponse:
     status_reason: str = ""
     sources_truncated: bool = False
     usage: dict[str, Any] = field(default_factory=dict)
+    answer_truncated: bool = False
+    provider_attempts: int = 0
 
 
 class SearchProviderError(RuntimeError):
@@ -47,3 +65,4 @@ class SearchProviderError(RuntimeError):
         super().__init__(message)
         self.retryable = retryable
         self.status = status
+        self.provider_attempts = 0

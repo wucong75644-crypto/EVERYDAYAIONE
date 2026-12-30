@@ -97,4 +97,22 @@ describe('ChatImageControls', () => {
     expect(screen.getByText(/任务已提交，无法撤回/)).toBeInTheDocument();
     view.unmount();
   });
+
+  it('binds a published rating to one task, message and conversation', async () => {
+    const base = await chatImageService.details('task');
+    vi.mocked(chatImageService.details).mockResolvedValue({ ...base, status:'completed',
+      submission_state:'published', current_attempt:true });
+    const view = render(<ChatImageControls taskId="task" messageId="message" conversationId="c" />);
+    fireEvent.click(screen.getByText('图片任务详情'));
+    fireEvent.click(await screen.findByText('满意'));
+    await waitFor(() => expect(screen.getByText('满意')).toHaveAttribute('aria-pressed', 'true'));
+    fireEvent.click(screen.getByText('满意'));
+    expect(chatImageService.feedback).toHaveBeenCalledTimes(1);
+    expect(chatImageService.feedback).toHaveBeenCalledWith('task','helpful',{message_id:'message',conversation_id:'c'});
+    view.rerender(<ChatImageControls taskId="task" messageId="other" conversationId="d" />);
+    fireEvent.click(screen.getByText('图片任务详情'));
+    await screen.findByRole('alert');
+    expect(screen.queryByText('满意')).toBeNull();
+    view.unmount();
+  });
 });

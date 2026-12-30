@@ -1,5 +1,7 @@
 """media ToolSpec ownership. Business handlers are unchanged."""
 
+from dataclasses import dataclass
+
 from ..spec import Exposure, ToolAvailability, ToolPolicyRules, ToolSpec
 
 
@@ -19,12 +21,15 @@ def image_output_properties():
     }
 
 
-def _schema_generate_image_async():
+def _schema_generate_image_async(*, allow_background=True):
     import json
     from core.config import get_settings
     from services.handlers.chat_image_request import image_capabilities
     from services.handlers.image_size_requirements import SIZE_GUIDANCE
     limits=get_settings()
+    capabilities = image_capabilities()
+    if not allow_background:
+        capabilities = [dict(row, backgrounds=[]) for row in capabilities]
     return {
         "type": "function",
         "function": {
@@ -43,7 +48,7 @@ def _schema_generate_image_async():
                 "遇到素材或提示词版本歧义先询问；失败不自动无限重试。"
                 f"每用户跨对话共享最多15个活跃任务（聊天本身也占槽位），满额时图片排队，完成或失败后释放；不是累计生成张数上限。本轮图片累计预算{limits.chat_image_max_credits}积分。"
                 + SIZE_GUIDANCE +
-                "服务器默认模型的实际能力与单张积分（model为服务器事实，不是可填写参数）：" + json.dumps(image_capabilities(),ensure_ascii=False,separators=(',',':'))
+                "服务器默认模型的实际能力与单张积分（model为服务器事实，不是可填写参数）：" + json.dumps(capabilities,ensure_ascii=False,separators=(',',':'))
             ),
             "parameters": {
                 "type": "object", "additionalProperties": False,
@@ -64,7 +69,7 @@ def _schema_generate_image_async():
                         "dependentRequired":{"message_id":["content_index"]},
                     }},
                     **image_output_properties(),
-                    **({"background":{"type":"string","enum":["opaque","transparent"],"description":"默认图片模型支持；透明输出需保存后验证真实alpha"}} if limits.chat_image_transparent_enabled else {}),
+                    **({"background":{"type":"string","enum":["opaque","transparent"],"description":"默认图片模型支持；透明输出需保存后验证真实alpha"}} if allow_background and limits.chat_image_transparent_enabled else {}),
                     "plan_item_id":{"type":"string","minLength":1,"maxLength":200},
                     "variant_id":{"type":"string","minLength":1,"maxLength":200},
                     "source_task_id":{"type":"string"},
@@ -161,9 +166,39 @@ def _schema_image_agent():
     }
 
 
+def has_child_reference(tool_name, metadata):
+    """Even malformed child references contradict a definitive non-submission."""
+    return tool_name in ('generate_image', 'generate_video') and any(
+        metadata.get(key) is not None for key in ('task_id', 'message_id'))
+
+
+@dataclass(frozen=True, kw_only=True)
+class ImageSpec(ToolSpec):
+    def intersect(self, previous):
+        """A retry may drop background support but cannot add it mid-turn."""
+        from dataclasses import replace
+        if ('background' in self.schema['function']['parameters']['properties']
+                and 'background' not in previous.schema['function']['parameters']['properties']):
+            schema = self.to_schema()
+            parameters = schema['function']['parameters']
+            if 'background' in parameters.get('required', ()):
+                return None
+            # Keep current constraints, including new requirements. Only
+            # the capability description needs a fresh projection.
+            del parameters['properties']['background']
+            limited = _schema_generate_image_async(allow_background=False)
+            schema['function']['description'] = limited['function']['description']
+            return replace(self, schema=schema)
+        return self
+
+    requires_saved_revision = True
+    lookup_field = 'image_task_status'
+    lookup_guidance = '可用 read_conversation_text 的 image_task_status 核对当前任务已登记的原图片任务。'
+
+
 def build_specs():
     return (
-        ToolSpec(
+        ImageSpec(
             name='generate_image', capability='platform.generate_image', schema=_schema_generate_image_async(),
             domain='general', availability=ToolAvailability(requires_personal_context=True, feature_flags=('chat_image_async_enabled',)),
             risk_level='confirm', parallelizable=True, cacheable=False,

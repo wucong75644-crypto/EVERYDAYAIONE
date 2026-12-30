@@ -83,9 +83,8 @@ function isTempMessageReplaced(
 ): boolean {
   // ✅ 优先使用 client_request_id 精确匹配 O(1)
   if (tempMessage.client_request_id) {
-    if (index.clientRequestIdMap.has(tempMessage.client_request_id)) {
-      return true;
-    }
+    const original = index.clientRequestIdMap.get(tempMessage.client_request_id);
+    return original?.conversation_id === tempMessage.conversation_id && original.role === 'user';
   }
 
   // Fallback：内容+时间匹配
@@ -145,7 +144,7 @@ export function mergeOptimisticMessages(
     }
 
     // temp- 用户消息：检查是否已有对应的持久化消息
-    if (m.id.startsWith('temp-') && m.role === 'user') {
+    if (m.role === 'user' && (m.client_request_id || m.id.startsWith('temp-'))) {
       return !isTempMessageReplaced(m, index);
     }
 

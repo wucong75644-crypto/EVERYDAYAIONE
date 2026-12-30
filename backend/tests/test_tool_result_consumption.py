@@ -101,6 +101,10 @@ def normalize(value):
 
 async def chat_run(case, transport, root, monkeypatch):
     call, raw = sample(case, root)
+    if case == 'image':
+        from services.file_resources import FileReferenceCodec, file_version
+        raw._resource_ref = FileReferenceCodec(org_id='o1', owner_id='u1').issue(
+            'sample.png', file_version(root / 'org/o1/u1/sample.png'))
     executor = MockHandlerExecutor(agent_domain='general',task_id='task1')
     executor.handler.return_value = raw
     monkeypatch.setattr('services.tool_executor.ToolExecutor',lambda **_:executor)
@@ -123,9 +127,10 @@ async def chat_run(case, transport, root, monkeypatch):
     messages=[]; blocks=[dict(running)]
     # These goldens isolate raw ToolResult/delivery projection. Context metadata
     # preservation and replay prefixes are exercised in test_context_result_restoration.
-    images=apply_tool_results(tool_results=results,messages=messages,content_blocks=blocks,start_times={},
+    image_sources = {}
+    images=apply_tool_results(tool_results=results,messages=messages,content_blocks=blocks,start_times={}, image_sources=image_sources,
                               tool_context=Mock(build_context_prompt=lambda: None))
-    append_tool_images(messages,images)
+    append_tool_images(messages,images,image_sources=image_sources)
     await _consume_emit_payloads(host,blocks,sink)
     await sink.flush()
     checkpoint = _build_replay_context(messages,blocks,0,tool_call_ids=[call['id']],next_model_round=1)
@@ -152,6 +157,63 @@ async def test_live_chat_protocol_matches_main(setup,case,transport,monkeypatch)
     assert 'host_message_version' not in expected['checkpoint']
     expected['checkpoint']['host_message_version'] = 1
     assert type(actual['checkpoint']['host_message_version']) is int
+    # The v26 facts are additive. Verify every live and replay projection while
+    # retaining the full pre-existing golden comparison below.
+    facts = results[0][1].business_facts()
+    expected_state = {'string': 'unknown', 'form': 'waiting', 'media_failure': 'error'}.get(case, 'success')
+    assert facts['business_status'] == expected_state
+
+    def qualify_step(value):
+        if isinstance(value, dict):
+            if value.get('type') == 'tool_step' and value.get('status') in ('completed', 'error'):
+                value['business_facts'] = facts
+            else:
+                for part in value.values():
+                    qualify_step(part)
+        elif isinstance(value, list):
+            for part in value:
+                qualify_step(part)
+
+    qualify_step(expected)
+    if case == "media_failure":
+        # Exactly one live tool step per transport, one Actor replay step and
+        # one legacy summary change. Keep the internal checkpoint unmodified.
+        def public_frame(frame):
+            block = frame.get("block", {})
+            if block.get("type") == "tool_step" and block.get("status") == "error":
+                assert block["output"] == "图片生成失败"
+                block["output"] = "工具执行失败"
+                return "step"
+            if block.get("type") == "image" and block.get("failed"):
+                assert block["error"] == "provider failure"
+                block["error"] = "生成失败"
+                return "image"
+
+        frames = [packet[3] for packet in expected["ws"]]
+        assert [kind for packet in frames if (kind := public_frame(packet["payload"]))] == ["step", "image"]
+        replay = [kind for _, payload in expected["events"] if (kind := public_frame(payload))]
+        assert replay == (["step", "image"] if transport == "actor" else [])
+        summaries = [packet["payload"] for packet in frames if packet["type"] == "tool_result"]
+        assert len(summaries) == int(transport == "legacy")
+        for summary in summaries:
+            assert summary["summary"] == "图片生成失败" and summary["success"] is False
+            summary["summary"] = "工具执行失败"
+    expected['checkpoint']['messages'][0]['_business_facts'] = facts
+    if case == 'image':
+        from services.tools.resource_access import project_workspace_receipts
+        cp = actual['checkpoint']
+        source = {'list': [raw._resource_ref]}
+        assert cp['messages'][0]['_workspace_sources'] == source
+        assert cp['content_blocks'][0]['_workspace_sources'] == source
+        context = executor.tool_runtime.context('call')
+        public, steps = project_workspace_receipts(context, cp['messages'], cp['content_blocks'], wire=True)
+        assert '_workspace_' not in str(public)
+        assert public == expected['checkpoint']['messages']
+        assert steps == expected['checkpoint']['content_blocks']
+        expected['checkpoint']['messages'][0]['_workspace_sources'] = source
+        expected['checkpoint']['content_blocks'][0]['_workspace_sources'] = source
+        expected['checkpoint']['messages'][-1]['content'][1]['_workspace_image'] = [
+            cp['messages'][0]['tool_call_id'], raw._resource_ref]
     assert actual == expected
     assert isinstance(results[0][1],ToolResult)
     assert results[0][1].raw is raw
@@ -412,7 +474,8 @@ async def test_full_tool_loop_uncertain_wraps_up_without_retry(setup,monkeypatch
     assert result.stop_reason=='wrap_up_failure' and '不要重复执行' in result.failure_message
     assert 'external response lost' not in result.failure_message
     assert result.total_tokens==5
-    assert result.tool_outcomes==[{'tool_name':'generate_video','status':'error'}]
+    assert [(r['tool_name'], r['status']) for r in result.tool_outcomes] == [('generate_video', 'error')]
+    assert result.tool_outcomes[0]['business_status'] == 'unknown'
 
 
 async def test_steer_keeps_completed_artifacts_and_audits(setup,monkeypatch):
@@ -422,7 +485,7 @@ async def test_steer_keeps_completed_artifacts_and_audits(setup,monkeypatch):
         return AgentResult(name,emit_payloads=[{'kind':'file','name':name+'.csv','url':'https://example.test/'+name+'.csv'}])
     executor.handler.side_effect=handle
     loop,ctx=loop_for(executor);ctx.task_id='task1';loop.hooks=[ToolAuditHook()]
-    monkeypatch.setattr('services.websocket_manager.ws_manager.check_steer',lambda _: '用户打断')
+    monkeypatch.setattr('services.websocket_manager.ws_manager.check_steer',lambda _: '用户打断' if loop._emit_payloads else None)
     writes=[]
     async def audit(_db,entry): writes.append(entry)
     monkeypatch.setattr('services.agent.tool_audit.record_tool_audit',audit)
@@ -431,7 +494,9 @@ async def test_steer_keeps_completed_artifacts_and_audits(setup,monkeypatch):
     assert executor.handler.await_count==2 and len(loop._emit_payloads)==2 and len(writes)==2
     assert {w.tool_call_id for w in writes}=={'a','b'}
     assert ctx.messages[-1]=={'role':'user','content':'用户打断'}
-    assert '跳过此工具调用' in next(m['content'] for m in ctx.messages if m.get('tool_call_id')=='b')
+    second = next(m for m in ctx.messages if m.get('tool_call_id') == 'b')
+    assert 'social_crawler' in second['content']
+    assert second['_retain_receipt'] and second['_business_facts']
 
 
 @pytest.mark.parametrize('failure',['business','delivery'])
@@ -548,3 +613,20 @@ async def test_real_chat_image_handler_returns_receipt_without_provider_io(setup
     assert result.collect_payloads('chat')==[]
     accepted.assert_awaited_once()
     provider.assert_not_called()
+
+
+@pytest.mark.parametrize("transport", ["legacy", "actor"])
+@pytest.mark.parametrize("status, expected", [("error", "工具执行失败"), ("timeout", "工具执行超时")])
+async def test_failure_summary_and_output_are_public_receipt_only(setup, monkeypatch, transport, status, expected):
+    diagnostic = "Traceback /private/fixture.csv: backend exception 500"
+    result = AgentResult(diagnostic, status=status, error_message=diagnostic)
+    monkeypatch.setattr(__name__ + ".sample", lambda *_: (tc("web_search", {"query": "fixture"}), result))
+    actual, _, _, _, raw = await chat_run("diagnostic", transport, setup[1], monkeypatch)
+    assert raw.summary == diagnostic
+    assert diagnostic not in str(actual["ws"]) and diagnostic not in str(actual["events"])
+    packets = [packet[3] for packet in actual["ws"]]
+    outputs = [p["payload"]["block"]["output"] for p in packets
+               if p["payload"].get("block", {}).get("status") == "error"]
+    assert outputs == [expected]
+    summaries = [p["payload"]["summary"] for p in packets if p["type"] == "tool_result"]
+    assert summaries == ([expected] if transport == "legacy" else [])

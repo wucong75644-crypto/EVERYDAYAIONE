@@ -33,7 +33,7 @@ def test_company_production_routes_and_tenant_boundary(monkeypatch, cluster, dat
     from unittest.mock import Mock
     workspace = Mock()
     workspace.available.return_value = True
-    monkeypatch.setattr('services.desktop_production.build_workspace', lambda storage, settings: workspace)
+    monkeypatch.setattr('services.desktop_production.build_workspace', lambda storage, settings, db: workspace)
     other = str(uuid4())
     with psycopg.connect(**cluster) as conn:
         for org in (COMPANY, other):

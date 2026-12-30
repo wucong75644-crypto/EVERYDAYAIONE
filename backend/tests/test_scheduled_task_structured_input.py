@@ -353,3 +353,123 @@ async def test_interactive_model_never_reparses_when_confirmation_mode_changes(p
     result = await executor.execute('manage_scheduled_task', {'action': 'create', 'description': '每天八点给我学习建议'}, call_id='new-chat')
     assert result.status == 'error'
     assert 'definition' in result.summary
+
+
+@pytest.mark.parametrize("direct", [False, True])
+async def test_followup_allows_current_schedule_read_without_edit(monkeypatch, direct):
+    from dataclasses import replace
+    from unittest.mock import Mock
+    from uuid import uuid4
+
+    from core.config import get_settings
+    from services.task_execution import request_resolution as rr, request_window
+    from tests.test_request_action_limit import route
+
+    first = ("请将已有定时任务“AI新闻验收测试”的执行时间从每天09:00调整为每天09:05（北京时间），"
+             "只修改执行时间，任务内容、授权范围和推送对象保持不变。请先展示变更确认，不要直接执行。")
+    second = "请实际查询该任务的当前配置并展示变更确认，未确认前不要修改。"
+    r, p, h, q, rows = await route(monkeypatch, first, "partial_read", chat=True)
+    assert request_window.action_limit(r, q) == "partial_read"
+    rows[0]["resolution"] = r.checkpoint_base.pop(rr.KEY)
+    mid = str(uuid4())
+    r.task_id = str(uuid4())
+    rows.insert(0, dict(message_id=mid, root_task_id=r.task_id, source_sha256="b" * 64, images=[]))
+    rr.context(r)["input_message_id"] = mid
+    q = replace(q, task_id=r.task_id, context_anchor=SimpleNamespace(input_message_id=mid, base_revision=9))
+    p.execution_context = replace(p.execution_context, task_id=r.task_id)
+    await route(monkeypatch, second, "read", followup=(r, p, h, q, rows, True), chat=True)
+    assert request_window.action_limit(r, q) == "read"
+    monkeypatch.setattr(get_settings(), "scheduled_task_direct_enabled", direct)
+    task = dict(TASK, name="AI新闻验收测试", cron_expr="0 9 * * *")
+    db = IdentityDB(q.user_id, "o1")
+    db.rpc = Mock()
+    query = Mock()
+    for method in ("select", "eq", "order", "limit"):
+        getattr(query, method).return_value = query
+    records = [task] + [dict(task, id=f"{i:08}", name=f"其他任务{i}") for i in range(1, 21)]
+    query.execute.side_effect = lambda: SimpleNamespace(data=records[:query.limit.call_args.args[0]])
+    read = db.table
+    db.table = lambda name: query if name == "scheduled_tasks" else read(name)
+    executor = ToolExecutor(db, q.user_id, q.conversation_id, "o1", tool_entrypoint="model", task_id=r.task_id)
+    executor.action_limit = request_window.action_limit(r, q)
+    runtime = executor.tool_runtime
+    tools = runtime.advertised({"manage_scheduled_task"})
+    assert tools[0]["function"]["parameters"]["properties"]["action"]["enum"] == ["list"]
+    current = await runtime.execute("manage_scheduled_task", {"action": "list"}, call_id="read")
+    assert current.status == "success" and task["name"] in current.raw.summary and "09:00" in current.raw.summary
+    query.limit.assert_called_once_with(20)
+    assert records[19]["name"] in current.raw.summary and records[20]["name"] not in current.raw.summary
+    assert current.business_facts()["coverage"] in {"unknown", "partial"}
+    assert {c.args for c in query.eq.call_args_list} == {("user_id", q.user_id), ("org_id", "o1")}
+    edit = await runtime.execute("manage_scheduled_task", dict(action="update", task_id=task["id"],
+                                 definition={"time_str": "09:05"}), call_id="edit")
+    assert edit.error and edit.error.kind == "REQUEST_ACTION_RESTRICTED"
+    assert not edit.execution.handler_started
+    db.active = False
+    revoked = await runtime.execute("manage_scheduled_task", {"action": "list"}, call_id="revoked")
+    assert revoked.error and task["name"] not in str(revoked.raw)
+    query.execute.assert_called_once()
+    db.rpc.assert_not_called()
+
+
+@pytest.mark.parametrize("expire", [False, True])
+async def test_clock_preview_keeps_both_sources_across_reconnect(expire):
+    from services.changeset.repository import ChangeSetConcurrencyError
+    from services.changeset.service import ChangeSetService
+    from services.scheduler.scheduled_task_change_adapter import DEFAULT_TASK_LIMITS, ScheduledTaskChangeError
+    from tests.test_scheduled_goals_31 import compile_plan, target
+    from services.agent.web_search.contracts import SearchResponse, SearchSource
+    from tests.test_scheduled_task_agent_integration import FakeAdapter
+
+    urls = ("https://a.example.com/news", "https://b.example.com/news")
+    plan, policy = compile_plan(*(target(k, sources=[url]) for k, url in zip("ab", urls)), required=True)
+    model = FakeAdapter([{"tool_calls": [{"id": "verify", "name": "web_search",
+                                         "args": '{"query":"news"}'}]}, {"text": "甲乙汇总"}])
+    response = SearchResponse("日报", tuple(SearchSource("日报", url) for url in urls))
+    base = dict(TASK, **DEFAULT_TASK_LIMITS, name="AI新闻验收测试", prompt="每日汇总甲乙",
+                cron_expr="0 9 * * *", user_id="u1", org_id="o1", plan_snapshot=plan,
+                execution_policy=policy.as_dict(), data_scope={"kind": "task_prompt"})
+    db, repo = ChainDb(base, "update"), _Repo()
+    args = dict(operation="update", resource_id=base["id"], base_snapshot=base,
+                proposed_snapshot={"cron_expr": "5 9 * * *"}, idempotency_key="preview-40")
+    service = ScheduledTaskChangeSetService(db, user_id="u1", org_id="o1")
+    with (patch("services.scheduler.scheduled_task_change_adapter.ChangeSetRepository", return_value=repo),
+          patch("services.permissions.checker.check_permission", AsyncMock(return_value=True)),
+          patch("services.websocket_manager.ws_manager.send_to_user", AsyncMock()),
+          patch("services.scheduler.scheduled_task_workflow.create_plan", AsyncMock()) as planner,
+          patch("services.adapters.factory.create_chat_adapter", return_value=model),
+          patch("services.agent.web_search.service.search_web", return_value=response) as search):
+        with patch("asyncio.create_task") as schedule:
+            draft = await service.begin(**args)
+            schedule.assert_called_once()
+        await schedule.call_args.args[0]
+        search.assert_awaited_once()
+        assert repo.row["status"] == "awaiting_approval", repo.checks
+        preview = repo.row["proposed_snapshot"]
+        assert preview["cron_expr"] == "5 9 * * *" and base["cron_expr"] == "0 9 * * *"
+        assert preview["plan_snapshot"]["candidate"]["output_contract"] == plan["output_contract"]
+        for field in ("timezone", "prompt", "push_target", "data_scope"):
+            assert preview[field] == base[field]
+        planner.assert_not_awaited()
+        resumed = ScheduledTaskChangeSetService(db, user_id="u1", org_id="o1")
+        assert (await resumed.begin(**args))["id"] == draft["id"]
+        for patch_fields in ({"cron_expr": "6 9 * * *"}, {"prompt": "每日只汇总甲"}):
+            changed = dict(args, proposed_snapshot={**args["proposed_snapshot"], **patch_fields})
+            with pytest.raises(ScheduledTaskChangeError) as conflict:
+                await resumed.begin(**changed)
+            assert conflict.value.status_code == 409
+        assert not db.commits
+        lifecycle = ChangeSetService(repo)
+        key = dict(change_set_id=draft["id"], org_id="o1", actor_id="u1")
+        if expire:
+            lifecycle.expire(**key)
+            with pytest.raises(ChangeSetConcurrencyError):
+                await lifecycle.confirm(**key, adapter=resumed.adapter)
+            assert not db.commits
+        else:
+            for _ in range(2):
+                assert (await lifecycle.confirm(**key, adapter=resumed.adapter))["status"] == "applied"
+            (rpc, params), = db.commits
+            assert rpc == "commit_scheduled_task_changeset"
+            assert params["p_change_set_id"] == draft["id"] and params["p_base_revision"] == base["revision"]
+            assert params["p_definition"] == preview

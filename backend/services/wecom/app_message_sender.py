@@ -7,6 +7,7 @@
 API 文档：https://developer.work.weixin.qq.com/document/path/90236
 """
 
+from core.database_guard import require_database_ready
 from dataclasses import dataclass
 from typing import Optional
 
@@ -32,7 +33,8 @@ async def send_text(
     wecom_userid: str,
     content: str,
     creds: OrgWecomCreds,
-) -> bool:
+    *, receipt: bool = False,
+) -> bool | str:
     """发送文本消息给企微用户。"""
     payload = {
         "touser": wecom_userid,
@@ -40,14 +42,15 @@ async def send_text(
         "agentid": creds.agent_id,
         "text": {"content": content},
     }
-    return await _send(payload, creds)
+    return await _send(payload, creds, receipt=receipt)
 
 
 async def send_markdown(
     wecom_userid: str,
     content: str,
     creds: OrgWecomCreds,
-) -> bool:
+    *, receipt: bool = False,
+) -> bool | str:
     """发送 Markdown 消息给企微用户。"""
     payload = {
         "touser": wecom_userid,
@@ -55,7 +58,7 @@ async def send_markdown(
         "agentid": creds.agent_id,
         "markdown": {"content": content},
     }
-    return await _send(payload, creds)
+    return await _send(payload, creds, receipt=receipt)
 
 
 async def send_markdown_v2(
@@ -77,7 +80,8 @@ async def send_image(
     wecom_userid: str,
     media_id: str,
     creds: OrgWecomCreds,
-) -> bool:
+    *, receipt: bool = False,
+) -> bool | str:
     """发送图片消息给企微用户。"""
     payload = {
         "touser": wecom_userid,
@@ -85,7 +89,7 @@ async def send_image(
         "agentid": creds.agent_id,
         "image": {"media_id": media_id},
     }
-    return await _send(payload, creds)
+    return await _send(payload, creds, receipt=receipt)
 
 
 async def send_video(
@@ -94,7 +98,8 @@ async def send_video(
     creds: OrgWecomCreds,
     title: str = "",
     description: str = "",
-) -> bool:
+    *, receipt: bool = False,
+) -> bool | str:
     """发送视频消息给企微用户。"""
     payload = {
         "touser": wecom_userid,
@@ -106,7 +111,7 @@ async def send_video(
             "description": description,
         },
     }
-    return await _send(payload, creds)
+    return await _send(payload, creds, receipt=receipt)
 
 
 async def upload_temp_media(
@@ -126,6 +131,7 @@ async def upload_temp_media(
 
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
+            require_database_ready()
             dl_resp = await client.get(file_url)
             dl_resp.raise_for_status()
             file_bytes = dl_resp.content
@@ -135,6 +141,7 @@ async def upload_temp_media(
             )
             filename = f"media.{ext}"
 
+            require_database_ready()
             upload_resp = await client.post(
                 UPLOAD_MEDIA_URL,
                 params={"access_token": token, "type": media_type},
@@ -166,40 +173,78 @@ async def upload_temp_media(
         return None
 
 
-async def _send(payload: dict, creds: OrgWecomCreds) -> bool:
-    """发送消息到企微 API"""
+async def _send(payload: dict, creds: OrgWecomCreds, *, receipt=False) -> bool | str:
+    result = await send_app_receipt(payload, creds)
+    return result if receipt else result == "accepted"
+
+
+async def send_result_file(userid: str, creds: OrgWecomCreds, load_file) -> str:
+    """Private application delivery only. Neither URLs nor uploaded IDs are persisted."""
+    if (not userid or userid.strip() != userid or userid.lower() == "@all" or "|" in userid
+            or not callable(load_file)):
+        return "rejected"
     token = await get_access_token(creds.org_id, creds.corp_id, creds.agent_secret)
     if not token:
-        logger.error(f"Wecom send: no access_token | org_id={creds.org_id}")
-        return False
-
+        return "retryable"
+    sending = False
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.post(
-                SEND_MSG_URL,
-                params={"access_token": token},
-                json=payload,
+            require_database_ready()
+            content = await load_file()
+            require_database_ready()
+            response = await client.post(
+                UPLOAD_MEDIA_URL, params={"access_token": token, "type": "file"},
+                files={"media": ("result.txt", content, "text/plain")},
             )
-            data = resp.json()
+            data = response.json()
+            if (not response.is_success or not isinstance(data, dict)
+                    or data.get("type", "file") != "file"
+                    or type(data.get("errcode", 0)) is not int or data.get("errcode", 0) != 0
+                    or not isinstance(data.get("media_id"), str) or not data["media_id"].strip()):
+                return "retryable"
+            # The upload is temporary storage, never acceptance by a recipient.
+            require_database_ready()
+            if await load_file() != content:
+                return "rejected"
+            sending = True
+            return await _post_receipt({
+                "touser": userid, "agentid": creds.agent_id, "msgtype": "file",
+                "file": {"media_id": data["media_id"]},
+            }, token, client)
+    except Exception as error:
+        if sending:
+            return "unknown"
+        return "rejected" if isinstance(error, PermissionError) else "retryable"
 
-        errcode = data.get("errcode", -1)
-        if errcode != 0:
-            errmsg = data.get("errmsg", "unknown")
-            logger.warning(
-                f"Wecom send: API error | org_id={creds.org_id} | "
-                f"errcode={errcode} | errmsg={errmsg} | touser={payload.get('touser')}"
-            )
-            return False
 
-        logger.debug(
-            f"Wecom send: OK | org_id={creds.org_id} | "
-            f"touser={payload.get('touser')} | msgtype={payload.get('msgtype')}"
+async def send_app_receipt(payload: dict, creds: OrgWecomCreds) -> str:
+    """Only the response to this exact request attests channel acceptance."""
+    token = await get_access_token(creds.org_id, creds.corp_id, creds.agent_secret)
+    if not token:
+        return "retryable"
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            return await _post_receipt(payload, token, client)
+    except Exception:
+        return "unknown"
+
+
+async def _post_receipt(payload, token, client):
+    try:
+        require_database_ready()
+        resp = await client.post(
+            SEND_MSG_URL, params={"access_token": token}, json=payload,
         )
-        return True
-
-    except Exception as e:
-        logger.error(
-            f"Wecom send: request failed | org_id={creds.org_id} | "
-            f"error={e} | touser={payload.get('touser')}"
-        )
-        return False
+        if not resp.is_success:
+            return "unknown"
+        data = resp.json()
+    except Exception as error:
+        logger.warning("Wecom send response unavailable | error={}", type(error).__name__)
+        return "unknown"
+    if not isinstance(data, dict) or type(data.get("errcode")) is not int:
+        return "unknown"
+    if data["errcode"] != 0 or any(data.get(key) for key in (
+        "invaliduser", "invalidparty", "invalidtag", "unlicenseduser",
+    )):
+        return "rejected"
+    return "accepted"

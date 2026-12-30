@@ -17,10 +17,15 @@ import axios, { AxiosError, type AxiosInstance, type AxiosRequestConfig, type In
 import { toast } from 'react-hot-toast';
 import type { ApiErrorResponse } from '../types/auth';
 import { silentRefresh } from '../utils/tokenManager';
-import { isAccessTokenExpired } from '../utils/accessToken';
+import { isAccessTokenExpired, matchesStoredOwner } from '../utils/accessToken';
 
 // 优先使用环境变量，默认使用相对路径（适用于同域名部署）
 export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
+
+export interface RequestOwner {
+  userId: string | null;
+  orgId: string | null;
+}
 
 export class ApiRequestError extends Error {
   constructor(
@@ -78,9 +83,21 @@ const api: AxiosInstance = axios.create({
   },
 });
 
+function assertRequestOwner(config?: AxiosRequestConfig, received = false, token?: string | null) {
+  const code = received ? 'SESSION_RESPONSE_CHANGED' : 'SESSION_CHANGED';
+  // A queued call (including a 401 refresh) must not inherit another session.
+  const expected = (config as { expectedOwner?: RequestOwner })?.expectedOwner;
+  if (expected) {
+    if (!matchesStoredOwner(expected.userId, expected.orgId, token)) {
+      throw new ApiRequestError(code, '账号或组织已切换，请重新核对。', 403);
+    }
+  }
+}
+
 // 请求拦截器：添加 token + 企业上下文 + FormData Content-Type 修正
 api.interceptors.request.use(
   async (config) => {
+    assertRequestOwner(config);
     let token = localStorage.getItem('access_token');
     const isRefreshRequest = config.url?.endsWith('/auth/refresh');
     if (token && !isRefreshRequest && isAccessTokenExpired(token)) {
@@ -90,6 +107,7 @@ api.interceptors.request.use(
         // 保留原 token，让响应拦截器按原有策略处理认证失败。
       }
     }
+    assertRequestOwner(config, false, token);
     if (token) {
       config.headers.Authorization = `Bearer ${token}`;
     }
@@ -108,10 +126,14 @@ api.interceptors.request.use(
 
 // 响应拦截器：401 → silentRefresh → 重发 / 登出
 api.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    assertRequestOwner(response.config, true);
+    return response;
+  },
   async (error: AxiosError<ApiErrorResponse>) => {
     const originalRequest = error.config as InternalAxiosRequestConfig & { _retry?: boolean };
 
+    assertRequestOwner(originalRequest, true);
     if (error.response?.status === 401 && originalRequest && !originalRequest._retry) {
       originalRequest._retry = true;
 
@@ -140,7 +162,7 @@ api.interceptors.response.use(
 /**
  * 通用请求方法
  */
-export async function request<T>(config: AxiosRequestConfig): Promise<T> {
+export async function request<T>(config: AxiosRequestConfig & { expectedOwner?: RequestOwner }): Promise<T> {
   try {
     const response = await api.request<T>(config);
     return response.data;

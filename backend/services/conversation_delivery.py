@@ -29,6 +29,9 @@ class ActorTerminalDelivery:
         }:
             return
         current = await self._load_task(str(task["id"]))
+        if (task.get("execution_attempt") is not None
+                and task["execution_attempt"] != current.get("execution_attempt")):
+            return  # A later execution owns the slot and any terminal notification.
         status = current.get("status")
         if status not in {"completed", "failed", "cancelled", "paused"}:
             return
@@ -95,6 +98,7 @@ class ActorTerminalDelivery:
                 conversation_id=str(task["conversation_id"]),
                 message_id=str(task["assistant_message_id"]),
                 delivery_status="paused",
+                execution_attempt=_optional_int(task.get("execution_attempt")),
                 message=format_message(message),
             ),
             org_id=task.get("org_id"),

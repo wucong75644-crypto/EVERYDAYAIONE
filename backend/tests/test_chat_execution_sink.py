@@ -17,7 +17,7 @@ class _WebSocket:
     def register_cancel_listener(self, _task_id):
         return None
 
-    async def send_to_task_or_user(self, task_id, user_id, message):
+    async def send_to_task_or_user(self, task_id, user_id, message, *, org_id=None):
         self.messages.append((task_id, user_id, message))
 
 

@@ -740,13 +740,14 @@ class TestHandleCompleteCommonTaskReuse:
         return ConcreteHandler(mock_db)
 
     @pytest.mark.asyncio
-    async def test_passes_task_to_complete_task(self, handler):
+    @pytest.mark.parametrize("org_id", [None, "org_123"])
+    async def test_passes_task_to_complete_task(self, handler, org_id):
         """_handle_complete_common 将 _get_task_context 结果传给 _complete_task(task=task)"""
         task_data = {
             "external_task_id": "task_123",
             "placeholder_message_id": "msg_123",
             "conversation_id": "conv_123",
-            "user_id": "user_123",
+            "user_id": "user_123", "org_id": org_id,
             "model_id": "test-model",
             "client_task_id": "client_t1",
             "status": "running",
@@ -773,6 +774,10 @@ class TestHandleCompleteCommonTaskReuse:
                 credits_consumed=0,
             )
 
+        mock_ws.send_to_task_or_user.assert_awaited_once()
+        delivery = mock_ws.send_to_task_or_user.await_args
+        assert delivery.args[:2] == ("client_t1", "user_123")
+        assert delivery.kwargs == {"org_id": org_id}
         # 核心断言：_complete_task 收到 task=task_data
         handler._complete_task.assert_called_once_with("task_123", task=task_data)
 
@@ -781,7 +786,7 @@ class TestHandleCompleteCommonTaskReuse:
         task_data = {
             "id": "db_task_1", "external_task_id": "task_1",
             "placeholder_message_id": "assistant_1", "conversation_id": "conv_1",
-            "user_id": "user_1", "model_id": "model_1", "status": "running",
+            "user_id": "user_1", "org_id": "org_1", "model_id": "model_1", "status": "running",
             "version": 1, "turn_id": "turn_1", "input_message_id": "input_1",
             "base_context_revision": 4,
         }
@@ -802,6 +807,9 @@ class TestHandleCompleteCommonTaskReuse:
             mock_ws.send_to_task_or_user = AsyncMock()
             await handler._handle_complete_common("task_1", [TextPart(text="ok")], 0)
 
+        mock_ws.send_to_task_or_user.assert_awaited_once()
+        assert mock_ws.send_to_task_or_user.await_args.kwargs == {"org_id": "org_1"}
+        handler._complete_task.assert_called_once_with("task_1", task=task_data)
         handler.db.rpc.assert_called_once_with("close_generation_turn", {
             "p_conversation_id": "conv_1",
             "p_task_id": "db_task_1",

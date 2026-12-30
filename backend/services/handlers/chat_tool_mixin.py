@@ -10,7 +10,7 @@ import json
 from typing import Any, Dict, List, Optional
 
 from loguru import logger
-from services.conversation_state import ConversationPauseRequested
+from services.conversation_state import ConversationPauseRequested, ConversationStopRequested
 
 from schemas.websocket import (
     build_tool_result,
@@ -27,6 +27,27 @@ from services.handlers.chat_tool_result_mixin import (
     ChatToolResultMixin,
     ToolResultContext,
 )
+
+
+def _sync_serial_commit(executor, runtime, bootstrap, task_id):
+    """Advance only between batches, never under an in-flight parallel reader."""
+    old = executor._task_execution_state
+    current = getattr(runtime, "task_execution_state", None)
+    if current is old:
+        return
+    origin = old if old is not None else bootstrap
+    if (origin is None or current is None or str(runtime.task_id) != str(task_id)
+            or current.revision != getattr(runtime, "committed_task_execution_revision", None)
+            or current.root_task_id != (old.root_task_id if old is not None else bootstrap.task_id)
+            or current.source_message_ids != (old.source_message_ids if old is not None else (bootstrap.input_message_id,))
+            or current.requirements_revision != (old.requirements_revision if old is not None else 0)
+            or (old is not None and current.revision <= old.revision)
+            or any(getattr(current, key) != getattr(origin, key) for key in (
+                "conversation_id", "actor_user_id", "org_id", "branch_id", "execution_identity"))):
+        raise ConversationStopRequested("task_operation_revision_changed")
+    if executor.check_input is not None:
+        executor.check_input()
+    executor._task_execution_state = current
 
 
 def _collect_interactive_agent_payloads(
@@ -73,8 +94,11 @@ class ChatToolMixin(ChatToolResultMixin):
         image_binding_writer=None,
         task_image_operations=None,
         recovery_only=False,
+        prepared_inline_ids=frozenset(),
         chat_source_bindings=None,
         action_limit=None,
+        proposal_arguments=None,
+        sampled_catalog=None,
     ) -> List[tuple]:
         """执行工具调用：安全检查 → 并行/串行分批 → 返回结果
 
@@ -123,7 +147,7 @@ class ChatToolMixin(ChatToolResultMixin):
             image_composition=image_composition,
             image_binding_writer=image_binding_writer,
             tool_confirmer=lambda call, ctx, decision: ChatToolMixin._confirm_tool_call(
-                self, call, ctx, decision, message_id,
+                self, call, ctx, decision, message_id, spec=executor.tool_runtime.registry.get(call.name),
             ),
         )
         # Request-local coordinator; never stored on a shared tool registry.
@@ -139,14 +163,25 @@ class ChatToolMixin(ChatToolResultMixin):
             for key, value in executor_kwargs.items():
                 setattr(executor, key, value)
         from services.task_execution.request_window import input_guard
+        selected = getattr(self, '_skill_draft_source', None)
+        executor.skill_draft_source = selected[1] if isinstance(selected, tuple) and selected[0] == task_id else None
         executor.action_limit = action_limit
-        executor.check_input = input_guard(getattr(self, '_actor_runtime', None))
+        runtime = getattr(self, "_actor_runtime", None)
+        bootstrap = getattr(runtime, "task_bootstrap", None)
+        executor.check_input = input_guard(runtime)
         executor.knowledge_candidates = knowledge_candidates
+        executor._chat_input_facts = getattr(getattr(self, '_actor_runtime', None), 'chat_input_facts', None)
         executor._task_image_operations = task_image_operations
-        executor._task_execution_state = getattr(getattr(self,'_actor_runtime',None),'task_execution_state',None)
+        executor._task_execution_state = getattr(runtime, "task_execution_state", None)
         executor._task_user_changes = getattr(getattr(self,'_actor_runtime',None),'task_user_changes',None)
-        executor._task_recovery_only = recovery_only
+        executor._task_recovery_ids = frozenset(
+            call['id'] for call in tool_calls if recovery_only and call['id'] not in prepared_inline_ids
+        )
         executor._chat_source_bindings = chat_source_bindings or {}
+        if sampled_catalog is not None:
+            from .chat import turn_catalog
+            executor.tool_runtime.bind_catalog(turn_catalog.for_execution(sampled_catalog),
+                                               after_wait=turn_catalog.after_wait)
         executor.tool_runtime.context()  # clear any previous execution identity before restore
         if getattr(self, "_tool_selection_history_task_id", None) == task_id:
             executor.tool_runtime.resource_selections.restore(
@@ -160,15 +195,23 @@ class ChatToolMixin(ChatToolResultMixin):
         executor._current_message_images = self._extract_user_image_urls(messages)
         results: List[tuple] = []
 
-        # Normalize for scheduling only. Execution parses the original model arguments.
-        by_id = {tc["id"]: tc for tc in tool_calls}
+        # Scheduling and execution inspect independent copies of the same proposal.
+        from services.tools.argument_validation import ProposalArguments, decode_tool_arguments
+        from services.tools.model_contracts import REVIEWED_MODEL_TOOLS
+        if proposal_arguments is None:
+            proposal_arguments = ProposalArguments(tool_calls)
+        originals = {}
         normalized = []
         for tc in tool_calls:
             try:
-                args = json.loads(tc["arguments"]) if tc.get("arguments") else {}
+                if tc["id"] not in executor._task_recovery_ids and tc["name"] in REVIEWED_MODEL_TOOLS:
+                    args = decode_tool_arguments(tc.get("arguments"), proposal=proposal_arguments, call=tc)
+                else:
+                    args = json.loads(tc["arguments"]) if tc.get("arguments") else {}
                 normalized.append(ToolCall(tc["id"], tc["name"], args))
             except (TypeError, ValueError, RecursionError):
                 normalized.append(ToolCall(tc["id"], tc["name"], {}))
+            originals[id(normalized[-1])] = tc
         batches = executor.tool_runtime.batches(normalized, isolate_single_read=True)
 
         # Prepare independent image requests concurrently, but publish their
@@ -186,14 +229,22 @@ class ChatToolMixin(ChatToolResultMixin):
         async def execute_call(tc):
             try:
                 return await self._execute_single_tool(
-                    tc, executor, task_id, conversation_id, message_id, user_id, turn,
+                    tc, executor, task_id, conversation_id, message_id, user_id, turn, proposal_arguments,
                 )
             finally:
                 if tc["id"] in image_predecessors:
                     image_predecessors[tc["id"]][1].set()
 
+        after_serial = False
         for use_tasks, calls in batches:
-            batch = [by_id[call.call_id] for call in calls]
+            # A serial operation may have published a new committed state.
+            # Keep the original input guard and executor for the entire round.
+            if after_serial and runtime is not None:
+                if getattr(self, "_actor_runtime", None) is not runtime:
+                    raise ConversationStopRequested("task_operation_revision_changed")
+                _sync_serial_commit(executor, runtime, bootstrap, task_id)
+            after_serial = not use_tasks
+            batch = [originals[id(call)] for call in calls]
             if use_tasks:
                 # 只读工具：并行执行
                 tasks = [
@@ -247,6 +298,7 @@ class ChatToolMixin(ChatToolResultMixin):
         message_id: str,
         user_id: str,
         turn: int,
+        proposal_arguments=None,
     ) -> tuple:
         """校验单个工具调用，执行后委托结果分类器处理。"""
         import time
@@ -263,13 +315,16 @@ class ChatToolMixin(ChatToolResultMixin):
         )
         try:
             runtime = executor.tool_runtime
-            recovery_only = getattr(executor, '_task_recovery_only', False)
-            if tc["name"] == "generate_image" and runtime.context(tc["id"]).entrypoint == "model":
+            recovery_only = tc['id'] in getattr(executor, '_task_recovery_ids', ())
+            if (tc["name"] == "generate_image" and runtime.registry.get(tc["name"]) is not None
+                    and runtime.context(tc["id"]).entrypoint == "model"):
                 from services.tools.argument_validation import parse_model_image_arguments
-                args = parse_model_image_arguments(runtime.registry.require(tc["name"]), tc.get("arguments"))
+                args = parse_model_image_arguments(runtime.registry.require(tc["name"]), tc.get("arguments"),
+                                                   proposal=proposal_arguments, call=tc)
             else:
                 args = decode_model_arguments(tc["name"], tc.get("arguments"),
-                                              strict=not recovery_only and tc["name"] in REVIEWED_MODEL_TOOLS)
+                                              strict=not recovery_only and tc["name"] in REVIEWED_MODEL_TOOLS,
+                                              proposal=proposal_arguments, call=tc)
             result_ctx = replace(result_ctx, args=args)
             lifecycle = (executor._task_image_operations.lifecycle(self, runtime.context(tc['id']), tc['id'],
                     recovery_only=recovery_only)
@@ -287,8 +342,8 @@ class ChatToolMixin(ChatToolResultMixin):
             if direct_enabled(actor_runtime):
                 if not hasattr(actor_runtime,'task_direct_results'):actor_runtime.task_direct_results={}
                 actor_runtime.task_direct_results[tc['id']]=envelope
-            from services.tools.mcp_allowlist import TOOL_NAME as MCP_TOOL_NAME
-            if tc["name"] == MCP_TOOL_NAME and envelope.decision.replay_requirement == "record_required":
+            from services.tools.mcp_audit import connector_facts
+            if connector_facts(runtime.registry.get(tc["name"])) and envelope.decision.replay_requirement == "record_required":
                 actor_runtime = getattr(self, "_actor_runtime", None)
                 if actor_runtime is not None:
                     from services.tools.mcp_checkpoint import remember_invocation
@@ -312,6 +367,9 @@ class ChatToolMixin(ChatToolResultMixin):
                 return await ChatToolResultMixin._process_tool_result(self, tc, result, result_ctx)
             return await ChatToolResultMixin._process_tool_exception(self, tc, error, result_ctx)
         result_ctx = replace(result_ctx, elapsed_ms=int((time.monotonic() - started_at) * 1000))
+        from services.tools.resource_access import workspace_result
+        if workspace_result(tc['name']):
+            result_ctx = replace(result_ctx, execution_context=runtime.context(tc['id']))
         # Delivery errors are outside the business/ledger completion boundary.
         try:
             return await ChatToolResultMixin._process_tool_result(self, tc, result, result_ctx)
@@ -391,34 +449,24 @@ class ChatToolMixin(ChatToolResultMixin):
             error_message=error_message,
         )
 
-    async def _confirm_tool_call(self, call, context, decision, message_id):
+    async def _confirm_tool_call(self, call, context, decision, message_id, *, spec=None):
         from dataclasses import asdict
         from services.tools.policy import _digest
         from services.tools.spec import thaw
-        # Existing WS fields are retained. The opaque confirmation identifier
-        # binds durable approval to the complete server-side call fingerprint.
-        confirmation_id = "tool-approval:" + _digest(asdict(decision.confirmation_binding))
-        self._tool_actor_user_id = context.actor_user_id
-        store = getattr(self, "_actor_command_store", None)
-        token = getattr(self, "_actor_execution_token", None)
-        if getattr(self, "_actor_enabled", False) is True and store is not None and token:
-            commands = await store.load_pending(task_id=context.task_id, execution_token=token)
-            for command in commands:
-                payload = command.payload or {}
-                if (command.command_type.value == "approval_result"
-                        and payload.get("tool_call_id") == confirmation_id
-                        and payload.get("user_id") == context.actor_user_id):
-                    return payload.get("approved") is True
-        waiter = asyncio.create_task(ChatToolMixin._wait_for_tool_confirmation(
-            self, tool_call_id=confirmation_id, task_id=context.task_id,
-            conversation_id=context.conversation_id, actor_user_id=context.actor_user_id,
-            timeout=min(60.0, context.budget.remaining) if context.budget else 60.0,
-        ))
-        try:
-            # Install the local listener before publishing the existing dialog.
-            await asyncio.sleep(0)
-            description = f"AI 要执行写操作: {call.name}"
-            display_arguments=thaw(call.arguments)
+        binding_digest = _digest(asdict(decision.confirmation_binding))
+        scope = dict(user_id=context.actor_user_id, org_id=context.org_id or None,
+                     task_id=context.task_id, conversation_id=context.conversation_id)
+
+        mcp = None
+        preview_data = None
+        if getattr(spec, "managed_write", None) is not None:
+            if getattr(self, "_actor_enabled", False) is not True:
+                raise ValueError("confirmation_scope_missing")
+            from .chat.mcp_confirmation import preview
+            mcp, *preview_data = await preview(self.db, spec, call, context, decision)
+
+        async def publish(request_id, expires_at, timeout):
+            description, display_arguments = preview_data or (f"AI 要执行写操作: {call.name}", thaw(call.arguments))
             if call.name == "file_delete":
                 from core.config import get_settings
                 from services.file_executor import FileExecutor
@@ -436,11 +484,32 @@ class ChatToolMixin(ChatToolResultMixin):
                 context.task_id, context.actor_user_id,
                 build_tool_confirm_request(
                     task_id=context.task_id, conversation_id=context.conversation_id,
-                    message_id=message_id, tool_call_id=confirmation_id, tool_name=call.name,
+                    message_id=message_id, tool_call_id=request_id, tool_name=call.name,
                     arguments=display_arguments, description=description,
-                    safety_level="dangerous",
+                    safety_level="dangerous", timeout=timeout, expires_at=expires_at,
                 ),
+                org_id=scope["org_id"],
             )
+
+        timeout = min(60.0, context.budget.remaining) if context.budget else 60.0
+        if timeout <= 0:
+            raise asyncio.TimeoutError
+        if getattr(self, "_actor_enabled", False) is True:
+            return await ChatToolMixin._wait_for_tool_confirmation(
+                self, scope=scope, tool_call_id=call.call_id, binding_digest=binding_digest,
+                timeout=timeout, publish=publish, mcp=mcp,
+            )
+
+        from schemas.websocket_builders import local_confirmation_window
+        request_id, expires_at = local_confirmation_window(timeout)
+        waiter = asyncio.create_task(ws_manager.wait_for_confirm(
+            request_id, timeout=timeout, task_id=context.task_id,
+            conversation_id=context.conversation_id, actor_user_id=context.actor_user_id,
+            org_id=scope["org_id"], expires_at=expires_at, raise_on_timeout=True,
+        ))
+        try:
+            await asyncio.sleep(0)  # Install listener before publishing.
+            await publish(request_id, expires_at, timeout)
             return await waiter
         finally:
             if not waiter.done():
@@ -448,108 +517,84 @@ class ChatToolMixin(ChatToolResultMixin):
             await asyncio.gather(waiter, return_exceptions=True)
 
     async def _wait_for_tool_confirmation(
-        self,
-        *,
-        tool_call_id: str,
-        task_id: str,
-        conversation_id: str,
-        actor_user_id: str,
-        timeout: float,
+        self, *, scope, tool_call_id, binding_digest, timeout, publish, mcp=None,
     ) -> bool:
-        """等待确认；Actor 进程与 WebSocket 进程分离时以控制事件恢复。"""
-        store = getattr(self, "_actor_command_store", None)
+        """Actor decisions travel only through the owner-bound durable window."""
+        from datetime import datetime, timezone
+        from services import tool_confirmation_receipts as receipts
+        from services.conversation_state import ConversationState
+
         token = getattr(self, "_actor_execution_token", None)
-        if getattr(self, "_actor_enabled", False) is not True or store is None or not token:
-            return await ws_manager.wait_for_confirm(
-                tool_call_id,
-                timeout=timeout,
-                task_id=task_id,
-                conversation_id=conversation_id,
-                actor_user_id=actor_user_id,
-            )
-
+        if not token or not tool_call_id:
+            raise ValueError("confirmation_scope_missing")
         runtime = getattr(self, "_actor_runtime", None)
-        if runtime is not None:
-            from services.conversation_state import ConversationState
-            runtime.set_state(ConversationState.WAITING_APPROVAL)
-
-        local_wait = asyncio.create_task(
-            ws_manager.wait_for_confirm(
-                tool_call_id,
-                timeout=timeout,
-                task_id=task_id,
-                conversation_id=conversation_id,
-                actor_user_id=actor_user_id,
-            )
-        )
-        durable_wait = asyncio.create_task(
-            self._poll_durable_tool_confirmation(
-                store=store,
-                token=token,
-                tool_call_id=tool_call_id,
-                task_id=task_id,
-                timeout=timeout,
-                runtime=runtime,
-            )
-        )
-        waits = (local_wait, durable_wait)
+        # Cancelling to_thread does not stop a running transaction. Wait for the
+        # issued identifier on cancellation so no abandoned prompt remains live.
+        issuing = asyncio.create_task(asyncio.to_thread(
+            receipts.issue_confirmation, **scope, execution_token=token,
+            binding_digest=binding_digest, timeout=timeout, mcp=mcp,
+        ))
         try:
-            done, _ = await asyncio.wait(waits, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
-            if not done:
-                return False
-            # Any confirmation failure is closed, including simultaneous results.
-            return all(task.result() is True for task in done)
+            ticket = await asyncio.shield(issuing)
+        except asyncio.CancelledError:
+            try:
+                ticket = await issuing
+                await asyncio.to_thread(receipts.close_confirmation, **scope, execution_token=token,
+                                        tool_call_id=ticket["tool_call_id"])
+            except Exception as error:
+                logger.warning(f"Abandoned confirmation cleanup failed | error={type(error).__name__}")
+            raise
+        request_id = ticket["tool_call_id"]
+        owner = dict(**scope, execution_token=token, tool_call_id=request_id)
+        try:
+            # A resumed owner can already have the exact decision. Never consult
+            # an unrelated pending page or accept a local answer in its place.
+            decision = await asyncio.to_thread(
+                receipts.consume_confirmation, **owner, binding_digest=binding_digest,
+            )
+            if decision is not None:
+                return decision
+            expires_at = ticket["expires_at"]
+            remaining = (datetime.fromisoformat(expires_at) - datetime.now(timezone.utc)).total_seconds()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            if runtime is not None:
+                runtime.set_state(ConversationState.WAITING_APPROVAL)
+            await publish(request_id, expires_at, min(remaining, timeout))
+            return await ChatToolMixin._poll_durable_tool_confirmation(
+                self, scope=scope, token=token, tool_call_id=request_id,
+                binding_digest=binding_digest, timeout=min(remaining, timeout),
+            )
         finally:
-            for task in waits:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*waits, return_exceptions=True)
+            if runtime is not None and runtime.state == ConversationState.WAITING_APPROVAL:
+                runtime.set_state(ConversationState.RUNNING_MODEL)
+            await asyncio.to_thread(receipts.close_confirmation, **owner)
 
     async def _poll_durable_tool_confirmation(
-        self,
-        *,
-        store: Any,
-        token: str,
-        tool_call_id: str,
-        task_id: str,
-        timeout: float,
-        runtime: Any = None,
+        self, *, scope, token, tool_call_id, binding_digest, timeout,
     ) -> bool:
+        from services.tool_confirmation_receipts import consume_confirmation
+
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         cancellation_event = getattr(self, "_actor_cancellation_event", None)
         while loop.time() < deadline:
             if cancellation_event is not None and cancellation_event.is_set():
                 raise asyncio.CancelledError()
-            commands = await store.load_pending(
-                task_id=task_id,
-                execution_token=token,
+            decision = await asyncio.to_thread(
+                consume_confirmation, **scope, execution_token=token,
+                tool_call_id=tool_call_id, binding_digest=binding_digest,
             )
-            for command in commands:
-                if command.command_type.value != "approval_result":
-                    continue
-                payload = command.payload or {}
-                if payload.get("tool_call_id") != tool_call_id:
-                    continue
-                if payload.get("user_id") != getattr(self, "_tool_actor_user_id", None):
-                    continue
-                approved = payload.get("approved") is True
-                if runtime is not None:
-                    runtime.push(command)
-                elif command.event_id:
-                    await store.acknowledge(
-                        event_id=command.event_id,
-                        task_id=task_id,
-                        execution_token=token,
-                    )
-                return approved
-            await asyncio.sleep(min(0.5, max(0.05, deadline - loop.time())))
-        return False
+            if decision is not None:
+                return decision
+            await asyncio.sleep(min(0.5, max(0, deadline - loop.time())))
+        raise asyncio.TimeoutError
 
     async def _push_tool_step_update(
         self, task_id: str, conversation_id: str, message_id: str,
         user_id: str, tool_name: str, tool_call_id: str,
-        success: bool, output: str, elapsed_ms: int,
+        success: bool, output: str, elapsed_ms: int, *, refinement: str | None = None,
+        business_facts: dict | None = None, result_files=None,
     ) -> None:
         """推送 tool_step 完成/失败更新到前端（通过 content_block_add）"""
         _step_update: Dict[str, Any] = {
@@ -560,6 +605,12 @@ class ChatToolMixin(ChatToolResultMixin):
             "output": output,
             "elapsed_ms": elapsed_ms,
         }
+        if result_files:
+            _step_update["result_files"] = result_files
+        if business_facts:
+            _step_update["business_facts"] = business_facts
+        if refinement:
+            _step_update["execution_status"] = refinement
         sink = self.__dict__.get("_execution_sink")
         if sink is None and self.__dict__.get("_actor_enabled") is True:
             sink = self.__dict__.get("_actor_sink")
@@ -578,6 +629,7 @@ class ChatToolMixin(ChatToolResultMixin):
                     message_id=message_id,
                     block=_step_update,
                 ),
+                org_id=self.org_id,
             )
         except Exception as e:
             logger.warning(f"tool_step update push failed | tc={tool_call_id} | {e}")
@@ -594,6 +646,9 @@ class ChatToolMixin(ChatToolResultMixin):
         from services.agent.tool_audit import (
             ToolAuditEntry, build_args_hash, mcp_audit_columns, record_tool_audit,
         )
+        from services.agent.observability import get_trace_id
+
+        trace = get_trace_id()
         mcp_columns = mcp_audit_columns(mcp_audit or {})
         asyncio.create_task(record_tool_audit(self.db, ToolAuditEntry(
             task_id=task_id, conversation_id=conversation_id,
@@ -602,7 +657,7 @@ class ChatToolMixin(ChatToolResultMixin):
             turn=turn, args_hash=build_args_hash(args),
             result_length=result_length, elapsed_ms=elapsed_ms,
             status=status, is_truncated=is_truncated, is_cached=is_cached,
-            execution=execution or {},
+            execution=execution or {}, trace_id=trace if trace == task_id else "",
             **mcp_columns,
         )))
 

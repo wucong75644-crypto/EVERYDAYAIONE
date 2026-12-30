@@ -246,7 +246,7 @@ def convert_multi_region(
     resolved_name: str,
     src_mtime: float,
     src_size: int,
-    snapshot_path: str,
+    snapshot_path: str | None,
     column_mapping: dict[str, str] | None = None,
     decision=None,
     strategy=None,
@@ -360,7 +360,8 @@ def convert_multi_region(
         source_file=excel_path,
     )
 
-    Path(snapshot_path).write_text(f"{src_mtime},{src_size}")
+    if snapshot_path is not None:  # legacy standalone caller
+        Path(snapshot_path).write_text(f"{src_mtime},{src_size}")
     logger.info(
         f"Excel multi-region merged | src={Path(excel_path).name} "
         f"| regions={len(regions)} | rows={len(merged)} | elapsed={time.monotonic() - start:.1f}s"

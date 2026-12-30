@@ -26,8 +26,8 @@ async def routed(monkeypatch, revision, plan, intent, text=TEXT, *, wait=False, 
     anchor = str(r.task_bootstrap.input_message_id)
     q = replace(q, content=[TextPart(text=text)],
                 context_anchor=SimpleNamespace(input_message_id=anchor, base_revision=revision))
-    r.checkpoint_base[rr.CONTEXT] = dict(input_message_id=anchor, catalog_version=2,
-        image_reference_version=1, requests=[dict(message_id=anchor, source_sha256='a'*64,
+    r.checkpoint_base[rr.CONTEXT] = dict(input_message_id=anchor, catalog_version=2, context_revision=revision,
+        image_reference_version=1, requests=[dict(message_id=anchor, task_id=r.task_id, source_sha256='a'*64,
             root_task_id=r.task_id, images=[], text_excerpt=text)])
     if revision and rejected:
         from uuid import uuid4

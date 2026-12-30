@@ -56,7 +56,10 @@ async def create_user_message(
     content_dicts = []
     for part in content:
         if isinstance(part, TextPart):
-            content_dicts.append({"type": "text", "text": part.text})
+            block = {"type": "text", "text": part.text}
+            if part.quote is not None:
+                block["quote"] = part.quote.model_dump(mode="json", exclude_none=True)
+            content_dicts.append(block)
         elif hasattr(part, "model_dump"):
             content_dicts.append(serialize_content_part(part))
         elif isinstance(part, dict):

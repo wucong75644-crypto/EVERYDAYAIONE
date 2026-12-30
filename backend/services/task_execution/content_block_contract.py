@@ -13,7 +13,7 @@ GUIDANCE = (
     '新建时text承载完整可见Markdown，实际副标题也写入text；方案主标题用首个普通板块的text保存，整组标题用首个shared_blocks保存，没有标题不补。后台不从title重建标题，不依赖JSON字段顺序。'
     'text保留完整段落、列表符号、表格、代码块、空格及限制，不缩写、不省略、不写同上或引用不存在的板块。'
     '可选字段有对应内容才填写，没有则省略，不填null；Skill要求的内容不能因承载字段可选而省略。'
-    'shared_blocks保存实际适用于整组的共同内容，展示在各方案前一次；图片执行须在content_source.block_ids中显式选择需要的共享块和方案块，后台仅组装所选text，不自动加入分析、标题或其他共享块；'
+    'shared_blocks保存实际适用于整组的共同内容，展示在各方案前一次；未标注用途的图片稿执行时在content_source.block_ids中显式选择所需块，后台仅组装所选text；'
     '没有共同内容则省略，不能放进第一个方案再让其他方案引用它。'
     '新建不填写ID或版本，后台分配；不填写body或display_prefix，不另存重复正文。'
     '素材仅填写在document.items[].materials，顶层没有materials；materials是数组，reference是对象，不序列化为字符串；仅在需要显式绑定真实素材时填写；省略时沿用后台已有的原图保留与选择规则，不虚构引用。'
@@ -190,3 +190,76 @@ def legacy_examples():
                                          {'text': '不要添加其他物品。'}],
                               'title': '安静场景'}],
                    'shared_blocks': [{'text': '- 所有版本保留真实产品材质。', 'title': '共同要求'}]}}]
+
+
+def offer_reference_drafts(runtime, request, tools):
+    """Narrow only a fresh v7 draft with one current reference and no execution."""
+    from . import content_objects as co, item_confirmation
+    from .image_reference_catalog import for_runtime
+    from services.handlers.chat import content_tools
+
+    active = getattr(getattr(runtime, 'skill_runtime', None), 'active', {})
+    skill = active.get('reference-image-prompts')
+    if (getattr(skill, 'revision', None) != 'v7' or not authoring_format()
+            or getattr(runtime.skill_runtime, 'context_version', None) == 1
+            or content_tools.semantic_intent(request, runtime) not in (None, 'write')
+            or content_tools.requires_continued_delivery(request, runtime)):
+        return tools
+    images = co.current_source_images(request, runtime)
+    directive = item_confirmation.directive(request, runtime)
+    if len(images) != 1 or directive.wait_for or directive.approved or directive.tool not in (None, 'generate_image'):
+        return tools
+    catalog = for_runtime(runtime)
+    reference = images[0].reference.model_dump(mode='json', exclude_none=True)
+    handle = next((key for key, value in catalog.references.items() if value == reference), None) if catalog else None
+    if not handle or (catalog.ready_image_refs is not None and handle not in catalog.ready_image_refs):
+        return tools
+    result = list(tools)
+    for index, tool in enumerate(tools):
+        fn = tool.get('function', {})
+        params = fn.get('parameters', {})
+        fields = params.get('properties', {})
+        if (fn.get('name') != co.SAVE or params.get('x-content-profile') != 'content-blocks-v1'
+                or 'document' not in fields or {'base', 'reply_text', 'message_source'} & fields.keys()
+                or fn.get('_content_workflow')):
+            continue
+        result[index] = _reference_draft_tool(tool, handle)
+    return result
+
+
+def _reference_draft_tool(tool, handle):
+    """Keep blocks in their streaming form. Only shared input expands on decode."""
+    from .content_blocks import BODY_LIMIT
+
+    def obj(**fields):
+        return {'type': 'object', 'additionalProperties': False, 'properties': fields,
+                'required': list(fields)}
+
+    def blocks(*purposes):
+        block = obj(purpose={'type': 'string', 'enum': list(purposes)},
+                    text={'type': 'string', 'minLength': 1, 'maxLength': BODY_LIMIT, 'pattern': r'\S'})
+        schema = {'type': 'array', 'minItems': len(purposes), 'maxItems': 100, 'items': block}
+        if len(purposes) > 1:
+            # The live validator supports items/not, but does not implement contains.
+            schema['allOf'] = [{'not': {'items': {'properties': {'purpose': {'const': p}}}}}
+                               for p in purposes]
+        return schema
+
+    fn = tool['function']
+    item = obj(blocks=blocks('display', 'input'))
+    original = fn['parameters']['$defs']['ContentItem']['properties']
+    if 'options' in original:
+        item['properties']['options'] = copy.deepcopy(original['options'])
+    document = obj(shared_blocks=blocks('display'),
+                   items={'type': 'array', 'minItems': 1, 'maxItems': 100, 'items': item})
+    params = obj(shared_input=obj(image_ref={'type': 'string', 'enum': [handle]},
+                                  role={'type': 'string', 'minLength': 1, 'maxLength': 200}),
+                 document=document)
+    description = (
+        '一次调用保存本组全部参考图新稿，等待用户确认，不执行生图。原图用于全组出图时，'
+        f'只填一次 shared_input={{"image_ref":"{handle}","role":"商品参考图"}}，role 按实际用途填写。'
+        'document.shared_blocks 放参考图判断，document.items 每稿一个对象，blocks 按 Skill 顺序写完整 Markdown。'
+        '板块只填 purpose 和 text。标题、方案内容、视觉设定、参考图使用方式放 display；'
+        '完整生图提示词与负面提示词分别放 input，text 内分别以“## 完整生图提示词”和“## 负面提示词”开头，负面要求明确写禁止事项，不使用无标题的动作清单。每稿必须兼有两种板块。可见标题直接写入 text。'
+        '整组原图只写在 shared_input，每稿不重复填写素材。无明确规格省略 options。不在工具外重写正文，成功后不重复保存。')
+    return {**tool, 'function': {**fn, 'description': description, 'parameters': params}}

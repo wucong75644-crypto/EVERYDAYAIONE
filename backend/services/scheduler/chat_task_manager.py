@@ -528,6 +528,12 @@ class ChatTaskManager:
             .execute()
 
         tasks = result.data or []
+        # Compare visible business state only. Request clock, polling timestamps
+        # and row order do not indicate progress. This is never a write receipt.
+        from services.task_execution.reducer import digest
+        fields = ("id", "name", "status", "schedule_enabled", "schedule_type", "cron_expr", "run_count")
+        self.list_revision = digest([[row.get(key) for key in fields]
+                                     for row in sorted(tasks, key=lambda item: item["id"])])
         if not tasks:
             return {"type": "text", "text": "你还没有定时任务。可以说「每天早上9点推销售日报」来创建一个。"}
 
@@ -1102,7 +1108,7 @@ async def _propose_form_change(
             "chat_task_manager changeset_propose_failed | operation={} | task_id={}",
             operation, task_id,
         )
-        return {"success": False, "message": "暂时无法生成变更方案，请稍后重试。"}
+        return {"success": False, "status": "submitting", "message": "暂时无法核实方案，请查看原表单。"}
 
     logger.info(
         "chat_task_manager changeset_proposed | change_set={} | operation={} | task_id={}",

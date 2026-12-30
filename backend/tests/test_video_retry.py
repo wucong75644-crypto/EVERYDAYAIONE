@@ -10,6 +10,10 @@ Video Handler 智能重试测试
 - AsyncRetryService 对 video 类型的支持
 """
 
+from copy import deepcopy
+from services.adapters.types import ModelProvider
+from services.handlers.base import TaskMetadata
+from tests.test_kie_cdn_chain_simulation import Database
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -26,50 +30,26 @@ from services.intent_router import RoutingDecision
 # ============================================================
 
 
-@pytest.fixture
-def mock_db():
-    db = MagicMock()
-    task_chain = MagicMock()
-    task_chain.insert.return_value = task_chain
-    task_chain.update.return_value = task_chain
-    task_chain.eq.return_value = task_chain
-    task_chain.execute.return_value = MagicMock(data=[])
-
-    def table_dispatch(name):
-        if name == "users":
-            user_chain = MagicMock()
-            user_chain.select.return_value = user_chain
-            user_chain.eq.return_value = user_chain
-            user_chain.single.return_value = user_chain
-            user_chain.maybe_single.return_value = user_chain
-            user_chain.execute.return_value = MagicMock(
-                data={"id": "user_1", "credits": 1000, "status": "active"}
-            )
-            return user_chain
-        if name == "credit_transactions":
-            tx_chain = MagicMock()
-            tx_chain.insert.return_value = tx_chain
-            tx_chain.update.return_value = tx_chain
-            tx_chain.select.return_value = tx_chain
-            tx_chain.eq.return_value = tx_chain
-            tx_chain.single.return_value = tx_chain
-            tx_chain.maybe_single.return_value = tx_chain
-            tx_chain.execute.return_value = MagicMock(
-                data={"id": "tx_mock", "status": "pending", "amount": 10}
-            )
-            return tx_chain
-        return task_chain
-
-    db.table.side_effect = table_dispatch
-    db.rpc.return_value.execute.return_value = MagicMock(
-        data={"success": True, "new_balance": 90}
-    )
-    return db
+def lock(tx_id, task_id, amount=31):
+    return dict(id=tx_id, task_id=task_id, amount=amount, user_id="user_1", org_id="org_1",
+                type="lock", status="pending", expires_at=None)
 
 
 @pytest.fixture
-def handler(mock_db):
-    return VideoHandler(mock_db)
+def handler():
+    db = Database()
+    db.tables["users"][0]["id"] = "user_1"
+    instance = VideoHandler(db)
+    instance.org_id = "org_1"
+    return instance
+
+
+def new_lock(handler, tx_id):
+    def reserve(*, task_id, user_id, org_id, amount, reason):
+        assert user_id == "user_1" and org_id == "org_1"
+        handler.db.tables["credit_transactions"].append(lock(tx_id, task_id, amount))
+        return tx_id
+    return reserve
 
 
 class TestVideoTaskLifecycle:
@@ -79,22 +59,26 @@ class TestVideoTaskLifecycle:
     async def test_local_task_is_saved_before_provider_and_then_bound(self, handler):
         events = []
         adapter = AsyncMock()
-        adapter.provider = MagicMock(value="kie")
+        adapter.provider = ModelProvider.KIE
 
         async def generate(**kwargs):
+            row, = handler.db.tables["tasks"]
+            assert row["external_task_id"] is None
+            assert row["request_params"]["_legacy_dispatch_v1"]["phase"] == "submitting"
             events.append("generate")
             return MagicMock(task_id="video_ext_1")
 
         adapter.generate = AsyncMock(side_effect=generate)
 
         handler._check_balance = MagicMock()
-        handler._lock_credits = MagicMock(return_value="tx_video_1")
-        handler._save_task = MagicMock(
-            side_effect=lambda **kwargs: events.append(("save", kwargs))
-        )
-        handler._update_task_by_id = MagicMock(
-            side_effect=lambda *args: events.append(("update", args))
-        )
+        handler._lock_credits = MagicMock(side_effect=new_lock(handler, "tx_video_1"))
+        save = handler._save_task
+
+        def save_task(**kwargs):
+            events.append(("save", kwargs))
+            return save(**kwargs)
+
+        handler._save_task = MagicMock(side_effect=save_task)
 
         with patch("config.kie_models.calculate_video_cost", return_value={"user_credits": 10}), \
              patch("services.adapters.factory.create_video_adapter", return_value=adapter), \
@@ -104,29 +88,29 @@ class TestVideoTaskLifecycle:
                 conversation_id="conv_1",
                 user_id="user_1",
                 content=[],
-                params={"model": "veo-3"},
-                metadata=MagicMock(client_task_id="client_video_1"),
+                params={"model": "sora-2-text-to-video", "_org_id": "org_1"},
+                metadata=TaskMetadata(client_task_id="client_video_1"),
             )
 
         assert result == "client_video_1"
         assert [event[0] if isinstance(event, tuple) else event for event in events] == [
-            "save", "generate", "update",
+            "save", "generate",
         ]
         local_task_id = handler._lock_credits.call_args.kwargs["task_id"]
         save_kwargs = handler._save_task.call_args.kwargs
         assert save_kwargs["task_id"] == local_task_id
         assert save_kwargs["local_task_id"] == local_task_id
         assert save_kwargs["defer_external_task_id"] is True
-        update_args = handler._update_task_by_id.call_args.args
-        assert update_args[0] == local_task_id
-        assert update_args[1]["external_task_id"] == "video_ext_1"
+        row, = handler.db.tables["tasks"]
+        assert row["id"] == local_task_id and row["external_task_id"] == "video_ext_1"
+        assert row["request_params"]["_legacy_dispatch_v1"]["phase"] == "accepted"
 
     @pytest.mark.asyncio
     async def test_pre_save_failure_does_not_call_provider_and_refunds(self, handler):
         adapter = AsyncMock()
-        adapter.provider = MagicMock(value="kie")
+        adapter.provider = ModelProvider.KIE
         handler._check_balance = MagicMock()
-        handler._lock_credits = MagicMock(return_value="tx_video_1")
+        handler._lock_credits = MagicMock(side_effect=new_lock(handler, "tx_video_1"))
         handler._save_task = MagicMock(side_effect=RuntimeError("turn mismatch"))
         handler._refund_credits = MagicMock()
 
@@ -139,8 +123,8 @@ class TestVideoTaskLifecycle:
                 conversation_id="conv_1",
                 user_id="user_1",
                 content=[],
-                params={"model": "veo-3"},
-                metadata=MagicMock(client_task_id="client_video_1"),
+                params={"model": "sora-2-text-to-video", "_org_id": "org_1"},
+                metadata=TaskMetadata(client_task_id="client_video_1"),
             )
 
         adapter.generate.assert_not_called()
@@ -150,13 +134,11 @@ class TestVideoTaskLifecycle:
     @pytest.mark.asyncio
     async def test_provider_failure_marks_the_precreated_task_failed(self, handler):
         adapter = AsyncMock()
-        adapter.provider = MagicMock(value="kie")
+        adapter.provider = ModelProvider.KIE
         adapter.generate = AsyncMock(side_effect=RuntimeError("provider down"))
         handler._check_balance = MagicMock()
-        handler._lock_credits = MagicMock(return_value="tx_video_1")
-        handler._save_task = MagicMock()
+        handler._lock_credits = MagicMock(side_effect=new_lock(handler, "tx_video_1"))
         handler._refund_credits = MagicMock()
-        handler._update_task_by_id = MagicMock()
 
         with patch("config.kie_models.calculate_video_cost", return_value={"user_credits": 10}), \
              patch("services.adapters.factory.create_video_adapter", return_value=adapter), \
@@ -167,13 +149,14 @@ class TestVideoTaskLifecycle:
                 conversation_id="conv_1",
                 user_id="user_1",
                 content=[],
-                params={"model": "veo-3"},
-                metadata=MagicMock(client_task_id="client_video_1"),
+                params={"model": "sora-2-text-to-video", "_org_id": "org_1"},
+                metadata=TaskMetadata(client_task_id="client_video_1"),
             )
 
         local_task_id = handler._lock_credits.call_args.kwargs["task_id"]
-        assert handler._update_task_by_id.call_args.args[0] == local_task_id
-        assert handler._update_task_by_id.call_args.args[1]["status"] == "failed"
+        row, = handler.db.tables["tasks"]
+        assert row["id"] == local_task_id and row["status"] == "failed"
+        assert row["request_params"]["_legacy_dispatch_v1"]["phase"] == "rejected"
         handler._refund_credits.assert_called_once_with("tx_video_1")
 
 
@@ -184,17 +167,26 @@ class TestVideoTaskLifecycle:
 
 class TestVideoSyncRetry:
 
+    @pytest.fixture(autouse=True)
+    def rejected(self, handler):
+        local = "local_video_task_1"
+        handler.db.tables["tasks"] = [dict(id=local, status="pending", version=1, type="video",
+            user_id="user_1", org_id="org_1", client_task_id="client_task_1", model_id="sora-2-text-to-video",
+            credits_locked=31, credit_transaction_id="old_tx", external_task_id=None,
+            request_params={"_legacy_dispatch_v1": dict(phase="rejected", duration_seconds=10, tx="old_tx")})]
+        handler.db.tables["credit_transactions"] = [dict(lock("old_tx", local), status="refunded")]
+
     @pytest.mark.asyncio
     async def test_smart_mode_retry_succeeds(self, handler):
         """smart_mode + API 失败 → 换模型重试 → 返回 client_task_id"""
         decision = RoutingDecision(
             generation_type=GenerationType.VIDEO,
-            recommended_model="kling-video",
+            recommended_model="sora-2-image-to-video",
             routed_by="model",
         )
 
         mock_new_adapter = AsyncMock()
-        mock_new_adapter.provider = MagicMock(value="kie")
+        mock_new_adapter.provider = ModelProvider.KIE
         mock_new_adapter.generate = AsyncMock(
             return_value=MagicMock(task_id="new_video_ext")
         )
@@ -202,17 +194,16 @@ class TestVideoSyncRetry:
         with patch.object(handler, "_route_retry", new_callable=AsyncMock, return_value=decision), \
              patch("services.adapters.factory.create_video_adapter", return_value=mock_new_adapter), \
              patch.object(handler, "_build_callback_url", return_value="http://cb"), \
-             patch.object(handler, "_lock_credits", return_value="tx_new"), \
-             patch.object(handler, "_update_task_by_id"):
+             patch.object(handler, "_lock_credits", side_effect=new_lock(handler, "tx_new")):
 
             result = await handler._attempt_video_sync_retry(
                 prompt="一只猫在跳舞",
                 model_id="sora-2-text-to-video",
-                error="API timeout",
+                error="rejected",
                 params={"_is_smart_mode": True},
-                generate_kwargs={"prompt": "一只猫在跳舞", "aspect_ratio": "16:9"},
+                generate_kwargs={"duration_seconds": 10, "wait_for_result": False, "image_urls": ["https://cdn.example.com/a.png"], "prompt": "一只猫在跳舞", "aspect_ratio": "16:9"},
                 user_id="user_1",
-                credits_to_lock=10,
+                credits_to_lock=31,
                 message_id="msg_1",
                 conversation_id="conv_1",
                 metadata=MagicMock(client_task_id="client_task_1"),
@@ -222,21 +213,23 @@ class TestVideoSyncRetry:
             assert result == "client_task_1"
             mock_new_adapter.generate.assert_awaited_once()
             mock_new_adapter.close.assert_awaited_once()
-            handler._update_task_by_id.assert_called_once()
-            assert handler._update_task_by_id.call_args.args[0] == "local_video_task_1"
-            assert handler._update_task_by_id.call_args.args[1]["external_task_id"] == "new_video_ext"
+            row, = handler.db.tables["tasks"]
+            assert row["id"] == "local_video_task_1" and row["credit_transaction_id"] == "tx_new"
+            assert row["external_task_id"] == "new_video_ext"
+            assert row["request_params"]["_legacy_dispatch_v1"]["duration_seconds"] == 10
+            assert mock_new_adapter.generate.await_args.kwargs["duration_seconds"] == 10
 
     @pytest.mark.asyncio
     async def test_smart_mode_retry_also_fails(self, handler):
         """smart_mode + 重试也失败 → 返回 None"""
         decision = RoutingDecision(
             generation_type=GenerationType.VIDEO,
-            recommended_model="kling-video",
+            recommended_model="sora-2-image-to-video",
             routed_by="model",
         )
 
         mock_new_adapter = AsyncMock()
-        mock_new_adapter.provider = MagicMock(value="kie")
+        mock_new_adapter.provider = ModelProvider.KIE
         mock_new_adapter.generate = AsyncMock(
             side_effect=Exception("retry also failed")
         )
@@ -244,18 +237,17 @@ class TestVideoSyncRetry:
         with patch.object(handler, "_route_retry", new_callable=AsyncMock, side_effect=[decision, None]), \
              patch("services.adapters.factory.create_video_adapter", return_value=mock_new_adapter), \
              patch.object(handler, "_build_callback_url", return_value="http://cb"), \
-             patch.object(handler, "_lock_credits", return_value="tx_new"), \
-             patch.object(handler, "_refund_credits") as mock_refund, \
-             patch.object(handler, "_update_task_by_id"):
+             patch.object(handler, "_lock_credits", side_effect=new_lock(handler, "tx_new")), \
+             patch.object(handler, "_refund_credits") as mock_refund:
 
             result = await handler._attempt_video_sync_retry(
                 prompt="一只猫在跳舞",
                 model_id="sora-2-text-to-video",
-                error="API timeout",
+                error="rejected",
                 params={"_is_smart_mode": True},
-                generate_kwargs={"prompt": "一只猫在跳舞"},
+                generate_kwargs={"duration_seconds": 10, "wait_for_result": False, "image_urls": ["https://cdn.example.com/a.png"], "prompt": "一只猫在跳舞"},
                 user_id="user_1",
-                credits_to_lock=10,
+                credits_to_lock=31,
                 message_id="msg_1",
                 conversation_id="conv_1",
                 metadata=MagicMock(client_task_id="client_task_1"),
@@ -270,12 +262,12 @@ class TestVideoSyncRetry:
         """非 smart_mode → 直接返回 None"""
         result = await handler._attempt_video_sync_retry(
             prompt="test",
-            model_id="sora-2",
+            model_id="sora-2-text-to-video",
             error="error",
             params={},
-            generate_kwargs={"prompt": "test"},
+            generate_kwargs={"duration_seconds": 10, "wait_for_result": False, "image_urls": ["https://cdn.example.com/a.png"], "prompt": "test"},
             user_id="user_1",
-            credits_to_lock=10,
+            credits_to_lock=31,
             message_id="msg_1",
             conversation_id="conv_1",
             metadata=MagicMock(),
@@ -289,12 +281,12 @@ class TestVideoSyncRetry:
         with patch.object(handler, "_route_retry", new_callable=AsyncMock, return_value=None):
             result = await handler._attempt_video_sync_retry(
                 prompt="test",
-                model_id="sora-2",
+                model_id="sora-2-text-to-video",
                 error="error",
                 params={"_is_smart_mode": True},
-                generate_kwargs={"prompt": "test"},
+                generate_kwargs={"duration_seconds": 10, "wait_for_result": False, "image_urls": ["https://cdn.example.com/a.png"], "prompt": "test"},
                 user_id="user_1",
-                credits_to_lock=10,
+                credits_to_lock=31,
                 message_id="msg_1",
                 conversation_id="conv_1",
                 metadata=MagicMock(),
@@ -307,12 +299,12 @@ class TestVideoSyncRetry:
         """重试时 adapter 应被关闭"""
         decision = RoutingDecision(
             generation_type=GenerationType.VIDEO,
-            recommended_model="kling-video",
+            recommended_model="sora-2-image-to-video",
             routed_by="model",
         )
 
         mock_new_adapter = AsyncMock()
-        mock_new_adapter.provider = MagicMock(value="kie")
+        mock_new_adapter.provider = ModelProvider.KIE
         mock_new_adapter.generate = AsyncMock(
             side_effect=Exception("fail")
         )
@@ -320,17 +312,17 @@ class TestVideoSyncRetry:
         with patch.object(handler, "_route_retry", new_callable=AsyncMock, side_effect=[decision, None]), \
              patch("services.adapters.factory.create_video_adapter", return_value=mock_new_adapter), \
              patch.object(handler, "_build_callback_url", return_value="http://cb"), \
-             patch.object(handler, "_lock_credits", return_value="tx_new"), \
+             patch.object(handler, "_lock_credits", side_effect=new_lock(handler, "tx_new")), \
              patch.object(handler, "_refund_credits"):
 
             await handler._attempt_video_sync_retry(
                 prompt="test",
-                model_id="sora-2",
-                error="timeout",
+                model_id="sora-2-text-to-video",
+                error="rejected",
                 params={"_is_smart_mode": True},
-                generate_kwargs={"prompt": "test"},
+                generate_kwargs={"duration_seconds": 10, "wait_for_result": False, "image_urls": ["https://cdn.example.com/a.png"], "prompt": "test"},
                 user_id="user_1",
-                credits_to_lock=10,
+                credits_to_lock=31,
                 message_id="msg_1",
                 conversation_id="conv_1",
                 metadata=MagicMock(),
@@ -349,16 +341,7 @@ class TestAsyncRetryServiceVideo:
 
     @pytest.fixture
     def retry_db(self):
-        db = MagicMock()
-        task_chain = MagicMock()
-        task_chain.update.return_value = task_chain
-        task_chain.eq.return_value = task_chain
-        task_chain.execute.return_value = MagicMock(data=[])
-        db.table.return_value = task_chain
-        db.rpc.return_value.execute.return_value = MagicMock(
-            data={"success": True}
-        )
-        return db
+        return Database()
 
     @pytest.fixture
     def svc(self, retry_db):
@@ -370,13 +353,16 @@ class TestAsyncRetryServiceVideo:
             "external_task_id": "vid_001",
             "type": "video",
             "user_id": "user_1",
-            "model_id": "sora-2-text-to-video",
-            "credits_locked": 10,
+            "model_id": "legacy-text-to-video",
+            "credits_locked": 31, "status": "pending", "version": 1, "org_id": "org_1",
+            "client_task_id": "client_task_1",
             "credit_transaction_id": "old_tx",
             "request_params": {
                 "prompt": "一只猫在跳舞",
                 "_is_smart_mode": True,
                 "aspect_ratio": "16:9",
+                "_legacy_dispatch_v1": dict(phase="accepted", model="legacy-text-to-video",
+                                            receipt="vid_001", duration_seconds=10, tx="old_tx"),
             },
         }
         task.update(overrides)
@@ -398,12 +384,12 @@ class TestAsyncRetryServiceVideo:
 
         decision = RoutingDecision(
             generation_type=GenerationType.VIDEO,
-            recommended_model="kling-video",
+            recommended_model="sora-2-text-to-video",
             routed_by="model",
         )
 
         mock_adapter = AsyncMock()
-        mock_adapter.provider = MagicMock(value="kie")
+        mock_adapter.provider = ModelProvider.KIE
         mock_adapter.generate = AsyncMock(
             return_value=MagicMock(task_id="new_vid_002")
         )
@@ -418,8 +404,15 @@ class TestAsyncRetryServiceVideo:
             mock_router.route_retry = AsyncMock(return_value=decision)
             MockRouter.return_value = mock_router
 
+            svc.db.tables["tasks"] = [dict(deepcopy(task), version=task["version"] + 1)]
+            svc.db.tables["credit_transactions"] = [lock("old_tx", task["id"])]
             retried = await svc.attempt_retry(task, result)
             assert retried is True
+            row, = svc.db.tables["tasks"]
+            assert row["external_task_id"] == "new_vid_002" and row["credit_transaction_id"] == "old_tx"
+            assert row["request_params"]["_legacy_dispatch_v1"]["prior_orders"] == ["vid_001"]
+            assert mock_adapter.generate.await_args.kwargs["duration_seconds"] == 10
+            assert mock_adapter.generate.await_args.kwargs["prompt"] == task["request_params"]["prompt"]
             mock_adapter.generate.assert_awaited_once()
 
     @pytest.mark.asyncio

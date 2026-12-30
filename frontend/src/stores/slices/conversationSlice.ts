@@ -66,6 +66,7 @@ export interface ConversationSliceDeps {
   cacheAccessOrder: string[];
   optimisticMessages: Map<string, Message[]>;
   streamingMessages: Map<string, string>;
+  toolConfirmRequest: { conversationId: string; queuedConversationIds?: string[] } | null;
   tasks: Map<string, unknown>;  // 真实类型由 TaskSlice 提供,这里仅为跨 slice 依赖声明
   recentlyCompleted: Set<string>;
   forceRefreshConversations: Set<string>;
@@ -219,7 +220,20 @@ export const createConversationSlice: StateCreator<
       // LRU 淘汰
       cacheAccessOrder = cacheAccessOrder.filter((id) => id !== conversationId);
       while (cacheAccessOrder.length >= CACHE_CONFIG.MAX_CACHED_CONVERSATIONS) {
-        const oldestId = cacheAccessOrder.shift();
+        const victim = cacheAccessOrder.findIndex(id =>
+          id !== state.currentConversationId && !state.streamingMessages.has(id)
+          && id !== state.toolConfirmRequest?.conversationId
+          && !state.toolConfirmRequest?.queuedConversationIds?.includes(id)
+          && !state.optimisticMessages.get(id)?.length
+          && !messages[id]?.some(m => m.status === 'pending' || m.status === 'streaming'));
+        // All slots are live. Decline speculative background fills. Live
+        // entries are trimmed on the next write after their protection ends.
+        if (victim < 0) {
+          if (conversationId !== state.currentConversationId && !state.streamingMessages.has(conversationId)
+              && !messages[conversationId]) return state;
+          break;
+        }
+        const [oldestId] = cacheAccessOrder.splice(victim, 1);
         if (oldestId) {
           delete messages[oldestId];
           delete cacheMetadata[oldestId];

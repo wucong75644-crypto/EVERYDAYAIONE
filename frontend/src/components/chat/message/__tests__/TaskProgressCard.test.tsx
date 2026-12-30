@@ -21,6 +21,15 @@ beforeEach(() => { vi.useFakeTimers(); visibility.inView = true; vi.clearAllMock
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 describe('authenticated task progress', () => {
+  it('reports partial requirements separately from steps', async () => {
+    load.mockResolvedValue({ ...base, requirement_coverage: [
+      { kind: 'image', matched: 1, minimum: 3, status: 'partial' },
+    ] });
+    render(<TaskProgressCard rootTaskId={root} messageId="message" />);
+    await tick();
+    expect(screen.getByText('目标 1 · 图片 1/3 · 部分满足')).toBeVisible();
+  });
+
   it('does not turn accepted operations into completed output', async () => {
     load.mockResolvedValue(base);
     render(<TaskProgressCard rootTaskId={root} messageId="message" />);
@@ -102,7 +111,7 @@ it('detects a follow-up after completion and ignores lower-revision completion',
 });
 
 it('uses the original pause entry and preserves accepted work', async () => {
-  load.mockResolvedValue(base); vi.mocked(pauseTaskByMessageId).mockResolvedValue();
+  load.mockResolvedValue(base); vi.mocked(pauseTaskByMessageId).mockResolvedValue({success:true, requested_count:1, tasks:[{outcome:'requested'}]});
   render(<TaskProgressCard rootTaskId={root} messageId="source" />); await tick();
   fireEvent.click(screen.getByRole('button', { name: '暂停任务' })); await tick();
   expect(pauseTaskByMessageId).toHaveBeenCalledExactlyOnceWith('source');
@@ -127,7 +136,7 @@ it('submits resume once and keeps the original text and image visible', async ()
   expect(screen.getByRole('status')).toHaveTextContent('等待任务结果');
 });
 it('stops the logical task through the original entry without removing old output', async () => {
-  load.mockResolvedValue(base); vi.mocked(cancelTaskByMessageId).mockResolvedValue();
+  load.mockResolvedValue(base); vi.mocked(cancelTaskByMessageId).mockResolvedValue({success:true, cancelled_count:1, tasks:[{outcome:'cancelled'}]});
   render(<><p>原完整规划</p><TaskProgressCard rootTaskId={root} messageId="source" /></>); await tick();
   load.mockResolvedValue({ ...base, revision: 2, status: 'cancelled' });
   fireEvent.click(screen.getByRole('button', { name: '停止任务' })); await tick();
@@ -172,4 +181,22 @@ it('accepts the first real execution after a higher-version plan-only checkpoint
   fireEvent.click(screen.getByRole('button', { name: '刷新进度' })); await tick();
   expect(screen.getByRole('status')).toHaveTextContent('等待任务结果');
 
+});
+
+it('keeps unfinished plan items visible after refresh and remount', async () => {
+  load.mockResolvedValue({ ...base, revision: 4, status: 'partial', presentation: 'model_directed',
+    plan_only: true, working_plan: { explanation: '', steps: [
+      { step: '读取表格', status: 'completed' }, { step: '统计并形成报告', status: 'in_progress' },
+    ] } });
+  const card = <TaskProgressCard rootTaskId={root} messageId="message" />;
+  const first = render(card);
+  await tick();
+  fireEvent.click(screen.getByRole('button', { name: '刷新进度' }));
+  await tick();
+  expect(screen.getByRole('status')).toHaveTextContent('尚有未完成事项');
+  first.unmount();
+  render(card);
+  await tick();
+  expect(screen.getByRole('status')).toHaveTextContent('尚有未完成事项');
+  expect(screen.getByText(/统计并形成报告 · 进行中/)).toBeInTheDocument();
 });

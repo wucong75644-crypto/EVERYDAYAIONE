@@ -1,6 +1,6 @@
 """Read-only public progress. Native facts stay in their original ledgers."""
-from .contracts import TaskError, TaskState
-from .reducer import missing_requirements, ready_steps
+from .contracts import TaskError, TaskState, requirement_coverage
+from .reducer import ready_steps
 
 
 def _marker(blocks, root, *, plan=None, model_directed=False, plan_id=None):
@@ -51,6 +51,7 @@ def needs_verification(operation):
 
 
 def project(state: TaskState):
+    coverage = requirement_coverage(state)
     done = {r.step_id for r in state.results}
     ready = {s.id for s in ready_steps(state)}
     steps = []
@@ -76,11 +77,14 @@ def project(state: TaskState):
         'status': state.status, 'steps': steps,
         'completed_steps': sum(s['status'] == 'completed' for s in steps),
         'total_steps': len(steps),
-        'completed_requirements': len(state.requirements) - len(missing_requirements(state)),
+        'completed_requirements': sum(row['status'] == 'complete' for row in coverage),
         'total_requirements': len(state.requirements),
         'pending_results': sum(o.status == 'accepted' and not needs_verification(o) for o in state.operations),
         'unconfirmed_results': sum(needs_verification(o) for o in state.operations),
     }
+    # Direct-mode requirements are internal call bindings, not user goals.
+    if not state.model_directed:
+        result['requirement_coverage'] = coverage
     if state.model_directed:
         image_steps = [s for s in state.steps if s.capability == 'platform.generate_image' and s.id not in state.retired_call_steps]
         result.update(presentation='model_directed', image_jobs={
@@ -118,6 +122,9 @@ def read(db, *, root_task_id, message_id, user_id, org_id):
             raise TaskError('TASK_PROGRESS_SCOPE_MISMATCH')
         status = ('paused' if data['checkpoint_status'] == 'paused' else
                   {'completed': 'completed', 'failed': 'failed', 'cancelled': 'cancelled'}.get(data['task_status'], 'active'))
+        # A completed Actor turn does not finish the remaining plan steps.
+        if status == 'completed' and any(step.status != 'completed' for step in plan.steps):
+            status = 'partial'
         return dict(root_task_id=str(root_task_id), revision=data['revision'], status=status,
             presentation='model_directed', plan_only=True, working_plan=plan.model_dump(mode='json'),
             completed_steps=0, total_steps=0, completed_requirements=0, total_requirements=0,

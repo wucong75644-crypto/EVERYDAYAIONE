@@ -6,6 +6,7 @@
  * 文件下载按钮直接内联渲染（不等 message_done 的 FilePart）。
  */
 
+import { publicToolName } from '../../../constants/placeholder';
 import { memo } from 'react';
 import type { FilePart } from '../../../types/message';
 import MarkdownRenderer from './MarkdownRenderer';
@@ -30,7 +31,7 @@ export default memo(function ToolResultBlock({
   files,
   isStreaming = false,
 }: ToolResultBlockProps) {
-  const label = TOOL_LABELS[toolName] || toolName;
+  const label = TOOL_LABELS[toolName] || publicToolName(toolName);
 
   return (
     <div className={`my-2 ${MESSAGE_CONTENT_LAYOUT.fill}`}>

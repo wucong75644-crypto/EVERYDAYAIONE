@@ -157,12 +157,15 @@ class EcommerceImagePlanner(PositionDelivery, PageDelivery):
                 return AgentResult("策划模型配置与已注册的支持模型不匹配。", status="error",
                     error_message="ECOM_IMAGE_PLANNING_MODEL_MISMATCH")
         model = self.settings.ecom_image_planning_model
-        if (set(args) - {"references", "source_message_ids", "image_count", "task_type", "continue_plan_id"}
+        if (set(args) - {"references", "source_message_ids", "image_count", "task_type", "continue_plan_id", "continue_revision"}
                 or args.get("task_type", "main_images") not in {"main_images", "detail_page"}):
             return AgentResult("策划类型需为主图或详情页，请检查输入范围。", status="error", error_message="ECOM_IMAGE_PLAN_ARGUMENTS_INVALID")
         if fixed and any(args.get(key, getattr(fixed, key)) != getattr(fixed, key) for key in ("image_count", "task_type")):
             return AgentResult("工具输入与页面固定配置冲突。", status="error", error_message="ECOM_PLAN_CONTINUATION_INPUT_CONFLICT")
         continue_plan_id = args.get("continue_plan_id")
+        revision = args.get("continue_revision")
+        if "continue_revision" in args and (not continue_plan_id or type(revision) is not int or revision < 1):
+            return AgentResult("请核对续接方案版本。", status="error", error_message="ECOM_PLAN_CONTINUATION_INVALID")
         if continue_plan_id is not None:
             try:
                 continue_plan_id = str(__import__("uuid").UUID(continue_plan_id))
@@ -231,10 +234,21 @@ class EcommerceImagePlanner(PositionDelivery, PageDelivery):
                     or previous_plan.get("status") not in {"needs_input", "insufficient", "failed", "ready"}):
                 return AgentResult("没有找到可续接的本会话方案；请重新发起主图策划。", status="error",
                     error_message="ECOM_PLAN_CONTINUATION_DENIED")
+            if revision is not None and revision != previous_plan["plan_revision"]:
+                return AgentResult("方案版本已变化。", status="error", error_message="ECOM_PLAN_CONTINUATION_DENIED")
             if (self.workflow and self.workflow.mode == "new" and not self.workflow.plan_id
                     and previous_plan["parent_task_id"] != self.owner.task_id):
-                return AgentResult("当前用户请求尚未与该历史主图任务关联，请先明确继续原任务。", status="error",
-                    error_message="ECOM_PLAN_CONTINUATION_DENIED")
+                from .workflow import previous_chat_plan
+                candidate = await asyncio.to_thread(previous_chat_plan, self.scope, self.owner.conversation_id,
+                    self.owner.task_id, self.owner.user_id, self.owner.org_id)
+                if (not candidate or candidate["id"] != continue_plan_id or candidate["plan_revision"] != revision
+                        or self.workflow.window_task_id != self.owner.task_id or self.page_execution
+                        or args.get("task_type", "main_images") != previous_plan["input_snapshot"].get("task_type", "main_images")):
+                    return AgentResult("请核对当前可续改的方案和版本。", status="error",
+                                       error_message="ECOM_PLAN_CONTINUATION_DENIED")
+                # Persist only with the new plan. No old approval, run or stage reuse.
+                self.workflow = self.workflow.model_copy(update={
+                    "mode": "revise", "source_task_id": previous_plan["parent_task_id"]})
             if previous_plan["parent_task_id"] == self.owner.task_id and count is not None and count != previous_plan["image_count"]:
                 return AgentResult("同一回合恢复不能改变已保存的主图张数，请等待用户提出新的修改要求。", status="error",
                     error_message="ECOM_PLAN_CONTINUATION_INPUT_CONFLICT")
@@ -369,6 +383,17 @@ class EcommerceImagePlanner(PositionDelivery, PageDelivery):
             for key in ("aspect_ratio", "resolution"))
         same_canvas = same_canvas and all(previous_plan["input_snapshot"].get(key) == input_snapshot.get(key)
             for key in ("task_type", "platform", "language"))
+        # A restored revise window already owns its result. Revalidate sources
+        # above, then replay it before supersedes_plan_id changes the digest.
+        if (previous_plan and previous_plan["status"] == "ready" and self.workflow
+                and self.workflow.mode == "revise" and self.workflow.plan_id == previous_plan["id"]
+                and previous_plan["parent_task_id"] == self.owner.task_id
+                and previous_plan["input_message_id"] == current_message_id
+                and messages == previous_plan["input_snapshot"].get("messages")):
+            if not same_canvas:
+                return AgentResult("同一回合恢复不能更换方案规格。", status="error",
+                                   error_message="ECOM_PLAN_CONTINUATION_INPUT_CONFLICT")
+            return await self._result(previous_plan["id"], previous_plan["plan_revision"], "ready")
         if (previous_plan and previous_plan["status"] == "ready" and self.workflow
                 and self.workflow.mode in {"retry", "regenerate"} and count == previous_plan["image_count"]
                 and reusable and same_canvas):

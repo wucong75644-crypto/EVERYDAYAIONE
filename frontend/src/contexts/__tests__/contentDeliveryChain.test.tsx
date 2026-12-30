@@ -1,5 +1,6 @@
+import type { ContentPart } from '../../types/message';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { create } from 'zustand';
 import wire from '../../../../backend/tests/fixtures/content_delivery_wire.json';
 import optionalContent from '../../../../backend/tests/fixtures/optional_content_display.json';
@@ -7,17 +8,74 @@ import realFailure from '../../../../backend/tests/fixtures/chat_skill_failures_
 import realSupplier from '../../../../backend/tests/fixtures/chat_skill_real_supplier_delivery_20261122.json';
 import formalDelivery from '../../../../backend/tests/fixtures/chat_skill_formal_delivery_20261123.json';
 import image2Delivery from '../../../../backend/tests/fixtures/chat_skill_image2_delivery_20261123.json';
-import { createStreamingSlice, type StreamingSlice, type StreamingSliceDeps } from '../../stores/slices/streamingSlice';
+import { createMessageSlice, type MessageSlice } from '../../stores/slices/messageSlice';
+import { createStreamingSlice, type StreamingSlice } from '../../stores/slices/streamingSlice';
 import { createMessageStreamProjection } from '../messageStreamProjection';
+import MessageItem from '../../components/chat/message/MessageItem';
+import { startChatTiming, readChatTiming } from '../../utils/chatTiming';
+import { createWSMessageHandlers } from '../wsMessageHandlers';
 import type { HandlerDeps } from '../wsMessageHandlerShared';
 import { calcRemainingText, normalizeMessage } from '../../utils/messageUtils';
 import MessageContentBlocks from '../../components/chat/message/MessageContentBlocks';
 
+function createDeliveryStore() {
+  return create<StreamingSlice & MessageSlice>()((set, get, api) => ({
+    ...createMessageSlice(set, get, api),
+    ...createStreamingSlice(set, get, api),
+  }));
+}
+
 afterEach(() => { cleanup(); vi.unstubAllEnvs(); });
 
+it('H03 tracks the first body through WS and MessageItem without reusing it on resume', async () => {
+  const store = createDeliveryStore();
+  const id = 'h03-body';
+  const send = vi.fn();
+  store.getState().startStreaming('conv', id);
+  const handlers = createWSMessageHandlers({
+    getStore: () => store.getState(), taskConversationMapRef: { current: new Map([['task', 'conv']]) },
+    deliveryCursorRef: { current: new Map() }, chunkBufferRef: { current: new Map() },
+    flushTimerRef: { current: null }, operationContextRef: { current: new Map() }, send,
+  } as unknown as HandlerDeps);
+  const chunk = (attempt: number, seq: number, text: string, offset: number) => {
+    const event = {
+      type: 'message_chunk' as const, timestamp: Date.now(), message_id: id, conversation_id: 'conv', task_id: 'task',
+      payload: { stream_id: 'stream-' + attempt, execution_attempt: attempt, delivery_seq: seq,
+        chunk: text, content_delivery_id: 'draft', content_offset: offset },
+    };
+    handlers.message_chunk(event);
+  };
+  const current = () => store.getState().optimisticMessages.get('conv')![0];
+  startChatTiming(id, 'task');
+  const view = render(<MessageItem message={current()} isStreaming />);
+  chunk(1, 0, '', 0);
+  expect(readChatTiming(id)).toMatchObject({ chunks: 0, firstChunkMs: null, firstAppliedMs: null, firstDomFrameMs: null });
+  chunk(1, 1, '甲', 0);
+  expect(readChatTiming(id)).toMatchObject({ taskId: 'task', attempt: 1, streamId: 'stream-1', chunks: 1,
+    firstChunkMs: expect.any(Number), firstAppliedMs: expect.any(Number), firstDomFrameMs: null });
+  view.rerender(<MessageItem message={current()} isStreaming />);
+  await waitFor(() => expect(readChatTiming(id)?.firstDomBeforeTerminal).toBe(true));
+  expect(view.container.querySelector('[data-chat-body]')).toHaveTextContent('甲');
+  chunk(1, 3, '缺口', 3);
+  expect(send).toHaveBeenCalledExactlyOnceWith({ type: 'subscribe',
+    payload: { task_id: 'task', last_index: 1, last_delivery_seq: 1 } });
+  expect(readChatTiming(id)?.chunks).toBe(1);
+  chunk(2, 1, '乙', 3);
+  chunk(1, 2, '迟到', 6);
+  chunk(2, 1, '重复', 6);
+  expect(readChatTiming(id)).toMatchObject({ attempt: 2, streamId: 'stream-2', chunks: 1,
+    firstChunkMs: null, firstAppliedMs: null, firstDomFrameMs: null });
+  expect(current().content).toEqual([expect.objectContaining({ text: '甲乙', content_incomplete: true })]);
+  view.unmount();
+  const restored = normalizeMessage({ ...current(), content: JSON.stringify(current().content) });
+  const reopened = render(<MessageItem message={restored} isStreaming />);
+  await waitFor(() => expect(reopened.container.querySelector('[data-chat-body]')).toHaveTextContent('甲乙'));
+  expect(readChatTiming(id)?.firstDomFrameMs).toBeNull();
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
 it('renders main and secondary Markdown headings before completion and preserves levels after reload', async () => {
-  type Store = StreamingSlice & StreamingSliceDeps;
-  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  const store = createDeliveryStore();
   store.getState().startStreaming('conv', 'assistant');
   const delivery = { type: 'text' as const, content_delivery_id: 'markdown-complete', content_incomplete: true };
   store.getState().appendContentBlock('conv', { ...delivery, text: '# 方案一\n\n' });
@@ -43,8 +101,7 @@ it('renders main and secondary Markdown headings before completion and preserves
 
 it.each(['manual', 'automatic'] as const)('keeps %s Skill metadata above streamed headings through commit and reload', async activation => {
   vi.stubEnv('VITE_SKILL_UI_ENABLED', 'true');
-  type Store = StreamingSlice & StreamingSliceDeps;
-  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  const store = createDeliveryStore();
   store.getState().startStreaming('conv', 'assistant');
   const projection = createMessageStreamProjection({
     getStore: () => store.getState(), taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn(),
@@ -58,7 +115,7 @@ it.each(['manual', 'automatic'] as const)('keeps %s Skill metadata above streame
   project({ type: 'text', text: '# 纸飞机航线\n\n## 画面要求\n\n- 保留本子结构。', content_delivery_id: 'heading-draft', content_incomplete: true });
   const current = () => store.getState().optimisticMessages.get('conv')![0];
   // The manual sequence reproduces the real empty-placeholder replacement.
-  if (activation === 'manual') expect(current().content.map(p => p.type)).toEqual(['text', 'skill_step']);
+  if (activation === 'manual') expect(current().content.map(p => p.type)).toEqual(['skill_step', 'text']);
   const check = () => {
     const status = screen.getByText('已启用 Skill · 参考图多方案提示词 · v1');
     const heading = screen.getByRole('heading', { name: '画面要求', level: 2 });
@@ -77,8 +134,7 @@ it.each(['manual', 'automatic'] as const)('keeps %s Skill metadata above streame
     isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />));
   check();
   expect(screen.getAllByRole('listitem')).toHaveLength(2);
-  // The server snapshot orders Skill before text, unlike the local placeholder
-  // sequence. Reconciliation and a fresh mount must retain the same layout.
+  // Reconcile with the server snapshot and mount it again after reload.
   const server = normalizeMessage({ ...persisted, content: [skill, ...persisted.content.filter(p => p.type !== 'skill_step')] });
   await act(async () => view.rerender(<MessageContentBlocks message={server} imageAssets={[]} fileBlocks={[]}
     isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />));
@@ -90,8 +146,7 @@ it.each(['manual', 'automatic'] as const)('keeps %s Skill metadata above streame
 });
 
 it('keeps commentary separate from the registered original through replay and reload', async () => {
-  type Store = StreamingSlice & StreamingSliceDeps;
-  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  const store = createDeliveryStore();
   store.getState().startStreaming('conv', 'assistant');
   const projection = createMessageStreamProjection({
     getStore: () => store.getState(), taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn(),
@@ -129,8 +184,7 @@ it.each([formalDelivery, image2Delivery])('replays a real formal-entry plan and 
     status: 'ready', image_count: 3, images: [],
   });
   try {
-    type Store = StreamingSlice & StreamingSliceDeps;
-    const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+    const store = createDeliveryStore();
     store.getState().startStreaming('conv', 'assistant');
     const projection = createMessageStreamProjection({
       getStore: () => store.getState(), taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn(),
@@ -160,8 +214,7 @@ it.each([formalDelivery, image2Delivery])('replays a real formal-entry plan and 
 
 describe('canonical authored delivery through replay, store, rendering and reload', () => {
   it.each([false, true])('displays every prompt once with interleaved thinking=%s and a persisted reload', withThinking => {
-    type Store = StreamingSlice & StreamingSliceDeps;
-    const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+    const store = createDeliveryStore();
     store.getState().startStreaming('conv', 'assistant');
     const projection = createMessageStreamProjection({
       getStore: () => store.getState(), taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn(),
@@ -204,8 +257,7 @@ describe('canonical authored delivery through replay, store, rendering and reloa
 
 describe('real failed five-plan reply through the delivery and render chain', () => {
   it('retains all five bodies once after duplicate replay and a persisted reload', () => {
-    type Store = StreamingSlice & StreamingSliceDeps;
-    const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+    const store = createDeliveryStore();
     store.getState().startStreaming('conv', 'assistant');
     const projection = createMessageStreamProjection({
       getStore: () => store.getState(), taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn(),
@@ -266,8 +318,7 @@ it('replays native ready plan text once and preserves its saved number reference
     id: 'native-saved-plan', revision: 1, status: 'ready', image_count: 2, images: [],
   });
   try {
-    type Store = StreamingSlice & StreamingSliceDeps;
-    const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+    const store = createDeliveryStore();
     store.getState().startStreaming('conv', 'assistant');
     const projection = createMessageStreamProjection({
       getStore: () => store.getState(), taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn(),
@@ -305,8 +356,7 @@ it('replays native ready plan text once and preserves its saved number reference
 
 it('upserts streamed prompt previews and promotes the same block after save, including replay and reload', async () => {
   const wire = (await import('../../../../backend/tests/fixtures/prompt_streaming_wire.json')).default;
-  type Store = StreamingSlice & StreamingSliceDeps;
-  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  const store = createDeliveryStore();
   store.getState().startStreaming('conv', 'assistant');
   const projection = createMessageStreamProjection({ getStore: () => store.getState(),
     taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn() } as unknown as HandlerDeps);
@@ -337,8 +387,7 @@ it('upserts streamed prompt previews and promotes the same block after save, inc
 });
 
 it('keeps ordinary text separate from a preview and removes a repaired intro exactly once', () => {
-  type Store = StreamingSlice & StreamingSliceDeps;
-  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  const store = createDeliveryStore();
   store.getState().startStreaming('conv', 'assistant');
   const draft = { type: 'text' as const, text: '原始预览', content_delivery_id: 'delivery', content_incomplete: true };
   store.getState().appendContentBlock('conv', draft);
@@ -354,8 +403,7 @@ it('keeps ordinary text separate from a preview and removes a repaired intro exa
 });
 
 it('keeps separate drafts in one turn and never downgrades a committed draft to a preview', () => {
-  type Store = StreamingSlice & StreamingSliceDeps;
-  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  const store = createDeliveryStore();
   store.getState().startStreaming('conv', 'assistant');
   const first = { type: 'text' as const, text: '第一份完整稿', content_delivery_id: 'delivery:1',
     content_artifact_id: 'artifact:1', content_incomplete: false };
@@ -369,8 +417,7 @@ it('keeps separate drafts in one turn and never downgrades a committed draft to 
 
 
 it.each(optionalContent)('preserves optional headings and Markdown through preview, commit and reload ($name)', async fixture => {
-  type Store = StreamingSlice & StreamingSliceDeps;
-  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  const store = createDeliveryStore();
   store.getState().startStreaming('conv', 'assistant');
   const id = 'optional-content-delivery';
   store.getState().appendContentBlock('conv', { type: 'text', text: fixture.text.slice(0, 20),
@@ -405,8 +452,7 @@ it.each(optionalContent)('preserves optional headings and Markdown through previ
 });
 
 it('streams model deltas once and commits metadata without replacing the Markdown node', async () => {
-  type Store = StreamingSlice & StreamingSliceDeps;
-  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  const store = createDeliveryStore();
   store.getState().startStreaming('conv', 'assistant');
   const projection = createMessageStreamProjection({ getStore: () => store.getState(),
     taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn(),
@@ -444,8 +490,7 @@ it('streams model deltas once and commits metadata without replacing the Markdow
 });
 
 it('waits for matching text and resumes an identified snapshot without appending a second body', () => {
-  type Store = StreamingSlice & StreamingSliceDeps;
-  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  const store = createDeliveryStore();
   store.getState().startStreaming('conv', 'assistant');
   const body = '# 已恢复😀\n\n原文。';
   const suffix = '\n\n继续。';
@@ -468,8 +513,7 @@ it('waits for matching text and resumes an identified snapshot without appending
 });
 
 it.each([true, false])('updates one ordinary draft after save and replay without duplicate prose (identical=%s)', async (identical) => {
-  type Store = StreamingSlice & StreamingSliceDeps;
-  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  const store = createDeliveryStore();
   store.getState().startStreaming('conv', 'assistant');
   const projection = createMessageStreamProjection({
     getStore: () => store.getState(), taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn(),
@@ -499,8 +543,7 @@ it.each([true, false])('updates one ordinary draft after save and replay without
 });
 
 it.each([false, true])('retains streamed analysis and commits only the draft, repeat=%s', repeated => {
-  type Store = StreamingSlice & StreamingSliceDeps;
-  const store = create<Store>()((set, get, api) => ({ messages: {}, ...createStreamingSlice(set, get, api) }));
+  const store = createDeliveryStore();
   store.getState().startStreaming('conv', 'assistant');
   const projection = createMessageStreamProjection({
     getStore: () => store.getState(), taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn(),
@@ -523,4 +566,49 @@ it.each([false, true])('retains streamed analysis and commits only the draft, re
   expect(texts.filter(p => p.content_artifact_id)).toHaveLength(1);
   expect(texts.at(-1)).toMatchObject({ content_delivery_id: 'draft', content_artifact_id: 'saved-draft' });
   if (!repeated) expect(texts[0].content_artifact_id).toBeUndefined();
+});
+
+it.each([true, false])('preserves event order across updates, replay and reload (Skill first=%s)', skillFirst => {
+  vi.stubEnv('VITE_SKILL_UI_ENABLED', 'true');
+  const store = createDeliveryStore();
+  store.getState().startStreaming('conv', 'assistant');
+  const projection = createMessageStreamProjection({
+    getStore: () => store.getState(), taskConversationMapRef: { current: new Map([['task', 'conv']]) }, send: vi.fn(),
+  } as unknown as HandlerDeps);
+  let seq = 0;
+  const push = (block: ContentPart) => projection.projectBlock('conv', block);
+  const replay = (block: ContentPart) => projection.projectReplayEvent('conv', 'assistant', 'task', 'stream', 1,
+    { event_type: 'content_block_add', payload: { block }, delivery_seq: ++seq });
+  const skill: ContentPart = { type: 'skill_step', step_id: 'activation', status: 'completed', name: '主图联验', revision: 'v1' };
+  const search: ContentPart = { type: 'tool_step', tool_name: 'file_search', tool_call_id: 'search', status: 'running' };
+  const plan: ContentPart = { ...search, tool_name: 'plan_ecommerce_images', tool_call_id: 'plan1', status: 'completed' };
+  const card: ContentPart = { type: 'ecom_plan', plan_id: 'saved', revision: 2, product_insight: '', visual_strategy: '', images: [] };
+  const current = () => store.getState().optimisticMessages.get('conv')![0];
+  const draw = (message = current(), live = true) => <MessageContentBlocks message={message} imageAssets={[]}
+    fileBlocks={[]} isStreaming={live} isRegenerating={false} textContent="" onImageClick={vi.fn()} />;
+  const label = '已启用 Skill · 主图联验 · v1';
+  const read = '执行 file_search';
+  const order = skillFirst ? [label, read] : [read, label];
+  const labels = () => screen.getAllByText(/已启用 Skill|执行 file_search|执行 plan_ecommerce_images|方案已保存/).map(el => el.textContent);
+  push(skillFirst ? skill : search);
+  const view = render(draw());
+  expect(labels()).toEqual(order.slice(0, 1));
+  push(skillFirst ? search : skill);
+  view.rerender(draw());
+  expect(labels()).toEqual(order);
+  const completed: ContentPart = { ...search, status: 'completed' };
+  const events: ContentPart[] = [completed, skill, plan, card, { ...plan, tool_call_id: 'plan2' }];
+  events.forEach(push);
+  const expected = [...order, '执行 plan_ecommerce_images', '方案已保存', '执行 plan_ecommerce_images'];
+  view.rerender(draw());
+  expect(labels()).toEqual(expected);
+  projection.restore('conv', 'assistant', skillFirst ? [skill, completed, plan, card] : [completed, skill, plan, card], '');
+  events.forEach(replay);
+  view.rerender(draw());
+  expect(labels()).toEqual(expected);
+  view.rerender(draw(current(), false));
+  expect(labels()).toEqual(expected);
+  view.unmount();
+  render(draw(normalizeMessage({ ...current(), status: 'completed', content: JSON.stringify(current().content) }), false));
+  expect(labels()).toEqual(expected);
 });

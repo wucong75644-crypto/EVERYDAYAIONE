@@ -17,6 +17,27 @@ import pytest
 from services.tools import build_legacy_catalog, validate_legacy_coverage
 
 PRESENTATION_UPGRADE = json.loads((Path(__file__).parent / 'fixtures/message_presentation_code_schema.json').read_text())
+# RC21 changed the kernel recovery and delivery guidance, not the code schema.
+# Keep the captured inputs immutable and pin each changed line independently.
+CODE_DELIVERY_UPGRADE = deepcopy(PRESENTATION_UPGRADE)
+for before, after in (
+    ('同一内核中变量、import、DataFrame 跨调用保留。',
+     '同一内核中变量、import、DataFrame 跨调用保留。新建或重建后请从已有文件恢复所需数据，不要重复执行已交付的操作。'),
+    ("  下载卡片对应实际生成的文件。写到 '下载/' 目录的任何文件 → 自动检测 + 上传 OSS + 前端下载卡片/预览",
+     "  仅自动检测 '下载/' 第一层新增或修改的 .xlsx .xls .csv .tsv .png .jpg .jpeg .svg .pdf .docx .pptx 文件。\n"
+     "  其他格式或子目录请显式调用 emit_file('下载/说明.txt')。交付状态以工具回执为准。"),
+    ("- 写产物: df.to_excel('下载/x.xlsx') + emit_file('下载/x.xlsx')",
+     "- 写产物: df.to_excel('下载/x.xlsx')"),
+):
+    guidance = CODE_DELIVERY_UPGRADE['function']['description']
+    assert guidance.count(before) == 1
+    CODE_DELIVERY_UPGRADE['function']['description'] = guidance.replace(before, after)
+
+COMPATIBILITY_UPGRADE = {
+    'file_search': ('interactive search defaults to the authorized workspace; '
+                    'scope=current restricts to current attachments; scope never grants access',),
+    'code_execute': ('Kernel state and workspace artifacts require fresh execution across calls',),
+}
 BASELINE = json.loads((Path(__file__).parent / 'fixtures/tool_catalog_07_baseline.json').read_text())
 FILE_SEARCH_UPGRADE = json.loads((Path(__file__).parent / 'fixtures/file_search_protocol_08_schema.json').read_text())
 FILE_SELECTOR_UPGRADE = json.loads((Path(__file__).parent / 'fixtures/file_selector_contract_upgrade.json').read_text())
@@ -73,7 +94,7 @@ def image_upgrade_settings():
 
 
 def original_schemas(names, view):
-    return [FILE_SELECTOR_UPGRADE[name] if name in FILE_SELECTOR_UPGRADE else ERP_SCOPE_UPGRADE[name] if name in ERP_SCOPE_UPGRADE else CHAT_IMAGE_UPGRADE['spec_changes'][name]['schema'] if 'schema' in CHAT_IMAGE_UPGRADE['spec_changes'].get(name, {}) else WEB_SEARCH_UPGRADE if name == 'web_search' else PRESENTATION_UPGRADE if name == 'code_execute' else FILE_SEARCH_UPGRADE if name == 'file_search' else TASK_UPGRADE['schema'] if name == 'manage_scheduled_task' else BASELINE['schema_views'].get(view, {}).get(name) or BASELINE['specs'][name]['schema']
+    return [FILE_SELECTOR_UPGRADE[name] if name in FILE_SELECTOR_UPGRADE else ERP_SCOPE_UPGRADE[name] if name in ERP_SCOPE_UPGRADE else CHAT_IMAGE_UPGRADE['spec_changes'][name]['schema'] if 'schema' in CHAT_IMAGE_UPGRADE['spec_changes'].get(name, {}) else WEB_SEARCH_UPGRADE if name == 'web_search' else CODE_DELIVERY_UPGRADE if name == 'code_execute' else FILE_SEARCH_UPGRADE if name == 'file_search' else TASK_UPGRADE['schema'] if name == 'manage_scheduled_task' else BASELINE['schema_views'].get(view, {}).get(name) or BASELINE['specs'][name]['schema']
             for name in names]
 
 
@@ -102,6 +123,9 @@ def test_full_spec_contract_unchanged(catalog, name):
         if key not in {'source', 'definition_kind'}:
             if key in CHAT_IMAGE_UPGRADE['spec_changes'].get(name, {}):
                 value = CHAT_IMAGE_UPGRADE['spec_changes'][name][key]
+            if key == 'policy_rules':
+                # None of the frozen catalog entries declares opt-in effects.
+                value = {**value, 'optional_effects': []}
             if name == 'search_knowledge' and key == 'exposure':
                 value = 'legacy_internal'
             if name == 'search_knowledge' and key == 'availability':
@@ -117,11 +141,11 @@ def test_full_spec_contract_unchanged(catalog, name):
                 # every other spec field still matches the immutable baseline.
                 value = FILE_SEARCH_UPGRADE
             if name == 'code_execute' and key == 'schema':
-                value = PRESENTATION_UPGRADE
+                value = CODE_DELIVERY_UPGRADE
             if name == 'web_search' and key == 'schema':
                 value = WEB_SEARCH_UPGRADE
-            if name == 'code_execute' and key == 'compatibility_notes':
-                value = ['Kernel state and workspace artifacts require fresh execution across calls']
+            if key == 'compatibility_notes' and name in COMPATIBILITY_UPGRADE:
+                value = list(COMPATIBILITY_UPGRADE[name])
             if name == 'code_execute' and key == 'cacheable':
                 value = False
             if name == 'web_search' and key == 'cacheable':
@@ -255,7 +279,7 @@ def test_old_imports_signatures_and_constant_values(module):
             assert 'generate_image' in value and 'generate_video' not in value
             value = sorted(set(value) - {'generate_image'})
         if module == 'code_tools' and name == '_DESCRIPTION':
-            assert value == PRESENTATION_UPGRADE['function']['description']
+            assert value == CODE_DELIVERY_UPGRADE['function']['description']
             value = BASELINE['specs']['code_execute']['schema']['function']['description']
         actual = hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         assert actual == digest, (module, name)
@@ -500,7 +524,7 @@ def test_legacy_diagnostic_imports_are_compatible_projections(catalog):
     from services.tools.legacy import _COMPATIBILITY, _EFFECTS, _INTERNAL_SOURCES, legacy_policy_rules
     expected_notes = {n: tuple(s['compatibility_notes']) for n, s in BASELINE['specs'].items()
                               if s['compatibility_notes']}
-    expected_notes['code_execute'] = catalog.require('code_execute').compatibility_notes
+    expected_notes.update(COMPATIBILITY_UPGRADE)
     assert _COMPATIBILITY == expected_notes
     assert set(_EFFECTS) == {'code_execute', 'file_analyze', 'restore_file', 'manage_scheduled_task',
                             'fetch_all_pages', 'get_conversation_context'}
@@ -533,7 +557,7 @@ assert len(ToolExecutor(None, 'actor-a', 'c1', 'org-a')._handlers) == 45
 
 
 def test_presentation_extension_changes_only_code_tool_description():
-    current = deepcopy(PRESENTATION_UPGRADE)
+    current = deepcopy(CODE_DELIVERY_UPGRADE)
     original = BASELINE['specs']['code_execute']['schema']
     current['function']['description'] = original['function']['description']
     for name in ('code', 'description'):
@@ -557,3 +581,67 @@ def test_erp_scope_upgrade_preserves_unrelated_schema_contracts():
         '- 统计口径：默认有效订单；指定口径优先、追问沿用；刷单按租户规则',
     )
     assert ERP_SCOPE_UPGRADE['erp_agent'] == old_erp
+
+
+@pytest.mark.parametrize('drift', ['required.task_name', 'action.enum', 'definition_version', 'valid.task_id'])
+def test_chat_pause_example_drift_39(catalog, monkeypatch, drift):
+    from services.handlers.chat.discovery import definition_version
+    from services.tools import ToolRegistry
+    from services.tools.definitions import usage
+    from services.tools.dispatcher import observe_dispatch_start
+    from tests.test_catalog_usage_24 import actor, lookup, offered
+
+    name = 'manage_scheduled_task'
+    spec = catalog.require(name)
+    wire = offered(catalog, name, actor())
+    original = lookup(catalog, name, 'pause')
+    case = ('39/10-02', '74', name, 'pause', definition_version(spec), drift)
+    assert original['status'] == 'ready' and original['example_status'] == 'verified', case
+    assert original['examples']['valid'] == {'action': 'pause', 'task_id': 'a1b2c3d4'}, case
+    assert original['examples']['invalid']['field'] == 'task_id', case
+    started = []
+    with observe_dispatch_start(started.append), monkeypatch.context() as patch:
+        registry = catalog
+        params = wire['parameters']
+        if drift == 'required.task_name':
+            params['required'].append('task_name')
+        elif drift == 'action.enum':
+            params['properties']['action']['enum'].remove('pause')
+        elif drift == 'definition_version':
+            registry = ToolRegistry([replace(spec, source='unreviewed')])
+        else:
+            sample = usage._sample(name, 'pause', params)
+            patch.setattr(usage, '_sample', lambda *_: replace(sample, valid=dict(sample.valid, task_id=1)))
+        changed = lookup(registry, name, 'pause', offers={name: wire})
+        if drift == 'action.enum':
+            assert changed == {'ok': False, 'mode': 'usage', 'error': 'unavailable'}, case
+        else:
+            assert changed['status'] == 'ready' and changed['example_status'] == 'missing', case
+            assert changed['version'] != original['version'] and 'examples' not in changed, case
+    assert lookup(catalog, name, 'pause') == original and not started, case
+
+
+@pytest.mark.parametrize('drift', ['error_code', 'receipt', 'public_description'])
+async def test_chat_web_search_recovery_drift_39(monkeypatch, drift):
+    from services.tools.definitions import recovery
+    from tests.test_recovery_entry_25 import DISCOVER, HELP, WEB, session
+
+    prepared, send = await session(monkeypatch)  # Checks zero handler calls on every turn.
+    rejected = await send(WEB, {'q': 'synthetic'}, 'bad')
+    assert rejected['code'] == 'MODEL_TOOL_ARGUMENTS_INVALID' and rejected['submission_state'] == 'not_dispatched'
+    query = dict(HELP, call_id='bad')
+    original = await send(DISCOVER, query, 'before')
+    case = ('39/10-02', '41', WEB, 'recovery', original['version'], '$.q', drift)
+    assert original['matched'] and original['example_status'] == 'verified', case
+    assert original['examples']['invalid']['field'] == 'q', case
+    with monkeypatch.context() as patch:
+        if drift == 'error_code':
+            patch.setitem(query, 'error_code', 'TOOL_NOT_OFFERED')
+        elif drift == 'receipt':
+            patch.delitem(prepared.recovery_receipts.errors, 'bad')
+        else:
+            patch.delitem(recovery._PUBLIC, rejected['code'])
+        changed = await send(DISCOVER, query, 'changed')
+        assert changed['ok'] and not changed['matched'] and changed['example_status'] == 'missing', case
+        assert 'examples' not in changed and 'submission_state' not in changed, case
+    assert await send(DISCOVER, query, 'after') == original, case

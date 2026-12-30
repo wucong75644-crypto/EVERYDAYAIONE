@@ -43,6 +43,13 @@ class ChatImageNotAcceptedError(ValueError):
         self.guidance = guidance
 
 
+def verified_chat_input(owner):
+    # The preflight resolver belongs to the Actor. The native submission
+    # resolver belongs to its scoped ToolExecutor.
+    return getattr(getattr(owner, '_actor_runtime', None), 'chat_input_facts', None) or getattr(
+        owner, '_chat_input_facts', None)
+
+
 def validate_chat_image_tool_fields(args: dict) -> None:
     if not isinstance(args, dict):
         raise ChatImageNotAcceptedError("IMAGE_REQUEST_FIELDS_INVALID")
@@ -405,6 +412,10 @@ class ChatImageInputResolver:
         if current.get("role") != "user":
             raise PermissionError("IMAGE_SOURCE_MESSAGE_DENIED")
         actor = getattr(getattr(self, 'owner', None), '_actor_runtime', None)
+        if semantic_context is None and verified_chat_input(getattr(self, 'owner', None)):
+            # The native call already carries its draft or selected recipe.
+            # No sibling, prior text or unrelated upload supplies a canvas.
+            return {}, {}
         if semantic_context is None:
             from services.agent.image.ecommerce_planner.workflow import ImageRequestContext
             from services.task_execution.request_window import projection
@@ -655,9 +666,14 @@ class ChatImageInputResolver:
         if not isinstance(arguments, dict):
             raise ValueError('CONTENT_PROOF_INVALID')
         variant = arguments.get('variant_id')
-        if (is_regeneration_variant(variant)
-                and variant != f'regenerate:{self.input_message_id}'):
-            raise PermissionError('CONTENT_IMAGE_REGENERATION_UNCONFIRMED')
+        if is_regeneration_variant(variant):
+            from services.handlers.chat.content_tools import regeneration_input
+            from services.task_execution.request_resolution import ordinary_chat
+            runtime = getattr(self.owner, '_actor_runtime', None)
+            expected = (regeneration_input(runtime, self.input_message_id)
+                        if ordinary_chat(runtime) else self.input_message_id)
+            if not expected or variant != f'regenerate:{expected}':
+                raise PermissionError('CONTENT_IMAGE_REGENERATION_UNCONFIRMED')
         expected,_=compile_input(state,'generate_image',proof['arguments'],proof['source'],allow_old=True)
         if expected['source_prompt']['content_object']!=proof: raise ValueError('CONTENT_PROOF_CHANGED')
         return {k:v for k,v in expected.items() if k!='source_prompt'}

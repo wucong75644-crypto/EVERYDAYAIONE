@@ -3,6 +3,7 @@
 import asyncio
 import json
 import time
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from email import message_from_bytes, policy
@@ -43,6 +44,15 @@ class Database:
         }
         self.refunds = 0
 
+    @contextmanager
+    def transaction(self):
+        before, refunds = deepcopy(self.tables), self.refunds
+        try:
+            yield self
+        except BaseException:
+            self.tables, self.refunds = before, refunds
+            raise
+
     def table(self, name):
         return Query(self.tables.setdefault(name, []))
 
@@ -68,6 +78,10 @@ class Query:
     def eq(self, key, value):
         self.filters.append((key, [value]))
         return self
+
+    def is_(self, key, value):
+        assert value in (None, "null")
+        return self.eq(key, None)
 
     def in_(self, key, values):
         self.filters.append((key, values))
@@ -99,6 +113,8 @@ class Query:
         rows = [row for row in self.rows if all(row.get(key) in values for key, values in self.filters)]
         if self.operation == "insert":
             row = {"version": 1, "created_at": NOW, **self.payload}
+            if row.get("type") == "lock":
+                row.setdefault("expires_at", None)
             self.rows.append(row)
             rows = [row]
         elif self.operation == "upsert":
@@ -293,6 +309,10 @@ async def test_cdn_shadow_chain(chain, mode, delivery):
     local_id, transaction_id = row["id"], row["credit_transaction_id"]
     cost = row["credits_locked"]
     assert row["external_task_id"] == "original-kie"
+    marker = row["request_params"]["_legacy_dispatch_v1"]
+    assert marker == dict(phase="accepted", tx=transaction_id, model=MODEL, receipt="original-kie")
+    debit = s.db.tables["credit_transactions"][0]
+    assert debit["task_id"] == local_id and debit["status"] == "pending" and debit["expires_at"] is None
     assert s.posts[0]["input"]["input_urls"] == s.input_urls
     assert s.db.tables["users"][0]["credits"] == 1000 - cost
     assert s.events == []
@@ -326,11 +346,18 @@ async def test_cdn_shadow_chain(chain, mode, delivery):
 
     if mode == "local_timeout_late_success":
         row["started_at"] = (datetime.now(timezone.utc) - timedelta(minutes=16)).isoformat()
+        # 本地计时器没有供应商终态，不得退款或阻挡后续真实成功回执。
+        from services.adapters.base import ImageGenerateResult, TaskStatus
+        before = deepcopy((s.db.tables, s.events, s.posts, s.db.refunds))
+        timeout = ImageGenerateResult(task_id="original-kie", status=TaskStatus.FAILED, fail_code="TIMEOUT")
+        assert await svc.process_result("original-kie", timeout) is False
+        assert (s.db.tables, s.events, s.posts, s.db.refunds) == before
     elif mode == "main_success_after_ten_minutes":
         row["started_at"] = (datetime.now(timezone.utc) - timedelta(seconds=804)).isoformat()
+    primary_success = mode.startswith("main_success") or mode == "local_timeout_late_success"
     await deliver(
-        "original-kie", success=mode.startswith("main_success"),
-        fail_code="500" if mode == "non400_failure" else "TIMEOUT" if mode == "local_timeout_late_success" else "400",
+        "original-kie", success=primary_success,
+        fail_code="500" if mode == "non400_failure" else "400",
     )
 
     if mode in {"delayed_ready", "wait_expired"}:
@@ -346,7 +373,7 @@ async def test_cdn_shadow_chain(chain, mode, delivery):
             await deliver("original-kie")
 
     retry = mode in {"retry_success", "retry_failure", "delayed_ready", "missing_local_file", "retry_success_after_ten_minutes"}
-    success = mode.startswith("main_success") or mode in {"retry_success", "delayed_ready", "missing_local_file", "retry_success_after_ten_minutes"}
+    success = primary_success or mode in {"retry_success", "delayed_ready", "missing_local_file", "retry_success_after_ten_minutes"}
     if retry:
         assert row["external_task_id"] == "retry-kie" and row["status"] == "pending"
         assert len(s.posts) == 2 and s.events == [] and s.db.refunds == 0
@@ -389,7 +416,7 @@ async def test_cdn_shadow_chain(chain, mode, delivery):
     assert len(s.downloads) == 3, "duplicate image C should be downloaded only once"
     assert "x-oss-process" in s.downloads[2] and "Signature=test" in s.downloads[2]
     prior = deepcopy((s.db.tables, s.posts, s.events, s.db.refunds))
-    await deliver(row["external_task_id"], success=True if mode == "local_timeout_late_success" else success)
+    await deliver(row["external_task_id"], success=success)
     assert (s.db.tables, s.posts, s.events, s.db.refunds) == prior
 
     api_options = [item for item in s.http_options if item.get("base_url")]

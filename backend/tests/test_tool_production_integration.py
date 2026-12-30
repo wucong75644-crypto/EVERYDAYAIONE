@@ -193,7 +193,7 @@ async def test_real_confirmation_channel(setup, entry, outcome, monkeypatch):
     executor = MockHandlerExecutor(agent_domain="general", task_id="task1")
     executor.tool_confirmer = lambda call, ctx, decision: harness._confirm_tool_call(call, ctx, decision, "m1")
     sent = asyncio.Event()
-    async def send(*args):
+    async def send(*args, org_id):
         message = args[-1]
         if message["type"] != "tool_confirm_request": return
         sent.set()
@@ -201,7 +201,7 @@ async def test_real_confirmation_channel(setup, entry, outcome, monkeypatch):
         if outcome == "exception": raise RuntimeError("confirmation failed")
         request_id = message["payload"]["tool_call_id"]
         if outcome in {"approved", "rejected"}:
-            assert manager.resolve_confirm(request_id, outcome == "approved", task_id="task1", conversation_id="c1", actor_user_id="u1")
+            assert manager.resolve_confirm(request_id, outcome == "approved", task_id="task1", conversation_id="c1", actor_user_id="u1", org_id=org_id)
     manager.send_to_task_or_user.side_effect = send
     if outcome == "timeout":
         original = manager.wait_for_confirm
@@ -533,7 +533,7 @@ async def test_actor_durable_approval_bound_to_arguments_and_owner(setup, monkey
     existing_files(setup[1], "a.txt", "b.txt")
     from services.tools.policy import _digest
     from services.tools.runtime_context import refresh_context, resolve_resources
-    from services.conversation_commands import CommandType, ConversationCommand
+    from services import tool_confirmation_receipts as receipts
     manager, _ = setup
     store = InvocationStore()
     harness = actor_harness(store)
@@ -546,12 +546,12 @@ async def test_actor_durable_approval_bound_to_arguments_and_owner(setup, monkey
     await prepared.prepare()
     context = replace(context, resource_versions=prepared.binding)
     decision = runtime.policy.decide("file_delete", context, prepared.arguments)
-    identifier = "tool-approval:" + _digest(asdict(decision.confirmation_binding))
-    commands = SimpleNamespace(load_pending=AsyncMock(return_value=[ConversationCommand(
-        command_id="approved", command_type=CommandType.APPROVAL_RESULT, conversation_id="c1",
-        task_id="task1", turn_id="turn", payload={"tool_call_id": identifier, "user_id": "u1", "approved": True},
-    )]))
-    harness._actor_command_store = commands
+    digest = _digest(asdict(decision.confirmation_binding))
+    ticket = dict(tool_call_id="approval2:resumed", expires_at="2099-01-01T00:00:00+00:00")
+    issue, consume, close = Mock(return_value=ticket), Mock(return_value=True), Mock()
+    monkeypatch.setattr(receipts, "issue_confirmation", issue)
+    monkeypatch.setattr(receipts, "consume_confirmation", consume)
+    monkeypatch.setattr(receipts, "close_confirmation", close)
     await invoke("chat", executor, [tc("file_delete", args)], monkeypatch, harness)
     executor.handler.assert_awaited_once()
     requests = [c for c in manager.send_to_task_or_user.call_args_list if c.args[-1]["type"] == "tool_confirm_request"]
@@ -559,7 +559,13 @@ async def test_actor_durable_approval_bound_to_arguments_and_owner(setup, monkey
     assert store.completed[0]["status"] == "succeeded"
     other_args = resolve_resources(executor, "file_delete", {"files": ["b.txt"]})
     changed = runtime.policy.decide("file_delete", context, other_args)
-    assert "tool-approval:" + _digest(asdict(changed.confirmation_binding)) != identifier
+    assert _digest(asdict(changed.confirmation_binding)) != digest
+    owner = dict(user_id="u1", org_id="o1", conversation_id="c1", task_id="task1",
+                 execution_token="lease")
+    assert issue.call_args.kwargs["binding_digest"] == digest
+    consume.assert_called_once_with(**owner, tool_call_id=ticket["tool_call_id"], binding_digest=digest)
+    close.assert_called_once_with(**owner, tool_call_id=ticket["tool_call_id"])
+    assert not manager._pending_confirms
 
 
 @pytest.mark.parametrize("name,args", [("manage_scheduled_task", {"action": "pause", "task_id": "business-task"}),
@@ -826,6 +832,15 @@ async def test_actor_skill_candidate_result_does_not_enter_mcp_checkpoint(setup,
     assert harness._actor_runtime.mcp_invocations == {}
 
 
+async def test_current_search_missing_manifest_stops_before_dispatch(setup, monkeypatch):
+    executor = MockHandlerExecutor(agent_domain="general", tool_entrypoint="model")
+    executor.tool_confirmer = AsyncMock(return_value=True)
+    result, = await invoke("chat", executor, [tc("file_search", {"scope": "current"})], monkeypatch)
+    assert "RESOURCE_SCOPE_UNAVAILABLE" in result.model_content("chat")
+    executor.handler.assert_not_awaited()
+    executor.tool_confirmer.assert_not_awaited()
+
+
 @pytest.mark.parametrize("entry", ["chat", "loop"])
 @pytest.mark.parametrize(("tool", "raw", "issue_path"), [
     ("web_search", '{"query":"x","query":"y"}', "$"),
@@ -843,8 +858,15 @@ async def test_actor_skill_candidate_result_does_not_enter_mcp_checkpoint(setup,
 async def test_reviewed_model_arguments_fail_without_dispatch(setup, entry, tool, raw, issue_path, monkeypatch):
     _, root = setup
     existing_files(root, "test.txt")
+    # Explicit current scope needs a trusted manifest before argument validation.
+    # A present, empty manifest grants no access to previously uploaded files.
+    manifest = None
+    if tool == "file_search" and issue_path == "$.file_filter":
+        from services.handlers.resource_manifest import ResourceManifest
+        manifest = ResourceManifest("task1", "m1", (), "input")
     executor = MockHandlerExecutor(
-        agent_domain="erp" if tool.startswith("erp_") else "general", tool_entrypoint="model")
+        agent_domain="erp" if tool.startswith("erp_") else "general", tool_entrypoint="model",
+        resource_manifest=manifest)
     executor.tool_confirmer = AsyncMock(return_value=True)
     if tool == "erp_trade_query":
         from services.kuaimai.registry import TRADE_REGISTRY
@@ -1099,7 +1121,8 @@ async def test_single_policy_stages(entry, setup, monkeypatch, name, args, count
 async def test_duplicate_calls_fail_before_dispatch(setup, monkeypatch, entry):
     executor = MockHandlerExecutor(agent_domain="general", tool_entrypoint="model")
     calls = [tc("web_search", {"query": query}, "same") for query in ("a", "b")]
-    with pytest.raises(ValueError, match="Duplicate tool call_id"):
+    expected = "Duplicate tool call_id" if entry == "chat" else "Missing or duplicate tool call ID"
+    with pytest.raises(ValueError, match=expected):
         await invoke(entry, executor, calls, monkeypatch)
     executor.handler.assert_not_awaited()
 
@@ -1361,3 +1384,165 @@ async def test_web_mode_checks_keep_live_refresh(setup, monkeypatch):
     await runtime.execute("web_search", {"query": "x"}, call_id="web")
     executor.handler.assert_awaited_once()
     assert (decide.call_count, refresh.await_count, mode.call_count) == (2, 1, 2)
+
+
+@pytest.mark.parametrize("answer,reason", [
+    (False, "confirmation_rejected"),
+    (asyncio.TimeoutError(), "confirmation_expired"),
+    (ConnectionError(), "confirmation_unconfirmed"),
+    ("true", "confirmation_unconfirmed"),
+])
+async def test_only_explicit_refusal_is_rejection(setup, answer, reason):
+    existing_files(setup[1], "a.txt")
+    executor = MockHandlerExecutor(agent_domain="general", task_id="task1")
+    executor.tool_confirmer = (AsyncMock(side_effect=answer) if isinstance(answer, Exception)
+                               else AsyncMock(return_value=answer))
+    result = await executor.tool_runtime.execute("file_delete", {"files": ["a.txt"]}, call_id="same")
+    assert result.decision.reason == reason
+    executor.handler.assert_not_awaited()
+
+
+@pytest.mark.parametrize("result", [True, False, "disconnect", "expired"])
+async def test_actor_confirmation_never_uses_local_waiter(setup, monkeypatch, result):
+    from datetime import datetime, timedelta, timezone
+    from services import tool_confirmation_receipts as receipts
+    from services.conversation_state import ConversationState
+
+    manager, root = setup
+    existing_files(root, "a.txt")
+    harness = actor_harness(InvocationStore())
+    harness._actor_runtime = Mock(state=ConversationState.RUNNING_MODEL)
+    manager.wait_for_confirm = AsyncMock(side_effect=AssertionError("local answer cannot authorize Actor"))
+    executor = MockHandlerExecutor(agent_domain="general", task_id="task1")
+    executor.tool_confirmer = lambda call, ctx, decision: harness._confirm_tool_call(call, ctx, decision, "m1")
+    expiry = datetime.now(timezone.utc) + timedelta(seconds=-1 if result == "expired" else 30)
+    ticket = dict(tool_call_id="approval2:one", expires_at=expiry.isoformat())
+    consume, close = Mock(side_effect=[None, result]), Mock()
+    monkeypatch.setattr(receipts, "issue_confirmation", Mock(return_value=ticket))
+    monkeypatch.setattr(receipts, "consume_confirmation", consume)
+    monkeypatch.setattr(receipts, "close_confirmation", close)
+    if result == "disconnect":
+        manager.send_to_task_or_user.side_effect = ConnectionError()
+    outcome = await executor.tool_runtime.execute("file_delete", {"files": ["a.txt"]}, call_id="same")
+    assert executor.handler.await_count == int(result is True), repr(outcome.exception)
+    if result == "expired":
+        manager.send_to_task_or_user.assert_not_awaited()
+        assert outcome.decision.reason == "confirmation_expired"
+    else:
+        payload = manager.send_to_task_or_user.await_args.args[-1]["payload"]
+        assert payload["tool_call_id"] == ticket["tool_call_id"]
+        assert payload["expires_at"] == ticket["expires_at"]
+        assert 0 < payload["timeout"] <= 30
+        assert "lease" not in str(payload)
+    assert consume.call_count == (2 if type(result) is bool else 1)
+    manager.wait_for_confirm.assert_not_awaited()
+    close.assert_called_once_with(user_id="u1", org_id="o1", task_id="task1", conversation_id="c1",
+                                  execution_token="lease", tool_call_id=ticket["tool_call_id"])
+
+
+async def test_actor_issue_interrupted_closes_unpublished_window(setup, monkeypatch):
+    from threading import Event
+    from services import tool_confirmation_receipts as receipts
+
+    harness = actor_harness(InvocationStore())
+    loop, started, release = asyncio.get_running_loop(), asyncio.Event(), Event()
+    def issue(**kwargs):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        return {"tool_call_id": "approval2:interrupted"}
+    publish, close = AsyncMock(), Mock()
+    monkeypatch.setattr(receipts, "issue_confirmation", issue)
+    monkeypatch.setattr(receipts, "close_confirmation", close)
+    scope = dict(user_id="u1", org_id="o1", task_id="task1", conversation_id="c1")
+    waiter = asyncio.create_task(harness._wait_for_tool_confirmation(
+        scope=scope, tool_call_id="call", binding_digest="digest", timeout=5, publish=publish))
+    await asyncio.wait_for(started.wait(), timeout=3)
+    waiter.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    publish.assert_not_awaited()
+    close.assert_called_once_with(**scope, execution_token="lease", tool_call_id="approval2:interrupted")
+
+
+@pytest.mark.parametrize("failure", ["refresh", "revoke", "cancel"])
+@pytest.mark.parametrize("second", [True, False])
+async def test_pre_reservation_failure_requires_fresh_approval(setup, monkeypatch, failure, second):
+    from services.tools import runtime
+    existing_files(setup[1], "a.txt")
+    executor = MockHandlerExecutor(agent_domain="general", task_id="task1")
+    refresh = runtime.refresh_context
+    answers = iter([True, second])
+    after_approval = asyncio.Event()
+
+    async def approve(*_):
+        after_approval.set()
+        return next(answers)
+
+    async def interrupt(*args, **kwargs):
+        if after_approval.is_set():
+            after_approval.clear()
+            if failure == "refresh":
+                raise RuntimeError("post-approval refresh failed")
+            if failure == "cancel":
+                raise asyncio.CancelledError
+            executor.db.active = False
+        return await refresh(*args, **kwargs)
+
+    executor.tool_confirmer = AsyncMock(side_effect=approve)
+    monkeypatch.setattr(runtime, "refresh_context", interrupt)
+
+    async def attempt():
+        return await executor.tool_runtime.execute("file_delete", {"files": ["a.txt"]}, call_id="same")
+
+    if failure == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await attempt()
+    else:
+        first = await attempt()
+        assert not first.execution.handler_started
+    executor.handler.assert_not_awaited()
+    executor.tool_confirmer.assert_awaited_once()
+    executor.db.active = True
+    monkeypatch.setattr(runtime, "refresh_context", refresh)
+    result = await attempt()
+    assert result.execution.handler_started is second, repr(result.exception)
+    assert executor.tool_confirmer.await_count == 2
+    again = await attempt()
+    assert not again.execution.handler_started
+    assert executor.tool_confirmer.await_count == 2
+    assert executor.handler.await_count == int(second)
+
+
+async def test_concurrent_follower_never_inherits_owner_approval(setup, monkeypatch):
+    from services.tools import runtime
+    from services.tools.feedback import DuplicateInvocation
+    existing_files(setup[1], "a.txt")
+    executor = MockHandlerExecutor(agent_domain="general", task_id="task1")
+    executor.tool_confirmer = AsyncMock(return_value=True)
+    refresh = runtime.refresh_context
+    reached, proceed = asyncio.Event(), asyncio.Event()
+
+    async def pause_once(*args, **kwargs):
+        if executor.tool_confirmer.await_count and not reached.is_set():
+            reached.set()
+            await proceed.wait()
+        return await refresh(*args, **kwargs)
+
+    monkeypatch.setattr(runtime, "refresh_context", pause_once)
+
+    async def attempt():
+        return await executor.tool_runtime.execute("file_delete", {"files": ["a.txt"]}, call_id="same")
+
+    owner = asyncio.create_task(attempt())
+    try:
+        await asyncio.wait_for(reached.wait(), 3)
+        duplicate = await asyncio.wait_for(attempt(), 3)
+        assert isinstance(duplicate.exception, DuplicateInvocation)
+        executor.handler.assert_not_awaited()
+    finally:
+        proceed.set()
+        completed = await owner
+    assert completed.execution.handler_started
+    executor.tool_confirmer.assert_awaited_once()
+    executor.handler.assert_awaited_once()

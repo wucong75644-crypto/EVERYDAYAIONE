@@ -36,6 +36,7 @@ def make_adapter(*steps, price=9):
 def environment(monkeypatch):
     from services.handlers.chat import stream_setup
     handler = ChatHandler(MagicMock())
+    handler.db.table().select().eq().maybe_single().execute.return_value.data = {"user_id": "user"}
     handler._build_llm_messages = AsyncMock(return_value=[{"role": "user", "content": "fixed"}])
     handler._record_breaker_result = Mock()
     handler._send_retry_notification = AsyncMock()
@@ -143,7 +144,7 @@ async def test_web_failure_saves_partial_without_retry_or_charge(environment, pa
 def actor_service(environment, monkeypatch, owned=True):
     from services.handlers.chat import executor as executor_module
     monkeypatch.setattr(executor_module, "resolve_execution_scope", AsyncMock(return_value=SimpleNamespace(
-        workspace_owner_id="user", personal_context_allowed=True,
+        actor_user_id="user", workspace_owner_id="user", personal_context_allowed=True,
     )))
     db = MagicMock()
     query = db.table.return_value
@@ -157,7 +158,7 @@ def actor_service(environment, monkeypatch, owned=True):
         db, handler_factory=lambda _db: environment.handler, handler_db_factory=lambda: environment.handler.db,
         sink_factory=lambda *_args: sink,
     )
-    executor._load_input_content = AsyncMock(return_value=[TextPart(text="hello")])
+    executor._load_input_content = AsyncMock(return_value=([TextPart(text="hello")], [dict(type="text", text="hello")]))
     claim = GenerationClaim(
         task_id="task", execution_token="token", conversation_id="conv", turn_id="turn",
         input_message_id="input", base_context_revision=0, context_through_message_id=None,
@@ -233,7 +234,9 @@ async def test_actor_ownership_loss_during_fallback_prevents_provider_and_termin
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("first_search,second_search", [(True, False), (False, True)])
-async def test_fallback_rebuilds_provider_search_tools_without_mutating_common_tools(environment, first_search, second_search):
+@pytest.mark.parametrize("owner", ["user", "other"])
+async def test_fallback_rebuilds_provider_search_tools_without_mutating_common_tools(environment, first_search, second_search, owner):
+    environment.handler.db.table().select().eq().maybe_single().execute.return_value.data = {"user_id": owner}
     from dataclasses import replace
     first = make_adapter(ConnectionError("down"))
     second = make_adapter(StreamChunk(content="ok"))
@@ -247,8 +250,8 @@ async def test_fallback_rebuilds_provider_search_tools_without_mutating_common_t
         request=replace(web_request(), needs_google_search=True),
         websocket=websocket(),
     )
-    assert first.stream_chat.call_args.kwargs["tools"] == ([search] if first_search else [])
-    assert second.stream_chat.call_args.kwargs["tools"] == ([search] if second_search else [])
+    assert first.stream_chat.call_args.kwargs["tools"] == ([search] if first_search and owner == "user" else [])
+    assert second.stream_chat.call_args.kwargs["tools"] == ([search] if second_search and owner == "user" else [])
 
 
 @pytest.mark.parametrize("text_only", [False, True])
@@ -569,3 +572,127 @@ async def test_legacy_completed_round_uses_sample_cursor_not_just_delivery(sampl
     assert [m["input_revision"] for m in messages if engine._is_empty_notice(m)] == (
         [input_revision(runtime, request)] if sampled else [])
     assert len([m for m in payload["messages"] if m["role"] == "user"]) == 3
+
+
+@pytest.mark.parametrize('limit', ['explain', 'partial_read', None])
+async def test_retry_cannot_reintroduce_builtin_search(environment, limit):
+    from dataclasses import replace
+    from services.handlers.chat.stream_setup import prepare_chat_stream
+    adapters = [make_adapter(ConnectionError('down')), make_adapter(StreamChunk(content='ok'))]
+    for adapter in adapters:
+        adapter.supports_google_search = True
+        adapter.create_google_search_tool = Mock(return_value={'googleSearch': {}})
+    environment.configure(*adapters)
+    p = await prepare_chat_stream(handler=environment.handler, content=[TextPart(text='test')],
+        user_id='user', conversation_id='conv', task_id='task', model_id=A, permission_mode='auto',
+        needs_google_search=True, params={'_is_smart_mode': True}, context_anchor=object())
+    try:
+        p.execution_context = replace(p.execution_context, action_limit=limit,
+                                      authorized_tool_names=frozenset() if limit is None else None)
+        async for _ in p.model_gateway.stream_chat(messages=p.messages, tools=[], enable_builtin_tools=True):
+            pass
+        for adapter in adapters:
+            adapter.stream_chat.assert_called_once()
+            sent = adapter.stream_chat.call_args.kwargs
+            assert not sent['tools'] and not sent['enable_builtin_tools']
+            adapter.create_google_search_tool.assert_not_called()
+    finally:
+        await p.model_gateway.close()
+
+
+@pytest.mark.parametrize("change", ["revoke", "explain", "expired", "snapshot", "failed", "owner_changed"])
+async def test_second_attempt_intersects_live_tools(environment, change):
+    from dataclasses import replace
+    from services.handlers.chat.stream_setup import prepare_chat_stream
+    from services.tools import build_legacy_catalog
+    from services.tools.resource_access import ResourceAccessBoundary
+
+    first, second = make_adapter(), make_adapter(StreamChunk(content="ok"))
+    environment.configure(first, second)
+    p = await prepare_chat_stream(handler=environment.handler, content=[TextPart(text="test")],
+        user_id="user", conversation_id="conv", task_id="task", model_id=A,
+        permission_mode="auto", needs_google_search=False, params={"_is_smart_mode":True}, context_anchor=object())
+    names = ("web_search", "file_search")
+    p.execution_context = replace(p.execution_context, authorized_tool_names=frozenset(names),
+        feature_flags={**p.execution_context.feature_flags, "file_workspace_enabled":True})
+    async def fail(**kwargs):
+        if change == "owner_changed":
+            environment.handler.db.table().select().eq().maybe_single().execute.return_value.data = {"user_id": "other"}
+        changes = dict(owner_changed={}, snapshot=dict(authorization_snapshot={"allowed_tools": ["file_search"]}),
+                       failed=dict(authorization_snapshot={"access_denied_reason": "unavailable"}),
+                       revoke=dict(authorized_tool_names=frozenset({"file_search"})),
+                       explain=dict(action_limit="explain"),
+                       expired=dict(resource_access=ResourceAccessBoundary((), "selection", True, 1).as_dict()))
+        p.execution_context = replace(p.execution_context, **changes[change])
+        raise ConnectionError("offline")
+        yield
+    first.stream_chat.side_effect = fail
+    try:
+        async for _ in p.model_gateway.stream_chat(messages=p.messages,
+                tools=[build_legacy_catalog().require(n).to_schema() for n in names],
+                tool_choice={"type":"function","function":{"name":"web_search"}}):
+            pass
+    finally:
+        await p.model_gateway.close()
+    assert len(first.stream_chat.call_args.kwargs["tools"]) == 2
+    sent = second.stream_chat.call_args.kwargs
+    assert [f["function"]["name"] for f in sent["tools"]] == {
+        "owner_changed":[], "snapshot":["file_search"], "failed":[], "explain":[], "revoke":["file_search"], "expired":["web_search"]}[change]
+    if change != "expired":
+        assert not sent["enable_builtin_tools"]
+        assert sent.get("tool_choice") in (None, "auto")
+
+
+@pytest.mark.parametrize("grants", [(True, False), (True, True), (False, True)])
+@pytest.mark.parametrize("change_owner", [False, True])
+async def test_each_adapter_gets_receipts_and_tools_after_slot_wait(environment, monkeypatch, grants, change_owner):
+    from copy import deepcopy
+    from dataclasses import replace
+    from services.file_resources import empty_search_sources
+    from services.handlers.chat.stream_setup import prepare_chat_stream
+    from services.tools import build_legacy_catalog
+    from services.tools.resource_access import ResourceAccessBoundary, ResourceRule
+
+    first, second = make_adapter(ConnectionError("offline")), make_adapter(StreamChunk(content="ok"))
+    environment.configure(first, second)
+    p = await prepare_chat_stream(handler=environment.handler, content=[TextPart(text="test")],
+        user_id="user", conversation_id="conv", task_id="task", model_id=A,
+        permission_mode="auto", needs_google_search=False, params={"_is_smart_mode": True}, context_anchor=object())
+    granted = ResourceAccessBoundary((ResourceRule(("list",), directories=(".",)),), "selection", True)
+    denied = ResourceAccessBoundary((), "selection", True)
+    p.execution_context = replace(p.execution_context, resource_access=granted.as_dict(),
+        feature_flags={**p.execution_context.feature_flags, "file_workspace_enabled": True})
+    messages = [*p.messages, {"role": "assistant", "tool_calls": [
+        {"id": "search", "type": "function", "function": {"name": "file_search", "arguments": '{"keyword":"合同"}' }}]},
+        {"role": "tool", "tool_call_id": "search", "content": "private summary",
+         "_workspace_sources": empty_search_sources(granted)}]
+    original = deepcopy(messages)
+    acquire = p.model_gateway._acquire_slot
+    decisions = iter(grants)
+
+    async def wait(*args):
+        lease = await acquire(*args)
+        allow = next(decisions)
+        if change_owner:
+            owner = "user" if allow else "other"
+            environment.handler.db.table().select().eq().maybe_single().execute.return_value.data = {"user_id": owner}
+        scope = granted if change_owner or allow else denied
+        p.execution_context = replace(p.execution_context, resource_access=scope.as_dict())
+        return lease
+
+    monkeypatch.setattr(p.model_gateway, "_acquire_slot", wait)
+    try:
+        async for _ in p.model_gateway.stream_chat(messages=messages,
+                tools=[build_legacy_catalog().require("file_search").to_schema()],
+                tool_choice={"type": "function", "function": {"name": "file_search"}}):
+            pass
+    finally:
+        await p.model_gateway.close()
+    assert messages == original
+    for adapter, allowed in zip((first, second), grants):
+        sent = adapter.stream_chat.call_args.kwargs
+        assert bool(sent["tools"]) == allowed
+        assert isinstance(sent["tool_choice"], dict) == allowed
+        receipt = sent["messages"][-1]
+        assert "_workspace_sources" not in receipt and "private summary" not in receipt["content"]
+        assert ("未找到" in receipt["content"]) == allowed

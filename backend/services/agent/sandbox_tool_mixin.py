@@ -82,6 +82,8 @@ class SandboxToolMixin:
             from services.tools.dispatcher import current_dispatch_call_id
             from services.tools.runtime_context import check_kernel_submission, request_context
             call_id = current_dispatch_call_id()
+            if call_id and getattr(self, "execution_mode", None) in ("scheduled", "preflight"):
+                executor.scheduled_file_sources = getattr(self, "scheduled_file_sources", ())
             if call_id is not None or managed:
                 bound = request_context(self, call_id=call_id)
                 executor._before_managed_submit = lambda: check_kernel_submission(self, bound)

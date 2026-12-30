@@ -2,7 +2,7 @@
  * 对话 API 服务
  */
 
-import { request } from './api';
+import { request, type RequestOwner } from './api';
 
 /** 对话级设置（per-conversation 持久化） */
 export interface ChatSettings {
@@ -65,11 +65,12 @@ export interface UpdateConversationRequest {
  * 创建对话
  */
 export async function createConversation(
-  data: CreateConversationRequest = {}
+  data: CreateConversationRequest = {}, expectedOwner?: RequestOwner
 ): Promise<Conversation> {
   return request<Conversation>({
     method: 'POST',
     url: '/conversations',
+    expectedOwner,
     data,
   });
 }

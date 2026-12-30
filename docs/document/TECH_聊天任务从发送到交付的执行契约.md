@@ -64,6 +64,10 @@
 
 入口 [前端发送器](../../frontend/src/services/messageSender.ts)、[消息路由](../../backend/api/routes/message.py)、[聊天入队](../../backend/services/handlers/chat/actor_enqueue.py)、[聊天执行器](../../backend/services/handlers/chat/executor.py)。状态与恢复 [任务账本](../../backend/services/task_execution/contracts.py)、[接续](../../backend/services/task_execution/followup.py)、[检查点](../../backend/services/replay_checkpoint_store.py)、[操作账本](../../backend/services/task_execution/operation_store.py)。终态 [服务端投递](../../backend/services/conversation_delivery.py)、[前端事件处理](../../frontend/src/contexts/wsMessageHandlers.ts)、[前端回放投影](../../frontend/src/contexts/messageStreamProjection.ts)。
 
+重连时优先核对当前会话，后台保留活跃流、待确认和媒体回执，其他普通历史在打开时加载。普通历史缓存仍为 10 个会话，淘汰时跳过前台和正在处理的消息。身份、会话、缓存和流绑定一致时，终态对账与页面同步共享从首屏到已知历史边界的整段读取。缺口补齐前不写入首屏，分页失败时保留原边界和已有内容。回写保留已加载的历史分页和较新版本。当前缓存丢失时由原加载入口补读，失败可重试，只有确认空列表才显示“暂无消息”。恢复只读取状态和消息，不重新派发任务。
+
+[前端完成通知](../../frontend/src/contexts/wsTaskMessageHandlers.ts)收到普通聊天的 `message_done` 后结束收流、恢复输入并同步会话。工具结果按各自回执展示，聊天结束不弹“生成完成”。异步媒体任务只有在完成消息中交付完整产物时才提示成功，部分失败和占位内容不触发成功提示。真实失败继续显示错误。
+
 ## 三种完成状态各由谁确认
 
 | 事实 | 权威记录 | 用户看到的状态 |

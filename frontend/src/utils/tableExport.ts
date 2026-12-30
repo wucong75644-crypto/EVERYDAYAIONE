@@ -4,6 +4,16 @@
  * 从 Markdown 文本中提取表格数据，支持导出为 Excel（含嵌入图片）或 CSV。
  */
 
+import { unified } from 'unified';
+import remarkParse from 'remark-parse';
+import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
+import { visit } from 'unist-util-visit';
+import { toString } from 'mdast-util-to-string';
+import { escapeChineseMath } from './markdownPreprocess';
+
+const markdownParser = unified().use(remarkParse).use(remarkGfm).use(remarkMath);
+
 /** 图片 URL 域名匹配 */
 const IMAGE_CDN_DOMAINS = ['img.alicdn.com', 'img.taobao.com', 'gw.alicdn.com'];
 const IMAGE_URL_PATTERN = /^https?:\/\/.*\.(jpg|jpeg|png|webp|gif|bmp|svg)(\?.*)?$/i;
@@ -22,36 +32,12 @@ function isImageUrl(text: string): boolean {
 /** 从 Markdown 文本中提取所有表格 */
 export function extractTables(markdown: string): string[][][] {
   const tables: string[][][] = [];
-  const lines = markdown.split('\n');
-  let currentTable: string[][] = [];
-  let inTable = false;
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith('|') && trimmed.endsWith('|')) {
-      // 跳过分隔行（如 |---|---|）
-      if (/^\|[\s\-:|]+\|$/.test(trimmed)) {
-        inTable = true;
-        continue;
-      }
-      const cells = trimmed
-        .slice(1, -1)          // 去掉首尾 |
-        .split('|')
-        .map((c) => c.trim());
-      currentTable.push(cells);
-      inTable = true;
-    } else {
-      if (inTable && currentTable.length > 0) {
-        tables.push(currentTable);
-        currentTable = [];
-      }
-      inTable = false;
-    }
-  }
-  // 处理文末表格
-  if (currentTable.length > 0) {
-    tables.push(currentTable);
-  }
+  // Match MarkdownRenderer's GFM grammar. Code, math and escaped pipes are
+  // resolved by the parser before we collect cells, never by splitting lines.
+  const root = markdownParser.parse(escapeChineseMath(markdown));
+  visit(root, 'table', table => {
+    tables.push(table.children.map(row => row.children.map(cell => toString(cell))));
+  });
   return tables;
 }
 

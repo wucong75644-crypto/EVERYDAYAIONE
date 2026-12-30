@@ -20,7 +20,9 @@ class ChatImageControls:
         row = await asyncio.to_thread(lambda: self.db.table("tasks").select("*")
             .eq("id", task_id).eq("user_id", self.user_id).single().execute().data)
         if (not isinstance(row, dict) or row.get("org_id") != self.org_id
-                or row.get("type") != "image" or REQUEST_KEY not in (row.get("request_params") or {})
+                or row.get("type") != "image" or not isinstance(row.get("request_params"), dict)
+                or not isinstance(row["request_params"].get(REQUEST_KEY), dict)
+                or not isinstance(row["request_params"][REQUEST_KEY].get("origin"), dict)
                 or row["request_params"][REQUEST_KEY]["origin"].get("destination") == "skill_trial"):
             raise NotFoundError("聊天图片任务", task_id)
         return row
@@ -38,9 +40,9 @@ class ChatImageControls:
 
     async def details(self, task_id):
         row = await self.task(task_id)
+        row, message = await asyncio.to_thread(self._checked_version, row)
         params = row["request_params"]
         snapshot = params[REQUEST_KEY]
-        verify_frozen_request(snapshot)
         phase = params[LIFECYCLE_KEY]["phase"]
         previews=[]
         if snapshot["references"]:
@@ -56,10 +58,6 @@ class ChatImageControls:
         from services.adapters.kie.configs import IMAGE_MODEL_CONFIGS
         transparent_supported = (get_settings().chat_image_transparent_enabled and
             "transparent" in IMAGE_MODEL_CONFIGS.get(snapshot["model"], {}).get("supported_backgrounds", ()))
-        message = None
-        if row.get("assistant_message_id"):
-            message = await asyncio.to_thread(lambda: self.db.table("messages").select("generation_params,context_revision")
-                .eq("id",row["assistant_message_id"]).single().execute().data)
         current = not message or (message.get("generation_params") or {}).get("task_id") == str(row["id"])
         return {"task_id": row["id"], "message_id": row["assistant_message_id"],
             "current_attempt": current, "context_revision": (message or {}).get("context_revision"),
@@ -143,8 +141,107 @@ class ChatImageControls:
             "p_task_id": task_id, "p_org_id": self.org_id,
         }).execute().data)
 
-    async def feedback(self, task_id, rating):
-        await self.task(task_id)
-        return await asyncio.to_thread(lambda: self.db.rpc("feedback_chat_image", {
-            "p_task_id": task_id, "p_rating": rating, "p_org_id": self.org_id,
-        }).execute().data)
+    async def feedback(self, task_id, rating, *, message_id=None, conversation_id=None):
+        if rating not in ("helpful", "not_helpful") or (message_id is None) != (conversation_id is None):
+            raise ValidationError("图片反馈参数不完整")
+        row = await self.task(task_id)
+        if message_id is not None and (row.get("assistant_message_id") != message_id
+                                      or row.get("conversation_id") != conversation_id):
+            raise NotFoundError("聊天图片任务", task_id)
+        return await asyncio.to_thread(self._checked_version, row, rating, message_id is not None)
+
+    def _checked_version(self, row, rating=None, require_current=False):
+        """Check the frozen source and live owner before reading or updating the rating."""
+        from services.websocket_manager import active_task_identity
+
+        snapshot = row["request_params"][REQUEST_KEY]
+        denied = NotFoundError("聊天图片任务", row["id"])
+        try:
+            verify_frozen_request(snapshot)
+        except ValueError:
+            raise denied from None
+        origin = snapshot["origin"]
+        if (origin.get("actor_user_id") != self.user_id or origin.get("workspace_owner_id") != self.user_id
+                or origin.get("org_id") != self.org_id or origin.get("context_scope") != "user"):
+            raise denied
+        # Match image publication/replay order. The initial lookup locates the
+        # rows only; bind the locked version again before invoking F209.
+        with self.db.transaction() as tx:
+            cur = tx._cursor
+            conversation = row.get("conversation_id")
+            target = row.get("assistant_message_id")
+            if origin.get("destination") == "detail_project":
+                if conversation or target or require_current:
+                    raise denied
+                cur.execute("""SELECT id FROM detail_projects WHERE id=%s AND user_id=%s
+                    AND org_id IS NOT DISTINCT FROM %s::uuid FOR SHARE""",
+                    (origin.get("project_id"), self.user_id, self.org_id))
+            else:
+                if (origin.get("destination", "chat") != "chat" or not target
+                        or not conversation or origin.get("conversation_id") != conversation):
+                    raise denied
+                cur.execute("""SELECT id FROM conversations WHERE id=%s AND user_id=%s
+                    AND scope_type='user' AND org_id IS NOT DISTINCT FROM %s::uuid FOR SHARE""",
+                    (conversation, self.user_id, self.org_id))
+                if not cur.fetchone():
+                    raise denied
+                cur.execute("""SELECT id FROM tasks WHERE id=%s AND user_id=%s AND type='chat'
+                    AND org_id IS NOT DISTINCT FROM %s::uuid AND conversation_id=%s
+                    AND turn_id=%s AND input_message_id=%s FOR SHARE""",
+                    (origin.get("parent_task_id"), self.user_id, self.org_id, conversation,
+                     origin.get("turn_id"), origin.get("input_message_id")))
+            if not cur.fetchone():
+                raise denied
+            lock = "FOR UPDATE" if rating is not None else "FOR SHARE"
+            cur.execute("""SELECT request_params, status, credits_used, result_data FROM tasks WHERE id=%s AND user_id=%s
+                AND org_id IS NOT DISTINCT FROM %s::uuid AND type='image'
+                AND conversation_id IS NOT DISTINCT FROM %s::uuid
+                AND assistant_message_id IS NOT DISTINCT FROM %s::uuid """ + lock,
+                (row["id"], self.user_id, self.org_id, conversation, target))
+            locked = cur.fetchone()
+            if not locked or locked["request_params"].get(REQUEST_KEY) != snapshot:
+                raise denied
+            message = None
+            if target:
+                cur.execute("""SELECT generation_params, context_revision FROM messages
+                    WHERE id=%s AND conversation_id=%s AND role='assistant'
+                    AND org_id IS NOT DISTINCT FROM %s::uuid AND generation_params->>'origin'='chat_image'
+                    FOR SHARE""", (target, conversation, self.org_id))
+                message = cur.fetchone()
+                if not message:
+                    raise denied
+                current = message["generation_params"].get("task_id")
+                if current != str(row["id"]) and (require_current or not self._is_previous(cur, row, current)):
+                    raise denied
+            if not active_task_identity(tx, self.user_id, self.org_id):
+                raise PermissionDeniedError()
+            if rating is None:
+                return {**row, **locked}, message
+            params = locked["request_params"]
+            if (locked["status"] not in ("completed", "failed", "cancelled")
+                    or params.get(LIFECYCLE_KEY, {}).get("phase") != "published"):
+                raise denied
+            if (params.get("_media_feedback_v1") or {}).get("rating") == rating:
+                return {"rating": rating}
+            return tx.rpc("feedback_chat_image", {
+                "p_task_id": row["id"], "p_rating": rating, "p_org_id": self.org_id,
+            }).execute().data
+
+    def _is_previous(self, cur, row, current):
+        """Failed retries can reuse the message. Only the linked lineage is readable."""
+        if not current:
+            return False
+        cur.execute("""WITH RECURSIVE lineage(id, prior) AS (
+            SELECT id, request_params #>> '{_media_request_v1,origin,retry_of_task_id}'
+            FROM tasks WHERE id::text=%(current)s AND type='image' AND user_id=%(user)s
+            AND org_id IS NOT DISTINCT FROM %(org)s::uuid AND conversation_id=%(conversation)s
+            AND assistant_message_id=%(message)s
+            UNION
+            SELECT t.id, t.request_params #>> '{_media_request_v1,origin,retry_of_task_id}'
+            FROM tasks t JOIN lineage l ON t.id::text=l.prior WHERE t.type='image' AND t.user_id=%(user)s
+            AND t.org_id IS NOT DISTINCT FROM %(org)s::uuid AND t.conversation_id=%(conversation)s
+            AND t.assistant_message_id=%(message)s
+        ) SELECT 1 FROM lineage WHERE id=%(source)s""",
+            dict(current=current, user=self.user_id, org=self.org_id, conversation=row["conversation_id"],
+                 message=row["assistant_message_id"], source=row["id"]))
+        return cur.fetchone() is not None

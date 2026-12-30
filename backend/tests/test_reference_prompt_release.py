@@ -95,6 +95,56 @@ def test_publish_readback_idempotency_and_old_version_restore_keep_existing_scop
     assert contract_for(candidate,first['body_sha256']).claims[0].method=='image.prompt'
 
 
+    with env.pool.connection(privileged=True) as c:
+        c.execute('UPDATE skill_assignments SET priority=0 WHERE org_id=%s AND package_id=%s',
+                  (env.org,release.PACKAGE_ID))
+    v7=(ROOT/'examples/skills/catalog/platform/reference-image-prompts/v7/SKILL.md').read_bytes()
+    def change(direction, expected, raw, guard=lambda: None):
+        with env.pool.connection() as c, c.transaction():
+            return release.switch(c,config,direction,expected,raw,guard,alias=Path(config.skill_storage_root))
+    with env.pool.connection() as c, c.transaction():
+        original=release.describe_switch(c,config,'v7')
+    assert original['revision']==actual
+    with pytest.raises(ValueError,match='SKILL_SOURCE_HASH_MISMATCH'):
+        change('v7',original,v7+b' ')
+    live=change('v7',original,v7)
+    assert live['source_revision']=='v7' and live['v5_revision_id']==original['revision_id']
+    assert next(c for c in reader.catalog_candidates() if c.skill_key==release.KEY).catalog_metadata.model_selectable
+    with env.pool.connection() as c, c.transaction():
+        assert release.describe_switch(c,config,'v5')==live
+    with pytest.raises(ValueError,match='SKILL_RELEASE_BASE_CHANGED'):
+        change('v5',dict(live, updated_at=original['updated_at']),RAW)
+    def expire():
+        expire.calls+=1
+        if expire.calls==3:
+            raise ValueError('expired')
+    expire.calls=0
+    current=facts()
+    with pytest.raises(ValueError,match='expired'):
+        change('v5',live,RAW,expire)
+    assert facts()==current
+    restored=change('v5',live,RAW)
+    assert restored['revision_id']==original['revision_id']
+    assert facts()[0]==current[0] and len(current[0])==3
+    assert set(facts()[1])=={(env.org,actual,True,0),(other_org,release.BASE_REVISION,False,2)}
+    current_live=change('v7',restored,v7)
+    assert current_live['revision_id']==live['revision_id']
+    from services.skills.authoring_contracts import TransitionDraft
+    admin=env.service(user=env.super_admin,owner_scope='platform')
+    draft=admin.detail(release.PACKAGE_ID)['draft']
+    admin.transition(release.PACKAGE_ID,TransitionDraft(action='start_draft',expected_version=draft['version']))
+    before=facts()
+    with pytest.raises(ValueError,match='SKILL_RELEASE_DRAFT_CHANGED'):
+        change('v5',current_live,RAW)
+    assert facts()==before
+    with env.pool.connection(privileged=True) as c:
+        c.execute('UPDATE skill_assignments SET revision_id=%s WHERE org_id=%s AND package_id=%s',
+                  (original['revision_id'],env.org,release.PACKAGE_ID))
+    with env.pool.connection() as c, c.transaction():
+        with pytest.raises(ValueError,match='SKILL_RELEASE_DRAFT_CHANGED'):
+            release.describe_switch(c,config,'v7')
+
+
 def test_unrelated_draft_is_not_overwritten(target):
     env,config,app,backup,other_org,apply,facts=target
     from services.skills.authoring_contracts import DraftContent,SaveDraft

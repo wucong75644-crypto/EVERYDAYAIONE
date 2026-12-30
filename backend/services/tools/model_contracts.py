@@ -64,14 +64,29 @@ def model_parameters(name, parameters):
 
 def offered_description(spec, context, policy, *, parameters=None):
     """Describe an eligible candidate, narrowing its fresh parameters only when requested."""
-    actions = policy.offered_actions(spec, context)
+    return describe_offer(spec, context, policy.offered_actions(spec, context), parameters=parameters)
+
+
+def describe_offer(spec, context, actions, *, parameters=None):
+    """Use the same action projection for visible wording and search terms."""
     description = spec.schema['function'].get('description', '')
+    if spec.policy_rules.optional_effects and (context.action_limit == 'read' or context.execution_mode == 'preflight'):
+        for key, _, guidance in spec.policy_rules.optional_effects:
+            if parameters is not None:
+                parameters['properties'].pop(key, None)
+            if guidance:
+                description = description.replace(guidance, '')
     if actions is None:
         return description
     if not actions:
         return None
     if parameters is not None:
-        parameters['properties']['action']['enum'] = list(actions)
+        action = parameters['properties'].get('action', {})
+        allowed = action.get('enum', ())
+        actions = {key: value for key, value in actions.items() if key in allowed}
+        if not actions:
+            return None
+        action['enum'] = list(actions)
     if spec.policy_rules.action_rule == 'agent_reach':
         from .definitions.reach_schema import describe_actions
     else:
@@ -81,7 +96,7 @@ def offered_description(spec, context, policy, *, parameters=None):
 
 def offered_schema(spec, context, policy):
     schema = spec.to_schema()
-    if not spec.policy_rules.action_rule:
+    if not (spec.policy_rules.action_rule or spec.policy_rules.optional_effects):
         return schema
     function = schema['function']
     description = offered_description(spec, context, policy, parameters=function['parameters'])
@@ -90,6 +105,31 @@ def offered_schema(spec, context, policy):
     if description:
         function['description'] = description
     return schema
+
+
+def narrow_read_offer(tool, registry, context, policy):
+    """Retry and exact discovery may narrow a sampled definition, never add an option."""
+    from copy import deepcopy
+
+    function = tool.get('function') if isinstance(tool, dict) else None
+    spec = registry.get(function.get('name')) if function else None
+    if not spec or not (spec.policy_rules.optional_effects
+                        or spec.policy_rules.action_rule in ('scheduled_task', 'agent_reach')):
+        return tool
+    narrowed = deepcopy(tool)
+    current = narrowed['function']
+    params = current.get('parameters')
+    if not params or 'properties' not in params:
+        return None
+    description = offered_description(spec, context, policy, parameters=params)
+    if description is None:
+        return None
+    # An expanded live policy cannot restore guidance for an option which
+    # was absent from the sampled definition, or replace its own wording.
+    if params == function['parameters']:
+        return tool
+    current['description'] = description
+    return narrowed
 
 
 def project_model_tool(tool):
@@ -132,9 +172,11 @@ def offered_argument_error(name, arguments, parameters, *, input_type=None, publ
     return _rejection(name, issues, parameters)
 
 
-def decode_model_arguments(name, raw, parameters=None, *, strict=True):
+def decode_model_arguments(name, raw, parameters=None, *, strict=True, proposal=None, call=None):
     try:
         if strict:
+            if proposal is not None and call is not None and call.get("name") == name:
+                return decode_tool_arguments(raw, proposal=proposal, call=call)
             return decode_tool_arguments(raw)
         decoded = json.loads(raw) if raw else {}
         if not isinstance(decoded, dict):

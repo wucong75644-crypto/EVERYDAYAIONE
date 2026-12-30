@@ -50,6 +50,14 @@ async def test_failed_kernel_code_is_not_resent(scheduled, monkeypatch, state, p
     first, second = results
     assert manager.execute.await_count == 1
     assert first.is_failure and first.execution.handler_started
+    if not parallel:
+        # The cross-turn host guard fires *before* ToolRuntime. Independently
+        # probe the lower-level guard, retaining its exact rejection contract.
+        assert second is None and loop._turn_tool_outcomes[-1][2] == "not_dispatched"
+        assert loop._turn_receipts[id(calls[-1])]["dispatch"] == "not_started"
+        assert "未重复派发" in loop._replies["again"]["content"]
+        second = await scheduled.tool_runtime.execute("code_execute", arguments("print(1)"), call_id="replay")
+        assert manager.execute.await_count == 1
     assert not second.execution.handler_started and not second.execution.cached
     if state == "error":
         assert first.outcome == "failed" and second.error.kind == "TOOL_DUPLICATE_INVOCATION"
@@ -97,4 +105,6 @@ async def test_real_kernel_partial_effect_and_corrected_code(scheduled, km, monk
     assert (await run(code, "original")).outcome == "failed"
     assert (await run(code, "duplicate")).error.kind == "TOOL_DUPLICATE_INVOCATION"
     corrected = await run("print(len(items))", "corrected")
-    assert corrected.status == "success" and corrected.raw.summary.strip() == "1"
+    assert corrected.status == "success"
+    assert corrected.raw.metadata["kernel_session"] == "reused"
+    assert corrected.raw.summary.strip().splitlines() == ["已复用当前内核。", "1"]

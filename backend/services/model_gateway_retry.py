@@ -22,7 +22,7 @@ class ModelRetryPolicy:
     record_breaker: Callable[..., None]
     on_retry: Callable[[str, int], Awaitable[None]] | None = None
     context: RetryContext | None = None
-    prepare_stream: Callable[[Any, dict[str, Any]], dict[str, Any]] | None = None
+    prepare_stream: Callable[[Any, dict[str, Any]], dict[str, Any] | Awaitable[dict[str, Any]]] | None = None
 
 
 @dataclass(frozen=True)

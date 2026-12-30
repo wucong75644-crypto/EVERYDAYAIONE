@@ -159,12 +159,15 @@ class TestAnalyzedStateSwitch:
     def test_analyzed_status_exposes_parquet_path(self, tmp_path):
         source = tmp_path / "report.xlsx"
         source.write_bytes(b"source")
+        derivative = tmp_path / "report.parquet"
+        derivative.write_bytes(b"isolated")
         cache = get_file_cache(_CONV + "-state-b")
         cache.register(
             "上传/2026-06/report.xlsx",
             workspace=str(source),
-            parquet="/host/staging/conv-x/report.parquet",
+            parquet=str(derivative),
         )
+        cache.set_staging_dir(str(tmp_path))
         cache.set_analyzed("report.xlsx", True)
 
         out = ChatContextMixin._format_attachments(
@@ -373,8 +376,7 @@ class TestAttachmentsLegacyPath:
         from schemas.message import FilePart
         from core import config as _cfg_mod
 
-        # 关 flag
-        _cfg_mod.get_settings.cache_clear()
+        # 保持与 core.config.settings 共用实例，测试结束后由 monkeypatch 恢复开关。
         monkeypatch.setattr(
             _cfg_mod.get_settings(), "messages_attachments_as_system", False,
         )

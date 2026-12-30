@@ -114,7 +114,7 @@ def test_feature_disabled_does_not_construct_writer(api):
     api.factory.assert_not_called()
 
 
-@pytest.mark.parametrize('field', ['org_id', 'scope_kind', 'nas_path', 'approved_by', 'revision', 'content_sha256'])
+@pytest.mark.parametrize('field', ['org_id', 'scope_kind', 'nas_path', 'approved_by', 'approved_sha256', 'revision', 'content_sha256'])
 def test_client_cannot_supply_control_authority(api, field):
     response = api.client.post(api.base, json={'skill_key': 'orders', field: 'forged'}, headers=api.auth)
     assert response.status_code == 422
@@ -194,3 +194,19 @@ def test_delete_safe_failure_codes(api, code, status):
     api.service.delete.side_effect = SkillError(code)
     response = api.client.request('DELETE', f'{api.base}/{api.pid}', json={'expected_version': 8}, headers=api.auth)
     assert response.status_code == status
+
+
+def test_editor_explicit_scope_with_required_capabilities(api):
+    metadata = {'tool_scope': {'mode': 'subset', 'names': ['file_search']},
+                'required_capabilities': ['workspace.file.search']}
+    request = {'expected_version': 2, 'content': {'catalog_metadata': metadata}}
+    path = f'{api.base}/{api.pid}/draft'
+    assert api.client.put(path, json=request, headers=api.auth).status_code == 200
+    saved = api.service.save.call_args.args[-1].content.catalog_metadata
+    assert saved.model_dump(mode='json', exclude_unset=True) == metadata
+    for field in ('allowed_tool_names', 'allowed_capabilities', 'tool_policy'):
+        metadata[field] = 'platform' if field == 'tool_policy' else []
+        assert api.client.put(path, json=request, headers=api.auth).status_code == 422
+        del metadata[field]
+    api.service.save.assert_called_once()
+    api.service.transition.assert_not_called()

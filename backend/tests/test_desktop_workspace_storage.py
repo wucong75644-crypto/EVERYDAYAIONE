@@ -125,15 +125,18 @@ async def test_registry_range_and_replay(api, database):
         await ws.resolve(actor, item['asset_id'], 'image')
 
 
-async def test_archive_and_website_upload(api, tmp_path, database):
+async def test_archive_and_website_upload(api, tmp_path, database, monkeypatch):
+    monkeypatch.setattr('api.routes.file_browse.get_db', lambda: database)
     client, actor, _, ws = api
     saved = await ws.archive(actor, actor.request_id, 'image', png())
     assert await ws.archived(actor, actor.request_id, 'image')
     assert saved['asset_id'] == (await ws.archive(actor, actor.request_id, 'image', png()))['asset_id']
     response = await preview_workspace_file(actor, path='下载/' + saved['name'], url=None, disposition='inline')
-    assert Path(response.path).read_bytes() == png()
-    assert ws.oss.thumbnail == Path(response.path).relative_to(tmp_path).as_posix()
+    with response.source:
+        assert response.source.read() == png()
     root = tmp_path / 'org' / actor.org_id / actor.user_id
+    original = root / '下载' / saved['name']
+    assert ws.oss.thumbnail == original.relative_to(tmp_path).as_posix()
     path = root / 'web.png'
     path.write_bytes(png('red'))
     url = await ws.oss.sync_workspace_file(path, path.relative_to(tmp_path).as_posix())
@@ -143,7 +146,7 @@ async def test_archive_and_website_upload(api, tmp_path, database):
     rid = web['asset']['id']
     assert (await client.get(f'{BASE}/assets/{rid}/content')).content == png('red')
     path.unlink()
-    path.symlink_to(Path(response.path))
+    path.symlink_to(original)
     assert (await client.get(f'{BASE}/assets/{rid}/content')).status_code == 404
     with database.pool.connection() as conn:
         conn.execute("UPDATE org_members SET status='removed' WHERE user_id=%s", (actor.user_id,))

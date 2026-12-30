@@ -824,7 +824,15 @@ async def test_task_dispatch(request_case, monkeypatch, name, args, change, tmp_
             assert expected in checkpoint["messages"][0]["content"]
             assert checkpoint["content_blocks"][0]["output"] == display
             assert case.handlers[-1]._push_tool_step_update.await_args.kwargs["output"] == display
-            assert ws_manager.send_to_task_or_user.await_args.args[2]["payload"]["summary"] == display[:100]
+            # A stopped operation keeps the explanation in the private
+            # checkpoint. The public summary must not leak it.
+            from services.public_tool_steps import public_step
+            step = public_step(checkpoint["content_blocks"][0])
+            assert step["execution_status"] == "not_started"
+            assert "output" not in step
+            receipt = ws_manager.send_to_task_or_user.await_args.args[2]["payload"]
+            assert receipt["success"] is False and receipt["summary"] == ""
+            assert receipt["tool_name"] == name
             for text in (str(encode_result(result)), str(checkpoint), result.error.message, display):
                 assert "PL/pgSQL" not in text and "identity_or_authorization_unavailable" not in text
                 assert "TASK_REVISION_SCOPE_DENIED" not in text
@@ -1053,7 +1061,7 @@ async def test_reach_final_gate(request_case, monkeypatch, point):
         monkeypatch.setattr(handler, "ToolRunner", lambda *_: SimpleNamespace(run=identify))
         args = dict(task="post", platform="twitter", action="create_post", content="example")
     else:
-        args = dict(task="like", platform="xiaohongshu", action="set_like",
+        args = dict(task="like", platform="xiaohongshu", action="set_like", liked=True,
                     url="https://www.xiaohongshu.com/explore/abc?xsec_token=dummy")
     run = handler.execute_reach(case.executor, dict(args, connection_id=str(uuid4())))
     if point == "cancel":
@@ -1274,3 +1282,181 @@ def test_required_record_legacy_route(request_case, skill_sample, version):
     handler = SimpleNamespace(_actor_runtime=SimpleNamespace(task_execution_state=old))
     lifecycle = lifecycle_for(handler, None, build_capability_catalog(), skill_sample[0])
     assert type(lifecycle) is ActorToolLifecycle
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('name', ['file_search','web_search'])
+@pytest.mark.parametrize(('batch', 'point'), [
+    (batch, point)
+    for batch in ('patchsqn', 'patchqsn', 'patchqs1', 'patchqs0', 'patchqs2',
+                  'patchsq0', 'patchsq1', 'patchsq2')
+    for point in (('direct', 'after_save', 'after_save_stop', 'after_save_hidden',
+                   'after_save_revoked', 'after_save_tamper', 'after_save_no_proof',
+                   'after_save_replay', 'after_save_reserved', 'after_save_entered')
+                  if batch in ('patchsqn', 'patchqsn', 'patchqs1') else ('direct', 'after_save'))
+])
+async def test_saved_revision_managed_read(read_db, monkeypatch, tmp_path, name, batch, point):
+    from core.config import get_settings
+    from services.file_executor import FileExecutor
+    from tests.test_content_objects_postgres import exercise_transfer
+
+    monkeypatch.setattr(get_settings(), 'file_workspace_root', str(tmp_path))
+    monkeypatch.setattr(get_settings(), 'file_workspace_enabled', True)
+    monkeypatch.setattr('services.handlers.chat_tool_mixin.ws_manager.send_to_task_or_user', AsyncMock())
+    web = AsyncMock(return_value=SearchResponse(answer='合同检索完成'))
+    if point == 'after_save_entered':
+        web.side_effect = asyncio.CancelledError
+    monkeypatch.setattr('services.agent.web_search.service.search_web', web)
+    entries = FileExecutor.file_search_entries
+    entered = []
+    async def observe(executor, **kw):
+        entered.append(kw['keyword'])
+        if point == 'after_save_entered':
+            raise asyncio.CancelledError
+        return await entries(executor, **kw)
+    monkeypatch.setattr(FileExecutor,'file_search_entries',observe)
+    client = LocalDBClient(psycopg.conninfo.make_conninfo(read_db, user="everydayai"), min_size=1, max_size=4)
+    results = []
+    attempts = []
+
+    async def execute(runtime, task, calls, *args, **kwargs):
+        if calls:
+            attempts.append(runtime)
+        db = ScopedDatabaseClient(client, DatabaseScope(task['user'],None,DatabaseAccessKind.RUNTIME))
+        h = ChatHarness(db,None)
+        h._workspace_user_id = task['user']
+        h._actor_enabled = True
+        h._actor_runtime = runtime
+        h._actor_turn_id = task['turn']
+        h._actor_execution_token = task['token']
+        h._actor_invocation_store = DatabaseToolInvocationStore(db)
+        directory = Path(FileExecutor(str(tmp_path),task['user'],None).workspace_root)
+        # Replaying a receipt must not change the signed file version.
+        target = directory / '合同.xlsx'
+        if not target.exists():
+            target.write_text('local')
+        if point == 'after_save_reserved' and calls and len(attempts) == 1:
+            from services.tools.dispatcher import ToolDispatcher
+            async def interrupted(*_):
+                raise asyncio.CancelledError
+            with monkeypatch.context() as m:
+                m.setattr(ToolDispatcher, 'dispatch', interrupted)
+                await h._execute_tool_calls(calls, *args, **kwargs)
+                pytest.fail('interrupted dispatch returned')
+        outcome = await h._execute_tool_calls(calls, *args, **kwargs)
+        if point == 'after_save_replay' and calls:
+            assert not outcome[0][2]
+            if len(attempts) == 1:
+                raise asyncio.CancelledError
+            assert runtime.task_direct_results[calls[0]['id']].execution.replayed
+        print('read-result', [repr(t[1].exception) for t in outcome])
+        results.extend(outcome)
+        return outcome
+
+    def verify(task, expected, messages):
+        with psycopg.connect(read_db) as c:
+            rows=c.execute('SELECT tool_name, status, tool_call_id FROM tool_invocations WHERE task_id=%s',
+                (task['task'],)).fetchall()
+        print('read-proof',name,batch,point,entered,web.await_count,rows,str(messages[-1])[:300])
+        if point in ('after_save_replay','after_save_reserved','after_save_entered'):
+            assert len(attempts) == 2 and attempts[0] is not attempts[1]
+        if point == 'after_save_entered':
+            assert len(entered) + web.await_count == 1 and results[0][2]
+            assert len(rows) == 1 and rows[0][1] in ('running','uncertain','in_progress')
+            return
+        if point in ('after_save_reserved','after_save_tamper','after_save_no_proof'):
+            assert not entered and not web.await_count and results[0][2]
+            if point == 'after_save_reserved':
+                assert len(rows) == 1 and rows[0][1] in ('running','uncertain','in_progress')
+            else:
+                assert not rows
+                assert 'ACTOR_RECOVERY_UNRECORDED_EFFECT' in str(results[0][1].exception)
+            return
+        assert entered==(['合同'] if expected and name=='file_search' else [])
+        assert web.await_count==int(bool(expected) and name=='web_search')
+        assert [(n,status) for n,status,_ in rows]==[(n,'succeeded') for n in expected]
+        if expected:
+            assert results[0][0]['id']==rows[0][2] and not results[0][2]
+            assert any(m['tool_call_id']==rows[0][2] and '合同' in str(m['content']) for m in messages)
+
+    try:
+        await exercise_transfer(read_db,monkeypatch,batch+'/'+point,
+            read_chain=SimpleNamespace(name=name,execute=execute,verify=verify))
+    finally:
+        client.close()
+
+
+@pytest.mark.asyncio
+async def test_metric_pool_owns_commit_and_rollback(read_db, monkeypatch):
+    from psycopg_pool import AsyncConnectionPool
+    from services import knowledge_config, knowledge_metrics
+    from core.config import get_settings
+
+    dsn = psycopg.conninfo.make_conninfo(read_db, user='everydayai')
+    settings = get_settings().model_copy(update={'kb_metrics_enabled': True})
+    monkeypatch.setattr('core.config.get_settings', lambda: settings)
+    async with AsyncConnectionPool(dsn, min_size=1, max_size=1, open=False) as pool:
+        monkeypatch.setattr(knowledge_config, '_pg_pool', pool)
+        monkeypatch.setattr(knowledge_config, '_kb_available', True)
+        async with pool.connection() as conn:
+            await conn.execute("""CREATE TEMP TABLE knowledge_metrics(
+                task_type text, model_id text, status text check (status <> 'invalid'),
+                error_code text, cost_time_ms int, prompt_tokens int, completion_tokens int,
+                prompt_category text, params jsonb, retried boolean, retry_from_model text,
+                user_id uuid, org_id uuid, actor text default current_setting('app.actor_user_id',true))""")
+        expected = []
+        for scope in (None, DatabaseScope(str(uuid4()), str(uuid4()), DatabaseAccessKind.RUNTIME),
+                      DatabaseScope(str(uuid4()), None, DatabaseAccessKind.RUNTIME)):
+            for status in ('invalid', 'success'):
+                await knowledge_metrics.record_metric(db_source=scope, task_type='chat',
+                    model_id='offline', status=status)
+            expected.append((scope.actor_user_id if scope else None,))
+        settings.kb_metrics_enabled = False
+        await knowledge_metrics.record_metric(task_type='chat', model_id='disabled', status='success')
+        async with pool.connection() as conn:
+            assert await (await conn.execute("SELECT actor FROM knowledge_metrics ORDER BY ctid")).fetchall() == expected
+
+
+@pytest.mark.asyncio
+async def test_sandbox_metric_producer_commits_and_recovers(read_db, monkeypatch):
+    from loguru import logger
+    from psycopg_pool import AsyncConnectionPool
+    from services import knowledge_config
+    from services.agent.sandbox_tool_mixin import SandboxToolMixin
+    from core.config import get_settings
+
+    migrations = Path(__file__).parents[1] / 'migrations'
+    ddl = (migrations / '023_add_knowledge_base.sql').read_text()
+    start = ddl.index('CREATE TABLE IF NOT EXISTS knowledge_metrics')
+    with psycopg.connect(read_db) as admin:
+        admin.execute(ddl[start:ddl.index(';', start)+1])
+        admin.execute(next(line for line in (migrations / '039_multi_tenant_organizations.sql').read_text().splitlines()
+                           if line.startswith('ALTER TABLE knowledge_metrics ADD COLUMN IF NOT EXISTS org_id')))
+        admin.execute('GRANT INSERT ON knowledge_metrics TO everydayai')
+    settings = get_settings().model_copy(update={'kb_metrics_enabled': True})
+    monkeypatch.setattr('core.config.get_settings', lambda: settings)
+    dsn = psycopg.conninfo.make_conninfo(read_db, user='everydayai')
+    async with AsyncConnectionPool(dsn, min_size=1, max_size=1, open=False) as pool:
+        monkeypatch.setattr(knowledge_config, '_pg_pool', pool)
+        monkeypatch.setattr(knowledge_config, '_kb_available', True)
+        for managed in (False, True):
+            user = str(uuid4())
+            producer = SandboxToolMixin()
+            producer.user_id, producer.org_id = user, None
+            producer.db = DatabaseScope(user, None, DatabaseAccessKind.RUNTIME) if managed else None
+            logs = []
+            sink = logger.add(logs.append, level='WARNING')
+            try:
+                for enabled, duration in ((True, 7), (False, 8), (True, 2**40), (True, 9)):
+                    settings.kb_metrics_enabled = enabled
+                    pending = asyncio.all_tasks()
+                    producer._record_sandbox_metric('sum', 'print(3)', 'success', duration, 1)
+                    job, = asyncio.all_tasks() - pending
+                    await job
+                assert sum('Knowledge metric record failed' in str(line) for line in logs) == 1
+            finally:
+                logger.remove(sink)
+            with psycopg.connect(read_db) as observer:
+                rows = observer.execute("""SELECT model_id,cost_time_ms FROM knowledge_metrics
+                    WHERE user_id=%s ORDER BY cost_time_ms""", (user,)).fetchall()
+                assert rows == [('python_sandbox', 7), ('python_sandbox', 9)]

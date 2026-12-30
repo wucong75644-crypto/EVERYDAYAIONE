@@ -183,3 +183,27 @@ def test_source_reads_stay_in_execution_records_and_out_of_visible_message():
     parts = build_content_parts(blocks, fallback_text="")
     assert [part.type for part in parts] == ['text']
     assert blocks[0]['tool_call_id'] == 'read-source'
+
+
+def test_saved_planner_card_survives_final_message_conversion():
+    from services.handlers.emit_payloads import build_block_from_payload
+
+    card = build_block_from_payload(dict(kind='ecom_plan', plan_id='saved', revision=2, status='ready',
+        images=[dict(item_id='item', position=1, name='主图', purpose='展示封面')]))
+    parts = build_content_parts([card, dict(type='text', text='已更新')], fallback_text='')
+    assert [part.type for part in parts] == ['ecom_plan', 'text']
+    assert (parts[0].plan_id, parts[0].revision, parts[0].images) == ('saved', 2, card['images'])
+
+
+async def test_same_ready_plan_reentry_publishes_once_and_preserves_other_versions():
+    from types import SimpleNamespace
+    from services.handlers.chat.execution_engine import _consume_emit_payloads
+    from services.handlers.chat.execution_sink import CollectingExecutionSink
+
+    blocks = []
+    sink = CollectingExecutionSink()
+    for revision in (1, 2, 2):
+        handler = SimpleNamespace(_pending_emit_payloads=[
+            dict(kind='ecom_plan', plan_id='saved', revision=revision, status='ready')])
+        await _consume_emit_payloads(handler, blocks, sink)
+    assert [b['revision'] for b in blocks] == [1, 2]

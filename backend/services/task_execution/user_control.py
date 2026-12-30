@@ -21,13 +21,16 @@ def control(db,task,*,user_id,org_id,action):
         if (not isinstance(current,dict) or current.get('user_id')!=user_id or current.get('org_id')!=org_id
                 or current.get('conversation_id')!=task.get('conversation_id')):
             raise RuntimeError('TASK_CONTROL_SCOPE_DENIED')
+        if (task['id'] == current['id'] and task.get('execution_attempt') is not None
+                and current.get('execution_attempt') != task['execution_attempt']):
+            return {'outcome': 'stale_attempt'}
         # Existing Actor functions remain responsible for snapshots and fences.
         from services.conversation_task import control_actor_task,resume_actor_task
         outcome = (resume_actor_task(database,current,user_id,org_id,_logical_delegate=True) if action=='resume' else
             control_actor_task(database,current,user_id,org_id,action,_logical_delegate=True))
         return {**outcome,'task_id':current['id'],'task_slot_id':(current.get('request_params') or {}).get('_task_slot_id'),
             **{key:current.get(key) for key in (
-            'client_task_id','external_task_id','assistant_message_id','conversation_id')}}
+            'client_task_id','external_task_id','assistant_message_id','conversation_id','execution_attempt')}}
     if data.get('outcome')=='retry': raise RuntimeError('TASK_CONTROL_OWNER_CHANGED_RETRY')
     if action!='cancel' and data.get('outcome')=='already_cancelled':
         return {**data,'outcome':'terminal','status':'cancelled'}

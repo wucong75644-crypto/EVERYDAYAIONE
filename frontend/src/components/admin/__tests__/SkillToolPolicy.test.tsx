@@ -14,7 +14,7 @@ describe('Skill tool policy compatibility', () => {
     expect(onChange).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: '改用当前会话权限' }));
     expect(onChange).toHaveBeenCalledExactlyOnceWith({ ...legacy, catalog_metadata: {
-      ...legacy.catalog_metadata, tool_policy: 'platform', allowed_tool_names: [],
+      name: '旧 Skill', required_permissions: ['orders.read'], tool_scope: { mode: 'inherit' }, required_capabilities: [],
     } });
     expect(legacy.catalog_metadata.tool_policy).toBeUndefined();
   });

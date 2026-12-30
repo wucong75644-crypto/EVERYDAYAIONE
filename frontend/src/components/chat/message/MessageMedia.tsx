@@ -63,22 +63,17 @@ function buildOrderedUserMediaRuns(
   content: ContentPart[],
   imageAssets: ImageAsset[],
 ): OrderedUserMediaRun[] {
-  const imageIndicesByUrl = new Map<string, number[]>();
-  imageAssets.forEach((asset, index) => {
-    const indices = imageIndicesByUrl.get(asset.originalUrl) || [];
-    indices.push(index);
-    imageIndicesByUrl.set(asset.originalUrl, indices);
-  });
-
+  const byBlock = new Map(imageAssets.map((asset, i) => [asset.sourceContentIndex, i]));
+  let displayIndex = 0;
   const runs: OrderedUserMediaRun[] = [];
-  for (const part of content) {
+  for (const [index, part] of content.entries()) {
     if (part.type === 'image') {
       const originalUrl = resolveImageOriginalUrl(part);
       if (!originalUrl) continue;
-      const indices = imageIndicesByUrl.get(originalUrl);
-      const imageIndex = indices?.shift();
-      if (imageIndex === undefined) continue;
+      const position = displayIndex++;
+      const imageIndex = byBlock.get(index) ?? position;
       const asset = imageAssets[imageIndex];
+      if (!asset || (asset.sourceContentIndex != null && asset.sourceContentIndex !== index)) continue;
       const last = runs[runs.length - 1];
       if (last?.kind === 'visuals') {
         last.items.push({ kind: 'image', asset, imageIndex });

@@ -8,17 +8,21 @@
  * 1. 用户修改表单字段
  * 2. 点击确认 → 派发 chat:form-submit 自定义事件
  * 3. WebSocketContext 监听事件 → 发 form_submit WS 消息
- * 4. 后端处理后返回 form_submit_result → 前端 toast 提示
+ * 4. 后端处理后返回 form_submit_result → 按原表单核对结果
  */
 
-import { memo, useState, useCallback, useEffect, useMemo, type ChangeEvent } from 'react';
+import { memo, useState, useCallback, useMemo, type ChangeEvent } from 'react';
 import { m, AnimatePresence } from 'framer-motion';
 import { CheckCircle2, Circle, Loader2, X } from 'lucide-react';
 import type { FormPart, FormField } from '../../../types/message';
+import { matchesStoredOwner } from '../../../utils/accessToken';
+import type { RequestOwner } from '../../../services/api';
 import { cn } from '../../../utils/cn';
 import { formatFormValue } from '../../../utils/displayValue';
 import { applyFormSubmitResult } from '../../../utils/messageUtils';
 import { SOFT_SPRING } from '../../../utils/motion';
+import { useFormReceipt } from './useFormReceipt';
+import { useAuthStore } from '../../../stores/useAuthStore';
 import { useMessageStore } from '../../../stores/useMessageStore';
 import { FormBlockContent } from './FormBlockContent';
 import { MESSAGE_CONTENT_LAYOUT } from './messageContentLayout';
@@ -259,25 +263,24 @@ function ScheduledTaskWorkflowStage({
 }) {
   if (!['scheduled_task_create', 'scheduled_task_update'].includes(formType)) return null;
 
-  const activeStep = status === 'submitting' ? 2 : status === 'submitted' ? 3 : 1;
-  const labels = ['填写配置', '规划与试跑', '变更方案', '已提交'];
+  const activeStep = status === 'submitting' ? 2 : 1;
+  const labels = ['填写配置', '等待结果', '查看方案', '确认提交'];
 
   return (
     <div className={`mt-3 ${MESSAGE_CONTENT_LAYOUT.fill} rounded-[var(--s-radius-card)] border border-border-default bg-surface px-3 py-2`}>
-      <div className="flex items-center gap-1 overflow-x-auto" aria-label={`定时任务第 ${activeStep} 步，共 4 步`}>
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,6rem),1fr))] gap-2" aria-label={`定时任务第 ${activeStep} 步，共 4 步`}>
         {labels.map((label, index) => {
           const step = index + 1;
           const complete = step < activeStep;
           const active = step === activeStep;
           return (
             <div key={label} className="flex min-w-0 items-center gap-1.5">
-              {index > 0 && <span className="h-px w-3 shrink-0 bg-border-default" aria-hidden="true" />}
               {active && status === 'submitting'
                 ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
                 : complete
                   ? <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-success" />
                   : <Circle className={cn('h-3.5 w-3.5 shrink-0', active ? 'text-accent' : 'text-text-tertiary')} />}
-              <span className={cn('whitespace-nowrap text-[11px]', active ? 'font-medium text-text-primary' : complete ? 'text-text-secondary' : 'text-text-tertiary')}>
+              <span className={cn('min-w-0 text-[11px]', active ? 'font-medium text-text-primary' : complete ? 'text-text-secondary' : 'text-text-tertiary')}>
                 {step}. {label}
               </span>
             </div>
@@ -285,9 +288,9 @@ function ScheduledTaskWorkflowStage({
         })}
       </div>
       <p className="mt-1 text-[11px] text-text-secondary">
-        {activeStep === 1 && '尚未创建任务；请确认配置后开始规划与安全试跑。'}
-        {activeStep === 2 && '正在进行只读试跑：不扣积分、不发送消息、不写入业务数据。'}
-        {activeStep === 3 && 'ChangeSet 已创建；请在卡片中查看规划与试跑进度，完成后再确认提交。'}
+        {activeStep === 2 ? '正在等待服务端结果，请勿重复操作。' : (
+          formType === 'scheduled_task_create' ? '尚未创建任务，请核对配置。' : '请核对要修改的任务配置。'
+        )}
       </p>
     </div>
   );
@@ -342,7 +345,14 @@ function FormFields({
   );
 }
 
-export default memo(function FormBlock({ form, messageId, conversationId }: FormBlockProps) {
+const FormBlock = memo(function FormBlock(props: FormBlockProps) {
+  const user = useAuthStore(state => state.user?.id);
+  const org = useAuthStore(state => state.currentOrgId);
+  const identity = [user, org, props.conversationId, props.messageId, props.form.form_id, props.form.form_type];
+  return <FormInstance key={JSON.stringify(identity)} {...props} userId={user ?? null} orgId={org} />;
+});
+
+function FormInstance({ form, messageId, conversationId, userId, orgId }: FormBlockProps & RequestOwner) {
   // 初始化表单值
   const initialValues = useMemo(() => {
     const vals: Record<string, unknown> = {};
@@ -353,11 +363,10 @@ export default memo(function FormBlock({ form, messageId, conversationId }: Form
   }, [form.fields]);
 
   const [values, setValues] = useState<Record<string, unknown>>(initialValues);
-  const [status, setStatus] = useState<FormStatus>(form.status || 'open');
-  const [nextForm, setNextForm] = useState<FormPart | null>(form.next_form || null);
-  const [localChangeSetId, setLocalChangeSetId] = useState(form.change_set_id || '');
-  const [submittedMessage, setSubmittedMessage] = useState(form.result_message || '');
-  const [formError, setFormError] = useState(form.error_message || '');
+  const { snapshot, unresolved, begin, check, checking, notice } = useFormReceipt(form, conversationId, messageId);
+  const { status = 'open', next_form: nextForm, change_set_id: localChangeSetId, result_message: submittedMessage } = snapshot;
+  const [validation, setFormError] = useState('');
+  const formError = validation || snapshot.error_message;
   const submitted = status === 'submitted';
   const submitting = status === 'submitting';
   const cancelled = status === 'cancelled';
@@ -374,6 +383,14 @@ export default memo(function FormBlock({ form, messageId, conversationId }: Form
   }, [hasScheduledSkills, values.skills]);
 
   const replanChangeSet = useCallback(async (changeSet: ChangeSet): Promise<ChangeSet> => {
+    const checkOwner = () => {
+      const auth = useAuthStore.getState();
+      if (!userId || !auth.isAuthenticated || userId !== auth.user?.id || orgId !== auth.currentOrgId
+          || !matchesStoredOwner(userId, orgId)) {
+        throw new Error('账号或组织已切换，请重新核对。');
+      }
+    };
+    checkOwner();
     const operation = changeSet.operation === 'update' ? 'update' : 'create';
     const next = await scheduledTaskService.proposeChange({
       operation,
@@ -383,7 +400,8 @@ export default memo(function FormBlock({ form, messageId, conversationId }: Form
       message_id: messageId,
       conversation_id: conversationId,
       form_id: form.form_id,
-    });
+    }, { userId, orgId });
+    checkOwner();
     const store = useMessageStore.getState();
     const message = store.messages[conversationId]?.find((item) => item.id === messageId);
     if (message) {
@@ -393,60 +411,19 @@ export default memo(function FormBlock({ form, messageId, conversationId }: Form
         status: 'submitted',
         message: '已基于最新任务版本重新生成变更方案。',
         changeSetId: next.id,
+        replanOf: changeSet.id,
       });
       if (content !== message.content) store.updateMessage(messageId, { content });
     } else {
       store.markForceRefresh(conversationId);
     }
     return next;
-  }, [conversationId, form.form_id, messageId]);
+  }, [conversationId, form.form_id, messageId, userId, orgId]);
 
   const changeSetActionHandlers = useMemo(() => ({
     replan: replanChangeSet,
     resolve_conflict: replanChangeSet,
   }), [replanChangeSet]);
-
-  useEffect(() => {
-    setStatus(form.status || 'open');
-    setNextForm(form.next_form || null);
-    setLocalChangeSetId(form.change_set_id || '');
-    setSubmittedMessage(form.result_message || '');
-    setFormError(form.error_message || '');
-  }, [form.status, form.next_form, form.result_message, form.error_message, form.change_set_id]);
-
-  useEffect(() => {
-    const handleResult = (e: Event) => {
-      const detail = (e as CustomEvent).detail as {
-        success?: boolean;
-        message?: string;
-        status?: FormStatus;
-        form_id?: string;
-        message_id?: string;
-        conversation_id?: string;
-        next_form?: FormPart;
-        change_set_id?: string;
-      };
-      if (
-        detail.form_id !== form.form_id
-        || detail.message_id !== messageId
-        || detail.conversation_id !== conversationId
-      ) return;
-
-      if (detail.success) {
-        const resolved = detail.status || 'submitted';
-        setStatus(resolved);
-        setSubmittedMessage(detail.message || '');
-        if (detail.change_set_id) setLocalChangeSetId(detail.change_set_id);
-        if (detail.next_form) setNextForm(detail.next_form);
-      } else {
-        setStatus(detail.status === 'cancelled' ? 'cancelled' : 'open');
-        if (detail.status === 'cancelled') setSubmittedMessage(detail.message || '');
-        setFormError(detail.message || '提交失败，请重试');
-      }
-    };
-    window.addEventListener('chat:form-submit-result', handleResult);
-    return () => window.removeEventListener('chat:form-submit-result', handleResult);
-  }, [conversationId, form.form_id, messageId]);
 
   const updateField = useCallback((name: string, value: unknown) => {
     setValues((prev) => ({ ...prev, [name]: value }));
@@ -460,7 +437,7 @@ export default memo(function FormBlock({ form, messageId, conversationId }: Form
       setFormError(validationError);
       return;
     }
-    setStatus('submitting');
+    begin();
     setFormError('');
 
     window.dispatchEvent(
@@ -475,11 +452,11 @@ export default memo(function FormBlock({ form, messageId, conversationId }: Form
         },
       }),
     );
-  }, [conversationId, form.fields, form.form_id, form.form_type, messageId, status, values]);
+  }, [begin, conversationId, form.fields, form.form_id, form.form_type, messageId, status, values]);
 
   const handleCancel = useCallback(() => {
     if (status !== 'open') return;
-    setStatus('submitting');
+    begin();
     window.dispatchEvent(
       new CustomEvent('chat:form-submit', {
         detail: {
@@ -492,7 +469,7 @@ export default memo(function FormBlock({ form, messageId, conversationId }: Form
         },
       }),
     );
-  }, [conversationId, form.form_id, form.form_type, messageId, status]);
+  }, [begin, conversationId, form.form_id, form.form_type, messageId, status]);
 
   // 判断字段是否可见（visible_when 联动）
   const isFieldVisible = useCallback(
@@ -500,6 +477,18 @@ export default memo(function FormBlock({ form, messageId, conversationId }: Form
     [values],
   );
 
+  const recovery = unresolved && (
+    <div className="my-2 flex flex-wrap items-center gap-2 rounded-lg bg-hover p-3 text-sm">
+      <span role="status" className="min-w-0 flex-1 text-text-secondary">
+        {notice || (submitted ? '提交记录已收到，正在核对关联结果。' : '等待原表单结果，输入已保留。')}
+      </span>
+      <button type="button" disabled={checking} onClick={check}
+        className="rounded-lg px-2 py-1 text-accent hover:bg-surface">
+        {checking ? '核对中…' : '核对原记录'}
+      </button>
+    </div>
+  );
+  if (submitted && unresolved) return recovery;
   if (submitted || cancelled) {
     return (
       <>
@@ -535,14 +524,17 @@ export default memo(function FormBlock({ form, messageId, conversationId }: Form
       {!localChangeSetId && values._submission_mode !== 'apply_if_allowed' && <ScheduledTaskWorkflowStage formType={form.form_type} status={status} />}
       <FormBlockContent form={form} submitting={submitting}
         onSubmit={handleSubmit} onCancel={handleCancel}
-        fields={<><FormFields fields={form.fields} values={values}
+        fields={<fieldset className="min-w-0" disabled={submitting}><FormFields fields={form.fields} values={values}
           isVisible={isFieldVisible} onChange={updateField} />
           {hasScheduledSkills && <div className="px-4 pb-3"><ScheduledSkillPicker
             taskId={typeof values.task_id === 'string' ? values.task_id : undefined}
             selected={selectedSkills} disabled={submitting}
             onChange={(skills) => updateField('skills', JSON.stringify(skills.map(({ skill_id, revision }) => ({ skill_id, revision }))))}
-          /></div>}</>} />
+          /></div>}</fieldset>} />
+      {recovery}
       {formError && <p role="alert" className="mx-4 mt-2 text-xs text-red-600 dark:text-red-400">{formError}</p>}
     </>
   );
-});
+}
+
+export default FormBlock;

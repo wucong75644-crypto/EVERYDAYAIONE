@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from psycopg.types.json import Jsonb
 
 from core.db_scope import DatabaseAccessKind, DatabaseScope, ScopedDatabaseClient
@@ -17,14 +17,17 @@ from services.agent.agent_result import AgentResult
 from services.changeset.repository import ChangeSetRepository
 from services.changeset.service import ChangeSetService
 from services.skills.authoring import SkillAuthoring
-from services.skills.authoring_contracts import DraftContent, new_draft_content
-from services.skills.contracts import CapabilityKey, CoordinationContract, SkillKey, TaskStageContract
+from services.skills.authoring_contracts import DraftContent
+from services.skills.contracts import (
+    CapabilityKey, Contract, CoordinationContract, SkillCatalogMetadata, SkillError, SkillKey, SkillToolScope, TaskStageContract,
+)
 from services.skills.creation_policy import for_organization
 from services.skills.repository import SkillRepository
 from services.tools.dispatcher import current_dispatch_call_id
 
 
-class ChatSkillCandidate(DraftContent):
+class ChatSkillCandidate(Contract):
+    """Model-editable fields only. The server reads trusted drafts separately."""
     name: str = Field(min_length=1, max_length=200)
     description: str = Field(min_length=1, max_length=2000)
     body: str = Field(min_length=1, max_length=50_000)
@@ -46,12 +49,21 @@ class ChatSkillCandidate(DraftContent):
     required_skills: tuple[SkillKey, ...] | None = Field(default=None, max_length=4)
     intended_use: Literal['chat', 'scheduled_task'] | None = None
 
+    tool_scope: SkillToolScope | None = None
+
+    @field_validator('tool_scope')
+    @classmethod
+    def explicit_scope(cls, value):
+        if value is None:
+            raise ValueError('SKILL_TOOL_SCOPE_INVALID')
+        return value
+
     def draft_content(self, base_content: DraftContent | None = None) -> DraftContent:
         if not self.description.strip():
             raise ValueError('SKILL_CANDIDATE_DESCRIPTION_REQUIRED')
         if not self.body.strip():
             raise ValueError('SKILL_CANDIDATE_BODY_REQUIRED')
-        base_metadata = base_content.catalog_metadata if base_content else self.catalog_metadata
+        base_metadata = base_content.catalog_metadata if base_content else SkillCatalogMetadata()
         registration = {}
         if 'workflow_output_profile' in self.model_fields_set:
             profile = self.workflow_output_profile
@@ -70,7 +82,7 @@ class ChatSkillCandidate(DraftContent):
                 requires=self.required_skills)
         if self.required_capabilities is not None:
             registration['required_capabilities'] = self.required_capabilities
-        metadata = base_metadata.model_copy(update={
+        return _compose_chat_content(base_content, self.description, self.body, self.tool_scope, {
             **registration,
             'name': self.name,
             'triggers': (self.triggers if 'triggers' in self.model_fields_set else
@@ -82,22 +94,53 @@ class ChatSkillCandidate(DraftContent):
                                 if self.intended_use == 'scheduled_task' else
                                 ('interactive',) if self.intended_use == 'chat' or not base_content
                                 else base_metadata.execution_modes),
-            'agent_domains': ('general',),
-            'conversation_scopes': ('user',),
-            'tool_policy': 'platform',
-            'allowed_tool_names': (),
-            'required_permissions': (),
-            'required_feature_flags': (),
-            'actor_user_ids': (),
-            'recommended_file_types': (base_metadata.recommended_file_types if base_content else ()),
         })
-        return new_draft_content(DraftContent(
-            description=self.description,
-            body=self.body,
-            catalog_metadata=metadata,
-            assets=(),
-            template_variables=base_content.template_variables if base_content else {},
-        ))
+
+
+def _compose_chat_content(base, description, body, tool_scope, changes):
+    """Apply editable fields to trusted metadata. Resource bytes never come from the tool."""
+    metadata = base.catalog_metadata.model_dump(mode='json') if base else {}
+    if tool_scope is not None or base is None:
+        for name in ('tool_policy', 'allowed_tool_names', 'allowed_capabilities'):
+            metadata.pop(name, None)
+        metadata['tool_scope'] = tool_scope or SkillToolScope(mode='inherit')
+    return DraftContent(
+        description=description, body=body, catalog_metadata={**metadata, **changes},
+        assets=base.assets if base else (), template_variables=base.template_variables if base else {},
+    )
+
+
+def chat_preview(content: DraftContent) -> dict:
+    """Only the pinned manifests and their digest belong in candidate storage."""
+    preview = content.model_dump(mode='json', exclude={'assets'})
+    preview['assets'] = []
+    if content.assets or content.template_variables:
+        from services.skills.assets import SkillResources
+        from services.skills.renderer import asset_manifest_digest
+        manifests = tuple(asset.manifest() for asset in content.assets)
+        preview['asset_summaries'] = [
+            asset.model_dump(mode='json', exclude={'path', 'source'}) for asset in manifests]
+        preview['asset_manifest_sha256'] = asset_manifest_digest(
+            SkillResources(assets=manifests, template_variables=content.template_variables))
+    return preview
+
+
+def preview_content(preview: dict) -> DraftContent:
+    return DraftContent.model_validate({k: v for k, v in preview.items()
+                                        if k not in {'asset_summaries', 'asset_manifest_sha256'}})
+
+
+def confirm_chat_edit(base: DraftContent, preview: dict) -> DraftContent:
+    """Rebuild from the locked base and verify the full reviewed projection."""
+    edit = preview_content(preview)
+    metadata = edit.catalog_metadata
+    fields = ('name', 'triggers', 'task_modes', 'coordination', 'task_stage', 'required_capabilities',
+              'execution_modes')
+    merged = _compose_chat_content(base, edit.description, edit.body, metadata.tool_scope,
+                                   {key: getattr(metadata, key) for key in fields} | {'model_selectable': False})
+    if chat_preview(merged) != preview:
+        raise SkillError('SKILL_CANDIDATE_HASH_MISMATCH')
+    return merged
 
 
 class PersonalSkillEditRequest(BaseModel):
@@ -123,8 +166,15 @@ def _canonical(value) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
 
 
+def preview_digest(preview, source_refs=()) -> str:
+    # Existing proposals have no trusted click. Preserve their exact digest.
+    clicked = _clicked_sources(source_refs)
+    payload = {'content': preview, 'clicked_sources': clicked} if clicked else preview
+    return hashlib.sha256(_canonical(payload)).hexdigest()
+
+
 def content_digest(content: DraftContent) -> str:
-    return hashlib.sha256(_canonical(content.model_dump(mode='json'))).hexdigest()
+    return preview_digest(chat_preview(content))
 
 
 def _org_admin(db, actor_id: str, org_id: str) -> None:
@@ -144,8 +194,17 @@ def _new_key() -> str:
     return 'chat-skill-' + uuid4().hex[:12]
 
 
+def source_message_digest(content) -> str:
+    if isinstance(content, str):
+        try:
+            content = json.loads(content)
+        except json.JSONDecodeError:
+            pass
+    return hashlib.sha256(_canonical(content).replace(b'\\/', b'/')).hexdigest()
+
+
 def _source_message_refs(db, *, actor_id: str, org_id: str | None, conversation_id: str,
-                         requested_message_ids: tuple[UUID, ...] = ()) -> list[dict[str, str]]:
+                         requested_message_ids: tuple[UUID, ...] = (), personal=False) -> list[dict[str, str]]:
     conversation = db.table('conversations').select(
         'id,user_id,org_id,scope_type',
     ).eq('id', conversation_id).maybe_single().execute()
@@ -154,7 +213,7 @@ def _source_message_refs(db, *, actor_id: str, org_id: str | None, conversation_
             or str(row.get('org_id') or '') != str(org_id or '')
             or row.get('scope_type', 'user') != 'user'):
         raise PermissionError('SKILL_ORG_CONVERSATION_REQUIRED')
-    query = db.table('messages').select('id,role,content,turn_id,reply_to_message_id').eq(
+    query = db.table('messages').select('id,role,content,turn_id,reply_to_message_id,status').eq(
         'conversation_id', conversation_id,
     )
     if requested_message_ids:
@@ -174,13 +233,13 @@ def _source_message_refs(db, *, actor_id: str, org_id: str | None, conversation_
         related_rows = []
         if turn_ids:
             related_rows.extend(db.table('messages').select(
-                'id,role,content,turn_id,reply_to_message_id',
+                'id,role,content,turn_id,reply_to_message_id,status',
             ).eq('conversation_id', conversation_id).in_(
                 'role', ['user', 'assistant'],
             ).in_('turn_id', turn_ids).execute().data or [])
         if related_ids:
             related_rows.extend(db.table('messages').select(
-                'id,role,content,turn_id,reply_to_message_id',
+                'id,role,content,turn_id,reply_to_message_id,status',
             ).eq('conversation_id', conversation_id).in_(
                 'role', ['user', 'assistant'],
             ).in_('id', related_ids).execute().data or [])
@@ -192,18 +251,21 @@ def _source_message_refs(db, *, actor_id: str, org_id: str | None, conversation_
         ).limit(40).execute()
     refs = []
     for message in reversed(messages.data or []):
-        content = message.get('content')
-        if isinstance(content, str):
-            try:
-                content = json.loads(content)
-            except (json.JSONDecodeError, TypeError):
-                content = content[:100_000]
+        # The current assistant placeholder will later contain the proposal itself.
+        if personal and message.get('role') == 'assistant' and message.get('status') in ('pending', 'running', 'streaming'):
+            if str(message.get('id')) in {str(key) for key in requested_message_ids}:
+                raise ValueError('SKILL_SOURCE_MESSAGE_UNAVAILABLE')
+            continue
         refs.append({
             'message_id': str(message.get('id') or ''),
             'role': str(message.get('role') or ''),
-            'content_sha256': hashlib.sha256(_canonical(content).replace(b'\\/', b'/')).hexdigest(),
+            'content_sha256': source_message_digest(message.get('content')),
         })
     return refs
+
+
+def _clicked_sources(refs):
+    return [ref for ref in refs or () if ref.get('selected_by_user') is True]
 
 
 def _personal_skill_authoring(db, settings, *, actor_id: str, org_id: str | None,
@@ -326,13 +388,19 @@ def read_personal_skill_for_edit(db, settings, *, actor_id: str, org_id: str | N
         'task_modes': list(content.catalog_metadata.task_modes),
         'triggers': list(content.catalog_metadata.triggers),
         'required_capabilities': list(content.catalog_metadata.required_capabilities),
+        **({'tool_scope': content.catalog_metadata.tool_scope.model_dump(mode='json')}
+           if content.catalog_metadata.tool_scope is not None else {
+               'tool_policy': content.catalog_metadata.tool_policy,
+               'allowed_tool_names': list(content.catalog_metadata.allowed_tool_names),
+               'allowed_capabilities': list(content.catalog_metadata.allowed_capabilities),
+           }),
         'required_skills': (list(content.catalog_metadata.coordination.requires)
                             if content.catalog_metadata.coordination else []),
         'workflow_output_profile': (content.catalog_metadata.task_stage.output_profile
                                     if content.catalog_metadata.task_stage else None),
         'assets': [asset.model_dump(mode='json', exclude={'content', 'source'})
                    for asset in content.assets],
-        'template_variables': content.template_variables,
+        'template_variables': content.model_dump(mode='json', include={'template_variables'})['template_variables'],
     }
     return AgentResult(
         summary=('以下是服务器从当前用户本人名下读取的已发布个人 Skill 编辑数据。'
@@ -350,9 +418,14 @@ def replace_candidate(db, settings, *, actor_id: str, org_id: str,
             or change_set.get('status') != 'awaiting_approval'):
         raise PermissionError('SKILL_PROPOSAL_UNAVAILABLE')
     candidate = ChatSkillCandidate.model_validate(arguments)
-    previous = DraftContent.model_validate(change_set['proposed_snapshot']['content'])
+    prior = change_set['proposed_snapshot']['content']
+    previous = preview_content(prior)
     content = candidate.draft_content(base_content=previous)
-    digest = content_digest(content)
+    preview = chat_preview(content)
+    for field in ('asset_summaries', 'asset_manifest_sha256'):
+        if field in prior:
+            preview[field] = prior[field]
+    digest = preview_digest(preview, (change_set.get('audit_subject') or {}).get('source_message_refs'))
     proposal = {
         'skill_key': (change_set.get('proposed_snapshot') or {}).get('skill_key'),
         'target_skill': (change_set.get('proposed_snapshot') or {}).get('target_skill'),
@@ -362,7 +435,7 @@ def replace_candidate(db, settings, *, actor_id: str, org_id: str,
         'triggers': list(content.catalog_metadata.triggers),
         'input_requirements': list(candidate.input_requirements),
         'open_questions': list(candidate.open_questions),
-        'content': content.model_dump(mode='json'),
+        'content': preview,
         'content_sha256': digest,
     }
     scoped_db = ScopedDatabaseClient(db, DatabaseScope(
@@ -380,7 +453,9 @@ def replace_candidate(db, settings, *, actor_id: str, org_id: str,
 
 
 def create_proposal(db, settings, *, actor_id: str, org_id: str | None,
-                    conversation_id: str | None, arguments: dict) -> AgentResult:
+                    conversation_id: str | None, arguments: dict,
+                    source_message_ids: tuple[UUID, ...] = (), source_sha256: str | None = None,
+                    replacement: dict | None = None) -> AgentResult:
     """Create a private preview candidate; never saves or publishes a Skill."""
     if (settings.skill_catalog_enabled is not True
             or getattr(settings, 'skill_chat_creation_enabled', False) is not True):
@@ -400,16 +475,46 @@ def create_proposal(db, settings, *, actor_id: str, org_id: str | None,
         if not member or not member.data or member.data.get('status') != 'active':
             raise PermissionError('SKILL_ORG_MEMBERSHIP_REQUIRED')
     candidate = ChatSkillCandidate.model_validate(arguments)
+    if replacement is not None:
+        from services.skills.chat_replacement import SelectionRejected, selection_feedback, validate_selection
+        try:
+            validate_selection(candidate, replacement, current_dispatch_call_id())
+        except SelectionRejected:
+            return selection_feedback()
+    elif candidate.supersedes_change_set_id and not candidate.target_skill_name:
+        from services.skills.chat_replacement import selection_feedback
+        return selection_feedback()
     source_message_refs = _source_message_refs(
         db, actor_id=actor_id, org_id=org_id, conversation_id=conversation_id,
-        requested_message_ids=candidate.source_message_ids,
+        requested_message_ids=source_message_ids or candidate.source_message_ids,
+        personal=not candidate.target_skill_name,
     )
+    if source_message_ids or source_sha256 is not None:
+        selected = [ref for ref in source_message_refs if ref['role'] == 'assistant'
+                    and ref['message_id'] in {str(key) for key in source_message_ids}]
+        if len(source_message_ids) != 1 or len(selected) != 1 or selected[0]['content_sha256'] != source_sha256:
+            raise ValueError('SKILL_SOURCE_MESSAGE_CHANGED')
+        selected[0]['selected_by_user'] = True
+    selected_source = bool(source_message_ids or candidate.source_message_ids)
     personal_target_fields = (candidate.target_package_id, candidate.expected_target_revision,
                               candidate.expected_target_draft_version)
     is_personal_update = any(value is not None for value in personal_target_fields)
     if is_personal_update and (not all(value is not None for value in personal_target_fields)
                                or candidate.target_skill_name):
+        if replacement is not None:
+            return selection_feedback()
         raise ValueError('SKILL_EDIT_TARGET_REQUIRED')
+    if replacement is not None:
+        from services.skills.chat_replacement import replace_personal
+        repository = SkillRepository(db.pool, DatabaseScope(
+            actor_user_id=actor_id, org_id=org_id,
+            access_kind=DatabaseAccessKind.RUNTIME_ADMIN, request_id=str(uuid4()),
+        ), owner_scope='personal')
+        try:
+            return replace_personal(SkillAuthoring(repository, settings), conversation_id,
+                                    candidate, replacement, current_dispatch_call_id(), source_message_refs)
+        except SelectionRejected:
+            return selection_feedback()
     if is_personal_update:
         personal_repository = SkillRepository(db.pool, DatabaseScope(
             actor_user_id=actor_id, org_id=org_id,
@@ -433,9 +538,11 @@ def create_proposal(db, settings, *, actor_id: str, org_id: str | None,
         if len(base['content'].body.encode('utf-8')) > 50_000:
             raise ValueError('SKILL_CHAT_EDIT_BODY_TOO_LARGE')
         content = candidate.draft_content(base_content=base['content'])
-    else:
+    elif not candidate.target_skill_name:
         content = candidate.draft_content()
-    digest = content_digest(content)
+    if not candidate.target_skill_name:
+        preview = chat_preview(content)
+        digest = preview_digest(preview, source_message_refs)
     if is_personal_update:
         call_id = current_dispatch_call_id() or str(uuid4())
         idempotency_key = f'skill-authoring:{conversation_id}:{call_id}'
@@ -453,19 +560,26 @@ def create_proposal(db, settings, *, actor_id: str, org_id: str | None,
                 ON CONFLICT (actor_user_id, conversation_id, idempotency_key) DO NOTHING
                 RETURNING id, version, status''',
                 (actor_id, conversation_id, org_id, idempotency_key, target.skill_key,
-                 Jsonb(content.model_dump(mode='json')), digest, Jsonb(source_message_refs),
-                 'selected_assistant_turn' if candidate.source_message_ids else 'recent_40_messages',
+                 Jsonb(preview), digest, Jsonb(source_message_refs),
+                 'selected_assistant_turn' if selected_source else 'recent_40_messages',
                  candidate.target_package_id, candidate.expected_target_revision,
                  candidate.expected_target_draft_version))
             proposal = cursor.fetchone()
             if not proposal:
-                cursor.execute('''SELECT id, version, status, content_sha256, operation,
+                cursor.execute('''SELECT id, version, status, content_sha256, source_message_refs, operation,
                     target_package_id, target_revision, target_draft_version
                     FROM public.skill_chat_proposals WHERE actor_user_id = %s::uuid
-                    AND conversation_id = %s::uuid AND idempotency_key = %s''',
+                    AND conversation_id = %s::uuid AND idempotency_key = %s
+                    AND NOT EXISTS (
+                        SELECT 1 FROM public.skill_chat_proposals prior
+                        WHERE prior.actor_user_id = skill_chat_proposals.actor_user_id
+                        AND prior.conversation_id = skill_chat_proposals.conversation_id
+                        AND prior.result #>> '{superseded_by,proposal_id}' = skill_chat_proposals.id::text
+                    )''',
                     (actor_id, conversation_id, idempotency_key))
                 proposal = cursor.fetchone()
                 if (not proposal or proposal['content_sha256'] != digest
+                        or _clicked_sources(proposal.get('source_message_refs')) != _clicked_sources(source_message_refs)
                         or proposal['operation'] != 'update'
                         or str(proposal['target_package_id']) != str(candidate.target_package_id)
                         or proposal['target_revision'] != candidate.expected_target_revision
@@ -492,15 +606,22 @@ def create_proposal(db, settings, *, actor_id: str, org_id: str | None,
                 ON CONFLICT (actor_user_id, conversation_id, idempotency_key) DO NOTHING
                 RETURNING id, version, status''',
                 (actor_id, conversation_id, org_id, idempotency_key, _new_key(),
-                 Jsonb(content.model_dump(mode='json')), digest, Jsonb(source_message_refs),
-                 'selected_assistant_turn' if candidate.source_message_ids else 'recent_40_messages'))
+                 Jsonb(preview), digest, Jsonb(source_message_refs),
+                 'selected_assistant_turn' if selected_source else 'recent_40_messages'))
             proposal = cursor.fetchone()
             if not proposal:
-                cursor.execute('''SELECT id, version, status, content_sha256 FROM public.skill_chat_proposals
-                    WHERE actor_user_id = %s::uuid AND conversation_id = %s::uuid AND idempotency_key = %s''',
+                cursor.execute('''SELECT id, version, status, content_sha256, source_message_refs, operation FROM public.skill_chat_proposals
+                    WHERE actor_user_id = %s::uuid AND conversation_id = %s::uuid AND idempotency_key = %s
+                    AND NOT EXISTS (
+                        SELECT 1 FROM public.skill_chat_proposals prior
+                        WHERE prior.actor_user_id = skill_chat_proposals.actor_user_id
+                        AND prior.conversation_id = skill_chat_proposals.conversation_id
+                        AND prior.result #>> '{superseded_by,proposal_id}' = skill_chat_proposals.id::text
+                    )''',
                     (actor_id, conversation_id, idempotency_key))
                 proposal = cursor.fetchone()
-                if not proposal or proposal['content_sha256'] != digest:
+                if (not proposal or proposal['content_sha256'] != digest or proposal['operation'] != 'create'
+                        or _clicked_sources(proposal.get('source_message_refs')) != _clicked_sources(source_message_refs)):
                     raise ValueError('SKILL_PROPOSAL_IDEMPOTENCY_CONFLICT')
         return AgentResult(
             summary='Skill 候选已准备好。请核对正文并选择保存范围；确认前不会创建或发布 Skill。',
@@ -511,48 +632,43 @@ def create_proposal(db, settings, *, actor_id: str, org_id: str | None,
     if not org_id:
         raise PermissionError('SKILL_ORG_CONVERSATION_REQUIRED')
     _org_admin(db, actor_id, org_id)
-    operation = 'update' if candidate.target_skill_name else 'create'
-    target_id = None
-    expected_version = None
-    target_skill = None
-    if operation == 'create':
-        package_id = str(uuid4())
-        skill_key = _new_key()
-        base_revision = '0'
-    else:
-        repo = SkillRepository(db.pool, DatabaseScope(
-            actor_user_id=actor_id, org_id=org_id, access_kind=DatabaseAccessKind.RUNTIME_ADMIN,
-            request_id=str(uuid4()),
-        ))
-        authoring = SkillAuthoring(repo, settings)
-        target_name = candidate.target_skill_name.strip()
-        matches = [item for item in authoring.list()
-                   if item.get('name') == target_name
-                   and item.get('scope_kind') == 'org'
-                   and item.get('status') == 'draft']
-        if len(matches) != 1:
-            raise ValueError('SKILL_TARGET_AMBIGUOUS' if matches else 'SKILL_DRAFT_UPDATE_REQUIRED')
-        target = matches[0]
-        target_id = UUID(str(target['package_id']))
-        expected_version = target.get('version')
-        if type(expected_version) is not int or expected_version < 1:
-            raise ValueError('SKILL_EXPECTED_VERSION_REQUIRED')
-        package_id = str(target_id)
-        detail = authoring.detail(UUID(package_id))
-        if not detail.get('editable') or not detail.get('draft'):
-            raise ValueError('SKILL_DRAFT_UPDATE_REQUIRED')
-        if detail['draft']['version'] != expected_version or detail['draft']['status'] != 'draft':
-            raise ValueError('SKILL_VERSION_CONFLICT')
-        skill_key = detail['skill_key']
-        base_revision = str(expected_version)
-        saved_content = detail['draft'].get('content') or {}
-        saved_metadata = saved_content.get('catalog_metadata') or {}
-        target_skill = {
-            'package_id': package_id,
-            'skill_key': skill_key,
-            'name': saved_metadata.get('name') or target.get('name') or skill_key,
-            'expected_version': expected_version,
-        }
+    operation = 'update'
+    repo = SkillRepository(db.pool, DatabaseScope(
+        actor_user_id=actor_id, org_id=org_id, access_kind=DatabaseAccessKind.RUNTIME_ADMIN,
+        request_id=str(uuid4()),
+    ))
+    authoring = SkillAuthoring(repo, settings)
+    target_name = candidate.target_skill_name.strip()
+    matches = [item for item in authoring.list()
+               if item.get('name') == target_name
+               and item.get('scope_kind') == 'org'
+               and item.get('status') == 'draft']
+    if len(matches) != 1:
+        raise ValueError('SKILL_TARGET_AMBIGUOUS' if matches else 'SKILL_DRAFT_UPDATE_REQUIRED')
+    target = matches[0]
+    target_id = UUID(str(target['package_id']))
+    expected_version = target.get('version')
+    if type(expected_version) is not int or expected_version < 1:
+        raise ValueError('SKILL_EXPECTED_VERSION_REQUIRED')
+    package_id = str(target_id)
+    detail = authoring.detail(UUID(package_id))
+    if not detail.get('editable') or not detail.get('draft'):
+        raise ValueError('SKILL_DRAFT_UPDATE_REQUIRED')
+    if detail['draft']['version'] != expected_version or detail['draft']['status'] != 'draft':
+        raise ValueError('SKILL_VERSION_CONFLICT')
+    skill_key = detail['skill_key']
+    base_revision = str(expected_version)
+    saved_content = detail['draft'].get('content') or {}
+    content = candidate.draft_content(DraftContent.model_validate(saved_content))
+    preview = chat_preview(content)
+    digest = preview_digest(preview, source_message_refs)
+    saved_metadata = saved_content.get('catalog_metadata') or {}
+    target_skill = {
+        'package_id': package_id,
+        'skill_key': skill_key,
+        'name': saved_metadata.get('name') or target.get('name') or skill_key,
+        'expected_version': expected_version,
+    }
 
     proposal = {
         'skill_key': skill_key,
@@ -563,7 +679,7 @@ def create_proposal(db, settings, *, actor_id: str, org_id: str | None,
         'target_skill': target_skill,
         'input_requirements': list(candidate.input_requirements),
         'open_questions': list(candidate.open_questions),
-        'content': content.model_dump(mode='json'),
+        'content': preview,
         'content_sha256': digest,
     }
     call_id = current_dispatch_call_id() or str(uuid4())
@@ -581,7 +697,7 @@ def create_proposal(db, settings, *, actor_id: str, org_id: str | None,
         'actor_id': actor_id, 'actor_type': 'user',
         'audit_subject': {'conversation_id': conversation_id,
                           'source_message_refs': source_message_refs,
-                          'source_scope': ('selected_assistant_turn' if candidate.source_message_ids
+                          'source_scope': ('selected_assistant_turn' if selected_source
                                            else 'recent_40_messages'),
                           'candidate_sha256': digest,
                           'candidate_operation': operation,
@@ -597,6 +713,7 @@ def create_proposal(db, settings, *, actor_id: str, org_id: str | None,
                 or str(existing.get('created_by')) != actor_id
                 or str(existing.get('org_id')) != org_id
                 or existing_audit.get('conversation_id') != conversation_id
+                or _clicked_sources(existing_audit.get('source_message_refs')) != _clicked_sources(source_message_refs)
                 or existing_audit.get('candidate_sha256') != digest
                 or existing_audit.get('candidate_operation') != operation
                 or existing_audit.get('target_package_id') != (package_id if operation == 'update' else None)
@@ -667,14 +784,16 @@ def commit_draft(repository: SkillRepository, settings, *, change_set: dict,
     _org_admin_from_repository(repository)
     authoring = SkillAuthoring(repository, settings)
     proposal = change_set.get('proposed_snapshot') or {}
-    content = DraftContent.model_validate(proposal.get('content') or {})
-    digest = content_digest(content)
+    preview = proposal.get('content') or {}
+    content = preview_content(preview)
+    digest = preview_digest(preview, (change_set.get('audit_subject') or {}).get('source_message_refs'))
     if digest != proposal.get('content_sha256') or digest != change_set.get('audit_subject', {}).get('candidate_sha256'):
         raise ValueError('SKILL_CANDIDATE_HASH_MISMATCH')
     package_id = UUID(str(change_set['resource_id']))
     return authoring.commit_chat_draft(
         change_set_id=change_set['id'], package_id=package_id,
-        skill_key=proposal['skill_key'], content=content,
+        skill_key=proposal['skill_key'], content=content, preview=preview,
+        source_refs=(change_set.get('audit_subject') or {}).get('source_message_refs'),
         operation=change_set['operation'], expected_version=int(change_set['base_revision']),
         content_sha256=digest,
     )

@@ -170,7 +170,7 @@ export default function EcomPlanBlock({ plan, onConfirm }: EcomPlanBlockProps) {
             : `共 ${images.length} 张`}
         </span>
         {plan.plan_id ? (
-          <span className="text-sm text-text-secondary">方案已保存，主助手将按项提交图片生成</span>
+          <span className="text-sm text-text-secondary">方案已保存</span>
         ) : confirmed ? (
           <span className="flex items-center gap-1 text-sm text-success">
             <Check className="w-4 h-4" /> 已确认，生成中...

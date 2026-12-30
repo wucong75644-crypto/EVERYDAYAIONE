@@ -13,7 +13,8 @@ from services.skills.available import _conversation_org
 from services.skills.recommendation_repository import SkillRecommendationRepository
 from services.skills.recommendations import RecommendationBatch, RecommendationFacts, recommend
 from services.skills.resolver import skill_tool_ceiling
-from services.tools import ToolPolicy, build_legacy_catalog
+from services.tools import ToolPolicy
+from services.tools.catalog import request_catalog
 from services.tools.runtime_context import catalog_context
 from services.tools.spec import thaw
 
@@ -24,8 +25,8 @@ def recommendations_enabled(settings):
     return settings.skill_catalog_enabled is True and getattr(settings, "skill_recommendations_enabled", False) is True
 
 
-async def available_capabilities(db, context):
-    registry = build_legacy_catalog()
+async def available_capabilities(db, context, *, registry=None):
+    registry = registry or await request_catalog(db, context)
     checker = PermissionChecker(db)
     codes = {code for spec in registry.specs() for code in spec.policy_rules.required_permissions}
     allowed = await checker.check_many(context.actor_user_id, context.org_id, codes & PERMISSIONS.keys())
@@ -43,9 +44,10 @@ async def source_recommendations(source, candidates, bindings, *, audience, turn
         return RecommendationBatch(status="disabled")
     try:
         context = await source._resolution_context(candidates)
-        capabilities = await available_capabilities(source.handler.db, source.context)
+        registry = await request_catalog(source.handler.db, source.context)
+        capabilities = await available_capabilities(source.handler.db, source.context, registry=registry)
         for bound in bound_candidates:
-            capabilities = skill_tool_ceiling(bound.catalog_metadata, capabilities, capabilities)
+            capabilities = skill_tool_ceiling(bound.catalog_metadata, capabilities, capabilities, registry=registry)
         facts = RecommendationFacts(context=context,
             available_tool_names=capabilities,
             selected_file_types=frozenset(selected_file_types), session_bindings=bindings)
@@ -71,7 +73,7 @@ async def web_recommendations(db, settings, *, actor_user_id, conversation_id, s
     context = replace(catalog_context(org, permission_mode), actor_user_id=actor,
                       workspace_owner_id=actor, conversation_id=str(conversation_id),
                       feature_flags={key: getattr(settings, key, False) is True for key in (
-                          "file_workspace_enabled", "sandbox_enabled", "crawler_enabled", "scheduled_task_direct_enabled")})
+                          "file_workspace_enabled", "sandbox_enabled", "crawler_enabled", "scheduled_task_direct_enabled", "mcp_connectors_enabled")})
     if task_mode != "smart":
         context = replace(context, authorized_tool_names=frozenset())
     source = (ActorSkillSource(SimpleNamespace(db=db), context, settings, task_mode=task_mode)

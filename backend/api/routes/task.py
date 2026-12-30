@@ -14,6 +14,7 @@ from loguru import logger
 from pydantic import BaseModel, Field
 
 from api.deps import CurrentUser, Database, OrgCtx, ScopedDB
+from api.routes.task_steer import router as steer_router
 from core.exceptions import (
     AppException,
     NotFoundError,
@@ -22,6 +23,10 @@ from core.exceptions import (
 )
 from core.limiter import limiter
 from services.task_limit_service import release_task_slot
+from services.conversation_task import (
+    PAUSED, CANCELLED, RESUMED, actor_control_target, apply_control_delivery,
+    control_receipt, is_actor_task,
+)
 
 
 class MarkTaskFailedRequest(BaseModel):
@@ -34,6 +39,7 @@ class MarkTaskFailedRequest(BaseModel):
 
 
 router = APIRouter(prefix="/tasks", tags=["任务管理"])
+router.include_router(steer_router)
 
 
 def _image_scope(db, ctx):
@@ -105,6 +111,8 @@ async def stop_image(task_id: UUID, ctx: OrgCtx, db: ScopedDB):
 
 
 class ImageFeedbackRequest(BaseModel):
+    message_id: UUID | None = None
+    conversation_id: UUID | None = None
     rating: Literal["helpful", "not_helpful"]
     model_config = {"extra": "forbid"}
 
@@ -112,7 +120,10 @@ class ImageFeedbackRequest(BaseModel):
 @router.put("/{task_id}/image/feedback", summary="记录图片版本反馈")
 async def feedback_image(task_id: UUID, body: ImageFeedbackRequest, ctx: OrgCtx, db: ScopedDB):
     from services.handlers.chat_image_controls import ChatImageControls
-    return await ChatImageControls(_image_scope(db, ctx), ctx.user_id, ctx.org_id).feedback(str(task_id), body.rating)
+    return await ChatImageControls(_image_scope(db, ctx), ctx.user_id, ctx.org_id).feedback(
+        str(task_id), body.rating, message_id=str(body.message_id) if body.message_id else None,
+        conversation_id=str(body.conversation_id) if body.conversation_id else None,
+    )
 
 
 def _current_image_attempts(db, tasks):
@@ -161,7 +172,7 @@ async def get_pending_tasks(
         task_fields = (
             "id, external_task_id, client_task_id, conversation_id, type, status, "
             "request_params, credits_locked, placeholder_message_id, "
-            "placeholder_created_at, started_at, last_polled_at, "
+            "execution_attempt, placeholder_created_at, started_at, last_polled_at, "
             "accumulated_content, accumulated_blocks, model_id, error_message, assistant_message_id, created_at"
         )
 
@@ -182,7 +193,10 @@ async def get_pending_tasks(
         all_tasks = [task for task in pending_response.data + recent_completed_response.data
             if (task.get("request_params") or {}).get("_media_request_v1", {}).get("origin", {}).get("destination") not in {"skill_trial", "detail_project"}]
 
+        from services.public_tool_steps import public_blocks
         all_tasks = _current_image_attempts(db, all_tasks)
+        all_tasks = [{**task, "accumulated_blocks": public_blocks(task["accumulated_blocks"])}
+                     if task.get("accumulated_blocks") else task for task in all_tasks]
         return {
             "tasks": all_tasks,
             "count": len(all_tasks),
@@ -217,7 +231,7 @@ async def get_chat_task_content(
     try:
         q = db.table("tasks").select(
             "id, status, accumulated_content, error_message, completed_at, "
-            "conversation_id, assistant_message_id"
+            "conversation_id, assistant_message_id, execution_attempt"
         ).eq("id", task_id).eq("user_id", ctx.user_id)
         if ctx.org_id:
             q = q.eq("org_id", ctx.org_id)
@@ -231,6 +245,7 @@ async def get_chat_task_content(
         return {
             "task_id": task_id,
             "status": task.data["status"],
+            "execution_attempt": task.data.get("execution_attempt"),
             "accumulated_content": task.data.get("accumulated_content"),
             "error_message": task.data.get("error_message"),
             "completed_at": task.data.get("completed_at"),
@@ -363,6 +378,34 @@ def _anchor_messages_immediately(
         )
 
 
+def _control_candidates(db, ctx, message_id, *, action, task_id, execution_attempt):
+    """Read only the selected owner's matching window, including closed logical goals."""
+    fields = ("assistant_message_id",) if action == "resume" else ("placeholder_message_id", "assistant_message_id")
+    statuses = ["paused", "completed"] if action == "resume" else ["pending", "running", "paused", "completed"]
+    for field in fields:
+        query = db.table("tasks").select(
+            "id, external_task_id, client_task_id, user_id, conversation_id, org_id, "
+            "type, request_params, delivery_context, status, turn_id, assistant_message_id, execution_attempt"
+        ).eq(field, message_id).eq("user_id", ctx.user_id).in_("status", statuses)
+        query = query.eq("org_id", ctx.org_id) if ctx.org_id else query.is_("org_id", "null")
+        rows = []
+        for task in query.execute().data or []:
+            if task.get("status") == "completed" and not (task.get("request_params") or {}).get("_agent_task_root"):
+                continue
+            if action != "cancel" and not is_actor_task(task):
+                continue
+            if task_id is not None and task_id not in (
+                task["id"], task.get("client_task_id"), task.get("external_task_id"),
+            ):
+                continue
+            if execution_attempt is not None and execution_attempt != task.get("execution_attempt"):
+                continue
+            rows.append(task)
+        if rows:
+            return rows
+    return []
+
+
 @router.post("/cancel-by-message/{message_id}", summary="通过消息ID取消关联任务")
 @limiter.limit("60/minute")
 async def cancel_task_by_message_id(
@@ -374,106 +417,68 @@ async def cancel_task_by_message_id(
         regex=r"^[a-zA-Z0-9_-]{1,100}$",
         description="消息ID（占位符消息或助手消息）"
     ),
+    task_id: str | None = None,
+    execution_attempt: int | None = None,
 ) -> Dict[str, Any]:
     """
     通过消息 ID 取消关联的后台任务
     """
     try:
-        for field in ("placeholder_message_id", "assistant_message_id"):
-            q = db.table("tasks").select(
-                "id, external_task_id, client_task_id, user_id, conversation_id, "
-                "org_id, type, request_params, delivery_context, status"
-            ).eq(
-                field, message_id
-            ).eq("user_id", ctx.user_id).in_(
-                "status", ["pending", "running", "paused", "completed"]
-            )
-            if ctx.org_id:
-                q = q.eq("org_id", ctx.org_id)
+        tasks = _control_candidates(
+            db, ctx, message_id, action="cancel", task_id=task_id, execution_attempt=execution_attempt,
+        )
+        receipts = []
+        from services.conversation_task import control_actor_task
+
+        if not tasks:
+            return {"success": True, "cancelled_count": 0}
+
+        media_outcomes = []
+        for task in tasks:
+            if (task.get("request_params") or {}).get("_media_request_v1"):
+                result = _image_scope(db, ctx).rpc("stop_queued_chat_image", {
+                    "p_task_id": task["id"], "p_org_id": ctx.org_id,
+                }).execute().data
+                media_outcomes.append(result)
+                receipts.append(control_receipt(task, result))
+                continue
+            if is_actor_task(task):
+                result = control_actor_task(db, task, ctx.user_id, ctx.org_id, "cancel")
             else:
-                q = q.is_("org_id", "null")
-            result = q.execute()
+                # A concurrent completion must not be overwritten by a late cancel.
+                update = db.table("tasks").update({
+                    "status": "failed",
+                    "error_message": "用户取消了任务",
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                }).eq("id", task["id"]).eq("user_id", ctx.user_id).in_("status", ["pending", "running", "paused"])
+                if task.get("execution_attempt") is not None:
+                    update = update.eq("execution_attempt", task["execution_attempt"])
+                update = update.eq("org_id", ctx.org_id) if ctx.org_id else update.is_("org_id", "null")
+                result = {"outcome": "cancelled" if update.execute().data else "terminal"}
+            receipt = control_receipt(task, result)
+            receipts.append(receipt)
+            if receipt["outcome"] not in CANCELLED:
+                continue
+            target = actor_control_target(task, result)
+            push_id = target.get("client_task_id") or target.get("external_task_id")
+            if push_id:
+                from services.cancel_metrics import mark_cancel_start, record_cancel_event
+                mark_cancel_start(push_id)
+                record_cancel_event(push_id, org_id=ctx.org_id)
+            await apply_control_delivery("cancel", receipt, ctx.org_id)
+            await release_task_slot(target)
 
-            tasks = [task for task in result.data or [] if task.get('status')!='completed'
-                or (task.get('request_params') or {}).get('_agent_task_root')]
-            if tasks:
-                from services.websocket_manager import ws_manager
-                from services.conversation_task import (
-                    control_actor_task,
-                    is_actor_task,
-                )
-
-                actor_tasks_present = False
-                media_outcomes = []
-                for task in tasks:
-                    if (task.get("request_params") or {}).get("_media_request_v1"):
-                        actor_tasks_present = True  # child snapshot must not get a chat interrupt marker
-                        media_outcomes.append(_image_scope(db,ctx).rpc("stop_queued_chat_image", {"p_task_id":task["id"],"p_org_id":ctx.org_id}).execute().data)
-                        continue
-                    actor_task = is_actor_task(task)
-                    actor_control_outcome = None
-                    if actor_task:
-                        actor_tasks_present = True
-                        control = control_actor_task(
-                            db, task, ctx.user_id, ctx.org_id, "cancel",
-                        )
-                        actor_control_outcome = control.get("outcome")
-                        if actor_control_outcome == "terminal":
-                            continue
-                        from services.conversation_task import actor_control_target
-                        task = actor_control_target(task, control)
-                    else:
-                        db.table("tasks").update({
-                            "status": "failed",
-                            "error_message": "用户取消了任务",
-                            "completed_at": datetime.now(timezone.utc).isoformat(),
-                        }).eq("id", task["id"]).execute()
-
-                    # 向运行中的 Agent 循环发送取消信号 + 标记 WS 闸门
-                    # 闸门防止"工具鬼显"（旧 task 跑完后向已取消 task_id 推 WS）
-                    # 详见 docs/document/TECH_用户中断与恢复机制.md §四.5
-                    ext_id = (
-                        task.get("client_task_id")
-                        or task.get("external_task_id")
-                    )
-                    if ext_id:
-                        # Phase 2: 记录取消起始时刻，供 cancel.latency metric 计算
-                        from services.cancel_metrics import (
-                            mark_cancel_start,
-                            record_cancel_event,
-                        )
-                        mark_cancel_start(ext_id)
-                        record_cancel_event(ext_id, org_id=ctx.org_id)
-                        ws_manager.cancel_task(ext_id, org_id=ctx.org_id)
-                        await ws_manager.publish_cancelled_gate(
-                            ext_id, ctx.org_id, action="set",
-                        )
-
-                    # 直接 UPDATE 改 task 终态后，webhook/worker 都会因状态检查跳过 release，
-                    # 必须由 cancel 路径主动释放 Redis 槽位（SREM 幂等，handler 再次释放也安全）
-                    if not actor_task or actor_control_outcome != "requested":
-                        await release_task_slot(task)
-
-                    logger.info(
-                        f"Task cancelled by user | task_id={task['id']} | "
-                        f"ext={ext_id} | message_id={message_id} | user_id={ctx.user_id}"
-                    )
-
-                # 立即同步落锚 messages 表：marker + tool_step cancelled + status='interrupted'
-                # 防止 race condition：用户在 chat_handler 后台落锚前发"继续"，
-                # 导致 history_loader 检测不到 interrupt_marker → LLM 失忆。
-                # 传 conversation_id 让 _anchor 在 message 不存在时（chat lazy 创建）
-                # 主动创建 stub。
-                # 详见 docs/document/TECH_用户中断与恢复机制.md §四.2
-                if not actor_tasks_present:
-                    _conv_id = tasks[0].get("conversation_id")
-                    _anchor_messages_immediately(db, message_id, conversation_id=_conv_id)
-
-                if media_outcomes:
-                    return {"success":True,"cancelled_count":sum(item["outcome"]=="stopped" for item in media_outcomes),"media_outcomes":media_outcomes}
-                return {"success": True, "cancelled_count": len(tasks)}
-
-        return {"success": True, "cancelled_count": 0}
+        if not media_outcomes and not any(is_actor_task(t) for t in tasks) and all(
+            item["outcome"] in CANCELLED for item in receipts
+        ):
+            _anchor_messages_immediately(db, message_id, conversation_id=tasks[0].get("conversation_id"))
+        return {
+            "success": True,
+            "cancelled_count": sum(item["outcome"] in CANCELLED or item["outcome"] == "stopped" for item in receipts),
+            "requested_count": sum(item["outcome"] == "requested" for item in receipts),
+            "tasks": receipts,
+            **({"media_outcomes": media_outcomes} if media_outcomes else {}),
+        }
     except (
         ValidationError,
         NotFoundError,
@@ -504,59 +509,29 @@ async def pause_task_by_message_id(
         regex=r"^[a-zA-Z0-9_-]{1,100}$",
         description="消息ID（占位符消息或助手消息）",
     ),
+    task_id: str | None = None,
+    execution_attempt: int | None = None,
 ) -> Dict[str, Any]:
     """请求暂停 Actor 任务；运行中任务在安全点保存快照。"""
     try:
-        from services.conversation_task import is_actor_task, pause_actor_task
-        from services.websocket_manager import ws_manager
+        tasks = _control_candidates(
+            db, ctx, message_id, action="pause", task_id=task_id, execution_attempt=execution_attempt,
+        )
+        receipts = []
+        from services.conversation_task import pause_actor_task
 
-        for field in ("placeholder_message_id", "assistant_message_id"):
-            query = db.table("tasks").select(
-                "id, external_task_id, client_task_id, user_id, conversation_id, "
-                "org_id, delivery_context, request_params, status"
-            ).eq(field, message_id).eq(
-                "user_id", ctx.user_id,
-            ).in_("status", ["pending", "running", "completed"])
-            if ctx.org_id:
-                query = query.eq("org_id", ctx.org_id)
-            else:
-                query = query.is_("org_id", "null")
-            result = query.execute()
-            tasks = [task for task in result.data or [] if task.get('status')!='completed'
-                or (task.get('request_params') or {}).get('_agent_task_root')]
-            if not tasks:
-                continue
+        for task in tasks:
+            result = pause_actor_task(db, task, ctx.user_id, ctx.org_id)
+            receipts.append(control_receipt(task, result))
+            if result.get("outcome") == "paused":
+                await release_task_slot(actor_control_target(task, result))
 
-            paused_count = 0
-            requested_count = 0
-            for task in tasks:
-                if not is_actor_task(task):
-                    continue
-                control = pause_actor_task(db, task, ctx.user_id, ctx.org_id)
-                outcome = control.get("outcome")
-                from services.conversation_task import actor_control_target
-                task = actor_control_target(task, control)
-                if outcome in {"paused", "already_paused"}:
-                    paused_count += 1
-                    await release_task_slot(task)
-                elif outcome == "requested":
-                    requested_count += 1
-
-                push_task_id = task.get("client_task_id") or task.get("external_task_id")
-                if push_task_id:
-                    # 立即关闭前端显示闸门，但不提前覆盖数据库快照。
-                    ws_manager.cancel_task(push_task_id, org_id=ctx.org_id)
-                    await ws_manager.publish_cancelled_gate(
-                        str(push_task_id), ctx.org_id, action="set",
-                    )
-
-            return {
-                "success": True,
-                "paused_count": paused_count,
-                "requested_count": requested_count,
-            }
-
-        return {"success": True, "paused_count": 0, "requested_count": 0}
+        return {
+            "success": True,
+            "paused_count": sum(item["outcome"] in PAUSED for item in receipts),
+            "requested_count": sum(item["outcome"] == "requested" for item in receipts),
+            "tasks": receipts,
+        }
     except (
         ValidationError,
         NotFoundError,
@@ -587,64 +562,28 @@ async def resume_task_by_message_id(
         regex=r"^[a-zA-Z0-9_-]{1,100}$",
         description="消息ID（助手消息）",
     ),
+    task_id: str | None = None,
+    execution_attempt: int | None = None,
 ) -> Dict[str, Any]:
     """从最近 ReplayCheckpoint 继续 paused Actor task。"""
     try:
-        from services.conversation_task import is_actor_task, resume_actor_task
-        from services.conversation_worker import RedisConversationWakeup
-        from services.websocket_manager import ws_manager
+        tasks = _control_candidates(
+            db, ctx, message_id, action="resume", task_id=task_id, execution_attempt=execution_attempt,
+        )
+        receipts = []
+        from services.conversation_task import resume_actor_task
 
-        query = db.table("tasks").select(
-            "id, external_task_id, client_task_id, user_id, conversation_id, "
-            "org_id, delivery_context, request_params, status"
-        ).eq("assistant_message_id", message_id).eq(
-            "user_id", ctx.user_id,
-        ).in_("status", ["paused", "completed"])
-        if ctx.org_id:
-            query = query.eq("org_id", ctx.org_id)
-        else:
-            query = query.is_("org_id", "null")
-        result = query.execute()
-        if not result.data:
-            return {"success": True, "resumed_count": 0}
-
-        resumed: list[dict[str, Any]] = []
-        for task in result.data:
-            if task.get('status')=='completed' and not (task.get('request_params') or {}).get('_agent_task_root'):
-                continue
-            if not is_actor_task(task):
-                continue
-            outcome = resume_actor_task(db, task, ctx.user_id, ctx.org_id)
-            from services.conversation_task import actor_control_target
-            task = actor_control_target(task, outcome)
-            if outcome.get("outcome") in {
-                "resumed", "already_pending", "enqueued", "already_enqueued",
-            }:
-                push_task_id = task.get("client_task_id") or task.get("external_task_id")
-                if push_task_id:
-                    await ws_manager.clear_cancelled_gate(
-                        str(push_task_id), org_id=ctx.org_id,
-                    )
-                    await ws_manager.publish_cancelled_gate(
-                        str(push_task_id), ctx.org_id, action="clear",
-                    )
-                await RedisConversationWakeup().publish(
-                    str(task["conversation_id"]), ctx.org_id,
-                )
-                resumed.append({**outcome, "status": "pending"})
-            elif outcome.get("outcome") in {
-                "busy", "checkpoint_missing", "terminal", "not_resumable",
-            }:
-                resumed.append(outcome)
-
+        for task in tasks:
+            result = resume_actor_task(db, task, ctx.user_id, ctx.org_id)
+            receipt = control_receipt(task, result)
+            if receipt["outcome"] in RESUMED:
+                receipt.setdefault("status", "pending")
+                await apply_control_delivery("resume", receipt, ctx.org_id)
+            receipts.append(receipt)
         return {
             "success": True,
-            "resumed_count": sum(
-                1 for item in resumed if item.get("outcome") in {
-                    "resumed", "already_pending", "enqueued", "already_enqueued",
-                }
-            ),
-            "tasks": resumed,
+            "resumed_count": sum(item["outcome"] in RESUMED for item in receipts),
+            "tasks": receipts,
         }
     except (
         ValidationError,

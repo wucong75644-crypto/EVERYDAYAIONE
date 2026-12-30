@@ -45,6 +45,7 @@ def create_batch_task(
         "image_index": index,
         "status": status,
         "user_id": user_id,
+        "org_id": None,
         "conversation_id": conversation_id,
         "placeholder_message_id": message_id,
         "model_id": model_id,
@@ -664,7 +665,12 @@ class TestFinalizeSingleImage:
         }])
         mock_ws.send_to_task_or_user = AsyncMock()
 
-        await service._finalize_single_image(batch_id, batch_tasks)
+        with patch.object(MockTableChain, "update", autospec=True, side_effect=MockTableChain.update) as write:
+            await service._finalize_single_image(batch_id, batch_tasks)
+        write.assert_called_once()
+        chain, internal = write.call_args.args
+        assert chain._data is db._tables["messages"] and chain._filters == {"id": "msg_1"}
+        assert internal["content"][0]["error"] == "API 超时"
 
         ws_msg = (
             mock_ws.send_to_task_or_user.call_args.kwargs.get("message")
@@ -675,7 +681,8 @@ class TestFinalizeSingleImage:
         # 图片 0 失败
         assert content[0]["url"] is None
         assert content[0]["failed"] is True
-        assert content[0]["error"] == "API 超时"
+        assert content[0]["error"] == "生成失败"
+        assert "API 超时" not in str(ws_msg)
         # 图片 1 不变
         assert content[1]["url"] == "https://oss/1.png"
         # 至少 1 张有效 → completed

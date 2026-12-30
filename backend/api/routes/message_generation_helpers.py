@@ -189,6 +189,7 @@ async def handle_regenerate_or_send_operation(
     gen_type: GenerationType,
     model: Optional[str] = None,
     params: Optional[Dict[str, Any]] = None,
+    *, input_message_id: str | None = None, turn_id: str | None = None,
 ) -> tuple[str, Message]:
     """
     处理 regenerate 或 send 操作
@@ -284,6 +285,10 @@ async def handle_regenerate_or_send_operation(
             "generation_params": gen_params,
             "credits_cost": 0,
         }
+        # Preserve the known input even if provider setup fails before
+        # binding the task. The original binding RPC still checks both IDs.
+        if input_message_id and turn_id:
+            placeholder_data.update(reply_to_message_id=input_message_id, turn_id=turn_id)
         if placeholder_created_at:
             placeholder_data["created_at"] = placeholder_created_at.isoformat()
 
@@ -322,6 +327,7 @@ async def prepare_assistant_message(
     conversation_id: str,
     body: Any,
     gen_type: GenerationType,
+    *, input_message_id: str | None = None, turn_id: str | None = None,
 ) -> tuple[str, Message]:
     """按操作类型创建或重置本次生成使用的助手消息。"""
     if body.operation == MessageOperation.RETRY:
@@ -343,6 +349,7 @@ async def prepare_assistant_message(
         gen_type=gen_type,
         model=body.model,
         params=body.params,
+        input_message_id=input_message_id, turn_id=turn_id,
     )
 
 
@@ -361,6 +368,8 @@ async def start_generation_task(
     input_message_id: str,
     turn_id: str,
     execution_mode: str = "serial",
+    image_grant=None,
+    image_target=None,
 ) -> str:
     """
     启动生成任务
@@ -398,6 +407,8 @@ async def start_generation_task(
         input_message_id=input_message_id,
         turn_id=turn_id,
         execution_mode=execution_mode,
+        image_grant=image_grant,
+        image_target=image_target,
     )
 
     # 构建纯业务参数（排除元数据字段）

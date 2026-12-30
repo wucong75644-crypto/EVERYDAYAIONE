@@ -58,6 +58,7 @@ class Kernel:
     host_workspace: str = ""
     host_staging: str = ""
     host_output: str = ""
+    next_session: str = "new"
 
 
 def _make_pdeathsig_fn():
@@ -93,6 +94,7 @@ class KernelManager:
             nsjail_cfg: nsjail 配置文件路径（None 则不使用 nsjail）
         """
         self._kernels: Dict[str, Kernel] = {}
+        self._retired: dict[str, None] = {}  # 仅记最近回收的会话，不保存代码或数据
         self._nsjail_cfg = nsjail_cfg
         self._cleanup_task: Optional[asyncio.Task] = None
         self._pdeathsig_fn = _make_pdeathsig_fn()
@@ -177,6 +179,9 @@ class KernelManager:
                 conversation_id, workspace_dir, staging_dir, output_dir,
                 skills_dir=skills_dir,
             )
+            if conversation_id in self._retired:
+                kernel.next_session = "rebuilt"
+                del self._retired[conversation_id]
             self._kernels[conversation_id] = kernel
             logger.info("Kernel 创建成功 | conv=%s active=%d",
                         conversation_id[:8], len(self._kernels))
@@ -438,7 +443,9 @@ class KernelManager:
         request_line = json.dumps(request, ensure_ascii=False) + "\n"
 
         try:
+            session = kernel.next_session
             kernel.process.stdin.write(request_line.encode())
+            kernel.next_session = "reused"
             await kernel.process.stdin.drain()
         except (BrokenPipeError, ConnectionResetError, OSError):
             return "error", "❌ Kernel 进程已断开，环境已重置", []
@@ -474,7 +481,7 @@ class KernelManager:
                 or any(not isinstance(item, dict) for item in response.get('emit_payloads', []))):
                 return 'error','❌ Kernel 回复无法与原代码调用核对',[]
             import hashlib
-            response_observer({'request_id':req_id,'status':response['status'],
+            response_observer({'kernel_session':session,'request_id':req_id,'status':response['status'],
                 'code_sha256':hashlib.sha256(code.encode()).hexdigest()})
         return (
             response.get("status", "error"),
@@ -520,6 +527,9 @@ class KernelManager:
         if not kernel:
             return
 
+        self._retired[conversation_id] = None
+        if len(self._retired) > 256:
+            del self._retired[next(iter(self._retired))]
         if self._is_alive(kernel):
             try:
                 kernel.process.stdin.close()

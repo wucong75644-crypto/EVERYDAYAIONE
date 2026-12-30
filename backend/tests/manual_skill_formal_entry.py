@@ -246,8 +246,6 @@ async def formal_entry_acceptance(content_db, monkeypatch, *, customer_suite=Non
         monkeypatch.setattr(limiter,'enabled',False)
         http=httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://isolated-local-test')
         monkeypatch.setattr(ws,'get_db',lambda:syncdb)
-        async def get_async():return asyncdb
-        monkeypatch.setattr(ws,'get_async_db',get_async)
         async def capture_connection(_connection,event):env['events'].append(event);env['persist']()
         monkeypatch.setattr(ws_manager,'send_to_connection',capture_connection)
         with psycopg.connect(content_db) as c:

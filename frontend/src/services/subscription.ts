@@ -16,6 +16,7 @@ export async function getModels(): Promise<ModelListResponse> {
   return request({
     method: 'GET',
     url: '/models',
+    params: { include_audio_input: true },
   });
 }
 

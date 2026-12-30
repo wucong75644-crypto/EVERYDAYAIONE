@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import defaultdict
+from dataclasses import replace
 from typing import Any
 from urllib.parse import urlsplit
 
 from loguru import logger
 
-from .contracts import SearchProviderError, SearchResponse, SearchSource
+from .contracts import SearchProviderError, SearchResponse, SearchSource, SearchAttempts, attempts
 from .doubao_provider import DoubaoSearchProvider
 
 _UNTRUSTED_NOTICE = (
@@ -52,6 +53,8 @@ async def search_web(query: str, *, timeout: float) -> SearchResponse:
         raise SearchProviderError("等待网页搜索并发额度时已耗尽本次时间预算", retryable=True,
                                   status="timeout") from error
 
+    counter = SearchAttempts()
+    token = attempts.set(counter)
     try:
         remaining = timeout - (time.monotonic() - started)
         if remaining <= 0:
@@ -71,14 +74,16 @@ async def search_web(query: str, *, timeout: float) -> SearchResponse:
             result.provider, result.status, int((time.monotonic() - started) * 1000),
             len(result.sources), result.search_requests,
         )
-        return result
+        return replace(result, provider_attempts=counter.count)
     except SearchProviderError as error:
+        error.provider_attempts = counter.count
         logger.warning(
             "Web search failed | provider={} | status={} | elapsed_ms={} | retryable={}",
             provider, error.status, int((time.monotonic() - started) * 1000), error.retryable,
         )
         raise
     finally:
+        attempts.reset(token)
         _SEARCH_SLOTS.release()
 
 
@@ -117,6 +122,7 @@ async def _search_legacy(query: str, *, timeout: float) -> SearchResponse:
     # generated summary has been mapped sentence-by-sentence to those pages.
     return SearchResponse(
         answer=answer[:8_000],
+        answer_truncated=len(answer) > 8_000,
         sources=sources,
         search_queries=tuple(result.get("search_queries", [query]))[:8],
         provider="legacy_grounding",
@@ -153,6 +159,8 @@ def present_search_response(response: SearchResponse, *, query: str) -> tuple[st
             warning = "说明：搜索服务没有完整完成本次任务，仍可能缺少关键资料。"
         elif response.sources_truncated or response.status_reason == "source_limit":
             warning = "说明：来源数量超过返回上限，列表可能不完整。请谨慎使用。"
+        elif response.answer_truncated and sources and all(source.citation_spans for source in sources):
+            warning = "说明：引用仅对应展示的内容。"
         elif sources:
             warning = "说明：本次搜索拿到了来源，但来源没有与回答中的具体句子建立可验证映射。请谨慎使用。"
         elif answer:
@@ -175,10 +183,15 @@ def present_search_response(response: SearchResponse, *, query: str) -> tuple[st
 
     if not summary:
         summary = "搜索没有返回可用内容。"
+    if response.answer_truncated:
+        summary = "搜索正文已截断，仅展示部分内容。\n" + summary
     summary = f"{_UNTRUSTED_NOTICE}\n\n{summary}"
     metadata = {
         "provider": response.provider,
         "search_queries": [_clean(query, 500) for query in response.search_queries[:8]],
+        "logical_calls": 1,
+        "provider_attempts": response.provider_attempts,
+        "answer_truncated": response.answer_truncated,
         "search_requests": max(0, response.search_requests),
         "sources": source_rows,
         "status_reason": response.status_reason,

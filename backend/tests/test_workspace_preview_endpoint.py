@@ -47,8 +47,11 @@ def _build_app(workspace: Path):
 
 
 @pytest.fixture
-def workspace(tmp_path: Path) -> Path:
+def workspace(tmp_path: Path, monkeypatch) -> Path:
     """构造散客 workspace,内置 PDF + image 文件"""
+    from api.routes import file_browse
+    monkeypatch.setattr(file_browse, "get_db", lambda: None)
+    monkeypatch.setattr(file_browse, "active_task_identity", lambda db, user, org: user == "u-test" and org is None)
     user_hash = hashlib.md5("u-test".encode()).hexdigest()[:8]
     user_root = tmp_path / "personal" / user_hash
     (user_root / "下载" / "AI图片").mkdir(parents=True)

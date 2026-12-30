@@ -22,6 +22,8 @@ from tests.test_chat_execution_engine import _request
 
 
 def case(callback=None):
+    from tests.directed_case_fixture import prepare_directed_host
+    prepare_directed_host()
     b=bootstrap();r=actor(callback);r.task_bootstrap=b
     r.task_id=str(b.task_id);r.conversation_id=str(b.conversation_id);r.turn_id=str(uuid4())
     p=prepared();p.messages=[{'role':'system','content':'完整记忆、原上下文和已完成成果'}, {'role':'user','content':b.original_goal}]
@@ -136,6 +138,22 @@ async def test_invalid_resume_is_correctable_without_transferring_or_dispatching
     assert json.loads(result['content'])['code']=='TASK_FOLLOWUP_SOURCE_CHANGED'
     assert r.task_execution_state is None and getattr(r,'task_followup_candidate',None) is None
     h._execute_tool_calls.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_missing_resume_source_preserves_independent_read(monkeypatch):
+    r,p,h,req=case()
+    seen=[]
+    async def run(calls,*args,**kwargs):
+        seen.extend(calls)
+        return [(c,'查询结果',False,'查询结果') for c in calls]
+    h._execute_tool_calls.side_effect=run
+    monkeypatch.setattr('services.handlers.chat.execution_engine.compact_tool_context',AsyncMock())
+    await execute(r,p,h,req,[call('resume_task_execution',{'relation':'continue'},'resume'),
+                             call('web_search',{'query':'商品资料'},'search')])
+    assert [c['id'] for c in seen]==['search']
+    assert sum(bool(m.get('tool_calls')) for m in p.messages)==1
+    assert {m['tool_call_id'] for m in p.messages if m.get('role')=='tool'}=={'resume','search'}
 
 
 def test_rejected_unstarted_job_is_retired_but_accepted_job_is_never_discarded():
@@ -681,3 +699,31 @@ async def test_known_image_receipts_prevent_plan_only_automatic_resubmission(ope
     assert runtime.task_execution_state.status == expected
     assert runtime.task_execution_state.operations == state.operations
     assert runtime.task_execution_state.correction_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["waiting_approval", "waiting_dependencies"])
+async def test_committed_wait_without_terminal_ui_does_not_consume_another_round(monkeypatch, status):
+    from services.handlers.chat import execution_engine as engine
+    from services.handlers.chat.stream_session import StreamTotals
+
+    runtime, prepared, handler, request = case()
+    args = {"action": "update", "task_id": "missing", "definition": {"time_str": "09:05"}}
+    batch = [call("manage_scheduled_task", args, "modify")]
+    state = record_calls(None, runtime.task_bootstrap,
+                         [ToolCall("modify", "manage_scheduled_task", args)], build_capability_catalog())
+    read = AsyncMock(return_value=("", "", batch, set()))
+    monkeypatch.setattr(engine, "_read_turn", read)
+    blocks = []
+
+    async def commit_wait(**kwargs):
+        runtime.task_execution_state = state.model_copy(update={"status": status})
+        blocks.append({"type": "text", "text": "独立查询已交付"})
+
+    monkeypatch.setattr(engine, "_execute_tools", commit_wait)
+    await engine._run_loop(handler=handler, request=request, prepared=prepared,
+                           cancellation_event=runtime.cancellation_event, sink=CollectingExecutionSink(),
+                           totals=StreamTotals(), blocks=blocks, runtime=runtime)
+    read.assert_awaited_once()
+    assert runtime.task_execution_state.status == status
+    assert blocks == [{"type": "text", "text": "独立查询已交付"}]

@@ -1460,6 +1460,77 @@ describe('direct typing, parent insertion and outline entry',()=>{
  it('keeps the first typed character and subsequent letters in the rename input',async()=>{const user=userEvent.setup();show();await ready();pick();await user.keyboard('Ab');const input=screen.getByLabelText('节点标题');expect(fieldValue(input)).toBe('Ab');expect(input).toHaveFocus();await user.keyboard('{Enter}');await waitFor(()=>expect(f.api.command).toHaveBeenCalledWith('update_title',expect.objectContaining({object_id:'root',title:'Ab'}),expect.any(String)));});
  it('cancels a typed rename without changing the original topic',async()=>{show();await ready();const canvas=pick();fireEvent.keyDown(canvas,{key:'新'});expect(fieldValue(screen.getByLabelText('节点标题'))).toBe('新');fireEvent.keyDown(screen.getByLabelText('节点标题'),{key:'Escape'});expect(f.api.command).not.toHaveBeenCalled();expect(screen.getByRole('article',{name:'项目总纲'})).toBeInTheDocument();});
  it('supports IME entry and does not save on composition confirmation or lose the first character',async()=>{show();await ready();const canvas=pick();fireEvent.keyDown(canvas,{key:'Process',keyCode:229,isComposing:true});const input=screen.getByLabelText('节点标题');expect(input).toHaveFocus();fireEvent.compositionStart(input);changeField(input,{target:{value:'中文标题'}});fireEvent.keyDown(input,{key:'Enter',keyCode:229,isComposing:true});expect(f.api.command).not.toHaveBeenCalled();fireEvent.compositionEnd(input,{data:'中文标题'});fireEvent.keyDown(input,{key:'Enter'});expect(f.api.command).not.toHaveBeenCalled();await act(async()=>{await new Promise(resolve=>setTimeout(resolve,40));});fireEvent.keyDown(input,{key:'Enter'});await waitFor(()=>expect(f.api.command).toHaveBeenCalledWith('update_title',expect.objectContaining({title:'中文标题'}),expect.any(String)));});
+ async function composingTitle(kind: 'rename' | 'create') {
+   show(); await ready();
+   const canvas = pick();
+   fireEvent.keyDown(canvas, kind === 'rename' ? {key:'Process',keyCode:229,isComposing:true} : {key:'Tab'});
+   const input = screen.getByLabelText(kind === 'rename' ? '节点标题' : '新节点内容');
+   expect(input).toHaveFocus();
+   fireEvent.compositionStart(input);
+   changeField(input, {target:{value:'中文标题'}});
+   fireEvent.keyDown(input, {key:'Enter',keyCode:229,isComposing:true});
+   expect(f.api.command).not.toHaveBeenCalled();
+   return input;
+ }
+ it.each([0, 29, 30, 40, 500])('supports IME entry without saving the confirmation after %dms', async delay => {
+   const input = await composingTitle('rename');
+   const now = Date.now();
+   const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+   try {
+     fireEvent.compositionEnd(input, {data:'中文标题'});
+     clock.mockReturnValue(now + delay);
+     fireEvent.keyDown(input, {key:'Enter'});
+     expect(f.api.command).not.toHaveBeenCalled();
+     expect(fieldValue(input)).toBe('中文标题');
+     fireEvent.keyUp(input, {key:'Enter'});
+     clock.mockReturnValue(now + delay + 40);
+     fireEvent.keyDown(input, {key:'Enter'});
+   } finally { clock.mockRestore(); }
+   await waitFor(() => expect(f.api.command).toHaveBeenCalledWith('update_title',expect.objectContaining({title:'中文标题'}),expect.any(String)));
+   expect(f.api.command).toHaveBeenCalledTimes(1);
+ });
+ it.each(['rename', 'create'] as const)('submits an intentional Enter immediately after IME key release for %s', async kind => {
+   const input = await composingTitle(kind);
+   const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+   try {
+     fireEvent.compositionEnd(input, {data:'中文标题'});
+     fireEvent.keyUp(input, {key:'Enter'});
+     fireEvent.keyDown(input, {key:'Enter'});
+   } finally { clock.mockRestore(); }
+   await waitFor(() => expect(f.api.command).toHaveBeenCalledTimes(1));
+ });
+ it.each(['candidate', 'cancel', 'legacy', 'repeat', 'blur'] as const)('keeps a separate Enter usable after IME %s', async scenario => {
+   show(); await ready();
+   const canvas = pick();
+   fireEvent.keyDown(canvas, {key:'F2'});
+   const input = screen.getByLabelText('节点标题');
+   fireEvent.compositionStart(input);
+   changeField(input, {target:{value:'选词'}});
+   if (scenario === 'repeat' || scenario === 'blur') {
+     fireEvent.keyDown(input, {key:'Process',code:'Enter',keyCode:229});
+     if (scenario === 'blur') {
+       fireEvent.blur(input);
+       expect(f.api.command).not.toHaveBeenCalled();
+       fireEvent.focus(input);
+     }
+   }
+   fireEvent.compositionEnd(input, {data:scenario === 'cancel' ? '' : '选词'});
+   if (scenario === 'legacy') {
+     fireEvent.keyDown(input, {key:'Enter',keyCode:229});
+     fireEvent.keyUp(input, {key:'Enter'});
+   } else if (scenario === 'repeat') {
+     fireEvent.keyDown(input, {key:'Enter',repeat:true});
+     fireEvent.keyDown(input, {key:'Enter',repeat:true});
+     fireEvent.keyUp(input, {key:'Enter'});
+   } else if (scenario === 'cancel') {
+     changeField(input, {target:{value:'重新输入'}});
+   }
+   expect(f.api.command).not.toHaveBeenCalled();
+   fireEvent.keyDown(input, {key:'Enter'});
+   await waitFor(() => expect(f.api.command).toHaveBeenCalledWith('update_title',
+     expect.objectContaining({title:scenario === 'cancel' ? '重新输入' : '选词'}),expect.any(String)));
+   expect(f.api.command).toHaveBeenCalledTimes(1);
+ });
  it.each([{metaKey:true},{ctrlKey:true}])('inserts a parent through the platform shortcut %o with one command',async modifier=>{show();await ready();const canvas=pick();fireEvent.keyDown(canvas,{key:'Enter',...modifier});const input=await screen.findByLabelText('父主题标题');expect(input).toHaveFocus();changeField(input,{target:{value:'归纳'}});fireEvent.keyDown(input,{key:'Enter'});await waitFor(()=>expect(f.api.command).toHaveBeenCalledWith('insert_parent',expect.objectContaining({object_id:'root',expected_revision:1,parent_id:null,topics:[expect.objectContaining({title:'归纳',parent_index:-1})]}),expect.any(String)));expect(f.api.command).toHaveBeenCalledTimes(1);});
  it('keeps title edits made during parent insertion and next saves the wrapper rather than inserting again',async()=>{
   let finish!:(v:unknown)=>void;f.api.command.mockReturnValueOnce(new Promise(resolve=>{finish=resolve;}));show();await ready();const canvas=pick();fireEvent.keyDown(canvas,{key:'Enter',ctrlKey:true});const input=screen.getByLabelText('父主题标题');changeField(input,{target:{value:'先保存'}});fireEvent.keyDown(input,{key:'Enter'});await waitFor(()=>expect(f.api.command).toHaveBeenCalledTimes(1));changeField(input,{target:{value:'保存期间继续修改'}});f.api.scene.mockResolvedValue({...initial,nodes:[{...node,parent_id:'wrapper',revision:2},{...node,id:'wrapper',node_id:'pw',title:'先保存'}]});await act(async()=>{finish({success:true,data:{object_id:'wrapper'}});});const edit=await screen.findByLabelText('节点标题');expect(fieldValue(edit)).toBe('保存期间继续修改');fireEvent.keyDown(edit,{key:'Enter'});await waitFor(()=>expect(f.api.command).toHaveBeenCalledWith('update_title',expect.objectContaining({object_id:'wrapper',expected_revision:1,title:'保存期间继续修改'}),expect.any(String)));expect(f.api.command.mock.calls.filter(c=>c[0]==='insert_parent')).toHaveLength(1);

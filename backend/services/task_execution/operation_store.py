@@ -24,22 +24,32 @@ class TaskOperationPersistenceError(RuntimeError):
     """Unknown commit outcome; never interpreted as permission to redo IO."""
 
 
+def rejection_source(result: ToolResult) -> str | None:
+    """Select the required proof, never a retry right. SQL rechecks under the ledger lock."""
+    execution = result.execution
+    if (result.kind != 'agent' or result.status != 'error' or result.exception is not None
+            or execution.status != 'succeeded' or not execution.handler_started
+            or execution.cancelled or execution.cached or execution.replayed):
+        return None
+    meta = result.metadata
+    if (meta.get('accepted') is True or meta.get('completed') is True
+            or meta.get('submission_state') not in (None, 'not_accepted', 'not_dispatched', 'not_started')):
+        return None
+    name = result.audit.get('tool_name')
+    if name in ('generate_image', 'generate_video'):
+        if (meta.get('accepted') is False and meta.get('completed') is False
+                and meta.get('submission_state') == 'not_accepted'
+                and meta.get('task_id') is None and meta.get('message_id') is None):
+            return 'media'
+        return None
+    # Legacy adapters may lack a submission state. Only their domain ledger
+    # or the bound kernel acknowledgement can prove a non-send.
+    return {'agent_reach': 'reach', 'code_execute': 'sandbox', 'erp_execute': 'native',
+            'file_delete': 'native', 'restore_file': 'native'}.get(name)
+
+
 def image_rejected_before_acceptance(result):
-    metadata = result.metadata
-    return (result.audit.get('tool_name') == 'generate_image' and result.kind == 'agent'
-        and result.status == 'error' and result.exception is None
-        and result.execution.status == 'succeeded' and result.execution.handler_started
-        and not result.execution.cancelled and not result.execution.cached and not result.execution.replayed
-        and metadata.get('accepted') is False and metadata.get('completed') is False
-        and metadata.get('submission_state') == 'not_accepted'
-        and metadata.get('task_id') is None and metadata.get('message_id') is None)
-
-
-def reach_rejection_candidate(result):
-    # The SQL bridge separately requires a linked native not_dispatched record.
-    return (result.audit.get('tool_name')=='agent_reach' and result.kind=='agent' and result.status=='error'
-        and result.exception is None and result.execution.status=='succeeded' and result.execution.handler_started
-        and not result.execution.cancelled and not result.execution.cached and not result.execution.replayed)
+    return result.audit.get('tool_name') == 'generate_image' and rejection_source(result) == 'media'
 
 
 @dataclass(frozen=True)
@@ -59,6 +69,40 @@ class TaskOperationStore:
         self.turn_id = UUID(str(turn_id))
         self.registry = registry
 
+    async def interrupted_declarations(self, owner):
+        """Serialize with capture, handoff and native reservations on the Actor fence."""
+        from core.db_scope import AsyncScopedConnectionPool
+        db = task_database(self.db, owner)
+        pool = AsyncScopedConnectionPool(db.pool, db.scope)
+        async with pool.connection() as connection:
+            async with connection.cursor() as cursor:
+                await cursor.execute("""
+                    SELECT id FROM tasks WHERE id=%s AND user_id=%s AND conversation_id=%s
+                      AND execution_token=%s AND status='running' AND lease_expires_at>clock_timestamp()
+                    FOR UPDATE""", (self.task_id, owner.actor_user_id, owner.conversation_id, self.execution_token))
+                if not await cursor.fetchone():
+                    raise ConversationStopRequested('ownership_lost')
+                await cursor.execute("""
+                    SELECT state FROM conversation_turn_checkpoints
+                    WHERE task_id=%s AND turn_id=%s FOR UPDATE""", (self.task_id, self.turn_id))
+                checkpoint = await cursor.fetchone()
+                if not checkpoint:
+                    return None, set()
+                await cursor.execute("""
+                    SELECT tool_call_id FROM tool_invocations WHERE task_id=%s AND turn_id=%s
+                    """, (self.task_id, self.turn_id))
+                started = {row['tool_call_id'] for row in await cursor.fetchall()}
+                await cursor.execute("SELECT state FROM agent_task_states WHERE owner_task_id=%s", (self.task_id,))
+                active = await cursor.fetchone()
+                state = active['state'] if active else None
+                if state != checkpoint['state'].get('_task_execution'):
+                    return None, set()
+                if state:
+                    steps = {op['step_id'] for op in state.get('operations', ())}
+                    steps.update(result['step_id'] for result in state.get('results', ()))
+                    started.update(b['call_id'] for b in state.get('call_bindings', ()) if b['step_id'] in steps)
+                return checkpoint['state'], started
+
     async def reach_receipt(self,state,operation_id):
         value=await self._rpc('read_agent_task_reach_receipt',state,{'p_operation_id':operation_id})
         if value.get('outcome')!='found' or not isinstance(value.get('proof'),dict):
@@ -71,10 +115,11 @@ class TaskOperationStore:
             raise TaskError('TASK_SCHEDULED_RECEIPT_UNCONFIRMED')
         return value['proof']
 
-    async def native_write_receipt(self,state,operation_id):
+    async def native_write_receipt(self,state,operation_id,*,allow_missing=False):
         operation=next((op for op in state.operations if op.id==operation_id),None)
         rpc={'file_delete':'read_agent_task_file_delete','generate_video':'read_agent_task_video'}.get(operation.tool_name if operation else '', 'read_agent_task_native_write')
         value=await self._rpc(rpc,state,{'p_operation_id':operation_id})
+        if allow_missing and value.get('outcome') == 'not_found':return None
         if value.get('outcome')!='found' or not isinstance(value.get('proof'),dict):raise TaskError('TASK_NATIVE_WRITE_PROOF_UNCONFIRMED')
         return value['proof']
 
@@ -180,8 +225,8 @@ class TaskOperationStore:
         if updated.receipt_ref!='task:'+str(child):raise TaskOperationPersistenceError('TASK_OPERATION_RECEIPT_INVALID')
         return self._confirmed(value,expected,updated,{'reconciled'})
 
-    async def begin(self, state, *, step_id, effect_key, effect_version, call):
-        spec = self.registry.get(call.name)
+    async def begin(self, state, *, step_id, effect_key, effect_version, call, registry=None):
+        spec = (self.registry if registry is None else registry).get(call.name)
         if spec is None or not spec.capability:
             raise TaskError('TASK_EFFECT_CAPABILITY_MISMATCH')
         candidate, operation, action = reserve_operation(state, expected_revision=state.revision,
@@ -205,6 +250,30 @@ class TaskOperationStore:
         })
         return self._confirmed(result, candidate, operation,
             {'execute'} if action == 'reserve' else {'replay', 'reconcile'})
+
+    async def reconcile_mcp(self, state, operation, result, status):
+        """Commit the first observation or a later original-order lookup under the same fence."""
+        from services.tools.result_payload import encode_result
+        from .mcp_write_proof import is_mcp_write
+        if operation not in state.operations or not is_mcp_write(operation):
+            raise TaskError("TASK_OPERATION_RESULT_SCOPE_MISMATCH")
+        reference = "mcp:" + operation.id if status in ("accepted", "completed") else None
+        candidate = record_operation(state, operation.id, owner_task_id=operation.owner_task_id,
+                                     status=status, receipt_ref=reference)
+        payload = encode_result(result)
+        audit = payload["tool_result"]["audit"]
+        if (audit["task_id"] != str(operation.owner_task_id) or audit["tool_name"] != operation.tool_name
+                or audit["tool_call_id"] != operation.invocation_id or audit["args_hash"] != operation.arguments_sha256
+                or audit["actor_user_id"] != str(state.actor_user_id) or audit["org_id"] != str(state.org_id)
+                or audit["workspace_owner_id"] != state.execution_identity.workspace_owner_id
+                or audit["conversation_id"] != str(state.conversation_id)):
+            raise TaskError("TASK_OPERATION_RESULT_SCOPE_MISMATCH")
+        value = await self._rpc("reconcile_agent_mcp_operation", state, {
+            "p_operation_id": operation.id, "p_status": status, "p_receipt_ref": reference,
+            "p_result": Jsonb(payload), "p_error_message": "",
+        })
+        updated = next(op for op in candidate.operations if op.id == operation.id)
+        return self._confirmed(value, candidate, updated, {"reconciled"})
 
     async def complete_invocation(self, state, *, operation_id, result: ToolResult, status, receipt_ref=None):
         """Record the initial native invocation, not a later child completion.
@@ -233,18 +302,23 @@ class TaskOperationStore:
         if operation.tool_name=='code_execute':
             from .sandbox_operations import phase as sandbox_phase
             observed=sandbox_phase(result)
-        native_rejection=False
-        if status=='failed_before_dispatch' and operation.tool_name in {'erp_execute','restore_file','file_delete'} and result.kind=='agent' and result.status=='error' and result.exception is None:
-            proof=await self.native_write_receipt(state,operation.id)
-            if operation.tool_name=='file_delete':from .file_deletions import validate_proof
-            elif operation.tool_name=='restore_file':from .file_restores import validate_proof
-            else:from .native_writes import validate_proof
-            validate_proof(state,operation,proof)
-            native_rejection=proof.get('phase')=='prepared' and result.execution.status=='succeeded' and result.execution.handler_started and not result.execution.cancelled and not result.execution.cached and not result.execution.replayed
-        from .video_operations import rejected as video_rejected
-        if status == 'failed_before_dispatch' and (receipt_ref is not None or not (
-                image_rejected_before_acceptance(result) or video_rejected(result) or reach_rejection_candidate(result) or observed=='not_started' or native_rejection)):
-            raise TaskError('TASK_OPERATION_REJECTION_UNVERIFIED')
+        if status == 'failed_before_dispatch':
+            source = rejection_source(result)
+            if receipt_ref is not None or not source or (source == 'sandbox' and observed != 'not_started'):
+                raise TaskError('TASK_OPERATION_REJECTION_UNVERIFIED')
+            # Reach has already checked the linked receipt in its adapter. The
+            # transaction independently requires a matching native ID and code.
+            if source == 'native':
+                proof = await self.native_write_receipt(state, operation.id)
+                if operation.tool_name == 'file_delete':
+                    from .file_deletions import validate_proof
+                elif operation.tool_name == 'restore_file':
+                    from .file_restores import validate_proof
+                else:
+                    from .native_writes import validate_proof
+                validate_proof(state, operation, proof)
+                if proof.get('phase') != 'prepared':
+                    raise TaskError('TASK_OPERATION_REJECTION_UNVERIFIED')
         if status not in {'uncertain', 'failed_before_dispatch'} and (result.exception is not None or (result.error is not None and observed!='finished')
                 or result.execution.status != 'succeeded' or result.execution.cancelled):
             raise TaskError('TASK_OPERATION_SUCCESS_UNVERIFIED')

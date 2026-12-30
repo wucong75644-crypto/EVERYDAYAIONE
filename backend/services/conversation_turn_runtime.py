@@ -204,8 +204,8 @@ class ConversationTurnRuntime:
             payload = {**copy.deepcopy(self.checkpoint_base),**dict(replay_payload)}
             knowledge_input_provider = getattr(self, 'knowledge_input_provider', None)
             if knowledge_input_provider is not None:
-                from services.knowledge_workspace.input_facts import CHECKPOINT_KEY
-                payload[CHECKPOINT_KEY] = knowledge_input_provider()
+                from services.knowledge_workspace.input_facts import update_checkpoint
+                update_checkpoint(payload, knowledge_input_provider())
             for key in ('checkpoint_kind','result_content','usage','credits_cost','tool_digest'):
                 if key not in replay_payload:payload.pop(key,None)
             if self.task_revision_review is None:payload.pop('_task_revision_review',None)
@@ -248,6 +248,8 @@ class ConversationTurnRuntime:
                         payload['_ecom_workflow'] = self.workflow_projection
             if self.mcp_invocations:
                 payload["mcp_invocations"] = list(self.mcp_invocations.values())
+            from services.handlers.chat.managed_receipts import checkpoint_copy
+            payload = checkpoint_copy(payload)
             result = await self._replay_checkpoint_callback(point, payload)
             if result.get('outcome') == 'saved':
                 self.replay_save_sequence += 1
@@ -263,6 +265,9 @@ class ConversationTurnRuntime:
                 if result.get('outcome') != 'saved':
                     raise RuntimeError('SKILL_COMPOSITION_NOT_SAVED')
                 self.committed_composition_revision = payload['_skill_composition']['revision']
+            if (point == SafePoint.AFTER_SKILL_ACTIVATION and self.skill_runtime is not None
+                    and result.get('outcome') != 'saved'):
+                raise RuntimeError('SKILL_ACTIVATION_NOT_SAVED')
             if '_task_execution' in payload:
                 if result.get('outcome') != 'saved':
                     raise RuntimeError('TASK_EXECUTION_NOT_SAVED')
@@ -284,12 +289,10 @@ class ConversationTurnRuntime:
                 self.push(command)
 
         for command in self.inbox.drain():
-            self.applied_commands.append(command)
             if command.command_type.value == "subtask_completed":
                 self._record_subtask_completion(command)
             captured_steer = False
             if command.command_type is CommandType.STEER:
-                self.knowledge_input_changed = True
                 message = (command.payload or {}).get("message")
                 if not isinstance(message, str) or not message.strip():
                     raise RuntimeError("ACTOR_STEER_PAYLOAD_INVALID")
@@ -298,17 +301,26 @@ class ConversationTurnRuntime:
                 if managed:
                     if self.task_user_change_capture is None or not command.event_id:
                         raise RuntimeError('TASK_USER_CHANGE_CAPTURE_REQUIRED')
-                    from services.task_execution.user_changes import merge
+                    from services.task_execution.user_changes import WithdrawnSteer, merge
                     root = self.task_execution_state.root_task_id if self.task_execution_state is not None else self.task_bootstrap.task_id
                     prior = {i.event_id for i in self.task_user_changes.items} if self.task_user_changes else set()
-                    inbox = await self.task_user_change_capture(command.event_id)
-                    self.task_user_changes = merge(self.task_user_changes, inbox, root_task_id=root)
+                    try:
+                        inbox = await self.task_user_change_capture(command.event_id)
+                    except WithdrawnSteer:
+                        continue
+                    merged = merge(self.task_user_changes, inbox, root_task_id=root)
+                    if not any(str(item.event_id) == str(command.event_id)
+                               and str(item.owner_task_id) == str(self.task_id) for item in merged.items):
+                        raise RuntimeError('TASK_USER_CHANGE_CAPTURE_UNCONFIRMED')
+                    self.task_user_changes = merged
                     self._steer_messages.extend(i.message for i in self.task_user_changes.items if i.event_id not in prior and not i.delivered)
                     captured_steer = True  # Same transaction saved the source and acknowledged it.
                 else:
                     if command.payload.get('attachments'):
                         raise RuntimeError('STEER_ATTACHMENT_CHECKPOINT_REQUIRED')
                     self._steer_messages.append(message.strip())
+                self.knowledge_input_changed = True
+            self.applied_commands.append(command)
             self.state = reduce_command(self.state, command)
             if self.state in {
                 ConversationState.CANCELLING,

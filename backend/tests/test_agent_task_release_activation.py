@@ -11,7 +11,7 @@ from tests.test_production_env_safety import ENV
 ROOT=Path(__file__).resolve().parents[2]
 
 
-def invoke(tmp_path,*,enabled=True,failure=0,kie_failure=0):
+def invoke(tmp_path,*,enabled=True,failure=0,kie_failure=0,maintenance_failure=0,cutover=True):
     source=(ROOT/'deploy/deploy.sh').read_text().rsplit('main "$@"',1)[0]
     stubs='''
 remote_exec() {
@@ -21,20 +21,26 @@ remote_exec() {
   cat > "$PATCH"
   return "$FAILURE"
 }
+maintenance_services() {
+  printf 'maintenance %s\\n' "$*" >> "$TRACE"
+  return "$MAINTENANCE_FAILURE"
+}
+cutover=$CUTOVER
 ENABLE_KNOWLEDGE=false
 ENABLE_AGENT_TASK_EXECUTION=$ENABLED
 EVERYDAYAI_RELEASE_LOCK_TOKEN=owned-test-token
 deploy_backend
 '''
     result=subprocess.run(['bash','-s'],input=source+stubs,text=True,capture_output=True,cwd=ROOT,
-        env={**os.environ,'TRACE':str(tmp_path/'trace'),'PATCH':str(tmp_path/'patch'),'ENABLED':'true' if enabled else 'false','FAILURE':str(failure),'KIE_FAILURE':str(kie_failure)},timeout=10)
+        env={**os.environ,'CUTOVER':str(cutover).lower(),'TRACE':str(tmp_path/'trace'),'PATCH':str(tmp_path/'patch'),'ENABLED':'true' if enabled else 'false','FAILURE':str(failure),'KIE_FAILURE':str(kie_failure),'MAINTENANCE_FAILURE':str(maintenance_failure)},timeout=10)
     return result,(tmp_path/'trace').read_text().splitlines()
 
 
 def test_explicit_activation_patches_only_three_keys_between_prepare_and_restart(tmp_path):
     result,trace=invoke(tmp_path)
     assert result.returncode==0
-    assert len(trace)==4 and trace[0]==trace[3]=='bash'
+    assert len(trace)==4 and trace[0]=='bash'
+    assert trace[3:]==['maintenance start']
     assert trace[1].endswith('deploy/configure-kie-mcp.py --lock-token owned-test-token')
     assert trace[2].endswith('deploy/env-patch.py --lock-token owned-test-token')
     patch=json.loads((tmp_path/'patch').read_text())
@@ -50,7 +56,7 @@ def test_explicit_activation_patches_only_three_keys_between_prepare_and_restart
 def test_default_release_does_not_patch_flags(tmp_path):
     result,trace=invoke(tmp_path,enabled=False)
     assert result.returncode==0 and len(trace)==3
-    assert trace[0]==trace[2]=='bash'
+    assert trace[0]=='bash' and trace[2:]==['maintenance start']
     assert trace[1].endswith('deploy/configure-kie-mcp.py --lock-token owned-test-token')
     assert not (tmp_path/'patch').exists()
 
@@ -73,3 +79,19 @@ def test_kie_configuration_failure_stops_before_activation_or_restart(tmp_path):
     assert trace[0]=='bash'
     assert trace[-1].endswith('deploy/configure-kie-mcp.py --lock-token owned-test-token')
     assert not (tmp_path/'patch').exists()
+
+
+def test_maintenance_denial_stops_before_restart(tmp_path):
+    result,trace=invoke(tmp_path, enabled=False, maintenance_failure=42)
+    assert result.returncode==42
+    assert len(trace)==3 and trace[0]=='bash'
+    assert trace[1].endswith('deploy/configure-kie-mcp.py --lock-token owned-test-token')
+    assert trace[-1]=='maintenance start'
+    assert not (tmp_path/'patch').exists()
+
+
+def test_normal_restart_without_cutover(tmp_path):
+    result,trace=invoke(tmp_path, enabled=False, cutover=False)
+    assert result.returncode==0 and len(trace)==3
+    assert trace[0]==trace[2]=='bash'
+    assert trace[1].endswith('deploy/configure-kie-mcp.py --lock-token owned-test-token')

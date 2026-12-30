@@ -547,24 +547,31 @@ def test_reference_order_repair_identifies_exact_missing_literal():
 
 async def test_main_model_gets_planner_only_after_skill_activation():
     from config.chat_tools import get_core_tools
-    from services.handlers.chat.execution_engine import _apply_skill_context
+    from services.handlers.chat.execution_engine import _apply_skill_context, _turn_registry
+    from services.skills.coordination import ActionContext
+    from tests.test_chat_execution_engine import _request
     from services.handlers.chat.tool_loop import prepare_tool_turn
     from tests.test_skill_runtime import Source, state, item, activate
     from tests.test_skill_runtime_actor import actor, prepared
     assert 'plan_ecommerce_images' not in {t['function']['name'] for t in get_core_tools()}
     tools = ('get_conversation_context', 'plan_ecommerce_images', 'generate_image')
     runtime = actor()
-    runtime.skill_runtime = state(Source([item('ecommerce-main-images', tools=tools)], body='Use the planner.'),
+    runtime.skill_runtime = state(Source([item('ecommerce-main-images', tools=tools, coordination={
+        'kind':'workflow', 'claims':[{'scope':'image.planning','method':'ecommerce.server_plan','actions':['plan']}],
+    })], body='Use the planner.'),
         platform_tool_names=tools)
     await runtime.skill_runtime.initialize()
     p = prepared()
     p.execution_context = replace(p.execution_context, feature_flags={
         'ecom_image_planning_enabled': True, 'chat_image_async_enabled': True})
-    assert (await runtime.skill_runtime.activate(activate('ecommerce-main-images')))['ok']
+    assert 'plan_ecommerce_images' not in _turn_registry(p, runtime, _request())[2]
+    assert (await runtime.skill_runtime.activate(activate('ecommerce-main-images'),
+        action=ActionContext(action='plan', source='workflow')))['ok']
     _apply_skill_context(p, runtime.skill_runtime)
-    advertised = prepare_tool_turn(core_tools=p.core_tools, discovered_names=p.tool_context.discovered_tools,
+    advertised = prepare_tool_turn(core_tools=p.core_tools, discovered_names=_turn_registry(p, runtime, _request())[2],
         org_id='org-1', turn=1, messages=p.messages, tool_context=p.tool_context,
         permission=p.permission, execution_context=p.execution_context)
+    assert 'generate_image' not in {t['function']['name'] for t in advertised}
     assert 'plan_ecommerce_images' in {t['function']['name'] for t in advertised}
 
 

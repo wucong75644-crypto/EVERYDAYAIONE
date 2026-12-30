@@ -1,4 +1,5 @@
 """Personal MCP orchestration: callbacks wake reconciliation; provider reads prove results."""
+from core.database_guard import require_database_ready
 import asyncio
 import json
 import re
@@ -195,6 +196,7 @@ async def worker_loop():
     async def worker():
         while True:
             try:
+                require_database_ready()
                 row = await store.claim()
                 if row:
                     async with asyncio.timeout(150):

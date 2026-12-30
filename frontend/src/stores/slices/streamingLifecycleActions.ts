@@ -169,7 +169,8 @@ export function createStreamingLifecycleActions(
         agentStepHint.delete(conversationId);
         const suggestions = new Map(state.suggestions);
         suggestions.delete(conversationId);
-        const toolConfirmRequest = state.toolConfirmRequest?.conversationId === conversationId
+        const toolConfirmRequest = !state.toolConfirmRequest?.queuedConversationIds
+          && state.toolConfirmRequest?.conversationId === conversationId
           ? null
           : state.toolConfirmRequest;
 

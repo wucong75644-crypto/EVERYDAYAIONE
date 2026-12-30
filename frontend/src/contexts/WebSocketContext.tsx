@@ -10,9 +10,10 @@
  * 消息处理器逻辑提取到 wsMessageHandlers.ts
  */
 
-import { createContext, useContext, useEffect, useRef, useCallback, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, useCallback, type ReactNode } from 'react';
 import { useWebSocket, type WSMessageType, type WSMessage } from '../hooks/useWebSocket';
 import { useMessageStore, normalizeMessage, type Message } from '../stores/useMessageStore';
+import { matchesStoredOwner } from '../utils/accessToken';
 import { useAuthStore } from '../stores/useAuthStore';
 import { useTaskRestorationStore } from '../stores/useTaskRestorationStore';
 import {
@@ -22,14 +23,15 @@ import {
   taskRecoveryContext,
   type RestorationResult,
 } from '../utils/taskRestoration';
-import { getMessages } from '../services/message';
+import { readLatestMessages, mergeLatest } from '../utils/messageHistory';
 import { logger } from '../utils/logger';
-import { applyFormSubmitResult } from '../utils/messageUtils';
+import { publishFormResult, type FormReceipt } from './formReceipts';
 import { notifyChangeSetUpdated } from '../services/changeSetEvents';
 import { createWSMessageHandlers } from './wsMessageHandlers';
 import type { DeliveryCursor } from './wsMessageHandlerShared';
 import { useTaskStatusSync } from '../hooks/useTaskStatusSync';
 import { useConversationResultSync } from '../hooks/useConversationResultSync';
+import { ToolConfirmationQueue, clearConfirmationIndex } from './toolConfirmationQueue';
 import ToolConfirmModal from '../components/chat/modals/ToolConfirmModal';
 
 /** 操作上下文（供完成回调使用） */
@@ -285,13 +287,15 @@ export function WebSocketProvider({ children }: WebSocketProviderProps) {
     for (const cid of completedConversations) {
       try {
         const messagesBeforeRead = useMessageStore.getState().messages[cid];
-        const response = await getMessages(cid, 30, 0);
+        const response = await readLatestMessages(cid, scope, () => scope === taskRecoveryContext());
         if (scope !== taskRecoveryContext()) return;
         if (useMessageStore.getState().streamingMessages !== bindings
             || useMessageStore.getState().messages[cid] !== messagesBeforeRead) continue;
         if (response?.messages) {
           const messagesAsc = [...response.messages].map(normalizeMessage).reverse();
-          store.setMessagesForConversation(cid, messagesAsc, response.messages.length >= 30);
+          store.setMessagesForConversation(cid, mergeLatest(messagesBeforeRead, messagesAsc, bindings.get(cid)),
+            store.cacheMetadata?.[cid]?.hasMore ?? response.messages.length >= 30);
+          if (store.currentConversationId !== cid && messagesAsc.length) store.markConversationUnread(cid);
         }
       } catch (error) {
         logger.error('ws:reconnect', 'Failed to refresh messages', error, {
@@ -306,39 +310,6 @@ export function WebSocketProvider({ children }: WebSocketProviderProps) {
     operationContextRef.current.set(taskId, context);
     logger.debug('ws:operation', 'registered', { taskId, type: context.type });
   }, []);
-
-  // 工具确认弹窗回调
-  const toolConfirmRequest = useMessageStore((s) => s.toolConfirmRequest);
-
-  const handleToolConfirm = useCallback((toolCallId: string) => {
-    const request = useMessageStore.getState().toolConfirmRequest;
-    if (!request || request.toolCallId !== toolCallId) return;
-    ws.send({
-      type: 'tool_confirm_response' as const,
-      payload: {
-        tool_call_id: toolCallId,
-        task_id: request.taskId,
-        conversation_id: request.conversationId,
-        approved: true,
-      },
-    });
-    useMessageStore.getState().setToolConfirmRequest(null);
-  }, [ws]);
-
-  const handleToolReject = useCallback((toolCallId: string) => {
-    const request = useMessageStore.getState().toolConfirmRequest;
-    if (!request || request.toolCallId !== toolCallId) return;
-    ws.send({
-      type: 'tool_confirm_response' as const,
-      payload: {
-        tool_call_id: toolCallId,
-        task_id: request.taskId,
-        conversation_id: request.conversationId,
-        approved: false,
-      },
-    });
-    useMessageStore.getState().setToolConfirmRequest(null);
-  }, [ws]);
 
   // 用户打断（steer）— InputArea 通过 CustomEvent 触发
   useEffect(() => {
@@ -365,76 +336,52 @@ export function WebSocketProvider({ children }: WebSocketProviderProps) {
     };
   }, [ws]);
 
-  // 表单提交 — FormBlock 通过 CustomEvent 触发
+  const subscribeForm = ws.subscribe;
   useEffect(() => {
-    const handler = (e: Event) => {
-      const {
-        formType, formData, formId, messageId, conversationId, action,
-      } = (e as CustomEvent).detail;
-      if (!formType || !formId || !messageId || !conversationId || !action) return;
-
-      ws.send({
-        type: 'form_submit' as const,
-        payload: {
-          form_type: formType,
-          form_data: formData || {},
-          form_id: formId,
-          message_id: messageId,
-          conversation_id: conversationId,
-          action,
-        },
-      });
-      logger.info('ws:form', 'form interaction sent', { formType, formId, action });
+    const current = () => {
+      const auth = useAuthStore.getState();
+      return !!userId && auth.user?.id === userId && auth.currentOrgId === currentOrgId
+        && auth.isAuthenticated && matchesStoredOwner(userId, currentOrgId);
     };
-    window.addEventListener('chat:form-submit', handler);
-    return () => window.removeEventListener('chat:form-submit', handler);
-  }, [ws]);
-
-  // 表单提交结果 — 后端返回 form_submit_result → 派发到 FormBlock
-  useEffect(() => {
-    const unsub = ws.subscribe('form_submit_result' as never, (msg) => {
-      const payload = msg.payload as {
-        success?: boolean;
-        message?: string;
-        status?: 'open' | 'submitting' | 'cancelled' | 'submitted';
-        form_id?: string;
-        message_id?: string;
-        conversation_id?: string;
-        next_form?: import('../types/message').FormPart;
-        change_set_id?: string;
-      };
-      if (payload?.form_id && payload.message_id && payload.conversation_id) {
-        const store = useMessageStore.getState();
-        const message = store.messages[payload.conversation_id]?.find(
-          (item) => item.id === payload.message_id,
-        );
-        if (message) {
-          const content = applyFormSubmitResult(message.content, {
-            formId: payload.form_id,
-            success: payload.success === true,
-            status: payload.status,
-            message: payload.message,
-            nextForm: payload.next_form,
-            changeSetId: payload.change_set_id,
-          });
-          if (content !== message.content) {
-            store.updateMessage(payload.message_id, { content });
-          }
-        } else {
-          // 用户在提交完成前切走或缓存被淘汰时，下一次打开必须读取数据库事实。
-          store.markForceRefresh(payload.conversation_id);
-        }
+    const handler = (event: Event) => {
+      const { formType, formData, formId, messageId, conversationId, action } = (event as CustomEvent).detail;
+      if (!formType || !formId || !messageId || !conversationId || !action) return;
+      let sent = false;
+      try {
+        sent = current() && wsRef.current.send({
+          type: 'form_submit',
+          payload: {
+            form_type: formType, form_data: formData || {}, form_id: formId,
+            message_id: messageId, conversation_id: conversationId, action,
+          },
+        });
+      } catch { /* The socket can close between the ready check and send. */ }
+      if (sent) {
+        // A remount must resolve the original request before another write.
+        useMessageStore.getState().markForceRefresh(conversationId);
+      } else {
+        publishFormResult({
+          form_id: formId, message_id: messageId, conversation_id: conversationId,
+          success: false, status: 'open', message: (action === 'cancel' ? '取消' : '提交') + '未送出，输入已保留。',
+        }, false);
       }
-      if (payload?.change_set_id) {
-        notifyChangeSetUpdated({ changeSetId: payload.change_set_id, source: 'form_submit_result' });
-      }
-      window.dispatchEvent(
-        new CustomEvent('chat:form-submit-result', { detail: payload }),
-      );
-      logger.info('ws:form', 'form_submit_result', { success: payload?.success, formId: payload?.form_id });
+    };
+    const stop = subscribeForm('form_submit_result', msg => {
+      if (!current()) return;
+      const receipt = msg.payload as unknown as FormReceipt;
+      if (msg.conversation_id && msg.conversation_id !== receipt?.conversation_id) return;
+      publishFormResult(receipt);
     });
-    return unsub;
-  }, [ws]);
+    window.addEventListener('chat:form-submit', handler);
+    return () => {
+      stop();
+      window.removeEventListener('chat:form-submit', handler);
+    };
+  }, [subscribeForm, userId, currentOrgId]);
+
+  useEffect(() => {
+    if (ws.isConnected) window.dispatchEvent(new Event('chat:forms-connected'));
+  }, [ws.isConnected]);
 
   useEffect(() => ws.subscribe('changeset_updated' as never, (msg) => {
     const payload = msg.payload as { change_set_id?: string };
@@ -456,13 +403,46 @@ export function WebSocketProvider({ children }: WebSocketProviderProps) {
   return (
     <WebSocketContext.Provider value={contextValue}>
       {children}
-      <ToolConfirmModal
-        request={toolConfirmRequest}
-        onConfirm={handleToolConfirm}
-        onReject={handleToolReject}
-      />
+      {userId && ws.sessionValid && <ConfirmationDialogs key={JSON.stringify([userId, currentOrgId, ws.sessionEpoch])}
+        owner={JSON.stringify([userId, currentOrgId])} ws={ws} />}
     </WebSocketContext.Provider>
   );
+}
+
+function ConfirmationDialogs({ owner, ws }: { owner: string; ws: ReturnType<typeof useWebSocket> }) {
+  const [dialog, setDialog] = useState<ReturnType<ToolConfirmationQueue['props']>>();
+  const queueRef = useRef<ToolConfirmationQueue | null>(null);
+  const { send, subscribe, isConnected } = ws;
+  useEffect(() => {
+    const current = () => {
+      const auth = useAuthStore.getState();
+      return auth.isAuthenticated && !!auth.user?.id && !!localStorage.getItem('access_token')
+        && matchesStoredOwner(auth.user.id, auth.currentOrgId)
+        && JSON.stringify([auth.user.id, auth.currentOrgId]) === owner;
+    };
+    const queue = new ToolConfirmationQueue(owner, send, current, rows => {
+      const waiting = rows.filter(row => row.status !== 'recorded' && row.status !== 'conflict' && row.status !== 'expired');
+      useMessageStore.getState().setToolConfirmRequest(waiting.length
+        ? { ...waiting[0], queuedConversationIds: waiting.map(item => item.conversationId) } : null);
+      setDialog(queue.props(rows));
+    });
+    queueRef.current = queue;
+    const stopRequest = subscribe('tool_confirm_request', queue.receive);
+    const stopReceipt = subscribe('tool_confirm_receipt', queue.receive);
+    queue.show();
+    return () => {
+      stopRequest();
+      stopReceipt();
+      queue.dispose();
+      queueRef.current = null;
+      useMessageStore.getState().setToolConfirmRequest(null);
+      if (!current()) clearConfirmationIndex(owner);
+    };
+  }, [owner, send, subscribe]);
+  useEffect(() => {
+    if (isConnected) queueRef.current?.reconnect();
+  }, [isConnected, owner, send, subscribe]);
+  return dialog ? <ToolConfirmModal {...dialog} /> : null;
 }
 
 export function useWebSocketContext(): WebSocketContextValue {

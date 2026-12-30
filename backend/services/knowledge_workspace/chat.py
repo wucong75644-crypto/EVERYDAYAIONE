@@ -279,6 +279,9 @@ class KnowledgeRun(DerivedChat):
         c.execute('SELECT body FROM public.kb_object_versions WHERE object_id=%s AND revision=%s',(item['id'],item['revision']))
         row=c.fetchone()
         if row is None:unavailable()
+        preparation = getattr(self, '_candidate_preparation', None)
+        if preparation is not None:
+            preparation.remember(item, row['body'])
         return row['body']+'\n\n'+'\n\n'.join(v['text'] for v in item['manual_corrections']) if item.get('manual_corrections') else row['body']
 
     def _receipt(self,c,item,state,start=0,end=0,context=False,grounding=False):

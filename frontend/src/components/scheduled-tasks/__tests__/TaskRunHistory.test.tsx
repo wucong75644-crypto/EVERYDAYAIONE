@@ -68,8 +68,8 @@ it('keeps legacy file links readable', () => {
 });
 
 it.each([
-  ['queued', '通知排队中'], ['retrying', '通知重试中'], ['pushed', '通知已投递'],
-  ['push_failed', '通知投递失败'], ['partial', '通知部分投递成功'], ['skipped', '无企微投递'],
+  ['queued', '通知排队中'], ['retrying', '通知重试中'], ['pushed', '通知结果待核实'],
+  ['push_failed', '通知结果待核实'], ['partial', '通知结果待核实'], ['skipped', '未安排通知'],
 ] as const)('separates successful execution from %s delivery', (push_status, label) => {
   state.tasks[0].status = 'paused';
   state.runs.t1 = [{ id: 'r1', task_id: 't1', org_id: 'o1', status: 'success',
@@ -90,4 +90,50 @@ it.each([
   render(<TaskRunHistory taskId="t1" />);
   expect(screen.getByText('成功')).toBeVisible();
   expect(screen.getByText(label)).toBeVisible();
+});
+
+it('separates partial output from delivery failure without leaking gate reasons', () => {
+  state.tasks[0].status = 'paused';
+  state.runs.t1 = [{ id: 'r1', task_id: 't1', org_id: 'o1', status: 'success',
+    started_at: new Date().toISOString(), credits_used: 0, tokens_used: 0, push_status: 'push_failed',
+    completion_gate: { passed: true, reasons: ['goal_missing:private'], coverage: { status: 'partial',
+      goals: [{ kind: 'source', matched: 0, minimum: 1, status: 'missing', missing_sources: 1 }] } },
+    events: [{ event_type: 'completion_gate', status: 'passed', summary: 'goal_missing:private' }] }];
+  render(<TaskRunHistory taskId="t1" />);
+  expect(screen.getByText('部分交付')).toBeVisible();
+  expect(screen.getByText('通知结果待核实')).toBeVisible();
+  expect(screen.getByText(/还缺 1 个来源/)).toBeVisible();
+  expect(screen.queryByText(/private/)).toBeNull();
+});
+
+it('keeps web persistence and item-level channel receipts separate from delivery and read proof', () => {
+  state.tasks[0].status = 'paused';
+  state.runs.t1 = [{ id: 'r', task_id: 't1', org_id: 'o', status: 'success',
+    started_at: new Date().toISOString(), credits_used: 0, tokens_used: 0, push_status: 'pushed',
+    deliveries: [
+      { channel: 'web', state: 'saved' },
+      { channel: 'wecom_group', state: 'accepted', accepted_count: 2, item_count: 2 },
+      { channel: 'wecom_user', state: 'retryable', accepted_count: 1, item_count: 2 },
+      { channel: 'wecom_user', state: 'accepted', accepted_count: 1, item_count: 3 },
+      { channel: 'wecom_group', state: 'reserved' },
+      { channel: 'wecom_user', state: 'rejected' },
+    ] }];
+  const { container } = render(<TaskRunHistory taskId="t1" />);
+  expect(screen.getByText(/目标 1 · 网页已保存 · 已读未知/)).toBeVisible();
+  expect(screen.getByText(/目标 2 · 企微群聊 · 渠道已受理 · 送达未知 · 已读未知/)).toBeVisible();
+  expect(screen.getByText(/目标 3 .*已受理 1\/2 项，余项失败，可重试/)).toBeVisible();
+  expect(screen.getByText(/目标 4 .*已受理 1\/3 项，余项受理状态未知/)).toBeVisible();
+  expect(screen.getByText(/目标 5 .*受理状态未知/)).toBeVisible();
+  expect(screen.getByText(/目标 6 .*渠道已拒绝/)).toBeVisible();
+  expect(container.textContent).not.toMatch(/通知结果待核实|已送达|已投递/);
+});
+
+it('keeps accepted items visible when automatic retries have stopped', () => {
+  state.tasks[0].status = 'paused';
+  state.runs.t1 = [{ id: 'r', task_id: 't1', org_id: 'o', status: 'success',
+    started_at: new Date().toISOString(), credits_used: 0, tokens_used: 0, push_status: 'partial',
+    deliveries: [{ channel: 'wecom_group', state: 'stopped', accepted_count: 1, item_count: 2 }] }];
+  render(<TaskRunHistory taskId="t1" />);
+  expect(screen.getByText(/已受理 1\/2 项，余项已停止自动重试/)).toBeVisible();
+  expect(screen.queryByText(/可重试/)).toBeNull();
 });

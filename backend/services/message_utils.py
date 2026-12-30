@@ -7,6 +7,8 @@
 import json
 from typing import Any, List
 
+from services.public_tool_steps import public_blocks
+
 
 def parse_content(content: Any) -> List[dict]:
     """将 DB content 字段统一解析为 list（兼容 str / list）
@@ -41,7 +43,7 @@ def format_message(message: dict) -> dict:
     return {
         "id": message["id"],
         "conversation_id": message["conversation_id"],
-        "content": parse_content(message["content"]),
+        "content": public_blocks(parse_content(message["content"])),
         "role": message["role"],
         "created_at": message["created_at"],
         "status": message.get("status", "completed"),

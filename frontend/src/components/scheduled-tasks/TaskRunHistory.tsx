@@ -12,7 +12,8 @@ const DiagramBlock = lazy(() => import('../chat/message/DiagramBlock'));
 import { CheckCircle2, XCircle, Clock, Loader2, FileText } from 'lucide-react';
 import { useScheduledTaskStore } from '../../stores/useScheduledTaskStore';
 import { cn } from '../../utils/cn';
-import type { TaskRun } from '../../types/scheduledTask';
+import { DeliveryCoverage } from './DeliveryGoals';
+import type { RunDelivery, TaskRun } from '../../types/scheduledTask';
 
 interface Props {
   taskId: string;
@@ -32,9 +33,26 @@ const NOTIFICATION_LABELS: Record<string, string> = {
 };
 
 const PUSH_LABELS = {
-  queued: '通知排队中', retrying: '通知重试中', pushed: '通知已投递',
-  push_failed: '通知投递失败', partial: '通知部分投递成功', skipped: '无企微投递',
+  queued: '通知排队中', retrying: '通知重试中', pushed: '通知结果待核实',
+  push_failed: '通知结果待核实', partial: '通知结果待核实', skipped: '未安排通知', unknown: '通知结果待核实',
 } as const;
+
+function receiptText({ channel, state, accepted_count: count, item_count: total }: RunDelivery) {
+  if (channel === 'web') {
+    if (state === 'saved') return '网页已保存 · 已读未知';
+    return state === 'pending' ? '网页等待保存' : '网页保存状态未知';
+  }
+  if (channel !== 'wecom_group' && channel !== 'wecom_user') return '通知结果待核实';
+  const label = channel === 'wecom_group' ? '企微群聊' : '企微个人';
+  if (state === 'pending') return label + ' · 排队中';
+  const counted = total != null && count != null && Number.isInteger(total) && Number.isInteger(count)
+    && total > 0 && count > 0 && count <= total;
+  const progress = counted && count < total ? `已受理 ${count}/${total} 项，余项` : '';
+  const result = state === 'accepted' && counted && count === total ? '渠道已受理'
+    : progress + (state === 'stopped' ? '已停止自动重试'
+      : state === 'rejected' ? '渠道已拒绝' : state === 'retryable' ? '失败，可重试' : '受理状态未知');
+  return `${label} · ${result} · 送达未知 · 已读未知`;
+}
 
 function formatRelativeTime(iso: string): string {
   try {
@@ -75,7 +93,10 @@ function ResultBlock({ block, runId }: { block: ContentPart; runId: string }) {
 }
 
 function RunRow({ run }: { run: TaskRun }) {
-  const config = STATUS_CONFIG[run.status] || STATUS_CONFIG.skipped;
+  const gate = run.completion_gate;
+  const partial = run.status === 'success' && gate?.passed === true && gate.coverage?.status === 'partial';
+  const config = partial ? { ...STATUS_CONFIG.success, label: '部分交付', color: 'text-warning' }
+    : STATUS_CONFIG[run.status] || STATUS_CONFIG.skipped;
   const Icon = config.icon;
   const isRunning = run.status === 'running';
 
@@ -97,7 +118,7 @@ function RunRow({ run }: { run: TaskRun }) {
           {run.notification_decision && <span className="text-[var(--s-text-tertiary)]">
             {NOTIFICATION_LABELS[run.notification_decision.status] || '通知判断待确认'}
           </span>}
-          {run.push_status && <span className="text-[var(--s-text-tertiary)]">
+          {!run.deliveries?.length && run.push_status && <span className="text-[var(--s-text-tertiary)]">
             {PUSH_LABELS[run.push_status] || '通知状态待确认'}
           </span>}
           {run.duration_ms != null && (
@@ -107,6 +128,12 @@ function RunRow({ run }: { run: TaskRun }) {
             <span className="text-[var(--s-text-tertiary)]">{run.credits_used} 积分</span>
           )}
         </div>
+        {run.deliveries?.map((receipt, index) => (
+          <p key={index} className="mt-1 text-xs text-[var(--s-text-secondary)]">
+            目标 {index + 1} · {receiptText(receipt)}
+          </p>
+        ))}
+        <DeliveryCoverage gate={gate} />
         {run.notification_decision?.reason && <p className="text-xs">{run.notification_decision.reason}</p>}
         {run.result_summary && (
           <p className="text-xs text-[var(--s-text-secondary)] mt-0.5 whitespace-pre-wrap">
@@ -119,12 +146,13 @@ function RunRow({ run }: { run: TaskRun }) {
         </details>}
         {run.error_message && (
           <p className="text-xs text-[var(--s-error)] mt-0.5 line-clamp-2">
-            {run.error_message}
+            {gate?.coverage && Array.isArray(gate.reasons) && gate.reasons.some(reason => run.error_message?.includes(reason))
+              ? '交付检查未通过，请核对任务要求。' : run.error_message}
           </p>
         )}
         {run.events && run.events.length > 0 && (
           <div className="mt-1 space-y-0.5 border-l border-[var(--s-border-subtle)] pl-2">
-            {run.events.map((event, index) => (
+            {run.events.filter(event => !gate?.coverage || event.event_type !== 'completion_gate').map((event, index) => (
               <p key={`${event.event_type}-${event.tool_name || index}`} className="text-[11px] text-[var(--s-text-tertiary)]">
                 {event.tool_name || event.event_type} · {event.status}
                 {event.summary ? ` · ${event.summary}` : ''}

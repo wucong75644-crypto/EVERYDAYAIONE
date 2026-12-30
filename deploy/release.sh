@@ -32,6 +32,7 @@ usage() {
   ./deploy/release.sh --message "type: description" --file-list /tmp/release-files.txt
   ./deploy/release.sh --deploy-task <commit-sha> [--migration-file backend/migrations/NNN_name.sql]
   ./deploy/release.sh --recover-lock <old-owner> --failed-commit <full-sha> [--before-attempt-docs]
+  ./deploy/release.sh --resume-cutover <old-owner> <full-sha>
   ./deploy/release.sh --accept-and-close
   ./deploy/release.sh --deploy-main <commit-sha>
   ./deploy/release.sh --rollback <commit-sha>
@@ -91,6 +92,14 @@ declare -a task_files=()
 declare -a source_only_files=()
 declare -a migration_files=()
 
+resume_owner=''
+resume_nonce=''
+if [[ "${1:-}" == --resume-cutover ]]; then
+    [[ $# == 3 && "$2" =~ ^[0-9]{14}-[0-9]+-[0-9]+-[0-9]+$ && "$3" =~ ^[0-9a-f]{40}$ ]] ||
+        fail "仅接受原停机锁及原完整提交"
+    resume_owner=$2
+    set -- --deploy-task "$3"
+fi
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --before-attempt-docs)
@@ -505,6 +514,9 @@ cleanup_temp_worktrees() {
     case "$release_executor_state" in
         in_flight|unconfirmed) retained_reason=executor_unconfirmed ;;
     esac
+    if [[ -n "$resume_owner" && "$operation_exit" != 0 ]]; then
+        retained_reason=resume_incomplete
+    fi
     if [[ -z "$retained_reason" && "$release_state_write_unconfirmed" == true ]]; then
         retained_reason=production_state_unconfirmed
     fi
@@ -726,18 +738,57 @@ else
     info "回滚目标确认：$commit_sha"
 fi
 
-acquire_release_lock "$release_config" \
-    || fail "无法取得生产发布/验收锁，已创建的任务提交保留"
-sync_task_branch_with_latest_main
+# No partial deployment or legacy executor across the incompatible writer change.
+cutover_path=backend/migrations/410_change_set_commit_gate.sql
+if [[ -f "$repo_root/$cutover_path" ]]; then
+    git cat-file -e "$commit_sha:$cutover_path" 2>/dev/null || fail "目标缺少新写入契约，禁止旧版回退"
+    git grep -q '^# TASK_STOPPED_CUTOVER=1$' "$commit_sha" -- deploy/deploy.sh || fail "目标不支持停机迁移"
+    git cat-file -e "$commit_sha:deploy/verify-cutover.py" 2>/dev/null || fail "目标缺少停机核验"
+fi
+
+if [[ -n "$resume_owner" ]]; then
+    python3 -IB deploy/recovery-evidence.py --resume-cutover "$resume_owner" "$commit_sha" ||
+        fail "原进程或失败阶段未核实"
+    load_release_coordination_config "$release_config" || fail "恢复配置缺失"
+    release_lock_token=$resume_owner
+    release_remote_state assert || fail "原锁不匹配"
+    git fetch origin main || fail "主线核验失败"
+    release_test_base=$(git rev-parse origin/main)
+    git merge-base --is-ancestor "$release_test_base" "$commit_sha" || fail "主线已变化，禁止沿用原恢复"
+    ! git cat-file -e "origin/main:$cutover_path" 2>/dev/null || fail "主线已完成迁移"
+    git cat-file -e "$commit_sha:$cutover_path" || fail "缺少原迁移"
+else
+    acquire_release_lock "$release_config" || fail "无法取得生产发布/验收锁，已创建的任务提交保留"
+    sync_task_branch_with_latest_main
+fi
 collect_task_branch_migrations
 if [[ "$release_mode" == preview && "$(git rev-parse origin/main)" != "$release_test_base" ]]; then
     fail "迁移检查期间 main 已更新，请重新同步候选"
 fi
+if git cat-file -e "$commit_sha:$cutover_path" 2>/dev/null &&
+   ! git cat-file -e "origin/main:$cutover_path" 2>/dev/null; then
+    [[ "$release_mode" == preview && "$frontend_only" == false && "$backend_only" == false &&
+       "$skip_test" == false && "$enable_knowledge" == false && "$enable_agent_task_execution" == false &&
+       "$enable_oss_internal" == false && "$publish_reference_prompts_skill" == false &&
+       -z "$chat_image_skill_target" && "$(git rev-parse HEAD)" == "$commit_sha" ]] ||
+        fail "首次迁移只允许当前完整候选，禁止搭载配置或切换 Skill"
+    full_test=true
+    python3 -IB deploy/verify-cutover.py manifest "${migration_files[@]}" >/dev/null ||
+        fail "任务迁移清单不完整或顺序错误"
+fi
 ensure_supported_release_tree "$commit_sha"
 verify_reviewed_release
-verify_local_production
-if [[ "$release_mode" == preview ]]; then
-    release_remote_state begin "$commit_sha" "$branch" || fail "无法记录本次发布归属"
+if [[ -n "$resume_owner" ]]; then
+    resume_nonce=$(python3 -I -c 'import secrets; print(secrets.token_hex(32))')
+    remote_exec /var/www/everydayai/backend/venv/bin/python - --resume-cutover "$resume_owner" \
+        "$commit_sha" "$branch" "$resume_nonce" < deploy/recover-release.py ||
+        fail "停机现场不满足恢复条件，保留原锁"
+    release_lock_owned=true
+else
+    verify_local_production
+    if [[ "$release_mode" == preview ]]; then
+        release_remote_state begin "$commit_sha" "$branch" || fail "无法记录本次发布归属"
+    fi
 fi
 
 set +u
@@ -748,9 +799,9 @@ done
 set -u
 
 release_worktree=$(mktemp -d "${TMPDIR:-/tmp}/everydayai-release.XXXXXX")
-git worktree add --detach "$release_worktree" "$commit_sha" >/dev/null
+(umask 022; git worktree add --detach "$release_worktree" "$commit_sha" >/dev/null)
 if [[ -f "$release_config" ]]; then
-    cp "$release_config" "$release_worktree/deploy/config.env"
+    (umask 077; cp "$release_config" "$release_worktree/deploy/config.env")
 else
     fail "缺少 deploy/config.env，不能执行生产发布"
 fi
@@ -789,7 +840,7 @@ if [[ "$frontend_only" != true ]]; then
                     # A reverted, never-merged task migration is a deletion,
                     # not a request to apply a file absent from this candidate.
                     [[ -f "$task_file" ]] || continue
-                    deploy_args+=(--migration-file "$task_file")
+                    append_migration_once "$task_file"
                     ;;
             esac
         done
@@ -837,6 +888,7 @@ fi
 # stdout/stderr private, including failures and anything printed by tests.
 release_executor_state=in_flight
 if ! EVERYDAYAI_RELEASE_PLAN_FD=3 \
+    EVERYDAYAI_RESUME_NONCE="$resume_nonce" \
     EVERYDAYAI_RELEASE_CONTEXT="$executor_context" \
     EVERYDAYAI_RELEASE_PROTOCOL=2 \
     EVERYDAYAI_RELEASE_LOCK_TOKEN="$release_lock_token" \

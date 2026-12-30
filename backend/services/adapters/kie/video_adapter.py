@@ -160,6 +160,9 @@ class KieVideoAdapter(BaseVideoAdapter):
         Returns:
             VideoGenerateResult: 统一结果格式
         """
+        legacy = kwargs.get("_legacy_single_submit", False)
+        if type(legacy) is not bool or (legacy and wait_for_result):
+            raise ValueError("Bound video submission requires asynchronous single-shot mode")
         managed=kwargs.get('_chat_video_single_submit',False)
         if type(managed) is not bool or (managed and wait_for_result):
             raise ValueError('Managed video submission requires asynchronous single-shot mode')
@@ -208,7 +211,14 @@ class KieVideoAdapter(BaseVideoAdapter):
             else:
                 if managed:
                     return await self.submit_prepared_once(request,duration,observer=observer)
-                create_response = await self.client.create_task(request)
+                if legacy:
+                    create_response = await self.client.create_task_once(request, strict=True)
+                    try:
+                        self.client._schedule_shadow_upload(request, task_id=create_response.task_id)
+                    except Exception:
+                        logger.warning("Shadow upload unavailable after video acceptance")
+                else:
+                    create_response = await self.client.create_task(request)
                 return VideoGenerateResult(
                     task_id=create_response.task_id,
                     status=TaskStatus.PENDING,

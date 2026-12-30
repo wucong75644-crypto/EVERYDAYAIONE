@@ -5,6 +5,7 @@ import { MESSAGE_ALIGNMENT } from '../message/messageContentLayout';
  * 在消息中展示可下载/可预览的文件。
  */
 
+import { WorkspaceFileCard } from './WorkspaceFileCard';
 import { toast } from 'react-hot-toast';
 import type { FilePart } from '../../../types/message';
 import { downloadFile } from '../../../utils/downloadFile';
@@ -14,6 +15,16 @@ import PreviewHost from '../../../preview/PreviewHost';
 import { canPreview } from '../../../preview/registry';
 import { fromFilePart } from '../../../preview/toPreviewItem';
 
+function hasWorkspaceUrl(file: FilePart) {
+  if (!file.url) return false;
+  try {
+    const path = new URL(file.url, location.href).pathname.replace(/^\/+/, '');
+    return decodeURIComponent(path).startsWith('workspace/');
+  } catch {
+    return /^(?:https?:\/\/[^/]+)?\/+workspace\//i.test(file.url);
+  }
+}
+
 /** 文件卡片列表（含预览弹窗状态） */
 export default function FileCardList({ files, role = 'assistant' }: { files: FilePart[]; role?: keyof typeof MESSAGE_ALIGNMENT }) {
   const preview = usePreview();
@@ -21,6 +32,13 @@ export default function FileCardList({ files, role = 'assistant' }: { files: Fil
   return (
     <div className={`mt-3 flex w-full min-w-0 flex-wrap gap-2 ${MESSAGE_ALIGNMENT[role]}`} data-file-card-list>
       {files.map((file, i) => {
+        const workspaceUrl = hasWorkspaceUrl(file) ? file.url : undefined;
+        if (workspaceUrl || file.workspace_path) return (
+          <WorkspaceFileCard key={JSON.stringify([file.url, file.workspace_path, file.name, i])} file={file} workspaceUrl={workspaceUrl}>
+            {({ preview, download, notice }) => <FileCardItem file={file} onPreview={preview}
+              onDownload={download} notice={notice} />}
+          </WorkspaceFileCard>
+        );
         const item = fromFilePart(file);
         const canShow = canPreview(item);
         return (
@@ -41,9 +59,12 @@ export default function FileCardList({ files, role = 'assistant' }: { files: Fil
 }
 
 /** 单个文件卡片 */
-function FileCardItem({ file, onPreview }: { file: FilePart; onPreview?: () => void }) {
+function FileCardItem({ file, onPreview, onDownload, notice }: {
+  file: FilePart; onPreview?: () => void; onDownload?: () => Promise<void>; notice?: string;
+}) {
   const handleDownload = async (e: React.MouseEvent) => {
     e.stopPropagation();
+    if (onDownload) return onDownload();
     try {
       await downloadFile(file.url, file.name);
     } catch {
@@ -62,6 +83,7 @@ function FileCardItem({ file, onPreview }: { file: FilePart; onPreview?: () => v
         <div className="text-sm font-medium text-text-primary dark:text-text-primary truncate">
           {file.name}
         </div>
+        {notice && <div role="status" className="text-xs text-text-secondary">{notice}</div>}
         {file.size && (
           <div className="text-xs text-text-tertiary dark:text-text-disabled">
             {formatFileSize(file.size)}
@@ -69,9 +91,9 @@ function FileCardItem({ file, onPreview }: { file: FilePart; onPreview?: () => v
         )}
       </div>
       {onPreview && (
-        <span className="text-xs text-accent flex-shrink-0">预览</span>
+        <button type="button" className="text-xs text-accent flex-shrink-0">预览</button>
       )}
-      {file.url && (
+      {(file.url || onDownload) && (
         <button
           onClick={handleDownload}
           className="p-1.5 rounded-lg hover:bg-active dark:hover:bg-active transition-base flex-shrink-0"

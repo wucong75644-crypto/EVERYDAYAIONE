@@ -1,4 +1,4 @@
-import { lazy, Suspense } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { toast } from 'react-hot-toast';
 import { formatRelativeCN } from '../../../utils/formatRelativeCN';
 import api from '../../../services/api';
@@ -23,7 +23,6 @@ import ToolStepCard from './ToolStepCard';
 import ChangeSetCard from './ChangeSetCard';
 import SkillDraftCard from './SkillDraftCard';
 import SkillChatProposalCard from './SkillChatProposalCard';
-import { imagePlanText } from './chatImageDisplay';
 import { MESSAGE_CONTENT_LAYOUT } from './messageContentLayout';
 import { isSkillUiEnabled } from '../../../config/featureFlags';
 import { skillVersion } from '../../../services/skills';
@@ -47,6 +46,22 @@ interface MessageContentBlocksProps {
   animateInitialTail?: boolean;
 }
 
+// Only the complete, historical confirmation template has an equivalent form.
+const legacyConfirmation = /^配置表单已生成，任务尚未创建。\n\n任务预览：[^\r\n]+\n\n请确认是否创建此定时任务？$/u;
+
+function LegacyConfirmation({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <div>
+      <button type="button" className="text-sm text-text-secondary" aria-expanded={expanded}
+        onClick={() => setExpanded(value => !value)}>
+        {expanded ? '收起确认原文' : '展开确认原文'}
+      </button>
+      {expanded && <MarkdownRenderer timingBody content={text} />}
+    </div>
+  );
+}
+
 export default function MessageContentBlocks({
   message,
   imageAssets,
@@ -61,48 +76,32 @@ export default function MessageContentBlocks({
   onRegenerateSingle,
   animateInitialTail = false,
 }: MessageContentBlocksProps) {
-  const presentation = taskStepPresentation(message.content);
+  const { steps, hidden, recovery } = taskStepPresentation(message.content);
   const saveStatusUnconfirmed = !isStreaming && !isRegenerating
-    && message.content.some(part => part.type === 'tool_step'
-      && part.tool_name === 'save_task_text' && ['error', 'cancelled'].includes(part.status))
+    && Array.from(steps.values()).some(part => part.tool_name === 'save_task_text' && ['error', 'cancelled'].includes(part.status))
     && !message.content.some(part => part.type === 'text'
       && (part.content_artifact_id || part.content_incomplete));
-  const hasCompletedImageStep = message.content.some(part => part.type === 'tool_step'
-    && part.tool_name === 'generate_image' && part.status === 'completed');
-  const firstScheduledTaskFormIndex = message.content.findIndex((part) => (
-    part.type === 'form'
-    && (part as import('../../../types/message').FormPart)
-      .form_type.startsWith('scheduled_task_')
-  ));
-  const displayText = (rawText: string, index: number) => {
-    const part = message.content[index];
-    if (part?.type === 'text' && (part.content_artifact_id || part.content_delivery_id)) return rawText;
-    const text = hasCompletedImageStep ? imagePlanText(rawText) : rawText;
-    // Retain the existing filter for legacy text following scheduled-task forms.
-    return firstScheduledTaskFormIndex >= 0 && index > firstScheduledTaskFormIndex
-      && /配置表单已生成|任务预览|请确认是否创建此定时任务/.test(text) ? '' : text;
-  };
   const lastIndex = message.content.length - 1;
   const lastPart = message.content[lastIndex];
   const liveTextIndex = isStreaming && lastPart?.type === 'text' && !lastPart.content_artifact_id && !lastPart.content_delivery_id ? lastIndex : -1;
-  const liveText = liveTextIndex >= 0 ? displayText((lastPart as { text: string }).text, liveTextIndex) : '';
-  const restored = streamingTextDisplayBaseline(message.content, liveTextIndex);
-  const liveBaseline = restored ? { ...restored, text: displayText(restored.text, liveTextIndex) } : undefined;
+  const liveText = liveTextIndex >= 0 ? (lastPart as { text: string }).text : '';
+  const liveBaseline = streamingTextDisplayBaseline(message.content, liveTextIndex);
 
   return (
     <div className={`${MESSAGE_CONTENT_LAYOUT.fill} space-y-1`}>
-      {/* Skill status describes this reply; its position does not depend on text placeholders or event arrival order. */}
-      {isSkillUiEnabled() && message.content.filter(part => part.type === 'skill_step').map(part => (
-        <div key={part.step_id} role="status" className="py-1 text-xs text-text-tertiary">
-          {part.status === 'completed'
-            ? `已启用 Skill · ${part.name} · ${skillVersion(part.revision ?? '')}`
-            : `Skill 未启用 · ${part.reason ?? '暂时无法启用，请稍后重试。'}`}
-        </div>
-      ))}
       {message.content.map((part, idx) => {
         // Progress remains persisted for recovery; the header owns its display.
         if (part.type === 'task_progress') return null;
-        if (part.type === 'skill_step') return null;
+        if (part.type === 'skill_step') {
+          if (!isSkillUiEnabled()) return null;
+          return (
+            <div key={`skill-${part.step_id}`} role="status" className="py-1 text-xs text-text-tertiary">
+              {part.status === 'completed'
+                ? `已启用 Skill · ${part.name} · ${skillVersion(part.revision ?? '')}`
+                : `Skill 未启用 · ${part.reason ?? '暂时无法启用，请稍后重试。'}`}
+            </div>
+          );
+        }
         if (part.type === 'thinking') {
           const tp = part as { text?: string; duration_ms?: number };
           if (!tp.text && tp.duration_ms == null) return null;
@@ -116,20 +115,25 @@ export default function MessageContentBlocks({
           );
         }
         if (part.type === 'tool_step') {
-          if (part.tool_name === 'save_task_image_plan' || part.tool_name === 'get_conversation_context') return null;
-          if (presentation.hidden.has(idx)) return null;
-          const ts = part as { tool_name: string; tool_call_id: string; status: 'running' | 'completed' | 'error' | 'cancelled'; code?: string; output?: string; input?: string; elapsed_ms?: number };
-          if (ts.tool_name === 'generate_image' && ts.status !== 'error') return null;
+          const ts = steps.get(idx);
+          if (!ts || hidden.has(idx) || ts.tool_name === 'save_task_image_plan'
+              || ts.tool_name === 'get_conversation_context') return null;
+          // Image slots own the preview. Raw generator diagnostics are not a user-facing result.
+          const details = ts.tool_name === 'generate_image' ? undefined : ts;
           return (
-            <div key={ts.tool_call_id || idx} className={MESSAGE_CONTENT_LAYOUT.compact}>
+            <div key={JSON.stringify([message.id, ts.tool_call_id, ts.tool_name, ts.business_facts?.source_ref, idx])} className={MESSAGE_CONTENT_LAYOUT.compact}>
               <ToolStepCard
                 toolName={ts.tool_name || 'tool'}
-                displayLabel={presentation.recovery.has(idx) ? '查找与复用已有成果' : undefined}
+                displayLabel={recovery.has(idx) ? '查找与复用已有成果' : undefined}
                 toolCallId={ts.tool_call_id || String(idx)}
-                status={ts.status || 'completed'}
-                code={ts.code}
-                output={ts.output}
-                input={ts.input}
+                executionStatus={ts.execution_status}
+                businessFacts={ts.business_facts}
+                resultFiles={ts.result_files}
+                conversationId={message.conversation_id}
+                status={ts.status}
+                code={details?.code}
+                output={details?.output}
+                input={details?.input}
                 elapsedMs={ts.elapsed_ms}
               />
             </div>
@@ -138,22 +142,25 @@ export default function MessageContentBlocks({
         if (part.type === 'interrupt_marker') return null;
         if (part.type === 'text' && (part as { text: string }).text) {
           const rawText = (part as { text: string }).text;
-          const text = displayText(rawText, idx);
+          const previous = message.content[idx - 1];
+          if (!isStreaming && !isRegenerating && message.status === 'completed' && message.role === 'assistant'
+            && !part.content_artifact_id && !part.content_delivery_id && !part.content_incomplete
+            && previous?.type === 'form' && previous.form_type === 'scheduled_task_confirm'
+            && previous.fields?.length === 0 && legacyConfirmation.test(rawText)) {
+            return <LegacyConfirmation key={`legacy-${previous.form_id}-${idx}`} text={rawText} />;
+          }
+          const text = rawText;
           if (!text) return null;
           if (part.content_delivery_id) {
             const baseline = streamingTextDisplayBaseline(message.content, idx);
-            return <MarkdownRenderer timingBody key={part.content_delivery_id} content={text}
+            return <div key={part.content_delivery_id} data-quote-index={idx}><MarkdownRenderer timingBody content={text}
               isStreaming={isStreaming && part.content_incomplete === true}
               streamingSegment={`${message.id}:${part.content_delivery_id}`}
-              streamingBaseline={baseline} animateInitial={animateInitialTail} />;
+              streamingBaseline={baseline} animateInitial={animateInitialTail} /></div>;
           }
           if (idx === liveTextIndex) return null;
           return (
-            <MarkdownRenderer
-              timingBody
-              key={idx}
-              content={text}
-            />
+            <div key={idx} data-quote-index={idx}><MarkdownRenderer timingBody content={text} /></div>
           );
         }
         if (part.type === 'tool_result') {
@@ -171,7 +178,7 @@ export default function MessageContentBlocks({
           const img = part as ImagePart;
           const originalUrl = resolveImageOriginalUrl(img) || img.url || '';
           if (!originalUrl) return null;
-          const imgIndex = imageAssets.findIndex((asset) => asset.originalUrl === originalUrl);
+          const imgIndex = imageAssets.findIndex(asset => asset.sourceContentIndex === idx || asset.sourcePart === img);
           // Source identity also recognizes already-persisted show_image blocks.
           const existingImage = img.image_presentation === 'existing_image'
             || (typeof img.source_message_id === 'string' && Number.isInteger(img.source_content_index));
@@ -302,7 +309,7 @@ export default function MessageContentBlocks({
         if (part.type === 'changeset') {
           const reference = part as import('../../../types/message').ChangeSetPart;
           if (reference.resource_type === 'skill_draft') {
-            return <SkillDraftCard key={`skill-draft-${reference.change_set_id}-${idx}`} changeSetId={reference.change_set_id} fallbackTitle={reference.title} />;
+            return <SkillDraftCard key={JSON.stringify(['draft', message.conversation_id, message.id, reference.change_set_id, idx])} changeSetId={reference.change_set_id} fallbackTitle={reference.title} />;
           }
           return (
             <ChangeSetCard
@@ -315,8 +322,10 @@ export default function MessageContentBlocks({
         }
         if (part.type === 'skill_proposal') {
           const proposal = part as import('../../../types/message').SkillProposalPart;
-          return <SkillChatProposalCard key={`skill-proposal-${proposal.proposal_id}-${idx}`}
-            proposalId={proposal.proposal_id} fallbackTitle={proposal.title} />;
+          return <SkillChatProposalCard key={JSON.stringify(['proposal', message.conversation_id, message.id, proposal.proposal_id, idx])}
+            proposalId={proposal.proposal_id} fallbackTitle={proposal.title}
+            conversationId={message.conversation_id}
+            messageId={message.role === 'assistant' && message.status === 'completed' ? message.id : undefined} />;
         }
         if (part.type === 'ecom_plan') {
           const ep = part as import('../../../types/message').EcomPlanPart;

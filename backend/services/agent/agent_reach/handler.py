@@ -21,6 +21,16 @@ from .service import execute, resolve
 from .write_adapters import check_write, write
 
 
+def _verify_like_receipt(request, receipt):
+    # Some platforms attest only the action and target. Never synthesize a state.
+    if request.action == 'set_like' and (
+        not isinstance(receipt, dict) or receipt.get('action') != request.action
+        or receipt.get('target') != request.url
+        or ('liked' in receipt and receipt['liked'] is not request.liked)
+    ):
+        raise ReachError('WRITE_UNCERTAIN', '点赞回执与原请求不一致，请核对原操作')
+
+
 def execution_timeout(settings, executor, args):
     timeout = settings.agent_reach_timeout_seconds
     if args.get('platform') == 'xiaohongshu' and args.get('action') == 'create_post':
@@ -156,6 +166,11 @@ async def execute_reach(executor, args):
                 operation_id, previous = await asyncio.to_thread(store.reserve, call_id, connection, digest,**native_options)
                 if previous:
                     if previous['state'] == 'succeeded':
+                        try:
+                            _verify_like_receipt(request, previous.get('receipt'))
+                        except ReachError:
+                            submission_state = 'uncertain'
+                            raise
                         return ReachResult(request.platform, 'receipt-replay', receipt=previous['receipt']).to_agent_result()
                     if previous['state'] == 'failed' and previous['receipt'].get('stage') == 'not_dispatched':
                         submission_state = 'not_dispatched'
@@ -205,6 +220,7 @@ async def execute_reach(executor, args):
                 try:
                     access_attempt = access_attempt or (await asyncio.to_thread(write_budget.reserve, connection, request) if write_budget else None)
                     result = await write(request, connection, ToolRunner(settings.agent_reach_bin_dir), PublicHTTP(), settings, media=media, **guards)
+                    _verify_like_receipt(request, result.receipt)
                     if write_budget:
                         await asyncio.to_thread(write_budget.settle, connection, access_attempt)
                     await asyncio.to_thread(store.settle, operation_id, 'succeeded', result.receipt)

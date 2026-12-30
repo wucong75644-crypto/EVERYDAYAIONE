@@ -111,6 +111,7 @@ async def read_stream_turn(
                     chunk=chunk.thinking_content,
                     accumulated=totals.thinking,
                 ),
+                org_id=delivery.org_id,
             )
 
         if chunk.content and not thinking_committed:
@@ -140,6 +141,7 @@ async def read_stream_turn(
                     message_id=delivery.message_id,
                     chunk=chunk.content,
                 ),
+                org_id=delivery.org_id,
             )
             if totals.chunk_count % 20 == 0:
                 asyncio.create_task(
@@ -185,6 +187,7 @@ async def _push_block(
                 message_id=delivery.message_id,
                 block=block,
             ),
+            org_id=delivery.org_id,
         )
     except Exception as error:
         logger.warning(

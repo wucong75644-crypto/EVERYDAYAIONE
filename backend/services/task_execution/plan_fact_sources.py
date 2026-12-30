@@ -79,8 +79,10 @@ def preview(native,reference):
 
 def create_source_provider(handler,request,context):
     async def provide(*,snapshot=None,references=None,images=False):
+        from .image_resources import current_result_context
+        current = await current_result_context(handler, context)
         def read():
-            native=native_resolver(handler,request,context)
+            native=native_resolver(handler,request,current)
             value=check_sources(native,snapshot) if snapshot is not None else capture_sources(native,references)
             if snapshot is None:
                 state=getattr(getattr(handler,'_actor_runtime',None),'task_execution_state',None)

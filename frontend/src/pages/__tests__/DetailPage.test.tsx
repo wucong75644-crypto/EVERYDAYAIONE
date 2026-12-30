@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useAuthStore } from '../../stores/useAuthStore';
 import DetailPage from '../DetailPage';
 import { ApiRequestError } from '../../services/api';
 import { useDetailPageStore } from '../../stores/useDetailPageStore';
@@ -16,11 +17,6 @@ vi.mock('../../services/ecomRequirement', () => ({
   generateRequirementSuggestions: vi.fn(),
 }));
 
-vi.mock('../../stores/useAuthStore', () => ({
-  useAuthStore: (selector: (state: { user: { nickname: string; credits: number } }) => unknown) =>
-    selector({ user: { nickname: '测试用户', credits: 100 } }),
-}));
-
 vi.mock('../../components/motion/PageTransition', () => ({
   PageTransition: ({ children, className }: { children: React.ReactNode; className?: string }) => (
     <div className={className}>{children}</div>
@@ -32,7 +28,14 @@ function renderPage() {
 }
 
 describe('DetailPage 页面骨架', () => {
+  const initialAuth = useAuthStore.getState();
+  afterAll(() => useAuthStore.setState(initialAuth));
   beforeEach(() => {
+    // 保持既有个人草稿作用域，同时让依赖使用真实的 Zustand 订阅。
+    useAuthStore.setState({ user: {
+      id: '', nickname: '测试用户', credits: 100, role: 'user',
+      avatar_url: null, phone: null, created_at: '2026-10-10T00:00:00Z',
+    } });
     useDetailPageStore.getState().reset();localStorage.clear();
     vi.mocked(listDetailProjects).mockResolvedValue({items:[],next_cursor:null});
     vi.mocked(createDetailProject).mockResolvedValue({id:"empty",version:1,content_type:"default",platform:"taobao",requirement:"",language:"zh-CN",aspect_ratio:"1:1",quality:"1k",image_count:14,status:"draft",images:[]});

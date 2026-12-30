@@ -31,7 +31,7 @@ import {
 } from '../config/task';
 import { getPlaceholderText, type MessageType } from '../constants/placeholder';
 import { parseContentParts, parseProtocolString } from '../schemas/messageProtocol';
-import { getMessages } from '../services/message';
+import { mergeLatest, readLatestMessages } from './messageHistory';
 import { normalizeMessage } from '../stores/useMessageStore';
 
 interface TaskRequestParams {
@@ -53,6 +53,7 @@ interface TaskRequestParams {
 }
 
 export interface PendingTask {
+  execution_attempt?: number;
   id: string;
   external_task_id: string;
   conversation_id: string;
@@ -206,9 +207,7 @@ export async function restoreTaskPlaceholders(providedTasks?: PendingTask[]): Pr
       return null;
     }
 
-    // 2. 先用数据库终态对账 paused/terminal 任务。
-    //    markForceRefresh 只是标记，不能替代实际加载；这里直接回读 messages，
-    //    确保刷新后不会因为错过 message_done 而残留 streaming/thinking。
+    // 2. 当前会话与等待回执的任务按需对账，其他历史在打开时加载。
     await reconcileChatTaskStates(tasks);
     if (scope !== taskRecoveryContext()) return null;
 
@@ -348,6 +347,7 @@ async function reconcileChatTaskStatesOnce(
       } as const;
       store.updateMessage(result.message_id, completedMessage);
       store.addMessage(task.conversation_id, completedMessage);
+      store.markConversationUnread(task.conversation_id);
       const cached = useMessageStore.getState().getMessage(result.message_id);
       if (cached) {
         reconciledImages.delete(task.id);
@@ -380,6 +380,7 @@ async function reconcileChatTaskStatesOnce(
       if (latest?.context_revision != null && (result.context_revision ?? -1) < latest.context_revision) return;
       store.updateMessage(messageId, result);
       store.addMessage(task.conversation_id, result);
+      store.markConversationUnread(task.conversation_id);
     } catch (error) {
       if (!currentScope()) return;
       store.markForceRefresh(task.conversation_id);
@@ -399,8 +400,27 @@ async function reconcileChatTaskStatesOnce(
     const streamingId = streamingAtStart.get(task.conversation_id);
     const taskMessageId = task.placeholder_message_id || task.assistant_message_id;
     if (streamingId && streamingId !== taskMessageId) continue;
-    const receipt = reconciledChats.get(task.conversation_id);
     const current = useMessageStore.getState();
+    // Unopened history belongs to the loader. Only reconcile background
+    // chats that still have local work awaiting a durable receipt.
+    if (current.toolConfirmRequest?.conversationId === task.conversation_id
+        || current.toolConfirmRequest?.queuedConversationIds?.includes(task.conversation_id)) continue;
+    if (!streamingId && current.currentConversationId !== task.conversation_id) {
+      const rows = current.messages?.[task.conversation_id];
+      if (!rows) continue;
+      const matching = rows.find(m => m.id === taskMessageId);
+      if (!matching || (matching.status !== 'pending' && matching.status !== 'streaming')) {
+        if (taskMessageId && (!matching || (task.message_context_revision ?? -1) > (matching.context_revision ?? -1))
+            && !current.forceRefreshConversations.has(task.conversation_id)) {
+          current.markForceRefresh(task.conversation_id);
+        }
+        continue;
+      }
+    }
+    const saved = current.messages?.[task.conversation_id]?.find(m => m.id === taskMessageId);
+    if (!streamingId && saved && saved.status === task.status &&
+        (saved.context_revision ?? -1) >= (task.message_context_revision ?? -1)) continue;
+    const receipt = reconciledChats.get(task.conversation_id);
     if (!streamingId && receipt?.signature === signatureFor(task.conversation_id)
         && receipt.messages === current.messages?.[task.conversation_id]) continue;
     conversations.add(task.conversation_id);
@@ -409,30 +429,45 @@ async function reconcileChatTaskStatesOnce(
   if (conversations.size === 0) return tasks;
 
   const store = useMessageStore.getState();
-  await Promise.all([...conversations].map(async (conversationId) => {
+  const foreground = store.currentConversationId;
+  // Clearing another stream in this batch replaces the immutable Map too.
+  // Only accept replacements made by this reconciliation itself.
+  let acceptedBindings = bindingsAtStart;
+  const ordered = [...conversations].sort((a, b) => Number(b === foreground) - Number(a === foreground));
+  await Promise.all(ordered.map(async (conversationId) => {
     const expectedStreamingId = streamingAtStart.get(conversationId);
     if (useMessageStore.getState().streamingMessages.get(conversationId) !== expectedStreamingId) return;
 
     // Resume can reuse the same message ID. Its immutable binding Map changes,
     // so ID equality alone cannot authorize an older in-flight history read.
     if (expectedStreamingId && useMessageStore.getState().streamingMessages !== bindingsAtStart) return;
-    const bindingsBeforeRead = useMessageStore.getState().streamingMessages;
+
     try {
-      const response = await getMessages(conversationId, 30, 0);
+      const before = store.messages?.[conversationId];
+      const response = await readLatestMessages(conversationId, scope, () => currentScope()
+        && (!!expectedStreamingId || useMessageStore.getState().currentConversationId === foreground),
+        { settlingStream: expectedStreamingId });
+      const now = useMessageStore.getState();
+      if (now.messages?.[conversationId] !== before || (!expectedStreamingId && now.currentConversationId !== foreground)
+          || now.toolConfirmRequest?.conversationId === conversationId
+          || now.toolConfirmRequest?.queuedConversationIds?.includes(conversationId)) return;
       if (!currentScope() || !response?.messages) return;
 
       // A new send can start while either task or message reads are in flight.
       // A terminal task may reconcile only the stream it actually belongs to.
       if (useMessageStore.getState().streamingMessages.get(conversationId) !== expectedStreamingId) return;
-      if (expectedStreamingId && useMessageStore.getState().streamingMessages !== bindingsBeforeRead) return;
-      store.clearConversationStreaming(conversationId);
-      store.markForceRefresh(conversationId);
+      if (expectedStreamingId) {
+        if (now.streamingMessages !== acceptedBindings) return;
+        store.clearConversationStreaming(conversationId);
+        acceptedBindings = useMessageStore.getState().streamingMessages;
+      }
       const messagesAsc = [...response.messages].map(normalizeMessage).reverse();
       store.setMessagesForConversation(
         conversationId,
-        messagesAsc,
-        response.messages.length >= 30,
+        mergeLatest(before, messagesAsc),
+        store.cacheMetadata?.[conversationId]?.hasMore ?? response.messages.length >= 30,
       );
+      if (conversationId !== now.currentConversationId) store.markConversationUnread(conversationId);
       // Bind successful reconciliation to the actual cached history. Clearing,
       // reloading or replacing it invalidates the receipt (including logout).
       const cached = useMessageStore.getState().messages?.[conversationId];
@@ -478,7 +513,12 @@ function createChatPlaceholder(task: PendingTask) {
   store.markForceRefresh(task.conversation_id);
 
   // 创建 streaming 占位符（幂等）
+  const current = store.getMessage(streamingId);
+  const taskId = task.client_task_id || task.external_task_id || task.id;
+  if (current?.task_id && current.task_id !== taskId) return;
+  if (current?.execution_attempt !== undefined && (task.execution_attempt ?? -1) < current.execution_attempt) return;
   store.startStreaming(task.conversation_id, streamingId, { generationParams });
+  store.updateMessage(streamingId, {task_id: taskId, execution_attempt: task.execution_attempt});
 
   // 如果有累积内容，立即显示
   const accumulatedContent = parseProtocolString(

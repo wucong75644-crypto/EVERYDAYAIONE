@@ -1,6 +1,10 @@
 # EVERYDAYAIONE 协作入口
 
-新对话和旧任务续接先运行 `./scripts/task-worktree.sh rules`，按同一份远端 main 读项目入口、[共同协作规则](docs/development/COLLABORATION.md)和[架构总纲](docs/document/TECH_平台架构与职责边界.md#架构总纲)。本次已核对过就复用，详细机制按需查。版本不同或读取失败见[调查与上下文](docs/development/COLLABORATION.md#调查与上下文)。专业流程按需读本树 [.agents/skills](.agents/skills/)，个人同职责技能仅作兼容。完成前按[文档复核](docs/development/COLLABORATION.md#文档复核)同步说明。
+新对话和旧任务续接先运行 `./scripts/task-worktree.sh rules`，按同一份远端 main 读项目入口、[共同协作规则](docs/development/COLLABORATION.md)和[架构总纲](docs/document/TECH_平台架构与职责边界.md#架构总纲)。本次已核对过就复用，详细机制按需查。版本不同或读取失败见[调查与上下文](docs/development/COLLABORATION.md#调查与上下文)。专业流程按需读本树 [.agents/skills](.agents/skills/)，个人同职责技能仅作兼容。所有任务按[文档复核](docs/development/COLLABORATION.md#文档复核)核对影响，开发任务由文档专家主笔、开发人员核实、独立复审、主管核签。
+
+所有任务执行[行业对照与主管复核](docs/development/COLLABORATION.md#行业对照与主管复核)，实施前审查决策权，交付前复核实际能力。
+
+主管新任、接续或派工前先读[主管选人与调度规范](docs/development/SUPERVISOR.md)和[岗位与技能索引](docs/development/ROLE_DIRECTORY.md)，核实任次、授权、实际可用人员与回避要求。
 
 ## 工作树
 

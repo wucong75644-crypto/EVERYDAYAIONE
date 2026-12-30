@@ -1,3 +1,4 @@
+import { scopeError } from '../../services/skillScope';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiRequestError } from '../../services/api';
 import {
@@ -218,6 +219,8 @@ export default function SkillAdminPanel({ orgId, availableScopes, onNavigationSt
   }
   function save(submit = false) {
     if (!detail?.draft) return;
+    const invalid = scopeError(content.catalog_metadata);
+    if (invalid) { setError(invalid); return; }
     if (submit && (!content.body.trim() || !content.description.trim())) {
       setError(scope === 'personal' ? '请先填写用途说明和操作说明，再发布个人 Skill。' : '请先填写用途说明和操作说明，再提交审核。');
       return;
@@ -252,7 +255,7 @@ export default function SkillAdminPanel({ orgId, availableScopes, onNavigationSt
     void perform(async token => {
       let created: { package_id: string };
       try {
-        created = await createManagedSkill(ownerFor(), newKey, { description: '', body: `# ${newName.trim()}\n\n## 使用场景\n\n## 执行步骤\n\n## 输出要求\n`, catalog_metadata: { name: newName.trim(), tool_policy: 'platform' } });
+        created = await createManagedSkill(ownerFor(), newKey, { description: '', body: `# ${newName.trim()}\n\n## 使用场景\n\n## 执行步骤\n\n## 输出要求\n`, catalog_metadata: { name: newName.trim(), tool_scope: { mode: 'inherit' }, required_capabilities: [] } });
       } catch (e) {
         if (token === generation.current) setError(e instanceof ApiRequestError && e.status === 409 ? '该标识已存在，请换一个标识。' : errorMessage(e));
         return;

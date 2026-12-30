@@ -37,6 +37,7 @@ def _make_task(
     """创建标准测试 task 数据"""
     task = {
         "external_task_id": external_task_id,
+        "org_id": None,
         "status": status,
         "version": version,
         "started_at": started_at,
@@ -171,6 +172,8 @@ class TestIdempotencyNoneTypeGuard:
                 result=[{"type": "image", "url": "https://oss.example.com/img.png", "width": 1024, "height": 1024}],
             )
 
+        mock_ws.send_to_task_or_user.assert_awaited_once()
+        assert mock_ws.send_to_task_or_user.await_args.kwargs == {"org_id": None}
         assert result is not None
 
     @pytest.mark.asyncio
@@ -192,6 +195,8 @@ class TestIdempotencyNoneTypeGuard:
                 result=[{"type": "image", "url": "https://oss.example.com/img.png", "width": 1024, "height": 1024}],
             )
 
+        mock_ws.send_to_task_or_user.assert_awaited_once()
+        assert mock_ws.send_to_task_or_user.await_args.kwargs == {"org_id": None}
         assert result is not None
 
     @pytest.mark.asyncio

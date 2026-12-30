@@ -107,8 +107,12 @@ async def test_old_reference_contract_is_visible_without_active_skill_and_repair
     r, p, h, q, row = await registered()
     row = configure_reference(r, row)
     r.checkpoint_base.pop(revision.KEY, None)
-    r.checkpoint_base[rr.KEY] = {'target': {'kind': 'content', 'artifact_id': row['artifact_id'], 'revision': 1}}
-    # Do not install request context here; target scope integration has its own tests.
+    # A selected draft must have its original catalog. Keep the real v1
+    # protocol and scope this edit to just the third committed item.
+    r.checkpoint_base[rr.CONTEXT] = dict(version=1, input_message_id=str(r.task_execution_state.source_message_ids[0]),
+                                         requests=[])
+    rr.freeze(r, q, dict(kind='content', basis='explicit_reference', artifact_id=row['artifact_id'],
+                         revision=1, item_indices=[3]))
     schema = co.save_schema(r)
     assert 'blocks' in schema['function']['parameters']['$defs']['ContentItem']['properties']
     offered = content_tools.model_tools([schema], saved_text_available=True, selected_saved=True,

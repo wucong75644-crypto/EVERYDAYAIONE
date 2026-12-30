@@ -198,9 +198,14 @@ class ChatImageLifecycle:
                 "failed","供应商受理未确认，平台承担",platform_pays=True,
                 recovery_code="PROVIDER_ACCEPTANCE_UNKNOWN")
         elif phase == "accepted":
+            from . import chat_fetch
+            if (state.get("chat_fetch") or {}).get("phase") in ("waiting", "sending"):
+                return await chat_fetch.advance(self, task)
             from core.task_config import IMAGE_TASK_TIMEOUT_MINUTES
             accepted=datetime.fromisoformat(state["accepted_at"].replace("Z","+00:00"))
             if (datetime.now(timezone.utc)-accepted).total_seconds() > IMAGE_TASK_TIMEOUT_MINUTES*60:
+                if chat_fetch.applies(task):
+                    return await chat_fetch.timeout(self, task)
                 await self.rpc(task,"mark_chat_image_uncertain",p_claim_token=state["claim_token"],
                     p_timeout_seconds=self.settings.chat_image_uncertain_timeout_seconds)
         elif phase == "settling":
@@ -274,11 +279,14 @@ class ChatImageLifecycle:
                 return
             if marker.get("outcome") != "dispatch":
                 return
+            from .chat_fetch import applies
+            staging = ({"_chat_reference_hashes": [ref["content_sha256"] for ref in snapshot["references"]]}
+                       if applies(task) else {})
             result=await adapter.generate(prompt=snapshot["prompt"],image_urls=urls or None,
                 size=snapshot["aspect_ratio"],resolution=snapshot["resolution"],output_format=snapshot["output_format"],
                 callback_url=ImageHandler(self.scoped(task))._build_callback_url("kie"),
                 **({"background":snapshot["background"]} if "background" in snapshot else {}),
-                wait_for_result=False,_chat_image_single_submit=True)
+                wait_for_result=False,_chat_image_single_submit=True, **staging)
             if not result.task_id:
                 raise KieSubmissionUncertainError("Missing acknowledgement")
             bound=await self.rpc(task,"bind_chat_image_submission",p_claim_token=token,p_external_task_id=result.task_id)
@@ -330,6 +338,9 @@ class ChatImageLifecycle:
             "fail_code":getattr(result,"fail_code",None)}
         from services.adapters.base import TaskStatus
         payload["status"]="success" if result.status==TaskStatus.SUCCESS else "failed"
+        from . import chat_fetch
+        if chat_fetch.applies(task):
+            return await chat_fetch.record(self, task, result, payload)
         await self.rpc(task,"record_chat_image_provider_result",p_result=payload)
         await self.finish_with_lock(await self.refresh(task))
 

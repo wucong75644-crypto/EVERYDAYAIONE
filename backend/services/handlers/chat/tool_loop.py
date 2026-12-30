@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from contextvars import ContextVar
 from typing import Any, Awaitable, Callable, Collection
 
 from loguru import logger
@@ -32,22 +33,8 @@ async def current_tool_context(handler, prepared, registry):
     return await prepare_initial_context(handler, host, registry=registry)
 
 
-def prepare_tool_turn(
-    *,
-    core_tools: list[str] | list[dict[str, Any]] | None,
-    discovered_names: set[str],
-    org_id: str | None,
-    turn: int,
-    messages: list[dict[str, Any]],
-    tool_context: Any,
-    permission: Any,
-    execution_context: Any = None,
-    registry=None,
-) -> list[dict[str, Any]]:
-    """构建本轮工具列表并追加退出附件与权限提醒。
-
-    工具状态随结果一次性追加；此处不能重写已发送的历史前缀。
-    """
+def visible_schemas(registry, execution_context, permission, org_id, core_tools, discovered_names):
+    """Resolve the host offer without appending model reminders."""
     from dataclasses import replace
     from services.tools import ToolPolicy, LegacyAdvertisement, build_legacy_catalog
     if execution_context is None:
@@ -64,6 +51,26 @@ def prepare_tool_turn(
         discovered_names=discovered_names,
     ).advertised_schemas()
 
+    return current_tools
+
+
+def prepare_tool_turn(
+    *,
+    core_tools: list[str] | list[dict[str, Any]] | None,
+    discovered_names: set[str],
+    org_id: str | None,
+    turn: int,
+    messages: list[dict[str, Any]],
+    tool_context: Any,
+    permission: Any,
+    execution_context: Any = None,
+    registry=None,
+) -> list[dict[str, Any]]:
+    """构建本轮工具列表并追加退出附件与权限提醒。
+
+    工具状态随结果一次性追加；此处不能重写已发送的历史前缀。
+    """
+    current_tools = visible_schemas(registry, execution_context, permission, org_id, core_tools, discovered_names)
     if permission.need_exit_attachment:
         messages.append(
             {
@@ -120,6 +127,7 @@ async def begin_tool_calls(
             ],
             turn=turn + 1,
         ),
+        org_id=delivery.org_id,
     )
 
     start_times: dict[str, float] = {}
@@ -137,6 +145,7 @@ async def begin_tool_calls(
                     message_id=delivery.message_id,
                     block=block,
                 ),
+                org_id=delivery.org_id,
             )
         except Exception as error:
             logger.warning(
@@ -146,12 +155,55 @@ async def begin_tool_calls(
     return start_times
 
 
+_start_updates = ContextVar("chat_start_updates", default=None)
+
+
+async def wait_for_start_update(call_id):
+    updates = _start_updates.get()
+    if updates and call_id in updates:
+        await updates[call_id]
+
+
+async def with_start_feedback(execution, blocks, sink):
+    """Serialize actual starts before terminal updates, including parallel calls."""
+    from services.tools.dispatcher import observe_dispatch_start
+
+    pending = {b['tool_call_id']: b for b in blocks if b.get('type') == 'tool_step'
+               and b.get('status') == 'running' and b.get('execution_status') == 'not_started'}
+    updates = {}
+    token = _start_updates.set(updates)
+    lock = asyncio.Lock()
+
+    async def publish(step):
+        async with lock:
+            try:
+                await sink.on_block_update(step)
+            except Exception:
+                logger.exception("Tool start notification failed")
+
+    def started(call_id):
+        block = pending.pop(call_id, None)
+        if block is not None:
+            block.pop('execution_status')
+            updates[call_id] = asyncio.create_task(publish(dict(block)))
+
+    try:
+        with observe_dispatch_start(started):
+            return await execution
+    finally:
+        _start_updates.reset(token)
+        pending.clear()
+        if updates:
+            await asyncio.gather(*updates.values())
+
+
 def build_running_step(call: dict[str, Any]) -> dict[str, Any]:
     block: dict[str, Any] = {
         "type": "tool_step",
         "tool_name": call["name"],
         "tool_call_id": call["id"],
         "status": "running",
+        "execution_status": "not_started",
     }
     raw_arguments = call.get("arguments", "")
     if raw_arguments:
@@ -166,6 +218,31 @@ def build_running_step(call: dict[str, Any]) -> dict[str, Any]:
     return block
 
 
+def call_order(calls):
+    """Freeze identity before dispatch. A repeated ID cannot select a receipt."""
+    expected = {}
+    for call in calls:
+        key = call["id"]
+        if not isinstance(key, str) or not key.strip() or key in expected:
+            raise ValueError("Missing or duplicate tool call ID")
+        expected[key] = call["name"]
+    return expected
+
+
+def ordered_receipts(expected, rows):
+    """Pair by the original call, independent of completion and rejection order."""
+    indexed = {}
+    for row in rows:
+        call = row[0]
+        key = call["id"]
+        if key in indexed or key not in expected or call["name"] != expected[key]:
+            raise ValueError("Unmatched tool receipt")
+        indexed[key] = row
+    if indexed.keys() != expected.keys():
+        raise ValueError("Incomplete tool receipts")
+    return [indexed[key] for key in expected]
+
+
 def apply_tool_results(
     *,
     tool_results: list[tuple[Any, Any, bool, str]],
@@ -175,15 +252,20 @@ def apply_tool_results(
     tool_context: Any,
     recorded_tool_call_ids: Collection[str] = (),
     delivery_providers: Collection[str] = (),
+    image_sources=None,
 ) -> list[str]:
     """把工具结果写回模型消息和 tool_step，返回待注入的图片 URL。"""
     image_urls: list[str] = []
     from services.tools.result import ToolResult
+    from services.agent.agent_result import AgentResult
+    from services.tools.resource_access import workspace_result
     from services.handlers.chat.content_tools import video_receipt_kind
     from services.handlers.tool_loop_context import append_context_metadata
+    from services.handlers.tool_digest import execution_status, record_attempt, step_state
 
     tool_context.update_from_batch(tool_results)
     for call, result, is_error, display_text in tool_results:
+        previous = len(image_urls)
         if isinstance(result, ToolResult):
             image_urls.extend(block["image_url"]["url"] for block in result.model_image_blocks)
         elif (
@@ -192,6 +274,23 @@ def apply_tool_results(
             and result.image_url
         ):
             image_urls.append(result.image_url)
+        raw = result.raw if isinstance(result, ToolResult) else result
+        from services.agent.file_listing_archive import archive_field
+        from services.file_resources import result_sources
+        sources = result_sources(raw)
+        if isinstance(raw, FileReadResult) and (raw._resource_ref or workspace_result(call['name'])):
+            sources = {'list': [raw._resource_ref]}
+            if image_sources is not None:
+                for index in range(previous, len(image_urls)):
+                    image_sources[index] = (call['id'], raw._resource_ref)
+        if is_error:
+            sources = None
+        elif workspace_result(call['name']) and not sources:
+            sources = {}
+        facts = result.business_facts() if isinstance(result, (ToolResult, AgentResult)) else None
+        if call["id"] in recorded_tool_call_ids:
+            facts = dict(dispatch='not_started', business_status='not_started',
+                         submission_state='not_dispatched', coverage='unknown')
         if call["id"] not in recorded_tool_call_ids:
             content = unpack_tool_result(result)
             receipt = video_receipt_kind(result) if call['name'] == 'generate_video' and not is_error else None
@@ -203,17 +302,32 @@ def apply_tool_results(
                 "role": "tool",
                 "tool_call_id": call["id"],
                 "content": content,
+                **archive_field(call["name"], raw),
+                **({"_business_facts": facts} if facts else {}),
+                **({'_workspace_sources': sources} if sources is not None else {}),
             })
-        _complete_tool_step(
+        closed = _complete_tool_step(
             content_blocks,
             call["id"],
             is_error,
             display_text,
             start_times.get(call["id"]),
+            sources=sources, business_facts=facts,
+            # Pre-dispatch repairs already have a host rejection and return plain
+            # text. They must not lose that fact when the batch is finalized.
+            not_started=(call["id"] in recorded_tool_call_ids or
+                         isinstance(result, ToolResult) and result.execution.status == "not_started"),
+            refinement=execution_status(result) if isinstance(result, ToolResult) else None,
             artifacts=(result.artifacts if call['name'] in delivery_providers and isinstance(result, ToolResult)
                        and result.kind == 'agent' and result.status == 'success'
                        and result.outcome == 'succeeded' and not result.execution.cancelled else None),
         )
+        if closed and not is_error and call["id"] not in recorded_tool_call_ids:
+            from services.tools.mcp_resource import result_files
+            if files := result_files(result):
+                closed["result_files"] = files
+        if closed and facts:
+            record_attempt(messages, tool_context, call, step_state(closed))
     if tool_results:
         message = messages[-1]
         message["content"] = append_context_metadata(
@@ -228,32 +342,44 @@ def _complete_tool_step(
     is_error: bool,
     output: str,
     started_at: float | None,
-    *, artifacts=None,
-) -> None:
+    *, artifacts=None, sources=None, not_started=False, refinement=None, business_facts=None,
+) -> dict | None:
     elapsed_ms = (
         int((time.monotonic() - started_at) * 1000)
         if started_at else 0
     )
-    for block in blocks:
+    for block in reversed(blocks):
         if (
             block.get("type") == "tool_step"
             and block.get("tool_call_id") == call_id
         ):
+            if business_facts:
+                block["business_facts"] = business_facts
             block["status"] = "error" if is_error else "completed"
+            block.pop("execution_status", None)
+            # Persist refinements with the step itself. A summary can be omitted,
+            # truncated, or rebuilt after a checkpoint without this live result.
+            if refinement or not_started:
+                block["execution_status"] = refinement or 'not_started'
+            if not_started or refinement == "not_started":
+                block.pop("input", None)
+                block.pop("code", None)
             block["elapsed_ms"] = elapsed_ms
             block["output"] = output
+            if sources is not None:
+                block["_workspace_sources"] = sources
             if not is_error and artifacts is not None:
                 # file_ref may be internal staging data. Only emitted outputs
                 # belong to this call's public delivery protocol.
                 block['emitted_kinds'] = sorted({p['kind'] for p in artifacts.emit_payloads or ()
                     if isinstance(p, dict) and isinstance(p.get('kind'), str)})
-            return
+            return block
 
 
 def append_tool_images(
     messages: list[dict[str, Any]],
     image_urls: list[str],
-    *, references: list[dict[str, Any]] | None = None,
+    *, references: list[dict[str, Any]] | None = None, image_sources=None,
 ) -> None:
     if not image_urls:
         return
@@ -267,6 +393,8 @@ def append_tool_images(
         }
         for image_url in image_urls
     )
+    for index, source in (image_sources or {}).items():
+        parts[index + 1]['_workspace_image'] = list(source)
     message = {"role": "user", "content": parts}
     if references:
         from services.task_execution.image_visual_input import SOURCES
@@ -298,6 +426,7 @@ async def push_emit_payloads(
                 message_id=delivery.message_id,
                 block=block,
             ),
+            org_id=delivery.org_id,
         )
     asyncio.create_task(save_blocks(delivery.task_id, content_blocks))
     logger.info(
@@ -327,6 +456,7 @@ async def push_form_block(
             message_id=delivery.message_id,
             block=form,
         ),
+        org_id=delivery.org_id,
     )
     hint = "请在上方表单中确认信息后点击提交。"
     await websocket.send_to_task_or_user(
@@ -338,6 +468,7 @@ async def push_form_block(
             message_id=delivery.message_id,
             chunk=hint,
         ),
+        org_id=delivery.org_id,
     )
     asyncio.create_task(save_blocks(delivery.task_id, content_blocks))
     logger.info(f"FormBlock pushed + persisted | task={delivery.task_id}")
@@ -411,7 +542,7 @@ def control_operation(name):
     return None
 
 
-def request_rejections(calls, context, *, registry=None, reads=None):
+def request_rejections(calls, context, *, registry=None, reads=None, proposal=None):
     """Check only the user boundary before reference binding or any read/reuse."""
     from services.tools.action_rules import resolve_action
     from services.tools.argument_validation import decode_tool_arguments
@@ -424,25 +555,30 @@ def request_rejections(calls, context, *, registry=None, reads=None):
     for item in plan_siblings(calls):
         name = item['name']
         spec = registry.get(name)
+        derived_effects = ()
+        restricted = False
         if spec is not None:
             operation = spec.policy_rules.operation
             if policy.requires_read_action_check(spec, context):
                 try:
-                    args = decode_tool_arguments(item.get('arguments') or '{}')
+                    args = decode_tool_arguments(item.get('arguments'), proposal=proposal, call=item)
                 except (ValueError, TypeError, RecursionError):
                     continue  # The existing argument parser owns malformed calls.
                 facts = resolve_action(spec, args, context=context)
                 operation = facts.operation
-                if reads is not None and operation == 'read' and not facts.denied_reason:
+                restricted = facts.denied_reason == 'request_action_restricted'
+                derived_effects = facts.derived_effects
+                if not derived_effects and reads is not None and operation == 'read' and not facts.denied_reason:
                     reads[item['id']] = (item.get('arguments'), ToolCall(item['id'], name, args))
         else:
             operation = control_operation(name)
             if operation is None:
                 continue
-        if policy.within_request(context.action_limit, operation):
+        if not restricted and policy.allows_request_action(
+                context.action_limit, operation, spec=spec, derived_effects=derived_effects):
             continue
         call = ToolCall(item['id'], name, {})
-        decision = policy.request_denial(spec, operation)
+        decision = policy.request_denial(spec, operation, derived_effects=derived_effects)
         result = ToolResult.not_executed(call=call, context=context, decision=decision)
         denied[item['id']] = (item, result, True, result.public_failure())
     return denied
@@ -470,7 +606,8 @@ def _denial_groups(runtime, request, scope, offer, blocks, steps):
     fence = digest([input_revision(runtime, request), target, scope.action_limit, scope.permission_mode,
                     sorted(scope.authorized_tool_names) if scope.authorized_tool_names is not None else None,
                     thaw(scope.authorization_snapshot), thaw(scope.feature_flags), thaw(scope.resource_versions),
-                    sorted(offer.functions)])
+                    scope.actor_user_id, scope.org_id, scope.workspace_owner_id, scope.context_scope,
+                    thaw(scope.resource_access), thaw(scope.resource_manifest), sorted(offer.functions)])
     state = runtime.checkpoint_base.get('_request_denials', {})
     def boundary(anchors):
         return digest([(b.get('tool_call_id'), b.get('status')) for b in blocks
@@ -488,7 +625,7 @@ def _denial_groups(runtime, request, scope, offer, blocks, steps):
     return state['groups']
 
 
-async def publish_request_denials(denied, *, prepared, handler, runtime, request, blocks, sink, registry, offer):
+async def publish_request_denials(denied, *, prepared, handler, runtime, request, blocks, sink, registry, offer, proposal=None):
     """Keep one model receipt per call. Only the public view folds repeated non-starts."""
     from dataclasses import replace
     from services.tools import ToolPolicy
@@ -506,13 +643,14 @@ async def publish_request_denials(denied, *, prepared, handler, runtime, request
 
     missing = [row for key, row in denied.items() if key not in steps and public_tool_step(row[0]['name'])
                and (spec := registry.get(row[0]['name'])) and spec.exposure is Exposure.PUBLIC]
+    scope = None
     if missing and offer and offer.functions:
         # Check name visibility independently of the restriction being explained.
         # This local view never enters discovery, sampling or execution.
         scope = await current_tool_context(handler, prepared, registry)
         visibility = replace(scope, action_limit=None)
         policy = ToolPolicy(registry)
-        groups = _denial_groups(runtime, request, scope, offer, blocks, steps)
+        groups = _denial_groups(runtime, request, scope, offer, blocks, steps) if runtime is not None else {}
         visible = {name for name in {row[0]['name'] for row in missing}
                    if (not offer.target or name == offer.target)
                    and registry.check_access(name, visibility, policy=policy).allowed}
@@ -521,7 +659,8 @@ async def publish_request_denials(denied, *, prepared, handler, runtime, request
             if name not in visible:
                 continue
             # Different actions of a mixed tool cannot share one denial.
-            action = batch_fingerprint([call]) if registry.require(name).policy_rules.action_rule else name
+            rules = registry.require(name).policy_rules
+            action = batch_fingerprint([call], proposal=proposal) if rules.action_rule or rules.optional_effects else name
             ids = groups.setdefault(f'{action}:{result.decision.operation}:{result.error.kind}', [])
             if key in ids:
                 continue
@@ -531,7 +670,9 @@ async def publish_request_denials(denied, *, prepared, handler, runtime, request
                 steps[anchor] = {'type': 'tool_step', 'tool_name': name, 'tool_call_id': anchor, 'status': 'error'}
                 blocks.append(steps[anchor])
             block = steps[anchor]
+            block['execution_status'] = result.execution.status
             block['output'] = output if len(ids) == 1 else f'{output}（共 {len(ids)} 次请求，均未执行）'
             changed[anchor] = block
     for block in changed.values():
         await sink.on_block_update(block)
+    return scope

@@ -10,6 +10,7 @@ import { sendMessage, determineMessageType, extractModelId, extractGenerationPar
 import { useWebSocketContext } from '../contexts/WebSocketContext';
 import { toast } from 'react-hot-toast';
 import { logger } from '../utils/logger';
+import { sendOwner, sameOwner } from '../services/sendReceipts';
 import { chatImageService } from '../services/chatImage';
 
 interface RegenerateHandlersOptions {
@@ -28,16 +29,26 @@ export function useRegenerateHandlers(options: RegenerateHandlersOptions) {
   const replayFrozenImage = useCallback(async (message: Message) => {
     const sourceId = message.generation_params?.task_id;
     if (typeof sourceId !== 'string' || !conversationId) throw new Error('图片缺少原始任务身份');
-    const key = `chat-image-replay:${conversationId}:${sourceId}`;
+    const owner = sendOwner();
+    const key = `chat-image-replay:${owner.userId}:${owner.orgId}:${conversationId}:${sourceId}`;
     if (replayInFlight.current.has(key)) return;
     replayInFlight.current.add(key);
     try {
-      const requestId = replayRequests.current.get(key) || sessionStorage.getItem(key) || crypto.randomUUID();
+      const previousId = replayRequests.current.get(key) || sessionStorage.getItem(key);
+      if (!previousId) {
+        const details = await chatImageService.details(sourceId);
+        if (!sameOwner(owner) || details.task_id !== sourceId || details.message_id !== message.id
+          || !details.can_replay || details.current_attempt === false) {
+          throw new Error('该图片暂不可重新生成，请核对原任务状态和权限。');
+        }
+      }
+      const requestId = previousId || crypto.randomUUID();
       replayRequests.current.set(key, requestId);
       sessionStorage.setItem(key, requestId);
       // Preserve this request ID after a lost HTTP response. The next click
       // recovers its receipt instead of creating a second paid generation.
       const accepted = await chatImageService.replay(sourceId, requestId);
+      if (!sameOwner(owner) || (accepted.conversation_id && accepted.conversation_id !== conversationId)) return;
       replayRequests.current.delete(key);
       sessionStorage.removeItem(key);
       setMessages(previous => {
@@ -66,87 +77,53 @@ export function useRegenerateHandlers(options: RegenerateHandlersOptions) {
     }
   }, [conversationId, setMessages, subscribeTaskWithMapping]);
 
-  // 统一重新生成入口
-  const handleRegenerate = useCallback(
-    async (targetMessage: Message, userMessage: Message) => {
-      if (!conversationId) return;
-
-      try {
-        if (targetMessage.generation_params?.origin === 'chat_image') {
-          await replayFrozenImage(targetMessage);
-          return;
-        }
-        // 判断消息类型
-        const type = determineMessageType(targetMessage);
-
-        // 判断操作类型：错误消息重试，成功消息重新生成
-        const operation = targetMessage.status === 'failed' || targetMessage.is_error
-          ? 'retry'
-          : 'regenerate';
-
-        // 提取模型 ID
-        const modelId = extractModelId(targetMessage);
-
-        // 构建 content
-        const content = userMessage.content;
-
-        // 提取原消息的生成参数（用于重新生成时保持一致）
-        const originalParams = extractGenerationParams(targetMessage);
-
-        // 调用统一发送器
-        await sendMessage({
-          conversationId,
-          content,
-          generationType: type,
-          model: modelId,
-          operation,
-          originalMessageId: targetMessage.id,
-          subscribeTask: subscribeTaskWithMapping,
-          params: originalParams,
-        });
-
-        // 注：retry 的本地状态更新已在 sendMessage 内部处理
-      } catch (error) {
-        logger.error('regenerate', 'Regenerate failed', error);
-        toast.error(error instanceof Error ? error.message : '重新生成失败');
+  const generate = useCallback(async (target: Message, user: Message, imageIndex?: number) => {
+    if (!conversationId || target.conversation_id !== conversationId || target.role !== 'assistant') return;
+    const key = JSON.stringify([conversationId, target.id]);
+    if (replayInFlight.current.has(key)) return;
+    replayInFlight.current.add(key);
+    try {
+      if (target.generation_params?.origin === 'chat_image') {
+        await replayFrozenImage(target);
+        return;
       }
-    },
-    [conversationId, subscribeTaskWithMapping, replayFrozenImage]
-  );
-
-  // 单图重新生成
-  const handleRegenerateSingle = useCallback(
-    async (targetMessage: Message, imageIndex: number, userMessage: Message) => {
-      if (!conversationId) return;
-
-      try {
-        if (targetMessage.generation_params?.origin === 'chat_image') {
-          await replayFrozenImage(targetMessage);
-          return;
-        }
-        const modelId = extractModelId(targetMessage);
-        const originalParams = extractGenerationParams(targetMessage);
-
-        await sendMessage({
-          conversationId,
-          content: userMessage.content,
-          generationType: determineMessageType(targetMessage) === 'image_ecom' ? 'image_ecom' : 'image',
-          model: modelId,
-          operation: 'regenerate_single',
-          originalMessageId: targetMessage.id,
-          subscribeTask: subscribeTaskWithMapping,
-          params: {
-            ...originalParams,
-            image_index: imageIndex,
-          },
-        });
-      } catch (error) {
-        logger.error('regenerate', 'Regenerate single failed', error);
-        toast.error(error instanceof Error ? error.message : '重新生成失败');
+      if (user.role !== 'user' || user.conversation_id !== conversationId ||
+          (target.reply_to_message_id && user.id !== target.reply_to_message_id) ||
+          (target.turn_id && target.turn_id !== user.turn_id)) {
+        throw new Error('无法核对原始输入，请重新选择。');
       }
-    },
-    [conversationId, subscribeTaskWithMapping, replayFrozenImage]
-  );
+      const phase = target.generation_params?.submission_state;
+      if ((target.status !== 'completed' && target.status !== 'failed') ||
+          target.generation_params?.can_replay === false ||
+          ['uncertain', 'unknown', 'acceptance_unknown', 'outcome_unknown'].includes(String(phase)) ||
+          target.content.some(part => part.type === 'tool_step' && part.execution_status === 'uncertain')) {
+        throw new Error('暂不可重新生成，请先核对原任务状态及权限。');
+      }
+      const type = determineMessageType(target);
+      // A failed reply can still contain accepted work. The regenerate action
+      // is explicit new work. Unconfirmed submissions use the receipt reader.
+      await sendMessage({
+        conversationId, expectedOwner: sendOwner(), content: user.content,
+        generationType: imageIndex === undefined || type === 'image_ecom' ? type : 'image',
+        model: extractModelId(target),
+        operation: imageIndex === undefined ? 'regenerate' : 'regenerate_single',
+        originalMessageId: target.id, subscribeTask: subscribeTaskWithMapping,
+        params: {
+          ...extractGenerationParams(target),
+          ...(imageIndex === undefined ? {} : { image_index: imageIndex }),
+          _reply_source: { id: user.id, turn: user.turn_id,
+            revision: user.context_revision, reply_revision: target.context_revision },
+        },
+      });
+    } catch (error) {
+      logger.error('regenerate', 'Regenerate failed', error);
+      toast.error(error instanceof Error ? error.message : '重新生成失败');
+    } finally {
+      replayInFlight.current.delete(key);
+    }
+  }, [conversationId, subscribeTaskWithMapping, replayFrozenImage]);
+  const handleRegenerateSingle = useCallback((target: Message, index: number, user: Message) =>
+    generate(target, user, index), [generate]);
 
-  return { handleRegenerate, handleRegenerateSingle };
+  return { handleRegenerate: generate, handleRegenerateSingle };
 }

@@ -44,6 +44,7 @@ describe('getModels', () => {
     expect(mockRequest).toHaveBeenCalledWith({
       method: 'GET',
       url: '/models',
+      params: { include_audio_input: true },
     });
     expect(result.models).toHaveLength(2);
   });

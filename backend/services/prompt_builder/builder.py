@@ -122,6 +122,8 @@ class PromptBuilder:
         from utils.time_context import RequestContext
         from services.handlers.chat_context.attachments import (
             build_workspace_prompt,
+            current_derivatives,
+            bind_derivatives,
             format_attachments,
         )
 
@@ -178,13 +180,14 @@ class PromptBuilder:
         # ── Step 4: Layer 3 用户层 ──
         visible_image_ids = {source["file_id"] for source in inp.image_sources
                              if source.get("file_id") and source.get("visually_present")}
+        derivatives = current_derivatives(inp.workspace_files, inp.conversation_id)
         attachments_xml = (
             format_attachments(inp.workspace_files, inp.conversation_id, inp.org_id,
-                               visible_image_ids=visible_image_ids)
+                               visible_image_ids=visible_image_ids, derivatives={})
             if inp.workspace_files else ""
         )
         workspace_prompt = (
-            build_workspace_prompt(inp.workspace_files, inp.conversation_id, inp.org_id)
+            build_workspace_prompt(inp.workspace_files, inp.conversation_id, inp.org_id, derivatives={})
             if inp.workspace_files else ""
         )
 
@@ -209,6 +212,12 @@ class PromptBuilder:
             summary_prompt=summary_prompt,
             user_result=user_result,
         )
+
+        if derivatives:
+            if inp.attachments_as_system:
+                bind_derivatives(messages[-2], attachments_xml.strip(), derivatives)
+            else:
+                bind_derivatives(messages[-1], attachments_xml, derivatives)
 
         # ── Step 6: budget 控制 (保留 V3.3 三层兜底) ──
         state = await self._apply_budgets(messages, inp.text_content)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from dataclasses import asdict
 import json
 from services.tools.argument_validation import decode_tool_arguments
 from typing import Any, Literal
@@ -103,6 +104,22 @@ class ActiveSkill(Contract):
         return sorted(value)
 
 
+def _required_activation_order(directory, keys, *, available=()):
+    """Resolve fixed methods in binding order, after their prerequisites."""
+    ready_keys = set(available)
+    waiting = list(keys)
+    ordered = []
+    while waiting:
+        ready = next((key for key in waiting if ready_keys.issuperset(
+            getattr(directory[key].catalog_metadata.coordination, 'requires', ()))), None)
+        if ready is None:
+            return None
+        ordered.append(ready)
+        ready_keys.add(ready)
+        waiting.remove(ready)
+    return tuple(ordered)
+
+
 class RuntimeCheckpoint(Contract):
     version: int = Field(default=1, ge=1, le=2)
     turn_id: str
@@ -113,6 +130,7 @@ class RuntimeCheckpoint(Contract):
     manual_skill_id: SkillKey | None = None
     session_skill_ids: tuple[SkillKey, ...] = Field(default=(), max_length=MAX_ACTIVE_SKILLS)
     host_allowed_tool_names: frozenset[str] | None = None
+    managed_capabilities: dict[str, str] = Field(default_factory=dict)
     context_version: Literal[1, 2] = 1
     scheduled_snapshot: dict | None = None
     composition: Composition | None = None
@@ -127,9 +145,12 @@ def control_result(code: str, *, ok: bool = False, **details) -> dict:
 
 
 class SkillRuntime:
+    def _tool_ceiling(self, *args, **kwargs):
+        return skill_tool_ceiling(*args, registry=self.capability_registry, **kwargs)
+
     def __init__(self, *, turn_id: str, source, platform_tool_names, authorized_tool_names,
                  cancellation_event: asyncio.Event, template_context: dict | None = None,
-                 execution_mode: str = "interactive", available_tool_names=None, maximum_body=MAX_BODY_BYTES,
+                 execution_mode: str = "interactive", available_tool_names=None, capability_registry=None, maximum_body=MAX_BODY_BYTES,
                  maximum_rendered=MAX_RENDERED_BYTES, maximum_turn_rendered=MAX_TURN_RENDERED_BYTES, task_execution_state=None, allow_deferred_assets=True):
         if min(maximum_body, maximum_rendered, maximum_turn_rendered) <= 0:
             raise ValueError("Skill byte budgets must be positive")
@@ -140,6 +161,7 @@ class SkillRuntime:
         self.execution_mode = execution_mode
         self.allow_deferred_assets = allow_deferred_assets and execution_mode == 'interactive'
         self.scheduled_snapshot = None
+        self.capability_registry = capability_registry
         self.platform_tool_names = frozenset(platform_tool_names)
         self.available_tool_names = (self.platform_tool_names if available_tool_names is None else
                                      self.platform_tool_names & frozenset(available_tool_names))
@@ -196,14 +218,14 @@ class SkillRuntime:
             raise SkillError('SKILL_REQUIRED_CAPABILITY_UNAVAILABLE')
         self.action_context, self.composition = action, composition
 
-    def prepare_tool_action(self, calls):
+    def prepare_tool_action(self, calls, *, proposal=None):
         actions = set()
         for call in calls:
             if call['name'] == 'plan_ecommerce_images':
                 actions.add('plan')
             elif call['name'] == 'generate_image':
                 try:
-                    args = decode_tool_arguments(call.get('arguments') or '{}')
+                    args = decode_tool_arguments(call.get('arguments') or '{}', proposal=proposal, call=call)
                 except (ValueError, TypeError, RecursionError):
                     continue  # The existing argument-correction boundary owns malformed input.
                 if isinstance(args, dict):
@@ -230,21 +252,26 @@ class SkillRuntime:
         blocked = incompatible_protocol_tools(composition)
         return [tool for tool in tools if tool['function']['name'] not in blocked]
 
-    def restrict_tools(self, host_ceiling):
+    def narrow_host_tools(self, host_ceiling):
         host = self._initial_ceiling & frozenset(host_ceiling)
         ceiling = self.effective_allowed_tool_names & host
-        if ceiling == self.effective_allowed_tool_names:
-            # Empty phase tools must not hide a later host permission narrowing.
-            self._initial_ceiling = host
-            return
-        composition = self._compose(tools=ceiling)
-        for key in self.active:
-            skill_tool_ceiling(self.directory[key].catalog_metadata, self.platform_tool_names, ceiling,
-                               available_tool_names=self.available_tool_names)
-        if not required_protocol_tools(composition) <= ceiling:
-            raise SkillError('SKILL_REQUIRED_CAPABILITY_UNAVAILABLE')
+        # A host restriction survives even when the remaining method can no
+        # longer run. Exiting that method must not restore revoked authority.
         self._initial_ceiling = host
-        self.effective_allowed_tool_names, self.composition = ceiling, composition
+        if ceiling != self.effective_allowed_tool_names:
+            self.composition = self._compose(tools=ceiling)
+            self.effective_allowed_tool_names = ceiling
+
+    def restrict_tools(self, host_ceiling):
+        self.narrow_host_tools(host_ceiling)
+        ceiling = self.effective_allowed_tool_names
+        for key in self.active:
+            metadata = self.directory[key].catalog_metadata
+            if metadata.required_capabilities:
+                self._tool_ceiling(metadata, self.platform_tool_names, ceiling,
+                                   available_tool_names=self.available_tool_names)
+        if not required_protocol_tools(self.composition) <= ceiling:
+            raise SkillError('SKILL_REQUIRED_CAPABILITY_UNAVAILABLE')
 
     def bind_workflow(self, projection):
         if self.checkpoint_version == 2:
@@ -262,16 +289,19 @@ class SkillRuntime:
         staged.recommendation_batch = None
         return staged
 
-    def ordered_control_calls(self, calls):
+    def ordered_control_calls(self, calls, *, proposal=None):
         """Order adjacent activations by dependencies; preserve other barriers."""
         ordered, available = [], set(self.active) | set(self.resident)
         pending = []
+
+        def control_key(call):
+            return decode_tool_arguments(call.get('arguments') or '{}', proposal=proposal, call=call).get('skill_id')
 
         def flush():
             while pending:
                 def ready(call):
                     try:
-                        key = decode_tool_arguments(call.get('arguments') or '{}').get('skill_id')
+                        key = control_key(call)
                         candidate = self.directory.get(key)
                         contract = getattr(getattr(candidate, 'catalog_metadata', None), 'coordination', None)
                         return contract is None or set(contract.requires) <= available
@@ -281,7 +311,7 @@ class SkillRuntime:
                 call = pending.pop(index)
                 ordered.append(call)
                 try:
-                    available.add(decode_tool_arguments(call.get('arguments') or '{}').get('skill_id'))
+                    available.add(control_key(call))
                 except (ValueError, TypeError, AttributeError, RecursionError):
                     pass
 
@@ -293,13 +323,15 @@ class SkillRuntime:
             ordered.append(call)
             if call['name'] == DEACTIVATE_SKILL:
                 try:
-                    available.discard(decode_tool_arguments(call.get('arguments') or '{}').get('skill_id'))
+                    available.discard(control_key(call))
                 except (ValueError, TypeError, AttributeError, RecursionError):
                     pass
         flush()
         return ordered
 
     def adopt(self, staged):
+        if not staged._initial_ceiling <= self._initial_ceiling:
+            staged.restrict_tools(self._initial_ceiling)
         self._initial_ceiling &= staged._initial_ceiling
         self.active = staged.active
         self.resident = staged.resident
@@ -323,17 +355,12 @@ class SkillRuntime:
             keys.append(self.manual_skill_id)
         if self.scheduled_snapshot is not None:
             keys = list(self.directory)
-        ordered = []
         completed = set(completed_phase_ids)
         waiting = [key for key in keys if key not in completed and key not in self.resident]
-        while waiting:
-            ready = next((key for key in waiting if not (
-                set(getattr(self.directory[key].catalog_metadata.coordination, 'requires', ()))
-                - set(ordered) - set(self.active) - set(self.resident))), None)
-            if ready is None:
-                return control_result('SKILL_DEPENDENCY_UNAVAILABLE', state_unchanged=True)
-            ordered.append(ready)
-            waiting.remove(ready)
+        ordered = _required_activation_order(self.directory, waiting,
+                                             available=self.active.keys() | self.resident.keys())
+        if ordered is None:
+            return control_result('SKILL_DEPENDENCY_UNAVAILABLE', state_unchanged=True)
         for key in ordered:
             result = await staged.activate(encoded({'skill_id': key}),
                 manual=key == self.manual_skill_id, session=key in self.session_skill_ids,
@@ -378,7 +405,8 @@ class SkillRuntime:
 
     def model_candidates(self):
         return [c for c in self.directory.values()
-                if c.catalog_metadata.model_selectable and not self._retired(c.skill_key)]
+                if c.catalog_metadata.model_selectable and not self._retired(c.skill_key)
+                and c.skill_key != getattr(self, "selection_completed_method", None)]
 
     def activation_candidates(self):
         """One candidate set for the model catalog, tool schema and new activation."""
@@ -398,26 +426,29 @@ class SkillRuntime:
         if previous:
             await self.source.verify_active(candidate, previous)
             self._check_cancelled()
+            if candidate.catalog_metadata.required_capabilities:
+                self._tool_ceiling(candidate.catalog_metadata, self.platform_tool_names,
+                                   self.effective_allowed_tool_names, available_tool_names=self.available_tool_names)
             return control_result("SKILL_ALREADY_ACTIVE", ok=True, skill_id=candidate.skill_key,
                                   revision=previous.revision)
 
     @staticmethod
-    def _activation_request(raw_arguments):
+    def _activation_request(raw_arguments, *, proposal=None, call=None):
         if not isinstance(raw_arguments, str):
             raise SkillError("SKILL_ACTIVATION_INVALID")
         bounded(raw_arguments, MAX_ARGS_BYTES + 256, "SKILL_ARGS_BUDGET_EXCEEDED")
-        request = decode_tool_arguments(raw_arguments)
+        request = decode_tool_arguments(raw_arguments, proposal=proposal, call=call)
         if (not isinstance(request, dict) or set(request) - {"skill_id", "args"}
                 or not isinstance(request.get("skill_id"), str)):
             raise SkillError("SKILL_ACTIVATION_INVALID")
         return request
 
-    async def rejected_activation_status(self, raw_arguments):
+    async def rejected_activation_status(self, raw_arguments, *, proposal=None, call=None):
         # Only read existing state. Do not activate or record recommendation feedback.
         if not self.allows_dynamic_activation:
             return None
         try:
-            request = self._activation_request(raw_arguments)
+            request = self._activation_request(raw_arguments, proposal=proposal, call=call)
             key = request['skill_id']
             if 'args' in request or key not in self.active or self._retired(key) or key in self._finished_methods():
                 return None
@@ -490,22 +521,15 @@ class SkillRuntime:
         from services.skills.scheduled import ScheduledSkillSnapshot, snapshot_ceiling
         parsed = ScheduledSkillSnapshot.parse(snapshot)
         self.scheduled_snapshot = parsed.model_dump(mode="json")
-        self._initial_ceiling = snapshot_ceiling(snapshot, self._initial_ceiling)
+        self._initial_ceiling = snapshot_ceiling(snapshot, self._initial_ceiling, registry=self.capability_registry)
         self.effective_allowed_tool_names = self._initial_ceiling
         if checkpoint is not None:
-            if checkpoint.get("scheduled_snapshot") != self.scheduled_snapshot:
-                raise SkillReplayError("SKILL_SCHEDULED_CHECKPOINT_MISMATCH")
             await self._restore(checkpoint)
         else:
             self.directory = {p.candidate.skill_key: p.candidate for p in parsed.skills}
             required = await self.activate_required()
             if not required['ok']:
                 raise SkillReplayError(required['code'])
-        for pin in parsed.skills:
-            if pin.candidate.skill_key not in self.active:
-                result = await self.activate(encoded({"skill_id": pin.candidate.skill_key}), scheduled=True)
-                if not result["ok"]:
-                    raise SkillReplayError(result["code"])
 
     @property
     def allows_dynamic_activation(self):
@@ -553,8 +577,27 @@ class SkillRuntime:
                              if message.get('role') != 'system'), len(messages))
             messages[boundary:boundary] = missing
 
+    def _managed_versions(self):
+        if self.capability_registry is None:
+            return {}
+        from services.tools.mcp_grants import ManagedWrite
+        from services.tools.mcp_spec import managed_binding
+
+        pins = {}
+        for spec in self.capability_registry.specs():
+            binding = managed_binding(spec)
+            if binding is None or spec.name not in self._initial_ceiling:
+                continue
+            # Read pins retain their existing format. A write also depends on the
+            # paired status contract and installation revision, beyond its schema.
+            pins[spec.name] = (digest(encoded(asdict(binding))) if isinstance(binding, ManagedWrite)
+                               else spec.capability)
+        return pins
+
     def checkpoint(self) -> dict:
+        pins = self._managed_versions()
         return RuntimeCheckpoint(
+            managed_capabilities=pins,
             version=self.checkpoint_version,
             turn_id=self.turn_id, directory=tuple(self.directory.values()),
             active=tuple(self.active.values()), resident=tuple(self.resident.values()),
@@ -566,6 +609,7 @@ class SkillRuntime:
             composition=self._compose() if self.checkpoint_version == 2 else None,
         ).model_dump(mode="json", exclude=(
             ({'manual_skill_id'} if self.manual_skill_id is None else set())
+            | ({'managed_capabilities'} if not pins else set())
             | ({'resident'} if not self.resident else set())
             | ({'context_version'} if self.context_version == 1 else set())
             | ({'session_skill_ids'} if not self.session_skill_ids else set())
@@ -643,37 +687,55 @@ class SkillRuntime:
         ) for a in visible_active], pending_assets=any(
             set(a.deferred_asset_ids).difference(a.loaded_asset_ids) for a in visible_active))
 
-    async def deactivate(self, raw_arguments: str) -> dict:
+    def _check_deactivation(self, key):
+        if (not self.allows_dynamic_activation or key == self.manual_skill_id
+                or key in self.session_skill_ids or self.scheduled_snapshot is not None):
+            raise SkillError("SKILL_BINDING_LOCKED")
+        if key not in self.active:
+            raise SkillError("SKILL_NOT_ACTIVE")
+        from services.skills.coordination import owners_for
+        remaining = [p for p in self.composition.participants if p.skill_key != key]
+        owners_for(remaining, self.action_context)
+
+    def deactivation_blocker(self, key):
+        """Project runtime locks without loading a body or changing state."""
+        try:
+            self._check_deactivation(key)
+        except SkillError as error:
+            return str(error)
+        return None
+
+    async def deactivate(self, raw_arguments: str, *, proposal=None, call=None) -> dict:
         self._check_cancelled()
         try:
             if not isinstance(raw_arguments, str):
                 return control_result("SKILL_ACTIVATION_INVALID")
             bounded(raw_arguments, MAX_ARGS_BYTES, "SKILL_ARGS_BUDGET_EXCEEDED")
-            request = decode_tool_arguments(raw_arguments)
+            request = decode_tool_arguments(raw_arguments, proposal=proposal, call=call)
             if not isinstance(request, dict) or set(request) != {"skill_id"} or not isinstance(request["skill_id"], str):
                 return control_result("SKILL_ACTIVATION_INVALID")
             key = request["skill_id"]
-            if (not self.allows_dynamic_activation or key == self.manual_skill_id
-                    or key in self.session_skill_ids or self.scheduled_snapshot is not None):
-                return control_result("SKILL_BINDING_LOCKED")
-            if key not in self.active:
-                return control_result("SKILL_NOT_ACTIVE")
+            self._check_deactivation(key)
             remaining = {k: a for k, a in self.active.items() if k != key}
             ceiling = self._initial_ceiling
             updated = {}
             for k, active in remaining.items():
-                declared = skill_tool_ceiling(self.directory[k].catalog_metadata, self.platform_tool_names,
+                declared = self._tool_ceiling(self.directory[k].catalog_metadata, self.platform_tool_names,
                     self._initial_ceiling, available_tool_names=self.available_tool_names)
                 updated[k] = active.model_copy(update={"effective_allowed_tool_names": declared})
                 ceiling &= declared
             composition = self._compose(active=updated, tools=ceiling)
+            if not required_protocol_tools(composition) <= ceiling:
+                raise SkillError('SKILL_REQUIRED_CAPABILITY_UNAVAILABLE')
             self.active = updated
             self.effective_allowed_tool_names = ceiling
             self.composition = composition
             return control_result("SKILL_DEACTIVATED", ok=True, skill_id=key)
         except CompositionConflict as error:
             return control_result(str(error), conflicting_skills=list(error.keys), state_unchanged=True)
-        except (ValueError, TypeError, SkillError, RecursionError):
+        except SkillError as error:
+            return control_result(str(error))
+        except (ValueError, TypeError, RecursionError):
             return control_result("SKILL_ACTIVATION_INVALID")
 
     async def activate_manual(self, selection: SkillSelection) -> dict:
@@ -693,12 +755,14 @@ class SkillRuntime:
 
     @measure_skill("activate")
     async def activate(self, raw_arguments: str, *, manual: bool = False, session: bool = False,
-                       scheduled: bool = False, action: ActionContext | None = None) -> dict:
-        result = await self._activate(raw_arguments, manual=manual, session=session, scheduled=scheduled, action=action)
+                       scheduled: bool = False, action: ActionContext | None = None,
+                       proposal=None, call=None) -> dict:
+        result = await self._activate(raw_arguments, manual=manual, session=session, scheduled=scheduled, action=action,
+                                      proposal=proposal, call=call)
         if (self.recommendation_batch is not None and not (manual or session or scheduled)
                 and isinstance(raw_arguments, str) and len(raw_arguments) <= MAX_ARGS_BYTES + 256):
             try:
-                request = decode_tool_arguments(raw_arguments)
+                request = decode_tool_arguments(raw_arguments, proposal=proposal, call=call)
                 key = request.get("skill_id") if isinstance(request, dict) else None
                 candidate = self.directory.get(key) if isinstance(key, str) else None
             except (ValueError, TypeError, RecursionError):
@@ -708,14 +772,29 @@ class SkillRuntime:
                 await model_feedback(self, candidate, result["ok"])
         return result
 
+    def _check_explicit_scope(self, candidate):
+        """Reject incompatible requirements before opening a new method's body."""
+        metadata = candidate.catalog_metadata
+        peers = [self.directory[key].catalog_metadata for key in self.active]
+        if metadata.tool_scope is None and not any(peer.tool_scope is not None for peer in peers):
+            return
+        ceiling = self._tool_ceiling(metadata, self.platform_tool_names, self.effective_allowed_tool_names,
+                                     available_tool_names=self.available_tool_names)
+        if ceiling != self.effective_allowed_tool_names:
+            for peer in peers:
+                if peer.required_capabilities:
+                    self._tool_ceiling(peer, self.platform_tool_names, ceiling,
+                                       available_tool_names=self.available_tool_names)
+
     async def _activate(self, raw_arguments: str, *, manual: bool = False, session: bool = False,
-                        scheduled: bool = False, action: ActionContext | None = None) -> dict:
+                        scheduled: bool = False, action: ActionContext | None = None,
+                        proposal=None, call=None) -> dict:
         self._check_cancelled()
         action = action or self.action_context
         if not self.allows_dynamic_activation and not (scheduled and self.scheduled_snapshot is not None):
             return control_result("SKILL_SCHEDULED_ACTIVATION_FORBIDDEN")
         try:
-            request = self._activation_request(raw_arguments)
+            request = self._activation_request(raw_arguments, proposal=proposal, call=call)
             args = request.get("args", {})
             argument_summary(args)
             if args:
@@ -744,6 +823,7 @@ class SkillRuntime:
                     contract=contract_for(candidate, ''))
                 from services.skills.coordination import owners_for
                 owners_for([*self._participants(), probe], action)
+            self._check_explicit_scope(candidate)
             validated = await self.source.load(candidate)
             self._check_cancelled()
             self._validate_identity(candidate, validated)
@@ -758,7 +838,7 @@ class SkillRuntime:
             summary = ArgumentSummary.model_validate(argument_summary(values))
             bounded(rendered + "".join(a.rendered for a in (*self.active.values(), *self.resident.values())),
                     self.maximum_turn_rendered, "SKILL_TURN_BUDGET_EXCEEDED")
-            ceiling = skill_tool_ceiling(
+            ceiling = self._tool_ceiling(
                 validated.catalog_metadata, self.platform_tool_names, self.effective_allowed_tool_names,
                 available_tool_names=self.available_tool_names,
             )
@@ -784,7 +864,7 @@ class SkillRuntime:
                             raise SkillError('TASK_METHOD_PHASE_COMPLETED')
             composition = self._compose(active=proposed, tools=ceiling, action=action)
             for key in proposed:
-                skill_tool_ceiling(self.directory[key].catalog_metadata, self.platform_tool_names, ceiling,
+                self._tool_ceiling(self.directory[key].catalog_metadata, self.platform_tool_names, ceiling,
                                    available_tool_names=self.available_tool_names)
             if not required_protocol_tools(composition) <= ceiling:
                 raise SkillError('SKILL_REQUIRED_CAPABILITY_UNAVAILABLE')
@@ -818,10 +898,12 @@ class SkillRuntime:
     async def _restore(self, raw):
         try:
             checkpoint = RuntimeCheckpoint.model_validate(raw)
+            self._initial_ceiling -= {name for name, cap in self._managed_versions().items()
+                                      if checkpoint.managed_capabilities.get(name) != cap}
             # Old checkpoints have no recoverable host scope: retain their narrower ceiling.
             self._initial_ceiling &= (checkpoint.host_allowed_tool_names
                 if checkpoint.host_allowed_tool_names is not None else checkpoint.effective_allowed_tool_names)
-            if checkpoint.scheduled_snapshot != self.scheduled_snapshot:
+            if self.scheduled_snapshot is None and checkpoint.scheduled_snapshot is not None:
                 raise SkillError("SKILL_SCHEDULED_CHECKPOINT_MISMATCH")
             if checkpoint.turn_id != self.turn_id:
                 raise SkillError("SKILL_REPLAY_TURN_MISMATCH")
@@ -837,9 +919,13 @@ class SkillRuntime:
                     or not set(checkpoint.session_skill_ids) <= directory.keys()):
                 raise SkillError("SKILL_REPLAY_DIRECTORY_INVALID")
             if self.scheduled_snapshot is not None:
-                from services.skills.scheduled import ScheduledSkillSnapshot
-                expected = {p.candidate.skill_key: p.candidate for p in ScheduledSkillSnapshot.parse(self.scheduled_snapshot).skills}
-                if directory != expected or checkpoint.manual_skill_id or checkpoint.session_skill_ids:
+                from services.skills.scheduled import ScheduledSkillSnapshot, scheduled_snapshot_matches
+                expected = tuple(p.candidate for p in ScheduledSkillSnapshot.parse(self.scheduled_snapshot).skills)
+                # v1 has no composition proof. Verify the full activation sequence
+                # before loading any method, without repairing gaps on replay.
+                if (not scheduled_snapshot_matches(checkpoint.scheduled_snapshot, self.scheduled_snapshot)
+                        or checkpoint.directory != expected or checkpoint.manual_skill_id or checkpoint.session_skill_ids
+                        or tuple(a.skill_key for a in checkpoint.active) != _required_activation_order(directory, directory)):
                     raise SkillError("SKILL_SCHEDULED_CHECKPOINT_MISMATCH")
             bounded(self._directory_text(directory.values()), MAX_DIRECTORY_BYTES,
                     "SKILL_REPLAY_DIRECTORY_INVALID")
@@ -864,6 +950,10 @@ class SkillRuntime:
                 candidate = directory.get(saved.skill_key)
                 if candidate is None or saved.skill_key in active or saved.revision != candidate.revision:
                     raise SkillError("SKILL_REPLAY_IDENTITY_INVALID")
+                is_resident = saved.skill_key in resident_keys
+                metadata = candidate.catalog_metadata
+                if not is_resident and metadata.tool_scope is not None and metadata.required_capabilities:
+                    self._tool_ceiling(metadata, self.platform_tool_names, ceiling)
                 validated = await self.source.load(candidate, restoring=True)
                 self._check_cancelled()
                 self._validate_identity(candidate, validated)
@@ -882,15 +972,18 @@ class SkillRuntime:
                         raise SkillError('SKILL_REPLAY_RENDER_INVALID')
                     await self.source.load_assets(candidate, validated, saved.loaded_asset_ids)
                     self._check_cancelled()
-                metadata = validated.catalog_metadata
                 declared_ceiling = None
-                if metadata.required_capabilities or metadata.allowed_capabilities:
-                    declared_ceiling = skill_tool_ceiling(
+                if metadata.tool_scope is not None:
+                    # Validate the recorded scope against its pinned declaration.
+                    # Today's host may have lost optional tools since the save.
+                    recorded = saved.effective_allowed_tool_names
+                    declared_ceiling = self._tool_ceiling(metadata, recorded, recorded)
+                elif metadata.required_capabilities or metadata.allowed_capabilities:
+                    declared_ceiling = self._tool_ceiling(
                         metadata, self.platform_tool_names, self.platform_tool_names,
                     )
                 elif metadata.tool_policy == 'restricted':
                     declared_ceiling = frozenset(metadata.allowed_tool_names)
-                is_resident = saved.skill_key in resident_keys
                 if is_resident:
                     from services.task_execution.methods import profile_for
                     binding = completed_bindings.get(saved.skill_key)
@@ -905,8 +998,8 @@ class SkillRuntime:
                 if (not is_resident and declared_ceiling is not None
                         and not saved.effective_allowed_tool_names <= declared_ceiling):
                     raise SkillError("SKILL_REPLAY_TOOL_SCOPE_INVALID")
-                if not is_resident and metadata.required_capabilities:
-                    skill_tool_ceiling(metadata, self.platform_tool_names, ceiling)
+                if not is_resident and metadata.tool_scope is None and metadata.required_capabilities:
+                    self._tool_ceiling(metadata, self.platform_tool_names, ceiling)
                 # Platform policy has no Skill-level tool declaration. Its saved
                 # ceiling is narrowed below by the current host authorization.
                 if not is_resident and not checkpoint.effective_allowed_tool_names <= saved.effective_allowed_tool_names:
@@ -1006,13 +1099,16 @@ async def create_skill_runtime(*, handler, context, runtime, replay_context=None
     if workflow_pin and not scheduled and checkpoint is None:
         from services.agent.image.ecommerce_planner.workflow import WorkflowSkillSource
         source = WorkflowSkillSource(source, workflow_pin)
-    capability_registry = build_capability_catalog()
+    from services.tools.catalog import request_catalog
+    live_catalog = await request_catalog(getattr(handler, "db", None), context)
+    capability_registry = build_capability_catalog(registry=live_catalog)
     currently_authorized = policy_available_tool_names(capability_registry, context)
     state = SkillRuntime(
         turn_id=runtime.turn_id, source=source, execution_mode=context.execution_mode,
         task_execution_state=getattr(runtime, 'task_execution_state', None),
         allow_deferred_assets=not explicit_only and not scheduled,
         **skill_budget_options(settings),
+        capability_registry=capability_registry,
         platform_tool_names=(s.name for s in capability_registry.specs()),
         authorized_tool_names=currently_authorized,
         available_tool_names=currently_authorized,

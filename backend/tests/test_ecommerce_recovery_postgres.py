@@ -309,7 +309,7 @@ def professional_outputs(ref):
 
 @pytest.mark.parametrize('failed_stage,mode,reuse,expected', [
     (3,'retry',2,[3]), (2,'retry',2,[2,3]), (3,'revise',1,[2,3]), (3,'revise',0,[1,2,3]),
-    (3,'automatic',0,[]),
+    (3,'automatic',0,[]), (3,'chat',0,[1,2,3]),
 ])
 @pytest.mark.parametrize('delivery', ['single', 'single_tail', 'single_repair'])
 async def test_real_planner_resume_reuses_only_valid_stages_and_preserves_raw_inputs(
@@ -355,7 +355,7 @@ async def test_real_planner_resume_reuses_only_valid_stages_and_preserves_raw_in
     versions={'resources_sha256':list(HASHES),'schema_sha256':SCHEMA_SHA256,
         'integration_reference_sha256':INTEGRATION_RULES_SHA256,
         'stage_three_delivery_version':'ecom-design.v3','assembly_version':'fixed-frame.v3'}
-    wf=WorkflowBinding(kind='main_images',mode='new' if automatic else mode,root_task_id=f['task'],window_task_id=new_task,
+    wf=WorkflowBinding(kind='main_images',mode='new' if automatic or mode=='chat' else mode,root_task_id=f['task'],window_task_id=new_task,
         generation_run_id=f['run'],plan_id=f['plan'],source_task_id=f['task'],reset_window=not automatic,
         reuse_through_stage=reuse)
     current_text='重试' if mode=='retry' else '改为极简风格，保留金色' if reuse else '补充商品事实原文'
@@ -373,6 +373,15 @@ async def test_real_planner_resume_reuses_only_valid_stages_and_preserves_raw_in
             (Jsonb(snapshot),Jsonb(target),Jsonb(outputs),Jsonb(versions),Jsonb({'provider':'kie','model':'gpt-5-6-luna','reasoning_effort':'medium'}),
                 Jsonb({'last_error':{'code':'PLANNER_IMAGE_JSON_INVALID' if automatic else 'KIE_AUTHENTICATION_FAILED',
                     'category':'output_validation' if automatic else 'authentication'}}),f['plan']))
+        if mode == 'chat':
+            c.execute("UPDATE ecom_image_plans SET status='ready' WHERE id=%s",(f['plan'],))
+            old = wf.model_copy(update=dict(window_task_id=f['task'],source_task_id=None))
+            c.execute("UPDATE tasks SET status='completed',request_params=%s WHERE id=%s",
+                      (Jsonb({'_ecom_workflow':old.model_dump(mode='json')}),f['task']))
+            current = WorkflowBinding(kind='main_images',root_task_id=new_task,window_task_id=new_task,
+                                      generation_run_id=str(uuid4()),skill={'skill_key':'ecommerce-main-images'})
+            c.execute("UPDATE tasks SET request_params=%s WHERE id=%s",
+                      (Jsonb({'_ecom_workflow':current.model_dump(mode='json')}),new_task))
     db=LocalDBClient(psycopg.conninfo.make_conninfo(ecom_db,user='everydayai'),min_size=1,max_size=3)
     owner=SimpleNamespace(db=db,user_id=f['user'],workspace_user_id=f['user'],org_id=None,
         conversation_id=f['conv'],task_id=new_task,context_scope='user',execution_mode='interactive',
@@ -409,7 +418,22 @@ async def test_real_planner_resume_reuses_only_valid_stages_and_preserves_raw_in
         return SimpleNamespace(stream_chat=stream,last_result=SimpleNamespace(status='completed',usage={}),close=AsyncMock())
     monkeypatch.setattr('services.agent.image.ecommerce_planner.service.get_model_gateway',lambda:SimpleNamespace(open_chat=open_chat))
     try:
-        result=await service.run({'continue_plan_id':f['plan']})
+        args = {'continue_plan_id':f['plan']}
+        if mode == 'chat':
+            from services.agent.image.ecommerce_planner.workflow import EcommerceWorkflow
+            runtime = SimpleNamespace(chat_input_facts=True,checkpoint_base={},skill_runtime=None,execution_token=new_token)
+            request = SimpleNamespace(task_id=new_task,user_id=f['user'],conversation_id=f['conv'],params={})
+            workflow = EcommerceWorkflow(owner, request, runtime, None)
+            await workflow.initialize(recover_previous=False)
+            assert workflow.value.plan_id is None
+            assert workflow.candidate == dict(id=f['plan'],plan_revision=1,status='ready',image_count=1)
+            context = json.loads(workflow.context_message()['content'].split('\n', 1)[1])
+            assert context['optional_previous_plan'] == workflow.candidate and context['plan_id'] is None
+            for changes in ({}, {'continue_revision':True}, {'continue_plan_id':str(uuid4()),'continue_revision':1}, {'continue_revision':2}, {'continue_revision':1,'references':[ref]}):
+                denied = await service.run({**args,**changes})
+                assert denied.status == 'error' and not seen
+            args['continue_revision'] = 1
+        result=await service.run(args)
         if automatic:
             assert result.status=='error' and result.error_message=='ECOM_PLAN_RETRY_EXHAUSTED'
             assert not seen
@@ -429,8 +453,25 @@ async def test_real_planner_resume_reuses_only_valid_stages_and_preserves_raw_in
         else:
             assert all(body['raw_user_texts'][-1]=={'source_ref':'text_2','text':current_text} for body in seen)
         plan_id=result.metadata['plan_id']
+        if mode == 'chat':
+            restored = EcommerceImagePlanner(owner)
+            restored.settings = service.settings
+            resume = {'continue_plan_id':plan_id, 'continue_revision':2}
+            owner.image_skill_snapshot = ()
+            assert (await restored.run(resume)).error_message == 'ECOM_PLAN_SKILL_REQUIRED'
+            owner.image_skill_snapshot = ({'skill_key':'ecommerce-main-images'},)
+            resolved['file_version'] += 1
+            assert (await restored.run(resume)).error_message == 'ECOM_PLAN_REFERENCE_CHANGED'
+            resolved['file_version'] -= 1
+            replay = await restored.run(resume)
+            assert replay.status == 'success' and replay.metadata['plan_id'] == plan_id, replay.summary[:120]
+            assert [body['stage'] for body in seen] == expected_calls
         with psycopg.connect(ecom_db) as c:
             saved=c.execute('SELECT stage_outputs,items FROM ecom_image_plans WHERE id=%s',(plan_id,)).fetchone()
+            if mode == 'chat':
+                assert c.execute('SELECT plan_revision,supersedes_plan_id::text FROM ecom_image_plans WHERE id=%s',
+                                 (plan_id,)).fetchone() == (2,f['plan'])
+                assert not c.execute('SELECT 1 FROM ecom_image_plan_acceptances WHERE parent_task_id=%s',(new_task,)).fetchone()
             assert saved[0]['1']==product
             assert saved[1][0]['references']==[public]
             assert saved[1][0]['request_text'] == positive + '\n\n负面提示词：' + negative
@@ -469,6 +510,11 @@ async def test_real_bound_image_entry_activates_before_model_and_blocks_diy_text
             (json.dumps([p.model_dump(mode='json') for p in content],ensure_ascii=False),f['message']))
     db=LocalDBClient(psycopg.conninfo.make_conninfo(ecom_db,user='everydayai'),min_size=1,max_size=3)
     h=handler();h.db=db;h.org_id=None;h._actor_execution_token=f['token']
+    # The live turn rechecks image rollout before disclosing planner tools.
+    from core.config import get_settings
+    settings = get_settings().model_copy(update=dict(chat_image_async_enabled=True,
+        chat_image_allowed_user_ids=f['user'], ecom_image_planning_enabled=True))
+    monkeypatch.setattr("core.config.get_settings", lambda: settings)
     p=prepared();p.stream_kwargs={}
     p.execution_context=replace(p.execution_context,org_id=None,context_scope='user',execution_mode='interactive',
         actor_user_id=f['user'], workspace_owner_id=f['user'], conversation_id=f['conv'], task_id=f['task'],
@@ -538,13 +584,18 @@ async def test_real_bound_image_entry_activates_before_model_and_blocks_diy_text
                            for _,payload in checkpoints)
             elif kind in {'ordinary_image','needs_input'}:
                 assert 'ecommerce-main-images' not in skills.active
-                assert '本轮没有提交图片任务' in serialized
-                assert '我自行编写五张主图方案' in serialized
+                # No session binding and no image call: neither route output
+                # may manufacture a submission status or a planner checkpoint.
+                assert not any(payload.get('_ecom_workflow') for _, payload in checkpoints)
+                assert [part.text for part in result.parts if part.type == 'text'] == ['我自行编写五张主图方案']
                 assert not any(b.get('content_artifact_id') for b in result.content_blocks)
             else:
                 assert '图片用途尚未确认' in serialized and '我自行编写' not in serialized
         assert len(seen)==model_calls and source.load.await_count==skill_loads
-        route.assert_awaited_once()
+        if kind == 'main_images':
+            route.assert_awaited_once()
+        else:
+            route.assert_not_awaited()
         h._execute_tool_calls.assert_not_awaited()
         p.adapter.close.assert_awaited_once()
     finally:

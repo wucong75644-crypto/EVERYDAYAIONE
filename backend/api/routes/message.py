@@ -9,7 +9,7 @@ import asyncio
 import uuid
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from loguru import logger
 
 from api.deps import CurrentUser, CurrentUserId, Database, OrgCtx, ScopedDB, TaskLimitSvc
@@ -42,7 +42,7 @@ from api.routes.message_generation_helpers import (
     finalize_image_request_failure,
     prepare_assistant_message,
 )
-from api.routes.message_turn_anchors import resolve_existing_turn_anchor
+from api.routes.message_turn_anchors import resolve_existing_turn_anchor, validate_replay
 from api.routes.message_request_preparation import (
     prepare_generation_request,
     resolve_generation_context,
@@ -177,6 +177,8 @@ async def generate_message(
     """
     user_id = ctx.user_id
 
+    from services.chat_quotes import verify_submission_sources
+    verify_submission_sources(db, user_id, ctx.org_id, conversation_id, body)
     idempotency_service = MessageIdempotencyService(db, user_id, ctx.org_id)
     idempotency_claim = idempotency_service.claim(request, conversation_id, body)
     if idempotency_claim and idempotency_claim.replay_response:
@@ -232,9 +234,40 @@ async def _do_generate_message(
 ) -> GenerateResponse | ConversationControlResponse:
     """generate_message 的实际执行逻辑（拆分以支持 try/except 槽位释放）"""
 
+    # Take the grant out of general/model parameters before saving either message.
+    image_grant = image_target = None
+    if body.params is not None and 'image_grant' in body.params:
+        from core.config import get_settings
+        from services.task_execution.chat_grant import ImageGrant
+        if get_settings().new_chat_task_protocol != 'model_directed':
+            raise AppException('IMAGE_GRANT_UNAVAILABLE', '当前聊天无法授权本次生图。', 422)
+        image_grant = ImageGrant.model_validate(body.params.pop('image_grant'))
+    from services.chat_audio import authorize_recording
+    await authorize_recording(body, user_id, ctx.org_id)
+
+    from services.skills.message_source import SOURCE, REPLACEMENT, read_reply, read_replacement
+    verified_replacement = False
+    if body.params is not None:
+        body.params.pop(SOURCE, None)
+        if REPLACEMENT in body.params:
+            gen_type = await resolve_generation_context(request, body)
+            if (body.operation != MessageOperation.SEND or gen_type != GenerationType.CHAT
+                    or 'skill_draft_source_message_id' in body.params
+                    or not any(getattr(part, 'text', '').strip() for part in body.content
+                               if getattr(part, 'type', None) == 'text')):
+                raise AppException('SKILL_REPLACEMENT_INVALID', '请在聊天中单独说明如何修改所选候选', 422)
+            try:
+                source, _ = await asyncio.to_thread(read_replacement, db, user_id, ctx.org_id,
+                                                    conversation_id, body.params.pop(REPLACEMENT))
+            except HTTPException as exc:
+                raise AppException('SKILL_REPLACEMENT_UNAVAILABLE', str(exc.detail), exc.status_code) from None
+            body.params[SOURCE] = source
+            verified_replacement = True
+
     # 控制语义不是新的业务 turn。先读取现有 Actor 状态，再让专用
     # Function Calling 路由器判断；普通消息继续沿用原生成链路。
-    if body.operation == MessageOperation.SEND:
+    # 已核实的卡片改稿与明确生图授权属于定向输入，避免转为对话控制。
+    if body.operation == MessageOperation.SEND and not verified_replacement and image_grant is None:
         control_text = " ".join(
             str(getattr(part, "text", ""))
             for part in body.content
@@ -261,26 +294,8 @@ async def _do_generate_message(
                         user_id=user_id,
                         org_id=ctx.org_id,
                     )
-                    task_id = result.get("client_task_id") or result.get("external_task_id")
-                    if decision.action in {ControlAction.PAUSE, ControlAction.CANCEL} and task_id:
-                        from services.websocket_manager import ws_manager
-                        ws_manager.cancel_task(str(task_id), org_id=ctx.org_id)
-                        await ws_manager.publish_cancelled_gate(
-                            str(task_id), ctx.org_id, action="set",
-                        )
-                    if decision.action is ControlAction.RESUME:
-                        if task_id:
-                            from services.websocket_manager import ws_manager
-                            await ws_manager.clear_cancelled_gate(
-                                str(task_id), org_id=ctx.org_id,
-                            )
-                            await ws_manager.publish_cancelled_gate(
-                                str(task_id), ctx.org_id, action="clear",
-                            )
-                        from services.conversation_worker import RedisConversationWakeup
-                        await RedisConversationWakeup().publish(
-                            conversation_id, ctx.org_id,
-                        )
+                    from services.conversation_task import apply_control_delivery
+                    await apply_control_delivery(decision.action.value, result, ctx.org_id)
                     return ConversationControlResponse(
                         action=decision.action.value,
                         outcome=str(result.get("outcome") or "unknown"),
@@ -292,15 +307,30 @@ async def _do_generate_message(
                         ),
                         client_task_id=result.get("client_task_id"),
                         external_task_id=result.get("external_task_id"),
+                        execution_attempt=result.get("execution_attempt"),
                         assistant_message_id=result.get("assistant_message_id"),
                     )
 
     # 1.5+2. 解析生成类型与请求位置上下文
-    gen_type = await resolve_generation_context(request, body)
+    if not verified_replacement:
+        gen_type = await resolve_generation_context(request, body)
     from services.skills.media import resolve_task_mode
     from services.skills.retry import original_intent, capture_intent
     skill_intent = None
+    if body.params is not None:
+        if 'skill_draft_source_message_id' in body.params:
+            if body.operation != MessageOperation.SEND or gen_type != GenerationType.CHAT:
+                raise HTTPException(422, '请从聊天回复发起整理')
+            source, _ = await asyncio.to_thread(read_reply, db, user_id, ctx.org_id, conversation_id,
+                                                body.params.pop('skill_draft_source_message_id'))
+            body.params[SOURCE] = source
+    replay_source = None
     if body.operation in (MessageOperation.RETRY, MessageOperation.REGENERATE, MessageOperation.REGENERATE_SINGLE):
+        await get_conversation_service(db).get_conversation(conversation_id, user_id, ctx.org_id)
+        try:
+            replay_source = await asyncio.to_thread(validate_replay, db, conversation_id, body)
+        except HTTPException as error:
+            raise AppException("REPLAY_SOURCE_UNAVAILABLE", str(error.detail), error.status_code) from None
         if body.params is None:
             body.params = {}
         skill_intent = await original_intent(
@@ -311,7 +341,8 @@ async def _do_generate_message(
         body.selected_skill = skill_intent.selected_skill
         body.skill_task_mode = skill_intent.task_mode
     from services.knowledge_workspace.message_intent import prepare_knowledge_intent
-    await prepare_knowledge_intent(db, body, user_id, ctx.org_id, conversation_id, gen_type)
+    await prepare_knowledge_intent(db, body, user_id, ctx.org_id, conversation_id, gen_type,
+                                   replay_source=replay_source)
     skill_task_mode = resolve_task_mode(gen_type.value, body.skill_task_mode, body.content)
     requested_turn_id = str(uuid.uuid4())
 
@@ -321,7 +352,23 @@ async def _do_generate_message(
         request_id=request.headers.get("X-Request-Id", ""),
     )
     async def prepare_skill_intent():
-        nonlocal skill_intent
+        nonlocal skill_intent, image_target
+        if image_grant is not None:
+            result = (db.table('conversations').select('scope_type,user_id,org_id')
+                      .eq('id', conversation_id).maybe_single().execute())
+            current = result.data if result else None
+            if (gen_type != GenerationType.CHAT or skill_task_mode != 'smart' or not current
+                    or current.get('scope_type') != 'user' or str(current.get('user_id')) != user_id
+                    or current.get('org_id') != ctx.org_id):
+                raise AppException('IMAGE_GRANT_SCOPE', '只能在本人智能聊天中授权。', 422)
+            from services.task_execution.chat_grant import snapshot
+            from services.task_execution.user_control import scope_database
+            try:
+                with scope_database(db, user_id, ctx.org_id).transaction() as tx:
+                    image_target = snapshot(tx._cursor, image_grant, user_id=user_id, org_id=ctx.org_id,
+                                            conversation_id=conversation_id)
+            except ValueError:
+                raise AppException('IMAGE_GRANT_TARGET_CHANGED', '生图方案已变化，请核对最新方案后重新授权。', 409) from None
         if skill_intent is None:
             try:
                 skill_intent = await capture_intent(
@@ -364,16 +411,13 @@ async def _do_generate_message(
         body.params['_ecom_workflow'] = restored_workflow
 
     # 5. 处理助手消息（根据操作类型）
-    assistant_message_id, assistant_message = await prepare_assistant_message(
-        db, conversation_id, body, gen_type,
-    )
-
     if user_message:
         input_message_id, turn_id = user_message.id, requested_turn_id
     else:
-        input_message_id, turn_id = resolve_existing_turn_anchor(
-            db, conversation_id, assistant_message_id,
-        )
+        input_message_id, turn_id = replay_source["id"], replay_source["turn_id"]
+    assistant_message_id, assistant_message = await prepare_assistant_message(
+        db, conversation_id, body, gen_type, input_message_id=input_message_id, turn_id=turn_id,
+    )
     if user_message:
         user_message.turn_id = turn_id
     assistant_message.turn_id = turn_id
@@ -411,6 +455,7 @@ async def _do_generate_message(
             operation=body.operation,
             input_message_id=input_message_id,
             turn_id=turn_id,
+            **({'image_grant': image_grant, 'image_target': image_target} if image_grant is not None else {}),
         )
     except AppException as exc:
         if gen_type == GenerationType.IMAGE and exc.code == "IMAGE_GENERATION_FAILED":
@@ -505,6 +550,35 @@ async def search_messages(
         org_id=ctx.org_id,
     )
     return result
+
+
+@router.get("/{message_id}/source", summary="核对原回复对应的用户消息")
+async def get_reply_source(
+    conversation_id: uuid.UUID, message_id: uuid.UUID, response: Response, ctx: OrgCtx, db: ScopedDB,
+) -> dict[str, str]:
+    response.headers["Cache-Control"] = "no-store"
+    await get_conversation_service(db).get_conversation(str(conversation_id), ctx.user_id, ctx.org_id)
+    source, turn = await asyncio.to_thread(resolve_existing_turn_anchor, db, str(conversation_id), str(message_id))
+    return {"id": source, "turn_id": turn}
+
+
+@router.get("/receipt", summary="只读核对原消息请求是否已受理")
+async def get_message_receipt(
+    conversation_id: uuid.UUID,
+    response: Response,
+    ctx: OrgCtx,
+    db: ScopedDB,
+    assistant_message_id: uuid.UUID,
+    client_request_id: str = Query(..., min_length=1, max_length=100),
+    client_task_id: str = Query(..., min_length=1, max_length=100),
+) -> dict[str, str]:
+    response.headers["Cache-Control"] = "no-store"
+    await get_conversation_service(db).get_conversation(
+        str(conversation_id), ctx.user_id, ctx.org_id,
+    )
+    return MessageIdempotencyService(db, ctx.user_id, ctx.org_id).receipt(
+        str(conversation_id), client_request_id, client_task_id, str(assistant_message_id),
+    )
 
 
 @router.get("/{message_id}", response_model=MessageResponse, summary="获取消息详情")

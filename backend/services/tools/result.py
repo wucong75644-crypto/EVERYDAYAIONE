@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from uuid import uuid4
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -70,6 +71,15 @@ class ToolResult:
     model_overrides: dict[str, Any] = field(default_factory=dict, repr=False)
     # Legacy cache provenance is process-local, never invented historical audit.
     artifact_cache_source: str | None = field(default=None, repr=False)
+    # Comparison evidence for this live read only. Never a grant or a replay key.
+    resource_revision: str | None = field(default=None, repr=False, compare=False)
+
+    # Opaque per-attempt correlation, separate from legacy audit and invocation IDs.
+    receipt_id: str | None = field(default_factory=lambda: uuid4().hex, repr=False, compare=False)
+
+    def business_facts(self) -> dict[str, Any]:
+        from services.tools.business_facts import tool_facts
+        return tool_facts(self)
 
     @property
     def artifact_source(self) -> tuple | None:
@@ -108,14 +118,17 @@ class ToolResult:
             hint = raw.metadata.get("retryable")
             retryable = hint if type(hint) is bool else None
             # A returned rejection is a completed handler, not a dispatch exception.
+            from .business_facts import agent_facts
+            stage = agent_facts(raw, tool_name=call.name).get("submission_state")
             code = str(status)
-            if raw.metadata.get("accepted") is False and raw.metadata.get("submission_state") == "not_accepted":
+            if raw.metadata.get("accepted") is False and stage == "not_accepted":
                 code = "TOOL_NOT_ACCEPTED"
-            elif raw.metadata.get("submission_state") == "uncertain":
+            elif stage == "uncertain":
                 code = "TOOL_OUTCOME_UNKNOWN"
             public_code = raw.metadata.get("public_error_code")
             if isinstance(public_code, str) and public_code in FEEDBACK:
-                code = public_code
+                if public_code != "TOOL_NOT_ACCEPTED" or stage == "not_accepted":
+                    code = public_code
             error = ToolError(
                 raw.summary if code in FEEDBACK else raw.error_message, code, retryable,
                 retryable is True and decision.effects == ("none",) and code not in FEEDBACK,
@@ -139,13 +152,15 @@ class ToolResult:
         from .mcp_boundary import MCPError, MCPTimeoutError
         from .resource_access import ResourceAccessError
         from services.file_resources import FileTargetError
-        from services.agent.image.ecommerce_planner.arguments import PlannerArgumentValidationError
 
         # Only these domain exceptions own a public receipt contract.
         receipt = isinstance(error, (
-            MCPError, MCPTimeoutError, ToolArgumentValidationError, PlannerArgumentValidationError,
+            MCPError, MCPTimeoutError, ToolArgumentValidationError,
             ModelArgumentError, ResourceAccessError, FileTargetError,
         ))
+        if call.name == 'plan_ecommerce_images' and isinstance(error, ValueError):
+            from services.agent.image.ecommerce_planner.arguments import PlannerArgumentValidationError
+            receipt = receipt or isinstance(error, PlannerArgumentValidationError)
         code = error.code if receipt else classify(error, handler_started=handler_started)
         cancelled = isinstance(error, asyncio.CancelledError)
         status = "cancelled" if cancelled else "timeout" if isinstance(error, TimeoutError) else "error"
@@ -194,7 +209,9 @@ class ToolResult:
             result = replace(result, error=ToolError(str(error), "TOOL_ARGUMENTS_INVALID"))
         elif result.error.kind == "TOOL_EXECUTION_FAILED":
             code = denial_code(decision)
-            result = replace(result, error=ToolError(feedback(code, "not_started"), code))
+            hints = ({"partial_read": True} if code == "REQUEST_ACTION_RESTRICTED"
+                     and context.action_limit == "partial_read" else None)
+            result = replace(result, error=ToolError(feedback(code, "not_started"), code, retry_context=hints))
         return cls(result.raw, result.kind, status, decision, result.execution,
                    {**result.audit, "status": status}, result.error, error)
 
@@ -225,11 +242,24 @@ class ToolResult:
     def outcome(self) -> str:
         """Public business outcome. A returned handler can report a rejected write."""
         if self.kind == "agent" and self.is_failure:
-            stage = self.metadata.get("submission_state")
+            stage = self.business_facts().get("submission_state")
             if stage in ("uncertain", "not_started", "failed", "not_dispatched", "not_accepted"):
                 return stage
             return "error"
         return self.execution.status
+
+    @property
+    def recovery_code(self):
+        """Public follow-up key, independent of whether the handler returned normally."""
+        if self.error:
+            return self.error.kind
+        if self.status == 'partial':
+            code = self.metadata.get('public_error_code')
+            if isinstance(code, str) and code in FEEDBACK:
+                return code
+        if self.status == 'success' and self.business_facts().get('submission_state') == 'confirmation_required':
+            return 'TOOL_CONFIRMATION_REQUIRED'
+        return None
 
     def model_content(self, consumer: str) -> Any:
         """Original pre-truncation projection; Chat image injection remains separate."""
@@ -244,8 +274,10 @@ class ToolResult:
         raw = self.raw
         if self.kind == "agent":
             content = raw.to_message_content() if consumer == "chat" else raw.to_tool_content()
-            if self.error and self.error.kind in FEEDBACK:
-                marker = f"[{self.error.kind} outcome={self.outcome}]"
+            code = self.recovery_code
+            if code in FEEDBACK:
+                stage = self.outcome if self.error else ('partial' if self.status == 'partial' else 'confirmation_required')
+                marker = f"[{code} outcome={stage}]"
                 return [*content, {"type": "text", "text": marker}] if isinstance(content, list) else marker + " " + content
             return content
         if self.kind == "file_read":
@@ -268,7 +300,10 @@ class ToolResult:
         if code == "TOOL_ARGUMENTS_INVALID":
             return ("[TOOL_ARGUMENTS_INVALID] " if model else "") + self.error.message
         if code in FEEDBACK:
-            return feedback(code, self.execution.status, model=model)
+            message = feedback(code, self.execution.status, model=model)
+            if code == "REQUEST_ACTION_RESTRICTED" and self.error.retry_context == {"partial_read": True}:
+                message += "本轮只允许局部读取。请使用能限定范围的方法，或请用户提供所需片段。"
+            return message
         # Project the same public receipt on replay. Hints never authorize execution.
         hints = self.error.retry_context
         if model and self.kind == "exception" and code.startswith("RESOURCE_") and isinstance(hints, dict):
@@ -309,6 +344,13 @@ class ToolResult:
 
     def validation_issues(self) -> list[str]:
         return self.raw.validate() if self.kind == "agent" else []
+
+    @property
+    def workspace_sources(self):
+        if self.kind == "file_read" and self.raw._resource_ref:
+            return {"list": [self.raw._resource_ref]}
+        from services.file_resources import result_sources
+        return result_sources(self.raw)
 
     @property
     def model_image_blocks(self) -> list[dict[str, Any]]:

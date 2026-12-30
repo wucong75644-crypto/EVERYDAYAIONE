@@ -6,6 +6,7 @@
  * 支持展示工具执行步骤（带可折叠代码块）。
  */
 
+import { publicToolName } from '../../../constants/placeholder';
 import { useState, useCallback, useMemo, memo } from 'react';
 import { AnimatePresence, m } from 'framer-motion';
 import { SOFT_SPRING } from '../../../utils/motion';
@@ -77,7 +78,7 @@ const StepItem = memo(function StepItem({ step }: { step: ToolStep }) {
         className={`flex items-center gap-1 text-xs ${hasDetail ? 'cursor-pointer hover:text-text-secondary' : 'cursor-default'} text-text-tertiary`}
       >
         <span className={STATUS_COLOR[step.status]}>{STATUS_ICON[step.status]}</span>
-        <span className="font-medium">{step.toolName}</span>
+        <span className="font-medium">{publicToolName(step.toolName)}</span>
         {elapsed && <span className="opacity-50">{elapsed}</span>}
         {hasDetail && (
           <svg

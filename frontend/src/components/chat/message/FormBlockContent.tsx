@@ -53,13 +53,14 @@ export function FormBlockContent({
           )}
         >
           {submitting ? (
-            <><span className="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-white/30 border-t-white" />提交中…</>
+            <><span className="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-white/30 border-t-white" />等待结果…</>
           ) : (
             <><CheckCircle2 size={14} />{form.submit_text || '确认'}</>
           )}
         </button>
         <button
           type="button"
+          disabled={submitting}
           onClick={onCancel}
           className={cn(
             'flex items-center justify-center gap-1.5 rounded-[var(--s-radius-control)] px-4 py-2 text-sm',

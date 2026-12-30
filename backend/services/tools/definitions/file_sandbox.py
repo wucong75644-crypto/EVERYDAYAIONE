@@ -1,8 +1,43 @@
 """file_sandbox ToolSpec ownership. Business handlers are unchanged."""
 
+from dataclasses import dataclass
+import unicodedata
+
 from ..spec import Exposure, ToolAvailability, ToolPolicyRules, ToolSpec
 from . import file_schemas
 from . import code_schemas
+
+
+@dataclass(frozen=True, kw_only=True)
+class RestoreSpec(ToolSpec):
+    def operation_target(self, arguments):
+        # resolve_restore_record always binds a supplied ID, even with a name.
+        # Otherwise _find_deleted_record matches exact paths or slash-delimited
+        # suffixes. Comparison never replaces record resolution or the write lock.
+        if "record_id" in arguments:
+            key = arguments["record_id"]
+            return {}, f"id:{key}" if type(key) is int and 0 < key < 2**63 else None
+        name = arguments.get("filename")
+        if set(arguments) != {"filename"} or not isinstance(name, str):
+            return {}, None
+        name = unicodedata.normalize("NFKC", name.strip()).casefold()
+        if (not name.isprintable() or any(c in name for c in "\\:")
+                or any(not part or part != part.strip().rstrip(".") for part in name.split("/"))):
+            return {}, None
+        return {}, "/" + name
+
+    def targets_overlap(self, first, second):
+        if not first or not second:
+            return True
+        if first.startswith("id:") or second.startswith("id:"):
+            return first == second or first.startswith("id:") != second.startswith("id:")
+        return first.endswith(second) or second.endswith(first)
+
+    def pending_targets_overlap(self, first, second):
+        # Different deletion records can still point to the same destination.
+        if any(key and key.startswith("id:") for key in (first, second)):
+            return True
+        return self.targets_overlap(first, second)
 
 
 def build_specs():
@@ -18,7 +53,7 @@ def build_specs():
             exposure=Exposure.PUBLIC,
             source="services.tools.definitions.file_sandbox.build_specs", definition_kind="explicit",
             catalog_order=19, catalog_groups=('file_tools',), core=True, legacy_plan_visible=True,
-            compatibility_notes=('scope defaults to current without a bound browse; explicit scope remains a narrowing selection, never authorization',),
+            compatibility_notes=('interactive search defaults to the authorized workspace; scope=current restricts to current attachments; scope never grants access',),
             legacy_validation_schema=file_schemas.FILE_TOOL_SCHEMAS.get('file_search'),
             policy_rules=ToolPolicyRules(
                 operation='read',
@@ -64,7 +99,7 @@ def build_specs():
                 required_permissions=(),
             ),
         ),
-        ToolSpec(
+        RestoreSpec(
             name='restore_file', capability='platform.restore_file', schema=schemas['restore_file'],
             domain='general', availability=ToolAvailability(feature_flags=('file_workspace_enabled',)),
             risk_level='safe', parallelizable=False, cacheable=False,

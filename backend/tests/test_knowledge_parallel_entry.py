@@ -124,7 +124,7 @@ async def test_candidates_are_read_only_versioned_and_consumed_through_original_
     try:
         await asyncio.wait_for(candidates.task,3)
         assert candidates.state=='ready'
-        assert (str(obj['id']),int(obj['revision'])) in candidates.bodies
+        assert candidates.terms and not candidates.bodies
         with psycopg.connect(**make.admin_args) as c:
             assert c.execute('SELECT count(*) FROM kb_read_snapshots WHERE input_message_id=%s',(mid,)).fetchone()[0]==0
             assert c.execute('SELECT count(*) FROM kb_read_receipts').fetchone()[0]==before
@@ -137,6 +137,9 @@ async def test_candidates_are_read_only_versioned_and_consumed_through_original_
         root=item['root_handle']
         result=actual.execute('read',{'root_handle':root,'item_handles':[item['handle']]})
         assert result['items'][0]['body']=='中文正文中的验收关键词'
+        assert (str(obj['id']),int(obj['revision'])) in candidates.bodies
+        with r.cursor() as c:
+            assert actual._text(c,item)=='中文正文中的验收关键词'
         assert actual._candidate_hits > 0
         # A new snapshot revision must miss the old body cache and read new data.
         r.command(command('save_document',{'object_id':obj['id'],'expected_revision':2,'body':'修改后的新正文'}))

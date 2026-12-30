@@ -1,3 +1,5 @@
+import { useDraftScope, useDraftState } from '../../../hooks/useDraftSlot';
+import type { TextQuote } from '../../../types/message';
 import { useCallback, useEffect, useRef } from 'react';
 
 interface DraftTransactionOptions {
@@ -9,6 +11,9 @@ interface DraftTransactionOptions {
 /** 管理编辑器草稿的立即移出和明确拒绝恢复，不覆盖等待期间的新草稿。 */
 export function useInputDraftTransaction(options: DraftTransactionOptions) {
   const { prompt, setPrompt, conversationId } = options;
+  const draft = useDraftScope();
+  const slot = draft?.slot;
+  const [quote, setQuote] = useDraftState<TextQuote | null>(null);
   const promptRef = useRef(prompt);
   const conversationRef = useRef(conversationId);
   conversationRef.current = conversationId;
@@ -19,16 +24,14 @@ export function useInputDraftTransaction(options: DraftTransactionOptions) {
 
   useEffect(() => {
     const handleQuoteText = (event: Event) => {
-      const { text } = (event as CustomEvent<{ text: string }>).detail;
-      if (!text?.trim()) return;
-      const current = promptRef.current;
-      const next = current ? `${text}\n${current}` : text;
-      promptRef.current = next;
-      setPrompt(next);
+      const detail = (event as CustomEvent<{ conversationId: string; slot?: symbol; quote: TextQuote }>).detail;
+      if (!conversationId || detail?.conversationId !== conversationId || !detail.quote?.excerpt) return;
+      if (slot !== detail.slot) return;
+      setQuote(detail.quote);
     };
     window.addEventListener('chat:quote-text', handleQuoteText);
     return () => window.removeEventListener('chat:quote-text', handleQuoteText);
-  }, [setPrompt]);
+  }, [conversationId, slot, setQuote]);
 
   const clearPromptForSubmission = useCallback(() => {
     promptRef.current = '';
@@ -42,13 +45,14 @@ export function useInputDraftTransaction(options: DraftTransactionOptions) {
   }, [clearPromptForSubmission]);
 
   const restorePromptAfterRejection = useCallback((submittedPrompt: string) => {
-    const current = promptRef.current;
-    const restored = current.trim() ? `${submittedPrompt}\n${current}` : submittedPrompt;
-    promptRef.current = restored;
-    setPrompt(restored);
-  }, [setPrompt]);
+    if (conversationRef.current !== conversationId || promptRef.current) return;
+    promptRef.current = submittedPrompt;
+    setPrompt(submittedPrompt);
+  }, [conversationId, setPrompt]);
 
   return {
+    quote,
+    clearQuote: () => { draft?.cancelQuote(); setQuote(null); },
     clearPromptForSubmission,
     clearConfirmedSteer,
     restorePromptAfterRejection,
