@@ -1,6 +1,6 @@
 """One model-facing contract for the existing content save tool."""
 import copy
-from .content_blocks import authoring_format
+from .content_blocks import IMAGE_BLOCK_GUIDANCE, authoring_format
 
 LEGACY_GUIDANCE = '用户要求创作或修订可复用成果时使用本工具；普通问答直接回复。Skill和用户要求决定内容、章节顺序及Markdown格式；JSON字段只是承载位置，不是创作清单。在同一次生成中按Skill完整创作并通过save_task_text提交，不先回复再复制保存。单段无分组正文用text；多个独立方案放document.items，各方案blocks按原顺序保存全部内容。文档、方案和板块的title均可选，仅在实际有标题时填写；不为填JSON新增标题、总述或章节。text保留完整段落、列表符号、表格、代码块、空格及限制，不缩写、不省略、不写同上或引用不存在的板块。可选字段有对应内容才填写，没有则省略，不填null；Skill要求的内容不能因承载字段可选而省略。shared_blocks仅保存实际适用于整组的共同内容，展示在各方案前一次，执行每个方案时自动带上；没有共同内容则省略，不能放进第一个方案再让其他方案引用它。新建不填写ID或版本，后台分配；不填写body或display_prefix，不另存重复正文。素材仅填写在document.items[].materials，顶层没有materials；materials是数组，reference是对象，不序列化为字符串；仅在需要显式绑定真实素材时填写；省略时沿用后台已有的原图保留与选择规则，不虚构引用。options仅填写当前Schema列出的执行参数，没有需要提交的规格则省略；配色、造型、材质、印刷工艺及其他视觉要求写入text，不放options。后台已管理的参数不重填，不在text重复规定输出参数。产品实际尺寸、比例关系和构图要求完整保留在text。已有方案执行直接引用content_source，不重新抄写或保存；修订先读指定版本，base复制真实引用，updates用plan_id定位，block_ops明确replace/add/delete/move；replace提交该块完整新text。省略修改字段保留原值；清除方案或板块标题显式用clear_title=true，不同时提供title。仅改规格只提交options并保留未改规格。共享修改用shared_block_ops。只写时continue_execution=false，本轮明确写完执行才为true；保存本身不派发。confirmation仅在用户明确设置等待条件时填写tool及wait_for或wait_all，不作为批准。分批完整稿用delivery_complete，尚未结束时false，最后一次true。'
 
@@ -8,18 +8,20 @@ GUIDANCE = (
     '用户要求创作或修订可复用成果时使用本工具；普通问答直接回复。'
     'Skill和用户要求决定内容、章节顺序及Markdown格式；JSON字段只是承载位置，不是创作清单。'
     '在同一次生成中按Skill完整创作并通过save_task_text提交，不先回复再复制保存。'
-    '单段无分组正文用text；多个独立方案放document.items，各方案blocks按原顺序保存全部内容。'
+    '单段无分组正文用text。多稿用document.items逐项保存完整方案，沿用前文扩写新稿也如此。'
+    '各方案blocks保留原顺序，只有修改已保存条目才用base和updates。'
     '文档、方案和板块的title均为可选索引名称，仅供搜索定位，不用于显示或组装正文；没有则省略，不为填JSON新增内容。'
     '新建时text承载完整可见Markdown，实际副标题也写入text；方案主标题用首个普通板块的text保存，整组标题用首个shared_blocks保存，没有标题不补。后台不从title重建标题，不依赖JSON字段顺序。'
     'text保留完整段落、列表符号、表格、代码块、空格及限制，不缩写、不省略、不写同上或引用不存在的板块。'
     '可选字段有对应内容才填写，没有则省略，不填null；Skill要求的内容不能因承载字段可选而省略。'
-    'shared_blocks保存实际适用于整组的共同内容，展示在各方案前一次；未标注用途的图片稿执行时在content_source.block_ids中显式选择所需块，后台仅组装所选text；'
+    'shared_blocks保存实际适用于整组的共同内容，展示在各方案前一次；'
     '没有共同内容则省略，不能放进第一个方案再让其他方案引用它。'
     '新建不填写ID或版本，后台分配；不填写body或display_prefix，不另存重复正文。'
-    '素材仅填写在document.items[].materials，顶层没有materials；materials是数组，reference是对象，不序列化为字符串；仅在需要显式绑定真实素材时填写；省略时沿用后台已有的原图保留与选择规则，不虚构引用。'
+    '素材仅填写在document.items[].materials，顶层没有materials；materials是数组，reference是对象，不序列化为字符串；新稿沿用历史图片时逐项从当前目录复制所选图片引用，用于生成的图标为input，不能靠省略字段继承旧稿原图。'
     'options仅填写当前Schema列出的执行参数，没有需要提交的规格则省略；配色、造型、材质、印刷工艺及其他视觉要求写入text，不放options。后台已管理的参数不重填，不在text重复规定输出参数。'
     '产品实际尺寸、比例关系和构图要求完整保留在text。'
-    '已标注用途的图片方案执行仅使用input块，可省略block_ids。图片方案中的设计拆解、替换建议和使用说明用display，完整提示词和实际图像限制用input。'
+    + IMAGE_BLOCK_GUIDANCE +
+    '新建图片方案逐块标注purpose，只能填display或input。纯展示标题用display，标题Markdown写入text，不增加heading字段。设计拆解、替换建议和使用说明用display，每稿的完整提示词和实际图像限制用input。'
     '已有方案执行直接引用content_source；未标注用途的旧稿按当前读取或修订指引处理。修订先读指定版本并遵循回执format_contract。base复制真实引用，'
     'updates用plan_id定位，block_ops明确replace/add/delete/move；replace提交该块完整新text。'
     '省略修改字段保留原值；新格式title/clear_title只修改索引，修改可见标题须提交对应text。清除索引显式用clear_title=true，不同时提供title。'
@@ -48,15 +50,18 @@ def examples(*, execution_requested=False):
 def _markdown_examples():
     return [
         {'document': {'items': [{'title': '桌面场景', 'blocks': [
-            {'title': '方案名称', 'text': '# 桌面场景'},
-            {'title': '画面要求', 'text': '## 画面要求\n\n- 保留真实产品结构。\n- 桌面留白，不增加道具。'},
-            {'title': '限制', 'text': '## 限制\n\n禁止水印及变形。'}]}]}, 'continue_execution': False},
+            {'purpose': 'display', 'text': '# 桌面场景'},
+            {'purpose': 'input', 'title': '画面要求', 'text': '## 画面要求\n\n- 保留真实产品结构。\n- 桌面留白，不增加道具。'},
+            {'purpose': 'input', 'title': '限制', 'text': '## 限制\n\n禁止水印及变形。'}]}]}, 'continue_execution': False},
         {'text': '窗边的光慢慢落在桌面上，杯里的茶还温着。'},
-        {'document': {'shared_blocks': [{'title': '共同要求', 'text': '## 共同要求\n\n- 所有版本保留真实产品材质。'}],
+        {'document': {'shared_blocks': [{'purpose': 'input', 'text': '保留产品真实材质和结构。'}],
             'items': [
-                {'title': '明亮场景', 'blocks': [{'text': '# 明亮场景\n\n柔和侧光，完整保留产品边缘。'}]},
-                {'title': '安静场景', 'blocks': [{'title': '版式', 'text': '# 安静场景\n\n## 版式\n\n| 区域 | 内容 |\n| --- | --- |\n| 中部 | 产品主体 |'},
-                    {'text': '不要添加其他物品。'}]}]}}
+                {'title': '明亮场景', 'blocks': [
+                    {'purpose': 'display', 'text': '# 明亮场景'},
+                    {'purpose': 'input', 'text': '产品居中，浅灰背景，柔和侧光，完整保留产品边缘。'}]},
+                {'title': '暗调场景', 'blocks': [
+                    {'purpose': 'display', 'text': '# 暗调场景\n\n用轮廓光突出边缘。'},
+                    {'purpose': 'input', 'text': '产品置于深色桌面，侧逆光勾勒轮廓，正面柔光补光。'}]}]}}
     ]
 
 
@@ -86,7 +91,7 @@ def save_schema():
     parameters['properties']['text'] = {'type': 'string', 'minLength': 1, 'maxLength': 32000, 'pattern': r'\S',
         'description': '单段完整Markdown正文，与document/base/message_source互斥；无需标题或分组时直接使用。'}
     definitions['ContentDocument']['properties']['shared_blocks']['description'] = (
-        '可选：适用于整组的完整Markdown内容，展示一次；新格式图片执行只使用block_ids选中的共享块，不自动带入。旧稿遵循读取回执。')
+        '可选：适用于整组的完整Markdown内容，展示一次。图片稿的共同执行要求标为input，说明标为display。')
     parameters['properties']['shared_block_ops']['description'] = '修改整组共用板块，影响所有方案；仅在用户选择整组时使用。'
     patch = definitions['ContentItemPatch']
     patch['properties']['title']['description'] = (

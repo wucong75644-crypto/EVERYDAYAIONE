@@ -110,6 +110,18 @@ def display_blocks(blocks, level):
     return '\n\n'.join(('#' * level + ' ' + block.title + '\n\n' if block.title else '') + block.text for block in blocks)
 
 
+IMAGE_BLOCK_GUIDANCE = (
+    '方案自身有purpose=input板块时可省略block_ids，后台按存档顺序组装。显式填写时须选中该方案与共享内容的全部且仅限input板块。'
+    '方案自身没有input的新格式Markdown稿须在block_ids显式选入提示词、限制及所需共享块。'
+    '不选display。旧格式按读取回执执行。')
+
+
+def has_image_input(blocks):
+    # The catalog and native record both need a prompt in the item itself.
+    return any((block.get('purpose') if isinstance(block, dict) else block.purpose) == 'input'
+               for block in blocks)
+
+
 def selected_blocks(document, item, block_ids=None):
     blocks = (*document.shared_blocks, *item.blocks)
     if block_ids is None:
@@ -206,7 +218,7 @@ def assign_document(document, seed):
 def needs_image_boundary(document, item):
     """Only Markdown drafts could have persisted arbitrary prose in one executable block."""
     return (document.text_format == MARKDOWN_FORMAT and bool(item.blocks)
-            and not any(block.purpose == 'input' for block in item.blocks))
+            and not has_image_input(item.blocks))
 
 
 def check_image_boundary_repair(document, old, revised, *, preserve_text):

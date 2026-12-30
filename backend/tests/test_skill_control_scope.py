@@ -47,6 +47,7 @@ async def test_required_capability_is_projected_only_while_loaded():
 
 
 async def test_temporary_planner_exit_drops_checkpoint_but_order_is_locked():
+    from dataclasses import replace
     from uuid import uuid4
     from services.handlers.chat.execution_engine import _exit_schema
     from tests.test_skill_image_routing import flow, WorkflowBinding
@@ -58,6 +59,7 @@ async def test_temporary_planner_exit_drops_checkpoint_but_order_is_locked():
     runtime, p = actor(), prepared()
     runtime.skill_coordination = True
     runtime.chat_input_facts = {'current': True}
+    p.execution_context = replace(p.execution_context, feature_flags={'ecom_workflow_bound': True})
     skills = runtime.skill_runtime = state(Source([server]), platform_tool_names={'plan_ecommerce_images'})
     await skills.initialize()
     w = p.ecom_workflow = flow()
@@ -80,9 +82,11 @@ async def test_temporary_planner_exit_drops_checkpoint_but_order_is_locked():
     assert _exit_schema(runtime, w) is None
     await send('deactivate_skill')
     assert key in skills.active
+    assert p.execution_context.feature_flags['ecom_workflow_bound']
     w.value.plan_id = None
     await send('deactivate_skill')
     assert not skills.active and not skills.composition.workflow_links
+    assert not p.execution_context.feature_flags['ecom_workflow_bound']
     assert '_ecom_workflow' not in runtime.checkpoint_base and '_ecom_workflow' not in w.request.params
     assert p.ecom_workflow is None and {'role':'user', 'content':'[Server main-image workflow]'} in p.messages
 

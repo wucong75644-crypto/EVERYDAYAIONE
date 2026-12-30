@@ -331,7 +331,7 @@ export default function InputArea({
   const audioEnabled = useSubscriptionStore(s => s.modelInfoMap[selectedModel.id]?.audio_input === true)
     && effectiveModelType === 'chat' && !isEcomMode;
   const recording = recordingState === 'recording' || recordingState === 'paused';
-  const { handleSubmit, sendWithImageGrant, grantSource, waitingForSource, canGrantImage } = useInputSubmission({
+  const { handleSubmit, sendWithImageGrant, grantSource, canGrantImage } = useInputSubmission({
     permissionMode: chatSettings.permissionMode,
     recording, audioEnabled, quote,
     knowledgeRefs: effectiveModelType === 'chat' ? knowledgeRefs : [],
@@ -438,8 +438,7 @@ export default function InputArea({
         {isSmart && effectiveModelType === 'chat' && conversationId && <ImageGrantSend
           key={JSON.stringify([referenceKey, chatSettings.permissionMode])}
           draftId={JSON.stringify([streamingMessageId, prompt, turnSkill.selected?.skill_id, grantSource])}
-          waitingForSource={waitingForSource}
-          enabled={canGrantImage || waitingForSource}
+          enabled={canGrantImage}
           onSend={sendWithImageGrant}
         />}
         <InputControls

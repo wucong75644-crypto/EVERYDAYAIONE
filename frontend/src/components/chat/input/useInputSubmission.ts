@@ -363,7 +363,6 @@ export function useInputSubmission(options: UseInputSubmissionOptions) {
   }, [submit]);
   return {
     handleSubmit, sendWithImageGrant, grantSource,
-    waitingForSource: Boolean(conversation && !grantSource),
     canGrantImage: Boolean(conversation && grantSource),
   };
 }

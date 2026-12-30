@@ -28,7 +28,7 @@ def arguments():
 
 async def invalid_call(args):
     service, _, io = stack('plan_ecommerce_images')
-    ctx = context(entrypoint='model', feature_flags={'ecom_image_planning_enabled': True,
+    ctx = context(entrypoint='model', feature_flags={'ecom_workflow_bound': True, 'ecom_image_planning_enabled': True,
         'chat_image_async_enabled': True})
     call = ToolCall('invalid', 'plan_ecommerce_images', args)
     before_dispatch = AsyncMock()
@@ -118,7 +118,7 @@ async def test_actual_chat_result_projects_receipt_and_checkpoint_keeps_it(monke
         metadata={'plan_id':str(uuid4())}),failed_stage=3,preserved=(1,2),category='authentication')
     service,_,_=stack('plan_ecommerce_images',output=raw)
     call=ToolCall('failure','plan_ecommerce_images',{'references':[{'asset_id':str(uuid4()),'role':'product'}]})
-    ctx=context(entrypoint='model',feature_flags={'ecom_image_planning_enabled':True,'chat_image_async_enabled':True})
+    ctx=context(entrypoint='model',feature_flags={'ecom_workflow_bound': True, 'ecom_image_planning_enabled':True,'chat_image_async_enabled':True})
     result=await service.execute(call,ctx)
     monkeypatch.setattr(ChatToolResultMixin,'_audit_tool_result',Mock())
     monkeypatch.setattr(ChatToolResultMixin,'_send_tool_result',AsyncMock())
@@ -331,6 +331,7 @@ async def test_workflow_skill_restores_exact_identity_without_manual_selection(a
     from tests.test_skill_resolver import context as skill_context
     original=item('ecommerce-main-images',revision='v3')
     source=Source([item('ecommerce-main-images',revision='v4')],body='Pinned workflow method')
+    source.bound_server_planning = True
     source.repository=SimpleNamespace(pinned_candidates=Mock(return_value=[original] if available else []))
     source._resolution_context=AsyncMock(return_value=skill_context(task_mode='smart'))
     pin={'revision':'v3','package_id':str(original.package_id)}

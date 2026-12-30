@@ -54,6 +54,8 @@ usage() {
   --enable-agent-task-execution 开启新编排入口，保持新增ERP写适配关闭
   --chat-image-skill-target PATH 从本地清单更新指定个人编排 Skill（包含后端发布）
   --publish-reference-prompts-skill 发布并启用已确认的参考图提示词 v5（沿用原组织分配）
+  --publish-platform-skill KEY/REV SHA256 安装已审核的平台包和附件，沿用已有分配（完整任务发布）
+  --inherit-platform-skill-scope KEY 显式沿用旧平台包的全局范围，仅限无分配的新目标
   --full-test            强制重新执行发布端全量测试
   --skip-test            请求复用匹配的完整测试，未命中照常测试；保留构建/迁移/健康检查
   --rollback SHA         从 origin/main 历史中的提交回滚应用版本，不回滚数据库迁移
@@ -88,6 +90,9 @@ enable_agent_task_execution=false
 enable_oss_internal=false
 chat_image_skill_target=''
 publish_reference_prompts_skill=false
+platform_skill_target=''
+platform_skill_sha=''
+platform_skill_scope_source=''
 declare -a task_files=()
 declare -a source_only_files=()
 declare -a migration_files=()
@@ -152,6 +157,20 @@ while [[ $# -gt 0 ]]; do
             enable_knowledge=true; shift ;;
         --enable-agent-task-execution)
             enable_agent_task_execution=true; shift ;;
+        --inherit-platform-skill-scope)
+            [[ $# -ge 2 && -z "$platform_skill_scope_source" && "$2" =~ ^[a-z][a-z0-9_-]{0,63}$ ]] \
+                || fail "仅接受一个原平台 Skill KEY"
+            platform_skill_scope_source=$2
+            shift 2
+            ;;
+        --publish-platform-skill)
+            [[ $# -ge 3 && -z "$platform_skill_target" &&
+               "$2" =~ ^[a-z][a-z0-9_-]{0,63}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ &&
+               "$3" =~ ^[0-9a-f]{64}$ ]] || fail "仅接受一个平台 Skill 的 KEY/REV 和完整 SHA256"
+            platform_skill_target=$2
+            platform_skill_sha=$3
+            shift 3
+            ;;
         --publish-reference-prompts-skill)
             publish_reference_prompts_skill=true; shift ;;
         --publish-chat-image-platform-skill)
@@ -204,6 +223,18 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ -n "$platform_skill_scope_source" ]]; then
+    [[ -n "$platform_skill_target" && "${platform_skill_target%/*}" != "$platform_skill_scope_source" ]] \
+        || fail "原平台 Skill 范围必须与另一个明确的发布目标同时指定"
+fi
+
+if [[ -n "$platform_skill_target" ]]; then
+    [[ "$frontend_only" == false && "$backend_only" == false && "$skip_test" == false &&
+       "$accept_and_close" == false && -z "$rollback_sha$recover_owner$deploy_main_sha" &&
+       "$publish_reference_prompts_skill" == false && -z "$chat_image_skill_target" ]] \
+        || fail "--publish-platform-skill 只用于完整任务发布，不可跳测或同时切换其他 Skill"
+fi
 
 if [[ "$publish_reference_prompts_skill" == true ]]; then
     [[ "$frontend_only" == false && "$accept_and_close" == false && -z "$rollback_sha" && -z "$recover_owner" && -z "$deploy_main_sha" ]] \
@@ -770,6 +801,7 @@ if git cat-file -e "$commit_sha:$cutover_path" 2>/dev/null &&
     [[ "$release_mode" == preview && "$frontend_only" == false && "$backend_only" == false &&
        "$skip_test" == false && "$enable_knowledge" == false && "$enable_agent_task_execution" == false &&
        "$enable_oss_internal" == false && "$publish_reference_prompts_skill" == false &&
+       -z "$platform_skill_target" &&
        -z "$chat_image_skill_target" && "$(git rev-parse HEAD)" == "$commit_sha" ]] ||
         fail "首次迁移只允许当前完整候选，禁止搭载配置或切换 Skill"
     full_test=true
@@ -855,7 +887,7 @@ set +u
 document_base=
 # Only the ordinary two-component release is described entirely by Git.
 # Options include configuration writes and migrations; skills run after the executor.
-if [[ "$full_test" == true || ${#deploy_args[@]} -gt 0 || -n "$chat_image_skill_target" || "$publish_reference_prompts_skill" == true ]]; then
+if [[ "$full_test" == true || ${#deploy_args[@]} -gt 0 || -n "$chat_image_skill_target" || -n "$platform_skill_target" || "$publish_reference_prompts_skill" == true ]]; then
     document_base=$release_test_base
     release_test_base=
     info "显式发布选项或附加操作，沿用发布端完整测试范围"
@@ -881,6 +913,33 @@ database_guard=deploy/verify-production-database.py
 ssh -p "$SERVER_PORT" -o ConnectTimeout=30 -o BatchMode=yes \
     "$SERVER_USER@$SERVER_HOST" /var/www/everydayai/backend/venv/bin/python - \
     < "$database_guard" || fail '生产数据库身份核验失败，保留原生产候选，未启动部署'
+# Snapshot the current assignment before replacing any production files.
+# The new publisher is not on the server yet, so pass its source as one
+# quoted Python argument and keep stdin available for the reviewed package.
+platform_skill_stage() {
+    local phase=$1 helper=deploy/publish-platform-skill.py quoted
+    local -a program options
+    options=(--lock-token "$release_lock_token" --sha256 "$platform_skill_sha")
+    if [[ -n "$platform_skill_scope_source" ]]; then
+        options+=(--inherit-from "$platform_skill_scope_source")
+    fi
+    case "$phase" in
+        preflight)
+            quoted=$(python3 -IB -c 'import pathlib, shlex, sys; print(shlex.quote(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")))' "$helper") || return 1
+            program=(-c "$quoted")
+            ;;
+        apply) program=("/var/www/everydayai/$helper") ;;
+        *) return 1 ;;
+    esac
+    echo "DEPLOY_STAGE stage=platform_skill_$phase"
+    python3 -IB "$helper" pack --source "examples/skills/catalog/platform/$platform_skill_target" --sha256 "$platform_skill_sha" \
+        | ssh -p "$SERVER_PORT" -o ConnectTimeout=30 -o BatchMode=yes "$SERVER_USER@$SERVER_HOST" \
+            /var/www/everydayai/backend/venv/bin/python -IB "${program[@]}" "$phase" "${options[@]}"
+}
+if [[ -n "$platform_skill_target" ]]; then
+    platform_skill_stage preflight >>"$release_log" 2>&1 \
+        || fail "平台 Skill 预检失败，未同步生产，详见私有发布日志"
+fi
 if ! grep -q '^# TASK_DEPLOY_INVALIDATION_PROTOCOL=1$' deploy/deploy.sh; then
     release_remote_state invalidate || fail "无法使旧生产候选失效，未启动部署"
 fi
@@ -939,6 +998,14 @@ if [[ "$publish_reference_prompts_skill" == true ]]; then
     ) >>"$release_log" 2>&1; then
         release_executor_state=unconfirmed
         echo "RELEASE_RESULT status=failed stage=reference_prompts_skill commit=$commit_sha log=$release_log" >&2
+        exit 1
+    fi
+fi
+
+if [[ -n "$platform_skill_target" ]]; then
+    if ! platform_skill_stage apply >>"$release_log" 2>&1; then
+        release_executor_state=unconfirmed
+        echo "RELEASE_RESULT status=failed stage=platform_skill_apply commit=$commit_sha log=$release_log" >&2
         exit 1
     fi
 fi

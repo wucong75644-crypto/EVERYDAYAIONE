@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 import unicodedata
 
-from ..spec import Exposure, ToolAvailability, ToolPolicyRules, ToolSpec
+from ..spec import DiscoveryEntry, Exposure, ToolAvailability, ToolPolicyRules, ToolSpec
 from . import file_schemas
 from . import code_schemas
 
@@ -46,6 +46,7 @@ def build_specs():
     schemas.update((s["function"]["name"], s) for s in code_schemas.build_code_tools())
     return (
         ToolSpec(
+            discovery=(DiscoveryEntry(aliases=('文件搜索', '文件检索')),),
             name='file_search', capability='workspace.file.search', schema=schemas['file_search'],
             domain='general', availability=ToolAvailability(feature_flags=('file_workspace_enabled',)),
             risk_level='safe', parallelizable=True, cacheable=True,
@@ -64,6 +65,7 @@ def build_specs():
             ),
         ),
         ToolSpec(
+            discovery=(DiscoveryEntry(aliases=('文件分析', '文件读取')),),
             name='file_analyze', capability='platform.file_analyze', schema=schemas['file_analyze'],
             domain='general', availability=ToolAvailability(feature_flags=('file_workspace_enabled',)),
             risk_level='safe', parallelizable=True, cacheable=True,

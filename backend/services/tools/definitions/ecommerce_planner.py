@@ -34,7 +34,7 @@ def build_specs():
     return (ToolSpec(name="plan_ecommerce_images",capability="platform.plan_ecommerce_images",
         schema=_planner_schema(),domain="general",
         availability=ToolAvailability(requires_personal_context=True,
-            feature_flags=("ecom_image_planning_enabled","chat_image_async_enabled")),
+            feature_flags=("ecom_image_planning_enabled","chat_image_async_enabled","ecom_workflow_bound")),
         risk_level="safe",parallelizable=False,cacheable=False,effects=("unknown",),
         executor_type="legacy",handler_key="plan_ecommerce_images",exposure=Exposure.PUBLIC,
         source="services.tools.definitions.ecommerce_planner.build_specs",definition_kind="explicit",

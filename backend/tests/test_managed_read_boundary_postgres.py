@@ -97,7 +97,8 @@ def managed_case(read_db, monkeypatch, *, model_call=None):
 
     handlers = []
 
-    async def run(raw=False, resource_db=None, cache=None, allowed=None, sample=None, operations=None, recovery_only=False):
+    async def run(raw=False, resource_db=None, cache=None, allowed=None, sample=None, operations=None,
+                  recovery_only=False, *, ecom_workflow_bound=False):
         h = ChatHarness(resource_db or (client if raw else db), org)
         if resource_db:
             from services.handlers.resource_manifest import build_resource_manifest
@@ -149,6 +150,7 @@ def managed_case(read_db, monkeypatch, *, model_call=None):
             assert candidate == state and not errors
         item, = await h._execute_tool_calls(calls, f["task"], f["conv"], f["message"], f["user"], 1,
                                             authorized_tool_names=allowed, recovery_only=recovery_only,
+                                            ecom_workflow_bound=ecom_workflow_bound,
                                             budget=budget, cancellation_event=cancel)
         assert item[0]["id"] == "original"
         return item[1]
@@ -746,6 +748,18 @@ def test_lease_migration_roundtrip(request_case):
             assert ("lease_seconds_at_statement" in result) == upgraded
 
 
+async def test_unbound_plan_id_cannot_dispatch_legacy_planner(request_case, monkeypatch):
+    from core.config import get_settings
+    for flag in ("chat_image_async_enabled", "ecom_image_planning_enabled", "skill_catalog_enabled"):
+        monkeypatch.setattr(get_settings(), flag, True)
+    dispatch = AsyncMock(return_value="ok")
+    result = await request_case.run(sample=("plan_ecommerce_images", {"continue_plan_id": str(uuid4())}, dispatch))
+    assert result.decision.reason == "feature_unavailable:ecom_workflow_bound"
+    assert not result.execution.handler_started
+    dispatch.assert_not_awaited()
+    assert not request_case.status()
+
+
 @pytest.mark.parametrize("name,args", [
     ("web_search", {"query": "x"}),
     ("social_crawler", {"platform": "xhs", "keywords": "x"}),
@@ -788,7 +802,9 @@ async def test_task_dispatch(request_case, monkeypatch, name, args, change, tmp_
         set_lease(case, -1)
     elif change == "steer":
         case.change(change)
-    run = case.run(sample=(name, args, dispatch))
+    # Match the chat engine's server-verified continuation context. A plan ID
+    # in model arguments alone must never enable the retired planner.
+    run = case.run(sample=(name, args, dispatch), ecom_workflow_bound=name == "plan_ecommerce_images")
     if change == "cancel":
         with pytest.raises(asyncio.CancelledError):
             await run

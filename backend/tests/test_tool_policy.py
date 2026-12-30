@@ -470,7 +470,10 @@ def test_unknown_action_in_custom_dangerous_enum_is_denied(registry):
     spec = custom(registry, risk_level="dangerous", policy_rules=ToolPolicyRules(operation="business_write"))
     schema = spec.to_schema()
     schema["function"]["parameters"]["properties"]["action"] = {"type": "string", "enum": ["write"]}
-    policy = ToolPolicy(ToolRegistry([replace(spec, schema=schema)]))
+    # The synthetic write action has no file_search discovery mapping.
+    with pytest.raises(ValueError, match="Discovery requires an existing schema action"):
+        replace(spec, schema=schema)
+    policy = ToolPolicy(ToolRegistry([replace(spec, schema=schema, discovery=())]))
     assert policy.decide(spec.name, context(), {"action": "write"}).outcome == "require_confirmation"
     assert policy.decide(spec.name, context(), {"action": "purge"}).reason == "unknown_action"
 

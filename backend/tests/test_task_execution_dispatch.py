@@ -32,8 +32,11 @@ def prepared_state():
 
 def test_dependency_gate_follows_actual_registry_capability_not_tool_name():
     spec = build_capability_catalog().get('file_search')
+    # Internal tools must not inherit the public file_search discovery entry.
+    with pytest.raises(ValueError, match='Discovery requires a public definition'):
+        replace(spec, name='renamed_reader', schema=None, exposure=Exposure.LEGACY_INTERNAL)
     registry = ToolRegistry([replace(spec, name='renamed_reader', schema=None,
-        exposure=Exposure.LEGACY_INTERNAL)])
+        exposure=Exposure.LEGACY_INTERNAL, discovery=())])
     assert plan_dispatch_blockers(planned(), registry) == {'renamed_reader': 'TASK_DEPENDENCY_INCOMPLETE'}
     assert not plan_dispatch_blockers(prepared_state(), registry)
 

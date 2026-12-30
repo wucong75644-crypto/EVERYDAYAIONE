@@ -203,7 +203,8 @@ export const createStreamingSlice: StateCreator<
       if (part?.type !== 'text' || textBytes(part.text) !== status.content_bytes) return state;
       const content = inheritStreamingTextDisplaySnapshot([...target.content], target.content);
       content[partIndex] = { ...part, content_artifact_id: status.content_artifact_id, content_incomplete: false,
-        ...(status.content_delivery_final !== undefined ? { content_delivery_final: status.content_delivery_final } : {}) };
+        ...(status.image_confirmation_pending === true ? { image_confirmation_pending: true } : {}),
+      ...(status.content_delivery_final !== undefined ? { content_delivery_final: status.content_delivery_final } : {}) };
       const updated = [...list];
       updated[index] = { ...target, content };
       return { optimisticMessages: new Map(state.optimisticMessages).set(conversationId, updated) };

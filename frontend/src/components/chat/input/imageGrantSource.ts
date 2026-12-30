@@ -17,7 +17,10 @@ export function imageGrantSource(conversation: string | null, persisted?: Messag
     if (row.status !== 'completed' || row.error || row.is_error || !uuid.test(row.id)
         || !persisted.includes(row) || !row.content.some(part => part.type === 'text' && part.text?.trim())
         || row.content.some(part => part.type === 'text' && part.content_incomplete)) return null;
-    return row.id;
+    // UI hint only. The server still verifies the live target, ownership and limits.
+    const pending = row.content.filter(part => part.type === 'text' && part.content_artifact_id
+      && part.image_confirmation_pending === true && part.text?.trim());
+    return pending.length === 1 ? row.id : null;
   }
   return null;
 }

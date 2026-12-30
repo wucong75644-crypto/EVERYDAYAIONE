@@ -25,6 +25,11 @@ class SkillError(ValueError):
     """Stable, secret-free error code for an internal control-plane caller."""
 
 
+MAX_ACTIVE_SKILLS = 4
+MAX_CHAT_SKILL_DEPENDENCIES = MAX_ACTIVE_SKILLS - 1  # Keep one slot for the workflow itself.
+MAX_CHAT_SKILL_BODY_CHARS = 50_000
+
+
 class Contract(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 

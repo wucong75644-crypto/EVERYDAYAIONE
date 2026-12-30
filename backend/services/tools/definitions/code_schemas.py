@@ -28,7 +28,7 @@ CODE_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
 }
 
 _DESCRIPTION = (
-    "Python 计算与可视化沙盒。底层是 stateful Jupyter kernel,cwd=/workspace,执行超时 120 秒。\n"
+    "Python 计算与可视化沙盒。底层是 stateful Jupyter kernel,cwd=/workspace,可用执行时间受沙盒配置、单工具时限和本轮剩余预算共同限制，长任务请分步执行。\n"
     "预装 pandas/duckdb/openpyxl/pdfplumber/python-docx 等。\n"
     "\n"
     "同一内核中变量、import、DataFrame 跨调用保留。新建或重建后请从已有文件恢复所需数据，不要重复执行已交付的操作。\n"

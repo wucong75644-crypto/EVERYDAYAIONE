@@ -8,6 +8,63 @@ from __future__ import annotations
 import copy
 
 
+async def bind_regeneration(db, snapshot, task):
+    """Bind a replacement to its source before freezing this turn's request catalog."""
+    if snapshot.get('catalog_version') != 2:
+        return
+    rows = snapshot.get('requests') or []
+    # The scoped Actor RPC returns the current input followed by up to 11
+    # earlier requests, newest first. Equal content only narrows the lookup.
+    if len(rows) < 3 or rows[0].get('message_id') != snapshot.get('input_message_id'):
+        return
+    by_input = {}
+    for row in rows[1:]:
+        if row.get('task_id') and row.get('message_id') and row.get('source_sha256'):
+            by_input.setdefault(row['source_sha256'], []).append(row)
+    repeated = [peers for peers in by_input.values() if len(peers) > 1]
+    if not repeated:
+        return
+    query = (db.table('tasks').select("id,request_params->>'_regenerated_input_id' AS original")
+             .eq('conversation_id', task['conversation_id']).eq('user_id', task['user_id'])
+             .eq('type', 'chat').eq("request_params->>'operation'", 'regenerate')
+             .in_('id', [r['task_id'] for peers in repeated for r in peers]))
+    query = query.eq('org_id', task['org_id']) if task.get('org_id') else query.is_('org_id', 'null')
+    origins = {str(row['id']): row.get('original') for row in (await query.execute()).data}
+    replaced = [task_id for peers in repeated for task_id in _superseded(peers, origins)]
+    if replaced:
+        snapshot['regenerated_source_tasks'] = replaced
+
+
+def _superseded(peers, origins):
+    # An explicit link joins siblings and descendants even if the original
+    # message has aged out of the window. Independent resends have no link.
+    links = {}
+    for row in peers:
+        parent = origins.get(row['task_id'])
+        if parent:
+            child = row['message_id']
+            links.setdefault(parent, set()).add(child)
+            links.setdefault(child, set()).add(parent)
+
+    visited = set()
+    for index, row in enumerate(peers):
+        if row['message_id'] in visited:
+            yield row['task_id']
+        if row['task_id'] not in origins or row.get('task_status') != 'completed':
+            continue
+        if not origins[row['task_id']]:
+            # Legacy regeneration had no parent ID. Older identical inputs
+            # remain ambiguous until explicitly quoted.
+            yield from (older['task_id'] for older in peers[index + 1:])
+            break
+        pending = [row['message_id']]
+        while pending:
+            message = pending.pop()
+            if message not in visited:
+                visited.add(message)
+                pending.extend(links.get(message, ()))
+
+
 def source_for(group, requests):
     creator = group.get('creation_task_id') or group['root_task_id']
     return next((row for row in requests if row.get('task_id', row['root_task_id']) == creator), None)
@@ -49,6 +106,8 @@ def project(snapshot, groups, resolution, *, planner_fields=True):
                                     'text_requires_read': row.get('text_requires_read', False) or len(row.get('text_excerpt') or '') > 200} if row else None)
         # Preserve user-authored titles. Historical labels are never statements
         # about the current turn; source_request is the authoritative provenance.
+        if row and row.get('task_id') in snapshot.get('regenerated_source_tasks', ()):
+            entry['superseded_by_regeneration'] = True
         entry['title_provenance'] = 'saved_document_title_not_current_turn'
         if row:
             entry['display_label'] = f"第{row['turn_number']}轮：{row['text_excerpt'][:100]}" if row.get('turn_number') else row['text_excerpt'][:100]

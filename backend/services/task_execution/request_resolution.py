@@ -432,6 +432,9 @@ def native_context(runtime):
             row['text_excerpt'] = excerpt[:200]
         result.update(input_message_id=snapshot['input_message_id'], catalog_version=2, image_results=images,
             instruction='按每次调用的实际来源填写引用。摘要不完整时先读取原文。查看图片不等于展示，缺少资料时向用户询问。')
+        if snapshot.get('regenerated_source_tasks'):
+            result['instruction'] += ('历史回复曾重新生成。标有 superseded_by_regeneration 的是旧稿，不能按同名或相同序号替代新稿。'
+                '按用户指定的来源核对新稿。未保存时读取对应的实际回复，核对并保存所选正文和素材后执行；无法核实时请用户引用具体方案。')
         return NativeContext(result)
     def public_resolution(value):
         if not value:

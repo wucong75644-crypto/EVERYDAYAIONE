@@ -27,6 +27,7 @@ class TextPart(BaseModel):
     type: Literal["text"] = "text"
     text: str
     quote: Optional[TextQuote] = None
+    image_confirmation_pending: Optional[bool] = None
     content_artifact_id: Optional[str] = None
     content_incomplete: Optional[bool] = None
     content_delivery_id: Optional[str] = None

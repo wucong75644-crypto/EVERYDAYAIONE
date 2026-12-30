@@ -496,7 +496,7 @@ it('waits for matching text and resumes an identified snapshot without appending
   const suffix = '\n\n继续。';
   const bytes = (value: string) => new TextEncoder().encode(value).length;
   const status = { type: 'content_delivery_status' as const, content_delivery_id: 'restore-body',
-    content_artifact_id: 'saved', content_incomplete: false as const, content_bytes: bytes(body + suffix) };
+    content_artifact_id: 'saved', image_confirmation_pending: true, content_incomplete: false as const, content_bytes: bytes(body + suffix) };
   store.getState().commitContentDelivery('conv', status);
   const current = () => store.getState().optimisticMessages.get('conv')![0].content;
   expect(current().some(part => part.type === 'text' && part.content_artifact_id)).toBe(false);
@@ -509,7 +509,7 @@ it('waits for matching text and resumes an identified snapshot without appending
   store.getState().appendStreamingContent('conv', suffix, { content_delivery_id: 'restore-body', content_offset: bytes(body) });
   store.getState().commitContentDelivery('conv', status);
   expect(current()).toEqual([{ type: 'text', text: body + suffix,
-    content_delivery_id: 'restore-body', content_append_only: true, content_incomplete: false, content_artifact_id: 'saved' }]);
+    content_delivery_id: 'restore-body', content_append_only: true, content_incomplete: false, content_artifact_id: 'saved', image_confirmation_pending: true }]);
 });
 
 it.each([true, false])('updates one ordinary draft after save and replay without duplicate prose (identical=%s)', async (identical) => {

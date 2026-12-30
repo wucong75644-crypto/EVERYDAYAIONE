@@ -1076,7 +1076,12 @@ async def test_fresh_chat(monkeypatch, case):
     if case == 'probe_manual':
         from services.skills.selection import SkillSelection
         q = replace(q, selected_skill=SkillSelection(skill_id=server.skill_key, revision=server.revision))
-    source = Source([server], body='按用户要求准备商品主图方案。')
+    # A manual request resolves through the live catalog. Other probes inject
+    # a stale candidate deliberately to exercise the control boundary.
+    from services.skills.resolver import SkillResolver
+    from tests.test_skill_resolver import context as catalog_scope
+    rows = SkillResolver().select(catalog_scope(), [server]) if case == 'probe_manual' else [server]
+    source = Source(rows, body='按用户要求准备商品主图方案。')
     monkeypatch.setattr('services.skills.runtime_source.ActorSkillSource', lambda *_: source)
     settings = get_settings().model_copy(update=dict(chat_inline_image_enabled=draw, intent_router_enabled=draw or probe,
         skill_catalog_enabled=kernel, skill_runtime_enabled=kernel, skill_recommendations_enabled=False))
@@ -1181,10 +1186,9 @@ async def test_fresh_chat(monkeypatch, case):
             yield StreamChunk(attempt_context=attempt, finish_reason='tool_calls', tool_calls=[
                 ToolCallDelta(index=0, id=str(len(sent)), name=name, arguments_delta=json.dumps(args))])
         else:
-            if ordered_read or case in ('probe_success', 'probe_manual'):
-                assert '按用户要求准备商品主图方案' in str(kwargs['messages'])
-                assert 'plan_ecommerce_images' in {t['function']['name'] for t in kwargs['tools']}
-                assert 'generate_image' not in {t['function']['name'] for t in kwargs['tools']}
+            if planning:
+                assert '按用户要求准备商品主图方案' not in str(kwargs['messages'])
+                assert 'plan_ecommerce_images' not in {t['function']['name'] for t in kwargs['tools']}
             yield StreamChunk(attempt_context=attempt, content='本次结束。', finish_reason='stop')
 
     p.adapter.stream_chat = model
@@ -1204,8 +1208,9 @@ async def test_fresh_chat(monkeypatch, case):
             return [(raw, '隔离回执', False, '隔离回执')]
         h._execute_tool_calls.side_effect = run
     if case in ('probe_cancel', 'probe_failure'):
-        with pytest.raises(asyncio.CancelledError if case == 'probe_cancel' else RuntimeError):
-            await engine.execute_chat(handler=h, request=q, runtime=r)
+        await engine.execute_chat(handler=h, request=q, runtime=r)
+        from services.agent.image.ecommerce_planner.workflow import EcommerceWorkflow
+        EcommerceWorkflow.initialize.assert_not_awaited()
         assert not rr.binding(r) and not getattr(r, 'workflow_projection', None)
         assert not p.ecom_workflow and '_ecom_workflow' not in q.params
         source.load.assert_not_awaited()
@@ -1221,13 +1226,9 @@ async def test_fresh_chat(monkeypatch, case):
     await engine.execute_chat(handler=h, request=q, runtime=r)
     assert not steps
     assert bool(sent) == (case not in ('probe_manual', 'probe_unselected'))
-    if case == 'probe_unselected':
+    if case in ('probe_unselected', 'probe_manual'):
         source.load.assert_not_awaited()
         assert not r.skill_runtime.active and not p.ecom_workflow
-    elif ordered_read or case in ('probe_success', 'probe_manual'):
-        source.load.assert_awaited_once()
-        assert server.skill_key in r.skill_runtime.active and r.workflow_projection and not rr.binding(r)
-        assert '按用户要求准备商品主图方案' in str(p.messages)
     elif probe:
         assert 'SKILL_PLANNING_UNAVAILABLE' in str(p.messages)
         assert not rr.binding(r) and not getattr(r, 'workflow_projection', None) and not r.skill_runtime.active
@@ -1251,11 +1252,8 @@ async def test_fresh_chat(monkeypatch, case):
     elif ordered_read:
         assert sent == (['web_search', 'activate_skill'] if case == 'probe_read_first' else ['activate_skill', 'web_search'])
         h._execute_tool_calls.assert_awaited_once()
-        if case == 'probe_read_last':
-            writer = h._execute_tool_calls.await_args.kwargs['image_binding_writer']
-            # Exercise the Actor checkpoint callback with the existing verified binding.
-            saved = await writer(p.ecom_workflow.value)
-            assert saved == p.ecom_workflow.value and saved.skill['revision'] == server.revision
+        assert not p.ecom_workflow and '_ecom_workflow' not in q.params
+        assert not h._execute_tool_calls.await_args.kwargs.get('ecom_workflow_bound')
     elif case in ('full', 'full_csv', 'probe_full', 'probe_full_csv', 'full_interactive') or case.endswith('query'):
         h._execute_tool_calls.assert_awaited_once()
     else:

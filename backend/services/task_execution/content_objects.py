@@ -11,7 +11,8 @@ from pydantic.json_schema import SkipJsonSchema
 from .reference_prompt_format import ReferenceSectionPatch, RENDERED_LIMITS
 from .contracts import Artifact, Fact, Key, TaskError, MAX_INLINE_TEXT_CHARS
 from .item_confirmation import MediaDirective
-from .content_blocks import ContentBlock, BlockOperation, BODY_LIMIT, render_blocks, render_plan, block_hash
+from .content_blocks import (ContentBlock, BlockOperation, BODY_LIMIT, IMAGE_BLOCK_GUIDANCE,
+                             has_image_input, render_blocks, render_plan, block_hash)
 from .reducer import digest, register_artifacts, complete_step
 
 SAVE = 'save_task_text'
@@ -74,7 +75,7 @@ class ImageMessageReference(Fact):
 class ImageContentReference(ContentReference):
     block_ids: tuple[Key, ...] | None = Field(default=None, min_length=1, max_length=200,
         json_schema_extra={'uniqueItems': True},
-        description='精确选择本方案及共享内容中实际用于生图的板块ID；有用途标记的方案可省略，后台按存档顺序使用所有 input，包括明确标记的共用要求；只供展示的块不执行。')
+        description=IMAGE_BLOCK_GUIDANCE)
     regenerate: str | None = Field(
         default=None, min_length=1, max_length=1000,
         description='仅当用户明确要求重做已完成的条目时填写重做要求。查看、等待或恢复原单时省略。')
@@ -562,12 +563,25 @@ def selection_parameters(model=ContentReference):
     return parameters
 
 
-IMAGE_REVISION_GUIDANCE = (
-    ' 原样执行已保存方案直接传content_source，不重新整理或保存。新格式图片执行须显式填写block_ids，'
-    '从回执选择实际需要的提示词及限制；不选分析和展示内容。选块后不自动补共享块，所需共享约束也须选入。'
-    '仅改输出规格时读取原options，再用base和updates只改options，保留全部未改规格、板块和素材。'
+def image_call_guidance(*, inline):
+    saved = (
+        '执行选定方案只传content_source，复制对应目录引用。顶层和content_source内均不允许options。'
+        '原稿已有规格时以原稿为准，未指定的新创作默认1K。用户未修改该条内容或规格时无需重新保存。仅改规格时先读取原options，'
+        '用save_task_text的base和updates只改options，保留全部未改规格、板块和素材，再用新回执的content_source执行。'
+    )
+    if not inline:
+        return saved
+    return saved + (
+        '仅创作全新单图时只传draft，完整要求填draft.body或非空draft.blocks，二选一。'
+        '明确的输出规格填draft.options。draft与content_source互斥，不能混传。'
+    )
+
+
+IMAGE_REVISION_DETAILS = (
+    IMAGE_BLOCK_GUIDANCE +
     '改内容时先读取所改板块，按稳定plan_id和block_id提交block_ops，提交成功后执行新回执。'
     '默认规格解析不算改稿。参数不重复写入板块text。确认和执行权限以真实用户请求及后台账本为准。')
+IMAGE_REVISION_GUIDANCE = image_call_guidance(inline=False) + IMAGE_REVISION_DETAILS
 
 
 
@@ -1306,7 +1320,7 @@ def compile_input(state, name, arguments, reference, *, allow_old=False, request
     from .content_blocks import MARKDOWN_FORMAT, selected_blocks
     if name == 'generate_image':
         execution_ids = (tuple(block.id for block in selected_blocks(record.document, item) if block.purpose == 'input')
-                         if any(block.purpose == 'input' for block in item.blocks) else ())
+                         if has_image_input(item.blocks) else ())
         if block_ids is None and execution_ids and not allow_old:
             block_ids = execution_ids
         if block_ids is None and record.document.text_format == MARKDOWN_FORMAT:

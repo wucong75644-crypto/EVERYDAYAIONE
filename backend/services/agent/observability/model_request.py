@@ -21,6 +21,47 @@ def _encoded(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), default=str).encode()
 
 
+# Only protocol vocabulary enters the compact history. Never include dynamic
+# descriptions, IDs, enum values, examples or caller-defined property names.
+_SHAPE_FIELDS = frozenset((
+    'content_source content_ref artifact_id revision item_index draft options body blocks '
+    'resolution aspect_ratio prompt materials items base updates workflow required_skills'
+).split())
+
+
+def _surface(tools):
+    for tool in tools:
+        fn = tool.get('function') or tool
+        if fn.get('name') != 'generate_image':
+            continue
+        schema = fn.get('parameters') or {}
+        def shape(node, depth):
+            if not depth or not isinstance(node, dict):
+                return {}
+            fields = node.get('properties') or {}
+            result = {key: shape(fields[key], depth - 1) for key in sorted(_SHAPE_FIELDS.intersection(fields))}
+            for union in ('oneOf', 'anyOf', 'allOf'):
+                if isinstance(node.get(union), list):
+                    result[union] = [shape(branch, depth - 1) for branch in node[union][:5]]
+            if isinstance(node.get('required'), list):
+                result['required'] = sorted(_SHAPE_FIELDS.intersection(node['required']))
+            return result
+        result = shape(schema, 4)
+        return result if len(_encoded(result)) <= 2048 else {'truncated': True}
+    return None
+
+
+def checkpoint_requests(checkpoint, rows, model_round, mode, effort):
+    checkpoint['_model_wire_v1'] = [
+        {**row, 'requested_mode': mode, 'requested_effort': effort} for row in rows]
+    history = checkpoint.setdefault('_model_wire_history_v1', [])
+    for row in rows:
+        history.append({'round': model_round, **{key: row.get(key) for key in (
+            'protocol', 'tool_bytes', 'tool_sha256', 'image_parts', 'function_tools',
+            'image_surface', 'schema_omitted')}})
+    del history[:-24]
+
+
 def record_request(body, protocol):
     """Called after provider-specific conversion, just before transport."""
     try:
@@ -72,7 +113,7 @@ def record_request(body, protocol):
             metrics['image_parts'] = image_count(messages)
         rows = _CAPTURE.get()
         if rows is not None and len(rows) < 8:
-            rows.append({**metrics, 'tools_schema': tools if len(encoded) <= MAX_SCHEMA_BYTES else None,
+            rows.append({**metrics, 'image_surface': _surface(tools), 'tools_schema': tools if len(encoded) <= MAX_SCHEMA_BYTES else None,
                          'schema_omitted': len(encoded) > MAX_SCHEMA_BYTES})
         from .chat_stream import publish_chat_stream_summary
         publish_chat_stream_summary({'scope': 'model_wire', **metrics})

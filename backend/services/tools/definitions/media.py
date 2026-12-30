@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from ..spec import Exposure, ToolAvailability, ToolPolicyRules, ToolSpec
+from ..spec import DiscoveryEntry, Exposure, ToolAvailability, ToolPolicyRules, ToolSpec
 
 
 def image_output_properties():
@@ -199,6 +199,8 @@ class ImageSpec(ToolSpec):
 def build_specs():
     return (
         ImageSpec(
+            discovery=(DiscoveryEntry(aliases=('生成主图', '主图生成', '图生图', '文生图')),
+                       DiscoveryEntry(actions=('出图', '生图'), objects=('稿', '方案', '稿件'))),
             name='generate_image', capability='platform.generate_image', schema=_schema_generate_image_async(),
             domain='general', availability=ToolAvailability(requires_personal_context=True, feature_flags=('chat_image_async_enabled',)),
             risk_level='confirm', parallelizable=True, cacheable=False,

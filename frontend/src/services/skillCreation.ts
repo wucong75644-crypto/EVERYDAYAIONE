@@ -56,6 +56,7 @@ export interface SkillTrialHistory {
 }
 
 export interface SkillChatProposal {
+  access_preview?: { warnings: string[]; image: string } | null;
   conversation_id?: string;
   decision_reason?: string | null;
   id: string;

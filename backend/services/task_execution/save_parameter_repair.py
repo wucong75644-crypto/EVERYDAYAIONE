@@ -19,8 +19,8 @@ CONTINUATION_GUIDANCE = ('原始保存参数未闭合，已显示原稿由后台
     '已有正文不能替换、重交或重复追加；素材/规格仅用所列set/remove路径修正。'
     '不用拼JSON续串，不输出保存说明。按Skill和用户完成交付，保存回执成功才表示已保存。')
 GUIDANCE = ('本轮完整原稿已由后台保留。仅用repair引用当前proposal_ref，按所附路径修正参数；'
-            '不提交text/document/base，不重写正文、标题、方案数量或顺序，不输出保存说明。'
-            '素材是数组，reference是对象；错放的非空参数须映射到合法位置，不能丢弃以通过校验。'
+            '不提交text/document/base，不改变正文、标题、purpose、方案数量、顺序或执行授权，不输出保存说明。'
+            'patches逐项复制允许的path和op。set的value填该路径完整值，素材是数组，reference是对象。仅允许remove的错放字段可移除，同时须用set保留原有内容和用途，不能丢弃以通过校验。'
             '后台校验参数后用同一原稿保存；保存回执成功才表示已保存。')
 
 
@@ -184,9 +184,24 @@ def preview_arguments(repair, wire):
         return None
 
 
+def _document_arguments(value):
+    """Ignore only an empty text placeholder beside a structured new draft.
+
+    Preserve the wire record and all nested fields. The selected schema and
+    native save still validate the complete document and every other field.
+    """
+    if (isinstance(value, dict) and value.get('text') == ''
+            and isinstance(value.get('document'), dict)
+            and not any(key in value for key in ('base', 'message_source', 'updates', 'shared_block_ops'))):
+        return {key: field for key, field in value.items() if key != 'text'}
+    return value
+
+
 def validate_arguments(arguments, parameters):
     """Collect one repair location per editable field in the wire validation pass."""
     from services.tools.argument_validation import _issues
+    if 'text' in parameters.get('properties', {}) and 'document' in parameters['properties']:
+        arguments = _document_arguments(arguments)
     affected, blocked = set(), []
     document = parameters.get('properties', {}).get('document', {})
     items = document.get('properties', {}).get('items', {})
@@ -263,6 +278,8 @@ def arm(runtime, request, blocks, parameters, *, issues=None, proposal_arguments
             return  # No proven block boundaries to freeze.
     if not isinstance(args, dict) or any(k in args for k in ('base', 'message_source')):
         return
+    if not continuation and 'text' in parameters['properties'] and 'document' in parameters['properties']:
+        args = _document_arguments(args)
     extra = [key for key in args if key not in parameters['properties']]
     if not args and not continuation:
         args = {'document': {}}  # Freeze and stop an unsafe visible authoring error.
@@ -450,7 +467,7 @@ def expand(runtime, request, raw):
     if repair is None:
         if 'repair' in raw or 'continuation' in raw:
             raise TaskError('CONTENT_REPAIR_PROPOSAL_UNAVAILABLE')
-        return raw
+        return _document_arguments(raw)
     if repair['status'] == 'blocked':
         raise TaskError('CONTENT_REPAIR_UNAVAILABLE')
     from jsonschema import Draft202012Validator

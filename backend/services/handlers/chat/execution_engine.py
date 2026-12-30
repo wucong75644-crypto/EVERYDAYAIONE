@@ -370,7 +370,7 @@ def _selected_planner(skills):
                 and _platform_planner(skills, 'ecommerce-main-images'))
 
 
-async def _prepare_planner(handler, request, runtime, prepared, *, recover_previous, candidate_only=False):
+async def _prepare_planner(handler, request, runtime, prepared, *, recover_previous):
     context = prepared.execution_context
     if runtime is None or not hasattr(handler, 'db') or not context or context.execution_mode != 'interactive':
         return
@@ -380,7 +380,7 @@ async def _prepare_planner(handler, request, runtime, prepared, *, recover_previ
                                       and context.context_scope == 'user'
                                       and (not getattr(runtime, 'chat_input_facts', None)
                                            or context.feature_flags.get('chat_image_async_enabled') is True))
-    await workflow.initialize(recover_previous=recover_previous, candidate_only=candidate_only)
+    await workflow.initialize(recover_previous=recover_previous, bound_only=True)
     return workflow
 
 
@@ -395,29 +395,13 @@ async def _load_planner(handler, request, runtime, prepared, *, recover_previous
             and m['content'].startswith('[Server main-image workflow]'))]
         return
     prepared.ecom_workflow = workflow
-    handler._ecom_workflow_pin = workflow.value.skill if workflow.requires_server_binding() else None
-
-
-async def _planner_candidate(handler, request, runtime, prepared):
-    # Identification writes a binding, projection and composition. Keep them
-    # private until Skill activation succeeds.
-    trial = copy.copy(runtime)
-    trial.checkpoint_base = copy.deepcopy(runtime.checkpoint_base)
-    if runtime.skill_runtime:
-        trial.skill_runtime = runtime.skill_runtime.staged()
-    trial_request = replace(request, params=copy.deepcopy(request.params))
-    return await _prepare_planner(handler, trial_request, trial, prepared, recover_previous=False, candidate_only=True)
-
-
-def _adopt_planner(workflow, request, runtime, prepared):
-    trial, trial_request = workflow.runtime, workflow.request
-    runtime.checkpoint_base = trial.checkpoint_base
-    runtime.workflow_projection = getattr(trial, 'workflow_projection', None)
-    request.params.update(trial_request.params)
-    workflow.runtime, workflow.request = runtime, request
-    prepared.ecom_workflow = workflow
-    if runtime.skill_runtime:
-        runtime.skill_runtime.bind_workflow(runtime.workflow_projection)
+    bound = workflow.requires_server_binding()
+    handler._ecom_workflow_pin = workflow.value.skill if bound else None
+    if bound:
+        # Only the checked task binding may unlock the legacy planner. Skill
+        # selection, prior conversation history and tool arguments cannot.
+        context = prepared.execution_context
+        prepared.execution_context = replace(context, feature_flags={**context.feature_flags, 'ecom_workflow_bound': True})
 
 
 async def execute_chat(
@@ -576,9 +560,6 @@ async def execute_chat(
             if skills is not None:
                 completed_phase_ids.update(skills.resident)
         selected_planner = _selected_planner(skills)
-        if selected_planner and not prepared.ecom_workflow:
-            await _load_planner(handler, request, runtime, prepared,
-                                recover_previous=skills.manual_skill_id == 'ecommerce-main-images')
         workflow = getattr(prepared, "ecom_workflow", None)
         if workflow and not selected_planner:
             question = workflow.entry_question()
@@ -2303,8 +2284,8 @@ async def _read_turn(
             if runtime is not None and rows:
                 # Only bounded tool schemas enter the private checkpoint.
                 # Scalar logs retain digests/sizes, never prompts or schemas.
-                runtime.checkpoint_base['_model_wire_v1'] = [
-                    {**row, 'requested_mode': thinking_mode, 'requested_effort': thinking_effort} for row in rows]
+                from services.agent.observability.model_request import checkpoint_requests
+                checkpoint_requests(runtime.checkpoint_base, rows, model_round, thinking_mode, thinking_effort)
 
 
 async def _read_turn_impl(
@@ -4354,6 +4335,11 @@ async def _execute_tools_impl(
                 if original_reply or not value.continue_execution or value.show_content:
                     saved_block = {'type': 'text', 'text': display_text,
                                    'content_artifact_id': artifact.id}
+                    saved_object = result['object']
+                    if saved_object.get('confirmation_tool') == 'generate_image' and any(
+                            item.get('awaiting_confirmation') and not item.get('image_status')
+                            for item in saved_object['items']):
+                        saved_block['image_confirmation_pending'] = True
             except (ValueError,TypeError,KeyError,PermissionError) as error:
                 code = str(error)
                 result = {'ok':False,'code':code if isinstance(error,TaskError) or code.startswith(
@@ -5190,6 +5176,7 @@ async def _execute_tools_impl(
         **({'prepared_inline_ids': frozenset(prepared_inline_ids)} if recovery_only and prepared_inline_ids else {}),
         **({'chat_source_bindings': bound_sources} if direct_enabled(runtime) and bound_sources else {}),
         authorized_tool_names=prepared.execution_context.authorized_tool_names,
+        **({"ecom_workflow_bound": True} if prepared.execution_context.feature_flags.get('ecom_workflow_bound') is True else {}),
         **({"sampled_catalog": sampled} if sampled is not None else {}),
         **({"image_skill_snapshot": tuple({"skill_key": active.skill_key, "revision": active.revision,
                 "body_sha256": active.body_sha256, "rendered_sha256": active.rendered_sha256}
@@ -5593,12 +5580,7 @@ async def _execute_skill_batch_impl(
                 key = candidate_key if isinstance(candidate_key, str) else None
             except (ValueError, TypeError, KeyError, RecursionError):
                 key = None
-            candidate = None
             server_method = _platform_planner(skills, key)
-            if (handler is not None and workflow is None and call["name"] == ACTIVATE_SKILL
-                    and server_method and key not in skills.active and skills.directory[key].catalog_metadata.model_selectable
-                    and runtime.skill_coordination):
-                candidate = workflow = await _planner_candidate(handler, request, runtime, prepared)
             if call["name"] == READ_SKILL_ASSET:
                 result = await skills.read_asset(call.get('arguments', ''))
             elif call["name"] == DEACTIVATE_SKILL:
@@ -5616,11 +5598,15 @@ async def _execute_skill_batch_impl(
                         if temporary:
                             workflow.release_method(skills)
                             prepared.ecom_workflow = None
+                            context = prepared.execution_context
+                            prepared.execution_context = replace(context, feature_flags={
+                                **context.feature_flags, 'ecom_workflow_bound': False})
                             prepared.messages[:] = [m for m in prepared.messages if not (
                                 m.get('role') == 'system' and isinstance(m.get('content'), str)
                                 and m['content'].startswith('[Server main-image workflow]'))]
-            elif (server_method and key not in skills.active and getattr(runtime, "chat_input_facts", None)
-                    and (not workflow or not workflow.allow_server_planning)):
+            elif (server_method and key not in skills.active
+                    and (not workflow or (getattr(runtime, "chat_input_facts", None)
+                                          and not workflow.allow_server_planning))):
                 result = control_result("SKILL_PLANNING_UNAVAILABLE", message="当前会话未启用主图策划服务。")
             elif (server_method and key not in skills.active and workflow
                     and not await workflow.allows_planning()):
@@ -5640,8 +5626,6 @@ async def _execute_skill_batch_impl(
                         activation_options['action'] = ActionContext(action='plan', source='workflow')
                     result = await skills.activate(call.get("arguments", ""), proposal=proposal_arguments, call=call,
                                                    **activation_options)
-                    if candidate and result.get('ok') and result.get('code') != 'SKILL_ALREADY_ACTIVE':
-                        _adopt_planner(candidate, request, runtime, prepared)
                     if (result.get('ok') and result.get('code') != 'SKILL_ALREADY_ACTIVE'
                             and runtime.task_execution_state is not None):
                         from services.task_execution.methods import append_active_methods

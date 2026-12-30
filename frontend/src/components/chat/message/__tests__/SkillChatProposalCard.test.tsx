@@ -26,6 +26,29 @@ describe('SkillChatProposalCard', () => {
 
   afterEach(() => vi.clearAllMocks());
 
+  it('shows the default chat entry and live restrictions without changing the proposal', async () => {
+    vi.mocked(skillCreationService.getChatProposal).mockResolvedValue({
+      ...makeProposal(), access_preview: { image: '聊天生图未开启', warnings: ['当前账号缺少必要权限'] },
+    });
+    render(<SkillChatProposalCard proposalId="proposal-1" />);
+    expect(await screen.findByText('使用入口 · 智能聊天')).toBeVisible();
+    expect(screen.getByText('智能聊天 · 聊天生图未开启')).toBeVisible();
+    expect(screen.getByText('当前账号缺少必要权限')).toBeVisible();
+    expect(skillCreationService.confirmChatProposal).not.toHaveBeenCalled();
+  });
+
+  it('warns for image-only proposals and distinguishes pending organization review', async () => {
+    const draft = makeProposal();
+    draft.content.catalog_metadata = { task_modes: ['image-i2i'] };
+    vi.mocked(skillCreationService.getChatProposal).mockResolvedValue({
+      ...draft, status: 'committed', target_scope: 'org', result: { status: 'in_review' },
+    });
+    render(<SkillChatProposalCard proposalId="proposal-1" />);
+    expect(await screen.findByText('使用入口 · 图生图')).toBeVisible();
+    expect(screen.getByText(/智能聊天中无法使用/)).toBeVisible();
+    expect(screen.getByText('待组织审核')).toBeVisible();
+  });
+
   it('keeps a storage publication error visible after refreshing the proposal', async () => {
     vi.mocked(skillCreationService.confirmChatProposal).mockRejectedValue({
       response: { data: { detail: 'SKILL_STORAGE_WRITE_REJECTED' } },
@@ -40,6 +63,26 @@ describe('SkillChatProposalCard', () => {
     await waitFor(() => expect(skillCreationService.getChatProposal).toHaveBeenCalledTimes(2));
     expect(screen.getByText('核对完整内容，选择 Skill 的保存范围。确认前不会保存或发布。')).toBeInTheDocument();
   });
+
+  it.each([['scheduled', '定时任务'], ['preflight', '预检']])(
+    'does not offer interactive activation or chat access for %s-only proposals',
+    async (mode, label) => {
+      const draft = makeProposal();
+      draft.content.catalog_metadata = { execution_modes: [mode], task_modes: ['smart'] };
+      vi.mocked(skillCreationService.getChatProposal).mockResolvedValue({
+        ...draft, access_preview: { image: '当前可申请生图', warnings: [] },
+      });
+      render(<SkillChatProposalCard proposalId="proposal-1" />);
+      expect(await screen.findByText('使用入口 · ' + label)).toBeVisible();
+      expect(screen.getByText(/智能聊天中无法使用/)).toBeVisible();
+      expect(screen.queryByText(/当前可申请生图/)).toBeNull();
+      expect(screen.queryByRole('checkbox')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: '确认并继续' }));
+      await waitFor(() => expect(skillCreationService.confirmChatProposal).toHaveBeenCalled());
+      expect(vi.mocked(skillCreationService.confirmChatProposal).mock.calls[0][1])
+        .not.toHaveProperty('allow_model_selection');
+    },
+  );
 
   it('shows scheduled use before confirmation without publishing automatically', async () => {
     const proposal = makeProposal();
@@ -131,6 +174,22 @@ describe('personal proposal revision', () => {
   const get = vi.mocked(skillCreationService.getChatProposal);
   beforeEach(() => { get.mockResolvedValue(initial); });
   afterEach(() => vi.clearAllMocks());
+
+  it('can request an entry correction on an image-only draft before confirmation', async () => {
+    get.mockResolvedValue({ ...initial, content: { ...initial.content, catalog_metadata: { task_modes: ['image-i2i'] } } });
+    render(<SkillChatProposalCard {...source} proposalId={initial.id} />);
+    expect(await screen.findByText(/加入智能聊天入口/)).toBeVisible();
+    fireEvent.click(screen.getByText('修改这份候选'));
+    expect(screen.getByLabelText('修改要求')).toBeVisible();
+    expect(skillCreationService.confirmChatProposal).not.toHaveBeenCalled();
+  });
+
+  it('does not assume availability when the current policy could not be read', async () => {
+    get.mockResolvedValue({ ...initial, access_preview: null, content: { ...initial.content, catalog_metadata: { task_modes: ['smart', 'video'] } } });
+    render(<SkillChatProposalCard {...source} proposalId={initial.id} />);
+    expect(await screen.findByText('使用入口 · 智能聊天、视频')).toBeVisible();
+    expect(screen.getByText(/暂未核实当前账号/)).toBeVisible();
+  });
 
   it('allows cancelling the edit without cancelling or confirming the candidate', async () => {
     render(<SkillChatProposalCard {...source} proposalId={initial.id} />);
