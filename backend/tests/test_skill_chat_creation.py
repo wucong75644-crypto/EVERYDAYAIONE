@@ -1021,3 +1021,57 @@ def test_scheduled_candidate_opt_in_preserves_authority_boundary_and_edit_use():
 def test_candidate_rejects_arbitrary_execution_purpose():
     with pytest.raises(ValidationError):
         ChatSkillCandidate(name='任务', description='说明', body='方法', intended_use='unrestricted')
+
+
+def test_chat_plan_contract_preserves_user_method_without_granting_execution():
+    from services.skills.authoring_contracts import confirm_model_selection
+    from services.tools import build_legacy_catalog
+    from services.tools.argument_validation import _issues
+
+    tool = build_legacy_catalog().require('prepare_skill_draft').to_schema()['function']
+    schema = tool['parameters']
+    assert 'content-blocks-v1' in tool['description']
+    assert 'usage=input' in schema['properties']['body']['description']
+    method = dict(name='晨雾', description='按商品图给多套方案，选稿后生图。',
+                  body='每稿保留原图的结构与颜色。按用户指定数量给出不同布景。')
+    ordinary = ChatSkillCandidate.model_validate(method).draft_content()
+    assert ordinary.catalog_metadata.task_stage is None
+    assert ordinary.catalog_metadata.coordination is None
+    args = dict(method, workflow_output_profile='content-blocks-v1')
+    assert not _issues(args, schema, image_hints=False)
+    draft = ChatSkillCandidate.model_validate(args).draft_content()
+    metadata = draft.catalog_metadata
+    assert metadata.task_stage.output_profile == 'content-blocks-v1'
+    assert metadata.task_stage.restriction_scope == 'phase'
+    claim, = metadata.coordination.claims
+    assert (claim.scope, claim.method, claim.actions) == ('image.prompting', 'image.prompt', ('plan',))
+    assert metadata.tool_scope.mode == 'inherit'
+    assert not metadata.model_selectable and not metadata.required_capabilities
+    assert draft.body == method['body']
+    assert confirm_model_selection(draft, True).catalog_metadata.model_selectable
+    assert not draft.catalog_metadata.model_selectable
+
+
+def test_chat_profile_edit_preserves_restricted_scope_and_explicit_dependencies():
+    from services.tools import build_legacy_catalog
+    from services.tools.argument_validation import _issues
+
+    args = dict(name='草稿', description='说明', body='方法')
+    old = ChatSkillCandidate(**args, workflow_output_profile='reference-prompts-v1',
+                             tool_scope={'mode': 'none'}, required_skills=['lighting']).draft_content()
+    unchanged = ChatSkillCandidate(**args).draft_content(old)
+    assert unchanged.catalog_metadata.task_stage == old.catalog_metadata.task_stage
+    changed = ChatSkillCandidate(**args, workflow_output_profile='content-blocks-v1').draft_content(old)
+    assert changed.catalog_metadata.tool_scope.mode == 'none'
+    assert changed.catalog_metadata.coordination.requires == ('lighting',)
+    conflict = dict(args, workflow_output_profile=None, required_skills=['lighting'])
+    schema = build_legacy_catalog().require('prepare_skill_draft').to_schema()['function']['parameters']
+    assert _issues(conflict, schema, image_hints=False)
+    with pytest.raises(ValidationError, match='SKILL_WORKFLOW_PROFILE_REQUIRED'):
+        ChatSkillCandidate.model_validate(conflict)
+    conflict['required_skills'] = []
+    assert not _issues(conflict, schema, image_hints=False)
+    cleared = ChatSkillCandidate.model_validate(conflict).draft_content(old)
+    assert cleared.catalog_metadata.coordination is None
+    assert cleared.catalog_metadata.task_stage is None
+    assert cleared.catalog_metadata.tool_scope.mode == 'none'

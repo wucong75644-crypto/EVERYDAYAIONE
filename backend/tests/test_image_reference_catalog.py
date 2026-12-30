@@ -131,6 +131,17 @@ def test_provider_save_schema_and_embedded_upload_example_use_same_contract():
         Draft202012Validator(tool['parameters']).validate(example)
         for entry in example['document']['items']:
             assert entry['materials'][0]['reference'] == encoded_reference
+    pair = next(example for example in material_examples if len(example['document']['items']) == 2)
+    assert pair['delivery_complete'] and not pair['continue_execution']
+    assert 'heading' in tool['description']
+    native = refs.decode_call(co.SAVE, pair)
+    assert native['document']['shared_blocks'][0]['purpose'] == 'input'
+    for entry in native['document']['items']:
+        assert entry['materials'][0]['reference'] == identity
+        assert entry['materials'][0]['usage'] == 'input'
+        heading, prompt = entry['blocks']
+        assert heading['purpose'] == 'display' and heading['text'].startswith('# ')
+        assert prompt['purpose'] == 'input' and prompt['text'].strip()
     assert identity['message_id'] not in tool['description']
     assert 'content_index' not in tool['description']
     item = tool['parameters']['properties']['document']['properties']['items']['items']

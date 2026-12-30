@@ -51,6 +51,13 @@ class ChatSkillCandidate(Contract):
 
     tool_scope: SkillToolScope | None = None
 
+    @model_validator(mode='after')
+    def check_workflow_removal(self):
+        if ('workflow_output_profile' in self.model_fields_set
+                and self.workflow_output_profile is None and self.required_skills):
+            raise ValueError('SKILL_WORKFLOW_PROFILE_REQUIRED')
+        return self
+
     @field_validator('tool_scope')
     @classmethod
     def explicit_scope(cls, value):

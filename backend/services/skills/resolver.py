@@ -72,6 +72,11 @@ class SkillCandidate(Contract):
         return result
 
 
+def server_planner(candidate: SkillCandidate) -> bool:
+    """The retired chat method remains valid for bound tasks and the workbench."""
+    return candidate.scope_kind == 'platform' and candidate.skill_key == 'ecommerce-main-images'
+
+
 class SkillResolver:
     def resolve(
         self, context: SkillResolutionContext, candidates: Iterable[SkillCandidate],
@@ -97,7 +102,7 @@ class SkillResolver:
 
     def select(
         self, context: SkillResolutionContext, candidates: Iterable[SkillCandidate],
-        *, restoring: bool = False,
+        *, restoring: bool = False, bound_server_planning: bool = False,
     ) -> list[SkillCandidate]:
         """Resolve identities from server-owned scope and permissions."""
         if "skill_catalog_enabled" not in context.enabled_feature_flags:
@@ -105,6 +110,9 @@ class SkillResolver:
         eligible = []
         for candidate in candidates:
             metadata = candidate.catalog_metadata
+            if (not restoring and not bound_server_planning and context.task_mode == 'smart'
+                    and context.execution_mode == 'interactive' and server_planner(candidate)):
+                continue
             if not restoring and not discoverable(candidate.skill_key, candidate.scope_kind, context.execution_mode):
                 continue
             if candidate.scope_kind == "personal":

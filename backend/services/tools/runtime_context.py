@@ -89,6 +89,7 @@ def request_context(executor, *, call_id=None) -> ToolContext:
     feature_flags["skill_org_admin"] = False
     feature_flags["chat_image_async_enabled"] = chat_image_acceptance_allowed(settings, executor.user_id)
     feature_flags["ecom_image_planning_enabled"] = settings.ecom_image_planning_enabled is True
+    feature_flags["ecom_workflow_bound"] = getattr(executor, "ecom_workflow_bound", False) is True
     feature_flags["mcp_connector_test_readonly_enabled"] = False
     return ToolContext(
         **_request_scope_fields(executor), call_id=call_id,

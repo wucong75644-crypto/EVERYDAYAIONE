@@ -1,4 +1,5 @@
-import { act, renderHook } from '@testing-library/react';
+import ImageGrantSend from '../ImageGrantSend';
+import { act, fireEvent, render, renderHook, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { UnifiedModel } from '../../../../constants/models';
 import { createConversation } from '../../../../services/conversation';
@@ -751,6 +752,42 @@ describe('one-message image grant', () => {
   });
   const grant = {items: [2, 4], max_images: 2, max_credits: 60};
   const smart = () => makeOptions({selectedModel: {id:'auto', type:'chat'} as UnifiedModel, permissionMode:'auto'});
+  it('keeps an ordinary follow-up separate from the new draft when reopening image authorization', async () => {
+    const options = smart();
+    const ordinary = '把刚才第二个方案原样保存好，先别出图';
+    const generate = '用刚保存的第二稿和原图生成一张1K图';
+    function Composer() {
+      const [prompt, setPrompt] = useDraftState('');
+      const submit = useInputSubmission({ ...options, prompt });
+      return <>
+        <textarea name="chat-input" value={prompt} onChange={e => setPrompt(e.target.value)} />
+        <button onClick={submit.handleSubmit}>发送</button>
+        <ImageGrantSend draftId={JSON.stringify([prompt, submit.grantSource])}
+          enabled={submit.canGrantImage || submit.waitingForSource}
+          waitingForSource={submit.waitingForSource} onSend={submit.sendWithImageGrant} />
+      </>;
+    }
+    const mount = () => render(<DraftProvider conversationId="conversation-1"><Composer /></DraftProvider>);
+    const first = mount();
+    fireEvent.input(screen.getByRole('textbox'), {target: {value: ordinary}});
+    await act(async () => { fireEvent.click(screen.getByText('发送')); });
+    expect(options.handleChatMessage).toHaveBeenCalledExactlyOnceWith(ordinary, options.conversationId, null, null);
+    expect(screen.getByRole('textbox')).toHaveValue('');
+    first.unmount();
+    mount();
+    const editor = screen.getByRole('textbox');
+    fireEvent.input(editor, {target: {value: generate}});
+    fireEvent.click(screen.getByText('本条授权生图'));
+    expect(editor).toHaveValue(generate);
+    expect(options.handleChatMessage).toHaveBeenCalledTimes(1);
+    fireEvent.change(screen.getByLabelText('指定稿号，每稿一张'), {target: {value: '2'}});
+    fireEvent.change(screen.getByLabelText('总积分上限'), {target: {value: '10'}});
+    await act(async () => { fireEvent.click(screen.getByText('授权生图并发送')); });
+    expect(options.handleChatMessage).toHaveBeenCalledTimes(2);
+    expect(options.handleChatMessage).toHaveBeenLastCalledWith(generate, options.conversationId, null, null,
+      {image_grant: {source_message_id: id, items: [2], max_images: 1, max_credits: 10}}, [], undefined);
+    expect(editor).toHaveValue('');
+  });
   it('blocks a stale grant if a newer answer arrives before dispatch', async () => {
     const options = smart();
     const {result} = renderHook(() => useInputSubmission(options));

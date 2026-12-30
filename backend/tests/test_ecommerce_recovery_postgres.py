@@ -500,12 +500,18 @@ async def test_real_bound_image_entry_activates_before_model_and_blocks_diy_text
     from tests.test_skill_runtime import Source,item,state
     from tests.test_skill_runtime_actor import prepared,handler
     f=seed(ecom_db)
+    from services.agent.image.ecommerce_planner.workflow import WorkflowBinding, KEY
+    params = {}
+    if kind == 'main_images':
+        params[KEY] = WorkflowBinding(kind='main_images', root_task_id=f['task'], window_task_id=f['task'],
+            generation_run_id=f['run'], plan_id=f['plan'], intent='write_then_submit_images').model_dump(mode='json')
     content=[TextPart(text='帮我生成5张主图，要求发财风格'),ImagePart(name='存钱本',workspace_path='book.png')]
     with psycopg.connect(ecom_db) as c:
         # Complete the minimal lifecycle fixture for the chat identity read.
         c.execute("ALTER TABLE conversations ADD COLUMN IF NOT EXISTS scope_id text, ADD COLUMN IF NOT EXISTS source text DEFAULT 'web'")
         c.execute("GRANT SELECT (id,user_id,org_id,scope_type,scope_id,source) ON conversations TO everydayai")
-        turn=str(c.execute("UPDATE tasks SET request_params='{}' WHERE id=%s RETURNING turn_id",(f['task'],)).fetchone()[0])
+        turn=str(c.execute("UPDATE tasks SET request_params=%s WHERE id=%s RETURNING turn_id",
+                           (Jsonb(params), f['task'])).fetchone()[0])
         c.execute('UPDATE messages SET content=%s WHERE id=%s',
             (json.dumps([p.model_dump(mode='json') for p in content],ensure_ascii=False),f['message']))
     db=LocalDBClient(psycopg.conninfo.make_conninfo(ecom_db,user='everydayai'),min_size=1,max_size=3)
@@ -560,7 +566,7 @@ async def test_real_bound_image_entry_activates_before_model_and_blocks_diy_text
         yield StreamChunk(content='我自行编写五张主图方案',thinking_content='我自己拆卖点',prompt_tokens=10,completion_tokens=10)
     p.adapter.stream_chat=stream_chat
     request=ChatExecutionRequest(content=content,user_id=f['user'],conversation_id=f['conv'],task_id=f['task'],
-        message_id=str(uuid4()),model_id='offline-only',context_anchor=object())
+        message_id=str(uuid4()),model_id='offline-only',context_anchor=object(),params=params)
     sink=CollectingExecutionSink()
     try:
         if kind=='main_images' and not available:
@@ -592,7 +598,7 @@ async def test_real_bound_image_entry_activates_before_model_and_blocks_diy_text
             else:
                 assert '图片用途尚未确认' in serialized and '我自行编写' not in serialized
         assert len(seen)==model_calls and source.load.await_count==skill_loads
-        if kind == 'main_images':
+        if kind == 'main_images' and available:
             route.assert_awaited_once()
         else:
             route.assert_not_awaited()

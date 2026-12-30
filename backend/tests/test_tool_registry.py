@@ -65,12 +65,19 @@ def test_catalog_matches_actual_full_directory_and_handler_bindings(registry):
     assert all(callable(executor._handlers[s.handler_key]) for s in registry.specs())
 
 
-def test_ecom_planner_requires_both_rollout_flags(registry):
+def test_ecom_planner_requires_bound_workflow_and_both_rollout_flags(registry):
     flags = {"file_workspace_enabled": True, "sandbox_enabled": True,
              "crawler_enabled": True, "chat_image_async_enabled": True}
     without_planner_flag = resolve(registry, context(feature_flags=flags))
     assert "plan_ecommerce_images" not in without_planner_flag.allowed
     flags["ecom_image_planning_enabled"] = True
+    assert "plan_ecommerce_images" not in resolve(registry, context(feature_flags=flags),
+                                                   discovered={"plan_ecommerce_images"}).allowed
+    flags["ecom_workflow_bound"] = True
+    for flag in ("ecom_workflow_bound", "ecom_image_planning_enabled", "chat_image_async_enabled"):
+        disabled = resolve(registry, context(feature_flags={**flags, flag: False}),
+                           discovered={"plan_ecommerce_images"})
+        assert "plan_ecommerce_images" not in disabled.allowed | disabled.advertised
     enabled = resolve(registry, context(feature_flags=flags))
     assert "plan_ecommerce_images" in enabled.allowed
     assert "plan_ecommerce_images" not in enabled.advertised

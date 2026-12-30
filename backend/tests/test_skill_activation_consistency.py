@@ -108,3 +108,30 @@ async def test_final_filtered_tools_remove_activation_recommendations_and_catalo
     assert not any('Skill suggestions' in m['content'] for m in messages)
     assert set(runtime.directory)=={'reference-image-prompts','other-method'}
     source.load.assert_awaited_once()
+
+
+async def test_authoring_guidance_tracks_actual_tools_and_preserves_model_choice():
+    from services.prompt_builder.layers.static_layer import render_static_system
+    from services.tools import build_legacy_catalog
+
+    runtime = state(Source([item('photo-method')]))
+    await runtime.initialize()
+    activation = runtime.activation_schema()
+    create = build_legacy_catalog().require('prepare_skill_draft').to_schema()
+    assert '编写方法还是执行方法' in render_static_system()
+    assert '编写 Skill' in activation['function']['description']
+    for request in ('创建一个先给多套商品摄影方案再按选稿生图的技能', '执行摄影方案'):
+        messages = [*runtime.messages(), {'role': 'user', 'content': request}]
+        offered = runtime.model_messages(messages, [activation, create])
+        selection = offered[-2]['content']
+        assert '按 prepare_skill_draft 的要求准备候选' in selection
+        assert 'activate_skill' in selection
+        assert 'prepare_skill_draft' not in runtime.model_messages(messages, [activation])[-2]['content']
+        assert not runtime.active
+    assert (await runtime.activate(activate('photo-method')))['ok']
+    exit_tool = {'function': {'name': 'deactivate_skill', 'parameters': {
+        'properties': {'skill_id': {'enum': ['photo-method']}}}}}
+    active = runtime.model_messages(runtime.messages(), [exit_tool])
+    assert '先退出误选方法' in str(active)
+    assert 'prepare_skill_draft' not in str(active)
+    assert '先退出误选方法' not in str(runtime.model_messages(runtime.messages(), []))

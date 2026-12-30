@@ -88,7 +88,8 @@ def tc(name, args=None, call_id="call"):
     return {"id": call_id, "name": name, "arguments": json.dumps(args or {})}
 
 
-async def invoke(entry, executor, calls, monkeypatch, harness=None):
+async def invoke(entry, executor, calls, monkeypatch, harness=None, *, ecom_workflow_bound=False):
+    executor.ecom_workflow_bound = ecom_workflow_bound
     if entry == "legacy":
         output = []
         for call in calls:
@@ -106,7 +107,8 @@ async def invoke(entry, executor, calls, monkeypatch, harness=None):
     monkeypatch.setattr("services.tool_executor.ToolExecutor", lambda **_: executor)
     result = await harness._execute_tool_calls(calls, "task1", "c1", "m1", "u1", 1,
                                                permission_mode=executor.permission_mode,
-                                               agent_domain=executor.agent_domain)
+                                               agent_domain=executor.agent_domain,
+                                               ecom_workflow_bound=ecom_workflow_bound)
     return [r[1] for r in result]
 
 

@@ -69,6 +69,10 @@ def _schema_prepare_skill_draft():
                 '当用户明确要求创建或保存 Skill，或明确要求为持续任务准备可复用 Skill 方法时调用。'
                 '用于持续任务时先检查已有可用方法；没有合适方法再整理候选，不能重复创建。'
                 '先把方法整理成可复用的执行说明、必要输入和输出标准；用户仍在讨论、只要求建议提示词或一次性任务时不要调用。'
+                '用户只说“按商品图给多套方案，选稿后生图”等需求时，可直接整理为通用分项方法，'
+                '无需用户指定技术字段。新建此类方法用 workflow_output_profile=content-blocks-v1，'
+                '不因素材是商品就要求专用流程。正文写清按本次要求逐项保存完整方案，展示说明与执行正文分开，'
+                '选稿后引用所选项及其原图，仅在用户要求执行且当前有权限时生图。只要方案就停在方案。'
                 '持续任务候选传 intended_use=scheduled_task，写清采集范围、稳定素材标识、指标与时间口径、'
                 '任务专用历史文件、首次建立基线、失败不覆盖有效基线、去重和输出标准；不编造指标或读取结果。'
                 '历史路径使用执行时系统提供的任务历史目录，不写死任务ID或在下载根目录自建路径；file_search使用该目录和scope=workspace。'
@@ -87,13 +91,16 @@ def _schema_prepare_skill_draft():
             'parameters': {
                 'type': 'object', 'additionalProperties': False,
                 'required': ['name', 'description', 'body'],
+                'if': {'required': ['workflow_output_profile'],
+                       'properties': {'workflow_output_profile': {'type': 'null'}}},
+                'then': {'properties': {'required_skills': {'maxItems': 0}}},
                 'dependentRequired': {key: [other for other in personal if other != key] for key in personal},
                 'not': {'required': ['target_skill_name', 'target_package_id']},
                 'properties': {
                     'name': {'type': 'string', 'minLength': 1, 'maxLength': 200},
                     'description': {'type': 'string', 'minLength': 1, 'maxLength': 2000, 'pattern': r'\S'},
                     'body': {'type': 'string', 'minLength': 1, 'maxLength': 50000, 'pattern': r'\S',
-                             'description': 'Skill 的可复用正文，使用清晰标题、步骤、约束和缺项处理。'},
+                             'description': 'Skill 的可复用正文，写明步骤、约束和缺项处理。需要原图参与生成时，逐项绑定运行时提供的真实图片引用和角色，materials 中 usage=input；仅供理解的资料用 analysis。不要写死图片地址或引用编号。'},
                     'intended_use': {'type': 'string', 'enum': ['chat', 'scheduled_task'],
                                      'description': '明确用于持续或定时任务时选 scheduled_task；普通新建默认 chat，修改省略保留原用途。'},
                     'task_modes': {'type': 'array', 'minItems': 1, 'maxItems': 5, 'uniqueItems': True,
@@ -112,7 +119,7 @@ def _schema_prepare_skill_draft():
                         'items': {'type': 'string', 'pattern': r'^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$'},
                         'description': '仅列出当前平台已登记且执行此方法必需的能力标识。声明不授予权限。'},
                     'workflow_output_profile': {'enum': ['content-blocks-v1', 'reference-prompts-v1', 'ecommerce-image-plan-v1', None],
-                        'description': '仅在方法能产出完整逐图规划并需要阶段约束时声明；通用板块成果用content-blocks-v1，reference-prompts-v1保留兼容，电商原生策划用ecommerce-image-plan-v1。此声明不决定正文字段、不授予能力；普通指导类省略，移除时传null。'},
+                        'description': '需要分项保存、修改或选稿接续的图像方案用 content-blocks-v1，数量和版式按用户要求。仅原生电商策划流程用 ecommerce-image-plan-v1。旧稿修改省略可保留原协议。普通指导类省略，移除时传 null 并清除依赖。声明输出不授予工具权限。'},
                     'required_skills': {'type': 'array', 'maxItems': 4, 'uniqueItems': True,
                         'items': {'type': 'string', 'pattern': '^[a-z][a-z0-9_-]{0,63}$'},
                         'description': '只填写已知且确需共同使用的 Skill 标识。缺少依赖时无法激活该流程。'},

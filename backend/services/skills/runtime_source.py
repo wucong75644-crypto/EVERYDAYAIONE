@@ -12,7 +12,7 @@ from services.skills.contracts import PublishRevision, SkillError
 from services.skills.discovery_policy import discoverable
 from services.skills.repository import SkillRepository
 from services.skills.binding_repository import SkillBindingRepository
-from services.skills.resolver import SkillResolutionContext, SkillResolver
+from services.skills.resolver import SkillResolutionContext, SkillResolver, server_planner
 from services.skills.storage import SkillStorage
 from services.tools.runtime_context import _check_identity
 
@@ -21,6 +21,7 @@ class ActorSkillSource:
     def __init__(self, handler, context, settings, *, task_mode='smart'):
         self.handler, self.context, self.settings = handler, context, settings
         self.task_mode = task_mode
+        self.bound_server_planning = getattr(context, 'feature_flags', {}).get('ecom_workflow_bound') is True
         self.repository = SkillRepository(handler.db.pool, DatabaseScope(
             actor_user_id=context.actor_user_id, org_id=context.org_id,
             access_kind=DatabaseAccessKind.PROJECTION,
@@ -69,7 +70,7 @@ class ActorSkillSource:
     async def discover(self):
         candidates = await asyncio.to_thread(self.repository.catalog_candidates)
         context = await self._resolution_context(candidates)
-        return SkillResolver().select(context, candidates)
+        return SkillResolver().select(context, candidates, bound_server_planning=self.bound_server_planning)
 
     @measure_skill("selection")
     async def discover_selection(self, selection):
@@ -81,7 +82,7 @@ class ActorSkillSource:
         candidates = await asyncio.to_thread(
             self.repository.catalog_candidates, skill_key=selection.skill_id)
         context = await self._resolution_context(candidates)
-        return SkillResolver().select(context, candidates)
+        return SkillResolver().select(context, candidates, bound_server_planning=self.bound_server_planning)
 
     @measure_skill("bindings")
     async def session_bindings(self):
@@ -95,11 +96,13 @@ class ActorSkillSource:
         candidates = [repository.candidate(row) for row in rows]
         # Incompatible pins remain stored; applicable invalid pins still fail closed.
         return [c for c in candidates if self.task_mode in c.catalog_metadata.task_modes
+                and (self.task_mode != 'smart' or self.bound_server_planning or not server_planner(c))
                 and discoverable(c.skill_key, c.scope_kind, 'interactive')]
 
     async def _checked_revision(self, candidate, *, restoring=False):
         context = await self._resolution_context([candidate])
-        if not SkillResolver().select(context, [candidate], restoring=restoring):
+        if not SkillResolver().select(context, [candidate], restoring=restoring,
+                                      bound_server_planning=self.bound_server_planning):
             raise SkillError("SKILL_ACCESS_DENIED")
 
         def check():

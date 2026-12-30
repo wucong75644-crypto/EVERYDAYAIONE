@@ -185,7 +185,8 @@ class PinnedIntentSource:
             raise SkillBindingError('原 Skill 的来源存在歧义，请重新选择后发送新任务。')
         context = await self.source._resolution_context(rows)
         from services.skills.resolver import SkillResolver
-        rows = SkillResolver().select(context, rows)
+        rows = SkillResolver().select(context, rows,
+            bound_server_planning=getattr(self.source, 'bound_server_planning', False) is True)
         if len(rows) != 1:
             raise SkillBindingError('原任务的 Skill 已停用、版本失效或无权限，请重新选择后发送新任务。')
         return rows[0]

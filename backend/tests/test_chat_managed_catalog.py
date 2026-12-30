@@ -157,7 +157,8 @@ async def test_image_attempt_refresh(monkeypatch, variant):
     fn['parameters']['properties'].pop('resolution')
     choice = dict(type='function',function=dict(name='generate_image'))
     kwargs = dict(tools=[image,planner],tool_choice=choice)
-    assert (await attempt(session, kwargs))['tools'] == kwargs['tools']
+    # A stale declaration must disappear on an unbound chat retry.
+    assert (await attempt(session, kwargs))['tools'] == [image]
     settings.chat_image_max_credits = 213
     settings.chat_image_transparent_enabled = False
     retry = await attempt(session,kwargs)

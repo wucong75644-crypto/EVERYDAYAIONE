@@ -90,7 +90,8 @@ async def test_invalid_object_does_not_break_batch(setup, monkeypatch, entry, ra
     from core.config import get_settings
     monkeypatch.setattr(get_settings(), 'ecom_image_planning_enabled', True)
     bad = dict(tc("plan_ecommerce_images"), arguments=raw)
-    rejected, ok = await invoke(entry, executor, [bad, tc("web_search", {"query": "x"}, "next")], monkeypatch)
+    rejected, ok = await invoke(entry, executor, [bad, tc("web_search", {"query": "x"}, "next")], monkeypatch,
+                                ecom_workflow_bound=True)
     if entry == "chat":
         assert rejected.execution.status == "not_started"
         rejected, ok = rejected.model_content("chat"), ok.model_content("chat")
@@ -162,7 +163,7 @@ async def test_same_scope_check_same_feedback(setup, monkeypatch, name):
     outputs = []
     for entry in ("chat", "loop"):
         executor = MockHandlerExecutor(agent_domain="general", tool_entrypoint="model")
-        result, = await invoke(entry, executor, [call], monkeypatch)
+        result, = await invoke(entry, executor, [call], monkeypatch, ecom_workflow_bound=name == "plan_ecommerce_images")
         outputs.append(result.model_content("chat") if entry == "chat" else result)
         executor.handler.assert_not_awaited()
     assert outputs[0] == outputs[1]

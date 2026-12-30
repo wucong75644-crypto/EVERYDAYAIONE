@@ -42,7 +42,7 @@ ACTIVATE_SKILL_SCHEMA = {
         "name": ACTIVATE_SKILL,
         "description": (
             "显式激活本 Turn 的 Skill。skill_id 使用目录中的稳定 ID；模板值由服务端提供。"
-            "只影响本 Turn，不能创建、升级或移除会话固定绑定。"
+            "仅在本轮执行该方法时使用。编写 Skill 时不因方法主题相似而激活。不能创建、升级或移除会话固定绑定。"
             "此调用是批次屏障，请在下一轮请求业务工具。"
         ),
         "parameters": {
@@ -663,12 +663,15 @@ class SkillRuntime:
             if not self.allows_dynamic_activation or ACTIVATE_SKILL not in names or not advertised:
                 return messages
             catalog = self._directory_text(advertised)
+            authoring = ('创建或保存 Skill 时，按 prepare_skill_draft 的要求准备候选。'
+                         '候选描述的是以后要执行的方法，不能据此激活目录中的业务方法。'
+                         if 'prepare_skill_draft' in names else '')
             # The leading catalog can be overshadowed by history on "confirm".
             # Project current facts next to this request; never inherit a binding.
             content = ('[Current Skill selection]\n'
                        + encoded({'active_skills': [], 'available_tools': names})
                        + '\n当前轮尚未激活 Skill。历史“已启用”不是当前轮的激活状态。'
-                       '按平台 Skill 规则判断当前请求是否仍需要某方法。需要时先从下面当前目录选择该方法并调用 activate_skill。'
+                       + authoring + '按平台 Skill 规则判断当前请求是否仍需要某方法。需要时先从下面当前目录选择该方法并调用 activate_skill。'
                        '只有加载成功后才按正文推进。确需该方法才能确定参数时也先加载，再查看当轮工具定义。\n' + catalog)
             view = [message for message in messages
                     if message != {'role': 'system', 'content': catalog}]
@@ -1096,7 +1099,7 @@ async def create_skill_runtime(*, handler, context, runtime, replay_context=None
             raise SkillBindingError('原任务 Skill 的模式或版本记录不一致。')
         source = PinnedIntentSource(source, intent, retry=retry)
     workflow_pin = getattr(handler, "_ecom_workflow_pin", None)
-    if workflow_pin and not scheduled and checkpoint is None:
+    if workflow_pin and not scheduled and checkpoint is None and getattr(source, 'bound_server_planning', False) is True:
         from services.agent.image.ecommerce_planner.workflow import WorkflowSkillSource
         source = WorkflowSkillSource(source, workflow_pin)
     from services.tools.catalog import request_catalog

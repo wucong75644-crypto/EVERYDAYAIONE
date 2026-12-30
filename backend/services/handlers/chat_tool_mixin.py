@@ -92,6 +92,7 @@ class ChatToolMixin(ChatToolResultMixin):
         image_skill_snapshot: tuple = (),
         image_composition: dict | None = None,
         image_binding_writer=None,
+        ecom_workflow_bound=False,
         task_image_operations=None,
         recovery_only=False,
         prepared_inline_ids=frozenset(),
@@ -165,6 +166,7 @@ class ChatToolMixin(ChatToolResultMixin):
         from services.task_execution.request_window import input_guard
         selected = getattr(self, '_skill_draft_source', None)
         executor.skill_draft_source = selected[1] if isinstance(selected, tuple) and selected[0] == task_id else None
+        executor.ecom_workflow_bound = ecom_workflow_bound
         executor.action_limit = action_limit
         runtime = getattr(self, "_actor_runtime", None)
         bootstrap = getattr(runtime, "task_bootstrap", None)

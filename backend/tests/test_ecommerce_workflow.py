@@ -545,7 +545,7 @@ def test_reference_order_repair_identifies_exact_missing_literal():
     assert '第1张' in str(raised.value)
 
 
-async def test_main_model_gets_planner_only_after_skill_activation():
+async def test_bound_main_model_gets_planner_only_after_skill_activation():
     from config.chat_tools import get_core_tools
     from services.handlers.chat.execution_engine import _apply_skill_context, _turn_registry
     from services.skills.coordination import ActionContext
@@ -563,7 +563,7 @@ async def test_main_model_gets_planner_only_after_skill_activation():
     await runtime.skill_runtime.initialize()
     p = prepared()
     p.execution_context = replace(p.execution_context, feature_flags={
-        'ecom_image_planning_enabled': True, 'chat_image_async_enabled': True})
+        'ecom_workflow_bound': True, 'ecom_image_planning_enabled': True, 'chat_image_async_enabled': True})
     assert 'plan_ecommerce_images' not in _turn_registry(p, runtime, _request())[2]
     assert (await runtime.skill_runtime.activate(activate('ecommerce-main-images'),
         action=ActionContext(action='plan', source='workflow')))['ok']
@@ -590,7 +590,7 @@ async def test_planner_failure_stops_main_loop_without_diy_fallback(monkeypatch,
         from services.tools import ToolCall, ToolPolicy, build_legacy_catalog
         from services.tools.result import ToolResult
         from tests.test_tool_execution import context
-        ctx = context(feature_flags={'ecom_image_planning_enabled': True, 'chat_image_async_enabled': True})
+        ctx = context(feature_flags={'ecom_workflow_bound': True, 'ecom_image_planning_enabled': True, 'chat_image_async_enabled': True})
         result = ToolResult.wrap(result, call=ToolCall('planner','plan_ecommerce_images',{}), context=ctx,
             decision=ToolPolicy(build_legacy_catalog()).decide('plan_ecommerce_images',ctx,{}))
     h._execute_tool_calls.return_value = [(tc, result, True, summary)]

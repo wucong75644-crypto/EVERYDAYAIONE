@@ -707,7 +707,7 @@ class EcommerceWorkflow:
     def _chat_service(self):
         return bool(getattr(self.runtime, 'chat_input_facts', None))
 
-    async def initialize(self, *, recover_previous=True, candidate_only=False):
+    async def initialize(self, *, recover_previous=True, bound_only=False):
         from services.task_execution.request_window import input_revision
         task = await asyncio.to_thread(lambda: self.scope.table("tasks").select(
             "id,request_params,input_message_id,user_id,org_id,conversation_id,status").eq("id", self.request.task_id).single().execute().data)
@@ -726,6 +726,16 @@ class EcommerceWorkflow:
         if released:
             self.value = None
             self.request.params.pop(KEY, None)
+        if bound_only and (self.value is None or (
+                self.value.kind == 'main_images' and not (self.value.plan_id or self.value.skill))):
+            # An entry hint or empty method shell cannot revive a released
+            # workflow. The current task row owns this association.
+            self.request.params.pop(KEY, None)
+            self.runtime.checkpoint_base = {k: v for k, v in self.runtime.checkpoint_base.items() if k != KEY}
+            self.runtime.workflow_projection = None
+            self.value = None
+            self.released_method = True
+            return
         if decided is not None and self.value is None:
             self.value = binding(self.runtime.checkpoint_base.get(KEY))
             if released and self.method_only():
@@ -735,9 +745,12 @@ class EcommerceWorkflow:
             if recover_previous and getattr(getattr(self.request, 'selected_skill', None), 'skill_id', None) != SKILL:
                 self.released_method = True
                 return
-        if self._chat_service() and self.value and self.value.kind != 'main_images':
+        if self._chat_service() and (not self.value or self.value.kind != 'main_images'):
+            # A stale entry hint does not own a workflow. No prior-order
+            # lookup, classification or implicit new planning in smart chat.
             self.value = None
-            decided = None
+            self.released_method = True
+            return
         if self.value and decided is not None:
             if decided.intent is not None:
                 self.value = self.value.model_copy(update={'intent': decided.intent,
@@ -789,7 +802,7 @@ class EcommerceWorkflow:
         self.ready_execution = None
         self.candidate = None
         if (self._chat_service() and self.allow_server_planning
-                and (not self.value or self.value.mode == "new" and not self.value.plan_id)):
+                and self.value and self.value.mode == "new" and not self.value.plan_id):
             self.candidate = await asyncio.to_thread(previous_chat_plan, self.scope,
                 self.request.conversation_id, self.request.task_id, self.request.user_id, self.handler.org_id)
         if self.value:
@@ -799,15 +812,8 @@ class EcommerceWorkflow:
                 self.ready_execution = await asyncio.to_thread(lambda: self.scope.table('ecom_image_plans').select(
                     'id,status,plan_revision,items').eq('id', self.value.plan_id).eq('status', 'ready').maybe_single().execute().data)
             return
-        if self._chat_service():
-            # Chat constructs this workflow only for an explicit method or its
-            # existing binding. A method carries no permission to submit images.
-            if self.allow_server_planning:
-                self.value = WorkflowBinding(kind="main_images", root_task_id=self.request.task_id,
-                    window_task_id=self.request.task_id, generation_run_id=str(uuid4()))
+        if self.request.replay_context:
             return
-        if candidate_only or self.request.replay_context:
-            return  # A Skill control or old checkpoint cannot choose a new business action.
         if recover_previous:
             # A previous plan is context, not authorization to execute it.
             rows = await asyncio.to_thread(lambda: self.scope.table("tasks").select("id,request_params")
