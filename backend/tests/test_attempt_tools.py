@@ -482,7 +482,8 @@ async def test_hosted_activity_does_not_generate_local_call():
 
 
 @pytest.mark.parametrize("model", ["gemini-3-pro", "gemini-3-flash"])
-async def test_scheduled_kie_default_loop(monkeypatch, tmp_path, model, record_property):
+@pytest.mark.parametrize("propose", [False, True])
+async def test_scheduled_kie_default_loop(monkeypatch, tmp_path, model, record_property, propose):
     from unittest.mock import MagicMock
     from core.config import get_settings
     from services.adapters.kie.client import KieClient
@@ -497,13 +498,25 @@ async def test_scheduled_kie_default_loop(monkeypatch, tmp_path, model, record_p
     monkeypatch.setattr("services.adapters.factory._resolve_ai_key", lambda *_: "offline")
     gateway = ModelGateway()
     monkeypatch.setattr("services.model_gateway.get_model_gateway", lambda: gateway)
-    executor = FakeToolExecutor()
+    from services.agent.agent_result import AgentResult
+    executor = FakeToolExecutor(results={"code_execute": AgentResult(status="success", summary="mock code_execute result")})
     monkeypatch.setattr("services.agent.tool_executor.ToolExecutor", lambda *a, **kw: executor)
+
+    arguments = {"code": "print(2)", "description": "计算"}
+
+    def handle(request):
+        wire.append(json.loads(request.content))
+        choice = {"index": 0, "delta": {"content": "完成"}, "finish_reason": "stop"}
+        if propose and len(wire) == 1:
+            call = {"index": 0, "id": "calc", "type": "function",
+                    "function": {"name": "code_execute", "arguments": json.dumps(arguments)}}
+            choice = {"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}
+        event = {"id": "a", "created": 1, "choices": [choice]}
+        return httpx.Response(200, text=f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n")
 
     async def transport(kie):
         if kie._client is None:
-            kie._client = client(wire, {"id": "a", "created": 1,
-                "choices": [{"index": 0, "delta": {"content": "完成"}, "finish_reason": "stop"}]})
+            kie._client = httpx.AsyncClient(base_url="https://example.org", transport=httpx.MockTransport(handle))
         return kie._client
 
     monkeypatch.setattr(KieClient, "_get_client", transport)
@@ -526,8 +539,16 @@ async def test_scheduled_kie_default_loop(monkeypatch, tmp_path, model, record_p
     try:
         result = await agent.execute()
         assert result.status == "success", (result.error_message, len(wire))
-        # Scheduled tasks repeat a text-only response once under force_tool_use_first.
-        assert len(wire) == len(rounds) == 2
+        assert len(wire) == len(rounds) == (2 if propose else 1)
+        assert result.text == "完成"
+        if propose:
+            receipt, = [m for m in wire[1]["messages"] if m["role"] == "tool"]
+            assert receipt["tool_call_id"] == "calc"
+            assert "mock code_execute result" in receipt["content"]
+            proposal, = [m for m in wire[1]["messages"] if m.get("tool_calls")]
+            assert proposal["role"] == "assistant"
+            assert proposal["tool_calls"] == [{"id": "calc", "type": "function",
+                                               "function": {"name": "code_execute", "arguments": json.dumps(arguments)}}]
         assert len({ctx.request_id for _, ctx, _ in rounds}) == len(rounds)
         assert len({ctx.attempt_id for _, ctx, _ in rounds}) == len(rounds)
         for body, (mode, ctx, outcome) in zip(wire, rounds, strict=True):
@@ -542,7 +563,7 @@ async def test_scheduled_kie_default_loop(monkeypatch, tmp_path, model, record_p
                 "mode": mode, "wire_mode": body["thinking_mode"], "usage": outcome.usage,
                 "tools": [tool["name"] for tool in ctx.tool_offer.functions],
             }))
-        assert not executor.calls
+        assert executor.calls == ([("code_execute", arguments)] if propose else [])
     finally:
         await gateway.close()
 
@@ -594,5 +615,63 @@ async def test_same_session_hosted_search_hard_disable_then_restore():
             assert offer.hosted == ({'web_search'} if enabled else set())
             assert not offer.functions and not any(chunk.tool_calls for chunk in chunks)
         assert len(wire) == 3
+    finally:
+        await session.close()
+
+
+@pytest.mark.parametrize("case", ["matched", "wrong", "missing", "failed", "declared", "extractor"])
+@pytest.mark.parametrize("thinking", ["enabled", "disabled"])
+async def test_hosted_search_source_from_wire_to_delivery(case, thinking):
+    from types import SimpleNamespace
+    from services.agent.loop_types import LoopConfig, LoopStrategy
+    from services.agent.tool_loop_executor import ToolLoopExecutor
+    from tests.test_scheduled_delivery_32 import gate
+    from tests.test_scheduled_goals_31 import compile_plan, target
+
+    expected = "https://example.org/approved"
+    url = "https://example.org/other" if case == "wrong" else expected
+    item = {"type": "web_extractor_call" if case == "extractor" else "web_search_call", "id": "shared",
+            "status": "failed" if case == "failed" else "completed",
+            "action": {"sources": [] if case == "missing" else [{"url": url}]}}
+    wire = []
+
+    def handle(request):
+        wire.append(json.loads(request.content))
+        if not request.url.path.endswith("responses"):
+            return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+        return httpx.Response(200, text="data: " + json.dumps(
+            terminal([] if case == "declared" else [item])) + "\n\n")
+
+    adapter = DashScopeChatAdapter("test", "qwen3.8-flash")
+    adapter._client = httpx.AsyncClient(base_url="https://example.org", transport=httpx.MockTransport(handle))
+    session, *_ = setup(adapter, models=(adapter.model_id, "deepseek-v4-pro"))
+    loop = ToolLoopExecutor(session, SimpleNamespace(execution_mode="scheduled"), [],
+                            LoopConfig(3, 10000, 5, thinking_mode=thinking), LoopStrategy())
+    try:
+        calls, text, *_ = await loop._stream_one_turn(MESSAGES, [SEARCH])
+        assert not calls and len(wire) == 1
+        hosted = ["web_search"] + (["web_extractor"] if thinking == "enabled" else [])
+        assert sorted(tool["type"] for tool in wire[0]["tools"]) == sorted(hosted)
+        sourced = case in {"matched", "wrong"} or (case == "extractor" and thinking == "enabled")
+        assert loop.consumed_attempt.tool_offer.tools == wire[0]["tools"]
+        rows = list(loop._builtin_events.values())
+        if case == "declared":
+            assert not rows
+        else:
+            row, = rows
+            assert row["attempt_id"] == loop.consumed_attempt.attempt_id
+            assert row["tool_call_id"] == "shared" and row["origin"] == "builtin"
+            assert row["sources"] == ([url] if sourced else [])
+        assert (url in text) == sourced
+        for allowed in (False, True):
+            plan = compile_plan(target(sources=[expected], allow_builtin=allowed))
+            assert gate(plan, *rows, text=expected)["passed"] is (allowed and sourced and url == expected)
+        fixed = compile_plan(target(sources=[expected], allow_builtin=True), required=True)
+        assert not gate(fixed, *rows, text=expected)["passed"]
+        previous = loop.consumed_attempt.attempt_id
+        calls, text, *_ = await loop._stream_one_turn(MESSAGES, [])
+        assert not calls and len(wire) == 2 and not wire[1].get("tools")
+        assert loop.consumed_attempt.attempt_id != previous
+        assert not loop._builtin_events and not loop._builtin_executed and url not in text
     finally:
         await session.close()

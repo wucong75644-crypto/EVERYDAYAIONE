@@ -175,6 +175,13 @@ def test_parallel_item_contributions_accumulate_without_requiring_five_items_per
         step = f'image-{n}'
         s = register_artifacts(s, [artifact(s, step, 'image')])
         s = complete_step(s, step, [step])
+        if n == 2:
+            from services.task_execution.progress import project
+            restored = TaskState.model_validate_json(s.model_dump_json())
+            view = project(restored)
+            assert view['completed_steps'] == 3 and view['total_steps'] == 5
+            assert view['completed_requirements'] == 0 and view['status'] != 'completed'
+            assert missing_requirements(restored)
     assert missing_requirements(s) == ()
     assert finish(s).status == 'completed'
 

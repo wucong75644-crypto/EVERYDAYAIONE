@@ -251,6 +251,7 @@ async def test_actor_tool_preview_is_emitted_before_arguments_finish():
         "type": "tool_step",
         "tool_name": "erp_agent",
         "tool_call_id": "actor-call:turn-1:round:0:index:0",
+        "execution_status": "not_started",
         "status": "running",
     }]
     assert sink.updated == []
@@ -985,3 +986,35 @@ async def test_bounded_empty_reply_is_platform_only(monkeypatch, mode, attempted
     assert [m for m in retry["messages"] if m["role"] == "user"] == [original]
     assert retry["messages"][-1]["role"] == "system"
     assert retry["tools"] == [] and retry["enable_builtin_tools"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timing", ["together", "before", "after"])
+async def test_public_text_is_sealed_at_the_tool_boundary(timing):
+    from services.adapters.types import StreamChunk, ToolCallDelta
+    from services.handlers.chat.stream_session import StreamTotals
+
+    tools = [{"type": "function", "function": {"name": "file_search", "parameters": {"type": "object"}}}]
+    async def stream_chat(**kwargs):
+        attempt = sampled_attempt(kwargs["tools"])
+        call = ToolCallDelta(index=0, id="read", name="file_search", arguments_delta='{"keyword":"合同"}')
+        if timing == "before":
+            yield StreamChunk(attempt_context=attempt, content="先查")
+            yield StreamChunk(attempt_context=attempt, content="找文件。")
+        yield StreamChunk(attempt_context=attempt, content="先查找文件。" if timing == "together" else None,
+                          tool_calls=[call], finish_reason=None if timing == "after" else "tool_calls")
+        if timing == "after":
+            yield StreamChunk(attempt_context=attempt, content="先查找文件。", finish_reason="tool_calls")
+
+    prepared = SimpleNamespace(execution_context=catalog_context("org-1"),
+        adapter=SimpleNamespace(stream_chat=stream_chat), messages=[], stream_kwargs={})
+    runtime = ConversationTurnRuntime(conversation_id="conv-1", task_id="task-1", turn_id="turn-1",
+                                      cancellation_event=asyncio.Event())
+    sink = SimpleNamespace(on_thinking=AsyncMock(), on_text=AsyncMock(), on_block=AsyncMock())
+    blocks = []
+    totals = StreamTotals()
+    text, _, calls, _ = await _read_turn(prepared, tools, asyncio.Event(), sink, totals, blocks, runtime)
+    assert text == totals.text == "先查找文件。"
+    assert blocks[-1]["tool_call_id"] == calls[0]["id"]
+    assert [b["type"] for b in blocks] == (["tool_step"] if timing == "after" else ["text", "tool_step"])
+    assert [c.args[0] for c in sink.on_block.await_args_list] == blocks

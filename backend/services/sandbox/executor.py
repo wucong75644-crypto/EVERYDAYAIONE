@@ -16,6 +16,7 @@
 详见 docs/document/TECH_沙盒产物协议.md
 """
 
+import hashlib
 import os
 import time as _time
 from pathlib import Path
@@ -27,11 +28,18 @@ from services.agent.agent_result import AgentResult
 from services.sandbox.validators import validate_code
 
 
+_SESSION_HINTS = {
+    "new": "新建内核，历史变量可能失效，未自动重放。",
+    "rebuilt": "内核已重建，历史变量已失效，未自动重放。",
+    "reused": "已复用当前内核。",
+}
+
+
 # 产物 → LLM 占位提示模板(让 LLM 知道已 emit,防止重复)
 _EMIT_HINT_TEMPLATES = {
     "chart": "📊 图表已生成: {label}（前端将自动渲染）",
     "diagram": "🧭 关系图已生成: {label}（前端将自动渲染）",
-    "file":  "📎 文件已生成: {label}（下载卡片将自动展示）",
+    "file":  "📎 文件已生成: {label}",
     "image": "🖼️ 图片已生成: {label}（前端将自动展示）",
     "table": "📋 表格已生成: {label}（前端将自动渲染）",
 }
@@ -58,6 +66,19 @@ def _append_emit_hints(stdout: str, payloads: list[dict]) -> str:
             or p.get("name")
             or ("(无标题)" if kind == "table" else "")
         )
+        if kind in {"file", "image"}:
+            url, path = p.get("url"), p.get("workspace_path")
+            if isinstance(url, str) and url.strip():
+                state = "已返回下载地址，未验证下载"
+            elif isinstance(path, str) and path.strip():
+                state = "已提供工作区路径，未验证下载"
+            else:
+                hints.append(f"收到产物生成记录 {label}，尚未确认可下载，请勿重复执行。")
+                continue
+            if isinstance(path, str) and path.strip() and not os.path.isabs(path):
+                state += f"，{path}"
+            hints.append(f"{tmpl.format(label=label)}（{state}）")
+            continue
         hints.append(tmpl.format(label=label))
     if not hints:
         return stdout
@@ -77,7 +98,6 @@ _PRODUCT_EXTS = frozenset({
 
 def execution_metadata(code, *, managed_task, executor, failed=False):
     """A missing executor here means construction has not reached kernel dispatch."""
-    import hashlib
     checksum = hashlib.sha256(code.encode()).hexdigest()
     submitted = executor is not None and executor._code_submitted
     reply = (executor._kernel_reply or {}) if submitted else {}
@@ -85,6 +105,8 @@ def execution_metadata(code, *, managed_task, executor, failed=False):
                 and reply.get("status") in {"ok", "error"})
     phase = "not_started" if not submitted else "finished" if finished else "unknown"
     metadata = {}
+    if reply.get("kernel_session") in _SESSION_HINTS:
+        metadata["kernel_session"] = reply["kernel_session"]
     if phase == "unknown":
         metadata.update(submission_state="uncertain", retryable=False)
     elif phase == "not_started":
@@ -144,6 +166,7 @@ class SandboxExecutor:
         self._user_id = user_id              # 给 emit_file/image 上传 OSS 用
         self._org_id = org_id                # 给 emit_file/image 上传 OSS 用
         self._managed_task = managed_task
+        self.scheduled_file_sources: tuple[str, ...] | None = None
         self._kernel_reply = None
         self._code_submitted = False
 
@@ -161,6 +184,11 @@ class SandboxExecutor:
             if file_version(target)!=version:raise ValueError('SANDBOX_OUTPUT_CHANGED')
             payload.update(workspace_path=target.relative_to(Path(files.workspace_root)).as_posix(),
                 content_sha256=checksum,file_version=list(version))
+            if payload.get("kind") == "file" and not payload.get("failed"):
+                # Keep raw filesystem metadata inside the verified tool receipt.
+                payload["delivery_version"] = hashlib.sha256(
+                    f"{checksum}:{version}".encode()
+                ).hexdigest()
 
     async def execute(
         self, code: str, description: str = "",
@@ -203,9 +231,23 @@ class SandboxExecutor:
 
         # 2. 快照 output_dir(执行后比对,漏 emit 时打 WARNING)
         snapshot_before = self._snapshot_output_dir()
+        scheduled_before = None
+        if self.scheduled_file_sources is not None and self._output_dir and self._workspace_dir:
+            from services.workspace_coordination import finish_file_io
+            from services.sandbox.output_receipts import output_versions
+            scheduled_before = await finish_file_io(
+                output_versions, self._workspace_dir, self._output_dir, snapshot_before,
+                self.scheduled_file_sources,
+            )
 
         # 3. 执行代码 → 拿到 stdout(截断后) + emit_payloads(完整)
         status, stdout, payloads = await self._execute_code(code)
+        # Only a successful host-side fingerprint can identify a delivered file.
+        for payload in payloads:
+            if payload.get("kind") == "file":
+                payload.pop("delivery_version", None)
+                payload.pop("file_version", None)
+                payload.pop("content_sha256", None)
 
         metadata = execution_metadata(code, managed_task=self._managed_task, executor=self, failed=status != "ok")
         if metadata.get("submission_state") == "uncertain":
@@ -217,6 +259,9 @@ class SandboxExecutor:
             f"stdout={stdout[:200]}"
         )
 
+        hint = _SESSION_HINTS.get(metadata.get("kernel_session"))
+        if hint:
+            stdout = f"{hint}\n{stdout}"
         if status != "ok":
             return AgentResult(
                 summary=stdout.lstrip("❌⏱ "),
@@ -240,6 +285,12 @@ class SandboxExecutor:
         auto_payloads = await self._auto_emit_missed(snapshot_before, payloads)
         if auto_payloads:
             payloads.extend(auto_payloads)
+        if payloads and scheduled_before is not None:
+            from services.workspace_coordination import finish_file_io
+            from services.sandbox.output_receipts import generated_outputs
+            metadata["generated_output_digests"] = await finish_file_io(
+                generated_outputs, self._workspace_dir, self._output_dir, scheduled_before, payloads,
+            )
         if self._managed_task and payloads:
             from services.workspace_coordination import finish_file_io
             await finish_file_io(self._fingerprint_managed_outputs,payloads)
@@ -308,14 +359,13 @@ class SandboxExecutor:
             rel_path = p.get("path", "")
             name = p.get("name") or os.path.basename(rel_path)
             size = p.get("size", 0)
-            if self._workspace_dir and rel_path:
-                # rel_path 可能是绝对路径(自动 detect)或相对路径(LLM emit)
-                if os.path.isabs(rel_path):
-                    host_dir = os.path.dirname(rel_path)
-                else:
-                    host_dir = os.path.dirname(
-                        os.path.join(self._workspace_dir, rel_path)
-                    )
+            if self._workspace_dir:
+                from services.file_executor import FileExecutor
+                files = FileExecutor(self._workspace_dir, create_root=False)
+                target = files.resolve_safe_path(rel_path)
+                if target.name != name:
+                    raise PermissionError("交付文件名与工作区路径不符")
+                host_dir = str(target.parent)
             else:
                 host_dir = self._output_dir or ""
 
@@ -361,13 +411,14 @@ class SandboxExecutor:
         if not dp.exists():
             return []
 
-        # 已 emit 过的文件名集合(LLM 显式 emit 的优先,不再重复)
-        emitted_names = {
-            os.path.basename(p.get("path", "")) or p.get("name", "")
+        # 显式交付仅覆盖同一路径。同名但不同目录的文件各自交付。
+        workspace = Path(self._workspace_dir or dp.parent)
+        emitted_paths = {
+            (workspace / path).resolve()
             for p in existing_payloads
             if p.get("kind") in ("file", "image")
+            and (path := p.get("path") or p.get("workspace_path"))
         }
-        emitted_names.discard("")
 
         # 图片扩展名集合(其余视为通用文件)
         _IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".svg", ".gif", ".webp", ".bmp"})
@@ -378,7 +429,7 @@ class SandboxExecutor:
                 continue
             if f.suffix.lower() not in _PRODUCT_EXTS:
                 continue
-            if f.name in emitted_names:
+            if f.is_symlink() or f.resolve() in emitted_paths:
                 continue  # LLM 已显式 emit,跳过
             st = f.stat()
             old = snapshot_before.get(f.name)

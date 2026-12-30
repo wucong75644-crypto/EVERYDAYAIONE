@@ -103,6 +103,29 @@ def _agent_value(raw, boundary):
     return _JSONBoundary().copy(value, "$.raw")
 
 
+def legacy_agent_requires_record(raw, facts):
+    """The rollback reader treats every status except error/timeout as success."""
+    stage = facts.get("submission_state")
+    if stage in ("accepted", "submitted", "partial", "acceptance_unknown",
+                 "outcome_unknown", "uncertain", "confirmation_required"):
+        return True
+    # A partial page without an outstanding submission remains a usable result.
+    return not raw.is_failure and facts["business_status"] in (
+        "waiting", "unknown", "not_started", "cancelled", "error", "timeout",
+    )
+
+
+def legacy_agent_shell(raw, facts):
+    """Project sanitized values only. An unreadable receipt is not a failed operation."""
+    if legacy_agent_requires_record(raw, facts):
+        message = "旧版本无法确认本次操作结果。请核对原单，不要重复提交。"
+        return {"kind": "agent_result", "summary": message, "status": "error",
+                "error_message": message, "emit_payloads": []}
+    return {"kind": "agent_result", "summary": raw.to_tool_content(),
+            "status": raw.status, "error_message": raw.error_message,
+            "emit_payloads": raw.emit_payloads}
+
+
 def encode_result(result: ToolResult) -> dict:
     boundary = _JSONBoundary()
     if result.kind == "agent":
@@ -128,9 +151,13 @@ def encode_result(result: ToolResult) -> dict:
         "connector_id", "capability", "remote_tool_name", "replay_requirement",
         "invocation_status", "replayed", "result_sha256", "error_code",
     )}
+    if source_audit.get("credential_version") is not None:
+        audit.update(credential_version=source_audit["credential_version"],
+                     profile_version=source_audit["profile_version"])
     audit["args_hash"] = source_audit.get("args_hash") or hash_tool_arguments(thaw(result.audit.get("args", {})))
     audit["truncated"] = result.audit.get("truncated", False)
     extension = _JSONBoundary().copy({
+        "receipt_id": result.receipt_id,
         "version": VERSION, "kind": result.kind, "status": result.status, "raw": raw,
         "execution": _record(result.execution), "audit": audit,
         "error": _record(result.error) if result.error else None,
@@ -138,13 +165,13 @@ def encode_result(result: ToolResult) -> dict:
         "model_overrides": {} if result.exception is not None else result.model_overrides,
         "omitted_metadata": boundary.omitted,
     })
+    if result.kind == "file_read" and result.raw._resource_ref:
+        # Keep raw compatible with readers that construct FileReadResult(**raw).
+        extension["workspace_image_ref"] = result.raw._resource_ref
     # The rollback reader cdba58f9 still understands this shell. Its historical
     # projection is deliberately lossy; it is not a full-fidelity rollback.
     if result.kind == "agent":
-        restored = decode_raw(extension)
-        shell = {"kind": "agent_result", "summary": restored.to_tool_content(),
-                 "status": restored.status, "error_message": restored.error_message,
-                 "emit_payloads": restored.emit_payloads}
+        shell = legacy_agent_shell(decode_raw(extension), result.business_facts())
     elif result.kind == "string":
         shell = {"kind": "scalar", "value": raw}
     else:
@@ -170,6 +197,25 @@ def extension_of(payload):
     extension = checked[EXTENSION]
     if not isinstance(extension, dict) or type(extension.get("version")) is not int or extension["version"] != VERSION:
         raise ToolPayloadError("tool_payload_unsupported_version")
+    execution = extension.get("execution")
+    if (not isinstance(execution, dict)
+            or execution.get("status") not in ("not_started", "succeeded", "failed", "uncertain")
+            or any(type(execution.get(key)) is not bool for key in ("handler_started", "cancelled", "cached", "replayed"))
+            or any(type(execution.get(key)) is not int or execution[key] < 0 for key in ("elapsed_ms", "attempts"))
+            or not isinstance(execution.get("effects"), list)
+            or not all(isinstance(effect, str) for effect in execution["effects"])
+            or not isinstance(extension.get("audit"), dict)
+            or type(extension["audit"].get("truncated")) is not bool
+            or (extension.get("receipt_id") is not None and not isinstance(extension["receipt_id"], str))):
+        raise ToolPayloadError("tool_payload_invalid_result")
+    reused = execution["cached"] or execution["replayed"]
+    if (extension["audit"].get("status") != extension.get("status")
+            or (execution["cached"] and execution["replayed"])
+            or (reused and (execution["handler_started"] or execution["attempts"] != 0))
+            or (execution["status"] == "succeeded" and not (execution["handler_started"] or reused))
+            or (extension.get("kind") == "agent" and (not isinstance(extension.get("raw"), dict)
+                or not isinstance(extension["raw"].get("metadata", {}), dict)))):
+        raise ToolPayloadError("tool_payload_invalid_result")
     if extension.get("kind") == "exception":
         extension["model_overrides"] = {}
         error = extension.get("error")
@@ -212,7 +258,7 @@ def decode_raw(extension):
             raw["file_ref"] = FileRef(**ref)
         return AgentResult(**raw)
     if kind == "file_read":
-        return FileReadResult(**raw)
+        return FileReadResult(**raw, _resource_ref=extension.get("workspace_image_ref"))
     if kind == "form":
         return FormBlockResult(**raw)
     if kind == "string" and type(raw) is str:
@@ -220,6 +266,22 @@ def decode_raw(extension):
     if kind == "exception":
         return None
     raise ToolPayloadError("tool_payload_unknown_kind")
+
+
+def check_result_origin(result, call, context, *, cached=False):
+    """Check persisted producer evidence before exposing it to a consumer."""
+    from services.tool_invocation_store import hash_tool_arguments
+    from .spec import thaw
+    origin = result.audit.get("origin")
+    if origin is None:
+        return  # Legacy shells have only the caller's ledger checks.
+    if (origin.get("tool_name") != call.name or not origin.get("tool_call_id")
+            or (not (cached or result.execution.cached or result.execution.replayed)
+                and origin["tool_call_id"] != call.call_id)
+            or any(origin.get(field) != getattr(context, field) for field in (
+                "actor_user_id", "workspace_owner_id", "org_id", "conversation_id", "task_id"))
+            or origin.get("args_hash") != hash_tool_arguments(thaw(call.arguments))):
+        raise ToolPayloadError("tool_payload_origin_mismatch")
 
 
 def restore_result(payload, *, call, context, decision):
@@ -232,7 +294,7 @@ def restore_result(payload, *, call, context, decision):
         from services.agent.agent_result import AgentResult
         if not isinstance(raw, (str, AgentResult)):
             raw = str(raw)
-        return ToolResult.wrap(raw, call=call, context=context, decision=decision)
+        return replace(ToolResult.wrap(raw, call=call, context=context, decision=decision), receipt_id=None)
     try:
         raw = decode_raw(extension)
         if extension["kind"] == "agent" and raw.status != extension["status"]:
@@ -252,6 +314,6 @@ def restore_result(payload, *, call, context, decision):
         audit.update(truncated=extension["audit"]["truncated"], origin=extension["audit"],
                      payload_version=VERSION, omitted_metadata=extension["omitted_metadata"])
         return ToolResult(raw, extension["kind"], extension["status"], decision, execution,
-                          audit, error, exception, extension["model_overrides"])
+                          audit, error, exception, extension["model_overrides"], receipt_id=extension.get("receipt_id"))
     except (KeyError, TypeError, ValueError) as exc:
         raise ToolPayloadError("tool_payload_invalid_result") from exc

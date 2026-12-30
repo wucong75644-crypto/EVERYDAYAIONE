@@ -61,29 +61,10 @@ class LocalSigning:
         if not self.pending.exists():
             return
         plan = json.loads(self.pending.read_bytes())
-        with self.handoff(), store.transaction(False) as db:
-            generation = store.generation(db)
-            if generation == plan["generation"]:
-                proof = db.execute(
-                    "SELECT * FROM approvals WHERE generation=?", (generation,)
-                ).fetchone()
-                require(
-                    tuple(proof)
-                    == (generation, plan["action"], plan["version"], plan["sha256"]),
-                    503,
-                )
-                if plan["action"] == "publish":
-                    row = store.find(db, plan["version"])
-                    require(
-                        row["status"] == "published"
-                        and all(
-                            plan[k] == row[k] for k in ("notes", "bytes", "publishedAt")
-                        ),
-                        503,
-                    )
+        with self.handoff():
+            if committed(store, plan):
                 os.replace(self.pending, self.active)
             else:
-                require(generation + 1 == plan["generation"], 503)
                 self.pending.unlink()
         self.start()
 
@@ -106,3 +87,28 @@ class LocalSigning:
                 self.recover(store)
                 raise
             self.recover(store)
+
+
+
+def committed(store, plan):
+    with store.transaction(False) as db:
+        generation = store.generation(db)
+        if generation != plan["generation"]:
+            require(generation + 1 == plan["generation"], 503)
+            return False
+        proof = db.execute(
+            "SELECT * FROM approvals WHERE generation=?", (generation,)
+        ).fetchone()
+        require(
+            proof and tuple(proof)
+            == (generation, plan["action"], plan["version"], plan["sha256"]),
+            503,
+        )
+        if plan["action"] == "publish":
+            row = store.find(db, plan["version"])
+            require(
+                row["status"] == "published"
+                and all(plan[k] == row[k] for k in ("notes", "bytes", "publishedAt")),
+                503,
+            )
+        return True

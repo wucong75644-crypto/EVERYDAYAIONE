@@ -1,117 +1,68 @@
-/**
- * handleStop 停止生成逻辑单元测试
- *
- * 覆盖：消息状态更新、流式状态清理、后端暂停调用、空值守卫
- */
+import { act, fireEvent, renderHook } from '@testing-library/react';
+import { it, expect, beforeEach, vi } from 'vitest';
+import { useInputTaskControls } from '../input/useInputTaskControls';
+import { useMessageStore } from '../../../stores/useMessageStore';
+import { pauseTaskByMessageId, type ControlResponse } from '../../../services/message';
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { create } from 'zustand';
-import { createStreamingSlice, type StreamingSlice, type StreamingSliceDeps } from '../../../stores/slices/streamingSlice';
+vi.mock('../../../services/message', () => ({ pauseTaskByMessageId: vi.fn() }));
 
-// Mock pauseTaskByMessageId
-vi.mock('../../../services/message', () => ({
-  pauseTaskByMessageId: vi.fn(() => Promise.resolve()),
-}));
+const options = { conversationId: 'conv', streamingMessageId: 'msg', isStreaming: true };
+const request = vi.mocked(pauseTaskByMessageId);
+const requested = { success: true, paused_count: 0, requested_count: 1, tasks: [{
+  outcome: 'requested', task_id:'task', execution_attempt: 3, assistant_message_id: 'msg', conversation_id: 'conv',
+}] };
 
-import { pauseTaskByMessageId } from '../../../services/message';
-
-type TestStore = StreamingSlice & StreamingSliceDeps & {
-  updateMessage: (messageId: string, data: Record<string, unknown>) => void;
-};
-
-function createTestStore() {
-  return create<TestStore>()((set, get, api) => ({
-    messages: {},
-    updateMessage: vi.fn(),
-    ...createStreamingSlice(set, get, api),
-  }));
-}
-
-/**
- * 模拟 handleStop 逻辑（与 useInputTaskControls.ts 中实现一致）
- */
-function executeHandleStop(
-  store: ReturnType<typeof createTestStore>,
-  streamingMessageId: string | null,
-  conversationId: string | null,
-) {
-  if (!streamingMessageId || !conversationId) return;
-
-  store.getState().updateMessage(streamingMessageId, { status: 'interrupted' });
-  store.getState().completeStreaming(conversationId);
-  pauseTaskByMessageId(streamingMessageId).catch(() => {});
-}
-
-describe('handleStop - 停止生成逻辑', () => {
-  let store: ReturnType<typeof createTestStore>;
-
-  beforeEach(() => {
-    store = createTestStore();
-    vi.clearAllMocks();
+beforeEach(() => {
+  request.mockReset();
+  useMessageStore.setState({
+    messages: {conv:[{
+      id:'msg', conversation_id:'conv', role:'assistant', task_id:'task', execution_attempt:3, status:'streaming',
+      created_at:'2026-12-28', content:[{type:'text',text:'已生成的内容'}, {type:'tool_step',status:'running'}],
+    } as never]},
+    streamingMessages:new Map([['conv','msg']]), streamingThinking:new Map([['conv','思考中']]), isSending:true,
   });
+  useMessageStore.getState().setAgentStepHint('conv', '搜索中');
+});
 
-  it('should update message status to interrupted', () => {
-    store.getState().startStreaming('conv_1', 'msg_1');
+it.each([
+  [requested,'等待安全保存'],
+  [{success:true, paused_count:0, requested_count:0, tasks:[]},'未确认暂停'],
+  [{success:true, paused_count:1},'未确认暂停'],
+  [{...requested,tasks:[{...requested.tasks[0],execution_attempt:2}]},'未确认暂停'],
+  [{...requested,tasks:[{...requested.tasks[0],task_id:'other'}]},'未确认暂停'],
+  [{...requested,tasks:[{...requested.tasks[0],outcome:'terminal'}]},'已经结束'],
+  [null,'暂停结果未确认'],
+] as const)('retains real stream until an authoritative snapshot arrives %j',async (response, notice)=>{
+  if (response) request.mockResolvedValue(response as ControlResponse);
+  else request.mockRejectedValue(new Error('offline'));
+  const {result} = renderHook(()=>useInputTaskControls(options));
+  await act(()=>result.current.handleStop());
+  expect(request).toHaveBeenCalledExactlyOnceWith('msg');
+  expect(result.current.pauseNotice).toContain(notice);
+  const store = useMessageStore.getState();
+  expect(store.getMessage('msg')).toMatchObject({status:'streaming',content:[{text:'已生成的内容'},{status:'running'}]});
+  expect(store.getStreamingMessageId('conv')).toBe('msg');
+  expect(store.isSending).toBe(true);
+  expect(store.streamingThinking.get('conv')).toBe('思考中');
+  expect(store.agentStepHint.get('conv')).toBe('搜索中');
+});
 
-    executeHandleStop(store, 'msg_1', 'conv_1');
+it.each([{conversationId:null},{streamingMessageId:null},{isStreaming:false}])('no target %j',async missing=>{
+  const {result}=renderHook(()=>useInputTaskControls({...options,...missing}));
+  await act(()=>result.current.handlePause());
+  expect(request).not.toHaveBeenCalled();
+});
 
-    expect(store.getState().updateMessage).toHaveBeenCalledWith('msg_1', { status: 'interrupted' });
-  });
-
-  it('should clear streaming state', () => {
-    store.getState().startStreaming('conv_1', 'msg_1');
-    expect(store.getState().streamingMessages.has('conv_1')).toBe(true);
-    expect(store.getState().isSending).toBe(true);
-
-    executeHandleStop(store, 'msg_1', 'conv_1');
-
-    expect(store.getState().streamingMessages.has('conv_1')).toBe(false);
-    expect(store.getState().isSending).toBe(false);
-  });
-
-  it('should call pauseTaskByMessageId with message id', () => {
-    store.getState().startStreaming('conv_1', 'msg_1');
-
-    executeHandleStop(store, 'msg_1', 'conv_1');
-
-    expect(pauseTaskByMessageId).toHaveBeenCalledWith('msg_1');
-  });
-
-  it('should do nothing when streamingMessageId is null', () => {
-    executeHandleStop(store, null, 'conv_1');
-
-    expect(store.getState().updateMessage).not.toHaveBeenCalled();
-    expect(pauseTaskByMessageId).not.toHaveBeenCalled();
-  });
-
-  it('should do nothing when conversationId is null', () => {
-    executeHandleStop(store, 'msg_1', null);
-
-    expect(store.getState().updateMessage).not.toHaveBeenCalled();
-    expect(pauseTaskByMessageId).not.toHaveBeenCalled();
-  });
-
-  it('should also clear thinking and agentStepHint', () => {
-    store.getState().startStreaming('conv_1', 'msg_1');
-    store.getState().appendStreamingThinking('conv_1', '思考中...');
-    store.getState().setAgentStepHint('conv_1', '搜索中...');
-
-    executeHandleStop(store, 'msg_1', 'conv_1');
-
-    expect(store.getState().streamingThinking.get('conv_1')).toBeUndefined();
-    expect(store.getState().agentStepHint.get('conv_1')).toBeUndefined();
-  });
-
-  it('should preserve accumulated content in optimistic messages', () => {
-    store.getState().startStreaming('conv_1', 'msg_1');
-    store.getState().appendStreamingContent('conv_1', '已生成的内容');
-
-    executeHandleStop(store, 'msg_1', 'conv_1');
-
-    // optimistic message should still exist with content
-    const messages = store.getState().optimisticMessages.get('conv_1');
-    expect(messages).toBeDefined();
-    expect(messages!.length).toBe(1);
-    expect(messages![0].content[0]).toEqual({ type: 'text', text: '已生成的内容' });
-  });
+it('deduplicates escape and click and ignores a late response on another conversation',async()=>{
+  let resolve!:(receipt:ControlResponse)=>void;
+  request.mockReturnValue(new Promise(r=>{resolve=r;}));
+  const {result,rerender}=renderHook(useInputTaskControls,{initialProps:options});
+  fireEvent.keyDown(window,{key:'Escape',isComposing:true});
+  expect(request).not.toHaveBeenCalled();
+  fireEvent.keyDown(window,{key:'Escape'});
+  act(()=>{void result.current.handlePause();});
+  expect(request).toHaveBeenCalledTimes(1);
+  rerender({...options,conversationId:'other',streamingMessageId:'m2'});
+  await act(async()=>resolve(requested));
+  expect(result.current.pauseNotice).toBe('');
 });

@@ -23,8 +23,10 @@ from tests.test_detail_page_delivery_recovery import delivery_db, settle
 def ready_schema(delivery_db):
     migrations = Path(__file__).parents[1] / 'migrations'
     with psycopg.connect(delivery_db) as db:
-        for number in (286, 287, 288, 289, 290, 301, '303_detail', 375, 403, 404):
+        for number in (286, 287, 288, 289, 290, 301, '303_detail', 375):
             db.execute(next(migrations.glob(f'{number}_*.sql')).read_text())
+        for name in ('403_detail_execution_guard.sql', '404_detail_runtime_summary.sql'):
+            db.execute((migrations / name).read_text())
 
 
 @pytest.fixture

@@ -13,6 +13,7 @@ class ModelInfo(BaseModel):
     """模型基础信息"""
 
     id: str = Field(..., description="模型ID")
+    audio_input: bool | None = None
     status: str = Field(default="active", description="模型状态")
 
 

@@ -1,10 +1,10 @@
+import { useDraftScope, useDraftState } from './useDraftSlot';
 /**
  * 图片上传 Hook
  *
  * 处理图片选择、上传、预览和删除（支持多图片）
  */
 
-import { useState } from 'react';
 import { uploadImageFile } from '../services/upload';
 import { pickOriginalImageUrl, toDisplayThumbnailUrl, toOriginalImageUrl } from '../utils/imageUrlRules';
 import { logger } from '../utils/logger';
@@ -36,8 +36,9 @@ export interface UploadedImage {
 }
 
 export function useImageUpload() {
-  const [images, setImages] = useState<UploadedImage[]>([]);
-  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [images, setImages] = useDraftState<UploadedImage[]>([]);
+  const owner = useDraftScope()?.owner;
+  const [uploadError, setUploadError] = useDraftState<string | null>(null, false);
 
   // 文件校验常量
   const DEFAULT_MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB（默认）
@@ -117,7 +118,7 @@ export function useImageUpload() {
         );
 
         // 使用 FormData 上传到服务器（避免 base64 编码 33% 体积膨胀）
-        const uploadResult = await uploadImageFile(newImage.file);
+        const uploadResult = await uploadImageFile(newImage.file, owner);
 
         // 预加载 CDN 图片，确保发送消息时图片已在浏览器缓存中
         new Image().src = uploadResult.url;
@@ -274,8 +275,16 @@ export function useImageUpload() {
       return;
     }
     setImages((prev) => {
-      // 同一张图不重复引用
-      if (prev.some((img) => img.isQuoted && img.url === originalUrl)) return prev;
+      // Display URLs rotate and may be shared by multiple message blocks.
+      const duplicate = prev.some(img => {
+        if (!img.isQuoted || img.asset_id !== quotedInput.assetId ||
+            img.source_message_id !== quotedInput.sourceMessageId ||
+            img.source_content_index !== quotedInput.sourceContentIndex ||
+            img.source_task_id !== quotedInput.sourceTaskId) return false;
+        return Boolean(quotedInput.assetId || (quotedInput.sourceMessageId &&
+          Number.isInteger(quotedInput.sourceContentIndex)));
+      });
+      if (duplicate) return prev;
       const quotedImage: UploadedImage = {
         id: `quoted-${crypto.randomUUID()}`,
         file: new File([], 'quoted-image'),

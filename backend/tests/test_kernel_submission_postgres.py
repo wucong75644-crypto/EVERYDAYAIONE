@@ -8,12 +8,11 @@ import pytest
 from core.config import get_settings
 from core.local_db import AsyncLocalDBClient
 from services.agent.tool_executor import ToolExecutor
-from services.sandbox.kernel_manager import KernelManager
+from services.sandbox.kernel_manager import Kernel, KernelManager
 from services.task_execution.operation_store import TaskOperationStore
 from services.tools import ToolCall
 from services.tools.catalog import build_capability_catalog
 from tests.test_managed_read_boundary_postgres import managed_case, read_db, request_case
-from tests.test_task_execution_sandbox_postgres import code_db
 
 pytest_plugins = ["tests.test_content_objects_postgres"]
 
@@ -75,7 +74,7 @@ def kernel_pipe(monkeypatch, tmp_path, change):
             status="error" if change == "error" else "ok",
             stdout="ValueError: test" if change == "error" else "42", emit_payloads=[])).encode()
 
-    kernel = SimpleNamespace(lock=asyncio.Lock(), process=SimpleNamespace(
+    kernel = Kernel(conversation_id="", process=SimpleNamespace(
         stdin=SimpleNamespace(write=writes.append, drain=AsyncMock()),
         stdout=SimpleNamespace(readline=reply)))
     monkeypatch.setattr("services.sandbox.kernel_manager.get_kernel_manager", lambda: manager)
@@ -83,6 +82,7 @@ def kernel_pipe(monkeypatch, tmp_path, change):
     monkeypatch.setattr(manager, "_diagnose_crash", AsyncMock(return_value="internal-trace"))
 
     async def start(conv, *args, **kw):
+        kernel.conversation_id = conv
         manager._kernels[conv] = kernel
         ready.set()
         return True
@@ -95,7 +95,7 @@ def kernel_pipe(monkeypatch, tmp_path, change):
 @pytest.mark.parametrize("change", ["normal", "revoke", "permission", "timeout", "cancel",
                                     "broken", "lost", "expired", "error", "kernel_timeout", "database", "steer",
                                     "construct", "disabled", "post_ok", "pause"])
-async def test_kernel_boundary(read_db, code_db, monkeypatch, tmp_path, managed, change):
+async def test_kernel_boundary(read_db, monkeypatch, tmp_path, managed, change):
     from services.tools.feedback import LeaseExpired
     call = ToolCall("original", "code_execute", {"code": "print(42)", "description": "test"})
     kernel, ready, writes = kernel_pipe(monkeypatch, tmp_path, change)
@@ -188,6 +188,7 @@ async def test_kernel_boundary(read_db, code_db, monkeypatch, tmp_path, managed,
                 return
             sent = change in {"normal", "broken", "lost", "kernel_timeout", "error", "post_ok"}
             assert len(writes) == int(sent)
+            assert kernel.next_session == ("reused" if sent else "new")
             content = str(result.model_content("chat" if managed else "tool_loop"))
             if managed:
                 steps = case.handlers[-1]._push_tool_step_update.call_args_list

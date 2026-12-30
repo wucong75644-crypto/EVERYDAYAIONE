@@ -65,6 +65,10 @@ fi
     || { echo "发布锁所有权无法确认：${lock_dir}；停止操作" >&2; exit 1; }
 case "$action" in
     assert) ;;
+    resume)
+        [[ "${4:-}" =~ ^[a-f0-9]{64}$ && ! -e "$marker" && ! -L "$marker" &&
+           ! -L "$lock_dir/resume" && "$(cat "$lock_dir/resume")" == "$4" ]] || exit 1
+        ;;
     begin)
         [[ "${4:-}" =~ ^[0-9a-f]{40}$ && "${5:-}" =~ ^codex/task/[A-Za-z0-9_.-]+$ ]] || exit 1
         printf 'commit=%s\nsource=%s\n' "$4" "$5" > "$lock_dir/attempt"
@@ -82,6 +86,11 @@ print(r['failed_commit']); print(r['source'])
 READ_RECOVERY
         ;;
     release)
+        if [[ -e "$lock_dir/resume" ]]; then
+            [[ "${4:-}" =~ ^[a-f0-9]{64}$ && "$(cat "$lock_dir/resume")" == "$4" &&
+               -f "$marker" ]] || exit 1
+            rm -- "$lock_dir/resume"
+        fi
         rm -f -- "$lock_dir/attempt"
         rm -- "$lock_dir/owner"
         rmdir -- "$lock_dir"
@@ -131,6 +140,6 @@ acquire_release_lock() {
 
 release_owned_lock() {
     [[ "$release_lock_owned" == true ]] || return 0
-    release_remote_state release || return 1
+    release_remote_state release "${resume_nonce:-}" || return 1
     release_lock_owned=false
 }

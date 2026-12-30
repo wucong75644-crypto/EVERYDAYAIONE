@@ -14,6 +14,7 @@ import { useMessageStore } from '../stores/useMessageStore';
 import Sidebar from '../components/chat/layout/Sidebar';
 import InvitationNotice from '../components/admin/InvitationNotice';
 import MessageArea from '../components/chat/message/MessageArea';
+import { DraftProvider } from '../hooks/useDraftSlot';
 import InputArea from '../components/chat/input/InputArea';
 import { ChatHeader } from '../components/chat/layout/ChatHeader';
 import SearchPanel from '../components/chat/search/SearchPanel';
@@ -62,7 +63,7 @@ export default function Chat() {
   const navigate = useNavigate();
   const { id: urlConversationId } = useParams<{ id?: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { user, refreshUser } = useAuthStore();
+  const { user, refreshUser, currentOrgId } = useAuthStore();
   const currentOrg = useAuthStore((s) => s.currentOrg);
 
   // 性能监控：标记组件挂载时间
@@ -79,8 +80,6 @@ export default function Chat() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   // 视图切换：chat（对话）/ workspace（工作区文件浏览器）
   const [view, setView] = useState<'chat' | 'workspace'>('chat');
-  // prompt 状态提升（从 InputArea 移到 Chat.tsx，避免切换 view 时丢失用户输入）
-  const [prompt, setPrompt] = useState('');
   // 工作区面板宽度（可拖拽调整）
   const [workspacePanelWidth, setWorkspacePanelWidth] = useState(480);
   // 从缓存预读初始对话 ID，实现消息并行加载
@@ -199,15 +198,15 @@ export default function Chat() {
     // 其他标签页完成聊天任务：刷新当前对话的消息列表
     const unsubscribeCompleted = tabSync.on('chat_completed', (data) => {
       if (data.conversationId === currentConversationId) {
-        // 清除缓存，触发 MessageArea 重新加载
-        useMessageStore.getState().clearConversationCache(data.conversationId);
+        // 保留可见历史，通过结果同步补齐缺失的消息
+        useMessageStore.getState().markForceRefresh(data.conversationId);
       }
     });
 
     // 其他标签页聊天失败：同上
     const unsubscribeFailed = tabSync.on('chat_failed', (data) => {
       if (data.conversationId === currentConversationId) {
-        useMessageStore.getState().clearConversationCache(data.conversationId);
+        useMessageStore.getState().markForceRefresh(data.conversationId);
       }
     });
 
@@ -350,6 +349,7 @@ export default function Chat() {
   );
 
   return (
+    <DraftProvider key={JSON.stringify([user?.id, currentOrgId])} owner={{userId: user?.id ?? null, orgId: currentOrgId}} conversationId={currentConversationId}>
     <ChatAttachmentProvider>
       <PageTransition className="h-screen flex bg-surface">
       {/* 邀请通知 */}
@@ -419,8 +419,6 @@ export default function Chat() {
             onMessagePending={handleMessagePending}
             onMessageSent={handleMessageSent}
             onModelChange={setCurrentSelectedModel}
-            prompt={prompt}
-            onPromptChange={setPrompt}
             onOpenWorkspace={handleToggleWorkspace}
             workspaceOpen={view === 'workspace'}
           />
@@ -489,5 +487,6 @@ export default function Chat() {
       />
       </PageTransition>
     </ChatAttachmentProvider>
+    </DraftProvider>
   );
 }

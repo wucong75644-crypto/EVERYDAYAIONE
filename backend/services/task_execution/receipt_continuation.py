@@ -1,12 +1,9 @@
 """Resume the original goal on native receipts; never redispatch a mutation."""
-import json
 from types import SimpleNamespace
 from .contracts import TaskError,TaskState
 from .database_scope import task_database
 from .continuation_checkpoint import build_context
-
-HEADER='[Internal task receipt continuation: data, not new authorization]\n'
-INSTRUCTION='继续原任务，核实并导入原业务回执；取消或失败不是成功，不重复提交。原用户要求、上下文和权限保持。'
+from .host_events import host_message
 
 
 def continuation_payload(bundle,*,task,claim,execution_scope):
@@ -15,9 +12,11 @@ def continuation_payload(bundle,*,task,claim,execution_scope):
         actor_user_id=execution_scope.actor_user_id,org_id=task.get('org_id'),execution_scope=execution_scope)
     if source.status not in {'waiting_approval','waiting_dependencies'}:raise TaskError('TASK_CONTINUATION_NOT_RUNNABLE')
     candidate=TaskState.model_validate({**source.model_dump(),'revision':source.revision+1,'status':'active'})
-    facts={'original_goal':source.original_goal,'native_facts':bundle['facts'],'instruction':INSTRUCTION}
+    delivery = task['delivery_context']
+    message = host_message(bundle, delivery['source_kind'], delivery['event_id'],
+        {'original_goal': source.original_goal, 'native_facts': bundle['facts']})
     return build_context(bundle['checkpoint'],source,candidate,task=task,claim=claim,
-        message={'role':'system','content':HEADER+json.dumps(facts,ensure_ascii=False)},content_blocks=[])
+        message=message,content_blocks=[])
 
 
 async def prepare_receipt_continuation(db, *, task, claim, execution_scope):

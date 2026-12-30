@@ -85,3 +85,58 @@ def restore_facts(payload, anchor):
         if not isinstance(current, dict):
             return None
     return None
+
+
+def update_checkpoint(payload, current):
+    """Keep only source identities across adoption, never a previous tool grant."""
+    previous = payload.get(CHECKPOINT_KEY) or {}
+    if (payload.get('_task_followup_input_checkpoint')
+            and previous.get('conversation_id') == current['conversation_id']
+            and previous.get('org_id') == current['org_id']):
+        earlier = dict(previous.get('prior_inputs', {}))
+        mid = previous.get('input_message_id')
+        if mid and mid != current['input_message_id']:
+            earlier[mid] = previous.get('knowledge_used') is True
+        if earlier:
+            current = {**current, 'prior_inputs': earlier}
+    payload[CHECKPOINT_KEY] = current
+
+
+def replay_sources(messages):
+    """Only server packets and paired knowledge receipts require a bound snapshot."""
+    import json
+    from .answer_plan import PREFIX
+    from services.tools.definitions.knowledge import build_specs
+
+    names = {spec.name for spec in build_specs()}
+    calls = {}
+    snapshots = set()
+    required = False
+    for message in messages:
+        role = message.get('role')
+        content = message.get('content')
+        if role == 'assistant':
+            calls = {call['id']: call['function']['name'] for call in message.get('tool_calls') or ()
+                     if isinstance(call, dict) and call.get('id') and isinstance(call.get('function'), dict)
+                     and call['function'].get('name') in names}
+            continue
+        if role == 'system' and isinstance(content, str) and content.startswith((PREFIX, '知识画布运行快照：')):
+            required = True
+            parts = [content.split('：', 1)[1]]
+        elif role == 'tool' and message.get('tool_call_id') in calls:
+            parts = ([p.get('text') for p in content if isinstance(p, dict) and p.get('type') == 'text']
+                     if isinstance(content, list) else [content])
+        else:
+            continue
+        for part in parts:
+            try:
+                packet = json.loads(part) if isinstance(part, str) else part
+            except ValueError:
+                continue
+            if not isinstance(packet, dict):
+                continue
+            if packet.get('snapshot_id'):
+                snapshots.add(str(packet['snapshot_id']))
+            if packet.get('items') or (packet.get('item_handle') and packet.get('source')):
+                required = True
+    return required or bool(snapshots), snapshots

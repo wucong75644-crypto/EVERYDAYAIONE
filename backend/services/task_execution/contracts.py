@@ -156,16 +156,23 @@ class Artifact(Fact):
     inline_text: str | None = Field(default=None, min_length=1, max_length=MAX_INLINE_TEXT_CHARS)
     image_reuse: ReusedImage | None = None
     image_method: MethodBinding | None = None
+    # Bound by the file adapter after checking workspace ownership and access.
+    # The invocation reference still identifies the original receipt on replay.
+    workspace_file_key: Digest | None = None
 
     @model_serializer(mode='wrap')
     def preserve_old_artifact(self,handler):
         value=handler(self)
         if self.image_reuse is None:value.pop('image_reuse',None)
         if self.image_method is None:value.pop('image_method',None)
+        if self.workspace_file_key is None:
+            value.pop('workspace_file_key', None)
         return value
 
     @model_validator(mode='after')
     def text_integrity(self):
+        if self.workspace_file_key is not None and self.kind != 'file':
+            raise TaskError('TASK_FILE_IDENTITY_INVALID')
         if self.image_reuse is not None and (self.kind!='image' or not self.reference.startswith('task-image:')):
             raise TaskError('TASK_REUSED_IMAGE_INVALID')
         if self.image_method is not None and (self.kind != 'text' or self.inline_text is None
@@ -185,8 +192,23 @@ class StepResult(Fact):
 
 
 def verified_resources(requirement: Requirement, artifacts) -> set[str]:
-    return {a.reference for a in artifacts if a.kind == requirement.artifact_kind
-            and requirement.validator in a.validations}
+    return {a.workspace_file_key or a.reference for a in artifacts
+            if a.kind == requirement.artifact_kind and requirement.validator in a.validations}
+
+
+def requirement_coverage(state: TaskState) -> list[dict]:
+    """Only completed steps in this revision contribute to the current goals."""
+    results = {r.step_id: r.artifact_ids for r in state.results}
+    artifacts = {a.id: a for a in state.artifacts}
+    rows = []
+    for goal in state.requirements:
+        keys = {key for step in state.steps
+                if goal.id in (*step.requirement_ids, *step.contributes_to)
+                for key in results.get(step.id, ())}
+        matched = len(verified_resources(goal, (artifacts[k] for k in keys)))
+        rows.append(dict(id=goal.id, kind=goal.artifact_kind, matched=matched, minimum=goal.minimum,
+                         status='complete' if matched >= goal.minimum else 'partial' if matched else 'missing'))
+    return rows
 
 
 class NativeAttempt(Fact):
@@ -423,12 +445,9 @@ class TaskState(Fact):
             effective_steps=[s for s in self.steps if s.id not in self.retired_call_steps]
             if not self.steps or len([r for r in self.results if r.step_id in {s.id for s in effective_steps}]) != len(effective_steps):
                 raise TaskError('TASK_DELIVERY_INCOMPLETE')
-            for requirement in self.requirements:
-                if self.model_directed and any(requirement.id in s.requirement_ids for s in self.steps if s.id in self.retired_call_steps):continue
-                ids = {key for s in self.steps if requirement.id in (*s.requirement_ids, *s.contributes_to)
-                       for r in self.results if r.step_id == s.id for key in r.artifact_ids}
-                if len(verified_resources(requirement, (artifacts[k] for k in ids))) < requirement.minimum:
-                    raise TaskError('TASK_DELIVERY_INCOMPLETE')
+            retired = {rid for s in self.steps if s.id in self.retired_call_steps for rid in s.requirement_ids}
+            if any(row['status'] != 'complete' and row['id'] not in retired for row in requirement_coverage(self)):
+                raise TaskError('TASK_DELIVERY_INCOMPLETE')
             if any(op.status in {'reserved', 'accepted', 'uncertain'} for op in self.operations):
                 raise TaskError('TASK_EFFECT_UNRESOLVED')
         return self

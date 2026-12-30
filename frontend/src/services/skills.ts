@@ -1,10 +1,15 @@
-import { request } from './api';
+import { request, type RequestOwner } from './api';
 
 export interface SkillSelection {
   skill_id: string;
   revision: string;
 }
 export type SkillTaskMode = 'smart' | 'image-i2i' | 'image-t2i' | 'image-ecom' | 'video';
+export function skillRequestScope(mode: SkillTaskMode, owner?: RequestOwner): [SkillTaskMode?, RequestOwner?] {
+  if (owner) return [mode, owner];
+  return mode === 'smart' ? [] : [mode];
+}
+
 export const supportsSkillMode = (skill: SkillSummary, mode: SkillTaskMode) =>
   (skill.task_modes ?? ['smart']).includes(mode);
 
@@ -26,21 +31,21 @@ export interface SkillBinding extends SkillSummary {
 const bindingUrl = (conversationId: string) =>
   `/skills/conversations/${encodeURIComponent(conversationId)}/bindings`;
 
-export function getSkillBindings(conversationId: string, taskMode: SkillTaskMode = 'smart'): Promise<SkillBinding[]> {
-  return request({ method: 'GET', url: bindingUrl(conversationId), ...(taskMode !== 'smart' ? { params: { task_mode: taskMode } } : {}) });
+export function getSkillBindings(conversationId: string, taskMode: SkillTaskMode = 'smart', expectedOwner?: RequestOwner): Promise<SkillBinding[]> {
+  return request({ expectedOwner, method: 'GET', url: bindingUrl(conversationId), ...(taskMode !== 'smart' ? { params: { task_mode: taskMode } } : {}) });
 }
 
-export function addSkillBinding(conversationId: string, skill: SkillSelection, taskMode: SkillTaskMode = 'smart'): Promise<{ binding_id: string }> {
-  return request({ method: 'POST', url: bindingUrl(conversationId), ...(taskMode !== 'smart' ? { params: { task_mode: taskMode } } : {}),
+export function addSkillBinding(conversationId: string, skill: SkillSelection, taskMode: SkillTaskMode = 'smart', expectedOwner?: RequestOwner): Promise<{ binding_id: string }> {
+  return request({ expectedOwner, method: 'POST', url: bindingUrl(conversationId), ...(taskMode !== 'smart' ? { params: { task_mode: taskMode } } : {}),
     data: { skill_id: skill.skill_id, revision: skill.revision } });
 }
 
-export function removeSkillBinding(conversationId: string, bindingId: string): Promise<void> {
-  return request({ method: 'DELETE', url: `${bindingUrl(conversationId)}/${encodeURIComponent(bindingId)}` });
+export function removeSkillBinding(conversationId: string, bindingId: string, expectedOwner?: RequestOwner): Promise<void> {
+  return request({ expectedOwner, method: 'DELETE', url: `${bindingUrl(conversationId)}/${encodeURIComponent(bindingId)}` });
 }
 
-export function getAvailableSkills(conversationId: string, taskMode: SkillTaskMode = 'smart'): Promise<SkillSummary[]> {
-  return request({ method: 'GET', url: '/skills/available', params: { conversation_id: conversationId,
+export function getAvailableSkills(conversationId: string, taskMode: SkillTaskMode = 'smart', expectedOwner?: RequestOwner): Promise<SkillSummary[]> {
+  return request({ expectedOwner, method: 'GET', url: '/skills/available', params: { conversation_id: conversationId,
     ...(taskMode !== 'smart' ? { task_mode: taskMode } : {}) } });
 }
 
@@ -57,14 +62,14 @@ export interface SkillRecommendationBatch {
   recommendation_id: string | null;
   candidates: SkillRecommendation[];
 }
-export function getSkillRecommendations(conversationId: string, fileTypes: SkillFileType[], permissionMode: 'auto' | 'ask' | 'plan', taskMode: SkillTaskMode = 'smart'): Promise<SkillRecommendationBatch> {
-  return request({ method: 'POST', url: '/skills/recommendations', data: {
+export function getSkillRecommendations(conversationId: string, fileTypes: SkillFileType[], permissionMode: 'auto' | 'ask' | 'plan', taskMode: SkillTaskMode = 'smart', expectedOwner?: RequestOwner): Promise<SkillRecommendationBatch> {
+  return request({ expectedOwner, method: 'POST', url: '/skills/recommendations', data: {
     conversation_id: conversationId, selected_file_types: fileTypes, permission_mode: permissionMode,
     ...(taskMode !== 'smart' ? { task_mode: taskMode } : {}),
   } });
 }
 export function sendSkillRecommendationFeedback(conversationId: string, recommendationId: string,
-  skill: SkillSelection, feedback: 'selected' | 'dismissed' | 'not_relevant'): Promise<void> {
-  return request({ method: 'POST', url: `/skills/recommendations/${encodeURIComponent(recommendationId)}/feedback`,
+  skill: SkillSelection, feedback: 'selected' | 'dismissed' | 'not_relevant', expectedOwner?: RequestOwner): Promise<void> {
+  return request({ expectedOwner, method: 'POST', url: `/skills/recommendations/${encodeURIComponent(recommendationId)}/feedback`,
     data: { conversation_id: conversationId, skill_id: skill.skill_id, revision: skill.revision, feedback } });
 }

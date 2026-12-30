@@ -295,7 +295,8 @@ async def test_tool_loop_stops_without_more_tool_requests_on_missing_authority(f
     from services.agent.execution_budget import ExecutionBudget
     result = await loop.run([], e.tool_runtime.advertised(), [], ctx, ExecutionBudget(max_turns=8))
     assert result.stop_reason == "resource_access_blocked"
-    assert result.tool_outcomes == [{"tool_name": "file_search", "status": "error"}]
+    assert [(r["tool_name"], r["status"]) for r in result.tool_outcomes] == [("file_search", "error")]
+    assert result.tool_outcomes[0]["business_status"] == "not_started"
     loop._stream_one_turn.assert_awaited_once()
 
 

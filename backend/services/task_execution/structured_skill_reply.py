@@ -1,5 +1,7 @@
 """Strict provider output for first-time structured drafts and its append-only Markdown projection."""
+from dataclasses import dataclass
 import io
+import json
 import os
 import re
 
@@ -130,6 +132,42 @@ def markdown(value):
     return '\n\n'.join(parts)
 
 
+@dataclass(frozen=True)
+class StrictOutcome:
+    document: dict | None = None
+    clarification: str | None = None
+    failure: dict | None = None
+    notice: str = ''
+
+
+def _declared_path(schema, location):
+    """Return the nearest declared container for unknown keys. Positions are one-based."""
+    path = '$'
+    for part in location:
+        if type(part) is int and 'items' in schema:
+            path += f'[{part + 1}]'
+            schema = schema['items']
+        elif part in schema.get('properties', {}):
+            path += '.' + part
+            schema = schema['properties'][part]
+        else:
+            break
+    return path
+
+
+def _failure(stage, code, reason, *, invalid=(), missing=(), fields=(), **counts):
+    # Only host constants, counts and one-based structural positions are public.
+    failure = dict(stage=stage, code=code, **counts)
+    for key, positions, label in (('missing_items', missing, '缺少'), ('invalid_items', invalid, '需修正')):
+        if positions:
+            failure[key] = sorted(positions)
+            reason += '，' + label + '、'.join(f'第{i}项' for i in failure[key])
+    if fields:
+        failure['fields'] = list(fields)
+        reason += '，请核对' + '、'.join(failure['fields'])
+    return StrictOutcome(failure=failure, notice=f'{reason}，尚未保存。')
+
+
 class SkillDraft:
     def __init__(self, format, instructions, *, image_count=None):
         self.schema = format['json_schema']['schema']
@@ -141,12 +179,17 @@ class SkillDraft:
         self.visible = ''
         self.clarification = None
         self.invalid = False
+        self._outcome = None
 
     def feed(self, chunk):
-        if self.invalid:
+        if self.invalid or self._outcome is not None:
             return ''
         try:
             self.size += len(chunk.encode('utf-8'))
+        except UnicodeError:
+            self.invalid = True
+            return ''
+        try:
             if self.size > MAX_BYTES:
                 self.invalid = True
                 return ''
@@ -164,33 +207,92 @@ class SkillDraft:
         return delta
 
     def completed(self):
+        return self.finalize('stop').document
+
+    def finalize(self, finish_reason, *, has_calls=False):
+        """Seal one provider response. Repeated reads never reinterpret a partial stream."""
+        if self._outcome is None:
+            self._outcome = self._evaluate(finish_reason, has_calls)
+            self.clarification = self._outcome.clarification
+        return self._outcome
+
+    def _evaluate(self, finish_reason, has_calls):
+        if has_calls:
+            return _failure('response', 'unexpected_calls', '正文响应夹带工具调用')
+        if finish_reason != 'stop':
+            if finish_reason == 'length':
+                return _failure('response', 'length', '正文输出达到长度限制')
+            return _failure('response', 'interrupted', '正文响应未正常结束')
+        if self.size > MAX_BYTES:
+            return _failure('bytes', 'too_large', '正文超过字节上限')
         if self.invalid:
-            return None
+            return _failure('bytes', 'invalid_encoding', '正文编码无效')
+        raw = self.source.getvalue()
+        if not raw.strip():
+            return _failure('json', 'empty', '未收到正文')
         try:
-            value = decode_tool_arguments(self.source.getvalue())
-            text = markdown(value)
-            if _issues(value, self.schema, image_hints=False) or text != self.visible:
-                return None
-            text.encode('utf-8')
+            if not raw.lstrip().startswith('{'):
+                # The strict decoder only accepts objects. A complete scalar or
+                # array is a shape failure, not a reason to infer missing items.
+                json.loads(raw)
+                return _failure('protocol', 'invalid_schema', '正文根节点必须是对象', fields=['$'])
+            value = decode_tool_arguments(raw)
+            # Escaped lone surrogates can also occur outside visible Markdown.
+            json.dumps(value, ensure_ascii=False).encode('utf-8')
         except (ValueError, RecursionError):
-            return None
-        if self.image_plan:
-            if 'clarification' in value:
-                if not value['items'] and not value['shared_blocks']:
-                    self.clarification = value['clarification'].strip()
-                return None
-            if not value['items'] or self.image_count is not None and len(value['items']) != self.image_count:
-                return None
-        for block in ordered_blocks(value):
-            body = block['markdown'].strip()
-            if not body or (block['purpose'] == 'input' and any(
-                    _PLACEHOLDER.fullmatch(line.strip()) and line.strip() in self.instructions
-                    for line in body.splitlines())):
-                return None
-        shared_input = any(block['purpose'] == 'input' for block in value['shared_blocks'])
-        if (not shared_input or self.image_plan) and any(not any(block['purpose'] == 'input' for block in item['blocks'])
-                                    for item in value['items']):
-            return None
+            return _failure('json', 'invalid_json', '正文 JSON 不完整或无效')
+
+        bounds = self.schema['properties']['items']
+        invalid, fields = set(), {}
+
+        def locate(path):
+            # Validation scans all received items, including excess attempts.
+            # Keep diagnostics bounded by the contract, not the payload size.
+            if (len(path) >= 2 and path[0] == 'items' and type(path[1]) is int
+                    and path[1] < bounds['maxItems']):
+                invalid.add(path[1] + 1)
+            if len(fields) < 4:
+                fields[_declared_path(self.schema, path)] = None
+
+        issues = _issues(value, self.schema, image_hints=False, on_issue=locate)
+        items = value.get('items')
+        if 'clarification' in value:
+            if issues or items or value.get('shared_blocks') or self.visible:
+                locate(('clarification',))
+                return _failure('protocol', 'invalid_clarification', '澄清格式无效或与正文混用', invalid=invalid, fields=fields)
+            return StrictOutcome(clarification=value['clarification'].strip())
+
+        expected = self.image_count
+        if expected is None and bounds['minItems'] == bounds['maxItems']:
+            expected = bounds['minItems']
+        if isinstance(items, list) and expected is not None and len(items) != expected:
+            locate(('items',))
+            return _failure('items', 'count_mismatch', f'正文约定{expected}项，收到{len(items)}项',
+                            expected_count=expected, actual_count=len(items),
+                            missing=range(len(items) + 1, expected + 1), invalid=invalid, fields=fields)
+        if issues:
+            return _failure('protocol', 'invalid_schema', '正文结构不符合约定', invalid=invalid, fields=fields)
+        if not items:
+            return _failure('items', 'empty_items', '正文没有交付项', fields=['$.items'])
+
+        shared = value['shared_blocks']
+        shared_input = not self.image_plan and any(block['purpose'] == 'input' for block in shared)
+        for index, blocks in enumerate([shared, *(item['blocks'] for item in items)]):
+            if index and not shared_input and not any(block['purpose'] == 'input' for block in blocks):
+                locate(('items', index - 1, 'blocks'))
+            for position, block in enumerate(blocks):
+                body = block['markdown'].strip()
+                if not body or (block['purpose'] == 'input' and any(
+                        _PLACEHOLDER.fullmatch(line.strip()) and line.strip() in self.instructions
+                        for line in body.splitlines())):
+                    if not index:
+                        locate(('shared_blocks', position, 'markdown'))
+                        return _failure('content', 'invalid_shared', '共享正文为空或含未替换的模板占位语', fields=fields)
+                    locate(('items', index - 1, 'blocks', position, 'markdown'))
+        if invalid:
+            return _failure('content', 'invalid_content', '正文缺少有效内容或含模板占位语', invalid=invalid, fields=fields)
+        if markdown(value) != self.visible:
+            return _failure('projection', 'visible_mismatch', '正文与已显示的预览不一致')
         for block in ordered_blocks(value):
             block['text'] = block.pop('markdown')
-        return value
+        return StrictOutcome(document=value)

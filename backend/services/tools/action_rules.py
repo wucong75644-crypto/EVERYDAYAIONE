@@ -11,6 +11,8 @@ class ActionFacts:
     operation: str
     risk_level: str
     denied_reason: str | None = None
+    derived_effects: tuple[str, ...] = ()
+    record_required: bool = False
 
 
 def direct_task_management(context) -> bool:
@@ -33,7 +35,9 @@ def action_facts(spec, action, context, *, platform=None):
                 context.entrypoint == 'social_ops_scheduled' and platform == 'xiaohongshu'
                 and action == 'create_post' and context.scheduled_publish_grant is not None):
                 return ActionFacts('business_write', 'dangerous', 'agent_reach_background_write_forbidden')
-            return ActionFacts('business_write', 'safe' if action == 'set_like' else 'dangerous')
+            if action == 'set_like':
+                return ActionFacts('business_write', 'safe', record_required=True)
+            return ActionFacts('business_write', 'dangerous')
     elif rule == 'scheduled_task':
         if action == 'list':
             return ActionFacts('read', spec.risk_level)
@@ -45,6 +49,13 @@ def action_facts(spec, action, context, *, platform=None):
 def resolve_action(spec: ToolSpec, arguments: Mapping[str, Any], *, context=None) -> ActionFacts:
     rule = spec.policy_rules.action_rule
     operation, risk = spec.policy_rules.operation, spec.risk_level
+    if rule == 'prebound_read':
+        return ActionFacts(operation, risk, 'request_action_restricted' if arguments else None)
+    if spec.policy_rules.optional_effects:
+        # A malformed switch must never be interpreted as opt-out.
+        effects = tuple(effect for key, effect, _ in spec.policy_rules.optional_effects
+                        if arguments.get(key, False) is not False)
+        return ActionFacts(operation, risk, derived_effects=effects)
     if rule is None:
         return ActionFacts(operation, risk)
     if rule == 'agent_reach':

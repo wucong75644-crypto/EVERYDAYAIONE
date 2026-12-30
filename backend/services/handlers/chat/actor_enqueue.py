@@ -55,9 +55,19 @@ async def enqueue_web_chat(
     from services.agent.observability.chat_lifecycle import chat_phase
     chat_phase('enqueue.begin', task_id=task_data['id'], turn_id=metadata.turn_id)
     delivery_context = {
-        "actor": True, "channel": "web",
+        "actor": True, "channel": "web", "host_action_protocol": 1,
         "task_protocol": task_protocol or get_settings().new_chat_task_protocol,
     }
+    if getattr(metadata, 'image_grant', None) is not None:
+        from services.task_execution.chat_grant import ImageGrant, envelope
+        if (not isinstance(metadata.image_grant, ImageGrant) or not metadata.image_target
+                or delivery_context['task_protocol'] != 'model_directed'
+                or params.get('operation') != 'send' or params.get('permission_mode') not in ('auto', 'ask')
+                or len(content) != 1 or getattr(content[0], 'quote', None)):
+            raise ValueError('IMAGE_GRANT_INVALID_SOURCE')
+        delivery_context['image_grant'] = envelope(metadata.image_grant, task_id=task_data['id'],
+            message=handler._extract_text_content(content), input_message_id=metadata.input_message_id,
+            target=metadata.image_target)
     response = handler.db.rpc(
         "enqueue_generation_turn",
         {

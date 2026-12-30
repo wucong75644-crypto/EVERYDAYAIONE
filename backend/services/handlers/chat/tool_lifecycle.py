@@ -39,7 +39,7 @@ class ActorToolLifecycle:
 
     async def lookup(self, call, context, decision):
         if not self._enabled(decision):
-            if self.recovery_only and decision.effects != ('none',):
+            if self.recovery_only:
                 raise UncertainToolInvocationError('ACTOR_RECOVERY_UNRECORDED_EFFECT')
             return None
         return await asyncio.to_thread(
@@ -50,7 +50,7 @@ class ActorToolLifecycle:
     async def replay_record(self, row, call, context, decision):
         from services.tool_invocation_store import hash_tool_arguments
         if not row:
-            if self.recovery_only and decision.effects != ('none',):
+            if self.recovery_only:
                 raise UncertainToolInvocationError('ACTOR_RECOVERY_UNRECORDED_EFFECT')
             return None
         if row["tool_name"] != call.name or row["args_hash"] != hash_tool_arguments(thaw(call.arguments)):
@@ -69,11 +69,20 @@ class ActorToolLifecycle:
         raise error_type("ACTOR_TOOL_INVOCATION_" + row["status"].upper())
 
     @staticmethod
-    def _replayed(payload, call, context, decision):
-        from services.tools.result_payload import restore_result
+    def _replayed(payload, call, context, decision, *, operation=None):
+        from services.tools.result_payload import check_result_origin, restore_result
         from services.tools.runtime_context import check_result_resources
         check_result_resources(context, payload)
         result = restore_result(payload, call=call, context=context, decision=decision)
+        # A new turn may request the same fenced effect under a new call ID.
+        # Qualify the producer against the locked operation, not this consumer.
+        if operation is not None:
+            from dataclasses import replace
+            from services.tools import ToolCall
+            source = ToolCall(operation.invocation_id, call.name, thaw(call.arguments))
+            check_result_origin(result, source, replace(context, task_id=str(operation.owner_task_id)))
+        else:
+            check_result_origin(result, call, context)
         if result.execution.status == "uncertain":
             raise UncertainToolInvocationError("ACTOR_TOOL_INVOCATION_UNCERTAIN")
         if result.execution.cancelled:

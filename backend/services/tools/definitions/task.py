@@ -1,5 +1,7 @@
 """task ToolSpec ownership. Business handlers are unchanged."""
 
+from dataclasses import dataclass
+
 from ..spec import Exposure, ToolAvailability, ToolPolicyRules, ToolSpec
 
 
@@ -105,9 +107,31 @@ def describe_actions(description, actions, params):
     return mode + description
 
 
+@dataclass(frozen=True, kw_only=True)
+class ScheduledTaskSpec(ToolSpec):
+    def describe_usage(self, context, actions, parameters=None):
+        return describe_usage(actions, parameters)
+
+    def cacheable_for(self, operation):
+        # The list is a live view of independently changing task states.
+        return self.cacheable and operation != "read"
+
+    def operation_target(self, arguments):
+        # Compare selectors using the same semantics as ChatTaskManager._find_task.
+        # A name can be ambiguous. Creation has no existing task ID.
+        key = arguments.get("task_id")
+        if (arguments.get("action") in ("pause", "resume", "update", "delete")
+                and isinstance(key, str) and key.strip() and not arguments.get("task_name")):
+            return {k: v for k, v in arguments.items() if k != "task_id"}, key.strip()
+        return None
+
+    def targets_overlap(self, first, second):
+        return not first or not second or first.startswith(second) or second.startswith(first)
+
+
 def build_specs():
     return (
-        ToolSpec(
+        ScheduledTaskSpec(
             name='manage_scheduled_task', capability='platform.manage_scheduled_task', schema=_schema_manage_scheduled_task(),
             domain='general', availability=ToolAvailability(requires_org=True, requires_personal_context=True),
             risk_level='safe', parallelizable=True, cacheable=True,
@@ -125,3 +149,27 @@ def build_specs():
             ),
         ),
     )
+
+
+def describe_usage(actions, parameters=None):
+    """Only describe the applicable fields of already visible task actions."""
+    meanings = {'list': '查看任务和 ID', 'create': '填写后须确认表单', 'update': '只填写变更字段',
+                'pause': '暂停后续执行', 'resume': '恢复执行', 'delete': '删除须确认'}
+    summary = '、'.join(f'{key}（{meanings[key]}）' for key in actions)
+    if parameters is not None:
+        props = parameters['properties']
+        allowed = {'action'}
+        if {'create', 'update'} & actions.keys():
+            allowed.update(('definition', 'recipient'))
+            if 'definition' in props:
+                props['definition']['description'] = '仅按实际需求提供任务字段，不能传权限、执行策略或用户 ID。'
+        if {'update', 'pause', 'resume', 'delete'} & actions.keys():
+            allowed.update(('task_id', 'task_name'))
+            if 'task_name' in props:
+                props['task_name']['description'] = '任务名称，重名时须进一步确认。'
+        props['action']['description'] = summary
+        parameters['properties'] = {key: value for key, value in props.items() if key in allowed}
+    if set(actions) == {'list'}:
+        return summary
+    return summary + ('。须以实际回执为准。' if 'business_write' in actions.values()
+                      else '。变更仅准备提案或表单，不直接生效。')

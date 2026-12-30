@@ -34,9 +34,9 @@ async def test_resource_receipt_cannot_authorize_reselection(fixture, case, code
         args = {"resource_ref": reference(found.summary)}
         path.write_text("updated contents")
 
-    live = await e.tool_runtime.execute("file_analyze", args)
+    live = await e.tool_runtime.execute("file_analyze", args, call_id="old")
     assert live.error.kind == code
-    binding = dict(call=ToolCall("old", "file_analyze", args),
+    binding = dict(call=ToolCall("old", "file_analyze", live.audit["args"]),
                    context=e.tool_runtime.context(), decision=live.decision)
     payload = encode_result(live)
     restored = restore_result(payload, **binding)
@@ -44,6 +44,9 @@ async def test_resource_receipt_cannot_authorize_reselection(fixture, case, code
     assert restored.model_content("tool_loop") == live.model_content("tool_loop")
     assert not reusable_result(restored)
     assert restored.chargeable_tokens == live.chargeable_tokens == 0
+    from services.tools.result_payload import ToolPayloadError
+    with pytest.raises(ToolPayloadError, match="tool_payload_origin_mismatch"):
+        ActorToolLifecycle._replayed(payload, **{**binding, "call": ToolCall("other", "file_analyze", live.audit["args"])})
     with pytest.raises(PermissionError, match="ACTOR_TOOL_INVOCATION_RESULT_NOT_COMPLETED"):
         ActorToolLifecycle._replayed(payload, **binding)
     e._handlers["file_analyze"].assert_not_awaited()

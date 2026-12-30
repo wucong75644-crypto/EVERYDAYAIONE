@@ -131,3 +131,24 @@ describe('searchMessages — 搜索 API', () => {
     );
   });
 });
+
+import { pauseTaskByMessageId } from '../message';
+import { useMessageStore } from '../../stores/useMessageStore';
+
+it('binds pause to the original task attempt and discards a late response after resume', async () => {
+  const store = useMessageStore.getState();
+  store.startStreaming('c33','m33');
+  store.updateMessage('m33',{task_id:'t33',execution_attempt:1});
+  let finish!:(value:unknown)=>void;
+  vi.mocked(request).mockImplementationOnce(() => new Promise(r=>{finish=r;}));
+  const first = pauseTaskByMessageId('m33');
+  const duplicate = pauseTaskByMessageId('m33');
+  expect(request).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    url:'/tasks/pause-by-message/m33',params:{task_id:'t33',execution_attempt:1},
+    expectedOwner: expect.objectContaining({userId:null,orgId:null}),
+  }));
+  store.updateMessage('m33',{execution_attempt:2});
+  finish({success:true,paused_count:1});
+  await Promise.all([first, duplicate].map(response=>expect(response).rejects.toThrow('任务已切换')));
+  expect(store.getStreamingMessageId('c33')).toBe('m33');
+});

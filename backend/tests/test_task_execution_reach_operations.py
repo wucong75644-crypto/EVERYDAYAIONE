@@ -46,11 +46,12 @@ class Store:
         return OperationWrite('saved',candidate,candidate.operations[-1])
 
 
-def case(*,status='success',proof=True):
+def case(*,status='success',proof=True,post=False):
     initial=base_state();org=uuid4()
-    state=initial.model_copy(update={'image_binding_version':3,'org_id':org,'original_goal':'提交这条评论并返回实际回执',
+    goal='在指定账号发布这份内容' if post else '提交这条评论并返回实际回执'
+    state=initial.model_copy(update={'image_binding_version':3,'org_id':org,'original_goal':goal,
         'requirements':(initial.requirements[0].model_copy(update={'artifact_kind':'receipt'}),)})
-    state=revise_plan(state,WorkPlan(expected_revision=state.revision,steps=(PlanStep(id='write',title='提交评论',
+    state=revise_plan(state,WorkPlan(expected_revision=state.revision,steps=(PlanStep(id='write',title='发布' if post else '提交评论',
         capability='platform.agent_reach',requirement_ids=('report',)),)))
     turn=uuid4();store=Store(state,turn)
     runtime=SimpleNamespace(task_execution_state=state,task_operation_store=store,task_id=str(state.root_task_id),
@@ -72,13 +73,14 @@ def case(*,status='success',proof=True):
     return runtime,handler,context,call,service,io,store
 
 
-async def execute(runtime,handler,context,call,service,*,approved=True):
+async def execute(runtime,handler,context,call,service,*,approved=True,confirmation=None):
     lifecycle=lifecycle_for(handler,context,service.registry,call.name)
     decision=service.policy.decide(call.name,context,call.arguments)
     if decision.outcome!='deny':
         reused=await lifecycle.replay(call,context,decision)
         if reused is not None:return reused
-    confirmation=ToolConfirmation(decision.confirmation_binding,'approved') if approved and decision.outcome=='require_confirmation' else None
+    if confirmation is None and approved and decision.outcome == 'require_confirmation':
+        confirmation = ToolConfirmation(decision.confirmation_binding, 'approved')
     return await service.execute(call,context,confirmation=confirmation,before_dispatch=lifecycle.begin,on_result=lifecycle.complete)
 
 
@@ -152,3 +154,143 @@ async def test_receipt_import_rejects_changed_native_or_original_invocation_fact
     if damage=='turn':proof['turn_id']=str(uuid4())
     with pytest.raises(TaskError,match='UNCONFIRMED'):
         receipt_artifact(state,state.operations[-1],proof,owner_task_id=state.root_task_id)
+
+
+@pytest.mark.parametrize('reply_lost', [False, True])
+async def test_post_binding_and_replay_at_cli_boundary(monkeypatch, reply_lost):
+    """Exercise the native handler and adapter. Only storage and CLI are local doubles."""
+    from core.config import get_settings
+    from services.agent.agent_reach import handler as reach
+    from services.agent.tool_executor import ToolExecutor
+
+    runtime, handler, ctx, original, _, _, store = case(proof=False, post=True)
+    account = original.arguments['connection_id']
+    args = dict(task='在指定账号发布这份内容', platform='twitter', action='create_post',
+                connection_id=account, content='原稿')
+    call = ToolCall(ctx.call_id, original.name, args)
+    settings = get_settings()
+    monkeypatch.setattr(settings, 'agent_reach_enabled', True)
+    monkeypatch.setattr(settings, 'agent_reach_platforms', 'twitter')
+    monkeypatch.setattr(settings, 'agent_reach_write_actions', 'twitter:create_post')
+    monkeypatch.setattr(settings, 'social_ops_enabled', False)
+    received = []
+    reservations = []
+    native = str(uuid4())
+
+    class Ledger:
+        def load(self, key, platform, *, write):
+            assert (key, platform, write) == (account, 'twitter', True)
+            return dict(account_id=account, credential_version=1, secret=dict(auth_token='fixture', ct0='fixture'))
+
+        def reserve(self, key, connection, digest, *, native_owner):
+            assert key == call.call_id and native_owner['task_id'] == ctx.task_id
+            reservations.append(key)
+            return native, None
+
+        def settle(self, key, state, receipt):
+            assert key == native
+            store.proof = dict(native_id=key, connection_id=account, platform='twitter', state=state,
+                               receipt=receipt, task_id=ctx.task_id, turn_id=str(store.turn),
+                               tool_call_id=call.call_id, args_hash=hash_tool_arguments(args))
+
+    async def receive(self, binary, argv, **options):
+        assert binary == 'twitter'
+        if argv == ['whoami', '--json']:
+            return {'ok': True, 'data': {'user': {'id': account}}}
+        received.append(argv)
+        if reply_lost:
+            raise OSError('reply lost after receipt')
+        return {'success': True, 'id': '123'}
+
+    monkeypatch.setattr(reach, 'Connections', lambda pool, scope: Ledger())
+    monkeypatch.setattr(reach.ToolRunner, 'run', receive)
+    db = SimpleNamespace(pool=None, rpc=lambda name, params: SimpleNamespace(
+        execute=lambda: SimpleNamespace(data={'outcome': 'ready'})))
+    host = ToolExecutor(db, ctx.actor_user_id, ctx.conversation_id, org_id=ctx.org_id,
+                        task_id=ctx.task_id, image_execution_token=handler._actor_execution_token)
+    host._task_execution_state = runtime.task_execution_state
+    service = ToolExecutionService(store.registry, ToolDispatcher({('legacy', call.name): host._agent_reach}))
+    decision = service.policy.decide(call.name, ctx, args)
+    assert decision.outcome == 'require_confirmation'
+    approval = ToolConfirmation(decision.confirmation_binding, 'approved')
+
+    async def submit(request, answer, context=ctx):
+        return await execute(runtime, handler, context, request, service, confirmation=answer)
+
+    for mode in ('preflight', 'scheduled'):
+        assert (await submit(call, approval, replace(ctx, execution_mode=mode))).status != 'success'
+    for status in ('unconfirmed', 'expired', 'rejected'):
+        answer = ToolConfirmation(decision.confirmation_binding, status)
+        assert service.policy.decide(call.name, ctx, args, confirmation=answer).reason == 'confirmation_' + status
+        assert (await submit(call, answer)).status != 'success'
+    for change in (dict(content='修改稿'), dict(connection_id=str(uuid4()))):
+        altered = ToolCall(call.call_id, call.name, {**args, **change})
+        assert service.policy.decide(call.name, ctx, altered.arguments,
+                                     confirmation=approval).reason == 'confirmation_binding_mismatch'
+        assert (await submit(altered, approval)).status != 'success'
+    assert not received and not reservations and not runtime.task_execution_state.operations
+    result = await submit(call, approval)
+    assert received == [['post', '--json', '--', '原稿']]
+    assert len(runtime.task_execution_state.operations) == 1
+    if reply_lost:
+        assert result.status != 'success' and store.proof['state'] == 'uncertain'
+        with pytest.raises(UncertainToolInvocationError):
+            await submit(call, approval)
+    else:
+        assert result.status == 'success' and store.proof['receipt']['account_id'] == account
+        assert (await submit(call, approval)).execution.replayed
+    assert reservations == [call.call_id] and len(received) == 1
+
+
+@pytest.mark.parametrize('mode', ['ask', 'auto'])
+async def test_upload_approval_binds_late_media_visibility_and_category(mode):
+    _, _, ctx, original, service, io, _ = case()
+    ctx = replace(ctx, permission_mode=mode)
+    video = dict(name='clip.mp4', role='video', resource_ref='fref1_original')
+    args = dict(task='上传', platform='youtube', action='upload_video',
+                connection_id=original.arguments['connection_id'], title='原稿',
+                media=[video], visibility='private', category_id=22)
+    decision = service.policy.decide(original.name, ctx, args)
+    assert decision.outcome == 'require_confirmation'
+    approval = ToolConfirmation(decision.confirmation_binding, 'approved')
+    for change in (dict(media=[dict(video, resource_ref='fref1_new')]),
+                   dict(visibility='public'), dict(category_id=1)):
+        request = ToolCall(ctx.call_id, original.name, {**args, **change})
+        assert service.policy.decide(request.name, ctx, request.arguments,
+                                     confirmation=approval).reason == 'confirmation_binding_mismatch'
+        assert (await service.execute(request, ctx, confirmation=approval)).status != 'success'
+    revoked = replace(ctx, authorized_tool_names=frozenset())
+    assert service.policy.decide(original.name, revoked, args, confirmation=approval).outcome == 'deny'
+    io.assert_not_awaited()
+    restored = ToolCall(ctx.call_id, original.name, dict(reversed(list(args.items()))))
+    assert service.policy.decide(restored.name, ctx, restored.arguments, confirmation=approval).outcome == 'allow'
+
+@pytest.mark.asyncio
+async def test_like_requires_explicit_boolean_and_only_like_needs_safe_write_record():
+    runtime,handler,ctx,call,svc,io,store=case()
+    args=dict(call.arguments,action='set_like')
+    args.pop('content')
+    for extra in ({}, {'liked':None}, {'liked':1}, {'liked':0}, {'liked':'false'}):
+        bad=ToolCall(call.call_id,call.name,{**args,**extra})
+        result=await execute(runtime,handler,ctx,bad,svc)
+        assert result.decision.reason=='invalid_agent_reach_arguments'
+        assert not result.execution.handler_started
+    assert not runtime.task_execution_state.operations
+    io.assert_not_awaited()
+    for target in (False,True):
+        decision=svc.policy.decide(call.name,ctx,dict(args,liked=target))
+        assert (decision.risk_level,decision.replay_requirement,decision.outcome)==('safe','record_required','allow')
+        for mode in ('scheduled','preflight'):
+            assert svc.policy.decide(call.name,replace(ctx,execution_mode=mode),dict(args,liked=target)).outcome=='deny'
+    read=svc.policy.decide(call.name,ctx,dict(args,action='read'))
+    assert read.operation=='read' and read.replay_requirement!='record_required'
+
+
+@pytest.mark.parametrize('bad',[True,0,None,'false'])
+def test_like_receipt_must_match_explicit_boolean(bad):
+    from services.task_execution.reach_operations import validate_receipt
+    _,_,_,original,_,_,store=case()
+    call=ToolCall(original.call_id,original.name,dict(original.arguments,action='set_like',liked=False))
+    receipt=dict(action='set_like',target=call.arguments['url'],liked=bad)
+    with pytest.raises(TaskError,match='UNCONFIRMED'):
+        validate_receipt(dict(store.proof,receipt=receipt),call=call)

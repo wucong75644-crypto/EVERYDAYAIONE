@@ -1,3 +1,4 @@
+import { RecordingPlayer } from './RecordingPlayer';
 /**
  * 音频预览组件
  *
@@ -5,12 +6,12 @@
  */
 
 interface AudioPreviewProps {
-  audioURL: string;
+  recording: Blob;
   recordingTime: number;
   onClear: () => void;
 }
 
-export default function AudioPreview({ audioURL, recordingTime, onClear }: AudioPreviewProps) {
+export default function AudioPreview({ recording, recordingTime, onClear }: AudioPreviewProps) {
   const formatTime = (seconds: number) => {
     const mins = Math.floor(seconds / 60);
     const secs = Math.floor(seconds % 60);
@@ -32,7 +33,7 @@ export default function AudioPreview({ audioURL, recordingTime, onClear }: Audio
 
         {/* 音频播放器 */}
         <div className="flex-1 min-w-0">
-          <audio src={audioURL} controls className="w-full h-8" />
+          <RecordingPlayer recording={recording} />
         </div>
 
         {/* 时长显示 */}

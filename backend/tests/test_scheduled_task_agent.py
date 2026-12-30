@@ -78,7 +78,7 @@ class TestBuildLightContext:
         assert '不完整数据覆盖有效基线' in system
         assert '首次运行没有基线' in system
         assert '不能承诺未配置的条件通知' in system
-        assert 'agent_reach' in system
+        assert all(name not in system for name in ("agent_reach", "erp_agent", "code_execute", "下载/x.xlsx"))
         assert '上次发现 5 条' in messages[-1]['content']
 
     def test_with_template_file(self):
@@ -93,7 +93,7 @@ class TestBuildLightContext:
         user_msg = messages[-1]["content"]
         assert "模板文件" in user_msg
         assert "销售模板.xlsx" in user_msg
-        assert "pd.read_excel" in user_msg
+        assert "按模板格式" in user_msg and "下载/x.xlsx" not in user_msg
         assert "'下载/" in user_msg
 
     def test_with_last_summary(self):

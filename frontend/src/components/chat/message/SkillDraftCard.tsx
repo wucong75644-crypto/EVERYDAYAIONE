@@ -1,8 +1,10 @@
+import { useActionScope } from './useActionScope';
+import { SkillScopeSummary } from '../../SkillScopeSummary';
 import { useCallback, useEffect, useState } from 'react';
 import { BookOpen, Check, ChevronDown, CircleAlert, Loader2, Pencil, Play, ThumbsDown, ThumbsUp, X } from 'lucide-react';
 import type { ChangeSet } from '../../../types/changeset';
 import { changeSetService } from '../../../services/changeSet';
-import { skillCreationService, type SkillCandidateEdit, type SkillTrialEstimate, type SkillTrialResult } from '../../../services/skillCreation';
+import { skillCreationService, type SkillChatProposal, type SkillCandidateEdit, type SkillTrialEstimate, type SkillTrialResult } from '../../../services/skillCreation';
 import { Button } from '../../ui/Button';
 import { cn } from '../../../utils/cn';
 
@@ -33,7 +35,11 @@ function initialEdit(changeSet: ChangeSet): SkillCandidateEdit {
   };
 }
 
-export default function SkillDraftCard({ changeSetId, fallbackTitle }: Props) {
+export default function SkillDraftCard(props: Props) {
+  return <Draft key={props.changeSetId} {...props} />;
+}
+function Draft({ changeSetId, fallbackTitle }: Props) {
+  const { current, invalid, owner } = useActionScope();
   const [changeSet, setChangeSet] = useState<ChangeSet | null>(null);
   const [editing, setEditing] = useState(false);
   const [form, setForm] = useState<SkillCandidateEdit | null>(null);
@@ -49,18 +55,20 @@ export default function SkillDraftCard({ changeSetId, fallbackTitle }: Props) {
   const [trialPending, setTrialPending] = useState(false);
   const [trialError, setTrialError] = useState('');
   const [trialKey, setTrialKey] = useState<string | null>(null);
-  const [trialFeedback, setTrialFeedback] = useState<'helpful' | 'not_helpful' | null>(null);
+  const trialFeedback = trialResult?.feedback_rating;
+  const [savingTrial, setSavingTrial] = useState(false);
   const [trialPollingStopped, setTrialPollingStopped] = useState(false);
   const [trialRefresh, setTrialRefresh] = useState(0);
 
   useEffect(() => {
-    if (trialResult?.status !== 'running') return;
+    if (invalid || trialResult?.status !== 'running') return;
     let active = true;
     let attempts = 0;
     let timer: ReturnType<typeof setTimeout>;
     setTrialPollingStopped(false);
     const poll = async () => {
       try {
+        if (!current()) return;
         const history = await skillCreationService.listTrials(changeSetId);
         const updated = history.runs.find((run) => run.trial_id === trialResult.trial_id);
         if (!active) return;
@@ -75,32 +83,38 @@ export default function SkillDraftCard({ changeSetId, fallbackTitle }: Props) {
     };
     timer = setTimeout(() => void poll(), 3000);
     return () => { active = false; clearTimeout(timer); };
-  }, [changeSetId, trialResult?.trial_id, trialResult?.status, trialRefresh]);
+  }, [changeSetId, trialResult?.trial_id, trialResult?.status, trialRefresh, current, invalid]);
 
   const refresh = useCallback(async () => {
     try {
-      const latest = await changeSetService.get(changeSetId);
+      if (!current()) return;
+      const latest = await changeSetService.get(changeSetId, owner);
+      if (!current() || latest.id !== changeSetId) throw new Error();
       setChangeSet(latest);
       setForm(initialEdit(latest));
       try {
+        if (!current()) return;
         const history = await skillCreationService.listTrials(changeSetId);
         setTrialEnabled(history.enabled);
         const mostRecent = history.runs[0];
+        if (!mostRecent) setTrialResult(null);
         if (mostRecent) {
           setTrialResult(mostRecent);
-          setTrialFeedback(mostRecent.feedback_rating || null);
+
           setTrialKind(mostRecent.mode);
         }
       } catch {
+        setTrialResult(null);
         setTrialEnabled(false);
       }
       setError('');
     } catch {
+      setChangeSet(null);
       setError('暂时无法读取候选状态，请稍后刷新页面。');
     } finally {
       setPending((current) => current === 'load' ? null : current);
     }
-  }, [changeSetId]);
+  }, [changeSetId, current, owner]);
 
   useEffect(() => { void refresh(); }, [refresh]);
 
@@ -137,7 +151,7 @@ export default function SkillDraftCard({ changeSetId, fallbackTitle }: Props) {
     setTrialKind(kind);
     setTrialResult(null);
     setTrialError('');
-    setTrialFeedback(null);
+
     setTrialKey(null);
     if (kind === 'image') {
       try {
@@ -176,15 +190,19 @@ export default function SkillDraftCard({ changeSetId, fallbackTitle }: Props) {
   };
 
   const sendTrialFeedback = async (rating: 'helpful' | 'not_helpful') => {
-    if (!trialResult) return;
+    if (!current() || !trialResult?.trial_id || savingTrial || trialPending || trialFeedback === rating
+      || (trialResult.status && trialResult.status !== 'completed')) return;
+    setSavingTrial(true);
+    setTrialError('');
     try {
       await skillCreationService.feedback(trialResult.trial_id, rating);
-      setTrialFeedback(rating);
+      if (current()) setTrialResult(previous => previous === trialResult ? { ...previous, feedback_rating: rating } : previous);
     } catch {
-      setTrialError('反馈暂未保存，请稍后重试。');
-    }
+      if (current()) setTrialError('反馈暂未保存，请稍后重试。');
+    } finally { setSavingTrial(false); }
   };
 
+  if (invalid) return null;
   if (!changeSet) return (
     <div className="my-3 flex items-center gap-2 rounded-xl border border-border-default bg-surface px-4 py-3 text-sm text-text-secondary">
       {pending === 'load' && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
@@ -193,7 +211,7 @@ export default function SkillDraftCard({ changeSetId, fallbackTitle }: Props) {
   );
 
   const snapshot = changeSet.proposed_snapshot;
-  const content = (snapshot.content || {}) as Record<string, unknown>;
+  const content = (snapshot.content || {}) as Partial<SkillChatProposal['content']>;
   const status = changeSet.status;
   const awaiting = status === 'awaiting_approval';
   const applied = status === 'applied';
@@ -262,6 +280,7 @@ export default function SkillDraftCard({ changeSetId, fallbackTitle }: Props) {
         ) : (
           <>
             <p className="break-words text-sm text-text-primary">{String(snapshot.description || content.description || '尚未填写用途')}</p>
+            <SkillScopeSummary metadata={content.catalog_metadata || {}} assets={content.asset_summaries} variables={content.template_variables} />
             <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
               <div><div className="mb-1 text-text-tertiary">适用模式</div><div className="flex flex-wrap gap-1.5">{modes.map((mode) => <span key={mode} className="rounded-full bg-active px-2 py-1 text-text-secondary">{MODE_LABELS[mode] || mode}</span>)}</div></div>
               <div><div className="mb-1 text-text-tertiary">保存位置</div><div className="text-text-secondary">当前组织</div></div>
@@ -316,8 +335,8 @@ export default function SkillDraftCard({ changeSetId, fallbackTitle }: Props) {
             {trialResult.images?.map((image) => <img key={image.url} src={image.url} alt={image.name} className="max-h-96 max-w-full rounded-lg object-contain" />)}
             <div className="flex items-center gap-2 border-t border-border-default pt-2 text-xs text-text-secondary">
               <span>这次结果有帮助吗？</span>
-              <button type="button" disabled={trialResult.status === 'running'} onClick={() => void sendTrialFeedback('helpful')} aria-label="试用结果有帮助" className={cn('rounded-md p-1.5 hover:bg-active', trialFeedback === 'helpful' && 'text-accent')}><ThumbsUp className="h-4 w-4" /></button>
-              <button type="button" disabled={trialResult.status === 'running'} onClick={() => void sendTrialFeedback('not_helpful')} aria-label="试用结果没有帮助" className={cn('rounded-md p-1.5 hover:bg-active', trialFeedback === 'not_helpful' && 'text-accent')}><ThumbsDown className="h-4 w-4" /></button>
+              <button type="button" disabled={savingTrial || trialPending || !trialResult.trial_id || (!!trialResult.status && trialResult.status !== 'completed')} aria-pressed={trialFeedback === 'helpful'} onClick={() => void sendTrialFeedback('helpful')} aria-label="试用结果有帮助" className={cn('rounded-md p-1.5 hover:bg-active', trialFeedback === 'helpful' && 'text-accent')}><ThumbsUp className="h-4 w-4" /></button>
+              <button type="button" disabled={savingTrial || trialPending || !trialResult.trial_id || (!!trialResult.status && trialResult.status !== 'completed')} aria-pressed={trialFeedback === 'not_helpful'} onClick={() => void sendTrialFeedback('not_helpful')} aria-label="试用结果没有帮助" className={cn('rounded-md p-1.5 hover:bg-active', trialFeedback === 'not_helpful' && 'text-accent')}><ThumbsDown className="h-4 w-4" /></button>
               {trialFeedback && <span>已记录</span>}
             </div>
           </div>}

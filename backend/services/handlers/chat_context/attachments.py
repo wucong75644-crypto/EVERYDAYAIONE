@@ -1,18 +1,10 @@
-"""结构化附件元数据（XML <attachments> + status + 配对 <action> 行动指引）。
-
-设计依据：Anthropic prompt engineering — XML 锚点 + 每个 status 配对显式行动
-指引，避免模型跨段查 system prompt 拼信息。
-
-_STATUS_ACTIONS：单一事实来源（DRY），每个 status 必须有对应 action。
-"""
+"""Project current attachment facts without selecting a tool or granting access."""
 
 import html
 import json
 from typing import Any, Dict, List, Optional
 
 from loguru import logger
-
-from config.file_call_contract import FILE_ANALYZE_SELECTOR_GUIDANCE, file_analyze_arguments
 
 
 _DATA_EXTS = {".xlsx", ".xls", ".csv", ".tsv"}
@@ -24,18 +16,6 @@ _TEXT_EXTS = {
     ".txt", ".md", ".json", ".yaml", ".yml", ".xml", ".log",
     ".py", ".js", ".ts", ".html", ".css", ".sql",
 }
-
-# status → action 单一事实来源（修改时只动这里）
-_STATUS_ACTIONS: Dict[str, str] = {
-    "image": "图片已作为视觉输入，可直接查看内容，无需额外读取图片",
-    "raw": "调 file_analyze 转 Parquet（仅 .xlsx/.xls/.csv/.tsv 支持）",
-    "analyzed": "用 <parquet> 字段在 code_execute 中 pd.read_parquet 读取，不要重复 file_analyze",
-    "parquet": "用 <path> 字段在 code_execute 中 pd.read_parquet 读取",
-    "doc": "用 code_execute + PyPDF2/python-docx/python-pptx 读取",
-    "text": "用 code_execute 的 open() 读取工作区相对路径 path",
-    "binary": "未知文件类型，询问用户期望如何处理",
-}
-
 
 def _fmt_size(size: Any) -> str:
     if not size:
@@ -69,14 +49,20 @@ def attachment_status(name: str) -> str:
     return "text" if ext in _TEXT_EXTS else "binary"
 
 
-def attachment_action(status: str, *, visually_present: bool | None = None) -> str:
-    if status == "image" and visually_present is not True:
-        if visually_present is False:
-            return "图片未进入本条视觉输入；需要查看时按工作区路径用 file_search 定位图片。"
-        return "如图片已作为视觉输入，无需工具即可查看；需要补读时用 file_search 定位工作区图片。"
-    if status == "unavailable":
-        return "该素材不可用；如仍需要，请让用户重新选择。"
-    return _STATUS_ACTIONS[status]
+def current_derivatives(files, conversation_id):
+    if not conversation_id or not files:
+        return {}
+    from services.agent.file_path_cache import get_file_cache
+
+    try:
+        cache = get_file_cache(conversation_id)
+        return {path: derivative for item in files
+                if (path := item.get("workspace_path"))
+                and attachment_status(path) == "raw"
+                and (derivative := cache.attachment_parquet(path))}
+    except (OSError, ValueError):
+        logger.warning("Attachment derivative unavailable")
+        return {}
 
 
 def format_current_attachment_refs(
@@ -105,28 +91,13 @@ def format_attachments(
     org_id: Optional[str] = None,
     *,
     visible_image_ids: set[str] | None = None,
+    derivatives: dict[str, tuple[str, str]] | None = None,
 ) -> str:
-    """渲染结构化附件元数据(行业标准:状态 + 显式 action 行动指引)。
-
-    设计原则(对齐 OpenAI Assistants / Claude / Gemini):
-      - <id>: 短 ASCII file_id（fid_xxx），调工具时 LLM copy 这个，避免 pangu 化
-      - <name>: 文件名，AI 跟用户对话时引用（"我已读取《4月销售》..."）
-      - <path>: 沙盒内 open/pd.read_excel 读取用（沙盒已有去空格兜底）
-      - <status>: 状态码（image/raw/analyzed/parquet/doc/text/binary）
-      - <action>: 与 status 配对的最小化行动指引（单一事实来源 _STATUS_ACTIONS）
-      - <parquet>: 仅 analyzed 数据文件有,LLM 直接 pd.read_parquet 读
-    """
+    """Describe references, verified derivatives and actual visual delivery."""
     if not workspace_files:
         return ""
-
-    # 查 file_path_cache:已分析的数据文件拿 parquet 相对路径
-    cache = None
-    if conversation_id:
-        try:
-            from services.agent.file_path_cache import get_file_cache
-            cache = get_file_cache(conversation_id)
-        except Exception as e:
-            logger.warning(f"format_attachments: get_file_cache 失败 | {e}")
+    if derivatives is None:
+        derivatives = current_derivatives(workspace_files, conversation_id)
 
     lines: list[str] = ["", "", f"<attachments count=\"{len(workspace_files)}\">"]
 
@@ -138,13 +109,9 @@ def format_attachments(
         ext = _ext_of(raw_name)
 
         status = attachment_status(raw_name)
-        parquet_rel = None
-        if status == "raw" and cache and cache.is_analyzed(wp or raw_name):
+        parquet_rel = derivatives[wp][0] if status == "raw" and wp in derivatives else None
+        if parquet_rel:
             status = "analyzed"
-            entry = cache._resolve_entry(wp or raw_name)
-            if entry and entry.parquet:
-                import os.path
-                parquet_rel = f"staging/{os.path.basename(entry.parquet)}"
 
         lines.append("  <file>")
         file_id = None
@@ -152,9 +119,6 @@ def format_attachments(
             from services.agent.file_id import compute_fid
             file_id = compute_fid(org_id, wp)
             lines.append(f"    <id>{file_id}</id>")
-            if status == "raw":
-                arguments = json.dumps(file_analyze_arguments(file_id=file_id), ensure_ascii=False)
-                lines.append(f'    <read_call tool="file_analyze">{_esc(arguments)}</read_call>')
         lines.append(f"    <name>{name}</name>")
         if wp:
             lines.append(f"    <path>{_esc(wp)}</path>")
@@ -167,18 +131,13 @@ def format_attachments(
         if parquet_rel:
             lines.append(f"    <parquet>{_esc(parquet_rel)}</parquet>")
         lines.append(f"    <status>{status}</status>")
-        visually_present = None if visible_image_ids is None else file_id in visible_image_ids
-        lines.append(f"    <action>{attachment_action(status, visually_present=visually_present)}</action>")
+        if status == "image" and visible_image_ids is not None:
+            visible = "true" if file_id in visible_image_ids else "false"
+            lines.append(f"    <visually_present>{visible}</visually_present>")
         lines.append("  </file>")
 
     lines.append("</attachments>")
-    lines.append("")
-    lines.append("【附件使用规则】")
-    lines.append("- 调工具(file_analyze/file_delete 等)时，file_id 参数必须 copy `id` 字段（fid_xxx）")
-    lines.append("- " + FILE_ANALYZE_SELECTOR_GUIDANCE)
-    lines.append("- 回复用户、生成图表标题、说明分析对象时，引用 `name` 字段")
-    lines.append("- 沙盒 code_execute 内读取数据时，用 `path` 字段（如 pd.read_excel(path)）")
-    lines.append("- 已治理数据文件直接 pd.read_parquet(`parquet` 字段)；不要重复 file_analyze")
+    lines.append("id 是本条附件的 file_id，path 是工作区相对路径。附件记录不代表已读取内容或取得操作权限。")
     return "\n".join(lines)
 
 
@@ -197,27 +156,13 @@ def build_workspace_prompt(
     workspace_files: List[Dict[str, Any]],
     conversation_id: Optional[str] = None,
     org_id: Optional[str] = None,
+    *, derivatives: dict[str, tuple[str, str]] | None = None,
 ) -> str:
-    """渲染工作区文件清单（注意力锚点 system message）。
-
-    设计原则（与 attachments XML 解耦）：
-      - 只声明附件存在 + 状态分类（元事实），让模型在含糊指代下保持注意力
-      - 不硬编码工具名（file_analyze/code_execute）— 工具调用方式见 attachments XML 的 <action>
-      - 状态来自 file_path_cache，与 attachments XML 的 <status> 保持一致
-
-    数据驱动依据：含糊指代场景（"再算下"）下，独立 system message 能提供额外的
-    注意力锚点，将 PASS 率从 80% 推到 100%（compare_description_fix.py 实测）。
-    """
+    """Summarize the same current attachments without prescribing operations."""
     if not workspace_files:
         return ""
-
-    cache = None
-    if conversation_id:
-        try:
-            from services.agent.file_path_cache import get_file_cache
-            cache = get_file_cache(conversation_id)
-        except Exception as e:
-            logger.warning(f"build_workspace_prompt: get_file_cache 失败 | {e}")
+    if derivatives is None:
+        derivatives = current_derivatives(workspace_files, conversation_id)
 
     from services.agent.file_id import compute_fid
 
@@ -232,8 +177,7 @@ def build_workspace_prompt(
         if ext in _IMG_EXTS:
             kind = "图片"
         elif ext in _DATA_EXTS:
-            is_analyzed = cache.is_analyzed(wp or raw_name) if cache else False
-            kind = "数据文件（已分析）" if is_analyzed else "数据文件（待治理）"
+            kind = "数据文件（已分析，存在同版派生文件）" if wp in derivatives else "数据文件"
         elif ext == ".parquet":
             kind = "Parquet 数据"
         elif ext in _PDF_EXTS or ext in _WORD_EXTS or ext in _PPT_EXTS:
@@ -247,3 +191,99 @@ def build_workspace_prompt(
         lines.append(f"  - {fid_prefix}{raw_name}{size_suffix} — {kind}")
 
     return "\n".join(lines)
+
+def bind_derivatives(message, xml, derivatives):
+    """Keep only version proof and the generated suffix boundary in the checkpoint."""
+    from services.task_execution.reducer import digest
+    message['_attachment_versions'] = {
+        'length': len(xml), 'digest': digest(xml),
+        'files': {path: version for path, (_, version) in derivatives.items()},
+    }
+
+
+def project_derivatives(messages, context, conversation_id):
+    """Enrich only the authenticated suffix of a wire copy. The base contains no derived paths."""
+    from services.task_execution.reducer import digest
+    from services.tools.resource_access import ResourceAccessBoundary
+    from services.agent.file_path_cache import get_file_cache
+
+    for index, original in enumerate(messages):
+        if '_attachment_versions' not in original:
+            continue
+        message = messages[index] = dict(original)
+        proof = message.pop('_attachment_versions')
+        if not context or not context.resource_access or not isinstance(proof, dict):
+            continue
+        content = message['content']
+        text = content[0].get('text') if isinstance(content, list) and content else content
+        length = proof.get('length')
+        if not isinstance(text, str) or type(length) is not int or not 0 < length <= len(text):
+            continue
+        suffix = text[-length:]
+        if digest(suffix) != proof.get('digest') or not isinstance(proof.get('files'), dict):
+            continue
+        boundary = ResourceAccessBoundary.from_dict(context.resource_access)
+        cache = get_file_cache(conversation_id)
+        parts = suffix.split('  <file>')
+        for i, block in enumerate(parts[1:], 1):
+            if '<status>raw</status>' not in block:
+                continue
+            path = html.unescape(block.partition('<path>')[2].partition('</path>')[0])
+            if not path or path not in proof['files'] or not boundary.permits('read', path):
+                continue
+            current = cache.attachment_parquet(path)
+            if current and current[1] == proof['files'][path]:
+                parts[i] = block.replace('<status>raw</status>',
+                    f'<parquet>{_esc(current[0])}</parquet>\n    <status>analyzed</status>')
+        projected = text[:-length] + '  <file>'.join(parts)
+        message['content'] = ([dict(content[0], text=projected), *content[1:]]
+                              if isinstance(content, list) else projected)
+
+
+def refresh_legacy_attachments(messages, original_text, files, org_id):
+    """Rebuild only a legacy replay block tied to this input and its ordered references."""
+    from services.agent.file_id import compute_fid
+    from services.handlers.chat_context.content_extractors import strip_attachments_xml
+
+    if not files or not isinstance(original_text, str):
+        return
+    for index in reversed(range(len(messages))):
+        message = messages[index]
+        role = message.get('role')
+        if role not in ('user', 'system'):
+            continue
+        content = message.get('content')
+        text = content[0].get('text') if isinstance(content, list) and content and isinstance(content[0], dict) else content
+        prefix = original_text + '\n\n' if role == 'user' else ''
+        if not isinstance(text, str) or not text.startswith(prefix + f'<attachments count="{len(files)}">\n'):
+            continue
+        suffix = text[len(prefix):]
+        xml, footer, _ = suffix.partition('</attachments>\n\n【附件使用规则】\n- 调工具(')
+        blocks = xml.split('  <file>\n')[1:]
+        if not footer or len(blocks) != len(files) or not suffix.endswith('不要重复 file_analyze'):
+            continue
+        for item, block in zip(files, blocks):
+            path = item.get('workspace_path')
+            if (not path or f'<id>{compute_fid(org_id, path)}</id>' not in block
+                    or f'<path>{_esc(path)}</path>' not in block or '<action>' not in block):
+                break
+        else:
+            fresh = format_attachments(files, org_id=org_id, derivatives={}).strip()
+            projected = strip_attachments_xml(text, generated_suffix=suffix) + fresh
+            message['content'] = ([dict(content[0], text=projected), *content[1:]]
+                                  if isinstance(content, list) else projected)
+            # The host renders the workspace before history. Only replace the
+            # exact ordered list for the same proven XML, never a user's copy.
+            neutral = build_workspace_prompt(files, org_id=org_id, derivatives={})
+            for earlier in messages[:index]:
+                if earlier.get('role') != 'system':
+                    break
+                old = earlier.get('content')
+                if not isinstance(old, str):
+                    continue
+                normalized = old.replace(' — 数据文件（已分析）', ' — 数据文件').replace(
+                    ' — 数据文件（待治理）', ' — 数据文件')
+                if normalized == neutral:
+                    earlier['content'] = neutral
+                    break
+            return

@@ -340,3 +340,38 @@ async def test_real_media_tool_lifecycle_admits_once_and_replays_receipt_without
         assert c.execute('SELECT credits FROM users WHERE id=%s',(f['user'],)).fetchone()[0]==100
         saved=c.execute('SELECT state FROM conversation_turn_checkpoints WHERE task_id=%s',(f['task'],)).fetchone()[0]
         assert saved['opaque_context']=={'keep':True} and saved['messages']==[{'role':'system','content':'原上下文'}]
+
+
+def test_rejection_verifier_stays_bound_to_explicit_nonacceptance(video_db):
+    """Exercise the transaction predicate itself, including replay of pre-migration data."""
+    op = {'tool_name': 'generate_video', 'capability': 'platform.generate_video'}
+    meta = dict(accepted=False, completed=False, submission_state='not_accepted')
+    result = {'kind': 'agent', 'status': 'error', 'audit': {'tool_name': 'generate_video'},
+              'raw': {'status': 'error', 'metadata': meta},
+              'execution': dict(status='succeeded', handler_started=True, cancelled=False,
+                                cached=False, replayed=False)}
+
+    def rejected(c, change):
+        data = deepcopy(result)
+        data['raw']['metadata'].update(change)
+        return c.execute('SELECT public.agent_task_rejection_verified(%s,%s)',
+                         (Jsonb(op), Jsonb({'tool_result': data}))).fetchone()[0]
+
+    def definition(c):
+        return c.execute("""SELECT oid,proowner,proacl,prosecdef,pg_get_functiondef(oid)
+            FROM pg_proc WHERE oid='public.agent_task_video_rejection_verified(jsonb)'::regprocedure""").fetchone()
+
+    name = '397_agent_task_video_rejection_evidence'
+    with psycopg.connect(video_db) as c:
+        before = definition(c)
+        c.execute((ROOT / 'migrations' / f'{name}.sql').read_text())
+        assert definition(c)[:4] == before[:4]
+        c.execute('SET LOCAL ROLE everydayai')
+        assert rejected(c, {})
+        assert rejected(c, {'task_id': None, 'message_id': None})
+        for conflict in ({'accepted': True}, {'completed': True}, {'submission_state': 'uncertain'},
+                         {'task_id': str(uuid4())}, {'message_id': str(uuid4())}):
+            assert not rejected(c, conflict)
+        c.execute('RESET ROLE')
+        c.execute((ROOT / 'migrations' / 'rollback' / f'{name}_rollback.sql').read_text())
+        assert definition(c) == before

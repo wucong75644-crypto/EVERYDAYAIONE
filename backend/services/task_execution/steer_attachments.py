@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
-from services.handlers.chat_context.attachments import attachment_action, attachment_status
+from services.handlers.chat_context.attachments import attachment_status
 from services.file_resources import FileTargetResolver, file_version
 
 
@@ -83,12 +83,8 @@ def project(owner, attachments, *, visual_budget):
                 record['status'] = 'binary' if status == 'image' else status
         except (ValueError, PermissionError, OSError):
             record = {'kind': item.kind, 'name': record['name'], 'status': 'unavailable'}
-        action = attachment_action(record['status'], visually_present=record.get('visually_present'))
-        if record['status'] == 'raw':
-            action += '。先用 file_search 按 path 定位表格，再复制搜索结果提供的 read_call。'
-        record['action'] = action
         records.append(record)
     return (
-        '\n本条补充上传的素材来自工作区。按每项 action 使用，path 是工作区相对路径；'
+        '\n本条补充上传的素材来自工作区。path 是工作区相对路径，reference 标识本次核实的版本。'
         '网页工具的 url 和 url_ref 不接收这些文件定位。\n'
     ) + json.dumps(records, ensure_ascii=False), images

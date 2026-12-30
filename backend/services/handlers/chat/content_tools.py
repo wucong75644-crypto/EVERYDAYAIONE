@@ -16,7 +16,19 @@ from services.tools.runtime_context import _check_identity
 DISCOVER = 'find_available_tools'
 READ = 'read_conversation_text'
 from services.task_execution.image_history import TOOL as LIST_IMAGES, SCHEMA as LIST_IMAGES_SCHEMA
-CONTROLS = frozenset({DISCOVER, READ, LIST_IMAGES, 'respond_without_execution', 'resolve_request_target'})
+CONTROLS = frozenset({DISCOVER, READ, LIST_IMAGES, 'respond_without_execution'})
+
+
+def planner_controls(runtime):
+    from services.task_execution.request_resolution import ordinary_chat, SELECT
+    return () if ordinary_chat(runtime) else (SELECT,)
+
+
+def controls(runtime):
+    return CONTROLS.union(planner_controls(runtime))
+
+
+
 INPUT_TOOLS = frozenset({'generate_video', 'generate_image', 'code_execute'})
 MEDIA_TOOLS = frozenset({'generate_video', 'generate_image'})
 STATE = '_chat_content_tools'
@@ -81,6 +93,24 @@ def repeats_saved_image(request, runtime=None):
     return semantic_intent(request, runtime) == 'repeat'
 
 
+def regeneration_input(runtime, message_id):
+    """Derive a repeat identity only from the delivered and consumed user window."""
+    from services.task_execution.user_changes import turn_events
+    from services.task_execution.request_window import input_guard
+    from services.task_execution.contracts import TaskError
+    guard = input_guard(runtime, input_only=True)
+    if not guard or not message_id:
+        return None
+    try:
+        guard()
+    except TaskError:
+        return None
+    changes = turn_events(runtime, include_receipt=False)
+    if changes:
+        return str(changes[-1].event_id)
+    return str(message_id)
+
+
 def image_regeneration_variant(request, evidence=None, runtime=None):
     """Bind a semantic repeat to the authenticated input, never to matching words."""
     text = ' '.join(part.text for part in request.content if part.type == 'text').strip()
@@ -126,6 +156,27 @@ def bind_image_selection(runtime, request, state, reference):
 
     selection = content_objects.ImageContentReference.model_validate(reference)
     evidence = selection.regenerate
+    from services.task_execution.request_resolution import ordinary_chat
+    if ordinary_chat(runtime):
+        if evidence is None:
+            return reference, {}
+        receipt = content_objects.content_image_receipts(state).get((selection.artifact_id, selection.item_index))
+        event = regeneration_input(runtime, image_input_id(request))
+        if (not event or not receipt or receipt['status'] != 'completed'
+                or getattr(runtime, 'task_image_completion', None) is not None):
+            raise ValueError('CONTENT_IMAGE_REGENERATION_UNCONFIRMED')
+        previous = [op for op in state.operations if op.status == 'completed'
+                    and op.receipt_ref == 'task:' + receipt.get('image_task_id', '')]
+        if len(previous) != 1:
+            raise ValueError('CONTENT_IMAGE_REGENERATION_UNCONFIRMED')
+        operation, = previous
+        if str(operation.owner_task_id) == str(runtime.task_id):
+            from services.task_execution.reducer import digest
+            inputs = {b.input_sha256 for b in state.call_bindings if b.step_id == operation.step_id}
+            if not inputs or None in inputs or digest(sorted(runtime.task_direct_seen)) in inputs:
+                raise ValueError('CONTENT_IMAGE_REGENERATION_UNCONFIRMED')
+        selected = selection.model_dump(mode='json', exclude={'regenerate'}, exclude_none=True)
+        return content_objects.repeat_image_reference(state, selected), {'variant_id': f'regenerate:{event}'}
     if getattr(runtime, 'task_image_completion', None) is not None or has_newer_image_input(runtime):
         if evidence is not None:
             raise ValueError('CONTENT_IMAGE_REGENERATION_UNCONFIRMED')
@@ -454,8 +505,8 @@ READ_SCHEMA = schema(READ, '在当前会话固定历史中读取资料。修订�
                  '每个待修改条目均须先成功读取。后台记录当前输入、版本和条目；历史摘要不能代替读取。'
                  '按原图重做用image_task_id读取所选成图的原始输入、实际提示词和规格。查询当前任务内已登记的图片受理或结果用image_task_status。'
                  '用message_id查看指定消息。定位历史图时设list_images=true，仅返回图片分组和定位。图片序号只在所属消息或成果组内有效，仍有多个候选时请用户选择。'
-                 '最近目录不是全部历史；找更早图片或未知消息时先用list_conversation_images分页查询，核图后选择其image_ref。'
-                 '模型需要看图分析时用view_image。用户要看旧图时用show_image交付，两个参数都复制所选图片的reference。view_image只供模型看图，不向用户发图；show_image成功并保存本轮图片内容块才算交付。结构化image_action=analyze时不回显；display_existing时后台可直接交付，收到delivered_existing后不要重复展示。只读动作不会提交生成。'
+                 '最近目录不是全部历史；未列出不代表不存在。历史图按实际来源核实后选择其image_ref。'
+                 '核图和展示分别使用本次定义中提供的参数，复制所选图片的reference。核图只供模型分析，不向用户发图；实际展示成功并保存本轮图片内容块才算交付。只读动作不会提交生成。'
                  'text_exact/text_exacts读取逐字片段。'
                  '执行已登记稿件时把其content_source交给目标工具。' + READ_MODE_GUIDANCE,
            {'content_source': ContentReadReference.model_json_schema(),
@@ -483,9 +534,79 @@ READ_PARAMETERS['oneOf'] = [
 ]
 
 
+def _browse(*args, **kwargs):
+    from .catalog_browse import browse
+    return browse(*args, **kwargs)
+
+
+def _usage(*args, **kwargs):
+    from .catalog_usage import usage
+    return usage(*args, **kwargs)
+
+
+def _recovery(*args, **kwargs):
+    from .catalog_recovery import recovery
+    return recovery(*args, **kwargs)
+
+
+CATALOG_READERS = {'browse': _browse, 'usage': _usage, 'recovery': _recovery}
+DISCOVERY_SCHEMA = schema(
+    DISCOVER,
+    '查找当前可用工具。单传 query（精确工具名或简短目标）查找候选。'
+    '只读浏览用 mode=browse，省略 category 列分类，传返回的分类列工具。'
+    '续页保持原分类并传 next_cursor 为 cursor。'
+    '查用法与示例用 mode=usage、tool（工具名），可指定 action（动作名）。'
+    '查恢复案例用 mode=recovery、tool、error_code（公开错误标识），可指定 action 和原调用 call_id。'
+    '分开查询。浏览和查例不加载工具、不查单、不重发，调用以实际提供的定义为准。',
+    {'query': {'type': 'string', 'minLength': 1, 'maxLength': 160},
+     'mode': {'type': 'string', 'enum': list(CATALOG_READERS)},
+     'tool': {'type': 'string', 'minLength': 1, 'maxLength': 160},
+     'action': {'type': 'string', 'minLength': 1, 'maxLength': 160},
+     'error_code': {'type': 'string', 'minLength': 1, 'maxLength': 160},
+     'call_id': {'type': 'string', 'minLength': 1, 'maxLength': 256},
+     'category': {'type': 'string', 'minLength': 1, 'maxLength': 128},
+     'cursor': {'type': 'string', 'minLength': 1, 'maxLength': 256}},
+)
+
+
+def lookup_error(args):
+    """The native and replay paths also enforce the current control contract."""
+    from services.tools.model_contracts import offered_argument_error
+    parameters = DISCOVERY_SCHEMA['function']['parameters']
+    rejection = offered_argument_error(DISCOVER, args, parameters)
+    if rejection:
+        return {'ok': False, **json.loads(rejection)}
+    mode = args.get('mode')
+    if mode == 'recovery':
+        fields = {'mode', 'tool', 'action', 'error_code', 'call_id'}
+    elif mode == 'usage':
+        fields = {'mode', 'tool', 'action'}
+    elif mode == 'browse':
+        fields = {'mode', 'category', 'cursor'}
+    elif mode is None:
+        fields = {'query'}
+    else:
+        fields = {'mode'}
+    if (mode is None and 'query' not in args) or (mode is not None and mode not in CATALOG_READERS):
+        field = 'mode'
+    elif mode in ('usage', 'recovery') and not args.get('tool', '').strip():
+        field = 'tool'
+    elif mode == 'recovery' and not args.get('error_code', '').strip():
+        field = 'error_code'
+    elif mode == 'recovery' and 'call_id' in args and not args['call_id'].strip():
+        field = 'call_id'
+    elif mode in ('usage', 'recovery') and 'action' in args and not args['action'].strip():
+        field = 'action'
+    else:
+        field = next((key for key in args if key not in fields), None)
+    if field is None:
+        return None
+    return {'ok': False, 'code': 'MODEL_TOOL_ARGUMENTS_INVALID', 'field': field,
+            'submission_state': 'not_dispatched', 'message': DISCOVERY_SCHEMA['function']['description']}
+
+
 SCHEMAS = (
-    schema(DISCOVER, '查找当前可用工具。用精确工具名或简短目标查找，只返回当前权限范围内的匹配项。后续按实际提供的定义调用；没有匹配时不要猜工具名。',
-           {'query': {'type': 'string', 'minLength': 1, 'maxLength': 160}}, ('query',)),
+    DISCOVERY_SCHEMA,
     READ_SCHEMA,
     LIST_IMAGES_SCHEMA,
 )
@@ -538,7 +659,9 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
             original['function']['parameters'] = _authoring_schema(original['function']['parameters'])
             from services.task_execution.content_block_contract import examples
             original['function']['parameters']['examples'] = examples(execution_requested=execution_requested)
-        if name == 'save_task_text' and not server_image_plan and (reuse_source or revise_saved or first_delivery or current_images or writing_new):
+        if name == 'save_task_text' and not server_image_plan and (
+                reuse_source or revise_saved or first_delivery
+                or writing_new or (current_images and not saved_text_available)):
             # Project the same backend action. The first turn has no historical
             # source to recover; an explicit follow-up already has its source.
             tool = copy.deepcopy(original)
@@ -647,7 +770,7 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
                 '直接把该条的content_source作为同名参数提交，无需重新保存。'
                 '后台逐字读取选中条目的原文及已确定的执行规格；受理后由页面展示进度和结果。'
                 + (' 已绑定的图自动复用。继续其余条目时跳过已有受理或结果的项；用户明确换图时只替换此次参考图。'
-                   '用户明确要求按同一方案再生成时，使用同一 content_source，并填写 regenerate 为本轮完整原话。'
+                   '用户明确要求重做已完成项时，使用同一 content_source 并在 regenerate 填写重做要求。查询或重试原单时省略。'
                    '每次调用处理一张图。多张已选且相互独立的图片按条目顺序在同一轮提交各自的调用。' + SIZE_GUIDANCE
                    if name == 'generate_image' else ' 仅接受文字脚本，不传图片素材；不支持视频剪辑。')
             )
@@ -694,7 +817,7 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
                 if definitions:
                     projected['$defs'] = definitions
                 tool['function']['description'] += (
-                    ' 用户要求创作单张新图时，单独调用本工具传draft。'
+                    ' 创作单张新图时用 draft 提供创作要求。'
                     '用户指定已有提示词时先定位原稿，找不到就请用户补充。'
                     '填写完整创作要求body，并按draft.materials的字段说明绑定所用图片。'
                     '画布与分辨率由后台依据用户明确要求、编辑底图和默认规则确定；'
@@ -722,50 +845,148 @@ def discover(context, query, blocked=(), *, registry=None):
     return discover_by_key(context, discovery_key(query), blocked, registry=registry)
 
 
-def discover_by_key(context, query: str, blocked=(), *, registry=None):
+# Compatibility only. New terms belong to their registered action.
+_LEGACY_ALIASES = {
+    'generate_image': ('生图', '换背景', '改图', '修图', '抠图', '做图'),
+    'file_delete': ('删除文件', '删文件', '删除一个文件', '删除这个文件'),
+    'restore_file': ('恢复文件', '找回文件', '撤销删除'),
+    'file_search': ('找文件', '搜索文件', '查找文件'),
+    'file_analyze': ('分析文件', '读取文件', '查看文件'),
+    'code_execute': ('word', 'docx', '沙盒', '导出报告'),
+    'web_search': ('搜索网页', '上网查', '网上找', '搜索互联网'),
+    'manage_scheduled_task': ('定时任务', '定时提醒'),
+}
+_LEGACY_OBJECTS = {'generate_video': ('视频', '短片', 'video'), 'generate_image': ('图片', 'image')}
+_LEGACY_ACTION_ALIASES = {'manage_scheduled_task': {'create': ('设置提醒',)}}
+
+
+def _legacy_score(spec, description, query, words, actions, terms):
+    """Prefer a leading alias over incidental mentions in other legacy entries."""
+    aliases = _LEGACY_ALIASES.get(spec.name, ())
+    for action, bound_aliases in _LEGACY_ACTION_ALIASES.get(spec.name, {}).items():
+        if actions and action in actions:
+            aliases += bound_aliases
+    if aliases and any(term.startswith(aliases) for term in terms):
+        return 2, 4
+    objects = _LEGACY_OBJECTS.get(spec.name, ())
+    score = len(words.intersection(spec.name.split('_')).difference(objects))
+    score += 4 * sum(alias in query for alias in aliases)
+    if len(query) >= 2:
+        text = description.casefold()
+        # Existing schemas use separate exclusion and template sections.
+        if objects or query in text:
+            positive = text.partition('不要用于：')[0]
+            for obj in objects:
+                if obj in terms:
+                    return 2, 4
+                # A bare media noun embedded in another phrase is insufficient.
+                # Check the complete remaining phrase against the supported use.
+                rest = query.removesuffix(obj).removeprefix(obj).strip()
+                if rest and rest != query and rest in positive.partition('\n')[0]:
+                    return 1, 4
+            if any(query in paragraph for paragraph in positive.split('\n\n') if '范本:' not in paragraph):
+                score += 2
+    return (1, score) if score else (0, 0)
+
+
+def _reviewed_rank(entry, query):
+    # Never compose an action from one entry with an object from another.
+    # Bare objects and standalone verbs are exact search terms, not evidence
+    # for every longer phrase that mentions them.
+    for action in entry.actions:
+        for obj in entry.objects:
+            if ((query.startswith(action) and obj in query[len(action):])
+                    or query.endswith((obj + action, obj + ' ' + action))):
+                return 4
+    if query in entry.purposes or query in entry.aliases:
+        return 3
+    if query in entry.actions or query in entry.objects:
+        return 2
+    return 0
+
+
+def offer_summary(description):
+    return description.splitlines()[0][:240]
+
+
+def visible_offer(spec, context, *, registry, policy, blocked, offers):
+    """Project a searchable/browsable summary against sampled and current permissions."""
+    from services.tools.model_contracts import describe_offer
+    # Existing domain-specific entrypoints retain their own routing prerequisites.
+    if (spec.exposure is not Exposure.PUBLIC or spec.name in blocked
+            or spec.name in {'plan_ecommerce_images', 'get_conversation_context', 'image_agent'}
+            or not registry.check_access(spec.name, context, policy=policy).allowed):
+        return None
+    actions = policy.offered_actions(spec, context)
+    # Search only the actions shared by the sampled and live definitions.
+    # Apply this before scoring so a withdrawn action cannot consume a slot.
+    properties = None
+    sampled = offers.get(spec.name) if offers is not None else None
+    if sampled is not None:
+        properties = sampled.get('parameters', {}).get('properties', {})
+        if actions is not None:
+            sent = properties.get('action', {}).get('enum', ())
+            actions = {key: value for key, value in actions.items() if key in sent}
+    description = describe_offer(spec, context, actions)
+    if description is None:
+        return None
+    if sampled is not None and actions is None:
+        summary = sampled.get('description') or description
+        for key, _, guidance in spec.policy_rules.optional_effects:
+            if key not in properties or guidance not in description:
+                summary = summary.replace(guidance, '')
+        description = summary
+    description = description or spec.name
+    return description, actions, properties
+
+
+def discover_by_key(context, query: str, blocked=(), *, registry=None, offers=None):
     # Length applies before casefold, which may expand Unicode characters.
-    from services.tools.model_contracts import offered_description
     registry = registry or build_tool_catalog()
     policy = ToolPolicy(registry)
+    # Syntactic, independent of whether a hidden tool with this name exists.
+    identifier = re.fullmatch(r'[a-z0-9_.-]*[_.-][a-z0-9_.-]*', query)
+    # Retain the full search key, and recognize additional list elements for
+    # recall only. Never parse the user message or infer an execution order.
+    terms = (query,)
+    if not identifier:
+        parts = re.split(r'[,，、;；+&]|以及|并且|并|和|与|或|\b(?:and|or)\b', query)
+        if len(parts) > 1 and all(part.strip() for part in parts):
+            terms += tuple(part.strip() for part in parts)
     words = set(re.findall(r'[a-z0-9]+', query))
-    aliases = {
-        'generate_video': ('视频', '短片', 'video'),
-        'generate_image': ('生图', '图片', 'image', '换背景', '改图', '修图', '抠图', '做图'),
-        'file_delete': ('删除文件', '删文件', '删除一个文件', '删除这个文件'),
-        'restore_file': ('恢复文件', '找回文件', '撤销删除'),
-        'file_search': ('找文件', '搜索文件', '查找文件'),
-        'file_analyze': ('分析文件', '读取文件', '查看文件'),
-        'code_execute': ('word', 'docx', '沙盒', '导出报告'),
-        'web_search': ('搜索网页', '上网查', '网上找', '搜索互联网'),
-        'manage_scheduled_task': ('定时任务', '定时提醒', '设置提醒'),
-    }
     matches = []
     exact_matches = []
+    leading_alias = False
     for spec in registry.specs():
-        # Existing domain-specific entrypoints retain their own routing prerequisites.
-        if (spec.exposure is not Exposure.PUBLIC or spec.name in blocked
-                or spec.name in {'plan_ecommerce_images', 'get_conversation_context', 'image_agent'}
-                or not registry.check_access(spec.name, context, policy=policy).allowed):
+        exact = query in (spec.name.casefold(), spec.capability)
+        if not exact and (identifier or exact_matches):
             continue
-        description = offered_description(spec, context, policy)
-        if description is None:
+        visible = visible_offer(spec, context, registry=registry, policy=policy, blocked=blocked, offers=offers)
+        if visible is None:
             continue
-        description = description or spec.name
-        exact = query in (spec.name, spec.capability)
+        description, actions, properties = visible
         if exact:
-            exact_matches.append({'name': spec.name, 'description': description.splitlines()[0][:240]})
+            exact_matches.append({'name': spec.name, 'description': offer_summary(description)})
             continue
-        name_words = set(spec.name.split('_'))
-        score = len(words & name_words)
-        score += 4 * sum(alias in query for alias in aliases.get(spec.name, ()))
-        if len(query) >= 2 and query in description.casefold():
-            score += 2
-        if score:
-            matches.append((score, spec.name, description.splitlines()[0][:240]))
-    if exact_matches or re.fullmatch(r'[a-z0-9]+(?:[_.][a-z0-9]+)+', query):
+        if spec.discovery:
+            entries = registry.discovery_entries(spec, context, actions=actions)
+            if properties is not None and spec.policy_rules.optional_effects:
+                entries = [e for e in entries if e.action is None or e.action in properties]
+            rank = max((_reviewed_rank(entry, term) for entry in entries for term in terms), default=0)
+            if rank:
+                rank += 1  # Reviewed matches precede both legacy tiers.
+            score = 0
+        else:
+            rank, score = _legacy_score(spec, description, query, words, actions, terms)
+            leading_alias |= rank == 2
+        if rank:
+            matches.append((-rank, -score, spec.name, offer_summary(description)))
+    if exact_matches:
         return exact_matches[:5]
+    if leading_alias:
+        matches = [m for m in matches if m[0] < -1]
     return [{'name': name, 'description': description}
-            for _, name, description in sorted(matches, key=lambda row: (-row[0], row[1]))[:5]]
+            for _, _, name, description in sorted(matches)[:5]]
 
 
 def select_text_fragments(messages, arguments):
@@ -1091,27 +1312,6 @@ def source_text(db, task_id, context, args):
     return result
 
 
-def historical_image_source(db, request, context):
-    from types import SimpleNamespace
-    from services.task_execution.content_objects import source_images_from_message
-    from services.task_execution.image_resources import native_resolver
-
-    native = native_resolver(SimpleNamespace(db=db), request, context)
-    query = db.table('messages').select('id,role,content').eq(
-        'conversation_id', context.conversation_id).eq('message_kind', 'conversation').eq(
-        'status', 'completed').in_('role', ['assistant', 'user']).lte(
-        'context_revision', native.base_revision).neq('id', native.input_message_id)
-    query = query.eq('org_id', context.org_id) if context.org_id else query.is_('org_id', 'null')
-    history = query.order('context_revision', desc=True).limit(8).execute().data or []
-    has_reply = False
-    for row in history:
-        if row['role'] == 'assistant':
-            has_reply = True
-        elif has_reply and source_images_from_message(row):
-            return True
-    return False
-
-
 def _author_input(db, task_id, context, message_id):
     from types import SimpleNamespace
     from services.task_execution.image_resources import native_resolver
@@ -1211,60 +1411,131 @@ def semantic_context(request, runtime=None):
     return ImageRequestContext.model_validate(raw)
 
 
-def _references_lookup(arguments, sources):
+def references_lookup(arguments, sources, *, discovery=False):
     # Only a reference to a specific lookup output is a dependency. Search
     # terms may themselves discuss tool names or template syntax.
-    for value in arguments.values():
+    values = list(arguments.values())
+    while values:
+        value = values.pop()
+        if isinstance(value, dict):
+            values.extend(value.values())
+        elif isinstance(value, list):
+            values.extend(value)
         if not isinstance(value, str):
+            continue
+        if not discovery and '${' not in value and '{{' not in value:
             continue
         for source in sources:
             # A bare dotted string may be a filename. Only the discovery
             # receipt's own fields identify a path outside explicit references.
             root = re.escape(source)
             suffix = r'(?:\.[\w-]+|\[\d+\])*'
-            field = r'\.(?:ok|status|code|message|tools|recovery)'
+            field = r'\.(?:ok|status|code|message|tools(?:\[\d+\](?:\.\w+)*)?|recovery)'
             reference = root + suffix
-            if (re.fullmatch(root + field + suffix, value.strip())
-                    or re.search(r'\$\{\s*' + reference + r'\s*\}', value)
-                    or re.search(r'\{\{\s*' + reference + r'\s*\}\}', value)):
+            if discovery and re.fullmatch(root + field, value.strip()):
                 return True
+            # Count immediately preceding slashes in the decoded string.
+            # An odd one escapes this token only. A later real reference still binds.
+            expression = rf'\$\{{\s*{reference}\s*\}}|\{{\{{\s*{reference}\s*\}}\}}'
+            for match in re.finditer(expression, value):
+                start = match.start()
+                while start and value[start - 1] == '\\':
+                    start -= 1
+                if (match.start() - start) % 2 == 0:
+                    return True
     return False
 
 
-def discovery_read_batch(calls, registry):
-    """Keep the entire barrier for mixed controls and potential effects."""
-    from services.tools.model_contracts import REVIEWED_MODEL_TOOLS
+def observation_batch(calls):
+    controls = {c['name'] for c in calls} & CONTROLS
+    return bool(controls and controls <= {LIST_IMAGES, READ, DISCOVER}
+                and any(c['name'] not in controls for c in calls))
 
+
+def dependency_rejection():
+    return dict(ok=False, accepted=False, code='TOOL_INPUT_DEPENDENCY_UNAVAILABLE',
+                submission_state='not_dispatched', message='本项依赖的输入或同一次确认未通过核验。')
+
+
+def dependent_ids(calls, failed, *, proposal_arguments=None):
+    """Trace actual input dependencies, including one decision covering several items."""
+    from services.task_execution.content_objects import SAVE
+    from services.task_execution.direct_loop import content_reference
+
+    from services.tools.argument_validation import proposal_input
+
+    blocked = set(failed)
+    if not blocked or len(calls) == 1:
+        return blocked
+    arguments = {}
+    documents = {}
+    confirmations = set()
+    writes = set()
     for call in calls:
-        name = call['name']
-        if name == DISCOVER:
+        key = call['id']
+        try:
+            args = proposal_input(call, proposal_arguments)
+        except (ValueError, TypeError, RecursionError):
             continue
-        spec = registry.get(name)
-        if (not spec or not spec.static_safe_read or not spec.parallelizable
-                or not spec.core or not spec.policy_rules.plan_allowed
-                or spec.exposure != Exposure.PUBLIC or name not in REVIEWED_MODEL_TOOLS):
-            return False
-    return True
+        if not isinstance(args, dict):
+            continue
+        arguments[key] = args
+        if call['name'] == 'generate_image' and 'confirmation_proposal' in args:
+            confirmations.add(key)
+        if call['name'] == SAVE:
+            writes.add(key)
+        ref = content_reference(call['name'], args)
+        if isinstance(ref, dict):
+            identity = ref.get('artifact_id') or ref.get('content_ref')
+            if isinstance(identity, str) and identity:
+                documents.setdefault(identity, set()).add(key)
+
+    # One confirmation is recorded atomically. A revision and a consumer of
+    # that same document also cannot silently switch versions on failure.
+    groups = [confirmations, *(ids for ids in documents.values() if ids & writes)]
+    while True:
+        previous = blocked.copy()
+        for group in groups:
+            if group & blocked:
+                blocked.update(group)
+        blocked.update({key for key, args in arguments.items()
+                        if key not in blocked and references_lookup(args, blocked)})
+        if blocked == previous:
+            return blocked
 
 
-def independent_reads(calls, arguments, offers, registry, context, provider_ids):
-    """Use the consumed offer and fresh scope. Execution stays in ToolRuntime."""
-    if DISCOVER not in offers or context.execution_mode != 'interactive':
-        return []
-    policy = ToolPolicy(registry)
-    sources = {c['id'] for c in calls if c['name'] == DISCOVER}
-    sources.update(provider_ids)
-    sources.add(DISCOVER)
+def unaffected_reads(calls, blocked, context):
+    """Keep authorized reads independent of a failed handoff or target."""
+    from services.tools.catalog import build_capability_catalog
+    policy = ToolPolicy(build_capability_catalog())
+    blocked = dependent_ids(calls, blocked)
     reads = []
     for call in calls:
-        name = call['name']
-        if name == DISCOVER:
+        if call['id'] in blocked or policy.registry.get(call['name']) is None:
             continue
-        if (offers.get(name, {}).get('parameters')
-                and not _references_lookup(arguments.get(call['id'], {}), sources)
-                and registry.check_access(name, context, policy=policy).allowed):
+        try:
+            args = json.loads(call['arguments'])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(args, dict):
+            continue
+        decision = policy.decide(call['name'], context, args)
+        if decision.operation == 'read' and decision.outcome == 'allow':
             reads.append(call)
     return reads
+
+
+def independent_calls(calls, arguments, provider_ids):
+    # A control result can only be consumed after it exists. Independence
+    # does not imply permission or parallelism. Native admission follows.
+    blocked = {c['id'] for c in calls if c['name'] in CONTROLS}
+    sources = blocked | set(provider_ids)
+    if any(c['name'] == DISCOVER for c in calls):
+        sources.add(DISCOVER)
+    blocked.update(c['id'] for c in calls if references_lookup(
+        arguments.get(c['id'], {}), sources, discovery=True))
+    blocked = dependent_ids(calls, blocked)
+    return [c for c in calls if c['id'] not in blocked]
 
 
 def order_discovery_receipts(messages):

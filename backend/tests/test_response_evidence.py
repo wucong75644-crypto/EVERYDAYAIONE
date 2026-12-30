@@ -504,7 +504,8 @@ async def test_second_file_provider_is_only_a_candidate(monkeypatch, declared, e
         legacy_validation_schema=None,capability='offline.export',
         availability=ToolAvailability(feature_flags=('offline_export',)),
         delivery_kinds=('file',) if declared else ()))
-    monkeypatch.setattr(tools,'build_legacy_catalog',lambda: registry)
+    from tests.tool_runtime_support import install_test_catalog
+    install_test_catalog(monkeypatch, registry)
     p.execution_context = replace(p.execution_context,feature_flags={
         **p.execution_context.feature_flags,'offline_export':enabled})
     async def model(**kwargs):

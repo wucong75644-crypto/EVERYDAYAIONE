@@ -11,6 +11,10 @@ describe('changeSetForm', () => {
     };
     const request = buildScheduledTaskChangeRequest('scheduled_task_create', formData, identity);
 
+    expect(request.idempotency_key).toMatch(/^standalone-form:conv-1:msg-1:form-1:[a-f0-9]{8}$/);
+    for (const key of ['conversation_id', 'message_id', 'form_id']) {
+      expect(request).not.toHaveProperty(key);
+    }
     expect(request.operation).toBe('create');
     expect(request.definition).toMatchObject({
       push_target: { type: 'web' }, weekdays: [1, 3], timezone: 'Asia/Shanghai',
@@ -25,6 +29,11 @@ describe('changeSetForm', () => {
       time_str: '10:00', push_target: { type: 'web' },
     }, identity);
 
+    const other = buildScheduledTaskChangeRequest('scheduled_task_update', {
+      ...request.definition, task_id: 'task-2',
+    }, identity);
+    expect(other.definition).toEqual(request.definition);
+    expect(other.idempotency_key).not.toBe(request.idempotency_key);
     expect(request.task_id).toBe('task-1');
     expect(request.definition).not.toHaveProperty('task_id');
   });

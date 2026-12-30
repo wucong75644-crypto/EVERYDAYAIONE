@@ -23,6 +23,9 @@ def _build_ws_message(
     message_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """构建 WebSocket 消息基础结构"""
+    if any(key in payload for key in ("block", "message", "events", "accumulated_blocks", "content_part")):
+        from services.public_tool_steps import public_delivery
+        payload = public_delivery(payload)
     message = {
         "type": msg_type.value,
         "payload": payload,
@@ -202,6 +205,7 @@ def build_control_result(
     task_id: Optional[str] = None,
     message_id: Optional[str] = None,
     client_task_id: Optional[str] = None,
+    execution_attempt: Optional[int] = None,
     external_task_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build the acknowledgement for a natural-language control command."""
@@ -211,6 +215,7 @@ def build_control_result(
             "action": action,
             "outcome": outcome,
             "client_task_id": client_task_id,
+            **({"execution_attempt": execution_attempt} if execution_attempt is not None else {}),
             "external_task_id": external_task_id,
         },
         task_id=task_id,
@@ -439,17 +444,27 @@ def build_content_block_add(
     )
 
 
+def local_confirmation_window(timeout: float) -> tuple[str, str]:
+    """A legacy waiter owns one random identifier, never a model-provided ID."""
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+
+    deadline = datetime.now(timezone.utc) + timedelta(seconds=timeout)
+    return f"legacy:{uuid4().hex}", deadline.isoformat()
+
+
 def build_tool_confirm_request(
     task_id: str, conversation_id: str, message_id: str,
     tool_call_id: str, tool_name: str, arguments: Dict[str, Any],
-    description: str, safety_level: str, timeout: int = 60,
+    description: str, safety_level: str, timeout: float = 60, expires_at: str | None = None,
 ) -> Dict[str, Any]:
     """构建工具确认请求（dangerous 级别）"""
     return _build_ws_message(
         WSMessageType.TOOL_CONFIRM_REQUEST,
         {"tool_call_id": tool_call_id, "tool_name": tool_name,
          "arguments": arguments, "description": description,
-         "safety_level": safety_level, "timeout": timeout},
+         "safety_level": safety_level, "timeout": timeout,
+         **({"expires_at": expires_at} if expires_at else {})},
         task_id=task_id, conversation_id=conversation_id, message_id=message_id,
     )
 

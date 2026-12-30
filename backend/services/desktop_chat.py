@@ -184,7 +184,7 @@ class Completion:
         self.usage = None
         self.api_credits = None
         self.first = True
-        self.awaiting_admission = False
+        self.dispatch_evidence = None
 
     def consume(self, chunk):
         if chunk.credits_consumed is not None:

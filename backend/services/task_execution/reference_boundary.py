@@ -11,15 +11,16 @@ import json
 from .contracts import TaskError
 
 
+MATERIAL_EXAMPLE = '图片素材填写{"reference":{"image_ref":"当前目录编号"},"role":"底图","usage":"input"}；'
 REFERENCE_GUIDANCE = (
     '引用协议：稿件选择使用content_ref，图片选择使用image_ref；两者不能互换。'
     '从本次目录或读取回执原样复制引用，不沿用其他输入的编号。'
     '稿件条目编号、版本和来源轮次分别保留；短引用不代表执行授权。'
-    '图片素材填写{"reference":{"image_ref":"当前目录编号"},"role":"底图","usage":"input"}；'
+    + MATERIAL_EXAMPLE +
     '读稿填写{"content_source":{"content_ref":"当前目录编号","item_index":3}}；'
-    '看旧图填写{"show_image":{"image_ref":"当前目录编号"}}。'
+    '历史图片使用所属来源的image_ref。'
     '示例只说明结构，引用必须取自实际候选。'
-    '最近目录不是全部历史，缺少指定旧图时先list_conversation_images分页查询并view_image核实；'
+    '最近目录不是全部历史，图片定位不证明已核图；'
     '已找回历史图也可选择，不用其他候选替代。'
     '尚未保存的需求选request或image后准备新稿，不能编造content目标或稿件编号；'
     'content仅用于目录中真实存在且版本匹配的保存稿。'
@@ -108,10 +109,15 @@ class ModelReferenceBoundary:
         return self.catalog.encode(value) if self.catalog else copy.deepcopy(value)
 
     def model_input(self, messages, tools, *, plain_text_registration=False):
-        if not self.catalog:
-            return messages, self.schema(tools)
-        return (self.catalog.messages(messages),
-                self.catalog.tools(tools, plain_text_registration=plain_text_registration))
+        if self.catalog:
+            offer = self.catalog.tools(tools, plain_text_registration=plain_text_registration)
+            shared = any(t.get('function', {}).get('name') == 'save_task_text'
+                         and 'shared_input' in t['function']['parameters'].get('properties', {}) for t in offer)
+            wire = self.catalog.messages(messages, shared_input=True) if shared else self.catalog.messages(messages)
+        else:
+            wire, offer = messages, self.schema(tools)
+        from .control_hints import project_control_hints
+        return project_control_hints(wire, offer, originals=messages), offer
 
     def schema(self, value):
         if self.catalog:
@@ -213,3 +219,49 @@ class ModelReferenceBoundary:
 def for_runtime(runtime):
     from .image_reference_catalog import for_runtime as catalog_for_runtime
     return ModelReferenceBoundary(catalog_for_runtime(runtime))
+
+
+def proposal_references(runtime, arguments, *, original=None):
+    """Keep only fingerprints of originally visible selectors, never infer a replacement."""
+    from .reducer import digest
+    from .image_reference_catalog import for_runtime
+    identities = {}
+    catalog = None
+
+    def walk(value):
+        nonlocal catalog
+        if isinstance(value, list):
+            return [walk(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        result = {key: walk(item) for key, item in value.items()}
+        for key in ('content_ref', 'image_ref', 'canvas_ref'):
+            token = value.get(key)
+            if token is None:
+                continue
+            if catalog is None:
+                catalog = for_runtime(runtime)
+            if not catalog or not isinstance(token, str):
+                raise TaskError('REFERENCE_UNAVAILABLE')
+            if key == 'content_ref':
+                docs = catalog.contents
+                visible = {ref: digest([docs.references[ref], docs.objects.get(ref), docs.revisions.get(ref),
+                                        docs.origins.get(ref)])
+                           for ref in docs.available()}
+            else:
+                visible = {ref: digest(source) for ref, source in catalog.references.items()}
+            if original is None:
+                if token not in visible:
+                    raise TaskError('REFERENCE_UNAVAILABLE')
+                identities[token] = visible[token]
+            else:
+                matched = [ref for ref, identity in visible.items() if original.get(token) == identity]
+                if len(matched) != 1:
+                    raise TaskError('REFERENCE_UNAVAILABLE')
+                result[key] = matched[0]
+            if key == 'content_ref':
+                docs.decode(result, '$')
+        return result
+
+    projected = walk(arguments)
+    return identities if original is None else projected

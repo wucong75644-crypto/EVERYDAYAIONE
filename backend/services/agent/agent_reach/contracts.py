@@ -55,6 +55,10 @@ class ReachRequest(BaseModel):
             raise ValueError('task不能为空')
         if (self.cursor or self.page != 1) and self.action not in {'auto', 'read', 'transcript', 'read_comments'}:
             raise ValueError('续读参数仅用于读取操作')
+        # Keep historical material hashes for other actions, but a write must
+        # never inherit the default when the caller omitted its target state.
+        if self.action == 'set_like' and 'liked' not in self.model_fields_set:
+            raise ValueError('set_like 必须明确传入布尔值 liked')
         if self.action in WRITE_ACTIONS:
             if self.platform == 'auto' or not self.connection_id:
                 raise ValueError('写入必须明确platform与connection_id')

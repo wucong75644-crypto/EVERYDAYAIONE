@@ -65,6 +65,7 @@ class ToolLoopContext:
         self.used_tools: List[str] = []               # 已使用的工具
         self.failed_tools: List[str] = []             # 执行失败的工具
         self.discovered_tools: Set[str] = set()       # 通过搜索发现的新工具名
+        self.digest_receipts: dict[int | tuple[str, str], tuple[dict, str] | str] = {}
         self.recent_results: list[tuple[dict, Any, bool, str]] = []
 
     def update_from_batch(self, results: list[tuple]) -> None:
@@ -73,9 +74,14 @@ class ToolLoopContext:
         Original tool messages/audit retain prior attempts. This view describes
         only the latest batch and never declares earlier failures resolved.
         """
+        from services.tools.result import ToolResult
         self.recent_results = list(results)
         for call, result, is_error, display in results:
-            self._update_metadata(call["name"], display, is_error)
+            # A connector response is data. It cannot announce a platform
+            # sync warning or nominate additional local tools.
+            external = isinstance(result, ToolResult) and (
+                result.audit.get("connector_id") or "mcp_read" in (result.metadata or {}))
+            self._update_metadata(call["name"], display, is_error, infer=not external)
 
     def update_from_result(
         self, tool_name: str, result: str, is_error: bool,
@@ -84,10 +90,12 @@ class ToolLoopContext:
         self.recent_results = [({"name": tool_name, "id": ""}, None, is_error, result)]
         self._update_metadata(tool_name, result, is_error)
 
-    def _update_metadata(self, tool_name: str, result: str, is_error: bool) -> None:
+    def _update_metadata(self, tool_name: str, result: str, is_error: bool, *, infer=True) -> None:
         self.used_tools.append(tool_name)
         if is_error:
             self.failed_tools.append(tool_name)
+        if not infer:
+            return
 
         # 提取 identify 结果中的编码映射
         if tool_name == "local_product_identify" and not is_error:

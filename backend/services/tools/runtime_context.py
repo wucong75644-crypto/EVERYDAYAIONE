@@ -27,6 +27,13 @@ def catalog_context(org_id, permission_mode="auto", personal_context_allowed=Tru
     )
 
 
+def _knowledge_flags(flags, run):
+    # Temporary suspension must not persist in the host when a new request reopens retrieval.
+    if getattr(run, '_retrieval_closed', False) is True:
+        return {**flags, 'knowledge_refs_present': False, 'knowledge_auto_discovery': False}
+    return flags
+
+
 def chat_context(handler, *, user_id, conversation_id, task_id, permission_mode,
                  budget=None, cancellation=None):
     from types import SimpleNamespace
@@ -39,6 +46,7 @@ def chat_context(handler, *, user_id, conversation_id, task_id, permission_mode,
         personal_context_allowed=getattr(handler, "_personal_context_allowed", True),
         permission_mode=permission_mode, agent_domain="general", execution_mode="interactive",
         allowed_tool_names=None, tool_policy_snapshot={},
+        resource_access_boundary=getattr(handler, "_resource_access_boundary", None),
         resource_manifest=getattr(handler, "_resource_manifest", None),
         web_link_refs=getattr(handler, "_web_link_refs", None),
         knowledge_run=getattr(handler, "_knowledge_run", None),
@@ -88,7 +96,7 @@ def request_context(executor, *, call_id=None) -> ToolContext:
         check_input=getattr(executor, 'check_input', None),
         authorized_tool_names=executor.allowed_tool_names,
         authorization_snapshot=executor.tool_policy_snapshot,
-        feature_flags=feature_flags,
+        feature_flags=_knowledge_flags(feature_flags, getattr(executor, "knowledge_run", None)),
         web_link_refs=getattr(executor, "web_link_refs", None) or {},
         resource_manifest=None if manifest is None else tuple(asdict(a) for a in manifest.assets),
         resource_access=resource_boundary(executor).as_dict(),
@@ -160,12 +168,21 @@ def _skill_flags(flags, identity):
             "skill_chat_creation_enabled": flags.get("skill_chat_creation_enabled") is True and enabled is True}
 
 
+def _current_image_flags(flags, context):
+    if flags.get("chat_image_async_enabled") is not True:
+        return flags
+    from core.config import get_settings
+    from services.handlers.chat_image_request import chat_image_acceptance_allowed
+    return {**flags, "chat_image_async_enabled": chat_image_acceptance_allowed(
+        get_settings(), context.actor_user_id)}
+
+
 async def prepare_initial_context(handler, context: ToolContext, *, registry=None) -> ToolContext:
     """Read one advertisement/lookup batch from the unmerged host context."""
     import asyncio
     from types import SimpleNamespace
 
-    flags = context.feature_flags
+    flags = _knowledge_flags(context.feature_flags, getattr(handler, '_knowledge_run', None))
     if context.execution_mode != "interactive":
         return replace(context, feature_flags={**flags, "skill_org_admin": False})
     if registry is None:
@@ -184,7 +201,7 @@ async def prepare_initial_context(handler, context: ToolContext, *, registry=Non
     except Exception:
         identity = False, False
         snapshot["access_denied_reason"] = snapshot.get("access_denied_reason") or "identity_or_authorization_unavailable"
-    return replace(context, feature_flags=_skill_flags(flags, identity), authorization_snapshot=snapshot)
+    return replace(context, feature_flags=_skill_flags(_current_image_flags(flags, context), identity), authorization_snapshot=snapshot)
 
 
 async def refresh_context(executor, context, registry):
@@ -259,7 +276,7 @@ async def refresh_authorization(executor, context, registry, *, load_resources=N
     return replace(
         context,
         authorization_snapshot=snapshot,
-        feature_flags=_skill_flags(flags, identity),
+        feature_flags=_skill_flags(_current_image_flags(flags, context), identity),
         resource_access=resource_boundary(executor).as_dict(),
     )
 
@@ -378,11 +395,20 @@ def check_result_resources(context, value):
     ref = value.get("file_ref") if isinstance(value, dict) else getattr(value, "file_ref", None)
     paths = [p["workspace_path"] for p in payloads if isinstance(p, dict) and p.get("workspace_path")]
     if ref is not None:
-        paths.append(ref.get("path") if isinstance(ref, dict) else ref.path)
+        if isinstance(ref, dict):
+            from services.agent.tool_output import FileRef
+            ref = FileRef(**ref)
+        paths.append(ref.path)
     if not paths:
         return
     files = FileExecutor(get_settings().file_workspace_root, context.workspace_owner_id,
                          context.org_id, create_root=False)
+    from .resource_access import ResourceAccessBoundary
+    from .spec import thaw
+    try:
+        boundary = ResourceAccessBoundary.from_dict(thaw(context.resource_access))
+    except (KeyError, TypeError, ValueError):
+        boundary = ResourceAccessBoundary()
     root = Path(files.workspace_root).resolve()
     for value in paths:
         if not isinstance(value, str) or not value:
@@ -390,10 +416,17 @@ def check_result_resources(context, value):
         path = Path(value)
         target = path if path.is_absolute() else root / path
         try:
-            target.resolve().relative_to(root)
+            relative = target.resolve().relative_to(root).as_posix()
         except ValueError:
             from .feedback import ReplayScopeDenied
             raise ReplayScopeDenied("replay_resource_scope_mismatch: 工具未执行") from None
+        boundary.require("read", relative)
+        if ref is not None and value == ref.path:
+            if (not path.is_absolute() or relative != ref.sandbox_ref or Path(ref.filename).name != ref.filename
+                    or not ref.is_valid() or target.stat().st_size != ref.size_bytes):
+                raise PermissionError("replay_resource_changed")
+        if not target.is_file():
+            raise PermissionError("replay_resource_unavailable")
 
 
 async def check_kernel_submission(executor, original):

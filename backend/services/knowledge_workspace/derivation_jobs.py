@@ -1,4 +1,5 @@
 """Bounded worker; persisted leases and dirty fences are in PostgreSQL."""
+from core.database_guard import require_database_ready
 import asyncio
 from contextlib import suppress
 from loguru import logger
@@ -56,6 +57,7 @@ class DerivationWorker:
             while True:
                 if get_settings().knowledge_workspace_enabled:
                     try:
+                        require_database_ready()
                         candidates = await asyncio.to_thread(self.candidates)
                         self.jobs.dispatch([(str(j.get('binding_id',j['object_id'])),str(j['actor_id']),str(j['org_id']),
                           lambda j=j:self.execute(j)) for j in candidates])

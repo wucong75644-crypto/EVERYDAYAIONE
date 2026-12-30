@@ -7,9 +7,10 @@
 - 可通过 POLL_INTERVAL_SECONDS 手动覆盖
 
 统一调用 TaskCompletionService 处理完成/失败。
-超时清理走 handler.on_error()，确保积分退回 + WebSocket 推送。
+通用媒体超时保留原单查证，不能仅凭本地时钟判定供应商拒绝。
 """
 
+from core.database_guard import require_database_ready
 import asyncio
 from contextlib import suppress
 import random
@@ -26,7 +27,6 @@ from services.adapters import (
 )
 from services.adapters.base import (
     ImageGenerateResult,
-    VideoGenerateResult,
     TaskStatus,
 )
 from services.task_completion_service import TaskCompletionService
@@ -34,6 +34,25 @@ from services.task_completion_service import TaskCompletionService
 # 默认轮询间隔（秒）
 _DEFAULT_POLL_INTERVAL_WITH_WEBHOOK = 120  # 有回调时：兜底模式
 _DEFAULT_POLL_INTERVAL_NO_WEBHOOK = 15     # 无回调时：主轮询模式
+
+
+def pollable(task: dict) -> bool:
+    from services.kie_image_fallback_service import fallback_needs_review
+    from services.kie_image_fallback_request import request_params
+
+    external = task.get("external_task_id")
+    if (not isinstance(external, str) or not external.strip() or external != external.strip()
+            or external in {"unknown", str(task.get("id")), str(task.get("client_task_id"))}
+            or fallback_needs_review(task)):
+        return False
+    try:
+        params = request_params(task)
+    except (TypeError, ValueError):
+        return False
+    lifecycle = params.get("_media_lifecycle_v1")
+    return not params.get("_media_request_v1") or (
+        isinstance(lifecycle, dict) and lifecycle.get("phase") in ("accepted", "uncertain")
+    )
 
 
 def _resolve_poll_interval(settings: Settings) -> int:
@@ -88,6 +107,7 @@ class BackgroundTaskWorker:
         """Independent discovery loops; one subsystem cannot stall the other."""
         last_error = None
         while self.is_running:
+            require_database_ready()
             try:
                 await service.scan()
                 last_error = None
@@ -105,6 +125,7 @@ class BackgroundTaskWorker:
         """Bounded schedule maintenance independent of the 120s fallback poll."""
         last_error = None
         while self.is_running:
+            require_database_ready()
             try:
                 await self._social_ops.poll_publish()
                 last_error = None
@@ -146,6 +167,7 @@ class BackgroundTaskWorker:
         )
 
         while self.is_running:
+            require_database_ready()
             try:
                 if self._poll_lock.locked():
                     logger.warning("Previous polling not finished, skipping this round")
@@ -186,11 +208,12 @@ class BackgroundTaskWorker:
         """Keyset pages keep memory bounded even as settlement removes rows."""
         after = None
         size = 128
-        columns = "id,type,model_id,external_task_id,request_params"
+        columns = ("id,type,model_id,external_task_id,client_task_id,request_params,"
+                   "user_id,org_id,version")
         if not media_only:
-            columns += (",status,started_at,delivery_context,user_id,conversation_id,org_id,"
+            columns += (",status,started_at,delivery_context,conversation_id,error_message,"
                         "credit_transaction_id,accumulated_content,accumulated_blocks,"
-                        "placeholder_message_id,client_task_id")
+                        "placeholder_message_id")
         total = 0
         while True:
             try:
@@ -224,19 +247,13 @@ class BackgroundTaskWorker:
         async def process(task, due):
             await asyncio.sleep(max(0, due - loop.time()))
             try:
+                require_database_ready()
                 await self.query_and_process(task)
             except Exception as error:
                 logger.error("poll_failed | error_type={}", type(error).__name__)
 
         for page, total in self._pending_pages(media_only=True):
-            candidates = [
-                task for task in page
-                if task.get("external_task_id") and (
-                    not (task.get("request_params") or {}).get("_media_request_v1")
-                    or (task.get("request_params") or {}).get("_media_lifecycle_v1", {}).get("phase")
-                    in {"accepted", "uncertain"}
-                )
-            ]
+            candidates = [task for task in page if pollable(task)]
             random.shuffle(candidates)
             for base in range(0, len(candidates), limit):
                 batch = candidates[base:base + limit]
@@ -250,21 +267,25 @@ class BackgroundTaskWorker:
         """
         查询 Provider 任务状态，完成/失败时交给统一处理服务
 
-        使用任务记录中的 model_id 创建适配器（而非硬编码）。
+        熔断时仅复核已绑定的 KIE 原单，等待正常轮询重新确认后再结算。
         """
-        external_task_id = task["external_task_id"]
-        if not external_task_id:
-            logger.debug(
-                f"Skipping Provider poll before external task binding | "
-                f"local_task_id={task.get('id')}"
-            )
+        from services.adapters.types import ModelProvider, ProviderUnavailableError
+        from services.circuit_breaker import is_provider_available
+        from services.kie_image_fallback_service import needs_fallback_resume
+
+        if not pollable(task):
             return
+        require_database_ready()
+        external_task_id = task["external_task_id"]
         task_type = task["type"]
         model_id = task.get("model_id")
+        if task_type not in ("image", "video"):
+            return
 
-        # 续接已确认 400 的上传等待，不必再查询旧 Provider 任务。
-        from services.kie_image_fallback_service import needs_fallback_resume
+        # 续接等待可能产生新提交，不能使用只读查单资格。
         if needs_fallback_resume(task):
+            if not is_provider_available(ModelProvider.KIE):
+                return
             await TaskCompletionService(self.db).process_result(
                 external_task_id,
                 ImageGenerateResult(task_id=external_task_id, status=TaskStatus.FAILED,
@@ -279,13 +300,43 @@ class BackgroundTaskWorker:
         )
 
         try:
-            if task_type == "image":
-                adapter = create_image_adapter(model_id)
-            else:
-                adapter = create_video_adapter(model_id)
+            factory = create_image_adapter if task_type == "image" else create_video_adapter
+            adapter = factory(model_id)
+        except ProviderUnavailableError as exc:
+            if exc.provider != ModelProvider.KIE or not task.get("id"):
+                return
+            # 轮询快照可能已过时。熔断时仅观察仍绑定的原单，结果不进入补发或结算。
+            from services.adapters.media_query import query_bound_media
 
+            current = TaskCompletionService(self.db).get_task(external_task_id)
+            binding = ("id", "org_id", "user_id", "type", "model_id", "external_task_id", "version")
+            if (
+                not current or current.get("status") not in ("pending", "running")
+                or any(current.get(k) != task.get(k) for k in binding)
+                or not pollable(current) or needs_fallback_resume(current)
+            ):
+                return
             try:
+                observed = await query_bound_media(current)
+            except Exception as error:
+                logger.warning(f"[POLL] Original order unavailable | error={type(error).__name__}")
+                return
+            require_database_ready()
+            logger.info(f"[POLL] Original order observed | local_task_id={task['id']} | state={observed}")
+            self.db.table("tasks").update({
+                "last_polled_at": datetime.now(timezone.utc).isoformat(),
+            }).eq("id", task["id"]).eq("external_task_id", external_task_id).execute()
+            return
+        except Exception as error:
+            logger.error(f"[POLL] Provider adapter unavailable | error={type(error).__name__}")
+            return
+
+        try:
+            try:
+                require_database_ready()
                 query_result = await adapter.query_task(external_task_id)
+                if query_result.task_id != external_task_id:
+                    raise ValueError("Unconfirmed media receipt")
 
                 # 🔥 DEBUG: 记录查询结果
                 logger.info(
@@ -297,6 +348,7 @@ class BackgroundTaskWorker:
                 await adapter.close()
 
         except Exception as e:
+            require_database_ready()
             logger.error(
                 f"[POLL] Provider query failed | task_id={external_task_id} | "
                 f"model={model_id} | error={e}",
@@ -307,6 +359,7 @@ class BackgroundTaskWorker:
             }).eq("external_task_id", external_task_id).execute()
             return
 
+        require_database_ready()
         # 更新 last_polled_at 用于监控
         self.db.table("tasks").update({
             "last_polled_at": datetime.now(timezone.utc).isoformat(),
@@ -320,6 +373,8 @@ class BackgroundTaskWorker:
                 f"status={query_result.status.value}"
             )
 
+            if not is_provider_available(adapter.provider):
+                return
             service = TaskCompletionService(self.db)
             print(f"🔥🔥🔥 POLL: Calling process_result | {external_task_id}", flush=True)
             await service.process_result(external_task_id, query_result)
@@ -368,67 +423,47 @@ class BackgroundTaskWorker:
 
             if (now - started_at).total_seconds() > max_duration_minutes * 60:
                 await self._handle_timeout(task, max_duration_minutes)
-                cleaned_count += 1
+                if task_type not in ("image", "video"):
+                    cleaned_count += 1
 
         if cleaned_count > 0:
             logger.info(f"Cleaned {cleaned_count} stale tasks")
 
     async def _handle_timeout(self, task: dict, max_duration_minutes: int):
-        """
-        处理超时任务
-
-        image/video：通过 TaskCompletionService 统一处理（退回积分+更新消息+WebSocket 推送）
-        chat：直接标记失败 + 退回积分（chat 有自己的流式错误处理机制）
-        """
-        external_task_id = task.get("external_task_id", "unknown")
+        """The elapsed local deadline is not a terminal provider receipt."""
+        external_task_id = task.get("external_task_id")
         task_type = task["type"]
         error_msg = f"任务超时 (超过{max_duration_minutes}分钟)"
-
-        # image/video 通过统一处理服务
-        if task_type in ("image", "video") and external_task_id != "unknown":
+        if task_type in ("image", "video"):
+            # Bound tasks continue through the regular poller/webhook. An
+            # interrupted bind must not release money or allow another create.
+            # Never overwrite an existing provider or manual review reason.
+            if pollable(task):
+                logger.warning("MEDIA_RECONCILIATION_PENDING | local_task_id={} | lookup=original",
+                               task.get("id"))
+                return
+            logger.warning("MEDIA_RECONCILIATION_PENDING | local_task_id={} | lookup=manual",
+                           task.get("id"))
+            if (not task.get("id") or task.get("version") is None
+                    or task.get("error_message") is not None):
+                return
             try:
-                if task_type == "image":
-                    timeout_result = ImageGenerateResult(
-                        task_id=external_task_id,
-                        status=TaskStatus.FAILED,
-                        fail_code="TIMEOUT",
-                        fail_msg=error_msg,
-                    )
+                require_database_ready()
+                query = (self.db.table("tasks")
+                         .update({"error_message": "供应商受理情况待核对，请勿重复提交"})
+                         .eq("id", task["id"]).eq("version", task["version"])
+                         .in_("status", ["pending", "running"]).is_("error_message", "null"))
+                if external_task_id is None:
+                    query = query.is_("external_task_id", "null")
                 else:
-                    timeout_result = VideoGenerateResult(
-                        task_id=external_task_id,
-                        status=TaskStatus.FAILED,
-                        fail_code="TIMEOUT",
-                        fail_msg=error_msg,
-                    )
-
-                service = TaskCompletionService(self.db)
-                success = await service.process_result(external_task_id, timeout_result)
-
-                if success:
-                    logger.warning(
-                        f"Task timeout | task_id={external_task_id} | "
-                        f"type={task_type} | limit={max_duration_minutes}min"
-                    )
-                    return
-
-                logger.warning(
-                    f"Timeout via service returned False, falling back | "
-                    f"task_id={external_task_id}"
-                )
-            except Exception as e:
-                logger.error(
-                    f"Timeout via service failed, falling back | "
-                    f"task_id={external_task_id} | error={e}"
-                )
-
-        # KIE 图片可能已在等待旁路或更换了外部任务号。锁竞争/DB 暂不可用时
-        # 留给下轮统一处理，绝不能用本轮旧快照绕过锁退款、标失败或释放槽位。
-        from services.kie_image_fallback_service import is_kie_image
-        if is_kie_image(task) and external_task_id:
+                    query = query.eq("external_task_id", external_task_id)
+                query.execute()
+            except Exception as exc:
+                logger.error("MEDIA_REVIEW_NOTICE_FAILED | local_task_id={} | error={}",
+                             task["id"], type(exc).__name__)
             return
 
-        # Chat 任务或 fallback：直接更新数据库 + 退回积分
+        # Only non-media tasks retain the prior local timeout handling.
         # 注：_refund_credits 检查 status="pending"，不会重复退回
         try:
             transaction_id = task.get("credit_transaction_id")

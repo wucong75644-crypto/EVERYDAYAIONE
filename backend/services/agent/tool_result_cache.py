@@ -26,7 +26,14 @@ def reusable_result(result: Any) -> bool:
         return True
     if not isinstance(result, (AgentResult, ToolResult)) or result.status not in ("success", "empty"):
         return False
+    facts = result.business_facts()
+    if (facts.get("truncated") or facts["coverage"] == "partial"
+            or (isinstance(getattr(result, "raw", result), AgentResult)
+                and facts["business_status"] not in ("success", "empty"))):
+        return False
     if isinstance(result, ToolResult):
+        if result.kind == "form":
+            return False
         execution = result.execution
         return (
             result.decision.operation in ("read", "analysis")

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import api from './api';
+import { goalProgress } from '../types/deliveryGoal';
 
 const count = z.number().int().nonnegative();
 export const taskProgressSchema = z.object({
@@ -7,6 +8,7 @@ export const taskProgressSchema = z.object({
   status: z.enum(['active', 'waiting_input', 'waiting_approval', 'waiting_dependencies', 'paused', 'completed', 'partial', 'failed', 'cancelled']),
   completed_steps: count, total_steps: count,
   completed_requirements: count, total_requirements: count,
+  requirement_coverage: z.array(goalProgress).optional(),
   pending_results: count, unconfirmed_results: count,
   presentation: z.literal('model_directed').optional(),
   plan_only: z.boolean().optional(),

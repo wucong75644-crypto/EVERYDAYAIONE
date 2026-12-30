@@ -67,7 +67,7 @@ vi.mock('../../utils/tabSync', () => ({
 }));
 
 vi.mock('react-hot-toast', () => ({
-  toast: { success: vi.fn(), error: vi.fn() },
+  toast: Object.assign(vi.fn(), { success: vi.fn(), error: vi.fn() }),
 }));
 
 // ============================================================
@@ -300,6 +300,25 @@ describe('wsMessageHandlers', () => {
   // ========================================
   // 2. message_start
   // ========================================
+
+  describe('control receipts', () => {
+    const source = { id:'msg_1', conversation_id:'conv_1', status:'streaming', task_id:'task_1', execution_attempt:4 } as Message;
+    it.each(['requested','terminal','paused','cancelled'])('does not derive execution state from %s', outcome => {
+      vi.mocked(store.getMessage).mockReturnValue(source);
+      handlers.control_result({task_id:'task_1', message_id:'msg_1', conversation_id:'conv_1',
+        payload:{action:outcome==='cancelled' ? 'cancel':'pause',outcome,execution_attempt:4}});
+      expect(store.completeStreaming).not.toHaveBeenCalled();
+      expect(store.updateMessage).not.toHaveBeenCalled();
+      expect(deps.unsubscribeTask).not.toHaveBeenCalled();
+      expect(deps.send).toHaveBeenCalledTimes(outcome==='requested'?0:1);
+    });
+    it.each([['task_1',3,'msg_1'],['child',4,'msg_1'],['task_1',4,'other']])('ignores stale snapshot %s/%i/%s',(task,attempt,id)=>{
+      vi.mocked(store.getMessage).mockReturnValue(source);
+      handlers.subscribed({payload:{task_id:task,message_id:id,execution_attempt:attempt,delivery_status:'paused'}});
+      expect(store.completeStreaming).not.toHaveBeenCalled();
+      expect(store.updateMessage).not.toHaveBeenCalled();
+    });
+  });
 
   describe('message_start', () => {
     it('should rebind the active stream before setting status', () => {
@@ -547,6 +566,69 @@ describe('wsMessageHandlers', () => {
   });
 
   describe('message_done', () => {
+    it.each(['completed', 'partial', 'failed', 'pending_confirmation', 'not_started', 'accepted', 'unknown'])(
+      'finishes the chat stream without claiming tool success (%s)', async (status) => {
+        const { toast } = await import('react-hot-toast');
+        const { tabSync } = await import('../../utils/tabSync');
+        handlers.message_done({
+          task_id: 'task_1', conversation_id: 'conv_1',
+          message: { id: 'msg_1', role: 'assistant', status: 'completed', generation_params: { type: 'chat' },
+            content: [{ type: 'tool_step', status }, { type: 'text', text: '本轮结束。' }] },
+        });
+        expect(toast.success).not.toHaveBeenCalled();
+        expect(store.completeStreaming).toHaveBeenCalledWith('conv_1');
+        expect(store.setIsSending).toHaveBeenCalledWith(false);
+        expect(tabSync.broadcast).toHaveBeenCalledWith('message_completed', {
+          conversationId: 'conv_1', messageId: 'msg_1',
+        });
+      },
+    );
+
+    it.each([
+      ['image', 'chat_image'], ['video', 'agent_video'], ['image', undefined], ['video', undefined],
+      ['image_ecom', undefined], ['audio', undefined],
+    ])('notifies once for a delivered %s (%s)', async (type, origin) => {
+      const { toast } = await import('react-hot-toast');
+      const message = { id: 'media', role: 'assistant', status: 'completed',
+        generation_params: { type, origin },
+        content: [{ type: type === 'image_ecom' ? 'image' : type, url: 'https://example.com/result' }] };
+      const event = { task_id: 'task_1', conversation_id: 'conv_1', payload: { message } };
+      handlers.message_done(event);
+      vi.mocked(store.getMessage).mockReturnValue(message as Message);
+      handlers.message_done(event);
+      expect(toast.success).toHaveBeenCalledTimes(1);
+      expect(toast.success).toHaveBeenCalledWith('生成完成');
+    });
+
+    it('keeps ordinary replies and displayed historical images silent', async () => {
+      const { toast } = await import('react-hot-toast');
+      for (const content of [[{ type: 'text', text: '答复' }], [{ type: 'image', url: 'old' }]]) {
+        handlers.message_done({ message: { id: 'msg_1', role: 'assistant', status: 'completed', content } });
+      }
+      expect(toast.success).not.toHaveBeenCalled();
+    });
+
+    it('does not announce missing, queued or partially delivered media', async () => {
+      const { toast } = await import('react-hot-toast');
+      handlers.message_done({ message_id: 'msg_1' });
+      handlers.message_done({ message: { id: 'media', status: 'pending', generation_params: { type: 'video' },
+        content: [{ type: 'video', url: 'preview' }] } });
+      for (const content of [[], [{ type: 'image', url: null }], [{ type: 'image', url: 'one' }],
+        [{ type: 'image', url: 'one' }, { type: 'image', failed: true, url: null }]]) {
+        handlers.message_done({ task_id: 'task_1', conversation_id: 'conv_1',
+          message: { id: 'media', status: 'completed', generation_params: { type: 'image', num_images: 2 }, content } });
+      }
+      expect(toast.success).not.toHaveBeenCalled();
+    });
+
+    it('keeps the failure notification for an actual failed message', async () => {
+      const { toast } = await import('react-hot-toast');
+      handlers.message_done({ task_id: 'task_1', conversation_id: 'conv_1',
+        message: { id: 'msg_1', role: 'assistant', status: 'failed', content: [] } });
+      expect(toast.error).toHaveBeenCalledWith('生成失败');
+      expect(toast.success).not.toHaveBeenCalled();
+    });
+
     it('should complete task with message data', () => {
       (store.getMessage as ReturnType<typeof vi.fn>).mockReturnValue(null);
 
@@ -1149,6 +1231,21 @@ describe('wsMessageHandlers', () => {
 
       expect(store.appendContentBlock).not.toHaveBeenCalled();
       expect(store.replaceLastTextBlock).not.toHaveBeenCalled();
+    });
+
+    it('drains buffered deltas before closing the segment and ignores duplicate delivery', () => {
+      const base = { conversation_id: 'conv_1', message_id: 'msg_1', task_id: 'task_1' };
+      const seq = (delivery_seq: number) => ({ stream_id: 'stream', execution_attempt: 1, delivery_seq });
+      handlers.message_chunk({ ...base, type: 'message_chunk', payload: { ...seq(1), chunk: '先' } });
+      handlers.message_chunk({ ...base, type: 'message_chunk', payload: { ...seq(2), chunk: '查。' } });
+      const complete = { ...base, type: 'content_block_add',
+        payload: { ...seq(3), block: { type: 'text', text: '先查。' } } };
+      handlers.content_block_add(complete);
+      handlers.content_block_add(complete);
+      expect(store.appendStreamingContent).toHaveBeenLastCalledWith('conv_1', '查。');
+      expect(store.replaceLastTextBlock).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(store.appendStreamingContent).mock.invocationCallOrder[1])
+        .toBeLessThan(vi.mocked(store.replaceLastTextBlock).mock.invocationCallOrder[0]);
     });
 
     it('should recover structured text before replacing the store block', () => {

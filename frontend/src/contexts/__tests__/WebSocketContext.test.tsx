@@ -12,7 +12,8 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
-import { renderHook, waitFor, act } from '@testing-library/react';
+import { renderHook, waitFor, act, render, fireEvent, screen } from '@testing-library/react';
+import FormBlock from '../../components/chat/message/FormBlock';
 import { ReactNode } from 'react';
 import {
   WebSocketProvider,
@@ -173,6 +174,33 @@ describe('WebSocketContext - Provider & Hook', () => {
     (useAuthStore as unknown as { getState: Mock }).getState = vi.fn(() => mockAuthStore);
     (useTaskRestorationStore as unknown as { getState: Mock }).getState = vi.fn(() => mockTaskRestorationStore);
     (useTaskRestorationStore as unknown as { subscribe: Mock }).subscribe = vi.fn(() => vi.fn());
+  });
+
+  it.each(['确认', '取消'])('keeps the draft on an unsent %s without replay', label => {
+    Object.assign(mockAuthStore, { isAuthenticated: true, currentOrgId: 'org' });
+    localStorage.setItem('user', JSON.stringify(mockAuthStore.user));
+    localStorage.setItem('current_org_id', 'org');
+    localStorage.setItem('access_token', 'fixture');
+    const send = vi.fn(() => false);
+    Object.assign(mockWs, { send });
+    (useAuthStore as unknown as Mock).mockImplementation(select => select(mockAuthStore));
+    try {
+      render(<FormBlock form={{
+        type: 'form', form_type: 'scheduled_task_create', form_id: 'ff',
+        fields: [{ type: 'text', name: 'name', label: '名称' }],
+      }} messageId="mm" conversationId="cc" />, { wrapper: createWrapper(mockWs, mockMessageStore) });
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: '保留输入' } });
+      fireEvent.click(screen.getByText(label));
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'form_submit' }));
+      expect(screen.getByText(/未送出/)).toBeInTheDocument();
+      expect(screen.getByRole('textbox')).toHaveValue('保留输入');
+      expect(screen.getByRole('textbox')).toBeEnabled();
+      fireEvent(window, new Event('chat:forms-connected'));
+      expect(send).toHaveBeenCalledOnce();
+    } finally {
+      (useAuthStore as unknown as Mock).mockReset();
+      localStorage.clear();
+    }
   });
 
   afterEach(() => {

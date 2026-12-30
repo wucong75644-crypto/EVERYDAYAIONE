@@ -38,6 +38,7 @@ class ModelArgumentError(ValueError):
 
 # Stable lookup key -> public category, reason, conditional recovery.
 FEEDBACK = {
+    "MCP_REPLAY_UNVERIFIED": ("verification", "无法核实原读取结果或引用已失效。", "请核对原任务和当前授权，不自动重新派发。"),
     "REQUEST_ACTION_RESTRICTED": ("access", "该操作超出用户本轮指定的范围。", "当前范围不支持此次操作。"),
     "replay_resource_scope_mismatch": ("access", "历史结果的文件超出当前工作区范围。", "请核对获准资源。"),
     "TOOL_ARGUMENT_SCOPE_DENIED": ("access", "参数中的身份或任务范围与当前授权不符。", "请使用当前会话的授权范围，不要指定其他身份。"),
@@ -54,6 +55,8 @@ FEEDBACK = {
     "TASK_SUBMISSION_BLOCKED": ("verification", "无法核实当前任务的执行条件。", "请先核实任务状态和授权。"),
     "TASK_CANCELLED": ("cancelled", "本次执行已取消。", "继续前请核实已有结果。"),
     "TOOL_PREVIOUS_UNCERTAIN": ("uncertain", "此前调用的结果尚未确定。", "请核对原单或已有记录，不要重复执行。"),
+    "confirmation_expired": ("confirmation", "确认等待已超时。", "请核对原请求，不要自动补发批准。"),
+    "confirmation_unconfirmed": ("confirmation", "无法核实本次操作的确认结果。", "请核对原请求，不要推断用户已同意或拒绝。"),
     "confirmation_rejected": ("confirmation", "未获得本次操作的确认。", "请尊重用户选择，不要自动重发。"),
     "TOOL_CONFIRMATION_REQUIRED": ("confirmation", "此操作需要确认。", "请等待明确确认。"),
     "TOOL_POLICY_DENIED": ("policy", "当前条件不允许使用这项工具。", "请核对工具的可用范围。"),
@@ -101,7 +104,7 @@ def denial_code(decision):
         return "REQUEST_ACTION_RESTRICTED"
     if decision.outcome == "require_confirmation":
         return "TOOL_CONFIRMATION_REQUIRED"
-    if decision.reason == "confirmation_rejected":
+    if decision.reason in {"confirmation_rejected", "confirmation_expired", "confirmation_unconfirmed"}:
         return decision.reason
     if decision.reason == "identity_or_authorization_unavailable":
         return "TASK_SUBMISSION_BLOCKED"

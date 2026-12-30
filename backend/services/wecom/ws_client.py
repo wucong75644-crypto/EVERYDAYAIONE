@@ -9,6 +9,7 @@
 - 去重机制：LRU 缓存已处理 msgid
 """
 
+from core.database_guard import require_database_ready
 import asyncio
 import json
 import time
@@ -43,6 +44,7 @@ def _gen_req_id(prefix: str = "") -> str:
 async def verify_bot_credentials(bot_id: str, secret: str) -> tuple[bool, str]:
     """验证企微机器人凭证（连接 WSS → subscribe → 检查 errcode → 断开）"""
     try:
+        require_database_ready()
         async with websockets.connect(
             WSS_URL, compression=None, ping_interval=None, open_timeout=10,
         ) as ws:
@@ -51,6 +53,7 @@ async def verify_bot_credentials(bot_id: str, secret: str) -> tuple[bool, str]:
                 "headers": {"req_id": _gen_req_id("verify")},
                 "body": {"bot_id": bot_id, "secret": secret},
             }
+            require_database_ready()
             await ws.send(json.dumps(msg))
             raw = await asyncio.wait_for(ws.recv(), timeout=10)
             resp = json.loads(raw)
@@ -84,6 +87,7 @@ class WecomWSClient(WecomOutboundMixin):
         self.on_card_event = on_card_event
         self.org_id = org_id
 
+        self._pending_delivery: dict[str, tuple[object, asyncio.Future]] = {}
         self._ws: Optional[websockets.ClientConnection] = None
         self._is_connected = False
         self._should_run = True
@@ -233,6 +237,7 @@ class WecomWSClient(WecomOutboundMixin):
 
         while self._should_run:
             try:
+                require_database_ready()
                 async with websockets.connect(
                     WSS_URL,
                     ping_interval=None,  # 企微服务器不支持WS Ping/Pong帧（返回protocol error）
@@ -308,6 +313,7 @@ class WecomWSClient(WecomOutboundMixin):
             "headers": {"req_id": _gen_req_id("aibot_subscribe")},
             "body": {"bot_id": self.bot_id, "secret": self.secret},
         }
+        require_database_ready()
         await self._ws.send(json.dumps(msg))
 
         # 等待订阅响应（errcode 可能在顶层或 body 内）
@@ -366,7 +372,8 @@ class WecomWSClient(WecomOutboundMixin):
 
     async def _receive_loop(self) -> None:
         """接收并分发消息（不阻塞，消息处理在独立 task 中执行）"""
-        async for raw in self._ws:
+        socket = self._ws
+        async for raw in socket:
             self._last_recv_time = asyncio.get_event_loop().time()
             try:
                 data = json.loads(raw)
@@ -381,7 +388,9 @@ class WecomWSClient(WecomOutboundMixin):
                 asyncio.create_task(self._handle_msg_callback(data))
             elif cmd == WecomCommand.EVENT_CALLBACK:
                 asyncio.create_task(self._handle_event_callback(data))
-            elif not cmd and req_id.startswith("ping_"):
+            elif cmd is None and isinstance(req_id, str) and self._delivery_ack(socket, req_id, data):
+                continue
+            elif not cmd and isinstance(req_id, str) and req_id.startswith("ping_"):
                 # 心跳ACK：{"headers":{"req_id":"ping_xxx"},"errcode":0,"errmsg":"ok"}
                 self._hb_acked += 1
                 errcode = data.get("errcode")

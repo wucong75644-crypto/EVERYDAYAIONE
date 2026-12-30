@@ -26,6 +26,8 @@ def test_background_reach_actions_remain_read_only(mode, action):
     args = {"task": "test", "platform": "twitter", "action": action, "query": "test",
             "url": "https://x.com/i/status/123", "content": "test",
             "connection_id": "00000000-0000-0000-0000-000000000001"}
+    if action == "set_like":
+        args["liked"] = False
     if action == "upload_video":
         args.update(platform="youtube", url="", title="test", category_id=1, visibility="private",
                     media=[{"name": "video.mp4", "resource_ref": "fref1_fixture", "role": "video"}])

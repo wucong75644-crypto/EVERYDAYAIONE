@@ -18,6 +18,7 @@ import type { PreviewAdapter, PreviewCommonProps } from '../types';
 
 function FallbackAdapterComponent({ item, onClose }: PreviewCommonProps) {
   const handleDownload = async () => {
+    if (item.onDownload) return item.onDownload();
     const url = resolvePreviewUrl(item);
     if (!url) {
       toast.error('下载失败：无可用 URL');

@@ -52,6 +52,19 @@ describe('SkillDraftCard', () => {
     vi.stubGlobal('crypto', { randomUUID: () => 'trial-request-1' });
   });
 
+  it('在组织更新确认前展示范围、必要能力和附件', async () => {
+    const change = makeChangeSet({ operation: 'update' });
+    change.proposed_snapshot.content = {
+      catalog_metadata: { tool_scope: { mode: 'subset', names: ['read_doc'] }, required_capabilities: ['workspace.file.search'] },
+      asset_summaries: [{ id: 'a', name: '流程.txt', bytes: 12, format: 'txt', summary: '流程摘要' }],
+    };
+    vi.mocked(changeSetService.get).mockResolvedValue(change);
+    render(<SkillDraftCard changeSetId="change-1" />);
+    expect(await screen.findByText(/read_doc/)).toBeInTheDocument();
+    expect(screen.getByText(/workspace.file.search/)).toBeInTheDocument();
+    expect(screen.getByText('流程摘要')).toBeInTheDocument();
+  });
+
   afterEach(() => {
     vi.useRealTimers();
     vi.clearAllMocks();

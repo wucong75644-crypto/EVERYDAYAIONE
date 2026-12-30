@@ -46,6 +46,8 @@ async def analyze_file(
     )
     if not cache._staging_dir:
         cache.set_staging_dir(staging_dir)
+    from services.file_resources import FileTargetResolver
+    source = FileTargetResolver(owner, executor).reference(Path(abs_path))
     started_at = time.monotonic()
     converted = await _convert_to_parquet(
         executor, cache, abs_path, staging_dir,
@@ -53,7 +55,7 @@ async def analyze_file(
     if isinstance(converted, AgentResult):
         return converted
     cache_path, sheet_names = converted
-    return _build_analysis_result(
+    result = _build_analysis_result(
         executor,
         cache,
         abs_path,
@@ -62,6 +64,9 @@ async def analyze_file(
         sheet_names,
         round(time.monotonic() - started_at, 2),
     )
+    if result.status == "success":
+        result.metadata["workspace_sources"] = {"read": [source]}
+    return result
 
 
 def _validate_resource_scope(
@@ -103,6 +108,9 @@ def _resolve_analysis_path(
         if prepared is not None:
             target = prepared.targets[0]
         else:
+            if args.get("scope") is not None:
+                from services.tools.resource_access import ResourceSelections
+                ResourceSelections().scope(owner, "file_analyze", args, executor)
             resolver = FileTargetResolver(owner, executor, scope=args.get("scope") or "current")
             selectors = [args.get("resource_ref"), args.get("file_id"), args.get("path")]
             targets = [resolver.resolve(value) for value in selectors if value]

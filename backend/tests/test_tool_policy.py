@@ -122,6 +122,8 @@ def test_danger_confirmation_matrix(registry, mode):
     for supplied, expected, reason in [
         (None, "require_confirmation", "dangerous_confirmation_required"),
         (replace(receipt, status="rejected"), "deny", "confirmation_rejected"),
+        (replace(receipt, status="expired"), "deny", "confirmation_expired"),
+        (replace(receipt, status="unconfirmed"), "deny", "confirmation_unconfirmed"),
         ({"approved": True}, "deny", "invalid_confirmation"),
         (True, "deny", "invalid_confirmation"),
     ]:

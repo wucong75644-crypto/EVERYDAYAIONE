@@ -1,3 +1,4 @@
+import type { AudioPart, TextQuote } from '../../types/message';
 /**
  * 文本消息处理 Hook
  * 负责聊天消息的发送和流式响应
@@ -5,6 +6,9 @@
  * 使用统一的 sendMessage API
  */
 
+import { useDraftScope } from '../useDraftSlot';
+import { sameOwner, sendOwner, keepPendingRecording } from '../../services/sendReceipts';
+import { ApiRequestError } from '../../services/api';
 import type { KnowledgeReference } from '../../services/knowledgeReferences';
 import { type UnifiedModel } from '../../constants/models';
 import { type Message } from '../../stores/useMessageStore';
@@ -50,6 +54,7 @@ export function useTextMessageHandler({
   // 获取 WebSocket 订阅函数
   const { subscribeTaskWithMapping, unsubscribeTask } = useWebSocketContext();
 
+  const owner = useDraftScope()?.owner ?? sendOwner();
   const handleChatMessage = async (
     messageContent: string,
     currentConversationId: string,
@@ -58,10 +63,18 @@ export function useTextMessageHandler({
     extraParams: Record<string, unknown> | null = null,
     orderedAttachments: OrderedAttachmentInput[] | null = null,
     selectedSkill?: SkillSelection,
+    recording?: {part: AudioPart; blob: Blob},
+    quote?: TextQuote,
   ) => {
+    const clientRequestId = crypto.randomUUID();
     try {
+      if (!sameOwner(owner)) throw new ApiRequestError('SESSION_CHANGED', '账号或组织已切换，请重新核对。', 403);
+      const identifiers = {
+        clientRequestId, userMessageId: crypto.randomUUID(),
+        assistantMessageId: crypto.randomUUID(), clientTaskId: crypto.randomUUID(),
+      };
       const {knowledge_refs: knowledgeRefs, ...modelExtraParams} = extraParams ?? {};
-      const content = orderedAttachments?.length
+      const parts = orderedAttachments?.length
         ? createTextWithAttachments(messageContent, orderedAttachments)
         : files?.length
         ? createTextWithFiles(messageContent, imageUrls, files)
@@ -69,9 +82,19 @@ export function useTextMessageHandler({
           ? createTextWithImages(messageContent, imageUrls)
           : createTextContent(messageContent);
 
+      const content = recording && !messageContent && !quote
+        ? parts.filter(part => part.type !== 'text') : parts;
+      if (quote) {
+        const text = content.find(part => part.type === 'text');
+        if (!text) throw new Error('缺少引用说明，请补充正文。');
+        text.quote = quote;
+      }
+      if (recording) content.push(recording.part);
+
       // 立即触发侧边栏乐观更新（不等待 API 返回）
       onMessagePending({
-        id: 'temp-' + Date.now(),
+        id: identifiers.userMessageId,
+        client_request_id: identifiers.clientRequestId,
         conversation_id: currentConversationId,
         role: 'user',
         content,
@@ -84,6 +107,8 @@ export function useTextMessageHandler({
 
       // 调用统一发送器
       await sendMessage({
+        expectedOwner: owner,
+        identifiers,
         conversationId: currentConversationId,
         content,
         generationType: 'chat',
@@ -109,6 +134,9 @@ export function useTextMessageHandler({
       // 消息完成也由 WebSocket 推送触发状态更新
 
     } catch (error) {
+      if (recording && error instanceof ApiRequestError && error.sendDisposition === 'uncertain') {
+        keepPendingRecording(clientRequestId, recording.blob);
+      }
       logger.error('chatHandler', 'Chat message failed', error);
       throw error;
     }

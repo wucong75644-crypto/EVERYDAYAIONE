@@ -118,3 +118,20 @@ it('waits for persisted state hydration before recovery starts', async () => {
   expect(sync).toHaveBeenCalledTimes(1);
   unmount();
 });
+
+it('skips idle disconnects but wakes on each reconnect', async () => {
+  mocks.state.streamingMessages.clear();
+  const sync = vi.fn().mockResolvedValue(undefined);
+  const { rerender, unmount } = renderHook((connected: boolean) =>
+    useTaskStatusSync(connected, 'user:org', sync), { initialProps: true });
+  await advance(0);
+  for (let count = 1; count <= 3; count++) {
+    rerender(false);
+    await advance(0);
+    expect(sync).toHaveBeenCalledTimes(count);
+    rerender(true);
+    await advance(0);
+    expect(sync).toHaveBeenCalledTimes(count + 1);
+  }
+  unmount();
+});

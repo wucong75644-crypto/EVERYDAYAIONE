@@ -196,7 +196,10 @@ async def test_http_retry_restores_owned_skill_and_strips_forged_intent(monkeypa
     monkeypatch.setattr(route, 'load_control_tasks', lambda *a, **kw: SimpleNamespace(running=None, paused=None))
     monkeypatch.setattr(route, 'resolve_generation_context', AsyncMock(return_value=gen))
     monkeypatch.setattr(route, 'get_handler', Mock(return_value=object()))
-    monkeypatch.setattr(route, 'get_conversation_service', Mock())
+    monkeypatch.setattr(route, 'get_conversation_service', Mock(return_value=SimpleNamespace(get_conversation=AsyncMock())))
+    # Keep the authority and method checks real. This fixture supplies the
+    # already-verified turn in the same way it supplies the prepared messages.
+    monkeypatch.setattr(route, 'validate_replay', Mock(return_value={'id': 'input', 'turn_id': 'turn'}))
     async def prepare_request(**kwargs):
         if kwargs.get('before_message'):
             await kwargs['before_message']()

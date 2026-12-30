@@ -1,4 +1,6 @@
-import api from './api';
+import type { SkillAssetSummary, SkillTemplateVariable } from './skillAdmin';
+import api, { request } from './api';
+import { sendOwner } from './sendReceipts';
 import type { ChangeSet } from '../types/changeset';
 
 interface ApiResponse<T> { success: boolean; data: T }
@@ -54,12 +56,18 @@ export interface SkillTrialHistory {
 }
 
 export interface SkillChatProposal {
+  conversation_id?: string;
+  decision_reason?: string | null;
   id: string;
   skill_key: string;
   operation?: 'create' | 'update';
   target_package_id?: string | null;
   target_revision?: string | null;
-  content: { description: string; body: string; catalog_metadata?: Record<string, unknown> };
+  content: {
+    description: string; body: string; catalog_metadata?: Record<string, unknown>;
+    asset_summaries?: SkillAssetSummary[];
+    template_variables?: Record<string, SkillTemplateVariable>;
+  };
   content_sha256: string;
   version: number;
   status: 'awaiting_confirmation' | 'awaiting_review' | 'committed' | 'cancelled' | 'rejected' | 'expired';
@@ -73,8 +81,11 @@ export interface SkillChatProposal {
 
 export const skillCreationService = {
   async getChatProposal(proposalId: string): Promise<SkillChatProposal> {
-    const response = await api.get<ApiResponse<SkillChatProposal>>(`/skills/authoring/proposals/chat/${proposalId}`);
-    return response.data.data;
+    const response = await request<ApiResponse<SkillChatProposal>>({
+      url: `/skills/authoring/proposals/chat/${encodeURIComponent(proposalId)}`, expectedOwner: sendOwner(),
+    });
+    if (!response.success || response.data.id !== proposalId) throw new Error('候选未核实');
+    return response.data;
   },
 
   async confirmChatProposal(proposalId: string, data: {
@@ -87,12 +98,20 @@ export const skillCreationService = {
     return response.data.data;
   },
 
-  async cancelChatProposal(proposalId: string): Promise<void> {
-    await api.post(`/skills/authoring/proposals/chat/${proposalId}/cancel`);
+  async cancelChatProposal(proposalId: string): Promise<boolean> {
+    const response = await request<ApiResponse<{ proposal_id: string; cancelled: boolean }>>({
+      method: 'POST', url: `/skills/authoring/proposals/chat/${encodeURIComponent(proposalId)}/cancel`,
+      expectedOwner: sendOwner(),
+    });
+    return response.success && response.data.proposal_id === proposalId && response.data.cancelled === true;
   },
 
   async feedbackChatProposal(proposalId: string, rating: 'helpful' | 'not_helpful', feedback_text = ''): Promise<void> {
-    await api.put(`/skills/authoring/proposals/chat/${proposalId}/feedback`, { rating, feedback_text });
+    const expectedOwner = sendOwner();
+    if (!expectedOwner.userId || !proposalId) throw new Error('缺少反馈对象');
+    const result = await request<ApiResponse<{saved: boolean}>>({ method: 'PUT', expectedOwner,
+      url: `/skills/authoring/proposals/chat/${encodeURIComponent(proposalId)}/feedback`, data: { rating, feedback_text } });
+    if (!result?.success || result.data?.saved !== true) throw new Error('反馈尚未核实');
   },
 
   async listPlatformChatProposals(): Promise<SkillChatProposal[]> {
@@ -119,16 +138,16 @@ export const skillCreationService = {
   },
 
   async listTrials(changeSetId: string): Promise<SkillTrialHistory> {
-    const response = await api.get<ApiResponse<Array<Record<string, unknown>>> & { trial_enabled?: boolean }>(
-      `/skills/authoring/proposals/${changeSetId}/trials`,
-    );
+    const response = await request<ApiResponse<Array<Record<string, unknown>>> & { trial_enabled?: boolean }>({
+      url: `/skills/authoring/proposals/${encodeURIComponent(changeSetId)}/trials`, expectedOwner: sendOwner(),
+    });
     return {
-      enabled: response.data.trial_enabled === true,
-      runs: response.data.data.filter((row) => row.status === 'completed' || row.mode === 'image').map((row) => ({
+      enabled: response.trial_enabled === true,
+      runs: response.data.filter((row) => row.status === 'completed' || row.mode === 'image').map((row) => ({
         ...(row.result as Omit<SkillTrialResult, 'trial_id' | 'replayed'>),
         output: (row.result as Partial<SkillTrialResult>).output || '',
         mode: row.mode as SkillTrialResult['mode'], model_id: String(row.model_id),
-        trial_id: String(row.id),
+        trial_id: typeof row.id === 'string' ? row.id : '',
         candidate_revision: Number(row.candidate_revision),
         content_sha256: String(row.content_sha256),
         replayed: true,
@@ -146,8 +165,14 @@ export const skillCreationService = {
   },
 
   async feedback(trialId: string, rating: 'helpful' | 'not_helpful', feedback_text = ''): Promise<void> {
-    await api.put(`/skills/authoring/proposals/trials/${trialId}/feedback`, {
-      rating, feedback_text,
+    const expectedOwner = sendOwner();
+    if (!expectedOwner.userId || !trialId) throw new Error('缺少反馈对象');
+    const result = await request<ApiResponse<{trial_id: string; feedback_rating: string}>>({
+      method: 'PUT', expectedOwner, url: `/skills/authoring/proposals/trials/${encodeURIComponent(trialId)}/feedback`,
+      data: { rating, feedback_text },
     });
+    if (!result?.success || result.data?.trial_id !== trialId || result.data?.feedback_rating !== rating) {
+      throw new Error('反馈尚未核实');
+    }
   },
 };

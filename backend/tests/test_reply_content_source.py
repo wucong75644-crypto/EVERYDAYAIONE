@@ -139,12 +139,17 @@ async def test_truncated_marker_continues_without_replaying_display():
             yield StreamChunk(content=MARKUP[:cut])
             yield StreamChunk(finish_reason='length')
         else:
-            assert rounds == 2 and kwargs.get('tool_choice') == 'none'
+            assert rounds == 2 and kwargs['tools'] == []
+            assert kwargs['enable_builtin_tools'] is False and 'tool_choice' not in kwargs
+            # A stray provider call during this text-only turn cannot become a tool request.
+            yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id='stray', name='web_search',
+                                                        arguments_delta='{}')])
             yield StreamChunk(content=MARKUP[cut:])
             yield StreamChunk(finish_reason='stop')
 
     sink, blocks, totals = await run_content_loop(r, p, h, q, model)
     assert co.catalog(r.task_execution_state)
+    h._execute_tool_calls.assert_not_awaited()
     assert sink.text == totals.text == VISIBLE
     assert len([part for part in blocks if part['type'] == 'text']) == 1
 
@@ -217,13 +222,18 @@ async def test_metadata_before_body_is_reused_after_provider_text_only_retry():
                                                         arguments_delta=json.dumps(args))])
             yield StreamChunk(finish_reason='tool_calls')
         else:
-            assert rounds == 2 and kwargs.get('tool_choice') == 'none'
+            assert rounds == 2 and kwargs['tools'] == []
+            assert kwargs['enable_builtin_tools'] is False and 'tool_choice' not in kwargs
+            # A stray provider call during this text-only turn cannot become a tool request.
+            yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id='stray', name='web_search',
+                                                        arguments_delta='{}')])
             yield StreamChunk(content=MARKUP)
             yield StreamChunk(finish_reason='stop')
 
     sink, _, _ = await run_content_loop(r, p, h, q, model)
     row, = co.catalog(r.task_execution_state)
     _, doc, _ = co.load(r.task_execution_state, ref(row))
+    h._execute_tool_calls.assert_not_awaited()
     assert [i.options['aspect_ratio'] for i in doc.items] == ['3:4', '4:3']
     assert sink.text == VISIBLE
 
@@ -280,3 +290,27 @@ def test_image_plan_markers_bind_semantic_roles_without_requiring_any_visible_he
     result = parser.completed()
     assert [b['purpose'] for b in result['items'][0]['blocks']] == ['display', 'input', 'display']
     assert result['shared_blocks'][0]['purpose'] == 'input'
+
+
+@pytest.mark.parametrize('review', [False, True, 'plan_facts'])
+async def test_text_only_summary_and_private_review_keep_distinct_invalid_call_handling(review):
+    from services.handlers.chat.execution_engine import _read_turn
+    from services.handlers.chat.stream_session import StreamTotals
+
+    r, p, h, q = await prompt_case(ordinary_reply=True)
+    p.empty_output_retried = True
+    p.stream_kwargs = {'tool_choice': 'required', 'enable_builtin_tools': True}
+
+    async def model(**kwargs):
+        assert kwargs['tools'] == [] and not kwargs['enable_builtin_tools']
+        assert 'tool_choice' not in kwargs
+        yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id='stray', name='web_search',
+                                                    arguments_delta='{}')])
+        yield StreamChunk(finish_reason='tool_calls')
+
+    p.adapter.stream_chat = model
+    _, _, calls, _ = await _read_turn(p, p.core_tools, r.cancellation_event,
+        CollectingExecutionSink(), StreamTotals(), [], r, request=q, task_review=review)
+    # Private review sees protocol violations to reject the verdict, never to execute them.
+    assert [c['name'] for c in calls] == (['web_search'] if review else [])
+    h._execute_tool_calls.assert_not_awaited()

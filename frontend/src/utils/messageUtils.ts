@@ -68,8 +68,8 @@ export function getImageAssets(message: Message): ImageAsset[] {
   if (!Array.isArray(message.content)) return [];
 
   return message.content
-    .filter((p): p is ImagePart => p.type === 'image')
-    .map((p): ImageAsset | null => {
+    .map((p, index): ImageAsset | null => {
+      if (p.type !== 'image') return null;
       const originalUrl = resolveImageOriginalUrl(p);
       if (!originalUrl) return null;
       return {
@@ -80,7 +80,7 @@ export function getImageAssets(message: Message): ImageAsset[] {
         ...(p.height ? { height: p.height } : {}),
         ...(p.name ? { filename: p.name } : {}),
         sourcePart: p,
-        sourceContentIndex: message.content.indexOf(p),
+        sourceContentIndex: index,
       };
     })
     .filter((asset): asset is ImageAsset => !!asset);
@@ -169,6 +169,20 @@ export function normalizeMessage(msg: RawApiMessage | Message): Message {
   return { ...msg, content, status } as Message;
 }
 
+/** A form can live inside a preflight chain. Never guess between duplicate IDs. */
+export function findUniqueForm(content: ContentPart[], formId: string): FormPart | undefined {
+  let match: FormPart | undefined;
+  for (const part of content) {
+    if (part.type !== 'form') continue;
+    for (let row: FormPart | undefined = part as FormPart; row; row = row.next_form) {
+      if (row.form_id !== formId) continue;
+      if (match) return;
+      match = row;
+    }
+  }
+  return match;
+}
+
 /** 将表单提交结果同步到内存消息缓存，支持 next_form 的递归确认链。 */
 export function applyFormSubmitResult(
   content: ContentPart[],
@@ -179,10 +193,20 @@ export function applyFormSubmitResult(
     message?: string;
     nextForm?: FormPart;
     changeSetId?: string;
+    replanOf?: string;
   },
 ): ContentPart[] {
   let changed = false;
   const resolvedStatus = result.status ?? (result.success ? 'submitted' : 'open');
+
+  const original = findUniqueForm(content, result.formId);
+  if (!original || original.status === 'cancelled') return content;
+  if (result.replanOf && original.change_set_id !== result.replanOf) return content;
+  if (original.status === 'submitted') {
+    if (resolvedStatus !== 'submitted' || !result.success || original.next_form) return content;
+    if (original.change_set_id && !result.replanOf) return content;
+    if (!result.changeSetId && !result.nextForm) return content;
+  }
 
   const updateForm = (form: FormPart): FormPart => {
     const nextForm = form.next_form ? updateForm(form.next_form) : undefined;

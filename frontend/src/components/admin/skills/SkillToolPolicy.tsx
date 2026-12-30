@@ -1,20 +1,49 @@
 import type { DraftContent } from '../../../services/skillAdmin';
+import { scopeLabels, type SkillToolScope } from '../../../services/skillScope';
+import { SkillScopeSummary } from '../../SkillScopeSummary';
+import { inputVariants } from '../../ui/Input';
 import { Button } from '../../ui/Button';
+
+const lines = (value: string) => value.split('\n').map(line => line.trim()).filter(Boolean);
 
 export function SkillToolPolicy({ content, busy, onChange }: {
   content: DraftContent; busy: boolean; onChange: (value: DraftContent) => void;
 }) {
   const metadata = content.catalog_metadata;
-  const platform = metadata.tool_policy === 'platform';
-  const tools = Array.isArray(metadata.allowed_tool_names) ? metadata.allowed_tool_names : [];
-  return <section aria-label="Skill 工具权限" className="rounded-md border border-[var(--s-border-default)] p-3 text-sm">
-    <p className="font-medium">工具权限</p>
-    {platform ? <p className="mt-1 text-[var(--s-text-secondary)]">使用当前会话已获准的工具。组织、成员权限和操作审批仍然生效，无需填写工具名称。</p>
-      : <>
-        <p className="mt-1 text-[var(--s-text-secondary)]">此草稿沿用旧版限制：{tools.length ? `仅可使用已配置的 ${tools.length} 个工具。` : '不能调用工具，只能根据已有内容回答。'}</p>
-        <Button type="button" variant="secondary" size="sm" className="mt-2" disabled={busy}
-          onClick={() => onChange({ ...content, catalog_metadata: { ...metadata, tool_policy: 'platform', allowed_tool_names: [] } })}>改用当前会话权限</Button>
-        <p className="mt-2 text-xs text-[var(--s-text-tertiary)]">修改只对审核发布后的新版本生效，历史版本和已有任务保持原权限。</p>
-      </>}
-  </section>;
+  const scope = metadata.tool_scope as SkillToolScope | undefined;
+  const required = Array.isArray(metadata.required_capabilities) ? metadata.required_capabilities : [];
+  const update = (next: SkillToolScope, capabilities = required) => {
+    const copy = { ...metadata };
+    delete copy.allowed_tool_names;
+    delete copy.allowed_capabilities;
+    delete copy.tool_policy;
+    onChange({ ...content, catalog_metadata: { ...copy, tool_scope: next, required_capabilities: capabilities } });
+  };
+  return <fieldset disabled={busy} aria-label="Skill 工具权限" className="space-y-3 rounded-md border border-[var(--s-border-default)] p-3 text-sm">
+    <legend className="px-1 font-medium">工具权限</legend>
+    {!scope && <>
+      <SkillScopeSummary metadata={metadata} />
+      <p className="text-xs">保留旧版声明，选择新范围后替换原工具和能力限制。历史版本不变。</p>
+      {metadata.tool_policy !== 'platform' && <Button type="button" variant="secondary" size="sm" disabled={busy}
+        onClick={() => update({ mode: 'inherit' })}>改用当前会话权限</Button>}
+    </>}
+    <div className="flex flex-wrap gap-3">{(['inherit', 'subset', 'none'] as const).map(mode =>
+      <label key={mode} className="flex items-center gap-1.5">
+        <input type="radio" name="skill-tool-scope" checked={scope?.mode === mode}
+          onChange={() => update(mode === 'subset'
+            ? { mode, names: Array.isArray(metadata.allowed_tool_names) ? metadata.allowed_tool_names : [] }
+            : { mode })} />{scopeLabels[mode]}
+      </label>)}</div>
+    {scope?.mode === 'subset' && <label className="block">工具标识（每行一个）
+      <textarea className={inputVariants()} defaultValue={scope.names.join('\n')} placeholder="file_search"
+        onChange={e => update({ mode: 'subset', names: lines(e.target.value) })} />
+    </label>}
+    {scope && <>
+      <label className="block">必要能力（每行一个）
+        <textarea className={inputVariants()} defaultValue={required.join('\n')} placeholder="workspace.file.search"
+          onChange={e => update(scope, lines(e.target.value))} />
+      </label>
+      <p className="text-xs text-[var(--s-text-secondary)]">必要能力缺失时无法启用。填写标识不会授予权限，实际可用性由平台核验。</p>
+    </>}
+  </fieldset>;
 }

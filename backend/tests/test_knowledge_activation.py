@@ -43,6 +43,9 @@ def test_repository_checksum_failure_does_not_install(activation,monkeypatch):
 def test_activation_remains_explicit_and_precedes_backend_restart():
     root=Path(__file__).resolve().parents[2]
     script=(root/'deploy/deploy.sh').read_text()
-    start=script.index('deploy_backend() {');end=script.index('pkill -f kernel_worker',start)
-    assert 'if [ "$ENABLE_KNOWLEDGE" = true ]' in script[start:end]
+    start = script.index('deploy_backend() {')
+    end = script.index('maintenance_services start', start)
+    assert script.index('ENABLE_KNOWLEDGE=false') < script.index('--enable-knowledge)') < script.index('ENABLE_KNOWLEDGE=true')
+    gate = script.index('if [ "$ENABLE_KNOWLEDGE" = true ]; then', start, end)
+    assert gate < script.index('enable-knowledge.py --lock-token', gate, end) < script.index('    fi', gate, end)
     assert 'enable-knowledge.py --lock-token "$EVERYDAYAI_RELEASE_LOCK_TOKEN"' in script[start:end]

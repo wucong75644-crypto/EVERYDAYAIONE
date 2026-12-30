@@ -16,7 +16,7 @@ from services.adapters.kie.client import KieClient
 from services.adapters.kie.image_adapter import KieImageAdapter
 from services.kie_image_fallback_request import replay_request, safe_error
 from services.kie_image_fallback_service import (
-    ATTEMPTED_KEY, STATE_KEY, FallbackOutcome, KieImageFallbackService,
+    ATTEMPTED_KEY, FROM_KEY, STATE_KEY, fallback_needs_review, FallbackOutcome, KieImageFallbackService,
     _waiters, defer_stale_timeout, needs_fallback_resume,
 )
 from services.task_completion_service import TaskCompletionService
@@ -111,10 +111,12 @@ async def setup(task, cache, monkeypatch):
         requests.append(json.loads(request.content))
         return httpx.Response(200, json={"code": 200, "msg": "success", "data": {"taskId": "retry-kie"}})
 
+    transport = SimpleNamespace(handler=handler)
+
     def factory(model):
         assert model == MODEL
         client = KieClient("test-key")
-        client._client = httpx.AsyncClient(base_url=client.BASE_URL, transport=httpx.MockTransport(handler))
+        client._client = httpx.AsyncClient(base_url=client.BASE_URL, transport=httpx.MockTransport(transport.handler))
         client._schedule_shadow_upload = MagicMock(side_effect=AssertionError("Retry must not upload again"))
         clients.append(client)
         return KieImageAdapter(client, model)
@@ -128,7 +130,7 @@ async def setup(task, cache, monkeypatch):
     with patch("services.handlers.mixins.CreditMixin._lock_credits") as lock, \
          patch("services.handlers.mixins.CreditMixin._refund_credits") as refund:
         yield SimpleNamespace(db=db, service=service, requests=requests, clients=clients,
-                              cache_get=cache_get, handler=handler, lock=lock, refund=refund)
+                              cache_get=cache_get, transport=transport, lock=lock, refund=refund)
     for waiter in list(_waiters.values()):
         waiter.cancel()
     if _waiters:
@@ -234,56 +236,77 @@ async def test_incomplete_replay_fails_without_guessing(setup, task, cache, resu
     assert not setup.requests
 
 
+async def assert_held_for_review(setup, task, result, phase, reason=None, retry_id=None):
+    row = setup.db.row
+    assert row["external_task_id"] == "original-kie" and row["status"] == "pending"
+    assert row["credit_transaction_id"] == "original-credit-lock" and row["credits_locked"] == 6
+    params = row["request_params"]
+    assert params[ATTEMPTED_KEY] is True and fallback_needs_review(row)
+    if phase is not None:
+        state = params[STATE_KEY]
+        assert state["phase"] == phase and state["original_task_id"] == "original-kie"
+        assert state.get("reason") == reason and state.get("retry_task_id") == retry_id
+    else:
+        assert STATE_KEY not in params
+    # 旧单再投递、晚到成功都不能改变待核的资金或归属。
+    before = deepcopy(row)
+    assert await setup.service.handle_failure(task, result) == FallbackOutcome.PROCESSING
+    completion = TaskCompletionService(setup.db)
+    completion._handle_success, completion._handle_failure = AsyncMock(), AsyncMock()
+    for receipt in (result, ImageGenerateResult(task_id="original-kie", status=TaskStatus.SUCCESS,
+                                                image_urls=["https://cdn.example.com/late.png"])):
+        assert await completion._process_result_locked("original-kie", receipt) is True
+    completion._handle_success.assert_not_awaited()
+    completion._handle_failure.assert_not_awaited()
+    assert setup.db.row == before
+    setup.lock.assert_not_called()
+    setup.refund.assert_not_called()
+    setup.service._schedule_wait.assert_not_called()
+
+
 @pytest.mark.parametrize("error", [RuntimeError("database offline"), httpx.ReadTimeout("database response lost")])
 async def test_database_binding_failure_logs_ids_without_rebinding_or_reposting(setup, task, result, error):
     setup.db.fail_bind = 1
     setup.db.bind_error = error
     with patch("services.kie_image_fallback_service.logger.info") as log:
-        assert await setup.service.handle_failure(task, result) == FallbackOutcome.FINAL_FAILURE
+        assert await setup.service.handle_failure(task, result) == FallbackOutcome.PROCESSING
     binding_log = next(call for call in log.call_args_list if len(call.args) > 1 and call.args[1] == "BIND_FAILED")
     assert binding_log.args[2:5] == ("local-1", "original-kie", "retry-kie")
     assert binding_log.args[-1]["manual_review"] is True
-    assert setup.db.row["request_params"][STATE_KEY]["phase"] == "failed"
-    assert setup.db.row["request_params"][STATE_KEY]["retry_task_id"] == "retry-kie"
-    assert setup.db.row["external_task_id"] == "original-kie"
-    assert await setup.service.handle_failure(task, result) == FallbackOutcome.FINAL_FAILURE
-    assert setup.db.row["external_task_id"] == "original-kie"
+    await assert_held_for_review(setup, task, result, "uncertain", "bind", "retry-kie")
     assert len(setup.requests) == 1
-    setup.service._schedule_wait.assert_not_called()
 
 
 async def test_persistent_database_failure_after_acceptance_never_reposts(setup, task, result, monkeypatch):
     real_save = setup.service._save_state
 
     def save_until_submitted(current, state, **fields):
-        if state["phase"] in {"submitted", "failed"}:
+        if state["phase"] in {"submitted", "uncertain", "failed"}:
             raise RuntimeError("database offline after acceptance")
         return real_save(current, state, **fields)
 
     monkeypatch.setattr(setup.service, "_save_state", save_until_submitted)
-    with pytest.raises(RuntimeError, match="database offline"):
-        await setup.service.handle_failure(task, result)
-    assert setup.db.row["request_params"][STATE_KEY]["phase"] == "submitting"
+    with patch("services.kie_image_fallback_service.logger.info") as log:
+        assert await setup.service.handle_failure(task, result) == FallbackOutcome.PROCESSING
+    evidence = [c for c in log.call_args_list if len(c.args) > 1 and c.args[1] == "REVIEW_NOT_CONFIRMED"]
+    assert len(evidence) == 1 and evidence[0].args[2:5] == ("local-1", "original-kie", "retry-kie")
+    assert evidence[0].args[-1]["manual_review"] is True
     monkeypatch.setattr(setup.service, "_save_state", real_save)
-    assert await setup.service.handle_failure(task, result) == FallbackOutcome.FINAL_FAILURE
-    assert setup.db.row["external_task_id"] == "original-kie"
+    await assert_held_for_review(setup, task, result, "submitting")
     assert len(setup.requests) == 1
-    setup.service._schedule_wait.assert_not_called()
 
 
-async def test_network_timeout_is_final_without_reposting(setup, task, result, monkeypatch):
+async def test_network_timeout_is_uncertain_without_reposting(setup, task, result):
     calls = []
 
-    async def send(client, request):
+    async def send(request):
         calls.append(request)
         raise httpx.ReadTimeout("response lost")
 
-    monkeypatch.setattr(KieClient, "create_task_once", send)
-    assert await setup.service.handle_failure(task, result) == FallbackOutcome.FINAL_FAILURE
-    assert setup.db.row["request_params"][STATE_KEY]["reason"] == "submission_unconfirmed"
-    assert await setup.service.handle_failure(task, result) == FallbackOutcome.FINAL_FAILURE
+    setup.transport.handler = send
+    assert await setup.service.handle_failure(task, result) == FallbackOutcome.PROCESSING
+    await assert_held_for_review(setup, task, result, "uncertain", "submission_unconfirmed")
     assert len(calls) == 1
-    setup.service._schedule_wait.assert_not_called()
 
 
 async def test_duplicate_original_result_and_second_failure_do_not_submit_again(setup, task, result):
@@ -298,7 +321,12 @@ async def test_duplicate_original_result_and_second_failure_do_not_submit_again(
 async def test_previous_release_attempt_marker_is_honored(setup, task, result):
     task["request_params"][ATTEMPTED_KEY] = True
     setup.db.row["request_params"][ATTEMPTED_KEY] = True
-    assert await setup.service.handle_failure(task, result) == FallbackOutcome.FINAL_FAILURE
+    await assert_held_for_review(setup, task, result, None)
+    # 上一版如果已绑定不同外单，仍允许其失败正常结算。
+    setup.db.row["request_params"][FROM_KEY] = "original-kie"
+    setup.db.row["external_task_id"] = "retry-kie"
+    failed = ImageGenerateResult(task_id="retry-kie", status=TaskStatus.FAILED, fail_code="500")
+    assert await setup.service.handle_failure(deepcopy(setup.db.row), failed) == FallbackOutcome.FINAL_FAILURE
     assert not setup.requests
 
 
@@ -348,8 +376,17 @@ async def test_locked_completion_ignores_old_timeout_after_retry_started(setup, 
     completion = TaskCompletionService(setup.db)
     completion._handle_failure = AsyncMock()
     timeout = ImageGenerateResult(task_id="retry-kie", status=TaskStatus.FAILED, fail_code="TIMEOUT")
-    assert await completion._process_result_locked("retry-kie", timeout) is True
+    before = deepcopy(setup.db.row)
+    assert await completion._process_result_locked("retry-kie", timeout) is False
     completion._handle_failure.assert_not_awaited()
+    assert setup.db.row == before and len(setup.requests) == 1
+    setup.refund.assert_not_called()
+    completion._handle_success = AsyncMock(return_value=True)
+    success = ImageGenerateResult(task_id="retry-kie", status=TaskStatus.SUCCESS,
+                                  image_urls=["https://cdn.example.com/late.png"])
+    assert await completion._process_result_locked("retry-kie", success) is True
+    completion._handle_success.assert_awaited_once()
+    assert completion._handle_success.await_args.args[0]["credit_transaction_id"] == task["credit_transaction_id"]
 
 
 def test_safe_error_redacts_urls_and_credentials():
@@ -388,34 +425,33 @@ async def test_main_api_client_keeps_default_environment_proxy():
     httpx.Response(200, json={"code": 200, "msg": "success", "data": {}}),
     httpx.Response(200, json=[]),
     httpx.Response(502, json={"code": 502, "msg": "gateway error"}),
+    httpx.Response(502, json={"code": 400, "msg": "invalid image"}),
+    httpx.Response(200, json={"code": 400, "data": {"taskId": "retry-kie"}}),
 ])
-async def test_unusable_acknowledgement_is_uncertain_not_resubmitted(setup, task, result, monkeypatch, response):
+async def test_unusable_acknowledgement_is_uncertain_not_resubmitted(setup, task, result, response):
     calls = []
 
     async def send(request):
         calls.append(request)
         return response
 
-    def factory(model):
-        client = KieClient("test-key")
-        client._client = httpx.AsyncClient(base_url=client.BASE_URL, transport=httpx.MockTransport(send))
-        setup.clients.append(client)
-        return KieImageAdapter(client, model)
-
-    monkeypatch.setattr("services.adapters.factory.create_image_adapter", factory)
-    assert await setup.service.handle_failure(task, result) == FallbackOutcome.FINAL_FAILURE
-    assert setup.db.row["request_params"][STATE_KEY]["phase"] == "failed"
-    assert await setup.service.handle_failure(task, result) == FallbackOutcome.FINAL_FAILURE
+    setup.transport.handler = send
+    assert await setup.service.handle_failure(task, result) == FallbackOutcome.PROCESSING
+    await assert_held_for_review(setup, task, result, "uncertain", "submission_unconfirmed")
     assert len(calls) == 1
-    setup.service._schedule_wait.assert_not_called()
 
 
-async def test_explicit_kie_rejection_is_final_without_second_post(setup, task, result, monkeypatch):
-    from services.adapters.kie.client import KieAPIError
-    post = AsyncMock(side_effect=KieAPIError("invalid image", status_code=400))
-    monkeypatch.setattr(KieClient, "create_task_once", post)
-    assert await setup.service.handle_failure(task, result) == FallbackOutcome.FINAL_FAILURE
-    assert post.await_count == 1
+async def test_explicit_kie_rejection_is_final_without_second_post(setup, task, result):
+    def reject(request):
+        setup.requests.append(json.loads(request.content))
+        return httpx.Response(400, json={"code": 400, "msg": "invalid image", "data": None})
+
+    setup.transport.handler = reject
+    for _ in range(2):
+        assert await setup.service.handle_failure(task, result) == FallbackOutcome.FINAL_FAILURE
+    state = setup.db.row["request_params"][STATE_KEY]
+    assert state["phase"] == "failed" and state["reason"] == "provider_rejected"
+    assert not fallback_needs_review(setup.db.row) and len(setup.requests) == 1
 
 
 async def test_short_wait_handles_late_upload_and_notifies_completion_once(setup, task, result, cache, monkeypatch):
@@ -471,10 +507,11 @@ async def test_parallel_webhook_and_poll_share_lock_and_only_post_once(setup, ta
     entered, release = asyncio.Event(), asyncio.Event()
     send_once = KieClient.create_task_once
 
-    async def slow_send(client, request):
+    async def slow_send(client, request, *, strict):
+        assert strict is True
         entered.set()
         await release.wait()
-        return await send_once(client, request)
+        return await send_once(client, request, strict=strict)
 
     monkeypatch.setattr(KieClient, "create_task_once", slow_send)
     held = set()

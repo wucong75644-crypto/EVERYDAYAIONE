@@ -5,7 +5,7 @@ KIE API 数据模型定义
 """
 
 from enum import Enum
-from typing import Optional, List, Any, Dict, Union
+from typing import Literal, Optional, List, Any, Dict, Union
 from pydantic import BaseModel, Field
 from decimal import Decimal
 
@@ -111,8 +111,22 @@ class ChatContentPart(BaseModel):
     image_url: Optional[Dict[str, str]] = None  # {"url": "https://..."}
 
 
+class HistoricalFunction(BaseModel):
+    name: str
+    arguments: str
+
+
+class HistoricalToolCall(BaseModel):
+    """完整请求调用，不包含流式增量的 index 或宿主内部字段。"""
+    id: str
+    type: Literal["function"]
+    function: HistoricalFunction
+
+
 class ChatMessage(BaseModel):
     """聊天消息"""
+    tool_calls: Optional[List[HistoricalToolCall]] = None
+    tool_call_id: Optional[str] = None
     role: MessageRole
     content: Optional[Union[str, List[ChatContentPart]]] = None  # assistant tool_calls 轮次 content 可能为 None
 

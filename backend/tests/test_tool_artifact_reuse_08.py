@@ -11,15 +11,30 @@ from tests.test_tool_production_integration import setup, loop_for, tc
 from tests.tool_runtime_support import MockHandlerExecutor
 
 
+@pytest.fixture
+def available_outputs(setup):
+    from services.file_executor import FileExecutor
+    from pathlib import Path
+    root = Path(FileExecutor(str(setup[1]), "u1", "o1").workspace_root)
+    root = root / "下载/任务历史/scheduled-fixture"
+    root.mkdir(parents=True)
+    for filename in ("report.csv", "chart.png"):
+        (root / filename).write_bytes(b"original")
+    return root
+
+
 @pytest.mark.parametrize("name, cached", [("social_crawler", True), ("code_execute", False)])
-async def test_artifacts_and_cost_follow_execution_source(setup, monkeypatch, name, cached):
+async def test_artifacts_and_cost_follow_execution_source(available_outputs, monkeypatch, name, cached):
     args = {"platform": "dy", "keywords": "report"} if cached else {"code": "print(1)", "description": "生成报告"}
     executor = MockHandlerExecutor(agent_domain="general", execution_mode="scheduled", tool_entrypoint="model",
         task_id="scheduled-fixture", allowed_tool_names={name},
         tool_policy_snapshot={"version": 1, "allowed_tools": [name]})
+    from services.tools.resource_access import ResourceAccessBoundary, ResourceRule
+    executor.resource_access_boundary = ResourceAccessBoundary(
+        (ResourceRule(("read",), directories=("下载/任务历史/scheduled-fixture",)),), "scheduled_task_resources", True)
     raw = AgentResult("report", emit_payloads=[
-        {"kind": "file", "name": "report.csv", "url": "https://example.test/report.csv", "workspace_path": "report.csv"},
-        {"kind": "image", "url": "https://example.test/chart.png", "workspace_path": "chart.png"},
+        {"kind": "file", "name": "report.csv", "url": "https://example.test/report.csv", "workspace_path": "下载/任务历史/scheduled-fixture/report.csv"},
+        {"kind": "image", "url": "https://example.test/chart.png", "workspace_path": "下载/任务历史/scheduled-fixture/chart.png"},
     ], tokens_used=19)
     executor.handler.return_value = raw
     loop, context = loop_for(executor)
@@ -49,7 +64,7 @@ async def test_artifacts_and_cost_follow_execution_source(setup, monkeypatch, na
 
 
 @pytest.mark.parametrize("name, count", [("social_crawler", 1), ("code_execute", 2)])
-async def test_scheduled_agent_final_artifacts_are_collected_once(setup, monkeypatch, name, count):
+async def test_scheduled_agent_final_artifacts_are_collected_once(available_outputs, monkeypatch, name, count):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
     from services.agent.scheduled_task_agent import ScheduledTaskAgent
@@ -63,8 +78,8 @@ async def test_scheduled_agent_final_artifacts_are_collected_once(setup, monkeyp
     ])
     monkeypatch.setattr("services.model_gateway.get_model_gateway", lambda: SimpleNamespace(open_chat=lambda _: adapter))
     handler = AsyncMock(side_effect=[AgentResult("report", emit_payloads=[
-        {"kind": "file", "name": "report.csv", "url": f"https://example.test/{i}/report.csv", "workspace_path": "report.csv"},
-        {"kind": "image", "url": f"https://example.test/{i}/chart.png", "workspace_path": "chart.png"},
+        {"kind": "file", "name": "report.csv", "url": f"https://example.test/{i}/report.csv", "workspace_path": "下载/任务历史/scheduled-fixture/report.csv"},
+        {"kind": "image", "url": f"https://example.test/{i}/chart.png", "workspace_path": "下载/任务历史/scheduled-fixture/chart.png"},
     ], tokens_used=19) for i in range(count)])
     monkeypatch.setattr(ToolExecutor, f"_{name}", handler)
     monkeypatch.setattr("services.agent.tool_audit.record_tool_audit", AsyncMock())
@@ -114,12 +129,18 @@ async def test_legacy_cache_source_survives_hits_but_not_replacement(setup):
     executor = MockHandlerExecutor(agent_domain="general")
     loop, context = loop_for(executor)
     # Seed the old AgentResult cache API under the real runtime scope key.
-    ctx = executor.tool_runtime.context()
-    args = {"platform": "dy", "keywords": "x", "_tool_cache_scope": [ctx.actor_user_id, ctx.workspace_owner_id,
-            ctx.org_id, ctx.conversation_id, ctx.task_id, ctx.context_scope, ctx.execution_mode, ctx.agent_domain]}
     raw = artifact_result()
-    loop._cache.put("social_crawler", args, raw)
-    assert loop._cache.get("social_crawler", args) is raw
+    args = {}
+    lookup = loop._cache.get
+
+    def seed_once(name, key):
+        if not args:
+            args.update(key)
+            loop._cache.put(name, key, raw)
+            assert lookup(name, key) is raw
+        return lookup(name, key)
+
+    loop._cache.get = seed_once
     sources = []
     for call_id in ("one", "two"):
         await loop._execute_tools([tc("social_crawler", {"platform": "dy", "keywords": "x"}, call_id)], [], "", context)

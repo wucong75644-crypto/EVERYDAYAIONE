@@ -84,6 +84,11 @@ if _settings.sentry_dsn:
 
 
 async def _run() -> None:
+    from core.database_guard import run_worker
+    await run_worker("sync", _run_admitted)
+
+
+async def _run_admitted() -> None:
     """启动所有常驻 task → 等待 shutdown 信号 → 优雅停止"""
     logger.info(f"Starting EVERYDAYAI Sync Worker | pid={os.getpid()}")
 

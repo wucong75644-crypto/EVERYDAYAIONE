@@ -83,8 +83,9 @@ const handlerDefinitions: Record<string, HandlerDefinition> = {
       const effectiveMessageId = projection.resolveMessageId(msg);
       const conversationId = projection.resolveConversationId(msg);
       if (conversationId && effectiveMessageId) {
-        if (!projection.canProjectStreaming(conversationId, effectiveMessageId)) return;
+        if (!projection.canProjectStreaming(conversationId, effectiveMessageId, msg)) return;
         deps.getStore().registerStreamingId(conversationId, effectiveMessageId);
+        recordAttempt(deps, msg, effectiveMessageId);
       }
 
       logger.info('ws:message', 'start received', { messageId: effectiveMessageId });
@@ -108,8 +109,9 @@ const handlerDefinitions: Record<string, HandlerDefinition> = {
         deps.getStore().appendContent(message_id, chunk);
         return;
       }
-      if (!projection.canProjectStreaming(conversation_id, message_id)) return;
+      if (!projection.canProjectStreaming(conversation_id, message_id, msg)) return;
       projection.ensureBinding(conversation_id, message_id);
+      recordAttempt(deps, msg, message_id);
       receiveChatChunk(message_id, task_id, msg.payload?.stream_id as string | undefined, msg.payload?.execution_attempt as number | undefined);
 
       const position = contentTextPosition(msg.payload);
@@ -184,12 +186,18 @@ const handlerDefinitions: Record<string, HandlerDefinition> = {
         && pausedMessageRecord
         && typeof pausedMessageRecord.id === 'string'
         && typeof pausedMessageRecord.conversation_id === 'string'
-        && typeof pausedMessageRecord.role === 'string'
+        && pausedMessageRecord.role === 'assistant'
+        && pausedMessageRecord.conversation_id === effectiveConversationId
+        && pausedMessageRecord.id === projection.resolveMessageId(msg)
+        && pausedMessageRecord.status === 'interrupted'
+        && ownsSnapshot(deps, msg, effectiveConversationId, pausedMessageRecord.id)
         && (typeof pausedMessageRecord.content === 'string' || Array.isArray(pausedMessageRecord.content))
       ) {
         deps.getStore().completeStreamingWithMessage(
           effectiveConversationId,
-          normalizeMessage(pausedMessageRecord as RawApiMessage),
+          { ...normalizeMessage(pausedMessageRecord as RawApiMessage),
+            task_id: msg.task_id,
+            execution_attempt: typeof msg.payload?.execution_attempt === 'number' ? msg.payload.execution_attempt : msg.execution_attempt },
         );
       }
 
@@ -261,10 +269,13 @@ const handlerDefinitions: Record<string, HandlerDefinition> = {
             || deliveryStatus === 'committed'
             || deliveryStatus === 'failed'
             || deliveryStatus === 'cancelled';
-          if (deliveryStatus === 'paused') {
+          if (deliveryStatus === 'paused' || deliveryStatus === 'cancelled') {
+            if (!messageId || !ownsSnapshot(deps, msg, conversationId, messageId)) return;
             // 订阅快照也可能是唯一可见事件（例如另一个标签刚暂停）。
             // 先停止本地流状态，持久化消息随后由任务对账回读完整 marker/内容。
-            if (messageId) deps.getStore().updateMessage(messageId, { status: 'interrupted' });
+            recordAttempt(deps, msg, messageId);
+            deps.getStore().updateMessage(messageId, { status: 'interrupted' });
+            deps.getStore().markForceRefresh(conversationId);
             deps.getStore().completeStreaming(conversationId);
           }
           // Older subscription snapshots may not carry message_id. They still
@@ -274,10 +285,11 @@ const handlerDefinitions: Record<string, HandlerDefinition> = {
             && !streamId
             && !accumulated
             && accumulatedBlocks.length === 0;
-          const canRestoreActiveSnapshot = !messageId
+          const canRestoreActiveSnapshot = !isTerminalDelivery && (!messageId
             || startsFreshDelivery
-            || projection.canProjectStreaming(conversationId, messageId);
+            || projection.canProjectStreaming(conversationId, messageId, msg));
           if (messageId && !isTerminalDelivery && canRestoreActiveSnapshot) {
+            if (startsFreshDelivery && !ownsSnapshot(deps, msg, conversationId, messageId)) return;
             if (startsFreshDelivery) {
               // RESUME 原子清空 DeliveryProgress 后，在新 claim 前重连时只会
               // 收到空 pending 快照；必须立即替换旧 partial，而非稍后终态回写。
@@ -288,6 +300,7 @@ const handlerDefinitions: Record<string, HandlerDefinition> = {
             }
           }
 
+          if (messageId && !isTerminalDelivery && canRestoreActiveSnapshot) recordAttempt(deps, msg, messageId);
           const currentCursor = deps.deliveryCursorRef?.current.get(task_id);
           const shouldRestore = !currentCursor
             || currentCursor.streamId !== streamId
@@ -346,7 +359,7 @@ const handlerDefinitions: Record<string, HandlerDefinition> = {
       });
       if (!conversation_id || !chunk) return;
       if (!projection.acceptDelivery(msg)) return;
-      if (messageId && !projection.canProjectStreaming(conversation_id, messageId)) return;
+      if (messageId && !projection.canProjectStreaming(conversation_id, messageId, msg)) return;
       if (messageId) projection.ensureBinding(conversation_id, messageId);
 
       projection.appendThinkingChunk(conversation_id, chunk);
@@ -414,7 +427,7 @@ const handlerDefinitions: Record<string, HandlerDefinition> = {
       const messageId = projection.resolveMessageId(msg);
       if (contentDeliveryStatus(msg.payload?.block)) {
         if (!conversation_id || !projection.acceptDelivery(msg)) return;
-        if (messageId && !projection.canProjectStreaming(conversation_id, messageId)) return;
+        if (messageId && !projection.canProjectStreaming(conversation_id, messageId, msg)) return;
         if (messageId) projection.ensureBinding(conversation_id, messageId);
         flushChunkBuffer(_deps);
         projection.projectDeliveryStatus(conversation_id, msg.payload?.block);
@@ -427,9 +440,14 @@ const handlerDefinitions: Record<string, HandlerDefinition> = {
       });
       if (!conversation_id || !block) return;
       if (!projection.acceptDelivery(msg)) return;
-      if (messageId && !projection.canProjectStreaming(conversation_id, messageId)) return;
+      if (messageId && !projection.canProjectStreaming(conversation_id, messageId, msg)) return;
       if (messageId) projection.ensureBinding(conversation_id, messageId);
 
+      // A buffered delta precedes this block, including a final text snapshot.
+      if (messageId && _deps.chunkBufferRef.current.has(messageId)) {
+        if (_deps.flushTimerRef.current) clearTimeout(_deps.flushTimerRef.current);
+        flushChunkBuffer(_deps);
+      }
       // 统一投影：工具 running/terminal、文本完整块和其他结构化 block
       // 都经过同一入口，避免某种事件先到时被 Store 静默丢弃。
       projection.projectBlock(conversation_id, block);
@@ -462,39 +480,6 @@ const handlerDefinitions: Record<string, HandlerDefinition> = {
 
       deps.getStore().setSuggestions(conversation_id, suggestions);
       logger.info('ws:suggestions', 'suggestions_ready', { conversationId: conversation_id, count: suggestions.length });
-    },
-
-  tool_confirm_request: (deps, msg) => {
-      const { conversation_id, task_id } = msg;
-      const toolCallId = msg.payload?.tool_call_id as string | undefined;
-      const toolName = msg.payload?.tool_name as string | undefined;
-      const description = msg.payload?.description as string | undefined;
-      const args = (msg.payload?.arguments ?? {}) as Record<string, unknown>;
-      const timeout = (msg.payload?.timeout as number) || 60;
-      if (!conversation_id || !task_id || !toolCallId || !toolName) {
-        logger.warn('ws:tool', 'confirm_request_missing_scope', {
-          taskId: task_id,
-          conversationId: conversation_id,
-          toolCallId,
-        });
-        return;
-      }
-
-      // 显示步骤提示
-      deps.getStore().setAgentStepHint(conversation_id, `⚠ ${description || toolName} — 等待确认`);
-
-      // 触发确认弹窗
-      deps.getStore().setToolConfirmRequest({
-        toolCallId,
-        taskId: task_id,
-        conversationId: conversation_id,
-        toolName,
-        arguments: args,
-        description: description || `AI 要执行: ${toolName}`,
-        timeout,
-      });
-
-      logger.info('ws:tool', 'confirm_request', { conversationId: conversation_id, tool: toolName, taskId: task_id });
     },
 
   error: (_deps, msg) => {
@@ -606,4 +591,31 @@ export function createWSMessageHandlers(deps: HandlerDeps): Record<string, (msg:
       (msg: WSMessage) => handler(deps, msg as WSIncomingMessage, projection),
     ]),
   );
+}
+
+
+// Pending/paused subscription snapshots need not have a sequence. They may
+// still refer to a previous claim or to an independent media child.
+function ownsSnapshot(deps: HandlerDeps, msg: WSIncomingMessage, conversationId: string, messageId: string) {
+  const store = deps.getStore();
+  const current = store.getStreamingMessageId(conversationId);
+  const source = store.getMessage(messageId);
+  const taskId = msg.task_id || msg.payload?.task_id;
+  const attempt = msg.execution_attempt ?? msg.payload?.execution_attempt;
+  return (!current || current === messageId)
+    && (!source?.conversation_id || source.conversation_id === conversationId)
+    && (!source?.task_id || source.task_id === taskId)
+    && !isIndependentMediaChild(source?.generation_params?.origin)
+    && source?.status !== 'completed' && source?.status !== 'failed'
+    && (source?.execution_attempt === undefined || typeof attempt === 'number' && attempt >= source.execution_attempt);
+}
+
+function recordAttempt(deps: HandlerDeps, msg: WSIncomingMessage, messageId: string) {
+  const taskId = msg.task_id || msg.payload?.task_id;
+  const attempt = msg.execution_attempt ?? msg.payload?.execution_attempt;
+  if (typeof taskId !== 'string' || typeof attempt !== 'number') return;
+  const source = deps.getStore().getMessage(messageId);
+  if (!source || (source.task_id && source.task_id !== taskId)
+      || source.task_id === taskId && source.execution_attempt === attempt) return;
+  deps.getStore().updateMessage(messageId, {task_id: taskId, execution_attempt: attempt});
 }

@@ -64,13 +64,26 @@ def route_score(items,item,query):
 
 
 
+def question_hash(question):
+    return hashlib.sha256(('directory-v4:'+question).encode()).hexdigest()
+
+
+def saved_route(run, question):
+    with run.repo.cursor() as c:
+        c.execute('SELECT state FROM public.kb_retrieval_states WHERE snapshot_id=%s', (run.id,))
+        row = c.fetchone()
+    saved = row['state'].get('directory_navigation') if row else None
+    if saved and saved.get('question_hash') == question_hash(question):
+        return {**saved['plan'], 'cache_hit': True}
+
+
 def collect_path(run,question):
     """Restore only this question's route; navigation permissions remain server-owned."""
-    run.revalidate();key=hashlib.sha256(('directory-v4:'+question).encode()).hexdigest()
-    with run.repo.cursor() as c:
-        c.execute('SELECT state FROM public.kb_retrieval_states WHERE snapshot_id=%s',(run.id,));row=c.fetchone()
-        saved=row['state'].get('directory_navigation') if row else None
-    if saved and saved['question_hash']==key:return {**saved['plan'],'cache_hit':True}
+    run.revalidate()
+    saved = saved_route(run, question)
+    if saved:
+        return saved
+    key = question_hash(question)
     plan=_collect_path(run,question)
     run.revalidate()
     if plan.get('reason')=='hierarchical_route':

@@ -1,21 +1,47 @@
 # Skill 聊天编辑技术方案
 
-## 行为
+## 工具范围与必要能力
 
-用户可以在聊天中要求查询自己的 Skill。AI 先调用只读目录工具返回本人个人 Skill 的摘要；用户选择目标并明确要求修改后，AI 再读取该 Skill 当前已发布版本并生成更新候选。候选卡片明确显示这是对现有 Skill 的修改，保留个人可见范围；只有用户在卡片中确认后，服务端才发布新版本。原版本保留，更新期间不改变工具权限或 Skill 范围。直接创建新 Skill 的流程继续使用 `prepare_skill_draft`。
+在[管理编辑器](../../frontend/src/components/admin/skills/SkillToolPolicy.tsx)或[聊天候选](../../backend/services/skills/chat_creation.py)中，先区分两件事。个人、组织和平台决定草稿归属与发布流程。下表的 `tool_scope` 只限制方法生效时可使用的业务工具。
 
-首版只支持当前用户本人拥有、处于已发布状态的个人 Skill。组织与平台 Skill 继续使用各自的管理/审核流程，不允许聊天编辑绕过这些权限。
+| 编辑器选项 | 声明示例 | 实际约束 |
+| --- | --- | --- |
+| 继承当前执行环境权限 | `{"mode":"inherit"}` | 沿用宿主允许的范围，不能增加权限 |
+| 仅限指定工具 | `{"mode":"subset","names":["file_search"]}` | 只保留当前获准且列出的工具，名称列表不能为空或重复 |
+| 禁用工具 | `{"mode":"none"}` | 仍能使用方法正文，不能调用业务工具，必要能力须为空 |
 
-## 调用与状态
+只有 `subset` 接受 `names`。同级的 `required_capabilities` 声明运行前必须具备的能力。服务端按[实际交集](../../backend/services/skills/resolver.py)检查，缺项时该方法不可用，具备时由模型决定是否调用。方法说明、示例和候选确认都不能代替实际操作审批。
+
+新建聊天候选时省略工具范围按 `inherit` 处理。编辑旧稿时省略则保留已有声明，包括旧版的能力回退规则。显式改用新范围才替换 `tool_policy`、`allowed_tool_names` 和 `allowed_capabilities`。新旧字段混填、空值和未知模式按[元数据契约](../../backend/services/skills/contracts.py)拒绝。旧版直接发布路径不接受新声明，使用经过核验的草稿流程。参见[兼容性与发布测试](../../backend/tests/test_skill_scope_contract.py)。
+
+## 从选中回复到确认
+
+用户选中的助手回复只提供编写材料。[服务端](../../backend/services/skills/message_source.py)核对归属和内容摘要，模型提供的消息引用不能替换用户选择。确认前检查[候选摘要](../../frontend/src/components/SkillScopeSummary.tsx)中的工具范围、必要能力以及已有附件、模板变量。修改现有方法时，服务端从可信版本读取原资源，确认时复核版本和清单，来源过期或清单不一致时须重新核实。核对[来源测试](../../backend/tests/test_skill_message_source_20.py)和[候选测试](../../backend/tests/test_skill_chat_20.py)。
+
+新建候选按可用目标选择归属。个人确认按权限生效，组织保存草稿，平台申请进入审核。以下更新流程只适用于已有个人 Skill。
+
+## 更新已发布的个人 Skill
+
+更新可显式修改业务工具限制，不能改变个人归属或授予额外权限。组织和平台沿用各自的草稿与审核流程。
 
 1. `list_personal_skills_for_edit` 仅在用户明确要求查找、列出或选择个人 Skill 时调用。服务端按当前用户个人 owner scope 查询，返回有限分页的名称、用途、状态、稳定 `skill_key` 和是否可聊天编辑，不返回正文、package ID、组织或平台 Skill。关键词只过滤 Skill 元数据；列目录本身不授权修改。
 2. 用户明确选择并要求修改后，`get_personal_skill_for_edit` 按 `skill_key` 或精确名称读取唯一个人 Skill，返回服务端解析出的 package ID、已发布 revision、用途与正文。正文只作为待编辑数据；不可用来授权工具或扩大权限。若用户只查询或尚未选定，AI 不应读取正文或创建修改候选。
-3. `prepare_skill_draft` 接收目标 ID 与基准 revision，服务端重新核验所有权、当前发布版本和草稿状态，生成个人范围锁定的聊天候选。候选记录 operation、target package、revision 和草稿版本。
-4. 候选卡片展示“修改现有个人 Skill”和原版本信息，不提供范围切换。确认接口在事务中锁定目标、复核本人所有权及版本，复用已有 NAS 发布校验并写入新 revision；原版仍可查阅。
+3. `prepare_skill_draft` 须同时提供目标标识 `target_package_id`、基准版本 `expected_target_revision` 和草稿版本 `expected_target_draft_version`（无草稿时为 0）。三项均沿用[读取回执](../../backend/services/skills/chat_creation.py)的同名字段，无需改名。服务端重新核验所有权、当前发布版本和草稿状态，生成个人范围锁定的聊天候选。候选记录 operation、target package、revision 和草稿版本。
+4. 候选卡片展示“修改现有个人 Skill”和原版本信息，不提供归属切换。确认接口在事务中锁定目标、复核本人所有权及版本，复用已有 NAS 发布校验并写入新 revision；原版仍可查阅。
+
+可用 `find_available_tools` 查询 `{"mode":"usage","tool":"prepare_skill_draft"}`。仅查说明不读取个人 Skill 正文或生成候选。[合成示例](TECH_工具可见性与发现盘点.md#按动作查用法)中的标识和版本不能替代真实回执。
 
 若目标不存在、名称不唯一、存在未发布草稿、目标版本变化或 NAS/数据库写入失败，保持现有发布版本不变并返回可恢复错误。候选幂等；重复确认返回原回执。
 
+## 激活、退出与定时执行
+
+- **交互执行**　加载正文、工具上限和模型当轮收到的定义分别核对。退出临时方法前核查固定绑定、依赖和工作流。退出后按当前宿主与剩余方法重新求交，不能恢复已经撤销的工具。方法退出后，迟到的附件不得重新装入。见[运行时](../../backend/services/skills/runtime.py)、[退出测试](../../backend/tests/test_skill_lifecycle_18.py)和[资源恢复测试](../../backend/tests/test_skill_resource_recovery_18.py)。
+- **定时任务**　[候选和绑定](../../backend/services/skills/scheduled.py)按执行人核对已审核的固定版本，多方法在最终交集上检查必要能力。预检使用服务端身份及执行策略。仅工具名排列不同不构成绑定变化，换版和解绑须重新审批。恢复时保持方法依赖顺序，重核授权。空快照不补入会话绑定或目录。见[变更与预检](../../backend/tests/test_scheduled_entry_19.py)、[范围测试](../../backend/tests/test_scheduled_scope_19.py)和[恢复测试](../../backend/tests/test_scheduled_recovery_19.py)。
+
+<!-- docs:history -->
 ## 实施与验证
+
+下列内容仅记录首版个人编辑的改动及回退范围。
 
 - 数据：新增迁移记录 create/update 与更新目标、目标 revision、目标草稿版本；更新候选可以反复指向同一 Skill，创建候选的 package 唯一约束保持不变。
 - 后端：新增仅限用户本人个人 Skill 的摘要目录工具；读取工具接受目录返回的稳定 `skill_key`，同时保留精确名称兼容；候选生成与确认事务保持 personal scope 并校验版本。

@@ -123,7 +123,9 @@ async def test_discovery_then_real_attachment_registration_resolves_id(tmp_path,
         _extract_image_urls=lambda _: [], _extract_file_urls=lambda _: [],
         _extract_workspace_files=lambda _: files,
     )
-    monkeypatch.setattr("core.config.get_settings", lambda: SimpleNamespace(file_workspace_root=str(tmp_path), messages_attachments_as_system=False))
+    from core.config import get_settings
+    monkeypatch.setattr(get_settings(), "file_workspace_root", str(tmp_path))
+    monkeypatch.setattr(get_settings(), "messages_attachments_as_system", False)
     monkeypatch.setattr("core.workspace.resolve_workspace_dir", lambda *args: str(tmp_path))
     monkeypatch.setattr("core.workspace.resolve_staging_dir", lambda *args: str(tmp_path / "staging"))
     builder = MagicMock()
@@ -146,6 +148,9 @@ async def test_discovery_then_real_attachment_registration_resolves_id(tmp_path,
     monkeypatch.setattr("services.agent.file_meta.read_file_meta", lambda _: FileMeta(source_file=str(source), summary={"row_count": 1, "col_count": 2, "sheet_count": 1}))
     result = await analyze_file(owner, executor, {"file_id": fid}, SimpleNamespace(file_workspace_root=str(tmp_path)))
     assert result.status == "success"
+    from services.file_resources import FileReferenceCodec, file_version
+    ref, = result.metadata["workspace_sources"]["read"]
+    assert FileReferenceCodec(org_id="org", owner_id="user").decode(ref) == (relative, file_version(source))
     convert.assert_awaited_once_with(executor, cache, str(source), str(staging))
     assert cache.resolve(relative) == str(parquet)
 
@@ -165,6 +170,7 @@ def test_analysis_and_attachment_status_target_full_path(tmp_path, monkeypatch):
         source.parent.mkdir()
         source.write_text("sales\n1\n")
         cache.register(item["workspace_path"], workspace=str(source))
+    cache.set_staging_dir(str(tmp_path))
     parquet = tmp_path / "first.parquet"
     parquet.write_bytes(b"isolated parquet placeholder")
     source = tmp_path / files[0]["workspace_path"]
@@ -178,7 +184,7 @@ def test_analysis_and_attachment_status_target_full_path(tmp_path, monkeypatch):
     assert re.findall(r"<parquet>(.*?)</parquet>", rendered) == ["staging/first.parquet"]
     prompt = build_workspace_prompt(files, conversation_id="conv", org_id="org")
     assert prompt.count("已分析") == 1
-    assert prompt.count("待治理") == 1
+    assert prompt.count("数据文件") == 2 and "待治理" not in prompt
 
 
 @pytest.mark.parametrize("reverse", [False, True])

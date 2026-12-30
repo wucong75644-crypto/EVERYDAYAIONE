@@ -228,18 +228,25 @@ async def test_new_draft_after_historical_image_uses_current_action(monkeypatch,
     h.org_id = None
     h.db = None
     input_id = str(r.task_bootstrap.input_message_id)
-    r.checkpoint_base[rr.CONTEXT] = {'input_message_id': input_id, 'requests': [], 'image_reference_version': 1, 'catalog_version': 2}
+    from tests.test_request_resolution import anchored_catalog
+    q = anchored_catalog(r, q, revision=4)
+    rr.context(r)['image_reference_version'] = 1
     text = '重新写一个方案' if intent == 'write' else '重新写一个方案，再生成一张图'
     q = replace(q, content=[TextPart(text=text)], context_anchor=SimpleNamespace(input_message_id=input_id, base_revision=4))
     frame = ImageRequestContext(focus='current_request', target=rr.Target(kind='current', basis='current_input'))
     rr.freeze_frame(r, q, frame, intent, image_count=1)
-    historical = [True]
-    monkeypatch.setattr(content_tools, 'historical_image_source', lambda *_: historical.pop())
+    # An unrelated historical image is not evidence that the new document
+    # is a revision. Keep the original replay/idempotency assertions below.
+    from uuid import uuid4
+    previous_id = str(uuid4())
+    rr.context(r)['requests'].append(dict(message_id=previous_id, task_id=str(uuid4()),
+        root_task_id=str(uuid4()), text_excerpt='历史图片', source_sha256='b' * 64,
+        images=[dict(name='previous.png', reference=dict(message_id=previous_id, content_index=1))]))
     blocks = await execute(r, p, h, q, [call(co.SAVE, {'document': {
         'items': [{'title': '全新方案', 'blocks': [{'title': '完整提示词', 'text': '星空主题笔记本。'}]}]},
         'continue_execution': intent == 'write'}, 'new-draft')])
     assert json.loads(p.messages[-1]['content'])['ok']
-    assert len(co.catalog(r.task_execution_state)) == 1 and historical
+    assert len(co.catalog(r.task_execution_state)) == 1
     # Replaying the original raw arguments must still find this same registered call.
     from services.tools.catalog import build_capability_catalog
     raw = json.loads(p.messages[-2]['tool_calls'][0]['function']['arguments'])

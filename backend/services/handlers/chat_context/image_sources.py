@@ -260,7 +260,9 @@ def validate_quoted_source(db, part, source, *, org_id, owner_id, scope, convers
             if not isinstance(original, dict) or original.get("type") != "image" or original.get("failed"):
                 raise ValueError("IMAGE_QUOTED_SOURCE_CHANGED")
             original_path, _ = registered_original(db, original, org_id=org_id, owner_id=owner_id, scope=scope)
-            if not selected_path or original_path != selected_path:
+            if (not selected_path or original_path != selected_path
+                    or (original.get("asset_id") and part.get("asset_id")
+                        and original["asset_id"] != part["asset_id"])):
                 raise ValueError("IMAGE_QUOTED_SOURCE_CHANGED")
             source.update(source="quoted", quoted_message_id=str(origin["id"]), quoted_content_index=index)
             if part.get("source_task_id"):

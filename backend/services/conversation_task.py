@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, Mapping
 
+from loguru import logger
 from psycopg.types.json import Jsonb
 
 
@@ -20,12 +21,57 @@ def is_actor_task(task: Mapping[str, Any]) -> bool:
 
 def actor_control_target(task, result):
     """Use the actual controlled window for websocket gates and slot release."""
-    target = {**task, 'id':result.get('task_id',task['id']), **{
-        key:result.get(key,task.get(key)) for key in (
-            'client_task_id','external_task_id','assistant_message_id')}}
-    if 'task_slot_id' in result:
-        target['request_params'] = {**(task.get('request_params') or {}),'_task_slot_id':result['task_slot_id']}
+    target = {**task, "id": result.get("task_id", task["id"])}
+    # A continuation owns its own message, attempt and slot.
+    changed = target["id"] != task["id"]
+    for key in ("client_task_id", "external_task_id", "assistant_message_id", "execution_attempt"):
+        if key in result or changed:
+            target[key] = result.get(key)
+    if "task_slot_id" in result or changed:
+        target["request_params"] = {
+            **(task.get("request_params") or {}), "_task_slot_id": result.get("task_slot_id"),
+        }
     return target
+
+
+PAUSED = {"paused", "already_paused"}
+CANCELLED = {"cancelled", "already_cancelled"}
+RESUMED = {"resumed", "already_pending", "enqueued", "already_enqueued"}
+
+
+def control_receipt(task: Mapping[str, Any], result: Mapping[str, Any]) -> dict[str, Any]:
+    """Project the RPC's actual owner. Never return its private payload or slot."""
+    target = actor_control_target(task, result)
+    public = {k: target.get(k) for k in (
+        "client_task_id", "external_task_id", "assistant_message_id",
+        "conversation_id", "execution_attempt",
+    ) if target.get(k) is not None}
+    public.update({k: result[k] for k in ("logical_task_id", "status", "event_id") if k in result})
+    return {**public, "task_id": str(target["id"]), "outcome": result.get("outcome") or "unknown"}
+
+
+async def apply_control_delivery(action: str, receipt: Mapping[str, Any], org_id: str | None) -> None:
+    """Only confirmed cancellations close the gate. Paused Actors publish their own snapshot."""
+    from services.websocket_manager import ws_manager
+
+    push_id = receipt.get("client_task_id") or receipt.get("external_task_id")
+    outcome = receipt.get("outcome")
+    try:
+        if action == "cancel" and outcome in CANCELLED and push_id:
+            ws_manager.cancel_task(str(push_id), org_id=org_id)
+            await ws_manager.publish_cancelled_gate(str(push_id), org_id, action="set")
+        elif action == "resume" and outcome in RESUMED:
+            from services.conversation_worker import RedisConversationWakeup
+
+            try:
+                if push_id:
+                    await ws_manager.clear_cancelled_gate(str(push_id), org_id=org_id)
+                    await ws_manager.publish_cancelled_gate(str(push_id), org_id, action="clear")
+            finally:
+                await RedisConversationWakeup().publish(str(receipt["conversation_id"]), org_id)
+    except Exception as exc:
+        # The control RPC has already committed. Preserve its result for recovery.
+        logger.warning("Control notification unavailable | action={} | error={}", action, type(exc).__name__)
 
 
 def control_actor_task(
@@ -61,6 +107,13 @@ def control_actor_task(
             raise RuntimeError("ACTOR_CANCEL_RESULT_INVALID")
         return result
 
+    if task.get("status") == "paused":
+        return {"outcome": "already_paused"}
+    if task.get("status") == "pending":
+        return {"outcome": "not_running"}
+    payload = {"reason": "user_pause", "user_id": user_id}
+    if task.get("execution_attempt") is not None:
+        payload["execution_attempt"] = task["execution_attempt"]
     response = db.rpc(
         "append_conversation_control_command",
         {
@@ -69,7 +122,7 @@ def control_actor_task(
             "p_turn_id": task.get("turn_id"),
             "p_event_type": "pause",
             "p_dedupe_key": f"pause:{task['id']}",
-            "p_payload": Jsonb({"reason": "user_pause", "user_id": user_id}),
+            "p_payload": Jsonb(payload),
             "p_org_id": org_id,
         },
     ).execute()
@@ -107,7 +160,7 @@ def pause_actor_task(
     if result.get("outcome") not in {
         "requested", "paused", "already_paused",
     }:
-        if result.get("outcome") == "terminal":
+        if result.get("outcome") in {"terminal", "stale_attempt", "not_running"}:
             return result
         raise RuntimeError(
             f"ACTOR_PAUSE_FAILED:{result.get('outcome') or 'unknown'}"

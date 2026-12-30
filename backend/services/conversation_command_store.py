@@ -47,7 +47,7 @@ class DatabaseConversationCommandStore:
     def __init__(self, db: Any) -> None:
         self._db = db
 
-    async def append(
+    def _append_rpc(
         self,
         *,
         conversation_id: str,
@@ -56,7 +56,7 @@ class DatabaseConversationCommandStore:
         command_type: CommandType,
         dedupe_key: str,
         payload: dict[str, Any],
-    ) -> dict[str, Any]:
+    ) -> Any:
         if command_type not in {
             CommandType.STEER,
             CommandType.CANCEL,
@@ -80,10 +80,17 @@ class DatabaseConversationCommandStore:
         }
         if command_type is not CommandType.STEER:
             params["p_event_type"] = command_type.value
-        response = await self._db.rpc(
-            rpc_name,
-            params,
-        ).execute()
+        return self._db.rpc(rpc_name, params)
+
+    async def append(self, **kwargs):
+        return self._append_result(await self._append_rpc(**kwargs).execute())
+
+    def append_locked(self, **kwargs):
+        """Append under the caller's scoped, locked sync transaction."""
+        return self._append_result(self._append_rpc(**kwargs).execute())
+
+    @staticmethod
+    def _append_result(response):
         data = response.data if response else None
         if not isinstance(data, dict):
             raise RuntimeError("ACTOR_CONTROL_APPEND_RESULT_INVALID")

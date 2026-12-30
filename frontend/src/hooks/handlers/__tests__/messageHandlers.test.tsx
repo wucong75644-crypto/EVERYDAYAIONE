@@ -142,3 +142,27 @@ describe('淘宝主图 request snapshot', () => {
     },
   );
 });
+
+describe('real input blocks', () => {
+  it.each(['', '保留正文'])('sends one audio block with original text %s', async text => {
+    sendMessageMock.mockReset().mockResolvedValue('task');
+    const pending = vi.fn();
+    const {result} = renderHook(() => useTextMessageHandler({selectedModel, onMessagePending: pending, onMessageSent: vi.fn()}));
+    const part = {type: 'audio' as const, url: '/audio/recordings/test', duration: 3};
+    const skill = {skill_id: 'orders', revision: 'v1'};
+    await result.current.handleChatMessage(text, 'conv', null, null, null, [], skill, {part, blob: new Blob()});
+    const content = text ? [{type: 'text', text}, part] : [part];
+    expect(sendMessageMock).toHaveBeenCalledOnce();
+    expect(sendMessageMock.mock.calls[0][0]).toMatchObject({content, selectedSkill: skill});
+    expect(pending.mock.calls[0][0].content).toEqual(content);
+    expect(sendMessageMock.mock.calls[0][0].params).not.toHaveProperty('blob');
+  });
+
+  it('preserves a quoted selection separately from the instruction', async () => {
+    const quote = {source_message_id:'m2',source_content_index:1,start:1,end:3,excerpt:'取消',source_sha256:'1'.repeat(64)};
+    sendMessageMock.mockReset().mockResolvedValue('task');
+    const {result} = renderHook(() => useTextMessageHandler({selectedModel, onMessagePending: vi.fn(), onMessageSent: vi.fn()}));
+    await result.current.handleChatMessage('仅查看','conv',null,null,null,[],undefined,undefined,quote);
+    expect(sendMessageMock.mock.calls[0][0].content).toEqual([{type:'text', text:'仅查看', quote}]);
+  });
+});

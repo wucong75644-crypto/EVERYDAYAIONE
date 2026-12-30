@@ -103,6 +103,8 @@ async def test_skill_cannot_restore_retired_chat_tool(settings):
     assert (await skills.activate(activate()))["ok"]
     p = prepared()
     _apply_skill_context(p, skills)
+    assert not p.tool_context.discovered_tools
+    p.tool_context.discovered_tools.update({'generate_image', 'image_agent'})
     tools = prepare_tool_turn(core_tools=p.core_tools, discovered_names=p.tool_context.discovered_tools,
         org_id="org-1", turn=0, messages=p.messages, tool_context=p.tool_context,
         permission=p.permission, execution_context=p.execution_context)

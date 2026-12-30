@@ -14,7 +14,7 @@ from core.db_scope import DatabaseAccessKind, DatabaseScope
 from services.skills.authoring import SkillAuthoring
 from services.skills.authoring_contracts import CreateSkill, DraftContent, TransitionDraft
 from services.skills.binding_repository import SkillBindingRepository
-from services.skills.chat_creation import ChatSkillCandidate, content_digest
+from services.skills.chat_creation import ChatSkillCandidate, content_digest, chat_preview
 from services.skills.contracts import PackageCreate, revision_path
 from services.skills.repository import SkillRepository
 from services.skills.resolver import SkillResolutionContext, SkillResolver
@@ -164,9 +164,11 @@ def test_chat_personal_confirmation_publishes_only_after_hash_and_owner_checks(e
 
 
 def test_chat_edit_confirmation_publishes_new_revision_of_owned_personal_skill(environment):
+    from tests.test_skill_assets import attachment
     service = environment.service()
     package_id = service.create(CreateSkill(skill_key='chat-edit-target', content=DraftContent(
-        description='旧用途', body='旧规则。', catalog_metadata={
+        description='旧用途', body='旧规则。[[asset:guide]]', assets=[attachment(content='私有资料')], catalog_metadata={
+            'allowed_tool_names': ['file_search'], 'required_permissions': ['read'],
             'name': '聊天编辑目标', 'triggers': ['原触发词'], 'recommended_file_types': ['pdf'],
         }, template_variables={'locale': {'type': 'string', 'source': 'execution_mode'}},
     )))['package_id']
@@ -174,10 +176,10 @@ def test_chat_edit_confirmation_publishes_new_revision_of_owned_personal_skill(e
     old_revision = published['revisions'][0]['revision']
 
     edited = ChatSkillCandidate(
-        name='聊天编辑目标', description='新用途', body='保留原流程并补充新规则。',
+        name='聊天编辑目标', description='新用途', body='保留原流程并补充新规则。[[asset:guide]]',
         triggers=['新触发词'], target_package_id=package_id,
         expected_target_revision=old_revision, expected_target_draft_version=published['draft']['version'],
-    ).draft_content()
+    ).draft_content(service.read_revision_for_chat_edit(package_id, old_revision)['content'])
     proposal_id = uuid4()
     with environment.pool.connection(privileged=True) as conn:
         conn.execute('''INSERT INTO skill_chat_proposals
@@ -186,7 +188,7 @@ def test_chat_edit_confirmation_publishes_new_revision_of_owned_personal_skill(e
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'update', 'personal', %s, %s, %s)''',
             (proposal_id, environment.actor, environment.conversation, environment.org,
              'chat-edit:' + str(proposal_id), 'chat-edit-target',
-             Jsonb(edited.model_dump(mode='json')), content_digest(edited), package_id,
+             Jsonb(chat_preview(edited)), content_digest(edited), package_id,
              old_revision, published['draft']['version']))
 
     result = environment.service(org_id=environment.org).commit_chat_proposal(
@@ -202,9 +204,13 @@ def test_chat_edit_confirmation_publishes_new_revision_of_owned_personal_skill(e
     assert {revision['revision'] for revision in detail['revisions']} >= {old_revision}
     assert detail['available_revision'] != old_revision
     updated = service.read_revision(package_id, detail['available_revision'])
-    assert updated.body == '保留原流程并补充新规则。'
+    assert updated.body == '保留原流程并补充新规则。[[asset:guide]]'
     assert updated.catalog_metadata.model_selectable is True
     assert updated.catalog_metadata.triggers == ('新触发词',)
+    assert updated.catalog_metadata.allowed_tool_names == ('file_search',)
+    assert updated.catalog_metadata.required_permissions == ('read',)
+    reread = service.read_revision_for_chat_edit(package_id, detail['available_revision'])['content']
+    assert reread.assets == edited.assets
     assert updated.catalog_metadata.recommended_file_types == ('pdf',)
     assert updated.template_variables['locale'].model_dump() == {
         'type': 'string', 'source': 'execution_mode',

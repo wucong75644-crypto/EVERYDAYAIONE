@@ -4,6 +4,9 @@
  * 合并图片/视频处理器，使用统一的 sendMessage API
  */
 
+import { useDraftScope } from '../useDraftSlot';
+import { sameOwner } from '../../services/sendReceipts';
+import { ApiRequestError } from '../../services/api';
 import { type UnifiedModel } from '../../constants/models';
 import { type Message } from '../../stores/useMessageStore';
 import {
@@ -59,6 +62,7 @@ export function useMediaMessageHandler(params: UseMediaMessageHandlerParams) {
   // 获取 WebSocket 订阅/取消订阅函数
   const { subscribeTaskWithMapping, unsubscribeTask } = useWebSocketContext();
 
+  const owner = useDraftScope()?.owner;
   const handleMediaGeneration = async (
     conversationId: string,
     prompt: string,
@@ -68,6 +72,7 @@ export function useMediaMessageHandler(params: UseMediaMessageHandlerParams) {
     skillTaskMode?: SkillTaskMode,
   ) => {
     try {
+      if (owner && !sameOwner(owner)) throw new ApiRequestError('SESSION_CHANGED', '账号或组织已切换，请重新核对。', 403);
       // 构建 content
       const content = images?.length
         ? createTextWithImages(prompt, images)
@@ -109,6 +114,7 @@ export function useMediaMessageHandler(params: UseMediaMessageHandlerParams) {
 
       // 调用统一发送器
       await sendMessage({
+        expectedOwner: owner,
         conversationId,
         content,
         generationType: genType as GenerationType,

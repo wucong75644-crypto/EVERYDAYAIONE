@@ -68,11 +68,11 @@ def _create_running_task(cur):
         (
             input_message_id,
             conversation_id,
-            "交付会话测试",
+            '[{"type":"text","text":"交付会话测试"}]',
             turn_id,
             output_message_id,
             conversation_id,
-            "",
+            '[]',
             turn_id,
         ),
     )

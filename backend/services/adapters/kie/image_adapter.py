@@ -18,7 +18,7 @@ from ..base import (
     ImageGenerateResult,
     CostEstimate,
 )
-from .client import KieClient, KieAPIError, KieTaskFailedError, KieTaskTimeoutError
+from .client import KieClient, KieAPIError, KieTaskFailedError, KieTaskTimeoutError, KieSubmissionUncertainError
 from .models import (
     CreateTaskRequest,
     QueryTaskResponse,
@@ -37,9 +37,6 @@ from .models import (
 )
 from .configs import IMAGE_MODEL_CONFIGS
 
-
-class KieSubmissionUncertainError(KieAPIError):
-    """创建请求已经发出，但响应不足以确认受理结果。"""
 
 
 class KieImageAdapter(BaseImageAdapter):
@@ -178,6 +175,9 @@ class KieImageAdapter(BaseImageAdapter):
         Returns:
             Dict with task_id, status, image_urls, cost_usd, credits_consumed
         """
+        legacy = kwargs.get("_legacy_single_submit", False)
+        if type(legacy) is not bool or (legacy and wait_for_result):
+            raise ValueError("Bound image submission requires asynchronous single-shot mode")
         # 参数验证
         self.validate_prompt(prompt)
         self.validate_size(size)
@@ -227,10 +227,24 @@ class KieImageAdapter(BaseImageAdapter):
                 return self._format_result(result, resolution)
             else:
                 # 仅创建任务
-                if kwargs.get("_image_fetch_fallback") or kwargs.get("_chat_image_single_submit"):
-                    submitted = await self.submit_prepared_fallback(request)
-                    if kwargs.get("_chat_image_single_submit"):
-                        self.client._schedule_shadow_upload(request, task_id=submitted.task_id)
+                if legacy or kwargs.get("_image_fetch_fallback") or kwargs.get("_chat_image_single_submit"):
+                    submitted = await self.submit_prepared_fallback(
+                        request, strict=legacy or bool(kwargs.get("_image_fetch_fallback"))
+                    )
+                    if kwargs.get("_chat_image_single_submit") and "_chat_reference_hashes" in kwargs:
+                        # Staging cannot invalidate a supplier receipt we already hold.
+                        try:
+                            from .chat_shadow import schedule
+                            schedule(self.client, request, submitted.task_id, kwargs["_chat_reference_hashes"])
+                        except Exception as exc:
+                            logger.warning("CHAT_SHADOW_INIT_FAILED error_type={}", type(exc).__name__)
+                    elif legacy or kwargs.get("_chat_image_single_submit"):
+                        try:
+                            self.client._schedule_shadow_upload(request, task_id=submitted.task_id)
+                        except Exception:
+                            if not legacy:
+                                raise
+                            logger.warning("Shadow upload unavailable after image acceptance")
                     return submitted
                 create_response = await self.client.create_task(request)
                 return ImageGenerateResult(
@@ -252,13 +266,16 @@ class KieImageAdapter(BaseImageAdapter):
             )
             raise KieAPIError(f"Image generate failed: {e}") from e
 
-    async def submit_prepared_fallback(self, request: CreateTaskRequest) -> ImageGenerateResult:
+    async def submit_prepared_fallback(self, request: CreateTaskRequest, *, strict: bool = True) -> ImageGenerateResult:
         """重放已接受请求；只供临时空间单次重试调用，不能再次上传素材。"""
         if request.model != self.model_id:
             raise ValueError("Fallback snapshot model mismatch")
         try:
-            response = await self.client.create_task_once(request)
+            response = (await self.client.create_task_once(request, strict=True) if strict
+                        else await self.client.create_task_once(request))
         except KieAPIError as exc:
+            if isinstance(exc, KieSubmissionUncertainError):
+                raise
             if exc.status_code is None or str(exc.status_code).startswith("5"):
                 raise KieSubmissionUncertainError("KIE submission acknowledgement unavailable") from exc
             raise
@@ -380,13 +397,16 @@ class KieImageAdapter(BaseImageAdapter):
                 TaskStatus.PROCESSING
             )
 
-            return ImageGenerateResult(
+            observation = ImageGenerateResult(
                 task_id=result.task_id,
                 status=status,
                 image_urls=result.result_urls if result.state == TaskState.SUCCESS else [],
                 fail_code=result.fail_code,
                 fail_msg=result.fail_msg,
             )
+            if status == TaskStatus.FAILED:
+                _note_conflict(observation, getattr(result, 'data', None))
+            return observation
         except KieAPIError:
             raise
         except Exception as e:
@@ -520,10 +540,35 @@ class KieImageAdapter(BaseImageAdapter):
                 cost_time_ms=cost_time,
             )
         else:
-            return ImageGenerateResult(
+            observation = ImageGenerateResult(
                 task_id=task_id,
                 status=TaskStatus.FAILED,
                 fail_code=callback_data.get("failCode", "UNKNOWN"),
                 fail_msg=callback_data.get("failMsg", "任务失败"),
                 cost_time_ms=cost_time,
             )
+            _note_conflict(observation, callback_data)
+            return observation
+
+
+def _note_conflict(result, data):
+    """Retain only a veto for chat recovery. Preserve the public result format."""
+    if not isinstance(data, dict) or data.get("state") != "fail":
+        result._chat_recovery_conflict = True
+        return
+    for name in ("creditsConsumed", "credits_consumed", "costUsd", "cost_usd"):
+        if name in data:
+            from services.kie_mcp_recovery import credits
+            if credits(data[name]) != 0:
+                result._chat_recovery_conflict = True
+                return
+    raw = data.get("resultJson")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            raw = json.loads(raw)
+        except (ValueError, RecursionError):
+            result._chat_recovery_conflict = True
+            return
+    if (data.get("resultUrls") or data.get("imageUrls")
+            or raw not in (None, "", {}, {"resultUrls": []}, {"resultUrls": None})):
+        result._chat_recovery_conflict = True

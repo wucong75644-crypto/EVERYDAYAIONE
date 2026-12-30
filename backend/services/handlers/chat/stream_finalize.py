@@ -92,7 +92,7 @@ async def finalize_stream_result(
             "tool_digest": _build_digest(
                 state.messages,
                 delivery.conversation_id,
-                budget.turns_used,
+                budget.turns_used, blocks=state.content_blocks,
             ),
         }
     await websocket.send_to_task_or_user(
@@ -103,6 +103,7 @@ async def finalize_stream_result(
             conversation_id=delivery.conversation_id,
             message_id=delivery.message_id,
         ),
+        org_id=delivery.org_id,
     )
     return StreamFinalizationResult(
         accumulated_text=state.accumulated_text,
@@ -158,13 +159,14 @@ def _build_digest(
     messages: list[dict[str, Any]],
     conversation_id: str,
     turns_used: int,
+    *, blocks=(), tool_context=None,
 ) -> dict[str, Any] | None:
-    if turns_used <= 1:
-        return None
     from services.handlers.tool_digest import build_tool_digest
 
     try:
-        return build_tool_digest(messages, conversation_id)
+        receipts = getattr(tool_context, 'digest_receipts', None)
+        return build_tool_digest(messages, conversation_id, blocks=blocks,
+                                 receipts=receipts if isinstance(receipts, dict) else None)
     except Exception as error:
         logger.warning(f"Tool digest build failed | error={error}")
         return None

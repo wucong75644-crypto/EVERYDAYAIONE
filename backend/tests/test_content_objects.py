@@ -560,7 +560,11 @@ async def test_model_request_assembles_one_current_contract_per_tool(monkeypatch
     if image_fields is not None and 'draft' in image_fields:
         assert offered['generate_image']['parameters']['$defs']['Material'] == save_material
     system = ' '.join(message['content'] for message in sent['messages'] if message['role'] == 'system')
-    assert '目录匹配不等于必须使用' in system
+    assert '目录中的名称和用途仅供选择' in system
+    assert '根据当前任务和目录用途判断适用性' in system
+    assert '明确适用且尚未加载的方法，先调用 activate_skill 激活，收到完整正文后再执行' in system
+    assert '当前轮已加载的同一版本直接复用，不重复激活' in system
+    assert '无适用方法时按任务需要直接使用可用工具' in system
     assert '有匹配的可用图片 Skill 时先激活' not in system
     assert 'repair_arguments' in system
     handler._execute_tool_calls.assert_not_awaited()
@@ -1731,8 +1735,8 @@ async def test_steer_attachments_project_to_original_turn_with_verified_workspac
     records = json.loads(text['text'].split('\n')[-1])
     assert records[0]['visually_present'] is True
     assert records[1]['status'] == 'text'
-    assert records[1]['action'] in initial
-    assert 'code_execute' in records[1]['action']
+    assert '<status>text</status>' in initial
+    assert 'action' not in records[1] and 'code_execute' not in text['text']
     assert '工具按 reference 读取' not in text['text']
     notice, no_images = media.project(
         SimpleNamespace(user_id=request.user_id, org_id=None, conversation_id=request.conversation_id),
@@ -1740,7 +1744,7 @@ async def test_steer_attachments_project_to_original_turn_with_verified_workspac
     )
     image = json.loads(notice.split('\n')[-1])[0]
     assert not no_images and image['visually_present'] is False
-    assert '未进入' in image['action']
+    assert 'action' not in image and 'file_search' not in notice
     await _inject_runtime_steers(runtime, prepared)
     assert prepared.messages.count(entry) == 1
 

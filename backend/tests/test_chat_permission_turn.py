@@ -44,6 +44,7 @@ async def test_turns(monkeypatch, states, platform, counts, files, replay):
     h.db = admin_db()
     h.db.rows['conversations']['user_id'] = q.user_id
     h._extract_text_content = lambda _: '查询资料'
+    h._extract_workspace_files = lambda _: []
     h._build_llm_messages = AsyncMock(return_value=base.messages)
     h._build_model_retry_policy = lambda **kw: SimpleNamespace()
     gateway = SimpleNamespace(adapter_name='isolated', close=AsyncMock())

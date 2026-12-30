@@ -133,6 +133,20 @@ class ReleaseStore:
             (self.clock(), actor, action, version, detail),
         )
 
+    def download(self, name):
+        with self.transaction(False) as db:
+            _, _, row = self.current(db)
+            require(row and name == row["name"], 404)
+        stream = verified_file(self.files / name, row)
+        try:
+            with self.transaction(False) as db:
+                _, _, active = self.current(db)
+                require(active and active["name"] == name, 404)
+            return stream, row["bytes"]
+        except BaseException:
+            stream.close()
+            raise
+
     def current(self, db):
         active = db.execute(
             "SELECT * FROM releases WHERE status='published'"

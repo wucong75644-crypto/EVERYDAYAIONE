@@ -9,6 +9,7 @@ from typing import Any
 from loguru import logger
 
 from schemas.websocket import build_tool_result
+from services.agent.tool_audit import warn_audit_failure
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,7 @@ class ToolResultContext:
     turn: int
     args: dict[str, Any]
     elapsed_ms: int
+    execution_context: Any = None
 
 
 class ChatToolResultMixin:
@@ -76,6 +78,18 @@ class ChatToolResultMixin:
                     content = str(original) + "\n" + projection
                 result = result.with_model_content("chat", content)
         display = result.display["text"]
+        # Progress is sent before the chat transcript is assembled, including cache hits.
+        from services.tools.resource_access import workspace_result
+        from services.file_resources import workspace_view
+        sources = result.workspace_sources
+        facts = result.business_facts()
+        if not result.is_failure and (sources or workspace_result(context.tool_name)):
+            view = workspace_view(context.execution_context, sources)
+            if view.replacement is not None:
+                display = view.replacement
+                if not view.verified_empty:
+                    from services.tools.business_facts import restricted_facts
+                    facts = restricted_facts()
         ChatToolResultMixin._stage_change_set(self, result.metadata)
         fields = result.audit_fields()
         if result.display["terminal_form"]:
@@ -94,11 +108,18 @@ class ChatToolResultMixin:
             is_cached=fields["cached"], execution=fields["execution"],
             mcp_audit=fields,
         )
+        from services.handlers.tool_digest import execution_status
+        from services.public_tool_steps import public_step
+        from services.tools.mcp_resource import result_files
+        preview = public_step(dict(type="tool_step", status="error" if result.is_failure else "completed",
+                                   output=display, execution_status=execution_status(result),
+                                   business_facts=facts))
         await ChatToolResultMixin._send_tool_result(
-            self, context, not result.is_failure, display[:100],
+            self, context, not result.is_failure, preview.get("output", "")[:100],
         )
         await ChatToolResultMixin._finish_tool_step(
-            self, context, not result.is_failure, display,
+            self, context, not result.is_failure, display, refinement=execution_status(result),
+            business_facts=facts, result_files=result_files(result),
         )
         return tool_call, result, result.is_failure, display
 
@@ -113,11 +134,10 @@ class ChatToolResultMixin:
         display = extract_display_text(result)
         ChatToolResultMixin._stage_change_set(self, result.metadata)
         await ChatToolResultMixin._send_tool_result(
-            self, context, not result.is_failure,
-            result.summary[:100] if result.summary else "",
+            self, context, not result.is_failure, "",
         )
         await ChatToolResultMixin._finish_tool_step(
-            self, context, not result.is_failure, display,
+            self, context, not result.is_failure, display, business_facts=result.business_facts(),
         )
         ChatToolResultMixin._audit_tool_result(
             self, context, len(result.summary), result.status,
@@ -181,7 +201,7 @@ class ChatToolResultMixin:
 
         display = extract_display_text(result)
         await ChatToolResultMixin._send_tool_result(
-            self, context, True, result.text[:100] if result.text else "",
+            self, context, True, "",
         )
         await ChatToolResultMixin._finish_tool_step(
             self, context, True, display,
@@ -204,7 +224,6 @@ class ChatToolResultMixin:
         from services.handlers.chat_generate_mixin import extract_display_text
 
         display = extract_display_text(result)
-        raw_summary = result[:100] if result else ""
         wrapped = wrap_for_erp_agent(context.tool_name, result)
         truncated = bool(
             wrapped and (
@@ -213,7 +232,7 @@ class ChatToolResultMixin:
             )
         )
         await ChatToolResultMixin._send_tool_result(
-            self, context, True, raw_summary,
+            self, context, True, "",
         )
         await ChatToolResultMixin._finish_tool_step(
             self, context, True, display,
@@ -280,6 +299,7 @@ class ChatToolResultMixin:
                 summary=summary,
                 turn=context.turn,
             ),
+            org_id=self.org_id,
         )
 
     async def _finish_tool_step(
@@ -287,7 +307,10 @@ class ChatToolResultMixin:
         context: ToolResultContext,
         success: bool,
         output: str,
+        *, refinement: str | None = None, business_facts: dict | None = None, result_files=None,
     ) -> None:
+        from services.handlers.chat.tool_loop import wait_for_start_update
+        await wait_for_start_update(context.tool_call_id)
         await self._push_tool_step_update(
             context.task_id,
             context.conversation_id,
@@ -298,6 +321,9 @@ class ChatToolResultMixin:
             success=success,
             output=output,
             elapsed_ms=context.elapsed_ms,
+            **({"result_files": result_files} if result_files else {}),
+            **({"refinement": refinement} if refinement else {}),
+            **({"business_facts": business_facts} if business_facts else {}),
         )
 
     def _audit_tool_result(
@@ -319,4 +345,4 @@ class ChatToolResultMixin:
                 **({"mcp_audit": mcp_audit} if mcp_audit is not None else {}),
             )
         except Exception as error:
-            logger.warning(f"Tool audit dispatch failed | call={context.tool_call_id} | error={type(error).__name__}")
+            warn_audit_failure("dispatch", context.task_id, context.tool_call_id, error)

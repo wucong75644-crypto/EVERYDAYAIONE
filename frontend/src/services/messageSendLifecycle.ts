@@ -1,3 +1,4 @@
+import { resumeOutcomes } from './controlReceipt';
 /** 消息发送的乐观状态、响应替换和错误回滚。 */
 
 import type { KnowledgeReference } from './knowledgeReferences';
@@ -11,6 +12,7 @@ export type GenerationType = 'chat' | 'image' | 'image_ecom' | 'video' | 'audio'
 export type MessageOperation = 'send' | 'regenerate' | 'retry' | 'regenerate_single';
 
 export interface SendOptions {
+  expectedOwner?: import('./api').RequestOwner;
   knowledgeRefs?: KnowledgeReference[];
   selectedSkill?: SkillSelection;
   skillTaskMode?: SkillTaskMode;
@@ -70,8 +72,10 @@ export function getSendFailureDisposition(
   error: unknown,
 ): 'rejected' | 'recorded_failure' | 'uncertain' {
   const apiError = toApiRequestError(error);
+  if (apiError.code === 'SESSION_RESPONSE_CHANGED') return 'uncertain';
   if (apiError.code === 'IMAGE_GENERATION_FAILED') return 'recorded_failure';
   if (apiError.transport === 'timeout' || apiError.transport === 'network') return 'uncertain';
+  if (apiError.status === 408) return 'uncertain';
   if (apiError.status === 409 && apiError.code === 'IDEMPOTENCY_REQUEST_IN_PROGRESS') {
     return 'uncertain';
   }
@@ -165,12 +169,16 @@ export function processApiResponse(
     store.removeMessage(ctx.assistantMessageId);
     store.removeOptimisticMessage(conversationId, ctx.userMessageId);
     store.removeOptimisticMessage(conversationId, ctx.assistantMessageId);
-    store.completeStreaming(conversationId);
-    store.setIsSending(false);
+    const active = store.getStreamingMessageId(conversationId);
+    if (active === ctx.assistantMessageId) {
+      store.completeStreaming(conversationId);
+      store.setIsSending(false);
+    }
     unsubscribeTask?.(ctx.clientTaskId);
 
-    if (response.action === 'resume' && response.assistant_message_id) {
-      store.beginResumedStreaming(conversationId, response.assistant_message_id);
+    if (response.conversation_id !== conversationId || (active && active !== ctx.assistantMessageId)) return;
+    store.markForceRefresh(conversationId);
+    if (response.action === 'resume' && resumeOutcomes.has(response.outcome) && response.assistant_message_id) {
       const taskId = response.client_task_id
         || response.external_task_id
         || response.task_id;
@@ -265,9 +273,17 @@ export function rollbackOnError(
       clientTaskId: ctx.clientTaskId,
     });
   }
-  store.completeStreaming(conversationId);
-  store.setIsSending(false);
+  if (!store.streamingMessages || store.streamingMessages.get(conversationId) === ctx.assistantMessageId) {
+    store.completeStreaming(conversationId);
+    store.setIsSending(false);
+  }
 
+  if ((operation === 'send' && (!generationType || generationType === 'chat'))
+      || (operation === 'regenerate' && apiError.code !== 'IMAGE_GENERATION_FAILED')) {
+    store.removeOptimisticMessage(conversationId, ctx.userMessageId);
+    store.removeOptimisticMessage(conversationId, ctx.assistantMessageId);
+    return;
+  }
   if (apiError.code === 'INSUFFICIENT_CREDITS') {
     if (ctx.originalAssistant) {
       store.updateMessage(ctx.assistantMessageId, ctx.originalAssistant);

@@ -1,9 +1,9 @@
 """tool_digest 单元测试 — build_tool_digest + format_tool_digest + _extract_archive_meta
 
 覆盖场景:
-1. 正常提取(tool_name + hint)
+1. 逐次调用与缺证状态
 2. 无工具调用 → None
-3. 去重逻辑
+3. 同工具同提示独立保留
 4. 大小控制裁剪
 5. format_tool_digest 格式化
 6. _extract_archive_meta 容错降级
@@ -24,9 +24,6 @@ import pytest
 from services.handlers.tool_digest import (
     build_tool_digest,
     format_tool_digest,
-    _extract_hint,
-    _is_error,
-    _deduplicate,
 )
 from services.handlers.context_compressor import (
     _extract_archive_meta,
@@ -106,9 +103,9 @@ class TestBuildToolDigest:
         assert digest is not None
         assert len(digest["tools"]) == 2
         assert digest["tools"][0]["name"] == "erp_agent"
-        assert "最近七天" in digest["tools"][0]["hint"]
-        assert digest["tools"][0]["ok"] is True
-        assert digest["tools"][1]["hint"] == ""
+        # Raw result text and call arguments cannot attest to business success.
+        assert digest["tools"][0]["state"] == "unknown"
+        assert all("hint" not in item for item in digest["tools"])
         # V3.3: 不再有 staged 字段(LLM 自己从 tool result XML 读路径)
         assert "staged" not in digest["tools"][0]
 
@@ -134,10 +131,10 @@ class TestBuildToolDigest:
         ]
 
         digest = build_tool_digest(messages, "conv-err")
-        assert digest["tools"][0]["ok"] is False
+        assert digest["tools"][0]["state"] == "unknown"
 
-    def test_deduplication(self):
-        """同名工具 + 相同 hint 去重"""
+    def test_same_hint_distinct_calls(self):
+        """同名工具 + 相同 hint 仍按调用保留"""
         messages = [
             _make_assistant_msg([
                 {"id": "tc1", "name": "erp_agent", "args": {"query": "查订单"}},
@@ -148,7 +145,7 @@ class TestBuildToolDigest:
         ]
 
         digest = build_tool_digest(messages, "conv-dup")
-        assert len(digest["tools"]) == 1
+        assert [item["call_id"] for item in digest["tools"]] == ["tc1", "tc2"]
 
     def test_parallel_tool_calls(self):
         """并行工具调用（同一 assistant 消息多个 tool_calls）"""
@@ -183,8 +180,8 @@ class TestFormatToolDigest:
         }
         result = format_tool_digest(digest)
         assert "[上轮工具执行记录]" in result
-        assert "✓ erp_agent: 查订单" in result
-        assert "✓ code_execute" in result
+        assert "状态未知 erp_agent: 查订单" in result
+        assert "状态未知 code_execute" in result
         assert "df.groupby" not in result
         # V3.3: 不再注入 staging 路径
         assert "staging/" not in result
@@ -194,7 +191,7 @@ class TestFormatToolDigest:
             "tools": [{"name": "erp_agent", "hint": "查订单", "ok": False}],
         }
         result = format_tool_digest(digest)
-        assert "✗ erp_agent" in result
+        assert "状态未知 erp_agent" in result
 
     def test_empty_digest(self):
         assert format_tool_digest({}) == ""
@@ -304,15 +301,11 @@ class TestCompactStaleSmartArchive:
 
 class TestHelpers:
 
-    def test_extract_hint_query(self):
-        assert "查订单" in _extract_hint("erp_agent", '{"query": "查订单数据"}')
-
-    def test_extract_hint_code(self):
-        assert _extract_hint("code_execute", '{"code": "df.head(10)"}') == ""
-
-    def test_extract_hint_invalid_json(self):
-        result = _extract_hint("tool", "not json")
-        assert result == ""
+    @pytest.mark.parametrize("args", ['{"query":"查订单数据"}', '{"code":"df.head(10)"}', 'not json'])
+    def test_new_digest_does_not_duplicate_untrusted_arguments(self, args):
+        msg = _make_assistant_msg([{"name": "code_execute", "id": "tc1"}])
+        msg["tool_calls"][0]["function"]["arguments"] = args
+        assert "hint" not in build_tool_digest([msg], "c")["tools"][0]
 
     def test_format_drops_legacy_staging_hint(self):
         result = format_tool_digest({
@@ -324,20 +317,18 @@ class TestHelpers:
         })
         assert "staging/" not in result
 
-    def test_is_error_markers(self):
-        assert _is_error("❌ 执行错误") is True
-        assert _is_error("查询超时") is True
-        assert _is_error("正常结果") is False
-        assert _is_error("[已归档] xxx") is False
-        assert _is_error("") is False
+    @pytest.mark.parametrize("text", ["❌ 执行错误", "查询超时", "正常结果", "[已归档] xxx", ""])
+    def test_text_does_not_override_status(self, text):
+        msg = _make_assistant_msg([{"name": "web_search", "id": "tc1"}])
+        digest = build_tool_digest([msg, _make_tool_result("tc1", text)], "c")
+        assert digest["tools"][0]["state"] == "unknown"
 
-    def test_deduplicate(self):
+    def test_legacy_claims_are_qualified(self):
         entries = [
             {"name": "erp_agent", "hint": "查订单", "ok": True},
             {"name": "erp_agent", "hint": "查订单", "ok": True, "staged": "new.txt"},
             {"name": "code_execute", "hint": "df.head", "ok": True},
         ]
-        result = _deduplicate(entries)
-        assert len(result) == 2
-        # 保留最后一条（有 staged）
-        assert result[0].get("staged") == "new.txt"
+        text = format_tool_digest({"tools": entries})
+        assert text.count("状态未知") == 3
+        assert "new.txt" not in text and "df.head" not in text

@@ -24,9 +24,11 @@ from services.configuration.resolver import ConfigurationResolutionError
 from services.org.config_resolver import OrgConfigResolver
 from services.org.org_service import OrgService
 from .org_lifecycle import router as lifecycle_router
+from .org_mcp import router as mcp_router
 
 router = APIRouter(prefix="/org", tags=["企业管理"])
 router.include_router(lifecycle_router)
+router.include_router(mcp_router)
 
 
 def _get_org_service(db: ScopedDB) -> OrgService:

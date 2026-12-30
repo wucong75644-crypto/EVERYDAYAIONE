@@ -7,7 +7,7 @@ from types import MappingProxyType
 from typing import Iterable, Mapping, Protocol
 
 from .context import ToolContext
-from .spec import Exposure, ToolSpec
+from .spec import DiscoveryEntry, Exposure, ToolSpec
 
 
 @dataclass(frozen=True)
@@ -102,6 +102,19 @@ class ToolRegistry:
     def specs(self) -> tuple[ToolSpec, ...]:
         return tuple(self._specs.values())
 
+    @staticmethod
+    def discovery_entries(
+        spec: ToolSpec, context: ToolContext, *, actions: Mapping[str, str] | None,
+    ) -> tuple[DiscoveryEntry, ...]:
+        """Project reviewed terms after name eligibility, as for offered_description."""
+        if actions is not None:
+            return tuple(entry for entry in spec.discovery if entry.action in actions)
+        if spec.policy_rules.optional_effects and (
+            context.action_limit == "read" or context.execution_mode == "preflight"
+        ):
+            return tuple(entry for entry in spec.discovery if entry.action is None)
+        return spec.discovery
+
     def check_access(
         self, name: str, context: ToolContext, *, policy: ToolAccessPolicy,
     ) -> ToolAccessDecision:
@@ -149,6 +162,12 @@ class ToolRegistry:
             return "domain_mismatch"
         if spec.executor_type == "mcp" and context.feature_flags.get("mcp_connectors_enabled") is not True:
             return "feature_unavailable:mcp_connectors_enabled"
+        from .mcp_spec import managed_binding
+        binding = managed_binding(spec)
+        if binding is not None:
+            from .mcp_grants import personal_read_scope
+            if not personal_read_scope(context, binding):
+                return "mcp_scope_mismatch"
         availability = spec.availability
         if availability.requires_org and context.org_id is None:
             return "organization_required"

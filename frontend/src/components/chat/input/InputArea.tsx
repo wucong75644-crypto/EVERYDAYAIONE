@@ -1,10 +1,15 @@
+import { SteerReceipts } from '../message/SteerReceipts';
+import { TextQuotePreview } from '../message/TextQuotePreview';
+import { useSubscriptionStore } from '../../../stores/useSubscriptionStore';
+import { useDraftScope, useDraftState } from '../../../hooks/useDraftSlot';
+import { PendingSendReceipts } from '../message/PendingSendReceipts';
 import { chatColumnLayout } from '../message/messageContentLayout';
 /**
  * 输入区域组件
  *
  * 统一聊天和图像生成界面，根据选择的模型自动判断功能
  */
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 // lucide-react icons moved to InputControls (AI button now inside input)
 import { createConversation, updateConversation } from '../../../services/conversation';
 import { supportsSkillMode, type SkillTaskMode } from '../../../services/skills';
@@ -26,6 +31,7 @@ import ConflictAlert from './ConflictAlert';
 import InputControls from './InputControls';
 import UploadErrorBar from './UploadErrorBar';
 import { useInputTaskControls } from './useInputTaskControls';
+import ImageGrantSend from './ImageGrantSend';
 import { useInputSubmission } from './useInputSubmission';
 import { useInputExternalEvents } from './useInputExternalEvents';
 import { useInputDraftTransaction } from './useInputDraftTransaction';
@@ -73,13 +79,15 @@ export default function InputArea({
   compact = false,
 }: InputAreaProps) {
   // 基础状态 — prompt 支持受控和非受控两种模式（向后兼容）
-  const [internalPrompt, setInternalPrompt] = useState('');
+  const draft = useDraftScope();
+  const [internalPrompt, setInternalPrompt] = useDraftState('');
   const prompt = controlledPrompt ?? internalPrompt;
   const setPrompt = controlledOnPromptChange ?? setInternalPrompt;
-  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [localSubmitting, setIsSubmitting] = useDraftState(false, false);
+  const isSubmitting = localSubmitting || !!draft?.pending;
   const [isPreparingSkillConversation, setIsPreparingSkillConversation] = useState(false);
-  const [uploadError, setUploadError] = useState<string | null>(null);
-  const [sendError, setSendError] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useDraftState<string | null>(null, false);
+  const [sendError, setSendError] = useDraftState<string | null>(null, false);
   // 用户积分（用于禁用积分不足的数量选项）
   const userCredits = useAuthStore((s) => s.user?.credits);
   const settingsUserId = useAuthStore((s) => s.user?.id) ?? 'anonymous';
@@ -123,8 +131,7 @@ export default function InputArea({
   const fileMention = useFileMention();
   const orgKey = useAuthStore(s => s.currentOrgId);
   const referenceKey = `${settingsUserId}:${orgKey ?? 'personal'}:${conversationId ?? 'new'}`;
-  const [knowledgeDrafts, setKnowledgeDrafts] = useState<Record<string, Array<{ref: KnowledgeReference; title: string}>>>({});
-  const knowledgeDraft = useMemo(() => knowledgeDrafts[referenceKey] ?? [], [knowledgeDrafts,referenceKey]);
+  const [knowledgeDraft, setKnowledgeDraft] = useDraftState<Array<{ref: KnowledgeReference; title: string}>>([]);
   const knowledgeRefs = knowledgeDraft.map(x => x.ref);
   const consumeMention = fileMention.consumeMention;
   const closeMention = fileMention.close;
@@ -155,7 +162,6 @@ export default function InputArea({
       // Preserve the draft while the new conversation's detail request is loading.
       saveConversationSettings(settingsUserId, id, settings);
     }
-    setKnowledgeDrafts(previous => ({...previous,[`${settingsUserId}:${orgKey ?? 'personal'}:${id}`]: previous[referenceKey] ?? []}));
     onConversationCreated(id, title);
   }, [settingsUserId, orgKey, referenceKey, buildChatSettingsPayload, onConversationCreated]);
 
@@ -182,7 +188,6 @@ export default function InputArea({
     getModelSelectorLockState,
   } = useModelSelection({
     hasImage: hasImages || hasWorkspaceImage,
-    hasQuotedImage,
     conversationId,
     conversationModelId,
     onAutoSaveModel: handleAutoSaveModel,
@@ -219,15 +224,14 @@ export default function InputArea({
       if (knowledgeDraft.length >= 8 && !knowledgeDraft.some(x => x.ref.root.kind === ref.root.kind && x.ref.root.id === ref.root.id)) {
         setSendError('每次最多引用 8 个知识总分支，请先移除一个引用。');return;
       }
-      setKnowledgeDrafts(previous => {
-        const current = previous[referenceKey] ?? [];
-        if (current.length >= 8 || current.some(x => x.ref.root.id === ref.root.id && x.ref.root.kind === ref.root.kind)) return previous;
-        return {...previous, [referenceKey]: [...current, {ref, title: file.name}]};
+      setKnowledgeDraft(current => {
+        if (current.length >= 8 || current.some(x => x.ref.root.id === ref.root.id && x.ref.root.kind === ref.root.kind)) return current;
+        return [...current, {ref, title: file.name}];
       });
     } else addWorkspaceFile(file);
     // consumeMention 用 hook 内部记录的精准 @ 起始位置做替换，不依赖 lastIndexOf
     setPrompt(consumeMention(prompt));
-  }, [addWorkspaceFile, consumeMention, prompt, setPrompt, referenceKey, knowledgeDraft, effectiveModelType]);
+  }, [addWorkspaceFile, consumeMention, prompt, setPrompt, referenceKey, knowledgeDraft, effectiveModelType, setKnowledgeDraft]);
 
   const isEcomMode = smartSubMode === 'image-ecom';
   // 切换到非智能模型时重置子模式
@@ -250,6 +254,10 @@ export default function InputArea({
   const turnSkill = useTurnSkillSelection(conversationId, skillUiVisible && !isStreaming, skillTaskMode);
   const skillBindings = useSkillBindings(conversationId, skillUiVisible, skillTaskMode);
   const hasSkillIntent = !!turnSkill.selected || skillBindings.bindings.some(binding => binding.available && supportsSkillMode(binding, skillTaskMode));
+  const actorCurrent = () => {
+    const auth = useAuthStore.getState();
+    return (auth.user?.id ?? 'anonymous') === settingsUserId && auth.currentOrgId === orgKey;
+  };
   const ensureSkillConversation = async () => {
     if (conversationId) return conversationId;
     const title = prompt.trim().slice(0, 20) || '新对话';
@@ -257,7 +265,8 @@ export default function InputArea({
     try {
       const conversation = await createConversation({
         title, model_id: selectedModel.id, chat_settings: buildChatSettingsPayload(),
-      });
+      }, draft?.owner);
+      if (!actorCurrent() || (draft && !draft.adopt(conversation.id))) throw new Error('会话已切换，请重新选择 Skill。');
       handleConversationCreated(conversation.id, title);
       return conversation.id;
     } finally {
@@ -265,10 +274,10 @@ export default function InputArea({
     }
   };
 
-  const { handleStop, handlePause, sendSteer, hasPendingSteer } = useInputTaskControls({
+  const { handleStop, handlePause, pauseNotice, sendSteer, hasPendingSteer } = useInputTaskControls({
     conversationId,
     isStreaming,
-    streamingMessageId,
+    streamingMessageId, menuOpen: fileMention.showDropdown,
   });
   // 对话切换时重置提交状态
   useEffect(() => {
@@ -315,12 +324,20 @@ export default function InputArea({
     }
   }, [audioRecordingError, uploadError]);
 
-  const { clearPromptForSubmission, restorePromptAfterRejection, clearConfirmedSteer } = useInputDraftTransaction({
+  const { clearPromptForSubmission, restorePromptAfterRejection, clearConfirmedSteer, quote, clearQuote } = useInputDraftTransaction({
     prompt, setPrompt, conversationId,
   });
-  const { handleAudioSubmit, handleSubmit } = useInputSubmission({
+  const emptyDraft = !quote && !prompt && !attachments.length && !knowledgeDraft.length && !turnSkill.selected && !audioBlob;
+  const audioEnabled = useSubscriptionStore(s => s.modelInfoMap[selectedModel.id]?.audio_input === true)
+    && effectiveModelType === 'chat' && !isEcomMode;
+  const recording = recordingState === 'recording' || recordingState === 'paused';
+  const { handleSubmit, sendWithImageGrant, grantSource, waitingForSource, canGrantImage } = useInputSubmission({
+    permissionMode: chatSettings.permissionMode,
+    recording, audioEnabled, quote,
     knowledgeRefs: effectiveModelType === 'chat' ? knowledgeRefs : [],
     takeSelectedSkill: turnSkill.take,
+    draftSkill: turnSkill.selected ?? undefined,
+    actorCurrent,
     hasSkillIntent, skillTaskMode: skillUiVisible && effectiveModelType !== 'chat' ? skillTaskMode : undefined, skillScopeBlocked: skillBindings.blocked,
     conversationId, selectedModel, prompt, clearPromptForSubmission, clearConfirmedSteer,
     restorePromptAfterRejection, audioBlob, clearRecording,
@@ -372,7 +389,7 @@ export default function InputArea({
   });
 
   const anyUploadingState = isUploading;
-  const sendButtonState = getSendButtonState(isSubmitting || isPreparingSkillConversation, anyUploadingState, !!(prompt.trim() || attachments.length > 0 || hasSkillIntent));
+  const sendButtonState = getSendButtonState(isSubmitting || isPreparingSkillConversation, anyUploadingState, !!(audioBlob || prompt.trim() || attachments.length > 0 || hasSkillIntent));
 
   // 输入变化时清除发送错误状态 + 隐藏建议
   const handlePromptChange = useCallback((value: string) => {
@@ -382,11 +399,19 @@ export default function InputArea({
     if (value && conversationId) {
       useMessageStore.getState().clearSuggestions(conversationId);
     }
-  }, [sendError, conversationId]);
+  }, [sendError, conversationId, setPrompt, setSendError]);
 
   return (
     <div className="bg-surface-card">
       <div className={`${chatColumnLayout(compact)} pb-4`}>
+        {conversationId && <SteerReceipts key={conversationId} conversationId={conversationId} running={isStreaming} />}
+        {pauseNotice && <div role="status" className="px-3 py-1 text-sm text-text-secondary">{pauseNotice}</div>}
+        <PendingSendReceipts conversationId={conversationId} />
+        {draft?.saved && <div role="status" className="flex items-center justify-between gap-2 px-3 py-2 text-sm">
+          <span>此会话有未发送的草稿</span>
+          <button type="button" className="shrink-0 underline" disabled={isSubmitting || isUploading || recording}
+            onClick={() => draft.toggle(emptyDraft)}>{emptyDraft ? '恢复原稿' : '保留当前内容并切换草稿'}</button>
+        </div>}
         {/* 上传错误提示条 */}
         <UploadErrorBar
           error={uploadError}
@@ -403,12 +428,20 @@ export default function InputArea({
           onRemoveImage={clearImages}
         />
 
+        {quote && <TextQuotePreview quote={quote} onRemove={clearQuote} />}
         {/* 主输入控件 */}
         {effectiveModelType === 'chat' && knowledgeDraft.length > 0 && <div aria-label="已引用知识总分支" className="flex flex-wrap gap-2 px-3 py-2">
           {knowledgeDraft.map(({ref,title}) => <button type="button" key={`${ref.root.kind}:${ref.root.id}`} aria-label={`移除知识引用 ${title}`}
-            onClick={() => setKnowledgeDrafts(previous => ({...previous,[referenceKey]: (previous[referenceKey] ?? []).filter(x => x.ref !== ref)}))}
+            onClick={() => setKnowledgeDraft(previous => previous.filter(x => x.ref !== ref))}
             className="text-sm border rounded px-2 py-1">◇ {title} ×</button>)}
         </div>}
+        {isSmart && effectiveModelType === 'chat' && conversationId && <ImageGrantSend
+          key={JSON.stringify([referenceKey, chatSettings.permissionMode])}
+          draftId={JSON.stringify([streamingMessageId, prompt, turnSkill.selected?.skill_id, grantSource])}
+          waitingForSource={waitingForSource}
+          enabled={canGrantImage || waitingForSource}
+          onSend={sendWithImageGrant}
+        />}
         <InputControls
           skillBindingsState={skillBindings}
           skillSelector={skillUiVisible ? {
@@ -421,10 +454,10 @@ export default function InputArea({
           onPromptChange={handlePromptChange}
           onSubmit={handleSubmit}
           sendError={sendError}
-          onAudioSubmit={handleAudioSubmit}
+          audioEnabled={audioEnabled}
           onKeyDown={handleKeyDown}
           isSubmitting={isSubmitting}
-          sendButtonDisabled={sendButtonState.disabled}
+          sendButtonDisabled={sendButtonState.disabled || recording || (!!audioBlob && !audioEnabled)}
           sendButtonTooltip={sendButtonState.tooltip}
           selectedModel={selectedModel}
           availableModels={availableModels}

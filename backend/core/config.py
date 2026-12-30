@@ -7,7 +7,7 @@
 from functools import lru_cache
 from typing import Literal, Optional
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -132,7 +132,7 @@ class Settings(BaseSettings):
     app_port: int = 8000
     conversation_actor_web_enabled: bool = False
     conversation_actor_worker_enabled: bool = False
-    # R1 e097e392 readers were deployed before this writer rollout; 0 stops new v1 writes.
+    # Version 0 still writes v1 for record_required and ToolResults unsafe to project to legacy AgentResult alone.
     tool_result_payload_write_version: int = Field(default=1, ge=0, le=1)
 
     # CORS 允许的域名（逗号分隔，生产环境必须配置）
@@ -325,10 +325,18 @@ class Settings(BaseSettings):
 
     # 文件操作配置
     file_workspace_enabled: bool = True                          # 文件操作总开关
+    audio_storage_root: Optional[str] = None  # Private recording mount, separate from skills and workspaces
     file_workspace_root: str = "/mnt/nas-workspace"              # NAS 挂载路径（生产）或本地路径（开发）
 
     # Skill 控制面与 Actor Turn Runtime，均默认关闭。
     mcp_connectors_enabled: bool = False
+    # Independent of the fixed test-readonly connector. Only operator-managed
+    # destinations can be installed. The JSON and its endpoints are private.
+    mcp_management_enabled: bool = False
+    mcp_management_profiles_json: SecretStr = Field(default=SecretStr("[]"), repr=False, exclude=True)
+    # Operator-vetted read-only identity and definition bindings. Never client input.
+    mcp_read_grants_json: str = Field(default="[]", repr=False, exclude=True)
+    mcp_write_grants_json: str = Field(default="[]", repr=False, exclude=True)
     skill_catalog_enabled: bool = False
     skill_runtime_enabled: bool = False
     skill_recommendations_enabled: bool = False

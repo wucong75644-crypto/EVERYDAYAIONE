@@ -46,13 +46,8 @@ def normalize_filename(name: str) -> str:
 # ============================================================
 
 class FileEntry:
-    """文件条目：name + workspace + parquet + analyzed
-
-    analyzed: 是否已被 file_analyze 处理过（跨轮持久），驱动 attachments status 切换：
-        False → "未分析。如需查询数据，调用 file_analyze(...)。"
-        True  → "已分析。直接用 code_execute + get_file + duckdb 查询。"
-    """
-    __slots__ = ("name", "workspace", "parquet", "analyzed", "source_version")
+    """An attachment derivative is usable only while both versions match."""
+    __slots__ = ("name", "workspace", "parquet", "analyzed", "source_version", "parquet_version")
 
     def __init__(
         self, name: str, workspace: str = "", parquet: str = "",
@@ -63,6 +58,16 @@ class FileEntry:
         self.parquet = parquet
         self.analyzed = analyzed
         self.source_version = None
+        self.parquet_version = None
+
+    def bind_parquet(self, path):
+        from services.file_resources import file_version
+
+        self.parquet = path
+        try:
+            self.parquet_version = file_version(Path(path)) if self.source_version else None
+        except (OSError, ValueError):
+            self.parquet_version = None
 
     def refresh(self):
         from services.file_resources import file_version
@@ -72,6 +77,7 @@ class FileEntry:
             version = None
         if self.source_version != version:
             self.parquet = ""
+            self.parquet_version = None
             self.analyzed = False
             self.source_version = version
 
@@ -126,7 +132,7 @@ class FilePathCache:
             entry.workspace = workspace
             entry.refresh()
         if parquet:
-            entry.parquet = parquet
+            entry.bind_parquet(parquet)
         # 拿到目录限定路径后，先前登记的 basename 仅保留为兼容别名。
         # 否则子目录 report.csv 的别名会遮住根目录真正的 report.csv。
         if os.path.dirname(rel_path) and not os.path.isabs(rel_path):
@@ -166,11 +172,29 @@ class FilePathCache:
             if len(candidates) == 1
         )
 
+    def attachment_parquet(self, relative: str) -> tuple[str, str] | None:
+        """Never use the cache's filename aliases to identify a current attachment."""
+        from services.agent.file_analysis_service import _sandbox_parquet_path
+        from services.file_resources import file_version
+
+        entry = self._unique(self._paths.get(relative, set()))
+        if not entry or not self._staging_dir or not entry.analyzed or not entry.parquet_version:
+            return None
+        try:
+            if (file_version(Path(entry.workspace)) != entry.source_version
+                    or file_version(Path(entry.parquet)) != entry.parquet_version):
+                return None
+            from services.task_execution.reducer import digest
+            path = _sandbox_parquet_path(entry.parquet, self._staging_dir)
+            return path, digest([relative, entry.source_version, path, entry.parquet_version])
+        except (ValueError, OSError, RuntimeError):
+            return None
+
     def set_parquet(self, filename: str, parquet_path: str) -> None:
         """设置 parquet 路径（file_analyze 完成后调用）。"""
         entry = self._resolve_entry(filename)
         if entry:
-            entry.parquet = parquet_path
+            entry.bind_parquet(parquet_path)
 
     def set_analyzed(self, filename: str, analyzed: bool = True) -> None:
         """标记文件已被 file_analyze 处理过（驱动 attachments status 切换）。"""

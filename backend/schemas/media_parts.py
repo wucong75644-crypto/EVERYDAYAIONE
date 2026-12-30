@@ -2,7 +2,23 @@
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class TextQuote(BaseModel):
+    """Half-open Unicode code point range in one immutable text block."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_message_id: UUID
+    source_content_index: int = Field(strict=True, ge=0)
+    start: int = Field(strict=True, ge=0)
+    end: int = Field(strict=True, gt=0)
+    excerpt: str = Field(min_length=1, max_length=16000)
+    source_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    source_artifact_id: str | None = Field(default=None, min_length=1, max_length=256)
 
 
 class TextPart(BaseModel):
@@ -10,6 +26,7 @@ class TextPart(BaseModel):
 
     type: Literal["text"] = "text"
     text: str
+    quote: Optional[TextQuote] = None
     content_artifact_id: Optional[str] = None
     content_incomplete: Optional[bool] = None
     content_delivery_id: Optional[str] = None

@@ -18,6 +18,7 @@
 - POST   /scheduled-tasks/parse              自然语言解析
 """
 from __future__ import annotations
+import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Dict, List, Literal, Optional
@@ -458,52 +459,54 @@ async def propose_task_changeset(
     """新入口：返回可供第三批前端展示和确认的 ChangeSet DTO。"""
     org_id = _require_org(org_ctx)
     references = (payload.message_id, payload.conversation_id, payload.form_id)
-    if any(references) and not all(references):
-        raise HTTPException(422, "聊天表单引用参数不完整")
-    if all(references):
-        from services.conversation_service import ConversationService
-        await ConversationService(db).get_conversation(payload.conversation_id, user_id, org_id)
-    from core.config import get_settings
-    mode = payload.submission_mode if get_settings().scheduled_task_direct_enabled else "proposal"
-    row = await _propose_task_change(
-        db=db, scoped_db=scoped_db, user_id=user_id, org_id=org_id,
-        operation=payload.operation, task_id=payload.task_id,
-        definition={**payload.definition, **({"origin_conversation_id": payload.conversation_id} if payload.operation == "create" and all(references) else {})}, idempotency_key=payload.idempotency_key,
-        submission_mode=mode,
-    )
-    if all(references):
-        try:
-            from services.scheduler.task_submission import submission_receipt
-            response = db.rpc("attach_chat_form_changeset", {
-                "p_message_id": payload.message_id,
-                "p_conversation_id": payload.conversation_id,
-                "p_org_id": org_id,
-                "p_form_id": payload.form_id,
-                "p_change_set_id": str(row["id"]),
-                "p_result_message": submission_receipt(row),
-            }).execute()
-            attached = response.data if response else None
-            outcome = attached.get("outcome") if isinstance(attached, dict) else None
-            if outcome not in {"transitioned", "existing"}:
-                messages = {
-                    "message_missing": "聊天消息不存在，方案仍可在 ChangeSet 中查看",
-                    "form_missing": "聊天表单不存在，方案仍可在 ChangeSet 中查看",
-                    "state_conflict": "聊天表单状态已变化，请刷新后查看",
-                    "changeset_missing": "变更方案不存在，请重新规划",
-                }
-                raise HTTPException(409, messages.get(outcome, "聊天表单引用同步失败，请重试"))
-        except HTTPException:
-            raise
-        except Exception as exc:
-            # ChangeSet 已经按幂等键落库；返回可重试的安全错误，下一次同键请求
-            # 会回放同一个 ChangeSet 并再次完成消息引用绑定。
-            logger.warning(
-                "Scheduled task ChangeSet message reference sync failed | "
-                f"change_set_id={row.get('id')} | error={type(exc).__name__}"
-            )
-            raise HTTPException(503, "任务请求已保存，但聊天状态同步失败，请重试查看结果") from exc
+    if any(value is not None for value in references):
+        if not all(references):
+            raise HTTPException(422, "聊天表单引用参数不完整")
+        row = await _chat_replan(payload, db, scoped_db, user_id, org_id)
+    else:
+        from services.scheduler.chat_form_receipts import reserved_chat_key
+        if reserved_chat_key(payload.idempotency_key):
+            raise HTTPException(422, "聊天表单专用请求标识，请从原表单提交")
+        from core.config import get_settings
+        mode = payload.submission_mode if get_settings().scheduled_task_direct_enabled else "proposal"
+        row = await _propose_task_change(
+            db=db, scoped_db=scoped_db, user_id=user_id, org_id=org_id,
+            operation=payload.operation, task_id=payload.task_id,
+            definition=payload.definition, idempotency_key=payload.idempotency_key,
+            submission_mode=mode,
+        )
     from api.routes.change_sets import _to_dto
     return {"success": True, "data": _to_dto(row, row.get("checks") or [])}
+
+
+async def _chat_replan(payload, db, scoped_db, user_id, org_id):
+    from services.scheduler.chat_form_receipts import InvalidForm, reconcile_replan
+
+    async def lookup():
+        return await asyncio.to_thread(reconcile_replan, db, user_id, org_id, payload)
+
+    try:
+        row, inputs = await lookup()
+        if row is None:
+            try:
+                await _propose_task_change(
+                    db=db, scoped_db=scoped_db, user_id=user_id, org_id=org_id, **inputs,
+                )
+                row, _ = await lookup()
+            except (HTTPException, InvalidForm):
+                raise
+            except Exception:
+                # A proposal or attachment may have committed. Only read the same key.
+                row, _ = await lookup()
+        if row:
+            return row
+    except InvalidForm as exc:
+        raise HTTPException(409, "无法核实原表单或方案，请刷新原消息") from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("Chat replan unavailable | error={}", type(exc).__name__)
+    raise HTTPException(503, "暂时无法核实方案，请查看原消息")
 
 
 async def _create_checked_draft(**kwargs):
@@ -567,6 +570,51 @@ async def get_task_draft(
     return {"success": True, "data": draft}
 
 
+def _draft_next_run(definition: Dict[str, Any]) -> str:
+    """核对预检时冻结的频率，只重新计算下次执行时间。"""
+    from zoneinfo import ZoneInfo
+    from core.exceptions import ValidationError
+    from services.scheduler.task_definition_input import simple_task_time
+
+    try:
+        if not isinstance(definition, dict):
+            raise ValueError
+        kind = definition["schedule_type"]
+        # 与确认 RPC 的 COALESCE 一致，旧草稿仅缺键或 null 时使用上海时区。
+        tz = definition.get("timezone")
+        if tz is None:
+            tz = "Asia/Shanghai"
+        if not isinstance(tz, str) or not tz:
+            raise ValueError
+        ZoneInfo(tz)
+        if kind not in ("daily", "weekly", "monthly", "once", "cron"):
+            raise ValueError
+        fields = SimpleNamespace(
+            schedule_type=kind, cron_expr=definition.get("cron_expr"),
+            run_at=definition.get("run_at"), weekdays=definition.get("weekdays"),
+            day_of_month=definition.get("day_of_month"),
+        )
+        if kind == "weekly" and (not isinstance(fields.weekdays, list) or any(
+            type(day) is not int or not 0 <= day <= 6 for day in fields.weekdays
+        )):
+            raise ValueError
+        if kind == "monthly" and type(fields.day_of_month) is not int:
+            raise ValueError
+        if not isinstance(fields.run_at if kind == "once" else fields.cron_expr, str):
+            raise ValueError
+        # 只有表单携带 time_str。固定时分须能完整还原原表达式，不能截断复杂 cron。
+        if kind in ("daily", "weekly", "monthly"):
+            fields.time_str = simple_task_time(definition)
+        resolved = _resolve_schedule_fields(fields, tz)
+        if any(resolved[key] != definition.get(key) for key in ("cron_expr", "weekdays", "day_of_month")):
+            raise ValueError
+        if kind != "once" and fields.run_at is not None:
+            raise ValueError
+        return resolved["next_run_at"]
+    except (HTTPException, ValidationError, KeyError, TypeError, ValueError, OverflowError):
+        raise HTTPException(409, "任务时间配置已失效，请重新规划并试跑") from None
+
+
 @router.post("/drafts/{draft_id}/confirm", summary="确认启用已预检的定时任务")
 async def confirm_task_draft(
     draft_id: str,
@@ -591,10 +639,7 @@ async def confirm_task_draft(
     definition = draft.get("definition") or {}
     if payload.config_hash != draft.get("config_hash"):
         raise HTTPException(409, "任务配置已变化，请重新规划并试跑")
-    try:
-        schedule = _resolve_schedule_fields(SimpleNamespace(**definition), definition.get("timezone") or "Asia/Shanghai")
-    except HTTPException:
-        raise HTTPException(409, "任务时间配置已失效，请重新规划并试跑")
+    next_run_at = _draft_next_run(definition)
     from services.skills.scheduled import validate_scheduled_skills, EMPTY_SNAPSHOT
     from services.skills.contracts import SkillError
     try:
@@ -607,7 +652,7 @@ async def confirm_task_draft(
     response = db.rpc("confirm_scheduled_task_draft", {
         "p_draft_id": draft_id, "p_org_id": org_id, "p_user_id": user_id,
         "p_config_hash": payload.config_hash, "p_task_id": task_id,
-        "p_next_run_at": schedule["next_run_at"],
+        "p_next_run_at": next_run_at,
     }).execute()
     outcome = response.data if response else None
     if not isinstance(outcome, dict) or outcome.get("outcome") not in {"created", "updated", "confirmed"}:
@@ -945,6 +990,10 @@ async def list_runs(
 ) -> Dict[str, Any]:
     org_id = _require_org(org_ctx)
 
+    from services.websocket_manager import active_task_identity
+    if not await asyncio.to_thread(active_task_identity, db, user_id, org_id):
+        raise HTTPException(403, "无权查看此任务的执行历史")
+
     # 先校验任务可见性
     result = scoped_db.table("scheduled_tasks").select("*").eq("id", task_id).execute()
     if not result.data:
@@ -960,7 +1009,7 @@ async def list_runs(
         .order("started_at", desc=True) \
         .limit(limit) \
         .execute()
-    run_rows = list(runs.data or [])
+    run_rows = [dict(row) for row in runs.data or []]
     run_ids = [row["id"] for row in run_rows]
     if run_ids:
         events = scoped_db.table("scheduled_task_execution_events") \
@@ -974,6 +1023,9 @@ async def list_runs(
             event_map.setdefault(str(event["execution_id"]), []).append(event)
         for run in run_rows:
             run["events"] = event_map.get(str(run["id"]), [])
+
+    from services.scheduler.delivery_history import project_run_deliveries
+    await asyncio.to_thread(project_run_deliveries, scoped_db, run_rows, task, user_id, org_id)
 
     # Historical runs contain emit payloads (tables/charts as well as files).
     # Project through the same converter as chat; leave the stored payload intact.

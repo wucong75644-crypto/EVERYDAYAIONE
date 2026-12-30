@@ -22,7 +22,7 @@ from services.handlers.interrupt_anchor import (
     TASK_RESUMPTION_TEMPLATE,
     fix_orphan_tool_calls,
 )
-from .history_outcomes import completed_tool_names, project_completed_assistant
+from .history_outcomes import completed_steps, project_completed_assistant
 
 
 def _build_history_query(
@@ -101,7 +101,8 @@ def _row_to_oai_messages(
     raw_content = row.get("content")
     role = row["role"]
     if role == "assistant" and not preserve_tool_protocol:
-        text = project_completed_assistant(raw_content)
+        params = row.get("generation_params")
+        text = project_completed_assistant(raw_content, params.get("tool_digest") if isinstance(params, dict) else None)
         messages = [{"role": "assistant", "content": text}] if text else []
         _append_image_locators(messages, row, org_id=org_id)
         return messages, 0  # Completed assistant results are represented by metadata.
@@ -195,14 +196,27 @@ def _append_tool_digest(
     """把工具摘要追加到当前 assistant 行的用户可见文本。"""
     params = row.get("generation_params") or {}
     digest = params.get("tool_digest") if isinstance(params, dict) else None
-    if not digest:
+    if not isinstance(digest, dict) or not isinstance(digest.get('tools'), list):
         return
 
-    # Explicit step status outranks a legacy digest inferred from result text.
-    represented = completed_tool_names(row.get("content"))
-    if represented and isinstance(digest, dict):
-        digest = {**digest, "tools": [t for t in digest.get("tools", [])
-                                     if t.get("name") not in represented]}
+    represented = completed_steps(row.get("content"))
+    if represented:
+        # Only old summaries lack call identity. Suppress those ambiguous legacy
+        # hints in the presence of explicit steps; never fold new siblings by name.
+        legacy = digest.get('version') != 2
+        names = {name for name, _ in represented}
+        remaining = []
+        for entry in digest['tools']:
+            if not isinstance(entry, dict) or not isinstance(entry.get('name'), str):
+                continue
+            if legacy and entry['name'] in names:
+                continue
+            key = entry['name'], entry.get('call_id')
+            if not legacy and isinstance(key[1], str) and represented[key]:
+                represented[key] -= 1
+                continue
+            remaining.append(entry)
+        digest = {**digest, "tools": remaining}
 
     from services.handlers.tool_digest import format_tool_digest
 

@@ -1750,11 +1750,11 @@ class TestBuildContextMessagesInterruptMarker:
 
 
 class TestHistoryStripAttachmentsXml:
-    """历史加载时 strip_attachments_xml 自动剥离旧 XML（DB 存储不变）"""
+    """历史纯文本保真"""
 
     @pytest.mark.asyncio
-    async def test_historical_user_xml_stripped(self, chat_handler, mock_db):
-        """历史 user message 含 XML → 加载后只剩用户字面意图"""
+    async def test_historical_user_xml_preserved(self, chat_handler, mock_db):
+        """历史 user message 含 XML 时保留全文"""
         # 上一轮 user content 含系统注入的 attachments XML（DB 老数据形态）
         legacy_user_text = (
             '分析下\n\n<attachments count="1" hint="status 字段是行动指引">\n'
@@ -1770,39 +1770,37 @@ class TestHistoryStripAttachmentsXml:
         ])
         result = await chat_handler._build_context_messages("conv1", "按月聚合")
 
-        # 找到 user message，验证 XML 已被剥
+        # 找到 user message，验证 XML 完整
         user_msgs = [m for m in result if m.get("role") == "user"]
         assert len(user_msgs) == 1
         content = user_msgs[0]["content"]
         text = content if isinstance(content, str) else (
             " ".join(p.get("text", "") for p in content if p.get("type") == "text")
         )
-        assert "<attachments" not in text
+        assert legacy_user_text in text
         assert "分析下" in text  # 用户字面意图保留
 
     @pytest.mark.asyncio
     async def test_tail_dedup_with_xml(self, chat_handler, mock_db):
-        """tail 去重比较：剥 XML 后能正确识别与当前 user query 重复"""
-        # 上一轮 user 文本剥 XML 后等于 current_text → 应被 pop
+        """tail 去重比较：字面不同的消息不能去重"""
         legacy_text = (
-            '继续\n\n<attachments count="1" hint="x">'
+            '继续\n\n<attachments count="1" hint="status 字段是行动指引">'
             '<file><name>a.xlsx</name></file></attachments>'
         )
         mock_db.set_table_data("messages", [
             _make_msg("user", legacy_text),
         ])
         result = await chat_handler._build_context_messages("conv1", "继续")
-        # tail user 应被去重
-        assert all(m.get("role") != "user" for m in result)
+        assert any(legacy_text in m["content"] for m in result if m.get("role") == "user")
 
     @pytest.mark.asyncio
     async def test_xml_in_list_form_content(self, chat_handler, mock_db):
-        """历史 user content 是 list 形式（block 列表），text part 内 XML 被剥"""
+        """历史 user content 是 list 形式（block 列表），text part 内 XML 保留"""
         list_content = [
             {
                 "type": "text",
                 "text": (
-                    '看图\n\n<attachments count="1" hint="x">'
+                    '看图\n\n<attachments count="1" hint="status 字段是行动指引">'
                     '<file><name>x.png</name></file></attachments>'
                 ),
             },
@@ -1814,10 +1812,10 @@ class TestHistoryStripAttachmentsXml:
 
         user_msgs = [m for m in result if m.get("role") == "user"]
         assert len(user_msgs) == 1
-        # str 或 list 形式，都不应含 XML
+        # str 或 list 形式，都应含 XML
         c = user_msgs[0]["content"]
         text = c if isinstance(c, str) else " ".join(
             p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text"
         )
-        assert "<attachments" not in text
+        assert list_content[0]["text"] in text
         assert "看图" in text

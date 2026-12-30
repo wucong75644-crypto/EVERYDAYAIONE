@@ -9,10 +9,6 @@ backend_dir = Path(__file__).parent.parent
 if str(backend_dir) not in sys.path:
     sys.path.insert(0, str(backend_dir))
 
-# Mock pydantic_settings + 依赖链模块 以避免环境依赖
-if "pydantic_settings" not in sys.modules:
-    sys.modules["pydantic_settings"] = MagicMock()
-
 # Use the actual org modules. Module-level sys.modules stubs leak into other
 # tests and hide the real scoped factory / token-persistence integration.
 

@@ -546,6 +546,9 @@ class RpcCaller:
         with self._pool.connection() as conn:
             conn.autocommit = True
             with conn.cursor(row_factory=dict_row) as cur:
+                if self._func_name.startswith("claim_"):
+                    from core.database_guard import require_database_ready
+                    require_database_ready()
                 cur.execute(sql, params)
                 if cur.description:
                     rows = cur.fetchall()
@@ -598,7 +601,14 @@ class LocalDBClient:
     """
 
     def __init__(self, database_url: str, *, min_size: int = 2, max_size: int = 10):
+        from core.database_guard import current_guard
+        guard = current_guard()
+        options = {}
+        if guard is not None:
+            from core.release_pool import configure
+            options["configure"] = configure(guard)
         self._pool = ConnectionPool(
+            **options,
             conninfo=database_url,
             min_size=min_size,
             max_size=max_size,
@@ -699,6 +709,9 @@ class AsyncRpcCaller(RpcCaller):
         async with self._pool.connection() as conn:
             await conn.set_autocommit(True)
             async with conn.cursor(row_factory=dict_row) as cur:
+                if self._func_name.startswith("claim_"):
+                    from core.database_guard import require_database_ready
+                    require_database_ready()
                 await cur.execute(sql, params)
                 if cur.description:
                     rows = await cur.fetchall()
@@ -732,7 +745,14 @@ class AsyncLocalDBClient:
     """
 
     def __init__(self, database_url: str, *, min_size: int = 2, max_size: int = 10):
+        from core.database_guard import current_guard
+        guard = current_guard()
+        options = {}
+        if guard is not None:
+            from core.release_pool import configure_async
+            options["configure"] = configure_async(guard)
         self._pool = AsyncConnectionPool(
+            **options,
             conninfo=database_url,
             min_size=min_size,
             max_size=max_size,

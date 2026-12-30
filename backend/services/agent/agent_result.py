@@ -119,6 +119,10 @@ class AgentResult:
         if self.status == "ok":
             self.status = "success"
 
+    def business_facts(self) -> dict[str, Any]:
+        from services.tools.business_facts import agent_facts
+        return agent_facts(self)
+
     def __contains__(self, item: str) -> bool:
         """支持 `"xxx" in result` — 在 summary 中查找。"""
         return item in self.summary

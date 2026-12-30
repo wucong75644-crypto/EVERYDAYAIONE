@@ -43,6 +43,8 @@ class TaskMetadata:
     turn_id: Optional[str] = None
     execution_mode: str = "serial"
     context_anchor: Optional["ContextAnchor"] = None
+    image_grant: Any = None
+    image_target: Optional[Dict[str, Any]] = None
 
 
 class BaseHandler(TaskMixin, CreditMixin, MessageMixin, ABC):
@@ -512,7 +514,7 @@ class BaseHandler(TaskMixin, CreditMixin, MessageMixin, ABC):
             new_model=new_model,
             attempt=attempt,
         )
-        await ws_manager.send_to_task_or_user(task_id, user_id, retry_msg)
+        await ws_manager.send_to_task_or_user(task_id, user_id, retry_msg, org_id=self.org_id)
 
     # ========================================
     # 知识库钩子（fire-and-forget）

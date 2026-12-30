@@ -30,11 +30,11 @@ async def record_metric(
     if not get_settings().kb_metrics_enabled:
         return
 
-    conn_ctx = await get_pg_connection(db_source)
-    if conn_ctx is None:
-        return
-
     try:
+        # Both pool.connection() and the scoped transaction own their exit.
+        conn_ctx = await get_pg_connection(db_source)
+        if conn_ctx is None:
+            return
         async with conn_ctx as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
@@ -66,6 +66,5 @@ async def record_metric(
                         "org_id": org_id,
                     },
                 )
-            await conn.commit()
     except Exception as e:
         logger.warning(f"Knowledge metric record failed | model={model_id} | error={e}")

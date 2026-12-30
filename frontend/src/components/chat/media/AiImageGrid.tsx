@@ -22,7 +22,7 @@ import { toThumbnailImageUrl } from '../../../utils/imageUrlRules';
 import { resolveImageOriginalUrl } from '../../../utils/messageUtils';
 import styles from '../menus/shared.module.css';
 import type { ContentPart } from '../../../stores/useMessageStore';
-import type { ImageAsset, ImagePart } from '../../../types/message';
+import type { ImageAsset } from '../../../types/message';
 
 interface AiImageGridProps {
   /** 内容数组（包含已完成和未完成的图片） */
@@ -63,6 +63,9 @@ interface GridCellProps {
 /** 自定义比较：仅比较数据 props，忽略函数 props（函数行为不变，仅引用变化） */
 function gridCellAreEqual(prev: GridCellProps, next: GridCellProps): boolean {
   return (
+    prev.imageAsset?.sourceContentIndex === next.imageAsset?.sourceContentIndex &&
+    prev.imageAsset?.sourcePart === next.imageAsset?.sourcePart &&
+    prev.onImageClick === next.onImageClick &&
     prev.imageAsset?.originalUrl === next.imageAsset?.originalUrl &&
     prev.imageAsset?.thumbnailUrl === next.imageAsset?.thumbnailUrl &&
     prev.imageAsset?.sourcePart?.asset_id === next.imageAsset?.sourcePart?.asset_id &&
@@ -262,11 +265,11 @@ export default function AiImageGrid({
   // 只消费显式 ImagePart。生成中按请求数量补占位；结束后只展示实际结果。
   const cells = useMemo(() => {
     const result: Array<{ asset: ImageAsset | null; failed?: boolean; errorMessage?: string; errorCode?: string }> = [];
-    const imageParts = content.filter((part): part is ImagePart => part.type === 'image');
+    const imageParts = content.flatMap((part, index) => part.type === 'image' ? [{ part, index }] : []);
     const cellCount = isGenerating ? Math.max(numImages, imageParts.length) : imageParts.length;
 
     for (let i = 0; i < cellCount; i++) {
-      const imgPart = imageParts[i];
+      const imgPart = imageParts[i]?.part;
       if (imgPart) {
         const originalUrl = resolveImageOriginalUrl(imgPart);
         result.push({
@@ -277,7 +280,7 @@ export default function AiImageGrid({
             ...(imgPart.width ? { width: imgPart.width } : {}),
             ...(imgPart.height ? { height: imgPart.height } : {}),
             sourcePart: imgPart,
-            sourceContentIndex: content.indexOf(imgPart),
+            sourceContentIndex: imageParts[i].index,
           } : null,
           failed: imgPart.failed || false,
           ...(imgPart.error ? { errorMessage: imgPart.error } : {}),
@@ -305,7 +308,7 @@ export default function AiImageGrid({
             index={index}
             messageId={messageId}
             placeholderSize={placeholderSize}
-            onImageClick={onImageClick}
+            onImageClick={slot => onImageClick(cells.slice(0, slot).filter(c => c.asset).length)}
             onMediaLoaded={index === 0 ? onMediaLoaded : undefined}
             isGenerating={isGenerating}
             onRegenerateSingle={onRegenerateSingle}

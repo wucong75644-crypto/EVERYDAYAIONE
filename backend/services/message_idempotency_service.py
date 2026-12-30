@@ -47,6 +47,37 @@ class MessageIdempotencyService:
         self.user_id = user_id
         self.org_id = org_id
 
+    def receipt(
+        self, conversation_id: str, key: str, client_task_id: str, assistant_message_id: str,
+    ) -> dict[str, str]:
+        """Read only the original admission facts. Absence never authorizes resending."""
+        query = (
+            self.db.table("message_generation_requests")
+            .select("user_message_id, response_body->>'kind' AS kind, response_body->>'task_id' AS task_id")
+            .eq("user_id", self.user_id)
+            .eq("conversation_id", conversation_id)
+            .eq("idempotency_key", key)
+            .eq("client_task_id", client_task_id)
+            .eq("assistant_message_id", assistant_message_id)
+            .eq("status", "completed")
+            .eq("response_status", 200)
+            .gt("expires_at", datetime.now(timezone.utc).isoformat())
+        )
+        query = query.eq("org_id", self.org_id) if self.org_id else query.is_("org_id", "null")
+        rows = query.execute().data
+        if not rows or len(rows) != 1:
+            return {"status": "unknown"}
+        row = rows[0]
+        if row.get("kind") == "control":
+            # A control acts on an existing turn. Never fabricate a new message pair.
+            return {"status": "accepted", "kind": "control"}
+        result = {"status": "accepted", "assistant_message_id": assistant_message_id}
+        if row.get("task_id"):
+            result["task_id"] = row["task_id"]
+        if row.get("user_message_id"):
+            result["user_message_id"] = str(row["user_message_id"])
+        return result
+
     def claim(
         self,
         request: Request,

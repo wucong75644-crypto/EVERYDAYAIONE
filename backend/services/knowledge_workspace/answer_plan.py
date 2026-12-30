@@ -250,18 +250,25 @@ def invalidate_for_steer(prepared,run):
             packet=json.loads(entry['content'][len(PREFIX):]);packet['mode']='expand'
             packet['supplement']='用户追加了新要求，已有资料只针对此前问题；按新问题使用现有工具补查。'
             entry['content']=PREFIX+json.dumps(packet,ensure_ascii=False)
-    prepared.messages.append({'role':'system','content':'知识画布运行快照：'+json.dumps(run.introduction(),ensure_ascii=False)})
+    if not any(m.get('role') == 'system' and str(m.get('content', '')).startswith('知识画布运行快照：')
+               for m in prepared.messages):
+        prepared.messages.append({'role':'system','content':'知识画布运行快照：'+json.dumps(run.introduction(),ensure_ascii=False)})
 
 
 CHECKPOINT_PREFIX='知识查询答复阶段：'
 
 
-def route_checkpoint_message(run):
+def route_checkpoint_message(run, *, question=None):
     """Only server-stored route targets and contiguous body receipts close retrieval."""
     run.revalidate()
     with run.repo.cursor() as c:
         c.execute('SELECT state FROM kb_retrieval_states WHERE snapshot_id=%s',(run.id,));row=c.fetchone()
-        plan=(row['state'].get('directory_navigation') or {}).get('plan',{}) if row else {}
+        saved = (row['state'].get('directory_navigation') or {}) if row else {}
+        if question is not None:
+            from .directory import question_hash
+            if saved.get('question_hash') != question_hash(question):
+                return None
+        plan = saved.get('plan', {})
         if plan.get('reason')!='hierarchical_route' or plan.get('unlocated_parts'):return None
         handles={h for item in plan.get('items',[]) for h in item['next_step']['item_handles']}
         if not handles:return None
@@ -288,15 +295,27 @@ def route_checkpoint_message(run):
     return {'role':'system','content':CHECKPOINT_PREFIX+'本轮为各子问题定位的资料中，当前可读取的文字已读齐。若解析截断或外链未导入，必须保留限制，不能声称原件已完整读取。现在逐项回答用户问题，不再遍历知识目录。只依据实际原文保留条件、否定和例外；用户的错误前提按明确条款纠正。没有明确依据的部分直接说明不能确认，不补写金额门槛或例外；这不表示已经读完整个知识库。保持必要的原样来源链接。'}
 
 
-async def constrain_route_tools(prepared,run,tools):
+async def refresh_route(prepared, run):
+    """Recheck only a saved route. Never start retrieval or infer that other work is done."""
     import asyncio
-    plan=getattr(prepared,'knowledge_answer_plan',None)
-    if not run or not plan or plan.get('reason')!='hierarchical_route':return tools
-    note=await asyncio.to_thread(route_checkpoint_message,run)
+    if not run:
+        return
+    plan = getattr(prepared, 'knowledge_answer_plan', None)
+    question = getattr(prepared, 'knowledge_question', None)
+    if not plan or plan.get('reason') != 'hierarchical_route':
+        return
+    note = await asyncio.to_thread(route_checkpoint_message, run, question=question)
+    run._retrieval_closed = note is not None
+    def is_note(message):
+        return message.get('role') == 'system' and str(message.get('content', '')).startswith(CHECKPOINT_PREFIX)
     if note is None:
-        run._retrieval_closed=False
-        prepared.messages[:]=[m for m in prepared.messages if not(m.get('role')=='system' and str(m.get('content','')).startswith(CHECKPOINT_PREFIX))]
+        prepared.messages[:] = [m for m in prepared.messages if not is_note(m)]
+    elif not any(is_note(m) for m in prepared.messages):
+        prepared.messages.append(note)
+
+
+async def constrain_route_tools(prepared,run,tools):
+    await refresh_route(prepared, run)
+    if getattr(run, '_retrieval_closed', False) is not True:
         return tools
-    run._retrieval_closed=True
-    if not any(m.get('role')=='system' and str(m.get('content','')).startswith(CHECKPOINT_PREFIX) for m in prepared.messages):prepared.messages.append(note)
     return [tool for tool in tools if not tool.get('function',{}).get('name','').startswith('knowledge_')]

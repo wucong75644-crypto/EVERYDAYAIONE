@@ -4,6 +4,7 @@ import errno
 import hashlib
 import hmac
 import os
+import re
 from pathlib import Path, PurePosixPath
 import stat
 from uuid import uuid4
@@ -170,8 +171,11 @@ class SkillStorage:
             from services.tools.catalog import build_capability_catalog
             registry = build_capability_catalog()
             try:
-                registry.capability_tools(catalog_metadata.required_capabilities)
-                registry.capability_tools(catalog_metadata.allowed_capabilities)
+                # Actor-bound grants can only be resolved at activation. A
+                # declaration is a version requirement, never a permission.
+                requested = (*catalog_metadata.required_capabilities, *catalog_metadata.allowed_capabilities)
+                registry.capability_tools(key for key in requested
+                                          if not re.fullmatch(r"mcp\.read\.d[0-9a-f]{64}", key))
             except ValueError:
                 raise SkillError("SKILL_UNKNOWN_CAPABILITY") from None
         try:
@@ -191,7 +195,8 @@ class SkillStorage:
                               content_hash, body_hash, summary.strip(), body, catalog_metadata, resources)
 
     def publish(self, package, publication: PublishRevision, raw: bytes,
-                *, assets: dict[str, bytes] | None = None,
+                *, approved_sha256: str | None = None,
+                assets: dict[str, bytes] | None = None,
                 sources: dict[str, bytes] | None = None) -> ValidatedSkill:
         """Install a complete revision directory, never replace a published file.
 
@@ -200,6 +205,8 @@ class SkillStorage:
         there is no final file with a temporary second hard link to impede retry.
         """
         validated = self.validate_bytes(package, publication, raw)
+        if approved_sha256 != publication.content_sha256:
+            validated.catalog_metadata.require_writable_scope()
         assets = assets or {}
         sources = sources or {}
         if set(assets) != {a.id for a in validated.resources.assets}:

@@ -24,6 +24,23 @@ from .models import (
 )
 
 
+def _diagnostic_contents(contents):
+    """Do not serialize user audio into diagnostics or stringify it in SDK errors."""
+    private = False
+    projected = []
+    for message in contents:
+        parts = []
+        for part in message.get("parts", ()):
+            inline = part.get("inline_data", {}) if isinstance(part, dict) else {}
+            if inline.get("mime_type", "").startswith("audio/"):
+                private = True
+                parts.append({"inline_data": {"mime_type": inline["mime_type"], "bytes": len(inline["data"])}})
+            else:
+                parts.append(part)
+        projected.append({**message, "parts": parts})
+    return (projected if private else contents), private
+
+
 class GoogleClient:
     """
     Google Gemini API 客户端
@@ -67,7 +84,7 @@ class GoogleClient:
                 logger.error(f"Failed to initialize Google AsyncClient: {e}")
                 raise GoogleAPIError(f"初始化 Google 异步客户端失败: {str(e)}")
 
-    def _handle_error(self, error: Exception) -> GoogleAPIError:
+    def _handle_error(self, error: Exception, *, private=False) -> GoogleAPIError:
         """
         处理 Google API 错误，转换为自定义异常
 
@@ -79,36 +96,37 @@ class GoogleClient:
         """
         error_message = str(error)
         error_lower = error_message.lower()
+        detail = "录音请求失败" if private else error_message
 
         # 429 速率限制
         if "429" in error_message or "resource exhausted" in error_lower or "quota" in error_lower:
-            logger.warning(f"Google API rate limit hit: {error_message}")
+            logger.warning(f"Google API rate limit hit: {detail}")
             return GoogleRateLimitError()
 
         # 401 认证错误
         if "401" in error_message or "unauthorized" in error_lower or "invalid api key" in error_lower:
-            logger.error(f"Google API authentication failed: {error_message}")
+            logger.error(f"Google API authentication failed: {detail}")
             return GoogleAuthenticationError()
 
         # 400 请求错误
         if "400" in error_message or "invalid" in error_lower or "bad request" in error_lower:
-            logger.error(f"Google API invalid request: {error_message}")
-            return GoogleInvalidRequestError(f"请求参数无效: {error_message}")
+            logger.error(f"Google API invalid request: {detail}")
+            return GoogleInvalidRequestError(f"请求参数无效: {detail}")
 
         # 内容安全过滤
         if "block" in error_lower or "safety" in error_lower or "content filter" in error_lower:
-            logger.warning(f"Google API content filtered: {error_message}")
+            logger.warning(f"Google API content filtered: {detail}")
             return GoogleContentFilterError()
 
         # 500/503 服务端错误
         if "500" in error_message or "503" in error_message or "internal" in error_lower or "unavailable" in error_lower:
-            logger.error(f"Google API service error: {error_message}")
+            logger.error(f"Google API service error: {detail}")
             status_code = 503 if "503" in error_message or "unavailable" in error_lower else 500
             return GoogleServiceError(status_code=status_code)
 
         # 其他未知错误
-        logger.error(f"Google API unknown error: {error_message}", exc_info=True)
-        return GoogleAPIError(f"Google API 错误: {error_message}")
+        logger.error(f"Google API unknown error: {detail}")
+        return GoogleAPIError(f"Google API 错误: {detail}")
 
     @retry(
         stop=stop_after_attempt(3),
@@ -137,6 +155,7 @@ class GoogleClient:
             GoogleAPIError: API 调用失败
         """
         self._ensure_client()
+        diagnostics, private = _diagnostic_contents(contents)
 
         try:
             from google import genai
@@ -151,7 +170,7 @@ class GoogleClient:
             from services.agent.observability.model_request import record_request
             from services.model_tool_offer import sdk_offer
             config_data = generation_config.model_dump(exclude_none=True)
-            record_request({'model': model, 'input': contents, **config_data}, 'google.generate_content')
+            record_request({'model': model, 'input': diagnostics, **config_data}, 'google.generate_content')
 
             logger.debug(
                 f"Google stream request | model={model} | "
@@ -177,7 +196,7 @@ class GoogleClient:
 
         except Exception as e:
             # 转换为自定义异常
-            raise self._handle_error(e) from e
+            raise self._handle_error(e, private=private) from (None if private else e)
 
     @retry(
         stop=stop_after_attempt(3),
@@ -206,6 +225,7 @@ class GoogleClient:
             GoogleAPIError: API 调用失败
         """
         self._ensure_client()
+        diagnostics, private = _diagnostic_contents(contents)
 
         try:
             from google import genai
@@ -220,7 +240,7 @@ class GoogleClient:
             from services.agent.observability.model_request import record_request
             from services.model_tool_offer import sdk_offer
             config_data = generation_config.model_dump(exclude_none=True)
-            record_request({'model': model, 'input': contents, **config_data}, 'google.generate_content')
+            record_request({'model': model, 'input': diagnostics, **config_data}, 'google.generate_content')
 
             logger.debug(
                 f"Google request | model={model} | "
@@ -240,7 +260,7 @@ class GoogleClient:
 
         except Exception as e:
             # 转换为自定义异常
-            raise self._handle_error(e) from e
+            raise self._handle_error(e, private=private) from (None if private else e)
 
     async def aclose(self):
         """关闭客户端，释放资源"""

@@ -1,3 +1,4 @@
+import { Fragment } from 'react';
 import type { ImageAsset, Message } from '../../../stores/useMessageStore';
 import type { FilePart } from '../../../types/message';
 import LoadingPlaceholder from './LoadingPlaceholder';
@@ -111,7 +112,11 @@ export default function MessageBubbleContent({
         ) : isErrorMessage && !hasMultiBlocks ? (
           <span className="text-[15px]">{textContent || 'Error occurred'}</span>
         ) : isUser ? (
-          <>{textContent}</>
+          Array.isArray(message.content) ? message.content.map((part, index, parts) =>
+            part.type === 'text' && part.text ? <Fragment key={index}>
+              <span data-quote-index={index}>{part.text}</span>
+              {parts.slice(index + 1).some(p => p.type === 'text' && p.text) && '\n\n'}
+            </Fragment> : null) : textContent
         ) : hasMultiBlocks ? (
           <MessageContentBlocks
             message={message}
@@ -130,12 +135,12 @@ export default function MessageBubbleContent({
           />
         ) : null}
         {/* Keep the presenter mounted through the empty live placeholder. */}
-        {showPlainMarkdown && <MarkdownRenderer
+        {showPlainMarkdown && <div data-quote-index={Array.isArray(message.content) ? message.content.findIndex(part => part.type === 'text' && part.text) : undefined}><MarkdownRenderer
           timingBody
           content={textContent}
           isStreaming={isStreaming}
           streamingBaseline={streamingTextDisplayBaseline(message.content)}
-        />}
+        /></div>}
       </div>
 
       {!isUser && (isStreaming || isRegenerating) && textContent && !hasMultiBlocks && (

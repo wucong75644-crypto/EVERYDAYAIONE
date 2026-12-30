@@ -10,6 +10,8 @@ from typing import Any, Dict, List, Optional
 import httpx
 from loguru import logger
 
+from services.agent.web_search.contracts import record_attempt
+
 # Gemini 搜索配置
 _SEARCH_MODEL = "gemini-3-flash"
 _SEARCH_TIMEOUT = 30.0  # Google Search grounding 需要更长时间
@@ -77,6 +79,7 @@ async def _gemini_grounding_search(query: str) -> Optional[Dict[str, Any]]:
             },
             timeout=httpx.Timeout(connect=5.0, read=_SEARCH_TIMEOUT, write=10.0, pool=5.0),
         ) as client:
+            record_attempt()
             response = await client.post(_CHAT_ENDPOINT, json=request_body)
 
             if response.status_code != 200:
@@ -184,6 +187,7 @@ async def _dashscope_fallback_search(query: str) -> Optional[Dict[str, Any]]:
             },
             timeout=httpx.Timeout(connect=5.0, read=_FALLBACK_TIMEOUT, write=10.0, pool=5.0),
         ) as client:
+            record_attempt()
             response = await client.post("/chat/completions", json={
                 "model": settings.intent_router_model,
                 "messages": [{"role": "user", "content": query}],

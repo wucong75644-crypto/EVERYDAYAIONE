@@ -1,115 +1,41 @@
-"""
-音频路由
+"""Private recording upload, replay and removal within the current identity."""
+import asyncio
 
-提供音频文件上传、删除等功能。
-"""
+from fastapi import APIRouter, File, Query, Request, Response, UploadFile
 
-from fastapi import APIRouter, Depends, File, UploadFile, HTTPException, Query
-from loguru import logger
-
-from api.deps import CurrentUser, Database, OrgCtx, ScopedDB
-from schemas.audio import (
-    AudioUploadResponse,
-    AudioInfoResponse,
-    AudioDeleteRequest,
-)
-from services.audio_service import AudioService
+from api.deps import OrgCtx
+from core.exceptions import ValidationError
+from core.limiter import RATE_LIMITS, limiter
+from schemas.audio import AudioUploadResponse, AudioInfoResponse, AudioDeleteRequest
+from services.audio_service import MAX_BYTES, PREFIX, read_recording, save_recording
 
 router = APIRouter(prefix="/audio", tags=["音频"])
 
 
-def get_audio_service(db: ScopedDB) -> AudioService:
-    """获取音频服务实例（租户隔离）"""
-    return AudioService(db)
+@router.post("/upload", response_model=AudioUploadResponse, summary="上传聊天录音")
+@limiter.limit(RATE_LIMITS["message_stream"])
+async def upload_audio(request: Request, ctx: OrgCtx, file: UploadFile = File(...)):
+    if file.content_type != "audio/wav":
+        raise ValidationError("请使用 WAV 格式录音")
+    data = await file.read(MAX_BYTES + 1)
+    return await asyncio.to_thread(save_recording, ctx.user_id, ctx.org_id, data)
 
 
-@router.post("/upload", response_model=AudioUploadResponse, summary="上传音频")
-async def upload_audio(
-    ctx: OrgCtx,
-    service: AudioService = Depends(get_audio_service),
-    file: UploadFile = File(...),
-):
-    """
-    上传音频文件
-
-    - **file**: 音频文件（支持 webm/mp4/mp3/wav/ogg，最大 25MB）
-
-    返回：
-    - **audio_url**: 音频的公开 URL
-    - **duration**: 音频时长（秒）
-    - **size**: 文件大小（字节）
-    """
-    # 读取文件内容
-    file_data = await file.read()
-    content_type = file.content_type or "audio/webm"
-
-    try:
-        result = await service.upload_audio(
-            user_id=ctx.user_id,
-            file_data=file_data,
-            content_type=content_type,
-            filename=file.filename,
-        )
-
-        return AudioUploadResponse(
-            audio_url=result["audio_url"],
-            duration=result["duration"],
-            size=result["size"],
-        )
-
-    except ValueError as e:
-        # ValueError 通常是用户输入错误，可以返回具体信息
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        # 其他异常脱敏处理
-        logger.exception(f"Audio upload failed: {e}")
-        raise HTTPException(status_code=500, detail="上传失败，请稍后重试")
+@router.get("/recordings/{token}", summary="播放本人录音")
+async def recording(token: str, ctx: OrgCtx):
+    data, _ = await asyncio.to_thread(read_recording, ctx.user_id, ctx.org_id, PREFIX + token)
+    return Response(data, media_type="audio/wav", headers={
+        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+    })
 
 
-@router.get("/info", response_model=AudioInfoResponse, summary="获取音频信息")
-async def get_audio_info(
-    ctx: OrgCtx,
-    service: AudioService = Depends(get_audio_service),
-    url: str = Query(..., description="音频文件 URL"),
-):
-    """
-    获取音频文件信息
-
-    - **url**: 音频文件的公开 URL
-
-    返回：
-    - **duration**: 音频时长（秒）
-    - **size**: 文件大小（字节）
-    """
-    try:
-        result = await service.get_audio_info(url)
-        return AudioInfoResponse(
-            duration=result["duration"],
-            size=result["size"],
-        )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        logger.exception(f"Get audio info failed: {e}")
-        raise HTTPException(status_code=500, detail="获取信息失败，请稍后重试")
+@router.get("/info", response_model=AudioInfoResponse, summary="获取录音信息")
+async def get_audio_info(ctx: OrgCtx, url: str = Query(...)):
+    data, duration = await asyncio.to_thread(read_recording, ctx.user_id, ctx.org_id, url)
+    return AudioInfoResponse(duration=duration, size=len(data))
 
 
-@router.delete("/delete", summary="删除音频")
-async def delete_audio(
-    request: AudioDeleteRequest,
-    ctx: OrgCtx,
-    service: AudioService = Depends(get_audio_service),
-):
-    """
-    删除音频文件
-
-    - **audio_url**: 音频文件的公开 URL
-    """
-    try:
-        await service.delete_audio(request.audio_url)
-        return {"message": "删除成功"}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        logger.exception(f"Delete audio failed: {e}")
-        raise HTTPException(status_code=500, detail="删除失败，请稍后重试")
+@router.delete("/delete", summary="删除本人录音")
+async def delete_audio(request: AudioDeleteRequest, ctx: OrgCtx):
+    await asyncio.to_thread(read_recording, ctx.user_id, ctx.org_id, request.audio_url, remove=True)
+    return {"message": "删除成功"}

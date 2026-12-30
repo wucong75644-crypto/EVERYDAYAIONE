@@ -1,4 +1,5 @@
-import api from './api';
+import api, { request } from './api';
+import { sendOwner } from './sendReceipts';
 import type { ImagePart } from '../types/message';
 
 export interface ChatImageInput {
@@ -52,15 +53,21 @@ export const chatImageService = {
     })).data;
   },
   async details(taskId: string): Promise<ChatImageDetails> {
-    return (await api.get<ChatImageDetails>(`/tasks/${taskId}/image`)).data;
+    return request<ChatImageDetails>({ url: `/tasks/${encodeURIComponent(taskId)}/image`, expectedOwner: sendOwner() });
   },
   async replay(taskId: string, requestId: string): Promise<ChatImageReceipt> {
-    return (await api.post<ChatImageReceipt>(`/tasks/${taskId}/image/replay`, { request_id: requestId })).data;
+    return request<ChatImageReceipt>({ method: 'POST', url: `/tasks/${taskId}/image/replay`,
+      expectedOwner: sendOwner(), data: { request_id: requestId } });
   },
   async stop(taskId: string): Promise<{ outcome: string; message?: string }> {
     return (await api.post(`/tasks/${taskId}/image/stop`)).data;
   },
-  async feedback(taskId: string, rating: 'helpful' | 'not_helpful'): Promise<void> {
-    await api.put(`/tasks/${taskId}/image/feedback`, { rating });
+  async feedback(taskId: string, rating: 'helpful' | 'not_helpful',
+    origin?: { message_id: string; conversation_id: string }): Promise<void> {
+    const expectedOwner = sendOwner();
+    if (!expectedOwner.userId || !taskId) throw new Error('缺少反馈对象');
+    const result = await request<{ rating: string }>({ method: 'PUT', expectedOwner,
+      url: `/tasks/${encodeURIComponent(taskId)}/image/feedback`, data: { rating, ...origin } });
+    if (result?.rating !== rating) throw new Error('反馈尚未核实');
   },
 };

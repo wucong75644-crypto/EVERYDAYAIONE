@@ -29,7 +29,18 @@ export type ContentPart =
   | SkillProposalPart
   | InterruptMarkerPart;
 
+export interface TextQuote {
+  source_message_id: string;
+  source_content_index: number;
+  start: number;
+  end: number;
+  excerpt: string;
+  source_sha256: string;
+  source_artifact_id?: string;
+}
+
 export interface TextPart {
+  quote?: TextQuote;
   type: 'text';
   text: string;
   content_artifact_id?: string;
@@ -151,7 +162,20 @@ export interface ToolStepPart {
   tool_name: string;
   presentation?: 'model_directed';
   tool_call_id: string;
-  status: 'running' | 'completed' | 'error' | 'cancelled';
+  result_files?: Array<{ ref: string; name: string; expires_at: number }>;
+  business_facts?: {
+    business_status: 'success' | 'empty' | 'partial' | 'waiting' | 'error' | 'timeout' | 'plan' | 'unknown' | 'not_started' | 'cancelled';
+    dispatch: 'started' | 'not_started' | 'unknown' | 'cached' | 'replayed';
+    coverage: 'complete' | 'partial' | 'unknown';
+    submission_state?: string;
+    restricted?: boolean;
+    source_ref?: string;
+    artifact_ref?: string;
+    has_more?: boolean;
+    truncated?: boolean;
+  };
+  execution_status?: 'not_started' | 'uncertain' | 'partial' | 'accepted' | 'confirmation_required' | 'cancelled';
+  status: 'running' | 'completed' | 'error' | 'cancelled' | 'unknown';
   summary?: string;
   code?: string;
   output?: string;
@@ -309,6 +333,7 @@ export interface Message {
   content: ContentPart[];
   status: MessageStatus;
   task_id?: string;
+  execution_attempt?: number;
   generation_params?: GenerationParams;
   credits_cost?: number;
   error?: MessageError;

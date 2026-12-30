@@ -6,7 +6,8 @@ from dataclasses import replace
 from uuid import uuid4
 
 from .dispatcher import ToolDispatcher
-from .execution import ToolExecutionService
+from .execution import ToolExecutionService, completion_result
+from .feedback import DuplicateInvocation
 from .legacy import LegacyAdvertisement, build_legacy_catalog
 from .legacy_handler import build_legacy_handlers
 from .policy import ToolCall, ToolConfirmation
@@ -37,21 +38,42 @@ class ToolRuntime:
     def __init__(self, executor):
         self.executor = executor
         self.registry = build_legacy_catalog()
+        self._after_wait = None
         from .mcp_executor import MCPExecutor
         self.service = ToolExecutionService(self.registry, ToolDispatcher(
             build_legacy_handlers(executor), mcp_executor=MCPExecutor(
                 self.context, db_provider=lambda: self.executor.db,
             )))
         self.policy = self.service.policy
-        self._confirmations = {}
-        self._pending = {}
+        self._refused_bindings = set()
+        self._pending_bindings = set()
         from .resource_access import ResourceSelections
         self.resource_selections = ResourceSelections()
         self.resource_stop_reason = ""
         self._resource_failures = {}
+        self._action_stop = None
         self._selection_identity = None
         self._failed_kernel_codes: set[str] = set()
         self._kernel_uncertain = False
+
+    def bind_catalog(self, registry, *, after_wait=None):
+        """Install one sampled turn before its batch, preserving invocation and refusal state."""
+        self._after_wait = after_wait
+        self.registry = self.service.registry = self.policy.registry = registry
+
+    def consume_resource_stop(self):
+        """Chat evaluates the entire batch. Discard the legacy signal, retaining resource evidence."""
+        self.resource_stop_reason = ""
+        self._action_stop = None
+
+    def consume_action_stop(self, errors):
+        """Consume only this batch's single, first action-specific refusal."""
+        if self._action_stop is not None and any(
+            getattr(exc, "_resource_failure_key", None) == self._action_stop for exc in errors
+        ):
+            self.consume_resource_stop()
+            return True
+        return False
 
     def context(self, call_id=None):
         context = executor_context(self.executor, call_id=call_id)
@@ -59,7 +81,7 @@ class ToolRuntime:
         if self._selection_identity is not None and self._selection_identity != identity:
             from .resource_access import ResourceSelections
             self.resource_selections = ResourceSelections()
-            self.resource_stop_reason = ""
+            self.consume_resource_stop()
             self._resource_failures.clear()
             self._failed_kernel_codes.clear()
             self._kernel_uncertain = False
@@ -104,7 +126,7 @@ class ToolRuntime:
         if (context.entrypoint != "model" or context.execution_mode != "interactive"
                 or context.scheduled_publish_grant is not None
                 or not spec.static_safe_read or call.name in FILE_TOOLS
-                or getattr(self.executor, "_task_recovery_only", False)
+                or call.call_id in getattr(self.executor, "_task_recovery_ids", ())
                 or call.call_id in getattr(self.executor, "_chat_source_bindings", {})):
             return False
         return True
@@ -114,6 +136,7 @@ class ToolRuntime:
         context = self.context(call.call_id)
         original = context
         completed = None
+        confirmation_owner = None
         selections = self.resource_selections.snapshot()
         self.check_lifetime(context)
         decision = self.policy.decide(name, context, call.arguments)
@@ -148,7 +171,7 @@ class ToolRuntime:
                 if source.get('kind')=='content_object':
                     from services.task_execution.content_objects import compile_input
                     current,_=compile_input(self.executor._task_execution_state,call.name,original,source['reference'],allow_old=source.get('allow_old',False))
-                elif getattr(self.executor, '_task_recovery_only', False):
+                elif call.call_id in getattr(self.executor, '_task_recovery_ids', ()):
                     from services.handlers.chat_input_handoff import rebind_call
                     current = await asyncio.to_thread(rebind_call, self.executor.db, context.task_id,
                         context, call.name, original, source)
@@ -164,14 +187,48 @@ class ToolRuntime:
             # Replay existing accepted calls first. Fresh model calls must use
             # the same platform contract as advertisement, before approval,
             # invocation reservation or any generation business IO.
-            def validate_new_call():
+            async def verify_personal_access(binding):
+                from .mcp_grants import read_access
+                from .runtime_context import check_delivery
+                check_delivery(self.executor, original, name)
+                await asyncio.to_thread(read_access, self.executor.db, binding)
+                check_delivery(self.executor, original, name)
+
+            async def verified_replay(result):
+                spec = self.registry.get(name)
+                binding = getattr(spec, "managed_read", None)
+                if binding is None:
+                    return result
+                from services.tool_invocation_store import hash_tool_arguments
+                from .mcp_audit import decorate_result, verify_managed_replay
+                from .mcp_boundary import MCPError
+                try:
+                    await verify_personal_access(binding)
+                    valid = verify_managed_replay(
+                        result, spec=spec, context=context, call_id=call.call_id,
+                        arguments_hash=hash_tool_arguments(thaw(call.arguments)),
+                    )
+                except Exception:
+                    valid = False
+                self.check_lifetime(context)
+                if not valid:
+                    raise MCPError("MCP_REPLAY_UNVERIFIED")
+                return decorate_result(result, spec)
+
+            def validate_new_call(spec=self.registry.get(name)):
                 if name == "generate_image" and context.entrypoint == "model":
                     from .argument_validation import validate_model_image_arguments
-                    validate_model_image_arguments(self.registry.get(name), call.arguments)
-                if context.entrypoint == "model" and not getattr(self.executor, "_task_recovery_only", False):
+                    validate_model_image_arguments(spec, call.arguments)
+                from .mcp_spec import managed_binding
+                if managed_binding(spec) is not None:
+                    from .feedback import ModelArgumentError
+                    error = spec.argument_error(thaw(call.arguments))
+                    if error:
+                        raise ModelArgumentError(error)
+                elif context.entrypoint == "model" and not getattr(lifecycle, "recovery_only", False):
                     from .model_contracts import REVIEWED_MODEL_TOOLS, model_argument_error, ModelArgumentError
                     if name in REVIEWED_MODEL_TOOLS:
-                        parameters = self.registry.require(name).to_schema()["function"]["parameters"]
+                        parameters = spec.to_schema()["function"]["parameters"]
                         error = model_argument_error(name, original_call.arguments, parameters)
                         if error:
                             raise ModelArgumentError(error)
@@ -184,6 +241,15 @@ class ToolRuntime:
                 decision = self.policy.decide(name, context, call.arguments)
                 if decision.outcome == "deny":
                     return self._observe_resource_result(ToolResult.not_executed(call=call, context=context, decision=decision), context)
+                binding = getattr(self.registry.get(name), "managed_read", None)
+                if binding is not None:
+                    # Direct calls and recovered records both pass this gate before lookup.
+                    try:
+                        await verify_personal_access(binding)
+                    except Exception:
+                        denied = replace(decision, outcome="deny", reason="mcp_access_unavailable")
+                        return ToolResult.not_executed(call=call, context=context, decision=denied)
+                    self.check_lifetime(context)
                 file_call = resolve_file_call(self.executor, name, call.arguments, selections=selections,
                                               check=lambda: self.check_lifetime(context))
                 if file_call is not None:
@@ -201,13 +267,13 @@ class ToolRuntime:
                 requires_admission = getattr(lifecycle, "requires_admission", None)
                 managed = requires_admission is not None and requires_admission(decision) is True
                 if managed:
-                    row = await lifecycle.lookup(call, context, decision, executor=self.executor)
+                    row = await lifecycle.lookup(call, context, decision, executor=self.executor, original_call=original_call)
                     self.check_lifetime(context)
                     if row and row["status"] == "succeeded":
                         _, _, result = await self.service.admit_invocation(call, lifecycle.admission(
                             self.executor, call, context, row, verify_chat_source, None,
                         ))
-                        return result
+                        return await verified_replay(result)
                     # A fresh forced reservation refreshes authorization inside
                     # admission. No replay or preparation consumes it here.
                     fresh_record = row is None and not lifecycle.recovery_only and not lifecycle.importable_read
@@ -229,12 +295,12 @@ class ToolRuntime:
                             self.check_lifetime(context, deadline)
                         replay = await lifecycle.replay_record(row, call, context, decision)
                         if replay is not None:
-                            return replay
+                            return await verified_replay(replay)
                 elif lifecycle is not None:
                     replay = await lifecycle.replay(call, context, decision)
                     if replay is not None:
                         self.check_lifetime(context)
-                        return replay
+                        return await verified_replay(replay)
                 if not continuous:
                     validate_new_call()
                 if file_call is not None:
@@ -248,12 +314,18 @@ class ToolRuntime:
                     decision = self.policy.decide(name, context, call.arguments)
                 if decision.outcome == "require_confirmation":
                     binding = decision.confirmation_binding
-                    receipt = self._confirmations.get(binding)
-                    if receipt is None:
-                        if binding not in self._pending:
-                            self._pending[binding] = asyncio.create_task(self._confirm(call, context, decision))
-                        receipt = await self._pending[binding]
-                        self._confirmations[binding] = receipt
+                    # Only this invocation may carry an approval across refresh
+                    # and admission. Never share its awaitable or positive answer.
+                    if binding in self._pending_bindings or self.service.is_reserved(call, context, binding):
+                        raise DuplicateInvocation(f"Tool call already claimed: {call.call_id}")
+                    if binding in self._refused_bindings:
+                        receipt = ToolConfirmation(binding, "rejected")
+                    else:
+                        self._pending_bindings.add(binding)
+                        confirmation_owner = binding
+                        receipt = await self._confirm(call, context, decision)
+                        if receipt.status == "rejected":
+                            self._refused_bindings.add(binding)
                     # Fresh identity, flags, mode, authorization and resource facts.
                     context = await refresh_context(self.executor, self.context(call.call_id), self.registry)
                     if file_call is not None:
@@ -272,10 +344,25 @@ class ToolRuntime:
 
             from services.agent.tool_result_cache import ToolResultCache, reusable_result
 
+            admitted_cache_args = None
+
             def cached_result(call, context, decision):
+                nonlocal admitted_cache_args
+                # Both dispatch paths converge here after waiting, before
+                # cache use or a new effect. A read reservation can still
+                # roll back. Never revalidate an already replayed result.
+                if self._after_wait is not None:
+                    from .mcp_spec import managed_binding
+                    bound = self.registry.require(name)
+                    if managed_binding(bound) is None:
+                        live = self._after_wait(bound)
+                        if live is None:
+                            raise PermissionError("TOOL_DEFINITION_CHANGED")
+                        validate_new_call(live)
                 if cache is not None and decision.cacheable and not getattr(lifecycle,'requires_fresh_read',False):
                     try:
-                        raw = cache.get(name, cache_arguments(call))
+                        admitted_cache_args = cache_arguments(call, context)
+                        raw = cache.get(name, admitted_cache_args)
                     except Exception as error:
                         from loguru import logger
                         logger.warning(f"tool_cache_read_failed | error={type(error).__name__}")
@@ -283,12 +370,13 @@ class ToolRuntime:
                     if raw is not None:
                         check_result_resources(context, raw)
                         if isinstance(raw, dict) and "tool_result" in raw:
-                            from .result_payload import restore_result
+                            from .result_payload import check_result_origin, restore_result
                             result = restore_result(raw, call=call, context=context, decision=decision)
+                            check_result_origin(result, call, context, cached=True)
                         else:
                             result = ToolResult.wrap(raw, call=call, context=context, decision=decision)
                             if isinstance(cache, ToolResultCache):
-                                result = replace(result, artifact_cache_source=cache.source_id(name, cache_arguments(call)))
+                                result = replace(result, artifact_cache_source=cache.source_id(name, admitted_cache_args))
                         if result.execution.cancelled:
                             raise asyncio.CancelledError()
                         if result.execution.status != "succeeded" or result.outcome == "uncertain":
@@ -326,19 +414,35 @@ class ToolRuntime:
                 # Completion is independent of display/audit delivery. A failure
                 # writing/consuming a completed result never redoes business IO.
                 if lifecycle is not None:
-                    await lifecycle.complete(result)
+                    result = completion_result(result, await lifecycle.complete(result))
+                    completed = result
                 if cache is not None and result.exception is None and result.decision.cacheable:
                     try:
-                        cache.put(name, cache_arguments(call), result)
+                        cache.put(name, admitted_cache_args or cache_arguments(call, context), result)
                     except Exception as error:
                         from loguru import logger
                         logger.warning(f"tool_cache_write_failed | error={type(error).__name__}")
 
-            def cache_arguments(call):
+                return result
+
+            def cache_arguments(call, context):
                 args = thaw(call.arguments)
                 args["_tool_cache_scope"] = [context.actor_user_id, context.workspace_owner_id,
                     context.org_id, context.conversation_id, context.task_id, context.context_scope,
                     context.execution_mode, context.agent_domain]
+                if context.agent_domain == "general":
+                    # Bind to the actual admission, including a deliberately empty
+                    # method ceiling. Old unbound entries cannot supply this proof.
+                    from .policy import _digest
+                    args["_tool_cache_scope"].append(_digest([
+                        context.permission_mode, context.entrypoint, context.personal_context_allowed,
+                        sorted(context.authorized_tool_names) if context.authorized_tool_names is not None else None,
+                        context.authorization_snapshot, context.resource_manifest,
+                        context.resource_versions, context.feature_flags,
+                        # A fixed file is re-authorized by path and digest. A
+                        # directory inventory depends on the entire current scope.
+                        None if file_call is not None else context.resource_access,
+                    ]))
                 if context.action_limit:
                     args["_action_limit"] = context.action_limit
                 if file_call is not None:
@@ -384,7 +488,6 @@ class ToolRuntime:
                             yield
                             return
                         # 同轮调用也会排队。只在持有工作区写锁时核对、记录本次任务的执行事实。
-                        from .feedback import DuplicateInvocation
                         from .policy import _digest
                         if self._kernel_uncertain:
                             raise UncertainToolInvocationError("TASK_SANDBOX_PREVIOUS_EXECUTION_UNCERTAIN")
@@ -420,10 +523,16 @@ class ToolRuntime:
                                                     invocation_admission=invocation_admission if managed else None,
                                                     before_dispatch=None if managed else before_dispatch,
                                                     on_result=on_result)
+                if result.execution.replayed:
+                    result = await verified_replay(result)
                 if file_call is not None and result.exception is None and result.status in {"success", "empty"}:
                     self.resource_selections.record(file_call)
-                    if (self._resource_failures and result.status == "success" and result.execution.handler_started
-                            and not result.execution.cached and not result.execution.replayed):
+                    live = (result.execution.handler_started and not result.execution.cached
+                            and not result.execution.replayed)
+                    if live and not file_call.write and context.resource_versions:
+                        from .policy import _digest
+                        result = replace(result, resource_revision=_digest(context.resource_versions))
+                    if live and self._resource_failures and result.status == "success":
                         identities = [file_call.target_identity(target) for target in file_call.targets]
                         if file_call.resolver.name_query:
                             identities.append(file_call.resolver.name_query)
@@ -443,6 +552,9 @@ class ToolRuntime:
         except Exception as error:
             return self._observe_resource_result(ToolResult.from_exception(error, call=call, context=context,
                 decision=decision, handler_started=bool(completed and completed.execution.handler_started)), context)
+        finally:
+            if confirmation_owner is not None:
+                self._pending_bindings.discard(confirmation_owner)
 
     @staticmethod
     def _resource_key(context, code, target, version=None):
@@ -462,6 +574,10 @@ class ToolRuntime:
             error._resource_failure_key = key
             self._resource_failures[key] = self._resource_failures.get(key, 0) + 1
             if error.recovery == "stop" or self._resource_failures[key] >= 2:
+                self._action_stop = (
+                    key if not self.resource_stop_reason and self._resource_failures[key] == 1
+                    and error.code == "RESOURCE_ACTION_DENIED" else None
+                )
                 self.resource_stop_reason = str(error) + " 已停止无进展的工具调用，请明确资源范围或处理授权后继续。"
         return result
 
@@ -476,15 +592,19 @@ class ToolRuntime:
             done, _ = await asyncio.wait(waits, timeout=min(60.0, context.budget.remaining)
                                         if context.budget else 60.0, return_when=asyncio.FIRST_COMPLETED)
             self.check_lifetime(context)
-            approved = confirmation.result() if confirmation in done else False
+            if confirmation not in done:
+                raise asyncio.TimeoutError
+            answer = confirmation.result()
+            status = "approved" if answer is True else "rejected" if answer is False else "unconfirmed"
         except asyncio.CancelledError:
             raise
+        except asyncio.TimeoutError:
+            status = "expired"
         except Exception:
-            approved = False
+            status = "unconfirmed"
         finally:
             for task in waits:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*waits, return_exceptions=True)
-        return ToolConfirmation(decision.confirmation_binding,
-                                "approved" if approved is True else "rejected")
+        return ToolConfirmation(decision.confirmation_binding, status)

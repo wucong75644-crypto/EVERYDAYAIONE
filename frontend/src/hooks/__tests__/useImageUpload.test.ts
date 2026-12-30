@@ -145,3 +145,18 @@ describe('useImageUpload - addQuotedImage', () => {
     ]);
   });
 });
+
+it('keeps same-url references by message, block and asset while ignoring renewed URLs of one origin', () => {
+  const { result } = renderHook(() => useImageUpload());
+  const input = { sourceMessageId: 'msg-1', sourceContentIndex: 1, sourceTaskId: 'task', assetId: 'file',
+    url: 'https://cdn.example.com/image.png?sign=one' };
+  act(() => {
+    result.current.addQuotedImage(input);
+    result.current.addQuotedImage({ ...input, sourceMessageId: 'msg-2' });
+    result.current.addQuotedImage({ ...input, sourceContentIndex: 2 });
+    result.current.addQuotedImage({ ...input, url: 'https://cdn.example.com/image.png?sign=two' });
+  });
+  expect(result.current.images).toHaveLength(3);
+  expect(result.current.images.map(item => item.source_message_id + ':' + item.source_content_index).sort())
+    .toEqual(['msg-1:1', 'msg-1:2', 'msg-2:1']);
+});

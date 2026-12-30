@@ -1,198 +1,149 @@
-"""
-音频服务
+"""Authenticated private audio. References never resolve through a network URL."""
+from __future__ import annotations
 
-提供音频文件上传功能，使用 Supabase Storage。
-"""
-
+from contextlib import contextmanager
+from hashlib import sha256
+import io
+import os
+from pathlib import Path
+import re
+import stat
 import uuid
-from typing import Optional
-
-from loguru import logger
-
+import wave
 
 from core.config import get_settings
 from core.exceptions import AppException, ValidationError
 
+PREFIX = "/audio/recordings/"
+_TOKEN = re.compile(r"([0-9a-f]{32})-([0-9a-f]{64})")
+# Keep the base64 provider request below the inline payload limit.
+MAX_BYTES = 12 * 1024 * 1024
+_DIRECTORY = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
 
-class AudioService:
-    """音频上传服务"""
 
-    # 存储桶名称
-    BUCKET_NAME = "uploads"
-    # 音频存储路径前缀
-    AUDIO_PREFIX = "audio"
-    # 允许的音频类型
-    ALLOWED_AUDIO_TYPES = {
-        "audio/webm": "webm",
-        "audio/mp4": "mp4",
-        "audio/mpeg": "mp3",
-        "audio/wav": "wav",
-        "audio/ogg": "ogg",
-    }
-    # 最大文件大小 (25MB)
-    MAX_FILE_SIZE = 25 * 1024 * 1024
+def _duration(data: bytes) -> float:
+    if not 0 < len(data) <= MAX_BYTES:
+        raise ValidationError("录音为空或超过 12 MB")
+    try:
+        with wave.open(io.BytesIO(data)) as media:
+            samples = media.getnframes()
+            rate = media.getframerate()
+            if (media.getnchannels() == 1 and media.getsampwidth() == 2 and rate == 16000
+                    and 0 < samples <= MAX_BYTES // 2 and media.getcomptype() == "NONE"
+                    and 8 + int.from_bytes(data[4:8], "little") == len(data)
+                    and len(media.readframes(samples)) == samples * 2):
+                return samples / rate
+    except (EOFError, wave.Error, ValueError, OSError):
+        pass
+    raise ValidationError("请使用完整的 16 kHz 单声道 PCM16 WAV 录音")
 
-    def __init__(self, db):
-        self.db = db
-        self.settings = get_settings()
 
-    async def upload_audio(
-        self,
-        user_id: str,
-        file_data: bytes,
-        content_type: str,
-        filename: Optional[str] = None,
-    ) -> dict:
-        """
-        上传音频到 Supabase Storage
+def _unavailable():
+    return AppException("AUDIO_UNAVAILABLE", "录音不存在或已不可访问", 404)
 
-        Args:
-            user_id: 用户 ID
-            file_data: 文件二进制数据
-            content_type: MIME 类型
-            filename: 原始文件名（可选）
 
-        Returns:
-            包含 audio_url, duration, size 的字典
+def _configuration():
+    return AppException("AUDIO_STORAGE_UNAVAILABLE", "录音存储未配置或不可用，请联系管理员", 503)
 
-        Raises:
-            ValueError: 文件类型或大小不符合要求
-            AppException: 上传失败
-        """
-        # 验证文件类型
-        if content_type not in self.ALLOWED_AUDIO_TYPES:
-            raise ValidationError(
-                f"不支持的音频类型: {content_type}。"
-                f"支持: {list(self.ALLOWED_AUDIO_TYPES.keys())}"
-            )
 
-        # 验证文件大小
-        if len(file_data) > self.MAX_FILE_SIZE:
-            raise ValidationError(
-                f"文件过大: {len(file_data) / 1024 / 1024:.1f}MB > "
-                f"{self.MAX_FILE_SIZE / 1024 / 1024}MB"
-            )
+def _private_root():
+    settings = get_settings()
+    root = settings.audio_storage_root
+    create = False
+    if not root:
+        # Settings defaults alone must never create a development store.
+        home = Path(os.environ.get("HOME", ""))
+        if not (os.environ.get("APP_ENV") == os.environ.get("ENVIRONMENT") == "development"
+                and home.is_absolute() and home.name == "app-home" and home.is_dir()
+                and Path(settings.file_workspace_root).resolve().parent == home.resolve().parent):
+            raise _configuration()
+        root = home / "recordings"
+        create = True
+    root = Path(root)
+    if not root.is_absolute() or root == root.parent or ".." in root.parts:
+        raise _configuration()
+    for location in (settings.file_workspace_root, settings.skill_storage_root):
+        if location:
+            restricted = Path(location).resolve()
+            if root.is_relative_to(restricted) or restricted.is_relative_to(root):
+                raise _configuration()
+    return root, create
 
-        # 生成唯一文件名
-        extension = self.ALLOWED_AUDIO_TYPES[content_type]
-        unique_filename = f"{uuid.uuid4().hex}.{extension}"
-        file_path = f"{self.AUDIO_PREFIX}/{user_id}/{unique_filename}"
 
+@contextmanager
+def _directory(user_id, org_id, *, upload=False):
+    if not user_id:
+        raise _unavailable()
+    owner = sha256(f"{org_id or ''}\0{user_id}".encode()).hexdigest()
+    fd = None
+    try:
+        root, create = _private_root()
+        fd = os.open("/", _DIRECTORY)
+        for index, path in enumerate(root.parts[1:], 1):
+            if create and upload and index == len(root.parts) - 1:
+                _mkdir(fd, path)
+            parent, fd = fd, os.open(path, _DIRECTORY, dir_fd=fd)
+            os.close(parent)
+        root_info = os.fstat(fd)
+        if root_info.st_mode & 0o022:
+            raise _configuration()
+        device = root_info.st_dev
+        if upload:
+            _mkdir(fd, owner)
+        parent, fd = fd, os.open(owner, _DIRECTORY, dir_fd=fd)
+        os.close(parent)
+        info = os.fstat(fd)
+        if info.st_dev != device or info.st_mode & 0o077 or info.st_uid != os.geteuid():
+            raise _configuration()
+        yield fd
+    except (OSError, RuntimeError):
+        raise (_configuration() if upload else _unavailable()) from None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _mkdir(fd, name):
+    try:
+        os.mkdir(name, 0o700, dir_fd=fd)
+    except FileExistsError:
+        pass
+
+
+def save_recording(user_id, org_id, data: bytes):
+    duration = _duration(data)
+    token = uuid.uuid4().hex + "-" + sha256(data).hexdigest()
+    with _directory(user_id, org_id, upload=True) as directory:
+        fd = os.open(token, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory)
         try:
-            # 上传到 Supabase Storage
-            result = self.db.storage.from_(self.BUCKET_NAME).upload(
-                path=file_path,
-                file=file_data,
-                file_options={"content-type": content_type},
-            )
-
-            logger.info(
-                f"Audio uploaded: user_id={user_id}, "
-                f"path={file_path}, size={len(file_data)}"
-            )
-
-            # 获取公开 URL
-            public_url = self.db.storage.from_(self.BUCKET_NAME).get_public_url(
-                file_path
-            )
-
-            # 音频时长由前端在录制时获取并传递，此处不解析
-            # 如需服务端解析，可使用 ffprobe 命令或 pydub 库
-            duration = 0.0
-
-            return {
-                "audio_url": public_url,
-                "duration": duration,
-                "size": len(file_data),
-            }
-
-        except (ValueError, ValidationError, AppException):
+            with os.fdopen(fd, "wb") as output:
+                output.write(data)
+        except OSError:
+            os.unlink(token, dir_fd=directory)
             raise
-        except Exception as e:
-            logger.error(
-                f"Upload audio failed | user_id={user_id} | "
-                f"content_type={content_type} | size={len(file_data)} | error={str(e)}"
-            )
-            raise AppException(
-                code="AUDIO_UPLOAD_ERROR",
-                message="音频上传失败",
-                status_code=500,
-            )
+    return dict(audio_url=PREFIX + token, duration=duration, size=len(data))
 
-    async def delete_audio(self, file_url: str) -> None:
-        """
-        删除音频文件
 
-        Args:
-            file_url: 文件的公开 URL
-
-        Raises:
-            ValueError: URL 无效
-            AppException: 删除失败
-        """
-        try:
-            # 从 URL 中提取文件路径
-            # 假设 URL 格式: https://.../storage/v1/object/public/uploads/audio/...
-            if "/uploads/" in file_url:
-                file_path = file_url.split("/uploads/")[1]
-            else:
-                raise ValidationError("无效的文件 URL")
-
-            # 删除文件
-            self.db.storage.from_(self.BUCKET_NAME).remove([file_path])
-
-            logger.info(f"Audio deleted: path={file_path}")
-
-        except (ValueError, ValidationError, AppException):
-            raise
-        except Exception as e:
-            logger.error(
-                f"Delete audio failed | file_url={file_url} | error={str(e)}"
-            )
-            raise AppException(
-                code="AUDIO_DELETE_ERROR",
-                message="音频删除失败",
-                status_code=500,
-            )
-
-    async def get_audio_info(self, file_url: str) -> dict:
-        """
-        获取音频文件信息
-
-        Args:
-            file_url: 文件的公开 URL
-
-        Returns:
-            包含 duration 和 size 的字典
-
-        Raises:
-            ValueError: URL 无效
-            AppException: 获取失败
-        """
-        # 简化实现：从存储中获取文件元数据
-        # 实际项目中可能需要存储到数据库或使用 ffmpeg 解析
-        try:
-            if "/uploads/" in file_url:
-                file_path = file_url.split("/uploads/")[1]
-            else:
-                raise ValidationError("无效的文件 URL")
-
-            # Supabase Storage 不支持直接获取文件元数据
-            # 音频信息应在上传时存储到数据库，或通过下载文件后解析获取
-            # 当前返回默认值，实际使用时应从数据库查询
-            return {
-                "duration": 0.0,
-                "size": 0,
-            }
-
-        except (ValueError, ValidationError, AppException):
-            raise
-        except Exception as e:
-            logger.error(
-                f"Get audio info failed | file_url={file_url} | error={str(e)}"
-            )
-            raise AppException(
-                code="AUDIO_INFO_ERROR",
-                message="获取音频信息失败",
-                status_code=500,
-            )
+def read_recording(user_id, org_id, url, *, remove=False):
+    match = _TOKEN.fullmatch(url.removeprefix(PREFIX)) if isinstance(url, str) and url.startswith(PREFIX) else None
+    if not match:
+        raise _unavailable()
+    token = match.group()
+    with _directory(user_id, org_id) as directory:
+        fd = os.open(token, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077 or info.st_dev != os.fstat(directory).st_dev
+                    or not 0 < info.st_size <= MAX_BYTES):
+                raise _unavailable()
+            data = source.read(MAX_BYTES + 1)
+            if sha256(data).hexdigest() != match.group(2):
+                raise _unavailable()
+            duration = _duration(data)
+            if remove:
+                if os.stat(token, dir_fd=directory, follow_symlinks=False).st_ino != info.st_ino:
+                    raise _unavailable()
+                os.unlink(token, dir_fd=directory)
+    return data, duration

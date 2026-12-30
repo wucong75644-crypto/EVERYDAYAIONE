@@ -10,6 +10,23 @@ from services.task_execution import content_objects as co
 from services.task_execution.content_delivery import MAX_BYTES
 
 
+def interrupted_reply(error, *, received):
+    """Provider refusals and pre-stream failures keep the gateway's original terminal result."""
+    import httpx
+    from services.adapters.dashscope.chat_adapter import DashScopeAPIError, DashScopeStreamProtocolError
+
+    if isinstance(error, DashScopeStreamProtocolError):
+        return True
+    if not received:
+        return False
+    if isinstance(error, DashScopeAPIError):
+        if error.status_code or error.error_code or error.request_rejected:
+            return False
+        error = error.__cause__
+    return isinstance(error, (ConnectionError, TimeoutError, httpx.ReadError,
+                              httpx.ReadTimeout, httpx.RemoteProtocolError))
+
+
 def delivery_id(runtime, *, new=False, rotate=False):
     checkpoint = runtime.checkpoint_base
     owner = f'{runtime.task_id}:{runtime.turn_id}'

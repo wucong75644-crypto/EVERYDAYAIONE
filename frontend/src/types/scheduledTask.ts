@@ -126,7 +126,15 @@ export interface ScheduledTaskChangeRequest {
   form_id?: string;
 }
 
+export interface RunDelivery {
+  channel: 'web' | 'wecom_user' | 'wecom_group' | 'unknown';
+  state: 'saved' | 'accepted' | 'partial' | 'pending' | 'reserved' | 'retryable' | 'stopped' | 'rejected' | 'unknown';
+  accepted_count?: number;
+  item_count?: number;
+}
+
 export interface TaskRun {
+  deliveries?: RunDelivery[];
   config_revision?: string;
   skill_revision_snapshot?: ScheduledSkillSnapshot;
   content_blocks?: import('./message').ContentPart[];
@@ -140,13 +148,13 @@ export interface TaskRun {
   result_summary?: string | null;
   result_text?: string | null;
   result_files?: Array<{ url: string; name: string }> | null;
-  push_status?: 'queued' | 'retrying' | 'pushed' | 'push_failed' | 'partial' | 'skipped' | null;
+  push_status?: 'queued' | 'retrying' | 'pushed' | 'push_failed' | 'partial' | 'skipped' | 'unknown' | null;
   error_message?: string | null;
   credits_used: number;
   tokens_used: number;
   notification_decision?: { status: string; counts?: Record<string, number>; reason?: string } | null;
   result_message_id?: string | null;
-  completion_gate?: { passed: boolean; reasons: string[] } | null;
+  completion_gate?: import('./deliveryGoal').CompletionGate | null;
   events?: Array<{
     event_type: string;
     tool_name?: string | null;
@@ -183,7 +191,7 @@ export interface ScheduledTaskDraft {
     error_message?: string | null;
     notification_decision?: { status: string; counts?: Record<string, number>; reason?: string } | null;
   result_message_id?: string | null;
-  completion_gate?: { passed: boolean; reasons: string[] } | null;
+  completion_gate?: import('./deliveryGoal').CompletionGate | null;
     tool_trace?: Array<{ event_type: string; tool_name?: string | null; status: string; summary?: string | null }>;
   } | null;
 }

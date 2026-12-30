@@ -98,6 +98,8 @@ def build_block_from_payload(payload: Dict[str, Any]) -> Optional[Dict[str, Any]
             "mime_type": payload.get("mime_type", ""),
             "size": payload.get("size"),
             "workspace_path": payload.get("workspace_path"),
+            **({"delivery_version": payload["delivery_version"]}
+               if payload.get("delivery_version") and not payload.get("failed") else {}),
         }
     return None
 

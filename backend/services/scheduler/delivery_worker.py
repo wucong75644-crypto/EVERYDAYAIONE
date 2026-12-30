@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+from core.database_guard import require_database_ready
 import asyncio
+import re
 from dataclasses import dataclass
 from typing import Any, Mapping
 
 from loguru import logger
 
+from services.wecom.delivery_evidence import (
+    EvidenceStopped, RetryableSend, deliver_items, scheduled_version,
+)
+from services.wecom.delivery_scope import scheduled_scope, scheduled_video_scope, scheduled_web_scope
 from services.wecom.delivery_sender import WecomDeliveryItem, WecomDeliverySender
 
 
@@ -40,7 +46,9 @@ class ScheduledTaskDeliveryClaim:
             or kind not in {"result", "owner_alert"}
             or target.get("type") not in {"wecom_user", "wecom_group", "web"}
             or (target.get("type") == "web" and not (target.get("user_id") and target.get("conversation_id")))
-            or (target.get("type") != "web" and not target.get("chatid"))
+            or (target.get("type") != "web" and (
+                not target.get("chatid") or not isinstance(result.get("delivery_evidence"), dict)
+            ))
         ):
             raise RuntimeError("SCHEDULED_TASK_DELIVERY_CLAIM_INVALID")
         return cls(
@@ -104,6 +112,7 @@ class ScheduledTaskDeliveryWorker:
         self._wake_event.set()
 
     async def run_once(self) -> bool:
+        require_database_ready()
         result = await self._rpc(
             "claim_scheduled_task_delivery",
             {
@@ -138,6 +147,7 @@ class ScheduledTaskDeliveryWorker:
             pass
 
     async def _process(self, claim: ScheduledTaskDeliveryClaim) -> None:
+        check_error = None
         try:
             if claim.target_context.get("type") == "web":
                 await self._deliver_web(claim)
@@ -157,39 +167,103 @@ class ScheduledTaskDeliveryWorker:
                     delivery_kind=claim.delivery_kind,
                 )
             else:
+                text = _format_payload(claim.payload)
+                if not text.strip():
+                    raise ValueError("EMPTY_DELIVERY")
                 items = [WecomDeliveryItem(
                     key=f"scheduled:{claim.delivery_id}",
                     kind="text",
-                    content=_format_payload(claim.payload),
+                    content=text,
                 )]
-            for item in items:
-                sent = await asyncio.wait_for(
-                    self._sender.send(context, item),
-                    timeout=self._send_timeout,
-                )
-                if not sent:
-                    raise RuntimeError("WECOM_WS_UNAVAILABLE")
+
+            async def send(item):
+                nonlocal check_error
+                if item.kind in {"video", "text"}:
+                    try:
+                        async with asyncio.timeout(self._send_timeout):
+                            await self._verify_videos(claim, item)
+                    except PermissionError:
+                        return "rejected"
+                    except Exception as exc:
+                        check_error = exc
+                        logger.warning("scheduled_video_check_unavailable | error={}", type(exc).__name__)
+                        return "retryable"
+                # No new task or intervening await after final authorization.
+                # Only failures after this point carry uncertain send effects.
+                async with asyncio.timeout(self._send_timeout):
+                    return await self._sender.send_receipt(context, item)
+
+            await deliver_items(
+                self._rpc, "scheduled", claim,
+                scheduled_version(claim.run_id, claim.delivery_kind, claim.payload),
+                items, lambda: scheduled_scope(self._db, claim),
+                send, set(),
+            )
             await self._complete(claim)
+        except RetryableSend as exc:
+            await self._fail(claim, check_error or exc)
+        except EvidenceStopped:
+            logger.warning("scheduled_delivery_stopped | delivery_id={}", claim.delivery_id)
         except asyncio.CancelledError:
             raise
         except Exception as error:
             await self._fail(claim, error)
 
+    async def _verify_videos(self, claim, item):
+        parts = _referenced_videos(claim.payload, item)
+        if not parts:
+            return
+        from oss2.exceptions import NoSuchKey
+        from services.assets.asset_identity import is_allowed_asset_url
+        from services.handlers.native_video_storage import verify
+        from services.oss_service import get_oss_service
+
+        if claim.delivery_kind != "result":
+            raise PermissionError
+        for part in parts:
+            url = part["url"]
+            # Native storage issues fixed URLs only. A temporary address or
+            # missing proof may be retried within the existing attempt limit.
+            if not is_allowed_asset_url(url):
+                raise PermissionError
+            if ("?" in url or "#" in url
+                    or not isinstance(part.get("asset_id"), str)
+                    or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", part["asset_id"])
+                    or not isinstance(part.get("content_sha256"), str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", part["content_sha256"])):
+                raise VideoProofUnavailable
+
+        videos = await scheduled_video_scope(self._db, claim, item, parts)
+        try:
+            oss = get_oss_service()
+            for task, output in videos:
+                try:
+                    require_database_ready()
+                    await verify(oss, task, output)
+                except (NoSuchKey, ValueError) as exc:
+                    raise InvalidVideoObject from exc
+        except InvalidVideoObject as exc:
+            raise PermissionError from exc
+        except Exception as exc:
+            raise VideoProofUnavailable from exc
+        if videos != await scheduled_video_scope(self._db, claim, item, parts):
+            raise PermissionError
+
     async def _deliver_web(self, claim):
         # Atomic, idempotent message insertion: a crash before lease completion
         # retries the same delivery ID without creating a second chat message.
-        result = await self._rpc("save_scheduled_web_delivery", {
-            "p_delivery_id": claim.delivery_id, "p_lease_token": claim.lease_token,
-        })
+        result = await scheduled_web_scope(self._db, claim, save=True)
         if result.get("outcome") not in {"saved", "existing"}:
             raise RuntimeError("SCHEDULED_WEB_DELIVERY_" + str(result.get("outcome")))
         from services.websocket_manager import ws_manager
         target = claim.target_context
         try:
+            await scheduled_web_scope(self._db, claim)
             await ws_manager.send_to_user(str(target["user_id"]), {
                 "type": "conversation_updated", "conversation_id": target["conversation_id"],
             }, org_id=claim.org_id)
             if result["outcome"] == "saved":
+                await scheduled_web_scope(self._db, claim)
                 await ws_manager.send_to_user(str(target["user_id"]), {
                     "type": "scheduled_task_result", "data": {
                         "run_id": claim.run_id, "message_id": result["message_id"],
@@ -227,7 +301,7 @@ class ScheduledTaskDeliveryWorker:
                 {
                     "p_delivery_id": claim.delivery_id,
                     "p_lease_token": claim.lease_token,
-                    "p_error": f"{type(error).__name__}: {error}",
+                    "p_error": "WECOM_WS_UNAVAILABLE" if isinstance(error, RetryableSend) else type(error).__name__,
                     "p_max_attempts": self._max_attempts,
                 },
             )
@@ -260,6 +334,51 @@ class ScheduledTaskDeliveryWorker:
         return response.data
 
 
+class VideoProofUnavailable(Exception):
+    """No dispatch. The existing outbox retry limit applies."""
+
+
+class InvalidVideoObject(Exception):
+    """A trusted object lookup contradicted the registered output."""
+
+
+def _video_attachment(file):
+    for field in ("kind", "type", "mime_type", "mime", "content_type"):
+        value = str(file.get(field) or "").strip().lower()
+        if value == "video" or value.startswith("video/"):
+            return True
+    return any(re.search(r"\.(?:mp4|m4v|mov|webm|avi|mkv|mpeg|mpg|wmv|flv|3gp)$",
+                         str(file.get(k) or "").strip(), re.I)
+               for k in ("name", "filename", "file_name"))
+
+
+def _referenced_videos(payload, item):
+    """Bind only structured references included in this reserved item."""
+    parts = payload.get("content")
+    if item.kind == "video":
+        key = re.fullmatch(r"video:(0|[1-9][0-9]*)", item.key)
+        if not key or not isinstance(parts, list) or int(key[1]) >= len(parts):
+            raise PermissionError
+        part = parts[int(key[1])]
+        if (not isinstance(part, dict) or part.get("type") != "video"
+                or part.get("url") != item.content):
+            raise PermissionError
+        return [part]
+    refs = []
+    for entries, legacy in ((parts, False), (payload.get("files"), True)):
+        if not isinstance(entries, list):
+            continue
+        for part in entries:
+            if not isinstance(part, dict):
+                continue
+            url = part.get("url")
+            if not isinstance(url, str) or not url or url not in item.content:
+                continue
+            if (_video_attachment(part) if legacy else part.get("type") == "video"):
+                refs.append(part)
+    return refs
+
+
 def _format_payload(payload: Mapping[str, Any]) -> str:
     text = str(payload.get("text") or "")
     files = payload.get("files")
@@ -267,9 +386,9 @@ def _format_payload(payload: Mapping[str, Any]) -> str:
         return text
     lines = [text, "", "📎 **附件：**"]
     for file in files:
-        if not isinstance(file, Mapping):
+        if not isinstance(file, Mapping) or not file.get("url"):
             continue
         lines.append(
             f"- [{file.get('name', '附件')}]({file.get('url', '')})"
         )
-    return "\n".join(lines)
+    return "\n".join(lines) if len(lines) > 3 else text

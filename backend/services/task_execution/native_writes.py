@@ -1,10 +1,11 @@
 """Native business dispatch proof, independent of response/UI formatting."""
 import asyncio
+from dataclasses import replace
 from uuid import UUID
 
 from services.conversation_state import ConversationStopRequested
 from .contracts import Artifact,TaskError,TaskState
-from .operation_store import TaskOperationPersistenceError
+from .operation_store import TaskOperationPersistenceError, rejection_source
 from .reducer import digest,ready_steps
 from .scheduled_operations import ScheduledOperationLifecycle
 
@@ -157,6 +158,28 @@ def validate_proof(state,operation,proof):
     return observed
 
 
+def _with_native_evidence(result, status):
+    """Project only the phase proved by this operation, including historical replays."""
+    if status == "failed_before_dispatch" or result.exception is not None:
+        return result
+    if result.kind != "agent":
+        if status != "completed":
+            raise ConversationStopRequested("native_write_receipt_unrepresentable")
+        return result
+    metadata = dict(result.metadata)
+    if status == "uncertain":
+        metadata.update(submission_state="acceptance_unknown", completed=False, retryable=False)
+        metadata.pop("accepted", None)
+    elif status == "accepted":
+        metadata.update(submission_state="accepted", accepted=True, completed=False, retryable=False)
+    elif status == "completed" and result.status == "success":
+        metadata.update(submission_state="completed", accepted=True, completed=True)
+    else:
+        return result
+    return replace(result, raw=replace(result.raw, metadata=metadata),
+                   audit={**result.audit, "metadata": metadata})
+
+
 class NativeWriteLifecycle(ScheduledOperationLifecycle):
     proof_phase=staticmethod(validate_proof)
     permitted_operations=frozenset({'business_write'})
@@ -165,6 +188,7 @@ class NativeWriteLifecycle(ScheduledOperationLifecycle):
 
     async def bind_resolved_arguments(self,original,call,context,decision):
         if not self.runtime.task_execution_state.model_directed:return
+        self._original_call = original
         from .model_directed import resolve_call
         from services.conversation_commands import SafePoint
         import copy
@@ -192,13 +216,21 @@ class NativeWriteLifecycle(ScheduledOperationLifecycle):
         if not hasattr(self.runtime,'task_operation_lock'):self.runtime.task_operation_lock=asyncio.Lock()
 
     async def replay(self,call,context,decision):
-        from dataclasses import replace
         from services.tools.result import UncertainToolInvocationError
         if decision.outcome not in {'allow','require_confirmation'}:raise PermissionError('TASK_OPERATION_ACTOR_REQUIRED')
         self.verify(call,replace(decision,outcome='allow'))
         _,key,version=self.binding
         existing=next((op for op in self.runtime.task_execution_state.operations if op.effect_key==key and op.effect_version==version),None)
         if call.name=='erp_execute' and existing is None:require_erp_write_dispatch()
+        if existing is None and self.recovery_only and decision.outcome=='require_confirmation':
+            # Native bindings and operation verification above identify the
+            # slot. Only its fenced begin can reserve it, after fresh approval.
+            from .pending_batch import matches_proposal
+            from services.tools.spec import thaw
+            original = getattr(self, '_original_call', call)
+            if (str(self.handler._actor_turn_id)==str(self.runtime.turn_id)
+                    and matches_proposal(self.runtime, original.call_id, original.name, thaw(original.arguments))):
+                self.recovery_only = False
         if existing is not None and existing.status=='failed_before_dispatch':
             if existing.invocation_id==call.call_id and str(existing.owner_task_id)==str(context.task_id):
                 record=await self.operation_store().effect_result(self.runtime.task_execution_state,existing.id)
@@ -207,6 +239,10 @@ class NativeWriteLifecycle(ScheduledOperationLifecycle):
             if call.name=='erp_execute':require_erp_write_dispatch()
             return None
         return await super().replay(call,context,decision)
+
+    def replay_result(self, write, call, context, decision):
+        result = super().replay_result(write, call, context, decision)
+        return _with_native_evidence(result, write.operation.status)
 
     async def begin(self,call,context,decision):
         if call.name=='erp_execute':require_erp_write_dispatch()
@@ -220,17 +256,19 @@ class NativeWriteLifecycle(ScheduledOperationLifecycle):
             operation=next(op for op in self.runtime.task_execution_state.operations if op.id==self.operation_id)
             observed=self.proof_phase(self.runtime.task_execution_state,operation,proof)
             if result.exception is None and result.execution.status=='succeeded' and not result.execution.cancelled:
-                if proof.get('phase')=='prepared' and result.kind=='agent' and result.status=='error':status='failed_before_dispatch'
+                if proof.get('phase')=='prepared' and rejection_source(result)=='native':status='failed_before_dispatch'
                 elif result.status=='success' and observed in {'accepted','completed'}:
                     status=observed;reference='native-write:'+proof['native_id']
         except TaskError as error:
             if str(error)!='TASK_NATIVE_WRITE_PROOF_UNCONFIRMED':raise
         except TaskOperationPersistenceError:raise ConversationStopRequested('task_operation_completion_unconfirmed') from None
+        result = _with_native_evidence(result, status)
         async with self.runtime.task_operation_lock:
             try:write=await self.operation_store().complete_invocation(self.runtime.task_execution_state,operation_id=self.operation_id,
                 result=result,status=status,receipt_ref=reference)
             except (TaskError,TaskOperationPersistenceError):raise ConversationStopRequested('task_operation_completion_unconfirmed') from None
             self.adopt(write)
+        return result
 
 
 def receipt_artifact(state,operation,proof,*,owner_task_id,validator=validate_proof,validation=VALIDATOR):

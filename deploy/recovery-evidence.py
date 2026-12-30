@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 
 def git(repo, *args):
@@ -158,7 +159,48 @@ def evidence(repo, owner, failed, previous):
                                stages=[v.decode() for v in stages]))
 
 
+def resume_cutover(repo, owner, failed):
+    match = re.fullmatch(r'([0-9]{14})-([1-9][0-9]*)-[0-9]+-[0-9]+', owner)
+    if not match or not re.fullmatch('[0-9a-f]{40}', failed):
+        raise RuntimeError('Original lock and full candidate required')
+    check_publishers(int(match[2]))
+    branch = git(repo, 'symbolic-ref', '--short', 'HEAD').decode().strip()
+    if (not re.fullmatch(r'codex/task/[A-Za-z0-9_.-]+', branch)
+            or git(repo, 'status', '--porcelain', '--untracked-files=all')
+            or git(repo, 'rev-parse', 'HEAD', 'refs/remotes/origin/'+branch).decode().splitlines()
+               != [failed, failed]):
+        raise RuntimeError('Clean original task candidate required')
+    common = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').decode().strip())
+    root = common / 'release-logs'
+    logs = list(root.glob('*-'+failed+'-'+match[2]+'.log'))
+    if (len(logs) != 1 or root.is_symlink() or root.stat().st_uid != os.getuid()
+            or root.stat().st_mode & 0o077):
+        raise RuntimeError('Unique private release log required')
+    log = logs[0]
+    if (log.is_symlink() or not log.is_file() or log.stat().st_nlink != 1
+            or log.stat().st_uid != os.getuid() or log.stat().st_mode & 0o077
+            or not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z', log.name.split('-')[0])
+            or log.name.split('-')[1:] != [failed, match[2]+'.log']
+            or log.name[:15].replace('T', '') < match[1]):
+        raise RuntimeError('Unsafe or unrelated original log')
+    raw = log.read_bytes()
+    stages = [line for line in raw.splitlines() if line.startswith(b'DEPLOY_STAGE')]
+    expected = [b'DEPLOY_STAGE stage='+stage for stage in (
+        b'preflight', b'tests_and_build', b'remote_mutation', b'frontend_sync',
+        b'backend_sync', b'database_migrations', b'services_and_readiness')]
+    if (len(stages) < 3 or stages != expected[:len(stages)]
+            or re.search(rb'^(?:RELEASE|DEPLOY)_RESULT .*status=(?:success|completed)\b', raw, re.M)):
+        raise RuntimeError('Original incomplete cutover stages required')
+    check_publishers(int(match[2]))
+    return hashlib.sha256(raw).hexdigest()
+
+
 if __name__=='__main__':
+    if sys.argv[1:2] == ['--resume-cutover']:
+        if len(sys.argv) != 4:
+            raise SystemExit('Expected original owner and candidate')
+        print(resume_cutover(Path(__file__).resolve().parents[1], *sys.argv[2:]))
+        raise SystemExit(0)
     parser=argparse.ArgumentParser()
     for name in ('repo','owner','failed','previous'):parser.add_argument(name)
     parser.add_argument('--before-attempt', metavar='PREVIOUS_SOURCE')

@@ -582,3 +582,14 @@ class DashScopeAPIError(Exception):
 
 class DashScopeStreamProtocolError(DashScopeAPIError):
     """A partial response is not a completed model/tool proposal."""
+
+
+# Only these implementations are known to defer both HTTP paths to stream_with_offer.
+_NATIVE_STREAM = DashScopeChatAdapter.stream_chat
+_NATIVE_RESPONSES = DashScopeChatAdapter._stream_responses
+
+
+def uses_deferred_dispatch(adapter):
+    return (type(adapter) is DashScopeChatAdapter
+            and getattr(adapter.stream_chat, '__func__', None) is _NATIVE_STREAM
+            and getattr(adapter._stream_responses, '__func__', None) is _NATIVE_RESPONSES)

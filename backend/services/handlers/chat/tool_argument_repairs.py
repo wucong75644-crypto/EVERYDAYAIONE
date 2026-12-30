@@ -1,4 +1,4 @@
-"""Durable, pre-dispatch argument correction for tools offered to the chat model."""
+"""Durable argument correction for tools offered to the chat model."""
 
 import json
 from dataclasses import dataclass
@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from services.task_execution.reducer import digest
+from services.tools.mcp_spec import managed_binding
 from services.tools.model_contracts import (
     REVIEWED_MODEL_TOOLS, decode_model_arguments, offered_argument_error,
 )
@@ -50,7 +51,7 @@ class Checkpoint(BaseModel):
     input_version: str = Field(min_length=64, max_length=64)
     counts: dict[str, StrictInt]
     stopped: bool
-    reason: Literal['canvas_binding'] | None = None
+    reason: Literal['canvas_binding', 'service_rejection'] | None = None
 
 
 def _input_id(runtime, request, previous):
@@ -81,6 +82,21 @@ def current(runtime, request):
     return None
 
 
+def _target(name, action=None):
+    return digest([name, action, INVALID])
+
+
+def remaining(runtime, request, name, action=None):
+    """Read only this input's budget. A missing ledger is not a new allowance."""
+    state = current(runtime, request)
+    if state is None:
+        return None
+    if state.stopped:
+        return 0
+    charged = state.counts.get(_target(name, action))
+    return None if charged is None else max(0, LIMIT - charged)
+
+
 def stopped(runtime, request):
     state = current(runtime, request)
     return bool(state and state.stopped)
@@ -88,6 +104,8 @@ def stopped(runtime, request):
 
 def stop_message(runtime):
     state=read(runtime)
+    if state and state.reason == 'service_rejection':
+        return '已停止纠错。外部服务已返回业务错误，原回执和已完成的结果均已保留。'
     return CANVAS_STOP if state and state.reason=='canvas_binding' else STOP
 
 
@@ -97,7 +115,7 @@ def control_failure(runtime, request, call, detail):
     input_id = _input_id(runtime, request, previous)
     version = _input_version(runtime, input_id)
     counts = dict(previous.counts) if previous and previous.input_version == version else {}
-    target = digest([call['name'], None, INVALID])
+    target = _target(call['name'])
     batch = Batch(Checkpoint(input_id=input_id, input_version=version, counts=counts, stopped=False),
                   {call['id']: json.dumps(detail, ensure_ascii=False)}, {call['id']: target})
     batch.finish([call])
@@ -152,11 +170,70 @@ def source_rejections(calls, errors):
             and call['name'] in {'generate_image', 'generate_video', 'code_execute'}}
 
 
-def owns(name, offer, repair_chat_images):
+def owns(name, offer, repair_chat_images, registry=None):
     return offer.get('parameters') is not None and (
         name in REVIEWED_MODEL_TOOLS or name == 'plan_ecommerce_images'
+        or (registry is not None and managed_binding(registry.get(name)) is not None)
         or (repair_chat_images and name == 'generate_image')
     )
+
+
+def _exhausted(detail):
+    """Preserve the producing host's fields. Only the caller decides exhaustion."""
+    result = dict(detail)
+    if detail.get('code') not in {INVALID, EXHAUSTED}:
+        result['original_code'] = detail.get('code')
+    result.update(code=EXHAUSTED, recovery={'action': 'stop'}, message=STOP)
+    return result
+
+
+def _public_rejection(raw):
+    """Read only the pre-dispatch validator's own public error envelope."""
+    try:
+        detail = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return {}
+    if (isinstance(detail, dict) and detail.get('stage') == 'validate'
+            and detail.get('submission_state') == 'not_dispatched'
+            and isinstance(detail.get('code'), str)
+            and (detail['code'] in (INVALID, EXHAUSTED) or detail['code'] in _SOURCE_RECOVERY)):
+        return detail
+    return {}
+
+
+def exhausted_rejection(raw):
+    """Project host validation feedback, never arbitrary tool output or arguments."""
+    detail = _public_rejection(raw)
+    code = detail.get('code')
+    if code in _SOURCE_RECOVERY and _SOURCE_RECOVERY[code][0] == 'stop':
+        return json.dumps({'code': code, 'stage': 'validate', 'submission_state': 'not_dispatched',
+                           'recovery': {'action': 'stop'}, 'message': _SOURCE_RECOVERY[code][1]}, ensure_ascii=False)
+    original = detail.get('original_code') if code == EXHAUSTED else code
+    result = {key: detail[key] for key in ('stage', 'submission_state') if key in detail}
+    result['code'] = code or EXHAUSTED
+    if isinstance(original, str) and (original == INVALID or original in _SOURCE_RECOVERY):
+        result['original_code'] = original
+    fields = detail.get('allowed_fields')
+    if isinstance(fields, list) and all(isinstance(name, str) for name in fields):
+        result['allowed_fields'] = fields
+    if isinstance(detail.get('issues'), list):
+        public = ('path', 'reason', 'character_offset', 'utf8_byte_offset')
+        result['issues'] = [{k: issue[k] for k in public if k in issue}
+                            for issue in detail['issues'] if isinstance(issue, dict)]
+    return json.dumps(_exhausted(result), ensure_ascii=False)
+
+
+def correction(spec, result):
+    from services.tools.result import ToolResult
+    if (not managed_binding(spec) or not isinstance(result, ToolResult)
+            or result.kind != 'agent' or not result.execution.handler_started
+            or result.execution.status != 'succeeded' or result.raw.status != 'error'
+            or result.raw.source != spec.name):
+        return None
+    detail = result.raw.metadata.get('mcp_correction')
+    if isinstance(detail, dict) and spec.error_case(detail.get('code')):
+        return detail
+    return None
 
 
 @dataclass
@@ -166,7 +243,7 @@ class Batch:
     targets: dict[str, str]
 
     @classmethod
-    def prepare(cls, runtime, request, calls, offers, *, repair_chat_images=False, model_arguments=None):
+    def prepare(cls, runtime, request, calls, offers, *, repair_chat_images=False, model_arguments=None, proposal=None, registry=None):
         previous = read(runtime)
         input_id = _input_id(runtime, request, previous)
         version = _input_version(runtime, input_id)
@@ -179,13 +256,13 @@ class Batch:
             if inline_image_action.has_prepared_call(runtime, call) and inline_image_action.is_inline_call(call):
                 # Restore checks the original call digest, recipe and reservation against the checkpoint.
                 continue
-            if not owns(name, offers.get(name, {}), repair_chat_images):
+            if not owns(name, offers.get(name, {}), repair_chat_images, registry):
                 continue
             parameters = offers[name]['parameters']
             chat_image = repair_chat_images and name == 'generate_image'
             args = {}
             try:
-                args = decode_model_arguments(name, call.get('arguments'), parameters)
+                args = decode_model_arguments(name, call.get('arguments'), parameters, proposal=proposal, call=call)
             except ValueError as error:
                 rejection = str(error)
             else:
@@ -213,8 +290,11 @@ class Batch:
                 wire = model_arguments[call['id']] if public else args
                 rejection = offered_argument_error(name, wire, parameters, input_type=input_type,
                                                    public=public, native_arguments=args)
+            target = _target(name, _operation(args, parameters))
+            if (not rejection and registry is not None and managed_binding(registry.get(name))
+                    and counts.get(target, 0) >= LIMIT):
+                rejection = json.dumps(dict(code=EXHAUSTED, submission_state='not_dispatched', stage='validate'))
             if rejection:
-                target = digest([name, _operation(args, parameters), INVALID])
                 targets[call['id']] = target
                 rejections[call['id']] = rejection
         if not rejections:
@@ -247,12 +327,38 @@ class Batch:
                 continue
             code, _ = errors[call_id]
             action, guidance = recoverable[call_id]
-            batch.targets[call_id] = digest([call['name'], None, INVALID])
+            batch.targets[call_id] = _target(call['name'])
             batch.rejections[call_id] = json.dumps({
                 'code': code, 'stage': 'validate', 'submission_state': 'not_dispatched',
                 'recovery': {'action': action}, 'message': guidance,
             }, ensure_ascii=False)
         batch.finish(calls, charged=charged)
+        return batch
+
+    @classmethod
+    def returned(cls, runtime, request, calls, results, registry, already):
+        """Charge actual service rejections without replacing dispatched receipts."""
+        if registry is None or runtime is None:
+            return None
+        targets = {}
+        for call, result, _, _ in results:
+            spec = registry.get(call['name'])
+            if not correction(spec, result) or result.execution.replayed or result.execution.cached:
+                continue
+            args = result.audit.get('args', {})
+            targets[call['id']] = _target(call['name'], _operation(args, spec.schema['function']['parameters']))
+        if not targets:
+            return None
+        previous = read(runtime)
+        input_id = _input_id(runtime, request, previous)
+        version = _input_version(runtime, input_id)
+        counts = dict(previous.counts) if previous and previous.input_version == version else {}
+        batch = cls(Checkpoint(input_id=input_id, input_version=version, counts=counts,
+                               stopped=False), {}, {**already, **targets})
+        batch.finish(calls, charged=set(already.values()))
+        if batch.state.stopped:
+            batch.state.reason = 'service_rejection'
+        runtime.checkpoint_base[KEY] = batch.state.model_dump(mode='json', exclude_none=True)
         return batch
 
     def finish(self, calls, *, charged=frozenset()):
@@ -265,12 +371,9 @@ class Batch:
         for target in set(self.targets.values()) - charged:
             counts[target] = min(counts.get(target, 0) + 1, LIMIT)
         exhausted = {call_id for call_id, target in self.targets.items() if counts[target] >= LIMIT}
-        for call_id in exhausted - terminal:
+        for call_id in (exhausted - terminal) & self.rejections.keys():
             detail = json.loads(self.rejections[call_id])
-            if detail.get('code') not in {INVALID, EXHAUSTED}:
-                detail['original_code'] = detail.get('code')
-            detail.update(code=EXHAUSTED, recovery={'action': 'stop'}, message=STOP)
-            self.rejections[call_id] = json.dumps(detail, ensure_ascii=False)
+            self.rejections[call_id] = json.dumps(_exhausted(detail), ensure_ascii=False)
         self.state.stopped = len(exhausted | terminal) == len(calls)
         if terminal:
             self.state.reason='canvas_binding'
@@ -285,7 +388,7 @@ class Batch:
         for block in blocks:
             if block.get('tool_call_id') in self.rejections:
                 output = self.rejections[block['tool_call_id']]
-                block.update(status='error', output=display_rejection(output))
+                block.update(status='error', execution_status='not_started', output=display_rejection(output))
                 if internal_images and internal_image_rejection(block.get('tool_name'), output):
                     block['internal_image_repair'] = True
         runtime.checkpoint_base[KEY] = self.state.model_dump(mode='json',exclude_none=True)

@@ -46,6 +46,17 @@ class _InvalidSchemaReference(ValueError):
     pass
 
 
+def _json_equal(value, expected):
+    """Schema equality separates JSON booleans from numbers even inside frozen collections."""
+    if isinstance(expected, Mapping):
+        return (isinstance(value, Mapping) and value.keys() == expected.keys()
+                and all(_json_equal(value[key], item) for key, item in expected.items()))
+    if isinstance(expected, (list, tuple)):
+        return (isinstance(value, (list, tuple)) and len(value) == len(expected)
+                and all(_json_equal(left, right) for left, right in zip(value, expected)))
+    return isinstance(value, bool) == isinstance(expected, bool) and value == expected
+
+
 def _issues(value, schema, *, image_hints=True, on_issue=None):
     try:
         return _schema_issues(value, schema, schema, "$", 0, image_hints, on_issue)
@@ -103,10 +114,10 @@ def _schema_issues(value, schema, root, path, depth, image_hints, on_issue=None,
             issues.extend(nested(value, branch))
     if "not" in schema and not nested(value, schema['not'], probe=True):
         add('命中禁止的参数组合')
-    if "const" in schema and value != schema['const']:
+    if "const" in schema and not _json_equal(value, schema['const']):
         add('值不符合const')
-    if "enum" in schema and value not in schema["enum"]:
-        add("可选值为 " + json.dumps(schema["enum"], ensure_ascii=False))
+    if "enum" in schema and not any(_json_equal(value, option) for option in schema["enum"]):
+        add("可选值为 " + json.dumps(thaw(schema["enum"]), ensure_ascii=False))
     if "oneOf" in schema:
         count = sum(not nested(value, branch, probe=True) for branch in schema["oneOf"])
         if count != 1:
@@ -175,7 +186,7 @@ def validate_model_image_arguments(spec, arguments):
         raise ToolArgumentValidationError(issues, parameters)
 
 
-def decode_tool_arguments(raw):
+def _decode_strict(raw):
     def pairs(items):
         value = dict(items)
         if len(value) != len(items):
@@ -193,15 +204,125 @@ def decode_tool_arguments(raw):
     return value
 
 
+def _copy_json(value):
+    # JSON contains only dict/list containers and immutable scalars. Avoid
+    # consuming the recursion limit when a legacy reader accepts a deep value.
+    if type(value) not in (dict, list):
+        return value
+    result = value.copy()
+    pending = [(value, result)]
+    while pending:
+        source, target = pending.pop()
+        for key, child in (source.items() if type(source) is dict else enumerate(source)):
+            if type(child) in (dict, list):
+                target[key] = child.copy()
+                pending.append((child, target[key]))
+    return result
 
-def batch_fingerprint(calls, *, revision_fences=()):
+
+class ProposalArguments:
+    """A single model batch. Never attach this or decoded values to wire calls."""
+
+    def __init__(self, calls):
+        self.reset(calls)
+
+    @property
+    def bound(self):
+        return bool(self._originals)
+
+    def reset(self, calls):
+        """Bind only after streamed fragments and transport IDs are finalized."""
+        self._results = {}
+        self._staged = None
+        # Strong references prevent identity reuse. A copied/recovered call misses
+        # even with an identical transport ID and identical JSON.
+        self._ordinary = {}
+        self._originals = {}
+        self.bind_calls(calls)
+
+    def bind_calls(self, calls):
+        """A host transformation creates fresh parse slots even for identical bytes."""
+        self._originals.update({
+            id(call): (call, call.get('name'), call.get('id'), call.get('arguments'))
+            for call in calls if isinstance(call, dict) and type(call.get('arguments')) is str
+            and id(call) not in self._originals
+        })
+
+    def bind_staged_copy(self, original, staged):
+        """Remember the exact host copy made at staging, never a reloaded ledger."""
+        if id(original) in self._originals and staged == original:
+            self._staged = original, staged
+
+    def decode_staged(self, staged):
+        if self._staged is not None:
+            original, saved = self._staged
+            if saved is staged and original == staged:
+                return self._decode(original, staged['arguments'])
+        return _decode_strict(staged['arguments'])
+
+    def _matches(self, call, raw):
+        key = id(call)
+        original = self._originals.get(key)
+        if original is None:
+            return False
+        _, name, transport_id, text = original
+        if (type(raw) is str and type(call.get('arguments')) is str and raw == text
+                and call.get('arguments') == text and call.get('name') == name and call.get('id') == transport_id):
+            return True
+        self._originals.pop(key)
+        self._results.pop(key, None)
+        self._ordinary.pop(key, None)
+        return False
+
+    def _decode(self, call, raw):
+        if not self._matches(call, raw):
+            return _decode_strict(raw)
+        key = id(call)
+        if key not in self._results:
+            try:
+                self._results[key] = _decode_strict(raw)
+            except (ValueError, TypeError, RecursionError) as error:
+                # Store only constructor data. Re-raising an exception instance
+                # would retain every consumer's traceback and mutable context.
+                args = ((error.msg, error.doc, error.pos)
+                        if isinstance(error, json.JSONDecodeError) else error.args)
+                self._results[key] = (type(error), args)
+                raise
+        result = self._results[key]
+        if isinstance(result, tuple):
+            error_type, args = result
+            raise error_type(*args)
+        return _copy_json(result)
+
+
+def decode_tool_arguments(raw, *, proposal=None, call=None):
+    if type(proposal) is ProposalArguments:
+        return proposal._decode(call, raw)
+    return _decode_strict(raw)
+
+
+def proposal_input(call, proposal):
+    """Read proposal evidence without changing native/replay JSON contracts."""
+    if type(proposal) is not ProposalArguments or not proposal._matches(call, call.get('arguments')):
+        return json.loads(call['arguments'])
+    raw = call['arguments']
+    key = id(call)
+    if raw and key in proposal._results:
+        return proposal._decode(call, raw)
+    # Ordinary reads may share a value but can never satisfy a strict decoder.
+    if key not in proposal._ordinary:
+        proposal._ordinary[key] = json.loads(raw)
+    return _copy_json(proposal._ordinary[key])
+
+
+def batch_fingerprint(calls, *, revision_fences=(), proposal=None):
     """Preserve execution order and opaque invalid input, ignoring transport IDs."""
     normalized = []
     for call in calls:
         name = call.get("name", "")
         raw = call.get("arguments", "")
         try:
-            arguments = decode_tool_arguments(raw)
+            arguments = decode_tool_arguments(raw, proposal=proposal, call=call)
         except (TypeError, ValueError, RecursionError):
             arguments = str(raw)
         else:
@@ -219,11 +340,11 @@ def batch_fingerprint(calls, *, revision_fences=()):
 decode_image_arguments = decode_tool_arguments
 
 
-def parse_model_image_arguments(spec, raw):
+def parse_model_image_arguments(spec, raw, *, proposal=None, call=None):
     parameters = spec.to_schema()["function"]["parameters"]
     try:
-        value = decode_image_arguments(raw)
-    except (ValueError, TypeError) as exc:
+        value = decode_image_arguments(raw, proposal=proposal, call=call)
+    except (ValueError, TypeError, RecursionError) as exc:
         raise ToolArgumentValidationError([{"path": "$", "reason": "参数必须是有效 JSON 对象；字段不能重复、数值必须有限"}], parameters) from exc
     return value
 

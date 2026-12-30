@@ -126,6 +126,7 @@ async def test_native_delivery_without_answer_review(latency_db, private_redis, 
             from core.db_scope import ScopedDatabaseClient, AsyncScopedDatabaseClient, DatabaseScope, DatabaseAccessKind
             scope = DatabaseScope(user, None, DatabaseAccessKind.RUNTIME)
             sync = ScopedDatabaseClient(LocalDBClient(dsn,min_size=1,max_size=2), scope)
+            monkeypatch.setattr("core.database.get_db", lambda: sync)
             raw_async = AsyncLocalDBClient(dsn,min_size=1,max_size=3)
             await raw_async.open()
             db = AsyncScopedDatabaseClient(raw_async, scope)

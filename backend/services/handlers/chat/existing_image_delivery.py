@@ -148,11 +148,11 @@ def recovery_context(runtime, request, blocks):
     facts = {'continuation_attempt': attempts, 'previous_narrative_is_not_delivery': bool(attempts), 'intent': 'explain', 'image_action': 'display_existing', 'stage': stage(runtime, request, blocks),
         'candidates': examples, 'instruction':
             '本次要求实际展示已有图，尚未完成。查询、看图和口头承诺都不是交付。'
-            '尚未找到候选用list_conversation_images，has_more=true可继续翻页；'
-            '对每个候选按next_step的tool和arguments继续；需要核图才用view_image，已满足条件才选择。'
+            '最近目录不是全部历史，has_more=true表示还有后续页；'
+            '需要核图的候选在核实前不能选定。'
             '候选示例不是默认选择，不因只有一张就省略用户语义核对。'
             '目标明确后后台按已校验目标展示；不要重新生成。'
-            '确实需要用户选择时单独用respond_without_execution(purpose=clarification)提出具体问题；'
+            '确实需要用户选择时提出具体问题；'
             '查询无结果、权限不足或文件不可用时如实说明，不能只说稍后发图。'}
     return '[Existing image delivery]\n' + json.dumps(for_runtime(runtime).context(NativeContext(facts)), ensure_ascii=False)
 
@@ -179,7 +179,7 @@ def offer(runtime, request, tools):
             params['oneOf'] = [form for form in params.get('oneOf', []) if 'show_image' not in form.get('required', [])]
             tool['function']['description'] += (' 本次仅分析，不提供show_image，使用view_image核图。' if mode == 'analyze' else ' 当前目标尚未绑定，show_image暂不提供。')
             tool['function']['description'] += (' 对需要展示的目标，'
-                '先查询、必要时view_image核图，再单独resolve_request_target。绑定成功后开放展示或后台自动交付。')
+                '须满足核图条件并绑定目标，绑定前不能展示。')
         result.append(tool)
     return result
 

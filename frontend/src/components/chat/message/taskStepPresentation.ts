@@ -1,3 +1,4 @@
+import { projectToolSteps } from '../../../utils/toolStepProjection';
 import type { Message } from '../../../types/message';
 
 const internal = new Set([
@@ -16,15 +17,14 @@ const reuse = new Set([
 export function taskStepPresentation(content: Message['content']) {
   // Other legacy steps keep their original presentation. Internal saving is
   // hidden in both old and new transcripts without deleting diagnostic data.
-  const modern = content.some(part => (part.type === 'task_progress' || part.type === 'tool_step')
-    && part.presentation === 'model_directed');
+  const steps = projectToolSteps(content);
+  const modern = content.some(part => part.type === 'task_progress' && part.presentation === 'model_directed')
+    || Array.from(steps.values()).some(step => step.presentation === 'model_directed');
   // Saving is an internal operation, including in persisted older messages.
   // Terminal save failures are explained by the delivered business notice.
   const hidden = new Set<number>();
   const recovery = new Set<number>();
-  let latestReuse: number | undefined;
-  content.forEach((part, index) => {
-    if (part.type !== 'tool_step') return;
+  steps.forEach((part, index) => {
     if (part.tool_name === 'save_task_text') {
       hidden.add(index);
       return;
@@ -35,10 +35,8 @@ export function taskStepPresentation(content: Message['content']) {
     if (part.status === 'error' || part.status === 'cancelled') return;
     if (internal.has(part.tool_name)) hidden.add(index);
     if (reuse.has(part.tool_name)) {
-      if (latestReuse !== undefined) hidden.add(latestReuse);
-      latestReuse = index;
       recovery.add(index);
     }
   });
-  return { hidden, recovery };
+  return { steps, hidden, recovery };
 }

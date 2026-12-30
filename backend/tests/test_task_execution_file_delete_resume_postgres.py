@@ -147,7 +147,7 @@ async def test_resume_confirmation_displays_only_the_actual_remaining_file(resum
     f,runtime,executor,run,controller,paths,bucket,objects,originals=await setup(resume_db,tmp_path,monkeypatch,mode='lost_settlement',count=2)
     await run();paths[0].write_bytes(b'new file remains')
     sent=AsyncMock();monkeypatch.setattr(ws_manager,'send_to_task_or_user',sent)
-    monkeypatch.setattr(ChatToolMixin,'_wait_for_tool_confirmation',AsyncMock(return_value=True))
+    monkeypatch.setattr(ws_manager,'wait_for_confirm',AsyncMock(return_value=True))
     harness=SimpleNamespace(_actor_enabled=False)
     async def confirm(call,context,decision):return await ChatToolMixin._confirm_tool_call(harness,call,context,decision,'output')
     executor.tool_confirmer=confirm

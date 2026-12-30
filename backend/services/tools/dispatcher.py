@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from contextvars import ContextVar
+from contextlib import contextmanager
 from typing import Any, Mapping, Protocol
 
 from .policy import ToolCall, ToolDecision
@@ -11,6 +12,26 @@ from .spec import ToolSpec, thaw
 
 
 _dispatch_call_id: ContextVar[str | None] = ContextVar("tool_dispatch_call_id", default=None)
+
+
+_start_observer = ContextVar("tool_start_observer", default=None)
+
+
+@contextmanager
+def observe_dispatch_start(observer):
+    token = _start_observer.set(observer)
+    try:
+        yield
+    finally:
+        _start_observer.reset(token)
+
+
+def _mark_started(approved):
+    approved.state.handler_started = True
+    observer = _start_observer.get()
+    if observer is not None:
+        # Never await presentation between consuming a permit and entering the handler.
+        observer(approved.call.call_id)
 
 
 def current_dispatch_call_id() -> str | None:
@@ -62,12 +83,12 @@ class ToolDispatcher:
         if approved.spec.executor_type == "mcp":
             if self._mcp_executor is None:
                 raise RuntimeError("MCP_EXECUTOR_NOT_CONNECTED")
-            approved.state.handler_started = True
+            _mark_started(approved)
             return await self._mcp_executor.execute(approved.spec, thaw(approved.call.arguments), approved.call.call_id)
         handler = self._handlers.get((approved.spec.executor_type, approved.spec.handler_key))
         if handler is None:
             raise ValueError(f"Unknown sync tool: {approved.call.name}")
-        approved.state.handler_started = True
+        _mark_started(approved)
         token = _dispatch_call_id.set(approved.call.call_id)
         try:
             return await handler(thaw(approved.call.arguments))

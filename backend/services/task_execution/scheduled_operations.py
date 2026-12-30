@@ -101,7 +101,7 @@ class ScheduledOperationLifecycle(ReachOperationLifecycle):
     def replay_result(self,write,call,context,decision):
         if write.operation.status not in {'accepted','completed'} or write.outcome!='replay':
             raise UncertainToolInvocationError('TASK_SCHEDULED_RECONCILIATION_REQUIRED')
-        return self._replayed(write.result,call,context,decision)
+        return self._replayed(write.result,call,context,decision,operation=write.operation)
 
     async def replay(self,call,context,decision):
         from dataclasses import replace

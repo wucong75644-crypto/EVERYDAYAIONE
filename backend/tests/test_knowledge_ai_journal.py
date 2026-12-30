@@ -435,3 +435,18 @@ def test_terminal_transition_uses_real_task_schema_and_captures_old_task_pause(j
         c.execute("UPDATE conversations SET scope_type='channel' WHERE id=%s", (cid,))
         c.execute("UPDATE tasks SET status='completed',completed_at=now() WHERE id=%s", (tid,))
         assert c.execute('SELECT task_status FROM kb_ai_events WHERE task_id=%s', (tid,)).fetchall() == [('paused',)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("personal", [True, False])
+async def test_replay_loses_old_preferences_when_scope_is_closed(monkeypatch, personal):
+    from types import SimpleNamespace
+    from services.knowledge_workspace.ai_journal import apply_preferences, preference_message
+
+    monkeypatch.setattr("api.routes.knowledge.enabled", lambda _: False)
+    handler = SimpleNamespace(_personal_context_allowed=personal, org_id="org")
+    stale = preference_message({"preferences": [{"body": "旧偏好"}]})
+    user = {"role": "user", "content": stale["content"]}
+    checkpoint = [stale, user]
+    assert await apply_preferences(checkpoint, handler, "user") == [user]
+    assert checkpoint == [stale, user]

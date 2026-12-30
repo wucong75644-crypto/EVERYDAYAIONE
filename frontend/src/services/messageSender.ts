@@ -1,3 +1,4 @@
+import { checkSend, pendingReply, registerSend, releaseUnconfirmedSend, sameOwner, sendOwner, settleSend } from './sendReceipts';
 import { startChatTiming, acceptChatTiming } from '../utils/chatTiming';
 /**
  * 统一消息发送器
@@ -70,6 +71,16 @@ export async function sendMessage(options: SendOptions): Promise<string> {
   const { conversationId, content, generationType, model, params,
     operation = 'send', originalMessageId, subscribeTask } = options;
 
+  const ordinary = operation === 'send' && (!generationType || generationType === 'chat');
+  const owner = options.expectedOwner ?? sendOwner();
+  if (!sameOwner(owner)) throw new ApiRequestError('SESSION_CHANGED', '账号或组织已切换，请重新核对。', 403);
+  if (operation !== 'send' && originalMessageId) {
+    const prior = pendingReply(conversationId, originalMessageId);
+    if (prior) {
+      if (await checkSend(prior, options)) return prior.clientTaskId;
+      throw new ApiRequestError('REPLY_UNCONFIRMED', '原请求待核实，请核对送达状态，未重复提交。', 409);
+    }
+  }
   // 生成上下文 ID 和时间戳
   const now = new Date();
   const identifiers = options.identifiers;
@@ -106,9 +117,12 @@ export async function sendMessage(options: SendOptions): Promise<string> {
     logger.info('messageSender', 'pre-subscribed to task', { clientTaskId: ctx.clientTaskId });
   }
 
+  const key = ordinary || operation !== 'send'
+    ? registerSend(conversationId, ctx, owner, operation !== 'send' ? originalMessageId : undefined)
+    : null;
   try {
     // Phase 2: 调用后端 API
-    const response = await requestWithIdempotentRetry({
+    const config: GenerateRequestConfig = {
       url: `/conversations/${conversationId}/messages/generate`,
       method: 'POST',
       timeout: 60000,
@@ -125,7 +139,14 @@ export async function sendMessage(options: SendOptions): Promise<string> {
         assistant_message_id: ctx.assistantMessageId,
         placeholder_created_at: ctx.placeholderCreatedAt,
       } as GenerateRequest,
-    });
+    };
+    const response = key
+      ? await request<MessageSendResponse>({ ...config, expectedOwner: owner })
+      : await requestWithIdempotentRetry(options.expectedOwner ? { ...config, expectedOwner: owner } : config);
+    if ((key || options.expectedOwner) && !sameOwner(owner)) {
+      if (key) settleSend(key);
+      return ctx.clientTaskId;
+    }
 
     logger.info('messageSender', 'API response received', {
       kind: response.kind || 'generation',
@@ -140,6 +161,7 @@ export async function sendMessage(options: SendOptions): Promise<string> {
 
     // Phase 3-5: 状态更新 + 任务创建 + task_id 验证
     processApiResponse(response, options, ctx);
+    if (key) settleSend(key);
 
     logger.info('messageSender', 'message sent successfully', {
       taskId: ctx.clientTaskId, backendTaskId: response.task_id,
@@ -150,16 +172,24 @@ export async function sendMessage(options: SendOptions): Promise<string> {
   } catch (error) {
     const apiError = error instanceof ApiRequestError ? error : toApiRequestError(error);
     const disposition = getSendFailureDisposition(apiError);
+    if (key) {
+      if (disposition === 'uncertain') {
+        if (await checkSend(key, options)) return ctx.clientTaskId;
+        releaseUnconfirmedSend(key);
+      }
+      settleSend(key, disposition === 'uncertain');
+    }
     const classifiedError = new ApiRequestError(
       apiError.code, apiError.message, apiError.status, apiError.details,
       apiError.transport, disposition,
     );
-    if (disposition !== 'uncertain') rollbackOnError(classifiedError, options, ctx);
+    if (disposition !== 'uncertain' && sameOwner(owner)) rollbackOnError(classifiedError, options, ctx);
     throw classifiedError;
   }
 }
 
 interface GenerateRequestConfig {
+  expectedOwner?: SendOptions['expectedOwner'];
   url: string;
   method: 'POST';
   timeout: number;

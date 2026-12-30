@@ -6,10 +6,13 @@ from uuid import uuid4
 
 import pytest
 
+from services.agent.file_listing_archive import archive_field
 from services.agent.tool_executor import ToolExecutor
 from services.file_executor import FileExecutor
+from services.handlers.chat_generate_mixin import extract_display_text, unpack_tool_result
 from services.handlers.resource_manifest import ResourceAsset, ResourceManifest
-from services.tools.resource_access import ResourceAccessBoundary, ResourceRule
+from services.tools.business_facts import project_messages
+from services.tools.resource_access import ResourceAccessBoundary, ResourceRule, listing_references, public_receipt
 from tests.test_file_target_execution import fixture
 from tests.test_tool_production_integration import invoke, tc, loop_for
 from tests.tool_runtime_support import IdentityDB
@@ -30,11 +33,29 @@ async def test_default_search_finds_current_history_and_workspace_once(fixture, 
     old = create('上传/2026-08/销售历史.csv')
     other = create('报表/销售汇总.csv')
     current(e, files, [fresh])
-    outputs = await invoke(entry, e, [tc('file_search', {'keyword': '销售'}, 'search')], monkeypatch)
-    text = str(outputs)
+    handler = AsyncMock(wraps=e._handlers['file_search'])
+    monkeypatch.setitem(e._handlers, 'file_search', handler)
+    result, = await invoke(entry, e, [tc('file_search', {'keyword': '销售'}, 'search')], monkeypatch)
+    handler.assert_awaited_once()
+    content = result if entry == 'loop' else unpack_tool_result(result)
+    text = content if isinstance(content, str) else '\n'.join(part['text'] for part in content if part['type'] == 'text')
+    if entry != 'loop':
+        assert extract_display_text(result) == text
+    assert '[已归档]' not in text
+    assert '_file_listing_archive' not in text
     for path in (fresh, old, other):
         assert text.count(str(path.relative_to(files.workspace_root))) == 1
-    assert text.count('resource_ref:') == 3
+    refs = listing_references(text)
+    assert text.count('resource_ref:') == len(set(refs)) == 3
+    if entry != 'loop':
+        # The private recovery index intentionally repeats paths and signed references.
+        raw = result.raw if entry == 'chat' else result
+        message = {'role': 'tool', 'content': content, **archive_field('file_search', raw)}
+        archive = message['_file_listing_archive']
+        assert '范围 workspace，原列表 3 项' in archive
+        retained = listing_references(archive)
+        assert len(retained) >= 2 and retained == refs[:len(retained)]
+        assert project_messages([message]) == [public_receipt(message)] == [{'role': 'tool', 'content': content}]
     e.tool_confirmer.assert_not_awaited()
 
 

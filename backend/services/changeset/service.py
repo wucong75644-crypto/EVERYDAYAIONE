@@ -18,6 +18,7 @@ from services.changeset.contracts import (
 from services.changeset.repository import (
     ChangeSetConcurrencyError,
     ChangeSetRepository,
+    require_commit_row,
 )
 from services.changeset.state_machine import is_terminal, require_transition
 
@@ -105,6 +106,7 @@ class ChangeSetService:
             }:
                 return winner
             raise
+        require_commit_row(committing, change_set_id, org_id, original=current)
         self.repository.record_check(
             change_set_id=change_set_id, org_id=org_id,
             check_type="approval", check_key="user_confirmation",
@@ -126,6 +128,7 @@ class ChangeSetService:
         current = self.repository.get(change_set_id, org_id)
         if ChangeSetStatus(current["status"]) is not ChangeSetStatus.COMMITTING:
             return current
+        require_commit_row(current, change_set_id, org_id)
         return await self._commit(
             current, org_id=org_id, actor_id=actor_id,
             actor_type=actor_type, adapter=adapter,
@@ -175,6 +178,7 @@ class ChangeSetService:
             if winner["status"] in {"committing", "applied"}:
                 return winner
             raise
+        require_commit_row(committing, change_set_id, org_id, original=current)
         return await self._commit(
             committing, org_id=org_id, actor_id=actor_id, actor_type="user", adapter=adapter,
         )

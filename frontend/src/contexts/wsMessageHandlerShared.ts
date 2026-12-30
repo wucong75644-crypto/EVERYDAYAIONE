@@ -60,15 +60,6 @@ export interface MessageStoreActions {
   updateContentBlock: (conversationId: string, toolCallId: string, updates: Partial<ToolStepPart>) => void;
   markForceRefresh: (conversationId: string) => void;
   setSuggestions: (conversationId: string, suggestions: string[]) => void;
-  setToolConfirmRequest: (request: {
-    toolCallId: string;
-    taskId: string;
-    conversationId: string;
-    toolName: string;
-    arguments: Record<string, unknown>;
-    description: string;
-    timeout: number;
-  } | null) => void;
 }
 
 export interface HandlerDeps {

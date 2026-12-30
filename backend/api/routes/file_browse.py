@@ -18,10 +18,12 @@ from loguru import logger
 from pydantic import BaseModel
 
 from api.deps import OrgCtx, ScopedDB
+from core.database import get_db
 from core.exceptions import AppException
+from services.websocket_manager import active_task_identity
 from services.file_upload import build_workspace_thumbnail_url
 
-from .file_common import WorkspaceFileItem, get_executor
+from .file_common import WorkspaceFileItem, get_executor, open_preview_file, resolve_preview_file
 
 router = APIRouter()
 
@@ -211,6 +213,18 @@ async def search_workspace(
     return WorkspaceSearchResponse(items=items, total=len(items))
 
 
+class _PreviewResponse(FileResponse):
+    """Keep range and attachment support while serving the authorized descriptor."""
+
+    def __init__(self, source, **kwargs):
+        self.source = source
+        super().__init__(path=f"/dev/fd/{source.fileno()}", **kwargs)
+
+    async def __call__(self, scope, receive, send):
+        with self.source:
+            await super().__call__(scope, receive, send)
+
+
 @router.get(
     "/workspace/preview",
     summary="代理读取 workspace 文件(iframe 预览 / 强制下载二合一)",
@@ -233,47 +247,15 @@ async def preview_workspace_file(
       - inline:    PDF/图片在 iframe / object 内嵌渲染
       - attachment: 浏览器触发下载(用于 PDF 等浏览器默认内嵌渲染的类型)
     """
-    if not path and not url:
-        raise AppException(
-            code="MISSING_PATH",
-            message="path 或 url 必须提供一个",
-            status_code=400,
-        )
-
+    if not await asyncio.to_thread(lambda: active_task_identity(get_db(), ctx.user_id, ctx.org_id)):
+        raise AppException(code="FILE_FORBIDDEN", message="无权查看该文件", status_code=403)
     executor = get_executor(ctx)
-
-    # 从 OSS CDN URL 反推 NAS 路径(由 resolve_safe_path 验证归属)
-    if url and not path:
-        from urllib.parse import unquote, urlparse
-        parsed = urlparse(url)
-        path_part = unquote(parsed.path.lstrip("/"))
-        if not path_part.startswith("workspace/"):
-            raise AppException(
-                code="INVALID_URL",
-                message="仅支持 workspace/ 前缀的 OSS URL",
-                status_code=400,
-            )
-        from core.config import get_settings
-        ws_base = Path(get_settings().file_workspace_root).resolve()
-        path = str(ws_base / path_part[len("workspace/"):])
-
-    target = executor.resolve_safe_path(path)
-
-    if not target.exists() or not target.is_file():
-        raise AppException(
-            code="FILE_NOT_FOUND",
-            message=f"文件不存在: {path}",
-            status_code=404,
-        )
-
+    target = resolve_preview_file(executor, path, url)
     media_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-    logger.info(
-        f"Workspace preview | user={ctx.user_id} | "
-        f"file={target.name} | disposition={disposition}"
-    )
-    return FileResponse(
-        path=str(target),
+    return _PreviewResponse(
+        open_preview_file(target, Path(executor.workspace_root)),
         media_type=media_type,
         filename=target.name,
         content_disposition_type=disposition,
+        headers={"Cache-Control": "private, no-store"},
     )

@@ -1,6 +1,38 @@
 # 工具可见性与发现盘点
 
-> 历史专题，保留该阶段的设计、范围和证据。现行职责与调用入口见 [平台架构与职责边界](TECH_平台架构与职责边界.md)。
+## 查找与浏览复核
+
+排查“目录里能看到，为什么这轮不能调”时，先取同一请求、同一轮、同一次采样实际发送的工具定义和托管记录，再核当前权限、查找回执、检查点及下一次实发。职责和调用链见[从能力到真实调用](TECH_平台架构与职责边界.md#从能力到真实调用)。模型可直接使用已提供且获准的工具，不必先查目录。
+
+| 要核对的现象 | 在隔离请求中如何复查 | 判据 |
+| --- | --- | --- |
+| 用途命中与精确名称不同 | 在 [查找入口](../../backend/services/handlers/chat/content_tools.py) 单传 `{"query":"file_search"}`，再单传用途。另将多动作工具收窄为只读 | 已提供工具按精确名称查到的动作取当轮实发与当前权限的交集。已审核的用途资料按可见动作正向匹配，不拼接不同动作。隐藏名称与不存在的名称不能借查找区分。前五项不代表完整目录。[排序反例](../../backend/tests/test_discovery_rank_21.py) · [动态动作](../../backend/tests/test_discovery_current_21.py) |
+| 查到多个工具，但只有部分进入候选 | 对照[逐项分类](../../backend/services/handlers/chat/discovery.py)和调用前后的 `candidate_versions`。用途结果为 `mixed` 时逐项查看 `status` | 仅 `check_next_turn` 新登记候选。已提供、托管和缺前置项均不借本次查询加载。检查点缺定义摘要或版本改变时不能据此恢复。新候选须等后续轮次实际提供，才可按对应定义提议调用。[混合结果](../../backend/tests/test_discovery_items_22.py) · [恢复](../../backend/tests/test_discovery_loading_22.py) |
+| 分类翻页是否改变后续能力 | 在 `find_available_tools` 单传 `{"mode":"browse"}`，从返回的 `categories` 选一个作为 `category`。续页保留原条件，将上一页的 `next_cursor` 原样作为 `cursor` 传回。另测混传 `query`、换分类和中途撤权 | 浏览的 `available` 仅表示可查找。稳定范围下无重漏，末页省略续页标识。冲突参数和越界游标拒绝，不自动重回首页。纯浏览前后候选及已加载集合不变，业务派发为零。业务列表另用各自翻页协议。[分页反例](../../backend/tests/test_catalog_browse.py) · [入口与检查点](../../backend/tests/test_catalog_lookup_23.py) |
+
+再做两组对照。将查找与本轮已提供、无依赖的合法读取交换顺序，核实[独立读取](../../backend/tests/test_discovery_batch_22.py)按原请求范围处理。随后撤权并重试，核实[历史候选](../../backend/tests/test_discovery_history_22.py)及[旧目录页](../../backend/tests/test_catalog_history_23.py)不会继续披露失权内容，原始回执仍可追溯。
+
+## 按动作查用法
+
+[工具定义](../../backend/services/tools/spec.py)分别声明使用前置条件、动作说明及可核单字段。目录仅按当轮定义和当前可见动作展示。例如[图片定义](../../backend/services/tools/definitions/media.py)声明稿件版本要求和查单字段。专属定义改变目录行为而公开参数未改时，维护者须同步更新 `catalog_revision`，使[旧候选版本](../../backend/services/handlers/chat/discovery.py)失效。版本匹配仍须复核当前权限。
+
+通过 `find_available_tools` 传 `{"mode":"usage","tool":"manage_scheduled_task","action":"list"}` 查列表动作。无动作区分时省略 `action`，例如 `{"mode":"usage","tool":"web_search"}`。用法请求不能混传 `query`、`category` 或 `cursor`。对照[入口与历史测试](../../backend/tests/test_usage_entry_24.py)，核实仅查用法时业务调用为零，撤销动作后重试不再发送旧参数和案例。
+
+- 先看 `status`。仅 `ready` 提供当前本地参数。`available` 表示可发现，`prerequisite` 表示尚有前置条件，`hosted` 表示由供应商托管。后者不提供本地调用样例。无权与不存在的请求核对 `error=unavailable`。
+- 再看 `example_status`。仅 `verified` 返回[合成正反例](../../backend/services/tools/definitions/usage.py)。核对当前公开结构与隔离的原生参数校验，正例应通过，反例应被拒绝。验证不执行示例，也不能证明真实业务已完成。`missing` 时没有适用专例，不能照搬旧版本。托管工具标为 `hosted`。
+- 对照[用法测试](../../backend/tests/test_catalog_usage_24.py)，把网页搜索反例中的 `q` 与正例的 `query` 对比，日期和来源应保持一致。文件检索用 `keyword`。反例的 `MODEL_TOOL_ARGUMENTS_INVALID` 和 `not_dispatched` 描述示例预期，不能据此对用户请求自动改参、重试或判定执行结果。
+
+## 按公开错误查恢复案例
+
+例如网页搜索收到参数错误，模型可以直接核对当前定义，也可以向 `find_available_tools` 传 `{"mode":"recovery","tool":"web_search","error_code":"MODEL_TOOL_ARGUMENTS_INVALID"}`。有动作时带原 `action`，同码有多笔时可带宿主回传的原调用 `call_id`。不混传查找、分类或分页条件，不接受自报的提交状态。
+
+1. **核实原调用。** [入口](../../backend/tests/test_recovery_entry_25.py)按当前可见范围提供说明。无权和不存在的工具或动作统一返回 `unavailable`。核对 `matched`，只有当前输入的宿主回执唯一匹配且定义仍适用，才可据此说明原调用状态。缺少证据、调用标识重复、版本变化或没有对应公开错误时，不从案例推断业务结果。
+2. **区分状态和示例。** 对照[恢复案例测试](../../backend/tests/test_recovery_guide_25.py)。`submission_state` 描述已关联的调用，`example_status=verified` 仅表示有适用的合成示例。网页搜索误传 `q` 时核对实际错误字段、未派发事实和当前参数，保留日期与来源。已停止纠错或次数耗尽时不提供改参例。无匹配示例不代表用户需要重述需求。
+3. **对照处理器和业务状态。** [ToolResult.recovery_code](../../backend/services/tools/result.py) 优先取错误标识。部分完成（`partial`）有公开反馈表认可的 `public_error_code` 时才据此提供查询标识。定时任务变更即使处理器成功返回，变更单仍在 `awaiting_approval` 时，面向模型的回执包含 `[TOOL_CONFIRMATION_REQUIRED outcome=confirmation_required]`。聊天在变更卡处停轮，等待原审批，不因此追加模型请求。处理器已运行且[业务事实](TECH_平台架构与职责边界.md#工具结果与业务状态)确认业务未派发时，保留两项事实，不套用派发前的参数修正例。若同时出现图片任务编号和未派发标记，则按未知处理。
+4. **核对已有影响。** 受理未知时核实是否接单，最终结果未知时核实执行结果，部分完成时保留已完成项。例如生图调用须在当前会话、组织和操作者范围内唯一对应当前任务已登记的图片任务，且本轮实际提供 `read_conversation_text` 的 `image_task_status` 时，才提示该途径。没有可核实的查单途径就说明限制。查例本身不查询原单、不提交任务，也不提供重发授权。
+
+<!-- docs:history -->
+## 历史投影与设计依据
 
 2026-11-13 · 本地代码基线 cf0c1625。逐项表由现有 ToolSpec、Registry、ToolPolicy 和聊天 prepare_tool_turn 生成。使用隔离的合成账号、显式功能开关和内存参数，未访问生产、未调用模型或业务工具。✓ 表示在该场景的注册工具投影中有真实参数定义。后续主循环仍能因知识直答、任务阶段、Skill 协议及恢复状态缩小投影。本表不代表生产账号的实时清单。
 

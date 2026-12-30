@@ -20,7 +20,7 @@ export interface InputControlsProps {
   prompt: string;
   onPromptChange: (value: string) => void;
   onSubmit: () => void;
-  onAudioSubmit?: (audioBlob: Blob) => void;
+  audioEnabled?: boolean;
   onKeyDown: (event: KeyboardEvent) => void;
   isSubmitting: boolean;
   sendButtonDisabled: boolean;

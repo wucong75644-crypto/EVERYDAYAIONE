@@ -4,6 +4,10 @@
 提供 workspace 路由共用的 schema、常量和工厂函数。
 """
 
+import os
+import stat
+from contextlib import ExitStack
+from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional
 
 from pydantic import BaseModel, Field
@@ -82,3 +86,57 @@ def get_executor(ctx: OrgCtx) -> "FileExecutor":
         user_id=ctx.user_id,
         org_id=ctx.org_id,
     )
+
+
+def resolve_preview_file(executor: "FileExecutor", path: Optional[str], url: Optional[str]):
+    """Resolve a single local locator. A URL never grants access or initiates a fetch."""
+    from urllib.parse import unquote, urlsplit
+
+    if (path is None) == (url is None) or not (path or url or "").strip():
+        raise AppException(code="MISSING_PATH", message="请仅提供一个文件路径或链接", status_code=400)
+    if url is not None:
+        from core.config import get_settings
+        try:
+            parsed = urlsplit(url)
+            prefix = "/workspace/"
+            if parsed.scheme not in ("http", "https") or not parsed.hostname or not parsed.path.startswith(prefix):
+                raise ValueError
+            key = Path(unquote(parsed.path[len(prefix):], errors="strict"))
+            if key.is_absolute() or ".." in key.parts:
+                raise ValueError
+            path = str(Path(get_settings().file_workspace_root).resolve() / key)
+        except ValueError:
+            raise AppException(code="INVALID_URL", message="仅支持工作区文件链接", status_code=400) from None
+    try:
+        target = executor.resolve_safe_path(path)
+        if target.is_file():
+            return target
+    except PermissionError:
+        raise AppException(code="FILE_FORBIDDEN", message="无权查看该文件", status_code=403) from None
+    except (OSError, ValueError, RuntimeError):
+        pass
+    raise AppException(code="FILE_NOT_FOUND", message="文件不可用", status_code=404)
+
+
+def open_preview_file(target: Path, root: Path):
+    """Pin a regular file without following links swapped after path validation."""
+    try:
+        relative = target.relative_to(root)
+        with ExitStack() as stack:
+            directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, directory)
+            for part in relative.parts[:-1]:
+                directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                stack.callback(os.close, directory)
+            fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            source = os.fdopen(fd, "rb")
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or not os.path.samestat(info, target.lstat()):
+                    raise OSError
+                return source
+            except BaseException:
+                source.close()
+                raise
+    except (OSError, ValueError):
+        raise AppException(code="FILE_CHANGED", message="文件已变更或不可用", status_code=409) from None

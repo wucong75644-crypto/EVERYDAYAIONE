@@ -6,7 +6,7 @@ from uuid import UUID
 from services.conversation_state import ConversationStopRequested
 from services.tools.spec import thaw
 from .contracts import Artifact,TaskError
-from .operation_store import TaskOperationPersistenceError
+from .operation_store import TaskOperationPersistenceError, rejection_source
 from .reach_operations import ReachOperationLifecycle
 from .reducer import digest,ready_steps
 
@@ -39,7 +39,7 @@ def phase(result):
     value=result.metadata.get('code_execution',{})
     code=thaw(result.audit.get('args',{})).get('code')
     if not isinstance(code,str) or value.get('code_sha256')!=hashlib.sha256(code.encode()).hexdigest():return 'unknown'
-    if value.get('phase')=='not_started' and result.status=='error':return 'not_started'
+    if value.get('phase')=='not_started' and rejection_source(result)=='sandbox':return 'not_started'
     if (value.get('phase')=='finished' and value.get('kernel_status') in {'ok','error'}
         and value.get('request_id') and result.status in {'success','error'}):return 'finished'
     return 'unknown'
@@ -73,8 +73,13 @@ class SandboxOperationLifecycle(ReachOperationLifecycle):
         existing=next((op for op in self.runtime.task_execution_state.operations if op.effect_key==key and op.effect_version==version),None)
         if existing is None:
             if self.recovery_only:
+                from .pending_batch import matches_proposal
                 from services.tools.result import UncertainToolInvocationError
-                raise UncertainToolInvocationError('ACTOR_RECOVERY_UNRECORDED_EFFECT')
+                if (str(self.handler._actor_turn_id) != str(self.runtime.turn_id)
+                        or not matches_proposal(self.runtime, call.call_id, call.name, thaw(call.arguments))):
+                    raise UncertainToolInvocationError('ACTOR_RECOVERY_UNRECORDED_EFFECT')
+                # The normal begin still fences the owner and reserves the effect.
+                self.recovery_only = False
             return None
         async with self.runtime.task_operation_lock:
             if existing.status=='failed_before_dispatch':
@@ -161,7 +166,9 @@ def import_result(state,operation,record,*,kind,index,context,registry,owner_tas
         else:raise ValueError()
     except (ValueError,TypeError,KeyError,AttributeError,IndexError):raise TaskError('TASK_SANDBOX_RESULT_UNVERIFIED') from None
     identity=digest([operation.id,kind,index,checksum])
+    from .native_files import workspace_file_key
     artifact=Artifact(id='sandbox-'+identity[:32],kind=kind,reference='sandbox-result:'+operation.id+':'+str(index),sha256=checksum,
+        workspace_file_key=workspace_file_key(state, value) if kind == 'file' else None,
         source_task_id=operation.owner_task_id,delivery_task_id=UUID(str(owner_task_id)),source_call_id=operation.invocation_id,
         step_id=operation.step_id,inline_text=text,validations=('artifact.exists',VALIDATOR))
     return artifact,value

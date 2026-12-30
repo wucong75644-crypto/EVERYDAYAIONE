@@ -228,7 +228,26 @@ export default function KnowledgeCanvas() {
   };
   const quickInput = useRef<TitleEditorHandle | null>(null);
   const clickCaret=useRef<number|undefined>(undefined);
-  const typingCaret=useRef(false),imeActive=useRef(false),imeEndAt=useRef(-Infinity),imeCanvasNode=useRef<string|null>(null);
+  const typingCaret=useRef(false),imeActive=useRef(false),imeCanvasNode=useRef<string|null>(null);
+  // A confirming Enter can be delivered again after compositionend. Only suppress
+  // that echo in the same editor, never a new press after keyup or a pointer choice.
+  const confirmingEnter = useRef<EventTarget | null>(null);
+  const clearConfirmation = () => { confirmingEnter.current = null; };
+  const startComposition = () => { clearConfirmation(); imeActive.current = true; };
+  const finishComposition = () => { imeActive.current = false; imeCanvasNode.current = null; };
+  const handleEditorKey = (e: React.KeyboardEvent) => {
+    e.stopPropagation();
+    const enter = e.key === 'Enter' || e.code === 'Enter' || e.code === 'NumpadEnter';
+    if (e.nativeEvent.isComposing || imeActive.current) {
+      confirmingEnter.current = enter ? e.target : null;
+      return true;
+    }
+    const echo = enter && confirmingEnter.current === e.target;
+    clearConfirmation();
+    if (e.keyCode === 229) return true;
+    if (echo) e.preventDefault();
+    return echo || e.repeat;
+  };
   const mountQuickInput = useCallback((input: TitleEditorHandle | null) => { quickInput.current = input; input?.focus({ preventScroll: true }); if(typingCaret.current){input?.setSelectionRange(input.value.length,input.value.length);typingCaret.current=false;}else if(input){const range=editSelection(input.value,false);const offset=clickCaret.current;input.setSelectionRange(offset??range.start,offset??range.end);clickCaret.current=undefined;} }, []);
   const mountContentInput=useCallback((input:HTMLTextAreaElement|null)=>mountQuickInput(input as unknown as TitleEditorHandle),[mountQuickInput]);
   const quickSaving = useRef(false); const cancelQuick = useRef(false);
@@ -1241,11 +1260,13 @@ export default function KnowledgeCanvas() {
     return {left:(position.left-card.x)/pan.z,top:(position.top-card.y)/pan.z,maxWidth:Math.max(80,((area?.width??1000)-24)/pan.z)};
   };
   const renderTopicImage=(n:KnowledgeNode)=>(n.canvas_data?.image&&<CanvasNodeImage node={n} zoom={pan.z} disabled={historyBlocked||!writable(n)||!chosen.has(n.id)} onResize={width=>{if(n.canvas_data?.image)void saveAnnotations([{node:n,data:{...n.canvas_data,image:{...n.canvas_data.image,width}}}]);}} onRemove={writable(n)&&!historyBlocked?()=>void saveAnnotations([{node:n,data:{...n.canvas_data,image:null}}]):undefined} onPreview={(src,release)=>{if(!browseBlocked)setImageView({identity,id:n.id,src,release,key:n.canvas_data!.image!.binding_id+':'+n.canvas_data!.image!.revision,title:n.title});else release?.();}}/>);
-  const renderQuickEditor=(inline:boolean)=>(quick && <div className={inline?"kc-inline-title":"kc-quick kc-node"} style={inline?undefined:{...quickTitleStyle(quick),width:topicSize({id:'draft',node_id:'draft',container_id:quick.container,parent_id:quick.parent,kind:'topic',title:quick.title||'主题',revision:1,layout_revision:1,x:0,y:0,canvas_data:{style:{...defaultStyle,font_size:newTopicFont(quick.parent,quick.container)}}}).width,left:quick.position.x,top:quick.position.y}} onPointerDown={e => e.stopPropagation()} onDoubleClick={e => e.stopPropagation()} onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget as Node)&&!cancelQuick.current&&!imeActive.current)void saveQuick();}}>
+  const renderQuickEditor=(inline:boolean)=>(quick && <div className={inline?"kc-inline-title":"kc-quick kc-node"} style={inline?undefined:{...quickTitleStyle(quick),width:topicSize({id:'draft',node_id:'draft',container_id:quick.container,parent_id:quick.parent,kind:'topic',title:quick.title||'主题',revision:1,layout_revision:1,x:0,y:0,canvas_data:{style:{...defaultStyle,font_size:newTopicFont(quick.parent,quick.container)}}}).width,left:quick.position.x,top:quick.position.y}} onPointerDown={e => e.stopPropagation()} onDoubleClick={e => e.stopPropagation()}
+          onKeyUpCapture={clearConfirmation} onPointerDownCapture={clearConfirmation} onBlurCapture={clearConfirmation}
+          onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget as Node)&&!cancelQuick.current&&!imeActive.current)void saveQuick();}}>
             <label htmlFor="kc-quick-title">{quick.wrap?'插入父主题':quick.node ? '修改标题' : '新主题'}</label>
-            {!quick.node&&!quick.wrap?<textarea ref={mountContentInput} id="kc-quick-title" aria-label="新节点内容" placeholder="主题" style={quickTitleStyle(quick)} value={quick.title} maxLength={200} readOnly={pending||!!unconfirmed.current} onChange={e=>{if(!pending&&!unconfirmed.current)setQuick(q=>q?{...q,title:e.target.value}:q);}} onCompositionStart={()=>{imeActive.current=true;}} onCompositionEnd={()=>{imeActive.current=false;imeEndAt.current=Date.now();}} onKeyDown={e=>{e.stopPropagation();if(e.nativeEvent.isComposing||imeActive.current||e.keyCode===229||e.repeat||(e.key==='Enter'&&Date.now()-imeEndAt.current<30))return;if(e.key==='Escape'&&!pending){e.preventDefault();cancelQuick.current=true;setQuick(null);}else if(e.key==='Enter'&&!e.shiftKey&&!e.metaKey&&!e.ctrlKey&&!e.altKey&&!pending){e.preventDefault();void saveQuick();}else if(e.key==='Tab'&&!pending){e.preventDefault();void saveQuick('child');}}}/>:<RichTitleEditor contextualTools toolsRef={inline?titleToolsMeasure.ref:undefined} toolsStyle={inline?inlineToolsStyle():undefined} key={`${quick.container}:${quick.position.x}:${quick.position.y}`} ref={mountQuickInput} id="kc-quick-title" label={quick.wrap?'父主题标题':quick.node?'节点标题':'新主题标题'} text={quick.title} format={quick.titleFormat} style={quickTitleStyle(quick)} onChange={(title,titleFormat)=>setQuick(q=>q?{...q,title,titleFormat}:q)}
-              onCompositionStart={()=>{imeActive.current=true;}} onCompositionEnd={()=>{imeActive.current=false;imeCanvasNode.current=null;imeEndAt.current=Date.now();}}
-              onKeyDown={e=>{e.stopPropagation();if(e.nativeEvent.isComposing||imeActive.current||e.keyCode===229||e.repeat||(e.key==='Enter'&&Date.now()-imeEndAt.current<30))return;
+            {!quick.node&&!quick.wrap?<textarea ref={mountContentInput} id="kc-quick-title" aria-label="新节点内容" placeholder="主题" style={quickTitleStyle(quick)} value={quick.title} maxLength={200} readOnly={pending||!!unconfirmed.current} onChange={e=>{if(!pending&&!unconfirmed.current)setQuick(q=>q?{...q,title:e.target.value}:q);}} onCompositionStart={startComposition} onCompositionEnd={finishComposition} onKeyDown={e=>{if(handleEditorKey(e))return;if(e.key==='Escape'&&!pending){e.preventDefault();cancelQuick.current=true;setQuick(null);}else if(e.key==='Enter'&&!e.shiftKey&&!e.metaKey&&!e.ctrlKey&&!e.altKey&&!pending){e.preventDefault();void saveQuick();}else if(e.key==='Tab'&&!pending){e.preventDefault();void saveQuick('child');}}}/>:<RichTitleEditor contextualTools toolsRef={inline?titleToolsMeasure.ref:undefined} toolsStyle={inline?inlineToolsStyle():undefined} key={`${quick.container}:${quick.position.x}:${quick.position.y}`} ref={mountQuickInput} id="kc-quick-title" label={quick.wrap?'父主题标题':quick.node?'节点标题':'新主题标题'} text={quick.title} format={quick.titleFormat} style={quickTitleStyle(quick)} onChange={(title,titleFormat)=>setQuick(q=>q?{...q,title,titleFormat}:q)}
+              onCompositionStart={startComposition} onCompositionEnd={finishComposition}
+              onKeyDown={e=>{if(handleEditorKey(e))return;
                 if(e.key==='Escape'&&!pending){e.preventDefault();cancelQuick.current=true;setQuick(null);focusCanvas();}
                 if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey&&(e.key==='Enter'||e.key==='Tab')){e.preventDefault();void saveQuick((quick.node||quick.fromLine||quick.wrap)&&e.key==='Enter'?undefined:e.key==='Tab'?'child':'sibling');}
               }}/>}

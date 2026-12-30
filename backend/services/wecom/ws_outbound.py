@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from core.database_guard import require_database_ready
+import asyncio
 import json
 import time
 import uuid
@@ -95,9 +97,40 @@ class WecomOutboundMixin:
         })
         return self.is_connected
 
+    async def send_proactive_receipt(self, chatid: str, msgtype: str, content: dict) -> str:
+        socket = self._ws
+        if socket is None or not self.is_connected:
+            return "retryable"
+        req_id = f"delivery_{uuid.uuid4().hex}"
+        ack = asyncio.get_running_loop().create_future()
+        self._pending_delivery[req_id] = (socket, ack)
+        try:
+            require_database_ready()
+            await socket.send(json.dumps({
+                "cmd": WecomCommand.SEND_MSG,
+                "headers": {"req_id": req_id},
+                "body": {"chatid": chatid, "msgtype": msgtype, msgtype: content},
+            }))
+            return await asyncio.wait_for(ack, timeout=10)
+        except Exception:
+            # The peer may have consumed the bytes before the disconnect.
+            return "unknown"
+        finally:
+            self._pending_delivery.pop(req_id, None)
+
+    def _delivery_ack(self, socket, req_id: str, data: dict) -> bool:
+        pending = self._pending_delivery.get(req_id)
+        if not pending or pending[0] is not socket or self._ws is not socket:
+            return False
+        code = data.get("errcode")
+        if not pending[1].done() and type(code) is int:
+            pending[1].set_result("accepted" if code == 0 else "rejected")
+        return True
+
     async def _safe_send(self, msg: dict) -> None:
         try:
             if self._ws and self.is_connected:
+                require_database_ready()
                 await self._ws.send(json.dumps(msg))
         except Exception as error:
             logger.warning(f"Wecom WS send failed: {error}")

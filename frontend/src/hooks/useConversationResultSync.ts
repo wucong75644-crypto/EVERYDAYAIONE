@@ -1,14 +1,17 @@
-import { useEffect } from 'react';
-import { getMessages } from '../services/message';
+import { useEffect, useRef } from 'react';
 import { useMessageStore, normalizeMessage } from '../stores/useMessageStore';
+import { taskRecoveryContext } from '../utils/taskRestoration';
+import { mergeLatest, readLatestMessages } from '../utils/messageHistory';
 import { logger } from '../utils/logger';
 
 /** Reconcile durable messages without replacing loaded history or active streams. */
 export function useConversationResultSync(connected: boolean, orgId: string | null) {
+  const wake = useRef<(reconnect: boolean) => void>(() => {});
   useEffect(() => {
     let disposed = false;
     let pending = false;
     let requested = false;
+    let reconnectPending = false;
     const controller = new AbortController();
     const sync = async () => {
       if (disposed || document.visibilityState === 'hidden') return;
@@ -17,46 +20,46 @@ export function useConversationResultSync(connected: boolean, orgId: string | nu
       const id = initial.currentConversationId;
       const cached = id ? initial.getCachedMessages(id) : null;
       // Initial loading belongs to MessageArea, not this reconciliation path.
-      if (!id || !cached?.messages.length) return;
+      if (!id || !cached) return;
+      const scope = taskRecoveryContext();
       pending = true;
       try {
-        const boundary = new Set(cached.messages.map(message => message.id));
-        const fetched: ReturnType<typeof normalizeMessage>[] = [];
-        let beforeId: string | undefined;
-        // Walk back to cached history when an absence spans multiple pages.
-        while (!disposed) {
-          const response = await getMessages(id, 30, 0, beforeId, controller.signal);
-          if (disposed) return;
-          fetched.push(...response.messages.map(normalizeMessage));
-          if (response.messages.some(message => boundary.has(message.id)) || response.messages.length < 30) break;
-          const next = response.messages.at(-1)?.id;
-          if (!next || next === beforeId) break;
-          beforeId = next;
-        }
-        if (disposed) return;
+        const isCurrent = () => !disposed && scope === taskRecoveryContext() &&
+          useMessageStore.getState().currentConversationId === id;
+        const response = await readLatestMessages(id, scope, isCurrent, { signal: controller.signal });
+        if (!response || !isCurrent()) return;
+        const fetched = response.messages.map(normalizeMessage);
         const store = useMessageStore.getState();
         const current = store.getCachedMessages(id);
-        if (!current) return;
-        const known = new Set(current.messages.map(message => message.id));
+        if (!current || current.messages !== cached.messages ||
+            store.streamingMessages !== initial.streamingMessages) return;
+        const known = new Map(current.messages.map(message => [message.id, message]));
         const incoming = fetched.reverse().filter(message => {
-          if (known.has(message.id)) return false;
-          known.add(message.id);
-          return true;
+          const previous = known.get(message.id);
+          if (message.id === store.streamingMessages.get(id)) return false;
+          if (!previous) return true;
+          // A tab completion may finish an existing placeholder. Do not
+          // overwrite same-revision edits to an already settled message.
+          return (message.context_revision ?? -1) > (previous.context_revision ?? -1)
+            || (['pending', 'streaming'].includes(previous.status)
+              && ['completed', 'failed', 'interrupted'].includes(message.status));
         });
         if (incoming.length) {
-          // Existing IDs remain untouched: a concurrent token stream or form
-          // update must never be rolled back by a slower history response.
-          store.setMessagesForConversation(id, [...current.messages, ...incoming].sort(
-            (a, b) => Date.parse(a.created_at) - Date.parse(b.created_at),
-          ), current.hasMore);
-          if (store.currentConversationId !== id) store.markConversationUnread(id);
+          store.setMessagesForConversation(id, mergeLatest(current.messages, incoming), current.hasMore);
         }
+        reconnectPending = false;
         store.clearForceRefresh(id);
       } catch (error) {
         if (!disposed) logger.error('conversationSync', 'Message reconciliation failed', error);
       } finally {
         pending = false;
-        if (requested && !disposed) { requested = false; void sync(); }
+        // A reconnect joins a valid read. If that read failed or became
+        // stale, the new connection still needs its own reconciliation.
+        if ((requested || reconnectPending) && !disposed) {
+          requested = false;
+          reconnectPending = false;
+          void sync();
+        }
       }
     };
     const unsubscribe = useMessageStore.subscribe((state, previous) => {
@@ -66,20 +69,33 @@ export function useConversationResultSync(connected: boolean, orgId: string | nu
         void sync();
       }
     });
-    const onVisible = () => { void sync(); };
+    const onVisible = () => { if (!pending) void sync(); };
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('online', onVisible);
-    // Reconnection/initial connection catches events missed before subscription.
+    wake.current = reconnect => {
+      if (!pending) void sync();
+      else if (reconnect) reconnectPending = true;
+    };
     void sync();
-    // Healthy sockets use events; only disconnected clients need polling.
-    const timer = !connected ? window.setInterval(onVisible, 30_000) : undefined;
     return () => {
       disposed = true;
       controller.abort();
       unsubscribe();
       document.removeEventListener('visibilitychange', onVisible);
       window.removeEventListener('online', onVisible);
-      if (timer !== undefined) window.clearInterval(timer);
+      wake.current = () => {};
     };
-  }, [connected, orgId]);
+  }, [orgId]);
+
+  // Only the polling schedule belongs to the socket. An online event can
+  // already be fetching older pages when the socket becomes connected.
+  const previousConnection = useRef(connected);
+  useEffect(() => {
+    const reconnected = connected && !previousConnection.current;
+    previousConnection.current = connected;
+    if (reconnected) wake.current(true);
+    if (connected) return;
+    const timer = window.setInterval(() => wake.current(false), 30_000);
+    return () => window.clearInterval(timer);
+  }, [connected]);
 }

@@ -3,14 +3,16 @@ Office 文档转 PDF 预览路由
 
 支持的输入：pptx / ppt / doc（docx 走前端 mammoth.js，不经此处）
 转换工具：LibreOffice headless (`soffice --headless --convert-to pdf`)
-缓存策略：OSS 上 `workspace-preview-cache/{md5(workspace_path)}_{mtime}.pdf`
-        — mtime 变化即缓存失效；OSS lifecycle 自动清理旧版本
+缓存仅使用按主体、源文件与版本分隔的 v2 对象。
 
 返回：直接 stream PDF（带 inline disposition），让前端 iframe / PDF.js 渲染
 """
 
 import asyncio
 import hashlib
+import json
+import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -22,9 +24,11 @@ from loguru import logger
 from pydantic import BaseModel, Field
 
 from api.deps import OrgCtx
+from core.database import get_db
 from core.exceptions import AppException, ValidationError
+from services.websocket_manager import active_task_identity
 
-from .file_common import get_executor
+from .file_common import get_executor, open_preview_file, resolve_preview_file
 
 router = APIRouter()
 
@@ -38,17 +42,34 @@ CACHE_KEY_PREFIX = "workspace-preview-cache"
 
 class PreviewRenderRequest(BaseModel):
     """Office 文档转 PDF 请求"""
-    workspace_path: str = Field(..., description="待预览文件的 workspace 相对路径", max_length=500)
+    workspace_path: str | None = Field(default=None, max_length=500)
+    url: str | None = Field(default=None, max_length=2048)
 
 
-def _md5_path(workspace_path: str) -> str:
-    """workspace_path → 32 字符 md5"""
-    return hashlib.md5(workspace_path.encode("utf-8")).hexdigest()
+def _version(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _cache_key(workspace_path: str, mtime: int) -> str:
-    """OSS 缓存 key：md5(path) + mtime 联合作为版本"""
-    return f"{CACHE_KEY_PREFIX}/{_md5_path(workspace_path)}_{mtime}.pdf"
+def _snapshot(target, root, ctx, copy):
+    """Open each component beneath the workspace without following replaced links."""
+    relative = target.relative_to(root)
+    digest = hashlib.sha256()
+    with open_preview_file(target, root) as src, copy.open("xb") as output:
+        fd = src.fileno()
+        info = os.fstat(fd)
+        version = _version(info)
+        digest.update(json.dumps([ctx.user_id, ctx.org_id, str(root), str(relative), version]).encode())
+        remaining = info.st_size
+        while remaining:
+            chunk = src.read(min(1024 * 1024, remaining))
+            if not chunk:
+                raise OSError
+            digest.update(chunk)
+            output.write(chunk)
+            remaining -= len(chunk)
+        if _version(os.fstat(fd)) != version:
+            raise OSError
+    return version, f"{CACHE_KEY_PREFIX}/v2/{digest.hexdigest()}.pdf"
 
 
 def _convert_to_pdf_sync(src: Path) -> bytes:
@@ -59,21 +80,24 @@ def _convert_to_pdf_sync(src: Path) -> bytes:
         TimeoutError: 转换超时（默认 60s）
         RuntimeError: 转换进程失败
     """
+    binary = shutil.which("libreoffice") or shutil.which("soffice")
+    if not binary:
+        raise RuntimeError("未安装 LibreOffice")
     with tempfile.TemporaryDirectory(prefix="lo-convert-") as outdir:
-        # libreoffice --headless --convert-to pdf src --outdir outdir
+        # An isolated profile prevents forwarding the document to another running instance.
+        profile = (Path(outdir) / "profile").as_uri()
         try:
             subprocess.run(
-                ["libreoffice", "--headless", "--convert-to", "pdf", str(src), "--outdir", outdir],
+                [binary, f"-env:UserInstallation={profile}", "--headless",
+                 "--convert-to", "pdf", str(src), "--outdir", outdir],
                 check=True,
-                capture_output=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 timeout=LIBREOFFICE_TIMEOUT,
             )
         except subprocess.TimeoutExpired:
             raise TimeoutError(f"转换超时（>{LIBREOFFICE_TIMEOUT}s）")
-        except subprocess.CalledProcessError as e:
-            raise RuntimeError(
-                f"libreoffice 转换失败: rc={e.returncode}, stderr={e.stderr[:200] if e.stderr else ''}"
-            )
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            raise RuntimeError("libreoffice 转换失败") from None
 
         # 输出文件：outdir/{src 文件名去扩展名}.pdf
         out_pdf = Path(outdir) / f"{src.stem}.pdf"
@@ -87,77 +111,58 @@ def _convert_to_pdf_sync(src: Path) -> bytes:
     summary="把 Office 文档（pptx/ppt/doc）转 PDF 用于浏览器预览",
 )
 async def render_office_to_pdf(ctx: OrgCtx, body: PreviewRenderRequest):
-    """
-    转换流程：
-    1. 解析 workspace 路径 → NAS 绝对路径（resolve_safe_path 防越权）
-    2. 计算缓存 key（md5(path) + mtime）
-    3. OSS 命中缓存 → 直接 stream
-    4. 未命中 → libreoffice 转换 → 上传 OSS 缓存 → stream
-    """
+    """Authorize the original file before every lookup, including cache hits."""
+    try:
+        return await asyncio.to_thread(_render, ctx, body)
+    except TimeoutError:
+        raise AppException(code="CONVERT_TIMEOUT", message="转换超时", status_code=504) from None
+    except (OSError, ValueError):
+        raise AppException(code="FILE_CHANGED", message="文件已变更或不可用", status_code=409) from None
+    except RuntimeError:
+        raise AppException(code="CONVERT_FAILED", message="文件转换失败，请下载查看", status_code=500) from None
+
+
+def _render(ctx, body):
     from services.oss_service import get_oss_service
 
     executor = get_executor(ctx)
-    target = executor.resolve_safe_path(body.workspace_path)
-    if not target.exists() or not target.is_file():
-        raise AppException(
-            code="FILE_NOT_FOUND",
-            message=f"文件不存在: {body.workspace_path}",
-            status_code=404,
-        )
+    target = resolve_preview_file(executor, body.workspace_path, body.url)
+    if target.suffix[1:].lower() not in SUPPORTED_OFFICE_EXTS:
+        raise ValidationError(message="不支持的转换类型")
+    root = Path(executor.workspace_root)
 
-    ext = target.name.rsplit(".", 1)[-1].lower() if "." in target.name else ""
-    if ext not in SUPPORTED_OFFICE_EXTS:
-        raise ValidationError(
-            message=f"不支持的转换类型: .{ext}。仅支持: {sorted(SUPPORTED_OFFICE_EXTS)}",
-        )
+    def recheck():
+        current = resolve_preview_file(executor, body.workspace_path, body.url)
+        if current != target or _version(current.stat()) != version:
+            raise OSError
+        if not active_task_identity(get_db(), ctx.user_id, ctx.org_id):
+            raise AppException(code="FILE_FORBIDDEN", message="无权查看该文件", status_code=403)
 
-    mtime = int(target.stat().st_mtime)
-    cache_key = _cache_key(body.workspace_path, mtime)
-    oss = get_oss_service()
+    with tempfile.TemporaryDirectory(prefix="office-source-") as tmp:
+        source = Path(tmp) / ("source" + target.suffix)
+        version, key = _snapshot(target, root, ctx, source)
+        recheck()
+        oss = get_oss_service()
+        cached = None
+        try:
+            if oss.bucket.object_exists(key):
+                cached = oss.bucket.get_object(key).read()
+        except Exception:
+            logger.warning("Office preview cache lookup failed")
+        if cached is not None:
+            recheck()
+            return _stream_pdf(cached, target.name)
 
-    # 1) OSS 缓存命中（直接调 bucket，OSSService 未暴露 get_object 包装）
-    try:
-        if await asyncio.to_thread(oss.bucket.object_exists, cache_key):
-            obj = await asyncio.to_thread(oss.bucket.get_object, cache_key)
-            cached_bytes = await asyncio.to_thread(obj.read)
-            logger.info(
-                f"Office preview cache HIT | user={ctx.user_id} | path={body.workspace_path} | cache_key={cache_key}"
-            )
-            return _stream_pdf(cached_bytes, target.name)
-    except Exception as e:
-        logger.debug(f"OSS cache lookup failed: {e}")
-
-    # 2) 转换（同步阻塞 → 线程池）
-    logger.info(
-        f"Office preview convert START | user={ctx.user_id} | path={body.workspace_path} | size={target.stat().st_size}"
-    )
-    try:
-        pdf_bytes = await asyncio.to_thread(_convert_to_pdf_sync, target)
-    except TimeoutError as e:
-        raise AppException(code="CONVERT_TIMEOUT", message=str(e), status_code=504)
-    except RuntimeError as e:
-        logger.error(f"libreoffice convert failed: {e}")
-        raise AppException(
-            code="CONVERT_FAILED",
-            message="文件转换失败，请下载查看",
-            status_code=500,
-        )
-
-    # 3) 上传 OSS 缓存（失败不致命，直接调 bucket.put_object）
-    try:
-        await asyncio.to_thread(
-            oss.bucket.put_object,
-            cache_key,
-            pdf_bytes,
-            headers={"Content-Type": "application/pdf"},
-        )
-        logger.info(
-            f"Office preview cache STORE | path={body.workspace_path} | cache_key={cache_key} | size={len(pdf_bytes)}"
-        )
-    except Exception as e:
-        logger.warning(f"OSS cache store failed: {e}")
-
-    return _stream_pdf(pdf_bytes, target.name)
+        pdf = _convert_to_pdf_sync(source)
+        recheck()
+        try:
+            oss.bucket.put_object(key, pdf, headers={
+                "Content-Type": "application/pdf", "x-oss-object-acl": "private",
+            })
+        except Exception:
+            logger.warning("Office preview cache store failed")
+        recheck()
+        return _stream_pdf(pdf, target.name)
 
 
 def _stream_pdf(pdf_bytes: bytes, source_name: str) -> StreamingResponse:
@@ -171,6 +176,6 @@ def _stream_pdf(pdf_bytes: bytes, source_name: str) -> StreamingResponse:
     encoded_name = quote(pdf_name)
     headers = {
         "Content-Disposition": f"inline; filename*=UTF-8''{encoded_name}",
-        "Cache-Control": "private, max-age=300",
+        "Cache-Control": "private, no-store",
     }
     return StreamingResponse(iter_bytes(), media_type="application/pdf", headers=headers)

@@ -15,7 +15,7 @@ from loguru import logger
 from api.deps import Database
 from core.config import get_settings
 from services.adapters.base import (
-    ModelProvider,
+    ModelProvider, TaskStatus,
 )
 from services.adapters.kie.image_adapter import KieImageAdapter
 from services.adapters.kie.video_adapter import KieVideoAdapter
@@ -221,6 +221,21 @@ async def handle_webhook(
             content={"error": f"No parser for type: {task_type}"},
         )
 
+    # Dedicated lifecycle handlers retain their own expiry and billing policies.
+    from services.handlers.chat_image_lifecycle import is_chat_image
+    from services.handlers.native_video_queue import is_native_video
+    ordinary = model_provider == ModelProvider.KIE and not (
+        is_chat_image(task) or is_native_video(task)
+    )
+    from services.handlers.chat_fetch import applies as chat_fetch_applies
+    check_terminal = ordinary or (model_provider == ModelProvider.KIE and is_chat_image(task) and chat_fetch_applies(task))
+    if check_terminal:
+        from services.adapters.kie.models import extract_callback_data
+        state = extract_callback_data(payload).get("state")
+        if state not in ("success", "fail"):
+            # Do not let a progress notice become a synthetic provider rejection.
+            return JSONResponse(status_code=202, content={"status": "pending"})
+
     try:
         result = parser_class.parse_callback(payload)
     except (ValueError, KeyError) as e:
@@ -232,6 +247,12 @@ async def handle_webhook(
             status_code=400,
             content={"error": f"Invalid callback payload: {e}"},
         )
+
+    if check_terminal:
+        expected = TaskStatus.SUCCESS if state == "success" else TaskStatus.FAILED
+        if result.task_id != external_task_id or result.status != expected:
+            logger.warning("MEDIA_CALLBACK_PENDING | local_task_id={}", task.get("id"))
+            return JSONResponse(status_code=503, content={"error": "Reconciliation pending"})
 
     _start_processing(service, provider, external_task_id, result)
 

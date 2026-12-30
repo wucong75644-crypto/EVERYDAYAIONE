@@ -600,9 +600,10 @@ async def test_prepare_chat_stream_opens_gateway_for_shared_web_actor_path(
         "_prepare_budget",
         lambda: SimpleNamespace(),
     )
+    from tests.tool_runtime_support import IdentityDB
     handler = SimpleNamespace(
         org_id="org-1",
-        db="db-1",
+        db=IdentityDB("user-1", "org-1"),
         _extract_text_content=lambda _content: "问题",
         _build_llm_messages=AsyncMock(return_value=[]),
         _build_model_retry_policy=lambda **_kwargs: ModelRetryPolicy(
@@ -624,16 +625,16 @@ async def test_prepare_chat_stream_opens_gateway_for_shared_web_actor_path(
         context_anchor=None,
     )
 
-    factory.assert_called_once_with("model-1", org_id="org-1", db="db-1")
+    factory.assert_called_once_with("model-1", org_id="org-1", db=handler.db)
     assert prepared.model_gateway is not None
     assert prepared.model_gateway.request.request_id == "request-1"
     assert prepared.model_gateway.request.budget is prepared.budget
     prepare_attempt = prepared.model_gateway.request.retry_policy.prepare_stream
     search = {"type": "function", "function": {"name": "web_search"}}
-    attempt = prepare_attempt(prepared.model_gateway, {"tools": [search]})
+    attempt = await prepare_attempt(prepared.model_gateway, {"tools": [search]})
     assert attempt["tools"] == [search]
     assert attempt["enable_builtin_tools"] is True
-    explicit_off = prepare_attempt(
+    explicit_off = await prepare_attempt(
         prepared.model_gateway, {"tools": [search], "enable_builtin_tools": False},
     )
     assert explicit_off["enable_builtin_tools"] is False

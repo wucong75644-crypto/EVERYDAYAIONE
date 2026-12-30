@@ -9,6 +9,7 @@ from schemas.message import (
     ChangeSetPart,
     ContentPart,
     DiagramPart,
+    EcomPlanPart,
     FilePart,
     FormPart,
     ImagePart,
@@ -83,6 +84,8 @@ def _build_part(block: dict[str, Any]) -> ContentPart | None:
         return TextPart(text=block["text"], content_artifact_id=block.get("content_artifact_id"),
                         content_incomplete=block.get("content_incomplete"),
                         content_delivery_id=block.get("content_delivery_id"))
+    if block_type == "ecom_plan":
+        return EcomPlanPart(**block)
     if block_type == "task_progress":
         from schemas.message import TaskProgressPart
         return TaskProgressPart(**block)
@@ -98,6 +101,9 @@ def _build_part(block: dict[str, Any]) -> ContentPart | None:
             tool_name=block["tool_name"],
             tool_call_id=block["tool_call_id"],
             status=block.get("status", "completed"),
+            execution_status=block.get("execution_status"),
+            business_facts=block.get("business_facts"),
+            result_files=block.get("result_files"),
             input=block.get("input"),
             code=block.get("code"),
             output=block.get("output"),

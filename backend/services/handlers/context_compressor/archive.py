@@ -148,8 +148,7 @@ def compact_stale_tool_results(
 
             # 大结果：保留元数据，压缩数据行
             tool_name = tc_id_to_name.get(msg.get("tool_call_id", ""), "")
-            meta = _extract_archive_meta(old_text, tool_name)
-            msg["content"] = meta
+            msg["content"] = archive_receipt(msg, old_text, tool_name)
             compacted += 1
 
     if compacted:
@@ -213,8 +212,7 @@ def compact_stale_by_user_turns(
 
             # 大结果：保留元数据，压缩数据行
             tool_name = tc_id_to_name.get(msg.get("tool_call_id", ""), "")
-            meta = _extract_archive_meta(old_text, tool_name)
-            msg["content"] = meta
+            msg["content"] = archive_receipt(msg, old_text, tool_name)
             compacted += 1
 
     if compacted:
@@ -225,6 +223,15 @@ def compact_stale_by_user_turns(
             f"threshold={threshold}"
         )
     return compacted
+
+
+def archive_receipt(message, content, tool_name):
+    index = message.pop("_file_listing_archive", None)
+    if tool_name == "file_search":
+        if isinstance(index, str) and index.startswith("[已归档] file_search "):
+            return index
+        return "[已归档] file_search 原列表缺少可核实的版本引用，请用户重新选择文件。"
+    return _extract_archive_meta(_extract_text(content), tool_name)
 
 
 def _extract_archive_meta(content: str, tool_name: str = "") -> str:

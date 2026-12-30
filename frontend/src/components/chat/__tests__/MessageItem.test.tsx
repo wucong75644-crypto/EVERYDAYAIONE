@@ -690,3 +690,11 @@ describe('已有图片交付的缩略图', () => {
     expect(container.querySelector('img')?.parentElement?.style.width).toBe('500px');
   });
 });
+
+it('preserves original quote and instruction as separate elements in history', () => {
+  render(<MessageItem message={makeMessage({ role: 'user', content: [{ type: 'text', text: '只改这里',
+    quote: { excerpt: '价格待核', source_message_id: 'second', source_content_index: 2, start: 0, end: 4, source_sha256: 'a'.repeat(64) },
+  }] })} />);
+  expect(screen.getByText('价格待核').closest('blockquote')).toBeTruthy();
+  expect(screen.getByText('只改这里').closest('blockquote')).toBeNull();
+});
