@@ -90,7 +90,11 @@ def lookup_proof(spec, runtime, context, key, offers):
 
 def _shape(registry, offers, name):
     spec = registry.get(name)
-    return (discovery.definition_version(spec), digest(offers[name])) if spec else None
+    if spec:
+        return discovery.definition_version(spec), digest(offers[name])
+    from .catalog_usage import _control_offer
+    control = _control_offer(name, offers)
+    return ('control', digest(control)) if control else None
 
 
 class Capture:
@@ -159,7 +163,8 @@ class Capture:
         if not match:
             return None
         key, fact = match
-        proof = lookup_proof(registry.require(args['tool']), self.runtime, context, key, offers)
+        spec = registry.get(args['tool'])
+        proof = spec and lookup_proof(spec, self.runtime, context, key, offers)
         if proof:
             fact = dict(fact, lookup_available=True, lookup_proof=(key, proof))
         if fact['code'] == tool_argument_repairs.INVALID and self.runtime is not None:
@@ -176,7 +181,7 @@ def recovery(context, args, *, capture=None, query_id=None, **options):
     if not guide.get('ok'):
         return dict(ok=False, mode='recovery', error='unavailable')
     receipt = capture.lookup(context, args, options['registry'], options['offers']) if capture else None
-    page = recovery_guide(guide, args['error_code'], receipt, spec=options['registry'].require(args['tool']))
+    page = recovery_guide(guide, args['error_code'], receipt, spec=options['registry'].get(args['tool']))
     if capture and capture.book and query_id and query_id not in capture.book.repeated:
         capture.book.pages[query_id] = (digest(page), guide['version'], receipt and receipt.get('lookup_proof'))
     return page

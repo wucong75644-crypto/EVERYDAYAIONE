@@ -13,6 +13,14 @@ def blocked_names(registry, offers, hosted, blocked, restricted):
     return blocked
 
 
+def capability_fields(spec, status):
+    """Only stable, locally registered IDs may be copied to Skill requirements."""
+    from services.tools.mcp_spec import managed_binding
+    if spec.capability and not managed_binding(spec) and status != 'hosted':
+        return {'capability': spec.capability}
+    return {}
+
+
 def offer_status(spec, offers, hosted, pending_revision):
     name = spec.name
     if name.casefold() in hosted:
@@ -22,6 +30,28 @@ def offer_status(spec, offers, hosted, pending_revision):
     if spec.requires_saved_revision and pending_revision:
         return 'prerequisite'
     return 'available'
+
+
+def _offered_controls(key, registry, offers, hosted, blocked):
+    """Search only current control offers. A hit never loads a new tool."""
+    from services.skills.runtime import ACTIVATE_SKILL, READ_SKILL_ASSET
+    from services.task_execution.content_objects import SAVE
+    from services.tools.spec import DiscoveryEntry
+    from .catalog_usage import _control_offer
+    from .content_tools import READ, LIST_IMAGES, _reviewed_rank, offer_summary
+    terms = (
+        (SAVE, DiscoveryEntry(actions=('保存', '登记', '存储'), objects=('方案', '稿件', '稿', '提示词'), aliases=('存稿',))),
+        (READ, DiscoveryEntry(actions=('读取', '查看'), objects=('会话原文', '对话原文', '稿件'))),
+        (LIST_IMAGES, DiscoveryEntry(aliases=('查看历史图片', '查找对话图片', '列出会话图片'))),
+        (ACTIVATE_SKILL, DiscoveryEntry(actions=('激活', '启用'), objects=('技能', 'skill'))),
+        (READ_SKILL_ASSET, DiscoveryEntry(aliases=('读取技能附件', '读取skill附件', '读取 skill 附件'))),
+    )
+    for name, entry in terms:
+        if name not in offers or name in blocked or name in hosted or registry.get(name):
+            continue
+        tool = _control_offer(name, offers)
+        if tool and _reviewed_rank(entry, key):
+            yield {'name': name, 'description': offer_summary(tool.get('description') or name), 'status': 'ready'}
 
 
 def classify(context, key, *, registry, offers, hosted, blocked, restricted, pending_revision):
@@ -38,6 +68,10 @@ def classify(context, key, *, registry, offers, hosted, blocked, restricted, pen
             candidates.add(name)
         row['status'] = status
         statuses.add(status)
+    if not rows and not context.authorization_snapshot.get('access_denied_reason'):
+        rows = list(_offered_controls(key, registry, offers, hosted, blocked))
+        if rows:
+            statuses.add('ready')
     overall = 'mixed' if len(statuses) > 1 else next(iter(statuses), 'no_match')
     return {'ok': True, 'tools': rows, 'status': overall}, candidates
 
@@ -51,6 +85,8 @@ def definition_version(spec):
                 spec.domain, spec.exposure.value, spec.risk_level, spec.effects,
                 asdict(spec.policy_rules), asdict(spec.availability),
                 thaw(spec.schema), thaw(spec.schema_variants)]
+    if spec.discovery:
+        identity.append([asdict(entry) for entry in spec.discovery])
     if type(spec) is not ToolSpec:
         identity.extend([type(spec).__module__, type(spec).__qualname__, spec.catalog_revision,
                          spec.requires_saved_revision, spec.lookup_field, spec.lookup_guidance])

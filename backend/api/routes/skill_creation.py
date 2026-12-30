@@ -74,7 +74,7 @@ def _chat_proposal_authoring(db, actor_id: str, org_id: str | None = None, owner
 
 @router.get('/chat/{proposal_id}')
 def get_chat_proposal(proposal_id: UUID, actor_id: CurrentUserId, user: CurrentUser, db: Database):
-    _require_chat_creation_enabled()
+    settings = _require_chat_creation_enabled()
     if user.get('status') != 'active':
         raise HTTPException(403, '当前账号不可访问 Skill 候选')
     authoring = _chat_proposal_authoring(db, str(actor_id))
@@ -97,7 +97,20 @@ def get_chat_proposal(proposal_id: UUID, actor_id: CurrentUserId, user: CurrentU
                 (row['org_id'], actor_id))
             can_request_org = bool(cursor.fetchone())
     target_policy = for_organization(db, str(row['org_id']) if row['org_id'] else None)
+    # Keep transient access facts outside content_sha256 and never reuse them at dispatch.
+    access = None
+    if not row['org_id'] or can_request_org:
+        from anyio import from_thread
+        from services.skills.chat_creation import chat_access_preview
+        try:
+            access = from_thread.run(chat_access_preview, db, str(actor_id),
+                                     str(row['org_id']) if row['org_id'] else None,
+                                     str(row['conversation_id']), row['content'].get('catalog_metadata', {}), settings)
+        except Exception:
+            # A policy lookup failure must not prevent viewing or cancelling an existing candidate.
+            access = None
     return {'success': True, 'data': {
+        'access_preview': access,
         **{key: str(row[key]) if key in ('id', 'conversation_id', 'org_id', 'target_org_id', 'target_package_id') and row[key] else row[key]
            for key in ('id', 'conversation_id', 'org_id', 'skill_key', 'content', 'content_sha256', 'version',
                        'status', 'operation', 'target_package_id', 'target_revision', 'target_scope',

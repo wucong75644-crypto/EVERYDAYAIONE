@@ -4,7 +4,7 @@ from functools import cache
 import json
 
 from ..model_contracts import decode_model_arguments, offered_argument_error
-from . import file_sandbox, general, skills, task
+from . import file_sandbox, general, media, skills, task
 
 
 @dataclass(frozen=True)
@@ -18,6 +18,7 @@ class Example:
 
 # Bind examples to their owner, not to a same-named replacement or a different action.
 _OWNERS = {
+    'generate_image': media, 'generate_video': media,
     'web_search': general, 'file_search': file_sandbox, 'file_analyze': file_sandbox,
     'file_delete': file_sandbox, 'manage_scheduled_task': task, 'prepare_skill_draft': skills,
 }
@@ -31,6 +32,15 @@ def _reviewed_spec(name, version_of):
 
 
 def _sample(name, action, parameters):
+    if name == 'generate_image':
+        valid = dict(mode='text_to_image', prompt='白底静物照，一支绿色铅笔。')
+        return Example(valid, dict(valid, mode='smart'), 'mode',
+                       'mode 表示生成方式，不决定使用入口。纯提示词用 text_to_image，按原图生成用 image_to_image 并附真实图片引用。已有方案按本轮提供的引用执行。',
+                       '受理回执不是图片完成，等待图片回传')
+    if name == 'generate_video':
+        valid = dict(prompt='固定镜头，树影缓慢掠过窗台。')
+        return Example(valid, dict(prompt=['固定镜头']), 'prompt',
+                       '单次提供完整画面与运动描述。', '受理后等待视频回传')
     if name == 'web_search':
         query = '查询2026年12月国家统计局官网发布的工业数据'
         return Example({'query': query}, {'q': query}, 'q', '完整保留日期、来源和查询条件。', '搜索结果、来源及未解决事项')
@@ -45,12 +55,17 @@ def _sample(name, action, parameters):
         return Example(valid, {field: 'invalid'}, field, '只使用实际提供的文件标识，示例不代表真实文件或授权。',
                        '数据结构及治理结果。例如可据新明细生成月报，或复用同版本同范围的已有月报' if name == 'file_analyze' else '须确认，按实际删除回执核实结果')
     if name == 'manage_scheduled_task':
+        if action == 'create':
+            definition = dict(name='每日提醒', prompt='提醒检查日程', schedule_type='daily', time_str='08:00')
+            return Example(dict(action=action, definition=definition), dict(action=action, definition='每天八点'),
+                           'definition', '执行内容与时间放在 definition 对象内；收件人放顶层。',
+                           '先返回待确认表单，只有 applied 才表示生效')
         if action == 'list':
             return Example({'action': 'list'}, {'action': 1}, 'action', '无需指定任务。', '任务、时间、状态及短 ID')
-        if action in {'pause', 'delete'}:
+        if action in {'pause', 'delete', 'resume'}:
             return Example({'action': action, 'task_id': 'a1b2c3d4'}, {'action': action, 'task_id': 1},
                            'task_id', 'task_id 或可唯一定位的 task_name，不能猜测。' +
-                           ('删除必须确认。' if action == 'delete' else '暂停只影响后续执行。'),
+                           {'delete': '删除必须确认。', 'resume': '只恢复已有任务。', 'pause': '暂停只影响后续执行。'}[action],
                            '提案或变更回执，只有 applied 表示生效')
     if name == 'prepare_skill_draft':
         edit = dict(name='月度汇总', description='按月汇总示例数据', body='按月份汇总明细并标注来源。',
@@ -94,6 +109,21 @@ def checked_guide(name, action, parameters, *, version, version_of):
     sample = _sample(name, action, native)
     if not sample:
         return None
+    guide = _checked_sample(name, parameters, native, sample)
+    if guide and name == 'prepare_skill_draft':
+        new = dict(name='两稿选用', description='根据素材提出两个可选方案。',
+                   body='结合用户素材分项保存两份完整稿件，选定后再按要求执行。', intended_use='chat',
+                   workflow_output_profile='content-blocks-v1')
+        create = _checked_sample(name, parameters, native, Example(
+            new, dict(new, task_modes='smart'), 'task_modes',
+            '按当前需求新建省略 source_message_ids，由平台关联来源。在智能聊天中新建时可省略 task_modes。若指定入口，须传数组。处理图片不代表切换入口。',
+            '只生成待确认候选，不会自动发布。'))
+        if create:
+            guide['create'] = create
+    return guide
+
+
+def _checked_sample(name, parameters, native, sample):
     rejection = offered_argument_error(name, sample.invalid, parameters, public=True)
     if not rejection or offered_argument_error(name, sample.valid, parameters, public=True):
         return None

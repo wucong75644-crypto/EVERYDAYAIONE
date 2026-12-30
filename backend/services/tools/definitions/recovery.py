@@ -37,8 +37,12 @@ def _description(name, code):
         return '格式不支持。仅适用 Excel、CSV、TSV，核对原目标的格式，不凭扩展名替换用户文件。'
     if name in FILE_ACTIONS and code in _FILE:
         return _FILE[code]
-    if name == 'save_task_text' and code == 'CONTENT_OBJECT_INVALID':
-        return '稿件保存字段不符合当前定义；未知字段不等于用户需求缺失。无合法修正项时说明限制。'
+    if name == 'save_task_text':
+        return {
+            'CONTENT_OBJECT_INVALID': '稿件保存字段不符合当前定义，未知字段不等于用户需求缺失。单段用 text，分项用 document。只按本轮允许的修正项处理。',
+            'CONTENT_REPAIR_BODY_CHANGED': '保存稿与已展示正文不一致。保留已展示的原文，不得改写后冒充原稿执行。',
+            'CONTENT_OUTPUT_INCOMPLETE': '输出未完整结束。只根据真实续写回执处理，不从片段推断已经保存。'
+        }.get(code, _PUBLIC.get(code))
     return _PUBLIC.get(code)
 
 
@@ -108,6 +112,10 @@ def _argument_case(page, usage, receipt):
         return
     invalid = examples['invalid']
     paths = {issue['path'] for issue in receipt.get('issues', ())}
+    if '$.' + invalid['field'] not in paths and usage.get('create'):
+        usage = usage['create']
+        examples = usage['examples']
+        invalid = examples['invalid']
     if invalid['code'] != page['error_code'] or '$.' + invalid['field'] not in paths:
         return
     page.update(example_status='verified', examples=examples,

@@ -84,7 +84,7 @@ async def test_ordinary_catalog_narrows_raw_policy_before_activation():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('manual', [False, True])
+@pytest.mark.parametrize('manual', [False, True, 'session'])
 async def test_catalog_body_authoring_and_execution_source(monkeypatch, manual):
     from dataclasses import replace
     from schemas.message import ImagePart
@@ -104,7 +104,9 @@ async def test_catalog_body_authoring_and_execution_source(monkeypatch, manual):
     row['images'] = [dict(name='笔袋.png', reference=image)]
     reference = for_runtime(r).encode(image)
     steps = []
-    if manual:
+    if manual == 'session':
+        source.session_bindings.return_value = [inline]
+    elif manual:
         q = replace(q, selected_skill=SkillSelection(skill_id=inline.skill_key, revision=inline.revision))
     else:
         steps.append(('activate_skill', dict(skill_id=inline.skill_key)))
@@ -124,9 +126,14 @@ async def test_catalog_body_authoring_and_execution_source(monkeypatch, manual):
     assert not await run_fresh_steps(monkeypatch, (r, p, h, q, row), steps, source=source)
     source.load.assert_awaited_once()
     assert not p.ecom_workflow
-    assert r.skill_runtime.active[inline.skill_key].deferred_asset_ids == ("product-analysis-schema",)
-    assert r.skill_runtime.active[inline.skill_key].body_sha256 == body.body_sha256
+    assert not r.skill_runtime.active
+    assert r.skill_runtime.session_skill_ids == ((inline.skill_key,) if manual == 'session' else ())
+    assert r.skill_runtime.resident[inline.skill_key].deferred_asset_ids == ("product-analysis-schema",)
+    assert r.skill_runtime.resident[inline.skill_key].body_sha256 == body.body_sha256
     snapshot, = saved
+    proof = snapshot.artifacts[-1].image_method
+    assert proof.contract_source == 'declared' and proof.retire_on_complete
+    assert proof.profile_id == 'content-blocks-v1' and proof.image_count == 2
     group, = co.catalog(snapshot)
     native, _ = co.compile_input(snapshot, 'generate_image', {}, ref(group, 2))
     assert native['prompt'] == items[1]['blocks'][1]['text']
@@ -356,3 +363,67 @@ async def test_stale_entry_cannot_recreate_planning_or_consult_previous_tasks(mo
     assert not prepared.ecom_workflow and not prepared.execution_context.feature_flags.get('ecom_workflow_bound')
     assert not build_legacy_catalog().check_access(SERVER, prepared.execution_context,
                                                    policy=ToolPolicy(build_legacy_catalog())).allowed
+
+
+@pytest.mark.asyncio
+async def test_professional_pair_then_select_second_in_fresh_chat(monkeypatch):
+    from tests.test_reference_followup_chain import exercise_reference_chain
+    _, _, skill, body = catalog()
+    source = Source([skill])
+    source.load.side_effect = None
+    source.load.return_value = body
+    monkeypatch.setattr('services.skills.runtime_source.ActorSkillSource', lambda *_: source)
+    await exercise_reference_chain(monkeypatch, skill, '商品分析协议原文', True, 'automatic', direct_pair=True)
+
+
+@pytest.mark.asyncio
+async def test_professional_asset_is_actually_loaded_on_request(tmp_path):
+    from unittest.mock import AsyncMock
+    from tests.test_skill_runtime import activate
+    from tests.test_skill_on_demand_assets import request
+
+    _, _, skill, body = catalog()
+    source = Source([skill])
+    source.load.side_effect = None
+    source.load.return_value = body
+    storage = SkillStorage(str(Path(__file__).parents[2] / 'examples/skills/catalog'), workspace_root=str(tmp_path))
+    source.load_assets = AsyncMock(side_effect=lambda _, validated, ids: storage.read_assets(validated, ids))
+    runtime = state(source, maximum_body=262144, maximum_rendered=393216, maximum_turn_rendered=1048576)
+    await runtime.initialize()
+    assert (await runtime.activate(activate(skill.skill_key)))['ok']
+    source.load_assets.assert_not_awaited()
+    asset, = body.resources.assets
+    data = storage.read_assets(body, [asset.id])[asset.id]
+    assert data not in runtime.active[skill.skill_key].rendered
+    assert (await runtime.read_asset(request(skill.skill_key, asset.id)))['ok']
+    assert data in runtime.active[skill.skill_key].rendered
+    source.load_assets.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_declared_method_remains_until_last_batch(monkeypatch):
+    from services.task_execution import content_objects as co
+    from tests.test_chat_input_facts import fresh_host, run_fresh_steps
+
+    _, _, skill, body = catalog()
+    source = Source([skill])
+    source.load.side_effect = None
+    source.load.return_value = body
+    host = fresh_host('分两批写两套主图方案。')
+    steps = [('activate_skill', dict(skill_id=skill.skill_key))]
+    for index in (1, 2):
+        item = dict(blocks=[dict(purpose='input', text=f'第{index}稿，产品居中。')])
+        steps.append((co.SAVE, dict(document=dict(items=[item]), delivery_complete=index == 2,
+                                    continue_execution=False)))
+    saves = []
+    original = co.save
+
+    def observe(*args, **kwargs):
+        result = original(*args, **kwargs)
+        saves.append(result[1].image_method)
+        return result
+
+    monkeypatch.setattr(co, 'save', observe)
+    assert not await run_fresh_steps(monkeypatch, host, steps, source=source)
+    assert len(saves) == 2 and all(method and method.skill_key == skill.skill_key for method in saves)
+    assert skill.skill_key in host[0].skill_runtime.resident

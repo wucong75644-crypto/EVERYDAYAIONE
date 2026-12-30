@@ -468,6 +468,7 @@ def _browse_visibility(context, registry, policy, permitted, target):
     def visible(facts, offered):
         nonlocal categories
         from .catalog_browse import category_of
+        from .discovery import capability_fields
         from .content_tools import offer_summary, visible_offer
 
         def summary(spec):
@@ -488,6 +489,7 @@ def _browse_visibility(context, registry, policy, permitted, target):
         return (groups is None and isinstance(rows, list) and all(
             isinstance(row, dict) and isinstance(name := row.get('name'), str)
             and (spec := registry.get(name)) is not None and isinstance(row.get('description'), str)
+            and ('capability' not in row or row['capability'] == capability_fields(spec, row.get('status')).get('capability'))
             and summary(spec) == row['description'] and (row.get('status') != 'ready' or name in offered)
             for row in rows))
 

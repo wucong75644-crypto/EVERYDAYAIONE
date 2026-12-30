@@ -44,7 +44,7 @@ async def test_reference_five_then_second(monkeypatch, first_saved, selection, c
     source.load.assert_awaited_once()
 
 
-async def exercise_reference_chain(monkeypatch, skill, marker, first_saved, selection, *, published=None, accept_image=None, direct_pair=False, markdown=None):
+async def exercise_reference_chain(monkeypatch, skill, marker, first_saved, selection, *, published=None, accept_image=None, direct_pair=False, markdown=None, evaluator=None):
     from core.config import get_settings as current_settings
     settings = current_settings().model_copy(update=dict(chat_image_async_enabled=True, intent_router_enabled=False,
         skill_catalog_enabled=True, skill_runtime_enabled=True, skill_recommendations_enabled=False))
@@ -56,10 +56,15 @@ async def exercise_reference_chain(monkeypatch, skill, marker, first_saved, sele
     transcript = []
     requests = (('按参考图生成两个方案', '第二个方案生成图片') if direct_pair else
                 ('按参考图给我一个方案', '生成五个方案', '第二个方案生成图片'))
+    if evaluator:
+        assert published and direct_pair and first_saved and selection == 'automatic' and not markdown
+        requests = (evaluator.plan_request, requests[-1])
     target_count = 2 if direct_pair else 5
     for turn, text in enumerate(requests, 1):
         r, p, h, q, row = fresh_host(text)
         row.update(turn_number=turn, images=[])
+        if evaluator:
+            evaluator.prepare(p)
         p.messages[1:1] = deepcopy(transcript)
         if turn == 1:
             q = replace(q, selected_skill=SkillSelection(skill_id=skill.skill_key, revision=skill.revision))
@@ -147,7 +152,9 @@ async def exercise_reference_chain(monkeypatch, skill, marker, first_saved, sele
             seen.append(args)
             yield StreamChunk(attempt_context=attempt, finish_reason='tool_calls', tool_calls=[
                 ToolCallDelta(index=0, id=f'save{turn}', name=co.SAVE, arguments_delta=json.dumps(args))])
-        p.adapter.stream_chat = model
+        if evaluator:
+            evaluator.attach(monkeypatch, original, marker)
+        p.adapter.stream_chat = evaluator.stream("plan") if evaluator else model
         result = await engine.execute_chat(handler=h, request=q, runtime=r)
         if markdown:
             assert {co.SAVE, 'generate_image', 'read_conversation_text', 'file_search'} <= set(attempts[0])
@@ -170,7 +177,10 @@ async def exercise_reference_chain(monkeypatch, skill, marker, first_saved, sele
             transcript.extend([dict(role='user', content=text), dict(role='assistant', content=reply)])
             assert not r.task_execution_state
             continue
-        assert seen
+        if evaluator:
+            evaluator.verify_first(r, result, transcript)
+        else:
+            assert seen
         assert r.task_execution_state and co.objects(r.task_execution_state), p.messages[-1]
         checkpoint = {**r.checkpoint_base, "messages": p.messages}
         states.append(r.task_execution_state)
@@ -189,14 +199,18 @@ async def exercise_reference_chain(monkeypatch, skill, marker, first_saved, sele
             return
     else:
         selected, = [group for group in view['saved_groups'] if len(group['items']) == target_count]
-        reference = catalog.decode(dict(content_ref=selected['content_ref'], item_index=2))
+        if evaluator:
+            evaluator.group_ref = selected["content_ref"]
+        if not evaluator:
+            reference = catalog.decode(dict(content_ref=selected['content_ref'], item_index=2))
         assert rr.check_image_execution(r, q) is None
-        native, _ = co.compile_input(states[-1], 'generate_image', {}, reference)
-        expected = items[1]['blocks'][1]['text']
-        if selection == 'shared':
-            expected = shared_prompt + '\n\n' + expected
-        assert native['prompt'] == expected
-        assert native['references'] == [{**original, 'role': '原产品'}]
+        if not evaluator:
+            native, _ = co.compile_input(states[-1], 'generate_image', {}, reference)
+            expected = items[1]['blocks'][1]['text']
+            if selection == 'shared':
+                expected = shared_prompt + '\n\n' + expected
+            assert native['prompt'] == expected
+            assert native['references'] == [{**original, 'role': '原产品'}]
     r.task_followup_adopt = AsyncMock(return_value=dict(outcome='saved', delivery_context=dict(input_kind='agent_task_followup')))
 
     proposed = []
@@ -222,7 +236,7 @@ async def exercise_reference_chain(monkeypatch, skill, marker, first_saved, sele
         proposed.append(args)
         yield StreamChunk(attempt_context=attempt, finish_reason='tool_calls', tool_calls=[
             ToolCallDelta(index=0, id='generate', name='generate_image', arguments_delta=json.dumps(args))])
-    p.adapter.stream_chat = generate
+    p.adapter.stream_chat = evaluator.stream("choose") if evaluator else generate
     try:
         await engine.execute_chat(handler=h, request=q, runtime=r)
     except FollowupRestart:
@@ -236,6 +250,10 @@ async def exercise_reference_chain(monkeypatch, skill, marker, first_saved, sele
     r.task_followup_adopt.assert_awaited_once()
     h._execute_tool_calls.assert_not_awaited()
 
+    if evaluator:
+        reference = catalog.decode(evaluator.selection(selected))
+        native, _ = co.compile_input(states[-1], 'generate_image', {}, reference)
+        expected = native['prompt']
     saved = r.task_followup_adopt.await_args.args[2]
     r.task_execution_state = TaskState.model_validate(saved['_task_execution'])
     # Simulate only the isolated RPC receipt and the followup event it appends (407).
@@ -264,7 +282,8 @@ async def exercise_reference_chain(monkeypatch, skill, marker, first_saved, sele
     assert raw['name'] == 'generate_image'
     actual = json.loads(raw['arguments'])
     assert actual['prompt'] == expected
-    assert shared_display not in actual['prompt'] and '## 方案' not in actual['prompt']
+    if not evaluator:
+        assert shared_display not in actual['prompt'] and '## 方案' not in actual['prompt']
     assert actual['references'] == native['references']
     return r.task_execution_state
 

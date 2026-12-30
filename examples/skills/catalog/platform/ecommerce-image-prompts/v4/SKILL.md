@@ -7,6 +7,9 @@ catalog:
   triggers: [电商主图策划, 商品套图设计, 详情页策划]
   model_selectable: true
   task_modes: [smart]
+  task_stage:
+    output_profile: content-blocks-v1
+    restriction_scope: phase
   coordination:
     version: 1
     kind: workflow

@@ -153,6 +153,13 @@ def retire_saved_image_method(runtime, candidate):
     retiring = [a.image_method for a in candidate.artifacts if a.id not in previous and a.id in committed
                 and a.image_method is not None and a.image_method.retire_on_complete
                 and a.image_method.skill_key in skills.active]
+    if retiring:
+        from .content_delivery import current, receipt
+        # Saving a batch proves that batch exists, not that authoring is over.
+        journal = current(runtime, None)
+        if (journal.get('artifact_id') in committed - previous
+                and receipt(runtime, None, state=candidate)['state'] != 'complete'):
+            return skills
     return retire_bound_methods(skills, candidate, retiring)
 
 

@@ -11,12 +11,35 @@ from . import discovery
 from .content_tools import offer_summary, visible_offer
 
 
+def _control_offer(name, offers):
+    """A sampled host control has a schema, but no catalog grant or capability ID."""
+    from services.skills.runtime import SKILL_CONTROL_TOOLS
+    from services.task_execution.model_bridge import TASK_CONTROL_TOOLS
+    from services.task_execution.request_resolution import SELECT
+    from .content_tools import CONTROLS
+    if name not in CONTROLS and name not in TASK_CONTROL_TOOLS and name not in SKILL_CONTROL_TOOLS and name != SELECT:
+        return None
+    tool = offers.get(name)
+    if tool and tool.get('name') == name and isinstance(tool.get('parameters'), dict):
+        return tool
+    return None
+
+
 def usage(context, args, *, scope, registry, offers, hosted, blocked, restricted, pending_revision):
     name, action = args['tool'], args.get('action')
     unavailable = {'ok': False, 'mode': 'usage', 'error': 'unavailable'}
     spec = registry.get(name)
-    if spec is None:
+    if context.authorization_snapshot.get('access_denied_reason'):
         return unavailable
+    if spec is None:
+        tool = _control_offer(name, offers)
+        if not tool or action is not None or name in blocked or name.casefold() in hosted:
+            return unavailable
+        page = dict(ok=True, mode='usage', tool=name, status='ready', example_status='missing',
+                    description=tool.get('description', ''), parameters=deepcopy(tool['parameters']),
+                    notice='本轮控制工具。仅按当前参数使用，没有可声明的业务能力标识。')
+        page['version'] = digest(page)
+        return page
     blocked = discovery.blocked_names(registry, offers, hosted, blocked, restricted)
     policy = ToolPolicy(registry)
     visible = visible_offer(spec, context, registry=registry, policy=policy, blocked=blocked, offers=offers)
@@ -31,6 +54,7 @@ def usage(context, args, *, scope, registry, offers, hosted, blocked, restricted
     version = discovery.definition_version(spec)
     page = dict(ok=True, mode='usage', tool=name, status=status, example_status='missing',
                 description=offer_summary(description))
+    page.update(discovery.capability_fields(spec, status))
     if action is not None:
         page['action'] = action
     if status == 'hosted':

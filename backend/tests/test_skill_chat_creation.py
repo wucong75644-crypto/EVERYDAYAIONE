@@ -344,7 +344,19 @@ def test_personal_skill_edit_target_requires_name_or_key_and_supports_unique_key
     assert PersonalSkillEditRequest.model_validate({'skill_key': 'catalog-photo'}).skill_key == 'catalog-photo'
 
 
-def test_personal_update_candidate_is_scoped_to_exact_base_revision(monkeypatch):
+@pytest.mark.parametrize('original,changes', [
+    ({'tool_policy': 'platform'}, {}),
+    ({'tool_scope': {'mode': 'subset', 'names': ['file_search']}},
+     {'required_capabilities': ['platform.generate_image']}),
+    ({'required_capabilities': ['platform.generate_image']},
+     {'tool_scope': {'mode': 'subset', 'names': ['file_search']}}),
+    ({'tool_policy': 'restricted', 'allowed_tool_names': ['file_search']},
+     {'required_capabilities': ['platform.generate_image']}),
+    ({'allowed_capabilities': ['platform.file_search']},
+     {'required_capabilities': ['platform.generate_image']}),
+    ({'required_capabilities': ['legacy.unknown']}, {}),
+])
+def test_personal_update_candidate_is_scoped_to_exact_base_revision(monkeypatch, original, changes):
     package_id = uuid4()
     actor_id, org_id = str(uuid4()), str(uuid4())
     db = admin_db()
@@ -373,7 +385,7 @@ def test_personal_update_candidate_is_scoped_to_exact_base_revision(monkeypatch)
             return {'revision': 'v5', 'content': DraftContent(
                 description='原用途', body='原规则', catalog_metadata=SkillCatalogMetadata(
                     name='我的 Skill', task_modes=('image-i2i',), triggers=('商品图',),
-                    tool_policy='platform', execution_modes=('interactive',),
+                    execution_modes=('interactive',), **original,
                     agent_domains=('general',), conversation_scopes=('user',),
                 ))}
 
@@ -386,9 +398,14 @@ def test_personal_update_candidate_is_scoped_to_exact_base_revision(monkeypatch)
         arguments={
             'name': '我的 Skill', 'description': '修改后的用途', 'body': '修改后的规则',
             'target_package_id': str(package_id), 'expected_target_revision': 'v5',
-            'expected_target_draft_version': 4,
+            'expected_target_draft_version': 4, **changes,
         },
     )
+
+    if changes:
+        assert result.status == 'error' and '未覆盖' in result.summary
+        assert result.metadata['accepted'] is False and not db.pool.idempotency
+        return
 
     insert, params = next(item for item in db.pool.statements
                          if 'INSERT INTO public.skill_chat_proposals' in item[0])
@@ -1075,3 +1092,108 @@ def test_chat_profile_edit_preserves_restricted_scope_and_explicit_dependencies(
     assert cleared.catalog_metadata.coordination is None
     assert cleared.catalog_metadata.task_stage is None
     assert cleared.catalog_metadata.tool_scope.mode == 'none'
+
+
+def test_chat_entrances_preserve_deliberate_choices_and_edits():
+    args = dict(name='通用', description='上传原图后选方案', body='先规划，再选稿生图。')
+    assert ChatSkillCandidate(**args).draft_content().catalog_metadata.task_modes == ('smart',)
+    for modes in [('image-i2i',), ('smart', 'video')]:
+        base = ChatSkillCandidate(**args, task_modes=modes).draft_content()
+        assert ChatSkillCandidate(**args).draft_content(base).catalog_metadata.task_modes == modes
+    with pytest.raises(ValidationError, match='SKILL_TASK_MODES_DUPLICATE'):
+        ChatSkillCandidate(**args, task_modes=['smart', 'smart'])
+
+
+@pytest.mark.asyncio
+async def test_chat_access_preview_read_only(monkeypatch):
+    from services.skills.chat_creation import chat_access_preview
+    from core.config import get_settings
+    from services.handlers import chat_image_request
+    monkeypatch.setattr(chat_image_request, 'chat_image_acceptance_allowed', lambda settings, actor: actor == 'me')
+    async def inspect(actor, **metadata):
+        return await chat_access_preview(None, actor, None, 'conversation', metadata, get_settings())
+    assert '可申请' in (await inspect('me', tool_scope={'mode': 'inherit'}))['image']
+    assert '未获准' in (await inspect('other', tool_scope={'mode': 'inherit'}))['image']
+    denied = await inspect('me', tool_scope={'mode': 'subset', 'names': ['file_search']},
+                           required_capabilities=['platform.generate_image'],
+                           required_permissions=['orders.write'], required_feature_flags=['missing_flag'])
+    assert '暂不能' in denied['image']
+    assert '工具范围未覆盖必要能力' in denied['warnings']
+    assert '当前账号缺少必要权限' in denied['warnings']
+    assert '必要功能开关未开启' in denied['warnings']
+    assert '必要能力未登记' in (await inspect('me', required_capabilities=['unknown.cap']))['warnings']
+
+
+@pytest.mark.parametrize('declaration,reason', [
+    ({'required_capabilities': ['fake.missing']}, '未登记'),
+    ({'required_capabilities': ['platform.generate_image'],
+      'tool_scope': {'mode': 'subset', 'names': ['file_search']}}, '未覆盖'),
+])
+def test_unusable_declaration_never_inserts_candidate(declaration, reason):
+    db = admin_db()
+    db.pool = FakePool()
+    db.rows['messages'] = [{'id': 'message-1', 'role': 'user', 'content': '建技能'}]
+    result = create_proposal(db, settings(), actor_id='actor-1', org_id='org-1',
+                             conversation_id='conversation-1',
+                             arguments=dict(name='测试', description='通用', body='通用方法', **declaration))
+    assert result.status == 'error' and reason in result.summary
+    assert result.metadata['accepted'] is False and not db.pool.idempotency
+
+
+@pytest.mark.asyncio
+async def test_chat_proposal_get_returns_access_outside_signed_content(monkeypatch):
+    from anyio import to_thread
+    from collections import defaultdict
+    from unittest.mock import MagicMock
+    from api.routes import skill_creation as route
+    from services.skills import chat_creation
+    from core.config import get_settings
+
+    actor, proposal = uuid4(), uuid4()
+    signed = {'catalog_metadata': {'tool_scope': {'mode': 'none'}}}
+    row = defaultdict(lambda: None, id=proposal, conversation_id=uuid4(), content=signed, content_sha256='a' * 64)
+    authoring = MagicMock()
+    authoring.repository._cursor.return_value.__enter__.return_value.fetchone.return_value = row
+    monkeypatch.setattr(route, '_chat_proposal_authoring', lambda *args: authoring)
+    monkeypatch.setattr(route, '_require_chat_creation_enabled', get_settings)
+    async def read():
+        response = await to_thread.run_sync(route.get_chat_proposal, proposal, actor, {'status': 'active'}, None)
+        assert response['data']['content'] == signed and response['data']['content_sha256'] == 'a' * 64
+        return response['data']['access_preview']
+    assert (await read())['image']
+    async def unavailable(*args):
+        raise RuntimeError('private details')
+    monkeypatch.setattr(chat_creation, 'chat_access_preview', unavailable)
+    assert await read() is None
+
+
+@pytest.mark.parametrize('role,status', [('user', 'completed'), ('assistant', 'streaming')])
+def test_model_only_unavailable_source_reports_no_write(role, status):
+    db = admin_db()
+    db.pool = FakePool()
+    message = uuid4()
+    db.rows['messages'] = [dict(id=str(message), role=role, status=status, content='来源')]
+    args = dict(name='通用', description='测试', body='测试', source_message_ids=[str(message)])
+    context = dict(actor_id='actor-1', org_id='org-1', conversation_id='conversation-1', arguments=args)
+    result = create_proposal(db, settings(), **context)
+    assert result.status == 'error' and '来源消息不可用' in result.summary
+    assert result.metadata == {'submission_state': 'not_dispatched', 'accepted': False}
+    error = PermissionError if role == 'user' else ValueError
+    with pytest.raises(error, match='SKILL_SOURCE_MESSAGE_UNAVAILABLE'):
+        create_proposal(db, settings(), **context, source_message_ids=(message,))
+    with pytest.raises(error, match='SKILL_SOURCE_MESSAGE_UNAVAILABLE'):
+        create_proposal(db, settings(), **context, source_sha256='a' * 64)
+    db.rows['conversations']['user_id'] = 'another'
+    with pytest.raises(PermissionError, match='SKILL_ORG_CONVERSATION_REQUIRED'):
+        create_proposal(db, settings(), **context)
+    assert not db.pool.idempotency
+
+
+def test_explicit_scope_supersedes_legacy_tool_ceiling():
+    args = dict(name='编辑', description='更新', body='编辑方法')
+    original = DraftContent(description='原稿', body='方法',
+                            catalog_metadata={'allowed_tool_names': ['file_search']})
+    edit = ChatSkillCandidate(**args, tool_scope={'mode': 'subset', 'names': ['generate_image']},
+                              required_capabilities=['platform.generate_image'])
+    updated = edit.draft_content(original).catalog_metadata
+    assert not updated.allowed_tool_names and updated.tool_scope.names == ('generate_image',)

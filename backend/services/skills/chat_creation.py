@@ -58,6 +58,13 @@ class ChatSkillCandidate(Contract):
             raise ValueError('SKILL_WORKFLOW_PROFILE_REQUIRED')
         return self
 
+    @field_validator('task_modes')
+    @classmethod
+    def unique_task_modes(cls, value):
+        if value is not None and len(value) != len(set(value)):
+            raise ValueError('SKILL_TASK_MODES_DUPLICATE')
+        return value
+
     @field_validator('tool_scope')
     @classmethod
     def explicit_scope(cls, value):
@@ -89,6 +96,11 @@ class ChatSkillCandidate(Contract):
                 requires=self.required_skills)
         if self.required_capabilities is not None:
             registration['required_capabilities'] = self.required_capabilities
+        if self.required_capabilities is not None or self.tool_scope is not None:
+            _validate_declarations(
+                registration.get('required_capabilities', base_metadata.required_capabilities),
+                self.tool_scope or base_metadata.tool_scope, base_metadata,
+            )
         return _compose_chat_content(base_content, self.description, self.body, self.tool_scope, {
             **registration,
             'name': self.name,
@@ -102,6 +114,33 @@ class ChatSkillCandidate(Contract):
                                 ('interactive',) if self.intended_use == 'chat' or not base_content
                                 else base_metadata.execution_modes),
         })
+
+
+class _DeclarationError(ValueError):
+    pass
+
+
+def _validate_declarations(capabilities: tuple[CapabilityKey, ...], scope: SkillToolScope | None,
+                           base: SkillCatalogMetadata) -> None:
+    """Check the merged declaration, leaving actor-bound grants to activation."""
+    if not capabilities:
+        return
+    from services.tools.catalog import build_capability_catalog
+    registry = build_capability_catalog()
+    try:
+        required = registry.capability_tools(
+            key for key in capabilities
+            if not re.fullmatch(r'mcp\.read\.d[0-9a-f]{64}', key))
+    except ValueError:
+        raise _DeclarationError('必要能力未登记。仅填写已登记的能力标识，不确定时省略 required_capabilities。') from None
+    if scope is None:
+        # Legacy ceilings narrow by both allowlists. An explicit scope replaces them.
+        conflict = ((base.allowed_tool_names and not required.issubset(base.allowed_tool_names))
+                    or (base.allowed_capabilities and not set(capabilities) <= set(base.allowed_capabilities)))
+    else:
+        conflict = scope.mode == 'none' or (scope.mode == 'subset' and not required.issubset(scope.names))
+    if conflict:
+        raise _DeclarationError('所选工具范围未覆盖必要能力。请核对工具范围与必要能力，不要扩大用户指定的范围。')
 
 
 def _compose_chat_content(base, description, body, tool_scope, changes):
@@ -459,6 +498,12 @@ def replace_candidate(db, settings, *, actor_id: str, org_id: str,
     )
 
 
+def _declaration_error(reason):
+    message = '未生成 Skill 候选。' + reason
+    return AgentResult(status='error', summary=message, error_message=message,
+                       metadata={'submission_state': 'not_dispatched', 'accepted': False})
+
+
 def create_proposal(db, settings, *, actor_id: str, org_id: str | None,
                     conversation_id: str | None, arguments: dict,
                     source_message_ids: tuple[UUID, ...] = (), source_sha256: str | None = None,
@@ -491,11 +536,18 @@ def create_proposal(db, settings, *, actor_id: str, org_id: str | None,
     elif candidate.supersedes_change_set_id and not candidate.target_skill_name:
         from services.skills.chat_replacement import selection_feedback
         return selection_feedback()
-    source_message_refs = _source_message_refs(
-        db, actor_id=actor_id, org_id=org_id, conversation_id=conversation_id,
-        requested_message_ids=source_message_ids or candidate.source_message_ids,
-        personal=not candidate.target_skill_name,
-    )
+    try:
+        source_message_refs = _source_message_refs(
+            db, actor_id=actor_id, org_id=org_id, conversation_id=conversation_id,
+            requested_message_ids=source_message_ids or candidate.source_message_ids,
+            personal=not candidate.target_skill_name,
+        )
+    except (PermissionError, ValueError) as error:
+        if (str(error) != 'SKILL_SOURCE_MESSAGE_UNAVAILABLE' or not candidate.source_message_ids
+                or source_message_ids or source_sha256 is not None):
+            raise
+        return _declaration_error('来源消息不可用。普通新建请省略 source_message_ids。'
+                                  '用户指定历史来源时须核对原助手消息，无法核实时请用户重新选择，不能省略或猜测。')
     if source_message_ids or source_sha256 is not None:
         selected = [ref for ref in source_message_refs if ref['role'] == 'assistant'
                     and ref['message_id'] in {str(key) for key in source_message_ids}]
@@ -522,6 +574,8 @@ def create_proposal(db, settings, *, actor_id: str, org_id: str | None,
                                     candidate, replacement, current_dispatch_call_id(), source_message_refs)
         except SelectionRejected:
             return selection_feedback()
+        except _DeclarationError as error:
+            return _declaration_error(str(error))
     if is_personal_update:
         personal_repository = SkillRepository(db.pool, DatabaseScope(
             actor_user_id=actor_id, org_id=org_id,
@@ -544,10 +598,11 @@ def create_proposal(db, settings, *, actor_id: str, org_id: str | None,
         )
         if len(base['content'].body.encode('utf-8')) > 50_000:
             raise ValueError('SKILL_CHAT_EDIT_BODY_TOO_LARGE')
-        content = candidate.draft_content(base_content=base['content'])
-    elif not candidate.target_skill_name:
-        content = candidate.draft_content()
     if not candidate.target_skill_name:
+        try:
+            content = candidate.draft_content(base_content=base['content'] if is_personal_update else None)
+        except _DeclarationError as error:
+            return _declaration_error(str(error))
         preview = chat_preview(content)
         digest = preview_digest(preview, source_message_refs)
     if is_personal_update:
@@ -666,7 +721,10 @@ def create_proposal(db, settings, *, actor_id: str, org_id: str | None,
     skill_key = detail['skill_key']
     base_revision = str(expected_version)
     saved_content = detail['draft'].get('content') or {}
-    content = candidate.draft_content(DraftContent.model_validate(saved_content))
+    try:
+        content = candidate.draft_content(DraftContent.model_validate(saved_content))
+    except _DeclarationError as error:
+        return _declaration_error(str(error))
     preview = chat_preview(content)
     digest = preview_digest(preview, source_message_refs)
     saved_metadata = saved_content.get('catalog_metadata') or {}
@@ -811,3 +869,56 @@ def _org_admin_from_repository(repository: SkillRepository) -> None:
     repository._require_org()
     if not repository.scope.actor_user_id:
         raise PermissionError('SKILL_ORG_ADMIN_REQUIRED')
+
+
+async def chat_access_preview(db, actor, org, conversation, raw_metadata, settings):
+    """Read-only personal chat projection. Never part of the signed proposal or an execution grant."""
+    from dataclasses import replace
+    from services.handlers.chat_image_request import chat_image_acceptance_allowed
+    from services.permissions.checker import PermissionChecker
+    from services.permissions.permission_points import PERMISSIONS
+    from services.skills.recommendation_service import available_capabilities
+    from services.skills.resolver import skill_tool_ceiling
+    from services.tools.catalog import build_capability_catalog, request_catalog
+    from services.tools.runtime_context import catalog_context
+
+    metadata = SkillCatalogMetadata.model_validate(raw_metadata)
+    context = catalog_context(org)
+    context = replace(context, actor_user_id=actor, workspace_owner_id=actor, conversation_id=conversation,
+                      feature_flags={**context.feature_flags,
+                                     'chat_image_async_enabled': chat_image_acceptance_allowed(settings, actor)})
+    live = await request_catalog(db, context)
+    registry = build_capability_catalog(registry=live)
+    available = await available_capabilities(db, context, registry=live)
+    required = set(metadata.required_permissions)
+    permissions = await PermissionChecker(db).check_many(actor, org, required & PERMISSIONS.keys())
+    warnings = []
+    if required - permissions:
+        warnings.append('当前账号缺少必要权限')
+    if any(getattr(settings, key, False) is not True for key in metadata.required_feature_flags):
+        warnings.append('必要功能开关未开启')
+    restricted = bool(warnings)
+    declared = metadata.tool_scope.names if metadata.tool_scope else metadata.allowed_tool_names
+    unresolved = sorted(set(declared) - available)
+    if unresolved:
+        warnings.append('当前不可用或需运行时核对的工具 · ' + '、'.join(unresolved))
+    names = {spec.name for spec in registry.specs()}
+    try:
+        ceiling = skill_tool_ceiling(metadata, names, names, registry=registry)
+        if not registry.capability_tools(metadata.required_capabilities) <= available:
+            restricted = True
+            warnings.append('当前账号权限、功能开关或工具策略限制了必要能力')
+    except SkillError as exc:
+        warnings.append('必要能力未登记' if str(exc) == 'SKILL_UNKNOWN_CAPABILITY' else '工具范围未覆盖必要能力')
+        ceiling = frozenset()
+    if not context.feature_flags['chat_image_async_enabled']:
+        image = '聊天生图开关未开启或当前账号未获准使用'
+    elif restricted:
+        image = '当前 Skill 的必要条件未满足，暂不能在聊天中使用'
+    elif 'generate_image' not in ceiling:
+        image = '当前工具范围或能力限制了生图'
+    elif 'generate_image' not in available:
+        image = '当前工具策略限制了生图'
+    else:
+        image = '当前可申请生图，执行时仍需核验授权和额度'
+    return {'warnings': warnings, 'image': image}

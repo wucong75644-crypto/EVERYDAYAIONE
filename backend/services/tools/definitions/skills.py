@@ -1,6 +1,6 @@
 """Tools that prepare reviewable Skill candidates; none can save or publish."""
 
-from ..spec import Exposure, ToolAvailability, ToolPolicyRules, ToolSpec
+from ..spec import DiscoveryEntry, Exposure, ToolAvailability, ToolPolicyRules, ToolSpec
 
 
 def _schema_list_personal_skills_for_edit():
@@ -70,6 +70,8 @@ def _schema_prepare_skill_draft():
                 '用于持续任务时先检查已有可用方法；没有合适方法再整理候选，不能重复创建。'
                 '先把方法整理成可复用的执行说明、必要输入和输出标准；用户仍在讨论、只要求建议提示词或一次性任务时不要调用。'
                 '用户只说“按商品图给多套方案，选稿后生图”等需求时，可直接整理为通用分项方法，'
+                '聊天新建默认省略 task_modes、tool_scope、required_capabilities。上传参考图、策划后生图仍在智能聊天，不填 image-i2i。'
+                '仅用户明确指定其它使用入口才填 task_modes。修改省略保留原入口。'
                 '无需用户指定技术字段。新建此类方法用 workflow_output_profile=content-blocks-v1，'
                 '不因素材是商品就要求专用流程。正文写清按本次要求逐项保存完整方案，展示说明与执行正文分开，'
                 '选稿后引用所选项及其原图，仅在用户要求执行且当前有权限时生图。只要方案就停在方案。'
@@ -103,7 +105,7 @@ def _schema_prepare_skill_draft():
                              'description': 'Skill 的可复用正文，写明步骤、约束和缺项处理。需要原图参与生成时，逐项绑定运行时提供的真实图片引用和角色，materials 中 usage=input；仅供理解的资料用 analysis。不要写死图片地址或引用编号。'},
                     'intended_use': {'type': 'string', 'enum': ['chat', 'scheduled_task'],
                                      'description': '明确用于持续或定时任务时选 scheduled_task；普通新建默认 chat，修改省略保留原用途。'},
-                    'task_modes': {'type': 'array', 'minItems': 1, 'maxItems': 5, 'uniqueItems': True,
+                    'task_modes': {'description': 'Skill 使用入口，非图片处理方式。省略默认 smart，编辑省略沿用原入口。仅明确跨入口时列出全部目标，含智能聊天须列 smart。', 'type': 'array', 'minItems': 1, 'maxItems': 5, 'uniqueItems': True,
                                    'items': {'type': 'string', 'enum': ['smart', 'image-i2i', 'image-t2i', 'image-ecom', 'video']}},
                     'triggers': {'type': 'array', 'maxItems': 12, 'items': {'type': 'string', 'minLength': 1, 'maxLength': 200}},
                     'tool_scope': {
@@ -124,6 +126,7 @@ def _schema_prepare_skill_draft():
                         'items': {'type': 'string', 'pattern': '^[a-z][a-z0-9_-]{0,63}$'},
                         'description': '只填写已知且确需共同使用的 Skill 标识。缺少依赖时无法激活该流程。'},
                     'source_message_ids': {'type': 'array', 'maxItems': 40, 'uniqueItems': True,
+                                           'description': '按用户当前要求新建时省略，平台自动关联对话。仅明确引用本会话已完成的历史助手回复且已知真实消息 ID 时填写。不得填用户消息、任务号、未完成回复或猜测的 ID。',
                                            'items': {'type': 'string', 'format': 'uuid'}},
                     'input_requirements': {'type': 'array', 'maxItems': 12, 'items': {'type': 'string', 'minLength': 1, 'maxLength': 500}},
                     'open_questions': {'type': 'array', 'maxItems': 16, 'items': {'type': 'string', 'minLength': 1, 'maxLength': 500}},
@@ -170,6 +173,10 @@ def build_specs():
         ),
         replay_requirement='record_required',
     ), ToolSpec(
+        discovery=(DiscoveryEntry(
+            actions=('创建', '新建', '新增', '编写', '保存', '制作', '做个', '建个', '整理', '修改'),
+            objects=('技能', 'skill'), aliases=('个人技能', '个人skill', '整理成技能', '整理成skill', '新建方法', '创建方法', '创建个人方法'),
+        ),),
         name='prepare_skill_draft', capability='skill.draft.prepare', schema=_schema_prepare_skill_draft(),
         domain='general', availability=availability,
         risk_level='safe', parallelizable=False, cacheable=False,

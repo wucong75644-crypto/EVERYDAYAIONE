@@ -556,6 +556,8 @@ DISCOVERY_SCHEMA = schema(
     '只读浏览用 mode=browse，省略 category 列分类，传返回的分类列工具。'
     '续页保持原分类并传 next_cursor 为 cursor。'
     '查用法与示例用 mode=usage、tool（工具名），可指定 action（动作名）。'
+    '工具名用于调用和工具范围，capability 是已登记能力标识，仅在方法确实依赖时填写，不可猜测。'
+    '本轮控制工具可用精确名称查询当前参数。查询不会授予权限。'
     '查恢复案例用 mode=recovery、tool、error_code（公开错误标识），可指定 action 和原调用 call_id。'
     '分开查询。浏览和查例不加载工具、不查单、不重发，调用以实际提供的定义为准。',
     {'query': {'type': 'string', 'minLength': 1, 'maxLength': 160},

@@ -73,7 +73,7 @@ async def test_restricted_skill(monkeypatch, isolated_db, environment, request, 
     await _publish_and_verify(monkeypatch, raw_db, settings, facts, state)
 
 
-async def _create_from_chat(monkeypatch, environment, profile, restricted=False):
+async def _create_from_chat(monkeypatch, environment, profile, restricted=False, *, evaluator=None):
     actor, conv = str(environment.actor), str(environment.conversation)
     with environment.pool.connection(privileged=True) as conn:
         conn.execute('UPDATE conversations SET org_id = NULL WHERE id = %s', (environment.conversation,))
@@ -83,7 +83,11 @@ async def _create_from_chat(monkeypatch, environment, profile, restricted=False)
         file_workspace_root=environment.config.file_workspace_root))
     monkeypatch.setattr('core.config.get_settings', lambda: settings)
     text = '创建一个根据商品图制作多套摄影方案的个人技能。'
+    if evaluator:
+        text = evaluator.creation_request
     r, p, h, q, row = fresh_host(text)
+    if evaluator:
+        evaluator.prepare(p)
     r.conversation_id = conv
     r.task_bootstrap = replace(r.task_bootstrap, actor_user_id=environment.actor,
         conversation_id=environment.conversation, execution_identity=r.task_bootstrap.execution_identity.model_copy(
@@ -124,17 +128,24 @@ async def _create_from_chat(monkeypatch, environment, profile, restricted=False)
 
     async def dispatch(calls, *_args, **_kwargs):
         call, = calls
-        assert call['name'] == tool
-        result = await executor.tool_runtime.execute(tool, json.loads(call['arguments']), call_id=call['id'])
+        name = call['name']
+        assert name == tool or (evaluator and name == 'list_personal_skills_for_edit')
+        result = await executor.tool_runtime.execute(name, json.loads(call['arguments']), call_id=call['id'])
         assert result.execution.status == 'succeeded', (result.decision.reason, result.error, result.exception)
+        if name != tool:
+            return [(call, result.raw, False, result.raw.summary)]
         ChatToolResultMixin._stage_change_set(h, result.raw.metadata)
         previews.extend(h._pending_change_set_blocks)
         return [(call, result.raw, False, result.raw.summary)]
 
-    p.adapter.stream_chat = model
+    p.adapter.stream_chat = evaluator.stream("create") if evaluator else model
     h._execute_tool_calls.side_effect = dispatch
     await engine.execute_chat(handler=h, request=q, runtime=r)
-    h._execute_tool_calls.assert_awaited_once()
+    if not evaluator:
+        h._execute_tool_calls.assert_awaited_once()
+    if evaluator:
+        args = evaluator.created
+        body = args['body']
     preview, = previews
     assert preview['type'] == 'skill_proposal' and preview['title'] == args['name']
     assert {c.package_id for c in service.repository.catalog_candidates()} == before
@@ -159,14 +170,17 @@ async def _create_from_chat(monkeypatch, environment, profile, restricted=False)
     return settings, skill, body
 
 
-async def _select_second(monkeypatch, environment, request, isolated_db, settings, skill, body, direct_pair, markdown=None):
+async def _select_second(monkeypatch, environment, request, isolated_db, settings, skill, body, direct_pair, markdown=None, *, evaluator=None):
     actor, conv = str(environment.actor), str(environment.conversation)
     facts = dict(dsn=isolated_db, user=actor, token=str(uuid4()))
     upload = FileExecutor(settings.file_workspace_root, actor, None).resolve_safe_path('bag.png')
     raw_db = LocalDBClient(psycopg.conninfo.make_conninfo(isolated_db, user='everydayai'), min_size=1, max_size=3)
     request.addfinalizer(raw_db.pool.close)
     scoped = ScopedDatabaseClient(raw_db, DatabaseScope(actor, None, DatabaseAccessKind.RUNTIME))
-    Image.new('RGB', (64, 64), 'tan').save(upload)
+    if evaluator:
+        upload.write_bytes(evaluator.image)
+    else:
+        Image.new('RGB', (64, 64), 'tan').save(upload)
     sha = hashlib.sha256(upload.read_bytes()).hexdigest()
 
     def attach(runtime, handler, request, original):
@@ -183,7 +197,7 @@ async def _select_second(monkeypatch, environment, request, isolated_db, setting
                  anchor.input_message_id, anchor.base_revision))
 
             for mid, revision, parts in (
-                (original['message_id'], 1, [dict(type='text', text='按参考图生成两个方案' if direct_pair else '按参考图给我一个方案'),
+                (original['message_id'], 1, [dict(type='text', text=evaluator.plan_request if evaluator else ('按参考图生成两个方案' if direct_pair else '按参考图给我一个方案')),
                                              dict(type='image', workspace_path=upload.name)]),
                 (anchor.input_message_id, None, [dict(type='text', text='第二个方案生成图片')]),
             ):
@@ -196,7 +210,10 @@ async def _select_second(monkeypatch, environment, request, isolated_db, setting
         async def submit(calls, *_args, **_kwargs):
             raw, = calls
             args = json.loads(raw['arguments'])
-            assert args['references'] == [{**original, 'role': '原产品'}]
+            if evaluator:
+                evaluator.check_submission(args, original)
+            else:
+                assert args['references'] == [{**original, 'role': '原产品'}]
             parsed = ToolCall(raw['id'], raw['name'], args)
             current = runtime.task_execution_state
             bound = bind_image_call(current, parsed, runtime.task_operation_store.registry)
@@ -222,7 +239,7 @@ async def _select_second(monkeypatch, environment, request, isolated_db, setting
         handler._execute_tool_calls.side_effect = submit
 
     state = await exercise_reference_chain(monkeypatch, skill, body, True, 'automatic',
-                                           published=environment, accept_image=attach, direct_pair=direct_pair, markdown=markdown)
+                                           published=environment, accept_image=attach, direct_pair=direct_pair, markdown=markdown, evaluator=evaluator)
     assert state.actor_user_id == environment.actor and state.conversation_id == environment.conversation
     if direct_pair and skill.catalog_metadata.task_stage and markdown not in {'never', 'invalid'}:
         from services.task_execution.content_objects import objects
@@ -234,7 +251,7 @@ async def _select_second(monkeypatch, environment, request, isolated_db, setting
     return state, facts, raw_db
 
 
-async def _publish_and_verify(monkeypatch, raw_db, settings, facts, state):
+async def _publish_and_verify(monkeypatch, raw_db, settings, facts, state, *, evaluator=None):
     actor, conv = str(state.actor_user_id), str(state.conversation_id)
     isolated_db = facts['dsn']
     op, = state.operations
@@ -246,10 +263,12 @@ async def _publish_and_verify(monkeypatch, raw_db, settings, facts, state):
             request_params->'_media_request_v1' FROM tasks WHERE id=%s""", (task_id,)).fetchone()
     verify_frozen_request(snapshot)
     assert snapshot['references'][0]['content_sha256'] == facts['sha']
-    assert f"第{facts['draft_turn']}轮第2稿" in snapshot['prompt']
+    if not evaluator:
+        assert f"第{facts['draft_turn']}轮第2稿" in snapshot['prompt']
     assert worker_rpc(facts, 'mark_chat_image_dispatch', task_id, token)['outcome'] == 'dispatch'
-    assert worker_rpc(facts, 'bind_chat_image_submission', task_id, token, 'isolated-image')['outcome'] == 'accepted'
-    url = 'https://invalid.test/generated/bag-2.png'
+    provider_id = await evaluator.submit(snapshot) if evaluator else 'isolated-image'
+    assert worker_rpc(facts, 'bind_chat_image_submission', task_id, token, provider_id)['outcome'] == 'accepted'
+    url = await evaluator.result(provider_id) if evaluator else 'https://invalid.test/generated/bag-2.png'
     outcome = worker_rpc(facts, 'record_chat_image_provider_result', task_id,
                          Jsonb(dict(status='success', image_urls=[url])))
     assert outcome['outcome'] == 'settling'
