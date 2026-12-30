@@ -63,7 +63,7 @@ def unpack(data, digest):
     return draft
 
 
-def release(conn, settings, data, digest, token, mode, *, app=APP, backups=Path('/root'), alias=None, inherit_from=None):
+def release(conn, settings, data, digest, token, mode, *, app=APP, backups=Path('/root'), alias=None, inherit_from=None, batch=None):
     from psycopg.rows import dict_row
     from core.db_scope import DatabaseAccessKind, DatabaseScope, SET_DATABASE_SCOPE_SQL
     from services.skills.authoring import SkillAuthoring
@@ -77,7 +77,7 @@ def release(conn, settings, data, digest, token, mode, *, app=APP, backups=Path(
     def guard():
         require(re.fullmatch('[A-Za-z0-9-]+', token) and
                 Path(str(app) + '.release-lock/owner').read_text().strip() == token, 'RELEASE_LOCK_REQUIRED')
-        if mode == 'apply':
+        if mode == 'apply' or (batch and mode == 'verify'):
             require(not (app / '.release-provenance').exists(), 'PROVENANCE_PRESENT')
 
     guard()
@@ -205,9 +205,11 @@ def release(conn, settings, data, digest, token, mode, *, app=APP, backups=Path(
         require(grants, 'EXISTING_ASSIGNMENT_REQUIRED')
     require(all(g['id'] == str(current.id) for g in grants), 'MIXED_REVISION_ASSIGNMENTS')
     backup = backups / ('everydayai-platform-skill-' + token)
-    before = backup / 'before.json'
+    before = backup / (f'{pid}.json' if batch else 'before.json')
     state = dict(inherited=inherited, package=str(pid), digest=digest, grants=grants, revision=current.revision,
                  hash=current.content_sha256, version=original['version'])
+    if batch:
+        state['batch'] = batch
     if mode == 'preflight':
         backup.mkdir(mode=0o700, exist_ok=True)
         if not before.exists():
@@ -220,6 +222,7 @@ def release(conn, settings, data, digest, token, mode, *, app=APP, backups=Path(
         return dict(stage=mode, assignments=len(grants))
 
     previous = json.loads(before.read_text())
+    require(previous.get('batch') == batch, 'BATCH_CHANGED')
     require(previous.get('inherited') == inherited and previous['package'] == str(pid) and previous['digest'] == digest, 'RELEASE_MISMATCH')
     old, _ = revision(previous['revision'])
     require(old.content_sha256 == previous['hash'] and
@@ -236,7 +239,9 @@ def release(conn, settings, data, digest, token, mode, *, app=APP, backups=Path(
                     changed=row['updated_at'].timestamp(), digest=digest)
 
     if mode == 'verify':
-        require(existing == draft and json.loads(receipt.read_text()) == grant_receipt(), 'VERIFY_TARGET_CHANGED')
+        require(existing == draft, 'VERIFY_TARGET_CHANGED')
+        if inherited:
+            require(json.loads(receipt.read_text()) == grant_receipt(), 'VERIFY_TARGET_CHANGED')
         target = current
     elif mode == 'restore':
         require(existing == draft, 'RESTORE_TARGET_CHANGED')
@@ -301,18 +306,47 @@ def release(conn, settings, data, digest, token, mode, *, app=APP, backups=Path(
     return dict(stage=mode, revision=target.revision, assignments=len(grants), hash=target.content_sha256)
 
 
+def release_packages(conn, settings, data, digests, token, mode, *, inherit_from=None, **paths):
+    # The caller owns one transaction across every package, including final catalog discovery.
+    if not isinstance(data, list):
+        require(len(digests) == 1, 'DIGEST_COUNT')
+        return release(conn, settings, data, digests[0], token, mode, inherit_from=inherit_from, **paths)
+    require(not inherit_from and len(data) == len(digests) > 1, 'INVALID_BATCH')
+    require(len({item['key'] for item in data}) == len(data), 'DUPLICATE_KEY')
+    pairs = sorted(zip(data, digests), key=lambda pair: pair[0]['key'])
+    batch = [[item['key'], item['revision'], digest] for item, digest in pairs]
+
+    def run(phase):
+        return {item['key']: release(conn, settings, item, digest, token, phase, batch=batch, **paths)
+                for item, digest in pairs}
+
+    results = run(mode)
+    if mode == 'apply':
+        # A later assignment can change the visibility of an earlier package.
+        verified = run('verify')
+        require(all(verified[key] == dict(result, stage='verify') for key, result in results.items()),
+                'BATCH_READBACK_FAILED')
+    return dict(stage=mode, packages=results)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('mode', choices=('pack', 'preflight', 'apply', 'restore'))
-    parser.add_argument('--sha256', required=True)
-    parser.add_argument('--source', type=Path)
+    parser.add_argument('--sha256', required=True, action='append')
+    parser.add_argument('--source', type=Path, action='append')
     parser.add_argument('--lock-token')
     parser.add_argument('--inherit-from')
     args = parser.parse_args()
     if args.mode == 'pack':
-        print(json.dumps(pack(args.source, args.sha256), ensure_ascii=False))
+        require(args.source and len(args.source) == len(args.sha256), 'DIGEST_COUNT')
+        payloads = [pack(path, digest) for path, digest in zip(args.source, args.sha256)]
+        output = json.dumps(payloads[0] if len(payloads) == 1 else payloads, ensure_ascii=False)
+        require(len(output.encode()) + 1 <= LIMIT, 'PAYLOAD_TOO_LARGE')
+        print(output)
         return
-    data = json.loads(sys.stdin.buffer.read(LIMIT))
+    payload = sys.stdin.buffer.read(LIMIT + 1)
+    require(len(payload) <= LIMIT, 'PAYLOAD_TOO_LARGE')
+    data = json.loads(payload)
     os.chdir(APP / 'backend')
     sys.path.insert(0, str(APP / 'backend'))
     from core.config import get_settings
@@ -321,8 +355,8 @@ def main():
     try:
         def execute(mode):
             with db.pool.connection() as conn, conn.transaction():
-                return release(conn, get_settings(), data, args.sha256, args.lock_token, mode,
-                               inherit_from=args.inherit_from)
+                return release_packages(conn, get_settings(), data, args.sha256, args.lock_token, mode,
+                                        inherit_from=args.inherit_from)
 
         result = execute(args.mode)
         if args.mode == 'apply' and args.inherit_from:

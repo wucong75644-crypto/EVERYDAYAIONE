@@ -1,4 +1,5 @@
 """Offline snapshot regressions. No application imports or production commands."""
+from hashlib import sha256
 from importlib.util import find_spec
 import os
 from pathlib import Path
@@ -6,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'ci'))
 import impact
@@ -34,6 +36,61 @@ class ImpactTests(unittest.TestCase):
 
     def plan(self, files):
         return impact.analyze(self.base, self.commit(files), self.root)
+
+    def test_platform_packages_include_unchanged_target_and_each_added_revision(self):
+        root = impact.PLATFORM_ROOT
+        self.base = self.commit({'backend/' + impact.PLATFORM_TEST: '# candidate tests',
+                                 root + 'first/v1/SKILL.md': 'existing'})
+        sha = self.commit({root + 'second/v1/SKILL.md': 'new',
+                           root + 'second/v1/assets/template-schema.json': '{}',
+                           root + 'second/v2/SKILL.md': 'next'})
+        self.assertTrue(impact.only_platform_packages(self.base, sha, self.root))
+        report = impact.analyze(self.base, sha, self.root, platform_targets=['first/v1', 'second/v2'])
+        self.assertEqual(report['platform_targets'], ['first/v1', 'second/v2', 'second/v1'])
+        self.assertEqual(report['advisory']['frontend']['scope'], 'none')
+        self.assertEqual(report['advisory']['backend']['scope'], 'targeted-backend')
+        self.assertEqual(report['advisory']['backend']['files'], [impact.PLATFORM_TEST])
+        self.assertFalse(impact.only_platform_packages(sha, sha, self.root))
+        unchanged = impact.analyze(sha, sha, self.root, platform_targets=['first/v1'])
+        self.assertEqual(unchanged['advisory']['backend']['files'], [impact.PLATFORM_TEST])
+        with self.assertRaises(ValueError):
+            impact.analyze(sha, sha, self.root, platform_targets=['missing/v1'])
+
+    def test_package_fallbacks_retain_global_checks(self):
+        root = impact.PLATFORM_ROOT + 'example/'
+        old = self.commit({root + 'v1/SKILL.md': 'original'})
+        self.assertEqual(impact.analyze(self.base, old, self.root)['advisory']['backend']['scope'], 'backend')
+        with self.assertRaises(RuntimeError):
+            impact.analyze(self.base, old, self.root, platform_targets=['example/v1'])
+        self.base = self.commit({'backend/' + impact.PLATFORM_TEST: '# candidate tests'})
+        for files in ({root + 'v1/SKILL.md': 'edited in place'},
+                      {root + 'v1/assets/new.md': 'added to existing'},
+                      {root + 'v2/SKILL.md': 'new', root + 'v2/other.py': 'x'},
+                      {root + 'v3/assets/partial.md': 'no entry point'},
+                      {root + 'v4/SKILL.md': 'new', 'backend/migrations/001_x.sql': 'SELECT 1;'}):
+            sha = self.commit(files)
+            self.assertFalse(impact.only_platform_packages(self.base, sha, self.root))
+            report = impact.analyze(self.base, sha, self.root)
+            for side in ('frontend', 'backend'):
+                self.assertEqual(report['advisory'][side]['scope'], side)
+            self.base = sha
+        link = self.root / root / 'v5/SKILL.md'
+        link.parent.mkdir()
+        link.symlink_to('../v1/SKILL.md')
+        sha = self.commit({})
+        self.assertFalse(impact.only_platform_packages(self.base, sha, self.root))
+        self.assertEqual(impact.analyze(self.base, sha, self.root)['platform_targets'], [])
+
+    def test_explicit_platform_sources_must_match_candidate_bytes(self):
+        self.commit({impact.PLATFORM_ROOT + 'example/v1/SKILL.md': 'selected'})
+        line = 'example/v1 ' + sha256(b'selected').hexdigest()
+        env = 'EVERYDAYAI_PLATFORM_SKILL_TARGETS'
+        with patch.object(impact.policy, 'ROOT', self.root.resolve()), patch.dict(os.environ, {env: line}):
+            self.assertEqual(impact.platform_targets_from_env(), ('example/v1',))
+            for malformed in (line + '\n' + line, '../' + line, 'example/v1 ' + '0' * 64):
+                os.environ[env] = malformed
+                with self.assertRaises(ValueError):
+                    impact.platform_targets_from_env()
 
     def test_shared_tests_and_history(self):
         self.base = self.commit({

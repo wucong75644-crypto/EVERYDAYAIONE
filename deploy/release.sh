@@ -54,7 +54,7 @@ usage() {
   --enable-agent-task-execution 开启新编排入口，保持新增ERP写适配关闭
   --chat-image-skill-target PATH 从本地清单更新指定个人编排 Skill（包含后端发布）
   --publish-reference-prompts-skill 发布并启用已确认的参考图提示词 v5（沿用原组织分配）
-  --publish-platform-skill KEY/REV SHA256 安装已审核的平台包和附件，沿用已有分配（完整任务发布）
+  --publish-platform-skill KEY/REV SHA256 可重复指定不同平台包，沿用已有分配（完整任务发布）
   --inherit-platform-skill-scope KEY 显式沿用旧平台包的全局范围，仅限无分配的新目标
   --full-test            强制重新执行发布端全量测试
   --skip-test            请求复用匹配的完整测试，未命中照常测试；保留构建/迁移/健康检查
@@ -91,7 +91,9 @@ enable_oss_internal=false
 chat_image_skill_target=''
 publish_reference_prompts_skill=false
 platform_skill_target=''
-platform_skill_sha=''
+platform_skill_manifest=''
+declare -a platform_skill_targets=()
+declare -a platform_skill_hashes=()
 platform_skill_scope_source=''
 declare -a task_files=()
 declare -a source_only_files=()
@@ -164,11 +166,19 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         --publish-platform-skill)
-            [[ $# -ge 3 && -z "$platform_skill_target" &&
+            [[ $# -ge 3 &&
                "$2" =~ ^[a-z][a-z0-9_-]{0,63}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ &&
-               "$3" =~ ^[0-9a-f]{64}$ ]] || fail "仅接受一个平台 Skill 的 KEY/REV 和完整 SHA256"
+               "$3" =~ ^[0-9a-f]{64}$ ]] || fail "每项仅接受一个平台 Skill 的 KEY/REV 和完整 SHA256"
+            for prior in "${platform_skill_targets[@]-}"; do
+                [[ "${prior%/*}" != "${2%/*}" ]] || fail "每个键仅接受一个平台 Skill 修订"
+            done
+            platform_skill_targets+=("$2")
+            platform_skill_hashes+=("$3")
             platform_skill_target=$2
-            platform_skill_sha=$3
+            if [[ -n "$platform_skill_manifest" ]]; then
+                platform_skill_manifest+=$'\n'
+            fi
+            platform_skill_manifest+="$2 $3"
             shift 3
             ;;
         --publish-reference-prompts-skill)
@@ -225,7 +235,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -n "$platform_skill_scope_source" ]]; then
-    [[ -n "$platform_skill_target" && "${platform_skill_target%/*}" != "$platform_skill_scope_source" ]] \
+    [[ ${#platform_skill_targets[@]} == 1 && "${platform_skill_target%/*}" != "$platform_skill_scope_source" ]] \
         || fail "原平台 Skill 范围必须与另一个明确的发布目标同时指定"
 fi
 
@@ -233,7 +243,7 @@ if [[ -n "$platform_skill_target" ]]; then
     [[ "$frontend_only" == false && "$backend_only" == false && "$skip_test" == false &&
        "$accept_and_close" == false && -z "$rollback_sha$recover_owner$deploy_main_sha" &&
        "$publish_reference_prompts_skill" == false && -z "$chat_image_skill_target" ]] \
-        || fail "--publish-platform-skill 只用于完整任务发布，不可跳测或同时切换其他 Skill"
+        || fail "--publish-platform-skill 只用于完整任务发布，不可跳测或混用其他 Skill 发布入口"
 fi
 
 if [[ "$publish_reference_prompts_skill" == true ]]; then
@@ -885,9 +895,13 @@ if [[ "$frontend_only" != true ]]; then
 fi
 set +u
 document_base=
-# Only the ordinary two-component release is described entirely by Git.
-# Options include configuration writes and migrations; skills run after the executor.
-if [[ "$full_test" == true || ${#deploy_args[@]} -gt 0 || -n "$chat_image_skill_target" || -n "$platform_skill_target" || "$publish_reference_prompts_skill" == true ]]; then
+# Only executors that also check the exact selected packages can use automatic code selection.
+if [[ -n "$platform_skill_target" ]] && ! grep -q '^# PLATFORM_SKILL_TEST_PROTOCOL=1$' deploy/deploy.sh; then
+    [[ ${#platform_skill_targets[@]} == 1 ]] || fail "旧执行器不支持多包发布"
+    full_test=true
+fi
+# Operations not described by the code diff still require full suites.
+if [[ "$full_test" == true || ${#deploy_args[@]} -gt 0 || -n "$chat_image_skill_target" || -n "$platform_skill_scope_source" || "$publish_reference_prompts_skill" == true ]]; then
     document_base=$release_test_base
     release_test_base=
     info "显式发布选项或附加操作，沿用发布端完整测试范围"
@@ -918,8 +932,14 @@ ssh -p "$SERVER_PORT" -o ConnectTimeout=30 -o BatchMode=yes \
 # quoted Python argument and keep stdin available for the reviewed package.
 platform_skill_stage() {
     local phase=$1 helper=deploy/publish-platform-skill.py quoted
-    local -a program options
-    options=(--lock-token "$release_lock_token" --sha256 "$platform_skill_sha")
+    local -a program options sources
+    local i
+    options=(--lock-token "$release_lock_token")
+    sources=()
+    for i in "${!platform_skill_targets[@]}"; do
+        sources+=(--source "examples/skills/catalog/platform/${platform_skill_targets[i]}" --sha256 "${platform_skill_hashes[i]}")
+        options+=(--sha256 "${platform_skill_hashes[i]}")
+    done
     if [[ -n "$platform_skill_scope_source" ]]; then
         options+=(--inherit-from "$platform_skill_scope_source")
     fi
@@ -932,7 +952,7 @@ platform_skill_stage() {
         *) return 1 ;;
     esac
     echo "DEPLOY_STAGE stage=platform_skill_$phase"
-    python3 -IB "$helper" pack --source "examples/skills/catalog/platform/$platform_skill_target" --sha256 "$platform_skill_sha" \
+    python3 -IB "$helper" pack "${sources[@]}" \
         | ssh -p "$SERVER_PORT" -o ConnectTimeout=30 -o BatchMode=yes "$SERVER_USER@$SERVER_HOST" \
             /var/www/everydayai/backend/venv/bin/python -IB "${program[@]}" "$phase" "${options[@]}"
 }
@@ -953,6 +973,7 @@ if ! EVERYDAYAI_RELEASE_PLAN_FD=3 \
     EVERYDAYAI_RELEASE_LOCK_TOKEN="$release_lock_token" \
     EVERYDAYAI_RELEASE_COMMIT="$commit_sha" \
     EVERYDAYAI_DOCUMENT_BASE="$document_base" \
+    EVERYDAYAI_PLATFORM_SKILL_TARGETS="$platform_skill_manifest" \
     EVERYDAYAI_TEST_BASE="$release_test_base" \
     EVERYDAYAI_RELEASE_MODE="$release_mode" \
     EVERYDAYAI_DEPLOY_STATUS_FILE="$deploy_status_file" \
