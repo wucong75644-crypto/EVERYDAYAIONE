@@ -2076,17 +2076,10 @@ async def _run_loop(
             if direct_enabled(runtime) and content_objects.retry_pending(prepared.messages):
                 # A prose claim cannot close a failed structured delivery.
                 break
-            if runtime and runtime.task_execution_state is not None:
-                from services.task_execution.model_bridge import review_model_completion
-                if turn_text:
-                    prepared.messages.append({'role': 'assistant', 'content': turn_text})
-                if await review_model_completion(runtime=runtime, prepared=prepared, blocks=blocks,
-                        build_checkpoint=_build_replay_context, turn=turn, next_model_round=model_round,
-                        repeated_tool_call_guard=repeated_tool_call_guard, sink=sink,
-                        exhausted=bool(fast_knowledge), terminal_result=terminal_task_result):
-                    continue
-                return None
-            if not turn_text.strip():
+            has_task = runtime is not None and runtime.task_execution_state is not None
+            missing_reply = sampled and not turn_text.strip() and getattr(prepared, 'public_reply_missing', False)
+            fallback_text = "本轮未能生成回复。"
+            if not turn_text.strip() and (not has_task or missing_reply):
                 if not prepared.empty_output_retried and not prepared.budget.stop_reason:
                     prepared.empty_output_retried = True
                     if thinking_mode != 'disabled':
@@ -2098,7 +2091,18 @@ async def _run_loop(
                     # The reserved synthesis is the first opportunity to summarize.
                     prepared.messages.append(_empty_notice(request_input_revision(runtime, request)))
                     return None
-                fallback_text = "本轮未能生成回复。"
+            if has_task:
+                from services.task_execution.model_bridge import review_model_completion
+                if turn_text:
+                    prepared.messages.append({'role': 'assistant', 'content': turn_text})
+                if await review_model_completion(runtime=runtime, prepared=prepared, blocks=blocks,
+                        build_checkpoint=_build_replay_context, turn=turn, next_model_round=model_round,
+                        repeated_tool_call_guard=repeated_tool_call_guard, sink=sink,
+                        exhausted=bool(fast_knowledge), terminal_result=terminal_task_result,
+                        completion_notice=fallback_text if missing_reply else None):
+                    continue
+                return None
+            if not turn_text.strip():
                 totals.text += fallback_text
                 blocks.append({"type": "text", "text": fallback_text, "content_delivery_final": True,
                                "content_incomplete": True})
@@ -2285,15 +2289,18 @@ async def _read_turn(
     thinking_mode: str | None = None, request: ChatExecutionRequest | None = None,
     model_round: int = 0, task_review: bool | str = False, proposal_arguments=None,
 ) -> tuple[str, str, list[dict[str, Any]], set[str]]:
-    from services.agent.observability.model_request import capture_requests
+    from services.agent.observability.model_request import capture_requests, record_turn_projection
     book = getattr(prepared, 'recovery_receipts', None)
     if book and not book.current(runtime, request):
         prepared.recovery_receipts = None
     rows = []
     with capture_requests(rows):
         try:
-            return await _read_turn_impl(prepared, tools, cancellation_event, sink, totals, blocks,
-                                         runtime, thinking_effort, thinking_mode, request, model_round, task_review, proposal_arguments)
+            result = await _read_turn_impl(
+                prepared, tools, cancellation_event, sink, totals, blocks, runtime, thinking_effort,
+                thinking_mode, request, model_round, task_review, proposal_arguments)
+            record_turn_projection(rows, result[0], bool(result[2]))
+            return result
         finally:
             from services.task_execution.image_visual_input import clear
             clear(runtime)
@@ -2581,6 +2588,19 @@ async def _read_turn_impl(
     if isinstance(model_gateway, ModelGatewaySession):
         stream_kwargs["turn_index"] = model_round
         stream_kwargs['skill_context'] = bool(skills and skills.has_active_skills)
+    # Apply the public text contract only to ordinary chat, after projection.
+    # Dedicated authoring/review protocols already own their response format.
+    public_output = None
+    if getattr(prepared, 'public_reply_contract', False) and not (
+            task_review or reply_authoring or probing_legacy or draft_pending or silent_save_repair
+            or stream_kwargs.get('response_format')):
+        from .public_output import PublicOutput, enable
+        stream_kwargs['messages'] = enable(stream_kwargs['messages'])
+        public_output = PublicOutput()
+    prepared.public_reply_missing = False
+    # A verified delivery can acknowledge completion without a public message.
+    # Track only the exact protocol token, never retain unframed model prose.
+    silent_ack = '' if silent_delivery and public_output is not None else None
     from services.agent.observability.chat_stream import ModelTurnTiming
     from services.agent.observability.chat_lifecycle import chat_phase
     chat_phase('model.begin', task_id=request.task_id if request else None, model_round=model_round)
@@ -2599,6 +2619,26 @@ async def _read_turn_impl(
     narrative_preview = (prompt_preview or PromptPreview(runtime)) if stream_narrative and not bound_registration else None
     from services.adapters.dashscope.chat_adapter import DashScopeStreamProtocolError
     from services.model_gateway_retry import ModelGatewayError
+    async def receive_text(text: str) -> None:
+        # Only the public projection is checkpointed, echoed to the UI or
+        # replayed as assistant text. Protocol receipts remain separate.
+        nonlocal turn_text, probing_legacy
+        if not text:
+            return
+        turn_text += text
+        if narrative_preview is not None:
+            await narrative_preview.update_narrative(turn_text, blocks, sink, totals)
+        if defer_narrative or method_pending:
+            return
+        if probing_legacy:
+            prefix = turn_text.lstrip()
+            if content_objects.OUTPUT_START.startswith(prefix) or content_objects.is_content_output(prefix):
+                return
+            probing_legacy = False
+            text = turn_text
+        totals.text += text
+        await sink.on_text(text)
+
     stream_iterator = stream.__aiter__()
     while True:
         next_chunk = asyncio.create_task(stream_iterator.__anext__())
@@ -2671,6 +2711,11 @@ async def _read_turn_impl(
                 if content_objects.SAVE not in prepared.model_visible_tools:
                     prompt_preview = None
         except StopAsyncIteration:
+            if public_output is not None:
+                prepared.public_reply_missing = (
+                    not calls and not turn_text.strip()
+                    and (not defer_narrative or silent_delivery and silent_ack != _IMAGE_DELIVERY_COMPLETE)
+                )
             break
         except (DashScopeStreamProtocolError, ModelGatewayError, ConnectionError, TimeoutError) as error:
             original = getattr(error, 'original', error)
@@ -2722,7 +2767,8 @@ async def _read_turn_impl(
                 await sink.on_block_update(block)
             for source in event.get("sources", []):
                 builtin_sources[source["url"]] = source.get("title") or source["url"]
-        if chunk.thinking_content and not silent_save_repair:
+        # A text-only correction is not a second public reasoning step.
+        if chunk.thinking_content and not silent_save_repair and not (summary_only and public_output is not None):
             model_timing.on_thinking()
             turn_thinking += chunk.thinking_content
             if not defer_narrative and not method_pending:
@@ -2753,21 +2799,12 @@ async def _read_turn_impl(
                     await stream_iterator.aclose()
                     break
             else:
-                turn_text += chunk.content
-                if narrative_preview is not None:
-                    await narrative_preview.update_narrative(turn_text, blocks, sink, totals)
-            if not reply_authoring and not defer_narrative and not method_pending:
-                visible = chunk.content
-                if probing_legacy:
-                    prefix = turn_text.lstrip()
-                    if content_objects.OUTPUT_START.startswith(prefix) or content_objects.is_content_output(prefix):
-                        visible = ''
-                    else:
-                        probing_legacy = False
-                        visible = turn_text
-                if visible:
-                    totals.text += visible
-                    await sink.on_text(visible)
+                if silent_ack is not None:
+                    token = (silent_ack + chunk.content).lstrip()
+                    if token.startswith(_IMAGE_DELIVERY_COMPLETE):
+                        token = token.rstrip()
+                    silent_ack = token if _IMAGE_DELIVERY_COMPLETE.startswith(token) else None
+                await receive_text(public_output.feed(chunk.content) if public_output is not None else chunk.content)
         if chunk.tool_calls and not text_only:
             # Even missing evidence produces a closed offer. Only host-created
             # calls (e.g. strict draft registration) have no model batch.
@@ -2818,7 +2855,8 @@ async def _read_turn_impl(
     prepared.last_reasoning_content = turn_thinking if getattr(model_gateway, "model_id", "") in CACHE_MODELS else ""
     content_output = (not task_review and getattr(prepared, 'legacy_content_replay', False)
                       and getattr(prepared, 'content_output_available', False) and content_objects.is_content_output(turn_text))
-    if builtin_sources:
+    # Citations accompany an answer, never turn a withheld draft into one.
+    if builtin_sources and (public_output is None or turn_text.strip()):
         from services.handlers.chat.builtin_tools import source_text
         references = source_text(builtin_sources)
         if content_output:
@@ -5954,9 +5992,17 @@ async def _apply_budget_stop(
         if prior_credits is not None and getattr(chunk, "credits_consumed", None) is not None:
             totals.usage["api_credits"] = prior_credits + chunk.credits_consumed
 
+    # Budget synthesis uses a separate, tool-free model request. Its output
+    # must pass the same boundary before joining public blocks.
+    summary_messages = skills.model_messages(messages, []) if skills else messages
+    public_output = None
+    if getattr(prepared, 'public_reply_contract', False):
+        from .public_output import PublicOutput, enable
+        summary_messages = enable(summary_messages)
+        public_output = PublicOutput()
     synthesis = await synthesize_wrap_up(
         model_gateway=_get_model_gateway(prepared),
-        messages=skills.model_messages(messages, []) if skills else messages,
+        messages=summary_messages,
         content_blocks=blocks,
         reason=progress_reason or stop_message(prepared.budget.stop_reason),
         on_usage=account_summary,
@@ -5965,6 +6011,8 @@ async def _apply_budget_stop(
     if await _input_changed_after_model(runtime):
         await _report_pending_input(runtime, prepared, totals, blocks, sink)
         return
+    if synthesis and public_output is not None:
+        synthesis = public_output.feed(synthesis)
     if progress_reason and not synthesis:
         from services.agent.stop_policy import fallback_progress
         progress = fallback_progress(blocks)

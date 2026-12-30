@@ -39,6 +39,7 @@ class PreparedChatStream:
     turn_catalog: Any = None
     sampled_catalog: Any = None
     recovery_receipts: Any = None
+    public_reply_contract: bool = False
 
     @property
     def adapter(self) -> Any:
@@ -375,6 +376,7 @@ async def prepare_chat_stream(
             task_id,
         )
         prepared = PreparedChatStream(
+            public_reply_contract=True,
             knowledge_input_facts=facts,
             knowledge_question=knowledge_question,
             text_content=text_content,

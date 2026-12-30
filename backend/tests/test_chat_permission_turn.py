@@ -10,6 +10,7 @@ from services.handlers.chat import content_tools, stream_setup
 from services.handlers.chat.tool_loop import current_tool_context
 from services.tools import build_legacy_catalog, ToolPolicy
 from services.adapters.types import StreamChunk, ToolCallDelta
+from services.handlers.chat.public_output import CONTRACT, OPEN
 from services.tools import runtime_context as facts
 from tests.test_content_objects import run_content_loop
 from tests.test_model_directed_loop import call, case, execute
@@ -84,7 +85,8 @@ async def test_turns(monkeypatch, states, platform, counts, files, replay):
                     {'step': f'查询资料{len(seen)}', 'status': 'in_progress'}]}))])
             yield StreamChunk(finish_reason='tool_calls')
         else:
-            yield StreamChunk(content='请指定要处理的图片？', finish_reason='stop')
+            assert kwargs['messages'][-1]['content'] == CONTRACT
+            yield StreamChunk(content=OPEN + '\n请指定要处理的图片？', finish_reason='stop')
 
     await run_content_loop(r, p, h, q, stream)
     assert [len(s & EDIT) for s in seen] == counts
