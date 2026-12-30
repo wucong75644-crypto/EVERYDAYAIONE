@@ -2,6 +2,12 @@
 
 网站管理入口为 `/admin?tab=releases`。保留现有业务服务、服务器 root、NAS、Skill、沙盒、快麦、代理及网站登录配置。同机签名服务使用独立无登录用户，但 root 及以 root 运行的进程仍受信任，系统文件权限不能隔离最高权限。此方案不依赖个人 Mac，不新增服务器。生产没有自动跟随 OpenClaw 的能力。
 
+## 生产存储与验收
+
+网站通过本机 ReleaseStore 读取原登记库和签名输出，负责人从 /etc/xiaolan-update/owner 读取。独立签名仍由 xiaolan-signer.service 和定时器执行。当前安装不提供 xiaolan-store.sock，不能按配置目录路径自动切换到 RemoteStore。
+
+部署后检查 GET /xiaolan/releases/stable.json 的签名、有效期及状态，并由绑定账号在管理页只读核对访问资格和历史列表。未发布时应保持 withdrawn，不能用发布、撤回、重建登记库或换钥来验证服务。
+
 ## 负责人操作
 
 1. 用绑定的网站账号登录。只有首次核对后固定的用户 UUID、当前角色 super_admin 且账号 active 三项同时满足才能管理。后端逐次检查。新增超级管理员、修改昵称、复用手机号码均不会转移权限。禁止通过页面换绑。账号停用或降级后不自动选替代者。
