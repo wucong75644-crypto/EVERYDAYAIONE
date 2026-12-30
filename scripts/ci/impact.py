@@ -2,7 +2,9 @@
 import argparse
 import ast
 from collections import defaultdict, deque
+import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -360,15 +362,75 @@ def frontend(root, sha, inputs, reasons, assets=()):
     return hits
 
 
-def analyze(base, sha, root=policy.ROOT):
+PLATFORM_TEST = 'tests/test_platform_skill_candidates.py'
+PLATFORM_ROOT = 'examples/skills/catalog/platform/'
+PLATFORM_TARGET = r'[a-z][a-z0-9_-]{0,63}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}'
+PLATFORM_FILE = re.compile(PLATFORM_ROOT + '(' + PLATFORM_TARGET + r')/(?:SKILL\.md|assets/[a-z][a-z0-9_-]{0,63}\.(?:md|txt|json|csv))')
+
+
+def platform_targets_from_env():
+    """Bind explicitly requested packages to this checkout, even on an empty diff."""
+    targets = []
+    for line in os.environ.get('EVERYDAYAI_PLATFORM_SKILL_TARGETS', '').splitlines():
+        match = re.fullmatch(rf'({PLATFORM_TARGET}) ([0-9a-f]{{64}})', line)
+        if not match or match[1] in targets:
+            raise ValueError('Invalid or duplicate platform Skill target')
+        path = policy.ROOT / PLATFORM_ROOT / match[1] / 'SKILL.md'
+        if (path.resolve(strict=True) != path or not path.is_file()
+                or hashlib.sha256(path.read_bytes()).hexdigest() != match[2]):
+            raise ValueError('Platform Skill source mismatch')
+        targets.append(match[1])
+    return tuple(targets)
+
+
+def _new_packages(base, sha, changes, root):
+    # Only complete, newly added version directories can narrow the global fallback.
+    # Git modes matter: text-looking links and submodules are not package data.
+    groups = defaultdict(set)
+    for change in changes:
+        if change['status'] == 'A':
+            path, = change['paths']
+            match = PLATFORM_FILE.fullmatch(path)
+            if match:
+                groups[match[1]].add(path)
+    result = {}
+    for target, paths in groups.items():
+        prefix = PLATFORM_ROOT + target
+        if prefix + '/SKILL.md' not in paths or policy.git('ls-tree', base, '--', prefix, root=root):
+            continue
+        tree = policy.git('ls-tree', '-rz', sha, '--', prefix, root=root).decode().split('\0')[:-1]
+        if (all(entry.startswith('100644 blob ') for entry in tree)
+                and {entry.split('\t', 1)[1] for entry in tree} == paths):
+            result.update(dict.fromkeys(paths, target))
+    return result
+
+
+def only_platform_packages(base, sha, root=policy.ROOT):
+    changes, _ = policy.candidate_diff(sha, base, root=root)
+    recognized = _new_packages(base, sha, changes, root)
+    return bool(recognized) and all(p in recognized for c in changes for p in c['paths'])
+
+
+def analyze(base, sha, root=policy.ROOT, platform_targets=()):
     ci, changes, tracked = policy.make_plan(sha, base, mode='shadow', root=root, include_diff=True)
+    packages = (_new_packages(base, sha, changes, root)
+                if 'backend/' + PLATFORM_TEST in tracked else {})
+    # The requested revisions come first so a batch is tested together even
+    # if the Git range also introduces older revisions of these same keys.
+    targets = list(dict.fromkeys([*platform_targets, *sorted(set(packages.values()))]))
+    for target in targets:
+        if (not re.fullmatch(PLATFORM_TARGET, target)
+                or PLATFORM_ROOT + target + '/SKILL.md' not in tracked):
+            raise ValueError('Missing or invalid platform Skill target')
+    if targets and 'backend/' + PLATFORM_TEST not in tracked:
+        raise RuntimeError('Missing platform Skill candidate tests')
     sides = ('frontend', 'backend')
     assets = set()
     inputs = {s: set() for s in sides}
     reasons = {s: set() for s in sides}
     for change in changes:
         for path in change['paths']:
-            if policy.documentation(path):
+            if path in packages or policy.documentation(path):
                 continue
             side, _, name = path.partition('/')
             internal = path.startswith('backend/services/') and name.endswith('.py')
@@ -400,7 +462,7 @@ def analyze(base, sha, root=policy.ROOT):
                   tree=policy.git('rev-parse', sha+'^{tree}', root=root).decode().strip(),
                   policy=policy.policy_digest(('scripts/ci/impact.py', 'scripts/ci/release_tests.py',
                                                'scripts/ci/documentation.py')),
-                  changes=changes, advisory={},
+                  changes=changes, advisory={}, platform_targets=targets,
                   documentation=documentation.analyze(root, base, sha, changes, tracked))
     for side, discover in zip(sides, (frontend, backend)):
         precaution = {}
@@ -410,6 +472,8 @@ def analyze(base, sha, root=policy.ROOT):
         extra = {p for tests in precaution.values() for p in tests} - hits.keys()
         if inputs[side] and not hits:
             reasons[side].add('no-associated-tests')
+        if side == 'backend' and targets:
+            hits[PLATFORM_TEST] = ['platform-skill-candidates', PLATFORM_TEST]
         scope = side if reasons[side] else 'targeted-' + side if hits else 'none'
         report['advisory'][side] = dict(scope=scope, files=sorted(hits), evidence=hits,
                                         precaution=precaution, additional_files=sorted(extra),

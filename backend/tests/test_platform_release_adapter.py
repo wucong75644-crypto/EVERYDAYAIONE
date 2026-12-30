@@ -112,3 +112,80 @@ def test_reject_unverified_text_asset_and_foreign_identity():
     data['assets'][name] += ' '
     with pytest.raises(SkillError, match='ASSET_HASH_MISMATCH'):
         adapter['unpack'](data, HASH)
+
+
+def test_batch_rollback_on_late_change_and_final_discovery(global_skill, tmp_path, monkeypatch):
+    env = global_skill
+    cfg = env.config.model_copy(update={'skill_runtime_enabled': True})
+    with env.pool.connection(privileged=True) as conn:
+        sql = (MIGRATIONS / '264_scheduled_skill_snapshots.sql').read_text()
+        conn.execute('ALTER TABLE skill_revisions ADD COLUMN reviewed BOOLEAN NOT NULL DEFAULT FALSE')
+        conn.execute(sql[sql.index('CREATE FUNCTION public.attest_skill_revision_review()'):
+                         sql.index('ALTER TABLE public.scheduled_tasks\n')])
+    app = tmp_path / 'app'
+    (app / 'deploy').mkdir(parents=True)
+    copyfile(ROOT / 'deploy/publish-reference-prompts-skill.py', app / 'deploy/publish-reference-prompts-skill.py')
+    lock = tmp_path / 'app.release-lock'
+    lock.mkdir()
+    (lock / 'owner').write_text('batch-test')
+    org = SkillCatalog(reader(env, org=env.org, actor=env.other, admin=True), env.config)
+    packages, digests, original = [], [], {}
+    for key, version in [('ecommerce-image-prompts', 'v5'), ('reference-image-prompts', 'v8')]:
+        source = CATALOG / 'platform' / key / version
+        digest = sha256((source / 'SKILL.md').read_bytes()).hexdigest()
+        packages.append(adapter['pack'](source, digest))
+        digests.append(digest)
+        detail = env.author.create(CreateSkill(skill_key=key, content=content(env.author, 'v3')))
+        pid = detail['package_id']
+        detail = env.author.detail(pid)
+        for action in ('submit', 'approve', 'publish'):
+            detail = env.author.transition(pid, TransitionDraft(expected_version=detail['draft']['version'], action=action))
+        with env.pool.connection(privileged=True) as conn:
+            rid = conn.execute('SELECT id FROM skill_revisions WHERE package_id=%s', (pid,)).fetchone()[0]
+        org.set_assignment(pid, rid, enabled=True, priority=7)
+        original[key] = detail['draft']['revision']
+
+    def run(mode, inputs=packages, hashes=digests, inherit=None):
+        with env.pool.connection() as conn, conn.transaction():
+            return adapter['release_packages'](conn, cfg, inputs, hashes, 'batch-test', mode,
+                app=app, backups=tmp_path, alias=Path(cfg.skill_storage_root), inherit_from=inherit)
+
+    def visible():
+        return {c.skill_key: c.revision for c in resolve(env, reader(env, org=env.org))}
+
+    with pytest.raises(ValueError, match='DUPLICATE_KEY'):
+        run('preflight', packages[:1] * 2)
+    with pytest.raises(ValueError, match='INVALID_BATCH'):
+        run('preflight', inherit='other-method')
+    with pytest.raises(ValueError, match='DIGEST_COUNT'):
+        run('preflight', packages[0])
+    assert len(run('preflight')['packages']) == 2
+    with pytest.raises(ValueError, match='BATCH_CHANGED'):
+        run('apply', hashes=[digests[0], '0' * 64])
+    org.set_assignment(pid, rid, enabled=True, priority=11)
+    with pytest.raises(ValueError, match='SCOPE_CHANGED'):
+        run('apply')
+    assert visible() == original
+    org.set_assignment(pid, rid, enabled=True, priority=7)
+    real_release = adapter['release']
+    seen = []
+
+    def block_last(conn, settings, data, digest, token, mode, **kwargs):
+        seen.append((mode, data['key']))
+        result = real_release(conn, settings, data, digest, token, mode, **kwargs)
+        if seen[-1] == ('verify', 'reference-image-prompts'):
+            raise ValueError('TEST_LATE_FAILURE')
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setitem(adapter['release_packages'].__globals__, 'release', block_last)
+        with pytest.raises(ValueError, match='TEST_LATE_FAILURE'):
+            run('apply')
+    assert [mode for mode, key in seen] == ['apply', 'apply', 'verify', 'verify']
+    assert visible() == original
+    applied = run('apply')['packages']
+    assert visible() == {key: item['revision'] for key, item in applied.items()}
+    assert all(applied[key]['revision'] != revision for key, revision in original.items())
+    assert not resolve(env, reader(env))
+    run('restore')
+    assert visible() == original

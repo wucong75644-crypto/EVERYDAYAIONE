@@ -9,6 +9,7 @@ ENTRY = ROOT / 'deploy/release.sh'
 TARGET = 'ecommerce-image-prompts/v4'
 DIGEST = 'a' * 64
 OPTION = ['--publish-platform-skill', TARGET, DIGEST]
+SECOND = [OPTION[0], 'reference-image-prompts/v8', 'b' * 64]
 INHERIT = ['--inherit-platform-skill-scope', 'ecommerce-main-images']
 
 
@@ -16,6 +17,7 @@ INHERIT = ['--inherit-platform-skill-scope', 'ecommerce-main-images']
     ['--frontend-only'], ['--backend-only'], ['--skip-test'], ['--accept-and-close'],
     ['--deploy-main', '0' * 40], ['--rollback', '0' * 40], ['--recover-lock', 'unknown'],
     ['--publish-reference-prompts-skill'], ['--chat-image-skill-target', str(ENTRY)], OPTION,
+    [OPTION[0], TARGET.replace('/v4', '/v5'), DIGEST], SECOND + ['--skip-test'],
 ])
 def test_rejects_non_task_partial_or_ambiguous_release(args):
     result = subprocess.run(['bash', str(ENTRY), *OPTION, *args], cwd=ROOT,
@@ -33,7 +35,7 @@ def test_invalid_target_rejected_before_any_remote_access(args):
 
 
 @pytest.mark.parametrize('args', [
-    INHERIT, OPTION + INHERIT + INHERIT, OPTION + [INHERIT[0], 'ecommerce-image-prompts'],
+    INHERIT, OPTION + SECOND + INHERIT, OPTION + INHERIT + INHERIT, OPTION + [INHERIT[0], 'ecommerce-image-prompts'],
     OPTION + [INHERIT[0]], OPTION + [INHERIT[0], '../other'], OPTION + [INHERIT[0], 'foo;bar'],
 ])
 def test_scope_inheritance_requires_one_distinct_source_and_explicit_target(args):
@@ -42,7 +44,7 @@ def test_scope_inheritance_requires_one_distinct_source_and_explicit_target(args
     assert result.returncode != 0 and '原平台 Skill' in result.stderr
 
 
-@pytest.mark.parametrize('source', ['', 'ecommerce-main-images'])
+@pytest.mark.parametrize('source', ['', 'ecommerce-main-images', 'batch'])
 @pytest.mark.parametrize('failure, expected', [
     ('', ['preflight', 'executor', 'apply', 'record']),
     ('preflight', ['preflight']),
@@ -64,14 +66,16 @@ def test_preflight_before_executor_publication_before_record(tmp_path, failure, 
 from pathlib import Path
 import sys
 stage = sys.argv[1]
+source = Path('source').read_text()
+extra = ['--sha256', 'b' * 64] if source == 'batch' else []
 assert sys.argv[4:6] == ['--sha256', 'a' * 64]
 if stage == 'pack':
-    assert sys.argv[6:] == []
+    assert sys.argv[6:] == (['--source', 'examples/skills/catalog/platform/reference-image-prompts/v8',
+                              *extra] if extra else [])
     assert sys.argv[2:4] == ['--source', 'examples/skills/catalog/platform/ecommerce-image-prompts/v4']
     print("payload with 'quotes' and $shell characters")
 else:
-    source = Path('source').read_text()
-    assert sys.argv[6:] == (['--inherit-from', source] if source else [])
+    assert sys.argv[6:] == (extra or ['--inherit-from', source] if source else [])
     assert sys.argv[2:4] == ['--lock-token', 'local-token']
     assert sys.stdin.read().strip() == "payload with 'quotes' and $shell characters"
     with Path('trace').open('a') as log:
@@ -82,9 +86,6 @@ else:
     (tmp_path / 'source').write_text(source)
     harness = r"""
 set -euo pipefail
-platform_skill_target=$1
-platform_skill_sha=$2
-platform_skill_scope_source=$3
 release_lock_token=local-token
 release_executor_state=not_started
 release_log=release.log
@@ -99,8 +100,39 @@ ssh() {
 }
 trap 'if [[ $release_executor_state == unconfirmed ]]; then echo unconfirmed >> trace; fi' EXIT
 """
+    harness += entry[entry.index('before_attempt_docs=false'):entry.index('if [[ "$publish_reference_prompts_skill" == true ]]; then')]
+    harness += 'printf "%s" "$platform_skill_manifest" > manifest\n'
     harness += entry[start:end] + 'echo executor >> trace\n' + entry[apply_start:complete] + 'echo record >> trace\n'
-    result = subprocess.run(['bash', '-c', harness, 'test', TARGET, DIGEST, source], cwd=tmp_path,
+    options = OPTION + (SECOND if source == 'batch' else INHERIT if source else [])
+    result = subprocess.run(['bash', '-c', harness, 'test', *options], cwd=tmp_path,
                             text=True, capture_output=True, timeout=10)
     assert (result.returncode == 0) == (not failure), (result.stderr, (tmp_path / 'release.log').read_text())
+    assert (tmp_path / 'manifest').read_text() == f'{TARGET} {DIGEST}' + (
+        '\n' + ' '.join(SECOND[1:]) if source == 'batch' else '')
     assert (tmp_path / 'trace').read_text().splitlines() == expected
+
+
+@pytest.mark.parametrize('protocol, options, expected', [
+    (True, OPTION, 'automatic'),
+    (True, OPTION + SECOND, 'automatic'),
+    (True, OPTION + INHERIT, 'full'),
+    (True, OPTION + SECOND + ['--full-test'], 'full'),
+    (True, OPTION + SECOND + ['--enable-knowledge'], 'full'),
+    (True, OPTION + ['--migration-file', 'backend/migrations/123_example.sql'], 'full'),
+    (False, OPTION, 'full'),
+    (False, OPTION + SECOND, 'reject'),
+])
+def test_package_release_test_selection(tmp_path, protocol, options, expected):
+    entry = ENTRY.read_text()
+    (tmp_path / 'deploy').mkdir()
+    (tmp_path / 'deploy/deploy.sh').write_text('# PLATFORM_SKILL_TEST_PROTOCOL=1\n' if protocol else '')
+    script = 'set -eo pipefail\nfail() { exit 20; }\ninfo() { :; }\n'
+    script += entry[entry.index('before_attempt_docs=false'):entry.index('if [[ "$publish_reference_prompts_skill" == true ]]; then')]
+    script += 'release_test_base=initial\n'
+    script += entry[entry.index('deploy_args=()'):entry.index('# Older executors')]
+    script += 'if [[ "$release_test_base" == initial ]]; then echo automatic; else echo full; fi\n'
+    proc = subprocess.run(['bash', '-c', script, 'test', *options], cwd=tmp_path,
+                          text=True, capture_output=True, timeout=5)
+    assert proc.returncode == (20 if expected == 'reject' else 0), proc.stderr
+    if expected != 'reject':
+        assert proc.stdout.strip() == expected

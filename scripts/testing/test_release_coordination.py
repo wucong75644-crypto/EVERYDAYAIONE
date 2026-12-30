@@ -465,7 +465,7 @@ class ReleaseCoordinationTests(unittest.TestCase):
         (self.repository / 'scripts/ci/fixture.py').write_text(
             'import release_tests as runner\n'
             'runner.prepare = lambda *a: None\n'
-            'runner.identity = lambda *a: dict(tree=runner.git("rev-parse", "HEAD^{tree}").decode().strip())\n'
+            'runner.identity = lambda *a: dict(commit=runner.head(), tree=runner.git("rev-parse", "HEAD^{tree}").decode().strip())\n'
             'runner.run_record = lambda *a: None\n'
             'runner.main()\n')
         dispatch = (SOURCE / 'deploy/deploy.sh').read_text()

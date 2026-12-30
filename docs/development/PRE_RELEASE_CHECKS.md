@@ -42,6 +42,7 @@ python3 scripts/ci/impact.py "$(git rev-parse 3c91407a)" "$(git rev-parse a813d3
 
 - `plan.ci_shadow` 是现行可选检查的 shadow 计划，双端仍执行 CI full。GitHub 的后端 full 仅覆盖指定回归集。[本地默认任务发布](APPROVED_DELIVERY.md#本地测试记录) 在锁定候选上重新计算 advisory，复用 D1 测试入口验证及补测。
 - `plan.advisory` 按端使用 D1 目录相对文件名。范围 `none` 表示无建议，`targeted-backend` 或 `targeted-frontend` 表示建议定向，单独的 `backend` 或 `frontend` 表示建议该端完整检查。完整检查时 `files` 仍只列可追踪关联，不能作为缩小范围的依据。分析不生成可复用记录，不读取外部计划或放行证明。
+- `plan.platform_targets` 列出平台包版本。仅当候选含专项测试且在 `examples/skills/catalog/platform/KEY/REV/` 下整目录新增普通文件（`SKILL.md` 和受支持的 `assets/` 文本附件）时，该包才单独触发后端专项。修改旧包、删除、链接或未知文件仍按全局变更处理，其他代码差异独立评估。只读命令只分析 Git 差异，实际发布还会[合并显式目标并核对测试证据](APPROVED_DELIVERY.md#本地测试记录)。旧提交缺专项测试时，直接回放保留原全量范围。
 - `direct` 包含改动测试自身、显式直接引用和已有映射。`files` 还包含传递关联。`evidence` 给出一条来源链或 Vitest 关联输入，`reasons` 说明扩大原因。Python 静态分析包含函数内导入、相对导入、常量动态导入、字符串补丁目标及测试之间的复用。按导入绑定、重导出别名、函数或类的实际引用继续传播。纯重导出不把同包兄弟模块都作为使用者。受影响的模块级 `__getattr__` 和装饰器可能提供其他导出，继续追踪该模块的所有消费者。删除仍被导入的变量或其他绑定可能导致整个调用模块无法加载，涉及包初始化时扩大后端范围。比较两侧的模块初始化语句，命中包级副作用、公共 conftest、改动动态加载器或无法定位加载器的测试时会扩大范围。服务内部文件名包含 contract 不再单独触发双端全量，公开协议路径、API 签名和响应模型、权限等风险仍可扩大双端。静态引用不证明运行时会执行特定分支。
 - 后端 Python 改动时（包括可能被动态导入的测试文件），将未解析的动态导入调用方单独作为潜在影响来源。先追踪包含动态调用的函数、类和派生符号，排除仅导入无关常量的引用，再沿同一调用图寻找测试。模块级执行或符号不明时保留整个模块。按来源列出的 `precaution` 和去重后的 `additional_files` 不参与命中对照。定向建议使用 `suggested_files`，包含关联和额外文件。反射、运行时注册和跨进程传递无法靠这种静态方法穷尽。
 - 前端需本地已有 TypeScript、Vitest 和 Node。只把 Git 快照的本地导入关系写入空临时目录，禁用目标配置，再用原有关联入口发现测试。静态导入、转出、字面量 import()、require()、Vitest importActual 和 importMock 共用 TypeScript 模块解析。测试本身或测试能引用的辅助模块出现计算路径、无法解析的本地代码加载时，扩大为前端完整检查。未改动且无测试引用的孤立模块不会单独触发扩大。非标准别名、运行时生成的加载器和插件生成依赖不能保证完整还原。缺依赖或发现失败时建议前端完整检查。
@@ -61,6 +62,8 @@ python3 scripts/ci/impact.py "$(git rev-parse 3c91407a)" "$(git rev-parse a813d3
 离线回归可在仓库根运行 `python3.12 scripts/testing/test_documentation.py`。发布与复用的隔离用例见下节。
 
 ## D4 离线回放
+
+运行 `python3.12 scripts/testing/test_release_package_baseline.py` 可在临时 Git 仓库验证平台包增量、显式目标、双端证据与中断恢复。该用例模拟测试执行，不安装生产包。
 
 在有完整历史和项目 Vitest 依赖的检出中，用已安装 pytest 的 Python 3.12 运行 `python3.12 scripts/testing/test_impact.py`。若使用虚拟环境，将命令中的解释器换成该环境的 Python。缺少 pytest 时，消费者反例只校验计划，不执行基线和候选测试。用上文影响分析命令对相同基座和候选分别调用 18fbc95c 与当前版本的分析器。下表为实测文件数，静态关联与额外动态文件分列相加。整端模式下数量仅表示分析器找到的关联。
 

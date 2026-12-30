@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from contextlib import ExitStack
 from pathlib import Path
 
 import documentation
@@ -121,11 +122,13 @@ class SkippedSelection(RuntimeError):
     """Collected successfully, but at least one selected file had no pass."""
 
 
-def execute(side, args, phase):
+def execute(side, args, phase, *, platform_targets=()):
     directory = ROOT / side
     started = time.monotonic()
     with tempfile.TemporaryDirectory() as tmp:
         env = environment(side, tmp)
+        if platform_targets:
+            env['EVERYDAYAI_PLATFORM_SKILL_TARGETS'] = json.dumps(platform_targets)
         if side == 'backend':
             for key in ('MPLCONFIGDIR', 'FILE_WORKSPACE_ROOT'):
                 Path(env[key]).mkdir()
@@ -314,22 +317,99 @@ def emit_plan(message):
             print(message, file=public, flush=True)
 
 
+def verify_platform_targets(targets):
+    """Always check the selected package revisions, independent of code test evidence."""
+    if not targets:
+        return
+    from impact import PLATFORM_TEST
+    args = selection('backend', [PLATFORM_TEST])['backend']
+    phase = dict(name='backend', status='running')
+    execute('backend', args, phase, platform_targets=targets)
+    if phase['status'] != 'passed' or phase['skipped']:
+        raise RuntimeError('Platform Skill tests must all execute')
+    emit_plan(f"RELEASE_PLAN platform_targets={','.join(targets)} status=passed")
+
+
+def verified_package_base(state, current, base, locks):
+    """Only step over additions of complete packages following a fully tested commit."""
+    from impact import only_platform_packages
+    child = current['commit']
+    if (state / 'needs-full').exists():
+        return
+    # Protect evidence until both phases finish. Ignore busy ancestors, never wait
+    # for another commit's test lock while holding our own.
+    for _ in range(32):
+        parents = git('show', '-s', '--format=%P', child).decode().split()
+        if len(parents) != 1 or parents[0] == base:
+            return
+        parent = parents[0]
+        if not only_platform_packages(parent, child):
+            return
+        ancestor = state.parent / parent
+        if ancestor.exists():
+            try:
+                lock = locks.enter_context((ancestor / 'lock').open('r'))
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:
+                return
+            if any((ancestor / flag).exists() for flag in ('incomplete', 'needs-full')):
+                return
+            expected = dict(current, commit=parent,
+                            tree=git('rev-parse', parent + '^{tree}').decode().strip())
+            evidence = [coverage(ancestor, expected, side, None)[2] for side in COMMANDS]
+            if all(evidence):
+                if git('merge-base', base, parent).decode().strip() != base:
+                    return
+                if only_platform_packages(parent, current['commit']):
+                    return parent, sorted({item for group in evidence for item in group})
+                return
+        child = parent
+
+
 def automatic(state, commit, base):
-    from impact import analyze
+    from impact import PLATFORM_TEST, analyze, platform_targets_from_env
 
     started = time.monotonic()
     current = identity(COMMANDS, False, commit)
-    report = analyze(base, commit)
+    targets = platform_targets_from_env()
+    report = analyze(base, commit, platform_targets=targets)
     if report['tree'] != current['tree'] or report['commit'] != commit:
         raise RuntimeError('Impact candidate mismatch')
     emit_plan(f"RELEASE_PLAN base={base} commit={commit} plan={report['fingerprint']}")
     documentation.show(report['documentation'], emit=emit_plan)
+    with ExitStack() as locks:
+        packages = report['platform_targets']
+        if packages and any(report['advisory'][s]['scope'] == s for s in COMMANDS):
+            proof = verified_package_base(state, current, base, locks)
+            if proof:
+                ancestor, records = proof
+                report = analyze(ancestor, commit, platform_targets=packages)
+                if report['tree'] != current['tree'] or report['commit'] != commit:
+                    raise RuntimeError('Impact candidate mismatch')
+                packages = report['platform_targets']
+                emit_plan(f"RELEASE_PLAN verified_base={ancestor} plan={report['fingerprint']} "
+                          f"records={','.join(records)}")
+        verify_platform_targets(packages)
+        verify_components(state, current, report, PLATFORM_TEST if packages else None)
+    emit_plan(f'RELEASE_PLAN total_seconds={time.monotonic()-started:.2f}')
+
+
+def verify_components(state, current, report, package_test):
+    commit = current['commit']
+    recover = (state / 'needs-full').exists()
 
     def verify(side):
         advice = report['advisory'][side]
         scope = advice['scope']
         files = set(advice['suggested_files'])
         reasons = sorted({r.partition(':')[0] for r in advice['reasons']})
+        if side == 'backend' and package_test in files and scope == 'targeted-backend':
+            files.remove(package_test)
+            if not files:
+                scope = 'none'
+        if recover:
+            scope = side
+            reasons.append('prior-attempt-incomplete')
         evidence = []
         missing = set()
         if scope == side:
@@ -364,11 +444,14 @@ def automatic(state, commit, base):
                 phase = result['phases'][0]
                 if missing.difference(phase['covered'], phase['skipped_files']):
                     raise RuntimeError(f'{side} full fallback did not collect selected files')
+        if recover and files:
+            covered, skipped, _ = coverage(state, current, side, files)
+            if files - covered - skipped:
+                raise RuntimeError(f'{side} recovery did not collect selected files')
         emit_plan(f'RELEASE_PLAN side={side} seconds={time.monotonic()-before:.2f}')
     parallel(COMMANDS, verify)
     if identity(COMMANDS, False, commit) != current:
         raise RuntimeError('Release inputs changed during selection')
-    emit_plan(f'RELEASE_PLAN total_seconds={time.monotonic()-started:.2f}')
 
 
 def develop(common, state, parent, commands, scope):
@@ -504,7 +587,9 @@ def main():
             raise RuntimeError('Candidate changed while waiting for tests')
         # A failed or interrupted attempt invalidates all older passes.
         interrupted = pending.exists()
+        invalid = state / 'needs-full'
         if interrupted:
+            invalid.touch()
             for old in state.glob('*.json'):
                 old.unlink()
         pending.touch()
@@ -512,7 +597,14 @@ def main():
             bind_snapshot(state, commit, interrupted)
             automatic(state, commit, args.base)
         else:
+            if os.environ.get('EVERYDAYAI_PLATFORM_SKILL_TARGETS'):
+                from impact import platform_targets_from_env
+                verify_platform_targets(platform_targets_from_env())
             run_record(state, commit, commands, scope, bool(args.file), args.mode == 'reuse')
+        if invalid.exists() and scope == 'full':
+            current = identity(COMMANDS, False, commit)
+            if all(coverage(state, current, side, None)[2] for side in COMMANDS):
+                invalid.unlink()
         pending.unlink()
 
 
