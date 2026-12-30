@@ -286,7 +286,7 @@ def test_image_reattach_rechecks_session(api):
     assert res.status_code == 401 and 'b64_json' not in res.text
 
 
-@pytest.mark.parametrize('kind', ['wrong_model', 'wrong_task', 'bad_url', 'expired', 'timeout'])
+@pytest.mark.parametrize('kind', ['wrong_model', 'wrong_task', 'bad_url', 'empty', 'expired', 'timeout'])
 def test_image_reattach_invalid_receipt_never_resubmits(api, kind):
     original_order(api)
     if kind == 'wrong_model':
@@ -295,6 +295,8 @@ def test_image_reattach_invalid_receipt_never_resubmits(api, kind):
         api.client.query_task.return_value = receipt(task='another')
     elif kind == 'bad_url':
         api.client.query_task.return_value = receipt(url='https://untrusted.example.org/media')
+    elif kind == 'empty':
+        api.client.query_task.return_value.data['resultJson'] = json.dumps({'resultUrls': []})
     elif kind == 'expired':
         api.download.side_effect = lambda req: httpx.Response(403, stream=httpx.ByteStream(b''))
     elif kind == 'timeout':
@@ -360,3 +362,119 @@ def test_low_memory_rejects_before_charge(api, monkeypatch):
         assert response.json()['request_id'] == response.headers['x-request-id']
     api.ledger.reserve.assert_not_called()
     api.client.create_task_once.assert_not_awaited()
+
+
+ASYNC = {'Prefer': 'respond-async'}
+
+
+def test_async_without_queue_never_falls_back_to_paid_sync(api):
+    response = api.http.post(GENERATE, json=FIELDS, headers=ASYNC)
+    assert response.status_code == 400
+    assert response.json()['error']['code'] == 'unsupported_capability'
+    api.ledger.reserve.assert_not_called()
+    api.client.create_task_once.assert_not_called()
+
+
+def test_queued_guard_before_read_and_original_retrieval(api, monkeypatch):
+    api.http.app.state.desktop_image_queue = object()
+    monkeypatch.setattr('api.routes.desktop_images._low_memory', lambda: True)
+    for response in (api.http.post(EDIT, data=FIELDS, files=FILES, headers=ASYNC),
+                     api.http.post(GENERATE, json=FIELDS, headers=ASYNC),
+                     api.http.get(ORIGINAL)):
+        assert response.status_code == 503
+        assert response.json()['error']['code'] == 'image_capacity'
+    api.bucket.put_object.assert_not_called()
+    api.ledger.enqueue_image.assert_not_called()
+    api.ledger.image_result.assert_not_called()
+
+
+def test_queued_edit_only_hashes_persist_and_replay_uploads_removed(api):
+    from hashlib import sha256
+    from uuid import UUID
+
+    api.http.app.state.desktop_image_queue = object()
+    original = {}
+
+    def enqueue(actor, *args):
+        if not original:
+            original.update(request_id=actor.request_id, phase='queued', actual=None)
+        return original
+
+    api.ledger.enqueue_image.side_effect = enqueue
+    for _ in range(2):
+        response = api.http.post(EDIT, data=FIELDS, files=FILES, headers=ASYNC)
+        assert response.status_code == 202 and response.json() == original
+        assert response.headers['preference-applied'] == 'respond-async'
+        assert 'signed' not in response.text and 'b64_json' not in response.text
+    payload = api.ledger.enqueue_image.call_args.args[-1]
+    assert payload['references'] == [sha256(x).hexdigest() for x in (PNG, JPEG)]
+    assert 'signed' not in json.dumps(payload)
+    keys = [c.args[0] for c in api.bucket.put_object.call_args_list]
+    assert keys[:2] == [f"desktop-input/{UUID(original['request_id']).hex}/{i}" for i in range(2)]
+    assert [c.args[0] for c in api.bucket.delete_object.call_args_list] == keys[2:]
+    assert len(set(keys)) == 4
+    api.client.create_task_once.assert_not_called()
+
+
+@pytest.mark.parametrize('known', [True, False])
+def test_upload_cleanup_does_not_delete_ambiguous_commits(api, known):
+    from services.desktop_inference import InferenceError
+
+    api.http.app.state.desktop_image_queue = object()
+    api.ledger.enqueue_image.side_effect = (
+        InferenceError(402, 'insufficient_credits', '余额不足') if known else TimeoutError())
+    response = api.http.post(EDIT, data=FIELDS, files=FILES, headers=ASYNC)
+    assert response.status_code == (402 if known else 503)
+    assert api.bucket.delete_object.call_count == (len(FILES) if known else 0)
+    api.client.create_task_once.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_queued_edit_signs_again_at_start_and_never_downloads(api):
+    api.http.app.state.desktop_image_queue = object()
+    api.ledger.enqueue_image.side_effect = lambda actor, *_: dict(
+        request_id=actor.request_id, phase='queued', actual=None)
+    result = api.http.post(EDIT, data=FIELDS, files=FILES, headers=ASYNC).json()
+    api.bucket.sign_url.side_effect = lambda method, key, ttl: f'https://input.example.com/{key}?fresh=1'
+    op = AsyncMock()
+    op.request_id = result['request_id']
+    args = api.ledger.enqueue_image.call_args.args
+    await api.provider.submit_queued(op, args[5], args[-1], args[6])
+    op.dispatch.assert_awaited_once()
+    op.accepted.assert_awaited_once_with('task-1')
+    api.client.create_task_once.assert_awaited_once()
+    keys = [c.args[0] for c in api.bucket.put_object.call_args_list]
+    assert api.client.create_task_once.await_args.args[0].input['input_urls'] == [
+        f'https://input.example.com/{k}?fresh=1' for k in keys]
+    api.client.query_task.assert_not_called()
+    api.download.assert_not_called()
+
+
+@pytest.mark.parametrize('edit', [False, True])
+@pytest.mark.parametrize('mode', ['async', 'async_confirmed', 'sync', 'download_failed'])
+def test_image_replay_keeps_original_receipt_id(api, edit, mode):
+    api.http.app.state.desktop_image_queue = object()
+    original = ORIGINAL.rsplit('/', 1)[-1]
+    order = dict(request_id=original, phase='confirmed', actual=6)
+    if mode == 'async':
+        order.update(phase='queued', actual=None)
+    api.ledger.enqueue_image.return_value = order
+    original_order(api, edit=edit)
+    if mode == 'download_failed':
+        api.client.query_task.return_value = receipt(task='different')
+    fields = FIELDS | {'model': 'everydayai-image-sunburst'}
+    inputs = dict(data=fields, files=FILES) if edit else dict(json=fields)
+    response = api.http.post(EDIT if edit else GENERATE, **inputs,
+                             headers=ASYNC if mode.startswith('async') else {})
+    assert response.headers['x-request-id'] == original
+    assert api.ledger.enqueue_image.call_args.args[0].request_id != original
+    if mode == 'download_failed':
+        assert response.status_code == 502
+        assert response.json()['request_id'] == original
+    elif mode == 'sync':
+        assert response.status_code == 200
+        assert base64.b64decode(response.json()['data'][0]['b64_json']) == PNG
+    else:
+        assert response.status_code == (202 if mode == 'async' else 200)
+        assert response.json() == order
+    api.client.create_task_once.assert_not_called()

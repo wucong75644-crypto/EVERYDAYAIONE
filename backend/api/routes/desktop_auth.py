@@ -80,6 +80,23 @@ class RedisDesktopLimit:
     return retry
     """
 
+    _SHARED_HIT = """
+    -- Check both windows before incrementing either. One blocked employee
+    -- must not consume the remaining shared office IP allowance.
+    local retry = 0
+    for i, key in ipairs(KEYS) do
+        local count = tonumber(redis.call('GET', key) or '0')
+        if count >= tonumber(ARGV[i+1]) then
+            retry = math.max(retry, math.ceil(redis.call('PTTL', key)/1000), 1)
+        end
+    end
+    if retry > 0 then return retry end
+    for _, key in ipairs(KEYS) do
+        if redis.call('INCR', key) == 1 then redis.call('EXPIRE', key, ARGV[1]) end
+    end
+    return 0
+    """
+
     def __init__(self, redis, quotas, *, window=60):
         if type(window) is not int or window < 1 or any(
             type(n) is not int or n < 1 for n in quotas.values()
@@ -88,6 +105,10 @@ class RedisDesktopLimit:
         self.redis, self.quotas, self.window = redis, dict(quotas), window
 
     def __call__(self, request, action, subject):
+        if (action in ('/api/v1/images/generations', '/api/v1/images/edits')
+                and 'image_async' in self.quotas
+                and request.headers.get('prefer', '').strip().lower() == 'respond-async'):
+            action = 'image_async'
         values = [('ip', request.client.host if request.client else 'unknown')]
         if subject:
             values.append(('subject', subject))
@@ -95,7 +116,12 @@ class RedisDesktopLimit:
             f"xl:desktop:limit:{action}:{kind}:{hashlib.sha256(value.encode()).hexdigest()}"
             for kind, value in values
         ]
-        seconds = self.redis.eval(self._HIT, len(keys), *keys, self.window, self.quotas[action])
+        if action + ':ip' in self.quotas:
+            limits = [self.quotas[action]] * len(keys)
+            limits[0] = self.quotas[action + ':ip']
+            seconds = self.redis.eval(self._SHARED_HIT, len(keys), *keys, self.window, *limits)
+        else:
+            seconds = self.redis.eval(self._HIT, len(keys), *keys, self.window, self.quotas[action])
         if seconds:
             raise Limited(seconds)
 

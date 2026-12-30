@@ -11,6 +11,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
 from api.deps import OrgCtx, ScopedDB
+from services.assets.workspace_mutations import mutate
 from core.exceptions import AppException, ValidationError
 
 from .file_common import (
@@ -59,7 +60,7 @@ async def delete_workspace_item(
     """删除文件或空目录。非空目录需先清空内容。"""
     executor = get_executor(ctx)
     try:
-        result = await executor.file_delete(body.path)
+        result = await mutate(db, ctx, executor, executor.file_delete, body.path)
         if "不存在" in result or "不为空" in result or "无法删除" in result:
             raise ValidationError(message=result)
         return WorkspaceSuccessResponse()
@@ -105,7 +106,7 @@ async def rename_workspace_item(
     """重命名文件或目录（同目录下，跨目录请用 move）。"""
     executor = get_executor(ctx)
     try:
-        result = await executor.file_rename(body.old_path, body.new_path)
+        result = await mutate(db, ctx, executor, executor.file_rename, body.old_path, body.new_path)
         if "不存在" in result:
             raise ValidationError(message=result)
         if "已存在" in result:
@@ -134,7 +135,7 @@ async def move_workspace_item(
     """移动文件到指定目录。"""
     executor = get_executor(ctx)
     try:
-        result = await executor.file_move(body.src_path, body.dest_dir)
+        result = await mutate(db, ctx, executor, executor.file_move, body.src_path, body.dest_dir)
         if "不存在" in result:
             raise ValidationError(message=result)
         if "同名文件" in result:

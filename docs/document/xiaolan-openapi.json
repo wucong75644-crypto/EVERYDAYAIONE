@@ -1,7 +1,7 @@
 {
   "components": {
     "schemas": {
-      "Asset": {
+      "Asset-Input": {
         "additionalProperties": false,
         "properties": {
           "data_base64": {
@@ -37,6 +37,61 @@
           "kind",
           "mime",
           "data_base64"
+        ],
+        "title": "Asset",
+        "type": "object"
+      },
+      "Asset-Output": {
+        "properties": {
+          "asset_id": {
+            "format": "uuid",
+            "title": "Asset Id",
+            "type": "string"
+          },
+          "mime": {
+            "title": "Mime",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "sha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Sha256",
+            "type": "string"
+          },
+          "size": {
+            "title": "Size",
+            "type": "integer"
+          },
+          "source": {
+            "enum": [
+              "upload",
+              "generated"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "thumbnail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thumbnail"
+          }
+        },
+        "required": [
+          "asset_id",
+          "name",
+          "size",
+          "mime",
+          "sha256",
+          "source"
         ],
         "title": "Asset",
         "type": "object"
@@ -211,7 +266,7 @@
           },
           "assets": {
             "items": {
-              "$ref": "#/components/schemas/Asset"
+              "$ref": "#/components/schemas/Asset-Input"
             },
             "maxItems": 20,
             "title": "Assets",
@@ -359,6 +414,246 @@
         "title": "Definition",
         "type": "object"
       },
+      "DesktopImageBatch": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/DesktopImageSnapshot"
+            },
+            "title": "Data",
+            "type": "array"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "DesktopImageBatch",
+        "type": "object"
+      },
+      "DesktopImageIds": {
+        "additionalProperties": false,
+        "properties": {
+          "request_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 50,
+            "minItems": 1,
+            "title": "Request Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "request_ids"
+        ],
+        "title": "DesktopImageIds",
+        "type": "object"
+      },
+      "DesktopImageSnapshot": {
+        "properties": {
+          "actual": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actual"
+          },
+          "phase": {
+            "enum": [
+              "queued",
+              "running",
+              "confirmed",
+              "refunded"
+            ],
+            "title": "Phase",
+            "type": "string"
+          },
+          "request_id": {
+            "format": "uuid",
+            "title": "Request Id",
+            "type": "string"
+          },
+          "result_ready": {
+            "title": "Result Ready",
+            "type": "boolean"
+          },
+          "sequence": {
+            "title": "Sequence",
+            "type": "integer"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "phase",
+          "actual",
+          "result_ready",
+          "sequence",
+          "updated_at"
+        ],
+        "title": "DesktopImageSnapshot",
+        "type": "object"
+      },
+      "DesktopTicket": {
+        "properties": {
+          "expires_in": {
+            "title": "Expires In",
+            "type": "integer"
+          },
+          "ticket": {
+            "title": "Ticket",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket",
+          "expires_in"
+        ],
+        "title": "DesktopTicket",
+        "type": "object"
+      },
+      "Directory": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/Entry"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "items",
+          "next_cursor"
+        ],
+        "title": "Directory",
+        "type": "object"
+      },
+      "Entry": {
+        "properties": {
+          "asset_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asset Id"
+          },
+          "is_dir": {
+            "title": "Is Dir",
+            "type": "boolean"
+          },
+          "mime_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mime Type"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sha256"
+          },
+          "size": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "upload",
+                  "generated"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          },
+          "thumbnail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thumbnail"
+          },
+          "workspace_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workspace Path"
+          }
+        },
+        "required": [
+          "name",
+          "is_dir"
+        ],
+        "title": "Entry",
+        "type": "object"
+      },
       "Exchange": {
         "additionalProperties": false,
         "properties": {
@@ -450,7 +745,15 @@
         "additionalProperties": false,
         "properties": {
           "image_url": {
-            "$ref": "#/components/schemas/InlineMedia"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InlineMedia"
+              },
+              {
+                "$ref": "#/components/schemas/WorkspaceMedia"
+              }
+            ],
+            "title": "Image Url"
           },
           "type": {
             "const": "image_url",
@@ -644,6 +947,22 @@
         "title": "Phone",
         "type": "object"
       },
+      "RecoverDesktopImages": {
+        "additionalProperties": false,
+        "properties": {
+          "recover": {
+            "const": true,
+            "description": "返回最近 50 个进行中或已确认且未发送的订单",
+            "title": "Recover",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "recover"
+        ],
+        "title": "RecoverDesktopImages",
+        "type": "object"
+      },
       "Refresh": {
         "additionalProperties": false,
         "properties": {
@@ -656,6 +975,73 @@
           "refresh_token"
         ],
         "title": "Refresh",
+        "type": "object"
+      },
+      "Resolution": {
+        "properties": {
+          "asset": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Asset-Output"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "asset"
+        ],
+        "title": "Resolution",
+        "type": "object"
+      },
+      "ResolveRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "sha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Sha256",
+            "type": "string"
+          },
+          "size": {
+            "exclusiveMinimum": 0.0,
+            "maximum": 32000000.0,
+            "title": "Size",
+            "type": "integer"
+          },
+          "target_dir": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Dir"
+          }
+        },
+        "required": [
+          "sha256",
+          "size"
+        ],
+        "title": "ResolveRequest",
         "type": "object"
       },
       "Sms": {
@@ -847,6 +1233,18 @@
         "title": "ToolChoice",
         "type": "object"
       },
+      "Uploaded": {
+        "properties": {
+          "asset": {
+            "$ref": "#/components/schemas/Asset-Output"
+          }
+        },
+        "required": [
+          "asset"
+        ],
+        "title": "Uploaded",
+        "type": "object"
+      },
       "ValidationError": {
         "properties": {
           "loc": {
@@ -913,7 +1311,7 @@
           },
           "assets": {
             "items": {
-              "$ref": "#/components/schemas/Asset"
+              "$ref": "#/components/schemas/Asset-Input"
             },
             "maxItems": 20,
             "title": "Assets",
@@ -1010,7 +1408,15 @@
             "type": "string"
           },
           "video_url": {
-            "$ref": "#/components/schemas/InlineMedia"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InlineMedia"
+              },
+              {
+                "$ref": "#/components/schemas/WorkspaceMedia"
+              }
+            ],
+            "title": "Video Url"
           }
         },
         "required": [
@@ -1094,6 +1500,114 @@
         ],
         "title": "VideoStatus",
         "type": "object"
+      },
+      "WorkspaceItem": {
+        "properties": {
+          "asset_id": {
+            "format": "uuid",
+            "title": "Asset Id",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "image",
+              "video"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "mime_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mime Type"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sha256"
+          },
+          "size": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size"
+          }
+        },
+        "required": [
+          "asset_id",
+          "name",
+          "kind",
+          "mime_type",
+          "size",
+          "sha256",
+          "created_at"
+        ],
+        "title": "WorkspaceItem",
+        "type": "object"
+      },
+      "WorkspaceMedia": {
+        "additionalProperties": false,
+        "properties": {
+          "asset_id": {
+            "format": "uuid",
+            "maxLength": 36,
+            "minLength": 36,
+            "title": "Asset Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "asset_id"
+        ],
+        "title": "WorkspaceMedia",
+        "type": "object"
+      },
+      "WorkspacePage": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceItem"
+            },
+            "title": "Data",
+            "type": "array"
+          },
+          "has_more": {
+            "title": "Has More",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "data",
+          "has_more"
+        ],
+        "title": "WorkspacePage",
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -1109,7 +1623,7 @@
   },
   "info": {
     "title": "EverydayAi 小蓝",
-    "version": "1.5"
+    "version": "1.8.0-rc.1"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -1934,6 +2448,18 @@
                         },
                         "video_generation": {
                           "type": "boolean"
+                        },
+                        "workspace": {
+                          "type": "boolean"
+                        },
+                        "workspace_chat": {
+                          "type": "boolean"
+                        },
+                        "workspace_edit": {
+                          "type": "boolean"
+                        },
+                        "workspace_outputs": {
+                          "type": "boolean"
                         }
                       },
                       "required": [
@@ -2060,9 +2586,99 @@
         "summary": "Bootstrap"
       }
     },
+    "/api/desktop/images/status": {
+      "post": {
+        "description": "只读批量补查本人图片。request_ids 最多 50 项，或传 recover=true 恢复最近 50 张未终结或未交付的成功订单。",
+        "operationId": "status_api_desktop_images_status_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Org-Id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DesktopImageIds"
+                  },
+                  {
+                    "$ref": "#/components/schemas/RecoverDesktopImages"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DesktopImageBatch"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "type": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message",
+                        "type"
+                      ],
+                      "type": "object"
+                    },
+                    "request_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "request_id"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "错误码与客户端处理参见接口契约"
+          }
+        },
+        "security": [
+          {
+            "DesktopSession": []
+          }
+        ],
+        "summary": "Status"
+      }
+    },
     "/api/desktop/requests/lookup": {
       "get": {
-        "description": "按原 POST 的完整路径和幂等键找回本人原单，不发起推理。",
+        "description": "按原 POST 的完整路径和幂等键找回本人原单，不发起推理。图片队列订单返回 queued / running 和 actual=null，或 confirmed / released / refunded 和实际积分。",
         "operationId": "lookup_api_desktop_requests_lookup_get",
         "parameters": [
           {
@@ -2121,8 +2737,7 @@
                   "required": [
                     "request_id",
                     "phase",
-                    "actual",
-                    "usage"
+                    "actual"
                   ],
                   "type": "object"
                 }
@@ -2179,6 +2794,7 @@
     },
     "/api/desktop/requests/{request_id}": {
       "get": {
+        "description": "图片队列订单返回 queued / running 和 actual=null，或 confirmed / released / refunded 和实际积分。",
         "operationId": "receipt_api_desktop_requests__request_id__get",
         "parameters": [
           {
@@ -2225,8 +2841,7 @@
                   "required": [
                     "request_id",
                     "phase",
-                    "actual",
-                    "usage"
+                    "actual"
                   ],
                   "type": "object"
                 }
@@ -2279,6 +2894,1099 @@
           }
         ],
         "summary": "Receipt"
+      }
+    },
+    "/api/desktop/requests/{request_id}/cancel": {
+      "post": {
+        "description": "仅本人取消尚未开工的图片订单。无请求体。已结束时返回原终态，不重复退款。",
+        "operationId": "cancel_image_api_desktop_requests__request_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Request Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Org-Id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "actual": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "phase": {
+                      "enum": [
+                        "confirmed",
+                        "released",
+                        "refunded"
+                      ]
+                    },
+                    "request_id": {
+                      "format": "uuid",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "request_id",
+                    "phase",
+                    "actual"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "type": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message",
+                        "type"
+                      ],
+                      "type": "object"
+                    },
+                    "request_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "request_id"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "task_already_running，继续查询原订单"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "type": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message",
+                        "type"
+                      ],
+                      "type": "object"
+                    },
+                    "request_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "request_id"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "错误码与客户端处理参见接口契约"
+          }
+        },
+        "security": [
+          {
+            "DesktopSession": []
+          }
+        ],
+        "summary": "Cancel Image"
+      }
+    },
+    "/api/desktop/workspace/assets": {
+      "get": {
+        "operationId": "assets_api_desktop_workspace_assets_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "default": "",
+              "maxLength": 128,
+              "title": "Q",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "sha256",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Sha256"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "image",
+                    "video"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Kind"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 30,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "maximum": 100000,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Org-Id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspacePage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "type": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message",
+                        "type"
+                      ],
+                      "type": "object"
+                    },
+                    "request_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "request_id"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "错误码与客户端处理参见接口契约"
+          }
+        },
+        "security": [
+          {
+            "DesktopSession": []
+          }
+        ],
+        "summary": "Assets"
+      }
+    },
+    "/api/desktop/workspace/assets/{asset_id}/content": {
+      "get": {
+        "description": "offset 或 limit 使用原始字节偏移、裸 Base64 JSON，单块最大 524288 字节。无参数时保留原二进制及 Range。",
+        "operationId": "content_api_desktop_workspace_assets__asset_id__content_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Asset Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Offset"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 524288,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Org-Id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Range",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "asset_id": {
+                      "format": "uuid",
+                      "title": "Asset Id",
+                      "type": "string"
+                    },
+                    "data": {
+                      "title": "Data",
+                      "type": "string"
+                    },
+                    "offset": {
+                      "title": "Offset",
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "asset_id",
+                    "offset",
+                    "data"
+                  ],
+                  "title": "Chunk",
+                  "type": "object"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "video/mp4": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "原文件"
+          },
+          "206": {
+            "content": {
+              "image/jpeg": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "video/mp4": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "单段字节范围",
+            "headers": {
+              "Content-Range": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "416": {
+            "description": "字节范围无效",
+            "headers": {
+              "Content-Range": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "type": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message",
+                        "type"
+                      ],
+                      "type": "object"
+                    },
+                    "request_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "request_id"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "错误码与客户端处理参见接口契约"
+          }
+        },
+        "security": [
+          {
+            "DesktopSession": []
+          }
+        ],
+        "summary": "Content"
+      }
+    },
+    "/api/desktop/workspace/assets/{asset_id}/thumbnail": {
+      "get": {
+        "operationId": "thumbnail_api_desktop_workspace_assets__asset_id__thumbnail_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "asset_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Asset Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Org-Id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "image/jpeg": {}
+            },
+            "description": "Successful Response"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "type": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message",
+                        "type"
+                      ],
+                      "type": "object"
+                    },
+                    "request_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "request_id"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "错误码与客户端处理参见接口契约"
+          }
+        },
+        "security": [
+          {
+            "DesktopSession": []
+          }
+        ],
+        "summary": "Thumbnail"
+      }
+    },
+    "/api/desktop/workspace/list": {
+      "get": {
+        "operationId": "listing_api_desktop_workspace_list_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "default": ".",
+              "maxLength": 1024,
+              "minLength": 1,
+              "title": "Path",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 24,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9_-]{1,128}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Org-Id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Directory"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "type": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message",
+                        "type"
+                      ],
+                      "type": "object"
+                    },
+                    "request_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "request_id"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "错误码与客户端处理参见接口契约"
+          }
+        },
+        "security": [
+          {
+            "DesktopSession": []
+          }
+        ],
+        "summary": "Listing"
+      }
+    },
+    "/api/desktop/workspace/resolve": {
+      "post": {
+        "operationId": "resolve_asset_api_desktop_workspace_resolve_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Org-Id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resolution"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "type": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message",
+                        "type"
+                      ],
+                      "type": "object"
+                    },
+                    "request_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "request_id"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "错误码与客户端处理参见接口契约"
+          }
+        },
+        "security": [
+          {
+            "DesktopSession": []
+          }
+        ],
+        "summary": "Resolve Asset"
+      }
+    },
+    "/api/desktop/workspace/search": {
+      "get": {
+        "operationId": "search_api_desktop_workspace_search_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "q",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Q",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "default": ".",
+              "maxLength": 1024,
+              "minLength": 1,
+              "title": "Path",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 24,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9_-]{1,128}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Org-Id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Directory"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "type": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message",
+                        "type"
+                      ],
+                      "type": "object"
+                    },
+                    "request_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "request_id"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "错误码与客户端处理参见接口契约"
+          }
+        },
+        "security": [
+          {
+            "DesktopSession": []
+          }
+        ],
+        "summary": "Search"
+      }
+    },
+    "/api/desktop/workspace/upload": {
+      "post": {
+        "description": "单文件最多 32000000 字节。新版 file + sha256，可加 target_dir，返回 asset。旧版仅 file 需幂等键，返回原对象。",
+        "operationId": "upload_api_desktop_workspace_upload_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Org-Id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "additionalProperties": false,
+                "description": "新版须附 sha256。仅旧版 file 单字段上传要求 Idempotency-Key。",
+                "oneOf": [
+                  {
+                    "required": [
+                      "sha256"
+                    ]
+                  },
+                  {
+                    "maxProperties": 1
+                  }
+                ],
+                "properties": {
+                  "file": {
+                    "format": "binary",
+                    "type": "string"
+                  },
+                  "sha256": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "target_dir": {
+                    "maxLength": 1024,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "file"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Uploaded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/WorkspaceItem"
+                    }
+                  ],
+                  "title": "Response Upload Api Desktop Workspace Upload Post"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "type": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message",
+                        "type"
+                      ],
+                      "type": "object"
+                    },
+                    "request_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "request_id"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "错误码与客户端处理参见接口契约"
+          }
+        },
+        "security": [
+          {
+            "DesktopSession": []
+          }
+        ],
+        "summary": "Upload"
+      }
+    },
+    "/api/desktop/ws-ticket": {
+      "post": {
+        "description": "空 POST，沿用小蓝登录和组织头，申请一次性 60 秒图片通知票据。",
+        "operationId": "issue_api_desktop_ws_ticket_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Org-Id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DesktopTicket"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "type": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message",
+                        "type"
+                      ],
+                      "type": "object"
+                    },
+                    "request_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "request_id"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "错误码与客户端处理参见接口契约"
+          }
+        },
+        "security": [
+          {
+            "DesktopSession": []
+          }
+        ],
+        "summary": "Issue"
       }
     },
     "/api/org/desktop/usage": {
@@ -2409,7 +4117,7 @@
     },
     "/api/v1/chat/completions": {
       "post": {
-        "description": "UTF-8 JSON 整包最多 4194304 字节，必须提供 Content-Length。保留字符串正文。仅 user 可传 1–64 段内容数组。按目录 vision / video_input 分别授权。全历史共至多 8 张 PNG/JPEG/WebP 和 1 个 MP4，使用标准 Base64 data URI。只按聊天实际用量结算。新一轮工具结果使用新幂等键。",
+        "description": "UTF-8 JSON 整包最多 4194304 字节，必须提供 Content-Length。保留字符串正文。仅 user 可传 1–64 段内容数组。按目录 vision / video_input 分别授权。全历史共至多 8 张 PNG/JPEG/WebP 和 1 个 MP4，每段仅允许标准 Base64 data URI 或本人当前企业工作区的 asset_id，二者互斥。只按聊天实际用量结算。新一轮工具结果使用新幂等键。",
         "operationId": "chat_api_v1_chat_completions_post",
         "parameters": [
           {
@@ -2631,6 +4339,7 @@
     },
     "/api/v1/images/edits": {
       "post": {
+        "description": "仅 async_queue=true 时使用 Prefer: respond-async。每张 n=1 并独立使用一个幂等键。202 表示订单已持久化。轮询原单，confirmed 后按 request_id 免费领取。不传 Prefer 沿用同步回包。workspace_edit=true 时也可用 JSON image_asset_ids 按顺序引用 1–16 张本人 JPEG/PNG，不可与 multipart 混传。开工前验证员工权限与素材，成功后按原单独立归档。",
         "operationId": "edits_api_v1_images_edits_post",
         "parameters": [
           {
@@ -2656,10 +4365,82 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "Prefer",
+            "required": false,
+            "schema": {
+              "enum": [
+                "respond-async"
+              ],
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
           "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "image_asset_ids": {
+                    "items": {
+                      "format": "uuid",
+                      "maxLength": 36,
+                      "minLength": 36,
+                      "type": "string"
+                    },
+                    "maxItems": 16,
+                    "minItems": 1,
+                    "title": "Image Asset Ids",
+                    "type": "array"
+                  },
+                  "model": {
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "title": "Model",
+                    "type": "string"
+                  },
+                  "n": {
+                    "default": 1,
+                    "maximum": 1.0,
+                    "minimum": 1.0,
+                    "title": "N",
+                    "type": "integer"
+                  },
+                  "prompt": {
+                    "maxLength": 20000,
+                    "minLength": 1,
+                    "title": "Prompt",
+                    "type": "string"
+                  },
+                  "response_format": {
+                    "const": "b64_json",
+                    "default": "b64_json",
+                    "title": "Response Format",
+                    "type": "string"
+                  },
+                  "size": {
+                    "default": "auto",
+                    "description": "auto 为 1K 自动比例；1024x1024 为 1K 方图（1:1），不保证精确像素。服务端不裁切或缩放。",
+                    "enum": [
+                      "auto",
+                      "1024x1024"
+                    ],
+                    "title": "Size",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "model",
+                  "prompt",
+                  "image_asset_ids"
+                ],
+                "title": "WorkspaceEdit",
+                "type": "object"
+              }
+            },
             "multipart/form-data": {
               "schema": {
                 "additionalProperties": false,
@@ -2726,12 +4507,88 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ImageResponse"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/ImageResponse"
+                    },
+                    {
+                      "properties": {
+                        "actual": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "phase": {
+                          "enum": [
+                            "confirmed",
+                            "released",
+                            "refunded"
+                          ]
+                        },
+                        "request_id": {
+                          "format": "uuid",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "request_id",
+                        "phase",
+                        "actual"
+                      ],
+                      "type": "object"
+                    }
+                  ]
                 }
               }
             },
             "description": "Successful Response",
             "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "actual": null,
+                  "phase": "queued",
+                  "request_id": "3e9546bb-75b5-4729-86d5-7ccbc667cab0"
+                },
+                "schema": {
+                  "properties": {
+                    "actual": {
+                      "type": "null"
+                    },
+                    "phase": {
+                      "enum": [
+                        "queued",
+                        "running"
+                      ]
+                    },
+                    "request_id": {
+                      "format": "uuid",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "request_id",
+                    "phase",
+                    "actual"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "已排队或已开工，actual 为 null",
+            "headers": {
+              "Preference-Applied": {
+                "schema": {
+                  "const": "respond-async"
+                }
+              },
               "X-Request-Id": {
                 "schema": {
                   "type": "string"
@@ -2788,6 +4645,7 @@
     },
     "/api/v1/images/generations": {
       "post": {
+        "description": "仅 async_queue=true 时使用 Prefer: respond-async。每张 n=1 并独立使用一个幂等键。202 表示订单已持久化。轮询原单，confirmed 后按 request_id 免费领取。不传 Prefer 沿用同步回包。",
         "operationId": "generations_api_v1_images_generations_post",
         "parameters": [
           {
@@ -2811,6 +4669,17 @@
             "name": "X-Task-Id",
             "required": false,
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Prefer",
+            "required": false,
+            "schema": {
+              "enum": [
+                "respond-async"
+              ],
               "type": "string"
             }
           }
@@ -2873,12 +4742,88 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ImageResponse"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/ImageResponse"
+                    },
+                    {
+                      "properties": {
+                        "actual": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "phase": {
+                          "enum": [
+                            "confirmed",
+                            "released",
+                            "refunded"
+                          ]
+                        },
+                        "request_id": {
+                          "format": "uuid",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "request_id",
+                        "phase",
+                        "actual"
+                      ],
+                      "type": "object"
+                    }
+                  ]
                 }
               }
             },
             "description": "Successful Response",
             "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "actual": null,
+                  "phase": "queued",
+                  "request_id": "3e9546bb-75b5-4729-86d5-7ccbc667cab0"
+                },
+                "schema": {
+                  "properties": {
+                    "actual": {
+                      "type": "null"
+                    },
+                    "phase": {
+                      "enum": [
+                        "queued",
+                        "running"
+                      ]
+                    },
+                    "request_id": {
+                      "format": "uuid",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "request_id",
+                    "phase",
+                    "actual"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "已排队或已开工，actual 为 null",
+            "headers": {
+              "Preference-Applied": {
+                "schema": {
+                  "const": "respond-async"
+                }
+              },
               "X-Request-Id": {
                 "schema": {
                   "type": "string"
@@ -2968,6 +4913,52 @@
             },
             "description": "Successful Response"
           },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "type": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message",
+                        "type"
+                      ],
+                      "type": "object"
+                    },
+                    "request_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "request_id"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "领取限频或并发繁忙",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
+          },
           "default": {
             "content": {
               "application/json": {
@@ -3039,6 +5030,25 @@
                         "properties": {
                           "capabilities": {
                             "properties": {
+                              "async_queue": {
+                                "description": "图片模型支持 Prefer: respond-async，缺失按关闭处理",
+                                "type": "boolean"
+                              },
+                              "batch_status": {
+                                "type": "boolean"
+                              },
+                              "image_claim_concurrency": {
+                                "type": "integer"
+                              },
+                              "image_claim_per_minute": {
+                                "type": "integer"
+                              },
+                              "max_concurrent_tasks": {
+                                "type": "integer"
+                              },
+                              "realtime_notification": {
+                                "type": "boolean"
+                              },
                               "stream": {
                                 "type": "boolean"
                               },
@@ -3446,5 +5456,21 @@
         "summary": "Status"
       }
     }
+  },
+  "x-desktop-websocket": {
+    "ack": "desktop.image.subscribed",
+    "description": "每次重连需要新票据。1–50 个不同 UUID，替换订阅。按订单只应用更大的 sequence。",
+    "event": "desktop.image.updated",
+    "path": "/api/ws?ticket={ticket}",
+    "payload": {
+      "$ref": "#/components/schemas/DesktopImageSnapshot"
+    },
+    "subscription": {
+      "request_ids": [
+        "<UUID>"
+      ],
+      "type": "desktop.image.subscribe"
+    },
+    "ticket": "POST /api/desktop/ws-ticket"
   }
 }

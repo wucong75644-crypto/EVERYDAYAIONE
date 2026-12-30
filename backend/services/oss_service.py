@@ -223,17 +223,11 @@ class OSSService:
                 content,
                 headers=upload_headers,
             )
-            logger.info(
-                f"{media_type.capitalize()} uploaded: object_key={object_key}, "
-                f"size={len(content)}, etag={result.etag}"
-            )
+            logger.info("Storage operation")
         except (ValueError, AppException):
             raise
         except oss2.exceptions.OssError as e:
-            logger.error(
-                f"OSS upload failed | user_id={user_id} | object_key={object_key} | "
-                f"media_type={media_type} | error={str(e)}"
-            )
+            logger.error("OSS upload failed | type={}", type(e).__name__)
             # 脱敏：不暴露OSS内部错误详情
             raise AppException(
                 code="OSS_UPLOAD_ERROR",
@@ -274,7 +268,7 @@ class OSSService:
             ValueError: URL 无效、格式不支持或文件过大
             Exception: 下载或上传失败
         """
-        logger.info(f"Uploading {media_type} from URL: user_id={user_id}, url={url[:100]}...")
+        logger.info("Uploading")
 
         # 1. 下载文件
         max_size = self.MAX_VIDEO_SIZE if media_type == "video" else self.MAX_IMAGE_SIZE
@@ -327,12 +321,9 @@ class OSSService:
                 content,
                 headers={"Content-Type": content_type},
             )
-            logger.info(
-                f"Image uploaded: object_key={object_key}, "
-                f"size={len(content)}, etag={result.etag}"
-            )
+            logger.info("Image uploaded")
         except oss2.exceptions.OssError as e:
-            logger.error(f"OSS upload failed: object_key={object_key}, error={e}")
+            logger.error("OSS upload failed | type={}", type(e).__name__)
             # 脱敏：不暴露OSS内部错误详情
             raise Exception("OSS 上传失败，请稍后重试")
 
@@ -355,10 +346,10 @@ class OSSService:
         """
         try:
             self.bucket.delete_object(object_key)
-            logger.info(f"Image deleted: object_key={object_key}")
+            logger.info("Image deleted")
             return True
         except oss2.exceptions.OssError as e:
-            logger.error(f"OSS delete failed: object_key={object_key}, error={e}")
+            logger.error("OSS delete failed | type={}", type(e).__name__)
             return False
 
     def delete_by_url(self, url: str) -> bool:
@@ -373,7 +364,7 @@ class OSSService:
         """
         object_key = self._extract_object_key(url)
         if not object_key:
-            logger.warning(f"Cannot extract object key from URL: {url}")
+            logger.warning("Cannot extract object key from URL")
             return False
         return self.delete(object_key)
 
@@ -426,7 +417,7 @@ class OSSService:
             return False
 
         except Exception as e:
-            logger.warning(f"Failed to parse URL: {url[:50]}... | error={e}")
+            logger.warning("Failed to parse URL | type={}", type(e).__name__)
             return False
 
     def exists(self, object_key: str) -> bool:
@@ -437,7 +428,7 @@ class OSSService:
     # Workspace 文件同步（NAS ↔ OSS 双写）
     # ============================================================
 
-    async def sync_workspace_file(self, local_path: Path, rel_path: str) -> Optional[str]:
+    async def sync_workspace_file(self, local_path: Path, rel_path: str, *, private: bool = False) -> Optional[str]:
         """将 NAS 上的 workspace 文件同步到 OSS，返回 CDN URL。
 
         Args:
@@ -451,6 +442,8 @@ class OSSService:
         object_key = f"workspace/{rel_path}"
         content_type = self._guess_content_type(local_path.name)
         headers = _build_upload_headers(content_type, local_path.name)
+        if private:
+            headers.update({'x-oss-object-acl': 'private', 'Cache-Control': 'private, no-store'})
         try:
             await finish_file_io(
                 self.bucket.put_object_from_file,
@@ -458,10 +451,10 @@ class OSSService:
                 str(local_path),
                 headers=headers,
             )
-            logger.info(f"Workspace sync OK | key={object_key} | size={local_path.stat().st_size}")
+            logger.info("Workspace sync OK")
             return self.get_url(object_key)
         except Exception as e:
-            logger.warning(f"Workspace sync failed | key={object_key} | error={e}")
+            logger.warning("Workspace sync failed | type={}", type(e).__name__)
             return None
 
     async def sync_workspace_thumbnail(
@@ -469,6 +462,7 @@ class OSSService:
         local_path: Path,
         rel_path: str,
         width: int = 360,
+        *, private: bool = False,
     ) -> Optional[str]:
         """为 workspace 图片生成独立缩略图对象，返回 CDN URL。"""
         from services.workspace_coordination import finish_file_io
@@ -491,24 +485,22 @@ class OSSService:
 
         try:
             content = await finish_file_io(_render_thumbnail)
-            result = await finish_file_io(
+            headers = {"Content-Type": "image/webp"}
+            if private:
+                headers.update({'x-oss-object-acl': 'private', 'Cache-Control': 'private, no-store'})
+            await finish_file_io(
                 self.bucket.put_object,
                 thumb_key,
                 content,
-                headers={"Content-Type": "image/webp"},
+                headers=headers,
             )
-            logger.info(
-                f"Workspace thumbnail sync OK | key={thumb_key} | "
-                f"size={len(content)} | etag={result.etag}"
-            )
+            logger.info("Workspace thumbnail sync OK")
             return self.get_url(thumb_key)
         except (UnidentifiedImageError, OSError, ValueError) as e:
-            logger.warning(
-                f"Workspace thumbnail skipped | file={local_path.name} | error={e}"
-            )
+            logger.warning("Workspace thumbnail skipped | type={}", type(e).__name__)
             return None
         except Exception as e:
-            logger.warning(f"Workspace thumbnail sync failed | key={thumb_key} | error={e}")
+            logger.warning("Workspace thumbnail sync failed | type={}", type(e).__name__)
             return None
 
     async def delete_workspace_object(self, rel_path: str) -> bool:
@@ -524,10 +516,10 @@ class OSSService:
         object_key = f"workspace/{rel_path}"
         try:
             await finish_file_io(self.bucket.delete_object, object_key)
-            logger.info(f"Workspace delete OK | key={object_key}")
+            logger.info("Workspace delete OK")
             return True
         except Exception as e:
-            logger.warning(f"Workspace delete failed | key={object_key} | error={e}")
+            logger.warning("Workspace delete failed | type={}", type(e).__name__)
             return False
 
     @staticmethod

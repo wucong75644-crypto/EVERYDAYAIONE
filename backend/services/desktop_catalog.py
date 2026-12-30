@@ -7,6 +7,8 @@ from config.kie_models import KIE_MODEL_CONFIGS
 from services.adapters.dashscope.chat_adapter import DASHSCOPE_PRICING, DashScopeModelPricing
 from services.adapters.factory import DESKTOP_QWEN, get_model_config
 from services.desktop_inference import InferenceError
+from services.desktop_claims import CLAIM_PARALLEL, CLAIM_RATE
+from core.config import settings
 from services.desktop_video_price import VIDEO_MODELS, video_available
 from services.subscription_service import KNOWN_MODEL_IDS, SubscriptionService
 
@@ -85,7 +87,14 @@ class SubscribedModels:
 class DesktopCatalog:
     """Session checks enforce membership. The policy controls company and personal grants."""
 
-    def __init__(self, *, allow: Callable[[str, str, str], bool], chats=(), images=True, videos=False):
+    def __init__(self, *, allow: Callable[[str, str, str], bool], chats=(), images=True, videos=False,
+                 async_queue=False, claim_rate=CLAIM_RATE,
+                 workspace_chat=True, workspace_edit=True,
+                 workspace_ready: Callable[[], bool] | None = None,
+                 workspace_outputs_ready: Callable[[], bool] | None = None):
+        self._workspace_chat, self._workspace_edit = workspace_chat, workspace_edit
+        self._workspace_ready = workspace_ready
+        self._workspace_outputs_ready = workspace_outputs_ready
         self._allow = allow
         self._chats = {}
         for chat in chats:
@@ -93,6 +102,8 @@ class DesktopCatalog:
                     or chat.alias in self._chats):
                 raise ValueError('Invalid desktop model alias')
             self._chats[chat.alias] = chat
+        self._async_queue = async_queue
+        self._claim_rate = claim_rate
         self._images = images
         self._videos = videos
 
@@ -156,9 +167,15 @@ class DesktopCatalog:
         for alias, pair in IMAGE_ALIASES.items():
             generation, edit = (self._image_allowed(org_id, user_id, model) for model in pair)
             if generation or edit:
-                items.append(dict(**common, id=alias, capabilities=dict(
-                    type='image', generation=generation, edit=edit,
-                )))
+                capabilities = dict(type='image', generation=generation, edit=edit)
+                if self._async_queue:
+                    capabilities.update(
+                        async_queue=True, realtime_notification=True, batch_status=True,
+                        max_concurrent_tasks=settings.rate_limit_global_tasks,
+                        image_claim_per_minute=self._claim_rate,
+                        image_claim_concurrency=CLAIM_PARALLEL,
+                    )
+                items.append(dict(**common, id=alias, capabilities=capabilities))
         for alias, variants in VIDEO_MODELS.items():
             if any(self._video_allowed(org_id, user_id, model) for model in variants):
                 items.append(dict(**common, id=alias, capabilities=dict(type='video', quote_required=True)))
@@ -176,4 +193,16 @@ class DesktopCatalog:
         )
         if self._videos:
             capabilities['video_generation'] = any(m['capabilities']['type'] == 'video' for m in items)
+        enabled = self._workspace_ready is not None and self._workspace_ready() is True
+        can_generate = (capabilities['image_generation'] or capabilities['image_edit']
+                        or capabilities.get('video_generation', False))
+        capabilities.update(
+            workspace=enabled,
+            workspace_chat=enabled and self._workspace_chat and any(
+                m['capabilities'].get('vision') or m['capabilities'].get('video_input') for m in items
+            ),
+            workspace_edit=enabled and self._workspace_edit and capabilities['image_edit'],
+            workspace_outputs=(enabled and can_generate and self._workspace_outputs_ready is not None
+                               and self._workspace_outputs_ready() is True),
+        )
         return dict(default_model=default, capabilities=capabilities)

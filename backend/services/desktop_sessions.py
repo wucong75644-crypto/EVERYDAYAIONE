@@ -246,11 +246,16 @@ class DesktopSessions:
         return tokens
 
     def access(self, access_token, org_id):
-        key = self._session_key(access_token, 'xa')
+        sid = self._session_key(access_token, 'xa').rsplit(':', 1)[1]
+        return self.websocket_user(sid, _digest(access_token), org_id)
+
+    def websocket_user(self, sid, access_hash, org_id):
+        # Only internal, single-use ticket context can supply the binding.
+        key = _key('session', sid)
         raw = self.redis.get(key)
         _require(raw)
         row = json.loads(raw)
-        _check_secret(access_token, row['access'])
+        _require(secrets.compare_digest(access_hash, row['access']))
         if row['org_id'] != org_id:
             raise Forbidden()
         if time.time() >= row['until']:
@@ -390,6 +395,10 @@ class PersistentDesktopSessions(DesktopSessions):
 
     def _load(self, cur, token, prefix):
         sid = self._session_key(token, prefix).rsplit(':', 1)[1]
+        return self._load_sid(cur, sid)
+
+    @staticmethod
+    def _load_sid(cur, sid):
         cur.execute("""SELECT session_id,org_id::text,user_id::text,access_hash,refresh_hash,
                        extract(epoch from expires_at)::double precision AS expires,
                        access_until <= clock_timestamp() AS expired
@@ -400,9 +409,13 @@ class PersistentDesktopSessions(DesktopSessions):
         return row
 
     def access(self, access_token, org_id):
+        sid = self._session_key(access_token, 'xa').rsplit(':', 1)[1]
+        return self.websocket_user(sid, _digest(access_token), org_id)
+
+    def websocket_user(self, sid, access_hash, org_id):
         with self._cursor() as cur:
-            row = self._load(cur, access_token, 'xa')
-            _check_secret(access_token, row['access_hash'])
+            row = self._load_sid(cur, sid)
+            _require(secrets.compare_digest(access_hash, row['access_hash']))
             if row['org_id'] != org_id or org_id not in self.enabled_orgs:
                 raise Forbidden()
             if row['expired']:

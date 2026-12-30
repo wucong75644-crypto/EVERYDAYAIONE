@@ -30,6 +30,10 @@ def test_company_production_routes_and_tenant_boundary(monkeypatch, cluster, dat
     monkeypatch.setattr('services.desktop_wecom.OrgConfigResolver.get', lambda _, o, k: 'fake-' + k)
     from services.desktop_production import build_production
 
+    from unittest.mock import Mock
+    workspace = Mock()
+    workspace.available.return_value = True
+    monkeypatch.setattr('services.desktop_production.build_workspace', lambda storage, settings, db: workspace)
     other = str(uuid4())
     with psycopg.connect(**cluster) as conn:
         for org in (COMPANY, other):
@@ -38,6 +42,13 @@ def test_company_production_routes_and_tenant_boundary(monkeypatch, cluster, dat
     deps = build_production(settings)
     assert isinstance(deps, DesktopServices)
     assert deps.sessions.enabled_orgs == {COMPANY}
+    assert deps.workspace is workspace and deps.image_queue.workspace is workspace
+    assert deps.image_queue.ledger is deps.ledger and deps.ledger.archive_outputs
+    caps = deps.catalog(COMPANY, 'employee')['capabilities']
+    assert caps['workspace'] and caps['workspace_edit']
+    image, = [m for m in deps.catalog.models(COMPANY, 'employee')['data']
+              if m['id'] == 'everydayai-image-sunburst']
+    assert all(image['capabilities'][flag] for flag in ('async_queue', 'batch_status', 'realtime_notification'))
     monkeypatch.setattr('services.desktop_catalog.video_available', lambda: True)
     assert deps.catalog.models(other, 'employee')['data'] == []
     for concrete in ('wan/3-0-video', 'kling-4.0/reference-to-video', 'kling-4.0/keyframe-to-video'):
@@ -55,8 +66,13 @@ def test_company_production_routes_and_tenant_boundary(monkeypatch, cluster, dat
     for mode in ('text-to-image', 'image-to-image'):
         assert deps.catalog.permits(COMPANY, 'employee', 'gpt-image-2-5-sunburst-' + mode)
         assert not deps.catalog.permits(COMPANY, 'employee', 'gpt-image-2-5-flare-' + mode)
+    unavailable = build_production(settings.model_copy(update={'oss_bucket_name': ''}))
+    assert unavailable.workspace is None
+    assert unavailable.catalog(COMPANY, 'employee')['capabilities']['workspace'] is False
     app = server_app(settings)
     assert set(export()['paths']) <= {r.path for r in app.routes}
+    assert app.state.desktop_image_queue.workspace is app.state.desktop_workspace
+    assert app.state.desktop_recovery.archive.ledger is app.state.desktop_image_queue.ledger
     # Never start the real site lifespan or load the external WeCom JavaScript.
     client = TestClient(app, follow_redirects=False)
     try:
