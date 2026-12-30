@@ -790,14 +790,15 @@ async def test_task_dispatch(request_case, monkeypatch, name, args, change, tmp_
         deadline = await gate(*a, **kw)
         assert deadline is not None
         if change == "lease":
-            await asyncio.sleep(.55)
+            # Expire the monotonic deadline only after real database admission.
+            # A short database lease can expire during setup on a loaded runner.
+            import time
+            return min(deadline, time.monotonic() - 1)
         else:
             case.change(change)
         return deadline
 
     monkeypatch.setattr(requirement_changes, "gate", delayed)
-    if change == "lease":
-        set_lease(case, .5)
     if change == "expired":
         set_lease(case, -1)
     elif change == "steer":

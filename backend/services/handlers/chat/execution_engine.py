@@ -3264,10 +3264,7 @@ async def _execute_tools_impl(
     public_tools = model_offer.functions if model_offer else getattr(prepared, 'model_visible_tools', {})
     offered_tools = public_tools if model_offer else native_tools
     contract_errors = {
-        call['id']: {'code': model_offer.unavailable, 'stage': 'validate', 'submission_state': 'not_dispatched',
-                     'message': ('本轮批次未提交。仅按当前工具参数单独提议一次，指定稿不得改选，委托选稿必须在可选范围内且不重复。'
-                                 if model_offer.unavailable == 'IMAGE_SELECTION_INVALID'
-                                 else '本轮未提供可用的工具定义，未执行。')}
+        call['id']: tool_argument_repairs.unavailable_feedback(model_offer.unavailable)
         for call in calls if model_offer and call['name'] not in offered_tools
     }
     for key in denied_dependents:
@@ -3456,6 +3453,12 @@ async def _execute_tools_impl(
                 malformed = [c for c in rejected_calls if c['id'] in syntax_errors]
                 syntax_batch = tool_argument_repairs.Batch.prepare(runtime, request, malformed,
                     offered_tools, repair_chat_images=repair_chat_images, proposal=proposal_arguments)
+            if contract_errors and runtime is not None and not recovery_only:
+                selection_errors = tool_argument_repairs.selection_rejections(rejected_calls, contract_errors)
+                if selection_errors:
+                    selection_calls = [c for c in rejected_calls if c['id'] in selection_errors]
+                    syntax_batch = tool_argument_repairs.Batch.with_sources(
+                        runtime, request, selection_calls, selection_errors, syntax_batch)
             if syntax_batch and len(rejected_calls) < len(calls):
                 syntax_batch.state.stopped = False
             if any(
@@ -4763,15 +4766,12 @@ async def _execute_tools_impl(
                 code = str(error)
                 code = code if code.startswith(('CHAT_INPUT_', 'CHAT_SOURCE_', 'CONTENT_', 'ECOM_PLAN_')) else 'CHAT_INPUT_MAPPING_INVALID'
                 guidance = {
-                    'CONTENT_IMAGE_PROMPT_SELECTION_INCOMPLETE': '使用所选方案和共享块中全部 purpose=input 的板块。可省略block_ids由后台按存档组装。',
-                    'CONTENT_BLOCK_DISPLAY_ONLY': '所选板块只供展示。请使用成果详情中 purpose=input 的板块。',
-                    'CONTENT_IMAGE_MATERIAL_SELECTION_CHANGED': '请按所选方案绑定的参考图提交。用户本轮明确换图时，先核对真实图片并修订该项素材。',
                     'CONTENT_IMAGE_INPUT_REQUIRED': '当前请求要求参考图，但所选稿件没有可执行图片。先读取该方案的材料与source_images，按真实候选选择，或修订materials后执行；不要重写正文、猜图片或改成文生图。',
                     'CONTENT_MATERIAL_ROLE_TOO_LONG': '同图执行用途合并超过200字，请读取并精简该方案materials的role参数，保留图片身份、usage和完整正文。',
                     'CONTENT_IMAGE_REGENERATION_UNCONFIRMED': '未提交新的图片任务。请明确要重新生成哪个方案，或要查看哪张已有图片。',
                     'CONTENT_VIDEO_OPTIONS_UNSUPPORTED': '本次未提交视频。请检查该条 options，当前聊天视频工具固定采用横屏及默认参数。用户要求不同规格时请确认；其余镜头设想写入正文。',
                     'CONTENT_MATERIAL_NOT_SUPPORTED_BY_TOOL': '本次未派发。当前视频工具只接收文字脚本。素材仅作创作参考时，请修订该条，把素材用途设为 analysis 并保留正文后再提交；用户要求将原图作为视频输入时，请说明能力限制。',
-                }.get(code, '本次未派发，输入核验失败：' + code)
+                }.get(code, tool_argument_repairs.source_guidance(code))
                 direct_errors[call['id']] = (code, guidance)
                 projected_calls.append(call)
         calls = projected_calls

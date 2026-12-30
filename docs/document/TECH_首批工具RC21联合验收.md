@@ -40,6 +40,9 @@
 | 45、49 | [请求范围对照](../../backend/tests/test_file_offer_scope_39.py)在 `read` 和 `partial_read` 下分别提议全表分析、通用代码计算普通算术、显式导出与自动发现导出。四种请求均须在派发前被拒绝。无限制对照只检查策略准入。未新增按单元格限定读取或独立纯计算权限。 |
 | 79 | 单一生图方法采用 `reference-prompts-v1` 且满足单图新稿条件时，[简化保存定义](../../backend/services/task_execution/content_block_contract.py)按协议提供共享原图。尺寸说明也按协议提供。核对 v6、v7 的手选与自动加载，以及关闭完整 Markdown 时的逐项素材格式。 |
 | 80、82、85 | [交互方法选择](TECH_Skill聊天编辑.md#激活退出与定时执行)分别核对当轮依赖与本稿绑定。复验时固定一个方法、手选另一个，上传一图出两稿，选第二稿后检查执行输入、交付回执和保存消息。 |
+| 45、48、49 | [错误与交付回执](../../backend/tests/test_tool_feedback_roundtrip.py)核对普通错误建议和混合文件输出。计算完成但部分文件只有工作区路径或生成记录时，检查模型能区分未交付项，不重放计算。 |
+| 78–80、85 | 对照[未完整交付历史](../../backend/tests/test_incomplete_skill_history.py)和[新稿参数错层](../development/CONTENT_BLOCKS_PROTOCOL.md)。在隔离环境注入参数错层后，核实下一轮请求带原错误与修正定义，模型自行提交补丁，原文不变且只保存一次。原值冲突时不得代选。另用[块用途对照](../../backend/tests/test_reference_prompts_v7.py)核对同组中只有用途不全的稿件可改标。 |
+| 81–84 | [选稿提议](../../backend/tests/test_rc21_selection.py)与[生图参数修正](../../backend/tests/test_chat_tool_argument_repairs.py)分别检查可修正输入、失效选择及工具定义变化。[选稿确认回归](../../backend/tests/test_reference_followup_chain.py)先漏传确认提议，再传过期引用，最后传当前引用。仅请求确认第二稿一次，缺少确认环境或用户拒绝时均不得派发，批准后只派发一次。混合结果按各稿核对，已受理或结果未知时不得重购。 |
 
 [双方法交付测试](../../backend/tests/test_multi_skill_delivery.py)在[聊天验收夹具](../../backend/tests/test_chat_skill_trial.py)中用正式用户消息构造器传入测试图及其消息编号和内容位置。在出稿与选稿两轮核对图片和视觉输入回执，不在请求发出前临时补图。模型未提出工具调用时报告阶段和结束原因。首稿没有提交回执或尚未提交时，报告保存阶段及可用错误码，停止验收，不代填选择或补存。脚本回复只验证接线和断言，不能证明真实模型或线上供应商已完成执行。
 

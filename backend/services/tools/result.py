@@ -279,6 +279,16 @@ class ToolResult:
                 stage = self.outcome if self.error else ('partial' if self.status == 'partial' else 'confirmation_required')
                 marker = f"[{code} outcome={stage}]"
                 return [*content, {"type": "text", "text": marker}] if isinstance(content, list) else marker + " " + content
+            if self.error and self.status == "error":
+                # Only expose known actions. Never project arbitrary metadata or grant a retry.
+                action = raw.metadata.get("suggested_action")
+                if action in ("ask_user", "escalate", "retry_after_delay", "retry_immediately"):
+                    if action.startswith("retry_") and not self.error.safe_to_retry:
+                        action = "check_state"
+                    hint = f"[outcome=error suggested_action={action}]"
+                    if action == "check_state":
+                        hint += " 先核实已有结果和本轮权限，勿自动重复执行。"
+                    return [*content, {"type": "text", "text": hint}] if isinstance(content, list) else hint + " " + content
             return content
         if self.kind == "file_read":
             return raw.text

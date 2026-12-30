@@ -47,7 +47,8 @@ async def test_complete_skill_body_before_saving(monkeypatch, manual, count, rev
     await prepare_drafts(monkeypatch, manual, count, revision=revision)
 
 
-async def prepare_drafts(monkeypatch, manual, count, *, return_host=False, repair_missing=False, duplicate=False, revision='v7'):
+async def prepare_drafts(monkeypatch, manual, count, *, return_host=False, repair_missing=False,
+                         misplaced=False, uniform=None, duplicate=False, revision='v7'):
     skill = read_skill(revision)
     item = candidate(skill_key=KEY, revision=skill.revision, description=skill.summary,
                      catalog_metadata=skill.catalog_metadata)
@@ -90,7 +91,32 @@ async def prepare_drafts(monkeypatch, manual, count, *, return_host=False, repai
             assert not any(skill.body in text for text in messages)
             assert KEY in json.dumps(tools['activate_skill'])
             name, args = 'activate_skill', {'skill_id': KEY}
-        elif repair_missing and co.SAVE in emitted:
+        elif uniform and co.SAVE in emitted:
+            from services.task_execution import save_parameter_repair as repair
+            from services.task_execution.contracts import TaskError
+            name = co.SAVE
+            receipt = json.loads(next(m['content'] for m in reversed(kwargs['messages']) if m.get('role') == 'tool'))
+            assert receipt['code'] == 'CONTENT_OBJECT_INVALID'
+            assert '同时有 display' in tools[name]['description']
+            assert '负面提示词及实际执行限制都应为 input' in receipt['message']
+            assert receipt['message'] in tools[name]['description']
+            assert [row['item'] for row in receipt['purpose_items']] == [1, 2]
+            assert set(receipt['allowed_repairs']) == {
+                f'/document/items/{i}/blocks/{j}/purpose' for i in range(2) for j in range(2)}
+            patches = []
+            for row in receipt['purpose_items']:
+                for block in row['blocks']:
+                    desired = 'display' if '设计说明' in block['preview'] else 'input'
+                    if desired != block['purpose']:
+                        path = f"/document/items/{row['item']-1}/blocks/{block['index']}/purpose"
+                        patches.append({'op': 'set', 'path': path, 'value': desired})
+            for invalid in (patches[:1], [{**patches[0], 'path': '/document/items/0/blocks/0/text'}],
+                            [{**patches[0], 'path': '/document/items/2/blocks/0/purpose'}]):
+                with pytest.raises(TaskError):
+                    repair.expand(runtime, request, {'repair': {'proposal_ref': receipt['proposal_ref'],
+                                                                'patches': invalid}})
+            args = {'repair': {'proposal_ref': receipt['proposal_ref'], 'patches': patches}}
+        elif (repair_missing or misplaced) and co.SAVE in emitted:
             from services.task_execution.save_parameter_repair import read
             name = co.SAVE
             assert set(tools[name]['parameters']['properties']) == {'repair'}
@@ -99,6 +125,30 @@ async def prepare_drafts(monkeypatch, manual, count, *, return_host=False, repai
             args = {'repair': {'proposal_ref': frozen['proposal_ref'], 'patches': [{
                 'op': 'set', 'path': '/shared_input',
                 'value': {**for_runtime(runtime).encode(image), 'role': '商品参考图'}}]}}
+            if misplaced:
+                from services.task_execution import save_parameter_repair as repair
+                from services.task_execution.contracts import TaskError
+                receipt = json.loads(next(m['content'] for m in reversed(kwargs['messages'])
+                                          if m.get('role') == 'tool'))
+                assert receipt['code'] == 'CONTENT_OBJECT_INVALID'
+                assert receipt['recovery']['action'] == 'repair_parameters'
+                assert {i['path'] for i in receipt['issues']} == {
+                    '$.shared_input', '$.document.items[0].shared_input'}
+                assert receipt['proposal_ref'] == frozen['proposal_ref']
+                assert receipt['parameters'] == tools[name]['parameters']
+                source = '/document/items/0/shared_input'
+                assert set(receipt['allowed_repairs']) == {source, '/shared_input'}
+                remove = {'op': 'remove', 'path': source}
+                assert receipt['metadata_destinations'] == {source: '/shared_input'}
+                target = {'op': 'set', 'path': '/shared_input', 'value': receipt['original_values']['/shared_input']}
+                for invalid in ([remove], [target],
+                                [remove, {**target, 'value': {**target['value'], 'role': '替代用途'}}],
+                                [remove, {**target, 'path': '/confirmation'}],
+                                [remove, {**target, 'path': '/document/items/0/blocks'}]):
+                    with pytest.raises(TaskError):
+                        repair.expand(runtime, request, {'repair': {'proposal_ref': receipt['proposal_ref'],
+                                                                    'patches': invalid}})
+                args = {'repair': {'proposal_ref': receipt['proposal_ref'], 'patches': [remove, target]}}
         elif not saved:
             assert sum(text.count(skill.body) for text in messages) == 1
             body = next(text for text in messages if skill.body in text)
@@ -117,10 +167,22 @@ async def prepare_drafts(monkeypatch, manual, count, *, return_host=False, repai
                                    dict(purpose='input', text=entry['blocks'][0]['text'])]
             name = co.SAVE
             args = dict(document=doc, shared_input={**for_runtime(runtime).encode(image), 'role': '商品参考图'})
+            if uniform:
+                for item in doc['items'][:2]:
+                    for block in item['blocks']:
+                        block['purpose'] = uniform
             if duplicate:
                 for item in doc['items']:
                     item['materials'] = [dict(reference=for_runtime(runtime).encode(image),
                                               role='商品参考图', usage='input')]
+            if misplaced:
+                nested = doc['items'][0]['shared_input'] = args.pop('shared_input')
+                if misplaced == 'item_conflict':
+                    doc['items'][1]['shared_input'] = {**nested, 'role': '其他用途'}
+                elif misplaced == 'root_conflict':
+                    args['shared_input'] = {**nested, 'role': '其他用途'}
+                elif misplaced == 'stale':
+                    nested['image_ref'] = 'img_stale'
             if repair_missing:
                 args.pop('shared_input')
         else:
@@ -134,7 +196,14 @@ async def prepare_drafts(monkeypatch, manual, count, *, return_host=False, repai
     prepared.adapter.stream_chat = model
     await engine.execute_chat(handler=handler, request=request, runtime=runtime)
     source.load.assert_awaited_once()
-    assert emitted == ([] if manual else ['activate_skill']) + [co.SAVE] * (2 if repair_missing else 1)
+    if misplaced in ('item_conflict', 'root_conflict', 'stale'):
+        from services.task_execution import save_parameter_repair as repair
+        assert emitted == [co.SAVE] and not saved
+        assert repair.read(runtime, request)['status'] == 'blocked'
+        assert repair.schema(runtime, request) is None
+        handler._execute_tool_calls.assert_not_awaited()
+        return
+    assert emitted == ([] if manual else ['activate_skill']) + [co.SAVE] * (2 if repair_missing or misplaced or uniform else 1)
     state, = saved
     entry, = co.catalog(state)
     assert len(entry['items']) == count
@@ -191,6 +260,24 @@ async def test_repair_only_missing_shared_input(monkeypatch):
     await prepare_drafts(monkeypatch, True, 5, repair_missing=True)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('manual,count', [(True, 1), (False, 2)])
+async def test_misplaced_shared_input_returns_error_and_patch_to_next_model_round(monkeypatch, manual, count):
+    await prepare_drafts(monkeypatch, manual, count, misplaced=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('conflict', ['item_conflict', 'root_conflict', 'stale'])
+async def test_conflicting_or_stale_metadata_cannot_be_promoted(monkeypatch, conflict):
+    await prepare_drafts(monkeypatch, True, 2, misplaced=conflict)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('purpose', ['display', 'input'])
+async def test_model_relabels_only_incomplete_items(monkeypatch, purpose):
+    await prepare_drafts(monkeypatch, True, 3, uniform=purpose)
+
+
 def test_reference_draft_contract_is_enforced_by_wire_and_native_decoders():
     from copy import deepcopy
     from jsonschema import Draft202012Validator
@@ -215,6 +302,12 @@ def test_reference_draft_contract_is_enforced_by_wire_and_native_decoders():
         {**valid, 'document': {**valid['document'], 'items': [{'blocks': [prompt, prompt]}]}},
     ]:
         assert not validator.is_valid(damaged) and validate_arguments(damaged, schema)[0]
+    for blocks in ([display], [display, {**display, 'text': '  '}], [display, {**display, 'purpose': 'other'}],
+                   [display, {**display, 'id': 'bound'}]):
+        damaged = deepcopy(valid)
+        damaged['document']['items'][0]['blocks'] = blocks
+        issues, (_, blocked) = validate_arguments(damaged, schema)
+        assert issues and blocked
     legacy = {'document': reference_document(2), 'confirmation': {'tool': 'generate_image', 'wait_all': True}}
     assert decode_save(deepcopy(legacy), None) == legacy
     assert 'text' in original['function']['parameters']['properties']

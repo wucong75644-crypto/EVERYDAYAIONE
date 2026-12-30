@@ -1,6 +1,52 @@
 # XL-01 小蓝联调交接
 
-## v1.9.0-rc.1 小蓝多轮视觉输入（隔离候选，未部署）
+## v1.10.0-rc.1 小蓝 KIE 聊天（本地候选，未部署）
+
+Windows、Mac 和网页版沿用现有小蓝 Bearer 和 X-Org-Id。刷新 GET /api/desktop/bootstrap 和 GET /api/v1/models，按当前组织和员工的目录显示模型。没有返回时隐藏对应入口，保留默认千问。切换账号、企业或模型后刷新权限。无需员工填写供应商密钥。选择以下模型时，聊天内容、工具上下文和相关图片会由 KIE 渠道处理。
+
+| 客户端选择 | 请求 model | 上下文 / 最大输出 Token | 工具 | 思考 |
+|---|---|---:|---|---|
+| Claude Haiku 5.5 | claude-haiku-5-5 | 1,000,000 / 128,000 | 支持 | 关 |
+| Claude Sonnet 5.6 | claude-sonnet-5-6 | 1,000,000 / 128,000 | 支持 | 开 |
+| GPT-6.1 Terra | gpt-6-1-terra | 1,050,000 / 128,000 | 支持 | 关 |
+| Gemini 4 Hydrogen | gemini-4-hydrogen | 1,000,000 / 64,000 | 关闭 | 关 |
+
+四款均按目录选择普通聊天或 SSE。仅在 vision=true 时接受图片，全历史最多 8 张，混用工作区与 Base64 也合计最多 8 张，视频输入关闭。保留 v1.9 的 4 MiB 整包、单条用户消息 1–64 段、图片尺寸与权限校验。优先传本人有权访问的 asset_id。旧会话超限时提示用户选择合适模型，不能静默去掉图片或工具历史。tools=false 时不发送工具定义、调用或续传结果。
+
+### 请求与对账
+
+POST /api/v1/chat/completions 仍使用原格式。以下为示意，实际联调时替换素材编号，每次新推理使用独立的 Idempotency-Key。工具结果续传也属于新推理。
+
+```json
+{
+  "model": "claude-haiku-5-5",
+  "stream": false,
+  "max_tokens": 420,
+  "messages": [{"role":"user","content":[
+    {"type":"image_url","image_url":{"asset_id":"4c328dd8-203d-4331-8978-f340abe92fab"}},
+    {"type":"text","text":"识别截图中绿色按钮的文字"}
+  ]}]
+}
+```
+
+从 X-Request-Id 读取原单编号，用 GET /api/desktop/requests/{request_id} 查询。断线未取得编号时，改用 GET /api/desktop/requests/lookup，附原 Idempotency-Key 和 X-Original-Path: /api/v1/chat/completions。不要重新提交推理。以下为从零余数开始、先花 0.02 分后再花 0.01 分的第二笔示例。
+
+```json
+{
+  "request_id":"b7d1e2d0-2e21-421f-9477-fc751d36ed89",
+  "phase":"confirmed",
+  "actual":0,
+  "usage":{"prompt_tokens":849,"completion_tokens":7,"total_tokens":856,"kie_cost_micros":10000,"kie_carry_micros":30000}
+}
+```
+
+此笔费用为 0.01 分，整数余额实扣 0 分，结算后有 0.03 分待累计。费用除以 1,000,000 展示，先按整数精度运算，不能逐单向上取整。查历史时仍显示原单快照。若响应中断或供应商费用无法核实，先查询原单。actual=null 表示未结算，不能视为免费或自动重发。字段缺失时仅展示原有整数扣费。详见[结算及回退规则](TECH_小蓝接口契约与验收.md)。
+
+KIE 已明确拒绝且未执行的请求会退回预扣。断线或缺少可信费用回执时，订单可能进入 unknown 并保留预扣，需要按原请求编号人工对账。不要重复发起推理。GPT 工具选择仅支持 auto 和 none，强制指定工具会在预扣前拒绝。
+
+联调先用模拟数据覆盖不同账号的目录、图片、SSE、工具调用与续传、无工具模型拒绝、断线找回及跨模型结算。已有 Haiku 5.5 合成素材测试只验证了私有 OSS 短链、识图及工具续传，未覆盖四款模型的小蓝生产端到端链路。新增付费测试需另行确认。
+
+## v1.9.0-rc.1 小蓝多轮视觉输入（千问及旧版兼容）
 
 本节覆盖旧版聊天媒体数量规则。继续使用小蓝 Bearer、X-Org-Id 和每次推理独立 Idempotency-Key。无需改变 OpenClaw 的上下文管理、工具和附件格式。不要为了满足数量限制静默移除、缩放或截断历史。
 

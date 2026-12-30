@@ -103,7 +103,7 @@ async def test_direct_entry_uses_current_intent_without_superseding_a_saved_targ
     assert not allowed_for_offer(r, request=object(), server_image_plan=True, reuse_source=False)
 
 
-@pytest.mark.parametrize('invalid', [None, 'not-active'])
+@pytest.mark.parametrize('invalid', [None, 'not-active', 'misplaced'])
 async def test_visible_draft_can_repair_only_a_missing_or_invalid_method(invalid):
     from tests.test_prompt_items_delivery import prompt_case, delivery_document, TEXTS
     from tests.test_content_objects import run_content_loop
@@ -122,7 +122,9 @@ async def test_visible_draft_can_repair_only_a_missing_or_invalid_method(invalid
         if len(attempts) == 1:
             assert set(fields['method_skill_id']['enum']) == {'first', 'second'}
             args = {'document': draft}
-            if invalid:
+            if invalid == 'misplaced':
+                draft['items'][1]['method_skill_id'] = 'second'
+            elif invalid:
                 args['method_skill_id'] = invalid
         else:
             assert len(attempts) == 2 and set(fields) == {'repair'}
@@ -130,6 +132,8 @@ async def test_visible_draft_can_repair_only_a_missing_or_invalid_method(invalid
             assert list(pending['paths']) == ['/method_skill_id']
             args = {'repair': {'proposal_ref': pending['proposal_ref'], 'patches': [
                 {'op': 'set', 'path': '/method_skill_id', 'value': 'second'}]}}
+            if invalid == 'misplaced':
+                args['repair']['patches'].append({'op': 'remove', 'path': '/document/items/1/method_skill_id'})
         for chunk in chunks(args):
             yield chunk
 

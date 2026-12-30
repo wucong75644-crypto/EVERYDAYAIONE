@@ -45,7 +45,7 @@ _EMIT_HINT_TEMPLATES = {
 }
 
 
-def _append_emit_hints(stdout: str, payloads: list[dict]) -> str:
+def _append_emit_hints(stdout: str, payloads: list[dict], *, delivery=None) -> str:
     """在 stdout 末尾追加产物占位提示。
 
     产物 payload 走独立通道传给前端,LLM 不看;但要让 LLM 知道"已 emit",
@@ -54,6 +54,7 @@ def _append_emit_hints(stdout: str, payloads: list[dict]) -> str:
     if not payloads:
         return stdout
     hints: list[str] = []
+    counts = dict(url_returned=0, workspace_only=0, unconfirmed=0)
     for p in payloads:
         kind = p.get("kind", "?")
         tmpl = _EMIT_HINT_TEMPLATES.get(kind)
@@ -69,10 +70,13 @@ def _append_emit_hints(stdout: str, payloads: list[dict]) -> str:
         if kind in {"file", "image"}:
             url, path = p.get("url"), p.get("workspace_path")
             if isinstance(url, str) and url.strip():
+                counts["url_returned"] += 1
                 state = "已返回下载地址，未验证下载"
             elif isinstance(path, str) and path.strip():
+                counts["workspace_only"] += 1
                 state = "已提供工作区路径，未验证下载"
             else:
+                counts["unconfirmed"] += 1
                 hints.append(f"收到产物生成记录 {label}，尚未确认可下载，请勿重复执行。")
                 continue
             if isinstance(path, str) and path.strip() and not os.path.isabs(path):
@@ -82,6 +86,12 @@ def _append_emit_hints(stdout: str, payloads: list[dict]) -> str:
         hints.append(tmpl.format(label=label))
     if not hints:
         return stdout
+    if any(counts.values()):
+        if delivery is not None:
+            delivery["file_delivery"] = counts
+        if counts["workspace_only"] or counts["unconfirmed"]:
+            hints.insert(0, "[file_delivery " + " ".join(f"{k}={v}" for k, v in counts.items())
+                         + "] 计算完成，部分或全部产物尚无下载地址。请勿宣称全部交付或重复运行代码。")
     hint_text = "\n".join(hints)
     if stdout and stdout.strip() and stdout != "代码执行成功（无输出）":
         return stdout.rstrip() + "\n" + hint_text
@@ -296,7 +306,7 @@ class SandboxExecutor:
             await finish_file_io(self._fingerprint_managed_outputs,payloads)
 
         # 6. stdout 追加占位提示(让 LLM 知道产物已生成,不要重复 emit)
-        summary = _append_emit_hints(stdout, payloads)
+        summary = _append_emit_hints(stdout, payloads, delivery=metadata)
 
         return AgentResult(
             summary=summary,

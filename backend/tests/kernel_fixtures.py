@@ -59,4 +59,7 @@ async def empty_kernel_manager():
 @pytest.fixture
 def km(kernel_dependencies, empty_kernel_manager):
     """Manager for tests that launch workers."""
+    # Cold pandas/matplotlib imports compete with the parallel frontend build.
+    # Only bound test startup separately. Execution and cancellation stay unchanged.
+    empty_kernel_manager.READY_TIMEOUT = 45.0
     return empty_kernel_manager

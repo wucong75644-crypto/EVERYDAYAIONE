@@ -5,6 +5,8 @@ from .content_blocks import IMAGE_BLOCK_GUIDANCE, authoring_format
 LEGACY_GUIDANCE = '用户要求创作或修订可复用成果时使用本工具；普通问答直接回复。Skill和用户要求决定内容、章节顺序及Markdown格式；JSON字段只是承载位置，不是创作清单。在同一次生成中按Skill完整创作并通过save_task_text提交，不先回复再复制保存。单段无分组正文用text；多个独立方案放document.items，各方案blocks按原顺序保存全部内容。文档、方案和板块的title均可选，仅在实际有标题时填写；不为填JSON新增标题、总述或章节。text保留完整段落、列表符号、表格、代码块、空格及限制，不缩写、不省略、不写同上或引用不存在的板块。可选字段有对应内容才填写，没有则省略，不填null；Skill要求的内容不能因承载字段可选而省略。shared_blocks仅保存实际适用于整组的共同内容，展示在各方案前一次，执行每个方案时自动带上；没有共同内容则省略，不能放进第一个方案再让其他方案引用它。新建不填写ID或版本，后台分配；不填写body或display_prefix，不另存重复正文。素材仅填写在document.items[].materials，顶层没有materials；materials是数组，reference是对象，不序列化为字符串；仅在需要显式绑定真实素材时填写；省略时沿用后台已有的原图保留与选择规则，不虚构引用。options仅填写当前Schema列出的执行参数，没有需要提交的规格则省略；配色、造型、材质、印刷工艺及其他视觉要求写入text，不放options。后台已管理的参数不重填，不在text重复规定输出参数。产品实际尺寸、比例关系和构图要求完整保留在text。已有方案执行直接引用content_source，不重新抄写或保存；修订先读指定版本，base复制真实引用，updates用plan_id定位，block_ops明确replace/add/delete/move；replace提交该块完整新text。省略修改字段保留原值；清除方案或板块标题显式用clear_title=true，不同时提供title。仅改规格只提交options并保留未改规格。共享修改用shared_block_ops。只写时continue_execution=false，本轮明确写完执行才为true；保存本身不派发。confirmation仅在用户明确设置等待条件时填写tool及wait_for或wait_all，不作为批准。分批完整稿用delivery_complete，尚未结束时false，最后一次true。'
 
 OUTPUT_GUIDANCE = (
+    '提交前对照用户要求核对方案数量和每稿的执行内容。一次交付多个独立方案时，每稿单独占一个 document.items 元素。'
+    '按块区分展示和执行时，只有 input 会送去执行，不能把完整提示词仅放在 display 或只把负面要求放入 input。'
     '新建图片稿时，只有用户明确指定的输出比例、像素或清晰度才按当前结构填写各稿的options。'
     '用户未指定时省略相应参数，默认值由后台确定，不自行设定2K等规格。'
     '输出规格不写入展示正文或生图提示词。产品实际尺寸、比例关系和构图要求仍写入text。'
@@ -243,6 +245,11 @@ def offer_reference_drafts(runtime, request, tools):
     return result
 
 
+def purpose_requirements(purposes):
+    # The live validator supports items/not but not contains.
+    return [{'not': {'items': {'properties': {'purpose': {'const': p}}}}} for p in purposes]
+
+
 def _reference_draft_tool(tool, handle):
     """Keep blocks in their streaming form. Only shared input expands on decode."""
     from .content_blocks import BODY_LIMIT
@@ -256,9 +263,7 @@ def _reference_draft_tool(tool, handle):
                     text={'type': 'string', 'minLength': 1, 'maxLength': BODY_LIMIT, 'pattern': r'\S'})
         schema = {'type': 'array', 'minItems': len(purposes), 'maxItems': 100, 'items': block}
         if len(purposes) > 1:
-            # The live validator supports items/not, but does not implement contains.
-            schema['allOf'] = [{'not': {'items': {'properties': {'purpose': {'const': p}}}}}
-                               for p in purposes]
+            schema['allOf'] = purpose_requirements(purposes)
         return schema
 
     fn = tool['function']
@@ -273,9 +278,9 @@ def _reference_draft_tool(tool, handle):
                  document=document)
     description = (
         '一次调用保存本组全部参考图新稿，等待用户确认，不执行生图。原图用于全组出图时，'
-        f'只填一次 shared_input={{"image_ref":"{handle}","role":"商品参考图"}}，role 按实际用途填写。'
+        f'与 document 并列，在顶层只填一次 shared_input={{"image_ref":"{handle}","role":"商品参考图"}}，role 按实际用途填写。'
         'document.shared_blocks 放参考图判断，document.items 每稿一个对象，blocks 按 Skill 顺序写完整 Markdown。'
         '板块只填 purpose 和 text。标题、方案内容、视觉设定、参考图使用方式放 display；'
         '完整生图提示词与负面提示词分别放 input，text 内分别以“## 完整生图提示词”和“## 负面提示词”开头，负面要求明确写禁止事项，不使用无标题的动作清单。每稿必须兼有两种板块。可见标题直接写入 text。'
-        '整组原图只写在 shared_input，每稿不重复填写素材。不在工具外重写正文，成功后不重复保存。' + OUTPUT_GUIDANCE)
+        'document.items 内不填 shared_input，每稿不重复填写素材。不在工具外重写正文，成功后不重复保存。' + OUTPUT_GUIDANCE)
     return {**tool, 'function': {**fn, 'description': description, 'parameters': params}}
