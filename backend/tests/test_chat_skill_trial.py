@@ -8,6 +8,9 @@ import pytest
 from services.adapters.types import StreamChunk, ToolCallDelta
 from services.handlers.chat import content_tools
 from services.prompt_builder.layers.static_layer import StaticLayer
+from services.prompt_builder.layers.user_layer import UserLayer, UserMessageInput
+from services.handlers.chat_context.image_sources import image_sources
+from services.task_execution.image_visual_input import SOURCES
 from tests.test_chat_created_reference_chain import (
     _create_from_chat, _select_second, _publish_and_verify,
     environment, isolated_db, postgres_socket, socket_only,  # noqa: F401
@@ -25,11 +28,23 @@ class ChatTrial:
         self.calls = {}
 
     def prepare(self, prepared):
+        self.prepared = prepared
         prepared.messages[0]['content'] = StaticLayer.render()
 
     def attach(self, monkeypatch, original, marker):
         self.marker = marker
         self.original = original
+        # Attach before visual receipts and tool projection, never at the HTTP boundary.
+        current = self.prepared.messages[-1]
+        assert current['role'] == 'user' and current['content'] == self.plan_request
+        row = dict(id=original['message_id'], role='user', content=[
+            dict(type='text', text=current['content']),
+            dict(type='image', name='bag.png', workspace_path='bag.png')])
+        sources = image_sources(row, visible_indices=[original['content_index']])
+        self.upload = UserLayer.render(UserMessageInput(
+            text=current['content'], image_sources=sources, image_urls=[self.image_url])).user_message
+        assert self.upload[SOURCES] == [{'reference': original, 'url': self.image_url}]
+        self.prepared.messages[-1] = self.upload
 
         def view(handler, request, context, ref):
             assert all(str(ref[k]) == str(v) for k, v in original.items())
@@ -47,6 +62,8 @@ class ChatTrial:
             response = await self.request(stage, messages, tools, kwargs.get('tool_choice'))
             message = response['message']
             calls = message.get('tool_calls') or []
+            if not calls:
+                raise AssertionError(f"{stage}: model ended without a tool call, finish_reason={response.get('finish_reason')}")
             for call in calls:
                 fn = call['function']
                 if fn['name'] in ('prepare_skill_draft', 'save_task_text', 'generate_image'):
@@ -65,13 +82,15 @@ class ChatTrial:
         return infer
 
     def verify_first(self, runtime, result, transcript):
-        assert runtime.checkpoint_base['_content_response_v1']['phase'] == 'committed'
+        receipt = runtime.checkpoint_base.get('_content_response_v1') or {}
+        assert receipt.get('phase') == 'committed', (
+            'plan did not commit', receipt.get('phase'), receipt.get('error_code'))
         self.drafts = self.calls['plan']['document']['items']
         assert len(self.drafts) == 2
         visible = '\n'.join(b['text'] for b in result.content_blocks if b['type'] == 'text')
         for draft in self.drafts:
             assert any(b['text'] in visible for b in draft['blocks'] if b.get('purpose') == 'input')
-        transcript.extend([dict(role='user', content=self.plan_request), dict(role='assistant', content=visible)])
+        transcript.extend([self.upload, dict(role='assistant', content=visible)])
 
     def selection(self, group):
         source = self.calls['choose']['content_source']
@@ -163,3 +182,15 @@ def test_creation_sources_are_optional_and_cannot_target_user_messages():
         _source_message_refs(db, **scope, requested_message_ids=(message,))
     db.rows['messages'][0]['role'] = 'assistant'
     assert _source_message_refs(db, **scope, requested_message_ids=(message,))[0]['role'] == 'assistant'
+
+
+@pytest.mark.asyncio
+async def test_stop_without_call_reports_stage_and_never_fabricates_a_selection(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    trial = ChatTrial()
+    monkeypatch.setattr(trial, 'request', AsyncMock(return_value={
+        'message': {'content': '停止'}, 'finish_reason': 'stop'}), raising=False)
+    with pytest.raises(AssertionError, match='choose: .*finish_reason=stop'):
+        await anext(trial.stream('choose')(messages=[], tools=[]))
+    assert not trial.calls

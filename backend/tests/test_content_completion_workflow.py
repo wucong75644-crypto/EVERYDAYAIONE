@@ -280,3 +280,18 @@ async def test_mixed_execute_keeps_unchanged_slot_and_uses_latest_committed_revi
     assert saved_revision(r, q, rr.binding(r)['target']) == {
         'artifact_id': latest['artifact_id'], 'item_index': 1}
     assert phase(r, q)['content_source']['artifact_id'] == latest['artifact_id']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('media', [{}, {'tool': 'generate_image', 'wait_for': [2]}])
+async def test_new_draft_hint_does_not_make_selection_a_confirmation(media):
+    r, _, _, q, _ = await revision_case()
+    target = {'kind': 'current', 'basis': 'current_input'}
+    q = semantic_request(q, 'write', target=target, media=media)
+    rr.freeze(r, q, target)
+    pending = phase(r, q)
+    assert pending['stage'] == 'author_required' and pending['next_tool'] == co.SAVE
+    assert '若提供method_skill_id' in pending['message']
+    assert '普通选稿不新增确认' in pending['message']
+    from services.task_execution.item_confirmation import directive
+    assert list(directive(q, r).wait_for) == media.get('wait_for', [])

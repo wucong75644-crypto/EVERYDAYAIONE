@@ -57,7 +57,9 @@ def evaluate(runtime, request, *, include_delivery=True, execution_check=None):
     if (valid and target['kind'] != 'content' and delivery['state'] == 'missing'
             and delivery_required(runtime, request, 'document', selected_action={'write', 'write_then_submit_images'})):
         return ActionView(completion={'stage': 'author_required', 'next_tool': co.SAVE,
-            'message': '本次要求的新方案尚未完整保存。用document保存整组及confirmation，不填写new_content。'})
+            'message': ('本次要求的新稿尚未完整保存。按本轮保存工具提供的参数提交原稿，'
+                        '单段用text，多稿用document.items。若提供method_skill_id，从候选中选择本稿采用的方法。'
+                        '只有用户或已选方法明确设置后续等待条件时才填写confirmation，普通选稿不新增确认。')})
     if target['kind'] != 'content':
         return ActionView(completion=execution(selected_action=True))
     intent = semantic_intent(request, runtime)

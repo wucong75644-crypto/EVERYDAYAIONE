@@ -68,6 +68,9 @@ def _schema_prepare_skill_draft():
         'function': {
             'name': 'prepare_skill_draft',
             'description': (
+                '新建默认只提交名称、描述、可复用正文与实际需要的输出协议。'
+                '图像方案需要分项保存、修改或选稿接续时指定 workflow_output_profile，正文写明通过 save_task_text 分项保存。'
+                '不要根据步骤推断工具白名单或能力标识。未明确要求限制工具范围时省略 tool_scope。'
                 '当用户明确要求创建或保存 Skill，或明确要求为持续任务准备可复用 Skill 方法时调用。'
                 '用于持续任务时先检查已有可用方法；没有合适方法再整理候选，不能重复创建。'
                 '先把方法整理成可复用的执行说明、必要输入和输出标准；用户仍在讨论、只要求建议提示词或一次性任务时不要调用。'
@@ -76,7 +79,10 @@ def _schema_prepare_skill_draft():
                 '仅用户明确指定其它使用入口才填 task_modes。修改省略保留原入口。'
                 '无需用户指定技术字段。新建此类方法用 workflow_output_profile=content-blocks-v1，'
                 '不因素材是商品就要求专用流程。正文写清按本次要求逐项保存完整方案，展示说明与执行正文分开，'
+                '输出规格由平台管理。不要自行设定清晰度或输出比例。用户指定时在方法中保留要求，写稿时填入各项 options，不写入生图提示词。'
                 '选稿后引用所选项及其原图，仅在用户要求执行且当前有权限时生图。只要方案就停在方案。'
+                '区分普通选稿和额外审稿。普通选稿只规定先写稿、后按用户选择执行，不写入额外的批次确认要求。'
+                '用户明确要求先审稿、等批准或有其他等待条件时，保留条件并使用 confirmation。'
                 '持续任务候选传 intended_use=scheduled_task，写清采集范围、稳定素材标识、指标与时间口径、'
                 '任务专用历史文件、首次建立基线、失败不覆盖有效基线、去重和输出标准；不编造指标或读取结果。'
                 '历史路径使用执行时系统提供的任务历史目录，不写死任务ID或在下载根目录自建路径；file_search使用该目录和scope=workspace。'
@@ -125,7 +131,7 @@ def _schema_prepare_skill_draft():
                     },
                     'required_capabilities': {'type': 'array', 'maxItems': 64,
                         'items': {'type': 'string', 'pattern': r'^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$'},
-                        'description': '仅列出当前平台已登记且执行此方法必需的能力标识。声明不授予权限。'},
+                        'description': '可选，默认省略。仅复制平台明确提供且执行该方法必需的已登记能力标识，不从工具名或业务名称推测。未给出标识时省略 required_capabilities。声明不授予权限。'},
                     'workflow_output_profile': {'enum': ['content-blocks-v1', 'reference-prompts-v1', 'ecommerce-image-plan-v1', None],
                         'description': '需要分项保存、修改或选稿接续的图像方案用 content-blocks-v1，数量和版式按用户要求。仅原生电商策划流程用 ecommerce-image-plan-v1。旧稿修改省略可保留原协议。普通指导类省略，移除时传 null 并清除依赖。声明输出不授予工具权限。'},
                     'required_skills': {'type': 'array', 'maxItems': MAX_CHAT_SKILL_DEPENDENCIES, 'uniqueItems': True,

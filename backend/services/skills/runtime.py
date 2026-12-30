@@ -104,6 +104,33 @@ class ActiveSkill(Contract):
         return sorted(value)
 
 
+def _manual_dependencies(directory, root, supplied=()):
+    """Collect only declared prerequisites, never replace a fixed method."""
+    known = set(supplied) | {root}
+    pending = [root]
+    for key in pending:
+        candidate = directory.get(key)
+        if candidate is None or (key != root and not candidate.catalog_metadata.model_selectable):
+            continue
+        for required in getattr(candidate.catalog_metadata.coordination, 'requires', ()):
+            if required not in known:
+                known.add(required)
+                pending.append(required)
+    return pending[1:]
+
+
+def _exclusive_planner_conflict(participants, planners, directory):
+    # The historical server planner owns publication. It cannot coauthor
+    # an inline draft, while compatible inline writers may share the phase.
+    writers = planners | {p.skill_key for p in participants if not p.phase_resident
+                          and directory[p.skill_key].catalog_metadata.task_stage is not None}
+    if len(writers) > 1 and any(
+            c.method == 'ecommerce.server_plan' for p in participants if p.skill_key in planners
+            for c in p.contract.claims):
+        return writers
+    return set()
+
+
 def _required_activation_order(directory, keys, *, available=()):
     """Resolve fixed methods in binding order, after their prerequisites."""
     ready_keys = set(available)
@@ -212,8 +239,8 @@ class SkillRuntime:
         composition = self._compose(action=action)
         if self.allows_dynamic_activation and action.action == 'plan':
             planners = image_planning_participants(composition.participants)
-            if len(planners) > 1:
-                raise CompositionConflict(planners)
+            if conflict := _exclusive_planner_conflict(composition.participants, planners, self.directory):
+                raise CompositionConflict(conflict)
         if not required_protocol_tools(composition) <= self.effective_allowed_tool_names:
             raise SkillError('SKILL_REQUIRED_CAPABILITY_UNAVAILABLE')
         self.action_context, self.composition = action, composition
@@ -357,23 +384,46 @@ class SkillRuntime:
             keys = list(self.directory)
         completed = set(completed_phase_ids)
         waiting = [key for key in keys if key not in completed and key not in self.resident]
+        dependencies = []
+        if (self.manual_skill_id in waiting and self.manual_skill_id not in self.session_skill_ids
+                and self.allows_dynamic_activation):
+            # A hand-picked method can use this turn's authorized candidates.
+            # Do not expand session pins, a scheduled snapshot or a finished phase.
+            candidates = {c.skill_key for c in self.activation_candidates()} | self.active.keys()
+            dependencies = _manual_dependencies(self.directory, self.manual_skill_id, (*keys, *self.resident))
+            if any(key in completed or key not in candidates for key in dependencies):
+                return control_result('SKILL_DEPENDENCY_UNAVAILABLE', state_unchanged=True,
+                                      dependency_status='not_selectable')
+            if dependencies and _required_activation_order(
+                self.directory, self.session_skill_ids, available=self.resident,
+            ) is None:
+                # A removed session pin must never come back at a newer revision
+                # as a side effect of another selection in the same turn.
+                return control_result('SKILL_DEPENDENCY_UNAVAILABLE', state_unchanged=True)
+            waiting.extend(dependencies)
+            if dependencies and len(set(waiting) | self.active.keys()) > MAX_ACTIVE_SKILLS:
+                return control_result('SKILL_TURN_BUDGET_EXCEEDED', state_unchanged=True, dependency_failed=True)
         ordered = _required_activation_order(self.directory, waiting,
                                              available=self.active.keys() | self.resident.keys())
         if ordered is None:
-            return control_result('SKILL_DEPENDENCY_UNAVAILABLE', state_unchanged=True)
+            return control_result('SKILL_DEPENDENCY_UNAVAILABLE', state_unchanged=True,
+                                  dependency_status='cycle' if dependencies else None)
         for key in ordered:
             result = await staged.activate(encoded({'skill_id': key}),
                 manual=key == self.manual_skill_id, session=key in self.session_skill_ids,
                 scheduled=self.scheduled_snapshot is not None)
             if not result['ok']:
+                if key in dependencies:
+                    return {**result, 'dependency_failed': True, 'state_unchanged': True}
                 return result
         staged.composition = staged._compose()
         if self.allows_dynamic_activation and self.action_context.action == 'plan':
             planners = image_planning_participants(staged.composition.participants)
-            if len(planners) > 1:
-                return control_result('SKILL_WORKFLOW_CONFLICT', conflicting_skills=sorted(planners), state_unchanged=True)
+            if conflict := _exclusive_planner_conflict(staged.composition.participants, planners, staged.directory):
+                return control_result('SKILL_WORKFLOW_CONFLICT', conflicting_skills=sorted(conflict), state_unchanged=True)
         self.adopt(staged)
-        return control_result('SKILL_REQUIRED_SET_ACTIVATED', ok=True)
+        return control_result('SKILL_REQUIRED_SET_ACTIVATED', ok=True,
+                              dependency_ids=[key for key in ordered if key in dependencies])
 
     @property
     def has_deferred_assets(self):
@@ -464,6 +514,14 @@ class SkillRuntime:
         schema = copy.deepcopy(ACTIVATE_SKILL_SCHEMA)
         schema['function']['parameters']['properties']['skill_id']['enum'] = sorted(c.skill_key for c in candidates)
         schema['function']['description'] += '仅用于当前候选中尚未加载的方法；active_skills 中的方法已加载，直接使用。'
+        visible = {c.skill_key for c in candidates}
+        prerequisites = {
+            c.skill_key: [key for key in c.catalog_metadata.coordination.requires if key in visible]
+            for c in candidates if c.catalog_metadata.coordination and c.catalog_metadata.coordination.requires
+        }
+        required = {key: deps for key, deps in prerequisites.items() if deps}
+        if required:
+            schema['function']['description'] += '选择以下方法时先激活对应依赖，可在同批分别调用：' + encoded(required)
         return schema
 
     @measure_skill("initialize")
@@ -496,8 +554,12 @@ class SkillRuntime:
         self._check_cancelled()
         self.manual_skill_id = selection.skill_id if selection else None
         self.manual_selection = selection
-        # Reserve bounded directory capacity for the explicit user selection.
-        candidates = sorted(candidates, key=lambda c: c.skill_key != self.manual_skill_id)
+        # Reserve bounded directory capacity for the selection and its prerequisites.
+        if self.manual_skill_id and self.manual_skill_id not in self.session_skill_ids:
+            dependencies = set(_manual_dependencies(
+                {c.skill_key: c for c in candidates}, self.manual_skill_id, self.session_skill_ids))
+            candidates = sorted(candidates, key=lambda c: (
+                c.skill_key != self.manual_skill_id, c.skill_key not in dependencies))
         selected = list(bindings)
         if (len(self._directory_text(selected).encode("utf-8")) > MAX_DIRECTORY_BYTES
                 or len(encoded([c.model_dump(mode="json") for c in selected]).encode("utf-8")) > 65_536):
@@ -857,10 +919,11 @@ class SkillRuntime:
             )
             if (self.checkpoint_version == 2 and action.action in {'plan', 'other'}
                     and not (manual or session or scheduled)):
-                planners = image_planning_participants(self._participants(proposed))
-                if candidate.skill_key in planners:
-                    if len(planners) > 1:
-                        raise CompositionConflict(planners)
+                participants = self._participants(proposed)
+                planners = image_planning_participants(participants)
+                if conflict := _exclusive_planner_conflict(participants, planners, self.directory):
+                    raise CompositionConflict(conflict)
+                if candidate.skill_key in planners or candidate.catalog_metadata.task_stage is not None:
                     if self.task_execution_state is not None and self.task_execution_state.model_directed:
                         from services.task_execution.direct_loop import saved_image_plans
                         if saved_image_plans(self.task_execution_state):

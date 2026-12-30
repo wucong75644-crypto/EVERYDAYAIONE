@@ -207,7 +207,9 @@ def validate_arguments(arguments, parameters):
     items = document.get('properties', {}).get('items', {})
 
     def collect(location):
-        if location[:1] == ('shared_input',) and 'shared_input' in parameters['properties']:
+        if location == ('method_skill_id',) and 'method_skill_id' in parameters['properties']:
+            affected.add('/method_skill_id')
+        elif location[:1] == ('shared_input',) and 'shared_input' in parameters['properties']:
             affected.add('/shared_input')
         elif (len(location) >= 4 and location[:2] == ('document', 'items')
                 and isinstance(location[2], int) and location[2] < items.get('maxItems', 0)
@@ -287,6 +289,7 @@ def arm(runtime, request, blocks, parameters, *, issues=None, proposal_arguments
         return
     shared = parameters['properties'].get('shared_input')
     body_hash, paths, removals, definitions, status = None, {}, {}, {}, 'blocked'
+    display = None
     try:
         body = _body(args)
         body_hash = digest(body)
@@ -319,6 +322,7 @@ def arm(runtime, request, blocks, parameters, *, issues=None, proposal_arguments
         # original argument correction available when no draft was previewed.
         if plain:
             return
+    method = parameters['properties'].get('method_skill_id')
     if continuation:
         props = _item_properties(parameters) if isinstance(args.get('document'), dict) else {}
         items = args.get('document', {}).get('items', []) if isinstance(args.get('document'), dict) else []
@@ -335,6 +339,13 @@ def arm(runtime, request, blocks, parameters, *, issues=None, proposal_arguments
         status = 'ready' if continuation else 'blocked'
     elif value.get('finish_reason') in {'length', 'incomplete'}:
         status = 'blocked'  # A closed call without a terminal event isn't a confirmed full response.
+    # Only a missing or invalid choice is repairable. Preserve an already
+    # selected method during any unrelated metadata correction.
+    if (method and args.get('method_skill_id') not in method['enum']
+            and (continuation or body_hash and display == preview['text']
+                 and value.get('finish_reason') not in {'length', 'incomplete'})):
+        paths['/method_skill_id'] = copy.deepcopy(method)
+        status = 'ready'
     repair = {'version': 1, 'status': status, 'proposal_ref': 'proposal_' + digest([
         str(runtime.task_id), value['input_revision'], value['proposal_id'], digest(args)])[:28],
         'arguments': args, 'source_sha256': digest(args), 'source_call_id': calls[0]['id'],
@@ -489,8 +500,8 @@ def expand(runtime, request, raw):
         parts = path.split('/')[1:]
         if patch['op'] == 'remove':
             removed.append((repair['removals'][path], candidate.pop(parts[0], None)))
-        elif path == '/shared_input':
-            candidate['shared_input'] = copy.deepcopy(patch['value'])
+        elif path in {'/shared_input', '/method_skill_id'}:
+            candidate[parts[0]] = copy.deepcopy(patch['value'])
         else:
             candidate['document']['items'][int(parts[2])][parts[3]] = copy.deepcopy(patch['value'])
     for field, value in removed:

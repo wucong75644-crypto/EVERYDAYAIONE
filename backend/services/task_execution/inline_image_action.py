@@ -138,12 +138,15 @@ def is_inline_call(call):
     return isinstance(value, dict) and bool({'draft', 'edit_instruction', 'previous_result_edit'} & value.keys())
 
 
-def allowed_for_offer(runtime, *, server_image_plan, reuse_source):
+def allowed_for_offer(runtime, *, server_image_plan, reuse_source, request=None):
     from core.config import get_settings
     from .direct_loop import active_image_methods, saved_image_plans
 
+    from services.handlers.chat.content_tools import semantic_intent
     return (get_settings().chat_inline_image_enabled and not server_image_plan and not reuse_source
-            and not active_image_methods(runtime) and not saved_image_plans(runtime.task_execution_state))
+            and not saved_image_plans(runtime.task_execution_state)
+            and (not active_image_methods(runtime)
+                 or request is not None and semantic_intent(request, runtime) in {'generate', 'edit'}))
 
 
 def input_version(runtime, request):
@@ -419,7 +422,7 @@ async def prepare(runtime, handler, request, prepared, call, args, registry, *, 
     candidate, artifact, saved_document, _ = content.save(runtime, {
         'id': save_id, 'name': content.SAVE, 'arguments': save.model_dump_json(),
     }, registry, has_image_attachments=bool(registration_sources),
-        source_images=registration_sources)
+        source_images=registration_sources, inline_execution=True)
     reference = content.ImageContentReference(artifact_id=artifact.id, item_index=1, sha256=artifact.sha256,
         **({'block_ids': tuple(b.id for b in (*saved_document.shared_blocks, *saved_document.items[0].blocks))}
            if saved_document.text_format else {}))

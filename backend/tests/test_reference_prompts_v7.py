@@ -42,12 +42,13 @@ def test_v7_applies_only_to_smart_chat():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('manual,count', [(True, 5), (False, 6)])
-async def test_complete_skill_body_before_saving(monkeypatch, manual, count):
-    await prepare_drafts(monkeypatch, manual, count)
+@pytest.mark.parametrize('revision', ['v6', 'v7'])
+async def test_complete_skill_body_before_saving(monkeypatch, manual, count, revision):
+    await prepare_drafts(monkeypatch, manual, count, revision=revision)
 
 
-async def prepare_drafts(monkeypatch, manual, count, *, return_host=False, repair_missing=False, duplicate=False):
-    skill = read_skill('v7')
+async def prepare_drafts(monkeypatch, manual, count, *, return_host=False, repair_missing=False, duplicate=False, revision='v7'):
+    skill = read_skill(revision)
     item = candidate(skill_key=KEY, revision=skill.revision, description=skill.summary,
                      catalog_metadata=skill.catalog_metadata)
     source = Source(SkillResolver().select(context(), [item]))
@@ -58,7 +59,7 @@ async def prepare_drafts(monkeypatch, manual, count, *, return_host=False, repai
     image = dict(message_id=row['message_id'], content_index=1)
     row['images'] = [dict(name='商品.png', reference=image)]
     if manual:
-        request = replace(request, selected_skill=SkillSelection(skill_id=KEY, revision='v7'))
+        request = replace(request, selected_skill=SkillSelection(skill_id=KEY, revision=revision))
 
     settings = get_settings().model_copy(update=dict(chat_inline_image_enabled=False, intent_router_enabled=False,
         skill_catalog_enabled=True, skill_runtime_enabled=True, skill_recommendations_enabled=False))
@@ -101,7 +102,7 @@ async def prepare_drafts(monkeypatch, manual, count, *, return_host=False, repai
         elif not saved:
             assert sum(text.count(skill.body) for text in messages) == 1
             body = next(text for text in messages if skill.body in text)
-            assert 'v7' in body and ('用户已明确选择' if manual else '由模型自动加载') in body
+            assert revision in body and ('用户已明确选择' if manual else '由模型自动加载') in body
             assert 'generate_image' not in tools
             schema = tools[co.SAVE]['parameters']
             assert set(schema['properties']) == {'document', 'shared_input'}

@@ -24,6 +24,7 @@ from services.agent.crawler_tool_mixin import CrawlerToolMixin
 from services.agent.file_delete_mixin import FileDeleteMixin
 from services.agent.file_describe_mixin import FileDescribeMixin
 from services.agent.file_listing_archive import listing_index
+from services.file_query_extensions import listing_count
 
 
 __all__ = ["FileToolMixin", "CrawlerToolMixin"]
@@ -271,7 +272,7 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
             return AgentResult(summary=f"目录为空: {data['path']}", status="empty", metadata=_listing_facts(data, sources))
 
         total = len(data["dirs"]) + len(data["files"])
-        lines = [f"目录: {data['path']} | 共 {total} 项"]
+        lines = [f"目录: {data['path']} | {listing_count(total, data['truncated'])}"]
         lines.append("─" * 50)
 
         cache = get_file_cache(self.conversation_id)
@@ -308,7 +309,7 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
                 summary="工作区获准搜索范围内未找到匹配文件", status="empty",
                 metadata={"resource_scope": "workspace", **_listing_facts(data, empty_search_sources(access))},
             )
-        lines = [f"搜索结果 | 共 {len(data['entries'])} 项"]
+        lines = [f"搜索结果 | {listing_count(len(data['entries']), data['truncated'])}"]
         sources = self._directory_sources(executor, [
             Path(hit["abs_path"]) for hit in data["entries"] if hit["is_dir"]
         ])

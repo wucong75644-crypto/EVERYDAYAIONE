@@ -416,3 +416,16 @@ async def test_complete_json_with_truncated_model_finish_cannot_save_or_replay_a
     assert not any(b.get('content_artifact_id') for b in blocks)
     assert pending_response(r,q) is None
     h._execute_tool_calls.assert_not_awaited()
+
+
+@pytest.mark.parametrize('complete', [True, False])
+def test_image_draft_does_not_invent_or_repeat_provider_output_settings(monkeypatch, complete):
+    from services.task_execution import content_block_contract as contract
+    monkeypatch.setattr(contract, 'authoring_format', lambda: complete)
+    offer = contract.save_schema()['function']
+    assert '只有用户明确指定的输出比例、像素或清晰度' in offer['description']
+    assert '不自行设定2K' in offer['description']
+    assert '输出规格不写入展示正文或生图提示词' in offer['description']
+    assert '产品实际尺寸、比例关系和构图要求仍写入text' in offer['description']
+    for example in offer['parameters']['examples']:
+        assert '2K' not in str(example)

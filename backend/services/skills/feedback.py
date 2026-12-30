@@ -11,16 +11,30 @@ def skill_step(result: dict, skills, *, step_id: str) -> dict:
                     "revision": candidate.revision}
     code = result.get("code", "")
     if code == 'SKILL_WORKFLOW_CONFLICT':
-        names = [skills.directory[k].catalog_metadata.name or k for k in result.get('conflicting_skills', [])
-                 if skills is not None and k in skills.directory]
-        reason = '、'.join(names) + ' 对当前步骤使用不同制作流程。已保留原设置，请调整本次选择或管理会话固定方法。'
+        names = {k: skills.directory[k].catalog_metadata.name or k for k in result.get('conflicting_skills', [])
+                 if skills is not None and k in skills.directory}
+        active = getattr(skills, 'active', {})
+        kept = '、'.join(name for k, name in names.items() if k in active)
+        failed = '、'.join(name for k, name in names.items() if k not in active)
+        reason = '当前步骤的制作流程冲突。'
+        if kept:
+            reason += f'仍在使用 {kept}。'
+        if failed:
+            reason += f'未启用 {failed}。'
+        reason += '原设置已保留，请调整本次选择或管理会话固定方法。'
     elif code == 'SKILL_ACTION_BATCH_CONFLICT':
         reason = '当前批次混合了策划和图片提交，请按当前步骤分别执行。原设置已保留。'
     elif code == 'SKILL_TOOL_PROTOCOL_CONFLICT':
         reason = ('已选方法要求按正文直接完成策划，不使用服务端主图策划工具。'
                   '请保留所选方法，继续编写完整策划和逐图提示词；任务已初始化时用 save_task_text 保存。')
     elif code == 'SKILL_DEPENDENCY_UNAVAILABLE':
-        reason = '该方法依赖的其他方法当前不可用，已保留原设置，请检查选择。'
+        reason = {
+            'not_selectable': '依赖方法不在本轮可启用范围内，请核对权限和版本。仅可手选的依赖请先固定到会话。',
+            'cycle': '所选方法存在循环依赖，请先调整依赖关系。',
+        }.get(result.get('dependency_status'), '所需方法未能同时启用，请检查依赖和会话固定设置。')
+        reason += '原设置已保留。'
+    elif code == 'SKILL_TURN_BUDGET_EXCEEDED':
+        reason = '所选方法及依赖超过本轮容量，请减少方法数量或精简正文。原设置已保留。'
     elif code == 'SKILL_REQUIRED_CAPABILITY_UNAVAILABLE':
         reason = '该组合缺少当前步骤必需的能力，已保留原设置，请调整方法或检查权限。'
     elif code == 'TASK_METHOD_PHASE_COMPLETED':
@@ -51,4 +65,6 @@ def skill_step(result: dict, skills, *, step_id: str) -> dict:
         reason = "该 Skill 需要补充参数，暂不支持直接启用。"
     else:
         reason = "暂时无法启用该 Skill，请稍后重试。"
+    if result.get('dependency_failed'):
+        reason = '依赖方法启用失败，本次组合未生效，原设置已保留。' + reason
     return {**block, "reason": reason}

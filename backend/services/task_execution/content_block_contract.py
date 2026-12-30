@@ -4,6 +4,12 @@ from .content_blocks import IMAGE_BLOCK_GUIDANCE, authoring_format
 
 LEGACY_GUIDANCE = '用户要求创作或修订可复用成果时使用本工具；普通问答直接回复。Skill和用户要求决定内容、章节顺序及Markdown格式；JSON字段只是承载位置，不是创作清单。在同一次生成中按Skill完整创作并通过save_task_text提交，不先回复再复制保存。单段无分组正文用text；多个独立方案放document.items，各方案blocks按原顺序保存全部内容。文档、方案和板块的title均可选，仅在实际有标题时填写；不为填JSON新增标题、总述或章节。text保留完整段落、列表符号、表格、代码块、空格及限制，不缩写、不省略、不写同上或引用不存在的板块。可选字段有对应内容才填写，没有则省略，不填null；Skill要求的内容不能因承载字段可选而省略。shared_blocks仅保存实际适用于整组的共同内容，展示在各方案前一次，执行每个方案时自动带上；没有共同内容则省略，不能放进第一个方案再让其他方案引用它。新建不填写ID或版本，后台分配；不填写body或display_prefix，不另存重复正文。素材仅填写在document.items[].materials，顶层没有materials；materials是数组，reference是对象，不序列化为字符串；仅在需要显式绑定真实素材时填写；省略时沿用后台已有的原图保留与选择规则，不虚构引用。options仅填写当前Schema列出的执行参数，没有需要提交的规格则省略；配色、造型、材质、印刷工艺及其他视觉要求写入text，不放options。后台已管理的参数不重填，不在text重复规定输出参数。产品实际尺寸、比例关系和构图要求完整保留在text。已有方案执行直接引用content_source，不重新抄写或保存；修订先读指定版本，base复制真实引用，updates用plan_id定位，block_ops明确replace/add/delete/move；replace提交该块完整新text。省略修改字段保留原值；清除方案或板块标题显式用clear_title=true，不同时提供title。仅改规格只提交options并保留未改规格。共享修改用shared_block_ops。只写时continue_execution=false，本轮明确写完执行才为true；保存本身不派发。confirmation仅在用户明确设置等待条件时填写tool及wait_for或wait_all，不作为批准。分批完整稿用delivery_complete，尚未结束时false，最后一次true。'
 
+OUTPUT_GUIDANCE = (
+    '新建图片稿时，只有用户明确指定的输出比例、像素或清晰度才按当前结构填写各稿的options。'
+    '用户未指定时省略相应参数，默认值由后台确定，不自行设定2K等规格。'
+    '输出规格不写入展示正文或生图提示词。产品实际尺寸、比例关系和构图要求仍写入text。'
+)
+
 GUIDANCE = (
     '用户要求创作或修订可复用成果时使用本工具；普通问答直接回复。'
     'Skill和用户要求决定内容、章节顺序及Markdown格式；JSON字段只是承载位置，不是创作清单。'
@@ -19,7 +25,6 @@ GUIDANCE = (
     '新建不填写ID或版本，后台分配；不填写body或display_prefix，不另存重复正文。'
     '素材仅填写在document.items[].materials，顶层没有materials；materials是数组，reference是对象，不序列化为字符串；新稿沿用历史图片时逐项从当前目录复制所选图片引用，用于生成的图标为input，不能靠省略字段继承旧稿原图。'
     'options仅填写当前Schema列出的执行参数，没有需要提交的规格则省略；配色、造型、材质、印刷工艺及其他视觉要求写入text，不放options。后台已管理的参数不重填，不在text重复规定输出参数。'
-    '产品实际尺寸、比例关系和构图要求完整保留在text。'
     + IMAGE_BLOCK_GUIDANCE +
     '新建图片方案逐块标注purpose，只能填display或input。纯展示标题用display，标题Markdown写入text，不增加heading字段。设计拆解、替换建议和使用说明用display，每稿的完整提示词和实际图像限制用input。'
     '已有方案执行直接引用content_source；未标注用途的旧稿按当前读取或修订指引处理。修订先读指定版本并遵循回执format_contract。base复制真实引用，'
@@ -27,14 +32,15 @@ GUIDANCE = (
     '省略修改字段保留原值；新格式title/clear_title只修改索引，修改可见标题须提交对应text。清除索引显式用clear_title=true，不同时提供title。'
     '仅改规格只提交options并保留未改规格。共享修改用shared_block_ops。'
     '只写时continue_execution=false，本轮明确写完执行才为true；保存本身不派发。'
-    'confirmation仅在用户明确设置等待条件时填写tool及wait_for或wait_all，不作为批准。'
+    '普通选稿只用continue_execution=false停在出稿，不附加批次确认。'
+    '仅当用户或已选方法明确要求审稿、批准等等待条件时，在confirmation填写tool及wait_for或wait_all，不作为批准。'
     'delivery_complete仅说明文字是否已全部提交；分批未结束时false，最后一批true。continue_execution独立说明本轮是否还要执行生图、文件等后续动作；文字写完但仍要执行时两者均为true。只写完成后无需重复解释或再保存；有后续动作则继续调用对应工具。'
 )
 
 
 def guidance():
     from .material_binding import GUIDANCE as MATERIAL_RULES
-    return (GUIDANCE if authoring_format() else LEGACY_GUIDANCE) + MATERIAL_RULES
+    return (GUIDANCE if authoring_format() else LEGACY_GUIDANCE) + OUTPUT_GUIDANCE + MATERIAL_RULES
 
 
 def examples(*, execution_requested=False):
@@ -198,17 +204,22 @@ def legacy_examples():
 
 
 def offer_reference_drafts(runtime, request, tools):
-    """Narrow only a fresh v7 draft with one current reference and no execution."""
+    """Narrow only a fresh single-method reference draft with one current reference and no execution."""
     from . import content_objects as co, item_confirmation
     from .image_reference_catalog import for_runtime
     from services.handlers.chat import content_tools
 
-    active = getattr(getattr(runtime, 'skill_runtime', None), 'active', {})
-    skill = active.get('reference-image-prompts')
-    if (getattr(skill, 'revision', None) != 'v7' or not authoring_format()
-            or getattr(runtime.skill_runtime, 'context_version', None) == 1
+    from .direct_loop import active_image_methods
+    from .methods import REFERENCE_PROMPTS_PROFILE
+
+    skills = getattr(runtime, 'skill_runtime', None)
+    if (not getattr(skills, 'active', None) or not authoring_format()
+            or getattr(skills, 'context_version', None) == 1
             or content_tools.semantic_intent(request, runtime) not in (None, 'write')
             or content_tools.requires_continued_delivery(request, runtime)):
+        return tools
+    methods = active_image_methods(runtime)
+    if len(methods) != 1 or next(iter(methods.values()))[0] != REFERENCE_PROMPTS_PROFILE:
         return tools
     images = co.current_source_images(request, runtime)
     directive = item_confirmation.directive(request, runtime)
@@ -266,5 +277,5 @@ def _reference_draft_tool(tool, handle):
         'document.shared_blocks 放参考图判断，document.items 每稿一个对象，blocks 按 Skill 顺序写完整 Markdown。'
         '板块只填 purpose 和 text。标题、方案内容、视觉设定、参考图使用方式放 display；'
         '完整生图提示词与负面提示词分别放 input，text 内分别以“## 完整生图提示词”和“## 负面提示词”开头，负面要求明确写禁止事项，不使用无标题的动作清单。每稿必须兼有两种板块。可见标题直接写入 text。'
-        '整组原图只写在 shared_input，每稿不重复填写素材。无明确规格省略 options。不在工具外重写正文，成功后不重复保存。')
+        '整组原图只写在 shared_input，每稿不重复填写素材。不在工具外重写正文，成功后不重复保存。' + OUTPUT_GUIDANCE)
     return {**tool, 'function': {**fn, 'description': description, 'parameters': params}}
