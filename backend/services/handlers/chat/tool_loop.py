@@ -297,7 +297,14 @@ def apply_tool_results(
         if call["id"] in recorded_tool_call_ids:
             facts = dict(dispatch='not_started', business_status='not_started',
                          submission_state='not_dispatched', coverage='unknown')
-        if call["id"] not in recorded_tool_call_ids:
+            # The argument validator already appended this receipt. Keep the
+            # same host dispatch evidence on the message and its step.
+            if call["name"] in ("code_execute", "file_analyze"):
+                for message in reversed(messages):
+                    if message.get("role") == "tool" and message.get("tool_call_id") == call["id"]:
+                        message["_business_facts"] = facts
+                        break
+        else:
             content = unpack_tool_result(result)
             receipt = video_receipt_kind(result) if call['name'] == 'generate_video' and not is_error else None
             if receipt:

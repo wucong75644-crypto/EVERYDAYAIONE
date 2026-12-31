@@ -30,7 +30,8 @@ async def test_exit_during_read_never_revives_a_method(storage, stage):
 
     io.side_effect = exit_while_reading
     result = await skills.read_asset(request())
-    assert result == {'ok': False, 'code': 'SKILL_NOT_ACTIVE'}
+    assert result == {'ok': False, 'code': 'SKILL_NOT_ACTIVE',
+                      'instruction': '核对当前已激活方法和该版本声明的skill_id、asset_id。资源失效、变更或无权访问时停止引用，不能猜测路径或沿用旧版本。'}
     assert 'skill0' not in skills.active
     if stage == 'load':
         source.load_assets.assert_not_awaited()

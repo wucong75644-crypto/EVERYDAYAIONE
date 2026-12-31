@@ -305,6 +305,19 @@ def computation_view(scope, sources, *, kernel, isolated=False, legacy=False):
     return view
 
 
+def _undispatched_receipt(item):
+    """Only structured host evidence, never an error string or model argument."""
+    if item.get('role') == 'tool':
+        facts = item.get('_business_facts')
+    elif item.get('status') == 'error' and item.get('execution_status') == 'not_started':
+        facts = item.get('business_facts')
+    else:
+        return False
+    return (isinstance(facts, dict) and facts.get('dispatch') == 'not_started'
+            and facts.get('business_status') == 'not_started'
+            and facts.get('submission_state') == 'not_dispatched')
+
+
 class WorkspaceReceipts:
     """Collect call evidence before rendering any of the delivery copies."""
 
@@ -346,6 +359,12 @@ class WorkspaceReceipts:
             if typed:
                 self._sources[key] = (typed[0] if key and len(tools) <= 1 and all(
                     value == typed[0] for value in typed) else {}, False)
+            elif (key and len(tools) == 1 and key not in completed
+                  and (key in self._kernels or key in self._analysis)
+                  and all(_undispatched_receipt(item) for item in items)):
+                # No kernel/staging data was produced. Earlier protected results
+                # can still withhold a dependent call in _protect_followups.
+                del self._sources[key]
             elif key in self._kernels or (key in self._analysis and key not in completed):
                 self._sources[key] = (None, True)
             elif any(workspace_result(n) for n in tools):

@@ -345,6 +345,8 @@ RUN_CONVERSATION_ACTOR_DB_TEST=1 python -m pytest -q tests/test_message_writer_c
 
 ### 聊天局部失败与停止范围
 
+检查[派发前拒绝](../../backend/services/handlers/chat/execution_engine.py)时，按调用编号读取模型收到的回执正文。改选目标时，若原操作或完整执行范围无法核实，返回 `REQUEST_TARGET_ACTION_REQUIRED`，目标动作未执行。元数据重复记录同一码不代表发生多次拒绝。文件访问返回 `RESOURCE_ACTION_DENIED` 时仍须另查处理器是否启动，不能仅凭错误码推断派发阶段。见[文件访问与异常用例](../../backend/tests/test_tool_execution.py)。
+
 同批查询一项失败时，先核对哪些动作已发生，再决定下一轮能否继续。派发前按[真实引用和共同确认](../../backend/services/handlers/chat/content_tools.py)阻止依赖项。结果返回后，[聊天引擎](../../backend/services/handlers/chat/execution_engine.py)按原调用配齐拒绝、复用和处理器回执，再核对[失败范围](../../backend/services/handlers/chat/failure_scope.py)。
 
 - **局部纠错。** 普通聊天或模型直接执行的混合批次中，须有真实处理器成功或查空的独立结果。按原提议参数追查依赖和共用文档，成功项不能依赖失败项。仅对已核实的输入拒绝、安全读取或分析等适用情形，保留原回执并提示模型等待受阻项，继续已获授权的独立步骤。文件名与工具同名不能证明依赖。

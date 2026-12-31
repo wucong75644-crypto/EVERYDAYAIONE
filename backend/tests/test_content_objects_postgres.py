@@ -3135,7 +3135,7 @@ async def exercise_transfer(content_db,monkeypatch,route, *, read_chain=None):
         assert emitted.count('generate_image')==1
         expected=['file_search','generate_image'] if joined and lookup else ['generate_image']
         if narrow:
-            assert sum('REQUEST_TARGET_ACTION_REQUIRED' in str(m) for m in receipts(p.messages))==1
+            assert sum('REQUEST_TARGET_ACTION_REQUIRED' in m['content'] for m in receipts(p.messages)) == 1
         elif scenario.startswith('combo'):
             expected.insert(0,'code_execute')
         if getattr(read_chain, 'decline_image', False):

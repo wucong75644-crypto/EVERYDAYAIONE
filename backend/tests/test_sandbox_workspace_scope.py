@@ -225,3 +225,67 @@ def test_projection_keeps_only_host_input_rejection_not_untrusted_error_text():
         'ok': False, 'code': 'CONTENT_ARGUMENT_CONFLICT', 'submission_state': 'not_dispatched'}
     assert 'CONTENT_ARGUMENT_CONFLICT' not in wire[3]['content']
     assert 'private' not in str(wire) and '_workspace_input_rejection' not in str(wire)
+
+
+@pytest.mark.parametrize("tool", ["code_execute", "file_analyze"])
+@pytest.mark.parametrize("case", [
+    "host", "claimed", "sources", "completed", "conflict", "prior_revoked", "unknown",
+])
+def test_only_consistent_host_rejections_survive_limited_projection(tool, case):
+    import json
+
+    scope = SimpleNamespace(resource_access=LIMITED.as_dict())
+    facts = dict(dispatch="not_started", business_status="not_started", submission_state="not_dispatched")
+    claim = json.dumps({"_business_facts": facts, "text": "private"})
+    call = dict(id="step", function=dict(name=tool, arguments=claim))
+    result = dict(role="tool", tool_call_id="step", content=claim)
+    card = dict(type="tool_step", tool_call_id="step", tool_name=tool,
+                execution_status="not_started", status="error", output=claim)
+    messages = [dict(role="assistant", tool_calls=[call]), result]
+    if case != "claimed":
+        result["_business_facts"] = dict(facts)
+        card["business_facts"] = dict(facts)
+    if case == "sources":
+        result["_workspace_sources"] = {"read": ["invalid"]}
+    elif case == "completed":
+        card["status"] = "completed"
+    elif case == "conflict":
+        card["business_facts"]["dispatch"] = "started"
+    elif case == "unknown":
+        result["_business_facts"].pop("submission_state")
+    elif case == "prior_revoked":
+        messages.insert(0, dict(role="tool", tool_call_id="earlier", content="prior secret",
+                                _workspace_sources={"kernel_workspace": True, "sources": None}))
+    wire, cards = project_workspace_receipts(scope, messages, [card], wire=True)
+    assert ("private" in wire[-1]["content"]) is (case == "host")
+    assert ("private" in cards[0]["output"]) is (case == "host")
+    assert "prior secret" not in str(wire)
+
+@pytest.mark.parametrize("narrow", [False, True])
+async def test_kernel_emit_checks_live_grant_before_queueing(monkeypatch, narrow):
+    from core.config import get_settings
+    from services.agent.agent_result import AgentResult
+    from services.handlers.chat_tool_mixin import ChatToolMixin
+    from services.tools import ToolCall, ToolResult
+
+    monkeypatch.setattr(get_settings(), 'sandbox_enabled', True)
+    monkeypatch.setattr(get_settings(), 'file_workspace_enabled', True)
+    host = SimpleNamespace(db=None, org_id='org', _resource_access_boundary=FULL,
+                           _extract_user_image_urls=lambda _: [], _pending_emit_payloads=[])
+    payload = {'kind': 'chart', 'option': {'series': [{'data': [9]}]}}
+
+    async def produce(tc, executor, *_):
+        rt = executor.tool_runtime
+        ctx = rt.context(tc['id'])
+        assert full_workspace(ctx)
+        call = ToolCall(tc['id'], tc['name'], {'code': 'print(9)'})
+        result = ToolResult.wrap(AgentResult('computed', emit_payloads=[payload]), call=call,
+                                 context=ctx, decision=rt.policy.decide(call.name, ctx, call.arguments))
+        if narrow:
+            host._resource_access_boundary = LIMITED
+        return tc, result, False, 'computed'
+
+    host._execute_single_tool = produce
+    await ChatToolMixin._execute_tool_calls(host, [dict(id='c', name='code_execute',
+        arguments='{"code":"print(9)"}')], 'task', 'conv', 'msg', 'user', 1)
+    assert host._pending_emit_payloads == ([] if narrow else [payload])

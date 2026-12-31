@@ -70,7 +70,8 @@ async def test_each_attempt_uses_current_authority_and_version(monkeypatch, envi
         user_id='user', conversation_id='conv', task_id='task', model_id=A, permission_mode='auto',
         needs_google_search=False, params={"_is_smart_mode": True}, context_anchor=object())
     tools = [build_legacy_catalog().require('file_analyze').to_schema()]
-    boundary = ResourceAccessBoundary((ResourceRule(('read',), paths=('a/a.csv',)),), 'test', True)
+    single = ResourceAccessBoundary((ResourceRule(('read',), paths=('a/a.csv',)),), 'test', True)
+    boundary = ResourceAccessBoundary((ResourceRule(('read',), directories=('.',)),), 'test', True)
     base = replace(p.execution_context, resource_access=boundary.as_dict(), feature_flags={
         **p.execution_context.feature_flags, 'file_workspace_enabled': True})
     async def attempt(context, offered):
@@ -86,6 +87,7 @@ async def test_each_attempt_uses_current_authority_and_version(monkeypatch, envi
         initial = first.stream_chat.call_args.kwargs['messages']
         assert 'staging/v1.parquet' in str(initial) and '_attachment_versions' not in str(initial)
         assert await attempt(base, tools)
+        assert not await attempt(replace(base, resource_access=single.as_dict()), tools)
         assert not await attempt(base, None)
         assert not await attempt(replace(base, authorized_tool_names=frozenset()), tools)
         assert not await attempt(replace(base, resource_access=ResourceAccessBoundary().as_dict()), tools)

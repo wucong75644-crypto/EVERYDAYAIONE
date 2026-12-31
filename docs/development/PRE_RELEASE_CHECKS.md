@@ -32,6 +32,8 @@
 
 历史数据见 [分档验证记录](../testing/scoped-checks-verification.md)。运行时提示和产品 Skill 的 Markdown 属于应用输入。
 
+KIE 视频任务测试的 [kie_pg_root](../../backend/tests/test_kie_mcp_task_flow.py) 默认按测试模块创建仅监听本地套接字的临时 PostgreSQL 集群。模块结束即停库并移除临时目录。若通过 `KIE_FLOW_TEST_PG_ROOT` 复用调用方创建的隔离测试集群，清理由调用方负责。缺少 `initdb` 或 `pg_ctl` 时对应测试跳过，不能计为已验证。
+
 ## 本地只读影响分析（D2）
 
 在可信工具版本所在的工作树运行。参数都用完整提交 SHA，基线必须是最终提交的祖先。分析器复用当前策略，对历史 Git 对象计算完整差异，不切换分支、不运行目标源码。以下命令可离线回放第一轮。

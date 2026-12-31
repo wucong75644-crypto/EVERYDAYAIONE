@@ -58,7 +58,7 @@ _DESCRIPTION = (
     "  cell 末尾的表达式 → 自动 display 富表示(Jupyter 风格)\n"
     "     例: df.head()  # 表格自动渲染\n"
     "  显式调 emit_* (可自定义 title/label):\n"
-    "     以下 emit_* 是 code_execute 的 code 内置函数，仅在 Python 代码中调用，无需 import，不是独立工具或 chat_tools 模块。\n"
+    "     以下 emit_* 是 code_execute 的 code 内置函数，已注入当前 kernel 的全局作用域，仅在 Python 代码中调用，无需 import，不是独立工具或 chat_tools 模块。\n"
     "     emit_chart(option: dict, title: str = '') -> None       # ECharts 数据图表\n"
     "     emit_diagram(source: str, title: str = '', format: str = 'mermaid') -> None\n"
     "     emit_file(path: str, label: str | None = None) -> None  # 下载卡片\n"

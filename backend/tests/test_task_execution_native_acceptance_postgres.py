@@ -13,6 +13,7 @@ from tests.test_task_execution_children_postgres import (
 @pytest.mark.parametrize('changed',[False,True])
 @pytest.mark.parametrize('binding_version,coordinator',[(2,True),(3,True),(3,False)])
 async def test_native_handler_checks_managed_proof_even_after_new_admission_disabled(children_db,monkeypatch,changed,tmp_path,binding_version,coordinator):
+    from core.config import Settings
     from core.local_db import LocalDBClient
     from core.db_scope import ScopedDatabaseClient,DatabaseScope,DatabaseAccessKind
     from services.handlers.image_handler import ImageHandler
@@ -28,9 +29,11 @@ async def test_native_handler_checks_managed_proof_even_after_new_admission_disa
     if not coordinator:del owner._task_image_operations
     monkeypatch.setattr('services.tools.dispatcher.current_dispatch_call_id',lambda:'native-1')
     monkeypatch.setattr('services.websocket_manager.ws_manager.send_to_task_or_user',AsyncMock())
-    monkeypatch.setattr('core.config.get_settings',lambda:SimpleNamespace(chat_image_async_enabled=True,
+    settings = Settings(_env_file=None, database_url='postgresql://test', jwt_secret_key='test',
+        chat_image_async_enabled=True,
         chat_image_allowed_user_ids='',chat_image_transparent_enabled=False,chat_image_max_requests=6,
-        chat_image_max_credits=100,agent_task_execution_enabled=False,file_workspace_root=str(tmp_path)))
+        chat_image_max_credits=100,agent_task_execution_enabled=False,file_workspace_root=str(tmp_path))
+    monkeypatch.setattr('core.config.get_settings', lambda: settings)
     args={k:snapshot[k] for k in ('mode','prompt','aspect_ratio')}
     args['size_requirement']={'mode':'explicit'}
     if changed:args['prompt']='Unplanned substitute'

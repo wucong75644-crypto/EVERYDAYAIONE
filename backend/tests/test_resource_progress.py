@@ -77,7 +77,9 @@ async def test_chat_actor_real_engine_uses_progress_across_model_rounds(fixture,
     from services.agent.execution_budget import ExecutionBudget
     from tests.test_tool_production_integration import actor_harness, InvocationStore
     e, _, create = fixture
+    analyze = e._handlers["file_analyze"]
     empty(e)
+    e._handlers["file_analyze"] = AsyncMock(wraps=analyze)
     e.conversation_id, e.task_id = "c1", "task1"
     create("y.csv")
     create("z.csv")

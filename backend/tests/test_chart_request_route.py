@@ -15,6 +15,7 @@ from services.handlers.chat.execution_sink import CollectingExecutionSink
 from services.handlers.chat.stream_session import StreamTotals
 from services.task_execution import request_resolution as rr, request_window as window
 from services.tools import build_legacy_catalog
+from services.tools.resource_access import resource_boundary
 from tests.test_model_directed_loop import case
 
 TEXT = '某店铺有1000人访问，300人加购，150人提交订单，120人付款，最终100人签收。请用一张交互式柱状图展示各环节人数，再用一张流程图展示转化过程，两张图都需要。'
@@ -40,7 +41,8 @@ async def routed(monkeypatch, revision, plan, intent, text=TEXT, *, wait=False, 
     p.messages[-1]['content'] = text
     p.content_controls_available = True
     p.adapter.provider, p.adapter.model_id = 'dashscope', 'qwen3.8-flash'
-    p.execution_context = replace(p.execution_context, feature_flags={
+    # Match the interactive host binding before dispatch and receipt projection.
+    p.execution_context = replace(p.execution_context, resource_access=resource_boundary(h).as_dict(), feature_flags={
         **p.execution_context.feature_flags, 'sandbox_enabled': True, 'file_workspace_enabled': True})
     p.core_tools.extend(build_legacy_catalog().require(name).to_schema()
                         for name in ('code_execute', 'generate_image'))

@@ -25,7 +25,7 @@ assert _code_field['description'] == "Python 代码。顶层可直接 await 调�
 _code_field['description'] = "请使用同步 Python 代码，不支持 await、async for 或 async with。print() 可输出文本。"
 for before, after in (
     ("以下函数已注入当前 kernel 的全局作用域，直接调用，无需 import；它们不是 chat_tools 模块。",
-     "以下 emit_* 是 code_execute 的 code 内置函数，仅在 Python 代码中调用，无需 import，不是独立工具或 chat_tools 模块。"),
+     "以下 emit_* 是 code_execute 的 code 内置函数，已注入当前 kernel 的全局作用域，仅在 Python 代码中调用，无需 import，不是独立工具或 chat_tools 模块。"),
     ("CLEAN DATA\n",
      "本轮获准执行代码、读取授权覆盖整个工作区且有真实可读路径时，可直接用 Python 读取原件分析，无需先调用 file_analyze。"
      "文件 ID 和资源引用不是路径，不得绕过局部读取限制。\n"

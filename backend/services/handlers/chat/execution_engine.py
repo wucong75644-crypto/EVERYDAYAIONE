@@ -4034,7 +4034,10 @@ async def _execute_tools_impl(
                     handler._tool_result_stop_reason = result['message']
                 receipts.reject(call, result)
                 output = json.dumps(result, ensure_ascii=False)
-                prepared.messages.append({'role': 'tool', 'tool_call_id': key, 'content': output})
+                receipt = {'role': 'tool', 'tool_call_id': key, 'content': output}
+                if key in input_rejections:
+                    receipt['_workspace_input_rejection'] = input_rejections[key]
+                prepared.messages.append(receipt)
                 block = next((b for b in blocks if b.get('tool_call_id') == key), None)
                 repair = key in repair_rejections
                 if block is None and repair:
@@ -4113,6 +4116,9 @@ async def _execute_tools_impl(
             error = request_resolution.check(runtime, request, call, proposal_arguments=proposal_arguments)
             if not error and getattr(runtime, 'chat_input_facts', None):
                 error = _kernel_scope_error(runtime, prepared.execution_context, call)
+                if error:
+                    # Only the host's pre-dispatch denial code may survive restricted projection.
+                    input_rejections[call['id']] = error[0]
             if not error and call['id'] in inline_ids and len(inline_ids) > 1:
                 error = ('CHAT_INLINE_IMAGE_BATCH_REQUIRED', '多张独立草图请先保存为分条稿件。')
             if error:

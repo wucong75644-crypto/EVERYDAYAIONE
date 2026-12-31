@@ -337,7 +337,7 @@ async def test_list_summary_does_not_select_same_name_or_change_time():
     from tests.test_scheduled_task_structured_input import TASK as sample
     db, query = Mock(), Mock()
     db.table.return_value = query
-    for method in ('select', 'eq', 'order', 'limit', 'ilike'):
+    for method in ('select', 'eq', 'order', 'limit', 'ilike', 'is_'):
         getattr(query, method).return_value = query
     rows = [dict(sample, id=key, name='AI新闻验收测试', cron_expr='0 9 * * *')
             for key in ('12345678-abcd', '87654321-abcd')]

@@ -55,6 +55,8 @@
 
 [`code_execute`](../../backend/services/tools/definitions/code_schemas.py) 接受同步 Python 代码。使用 `print()` 输出文字。沙盒不支持 `await`、`async for` 或 `async with` 语法，顶层也不例外。
 
+普通内核把 `emit_*` 函数注入全局作用域。在 `code_execute` 的 `code` 内直接调用，无需导入 `chat_tools`，也不能把这些函数作为独立工具派发。单文件受限模式仍只允许文字输出。
+
 [`_exec_code`](../../backend/services/sandbox/sandbox_worker.py) 分别返回执行状态 `status`、文本 `stdout` 和产物 `emit_payloads`。例如，正常打印“❌ 2 条不合格”或“⏱ 用时 3 秒”时，状态均为 `ok`。[内核进程](../../backend/services/sandbox/kernel_worker.py)只截断过长的文本，保留执行分支给出的状态和独立产物。
 
 代码校验失败或一般运行异常返回 `error`，执行期间捕获 `TimeoutError` 时返回 `timeout`，捕获用户中断时返回 `interrupted`。内核返回的部分产物不能证明执行成功或文件已交付。超时和中断也不能证明代码没有产生副作用，执行结果未确认时禁止自动重放。
