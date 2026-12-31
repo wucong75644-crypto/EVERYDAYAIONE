@@ -615,6 +615,7 @@ class KieChatAdapter(BaseChatAdapter):
         if kwargs.get("tools") or kwargs.get("response_format"):
             raise ValueError("KIE_RESPONSES_PLANNER_OPTIONS_UNSUPPORTED")
         client = await self.client._get_client()
+        from services.agent.observability.model_request import record_responses_event
         body = self._responses_body(messages, reasoning_effort, True)
         completed = False
         async with stream_with_offer(client, "kie.responses", "POST", "/codex/v1/responses", json=body,
@@ -655,6 +656,7 @@ class KieChatAdapter(BaseChatAdapter):
                     raise KieAPIError("KIE_RESPONSES_INVALID_EVENT") from error
                 if not isinstance(event, dict):
                     raise KieAPIError("KIE_RESPONSES_INVALID_EVENT")
+                record_responses_event(event)
                 kind = event.get("type")
                 if kind in {"error", "response.failed", "response.incomplete"} or event.get("error"):
                     raise self._responses_failure(event)
@@ -675,6 +677,7 @@ class KieChatAdapter(BaseChatAdapter):
                         raise KieAPIError("KIE_RESPONSES_INVALID_EVENT") from error
                     if not isinstance(event, dict):
                         raise KieAPIError("KIE_RESPONSES_INVALID_EVENT")
+                    record_responses_event(event)
                     kind = event.get("type")
                     if kind in {"error", "response.failed", "response.incomplete"} or event.get("error"):
                         raise self._responses_failure(event)

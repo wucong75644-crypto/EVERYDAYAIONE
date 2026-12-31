@@ -28,6 +28,7 @@ from services.model_gateway_retry import (
     ModelRetryPolicy,
 )
 
+from services.agent.observability.model_request import record_gateway_chunk
 from services.agent.observability.model_sampling import (
     ModelSamplingEvent,
     ObservabilitySamplingEventPublisher,
@@ -597,6 +598,7 @@ class ModelGatewaySession:
                     deadline = loop.time() + stream_timeout
                 if isinstance(chunk, StreamChunk):
                     chunk = replace(chunk, attempt_context=attempt_context)
+                    record_gateway_chunk(chunk)
                 self._output_started = True
                 yield chunk
             emit(SamplingEventType.COMPLETED)

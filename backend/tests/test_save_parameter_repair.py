@@ -281,3 +281,86 @@ async def test_next_independent_batch_is_not_bound_to_the_repaired_draft():
     assert sorted(it.blocks[0].text for doc in docs for it in doc.items)==sorted(TEXTS[:2])
     formal=[b for b in blocks if b.get('content_artifact_id')]
     assert len(formal)==2 and len({b['content_delivery_id'] for b in formal})==2
+
+
+@pytest.mark.parametrize('legacy', [True, False])
+def test_retired_marker_only_when_removal_solves_entire_wire_error(legacy):
+    parameters = {'type': 'object', 'additionalProperties': False, 'properties': {
+        'document': {'type': 'object'}, 'continue_execution': {'type': 'boolean'}}}
+    if legacy:
+        parameters['properties']['new_content'] = {'const': True}
+        parameters['allOf'] = [{'if': {'required': ['new_content']},
+                                'then': {'properties': {'continue_execution': {'const': True}}}}]
+    raw = {'document': {}, 'continue_execution': False, 'new_content': True}
+    errors, scope = repair.validate_arguments(raw, parameters)
+    assert errors and scope == ({'/new_content'}, [])
+    assert raw['new_content'] is True
+    for extra in ({'confirmation': True}, {'continue_execution': 'false'}, {'new_content': 'true'},
+                  {'new_content': False}, {'new_content': None}):
+        errors, scope = repair.validate_arguments({**raw, **extra}, parameters)
+        assert errors and scope != ({'/new_content'}, [])
+
+
+async def test_model_explicitly_removes_retired_marker_without_changing_execution():
+    r,p,h,q = await prompt_case()
+    original = {'document': delivery_document(TEXTS[:2]), 'continue_execution': False,
+                'delivery_complete': True, 'new_content': True}
+    rounds = 0
+
+    async def model(**kwargs):
+        nonlocal rounds
+        rounds += 1
+        offered = next(t['function'] for t in kwargs['tools'] if t['function']['name'] == co.SAVE)
+        if rounds == 1:
+            args = original
+        else:
+            assert rounds == 2
+            assert '/new_content' in offered['description'] and co.SAVE in offered['description']
+            proposal = repair.read(r, q)
+            assert proposal['arguments'] == original
+            args = {'repair': {'proposal_ref': proposal['proposal_ref'],
+                               'patches': [{'op': 'remove', 'path': '/new_content'}]}}
+            validator = Draft202012Validator(offered['parameters'])
+            validator.validate(args)
+            for path in ('/continue_execution', '/delivery_complete', '/confirmation',
+                         '/document', '/document/items/0/options', '/method_skill_id'):
+                bad = copy.deepcopy(args)
+                bad['repair']['patches'][0]['path'] = path
+                assert not validator.is_valid(bad)
+            assert repair.expand(r, q, args) == {k:v for k,v in original.items() if k != 'new_content'}
+        for chunk in chunks(args):
+            yield chunk
+
+    await run_content_loop(r,p,h,q,model)
+    assert rounds == 2 and repair.read(r,q) is None
+    row, = co.catalog(r.task_execution_state)
+    _, stored, _ = co.load(r.task_execution_state, ref(row))
+    assert [[b.text for b in i.blocks] for i in stored.items] == [
+        [b['text'] for b in i['blocks']] for i in original['document']['items']]
+
+
+@pytest.mark.parametrize('field', ['shared_blocks', 'other_unmapped_field'])
+async def test_unremovable_root_field_prevents_repeating_complete_items_in_continuation(field):
+    r,p,h,q = await prompt_case()
+    document = delivery_document(TEXTS[:2])
+    document['items'][1]['materials'] = [{'reference': {'image_ref': 'img_test_1'}, 'role': 'reference', 'usage': 'input'}]
+    original = {'document': document, field: json.dumps([{'purpose': 'display', 'text': 'shared'}])}
+    raw = json.dumps(original, ensure_ascii=False).replace('"input"}]}', '"input"}}', 1)
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(raw)
+
+    rounds = 0
+    async def model(**kwargs):
+        nonlocal rounds
+        rounds += 1
+        assert rounds == 1
+        yield StreamChunk(tool_calls=[ToolCallDelta(index=0, name=co.SAVE,
+                                                   id='draft', arguments_delta=raw)])
+        yield StreamChunk(finish_reason='tool_calls')
+
+    sink,_,_ = await run_content_loop(r,p,h,q,model)
+    frozen = repair.read(r,q)
+    assert frozen['arguments'] == original and frozen['status'] == 'blocked'
+    assert not frozen['append_paths'] and repair.schema(r,q) is None
+    assert not co.catalog(r.task_execution_state) and repair.failure_notice(r,q)['text'] in sink.text
+    assert all(sink.text.count(text) == 1 for text in TEXTS[:2])

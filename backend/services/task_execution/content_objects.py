@@ -404,8 +404,7 @@ class SaveContent(Fact):
     method_skill_id: SkipJsonSchema[SkillKey | None] = None
     model_config = {**Fact.model_config, 'json_schema_extra': {'oneOf': [
         {'required': ['document']}, {'required': ['base', 'updates']}, {'required': ['message_source']},
-    ], 'allOf': [{'if': {'required': ['new_content'], 'properties': {'new_content': {'const': True}}},
-                   'then': {'required': ['continue_execution', 'document'], 'properties': {'continue_execution': {'const': True}}}}]}}
+    ]}}
     text: str | None = Field(default=None, min_length=1, max_length=BODY_LIMIT,
         description='单段完整Markdown正文，与document/base/message_source互斥；没有标题不补标题。')
     document: ContentDocument | None = None
@@ -417,8 +416,8 @@ class SaveContent(Fact):
     continue_execution: bool = Field(default=False, description='仅在本轮还要求实际执行时设为 true。保存成功后仍需调用目标工具。')
     confirmation: MediaDirective | None = Field(
         default=None, description='仅当用户或已选方法明确设置后续确认条件时填写tool、wait_for或wait_all。不是审批开关，不能填approved来批准刚写出的稿件。普通方案不新增确认。')
-    new_content: Literal[True] | None = Field(
-        default=None, description='仅当本轮已明确要求实际执行且 continue_execution=true 时，随 document 标记新的执行正文。仅撰写文字、方案或新系列设计必须省略本字段，不能因内容是新作就填写。每个条目的图片放 document.items[].materials，顶层没有materials。修订已有文字用 base 和 updates。')
+    # Internal image saves and historical call fingerprints only.
+    new_content: SkipJsonSchema[Literal[True] | None] = None
     show_content: bool | None = Field(default=None, description=(
         '仅在用户同时要求交付文字且继续执行时设为true；只要求执行时省略，输入在后台登记。'))
 
@@ -515,13 +514,13 @@ def save_parameters(*, require_presentation=False):
             alternatives = [v for v in field['anyOf'] if v.get('type') != 'null']
             field['anyOf'] = alternatives
             field.pop('default', None)
-    parameters['allOf'].extend([
+    parameters['allOf'] = [
         {'if': {'required': ['base']}, 'then': {'properties': {'updates': {'minItems': 1}}},
          'else': {'properties': {'updates': {'maxItems': 0}}}},
         {'if': {'required': ['message_source']}, 'then': {
             'required': ['continue_execution'], 'properties': {
                 'continue_execution': {'const': True}, 'show_content': {'enum': [False, None]}}}},
-    ])
+    ]
     # SaveContent.choice already forbids approving existing items here. Mirror
     # that rule in the shared directive's model-visible save-only projection.
     approval = parameters['$defs']['MediaDirective']['properties']['approved']
@@ -601,7 +600,7 @@ SCHEMA = {'type': 'function', 'function': {'name': SAVE,
         + MIXED_TEXT_GUIDANCE + '普通问答直接回复。'
         '只执行已有成果时，直接将目录条目的content_source交给目标工具。未登记的分条正文用message_source指定原回复消息，后台定位整组原文；continue_execution=true。'
         '仅后台无法识别边界时才按已核实的完整行范围指定条目。'
-        '用户明确修改一张成图时，可用document和new_content=true编写新的编辑指令，在materials绑定这张图。只修订历史文字用base和updates。'
+        '用户明确修改一张成图时，可用document编写新的编辑指令，在materials绑定这张图。只修订历史文字用base和updates。'
         'body包含最终要求和限制；按用户或方法要求交付的可见结构放display_prefix，内部说明放notes。document.items[].materials记录每个条目用于执行或分析的素材，顶层没有materials；options仅记已确定执行规格。'
         '修订既有条目时，base使用该条目的content_source，updates每项为{item_index,item:{body:完整修订正文}}。后台绑定版本并保留未改条目、素材和规格。'
         '本轮还要求执行时设continue_execution=true，再调用目标工具。有当前上传图片时，在document.items[].materials中绑定所用图片。还要求看文字时设show_content=true。'

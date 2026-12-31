@@ -15,6 +15,7 @@ import pytest
 from schemas.message import GenerationType, TextPart
 from services.adapters.base import CostEstimate, StreamChunk
 from services.handlers.chat_handler import ChatHandler
+from services.handlers.chat.public_output import CONTRACT, OPEN
 
 
 # -- Helpers --
@@ -42,7 +43,8 @@ class TestThinkingStream:
         async def mock_stream(**kwargs):
             yield StreamChunk(thinking_content="let me think")
             yield StreamChunk(thinking_content=" about this")
-            yield StreamChunk(content="answer", prompt_tokens=10, completion_tokens=5)
+            assert kwargs["messages"][-1]["content"] == CONTRACT
+            yield StreamChunk(content=OPEN + "\nanswer", prompt_tokens=10, completion_tokens=5)
 
         mock_adapter = MagicMock()
         mock_adapter.stream_chat = mock_stream
@@ -84,7 +86,8 @@ class TestThinkingStream:
 
         async def mock_stream(**kwargs):
             yield StreamChunk(thinking_content="reasoning step 1")
-            yield StreamChunk(content="final answer", prompt_tokens=5, completion_tokens=2)
+            assert kwargs["messages"][-1]["content"] == CONTRACT
+            yield StreamChunk(content=OPEN + "\nfinal answer", prompt_tokens=5, completion_tokens=2)
 
         mock_adapter = MagicMock()
         mock_adapter.stream_chat = mock_stream
@@ -125,7 +128,8 @@ class TestThinkingStream:
         handler._dispatch_post_tasks = MagicMock()
 
         async def mock_stream(**kwargs):
-            yield StreamChunk(content="hello", prompt_tokens=5, completion_tokens=1)
+            assert kwargs["messages"][-1]["content"] == CONTRACT
+            yield StreamChunk(content=OPEN + "\nhello", prompt_tokens=5, completion_tokens=1)
 
         mock_adapter = MagicMock()
         mock_adapter.stream_chat = mock_stream
