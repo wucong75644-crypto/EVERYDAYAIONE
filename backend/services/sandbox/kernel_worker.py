@@ -154,7 +154,7 @@ def _write_response(response: Dict[str, Any]) -> None:
 
 
 def kernel_main(workspace_dir: str, staging_dir: str, output_dir: str,
-                max_result_chars: int = 8000, skills_dir: str = "") -> None:
+                max_result_chars: int = 8000, skills_dir: str = "", *, mount_proof=None) -> None:
     """Kernel Worker 主入口
 
     Args:
@@ -178,7 +178,8 @@ def kernel_main(workspace_dir: str, staging_dir: str, output_dir: str,
         os.makedirs(staging_dir, exist_ok=True)
 
     # 3. 构建 scoped open（进程生命周期内复用同一个闭包）
-    scoped_open = _setup_scoped_open(workspace_dir, staging_dir, output_dir, skills_dir=skills_dir)
+    scoped_open = (open if mount_proof is not None else
+                   _setup_scoped_open(workspace_dir, staging_dir, output_dir, skills_dir=skills_dir))
 
     # 4. 替换 builtins.open + io.open
     import builtins
@@ -187,7 +188,10 @@ def kernel_main(workspace_dir: str, staging_dir: str, output_dir: str,
     _io.open = scoped_open  # 堵住 io.open 绕过沙盒的漏洞
 
     # 5. 构建沙盒 globals（变量跨调用保留）
-    sandbox_globals = _build_sandbox_globals(workspace_dir, staging_dir, output_dir, skills_dir=skills_dir)
+    sandbox_globals = _build_sandbox_globals(
+        workspace_dir, staging_dir, output_dir, skills_dir=skills_dir,
+        **({"text_only": True} if mount_proof is not None else {}),
+    )
 
     # 取 scoped 引用（_reset_security 每次执行前重置用）
     _scoped_os = sandbox_globals.get("os")
@@ -195,14 +199,17 @@ def kernel_main(workspace_dir: str, staging_dir: str, output_dir: str,
     _scoped_import = sandbox_globals["__builtins__"]["__import__"]
 
     # 6. 通知主进程 Kernel 就绪
-    _write_response({"id": "__ready__", "status": "ok", "result": "kernel ready"})
+    _write_response({"id": "__ready__", "status": "ok", "result": "kernel ready",
+                     **({"mount": mount_proof} if mount_proof is not None else {})})
 
     # 7. REPL 主循环
-    while True:
+    while not sys.stdin.closed:
         request = _read_request()
         if request is None:
             break  # stdin 关闭 = 主进程要求退出
 
+        if mount_proof is not None:
+            sys.stdin.close()
         req_id = request.get("id", "unknown")
 
         # 协议错误处理
@@ -252,22 +259,14 @@ def kernel_main(workspace_dir: str, staging_dir: str, output_dir: str,
             )
 
             # 执行代码（sandbox_globals 在进程内持续存在，变量保留）
-            # 流派 2 多字段协议:stdout 与 emit_payloads 分离传输
-            stdout, emit_payloads = _exec_code(code, sandbox_globals, timeout)
+            # 用户输出允许包含任意状态符号，执行状态由执行分支决定。
+            status, stdout, emit_payloads = _exec_code(code, sandbox_globals, timeout)
 
             # 路径协议:cwd=/workspace,所有输出已是虚拟相对路径,不再隐藏
 
             # 截断只作用于 stdout(emit_payloads 完整传输,绝不截断)
             # 避免 plotly 等大型产物 spec 被拦腰截断导致前端无法渲染
             stdout = truncate_result(stdout, max_result_chars)
-
-            # 判断状态
-            if stdout.startswith("⏱"):
-                status = "timeout"
-            elif stdout.startswith("❌"):
-                status = "error"
-            else:
-                status = "ok"
 
             elapsed = int((_time.monotonic() - start) * 1000)
             _write_response({

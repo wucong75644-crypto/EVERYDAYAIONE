@@ -11,7 +11,6 @@ import {
   createTextWithFiles,
   createTextWithAttachments,
   getTextFromContent,
-  inferGenerationType,
   determineMessageType,
   extractModelId,
   extractGenerationParams,
@@ -350,46 +349,6 @@ describe('getTextFromContent', () => {
     const result = getTextFromContent([]);
 
     expect(result).toBe('');
-  });
-});
-
-// ============================================================
-// inferGenerationType 测试
-// ============================================================
-
-describe('inferGenerationType', () => {
-  it('should return "image" for image generation keywords (Chinese)', () => {
-    expect(inferGenerationType([{ type: 'text', text: '生成图片：一只猫' }])).toBe('image');
-    expect(inferGenerationType([{ type: 'text', text: '画一幅风景画' }])).toBe('image');
-  });
-
-  it('should return "image" for image generation keywords (English)', () => {
-    expect(inferGenerationType([{ type: 'text', text: 'generate image of a cat' }])).toBe('image');
-    expect(inferGenerationType([{ type: 'text', text: '/image a beautiful sunset' }])).toBe('image');
-  });
-
-  it('should return "video" for video generation keywords (Chinese)', () => {
-    expect(inferGenerationType([{ type: 'text', text: '生成视频：跳舞的人' }])).toBe('video');
-    expect(inferGenerationType([{ type: 'text', text: '做个视频展示产品' }])).toBe('video');
-  });
-
-  it('should return "video" for video generation keywords (English)', () => {
-    expect(inferGenerationType([{ type: 'text', text: 'generate video of ocean waves' }])).toBe('video');
-    expect(inferGenerationType([{ type: 'text', text: '/video dancing animation' }])).toBe('video');
-  });
-
-  it('should return "chat" for regular messages', () => {
-    expect(inferGenerationType([{ type: 'text', text: '你好，请问今天天气怎么样？' }])).toBe('chat');
-    expect(inferGenerationType([{ type: 'text', text: 'Hello, how are you?' }])).toBe('chat');
-  });
-
-  it('should return "chat" for empty content', () => {
-    expect(inferGenerationType([])).toBe('chat');
-  });
-
-  it('should be case insensitive', () => {
-    expect(inferGenerationType([{ type: 'text', text: 'GENERATE IMAGE' }])).toBe('image');
-    expect(inferGenerationType([{ type: 'text', text: 'Generate Video' }])).toBe('video');
   });
 });
 

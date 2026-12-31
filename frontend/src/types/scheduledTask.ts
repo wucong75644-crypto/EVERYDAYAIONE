@@ -133,6 +133,13 @@ export interface RunDelivery {
   item_count?: number;
 }
 
+export type ArchivedTask = Pick<ScheduledTask, 'id' | 'name' | 'run_count' | 'last_run_at'> & {
+  archived_at: string;
+};
+
+export type ArchivedRun = Pick<TaskRun, 'id' | 'task_id' | 'status' | 'started_at' | 'finished_at'
+  | 'duration_ms' | 'credits_used' | 'push_status' | 'deliveries'> & { archived_at: string };
+
 export interface TaskRun {
   deliveries?: RunDelivery[];
   config_revision?: string;

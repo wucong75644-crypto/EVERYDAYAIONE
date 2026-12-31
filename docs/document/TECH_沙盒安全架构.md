@@ -106,6 +106,8 @@ Python 层校验是冗余 (rubber stamp)。
 
 ## 本地开发(无 nsjail)
 
+本节说明本机的隔离方式。内核池满时不会切换到无状态进程，见[内核的启动与回收](TECH_有状态代码执行.md#当前内核的启动与回收)。
+
 macOS / 没 nsjail 的 Linux:
 - 沙盒 fallback 到"裸 python + symlink"模式 (kernel_manager.py 自动判断)
 - 安全模型: **开发机被信任**(开发者写自己的代码,本就能 rm -rf 自己)

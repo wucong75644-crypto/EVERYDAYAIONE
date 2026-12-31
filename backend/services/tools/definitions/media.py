@@ -46,7 +46,7 @@ def _schema_generate_image_async(*, allow_background=True):
                 "历史图片按上下文给出的 message_id/content_index 原样复制；缺少真实定位时不能编造 file_id。"
                 "先看样张时只提交样张。variant_id 是稳定变体身份，不能扩大服务器预算。"
                 "遇到素材或提示词版本歧义先询问；失败不自动无限重试。"
-                f"每用户跨对话共享最多15个活跃任务（聊天本身也占槽位），满额时图片排队，完成或失败后释放；不是累计生成张数上限。本轮图片累计预算{limits.chat_image_max_credits}积分。"
+                f"每用户跨对话共享最多{limits.rate_limit_global_tasks}个活跃任务（聊天本身也占槽位），满额时图片排队，完成或失败后释放；不是累计生成张数上限。本轮图片累计预算{limits.chat_image_max_credits}积分。"
                 + SIZE_GUIDANCE +
                 "服务器默认模型的实际能力与单张积分（model为服务器事实，不是可填写参数）：" + json.dumps(capabilities,ensure_ascii=False,separators=(',',':'))
             ),
@@ -96,16 +96,19 @@ def _schema_generate_image_async(*, allow_background=True):
 
 
 def _schema_generate_video():
+    from config.kie_models import KLING_TEXT_VIDEO, get_model_config
+
+    limit = (get_model_config(KLING_TEXT_VIDEO) or {}).get("max_prompt_length")
+    length_hint = f"最多 {limit} 个字符。" if limit else ""
     return {
         "type": "function",
         "function": {
             "name": "generate_video",
             "description": (
-                "根据文字描述生成短视频。调用后异步生成，返回 task_id，"
-                "视频完成后自动推送给用户。生成通常需要 1-3 分钟。\n\n"
-                "返回：task_id + 预计等待时间。视频完成后自动展示。\n\n"
-                "不要用于：图片生成 → generate_image；"
-                "视频编辑/剪辑 → 不支持。"
+                "根据文字描述生成短视频，时长 10 秒。原生任务仅支持本人工作区。用 prompt 描述场景、动作和风格。"
+                "仅接收文字，不支持使用指定素材或修改已有片段。遇到这类要求请说明限制，不要忽略素材提交。"
+                "仅收到受理回执时，等待独立视频消息交付成片。若已返回成片链接，可直接使用。"
+                "受理状态未明时，先核对原任务，不要重复提交。"
             ),
             "parameters": {
                 "type": "object",
@@ -114,7 +117,7 @@ def _schema_generate_video():
                     "prompt": {
                         "type": "string",
                         "description": (
-                            "视频内容描述，包含场景、动作、风格等。"
+                            f"视频内容描述，包含场景、动作、风格等。{length_hint}"
                             "e.g. '一只橘猫在阳光下的窗台上伸懒腰，慢动作，温暖色调'"
                         ),
                     },

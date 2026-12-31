@@ -127,6 +127,9 @@ def save_schema():
          'then': {'required': ['base']}},
     ])
     operation = definitions['BlockOperation']
+    operation['properties']['block_id']['description'] = (
+        '替换、删除或移动时，逐条复制本次读取回执中目标 blocks[].id 或 shared_blocks[].id。'
+        '这是单个板块的标识，不能用方案编号、标题或顺序代替。新增板块不填写。')
     operation['properties']['title']['description'] = (
         '板块索引名称；新格式仅用于搜索定位，不改可见标题。旧稿按读取回执的标题拼接规则。')
     operation['properties']['text']['description'] = (
@@ -158,10 +161,10 @@ def save_schema():
         '产品配色、结构、印刷工艺、主题与其他视觉内容放text。没有明确规格时省略，不为填参数编造内容。')
     for shape in (item, patch):
         shape['properties']['options'] = copy.deepcopy(options)
-    parameters['properties']['updates']['description'] = '仅修改选定方案：plan_id或原item_index定位，block_ops修改板块，options和materials只在变化时提供。省略字段保留，options提供时保留未改规格。'
+    parameters['properties']['updates']['description'] = '仅修改选定方案：plan_id或原item_index定位，block_ops修改板块，replace、delete、move 每条必填 block_id，来自读取结果的 blocks[].id。options和materials只在变化时提供。省略字段保留，options提供时保留未改规格。'
     parameters['examples'] = examples()
     block['properties']['purpose'] = {'type': 'string', 'enum': ['input', 'display'],
-        'description': 'input交给生成工具；display只展示给用户。旧稿省略时保留原值。'}
+        'description': '新建可执行稿件时逐块标注。每稿至少一个 input，用于完整生成指令。display 只给用户看。填写 title 不代表已指定用途。修订旧稿省略时保留原值。'}
     parameters['x-content-profile'] = 'content-blocks-v1'
     return {'type': 'function', 'function': {'name': SAVE, 'description': guidance(), 'parameters': parameters}}
 

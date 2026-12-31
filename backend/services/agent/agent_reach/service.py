@@ -1,13 +1,19 @@
 """One public tool, operation-specific routing and one caller deadline."""
 import asyncio
 import time
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
 from .contracts import ReachError, ReachRequest, READ_ACTIONS, platform_for_url
 from .network import PublicHTTP
+from .pagination import parse_cursor
 from .public_adapters import read_web, read_rss, github, exa, youtube, youtube_comments
 from .runner import ToolRunner
+
+
+def platform_enabled(configured: str, platform: str) -> bool:
+    return platform in {value.strip() for value in configured.split(',')}
 
 
 def resolve(request):
@@ -18,8 +24,12 @@ def resolve(request):
         raise ReachError('INVALID_URL', '目标链接与指定平台不匹配')
     if request.action == 'auto':
         request.action = ('transcript' if request.platform in {'youtube', 'bilibili'} else 'read') if request.url else 'search'
+    if request.platform == 'bilibili' and request.action == 'transcript':
+        parts = parse_qs(urlsplit(request.url).query, keep_blank_values=True).get('p', [])
+        if any(part != '1' for part in parts):
+            raise ReachError('UNSUPPORTED_OPERATION', '当前仅支持B站第1分P字幕，请核对视频链接')
     if request.action == 'search' and not request.query.strip():
-        request.query = request.task
+        raise ReachError('QUERY_REQUIRED', '搜索需要非空 query。请只填写允许对外检索的关键词，不要发送整段任务。')
     supported = {'web': {'read'}, 'rss': {'read'}, 'github': {'search', 'read', 'read_comments'},
                  'youtube': {'search', 'read', 'transcript', 'read_comments'}, 'exa': {'search'},
                  'bilibili': {'search', 'read', 'transcript', 'read_comments'},
@@ -28,6 +38,8 @@ def resolve(request):
                  'reddit': {'search', 'read', 'read_comments'}}
     if request.cursor and request.action not in {'read', 'transcript', 'read_comments'}:
         raise ReachError('INVALID_CURSOR', '只有读取操作可以使用cursor')
+    if request.cursor:
+        parse_cursor(request.cursor)
     from .xhs_commerce import commerce_target
     shop_page = request.platform == 'xiaohongshu' and request.action == 'read' and (commerce_target(request.url) or ('',))[0] == 'shop'
     if shop_page and 'max_results' not in request.model_fields_set:
@@ -43,9 +55,15 @@ def resolve(request):
 
 async def execute(request: ReachRequest, settings, *, timeout, connection=None, exa_api_key=None):
     started = time.monotonic()
-    request = resolve(request)
-    enabled = {value.strip() for value in settings.agent_reach_platforms.split(',')}
-    if request.platform not in enabled:
+    return await _execute_resolved(resolve(request), settings, timeout=timeout, connection=connection,
+                                   exa_api_key=exa_api_key, started=started)
+
+
+async def _execute_resolved(request: ReachRequest, settings, *, timeout, connection=None,
+                            exa_api_key=None, started=None):
+    if started is None:
+        started = time.monotonic()
+    if not platform_enabled(settings.agent_reach_platforms, request.platform):
         raise ReachError('CONFIG_REQUIRED', '该渠道尚未启用或完成配置')
     http, runner = PublicHTTP(timeout=min(timeout, settings.agent_reach_timeout_seconds)), ToolRunner(settings.agent_reach_bin_dir)
 

@@ -70,6 +70,12 @@ async def merge_users(
                 for row in mappings
             ):
                 raise MergeBlocked("企微绑定已变化，请重新登录后再绑定")
+            # The user lock also fences a concurrent task/draft FK insertion.
+            tx.cursor.execute("""SELECT 1 FROM public.scheduled_tasks WHERE user_id=%s
+                                 UNION ALL SELECT 1 FROM public.scheduled_task_drafts WHERE user_id=%s
+                                 LIMIT 1""", (remove_user_id, remove_user_id))
+            if tx.cursor.fetchone() is not None:
+                raise MergeBlocked("原账号有定时任务、历史或草稿，无法自动合并，请联系管理员核实")
             _merge_locked(tx, keep_user_id, remove_user_id, wecom_userid, corp_id, nickname)
     except ForeignKeyViolation as exc:
         # The FK sees all history, including rows hidden by desktop RLS.

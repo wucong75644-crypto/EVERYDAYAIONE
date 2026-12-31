@@ -8,10 +8,10 @@ from services.planner.validator import PlanValidator
 
 
 class PlannerFramework:
-    def __init__(self, registry: CapabilityRegistry, *, policy_version: str = "policy.v1") -> None:
+    def __init__(self, registry: CapabilityRegistry, *, policy_version: str = "policy.v1", tool_free_contract=None) -> None:
         self.registry = registry
         self.policy_version = policy_version
-        self.validator = PlanValidator(registry)
+        self.validator = PlanValidator(registry, tool_free_contract=tool_free_contract)
 
     def release(
         self,

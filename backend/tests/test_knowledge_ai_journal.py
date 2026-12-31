@@ -228,7 +228,10 @@ async def test_discovery_returns_persisted_snapshot_and_respects_actor(journal_d
     from services.knowledge_workspace.chat import KnowledgeRun
     from services.knowledge_workspace.answer_policy import DeferredKnowledgeScope
     from tests.test_knowledge_workspace_v2 import document
-    document(repo)
+    project = document(repo)
+    with repo.cursor() as c:
+        c.execute('SELECT public.kb_ai_ensure_branch() AS value')
+        personal = c.fetchone()['value']
     with psycopg.connect(**make.admin_args) as c:
         message = c.execute('SELECT input_message_id FROM tasks WHERE id=%s',(tid,)).fetchone()[0]
     policy=KnowledgeRun.start(repo,conversation_id=str(cid),input_message_id=str(message),
@@ -242,6 +245,9 @@ async def test_discovery_returns_persisted_snapshot_and_respects_actor(journal_d
     result = await executor._knowledge_discover({'query': '知识库中的报告规则是什么？'})
     assert result.status == 'success' and executor.knowledge_run.snapshot['automatic']
     assert executor.knowledge_run.snapshot['scope_reason'] == 'task_scope'
+    root_ids = {ref['root']['id'] for ref in executor.knowledge_run.snapshot['refs']}
+    assert personal['container_id'] in root_ids
+    assert project['container_id'] not in root_ids
     old = executor.knowledge_run.id
     await executor._knowledge_discover({'query': '换个范围'})
     assert executor.knowledge_run.id == old

@@ -20,7 +20,8 @@ def required_tools_for_steps(steps: Any) -> set[str]:
 
 
 class PlanValidator:
-    def __init__(self, registry: CapabilityRegistry) -> None:
+    def __init__(self, registry: CapabilityRegistry, *, tool_free_contract=None) -> None:
+        self.tool_free_contract = tool_free_contract
         self.registry = registry
 
     def validate(
@@ -33,7 +34,11 @@ class PlanValidator:
         errors: list[str] = []
         warnings: list[str] = []
         candidate_tools = {str(name).strip() for name in candidate.candidate_tools if str(name).strip()}
-        if not candidate_tools and candidate.steps:
+        if not candidate_tools and candidate.steps and not (
+            self.tool_free_contract and not candidate.candidate_tools
+            and all(step.tools in ([], ()) for step in candidate.steps)
+            and self.tool_free_contract(candidate.output_contract)
+        ):
             errors.append("计划步骤存在但没有候选工具")
 
         for tool_name in sorted(candidate_tools):

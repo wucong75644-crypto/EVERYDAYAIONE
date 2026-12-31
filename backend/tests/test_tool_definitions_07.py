@@ -20,7 +20,24 @@ PRESENTATION_UPGRADE = json.loads((Path(__file__).parent / 'fixtures/message_pre
 # RC21 changed the kernel recovery and delivery guidance, not the code schema.
 # Keep the captured inputs immutable and pin each changed line independently.
 CODE_DELIVERY_UPGRADE = deepcopy(PRESENTATION_UPGRADE)
+_code_field = CODE_DELIVERY_UPGRADE['function']['parameters']['properties']['code']
+assert _code_field['description'] == "Python 代码。顶层可直接 await 调用异步函数。print() 可输出文本。"
+_code_field['description'] = "请使用同步 Python 代码，不支持 await、async for 或 async with。print() 可输出文本。"
 for before, after in (
+    ("以下函数已注入当前 kernel 的全局作用域，直接调用，无需 import；它们不是 chat_tools 模块。",
+     "以下 emit_* 是 code_execute 的 code 内置函数，已注入当前 kernel 的全局作用域，仅在 Python 代码中调用，无需 import，不是独立工具或 chat_tools 模块。"),
+    ("CLEAN DATA\n",
+     "本轮获准执行代码、读取授权覆盖整个工作区且有真实可读路径时，可直接用 Python 读取原件分析，无需先调用 file_analyze。"
+     "文件 ID 和资源引用不是路径，不得绕过局部读取限制。\n"
+     "预注入的 pd.read_excel、pd.read_csv 省略 nrows 时默认最多读取 2000 行，恰好 2000 行不能判断是否读全。"
+     "nrows=None 只取消此行数限制。可按格式选择分批处理，超出直接处理能力时再考虑用可承载的 file_analyze 辅助转换，按需计算。"
+     "转换仍可能耗尽内存，以下 _num、_date 列以实际转换结果为准。\n"
+     "Excel 多表按每表限行，工作表名须准确，表头按读取参数解析。预置 pd.read_csv 目前不支持 chunksize 或 iterator=True。另行导入的 pandas 按原生规则读取。原件列以实际读取为准。\n"
+     "CLEAN DATA\n"),
+    ("ragged 列(金额+%混合)已在 file_analyze 阶段预清洗为 {列名}_num float 列。",
+     "若 file_analyze 转换结果含 {列名}_num 列，先核对数值类型和单位再计算。"),
+    ("日期混乱列同样预清洗为 {列名}_date datetime 列。",
+     "若转换结果含 {列名}_date 列，先核对日期类型和缺失值再使用。"),
     ('cwd=/workspace,执行超时 120 秒。',
      'cwd=/workspace,可用执行时间受沙盒配置、单工具时限和本轮剩余预算共同限制，长任务请分步执行。'),
     ('同一内核中变量、import、DataFrame 跨调用保留。',
@@ -41,8 +58,48 @@ COMPATIBILITY_UPGRADE = {
     'code_execute': ('Kernel state and workspace artifacts require fresh execution across calls',),
 }
 BASELINE = json.loads((Path(__file__).parent / 'fixtures/tool_catalog_07_baseline.json').read_text())
+# Only the social crawler's model-facing guidance changed. Keep all other fields pinned.
+_crawler = BASELINE['specs']['social_crawler']['schema']['function']
+_crawler['description'] = (
+    '爬取社交媒体平台的搜索结果。适用于：用户想了解某个话题在'
+    '社交平台上的讨论、口碑、推荐、评测等场景。'
+    '支持小红书/抖音/快手/B站/微博/贴吧/知乎。'
+    '仅在用户明确需要社交平台内容时使用，关键词会发送到指定的外部平台。'
+    '结果只反映本次取得的内容，可能因返回条数、展示长度或解析异常而不完整。'
+)
+_crawler_fields = _crawler['parameters']['properties']
+_crawler_fields['platform']['description'] = (
+    '目标平台代码：xhs=小红书, dy=抖音, ks=快手, bili=B站, wb=微博, tieba=贴吧, zhihu=知乎。'
+    '用户指定了平台时，使用该平台。'
+)
+_crawler_fields['keywords']['description'] = '可向目标平台公开发送的搜索关键词，多个用英文逗号分隔。'
+_crawler_fields['max_results']['description'] = '本次最多返回的条数（默认10，最大30，还受服务配置限制），不限制外部抓取量。'
 FILE_SEARCH_UPGRADE = json.loads((Path(__file__).parent / 'fixtures/file_search_protocol_08_schema.json').read_text())
 FILE_SELECTOR_UPGRADE = json.loads((Path(__file__).parent / 'fixtures/file_selector_contract_upgrade.json').read_text())
+# Keep the captured schemas intact. Only search and analysis guidance changes.
+for _schema, _before, _after in (
+    (FILE_SEARCH_UPGRADE, '分析表格时，历史目录用对应 file_id，新搜索优先使用对应 read_call 中的 resource_ref。签名引用和 read_call ',
+     '读取表格时，历史目录用对应 file_id，新搜索优先使用目标行的 resource_ref。签名引用和调用示例 '),
+    (FILE_SEARCH_UPGRADE,
+     '列表仅定位文件，不能据此判断画面。看图时用 path 原样复制单张图片的工作区相对路径，收到图片后再分析。',
+     '只查文件是否存在、文件数或相对路径时，可直接按命中项回答。结果不完整时注明已查范围。\n'
+     '列表仅定位文件，不能据此判断画面。看图时用 path 原样复制单张图片的工作区相对路径，收到图片后再判断。'),
+    (FILE_SEARCH_UPGRADE, 'resource_ref 可直接用于分析或删除，', 'resource_ref 可直接用作后续工具的文件选择器，'),
+    (FILE_SELECTOR_UPGRADE['file_analyze'],
+     '读取数据文件', '表格分析：读取数据文件'),
+    (FILE_SELECTOR_UPGRADE['file_analyze'],
+     'attachments 中 status=raw 的 .xlsx/.xls/.csv/.tsv 文件首次治理',
+     '需要核对表头、字段、行数、样本或表内数据时进行首次治理。attachments 中 status=raw 仅表示尚未处理。'),
+):
+    _description = _schema['function']['description']
+    assert _description.count(_before) == 1
+    _schema['function']['description'] = _description.replace(_before, _after)
+_pattern = FILE_SEARCH_UPGRADE['function']['parameters']['properties']['file_pattern']
+_pattern['description'] = _pattern['description'].replace(
+    '可选的额外文件名过滤条件', '文件名通配符（如 *.csv、report*），未指定格式时可省略')
+_pattern['description'] += (
+    '零命中仅表示本次筛选无匹配，不能据此排除其他格式。'
+)
 TASK_UPGRADE = json.loads((Path(__file__).parent / 'fixtures/scheduled_task_structured_schema.json').read_text())
 SMART_IMAGE_UPGRADE = json.loads((Path(__file__).parent / 'fixtures/smart_image_25_config_upgrade.json').read_text())
 WEB_SEARCH_UPGRADE = json.loads((Path(__file__).parent / 'fixtures/web_search_protocol_01_schema.json').read_text())
@@ -77,6 +134,34 @@ def _knowledge_guidance_upgrade(value):
 _knowledge_guidance_upgrade(BASELINE)
 _knowledge_guidance_upgrade(ERP_SCOPE_UPGRADE)
 
+# Only the example wording changes. Keep the frozen selector rules and full schema checks.
+_OLD_ANALYZE_HINT = 'file_analyze 读取历史目录或本轮附件时用对应 file_id，'
+_NEW_ANALYZE_HINT = '确需读取表格结构、样本或表内数据时可用 file_analyze。' + _OLD_ANALYZE_HINT
+_analyze_function = FILE_SELECTOR_UPGRADE['file_analyze']['function']
+assert _analyze_function['description'].count(_OLD_ANALYZE_HINT) == 1
+_analyze_function['description'] = _analyze_function['description'].replace(_OLD_ANALYZE_HINT, _NEW_ANALYZE_HINT)
+_analyze_function['description'] = _analyze_function['description'].replace('直接复制其中的', '原样传入其中的')
+for _key in ('resource_ref', 'file_id'):
+    _field = _analyze_function['parameters']['properties'][_key]
+    _field['description'] = _field['description'].replace('原样复制', '原样传入')
+# Pin scope and coverage separately from selector and discovery wording.
+for _before, _after in (
+    ("- 需要 Parquet 路径供 code_execute 中 duckdb/pandas 查询",
+     "- 仅整区读权下可返回 Parquet 路径。单件授权只返回分析结果，不提供缓存路径。若回执已满足需求，无需另行调用工具。"),
+    ("读取数据文件（.xlsx/.xls/.csv/.tsv）的完整结构，自动转为 Parquet 缓存。",
+     "读取数据文件（.xlsx/.xls/.csv/.tsv）并整份暂存，生成 Parquet 缓存。分析可能仅覆盖部分数据，以回执标明的范围为准。"),
+    ("比手动 openpyxl 读取更准确。\n\n",
+     "内部暂存完整的源文件快照，可登记文件索引。仅在获准处理整份文件时使用。\n\n"),
+    ("- 已 status=analyzed 的文件 — 直接用 <parquet> 字段 pd.read_parquet，禁止重复治理\n"
+     "- 图片文件（.png/.jpg/.jpeg/.gif/.webp/.bmp）— 已通过视觉通道注入\n"
+     "- PDF/Word/PPT/文本文件 — 用 code_execute + 对应库读取\n\n",
+     "- 只允许读取表头、指定工作表或单元格时，无法限定读取范围。\n"
+     "- 不支持图片（.png/.jpg/.jpeg/.gif/.webp/.bmp）、PDF、Word、PPT 或普通文本。\n\n"),
+    ("支持扩展名: .xlsx .xls .csv .tsv（其他不支持）\n",
+     "多表分类可能排除汇总表等，按实际合并范围解读。已有同版本、同范围的可用结果时可复用。\n"),
+):
+    assert _analyze_function['description'].count(_before) == 1
+    _analyze_function['description'] = _analyze_function['description'].replace(_before, _after)
 
 
 @pytest.fixture(scope='module', autouse=True)
@@ -130,6 +215,17 @@ def plain(value):
 @pytest.fixture(scope='module')
 def catalog():
     return build_legacy_catalog()
+
+
+def test_analysis_discovery_does_not_advertise_file_copy(catalog):
+    from services.handlers.chat.content_tools import discover
+    from services.tools.registry import ToolRegistry
+    from tests.test_tool_policy import context
+
+    registry = ToolRegistry([catalog.require('file_analyze')])
+    assert discover(context(), '读取数据文件', registry=registry)
+    for term in ('复制', '复制整份文件', '复制文件'):
+        assert not discover(context(), term, registry=registry), term
 
 
 @pytest.mark.parametrize('name', BASELINE['specs'])

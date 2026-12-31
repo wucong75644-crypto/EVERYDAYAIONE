@@ -480,22 +480,26 @@ def uses_server_image_plan(prepared):
             and workflow.value.kind == 'main_images' and workflow.server_selected())
 
 
+class InputContractError(ValueError):
+    """A host-defined public code without argument values or tool output."""
+
+
 def validate_model_input(name, arguments, *, server_image_plan=False):
     legacy_fields = {'chat_input', 'chat_text_source', 'source_prompt'}
     if name == 'image_agent' or (isinstance(arguments, dict) and legacy_fields.intersection(arguments)):
-        raise ValueError('CONTENT_INPUT_PATH_RETIRED')
+        raise InputContractError('CONTENT_INPUT_PATH_RETIRED')
     if name not in MEDIA_TOOLS:
         return
     if name == 'generate_image' and server_image_plan:
         if not isinstance(arguments, dict) or set(arguments) != {'plan_source'}:
-            raise ValueError('ECOM_PLAN_SOURCE_REQUIRED')
+            raise InputContractError('ECOM_PLAN_SOURCE_REQUIRED')
         return
     if isinstance(arguments, dict) and 'plan_source' in arguments:
-        raise ValueError('CONTENT_INPUT_PATH_RETIRED')
+        raise InputContractError('CONTENT_INPUT_PATH_RETIRED')
     if not isinstance(arguments, dict) or 'content_source' not in arguments:
-        raise ValueError('CONTENT_SOURCE_REQUIRED')
+        raise InputContractError('CONTENT_SOURCE_REQUIRED')
     if set(arguments) != {'content_source'}:
-        raise ValueError('CONTENT_ARGUMENT_CONFLICT')
+        raise InputContractError('CONTENT_ARGUMENT_CONFLICT')
 
 
 def schema(name, description, properties, required=()):
@@ -509,6 +513,7 @@ def material_candidates(images):
 
 
 READ_MODE_GUIDANCE = (
+    '若当前输入中已能看清原图，直接使用现有图片及引用。仅在需要查看未见的图片时用 view_image，无需重复读取同一已可见图片。'
     '每次只选一种读取方式。content_source、view_image、show_image、image_task_id、image_task_status 各自单独传。'
     '按消息读取时可传 message_id，并在 list_images=true、text_exact、text_exacts 中至多选一个。'
 )
@@ -791,7 +796,7 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
                 + (' 已绑定的图自动复用。继续其余条目时跳过已有受理或结果的项；用户明确换图时只替换此次参考图。'
                    '用户明确要求重做已完成项时，使用同一 content_source 并在 regenerate 填写重做要求。查询或重试原单时省略。'
                    '每次调用处理一张图。多张已选且相互独立的图片按条目顺序在同一轮提交各自的调用。'
-                   if name == 'generate_image' else '直接把该条的content_source作为同名参数提交，无需重新保存。仅接受文字脚本，不传图片素材；不支持视频剪辑。')
+                   if name == 'generate_image' else '直接把该条的content_source作为同名参数提交，无需重新保存。生成时长 10 秒，仅接受文字脚本，不传图片素材；不支持视频剪辑。')
             )
             if name == 'generate_image':
                 from services.task_execution.content_objects import IMAGE_REVISION_DETAILS, image_call_guidance

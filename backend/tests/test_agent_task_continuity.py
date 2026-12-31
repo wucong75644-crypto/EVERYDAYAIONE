@@ -136,7 +136,7 @@ async def test_real_executor_reuses_org_connection_and_scoped_read_handler(monke
     executor = ToolExecutor(db, user, "scheduled_test", org, task_id="task", execution_mode=mode,
         allowed_tool_names={"agent_reach"}, tool_policy_snapshot={"version": 1, "allowed_tools": ["agent_reach"]})
     result = await executor.execute("agent_reach", {"task": "搜索", "action": "search",
-        "platform": platform, "query": "电商运营"}, call_id="reach-read")
+        "platform": platform, "query": "电商运营", "connection_id": connection_id}, call_id="reach-read")
     assert result.status == "success" and result.summary == "verified source"
     assert len(reads) == 2  # Existing lock boundary rechecks the same connection.
     assert remote.call_args.kwargs["connection"]["id"] == connection_id

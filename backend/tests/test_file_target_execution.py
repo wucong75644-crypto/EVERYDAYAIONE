@@ -56,23 +56,196 @@ async def test_budget_expires_during_confirmation_before_invocation(fixture):
     e._handlers["file_delete"].assert_not_awaited()
 
 
-async def test_deleted_record_ambiguity_uses_real_lookup(fixture, monkeypatch):
-    from unittest.mock import MagicMock
+@pytest.mark.parametrize("args", [{}, {"filename": ""}, {"filename": "  \t　"}])
+async def test_restore_missing_selector_stops_before_lookup(fixture, args):
+    from services.tools.runtime_context import check_deferred_resources
+
     e, _, _ = fixture
+    e._find_deleted_record = AsyncMock(return_value=None)
+    result = await e.tool_runtime.execute("restore_file", args)
+    assert not result.execution.handler_started
+    assert "RESOURCE_TARGET_REQUIRED" in str(result.exception)
+    assert '{"filename":"销售报表.xlsx"}' in str(result.exception)
+    with pytest.raises(FileTargetError, match="RESOURCE_TARGET_REQUIRED"):
+        await check_deferred_resources(e, "restore_file", args)
+    e._find_deleted_record.assert_not_awaited()
+    e.tool_confirmer.assert_not_awaited()
+
+
+async def test_restore_missing_record_and_conflicting_name_are_distinct(fixture):
+    e, _, _ = fixture
+    e._find_deleted_record = AsyncMock(return_value=None)
+    result = await e.tool_runtime.execute("restore_file", {"filename": " missing.csv "})
+    assert not result.execution.handler_started and "RESOURCE_NOT_FOUND" in str(result.exception)
+    e._find_deleted_record.assert_awaited_once_with("missing.csv")
+    e._find_deleted_record.return_value = {"id": 123, "relative_path": "org/o1/u1/uploads/other.csv"}
+    result = await e.tool_runtime.execute("restore_file", {"filename": "missing.csv", "record_id": 123})
+    assert not result.execution.handler_started and "RESOURCE_SELECTOR_CONFLICT" in str(result.exception)
+    e._find_deleted_record.assert_awaited_with("missing.csv", record_id=123)
+
+
+@pytest.fixture
+def deleted_cursor(monkeypatch):
+    from unittest.mock import MagicMock
+
     cur = AsyncMock()
-    cur.fetchall.return_value = [(1, "org/o1/u1/a.csv", "backup1"), (2, "org/o1/u1/a.csv", "backup2")]
-    conn = MagicMock()
-    conn.cursor.return_value.__aenter__.return_value = cur
     manager = MagicMock()
-    manager.__aenter__.return_value = conn
+    manager.__aenter__.return_value = MagicMock()
+    manager.__aenter__.return_value.cursor.return_value = cur
+    cur.__aenter__.return_value = cur
     monkeypatch.setattr("services.knowledge_config.is_kb_available", lambda: True)
     monkeypatch.setattr("services.knowledge_config.get_pg_connection", AsyncMock(return_value=manager))
+    return cur
+
+
+async def test_deleted_record_ambiguity_uses_real_lookup(fixture, deleted_cursor):
+    e, _, _ = fixture
+    cur = deleted_cursor
+    cur.fetchmany.return_value = [(1, "org/o1/u1/a.csv", "backup1"), (2, "org/o1/u1/a.csv", "backup2")]
     result = await e.tool_runtime.execute("restore_file", {"filename": "a.csv"})
     assert not result.execution.handler_started and "RESOURCE_AMBIGUOUS" in str(result.exception)
     assert "record_id=1" in str(result.exception) and "record_id=2" in str(result.exception)
-    cur.fetchall.return_value = [cur.fetchall.return_value[1]]
+    cur.fetchmany.return_value = [cur.fetchmany.return_value[1]]
     assert (await e._find_deleted_record("", record_id=2))["id"] == 2
     assert cur.execute.call_args.args[1]["record_id"] == 2
+
+
+async def test_restore_candidates_only_disclose_guarded_records(fixture, deleted_cursor):
+    from services.tools.file_calls import active_file_call, resolve_file_call
+    from services.tools.resource_access import ResourceAccessBoundary, ResourceRule
+    from services.tools.runtime_context import check_deferred_resources
+
+    e, _, _ = fixture
+    e.resource_access_boundary = ResourceAccessBoundary(
+        (ResourceRule(("restore",), directories=("A",)),), "test", True)
+    visible = (11, "org/o1/u1/A/换\n行/x.csv", "private1")
+    hidden = (22, "org/o1/u1/B/hidden\nraw/x.csv", "private2")
+    outside = (33, "org/o1/u2/A/x.csv", "private3")
+    cur = deleted_cursor
+    cur.fetchmany.return_value = [hidden, outside, visible]
+    args = {"filename": "x.csv"}
+    assert await e._find_deleted_record("x.csv") is None
+    outer = resolve_file_call(e, "restore_file", args)
+    with outer.activate():
+        with pytest.raises(FileTargetError) as caught:
+            await check_deferred_resources(e, "restore_file", args)
+        assert active_file_call("restore_file") is outer
+    result = await e.tool_runtime.execute("restore_file", args)
+    assert not result.execution.handler_started
+    assert active_file_call("restore_file") is None
+    assert str(caught.value) == result.error.message
+    assert result.error.message == "RESOURCE_AMBIGUOUS: 请指定 record_id\n- 'A/换\\n行/x.csv' (record_id=11)"
+    cur.fetchmany.return_value = [outside, hidden]
+    unavailable = await e.tool_runtime.execute("restore_file", args)
+    cur.fetchmany.return_value = []
+    missing = await e.tool_runtime.execute("restore_file", args)
+    assert unavailable.error.message == missing.error.message
+    assert not unavailable.execution.handler_started
+    for row in (hidden, outside):
+        cur.fetchmany.return_value = [row]
+        result = await e.tool_runtime.execute("restore_file", {"record_id": row[0], "filename": "other.csv"})
+        assert not result.execution.handler_started
+        assert result.error.kind == "RESOURCE_NOT_FOUND"
+        assert "hidden" not in result.error.message and "org/" not in result.error.message
+        assert active_file_call("restore_file") is None
+    e.tool_confirmer.assert_not_awaited()
+
+
+async def test_restore_bare_name_does_not_reveal_hidden_record_count(fixture, monkeypatch, deleted_cursor):
+    from services.tools.resource_access import ResourceAccessBoundary, ResourceRule
+
+    e, _, _ = fixture
+    e.resource_access_boundary = ResourceAccessBoundary(
+        (ResourceRule(("restore",), directories=("A",)),), "test", True)
+    oss = Mock()
+    monkeypatch.setattr("services.oss_service.get_oss_service", oss)
+    hidden = (22, "org/o1/u1/B/x.csv", "private")
+    receipts = []
+    for rows in ([], [hidden], [hidden, (33, "org/o1/u1/C/x.csv", "other")]):
+        deleted_cursor.fetchmany.return_value = rows
+        result = await e.tool_runtime.execute("restore_file", {"filename": " x.csv "})
+        assert not result.execution.handler_started
+        assert result.error.kind == "RESOURCE_NOT_FOUND"
+        receipts.append((result.error, result.model_content("chat"), result.model_content("tool_loop")))
+    assert receipts[0] == receipts[1] == receipts[2]
+    deleted_cursor.fetchmany.return_value = [hidden]
+    for args in ({"record_id": 22}, {"filename": "B/x.csv"}, {"record_id": 22, "filename": "x.csv"}):
+        result = await e.tool_runtime.execute("restore_file", args)
+        assert not result.execution.handler_started and result.error.kind == "RESOURCE_NOT_FOUND"
+    oss.assert_not_called()
+    e.tool_confirmer.assert_not_awaited()
+
+
+@pytest.mark.parametrize("expires_after", [1, 2])
+async def test_restore_candidates_expiry_discard_all(fixture, monkeypatch, deleted_cursor, expires_after):
+    from services.tools import resource_access
+    from services.tools.file_calls import active_file_call
+
+    e, _, _ = fixture
+    clock = SimpleNamespace(time=Mock(return_value=1))
+    monkeypatch.setattr(resource_access, "time", clock)
+    e.resource_access_boundary = resource_access.ResourceAccessBoundary(
+        (resource_access.ResourceRule(("restore",), directories=("A",)),), "test", True, expires_at=2)
+    cur = deleted_cursor
+    cur.fetchmany.return_value = [(11, "org/o1/u1/A/x.csv", "key1"), (22, "org/o1/u1/A/x.csv", "key2")]
+    guarded = FileTargetResolver.guarded
+    checked = []
+
+    def expire(resolver, value):
+        path = guarded(resolver, value)
+        checked.append(path)
+        if len(checked) == expires_after:
+            clock.time.return_value = 2
+        return path
+
+    monkeypatch.setattr(FileTargetResolver, "guarded", expire)
+    result = await e.tool_runtime.execute("restore_file", {"filename": "x.csv"})
+    assert len(checked) == expires_after and not result.execution.handler_started
+    assert result.error.kind == "RESOURCE_AUTHORIZATION_EXPIRED"
+    assert "record_id" not in result.error.message and "x.csv" not in result.error.message
+    assert active_file_call("restore_file") is None
+    e.tool_confirmer.assert_not_awaited()
+
+
+@pytest.mark.parametrize("count", [0, 1, 2])
+@pytest.mark.parametrize("change", ["boundary", "manifest", "user_id", "workspace_user_id", "org_id"])
+async def test_restore_lookup_cannot_use_stale_grants(fixture, monkeypatch, deleted_cursor, count, change):
+    from services.handlers.resource_manifest import ResourceAsset, ResourceManifest
+    from services.tools.resource_access import ResourceAccessBoundary, ResourceAccessError, ResourceRule
+    from services.tools.runtime_context import check_deferred_resources
+
+    e, _, _ = fixture
+    e.resource_access_boundary = ResourceAccessBoundary(
+        (ResourceRule(("restore",), directories=("A",)),), "test", True)
+    asset = ResourceAsset("asset", "x.csv", "A/x.csv", "text/csv", 3, "")
+    e.resource_manifest = ResourceManifest("t", "m", (asset,), "test")
+
+    async def revoke(size):
+        if change == "boundary":
+            e.resource_access_boundary = ResourceAccessBoundary(
+                (ResourceRule(("restore",), directories=("B",)),), "test", True)
+        elif change == "manifest":
+            e.resource_manifest = ResourceManifest("t", "m", (), "test")
+        else:
+            setattr(e, change, "changed")
+        return [(n, "org/o1/u1/A/x.csv", "private") for n in range(1, count + 1)]
+
+    deleted_cursor.fetchmany.side_effect = revoke
+    args = {"filename": "x.csv"}
+    oss = Mock()
+    monkeypatch.setattr("services.oss_service.get_oss_service", oss)
+    if change == "manifest":
+        args["scope"] = "current"
+        with pytest.raises(ResourceAccessError, match="RESOURCE_ACTION_DENIED") as denied:
+            await check_deferred_resources(e, "restore_file", args)
+        message = str(denied.value)
+    else:
+        result = await e.tool_runtime.execute("restore_file", args)
+        assert not result.execution.handler_started and result.error.kind == "RESOURCE_ACTION_DENIED"
+        message = result.error.message
+    assert "A/x.csv" not in message and "record_id" not in message
+    oss.assert_not_called()
+    e.tool_confirmer.assert_not_awaited()
 
 
 async def test_cache_file_lock_wait_is_cancellable(tmp_path):
@@ -362,7 +535,11 @@ async def test_missing_manifest_item_has_no_actionable_reference(fixture):
     assert "fref1_" not in result.summary and "fid_" not in result.summary
 
 
-async def test_restore_no_clobber_and_pinned_record(fixture, monkeypatch):
+@pytest.mark.parametrize("selector", [
+    {"filename": "restored.csv"}, {"record_id": 123},
+    {"filename": "  ", "record_id": 123}, {"filename": "restored.csv", "record_id": 123},
+])
+async def test_restore_no_clobber_and_pinned_record(fixture, monkeypatch, selector):
     e, files, create = fixture
     target = create("uploads/restored.csv", "current")
     record = {"id": 123, "relative_path": "org/o1/u1/uploads/restored.csv", "oss_object_key": "mock"}
@@ -371,16 +548,48 @@ async def test_restore_no_clobber_and_pinned_record(fixture, monkeypatch):
     download = Mock(side_effect=lambda key, path, **kwargs: Path(path).write_text("backup"))
     monkeypatch.setattr("services.oss_service.get_oss_service", lambda: SimpleNamespace(bucket=SimpleNamespace(
         get_object_to_file=download, get_object_meta=Mock(return_value=SimpleNamespace(etag="backup-version")))))
-    result = await e.tool_runtime.execute("restore_file", {"filename": "restored.csv"})
+    result = await e.tool_runtime.execute("restore_file", selector)
     assert not result.execution.handler_started and target.read_text() == "current"
     download.assert_not_called()
     target.unlink()
-    result = await e.tool_runtime.execute("restore_file", {"filename": "restored.csv"})
+    result = await e.tool_runtime.execute("restore_file", selector)
     assert result.execution.handler_started and target.read_text() == "backup"
+    assert result.raw.summary == "已恢复到 'uploads/restored.csv'"
     download.assert_called_once()
     assert download.call_args.kwargs == {"headers": {"If-Match": '"backup-version"'}}
     e._mark_restored.assert_awaited_once_with(123)
     assert e._find_deleted_record.call_args.kwargs == {"record_id": 123}
+
+
+@pytest.mark.parametrize("native", [False, True])
+async def test_restore_receipt_uses_guarded_target(fixture, monkeypatch, native):
+    from services.task_execution import file_restores
+
+    e, files, _ = fixture
+    target = Path(files.workspace_root) / "换\n行" / "报表.csv"
+    record = {"id": 123, "relative_path": "org/o1/u1/换\n行/报表.csv", "oss_object_key": "private-key"}
+    e._find_deleted_record = AsyncMock(return_value=record)
+    e._mark_restored = AsyncMock()
+    bucket = Mock()
+    bucket.get_object_meta.return_value.etag = "v1"
+    monkeypatch.setattr("services.oss_service.get_oss_service", lambda: SimpleNamespace(bucket=bucket))
+    if native:
+        session = SimpleNamespace(intent=record, dispatch=AsyncMock(), complete=AsyncMock(),
+                                  bound={"operation_id": "a" * 64, "native_id": str(uuid4())})
+        monkeypatch.setattr(file_restores, "prepare", AsyncMock(return_value=session))
+        bucket.get_object_to_file.side_effect = lambda key, path, **kwargs: Path(path).write_text("backup")
+    else:
+        bucket.get_object_to_file.side_effect = OSError(f"private-key {target}")
+    result = await e.execute("restore_file", {"record_id": 123})
+    assert "换\\n行/报表.csv" in result.summary
+    assert "private-key" not in result.summary and "org/o1/u1" not in result.summary
+    if native:
+        assert result.status == "success" and target.read_text() == "backup"
+        session.complete.assert_awaited_once()
+    else:
+        assert result.status == "error" and result.error_message == result.summary
+        assert not target.exists()
+        e._mark_restored.assert_not_awaited()
 
 
 async def test_csv_tail_change_rebuilds_real_conversion(fixture, tmp_path):
@@ -570,6 +779,156 @@ print('exclusive', flush=True)
     assert stdout == b"exclusive\n"
 
 
+@pytest.mark.parametrize("visible", [1, 30, 31])
+async def test_restore_only_caps_authorized_candidates(fixture, deleted_cursor, visible):
+    from services.tools.resource_access import ResourceAccessBoundary, ResourceRule
+
+    e, _, _ = fixture
+    e.tool_entrypoint = "model"
+    e.resource_access_boundary = ResourceAccessBoundary((
+        ResourceRule(("restore",), directories=("A",)), ResourceRule(("read",), directories=(".",)),
+    ), "test", True)
+    rows = [(n, "org/o1/u1/B/x.csv", "hidden") for n in range(300, 172, -1)]
+    rows += [(n, "org/o1/u1/A/x.csv", "allowed") for n in range(100, 100 - visible, -1)]
+    deleted_cursor.fetchmany.side_effect = [rows[:64], rows[64:128], rows[128:]]
+    result = await e.tool_runtime.execute("restore_file", {"filename": "x.csv"})
+    assert not result.execution.handler_started and result.error.kind == "RESOURCE_AMBIGUOUS"
+    assert result.error.message.count("record_id=") == min(visible, 30)
+    assert "record_id=100" in result.error.message and "B/" not in result.error.message
+    assert ("还有更多" in result.error.message) == (visible == 31)
+    assert deleted_cursor.fetchmany.await_count == 3
+    assert "ORDER BY id DESC" in deleted_cursor.execute.call_args.args[0]
+
+
+@pytest.mark.parametrize("stage", ["compat_download", "native_download", "native_dispatch"])
+@pytest.mark.parametrize("change", ["ok", "swapped", "expired"])
+async def test_restore_publication_checks_original_grants(fixture, monkeypatch, stage, change):
+    from services.task_execution import file_restores
+    from services.tools import resource_access
+
+    e, files, _ = fixture
+    e.tool_entrypoint = "model"
+    clock = SimpleNamespace(time=Mock(return_value=1))
+    monkeypatch.setattr(resource_access, "time", clock)
+    e.resource_access_boundary = resource_access.ResourceAccessBoundary(
+        (resource_access.ResourceRule(("restore",), directories=("A",)),), "test", True, expires_at=2)
+    record = {"id": 111, "relative_path": "org/o1/u1/A/x.csv", "oss_object_key": "key"}
+    e._find_deleted_record = AsyncMock(return_value=record)
+    e._mark_restored = AsyncMock()
+    target = Path(files.workspace_root) / "A/x.csv"
+
+    def change_access():
+        assert not target.exists()
+        if change == "swapped":
+            e.resource_access_boundary = resource_access.ResourceAccessBoundary(
+                (resource_access.ResourceRule(("restore",), directories=("B",)),), "test", True)
+        elif change == "expired":
+            clock.time.return_value = 2
+
+    def download(key, path, **kwargs):
+        Path(path).write_text("backup")
+        if stage.endswith("download"):
+            change_access()
+
+    bucket = Mock()
+    bucket.get_object_to_file.side_effect = download
+    bucket.get_object_meta.return_value.etag = "v1"
+    monkeypatch.setattr("services.oss_service.get_oss_service", lambda: SimpleNamespace(bucket=bucket))
+    session = SimpleNamespace(intent=record, dispatch=AsyncMock(side_effect=lambda _: change_access()
+                              if stage == "native_dispatch" else None), complete=AsyncMock(),
+                              bound={"operation_id": "a" * 64, "native_id": str(uuid4())})
+    if stage.startswith("native"):
+        monkeypatch.setattr(file_restores, "prepare", AsyncMock(return_value=session))
+    result = await e.tool_runtime.execute("restore_file", {"record_id": 111})
+    assert e._find_deleted_record.await_count >= 2
+    assert e._find_deleted_record.call_args.kwargs == {"record_id": 111}
+    bucket.get_object_to_file.assert_called_once()
+    if change == "ok":
+        assert result.status == "success" and target.read_text() == "backup"
+        return
+    assert result.is_failure and not target.exists()
+    session.complete.assert_not_awaited()
+    e._mark_restored.assert_not_awaited()
+    snapshot = file_restores.snapshot_path(files, session.bound["operation_id"], session.bound["native_id"])
+    if stage == "native_dispatch":
+        assert result.outcome == "uncertain" and snapshot.read_text() == "backup"
+    else:
+        session.dispatch.assert_not_awaited()
+        assert not snapshot.exists()
+
+
+@pytest.mark.parametrize("signal", ["lost", "pause", "budget", "cancel"])
+async def test_restore_dispatch_interruption_keeps_evidence(fixture, monkeypatch, signal):
+    from services.conversation_state import ConversationPauseRequested
+    from services.task_execution import file_restores
+    from services.tools.feedback import BudgetExhausted
+
+    e, files, _ = fixture
+    record = {"id": 111, "relative_path": "org/o1/u1/A/x.csv", "oss_object_key": "key"}
+    e._find_deleted_record = AsyncMock(return_value=record)
+    e._mark_restored = AsyncMock()
+    bucket = Mock()
+    bucket.get_object_to_file.side_effect = lambda key, path, **kwargs: Path(path).write_text("backup")
+    bucket.get_object_meta.return_value.etag = "v1"
+    monkeypatch.setattr("services.oss_service.get_oss_service", lambda: SimpleNamespace(bucket=bucket))
+    failure = {"lost": OSError, "budget": BudgetExhausted, "pause": ConversationPauseRequested,
+               "cancel": asyncio.CancelledError}[signal]
+    session = SimpleNamespace(intent=record, dispatch=AsyncMock(side_effect=failure("interrupted")),
+                              complete=AsyncMock(), bound={"operation_id": "a" * 64, "native_id": str(uuid4())})
+    monkeypatch.setattr(file_restores, "prepare", AsyncMock(return_value=session))
+    call = e.tool_runtime.execute("restore_file", {"record_id": 111})
+    if signal in {"cancel", "pause"}:
+        with pytest.raises(failure):
+            await call
+    else:
+        result = await call
+        if signal == "lost":
+            assert result.outcome == "uncertain" and not result.error.safe_to_retry
+        else:
+            assert isinstance(result.exception, failure)
+    snapshot = file_restores.snapshot_path(files, session.bound["operation_id"], session.bound["native_id"])
+    assert snapshot.read_text() == "backup" and not (Path(files.workspace_root) / "A/x.csv").exists()
+    session.dispatch.assert_awaited_once()
+    session.complete.assert_not_awaited()
+    e._mark_restored.assert_not_awaited()
+
+
+async def test_restore_stops_before_query_when_actor_changes_during_connection(fixture, monkeypatch, deleted_cursor):
+    from services import knowledge_config
+
+    e, _, _ = fixture
+    connect = knowledge_config.get_pg_connection
+
+    async def change_actor():
+        e.user_id = "replacement"
+        return await connect()
+
+    monkeypatch.setattr(knowledge_config, "get_pg_connection", change_actor)
+    result = await e.tool_runtime.execute("restore_file", {"record_id": 11})
+    assert result.error.kind == "RESOURCE_ACTION_DENIED" and not result.execution.handler_started
+    deleted_cursor.execute.assert_not_awaited()
+
+
+async def test_restore_interrupted_cursor_never_reports_a_miss_or_partial_selection(fixture, deleted_cursor):
+    e, _, _ = fixture
+    e.tool_entrypoint = "model"
+    deleted_cursor.fetchmany.side_effect = OSError("internal SQL failure")
+    result = await e.tool_runtime.execute("restore_file", {"filename": "a.csv"})
+    assert result.error.kind == "RESOURCE_LOOKUP_FAILED" and not result.execution.handler_started
+    assert "internal SQL failure" not in result.error.message
+    deleted_cursor.__aexit__.assert_awaited_once()
+
+
+async def test_restore_current_without_manifest_stops_before_query(fixture, deleted_cursor):
+    from services.tools.runtime_context import check_deferred_resources
+    from services.tools.resource_access import ResourceAccessError
+
+    e, _, _ = fixture
+    with pytest.raises(ResourceAccessError, match="RESOURCE_ACTION_DENIED"):
+        await check_deferred_resources(e, "restore_file", {"scope": "current", "record_id": 22})
+    deleted_cursor.execute.assert_not_awaited()
+
+
 async def test_repeated_cancellation_drains_io_before_unlock(fixture):
     import fcntl
     import os
@@ -602,3 +961,208 @@ async def test_repeated_cancellation_drains_io_before_unlock(fixture):
         await task
     async with workspace_lock(files.workspace_root, write=True):
         assert trace == ["io_finished"]
+
+
+@pytest.mark.parametrize("mode", ["compat", "native", "resume"])
+async def test_delete_receipt_distinguishes_guarded_paths(fixture, monkeypatch, mode):
+    from services.file_resources import content_digest, file_version
+    from services.task_execution import file_delete_resume, file_deletions
+
+    e, files, create = fixture
+    names = ["北区/报表.csv", "南区/报表.csv", "换\n行/报表.csv"]
+    paths = [create(name) for name in names]
+    if mode == "compat":
+        result = await e.execute("file_delete", {"files": names})
+        e._record_deleted_files.assert_called_once_with([
+            {"raw": str(path), "resolved": str(path)} for path in paths
+        ])
+    else:
+        items = [
+            {"index": index, "oss_object_key": str(index), "manifest": {
+                "workspace_path": names[index], "version": list(file_version(path)),
+                "sha256": content_digest(path),
+            }}
+            for index, path in enumerate(paths)
+        ]
+        proof = {"operation_id": "a" * 64, "native_id": str(uuid4()), "items": items}
+        from services.tools.file_calls import resolve_file_call
+        prepared = resolve_file_call(e, "file_delete", {"files": names}, files=files)
+        await prepared.prepare()
+        if mode == "native":
+            session = SimpleNamespace(bound=proof, intent={"items": [i["manifest"] for i in items]},
+                                      backup=AsyncMock(), dispatch=AsyncMock(), authorize=AsyncMock(),
+                                      complete_item=AsyncMock())
+            bucket = Mock()
+            bucket.put_object_from_file.return_value.etag = bucket.get_object_meta.return_value.etag = "v1"
+            monkeypatch.setattr("services.oss_service.get_oss_service", lambda: SimpleNamespace(bucket=bucket))
+            result = await file_deletions.delete(files, prepared, session)
+            assert session.complete_item.await_count == len(paths)
+        else:
+            lifecycle = SimpleNamespace(call=SimpleNamespace(call_id="resume"))
+            grant = {"outcome": "ready", "native_id": proof["native_id"], "dispatch_token": "token"}
+            monkeypatch.setattr(file_delete_resume, "rpc", AsyncMock(return_value=grant))
+            e.db = Mock()
+            e.db.rpc.return_value.execute.return_value.data = {"outcome": "recorded"}
+            result = await file_delete_resume.execute_remaining(
+                files, prepared, {"lifecycle": lifecycle, "proof": proof, "items": items[1:]})
+            assert paths[0].exists() and names[0] not in result.summary
+            assert e.db.rpc.call_count == 2
+            paths = paths[1:]
+    assert all(not path.exists() for path in paths)
+    assert str(files.workspace_root) not in result.summary and "org/o1/u1" not in result.summary
+    assert "南区/报表.csv" in result.summary and "换\\n行/报表.csv" in result.summary
+    if mode != "resume":
+        assert "北区/报表.csv" in result.summary
+
+
+@pytest.mark.parametrize("change", ["denied", "replaced"])
+async def test_delete_resume_rechecks_second_item_after_first_completion(fixture, monkeypatch, change):
+    from services.file_resources import content_digest, file_version
+    from services.task_execution import file_delete_resume
+    from services.task_execution.contracts import TaskError
+
+    e, files, create = fixture
+    first, second = create("a.csv"), create("b.csv")
+    items = [
+        {"index": i, "manifest": {"workspace_path": path.name, "version": list(file_version(path)),
+                                  "sha256": content_digest(path)}}
+        for i, path in enumerate([first, second], start=1)
+    ]
+    proof = {"operation_id": "b" * 64, "native_id": str(uuid4())}
+    from services.tools.file_calls import resolve_file_call
+    prepared = resolve_file_call(e, "file_delete", {"files": ["a.csv", "b.csv"]}, files=files)
+    await prepared.prepare()
+    lifecycle = SimpleNamespace(call=SimpleNamespace(call_id="resume"))
+    e.db = Mock()
+    e.db.rpc.return_value.execute.return_value.data = {"outcome": "recorded"}
+
+    async def authorize(*args, p_item_index, **kwargs):
+        if p_item_index == 2:
+            if change == "denied":
+                return {"outcome": "denied"}
+            second.write_text("replacement")
+        return {"outcome": "ready", "native_id": proof["native_id"], "dispatch_token": "token"}
+
+    monkeypatch.setattr(file_delete_resume, "rpc", authorize)
+    error, code = ((TaskError, "TASK_FILE_RESUME_DISPATCH_DENIED") if change == "denied"
+                   else (FileTargetError, "RESOURCE_CHANGED"))
+    with pytest.raises(error, match=code):
+        await file_delete_resume.execute_remaining(
+            files, prepared, {"lifecycle": lifecycle, "proof": proof, "items": items})
+    assert not first.exists()
+    assert second.read_text() == ("replacement" if change == "replaced" else "x\n1\n")
+    e.db.rpc.assert_called_once()
+    assert e.db.rpc.call_args.args[1]["p_item_index"] == 1
+
+
+@pytest.mark.parametrize("removed", [False, True])
+async def test_delete_io_error_reports_uncertainty_without_resubmission(fixture, monkeypatch, removed):
+    import os
+
+    e, _, create = fixture
+    first, second, third = [create(name) for name in ("a.csv", "b.csv", "c.csv")]
+    remove = os.remove
+
+    def fail_second(path):
+        if Path(path) == second:
+            if removed:
+                remove(path)
+            raise OSError(5, "synthetic IO failure", path)
+        remove(path)
+
+    attempted = Mock(side_effect=fail_second)
+    monkeypatch.setattr("services.agent.file_delete_mixin.os.remove", attempted)
+    result = await e.tool_runtime.execute("file_delete", {"files": ["a.csv", "b.csv", "c.csv"]})
+    assert result.execution.handler_started and result.outcome == "uncertain"
+    assert result.business_facts()["business_status"] == "unknown"
+    assert result.recovery_code == "TOOL_OUTCOME_UNKNOWN"
+    assert result.error.retryable is False and not result.error.safe_to_retry
+    for consumer in ("chat", "tool_loop"):
+        message = result.model_content(consumer)
+        if isinstance(message, list):
+            message = "\n".join(block["text"] for block in message)
+        assert "TOOL_OUTCOME_UNKNOWN" in message
+        assert "不要重复" in message and "删除结果未明：b.csv" in message
+        assert "✓ a.csv" in message and "未执行：c.csv" in message
+        assert str(second) not in message
+    assert not first.exists() and second.exists() != removed and third.exists()
+    assert attempted.call_count == 2
+    e._record_deleted_files.assert_called_once_with([{"raw": str(first), "resolved": str(first)}])
+
+
+@pytest.mark.parametrize("route", ["native", "resume", "compat"])
+@pytest.mark.parametrize("change", ["removed", "expired", "principal", "manifest", "unchanged"])
+async def test_delete_rechecks_authority_after_wait(fixture, monkeypatch, tmp_path, route, change):
+    from unittest.mock import patch
+    from services.tools.file_calls import active_file_call
+    from services.tools.resource_access import ResourceAccessBoundary, ResourceRule
+    from services.task_execution import file_deletions as native, file_delete_resume as resume
+
+    owner, files, create = fixture
+    source = create("report.csv")
+    rules = (ResourceRule(("delete",), directories=(".",)),)
+    owner.resource_access_boundary = ResourceAccessBoundary(rules, "test", True)
+    bucket = Mock()
+    bucket.put_object_from_file.return_value.etag = bucket.get_object_meta.return_value.etag = "v1"
+    monkeypatch.setattr("services.oss_service.get_oss_service", lambda: SimpleNamespace(bucket=bucket))
+    module = native if route == "native" else resume
+    monkeypatch.setattr(module, "snapshot_path", lambda *a, **kw: tmp_path / "placeholder")
+    monkeypatch.setattr(native, "copy_snapshot", Mock())
+    monkeypatch.setattr(module, "cleanup", Mock())
+
+    async def authorize(*args, **kwargs):
+        if change == "removed":
+            owner.resource_access_boundary = None
+        elif change == "expired":
+            owner.resource_access_boundary = ResourceAccessBoundary(rules, "test", True, 1)
+        elif change == "principal":
+            owner.workspace_user_id = "changed"
+        elif change == "manifest":
+            owner.resource_manifest = SimpleNamespace(allowed_paths=())
+        return {"outcome": "ready", "native_id": "native"}
+
+    approval = AsyncMock(side_effect=authorize)
+    monkeypatch.setattr(resume, "rpc", approval)
+
+    def proof(operation):
+        _, version, digest = operation.versions[0]
+        monkeypatch.setattr(module, "content_digest", lambda *args: digest)
+        manifest = dict(workspace_path=source.name, version=list(version), sha256=digest)
+        item = dict(index=0, manifest=manifest, oss_object_key="test")
+        return dict(operation_id="operation", native_id="native", items=[item])
+
+    async def prepare(executor, arguments, operation):
+        if route == "compat":
+            await approval()
+            return None
+        data = proof(operation)
+        return SimpleNamespace(bound=data, intent=data, backup=AsyncMock(),
+                               dispatch=AsyncMock(), authorize=approval)
+
+    monkeypatch.setattr(native, "prepare", prepare)
+    if route == "resume":
+        original = owner._handlers["file_delete"]
+
+        async def handler(*args, **kwargs):
+            operation = active_file_call("file_delete")
+            data = proof(operation)
+            lifecycle = SimpleNamespace(call=SimpleNamespace(call_id="test"))
+            operation._native_delete_resume = dict(lifecycle=lifecycle, proof=data, items=data["items"])
+            return await original(*args, **kwargs)
+
+        owner._handlers["file_delete"] = handler
+    sink = Mock(side_effect=OSError("synthetic stop"))
+    with patch("os.rename", sink), patch("os.remove", sink):
+        result = await owner.tool_runtime.execute("file_delete", {"files": [source.name]})
+    approval.assert_awaited_once()
+    assert sink.call_count == (change in {"unchanged", "manifest"})
+    assert result.is_failure and not result.error.safe_to_retry
+    if route != "compat" or change in {"unchanged", "manifest"}:
+        assert result.business_facts()["business_status"] == "unknown"
+    if route == "resume":
+        complete = AsyncMock(return_value={"outcome": "uncertain"})
+        monkeypatch.setattr(resume, "rpc", complete)
+        await resume.complete_resume(SimpleNamespace(call=SimpleNamespace(call_id="test")), result)
+        assert complete.await_args.kwargs["p_status"] == "uncertain"
+    owner._record_deleted_files.assert_not_called()
+    assert source.is_file()

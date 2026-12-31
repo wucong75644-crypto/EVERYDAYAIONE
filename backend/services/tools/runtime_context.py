@@ -202,6 +202,17 @@ async def prepare_initial_context(handler, context: ToolContext, *, registry=Non
     except Exception:
         identity = False, False
         snapshot["access_denied_reason"] = snapshot.get("access_denied_reason") or "identity_or_authorization_unavailable"
+    # Recheck host file scope after membership I/O and before projecting
+    # previous tool results. A changed scope cannot broaden the old offer.
+    if context.resource_access and hasattr(handler, "_resource_access_boundary"):
+        from .resource_access import ResourceAccessBoundary, resource_boundary
+        try:
+            live = resource_boundary(SimpleNamespace(
+                resource_access_boundary=getattr(handler, "_resource_access_boundary", None)))
+        except (TypeError, ValueError):
+            live = ResourceAccessBoundary()
+        if freeze(live.as_dict()) != context.resource_access:
+            context = replace(context, resource_access=ResourceAccessBoundary().as_dict())
     return replace(context, feature_flags=_skill_flags(_current_image_flags(flags, context), identity), authorization_snapshot=snapshot)
 
 

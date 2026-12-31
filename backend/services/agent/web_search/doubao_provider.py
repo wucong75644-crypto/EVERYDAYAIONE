@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import re
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
+
+from services.agent.source_links import source_link
 
 from .contracts import SearchProviderError, SearchResponse, SearchSource, record_attempt
 
@@ -16,26 +17,6 @@ _INSTRUCTIONS = """你是一个严谨的网页资料搜索助手。围绕用户�
 _MAX_SOURCES = 8
 _MAX_TEXT_CHARS = 8_000
 _MAX_URL_CHARS = 1_024
-
-
-def _valid_public_url(value: Any) -> str:
-    if not isinstance(value, str) or len(value) > _MAX_URL_CHARS:
-        return ""
-    normalized = value.strip()
-    if any(ord(char) < 0x20 for char in normalized):
-        return ""
-    try:
-        parsed = urlsplit(normalized)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            return ""
-        if parsed.username or parsed.password:
-            return ""
-        port = parsed.port
-        if port is not None and not 1 <= port <= 65535:
-            return ""
-    except ValueError:
-        return ""
-    return normalized
 
 
 def _response_parts(payload: dict[str, Any]) -> tuple[str, list[dict[str, Any]], list[str], int]:
@@ -75,6 +56,13 @@ def _response_parts(payload: dict[str, Any]) -> tuple[str, list[dict[str, Any]],
                 continue
             text = block.get("text")
             if not isinstance(text, str) or not text.strip():
+                # An annotation can be present even without displayable text.
+                values = block.get("annotations")
+                if isinstance(values, list):
+                    annotations.extend(
+                        {"type": "url_citation", "url": value.get("url")}
+                        for value in values if isinstance(value, dict) and value.get("type") == "url_citation"
+                    )
                 continue
             clean_text = text.strip()
             offset = answer_length + (2 if answer_parts else 0)
@@ -102,14 +90,16 @@ def _response_parts(payload: dict[str, Any]) -> tuple[str, list[dict[str, Any]],
 
 def _sources_from_annotations(
     annotations: list[dict[str, Any]], answer: str,
-) -> tuple[tuple[SearchSource, ...], bool]:
+) -> tuple[tuple[SearchSource, ...], bool, bool]:
     sources: list[SearchSource] = []
     by_url: dict[str, int] = {}
     truncated = False
+    withheld = False
     for annotation in annotations:
         if annotation.get("type") != "url_citation":
             continue
-        url = _valid_public_url(annotation.get("url"))
+        url, hidden = source_link(annotation.get("url"), max_chars=_MAX_URL_CHARS)
+        withheld |= hidden
         if not url:
             continue
         start = annotation.get("start_index")
@@ -145,7 +135,7 @@ def _sources_from_annotations(
             published_at=_clean(annotation.get("publish_time"), 60),
             citation_spans=(span,) if span else (),
         ))
-    return tuple(sources), truncated
+    return tuple(sources), truncated, withheld
 
 
 def _clean(value: Any, limit: int) -> str:
@@ -262,13 +252,13 @@ class DoubaoSearchProvider:
         answer, annotations, queries, search_calls = _response_parts(payload)
         answer_truncated = len(answer) > _MAX_TEXT_CHARS
         answer = answer[:_MAX_TEXT_CHARS]
-        sources, sources_truncated = _sources_from_annotations(annotations, answer)
+        sources, sources_truncated, withheld = _sources_from_annotations(annotations, answer)
         usage = payload.get("usage")
         usage = usage if isinstance(usage, dict) else {}
         tool_usage = usage.get("tool_usage")
         reported_calls = tool_usage.get("web_search") if isinstance(tool_usage, dict) else None
         metered_calls = max(search_calls, reported_calls) if type(reported_calls) is int else search_calls
-        if not answer and not sources:
+        if not answer and not sources and not withheld:
             if response_incomplete:
                 raise SearchProviderError("豆包搜索请求未完成，且没有可交付的部分结果", retryable=True)
             if search_calls:
@@ -280,11 +270,12 @@ class DoubaoSearchProvider:
             raise SearchProviderError("豆包搜索没有返回可用内容", retryable=True)
 
         spans_supported = sources and all(source.citation_spans for source in sources)
-        status = "success" if spans_supported and not answer_truncated and not sources_truncated and not response_incomplete else "partial"
+        status = "success" if spans_supported and not (answer_truncated or sources_truncated or response_incomplete or withheld) else "partial"
         reason = (
             "response_incomplete" if response_incomplete else
             "answer_limit" if answer_truncated else
             "source_limit" if sources_truncated else
+            "sources_withheld" if withheld and spans_supported else
             "" if status == "success" else
             "sources_unmapped" if sources else "no_citations"
         )
@@ -298,5 +289,6 @@ class DoubaoSearchProvider:
             status_reason=reason,
             answer_truncated=answer_truncated,
             sources_truncated=sources_truncated,
+            sources_withheld=withheld,
             usage=usage,
         )

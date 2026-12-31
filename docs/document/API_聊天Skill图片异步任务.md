@@ -123,6 +123,8 @@ stateDiagram-v2
 
 粗task.status沿用pending/running/completed/failed/cancelled；只有published是本链路终态已结算。accepted不是完成；uncertain禁止重发。领取后、调用供应商前保存发送标记；若标记前崩溃可确定本地失败退款，标记后崩溃不能推断供应商没收到。
 
+聊天原生图片任务收到 KIE 成功响应时，`taskId` 须为 1 至 100 个字符的字符串，首尾不得有空白，且不能为 `unknown`。编号缺失或不合规时，受理状态保持未明，不触发影子上传，不绑定该编号，不重发生成请求。沿原单核对结果，供应商明确拒绝仍按原失败流程处理。
+
 领取与预扣、credit_transaction/task绑定同事务。预扣账本不设通用expiry；由生命周期核实并结算，避免后台过期退款与供应商结果并发。成功确认一次，确定失败退款一次。结果保存失败不重新生成；缓存本地结果丢失只重新保存已记录的provider结果URL；网络/存储读取暂错保持settling。
 
 终态发布同时写task、独立message/trial、会话新revision和账本。delivery_pending持久化，WS失败/服务重启仍扫描补投递并释放对应子槽位。父chat、Turn、流式槽位不作图片终态对象。

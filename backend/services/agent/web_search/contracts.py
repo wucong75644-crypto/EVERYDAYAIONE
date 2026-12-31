@@ -56,6 +56,7 @@ class SearchResponse:
     usage: dict[str, Any] = field(default_factory=dict)
     answer_truncated: bool = False
     provider_attempts: int = 0
+    sources_withheld: bool = False
 
 
 class SearchProviderError(RuntimeError):

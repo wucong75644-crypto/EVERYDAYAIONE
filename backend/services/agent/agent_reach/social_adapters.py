@@ -5,7 +5,7 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from .contracts import ReachError, ReachItem, ReachResult
+from .contracts import ReachError, ReachItem, ReachResult, platform_for_url
 
 
 def credential_options(platform, connection):
@@ -51,6 +51,11 @@ async def query_social(request, runner, connection):
         rows = data if isinstance(data, list) else [data] if isinstance(data, dict) and 'id' in data else data.get('tweets')
         if not isinstance(rows, list):
             raise ReachError('UPSTREAM_CHANGED', 'Twitter资料结构变化')
+        if request.action == 'read':
+            root_id = target_id('twitter', request.url)
+            rows = [row for row in rows if isinstance(row, dict) and str(row.get('id')) == root_id][:1]
+            if not rows:
+                raise ReachError('UPSTREAM_CHANGED', 'Twitter未返回指定主帖')
         if request.action == 'read_comments':
             root_id = target_id('twitter', request.url)
             rows = [row for row in rows if str(row.get('id')) != root_id]
@@ -91,9 +96,15 @@ async def query_social(request, runner, connection):
                 for row in rows[:request.max_results] if re.fullmatch(r'BV[\w]{10}', row.get('bvid', ''))]
         elif not isinstance(data, dict):
             raise ReachError('UPSTREAM_CHANGED', 'B站视频资料结构变化')
+        elif request.action in {'read', 'transcript'} and (
+                not isinstance(data.get('video', {}), dict)
+                or any(source.get('bvid', args[-1]) != args[-1] for source in (data, data.get('video', {})))):
+            raise ReachError('UPSTREAM_CHANGED', 'B站返回的视频ID与请求不一致')
         elif request.action == 'transcript':
             subtitle = data.get('subtitle')
-            if not isinstance(subtitle, dict) or subtitle.get('available') is not True or not subtitle.get('text'):
+            if isinstance(subtitle, dict) and subtitle.get('available') is True and not isinstance(subtitle.get('text'), str):
+                raise ReachError('UPSTREAM_CHANGED', 'B站字幕文本格式变化')
+            if not isinstance(subtitle, dict) or subtitle.get('available') is not True or not subtitle['text'].strip():
                 raise ReachError('NO_TRANSCRIPT', 'B站未返回可用字幕，可能需要登录或字幕不可用')
             items = [ReachItem('B站字幕', request.url, subtitle['text'], 'transcript')]
         elif request.action == 'read_comments':
@@ -129,8 +140,25 @@ async def query_social(request, runner, connection):
         raise ReachError('UPSTREAM_CHANGED', 'Reddit资料结构变化')
     items = []
     for row in rows[:request.max_results]:
+        if not isinstance(row, dict):
+            raise ReachError('UPSTREAM_CHANGED', 'Reddit帖子格式变化')
         permalink = row.get('permalink') or row.get('url', '')
+        if not isinstance(permalink, str):
+            raise ReachError('UPSTREAM_CHANGED', 'Reddit帖子链接格式变化')
         url = 'https://www.reddit.com' + permalink if permalink.startswith('/') else permalink
+        if request.action == 'read':
+            expected = target_id('reddit', request.url)
+            if row.get('id', expected) not in (expected, 't3_' + expected):
+                raise ReachError('UPSTREAM_CHANGED', 'Reddit返回的帖子ID与请求不一致')
+            try:
+                if not row.get('permalink') and row.get('id') and (
+                        not url or platform_for_url(url) != 'reddit'):
+                    url = request.url
+                matches = platform_for_url(url) == 'reddit' and target_id('reddit', url) == expected
+            except ReachError:
+                matches = False
+            if not matches:
+                raise ReachError('UPSTREAM_CHANGED', 'Reddit返回的帖子链接与请求不一致')
         text = row.get('selftext') or row.get('body') or ''
         items.append(ReachItem(row.get('title', ''), url, text,
             'comment' if request.action == 'read_comments' else 'full_text'))

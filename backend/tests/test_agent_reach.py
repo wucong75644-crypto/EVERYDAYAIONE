@@ -237,8 +237,15 @@ async def test_bili_search_list_contract(payload):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('platform,count,explicit,expected', [('xiaohongshu',1,False,'success'),('bilibili',1,False,'success'),('xiaohongshu',0,False,'AUTH_REQUIRED'),('xiaohongshu',2,False,'ACCOUNT_REQUIRED'),('bilibili',0,False,'success'),('xiaohongshu',2,True,'success')])
-async def test_read_selects_unique_org_account(monkeypatch,platform,count,explicit,expected):
+@pytest.mark.parametrize('platform', ['xiaohongshu', 'bilibili'])
+@pytest.mark.parametrize('count', [0, 1, 2])
+@pytest.mark.parametrize('explicit', [False, True])
+async def test_read_requires_explicit_account(monkeypatch,platform,count,explicit):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+    expected = 'success' if explicit or platform == 'bilibili' else 'AUTH_REQUIRED'
+    listed = Mock(return_value=[{}] * count)
+    membership = Mock(return_value=nullcontext())
     from core import config
     from services.agent.agent_reach import handler
     from services.agent.agent_result import AgentResult
@@ -247,7 +254,8 @@ async def test_read_selects_unique_org_account(monkeypatch,platform,count,explic
     monkeypatch.setattr(config,'get_settings',lambda: SimpleNamespace(agent_reach_enabled=True,agent_reach_timeout_seconds=10,agent_reach_platforms='bilibili,xiaohongshu'))
     class Store:
         def __init__(self,pool,scope): assert scope.org_id=='00000000-0000-0000-0000-000000000001'
-        def list(self): return [{'platform':platform,'id':identity} for _ in range(count)]
+        list = listed
+        cursor = membership
         def load(self,connection_id,target,**kwargs):
             assert connection_id==identity and target==platform
             return {'id':identity,'account_id':'account','secret':{}}
@@ -261,7 +269,9 @@ async def test_read_selects_unique_org_account(monkeypatch,platform,count,explic
     if explicit: args['connection_id']=identity
     result=await handler.execute_reach(executor,args)
     assert (result.status if result.status=='success' else result.error_message)==expected
-    if expected=='success': assert bool(selected[0]) == bool(count)
+    listed.assert_not_called()
+    assert membership.call_count == int(not explicit and platform == 'bilibili')
+    if expected=='success': assert bool(selected[0]) == explicit
     else: assert not selected
 
 @pytest.mark.asyncio

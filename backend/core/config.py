@@ -336,6 +336,7 @@ class Settings(BaseSettings):
     crawler_cookies_zhihu: Optional[str] = None
 
     # 代码执行沙盒配置
+    single_file_turn_enabled: bool = False  # 开放前须完成受限执行四项验收
     sandbox_enabled: bool = True                  # 沙盒总开关（False 时返回"功能关闭"）
     scheduled_task_direct_enabled: bool = True   # Requires migrations 254/255 and upgraded scheduler workers.
     sandbox_timeout: float = 120.0                # 代码执行超时（秒）

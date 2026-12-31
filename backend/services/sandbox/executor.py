@@ -200,6 +200,11 @@ class SandboxExecutor:
                     f"{checksum}:{version}".encode()
                 ).hexdigest()
 
+    def _verify_workspace(self):
+        check = getattr(self, "_check_workspace", None)
+        if check is not None:
+            check()
+
     async def execute(
         self, code: str, description: str = "",
     ) -> AgentResult:
@@ -239,6 +244,7 @@ class SandboxExecutor:
             f"code_len={len(code)} | subprocess=spawn"
         )
 
+        self._verify_workspace()
         # 2. 快照 output_dir(执行后比对,漏 emit 时打 WARNING)
         snapshot_before = self._snapshot_output_dir()
         scheduled_before = None
@@ -252,6 +258,7 @@ class SandboxExecutor:
 
         # 3. 执行代码 → 拿到 stdout(截断后) + emit_payloads(完整)
         status, stdout, payloads = await self._execute_code(code)
+        self._verify_workspace()
         # Only a successful host-side fingerprint can identify a delivered file.
         for payload in payloads:
             if payload.get("kind") == "file":
@@ -265,8 +272,7 @@ class SandboxExecutor:
 
         logger.info(
             f"SandboxExecutor result | desc={description} | "
-            f"stdout_len={len(stdout)} | emit_count={len(payloads)} | "
-            f"stdout={stdout[:200]}"
+            f"stdout_len={len(stdout)} | emit_count={len(payloads)}"
         )
 
         hint = _SESSION_HINTS.get(metadata.get("kernel_session"))
@@ -292,6 +298,7 @@ class SandboxExecutor:
         # 5. Engine B: 写盘 diff 兜底 — 扫 output_dir 新增/修改文件,
         #    LLM 漏 emit 时自动构造 payload + OSS 上传 + 加入 emit_payloads
         #    (对齐 Anthropic Code Execution runtime hook)
+        self._verify_workspace()
         auto_payloads = await self._auto_emit_missed(snapshot_before, payloads)
         if auto_payloads:
             payloads.extend(auto_payloads)
@@ -306,6 +313,7 @@ class SandboxExecutor:
             await finish_file_io(self._fingerprint_managed_outputs,payloads)
 
         # 6. stdout 追加占位提示(让 LLM 知道产物已生成,不要重复 emit)
+        self._verify_workspace()
         summary = _append_emit_hints(stdout, payloads, delivery=metadata)
 
         return AgentResult(
@@ -324,6 +332,7 @@ class SandboxExecutor:
             before = getattr(self, "_before_managed_submit", None)
             if before is not None:
                 await before()
+            self._verify_workspace()
             self._code_submitted = True
 
         try:
@@ -390,6 +399,7 @@ class SandboxExecutor:
                 document = Document(os.path.join(host_dir, name))
                 if '\n'.join(p.text for p in document.paragraphs) != expected or document.tables:
                     raise ValueError('CHAT_SOURCE_DOCUMENT_MISMATCH')
+            self._verify_workspace()
             uploaded = await upload_to_payload(
                 name, size, host_dir, self._user_id, self._org_id,
             )

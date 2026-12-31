@@ -257,7 +257,9 @@ async def test_real_internal_handler_returned_error_vs_propagated_exception():
         returned = await service.execute(ToolCall("file", "file_search", {}), context())
         raised = await service.execute(ToolCall("knowledge", "web_search", {"query": "x"}), context())
     assert returned.to_legacy().status == "error"
-    assert returned.error.message == "PermissionError: fixture denied"
+    executor._file_search.assert_awaited_once()
+    assert returned.error.message == "RESOURCE_ACTION_DENIED"
+    assert "fixture denied" not in returned.to_legacy().summary
     assert returned.execution.status == "succeeded"
     assert returned.error.retryable is False
     assert raised.exception is error

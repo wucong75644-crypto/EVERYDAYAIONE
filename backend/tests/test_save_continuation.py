@@ -287,3 +287,80 @@ def test_append_single_missing_purpose_validates_complete_item_without_echo(monk
     expanded = repair.expand(None, None, wire)
     assert expanded['document']['items'][2]['blocks'][-1] == execution
     assert len(original['document']['items'][2]['blocks']) == 1
+
+
+async def test_trailing_closer_requires_explicit_repair_without_changing_the_visible_draft():
+    r, p, h, q = await prompt_case()
+    full = json.dumps({'document': delivery_document(TEXTS[:2])}, ensure_ascii=False)
+    raw = full + '  }'
+    replies = [raw]
+    rounds = 0
+
+    async def model(**kwargs):
+        nonlocal rounds
+        rounds += 1
+        if rounds > 1:
+            assert rounds == 2
+            state = repair.read(r, q)
+            assert state['kind'] == 'trailing_closers'
+            assert not co.catalog(r.task_execution_state)
+            result = json.loads(next(m['content'] for m in reversed(kwargs['messages']) if m['role'] == 'tool'))
+            issue, = result['issues']
+            assert issue['kind'] == 'unexpected_closing_token'
+            assert issue['character_offset'] == len(raw) - 1
+            assert issue['actual_token'] == '}'
+            assert result['recovery']['action'] == 'repair_parameters'
+            assert '未闭合' not in result['message'] and '重交完整' not in str(issue)
+            schema = next(t['function']['parameters'] for t in kwargs['tools'] if t['function']['name'] == co.SAVE)
+            validator = Draft202012Validator(schema)
+            body = {'proposal_ref': result['proposal_ref'], 'discard_trailing_closers': True}
+            assert validator.is_valid({'repair': body})
+            assert not validator.is_valid(json.loads(full))
+            for change in ({'proposal_ref': 'stale'}, {'discard_trailing_closers': False},
+                           {'discard_trailing_closers': 1}, {'text': 'replacement'}, {'patches': []}):
+                assert not validator.is_valid({'repair': {**body, **change}})
+            assert not validator.is_valid({'repair': {'proposal_ref': body['proposal_ref']}})
+            replies.append(json.dumps({'repair': body}))
+        yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id=f'draft{rounds}', name=co.SAVE,
+                                                    arguments_delta=replies[-1])])
+        yield StreamChunk(finish_reason='tool_calls')
+
+    sink, _, _ = await run_content_loop(r, p, h, q, model)
+    assert rounds == 2
+    row, = co.catalog(r.task_execution_state)
+    _, doc, _ = co.load(r.task_execution_state, ref(row))
+    assert sink.text == co.render(doc)
+    calls = [c['function']['arguments'] for m in p.messages for c in m.get('tool_calls', [])]
+    assert calls == replies
+
+
+@pytest.mark.parametrize('raw', [
+    '{"x":1}{}', '{"x":1} ] {}', '{"x":1}x', '{"x":1,"x":2}}',
+    '{"x":1e900}}', '{"x":NaN}}', '[]}', 'true]', '}}', '{"x":[1}',
+])
+def test_suffix_repair_requires_one_strict_complete_object(raw):
+    from services.tools.argument_validation import decode_tool_arguments, object_before_trailing_closers
+    with pytest.raises((ValueError, json.JSONDecodeError)):
+        decode_tool_arguments(raw)
+    try:
+        json.loads(raw)
+    except json.JSONDecodeError as error:
+        assert object_before_trailing_closers(raw, error) is None
+    else:
+        pytest.fail('expected a malformed proposal')
+
+
+@pytest.mark.parametrize('raw, truncated', [
+    ('{"a":1 tru', False), ('{"a":true e', False), ('{"a":1.2.', False),
+    ('{"a":"原稿" "unfinished', False), ('{"a":1.2e', True), ('{"a":"foo' + chr(92), True),
+    ('{"a":-1.', True), ('{"a":false -', False), ('{"a":1e+2E', False),
+    ('{"a":[1}', False), ('{"a":1,}', False), ('{"a":"值"}]', False),
+    ('{"a":"值"}tru', False), ('{"a":"值"}"partial', False), ('{"a":1 "b":2}', False),
+    ('{"a":"值}][', True), ('{"a": [1,', True), ('{"a":tru', True),
+    ('{"a":1e-', True), ('{"a":"\\u12', True), ('{"a":"\\uZZ', False),
+])
+def test_only_truncated_json_can_enter_continuation(raw, truncated):
+    from services.tools.argument_validation import is_json_truncation
+    with pytest.raises(json.JSONDecodeError) as captured:
+        json.loads(raw)
+    assert is_json_truncation(raw, captured.value) is truncated

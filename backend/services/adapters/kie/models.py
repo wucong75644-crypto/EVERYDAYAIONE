@@ -242,6 +242,12 @@ class CreateTaskRequest(BaseModel):
     callBackUrl: Optional[str] = None
 
 
+def valid_native_task_id(value: object) -> bool:
+    """Native image and video order bindings store at most 100 characters."""
+    return (isinstance(value, str) and 0 < len(value) <= 100
+            and value == value.strip() and value != "unknown")
+
+
 class CreateTaskResponse(BaseModel):
     """创建任务响应"""
     code: int

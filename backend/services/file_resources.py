@@ -30,6 +30,12 @@ class FileTargetError(ValueError):
         super().__init__(f"{code}: {message}" + (f"\n{detail}" if detail else ""))
 
 
+def deletion_label(path: Path, workspace_root: str) -> str:
+    """Show a guarded target on one line, without the server or owner prefix."""
+    relative = path.relative_to(workspace_root).as_posix()
+    return repr(relative)[1:-1]
+
+
 def file_version(path: Path) -> tuple[int, ...]:
     info = path.stat()
     if not stat.S_ISREG(info.st_mode):
@@ -52,15 +58,26 @@ def content_digest(path: str | Path, check=lambda: None) -> str:
     return digest.hexdigest()
 
 
-def workspace_entries(files, path=".", *, check=lambda: None):
-    """The shared complete traversal underlying discovery and name resolution."""
+def workspace_entries(files, path=".", *, check=lambda: None, recursive=True, show_hidden=False):
+    """Guard each candidate before binding its version or searching it."""
     from services.file_executor import _BLOCKED_EXTENSIONS, _BLOCKED_NAMES
-    from services.file_query_extensions import _SKIP_SEARCH_DIRS
+    from services.file_query_extensions import _SKIP_SEARCH_DIRS, directory_children
     root = files.resolve_safe_path(path)
     if not root.exists():
         return
     if not root.is_dir():
         raise FileTargetError("RESOURCE_NOT_DIRECTORY", "请提供搜索目录")
+
+    def check_entry(count):
+        check()
+        if count > 20000:
+            raise FileTargetError("RESOURCE_SEARCH_INCOMPLETE", "搜索超过上限，请提供目录限定路径")
+
+    if not recursive:
+        for item in directory_children(root, show_hidden, check_entry=check_entry):
+            yield files.resolve_safe_path(str(item))
+        return
+
     count = 0
     def error(exc):
         raise FileTargetError("RESOURCE_SEARCH_INCOMPLETE", "目录不可读取，无法确定唯一目标") from exc
@@ -69,10 +86,8 @@ def workspace_entries(files, path=".", *, check=lambda: None):
         dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in _SKIP_SEARCH_DIRS
                          and d not in _BLOCKED_NAMES and not (Path(directory) / d).is_symlink())
         for name in [*dirs, *sorted(names)]:
-            check()
             count += 1
-            if count > 20000:
-                raise FileTargetError("RESOURCE_SEARCH_INCOMPLETE", "搜索超过上限，请提供目录限定路径")
+            check_entry(count)
             if name.startswith(".") or name in _BLOCKED_NAMES or Path(name).suffix.lower() in _BLOCKED_EXTENSIONS:
                 continue
             target = files.resolve_safe_path(str(Path(directory) / name))
@@ -358,6 +373,8 @@ class WorkspaceView:
     replacement: str | None
     image_refs: frozenset[str]
     verified_empty: bool = False
+    protected_output: bool = False
+    protected_followup: bool = False
 
 
 def empty_search_sources(boundary):

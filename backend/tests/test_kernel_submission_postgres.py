@@ -17,7 +17,7 @@ from tests.test_managed_read_boundary_postgres import managed_case, read_db, req
 pytest_plugins = ["tests.test_content_objects_postgres"]
 
 
-@pytest.mark.parametrize("change", ["revoke", "permission", "resource", "allowed", "normal"])
+@pytest.mark.parametrize("change", ["revoke", "permission", "resource", "allowed", "executor_only", "owner_only", "normal"])
 async def test_managed_digest(request_case, change, monkeypatch, tmp_path):
     from services.file_executor import FileExecutor
     from services.tools import file_calls
@@ -35,10 +35,15 @@ async def test_managed_digest(request_case, change, monkeypatch, tmp_path):
     def observed(*args):
         calls.append(1)
         if len(calls) == 2:
-            if change == "allowed":
+            if change in {"allowed", "executor_only", "owner_only"}:
                 from services.tools.resource_access import ResourceRule
-                case.handlers[-1]._tool_executor.resource_access_boundary = ResourceAccessBoundary(
+                grant = ResourceAccessBoundary(
                     (ResourceRule(("read",), paths=("report.csv",)),), "narrow", True)
+                # A narrow read remains valid only if both trusted views agree.
+                if change != "owner_only":
+                    case.handlers[-1]._tool_executor.resource_access_boundary = grant
+                if change != "executor_only":
+                    case.handlers[-1]._resource_access_boundary = grant
             elif change == "resource":
                 case.handlers[-1]._tool_executor.resource_access_boundary = ResourceAccessBoundary()
             else:

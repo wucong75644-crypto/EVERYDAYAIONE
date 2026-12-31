@@ -5,9 +5,10 @@ import shutil
 from pathlib import Path
 from uuid import UUID
 
-from services.file_resources import FileTarget,content_digest
+from services.file_resources import FileTarget,content_digest,deletion_label
 from services.workspace_coordination import finish_file_io,workspace_lock
 from services.tools.spec import thaw
+from services.tools.file_calls import check_delete
 from .contracts import TaskError,TaskState
 from .file_restores import RestoreSession,snapshot_path,identity,sync_file,cleanup
 from .native_writes import NativeWriteLifecycle,binding,receipt_artifact as native_artifact
@@ -85,7 +86,9 @@ async def delete(files,prepared,session):
         for item in session.bound['items']:
             index=item['index'];manifest=item['manifest'];source=files.resolve_safe_path(manifest['workspace_path'])
             upload=directory/f'upload-{index}';uploads.append(upload)
+            check_delete(prepared,source)
             await finish_file_io(copy_snapshot,source,upload,manifest,prepared.check)
+            check_delete(prepared,source)
             response=await finish_file_io(bucket.put_object_from_file,item['oss_object_key'],str(upload),
                 headers={'x-oss-forbid-overwrite':'true'})
             metadata=await finish_file_io(bucket.get_object_meta,item['oss_object_key'])
@@ -96,22 +99,27 @@ async def delete(files,prepared,session):
                 raise TaskError('TASK_FILE_DELETE_BACKUP_CHANGED')
             await session.backup(index,etag.strip('"'))
         await prepared.verify()
+        for target in prepared.targets:
+            check_delete(prepared, target.path)
+        prepared._delete_dispatch_started = True
         await session.dispatch({'method':'file_delete','items':session.intent['items']})
         for item in session.bound['items']:
             index=item['index'];manifest=item['manifest'];source=files.resolve_safe_path(manifest['workspace_path'])
+            label=deletion_label(source,files.workspace_root)
             quarantine=directory/f'deleted-{index}'
             if quarantine.exists() or quarantine.is_symlink():raise TaskError('TASK_FILE_DELETE_QUARANTINE_EXISTS')
             await session.authorize(index)
             prepared.check();FileTarget(source,tuple(manifest['version'])).validate()
             # Original inode is moved atomically. A copied snapshot or path
             # absence alone can never be used as evidence of this deletion.
+            check_delete(prepared,source)
             os.rename(source,quarantine)
             await finish_file_io(sync_file,quarantine)
             await finish_file_io(sync_directory,source.parent)
             if identity(quarantine)!=manifest['version'][:3] or await finish_file_io(content_digest,quarantine,prepared.check)!=manifest['sha256']:
                 raise TaskError('TASK_FILE_DELETE_QUARANTINE_CHANGED')
             await session.complete_item(index,manifest)
-            deleted.append(source.name)
+            deleted.append(label)
             await finish_file_io(cleanup,quarantine)
         return AgentResult(summary='已删除 '+str(len(deleted))+' 个文件，原版本备份保留30天：\n'+'\n'.join(deleted),status='success')
     finally:

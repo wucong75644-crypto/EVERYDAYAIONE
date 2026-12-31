@@ -964,12 +964,14 @@ async def test_social_repair_does_not_restore_permission(setup):
 async def test_social_service_boundary(setup, monkeypatch, options, count, mode):
     from services.agent.crawler_tool_mixin import CrawlerToolMixin
     service = Mock()
-    service.execute = AsyncMock(return_value=SimpleNamespace(error=None, items=[]))
-    service.format_for_brain.return_value = "ok"
+    from services.crawler.models import CrawlPreview, CrawlResult
+    service.execute = AsyncMock(return_value=CrawlResult("wb"))
+    service.format_preview.return_value = CrawlPreview("未找到相关内容", 0, False)
     monkeypatch.setattr("services.crawler.service.CrawlerService", lambda: service)
     executor = MockHandlerExecutor(agent_domain="general", tool_entrypoint="model")
     executor._handlers["social_crawler"] = CrawlerToolMixin()._social_crawler
-    await executor.tool_runtime.execute("social_crawler", dict(platform="wb", keywords="春季, 文具", **options), call_id="ok")
+    result = await executor.tool_runtime.execute("social_crawler", dict(platform="wb", keywords="春季, 文具", **options), call_id="ok")
+    assert result.status == "empty" and result.metadata["total_found"] == 0
     service.execute.assert_awaited_once_with(platform="wb", keywords=["春季", "文具"], max_notes=count, crawl_type=mode)
 
 

@@ -8,3 +8,21 @@ def present(value):
     if not isinstance(value,dict):return value
     return {key:LABELS.get(item,item) if key in {'status','text_status','coverage','stop_reason'} and isinstance(item,str) else present(item)
             for key,item in value.items()}
+
+
+def coverage_metadata(result):
+    """Report only the requested scope, never infer completion from a last page."""
+    meta = {}
+    if not isinstance(result, dict):
+        return meta
+    coverage = result.get('coverage')
+    if isinstance(coverage, dict):
+        if coverage.get('scope') == 'requested_items' and type(coverage.get('complete')) is bool:
+            meta['coverage'] = 'complete' if coverage['complete'] else 'partial'
+        elif coverage.get('full_framework_ready') is False:
+            meta['coverage'] = 'partial'
+    elif coverage in ('outline_only', 'snippets_only') and result.get('items'):
+        meta['coverage'] = 'partial'
+    if 'next_cursor' in result or type(result.get('has_more')) is bool:
+        meta['pagination'] = {'has_more': bool(result.get('next_cursor')) or result.get('has_more') is True}
+    return meta

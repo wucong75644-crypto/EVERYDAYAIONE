@@ -60,6 +60,20 @@ class SandboxToolMixin:
             if _budget is not None and hasattr(_budget, "remaining"):
                 _timeout = min(_timeout, max(_budget.remaining, 5.0))
 
+            # Scheduled runs have a separate resource and delivery contract.
+            from services.tools.dispatcher import current_dispatch_call_id
+            from services.tools.runtime_context import check_kernel_submission, request_context
+            call_id = current_dispatch_call_id()
+            dispatched = call_id is not None or managed
+            scoped = getattr(self, "resource_access_boundary", None) is not None
+            bound = request_context(self, call_id=call_id) if dispatched or scoped else None
+            check_workspace = None
+            if bound is not None and bound.execution_mode == "interactive":
+                from services.sandbox.workspace_scope import check_current
+                from functools import partial
+                check_workspace = partial(check_current, self, bound)
+                check_workspace()
+
             # 路径协议:不再写 manifest(沙盒 get_file 已删除)
             # 仍维护 file_path_cache 状态(file_search/file_delete 用)
             from services.agent.file_path_cache import get_file_cache
@@ -79,13 +93,11 @@ class SandboxToolMixin:
                 kernel_manager=get_kernel_manager(),
                 **({"managed_task": True} if managed else {}),
             )
-            from services.tools.dispatcher import current_dispatch_call_id
-            from services.tools.runtime_context import check_kernel_submission, request_context
-            call_id = current_dispatch_call_id()
             if call_id and getattr(self, "execution_mode", None) in ("scheduled", "preflight"):
                 executor.scheduled_file_sources = getattr(self, "scheduled_file_sources", ())
-            if call_id is not None or managed:
-                bound = request_context(self, call_id=call_id)
+            if check_workspace is not None:
+                executor._check_workspace = check_workspace
+            if dispatched:
                 executor._before_managed_submit = lambda: check_kernel_submission(self, bound)
             binding = getattr(self, '_chat_source_bindings', {}).get(call_id)
             if binding is not None and binding[1]['mode'] == 'exact':

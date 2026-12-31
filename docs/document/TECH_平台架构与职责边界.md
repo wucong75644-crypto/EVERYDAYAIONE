@@ -86,6 +86,8 @@
 
 工具可直接调用，进度沿用执行事件，续写保留调用标识、回执和供应商协议所需状态。普通答复缺少公开正文且没有调用时，按已有空回复和交付恢复规则处理，不拿未交付文字补正文。专用文稿、结构化输出、任务评审和静默修复仍遵守各自协议。
 
+[公开正文边界](../../backend/services/public_output.py)由流式处理和模型适配器复用。启用工具的 [DashScope Chat Completions](../../backend/services/adapters/dashscope/chat_adapter.py) 按流保留尚未完整到达的协议标记前缀。已进入约定公开区域的 XML 示例作为正文交付。处理公开区域之前的保留标签时，不能把隔离片段两侧拼成虚假公开标记。排查同一输出偶尔消失时，对照单帧、任意位置切帧、混合工具增量与结束原因。
+
 **怎样定位正文来源？** [模型请求诊断](../../backend/services/agent/observability/model_request.py)在检查点 `_model_wire_history_v1` 最多保留最近 24 条请求记录。按轮核对请求的思考模式、实际参数及 `stream`。在已接入的 Responses 路径，分别比较正文与思考通道的增量、完成快照和网关输出的分片数、字符数与 SHA-256。不同阶段不要累加。摘要不含原文，缺少上游事件证据不能推断上游没有输出。网关输出发生在公开正文筛选之前。每轮最后一条请求上的 `turn_projection` 记录聊天引擎返回的本轮文本长度、摘要及有无工具调用。判断实际送达仍需核对用户收到的消息块。
 
 **本次请求实际提供了哪些工具？** 按[网关](../../backend/services/model_gateway.py)返回的请求与尝试 ID 对齐 `attempt_context` 中的[工具快照](../../backend/services/model_tool_offer.py)。聊天与[通用工具循环](../../backend/services/agent/tool_loop_executor.py)按轮重置 `consumed_attempt`，只查本轮消费的尝试。直接调用适配器的 `chat_sync` 没有网关身份。
@@ -93,7 +95,7 @@
 - `tool_offer` 为空表示缺证。有快照且 `tools` 为空表示本次未提供。按 `protocol` 对照原结构，`functions` 和 `hosted` 分列声明的函数与供应商工具。核对 `tool_choice` 的禁用、必选或指定目标后才能判断模型选择范围。快照仅留内存，不能替代调用权限或执行回执。
 - [聊天循环](../../backend/services/handlers/chat/execution_engine.py)与通用循环从消费的响应读取本次可选择的本地函数。`none`、空表、仅内置、缺证、传输异常和缺少参数定义均不授权本地调用。指定函数时只接受该目标，`required` 不增加可选项。退出信号、计划、预览与保存提案也受该边界约束。严格正文的宿主登记、已核实的内部交接和恢复原单沿用原生合同。
 - 请求范围提前拒绝时，每次调用仍有独立模型回执。公开步骤复用安全失败信息，未启动的请求直接显示未执行。只读时需按参数判断动作的工具等准入后再显示运行。相同输入、权限、版本和操作的连续拒绝可以汇总次数，已有步骤完成或失败后重新计数。内部控制、无权名称和原始参数不进入拒绝卡片。见[拒绝回执与历史对照](../../backend/tests/test_request_denial_projection.py)。
-- [聊天界面](../../frontend/src/components/chat/message/ToolStepGroup.tsx)将连续两次及以上的公开工具调用默认折叠，摘要显示调用数、当前动作、异常或待核实状态。正文、图片和其他可见内容分隔各组，待确认操作和带结果文件的步骤单独展示。展开可查看逐项回执，折叠不改变模型收到的结果或实际执行顺序。
+- [聊天界面](../../frontend/src/components/chat/message/ToolStepGroup.tsx)从首个公开工具调用起显示默认折叠的摘要。同组后续调用和状态变化更新同一条摘要，保留用户手动选择的展开或收起状态。摘要显示调用数、当前动作、异常或待核实状态。正文、图片和其他可见内容分隔各组，待确认操作和带结果文件的步骤单独展示。展开可查看逐项回执，折叠不改变模型收到的结果或实际执行顺序。
 - 查找入口自身须可用。同批按名和用途查询共享一次新鲜资格检查。`ready` 返回本次公开定义，`hosted` 仅说明供应商形式，`check_next_turn` 表示可尝试下轮加载。旧回执不能恢复授权。模型可直接调用本次提供的工具，按公开参数与短引用校验后仍须通过原生版本、权限、确认和派发检查。见[实调与查询对照](../../backend/tests/test_consumed_dispatch.py)。
 - 同名工具也要区分本地函数与供应商内置能力。[KIE](../../backend/services/adapters/kie/chat_adapter.py) 按定义来源区分，关闭内置搜索仍保留同名本地函数。推理模式、参数兼容及发送前拒绝条件查对应适配器。
 - KIE Chat 同步和流式请求按模型的函数调用能力传递历史。支持时，[历史消息模型](../../backend/services/adapters/kie/models.py)只从助手的 `tool_calls` 取原编号、函数类型、名称和原始参数字符串，从工具消息取 `tool_call_id`。同名调用按编号关联，不按返回顺序猜配。即使本轮没有提供工具，历史关联仍保留，也不授予新调用权限。不支持函数调用的模型不附加这两项。排查时对照[出站请求测试](../../backend/tests/test_kie_chat_history.py)核对实际消息与本轮工具列表。
@@ -118,6 +120,10 @@
 
 **定时任务已实现，执行环境不同。** 查 [任务接口](../../backend/api/routes/scheduled_tasks.py) 和聊天内任务管理的 [变更适配器](../../backend/services/scheduler/scheduled_task_change_adapter.py)，区分修改任务定义与执行一次任务。规划时由 [get_core_specs](../../backend/config/chat_tools.py) 提供核心定义，交给 [CapabilityRegistry.from_specs](../../backend/services/planner/registry.py)。[预检](../../backend/services/scheduler/scheduled_task_workflow.py) 保留名称查询接口。创建计划时复用一次目录解析的结果，先与固定 Skill 范围取交集，再按当前动作资格生成简短用途说明。此处不复制参数定义，计划验证仍由原能力目录负责。执行仍受批准时冻结的范围约束。[后台扫描](../../backend/services/background_task_worker.py)后由 [ScheduledTaskExecutor](../../backend/services/scheduler/task_executor.py) 调 [ScheduledTaskAgent](../../backend/services/agent/scheduled_task_agent.py)，经 [ToolLoopExecutor](../../backend/services/agent/tool_loop_executor.py) 使用共同工具运行时。检查授权快照、执行时权限和完成判定，再追运行记录、结果消息与 [投递 worker](../../backend/services/scheduler/delivery_worker.py)。无人值守不能靠模型补确认。
 
+[纯文字定时任务](TECH_定时任务可靠投递.md#纯文字定时任务)允许经核验的显式空工具范围，保留原审批、完成检查和交付规则。
+
+[删除与只读历史](TECH_定时任务可靠投递.md#删除与只读历史)沿用原变更单。迁移 416 后，任务删除以归档终止执行，历史摘要按当前权限查询。
+
 [原草稿确认](TECH_定时任务心跳系统.md#原草稿确认的时间校验)根据预检时保存的时间配置重新计算下次执行时间。排查确认失败时，先区分这条接口与聊天变更单，再按响应核对配置、权限和预检状态。
 
 定时方法由服务端按执行人锁定已审核版本和工具上限。预检身份及执行策略取自服务端，任务定义不能覆盖。候选与绑定沿用相同范围解释，多方法取交集后再验各自的必要能力。旧版仅列工具名的受限方法保留原配置校验。运行和恢复仍受当前权限限制，不能借用聊天授权。修改时省略方法保留原绑定，显式清空表示解绑。原绑定发生实质变化时，即使可用工具没变，直接提交也须经原审批流程。快照比较仅忽略每个固定方法内无序工具名的排列差异，方法次序、版本、身份和摘要仍严格核对。
@@ -133,6 +139,8 @@
 **聊天创建与能力预览**　[创建工具](../../backend/services/tools/definitions/skills.py)用 `task_modes` 声明使用入口。新建省略时用智能聊天，编辑省略保留原值。使用参考图无需改成图生图入口。[权限预览](../../backend/services/skills/chat_creation.py)按当前主体、工具目录和开关核对候选。预览单独返回，不计入候选内容摘要，不授予权限。查询失败仍可查看或取消候选。组织提交待审不代表已发布。
 
 **工具名称与能力**　[发现](../../backend/services/handlers/chat/discovery.py)与[用法查询](../../backend/services/handlers/chat/catalog_usage.py)区分调用名和已登记的能力标识。托管工具、动态连接和宿主控制工具不据名称生成能力。按当前调用定义核对示例，查询不会扩大工具范围。必需能力须在当前授权和声明范围内可用。
+
+[控制工具](TECH_工具可见性与发现盘点.md#内部控制的参数与回执)随当前请求、模式和任务版本投放。普通聊天允许模型自主选方法。宿主登记已核实的原生结果，不能引导模型补做分步模式的手动导入。审批、受理、原始执行和交付分别核对。
 
 **Skill 范围声明与编辑**　[元数据](../../backend/services/skills/contracts.py)的 `tool_scope` 缺省时沿用原版本的工具策略、名称和能力回退规则，不重算历史摘要。新声明中 `inherit` 继承当前宿主上限，`subset` 仅保留 `names` 列出的业务工具，`none` 不使用业务工具。三者都不能扩权。必需能力单独校验，缺项拒绝该方法，不强制调用工具。未知模式、显式空值和新旧范围混填均不按继承处理。激活、恢复和定时读取沿用 [范围求交](../../backend/services/skills/resolver.py)，不跳过版本、组织、当前授权或真实审批。编辑器与聊天候选共用声明，旧稿未指定变更时保留原限制。用户选中的回复只作为助手资料，服务端核对会话归属和正文摘要。模型提出候选，平台展示范围、必要能力、模板与附件摘要，确认时核对版本和清单。个人确认按既有权限生效，组织保存草稿，平台申请走审核。
 
@@ -182,15 +190,17 @@
 
 ### 从能力到真实调用
 
-1. **定义与发现已实现。** [definitions](../../backend/services/tools/definitions/) 生成 [ToolSpec](../../backend/services/tools/spec.py)。[catalog](../../backend/services/tools/catalog.py) 区分静态定义、含受开关控制连接器的运行目录和包含关闭能力的能力映射。[聊天配置](../../backend/config/chat_tools.py) 按组织、领域和模式选择核心工具，[展示器](../../backend/services/tools/legacy.py) 从同一目录选取开关允许的 Skill 编辑工具。[聊天初始化](../../backend/services/handlers/chat/stream_setup.py) 只保存经初始上下文筛选的候选名称。每轮在宿主上限内复核身份与权限，[prepare_tool_turn](../../backend/services/handlers/chat/tool_loop.py) 将候选和已发现名称交给 [ToolRegistry.resolve](../../backend/services/tools/registry.py)，按本轮上下文与策略筛选后生成新的工具定义。临时拒绝不改写宿主上限。Skill、任务阶段和宿主控制还会增减本轮定义。检查最终发给 [适配器](../../backend/services/adapters/) 的 schema，不能从注册或发现推断授权。
+1. **定义与发现已实现。** [definitions](../../backend/services/tools/definitions/) 生成 [ToolSpec](../../backend/services/tools/spec.py)。[catalog](../../backend/services/tools/catalog.py) 区分静态定义、含受开关控制连接器的运行目录和包含关闭能力的能力映射。[聊天配置](../../backend/config/chat_tools.py) 按组织、领域和模式选择核心工具，[展示器](../../backend/services/tools/legacy.py) 从同一目录选取开关允许的 Skill 编辑工具。[聊天初始化](../../backend/services/handlers/chat/stream_setup.py) 只保存经初始上下文筛选的候选名称。每轮在宿主上限内复核身份与权限，[prepare_tool_turn](../../backend/services/handlers/chat/tool_loop.py) 将候选和已发现名称交给 [ToolRegistry.resolve](../../backend/services/tools/registry.py)，按本轮上下文与策略筛选后生成新的工具定义。临时拒绝不改写宿主上限。Skill、任务阶段和宿主控制还会增减本轮定义。检查[适配器](../../backend/services/adapters/)实际发出的定义与选择限制，不能从注册或发现推断授权。
+
+   **发送前复核与响应后执行**　每次尝试先按当前权限收窄工具。对支持同名替换的 [DashScope 聊天流](../../backend/services/adapters/dashscope/chat_adapter.py)，[网关](../../backend/services/model_gateway.py)须在重试策略和请求方的准备步骤结束后，按适配器本次确定的协议、工具来源和 `tool_choice` 复核[历史说明](../../backend/services/task_execution/control_hints.py)。复核与发包共用同一次工具转换结果。每次重试从受控输入重新准备，不把某次收窄写回原始回执。预备定义只供本次请求使用，不能提前登记为[实发快照](../../backend/services/model_tool_offer.py)。即使准备成功，也须等到消费响应时核实实际提供的工具，并在执行前另查权限。
 
    [用途查找](../../backend/services/handlers/chat/content_tools.py)先核当前可见范围，再按名称、能力标识或受审的动作、对象、用途和别名返回至多五个候选。动作说明和检索资料共用当次权限结果，排除资料不参与正向评分。已提供的定义在精确查找时与当前权限取交集。未迁移项沿用兼容检索，各工具在资料通过复验后再退出旧入口。查找不派发业务操作，排序不决定调用次序，模型仍可直接使用已提供且获准的工具。
 
-   [只读目录](../../backend/services/handlers/chat/catalog_browse.py)与用途查找共用 `find_available_tools`。单传 `query` 沿用候选流程。传 `mode=browse` 列当前可见主分组（无组用领域），带 `category` 按工具名列摘要，每页最多五项。模型决定是否浏览和续页，保持分类并将 `next_cursor` 作为 `cursor` 传回，末页不返回游标。游标自首页起有效十五分钟，逐次核验身份、任务、会话、范围及可见定义。失效时可去掉游标重新浏览。目录不登记候选，不提供业务分页凭据。`available` 表示可查找，`ready`、`hosted`、`prerequisite` 分别标识已提供、托管和缺前置。重试时不再可见的页面缩为历史标记。
+   [只读目录](../../backend/services/handlers/chat/catalog_browse.py)与用途查找共用 `find_available_tools`。单传 `query` 沿用候选流程。传 `mode=browse` 列当前可见主分组（无组用领域），带 `category` 按工具名列摘要，每页最多五项。模型决定是否浏览和续页，保持分类并将 `next_cursor` 作为 `cursor` 传回，末页不返回游标。游标自首页起有效十五分钟，逐次核验身份、任务、会话、范围及可见定义。失效时可去掉游标重新浏览。目录不登记候选，不提供业务分页凭据。`available` 表示可查找，`ready`、`hosted`、`prerequisite` 分别标识已提供、托管和缺前置。重放时若目录项已不可见，或原有本地、托管状态不再成立，整页缩为历史标记，不能删改个别条目后沿用原分页边界。
 
-   [按动作查用法](../../backend/services/handlers/chat/catalog_usage.py)沿用 `find_available_tools`，传 `mode=usage`、`tool` 和可选的 `action`。仅对本轮实际提供的本地工具返回当前权限内的参数。未知及无权的工具或动作统一返回 `unavailable`。查阅不登记候选、不派发业务、不改变审批状态。模型可直接调用已提供且获准的工具。返回的 `version` 标识定义与用法内容，不能充当执行凭据。[重试准备](../../backend/services/handlers/chat/stream_setup.py)按当次范围重新比对，失效的历史用法只保留 `historical` 标记。见[用法复核](TECH_工具可见性与发现盘点.md#按动作查用法)。
+   [按动作查用法](../../backend/services/handlers/chat/catalog_usage.py)沿用 `find_available_tools`，传 `mode=usage`、`tool` 和可选的 `action`。仅对本轮实际提供的本地工具返回当前权限内的参数。未知及无权的工具或动作统一返回 `unavailable`。查阅不登记候选、不派发业务、不改变审批状态。模型可直接调用已提供且获准的工具。返回的 `version` 标识定义与用法内容，不能充当执行凭据。[请求准备](../../backend/services/handlers/chat/stream_setup.py)按当次范围重新比对。仍由供应商托管且用法页一致时，保留托管说明，不附本地参数和样例。本地与托管互换、撤权或用法失效时，旧页只保留 `historical` 标记。见[用法复核](TECH_工具可见性与发现盘点.md#按动作查用法)。
 
-   [候选加载](../../backend/services/handlers/chat/discovery.py)以本次实际发送的定义和当前权限为准。用途命中逐项区分已提供、托管、缺前置、待下轮核验。仅待加载项新登记名称与定义摘要。源或定义变更后旧候选不自动加载，缺少摘要的历史记录仍可查证，模型可以再次发现。检查点不授予执行权，独立读取按原请求边界复核。重试时旧候选不能在适配器确认实发前升级为可调用。结果批次内只复用按需构建的能力映射，不复用授权决定。
+   [候选加载](../../backend/services/handlers/chat/discovery.py)以本次实际发送的定义和当前权限为准。用途命中逐项区分已提供、托管、缺前置、待下轮核验。仅待加载项新登记名称与定义摘要。源或定义变更后旧候选不自动加载，缺少摘要的历史记录仍可查证，模型可以再次发现。检查点不授予执行权，独立读取按原请求边界复核。重试逐项核对混合结果，旧候选不能在适配器确认实发前升级为可调用。精确查询的托管命中可能没有工具行，须从同批唯一配对的查询定位目标，再按本次声明和权限复核。结果批次内只复用按需构建的能力映射，不复用授权决定。
    - 账号和定时管理工具先过名称资格，再由 [ToolPolicy.offered_actions](../../backend/services/tools/policy.py) 使用[领域动作事实](../../backend/services/tools/action_rules.py)和当前模式决定可展示的操作。[公开定义和候选说明](../../backend/services/tools/model_contracts.py)使用同一结果，只修改本次生成的参数。精确查询和新调用仍以本次消费的实际定义为准。回归对照见[动作资格测试](../../backend/tests/test_action_offers.py)。
    - 普通定时与预检的账号工具只提供六项读取，含只在读取间选择的 `auto`。点赞属于写入。交互入口具备确认渠道和归属范围时可展示需审批动作，执行时仍要核对实际调用编号、账号、对象和参数。专用定时发布由受审工作进程消费精确授权，不向模型开放。
    - 定时管理工具在只读范围内仅保留 `list`。其结果是时间、状态和短 ID 等摘要，不能据此认定时区、版本和完整配置。其他动作按[直提条件](../../backend/services/tools/action_rules.py)区分提案与可申请提交，创建表单、归属、同名选择、版本和批准仍由[任务管理](../../backend/services/scheduler/chat_task_manager.py)与变更单核验。只有生效回执才能证明配置已改变。
@@ -210,6 +220,8 @@
    - [普通图片调用](../../backend/services/task_execution/request_resolution.py)按本次实参核验来源。展示原图要有明确的 show_image 调用和可访问的真实引用，view_image 只供模型查看。无底图的独立新绘不继承之前看过的底图或稿件。新对话不按已查看的数量自动构造生成批次。[进度](../../backend/services/task_execution/completion.py)按当前输入对应的原生操作和已发布图片计算，受理、完成和状态未知分开处理。
    - **分批策划。** 对声明阶段范围的方法，[阶段退出](../../backend/services/task_execution/direct_loop.py)核对实际已提交产物与当前交付回执。首批成功但交付未完成时保留方法，完成后按绑定解除阶段限制。退出阶段不替代生图授权。已有稿件保留来源，后续按实际版本和条目引用。
    - **结构化新稿保存。** 当本轮存稿协议提供 `text` 与 `document` 两种写法时，[保存参数校验](../../backend/services/task_execution/save_parameter_repair.py)对含对象型 `document` 的新稿仅忽略并列的 `text=""` 占位。含 `base`、`message_source`、`updates` 或 `shared_block_ops` 时不适用。保留原始调用记录，继续校验结构、正文、素材与授权。展示不代表保存成功，修参仍不得改写已展示正文。见[首轮提交回归](../../backend/tests/test_initial_save_wire.py)。
+   - **保存参数出错。** [新稿截断与多余闭合符](TECH_JSON首轮取证与图片绑定统一方案_20261202.md#新稿截断与多余闭合符)分别走续写和模型确认修复。
+
    - **普通聊天跨轮选稿生图。** 用户续写多个独立方案时，模型用 `save_task_text` 分项保存完整执行内容和所用素材。若历史消息只有概览，先回读原文或补全并保存稿件，不能从表格序号推定已有执行稿。用户选定第二稿时，模型从[当轮稿件目录](../../backend/services/task_execution/content_reference_catalog.py)引用当前版本和对应条目。新调用中，若该条目自身有标为 `input` 的块，可省略 `block_ids`，[生图参数编译](../../backend/services/task_execution/content_objects.py)取该条目和共享部分的全部 `input`，排除 `display`。显式选块须与这组输入一致。Markdown 条目自身没有 `input` 时仍须显式选块。旧版回放沿用原规则。选稿不代替授权和审批。[跨轮回归](../../backend/tests/test_reference_followup_chain.py)对照省略和显式传入块编号时的任务接回。
    - [接回事务](../../backend/migrations/395_agent_followup_evidence.sql)在原租约下核对根任务、窗口和输入摘要。任务级接回只在可核来源唯一时转移执行权。多个任务时按本批操作的真实稿件引用核对同一根，读取顺序和目录排序不指定接回对象。新稿件编号包含根任务的身份。待确认项按各根当前版本展示，批准只对实际核实的稿件和条目生效。事务按先后拼接原任务与本轮的收件箱和处理游标，保留事件归属及附件。合成接回事件不覆盖真实追加。交接前若有插话，安全点或事务锁内核验原输入前缀和新增事件，停止未提交的提议。由原执行者投递新增输入，交给模型重新决定。模型可单独接回、直接引用稿件或在同批提出其他调用。显式接回和实际引用共用同一次交接；没有控制调用时不生成控制编号。宿主按调用编号核对回执，交接前不派发业务调用。同批待办随原输入保存，接回后仅在输入未变化且接回事件尚未处理时，核对原参数摘要并按当前权限、资源、版本和审批复验。失权或新增输入不沿用旧提议。接回在本地确定失败时，无依赖且获准的读取可继续。交接结果不明时先核对执行权和原单。插话使未提交接回和待办逐项作废，保留完整调用声明、拒绝及已执行结果。在首个可恢复检查点用 `_task_resume_attempt` 绑定调用编号、实际引用子集、来源、输入和参数摘要。稿件记录 `_content_response_v1` 保留材料和交付证据，不能独立恢复派发。数据库只核对本次凭据、原声明、回执和引用事实，无关查询不要求带稿件。中断恢复先核对实际执行权和来源，未转移且输入未变时复用原提议，已转移时只接续尚未处理的待办。事务按锁定检查点中的本次编号核对唯一声明与回执，并验证作废提议属于已处理输入的严格前缀。调用排列和回执位置不改变接回资格。原提议保留供追溯，不能再次派发。当前携带的调用仍核对完整输入版本、提议摘要和实际引用。归属或游标矛盾仍报错。按稿件接回另核提议、引用版本和条目，交接不派发。恢复后按原参数重新验证，归属矛盾时拒绝执行。
    - [原单恢复](../../backend/services/task_execution/image_operations.py)按原操作标识读取已受理回执，结果不明先对账。已完成项只有在后发用户输入中明确提出重做时才绑定新的请求标识。重试不增加订单，其他条目的等待、权限和费用核验保持独立。
@@ -232,7 +244,7 @@
    - **模型能否继续。** [保存参数错层](../development/CONTENT_BLOCKS_PROTOCOL.md)按本轮定义给模型受限补丁。生成图片时误用展示块、漏选执行块可反馈给模型修正，素材选择与绑定不符时提示重读来源。[选稿提议](../../backend/services/task_execution/selection_offer.py)区分可修正的批次、参数、稿号错误与必须停用旧提议的定义变化、选择失效。仅在允许范围内继续，不能借修正重写正文、修改授权或重发已受理任务。
    - **执行与交付分开核对。** 普通工具返回错误时，已有公开错误码优先。其余受支持的建议可提示询问用户或升级处理。无法确认安全重试时，将重试建议收窄为核实状态。建议不授予执行权。[沙盒](../../backend/services/sandbox/executor.py)按下载地址、仅工作区路径、仅生成记录分别统计文件和图片。计算成功仍可能缺少下载地址，不能声称全部交付或重跑整段代码。
    - **核实反馈是否进入请求。** [模型请求记录](../../backend/services/agent/observability/model_request.py)在协议转换后、发送前，将上一轮调用的 `call_sha256`（DashScope 转换过长或保留编号时用 `wire_call_sha256`）与下一轮 `tool_feedback` 的 `call_sha256` 比对，用 `result_sha256` 比对最终工具输出。每个请求最多取最近 16 条带调用编号的工具回执，紧凑历史保留最近 24 次请求。指纹不含原文，缺记录不能直接判定漏发。另核实上游响应、模型后续提议及实际业务回执，不能仅凭本地消息或请求指纹判定模型已纠正。
-   - [按公开错误查恢复案例](TECH_工具可见性与发现盘点.md#按公开错误查恢复案例)沿用 `find_available_tools` 的只读入口。模型决定是否查阅、如何修正和是否继续。[宿主](../../backend/services/handlers/chat/catalog_recovery.py)关联当前输入的结构化错误回执，核对主体、工具、动作、公开错误标识和实发定义。错误类别、模型自述及处理器返回成功均不能单独证明业务结果。原调用与查例请求各有调用编号。原回执只在当前输入的执行流内关联，不从对话文本或检查点重建。[重放](../../backend/services/handlers/chat/stream_setup.py)按查例请求编号核实页面摘要、输入范围、当前权限和用法版本。页面提及图片查单时还要核对本轮是否仍提供对应字段。缺少凭据的旧页只保留历史标记。查例不占用或补充业务纠错次数，混批时业务调用仍按原目标计数。
+   - [按公开错误查恢复案例](TECH_工具可见性与发现盘点.md#按公开错误查恢复案例)沿用 `find_available_tools` 的只读入口。模型决定是否查阅、如何修正和是否继续。[宿主](../../backend/services/handlers/chat/catalog_recovery.py)关联当前输入的结构化错误回执，核对主体、工具、动作、公开错误标识和实发定义。错误类别、模型自述及处理器返回成功均不能单独证明业务结果。原调用与查例请求各有调用编号。原回执只在当前输入的执行流内关联，不从对话文本或检查点重建。[重放](../../backend/services/handlers/chat/stream_setup.py)按查例请求编号核实页面摘要、输入范围、当前权限和用法版本。页面提及图片查单时还要核对本轮是否仍提供对应字段。原本地工具改由供应商托管后，不能继续展示原本地恢复案例。缺少凭据的旧页只保留历史标记。查例不占用或补充业务纠错次数，混批时业务调用仍按原目标计数。
 6. **缓存限于有条件的复用。** [独立循环助手](../../backend/services/agent/tool_loop_helpers.py) 传入 [ToolResultCache](../../backend/services/agent/tool_result_cache.py) 的路径按策略、参数、有效期、大小与结果完整性判断，命中仍检查资源。聊天的 `ChatToolMixin` 调用运行时传生命周期，不能据此假定它也传入同一个缓存。新鲜读取、失败、不确定结果和有状态的沙盒代码不能当普通成功缓存复用。模型上下文缓存、跨调用结果复用和同一操作的持久回放分开查。
 
 ### 工具审计与聊天积分
@@ -247,7 +259,11 @@
 
 迁移保持四参函数、现有签名及权限。旧[直扣路径](../../backend/services/handlers/chat_handler.py)和历史流水缺少可靠关联时保留未知，不按时间、模型或金额猜单，不回填。受控回退使用 `399_chat_credit_task_link_rollback.sql` 恢复 398 的两个函数定义，保留已写关联和账务事实，回退后的新流水不再保证有任务编号。
 
+[旧回执的兼容边界](../../backend/services/agent/stop_policy.py)以结构化执行状态判断。未提供可信回执的旧错误不能从文案推断重试资格。已受理或结果未知时，不允许通过换一个调用编号重复写入。收到 `check_state` 时只使用能关联原操作的有效查询入口。没有此类入口时说明无法核实，不能伪造结果或自行重发。
+
 ### 工具结果与业务状态
+
+[知识结果](../../backend/services/knowledge_workspace/model_view.py)只按实际范围投影。命中片段、目录、全部请求条目、整个框架分别核实。个人 Skill 列表和知识查询用结构化分页事实标明后页。模型收到摘要与平台拿到完整范围是两项检查。网页搜索扣留或截断来源时标出部分覆盖，不能把来源上限当成有效来源总数。
 
 判断一次调用发生了什么，先取同一请求、同一次尝试的原回执。模型根据回执和用户目标决定是否继续、如何选路。宿主保留调用证据，领域工具报告实际结果，平台按[公开字段](../../backend/schemas/tool_facts.py)传递[业务事实](../../backend/services/tools/business_facts.py)。工具名称预览、处理器启动、业务受理、产物可用和渠道送达分别取证。消息结束不能证明用户目标已达成。
 
@@ -328,6 +344,8 @@ RUN_CONVERSATION_ACTOR_DB_TEST=1 python -m pytest -q tests/test_message_writer_c
 对照用例见[聊天计数](../../backend/tests/test_task_requirement_coverage_31.py)、[定时目标](../../backend/tests/test_scheduled_goals_31.py)和[交付判定](../../backend/tests/test_scheduled_delivery_32.py)。
 
 ### 聊天局部失败与停止范围
+
+检查[派发前拒绝](../../backend/services/handlers/chat/execution_engine.py)时，按调用编号读取模型收到的回执正文。改选目标时，若原操作或完整执行范围无法核实，返回 `REQUEST_TARGET_ACTION_REQUIRED`，目标动作未执行。元数据重复记录同一码不代表发生多次拒绝。文件访问返回 `RESOURCE_ACTION_DENIED` 时仍须另查处理器是否启动，不能仅凭错误码推断派发阶段。见[文件访问与异常用例](../../backend/tests/test_tool_execution.py)。
 
 同批查询一项失败时，先核对哪些动作已发生，再决定下一轮能否继续。派发前按[真实引用和共同确认](../../backend/services/handlers/chat/content_tools.py)阻止依赖项。结果返回后，[聊天引擎](../../backend/services/handlers/chat/execution_engine.py)按原调用配齐拒绝、复用和处理器回执，再核对[失败范围](../../backend/services/handlers/chat/failure_scope.py)。
 

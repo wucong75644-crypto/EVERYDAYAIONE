@@ -189,3 +189,140 @@ async def test_canonical_interval_snapshot_normalization_is_idempotent():
     bad={**canonical_input,'cron_expr':'0 9 * * *'}
     with pytest.raises(ScheduledTaskChangeError,match='不一致'):
         await adapter.normalize(NormalizeRequest(context=context,proposed_snapshot=bad))
+
+
+async def _monitor_payload(coverage, observations, history, policy=POLICY):
+    db = MagicMock()
+    query = db.table.return_value
+    for name in ('select','eq','order','limit','gte','lte'):
+        getattr(query, name).return_value = query
+    query.execute.side_effect = [
+        SimpleNamespace(data=[]),
+        SimpleNamespace(data=[{'observations':history}]), SimpleNamespace(data=[]),
+        SimpleNamespace(data=[{'notification_state':{'previous':True}}]),
+    ]
+    db.rpc.return_value.execute.return_value = SimpleNamespace(data={'outcome':'completed','push_status':'skipped'})
+    result = _result()
+    result.observations = observations
+    result.completion_gate = {'passed':True, 'coverage':coverage}
+    executor = ScheduledTaskExecutor(db)
+    executor._push_ws_event = AsyncMock()
+    with patch('services.scheduler.task_executor.datetime') as clock:
+        clock.now.return_value = NOW
+        await executor._on_success({**_task(),'notification_policy':policy},'run',result,NOW-timedelta(minutes=1))
+    return db.rpc.call_args.args[1]
+
+
+@pytest.mark.parametrize('history', [[], [row(100,-60)]])
+async def test_partial_text_without_result_cannot_seed_or_notify(history):
+    goals = [{'kind':'text','matched':1}, {'kind':'result','matched':0}, {'kind':'source','matched':0}]
+    payload = await _monitor_payload({'partial_delivery':True,'goals':goals}, [row(900)], history)
+    last = payload['p_last_result']
+    assert last['observations'] == [] and last['text'] == _result().text
+    assert last['notification_decision']['status'] == 'incomplete'
+    assert last['notification_decision']['state'] == {'previous':True}
+    assert payload['p_deliveries'] == []
+
+
+@pytest.mark.parametrize('goals', [
+    [{'kind':'result','matched':1}], [{'kind':'result','matched':0},{'kind':'read','matched':1}],
+    [{'kind':'result'}], [{'kind':'source','matched':0}], [{'kind':'result','matched':False}],
+    [{'kind':'result','matched':0},{'kind':'legacy','matched':0}], None,
+])
+async def test_other_evidence_and_old_shapes_preserve_baseline(goals):
+    payload = await _monitor_payload({'partial_delivery':True,'goals':goals}, [row(900)], [])
+    last = payload['p_last_result']
+    assert last['notification_decision']['status'] == 'baseline'
+    assert len(last['observations']) == 1 and not payload['p_deliveries']
+
+
+@pytest.mark.parametrize('extreme', [10**307, 1e307])
+async def test_percent_overflow_is_local_and_not_saved_as_baseline(extreme):
+    policy = dict(POLICY, comparison='percent')
+    invalid = row(extreme)
+    assert evaluate(policy, [invalid], [row(1,-60)], {}, NOW)['status'] == 'incomplete'
+    payload = await _monitor_payload({}, [invalid, row(7,identity='ok')],
+                                     [row(1,-60), row(1,-60,'ok')], policy)
+    last = payload['p_last_result']
+    assert [item['entity_id'] for item in last['observations']] == ['ok']
+    assert last['notification_decision']['counts'] == {'matched':1,'incomplete':1}
+    assert len(payload['p_deliveries']) == 1
+
+
+async def test_native_metric_proof_is_required_even_with_source_or_model_attestation():
+    from services.scheduler.monitoring import METRIC_NOTICE, notification_text
+
+    forged = {**row(900), 'metric_status': {'likes': 'verified'}}
+    payload = await _monitor_payload({'goals': [{'kind': 'read', 'matched': 1}]}, [forged], [row(100, -60)])
+    last = payload['p_last_result']
+    assert last['observations'][0]['metric_status'] == {'likes': 'unverified'}
+    decision = last['notification_decision']
+    assert decision['matches'][0]['comparison_status'] == 'unverified'
+    assert decision['verification_notice'] == METRIC_NOTICE
+    assert METRIC_NOTICE in notification_text({**_task(), 'notification_policy': POLICY}, decision)
+
+
+@pytest.mark.parametrize('changed', ['value', 'instant', 'entity', 'evidence', 'conflict', 'cached', 'exact'])
+def test_metric_proof_requires_exact_original_read_and_comparison_baseline(changed):
+    from services.scheduler.monitoring import mark_observations
+    from tests.test_scheduled_delivery_32 import gate
+    from tests.test_scheduled_goals_31 import compile_plan, target, receipt, proof
+
+    original = dict(row(900), **proof('hit', kind='read', fresh=True))
+    if changed == 'value':
+        original['metrics'] = {'likes': 899}
+    if changed == 'instant':
+        original['collected_at'] = row(900, -1)['collected_at']
+    if changed == 'entity':
+        original['entity_id'] = 'different'
+    if changed == 'evidence':
+        original.pop('metrics')
+    evidence = [original]
+    if changed == 'conflict':
+        evidence.append(dict(original, metrics={'likes': 901}))
+    pair = compile_plan(target('hit'), required=True)
+    checked = gate(pair, receipt(*evidence, tool_call_id='original',
+                                 dispatch='cached' if changed == 'cached' else 'started'))
+    observations = [row(900)]
+    mark_observations(observations, checked)
+    assert observations[0]['metric_status']['likes'] == ('verified' if changed == 'exact' else 'unverified')
+    # An old, unverified baseline cannot validate a difference.
+    match = evaluate(POLICY, observations, [row(100, -60)], {}, NOW)['matches'][0]
+    assert match['comparison_status'] == 'unverified'
+
+
+@pytest.mark.parametrize('other', ['source', 'revision', 'period', 'same_receipt', 'approved'])
+def test_metrics_must_come_from_the_read_that_met_the_approved_goal(other):
+    from services.scheduler.monitoring import mark_observations
+    from tests.test_scheduled_delivery_32 import gate
+    from tests.test_scheduled_goals_31 import compile_plan, target, receipt, proof
+
+    plan = compile_plan(target('approved', kind='read', revision='v1', period='today'), required=True)
+    anchor = proof('approved', kind='read', fresh=True, revision='v1', period='today')
+    reading = {**row(900), **anchor}
+    if other in ('source', 'same_receipt'):
+        reading.update(proof('unrelated', kind='read', fresh=True))
+    elif other in ('revision', 'period'):
+        reading[other] = 'different'
+    calls = ([receipt(anchor, reading, tool_call_id='combined')] if other == 'same_receipt' else
+             [receipt(anchor, tool_call_id='first'), receipt(reading, tool_call_id='next')])
+    checked = gate(plan, *calls)
+    assert checked['passed']
+    observations = [row(900)]
+    mark_observations(observations, checked)
+    assert observations[0]['metric_status']['likes'] == ('verified' if other == 'approved' else 'unverified')
+
+
+def test_monitoring_comparison_requires_two_independently_approved_reads():
+    from services.scheduler.monitoring import mark_observations
+    from tests.test_scheduled_delivery_32 import gate
+    from tests.test_scheduled_goals_31 import compile_plan, target, receipt, proof
+
+    plan = compile_plan(target('original', kind='read'), required=True)
+    baseline, current = row(100, -60), row(900)
+    for sample in (baseline, current):
+        reading = {**sample, **proof('original', kind='read', fresh=True)}
+        checked = gate(plan, receipt(reading, tool_call_id=sample['collected_at']))
+        mark_observations([sample], checked)
+    decision = evaluate(POLICY, [current], [baseline], {}, NOW)
+    assert decision['matches'][0]['comparison_status'] == 'verified'

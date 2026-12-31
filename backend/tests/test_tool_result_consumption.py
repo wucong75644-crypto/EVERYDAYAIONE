@@ -214,6 +214,23 @@ async def test_live_chat_protocol_matches_main(setup,case,transport,monkeypatch)
         expected['checkpoint']['content_blocks'][0]['_workspace_sources'] = source
         expected['checkpoint']['messages'][-1]['content'][1]['_workspace_image'] = [
             cp['messages'][0]['tool_call_id'], raw._resource_ref]
+    if case == 'sandbox':
+        from dataclasses import replace
+        from services.tools.resource_access import ResourceAccessBoundary, project_workspace_receipts
+        cp = actual['checkpoint']
+        source = {'kernel_workspace': True, 'sources': None}
+        context = executor.tool_runtime.context('call')
+        visible, steps = project_workspace_receipts(context, cp['messages'], cp['content_blocks'], wire=True)
+        assert visible == expected['checkpoint']['messages']
+        assert steps == expected['checkpoint']['content_blocks']
+        revoked = replace(context, resource_access=ResourceAccessBoundary((), 'revoked', True).as_dict())
+        hidden, closed = project_workspace_receipts(revoked, cp['messages'], cp['content_blocks'], wire=True)
+        assert closed[0]['status'] == steps[0]['status']
+        assert all(value not in str((hidden, closed)) for value in
+                   ('沙盒完成', 'print(1)', 'download.png', 'graph LR', '_workspace_sources'))
+        for key in ('messages', 'content_blocks'):
+            assert cp[key][0]['_workspace_sources'] == source
+            expected['checkpoint'][key][0]['_workspace_sources'] = source
     assert actual == expected
     assert isinstance(results[0][1],ToolResult)
     assert results[0][1].raw is raw

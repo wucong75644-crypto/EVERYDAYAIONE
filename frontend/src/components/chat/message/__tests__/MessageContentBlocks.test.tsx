@@ -545,3 +545,33 @@ it.each(['uncertain', 'acceptance_unknown', 'outcome_unknown'])('surfaces %s and
   expect(group).toHaveTextContent('状态待核实');
   expect(group).toHaveTextContent('1 项异常');
 });
+
+it('updates the first action in place and keeps the chosen disclosure when calls arrive', () => {
+  const view = (...statuses: string[]) => {
+    const message = normalizeMessage({
+      id: 'first', conversation_id: 'c', role: 'assistant', status: 'streaming',
+      content: statuses.map((status, i) => ({
+        type: 'tool_step', tool_name: 'file_search', tool_call_id: String(i), status,
+        output: i === 0 ? '首项内容' : undefined,
+      })),
+    });
+    return <MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
+      isStreaming isRegenerating={false} textContent="" onImageClick={vi.fn()} />;
+  };
+  const { rerender } = render(view('running'));
+  const summary = screen.getByRole('button', { name: /查找文件.*执行中/ });
+  expect(summary).toHaveAttribute('aria-expanded', 'false');
+  fireEvent.click(summary);
+  expect(screen.queryByText('首项内容')).toBeNull();
+  rerender(view('completed'));
+  expect(screen.getByText('首项内容')).toBeVisible();
+  rerender(view('completed', 'running'));
+  expect(screen.getByRole('button', { name: /2 次工具调用/ })).toBe(summary);
+  expect(summary).toHaveAttribute('aria-expanded', 'true');
+  fireEvent.click(summary);
+  rerender(view('completed', 'completed', 'error'));
+  expect(summary).toHaveAttribute('aria-expanded', 'false');
+  expect(summary).toHaveTextContent('3 次工具调用');
+  expect(summary).toHaveTextContent('1 项异常');
+  expect(screen.queryByText('首项内容')).toBeNull();
+});

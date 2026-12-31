@@ -79,17 +79,24 @@ class ChatToolResultMixin:
                 result = result.with_model_content("chat", content)
         display = result.display["text"]
         # Progress is sent before the chat transcript is assembled, including cache hits.
-        from services.tools.resource_access import workspace_result
+        from services.tools.resource_access import computation_view, workspace_result
         from services.file_resources import workspace_view
         sources = result.workspace_sources
         facts = result.business_facts()
-        if not result.is_failure and (sources or workspace_result(context.tool_name)):
+        view = None
+        if result.kind == 'agent' and context.tool_name in ('file_analyze', 'code_execute'):
+            view = computation_view(context.execution_context, sources,
+                                    kernel=context.tool_name == 'code_execute',
+                                    isolated=result.metadata.get('isolated_file_analysis') is True)
+        elif not result.is_failure and (sources or workspace_result(context.tool_name)):
             view = workspace_view(context.execution_context, sources)
-            if view.replacement is not None:
-                display = view.replacement
-                if not view.verified_empty:
-                    from services.tools.business_facts import restricted_facts
-                    facts = restricted_facts()
+        if view and view.replacement is not None:
+            display = view.replacement
+            if view.protected_output:
+                result = result.with_model_content("chat", display)
+            if not view.verified_empty:
+                from services.tools.business_facts import restricted_facts
+                facts = restricted_facts()
         ChatToolResultMixin._stage_change_set(self, result.metadata)
         fields = result.audit_fields()
         if result.display["terminal_form"]:

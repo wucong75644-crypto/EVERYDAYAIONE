@@ -9,6 +9,7 @@ import { scheduledTaskService } from '../../../services/scheduledTask';
 import type { ScheduledTask } from '../../../types/scheduledTask';
 
 const fetchTasks = vi.fn();
+const clear = vi.fn();
 vi.mock('react-hot-toast', () => ({ toast: { success: vi.fn() } }));
 
 vi.mock('framer-motion', () => ({
@@ -18,7 +19,7 @@ vi.mock('framer-motion', () => ({
 
 vi.mock('../../../stores/useScheduledTaskStore', () => ({
   useScheduledTaskStore: (selector: (state: Record<string, unknown>) => unknown) => selector({
-    tasks: [], loading: false, fetchTasks,
+    tasks: [], loading: false, fetchTasks, clear,
   }),
 }));
 
@@ -33,6 +34,7 @@ vi.mock('../../../services/scheduledTask', () => ({
 vi.mock('../TaskList', () => ({
   TaskList: ({ onChangeRequested }: { onChangeRequested: (op: string, task: ScheduledTask) => Promise<void> }) => <div data-testid="task-list">任务列表
     <button onClick={() => void onChangeRequested('pause', {id:'task-1',revision:'1',name:'日报'} as ScheduledTask)}>暂停日报</button>
+    <button onClick={() => void onChangeRequested('delete', {id:'task-1',revision:'1',name:'日报'} as ScheduledTask)}>删除日报</button>
   </div>,
 }));
 
@@ -45,7 +47,10 @@ vi.mock('../TaskForm', () => ({
 }));
 
 vi.mock('../../chat/message/ChangeSetCard', () => ({
-  default: ({ changeSetId }: { changeSetId: string }) => <div>变更卡片:{changeSetId}</div>,
+  default: ({ changeSetId, onChangeSetUpdated }: { changeSetId: string; onChangeSetUpdated: (row: ChangeSet) => void }) => <>
+    <div>变更卡片:{changeSetId}</div>
+    <button onClick={() => onChangeSetUpdated(makeChangeSet({ operation: 'delete', status: 'applied' }))}>核实已删除</button>
+  </>,
 }));
 
 function makeChangeSet(overrides: Partial<ChangeSet> = {}): ChangeSet {
@@ -64,6 +69,17 @@ describe('ScheduledTaskPanel ChangeSet recovery', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(changeSetService.listActive).mockResolvedValue([makeChangeSet()]);
+  });
+
+  it('keeps a deletion proposal pending until the card reports applied', async () => {
+    vi.mocked(scheduledTaskService.proposeChange).mockResolvedValue(makeChangeSet({ operation: 'delete' }));
+    render(<ScheduledTaskPanel isOpen onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: '删除日报' }));
+    const applied = await screen.findByRole('button', { name: '核实已删除' });
+    expect(fetchTasks).toHaveBeenCalledTimes(1);
+    expect(toast.success).not.toHaveBeenCalled();
+    fireEvent.click(applied);
+    await waitFor(() => expect(fetchTasks).toHaveBeenCalledTimes(2));
   });
 
   it('applies an ordinary pause in place without opening a confirmation workflow', async () => {

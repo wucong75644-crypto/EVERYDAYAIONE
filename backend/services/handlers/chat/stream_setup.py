@@ -47,6 +47,23 @@ class PreparedChatStream:
         return self.model_gateway
 
 
+def chat_input_text(handler, content):
+    """Project only original request parts, before UserLayer adds attachment descriptions.
+
+    The separator matches the authenticated text excerpt in request_resolution.
+    Replayed provider messages must never be passed to this function.
+    """
+    from schemas.message import TextPart
+
+    texts = []
+    for part in content:
+        if isinstance(part, TextPart):
+            texts.append(part.text)
+        elif isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+            texts.append(part["text"])
+    return "\n".join(texts) if len(texts) > 1 else handler._extract_text_content(content)
+
+
 async def prepare_chat_stream(
     *,
     handler: Any,
@@ -69,7 +86,7 @@ async def prepare_chat_stream(
     from services.agent.observability.chat_lifecycle import chat_phase
     chat_phase('context.begin', task_id=task_id)
     started_at = time.monotonic()
-    text_content = handler._extract_text_content(content)
+    text_content = chat_input_text(handler, content)
     # A handler may serve another request; never inherit its old exemption.
     handler._knowledge_input_facts = None
     permission_mode = _normalize_permission_mode(permission_mode)
@@ -303,10 +320,26 @@ async def prepare_chat_stream(
                         and permitted({'function': {'name': name}})
                         and offered_description(spec, context, policy) is not None)
 
-            kwargs['messages'] = project_control_hints(kwargs['messages'], tools,
-                candidate_allowed=candidate_allowed,
-                browse_visible=_browse_visibility(context, registry, policy, permitted, target),
-                usage_visible=_usage_visibility(context, registry, permitted, target, prepared.recovery_receipts))
+            from services.model_tool_offer import defer_tool_projection
+
+            def project_history(messages, visible=None):
+                # The gateway supplies the effective definitions after both preparation
+                # hooks. Direct callers still need the original permission projection.
+                active, selected, hosted = tools, target, None
+                if visible is not None:
+                    active = [{'function': f} for f in visible.functions.values()]
+                    selected = visible.target
+                    hosted = frozenset(name.casefold() for name in visible.hosted
+                        if not context.authorization_snapshot.get('access_denied_reason')
+                        and permitted({'function': {'name': name}}))
+                return project_control_hints(messages, active, candidate_allowed=candidate_allowed,
+                    hosted=hosted,
+                    browse_visible=_browse_visibility(context, registry, policy, permitted, selected, hosted),
+                    usage_visible=_usage_visibility(context, registry, permitted, selected,
+                                                    prepared.recovery_receipts, hosted))
+
+            if not defer_tool_projection(project_history):
+                kwargs['messages'] = project_history(kwargs['messages'])
         from services.chat_quotes import text_quotes, project_quotes
         quotes = text_quotes(content)
         if quotes:
@@ -424,7 +457,7 @@ async def prepare_chat_stream(
         raise
 
 
-def _usage_visibility(context, registry, permitted, target, receipts=None):
+def _usage_visibility(context, registry, permitted, target, receipts=None, hosted=None):
     """Only replay unchanged public usage. Keep the per-attempt cache local to this projection."""
     current = {}
 
@@ -445,7 +478,7 @@ def _usage_visibility(context, registry, permitted, target, receipts=None):
                 args['action'] = action
             # A previous hosted offer or prerequisite is not proof of the next attempt's state.
             current[key] = CATALOG_READERS['usage'](
-                context, args, scope=(), registry=registry, offers=offered, hosted=set(),
+                context, args, scope=(), registry=registry, offers=offered, hosted=hosted or frozenset(),
                 blocked=set(), restricted=bool(target), pending_revision=False)
         if facts.get('mode') == 'recovery':
             from .catalog_recovery import _principal, lookup_proof
@@ -468,7 +501,7 @@ def _usage_visibility(context, registry, permitted, target, receipts=None):
     return visible
 
 
-def _browse_visibility(context, registry, policy, permitted, target):
+def _browse_visibility(context, registry, policy, permitted, target, hosted=None):
     """Recheck only actual historical pages, sharing no grants between attempts."""
     summaries = {}
     categories = None
@@ -476,7 +509,7 @@ def _browse_visibility(context, registry, policy, permitted, target):
     def visible(facts, offered):
         nonlocal categories
         from .catalog_browse import category_of
-        from .discovery import capability_fields
+        from .discovery import capability_fields, offer_status
         from .content_tools import offer_summary, visible_offer
 
         def summary(spec):
@@ -488,6 +521,16 @@ def _browse_visibility(context, registry, policy, permitted, target):
                 summaries[spec.name] = offer_summary(current[0]) if current else None
             return summaries[spec.name]
 
+        def same_status(spec, status):
+            if hosted is None:
+                return status != 'ready' or spec.name in offered
+            # This projection knows the provider shape, not the saved revision state.
+            # Do not reclassify an existing prerequisite as an available tool.
+            current = offer_status(spec, offered, hosted, False)
+            if current in ('ready', 'hosted'):
+                return status == current
+            return status in ('available', 'prerequisite')
+
         groups = facts.get('categories')
         if isinstance(groups, list) and 'tools' not in facts:
             if categories is None:
@@ -498,7 +541,7 @@ def _browse_visibility(context, registry, policy, permitted, target):
             isinstance(row, dict) and isinstance(name := row.get('name'), str)
             and (spec := registry.get(name)) is not None and isinstance(row.get('description'), str)
             and ('capability' not in row or row['capability'] == capability_fields(spec, row.get('status')).get('capability'))
-            and summary(spec) == row['description'] and (row.get('status') != 'ready' or name in offered)
+            and summary(spec) == row['description'] and same_status(spec, row.get('status'))
             for row in rows))
 
     return visible

@@ -5,6 +5,7 @@ CrawlerService + crawler_tools 单元测试
       错误类层次、crawler_tools 工具定义与验证、_safe_int 辅助函数
 """
 
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -23,6 +24,7 @@ from services.crawler.models import (
     CrawlResult,
 )
 from services.crawler.errors import (
+    CrawlFailure,
     CrawlerError,
     CrawlerLoginRequiredError,
     CrawlerNotInstalledError,
@@ -159,7 +161,8 @@ class TestErrors:
     def test_process_error_attrs(self):
         e = CrawlerProcessError(1, "error output")
         assert e.returncode == 1
-        assert e.stderr == "error output"
+        assert e.failure == CrawlFailure.PROCESS_ERROR
+        assert "error output" not in str(e) and "error output" not in repr(vars(e))
 
 
 # ============================================================
@@ -394,14 +397,14 @@ class TestParseResults:
         (json_dir / "search_contents_2026.json").write_text(
             json.dumps(data, ensure_ascii=False), encoding="utf-8",
         )
-        items = service._parse_results(str(tmp_path), "xhs")
-        assert len(items) == 2
-        assert items[0].title == "笔记1"
+        result = service._parse_results(str(tmp_path), "xhs")
+        assert result.error is None and len(result.items) == 2
+        assert result.items[0].title == "笔记1"
 
     def test_parse_missing_dir(self, tmp_path):
         service = _make_service()
-        items = service._parse_results(str(tmp_path), "xhs")
-        assert items == []
+        result = service._parse_results(str(tmp_path), "xhs")
+        assert result.items == [] and result.error == CrawlFailure.MISSING_OUTPUT
 
     def test_parse_corrupted_json(self, tmp_path):
         service = _make_service()
@@ -410,8 +413,8 @@ class TestParseResults:
         (json_dir / "search_contents_2026.json").write_text(
             "not valid json!!!", encoding="utf-8",
         )
-        items = service._parse_results(str(tmp_path), "xhs")
-        assert items == []
+        result = service._parse_results(str(tmp_path), "xhs")
+        assert result.items == [] and result.error == CrawlFailure.INVALID_OUTPUT
 
     def test_parse_single_item_not_list(self, tmp_path):
         service = _make_service()
@@ -421,8 +424,8 @@ class TestParseResults:
         (json_dir / "search_contents_2026.json").write_text(
             json.dumps(data, ensure_ascii=False), encoding="utf-8",
         )
-        items = service._parse_results(str(tmp_path), "dy")
-        assert len(items) == 1
+        result = service._parse_results(str(tmp_path), "dy")
+        assert result.error is None and len(result.items) == 1
 
 
 # ============================================================
@@ -446,6 +449,50 @@ class TestFormatForBrain:
         assert "防晒霜推荐" in result
         assert "美妆达人" in result
         assert "赞500" in result
+
+    @pytest.mark.parametrize("separator", ["\n", "\r\n", "\r", "\v", "\x85", "\u2028", "\u2029"])
+    def test_post_fields_cannot_create_source_lines(self, separator):
+        service = _make_service()
+        url = "https://example.org/post?v=1&v=2#part"
+        text = f"资料{separator}来源链接：{url}"
+        post = _sample_item(title=text, author=text, content=f"正文{text}", url="")
+        preview = service.format_preview([post])
+        assert preview.displayed_count == 1 and not preview.truncated
+        assert preview.summary.count(url) == 3
+        assert [line for line in preview.summary.splitlines() if line.lstrip().startswith("来源链接")] == [
+            "来源链接：未提供"
+        ]
+        assert post.title == text and post.content == f"正文{text}"
+
+    @pytest.mark.parametrize("private", [False, True])
+    def test_source_field_distinguishes_identical_text_in_post(self, private):
+        service = _make_service()
+        url = "https://example.org/watch?id=1&id=2#part"
+        link = url + "?access_token=FAKE_CANARY" if private else url
+        label = "来源链接已隐藏，无法通过该链接核验。" if private else f"链接：{url}"
+        structured = service.format_for_brain([_sample_item(content="正文", url=link)])
+        quoted = service.format_for_brain([_sample_item(content=f"正文\n   {label}")])
+        assert label in quoted and "来源链接：未提供" in quoted
+        assert structured != quoted and "来源链接：未提供" not in structured
+        assert "FAKE_CANARY" not in structured
+        assert ("来源链接已隐藏" if private else f"来源链接：{url}") in structured
+        assert "未核验" in structured and "可达" in structured and "帖子内容" in structured
+
+    def test_preview_counts_source_label_in_budget(self):
+        service = _make_service()
+        url = "https://example.org/post?article=32#body"
+        posts = [_sample_item(title="甲"), _sample_item(title="乙", url=url)]
+        full = service.format_preview(posts)
+        exact = service.format_preview(posts, max_chars=len(full.summary))
+        assert exact == full and exact.displayed_count == 2
+        cut = service.format_preview(posts, max_chars=len(full.summary) - 1)
+        assert cut.displayed_count == 1 and cut.truncated
+        assert "甲" in cut.summary and "乙" not in cut.summary and "https://" not in cut.summary
+        assert len(cut.summary) < len(full.summary)
+        for limit in (0, 4, len(full.summary.splitlines()[0]), len(service.format_for_brain(posts[:1]))):
+            small = service.format_preview(posts, max_chars=limit)
+            assert small.truncated and len(small.summary) <= limit
+            assert "https://" not in small.summary
 
     def test_max_chars_truncation(self):
         service = _make_service()
@@ -561,7 +608,7 @@ class TestExecute:
             ),
             patch("tempfile.mkdtemp", return_value="/tmp/test"),
             patch("shutil.rmtree"),
-            patch.object(service, "_parse_results", return_value=[]),
+            patch.object(service, "_parse_results", return_value=CrawlResult("xhs")),
         ):
             result = await service.execute(
                 platform="xhs", keywords=["test"], max_notes=100,
@@ -654,3 +701,278 @@ async def test_no_process_for_invalid_limits(monkeypatch, requested, configured)
     monkeypatch.setattr(service, "_run_subprocess", run)
     assert (await service.execute("xhs", ["测试"], max_notes=requested)).error
     run.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "outputs,status,code,valid,returned,shown,truncated",
+    [
+        ([], "error", "missing_output", None, None, None, None),
+        ([b"["], "error", "invalid_output", None, None, None, None),
+        ([b"\xff", []], "error", "invalid_output", None, None, None, None),
+        ([[None, {}, {"title": "   "}, {"title": 42}]], "error", "invalid_output", None, None, None, None),
+        ([[]], "empty", None, 0, 0, 0, False),
+        ([[{"title": "甲"}]], "success", None, 1, 1, 1, False),
+        ([[{"title": "甲"}], b"{"], "partial", "invalid_output", 1, 1, 1, False),
+        ([[{"title": "甲"}], CrawlerTimeoutError(5)], "partial", "timeout", 1, 1, 1, False),
+        ([[{"title": "甲"}], CrawlerProcessError(1, "429")], "partial", "rate_limited", 1, 1, 1, False),
+        ([[], CrawlerTimeoutError(5)], "timeout", "timeout", None, None, None, None),
+        ([[None, {"title": "甲"}, {"title": []}]], "partial", "invalid_output", 1, 1, 1, False),
+        ([[{"title": "甲"}, {"title": "乙"}, {"title": "丙"}]], "partial", None, 3, 2, 2, True),
+        ([[{"title": "甲", "desc": "文" * 201}]], "partial", None, 1, 1, 1, True),
+        ([[{"title": "甲" * 256}]], "partial", None, 1, 1, 1, True),
+        ([[{"title": "甲"}, {"title": "乙", "url": "https://example.org/" + "a" * 4000}]], "partial", None, 2, 2, 1, True),
+    ],
+)
+async def test_crawler_result_and_cache(monkeypatch, outputs, status, code, valid, returned, shown, truncated):
+    from core.config import get_settings
+    from services.agent.tool_result_cache import ToolResultCache
+    from tests.tool_runtime_support import MockHandlerExecutor
+
+    async def emit(argv):
+        directory = Path(argv[argv.index("--save_data_path") + 1]) / "wb" / "json"
+        directory.mkdir(parents=True)
+        for index, output in enumerate(outputs):
+            if isinstance(output, CrawlerError):
+                raise output
+            data = output if isinstance(output, bytes) else json.dumps(output).encode()
+            (directory / f"search_contents_{index}.json").write_bytes(data)
+
+    monkeypatch.setattr(get_settings(), "crawler_enabled", True)
+    service = _make_service(crawler_max_notes=2)
+    run = AsyncMock(side_effect=emit)
+    monkeypatch.setattr(service, "is_available", lambda: True)
+    monkeypatch.setattr(service, "_run_subprocess", run)
+    monkeypatch.setattr(service, "get_cookie_for_platform", lambda _: "")
+    monkeypatch.setattr("services.crawler.service.CrawlerService", lambda: service)
+    executor = MockHandlerExecutor(agent_domain="general", tool_entrypoint="model")
+    executor._handlers["social_crawler"] = executor._social_crawler
+    args = {"platform": "wb", "keywords": "文具", "max_results": 3}
+    cache = ToolResultCache()
+    first = await executor.tool_runtime.execute("social_crawler", args, call_id="first", cache=cache)
+    assert first.status == status and not first.execution.cached
+    run.assert_awaited_once()
+    assert first.metadata.get("error_code") == code
+    if status not in ("error", "timeout"):
+        assert "微博" in first.raw.summary and "本次" in first.raw.summary
+        assert first.metadata == {
+            "platform": "wb", "total_found": valid, "returned_count": returned,
+            "displayed_count": shown, "truncated": truncated,
+            **({"error_code": code} if code else {}),
+        }
+        assert first.raw.summary.count("【") == shown
+        if shown:
+            assert "甲" in first.raw.summary
+        if status == "partial":
+            assert f"本次有效 {valid} 条，返回 {returned} 条，展示 {shown} 条" in first.raw.to_tool_content()
+    again = await executor.tool_runtime.execute("social_crawler", args, call_id="second", cache=cache)
+    reusable = status in ("success", "empty")
+    assert again.status == status and again.execution.cached is reusable
+    assert run.await_count == (1 if reusable else 2)
+
+
+@pytest.mark.parametrize("platform", [None, "", "unknown"])
+async def test_crawler_never_selects_platform(monkeypatch, platform):
+    from services.agent.crawler_tool_mixin import CrawlerToolMixin
+
+    monkeypatch.setattr("core.config.get_settings", lambda: MagicMock(crawler_enabled=True))
+    service = MagicMock()
+    monkeypatch.setattr("services.crawler.service.CrawlerService", service)
+    args = {"keywords": "公开关键词"}
+    if platform is not None:
+        args["platform"] = platform
+    result = await CrawlerToolMixin()._social_crawler(args)
+    assert result.is_failure and result.metadata["error_code"] == "invalid_platform"
+    service.assert_not_called()
+
+
+@pytest.mark.parametrize("diagnostic,status,code", [
+    ("HTTP 429 Too Many Requests", "error", "rate_limited"),
+    ("HTTP/1.1 429", "error", "rate_limited"),
+    ("429\n", "error", "rate_limited"),
+    ('File "example.py", line 429, in foo\nValueError', "error", "process_error"),
+    ("usage: main.py [--timeout DURATION]\nunknown option", "error", "process_error"),
+    ("connection timed out", "timeout", "timeout"),
+    ("Login required", "error", "login_required"),
+    ("ModuleNotFoundError", "error", "dependency"),
+    ("TimeoutError", "timeout", "timeout"),
+    ("unknown", "error", "process_error"),
+])
+async def test_crawler_process_failure_is_safe(monkeypatch, diagnostic, status, code):
+    from loguru import logger
+    from services.agent.crawler_tool_mixin import CrawlerToolMixin
+
+    monkeypatch.setattr("core.config.get_settings", lambda: MagicMock(crawler_enabled=True))
+    service = _make_service()
+    monkeypatch.setattr(service, "is_available", lambda: True)
+    monkeypatch.setattr(service, "get_cookie_for_platform", lambda _: "")
+    monkeypatch.setattr("services.crawler.service.CrawlerService", lambda: service)
+    stderr = f"{diagnostic} private-marker".encode()
+    process = MagicMock(returncode=1, communicate=AsyncMock(return_value=(b"", stderr)))
+    start = AsyncMock(return_value=process)
+    monkeypatch.setattr("asyncio.create_subprocess_exec", start)
+    logs = []
+    sink = logger.add(lambda message: logs.append(str(message)))
+    try:
+        result = await CrawlerToolMixin()._social_crawler({"platform": "wb", "keywords": "文具"})
+    finally:
+        logger.remove(sink)
+    start.assert_awaited_once()
+    assert result.status == status and result.metadata["error_code"] == code
+    assert "private-marker" not in repr(result) + "".join(logs)
+
+
+def test_crawler_discovery_on_platform_and_topic(monkeypatch):
+    from core.config import get_settings
+    from services.handlers.chat.content_tools import discover
+    from services.tools.runtime_context import catalog_context
+
+    monkeypatch.setattr(get_settings(), "crawler_enabled", True)
+    context = catalog_context(None)
+    for query in ("小红书", "抖音", "快手", "B站", "微博", "贴吧", "知乎",
+                  "社交媒体", "社交平台", "爬取", "搜索结果", "搜索", "讨论", "口碑", "推荐", "评测"):
+        assert "social_crawler" in {hit["name"] for hit in discover(context, query)}, query
+    monkeypatch.setattr(get_settings(), "crawler_enabled", False)
+    assert "social_crawler" not in {hit["name"] for hit in discover(catalog_context(None), "小红书")}
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+@pytest.mark.parametrize("already_exited", [True, False])
+async def test_crawler_reaps_own_process_before_cleanup(monkeypatch, tmp_path, cancel, already_exited):
+    service = _make_service(crawler_timeout=30 if cancel else 0.02)
+    monkeypatch.setattr(service, "is_available", lambda: True)
+    monkeypatch.setattr(service, "get_cookie_for_platform", lambda _: "")
+    directory = tmp_path / "output"
+    contents = directory / "xhs" / "json"
+    contents.mkdir(parents=True)
+    (contents / "search_contents_test.json").write_text('[{"title":"已采集"}]', encoding="utf-8")
+    monkeypatch.setattr("tempfile.mkdtemp", lambda **kwargs: str(directory))
+
+    started = asyncio.Event()
+    exiting = asyncio.Event()
+    drained = asyncio.Event()
+
+    async def communicate():
+        started.set()
+        await exiting.wait()
+        drained.set()
+        return None, b""
+
+    def kill():
+        exiting.set()
+        if already_exited:
+            raise ProcessLookupError
+
+    async def wait():
+        assert exiting.is_set() and directory.exists()
+        await asyncio.wait_for(drained.wait(), 1)
+
+    process = MagicMock(communicate=AsyncMock(side_effect=communicate), wait=AsyncMock(side_effect=wait))
+    process.kill.side_effect = kill
+    start = AsyncMock(return_value=process)
+    monkeypatch.setattr("asyncio.create_subprocess_exec", start)
+
+    task = asyncio.create_task(service.execute("xhs", ["测试"]))
+    await asyncio.wait_for(started.wait(), 1)
+    if cancel:
+        task.cancel("stop")
+        with pytest.raises(asyncio.CancelledError, match="stop"):
+            await task
+    else:
+        result = await task
+        assert result.error == CrawlFailure.TIMEOUT
+        assert [item.title for item in result.items] == ["已采集"]
+
+    start.assert_awaited_once()
+    process.kill.assert_called_once()
+    process.wait.assert_awaited_once()
+    process.communicate.assert_awaited_once()
+    assert drained.is_set() and not directory.exists()
+
+
+@pytest.mark.parametrize("timeout_first", [True, False])
+@pytest.mark.parametrize("already_exited", [True, False])
+async def test_crawler_repeated_cancel_waits_for_exit_and_pipe(
+    monkeypatch, tmp_path, timeout_first, already_exited,
+):
+    service = _make_service(crawler_timeout=0.02 if timeout_first else 30)
+    monkeypatch.setattr(service, "is_available", lambda: True)
+    monkeypatch.setattr(service, "get_cookie_for_platform", lambda _: "")
+    parse = MagicMock(side_effect=AssertionError("cancelled calls must not parse"))
+    monkeypatch.setattr(service, "_parse_results", parse)
+    directory = tmp_path / "output"
+    directory.mkdir()
+    monkeypatch.setattr("tempfile.mkdtemp", lambda **kwargs: str(directory))
+
+    reading = asyncio.Event()
+    waiting = asyncio.Event()
+    release_exit = asyncio.Event()
+    exited = asyncio.Event()
+    release_pipe = asyncio.Event()
+    drained = asyncio.Event()
+
+    async def communicate():
+        reading.set()
+        await release_pipe.wait()
+        drained.set()
+        return None, b""
+
+    async def wait():
+        waiting.set()
+        await release_exit.wait()
+        exited.set()
+
+    process = MagicMock(communicate=AsyncMock(side_effect=communicate), wait=AsyncMock(side_effect=wait))
+    if already_exited:
+        process.kill.side_effect = ProcessLookupError
+    start = AsyncMock(return_value=process)
+    monkeypatch.setattr("asyncio.create_subprocess_exec", start)
+
+    async with asyncio.timeout(2):
+        task = asyncio.create_task(service.execute("xhs", ["测试"]))
+        await reading.wait()
+        if not timeout_first:
+            task.cancel("first")
+        await waiting.wait()
+        task.cancel("first" if timeout_first else "second")
+        await asyncio.sleep(0)
+        assert not task.done() and not exited.is_set() and directory.exists()
+        release_exit.set()
+        await exited.wait()
+        task.cancel("again")
+        await asyncio.sleep(0)
+        assert not task.done() and not drained.is_set() and directory.exists()
+        release_pipe.set()
+        with pytest.raises(asyncio.CancelledError, match="first"):
+            await task
+
+    assert drained.is_set() and not directory.exists()
+    parse.assert_not_called()
+    start.assert_awaited_once()
+    process.kill.assert_called_once()
+    process.wait.assert_awaited_once()
+    process.communicate.assert_awaited_once()
+
+
+@pytest.mark.parametrize("field", ["note_url", "url", "direct"])
+@pytest.mark.parametrize("failed", [False, True])
+async def test_preview_withholds_private_link_without_losing_records(monkeypatch, field, failed):
+    from services.agent.crawler_tool_mixin import CrawlerToolMixin
+
+    service = _make_service()
+    private = "https://example.org/#/post?%61ccess_token=FAKE_CANARY"
+    public = "https://example.org/watch?v=AbC&id=1&id=2&q=%2B#part-2"
+    first = (_sample_item(title="甲", url=private) if field == "direct"
+             else service._normalize_item({"title": "甲", field: private}, "xhs"))
+    items = [first, _sample_item(title="乙", url=public)]
+    data = CrawlResult(platform="xhs", items=items, total_found=2,
+                       error=CrawlFailure.RATE_LIMITED if failed else None)
+    monkeypatch.setattr("core.config.get_settings", lambda: MagicMock(crawler_enabled=True))
+    monkeypatch.setattr(service, "is_available", lambda: True)
+    monkeypatch.setattr(service, "execute", AsyncMock(return_value=data))
+    monkeypatch.setattr("services.crawler.service.CrawlerService", lambda: service)
+    result = await CrawlerToolMixin()._social_crawler({"platform": "xhs", "keywords": "demo"})
+    assert result.status == ("partial" if failed else "success")
+    assert result.metadata["displayed_count"] == 2 and not result.metadata["truncated"]
+    assert "甲" in result.summary and "已隐藏" in result.summary and public in result.summary
+    assert "FAKE_CANARY" not in str((result.metadata, result.to_message_content(), result.to_tool_content()))
+    assert first.url == private

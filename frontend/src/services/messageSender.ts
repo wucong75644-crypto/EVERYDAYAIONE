@@ -370,26 +370,6 @@ export function getTextFromContent(content: ContentPart[]): string {
 }
 
 /**
- * 推断生成类型
- */
-export function inferGenerationType(content: ContentPart[]): GenerationType {
-  const text = getTextFromContent(content).toLowerCase();
-
-  // 图片生成关键词
-  if (/生成图片|画一|generate image|\/image/i.test(text)) {
-    return 'image';
-  }
-
-  // 视频生成关键词
-  if (/生成视频|做个视频|generate video|\/video/i.test(text)) {
-    return 'video';
-  }
-
-  // 默认聊天
-  return 'chat';
-}
-
-/**
  * 判断消息类型（用于重新生成）
  */
 export function determineMessageType(message: Message): GenerationType {

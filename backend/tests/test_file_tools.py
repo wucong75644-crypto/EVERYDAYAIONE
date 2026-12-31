@@ -75,6 +75,56 @@ class TestBuildFileTools:
         assert "file_edit" not in names
 
 
+def test_file_discovery_distinguishes_location_analysis_and_deletion():
+    from services.handlers.chat.content_tools import discover
+    from services.tools.catalog import build_tool_catalog
+    from services.tools.registry import ToolRegistry
+    from tests.test_tool_policy import context
+
+    catalog = build_tool_catalog()
+    names = ("file_search", "file_analyze", "file_delete")
+    files = ToolRegistry([catalog.require(name) for name in names])
+    for query, expected in (
+        ("定位文件", "file_search"),
+        ("查找文件", "file_search"),
+        ("文件是否存在", "file_search"),
+        ("分析", "file_analyze"),
+        ("表格分析", "file_analyze"),
+        ("读取数据文件", "file_analyze"),
+        ("数据文件", "file_analyze"),
+        ("完整结构", "file_analyze"),
+        ("特殊行检测", "file_analyze"),
+        ("核对表头", "file_analyze"),
+        ("读取文件", "file_analyze"),
+        ("删除", "file_delete"),
+    ):
+        hits = discover(context(), query, registry=files)
+        assert [hit["name"] for hit in hits] == [expected], query
+    for query in ("内容", "另读内容", "计算", "数量", "位置"):
+        assert not discover(context(), query, registry=files), query
+
+
+def test_model_can_distinguish_search_evidence_from_reading_data():
+    from services.tools.model_contracts import project_model_tool
+
+    offered = {
+        tool["function"]["name"]: project_model_tool(tool)["function"]
+        for tool in build_file_tools()
+    }
+    search = offered["file_search"]["description"]
+    analyze = offered["file_analyze"]["description"]
+    assert "文件是否存在" in search and "结果不完整" in search
+    assert "直接按命中项回答" in search and "resource_ref" in search
+    parameters = offered["file_search"]["parameters"]
+    pattern = parameters["properties"]["file_pattern"]["description"]
+    assert "file_pattern" not in parameters.get("required", [])
+    assert "*.csv" in pattern and "report*" in pattern and "未指定格式时可省略" in pattern
+    assert "本次筛选无匹配" in pattern and "不能据此排除其他格式" in pattern
+    assert "读取数据文件" in analyze and "Parquet 缓存" in analyze
+    assert "status=raw 仅表示尚未处理" in analyze
+    assert "样本数据" in analyze and "read_call" in analyze
+
+
 class TestFileRoutingPrompt:
 
     def test_mentions_core_tools(self):

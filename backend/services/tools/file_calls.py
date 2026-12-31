@@ -30,7 +30,10 @@ class PreparedFileCall:
     versions: tuple = ()
     backup_etag: str | None = None
     browse_directory: str | None = None
+    search_name: str | None = None
     check: object = field(default=lambda: None, repr=False)
+
+    restore_identity: tuple | None = field(default=None, repr=False)
 
     @property
     def write(self):
@@ -42,7 +45,9 @@ class PreparedFileCall:
 
     async def _backup_version(self):
         from services.oss_service import get_oss_service
+        self.check_restore()
         metadata = await finish_file_io(get_oss_service().bucket.get_object_meta, self.record["oss_object_key"])
+        self.check_restore()
         etag = metadata.etag
         if not isinstance(etag, str) or not etag:
             raise FileTargetError("RESOURCE_VERSION_UNAVAILABLE", "无法核验备份版本，工具未执行")
@@ -56,10 +61,14 @@ class PreparedFileCall:
                      if resolver.access.permits("list", asset.workspace_path)]
         else:
             search_root = resolver.files.resolve_safe_path(self.arguments.get("path") or ".")
-            if not search_root.exists() and Path(self.arguments.get("path") or ".").parent == Path("."):
-                search_root = resolver.root  # basename is still a discovery query
             resolver.access.require("list", str(search_root.relative_to(resolver.root)), browse=True)
-            entries = workspace_entries(resolver.files, str(search_root), check=self.check) if search_root.is_dir() else ()
+            entries = ()
+            if search_root.is_dir():
+                entries = workspace_entries(
+                    resolver.files, str(search_root), check=self.check,
+                    recursive=bool(self.arguments.get("keyword") or self.arguments.get("file_pattern")),
+                    show_hidden=self.arguments.get("show_hidden", False),
+                )
             paths = [p for p in [search_root, *entries]
                      if resolver.access.permits("list", str(p.relative_to(resolver.root)), browse=True)]
         values = []
@@ -72,9 +81,33 @@ class PreparedFileCall:
                 values.append((str(path), None))
         return tuple(values)
 
+    def check_restore(self, target=None):
+        from .resource_access import ResourceAccessError, resource_boundary
+
+        self.check()
+        resolver = self.resolver
+        owner = resolver.owner
+        current = resource_boundary(owner)
+        current.require("restore")
+        # Before selection, a changed grant invalidates the candidate set.
+        # After selection only the exact original object can be restored, and
+        # both grants must still allow that path under the same authority.
+        if ((current != resolver.access and (not self.targets or current.source != resolver.access.source))
+                or self.restore_identity != _restore_identity(resolver)
+                or (resolver.scope != "workspace" and (
+                    resolver.manifest is None or resolver.manifest != getattr(owner, "resource_manifest", None)))):
+            raise ResourceAccessError("RESOURCE_ACTION_DENIED", "恢复授权或身份已变化，请重新确认授权。")
+        if self.targets:
+            path = guarded_restore_path(resolver, self.record["relative_path"])
+            current.require("restore", path.relative_to(resolver.root).as_posix())
+            if path != self.targets[0].path or (target is not None and target != path):
+                raise ResourceAccessError("RESOURCE_ACTION_DENIED", "恢复位置已变化。")
+
     def recheck_access(self, *, force=False):
         """Re-resolve fixed targets under current grants. Never widen a prepared inventory."""
         from .resource_access import resource_boundary, ResourceAccessError
+        if self.name == "restore_file":
+            return self.check_restore()
         access = resource_boundary(self.resolver.owner)
         manifest = getattr(self.resolver.owner, "resource_manifest", None)
         if (self.name in {"file_search", "file_analyze"} and self.resolver.scope == "current"
@@ -134,7 +167,10 @@ class PreparedFileCall:
     async def verify(self):
         self.check()
         if self.name == "restore_file":
-            current = await self.resolver.owner._find_deleted_record("", record_id=self.record["id"])
+            self.check_restore()
+            with self.activate():
+                current = await self.resolver.owner._find_deleted_record("", record_id=self.record["id"])
+            self.check_restore()
             if current != self.record:
                 raise FileTargetError("RESOURCE_CHANGED", "删除记录已变化，工具未执行")
             if self.targets[0].path.exists():
@@ -142,6 +178,11 @@ class PreparedFileCall:
             if await self._backup_version() != self.backup_etag:
                 raise FileTargetError("RESOURCE_CHANGED", "备份版本已变化，工具未执行")
         elif self.name == "file_search":
+            if self.search_name is not None:
+                # Only the original spelling preserves exact-before-normalized matching.
+                selected = self.resolver.resolve_search(self.search_name).path
+                if selected != self.resolver.files.resolve_safe_path(self.arguments["path"]):
+                    raise FileTargetError("RESOURCE_CHANGED", "文件名对应的目标已变化，请重新搜索")
             if self._inventory() != self.versions:
                 raise FileTargetError("RESOURCE_CHANGED", "搜索范围内文件已变化，请重新搜索")
         else:
@@ -163,6 +204,28 @@ class PreparedFileCall:
 
 def _values(value):
     return [value] if isinstance(value, str) else list(value or [])
+
+
+def _delete_authority(resolver):
+    from .resource_access import resource_boundary
+    owner = resolver.owner
+    return (owner.user_id, owner.org_id, getattr(owner, "workspace_user_id", owner.user_id),
+            resolver.files.workspace_root, str(resolver.files._workspace_base),
+            getattr(owner, "resource_access_boundary", None), resource_boundary(owner),
+            getattr(owner, "resource_manifest", None) if resolver.scope != "workspace" else None)
+
+
+def check_delete(prepared, source):
+    """Recheck the original grant after waits, including removal of an explicit grant."""
+    from .resource_access import ResourceAccessError, resource_boundary
+    prepared.check()
+    resolver = prepared.resolver
+    if (_delete_authority(resolver) != prepared._delete_authority
+            or (resolver.scope != "workspace" and resolver.manifest is None)):
+        raise ResourceAccessError("RESOURCE_ACTION_DENIED", "删除授权或身份已变化，请核对原操作。")
+    resource_boundary(resolver.owner).require("delete", str(source.relative_to(resolver.root)))
+    if resolver.guarded(str(source)) != source:
+        raise FileTargetError("RESOURCE_CHANGED", "删除目标已变化，请核对原操作。")
 
 
 def validate_selectors(arguments):
@@ -200,6 +263,9 @@ def resolve_file_call(owner, name, arguments, *, files=None, check=lambda: None,
     if name in {"file_search", "file_analyze"}:
         args["scope"] = scope
     operation = PreparedFileCall(name, resolver, args, check=check)
+    if name == "restore_file":
+        operation.restore_identity = _restore_identity(resolver)
+        operation.check_restore()
     if name == "file_delete":
         references = _values(args.pop("resource_refs", None))
         legacy = _values(args.get("files")) + _values(args.pop("file_ids", None))
@@ -220,6 +286,7 @@ def resolve_file_call(owner, name, arguments, *, files=None, check=lambda: None,
             labels.setdefault(target.path, str(target.path) if value.startswith(("fid_", "fref1_")) else value)
         operation.targets = tuple(by_path.values())
         operation.labels = tuple(labels[path] for path in by_path)
+        operation._delete_authority = _delete_authority(resolver)
         args["files"] = [str(target.path) for target in operation.targets]
     elif name == "file_analyze":
         values = [args.pop("resource_ref", None), args.pop("file_id", None), args.get("path")]
@@ -240,9 +307,13 @@ def resolve_file_call(owner, name, arguments, *, files=None, check=lambda: None,
                 # and workspace names. Ambiguity/incomplete discovery must not
                 # turn into a keyword miss or select a partial candidate set.
                 target = resolver.resolve_search(args["path"]).path
+                if resolver.name_query is not None:
+                    operation.search_name = args["path"]
             if target.is_file():
                 resolver.guarded(str(target))
-                args["path"] = str(target.relative_to(resolver.root))
+                relative = target.relative_to(resolver.root)
+                # Keep a root file explicit on recheck and in the handler.
+                args["path"] = f"./{relative}" if relative.parent == Path(".") else str(relative)
                 if target.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}:
                     access.require("read", args["path"])
         browse_path = resolver.files.resolve_safe_path(args.get("path") or ".")
@@ -260,18 +331,58 @@ def resolve_file_call(owner, name, arguments, *, files=None, check=lambda: None,
     return operation
 
 
+def _restore_identity(resolver):
+    owner = resolver.owner
+    return (owner.org_id, owner.user_id, getattr(owner, "workspace_user_id", owner.user_id),
+            resolver.files.workspace_root, str(resolver.files._workspace_base))
+
+
+def guarded_restore_path(resolver, relative_path):
+    """Resolve an internal deletion path without exposing rejected path details."""
+    from .resource_access import ResourceAccessError
+
+    try:
+        return resolver.guarded(str(Path(resolver.files._workspace_base) / relative_path))
+    except ResourceAccessError:
+        raise
+    except (ValueError, OSError, RuntimeError):
+        raise ResourceAccessError("RESOURCE_ACTION_DENIED", "无法确认恢复目标在获准范围内。") from None
+
+
 async def resolve_restore_record(operation):
     if operation is None or operation.name != "restore_file":
         return
     args = operation.arguments
     if "record_id" in args and (type(args["record_id"]) is not int or args["record_id"] <= 0):
         raise FileTargetError("RESOURCE_REFERENCE_INVALID", "record_id 必须是删除记录的正整数 ID")
-    record = await operation.resolver.owner._find_deleted_record(
-        str(args.get("filename") or "").strip(), **({"record_id": args["record_id"]} if args.get("record_id") else {}))
+    filename = str(args.get("filename") or "").strip()
+    if not filename and "record_id" not in args:
+        raise FileTargetError(
+            "RESOURCE_TARGET_REQUIRED",
+            '未执行恢复。请提供文件名 filename 或删除记录号 record_id，例如 {"filename":"销售报表.xlsx"}',
+        )
+    # Ambiguous results must use this call's authorization before returning candidates.
+    with operation.activate():
+        record = await operation.resolver.owner._find_deleted_record(
+            filename, **({"record_id": args["record_id"]} if args.get("record_id") else {}))
+    operation.check_restore()
     if record:
-        filename = str(args.get("filename") or "").strip()
+        from .resource_access import ResourceAccessError
+
+        try:
+            path = guarded_restore_path(operation.resolver, record["relative_path"])
+        except ResourceAccessError:
+            operation.check_restore()
+            return
+        operation.check_restore()
+        resolver = operation.resolver
+        if "record_id" not in args and not (
+            resolver.scope == "workspace" and any("restore" in rule.actions and "." in rule.directories
+                                                  for rule in resolver.access.rules)
+        ):
+            label = path.relative_to(resolver.root).as_posix()
+            raise FileTargetError("RESOURCE_AMBIGUOUS", "请指定 record_id", [f"{label!r} (record_id={record['id']})"])
         if args.get("record_id") and filename and not (record["relative_path"] == filename or record["relative_path"].endswith("/" + filename)):
             raise FileTargetError("RESOURCE_SELECTOR_CONFLICT", "record_id 和 filename 指向不同删除记录")
-        path = operation.resolver.guarded(str(Path(operation.resolver.files._workspace_base) / record["relative_path"]))
         operation.record = dict(record)
         operation.targets = (FileTarget(path),)

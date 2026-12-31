@@ -11,7 +11,7 @@ import time
 from psycopg.rows import tuple_row
 
 _SQL = Path(__file__).with_name("release_probe.sql")
-_SHA = "1bf037732ad1ed1577e66d42661f87ae352096e3393123623748c3ba076d49f9"
+_SHA = "b2dce5b3b92b607961c5fe3bea5823c775bf835302609d6d6db082ba985b06aa"
 _FLAGS = ("ok", "role_ok", "boundary_ok", "conversation_ok", "scheduled_ok",
           "gate410_ok", "evidence_ok", "conversation_rpc", "scheduled_rpc", "rpc410")
 

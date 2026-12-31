@@ -9,7 +9,7 @@
 """
 import json
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 from services.scheduler.chat_task_manager import (
     ChatTaskManager,
@@ -33,6 +33,7 @@ def _mock_db():
     db.table.return_value = db
     db.select.return_value = db
     db.eq.return_value = db
+    db.is_.return_value = db
     db.ilike.return_value = db
     db.order.return_value = db
     db.limit.return_value = db
@@ -171,7 +172,8 @@ class TestChatTaskManagerHandle:
         assert "描述" in result["text"]
 
     @pytest.mark.asyncio
-    async def test_list_empty(self):
+    @patch("services.permissions.checker.check_permission", new_callable=AsyncMock, return_value=True)
+    async def test_list_empty(self, _permission):
         db = _mock_db()
         mgr = ChatTaskManager(db, "user1", "org1")
         result = await mgr.handle("list", {})
@@ -179,7 +181,8 @@ class TestChatTaskManagerHandle:
         assert "还没有" in result["text"]
 
     @pytest.mark.asyncio
-    async def test_list_with_tasks(self):
+    @patch("services.permissions.checker.check_permission", new_callable=AsyncMock, return_value=True)
+    async def test_list_with_tasks(self, _permission):
         db = _mock_db()
         db.execute.return_value = MagicMock(data=[
             {"id": "t1", "name": "日报", "status": "active",
@@ -191,6 +194,80 @@ class TestChatTaskManagerHandle:
         assert result["type"] == "text"
         assert "日报" in result["text"]
         assert "每天 09:00" in result["text"]
+
+    @pytest.mark.asyncio
+    @patch("services.permissions.checker.check_permission", new_callable=AsyncMock, return_value=True)
+    async def test_list_truncation_and_revision(self, _permission):
+        from services.task_execution.reducer import digest
+
+        rows = [{"id": f"{i:08d}-task", "name": "同名", "status": "active",
+                 "schedule_type": "daily", "run_count": 1} for i in range(20)]
+
+        async def observe(records):
+            db = _mock_db()
+            db.execute.return_value.data = records
+            mgr = ChatTaskManager(db, "user1", "org1")
+            result = await mgr.handle("list", {})
+            assert db.eq.call_args_list == [call("user_id", "user1"), call("org_id", "org1")]
+            assert db.order.call_args_list == [call("created_at", desc=True), call("id")]
+            db.limit.assert_called_once_with(21)
+            db.execute.assert_called_once_with()
+            return result["text"], mgr.list_revision
+
+        for size in (0, 19, 20):
+            text, revision = await observe(rows[:size])
+            assert text.count("同名") == size
+            assert "还有更多" not in text
+            assert revision == digest([[row["id"], "同名", "active", None, "daily", None, 1]
+                                       for row in rows[:size]])
+
+        hidden = {"id": "abcdef12-hidden", "name": "隐藏任务", "status": "paused"}
+        truncated = await observe([*rows, hidden])
+        assert truncated[0].count("同名") == 20
+        assert "还有更多" in truncated[0] and "定时任务」面板" in truncated[0]
+        assert "隐藏任务" not in truncated[0] and "abcdef12" not in truncated[0]
+        assert truncated[1] != revision
+        assert await observe([*rows, dict(hidden, name="其他")]) == truncated
+        rows[0]["status"] = "paused"
+        assert (await observe([*rows, hidden]))[1] != truncated[1]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("decision", [False, RuntimeError("PRIVATE_DETAIL")])
+    async def test_list_rechecks_view_and_clears_revision(self, decision):
+        db = _mock_db()
+        mgr = ChatTaskManager(db, "user1", "org1")
+        with patch("services.permissions.checker.check_permission", side_effect=[True, decision]) as check:
+            await mgr.handle("list", {})
+            assert mgr.list_revision
+            db.reset_mock()
+            result = await mgr.handle("list", {})
+        assert check.await_args_list == [call(db, "user1", "org1", "task.view")] * 2
+        assert result["success"] is False and result["retryable"] is False
+        assert "PRIVATE_DETAIL" not in result["text"] and "还没有" not in result["text"]
+        assert mgr.list_revision is None
+        db.table.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("user,org", [("", "org1"), ("user1", None), ("user1", " ")])
+    async def test_list_requires_identity(self, user, org):
+        db = _mock_db()
+        with patch("services.permissions.checker.check_permission") as check:
+            result = await ChatTaskManager(db, user, org).handle("list", {})
+        check.assert_not_awaited()
+        db.table.assert_not_called()
+        assert result["success"] is False and result["retryable"] is False
+
+    @pytest.mark.asyncio
+    async def test_short_id_collision_outside_list(self):
+        db = _mock_db()
+        rows = [{"id": f"{i:08d}-task", "name": "同名"} for i in range(20)]
+        other = {"id": "00000000-other", "name": "同名"}
+        db.execute.return_value.data = [*rows, other]
+        mgr = ChatTaskManager(db, "user1", "org1")
+        result = await mgr._find_task(task_id="00000000")
+        assert result == {"_ambiguous": True, "candidates": [rows[0], other]}
+        assert await mgr._find_task(task_id=other["id"]) == other
+        db.limit.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_pause(self):
@@ -207,6 +284,26 @@ class TestChatTaskManagerHandle:
         assert "暂停" in result["text"]
 
     @pytest.mark.asyncio
+    async def test_repeat_pause_keeps_inflight_status(self):
+        db = _mock_db()
+        db.execute.return_value.data = [
+            {"id": "t1", "name": "日报", "status": "running", "schedule_enabled": False},
+        ]
+        mgr = ChatTaskManager(db, "user1", "org1")
+        with patch.object(mgr, "_propose_chat_change") as propose:
+            result = await mgr.handle("pause", {"task_id": "t1"})
+        propose.assert_not_awaited()
+        assert result["text"] == "任务「日报」本次仍在执行，后续自动运行已暂停。"
+
+    def test_pause_receipt_does_not_predict_completion(self):
+        from services.scheduler.task_submission import submission_receipt
+
+        assert submission_receipt({"operation": "pause", "status": "applied"}) == (
+            "任务已暂停。后续不再自动运行。暂停不会中断已开始的执行。"
+        )
+        assert "已暂停" not in submission_receipt({"operation": "pause", "status": "awaiting_approval"})
+
+    @pytest.mark.asyncio
     async def test_pause_already_paused(self):
         db = _mock_db()
         db.execute.return_value = MagicMock(data=[
@@ -215,6 +312,20 @@ class TestChatTaskManagerHandle:
         mgr = ChatTaskManager(db, "user1", "org1")
         result = await mgr.handle("pause", {"task_name": "日报"})
         assert "已经是暂停" in result["text"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["active", "running"])
+    async def test_repeat_resume_distinguishes_inflight(self, status):
+        db = _mock_db()
+        db.execute.return_value.data = [
+            {"id": "t1", "name": "日报", "status": status, "schedule_enabled": True},
+        ]
+        mgr = ChatTaskManager(db, "user1", "org1")
+        with patch.object(mgr, "_propose_chat_change") as propose:
+            result = await mgr.handle("resume", {"task_id": "t1"})
+        propose.assert_not_awaited()
+        assert "启用" in result["text"]
+        assert ("本次仍在执行" in result["text"]) == (status == "running")
 
     @pytest.mark.asyncio
     async def test_resume(self):
@@ -752,3 +863,14 @@ async def test_corrected_notification_arguments_preserve_condition_in_form():
     assert fields['notify_metric'] == 'likes'
     assert fields['notify_threshold'] == 15
     assert '尚未创建' in form['description']
+
+
+async def test_archived_id_never_retargets_active_task_with_same_name():
+    db = _mock_db()
+    db.execute.return_value = MagicMock(data=[
+        {"id": "archived", "name": "日报", "archived_at": "2026-01-01T00:00:00Z"},
+        {"id": "current", "name": "日报"},
+    ])
+    manager = ChatTaskManager(db, "actor", "org")
+    assert await manager._find_task(task_id="archived", task_name="日报") is None
+    assert (await manager._find_task(task_name="日报"))["id"] == "current"

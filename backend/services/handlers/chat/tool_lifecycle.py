@@ -72,6 +72,10 @@ class ActorToolLifecycle:
     def _replayed(payload, call, context, decision, *, operation=None):
         from services.tools.result_payload import check_result_origin, restore_result
         from services.tools.runtime_context import check_result_resources
+        if call.name == "code_execute":
+            from services.sandbox.workspace_scope import full_workspace
+            if not full_workspace(context):
+                raise PermissionError("TASK_SANDBOX_RESULT_SCOPE_DENIED")
         check_result_resources(context, payload)
         result = restore_result(payload, call=call, context=context, decision=decision)
         # A new turn may request the same fenced effect under a new call ID.

@@ -333,7 +333,7 @@ async def test_original_method_saves_before_dispatch_and_reuses_actual_five_item
     from services.task_execution.direct_loop import duplicate_image_plan_items, image_plan_item, saved_image_plans
     from services.task_execution.image_binding import image_prompt
     from services.task_execution.methods import ImageMethodDocument
-    from services.task_execution.model_directed import SAVE_IMAGE_PLAN
+    from services.task_execution.model_directed import RETIRED_IMAGE_SAVE
     from tests.test_task_execution_methods import document
     from tests.test_task_execution_original_skills import OriginalSource, original_runtime
 
@@ -375,7 +375,7 @@ async def test_original_method_saves_before_dispatch_and_reuses_actual_five_item
     assert artifact.image_method.skill_key==key
     from services.task_execution.plan_facts import requires_review
     assert not requires_review(state,artifact)
-    assert not any(t['function']['name']==SAVE_IMAGE_PLAN for t in schemas(runtime))
+    assert not any(t['function']['name']==RETIRED_IMAGE_SAVE for t in schemas(runtime))
     restored=original_runtime(source,task_state=state,turn_id=runtime.turn_id)
     await restored.initialize(saves[-1]['skill_runtime'])
     assert 'generate_image' in restored.effective_allowed_tool_names
@@ -727,3 +727,34 @@ async def test_committed_wait_without_terminal_ui_does_not_consume_another_round
     read.assert_awaited_once()
     assert runtime.task_execution_state.status == status
     assert blocks == [{"type": "text", "text": "独立查询已交付"}]
+
+
+@pytest.mark.asyncio
+async def test_receipt_mode_and_history_scope_are_exposed_without_replaying_business_calls():
+    from services.task_execution.controller import TaskController
+    runtime, *_ = case()
+    state = record_calls(None, runtime.task_bootstrap,
+                         [ToolCall('call', 'generate_image', {'mode': 'text_to_image', 'prompt': '场景'})],
+                         build_capability_catalog())
+    runtime.task_execution_state = state
+    reader = SimpleNamespace(list_text=AsyncMock(return_value=[{'artifact_id': 'previous'}] * 2),
+                             list_legacy=AsyncMock(return_value=[{'source_id': 'old'}]))
+    controller = TaskController(state, owner_task_id=runtime.task_id, commit=AsyncMock(), artifact_reader=reader)
+    direct = {s['function']['name']: s['function']['description'] for s in schemas(runtime, controller)}
+    split = TaskController(state.model_copy(update={'model_directed': False}), owner_task_id=runtime.task_id,
+                           commit=AsyncMock())
+    manual = {s['function']['name']: s['function']['description'] for s in split.schemas()}
+    for name in ('read_task_scheduled_result', 'read_task_write_result'):
+        assert 'import_task_receipt' not in direct[name] and '自动登记' in direct[name]
+        assert 'import_task_receipt' in manual[name]
+    rev = {'expected_revision': state.revision}
+    result = (await controller.control('find_task_text', dict(rev, limit=1), call_id='find')).result
+    assert result['artifacts_truncated'] and not result['legacy_sources_truncated']
+    assert result['artifacts'] == [{'artifact_id': 'previous', 'scope': 'historical'}]
+    reader.list_text.return_value = [{'artifact_id': 'previous'}] * 20
+    result = (await controller.control('find_task_text', dict(rev, limit=20), call_id='max')).result
+    assert result['artifacts_truncated'] is None
+    for name in ('read_task_write_result', 'read_task_scheduled_result', 'read_task_code_result'):
+        result = (await controller.control(name, dict(rev, operation_id='0'*64), call_id='check')).result
+        assert not result['ok'] and 'operation_id' in result['instruction']
+    controller.commit.assert_not_awaited()

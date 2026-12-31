@@ -281,8 +281,11 @@ class ChainDb(IdentityDB):
         return self.tasks.rpc(name, params)
 
 
+from tests.test_scheduled_task_changeset_adapter import memory_resume  # noqa: F401
+
+
 @pytest.mark.parametrize('operation', ['create', 'update', 'pause', 'resume', 'delete'])
-async def test_real_tool_changeset_authorization_commit_and_replay(operation, no_parser, monkeypatch):
+async def test_real_tool_changeset_authorization_commit_and_replay(operation, no_parser, monkeypatch, memory_resume):
     from core.config import get_settings
     from config.chat_tools import get_core_tools
     from services.planner import CapabilityRegistry, PlanCandidate, PlanStep, PlannerFramework
@@ -384,7 +387,7 @@ async def test_followup_allows_current_schedule_read_without_edit(monkeypatch, d
     db = IdentityDB(q.user_id, "o1")
     db.rpc = Mock()
     query = Mock()
-    for method in ("select", "eq", "order", "limit"):
+    for method in ("select", "eq", "is_", "order", "limit"):
         getattr(query, method).return_value = query
     records = [task] + [dict(task, id=f"{i:08}", name=f"其他任务{i}") for i in range(1, 21)]
     query.execute.side_effect = lambda: SimpleNamespace(data=records[:query.limit.call_args.args[0]])
@@ -395,9 +398,12 @@ async def test_followup_allows_current_schedule_read_without_edit(monkeypatch, d
     runtime = executor.tool_runtime
     tools = runtime.advertised({"manage_scheduled_task"})
     assert tools[0]["function"]["parameters"]["properties"]["action"]["enum"] == ["list"]
-    current = await runtime.execute("manage_scheduled_task", {"action": "list"}, call_id="read")
+    with patch("services.permissions.checker.check_permission", AsyncMock(return_value=True)):
+        current = await runtime.execute("manage_scheduled_task", {"action": "list"}, call_id="read")
     assert current.status == "success" and task["name"] in current.raw.summary and "09:00" in current.raw.summary
-    query.limit.assert_called_once_with(20)
+    query.limit.assert_called_once_with(21)
+    assert "前 20 项" in current.raw.summary and "还有更多任务" in current.raw.summary
+    assert records[20]["id"] not in current.raw.summary
     assert records[19]["name"] in current.raw.summary and records[20]["name"] not in current.raw.summary
     assert current.business_facts()["coverage"] in {"unknown", "partial"}
     assert {c.args for c in query.eq.call_args_list} == {("user_id", q.user_id), ("org_id", "o1")}

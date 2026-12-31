@@ -554,7 +554,7 @@ function CardInstance({
 
       {(isConflict || status === 'failed' || status === 'rejected' || status === 'expired' || status === 'cancelled' || status === 'applied' && !directTask) && (
         <div className={cn('mx-4 mb-3 rounded-[var(--s-radius-control)] px-3 py-2 text-xs', status === 'applied' ? 'bg-success/10 text-success' : isConflict ? 'bg-warning/10 text-warning' : status === 'cancelled' ? 'bg-active text-text-secondary' : 'bg-error-light text-error')} role={status === 'applied' || status === 'cancelled' ? 'status' : 'alert'}>
-          {isConflict ? '任务已被更新，请基于最新版本重新规划。' : statusDescriptions[status]}
+          {isConflict ? presentation?.conflictMessage || statusDescriptions.conflicted : statusDescriptions[status]}
         </div>
       )}
 

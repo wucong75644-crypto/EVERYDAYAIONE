@@ -188,7 +188,7 @@ class ContentItem(Presentation):
         description='可选的实际方案名称；没有标题时省略，后台用ID定位，不新增方案名。')
     body: str = Field(default='', max_length=BODY_LIMIT, description='旧稿完整原文；新版由后台从blocks组装，不与blocks同时填写。')
     materials: tuple[Material, ...] = Field(default=(), max_length=16,
-        description='按用户意图填写实际使用的素材。只交付文字时可省略，后台保留当前原图供后续选择。' + MATERIAL_GUIDANCE)
+        description='按用户意图填写实际使用的素材。若选稿后需用原图生成，写稿时逐项绑定原图并标为input。上传或在正文提及不会自动绑定。' + MATERIAL_GUIDANCE)
     options: dict[str, Any] = Field(default_factory=dict,
         description='仅填写已确定的执行规格。缺省由执行工具决定。',
         json_schema_extra={'propertyNames':{'not':{'enum':['prompt','references','source_prompt','content_source','plan_source','chat_input','code']}}})
@@ -625,6 +625,8 @@ def offer_draft_method(runtime, function):
     function['description'] = (
         '多个方法已加载。提交新稿时，在顶层填写 method_skill_id，按用户要求选择本稿采用的方法，'
         '可同时参考其他方法。修改原稿或引用原文时省略。可选方法：' + profiles + '。\n'
+        + '可供后续生成的分稿，每稿至少有一个完整指令板块 purpose=input；包括带标题的板块也逐块标用途。'
+        '仅供用户阅读的板块用 purpose=display。材料的 usage 与板块的 purpose 分别填写。'
         + function.get('description', ''))
     fields['method_skill_id'] = {
         'type': 'string', 'enum': choices,
@@ -924,15 +926,29 @@ def retry_pending(messages):
 
 
 
-def save_repair_exhausted(messages):
+def save_repair_exhausted(messages, runtime=None, request=None):
     """Bound failed saves for one user input, including mixed errors and reads."""
-    calls, failed, exhausted = set(), set(), False
-    for message in messages:
-        if message.get('role') == 'user':
-            calls.clear()
-            failed.clear()
-            exhausted = False
-        elif message.get('role') == 'assistant':
+    from .request_window import input_revision
+    # Archive/summary may replace receipts. Store only ids and the existing stop
+    # decision for this input, never save bodies or error details.
+    key = '_content_repair_budget_v1'
+    base = getattr(runtime, 'checkpoint_base', {})
+    prior = base.get(key, {})
+    revision = input_revision(runtime, request) if runtime is not None else None
+    start = next((i + 1 for i in range(len(messages)-1, -1, -1)
+                  if messages[i].get('role') == 'user'), 0)
+    if prior.get('input_revision') != revision:
+        base.pop(key, None)
+        prior = {}
+    cursor = prior.get('last_id')
+    if cursor is not None:
+        start = next((i+1 for i in range(len(messages)-1, start-1, -1)
+                      if messages[i].get('role') == 'tool' and messages[i].get('tool_call_id') == cursor), start)
+    failed = set(prior.get('failed', ()))
+    exhausted = prior.get('exhausted', False)
+    calls = set()
+    for message in messages[start:]:
+        if message.get('role') == 'assistant':
             calls.update(call['id'] for call in message.get('tool_calls', ())
                          if call.get('function', {}).get('name') == SAVE)
         elif message.get('role') == 'tool' and message.get('tool_call_id') in calls:
@@ -949,6 +965,12 @@ def save_repair_exhausted(messages):
                 failed.add(message['tool_call_id'])
                 if len(failed) >= (2 if payload.get('code') == DRAFT_CONFLICT else 3):
                     exhausted = True
+            else:
+                continue
+            cursor = message['tool_call_id']
+    if cursor is not None and runtime is not None:
+        base[key] = {'input_revision': revision, 'last_id': cursor,
+                     'failed': sorted(failed), 'exhausted': exhausted}
     return exhausted
 
 

@@ -299,7 +299,7 @@ class TestBuildSandboxGlobals:
 class TestExecCode:
     """代码执行测试（直接调用，不经子进程）
 
-    流派 2 协议下,_exec_code 返回 (stdout, emit_payloads) 元组:
+    _exec_code 返回 (status, stdout, emit_payloads) 元组:
       - stdout: 文本输出
       - emit_payloads: 结构化产物 list[dict]
     """
@@ -309,25 +309,29 @@ class TestExecCode:
 
     def test_simple_expression(self, tmp_path):
         g = self._make_globals(tmp_path)
-        stdout, payloads = _exec_code("1 + 1", g, timeout=5.0)
+        status, stdout, payloads = _exec_code("1 + 1", g, timeout=5.0)
+        assert status == "ok"
         assert "2" in stdout
         assert payloads == []
 
     def test_print_output(self, tmp_path):
         g = self._make_globals(tmp_path)
-        stdout, payloads = _exec_code("print('hello')", g, timeout=5.0)
+        status, stdout, payloads = _exec_code("print('hello')", g, timeout=5.0)
+        assert status == "ok"
         assert "hello" in stdout
         assert payloads == []
 
     def test_last_expression_captured(self, tmp_path):
         g = self._make_globals(tmp_path)
-        stdout, payloads = _exec_code("x = 42\nx", g, timeout=5.0)
+        status, stdout, payloads = _exec_code("x = 42\nx", g, timeout=5.0)
+        assert status == "ok"
         assert "42" in stdout
         assert payloads == []
 
     def test_no_output(self, tmp_path):
         g = self._make_globals(tmp_path)
-        stdout, payloads = _exec_code("x = 1", g, timeout=5.0)
+        status, stdout, payloads = _exec_code("x = 1", g, timeout=5.0)
+        assert status == "ok"
         assert "成功" in stdout
         assert payloads == []
 
@@ -339,14 +343,16 @@ class TestExecCode:
 
     def test_timeout_on_infinite_loop(self, tmp_path):
         g = self._make_globals(tmp_path)
-        stdout, payloads = _exec_code("while True: pass", g, timeout=0.5)
+        status, stdout, payloads = _exec_code("while True: pass", g, timeout=0.5)
+        assert status == "timeout"
         assert "超时" in stdout
         # 超时仍返回 emit_payloads(已收集的部分,可能为空)
         assert isinstance(payloads, list)
 
     def test_async_not_supported(self, tmp_path):
         g = self._make_globals(tmp_path)
-        stdout, payloads = _exec_code("await some_func()", g, timeout=5.0)
+        status, stdout, payloads = _exec_code("await some_func()", g, timeout=5.0)
+        assert status == "error"
         assert "不支持" in stdout
         assert payloads == []
 
@@ -357,7 +363,8 @@ class TestExecCode:
             "emit_chart({'series': [{'type': 'bar', 'data': [1,2,3]}]}, '测试图')\n"
             "print('done')"
         )
-        stdout, payloads = _exec_code(code, g, timeout=5.0)
+        status, stdout, payloads = _exec_code(code, g, timeout=5.0)
+        assert status == "ok"
         # stdout 只有 print 输出,不再含 [EMIT] marker
         assert "done" in stdout
         assert "[EMIT]" not in stdout
@@ -418,7 +425,8 @@ class TestPandasProxy:
         old_cwd = os.getcwd()
         os.chdir(str(tmp_path))
         try:
-            result = _exec_code(code, g, timeout=10.0)
+            status, result, _ = _exec_code(code, g, timeout=10.0)
+            assert status == "ok"
         finally:
             os.chdir(old_cwd)
         assert "2000" in result
@@ -442,7 +450,8 @@ class TestPandasProxy:
         old_cwd = os.getcwd()
         os.chdir(str(tmp_path))
         try:
-            result = _exec_code(code, g, timeout=10.0)
+            status, result, _ = _exec_code(code, g, timeout=10.0)
+            assert status == "ok"
         finally:
             os.chdir(old_cwd)
         assert "3000" in result
@@ -466,7 +475,8 @@ class TestPandasProxy:
         old_cwd = os.getcwd()
         os.chdir(str(tmp_path))
         try:
-            result = _exec_code(code, g, timeout=10.0)
+            status, result, _ = _exec_code(code, g, timeout=10.0)
+            assert status == "ok"
         finally:
             os.chdir(old_cwd)
         assert "100" in result

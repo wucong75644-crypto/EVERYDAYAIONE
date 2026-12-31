@@ -70,6 +70,10 @@ class ChatGenerationExecutor:
             self._load_input_content(claim),
             resolve_execution_scope(self._db, task, claim.conversation_id),
         )
+        if _single_file_claim(task, claim):
+            from .single_file_session import run_restricted
+            handler = self._handler_factory(self._handler_db_factory())
+            return await run_restricted(handler, task, claim, execution_scope, content, cancellation_event)
         replay_store = self._replay_checkpoint_store
         if isinstance(replay_store, DatabaseReplayCheckpointStore):
             replay_store = replay_store.for_scope(actor_user_id=execution_scope.actor_user_id, org_id=task.get('org_id'))
@@ -611,7 +615,11 @@ def _delivery_copy(handler, payload, accumulated):
             resource_access_boundary=getattr(handler, "_resource_access_boundary", None)))
     except (ValueError, PermissionError):
         boundary = ResourceAccessBoundary()
+    from core.config import get_settings
+    settings = get_settings()
     scope = SimpleNamespace(org_id=handler.org_id, workspace_owner_id=handler._workspace_user_id,
+                            feature_flags={"sandbox_enabled": settings.sandbox_enabled,
+                                           "file_workspace_enabled": settings.file_workspace_enabled},
                             context_scope=handler.execution_scope.context_scope,
                             resource_access=boundary.as_dict())
     views = evidence.evaluate(scope)
@@ -648,10 +656,24 @@ def _generation_outcome_from_replay(
     )
 
 
+def _single_file_claim(task, claim):
+    from services.single_file_turn import MODE
+    modes = (getattr(claim, 'workspace_mode', 'ordinary'), task.get('workspace_mode', 'ordinary'),
+             _parse_params(task.get('request_params')).get('workspace_mode', 'ordinary'),
+             (task.get('delivery_context') or {}).get('workspace_mode', 'ordinary'))
+    if all(mode == 'ordinary' for mode in modes):
+        return False
+    if not all(mode == MODE for mode in modes) or claim.execution_mode != 'serial':
+        raise RuntimeError('ACTOR_TASK_SCOPE_MISMATCH')
+    return True
+
+
 def _validate_task(
     task: Mapping[str, Any],
     claim: GenerationClaim,
 ) -> None:
+    from schemas.message import reject_unbound_workspace_scope
+    reject_unbound_workspace_scope(_parse_params(task.get("request_params")), task.get("delivery_context"))
     required = ("user_id", "assistant_message_id")
     if any(not task.get(field) for field in required):
         raise RuntimeError("ACTOR_TASK_GENERATION_DATA_MISSING")

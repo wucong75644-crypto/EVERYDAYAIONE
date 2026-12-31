@@ -9,15 +9,17 @@
  *
  * 设计文档: docs/document/UI_定时任务面板设计.md §四
  */
-import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
+import { useEffect, useLayoutEffect, useState, useCallback, useMemo } from 'react';
 import { AnimatePresence, m } from 'framer-motion';
 import { toast } from 'react-hot-toast';
 import { ArrowLeft, Clock, GitCompare, Plus, X } from 'lucide-react';
 import { Button } from '../ui/Button';
+import { ArchivedTaskList } from './ArchivedTaskList';
 import { ViewSwitcher } from './ViewSwitcher';
 import { TaskList } from './TaskList';
 import { TaskForm } from './TaskForm';
 import ChangeSetCard from '../chat/message/ChangeSetCard';
+import { useAuthStore } from '../../stores/useAuthStore';
 import { useScheduledTaskStore } from '../../stores/useScheduledTaskStore';
 import { scheduledTaskService } from '../../services/scheduledTask';
 import { changeSetService } from '../../services/changeSet';
@@ -43,47 +45,59 @@ function changeSetTitle(changeSet: ChangeSet): string {
   return typeof name === 'string' && name.trim() ? name : '定时任务变更';
 }
 
-export default function ScheduledTaskPanel({ isOpen, onClose }: ScheduledTaskPanelProps) {
+export default function ScheduledTaskPanel(props: ScheduledTaskPanelProps) {
+  const userId = useAuthStore((s) => s.user?.id);
+  const orgId = useAuthStore((s) => s.currentOrgId);
+  return <OwnerPanel key={JSON.stringify([userId, orgId])} {...props} />;
+}
+
+function OwnerPanel({ isOpen, onClose }: ScheduledTaskPanelProps) {
+  const clear = useScheduledTaskStore((s) => s.clear);
+  useLayoutEffect(() => () => { clear(); }, [clear]);
+  const requestKeys = useMemo(() => new Map<string, string>(), []);
+  return (
+    <AnimatePresence>
+      {isOpen && <TaskPanelInstance onClose={onClose} requestKeys={requestKeys} />}
+    </AnimatePresence>
+  );
+}
+
+function TaskPanelInstance({ onClose, requestKeys }: {
+  onClose: () => void;
+  requestKeys: Map<string, string>;
+}) {
   const tasks = useScheduledTaskStore((s) => s.tasks);
   const loading = useScheduledTaskStore((s) => s.loading);
+  const error = useScheduledTaskStore((s) => s.error);
   const fetchTasks = useScheduledTaskStore((s) => s.fetchTasks);
 
+  const [showArchived, setShowArchived] = useState(false);
   const [showForm, setShowForm] = useState(false);
   const [editingTask, setEditingTask] = useState<ScheduledTask | null>(null);
   const [changeSetId, setChangeSetId] = useState<string | null>(null);
   const [showPendingChanges, setShowPendingChanges] = useState(false);
   const [pendingChangeSets, setPendingChangeSets] = useState<ChangeSet[]>([]);
-  const requestKeys = useRef(new Map<string, string>());
 
-  const loadPendingChangeSets = useCallback(async () => {
-    try {
-      setPendingChangeSets(await changeSetService.listActive('scheduled_task'));
-    } catch {
+  const loadPendingChangeSets = useCallback(() =>
+    changeSetService.listActive('scheduled_task').then(setPendingChangeSets).catch(() => {
       // 保留已读取的待办；任务列表不应因待办读取失败而不可用。
-    }
-  }, []);
+    }), []);
 
   // 任务列表始终是面板默认入口。待处理 ChangeSet 从服务端恢复为可见待办，
   // 但不得劫持用户的列表导航。
   useEffect(() => {
-    if (!isOpen) {
-      setChangeSetId(null);
-      setShowPendingChanges(false);
-      setShowForm(false);
-      setEditingTask(null);
-      return;
-    }
     void fetchTasks();
     void loadPendingChangeSets();
-  }, [isOpen, fetchTasks, loadPendingChangeSets]);
+  }, [fetchTasks, loadPendingChangeSets]);
 
   // ESC 全局关闭
   useEffect(() => {
-    if (!isOpen) return;
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        if (showForm) {
+        if (showArchived) {
+          setShowArchived(false);
+        } else if (showForm) {
           setShowForm(false);
           setEditingTask(null);
         } else if (changeSetId) {
@@ -95,7 +109,7 @@ export default function ScheduledTaskPanel({ isOpen, onClose }: ScheduledTaskPan
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [changeSetId, isOpen, onClose, showForm]);
+  }, [changeSetId, onClose, showForm, showArchived]);
 
   const handleNew = useCallback(() => {
     setShowPendingChanges(false);
@@ -118,22 +132,22 @@ export default function ScheduledTaskPanel({ isOpen, onClose }: ScheduledTaskPan
     operation: 'pause' | 'resume' | 'delete', task: ScheduledTask,
   ) => {
     const identity = `${operation}:${task.id}:${task.revision}`;
-    const key = requestKeys.current.get(identity) || crypto.randomUUID();
-    requestKeys.current.set(identity, key);
+    const key = requestKeys.get(identity) || crypto.randomUUID();
+    requestKeys.set(identity, key);
     const changeSet = await scheduledTaskService.proposeChange({
       operation,
       task_id: task.id,
       submission_mode: 'apply_if_allowed',
       idempotency_key: key,
     });
-    requestKeys.current.delete(identity);
+    requestKeys.delete(identity);
     setShowPendingChanges(false);
     if (changeSet.status === 'applied') {
       toast.success(`已${{ pause: '暂停', resume: '恢复', delete: '删除' }[operation]}「${task.name}」`);
       await fetchTasks();
     } else setChangeSetId(changeSet.id);
     void loadPendingChangeSets();
-  }, [fetchTasks, loadPendingChangeSets]);
+  }, [fetchTasks, loadPendingChangeSets, requestKeys]);
 
   const handleFormProposed = useCallback((nextChangeSetId: string) => {
     setShowForm(false);
@@ -170,9 +184,7 @@ export default function ScheduledTaskPanel({ isOpen, onClose }: ScheduledTaskPan
   }, []);
 
   return (
-    <AnimatePresence>
-      {isOpen && (
-        <>
+    <>
           {/* 半透明 backdrop */}
           <m.div
             className="fixed inset-0 z-30 bg-black/20"
@@ -222,6 +234,8 @@ export default function ScheduledTaskPanel({ isOpen, onClose }: ScheduledTaskPan
                 onClose={handleFormClose}
                 onProposed={handleFormProposed}
               />
+            ) : showArchived ? (
+              <ArchivedTaskList onBack={() => setShowArchived(false)} />
             ) : showPendingChanges ? (
               <>
                 <div className="flex items-center gap-2 px-4 py-3 border-b border-[var(--s-border-default)]">
@@ -293,12 +307,18 @@ export default function ScheduledTaskPanel({ isOpen, onClose }: ScheduledTaskPan
                 <ViewSwitcher />
 
                 {/* 任务列表 */}
-                <TaskList tasks={tasks} loading={loading} onEdit={handleEdit} onChangeRequested={handleChangeRequested} />
+                {error ? (
+                  <p role="alert" className="flex-1 p-4 text-sm text-error">{error}</p>
+                ) : (
+                  <TaskList tasks={tasks} loading={loading} onEdit={handleEdit} onChangeRequested={handleChangeRequested} />
+                )}
+                <button type="button" onClick={() => setShowArchived(true)}
+                  className="border-t border-[var(--s-border-default)] py-3 text-xs text-[var(--s-text-secondary)] hover:bg-[var(--s-hover)]">
+                  已删除
+                </button>
               </>
             )}
           </m.aside>
-        </>
-      )}
-    </AnimatePresence>
+    </>
   );
 }

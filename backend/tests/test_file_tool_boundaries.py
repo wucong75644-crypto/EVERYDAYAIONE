@@ -73,6 +73,7 @@ async def test_safe_delete_uses_original_recording_and_does_not_mutate_args(env,
     result = await env.owner._file_delete(env.executor, args, env.settings)
     assert result.status == "success"
     assert "已删除 1 个文件" in result.summary
+    assert relative in result.summary and str(env.workspace) not in result.summary
     env.remove.assert_called_once_with(str(path))
     env.owner._record_deleted_files.assert_called_once()
     records = env.owner._record_deleted_files.call_args.args[0]
@@ -152,8 +153,12 @@ async def test_missing_target_rejects_batch_and_valid_duplicates_delete_once(env
 async def test_partial_io_failure_keeps_records_without_retry(env):
     first = source(env.workspace / "first.csv")
     second = source(env.workspace / "second.csv")
-    env.remove.side_effect = [None, PermissionError("filesystem denied")]
-    result = await env.owner._file_dispatch("file_delete", {"files": [str(first), str(second)]})
+    third = source(env.workspace / "third.csv")
+    env.remove.side_effect = [None, PermissionError(13, "filesystem denied", str(second))]
+    result = await env.owner._file_dispatch("file_delete", {"files": [str(first), str(second), str(third)]})
+    assert "✓ first.csv" in result.summary and "删除结果未明：second.csv" in result.summary
+    assert "未执行：third.csv" in result.summary
+    assert str(env.workspace) not in result.summary and result.error_message == result.summary
     assert result.is_failure
     assert result.metadata["retryable"] is False
     assert env.remove.call_count == 2

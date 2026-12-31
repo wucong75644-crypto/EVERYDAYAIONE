@@ -16,6 +16,15 @@ from services.scheduler.scheduled_task_change_adapter import (
 )
 
 
+@pytest.fixture
+def memory_resume(monkeypatch):
+    """The in-memory adapter tests do not run SQL. Lock tests use a real PG cluster."""
+    from contextlib import nullcontext
+    monkeypatch.setattr(ScheduledTaskChangeAdapter, '_resume_transaction', lambda self: nullcontext(self.db))
+    monkeypatch.setattr(ScheduledTaskChangeAdapter, '_lock_resume', lambda *_: True)
+    monkeypatch.setattr('services.websocket_manager.active_task_identity', lambda *_: True)
+
+
 class _Db:
     def __init__(self, rows=None, rpc_data=None):
         self.rows = rows or []
@@ -23,7 +32,7 @@ class _Db:
 
     def table(self, _name):
         builder = MagicMock()
-        for method in ("select", "eq", "limit"):
+        for method in ("select", "eq", "limit", "is_"):
             getattr(builder, method).return_value = builder
         builder.execute.return_value = SimpleNamespace(data=deepcopy(self.rows))
         return builder
@@ -438,3 +447,160 @@ async def test_planning_failure_preserves_safe_reason_before_preflight(step, rea
     assert failure["payload"]["error_message"] == reason
     assert "private-input" not in str(failure["payload"])
     service.adapter.preflight.assert_not_awaited()
+
+
+@pytest.mark.parametrize("case", ["expired", "missing_policy", "revoked", "valid", "missing_revision", "zero"])
+async def test_resume_proposal_preflight_preserves_time_and_checks_scope(case):
+    db = _Db(rows=[{"id": "task1", "revision": 3, "status": "paused",
+                    "push_target": {"type": "web", "user_id": "u1"}}])
+    if case == "missing_revision":
+        db.rows[0].pop("revision")
+    elif case == "zero":
+        db.rows[0]["revision"] = 0
+    query = db.table("scheduled_tasks")
+    db.table = MagicMock(return_value=query)
+    adapter = ScheduledTaskChangeAdapter(db, user_id="u1", org_id="org1")
+    adapter._check_execution_scope = AsyncMock(return_value=("denied",) if case == "revoked" else ())
+    run_at = "2000-01-01T00:00:00Z" if case == "expired" else "2099-01-01T00:00:00Z"
+    value = {"schedule_type": "once", "run_at": run_at, "next_run_at": run_at,
+             "execution_policy": {} if case == "missing_policy" else {"version": 1, "allowed_tools": ["file_search"]}}
+    context = ChangeSetContext(
+        id="cs1", org_id="org1", resource_type="scheduled_task", resource_id="task1",
+        operation="resume", base_revision="0" if case in {"missing_revision", "zero"} else "3",
+        base_snapshot=dict(value), proposed_snapshot=value,
+        patch=(), diff={}, policy_snapshot={"submission": {"mode": "proposal"}},
+    )
+    result = await adapter.preflight(SimpleNamespace(context=context))
+    query.select.assert_called_once_with("id, revision, status, user_id, org_id, push_target")
+    assert result.passed is (case in {"valid", "zero"})
+    assert value["next_run_at"] == run_at
+    if case in {"valid", "revoked"}:
+        adapter._check_execution_scope.assert_awaited_once()
+
+
+@pytest.mark.parametrize("case", [
+    "expired", "crossed", "naive", "retimed", "scope_revoked", "edit_revoked",
+    "missing", "malformed", "valid", "duplicate", "conflict",
+])
+async def test_resume_commit_checks_frozen_time_without_blocking_receipts(case, memory_resume):
+    from datetime import datetime, timezone
+
+    revision = {"missing": None, "malformed": True, "duplicate": 4, "conflict": 4}.get(case, 3)
+    outcome = case if case in {"duplicate", "conflict"} else "resumed"
+    db = _Db(rows=[{"revision": revision, "user_id": "u1"}], rpc_data={"outcome": outcome})
+    db.rpc = MagicMock(wraps=db.rpc)
+    adapter = ScheduledTaskChangeAdapter(db, user_id="u1", org_id="org1")
+    when = "2035-01-01T09:00:00+00:00"
+    clock = [datetime(2035, 1, 1, 8, tzinfo=timezone.utc)]
+    if case in {"expired", "duplicate", "conflict"}:
+        clock[0] = datetime.fromisoformat(when)
+
+    async def check_scope(*args):
+        if case == "crossed":
+            clock[0] = datetime.fromisoformat(when)
+        return ("revoked",) if case == "scope_revoked" else ()
+
+    adapter._check_execution_scope = AsyncMock(side_effect=check_scope)
+    base = {"schedule_type": "once", "run_at": when}
+    proposed = dict(base, next_run_at=when, execution_policy={"version": 1, "allowed_tools": ["file_search"]})
+    if case == "naive":
+        proposed["next_run_at"] = when[:19]
+    if case == "retimed":
+        proposed["run_at"] = proposed["next_run_at"] = "2035-01-01T10:00:00Z"
+    context = ChangeSetContext(
+        id="cs1", org_id="org1", resource_type="scheduled_task", resource_id="task1",
+        operation="resume", base_revision="3", base_snapshot=base, proposed_snapshot=proposed,
+        patch=(), diff={}, policy_snapshot={},
+    )
+    with patch("services.permissions.checker.check_permission", AsyncMock(return_value=case != "edit_revoked")), \
+         patch("services.scheduler.scheduled_task_change_adapter.datetime", wraps=datetime) as dates:
+        dates.now.side_effect = lambda tz: clock[0]
+        result = await adapter.commit(CommitRequest(context=context, idempotency_key="original"))
+    if case in {"valid", "duplicate", "conflict"}:
+        db.rpc.assert_called_once()
+        assert db.rpc.call_args.args[1]["p_definition"]["next_run_at"] == when
+        assert db.rpc.call_args.args[1]["p_idempotency_key"] == "original"
+        assert result.applied is (case != "conflict")
+        if case != "valid":
+            adapter._check_execution_scope.assert_not_awaited()
+    else:
+        db.rpc.assert_not_called()
+        assert not result.applied
+        assert result.conflict["reason"] == {
+            "missing": "resume_revision_invalid", "malformed": "resume_revision_invalid",
+            "edit_revoked": "permission_revoked", "scope_revoked": "revoked",
+        }.get(case, "resume_time_invalid")
+
+
+@pytest.mark.parametrize("case", ["web", "bound", "unbound", "other", "group", "allowed", "replay"])
+async def test_resume_uses_live_recipient_and_current_actor(case, memory_resume):
+    target = {
+        "web": {"type": "web", "user_id": "editor"},
+        "other": {"type": "web", "user_id": "owner"},
+        "bound": {"type": "wecom_user", "wecom_userid": "wx"},
+        "unbound": {"type": "wecom_user", "wecom_userid": "wx"},
+    }.get(case, {"type": "wecom_group", "chat_id": "group"})
+    row = {"id": "task1", "revision": 4 if case == "replay" else 3, "user_id": "owner",
+           "org_id": "org1", "push_target": target}
+    db = _Db(rows=[row], rpc_data={"outcome": "duplicate" if case == "replay" else "resumed"})
+    db.rpc = MagicMock(wraps=db.rpc)
+    mapping = _Db(rows=[{"wecom_userid": "wx"}] if case == "bound" else []).table("wecom_user_mappings")
+    tasks = db.table
+    db.table = lambda name: mapping if name == "wecom_user_mappings" else tasks(name)
+    adapter = ScheduledTaskChangeAdapter(db, user_id="editor", org_id="org1")
+    adapter._check_execution_scope = AsyncMock(return_value=())
+    snapshot = {"schedule_type": "daily", "next_run_at": "2099-01-01T00:00:00Z",
+                "push_target": {"type": "web", "user_id": "editor"},
+                "execution_policy": {"version": 1, "allowed_tools": ["file_search"]}}
+    context = ChangeSetContext(
+        id="cs1", org_id="org1", resource_type="scheduled_task", resource_id="task1",
+        operation="resume", base_revision="3", base_snapshot=dict(snapshot), proposed_snapshot=snapshot,
+        patch=(), diff={}, policy_snapshot={},
+    )
+    granted = True
+
+    async def permission(database, actor, org, key, resource):
+        assert database is db and (actor, org, resource) == ("editor", "org1", row)
+        assert key in {"task.edit", "task.push_to_others"}
+        return key == "task.edit" or granted
+
+    with patch("services.permissions.checker.check_permission", side_effect=permission) as check:
+        if case != "replay":
+            assert (await adapter.preflight(SimpleNamespace(context=context))).passed
+            granted = case == "allowed"
+            assert (await adapter.preflight(SimpleNamespace(context=context))).passed is (
+                case in {"web", "bound", "allowed"}
+            )
+        else:
+            granted = False
+        check.reset_mock()
+        result = await adapter.commit(CommitRequest(context=context, idempotency_key="original"))
+    assert [c.args[3] for c in check.await_args_list] == (
+        ["task.edit"] if case in {"web", "bound", "replay"} else ["task.edit", "task.push_to_others"]
+    )
+    assert result.applied is (case in {"web", "bound", "allowed", "replay"})
+    assert db.rpc.call_count == int(result.applied)
+    if case in {"bound", "unbound"}:
+        assert {c.args for c in mapping.eq.call_args_list} == {
+            ("org_id", "org1"), ("user_id", "editor"), ("wecom_userid", "wx"),
+        }
+
+
+@pytest.mark.parametrize("version", [None, True, "1", 2])
+async def test_old_archive_card_cannot_be_confirmed(version):
+    from fastapi import HTTPException
+    from api.routes.change_sets import confirm_change_set
+    from services.scheduler.scheduled_task_change_adapter import build_change_set_approval_actions
+
+    row = {"id": "card", "resource_type": "scheduled_task", "operation": "delete", "status": "awaiting_approval",
+           "diff": {"archive_contract_version": version}}
+    assert [a["action"] for a in build_change_set_approval_actions(row)] == ["reject"]
+    with patch("api.routes.change_sets._get_owned", return_value=row), \
+         patch("api.routes.change_sets.ChangeSetService.confirm", AsyncMock()) as confirm:
+        with pytest.raises(HTTPException) as exc:
+            await confirm_change_set("card", "user", SimpleNamespace(org_id="org"), _Db(), _Db())
+        assert exc.value.status_code == 409
+        confirm.assert_not_awaited()
+    _, row["diff"] = build_scheduled_task_diff({}, {}, operation="delete")
+    assert row["diff"]["archive_contract_version"] == 1
+    assert [a["action"] for a in build_change_set_approval_actions(row)] == ["confirm", "reject"]

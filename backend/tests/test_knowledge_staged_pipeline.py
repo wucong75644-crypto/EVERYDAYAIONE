@@ -74,7 +74,10 @@ def test_hierarchy_rejects_skips_and_search_never_reads_body(staged_db,monkeypat
  from tests.test_knowledge_chat_v3 import start,ref
  from services.knowledge_workspace.answer_plan import collect
  from services.knowledge_workspace.chat import KnowledgeRun
+ from services.knowledge_workspace.search_progress import SOURCE_FACT_INSTRUCTIONS
  r=staged_db[0]();a=create(r,title='总纲');b=create(r,a['container_id'],a['id'],'采购');c=create(r,a['container_id'],b['id'],'尺寸')
+ body='内部校验词为蓝橡果。'
+ r.command(command('save_document',{'object_id':c['id'],'expected_revision':c['revision'],'body':body}))
  file=bind(r,c,tmp_path,'规格.txt','底卡75*140mm'.encode());monkeypatch.setattr(get_settings(),'file_workspace_root',str(tmp_path));enqueue(r,file);asyncio.run(process_file(r,file))
  run,_,_=start(staged_db[0],r,[ref(a)]);root=run.introduction()['roots'][0]['handle'];assert run.snapshot['read_protocol']=='hierarchical-v1'
  f=next(i for i in run.snapshot['items'] if i['type']=='file' and i['binding_id']==file['binding_id'])
@@ -88,18 +91,29 @@ def test_hierarchy_rejects_skips_and_search_never_reads_body(staged_db,monkeypat
  one=run.execute('outline',{'root_handle':root,'parent_handle':ah});bh=next(i['handle'] for i in one['items'] if i['title']=='采购')
  found=run.execute('search',{'root_handle':root,'scope_handle':bh,'query':'尺寸 规格'});ch=found['items'][0]['handle']
  assert '75*140' not in str(found) and found['coverage']=='outline_only'
+ assert all('read_guidance' not in result and body not in str(result) for result in (top,found))
  missed=run.execute('search',{'root_handle':root,'query':'不存在的名称'})
  assert [i['handle'] for i in missed['unopened_branches']]==[ch]
  assert f['handle'] not in str(missed['unopened_branches']) and '75*140' not in str(missed)
  with pytest.raises(Exception,match='请先打开上一级目录'):run.execute('read',{'root_handle':root,'item_handles':[f['handle']]})
  monkeypatch.setattr(run,'_text',original)
  node=run.execute('read',{'root_handle':root,'item_handles':[ch]})
+ assert node['items'][0]['content_scope']=='node_only' and '75*140' not in str(node)
+ attachment=node['items'][0]['attachments'][0]
+ assert attachment['handle']==f['handle'] and attachment['title']=='规格.txt'
+ assert attachment['type']=='file' and attachment['has_readable_text']
+ assert 'body' not in attachment and 'extracted_text' not in attachment
+ assert 'attachments 只列入口和元数据，不含附件正文。' in node['read_guidance']
+ assert node['items'][0]['body']==body
+ assert node['read_guidance'].count(SOURCE_FACT_INSTRUCTIONS)==1
  assert node['items'][0]['attachments'][0]['handle']==f['handle']
  assert node['coverage']['scope']=='requested_items' and 'missing_count' not in node['coverage']
  # Persisted navigation survives restoration; no client-supplied grants.
  resumed=KnowledgeRun(r,run.id,run.snapshot)
  read=resumed.execute('read',{'root_handle':root,'item_handles':[f['handle']]})
+ assert read['items'][0]['content_scope']=='file_text'
  assert read['items'][0]['body']=='底卡75*140mm'
+ assert read['read_guidance'].count(SOURCE_FACT_INSTRUCTIONS)==1
  assert '75*140mm' in ''.join(v['text'] for v in resumed.grounding_sources())
 
 
@@ -162,6 +176,74 @@ def test_node_read_only_reveals_bounded_next_layer_and_files_require_separate_re
  assert len(first['items'])==10 and first['next_cursor']
  second=run.execute('outline',{'root_handle':rh,'parent_handle':top['handle'],'cursor':first['next_cursor']})
  assert len(second['items'])==2
+
+
+def test_outline_pages_are_snapshot_scoped_directory_facts(staged_db):
+    from core.exceptions import AppException
+    from tests.test_knowledge_chat_v3 import start, ref
+
+    make, _ = staged_db
+    repo = make()
+    project = create(repo, title='目录范围')
+    cid = project['container_id']
+    left = create(repo, cid, project['id'], '左')
+    right = create(repo, cid, project['id'], '右')
+    for branch in (left, right):
+        create(repo, cid, branch['id'], '同名节点')
+    other = create(repo, title='另一个根')
+    run, _, _ = start(make, repo, [ref(project), ref(other)])
+    roots = {r['root']['id']: r['handle'] for r in run.introduction()['roots']}
+    root = roots[str(cid)]
+    top = run.execute('outline', {'root_handle': root})
+    assert top['root_handle'] == root and top['parent_handle'] is None
+    assert top['has_more'] is False and top['next_cursor'] is None
+    args = {'root_handle': root, 'parent_handle': top['items'][0]['handle'], 'limit': 1}
+    first = run.execute('outline', args)
+    cursor = first['next_cursor']
+    assert first['offset'] == 0 and first['has_more'] is True and cursor
+    second = run.execute('outline', {**args, 'cursor': cursor})
+    assert second['offset'] == 1 and second['has_more'] is False and second['next_cursor'] is None
+    assert {page['items'][0]['title'] for page in (first, second)} == {'左', '右'}
+    for page in (first, second):
+        assert page['snapshot_id'] == run.id and page['root_handle'] == root
+        assert page['parent_handle'] == args['parent_handle'] and page['coverage'] == 'outline_only'
+        assert '未读取正文' in page['navigation_guidance'] and 'search' not in page['navigation_guidance']
+        assert 'next_step' not in page and 'body' not in page['items'][0]
+        assert page['items'][0]['revision'] == page['items'][0]['source']['revision']
+
+    child = {'root_handle': root, 'parent_handle': first['items'][0]['handle']}
+    for changed in (child, {**args, 'root_handle': roots[str(other['container_id'])]}):
+        with pytest.raises(AppException) as exc:
+            run.execute('outline', {**changed, 'cursor': cursor})
+        assert exc.value.code == 'KNOWLEDGE_INVALID_CURSOR'
+    leaf = run.execute('outline', child)
+    assert leaf['parent_handle'] == child['parent_handle'] and leaf['items'][0]['title'] == '同名节点'
+    empty = run.execute('outline', {'root_handle': root, 'parent_handle': leaf['items'][0]['handle']})
+    assert empty['items'] == [] and empty['has_more'] is False and empty['coverage'] == 'outline_only'
+    with repo.cursor() as c:
+        c.execute('SELECT DISTINCT state FROM public.kb_read_receipts WHERE snapshot_id=%s', (run.id,))
+        assert {row['state'] for row in c.fetchall()} == {'outline_seen'}
+
+    fresh, _, _ = start(make, repo, [ref(project)])
+    fresh_root = fresh.introduction()['roots'][0]['handle']
+    fresh_top = fresh.execute('outline', {'root_handle': fresh_root})
+    with pytest.raises(AppException) as exc:
+        fresh.execute('outline', {'root_handle': fresh_root, 'parent_handle': fresh_top['items'][0]['handle'],
+                                  'cursor': cursor})
+    assert exc.value.code == 'KNOWLEDGE_INVALID_CURSOR'
+
+    with pytest.raises(AppException) as exc:
+        start(make, repo, [{'root': {'kind': 'object', 'id': str(left['id'])}, 'policy': 'latest_saved'}])
+    assert exc.value.code == 'ROOT_NO_LONGER_TOP_LEVEL'
+    create(repo, cid, None, '同容器另一总分支')
+    reference = {'root': {'kind': 'object', 'id': str(project['id'])}, 'policy': 'latest_saved'}
+    subtree, _, _ = start(make, repo, [reference])
+    subtree_root = subtree.introduction()['roots'][0]['handle']
+    branch = subtree.execute('outline', {'root_handle': subtree_root})
+    assert branch['parent_handle'] is None and branch['root_handle'] == subtree_root
+    assert [row['title'] for row in branch['items']] == ['目录范围']
+    entries = subtree.execute('outline', {'root_handle': subtree_root, 'parent_handle': branch['items'][0]['handle']})
+    assert {row['title'] for row in entries['items']} == {'左', '右'}
 
 
 def test_expired_attachment_lease_can_resume_but_old_token_cannot_finish(staged_db,tmp_path):

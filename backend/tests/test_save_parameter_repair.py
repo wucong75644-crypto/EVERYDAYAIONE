@@ -301,10 +301,11 @@ def test_retired_marker_only_when_removal_solves_entire_wire_error(legacy):
         assert errors and scope != ({'/new_content'}, [])
 
 
-async def test_model_explicitly_removes_retired_marker_without_changing_execution():
+@pytest.mark.parametrize('key,value', [('new_content', True), ('explanation', '记录工作计划进度')])
+async def test_model_explicitly_removes_only_inert_metadata(key, value):
     r,p,h,q = await prompt_case()
     original = {'document': delivery_document(TEXTS[:2]), 'continue_execution': False,
-                'delivery_complete': True, 'new_content': True}
+                'delivery_complete': True, key: value}
     rounds = 0
 
     async def model(**kwargs):
@@ -315,11 +316,11 @@ async def test_model_explicitly_removes_retired_marker_without_changing_executio
             args = original
         else:
             assert rounds == 2
-            assert '/new_content' in offered['description'] and co.SAVE in offered['description']
+            assert '/' + key in offered['description'] and co.SAVE in offered['description']
             proposal = repair.read(r, q)
             assert proposal['arguments'] == original
             args = {'repair': {'proposal_ref': proposal['proposal_ref'],
-                               'patches': [{'op': 'remove', 'path': '/new_content'}]}}
+                               'patches': [{'op': 'remove', 'path': '/' + key}]}}
             validator = Draft202012Validator(offered['parameters'])
             validator.validate(args)
             for path in ('/continue_execution', '/delivery_complete', '/confirmation',
@@ -327,7 +328,7 @@ async def test_model_explicitly_removes_retired_marker_without_changing_executio
                 bad = copy.deepcopy(args)
                 bad['repair']['patches'][0]['path'] = path
                 assert not validator.is_valid(bad)
-            assert repair.expand(r, q, args) == {k:v for k,v in original.items() if k != 'new_content'}
+            assert repair.expand(r, q, args) == {k:v for k,v in original.items() if k != key}
         for chunk in chunks(args):
             yield chunk
 
@@ -345,7 +346,9 @@ async def test_unremovable_root_field_prevents_repeating_complete_items_in_conti
     document = delivery_document(TEXTS[:2])
     document['items'][1]['materials'] = [{'reference': {'image_ref': 'img_test_1'}, 'role': 'reference', 'usage': 'input'}]
     original = {'document': document, field: json.dumps([{'purpose': 'display', 'text': 'shared'}])}
-    raw = json.dumps(original, ensure_ascii=False).replace('"input"}]}', '"input"}}', 1)
+    # A true truncation leaves the final root open. Mismatched interior
+    # delimiters require model correction, not append-only completion.
+    raw = json.dumps(original, ensure_ascii=False)[:-1]
     with pytest.raises(json.JSONDecodeError):
         json.loads(raw)
 
@@ -364,3 +367,64 @@ async def test_unremovable_root_field_prevents_repeating_complete_items_in_conti
     assert not frozen['append_paths'] and repair.schema(r,q) is None
     assert not co.catalog(r.task_execution_state) and repair.failure_notice(r,q)['text'] in sink.text
     assert all(sink.text.count(text) == 1 for text in TEXTS[:2])
+
+
+@pytest.mark.parametrize('change', [
+    {'explanation': True}, {'continue_execution': True}, {'delivery_complete': False},
+    {'base': {}}, {'message_source': {}}, {'another_unknown': 'more'},
+    {'document': 'invalid'},
+])
+def test_plan_note_repair_cannot_hide_other_errors_or_change_execution(change):
+    fields = {'document': 'object', 'base': 'object', 'message_source': 'object',
+              'continue_execution': 'boolean', 'delivery_complete': 'boolean'}
+    parameters = {'type': 'object', 'additionalProperties': False,
+                  'properties': {k: {'type': v} for k, v in fields.items()}}
+    raw = {'document': {}, 'explanation': 'note', 'delivery_complete': True,
+           'continue_execution': False}
+    assert repair.validate_arguments(raw, parameters)[1] == ({'/explanation'}, [])
+    errors, scope = repair.validate_arguments({**raw, **change}, parameters)
+    assert errors and scope != ({'/explanation'}, [])
+
+
+@pytest.mark.parametrize("field", ["shared_input", "method_skill_id"])
+async def test_document_metadata_moves_only_by_explicit_matching_patch(field):
+    from services.handlers.chat.content_stream import PromptPreview
+    from services.handlers.chat.execution_engine import _build_replay_context
+
+    r, p, _, q = await prompt_case()
+    r._content_delivery_request = q
+    parameters = copy.deepcopy(co.save_schema(r)['function']['parameters'])
+    value = {'image_ref': 'original', 'role': '产品图'} if field == 'shared_input' else 'method'
+    parameters['properties'][field] = ({'type': 'object'} if field == 'shared_input'
+                                       else {'type': 'string', 'enum': ['method', 'other']})
+    if field == "shared_input":
+        parameters.setdefault("required", []).append(field)
+    document = delivery_document(TEXTS[:2])
+    args = {'document': {**document, field: value}}
+    source, target = '/document/' + field, '/' + field
+    _, issues = repair.validate_arguments(args, parameters)
+    assert issues == ({source, target}, [])
+    call = {'name': co.SAVE, 'id': 'source', 'arguments': json.dumps(args)}
+    blocks = []
+    await PromptPreview(r).update({0: call}, blocks, CollectingExecutionSink(), force=True)
+    await delivery.stage_response(r, q, p, blocks, 0, 0, '', [call], 'tool_calls', _build_replay_context)
+    repair.arm(r, q, blocks, parameters, issues=issues)
+    delivery.finish_response(r, None, {'ok': False, 'code': co.INVALID_OBJECT}, request=q)
+    receipt = repair.feedback(r, q, {'ok': False, 'code': co.INVALID_OBJECT})
+    assert receipt['metadata_destinations'] == {source: target}
+    assert receipt['original_values'] == {target: value}
+    remove = {'op': 'remove', 'path': source}
+    fill = {'op': 'set', 'path': target, 'value': value}
+    other = {'image_ref': 'changed'} if field == 'shared_input' else 'other'
+
+    def expand(*ops):
+        return repair.expand(r, q, {'repair': {'proposal_ref': receipt['proposal_ref'], 'patches': list(ops)}})
+
+    for invalid in [(remove,), (fill,), (remove, dict(fill, value=other)),
+                    (remove, dict(fill, path='/continue_execution')), (remove, dict(fill, path='/document/items'))]:
+        with pytest.raises(TaskError):
+            expand(*invalid)
+    assert expand(remove, fill) == {'document': document, field: value}
+    assert repair.read(r, q)['arguments'] == args
+    with pytest.raises(ValueError, match='Conflicting'):
+        repair._root_removals({**args, field: other}, parameters, {source})

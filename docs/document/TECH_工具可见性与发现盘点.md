@@ -10,6 +10,8 @@
 | 查到多个工具，但只有部分进入候选 | 对照[逐项分类](../../backend/services/handlers/chat/discovery.py)和调用前后的 `candidate_versions`。用途结果为 `mixed` 时逐项查看 `status` | 仅 `check_next_turn` 新登记候选。已提供、托管和缺前置项均不借本次查询加载。检查点缺定义摘要或版本改变时不能据此恢复。新候选须等后续轮次实际提供，才可按对应定义提议调用。[混合结果](../../backend/tests/test_discovery_items_22.py) · [恢复](../../backend/tests/test_discovery_loading_22.py) |
 | 分类翻页是否改变后续能力 | 在 `find_available_tools` 单传 `{"mode":"browse"}`，从返回的 `categories` 选一个作为 `category`。续页保留原条件，将上一页的 `next_cursor` 原样作为 `cursor` 传回。另测混传 `query`、换分类和中途撤权 | 浏览的 `available` 仅表示可查找。稳定范围下无重漏，末页省略续页标识。冲突参数和越界游标拒绝，不自动重回首页。纯浏览前后候选及已加载集合不变，业务派发为零。业务列表另用各自翻页协议。[分页反例](../../backend/tests/test_catalog_browse.py) · [入口与检查点](../../backend/tests/test_catalog_lookup_23.py) |
 
+**精确查询返回空列表**　在隔离请求中单传 `{"query":"web_search"}`。命中托管搜索可返回 `status=hosted` 和 `tools=[]`。复核[原调用与回执](../../backend/services/task_execution/control_hints.py)时，按同一助手批次的唯一调用编号找到发现请求，核对[严格解码](../../backend/services/tools/argument_validation.py)后的参数和[查询词](../../backend/services/handlers/chat/content_tools.py)。原查询只定位目标。只有当前仍允许查找且仍明确提供该托管能力，才能继续显示托管。已识别为该类回执，但编号冲突、查询参数重复、切换为本地或已撤权时，应只见历史状态和空列表。普通 `no_match`、用户正文和其他独立查询不受影响。
+
 再做两组对照。将查找与本轮已提供、无依赖的合法读取交换顺序，核实[独立读取](../../backend/tests/test_discovery_batch_22.py)按原请求范围处理。随后撤权并重试，核实[历史候选](../../backend/tests/test_discovery_history_22.py)及[旧目录页](../../backend/tests/test_catalog_history_23.py)不会继续披露失权内容，原始回执仍可追溯。
 
 ## 按动作查用法
@@ -21,6 +23,16 @@
 - 先看 `status`。仅 `ready` 提供当前本地参数。`available` 表示可发现，`prerequisite` 表示尚有前置条件，`hosted` 表示由供应商托管。后者不提供本地调用样例。无权与不存在的请求核对 `error=unavailable`。
 - 再看 `example_status`。仅 `verified` 返回[合成正反例](../../backend/services/tools/definitions/usage.py)。核对当前公开结构与隔离的原生参数校验，正例应通过，反例应被拒绝。验证不执行示例，也不能证明真实业务已完成。`missing` 时没有适用专例，不能照搬旧版本。托管工具标为 `hosted`。
 - 对照[用法测试](../../backend/tests/test_catalog_usage_24.py)，把网页搜索反例中的 `q` 与正例的 `query` 对比，日期和来源应保持一致。文件检索用 `keyword`。反例的 `MODEL_TOOL_ARGUMENTS_INVALID` 和 `not_dispatched` 描述示例预期，不能据此对用户请求自动改参、重试或判定执行结果。
+
+**核对模型下一轮能看到什么**　在同一隔离会话中对照用法回执与下一次实际请求中对应调用编号的工具结果。用 [DashScope](../../backend/services/adapters/dashscope/chat_adapter.py) 做以下对照，逐次核实权限、实际工具定义和选择限制，不能只看开关或字符数。
+
+| 前后两次提供的网页搜索 | 下一次请求中的旧用法 |
+| --- | --- |
+| 本地函数保持不变，权限和用法相同 | 保留 `ready` 及当前本地参数 |
+| 同名托管搜索保持不变，权限和用法相同 | 保留 `status=hosted`、`example_status=hosted` 和托管说明，不含本地参数、调用样例 |
+| 本地与托管互换、撤权、旧版本失效或无法复核 | 仅保留 `historical`，不能用另一种形态的说明代替旧页 |
+
+切换可用隔离对照构造，不能据此推断会话已输出后会自动换模型。其他适配器须按各自的声明来源核对。例如 [KIE](../../backend/services/adapters/kie/chat_adapter.py) 的 `googleSearch` 与本地 `web_search` 可以并存，不能只凭搜索用途判定替换。
 
 ## 选稿生图与逐轮排查
 
@@ -35,14 +47,33 @@
 
 核对[重新生成后的稿件归属](TECH_智能聊天单次授权与技能读取.md#重新生成回复后如何选稿)后，再对照[请求记录](../../backend/services/agent/observability/model_request.py)。私有检查点 `_model_wire_v1` 保留最近一轮的请求信息。单次工具定义超过 64 KiB 时省略完整定义，`schema_omitted=true` 不能据此判断工具未投放。`_model_wire_history_v1` 最多保留最近 24 条请求摘要，可按轮号核对协议、工具摘要、图片输入数量及生图参数结构。结构摘要限用白名单字段，不含用户正文、示例值或图片地址。用 `_model_responses_v1` 对照模型返回的调用，再查工具校验和实际受理回执。请求记录只能说明准备发送的内容，不能证明供应商已执行或图片已送达。见[协议测试](../../backend/tests/test_model_reasoning_contract.py)。
 
+## 内部控制的参数与回执
+
+[查用法](../../backend/services/handlers/chat/catalog_usage.py)须按精确工具名查询本轮实际提供的控制定义。例如 `{"mode":"usage","tool":"resume_task_execution"}` 只在本轮提供接回时可查。控制工具不带业务能力编号，也不接受动作筛选。参数定义内含示例时标记 `example_status=embedded`，示例在 `parameters.examples` 中。它们没有成对反例认证。缺少内嵌示例时标记 `missing`，此时仍须阅读描述和参数。不能将示例身份用作真实操作凭据。
+
+| 模型意图 | 当前入口和约束 | 如何继续 |
+| --- | --- | --- |
+| 查找方法或工具 | `find_available_tools` 只读查询。按[目录与激活](../../backend/services/skills/runtime.py)核对 `activate_skill`、`deactivate_skill` 与 `read_skill_asset`。 | 同名方法使用目录内稳定标识。冲突时核对现有绑定，不能自动替换固定方法。资源以实际读取回执为准。 |
+| 查看上下文、澄清目标 | `read_conversation_text`、`list_conversation_images` 定位历史。按本次投放使用 `resolve_request_target`、`respond_without_execution`。 | [澄清或解释](../../backend/services/task_execution/request_resolution.py)会立即结束本轮，不能用作进度通知或行动预告。信息已足够时直接调用业务工具。读取不转移执行权。多个可接回任务要按稿件和版本定位，接回也不授权重发。 |
+| 规划、修订与登记 | [直接聊天](../../backend/services/task_execution/direct_loop.py)可用 `resume_task_execution` 接回原任务，`update_task_plan` 记录进度，`save_task_text` 登记稿件。[分步模式](../../backend/services/task_execution/model_bridge.py)另有 `start_task_execution`、`propose_task_revision`、`review_task_plan`、`complete_task_step`。 | 两个模式中同名计划和保存调用可有不同的参数结构。计划不批准执行，登记不等于完成所有交付。保存失败查[纠错与停用入口](../development/CONTENT_BLOCKS_PROTOCOL.md#保存纠错与旧入口)。 |
+| 定位或复用已有材料 | `find_task_text` 返回候选，`read_task_text` 核对当前稿件。分步模式可有 `reuse_task_text`、`reuse_task_image`、`import_task_source`、`bind_task_image_sources`。 | 列表截断或覆盖未知时不得认定唯一。跨任务复制实际来源标识和版本，不能拿历史候选编号直接读当前稿件。绑定图片不触发生图。 |
+| 核对原结果 | 代码、定时、其他受支持写操作分别以 `operation_id` 查 `read_task_code_result`、`read_task_scheduled_result`、`read_task_write_result`。已登记成果以 `artifact_id` 查 `read_task_result`。 | 图片受理状态用本轮可见的 `read_conversation_text` 的 `image_task_status` 传原受理 `task_id`。操作编号、受理编号、工具调用编号与成果编号不可混用。 |
+| 分步导入 | [控制器](../../backend/services/task_execution/controller.py)按当前身份和版本提供 `import_task_result`、`import_task_code_result`、`import_task_receipt`。 | 对照原生操作和可用产物，代码文件只用原返回的索引。直接模式由宿主自动登记已核实回执，不再手动导入。未知写入不能重复提交。 |
+
+复核时比较同一轮实际定义、原错误回执和下一次出站消息。切换模式、输入版本或权限后，不能沿用前一轮的查询结果。
+
 ## 按公开错误查恢复案例
 
 例如网页搜索收到参数错误，模型可以直接核对当前定义，也可以向 `find_available_tools` 传 `{"mode":"recovery","tool":"web_search","error_code":"MODEL_TOOL_ARGUMENTS_INVALID"}`。有动作时带原 `action`，同码有多笔时可带宿主回传的原调用 `call_id`。不混传查找、分类或分页条件，不接受自报的提交状态。
 
 1. **核实原调用。** [入口](../../backend/tests/test_recovery_entry_25.py)按当前可见范围提供说明。无权和不存在的工具或动作统一返回 `unavailable`。核对 `matched`，只有当前输入的宿主回执唯一匹配且定义仍适用，才可据此说明原调用状态。缺少证据、调用标识重复、版本变化或没有对应公开错误时，不从案例推断业务结果。
 2. **区分状态和示例。** 对照[恢复案例测试](../../backend/tests/test_recovery_guide_25.py)。`submission_state` 描述已关联的调用，`example_status=verified` 仅表示有适用的合成示例。网页搜索误传 `q` 时核对实际错误字段、未派发事实和当前参数，保留日期与来源。已停止纠错或次数耗尽时不提供改参例。无匹配示例不代表用户需要重述需求。
+
+   [恢复匹配](../../backend/services/tools/definitions/recovery.py)只从当前已校验的成对示例选择，核对错误字段与原调用顶层字段集合。仅有唯一且适用的最具体示例时返回。文件搜索误传 `query` 应改用 `keyword`，原来没有的目录、格式筛选不能从示例引入。传错 `path` 类型时保留原路径。没有匹配时回到当前参数定义和原错误，不把查例当作重试授权。
 3. **对照处理器和业务状态。** [ToolResult.recovery_code](../../backend/services/tools/result.py) 优先取错误标识。部分完成（`partial`）有公开反馈表认可的 `public_error_code` 时才据此提供查询标识。定时任务变更即使处理器成功返回，变更单仍在 `awaiting_approval` 时，面向模型的回执包含 `[TOOL_CONFIRMATION_REQUIRED outcome=confirmation_required]`。聊天在变更卡处停轮，等待原审批，不因此追加模型请求。处理器已运行且[业务事实](TECH_平台架构与职责边界.md#工具结果与业务状态)确认业务未派发时，保留两项事实，不套用派发前的参数修正例。若同时出现图片任务编号和未派发标记，则按未知处理。
 4. **核对已有影响。** 受理未知时核实是否接单，最终结果未知时核实执行结果，部分完成时保留已完成项。例如生图调用须在当前会话、组织和操作者范围内唯一对应当前任务已登记的图片任务，且本轮实际提供 `read_conversation_text` 的 `image_task_status` 时，才提示该途径。没有可核实的查单途径就说明限制。查例本身不查询原单、不提交任务，也不提供重发授权。
+
+**复核旧案例**　保留同一输入、主体和错误回执，再分别更换输入、撤回动作或将原本地搜索切为托管。按查例请求编号核对[宿主记录](../../backend/services/handlers/chat/catalog_recovery.py)、页面摘要和当次用法版本。失效页只保留历史标记，不从聊天文本补建原错误，也不触发重发。
 
 <!-- docs:history -->
 ## 历史投影与设计依据
@@ -55,7 +86,7 @@
 - ERP 域探索上界通过向现有解析器喂入全部 ERP 工具名，再运行权限投影获得。没有调用 ERP 搜索，也不等同于线上主 ERP Agent 的模型请求或业务权限。当前主 ERP Agent 由主聊天的 erp_agent 进入，模型提取部门和语义参数，部门适配器按 doc_type/action 路由。主聊天模型不接收各部门 ERP 函数定义。
 - 预检上界将已登记工具作为输入上限并由 Registry/Policy 过滤。定时示例快照只批准 erp_agent、file_search、code_execute。实际定时名单取决于任务快照、Skill 固定版本和运行时权限。
 - 独立图片、视频入口由宿主选择原生生成流程，无通用工具目录供生成模型选择。媒体 Skill 的文本处理调用使用空 tools。电商专用规划入口按已有工作流提供领域结构，单独保留。
-- 表外的模型控制由执行循环按状态注入。包括 activate_skill、deactivate_skill、update_task_plan、resume_task_execution、save_task_image_plan，及 find_task_text、read_task_text、read_task_result、read_task_write_result、read_task_scheduled_result、read_task_code_result。旧编排还包含 start_task_execution、propose_task_revision 及 controller.CONTROL_INPUTS 的保存、完成、复用、导入、绑定、复核和读取操作。以实际状态对应的 schemas() 为准。供应商内置搜索通过模型适配器独立配置。
+- 表外控制工具由执行循环按状态提供。范围见[内部控制的参数与回执](#内部控制的参数与回执)。供应商内置搜索通过模型适配器独立配置。
 
 ## 逐项矩阵
 

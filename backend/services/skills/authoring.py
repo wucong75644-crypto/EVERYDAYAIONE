@@ -8,7 +8,7 @@ from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
 from services.skills.authoring_contracts import DraftContent, RevisionContent, reviewed_document, new_draft_content
-from services.skills.assets import AssetDraft, public_assets
+from services.skills.assets import AssetDraft, AssetSummary, public_assets
 from services.skills.contracts import PublishRevision, SkillError, SkillPackage, SkillRevision
 from services.skills.creation_policy import from_features
 from services.skills.repository import SkillRepository
@@ -550,7 +550,7 @@ class SkillAuthoring:
                                    asset_summaries=public_assets(validated.resources),
                                    template_variables=validated.resources.template_variables)
 
-    def read_revision_for_chat_edit(self, package_id, revision):
+    def read_revision_for_chat_edit(self, package_id, revision, *, summaries_only=False):
         """Read an owned published version as editable data, preserving its resources."""
         with self._transaction('read') as cursor:
             package = self._package(cursor, package_id, owned=True)
@@ -563,7 +563,20 @@ class SkillAuthoring:
             if not row:
                 raise SkillError('SKILL_REVISION_UNAVAILABLE')
             saved = SkillRevision.model_validate(row)
-            return {'revision': saved.revision, 'content': self._revision_content_for_edit(package, saved)}
+            if summaries_only:
+                validated = self._storage().validate(package, PublishRevision(
+                    revision=saved.revision, content_sha256=saved.content_sha256,
+                    body_sha256=saved.body_sha256), nas_path=saved.nas_path, verify_assets=False)
+                content = RevisionContent(
+                    description=validated.summary, body=validated.body,
+                    catalog_metadata=validated.catalog_metadata,
+                    asset_summaries=[{field: getattr(asset, field) for field in AssetSummary.model_fields}
+                                     for asset in validated.resources.assets],
+                    template_variables=validated.resources.template_variables,
+                )
+            else:
+                content = self._revision_content_for_edit(package, saved)
+            return {'revision': saved.revision, 'content': content}
 
     def _revision_content_for_edit(self, package, saved):
         validated = self._storage().validate(package, PublishRevision(

@@ -49,7 +49,7 @@ from services.skills.selection import SkillSelection
 from services.skills.feedback import skill_step
 from services.handlers.chat import content_tools, tool_argument_repairs
 from services.task_execution import content_objects
-from services.task_execution.model_directed import SAVE_IMAGE_PLAN
+from services.task_execution.model_directed import RETIRED_IMAGE_SAVE
 
 
 @dataclass(frozen=True)
@@ -1340,7 +1340,7 @@ async def _run_loop(
             await finish_argument_repair(prepared.budget.turns_used, model_round,
                                          tool_argument_repairs.stop_message(runtime))
             return None
-        if direct_enabled(runtime) and content_objects.save_repair_exhausted(prepared.messages):
+        if direct_enabled(runtime) and content_objects.save_repair_exhausted(prepared.messages, runtime, request):
             break
         if tool_progress.can_wrap(runtime):
             reason = await repeated_tool_call_guard.stop_reason(
@@ -2187,7 +2187,7 @@ async def _run_loop(
                 return None
             if decision is False:
                 continue
-        if saving_content and content_objects.save_repair_exhausted(prepared.messages):
+        if saving_content and content_objects.save_repair_exhausted(prepared.messages, runtime, request):
             if await stop_parameter_repair(turn, model_round, exhausted=True):
                 return None
             break
@@ -3156,25 +3156,11 @@ def _kernel_scope_error(runtime, context, call):
     if not spec or 'kernel_state' not in spec.effects:
         return None
     from services.tools import ToolPolicy
-    from services.tools.resource_access import ResourceAccessBoundary
+    from services.sandbox.workspace_scope import full_workspace
     unavailable = ('REQUEST_TARGET_ACTION_REQUIRED', '当前环境未核实完整执行范围，改选目标不能扩大权限。')
-    if 'workspace_artifacts' in spec.effects:
-        if not context.feature_flags.get('file_workspace_enabled'):
-            return unavailable
-        # Skill activation changes the tool ceiling, never the workspace.
-        # An exact path rule for '.' does not cover its descendants.
-        try:
-            # from_dict materializes iterables. A scalar "." must not turn
-            # into a one-element directory grant during that conversion.
-            if any(not isinstance(rule['directories'], (tuple, list))
-                   for rule in context.resource_access['rules']):
-                return unavailable
-            boundary = ResourceAccessBoundary.from_dict(context.resource_access)
-        except (ValueError, TypeError, KeyError):
-            return unavailable
-        if boundary.unavailable_reason or not any(
-                'read' in rule.actions and '.' in rule.directories for rule in boundary.rules):
-            return unavailable
+    if 'workspace_artifacts' in spec.effects and (
+            not context.feature_flags.get('file_workspace_enabled') or not full_workspace(context)):
+        return unavailable
     try:
         args = json.loads(call.get('arguments') or '{}')
     except (ValueError, TypeError):
@@ -3208,6 +3194,22 @@ async def _execute_tools_impl(
     indexed_gaps: tuple[str, ...] = (),
     model_offer=None, save_rejected=False, proposal_arguments=None,
 ) -> str | None:
+    if any(c['name'] == RETIRED_IMAGE_SAVE for c in calls):
+        # Close the original batch before any sibling is dispatched. Historical data stays readable.
+        if not assistant_already_present:
+            prepared.messages.append(_assistant_tool_message(turn_text, calls))
+        for c in calls:
+            retired = c['name'] == RETIRED_IMAGE_SAVE
+            code = ('CONTENT_SAVE_PATH_RETIRED' if retired else
+                    'TASK_BATCH_RECOVERY_NOT_REPLAYED' if recovery_only else 'TASK_BATCH_NOT_DISPATCHED')
+            prepared.messages.append({'role':'tool','tool_call_id':c['id'],'content':json.dumps({
+                'ok':False, 'code':code, 'submission_state':'unknown' if recovery_only and not retired else 'not_dispatched',
+                'instruction':'旧保存入口已停用，本次不派发。历史操作按原单查证，不得重放或自动转为新请求。'})})
+        if runtime is not None:
+            await runtime.safe_point(SafePoint.AFTER_TOOL, replay_payload=_build_replay_context(
+                prepared.messages, blocks, turn, next_model_round=next_model_round,
+                repeated_tool_call_guard=repeated_tool_call_guard))
+        return None
     if proposal_arguments is None:
         from services.tools.argument_validation import ProposalArguments
         proposal_arguments = ProposalArguments(calls)
@@ -3337,7 +3339,7 @@ async def _execute_tools_impl(
     # Preserve the entire sample for Batch.prepare, including malformed siblings.
     # Control batches retain their own parser and barrier.
     repair_barriers = {*TASK_CONTROL_TOOLS, *SKILL_CONTROL_TOOLS, *content_tools.controls(runtime),
-                       content_objects.SAVE, SAVE_IMAGE_PLAN}
+                       content_objects.SAVE}
     from services.task_execution.direct_loop import plan_siblings
     syntax_calls = plan_siblings(eligible) if direct_enabled(runtime) else eligible
     batch_owns_arguments = runtime is not None and not recovery_only and (
@@ -3586,6 +3588,7 @@ async def _execute_tools_impl(
             repeated_tool_call_guard=repeated_tool_call_guard)
         return None
     direct_errors={}
+    input_rejections = {}
     repair_batch = None
     lookup_context = None
     reads = []
@@ -3616,7 +3619,7 @@ async def _execute_tools_impl(
     if direct_enabled(runtime):
         from services.task_execution.direct_loop import (
             can_resume_content_calls, content_followup_state, resume_from_model, retire_saved_image_method,
-            stage_plan_calls, stage_native_calls, stage_image_plan_batch,
+            stage_plan_calls, stage_native_calls,
         )
         assistant=history_message(calls)
         scoped_content = content_tools.enabled(runtime, prepared.execution_context)
@@ -4031,7 +4034,10 @@ async def _execute_tools_impl(
                     handler._tool_result_stop_reason = result['message']
                 receipts.reject(call, result)
                 output = json.dumps(result, ensure_ascii=False)
-                prepared.messages.append({'role': 'tool', 'tool_call_id': key, 'content': output})
+                receipt = {'role': 'tool', 'tool_call_id': key, 'content': output}
+                if key in input_rejections:
+                    receipt['_workspace_input_rejection'] = input_rejections[key]
+                prepared.messages.append(receipt)
                 block = next((b for b in blocks if b.get('tool_call_id') == key), None)
                 repair = key in repair_rejections
                 if block is None and repair:
@@ -4110,6 +4116,9 @@ async def _execute_tools_impl(
             error = request_resolution.check(runtime, request, call, proposal_arguments=proposal_arguments)
             if not error and getattr(runtime, 'chat_input_facts', None):
                 error = _kernel_scope_error(runtime, prepared.execution_context, call)
+                if error:
+                    # Only the host's pre-dispatch denial code may survive restricted projection.
+                    input_rejections[call['id']] = error[0]
             if not error and call['id'] in inline_ids and len(inline_ids) > 1:
                 error = ('CHAT_INLINE_IMAGE_BATCH_REQUIRED', '多张独立草图请先保存为分条稿件。')
             if error:
@@ -4583,31 +4592,6 @@ async def _execute_tools_impl(
             calls = [c for c in calls if c['id'] != save_call['id']]
             if not calls:
                 return None
-        if (any(c['name'] == SAVE_IMAGE_PLAN for c in calls)
-                and not any(c['name'] in SKILL_CONTROL_TOOLS for c in calls)):
-            from services.task_execution.model_bridge import commit_projection
-            from services.tools.catalog import build_capability_catalog
-            if not recovery_only:
-                prepared.messages.append(assistant)
-                for call in calls:
-                    prepared.messages.append({'role':'tool','tool_call_id':call['id'],'content':json.dumps({
-                        'ok': False, 'code': 'CONTENT_SAVE_PATH_RETIRED', 'tool': content_objects.SAVE,
-                    }, ensure_ascii=False)})
-                await runtime.safe_point(SafePoint.AFTER_TOOL,replay_payload=_build_replay_context(prepared.messages,blocks,turn,next_model_round=next_model_round))
-                return None
-            candidate = stage_image_plan_batch(runtime, prepared, blocks, calls, assistant, build_capability_catalog(),
-                assistant_already_present=assistant_already_present)
-            original_skills = runtime.skill_runtime
-            runtime.skill_runtime = retire_saved_image_method(runtime, candidate)
-            await commit_projection(runtime=runtime, candidate=candidate, prepared=prepared, blocks=blocks,
-                point=SafePoint.AFTER_TOOL, build_checkpoint=_build_replay_context, turn=turn,
-                next_model_round=next_model_round, repeated_tool_call_guard=repeated_tool_call_guard)
-            if runtime.skill_runtime is not original_skills:
-                _apply_skill_context(prepared, runtime.skill_runtime)
-            for block in blocks:
-                if block.get('tool_call_id') in previewed_call_ids:
-                    await sink.on_block_update(block)
-            return None
         calls, staged = stage_plan_calls(runtime, prepared, blocks, calls, assistant, proposal_arguments=proposal_arguments,
                                          assistant_already_present=assistant_already_present)
         assistant_already_present=assistant_already_present or staged
@@ -4799,6 +4783,8 @@ async def _execute_tools_impl(
                 projected_calls.append(call)
             except (ValueError, TypeError, PermissionError, KeyError) as error:
                 code = str(error)
+                if isinstance(error, content_tools.InputContractError) and not recover_call:
+                    input_rejections[call['id']] = code
                 code = code if code.startswith(('CHAT_INPUT_', 'CHAT_SOURCE_', 'CONTENT_', 'ECOM_PLAN_')) else 'CHAT_INPUT_MAPPING_INVALID'
                 guidance = {
                     'CONTENT_IMAGE_INPUT_REQUIRED': '当前请求要求参考图，但所选稿件没有可执行图片。先读取该方案的材料与source_images，按真实候选选择，或修订materials后执行；不要重写正文、猜图片或改成文生图。',
@@ -4986,10 +4972,10 @@ async def _execute_tools_impl(
         assistant["reasoning_content"] = prepared.last_reasoning_content
     if not assistant_already_present:
         prepared.messages.append(assistant)
-    await _sink_tool_calls(sink, [c for c in calls if c["name"] not in SKILL_CONTROL_TOOLS and c["name"] != SAVE_IMAGE_PLAN], turn + 1)
+    await _sink_tool_calls(sink, [c for c in calls if c["name"] not in SKILL_CONTROL_TOOLS], turn + 1)
     start_times: dict[str, float] = {}
     for call in calls:
-        if call["name"] in SKILL_CONTROL_TOOLS or call["name"] == SAVE_IMAGE_PLAN:
+        if call["name"] in SKILL_CONTROL_TOOLS:
             continue
         if call["id"] in repair_rejections:
             # Rejected input may not even decode to an object. Never present it as running.
@@ -5367,6 +5353,7 @@ async def _execute_tools_impl(
                 )
         runtime.push(command)
     image_sources = {}
+    result_start = len(prepared.messages)
     image_urls = apply_tool_results(
         image_sources=image_sources,
         tool_results=results,
@@ -5378,6 +5365,13 @@ async def _execute_tools_impl(
         delivery_providers={name for names in getattr(prepared, 'delivery_candidates', {}).values()
                             for name in names},
     )
+    if input_rejections:
+        # Only a host rejection from this batch may contribute a public code.
+        stopped = {call['id'] for call, *_ in rejected}
+        for message in prepared.messages[result_start:]:
+            key = message.get('tool_call_id')
+            if message.get('role') == 'tool' and key in stopped and key in input_rejections:
+                message['_workspace_input_rejection'] = input_rejections[key]
     from .managed_receipts import mark
     mark(prepared.messages, results, sampled, prepared.execution_context)
     if assistant_already_present:

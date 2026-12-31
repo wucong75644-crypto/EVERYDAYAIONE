@@ -58,7 +58,7 @@ _DESCRIPTION = (
     "  cell 末尾的表达式 → 自动 display 富表示(Jupyter 风格)\n"
     "     例: df.head()  # 表格自动渲染\n"
     "  显式调 emit_* (可自定义 title/label):\n"
-    "     以下函数已注入当前 kernel 的全局作用域，直接调用，无需 import；它们不是 chat_tools 模块。\n"
+    "     以下 emit_* 是 code_execute 的 code 内置函数，已注入当前 kernel 的全局作用域，仅在 Python 代码中调用，无需 import，不是独立工具或 chat_tools 模块。\n"
     "     emit_chart(option: dict, title: str = '') -> None       # ECharts 数据图表\n"
     "     emit_diagram(source: str, title: str = '', format: str = 'mermaid') -> None\n"
     "     emit_file(path: str, label: str | None = None) -> None  # 下载卡片\n"
@@ -83,10 +83,16 @@ _DESCRIPTION = (
     "  (尤其中英文混排的文件名:'4月销售-按订单' 不要美化为 '4 月销售 - 按订单',\n"
     "   文件名带空格/连字符也保留原样,否则路径不存在报 IOException)\n"
     "\n"
+    "本轮获准执行代码、读取授权覆盖整个工作区且有真实可读路径时，可直接用 Python 读取原件分析，无需先调用 file_analyze。"
+    "文件 ID 和资源引用不是路径，不得绕过局部读取限制。\n"
+    "预注入的 pd.read_excel、pd.read_csv 省略 nrows 时默认最多读取 2000 行，恰好 2000 行不能判断是否读全。"
+    "nrows=None 只取消此行数限制。可按格式选择分批处理，超出直接处理能力时再考虑用可承载的 file_analyze 辅助转换，按需计算。"
+    "转换仍可能耗尽内存，以下 _num、_date 列以实际转换结果为准。\n"
+    "Excel 多表按每表限行，工作表名须准确，表头按读取参数解析。预置 pd.read_csv 目前不支持 chunksize 或 iterator=True。另行导入的 pandas 按原生规则读取。原件列以实际读取为准。\n"
     "CLEAN DATA\n"
-    "  ragged 列(金额+%混合)已在 file_analyze 阶段预清洗为 {列名}_num float 列。\n"
+    "  若 file_analyze 转换结果含 {列名}_num 列，先核对数值类型和单位再计算。\n"
     "  X_num 示例:df['X_num'].sum() 像普通 float 列。\n"
-    "  日期混乱列同样预清洗为 {列名}_date datetime 列。\n"
+    "  若转换结果含 {列名}_date 列，先核对日期类型和缺失值再使用。\n"
     "CAVEATS\n"
     "- DuckDB 方言: 中文列名双引号; 转日期 ts::DATE; 拼接 ||; DATE_TRUNC('month', ts)\n"
     "- Excel 导出: engine='xlsxwriter',自动处理 NaN/Timestamp\n"
@@ -114,7 +120,7 @@ def build_code_tools(
                         "code": {
                             "type": "string",
                             "description": (
-                                "Python 代码。顶层可直接 await 调用异步函数。"
+                                "请使用同步 Python 代码，不支持 await、async for 或 async with。"
                                 "print() 可输出文本。"
                             ),
                         },

@@ -1,11 +1,33 @@
 """Explicit write operations. No retries or backend switching after dispatch."""
 import json
+import re
 from urllib.parse import parse_qs, urlsplit
 
-from .contracts import ReachError, ReachResult, youtube_id
+from .video_upload import UPLOAD_WARNINGS
+from .contracts import ReachError, ReachResult, verify_youtube_channel, youtube_id
 from .social_adapters import credential_options, target_id
 from .xhs_adapter import XHSAdapter
 from .login_providers import xhs_origins
+
+
+def _comment_id(platform, value):
+    if platform in {'twitter', 'bilibili'}:
+        return (type(value) is int and value > 0) or (
+            isinstance(value, str) and re.fullmatch(r'[1-9][0-9]*', value) is not None)
+    if not isinstance(value, str):
+        return False
+    return re.fullmatch(r'[a-z0-9]+' if platform == 'reddit' else r'[A-Za-z0-9_-]+', value) is not None
+
+
+def verify_comment_receipt(request, receipt, account_id, status):
+    if (status != 'success' or not isinstance(receipt, dict) or receipt.get('confirmed', True) is not True
+            or receipt.get('action') != request.action
+            or receipt.get('target') != request.url or receipt.get('account_id', account_id) != account_id):
+        raise ReachError('WRITE_UNCERTAIN', '评论回执与请求不一致，请核对原操作，不要重发')
+    if request.platform == 'xiaohongshu' and receipt.get('confirmed') is True and 'remote_id' not in receipt:
+        return
+    if not _comment_id(request.platform, receipt.get('remote_id')):
+        raise ReachError('WRITE_UNCERTAIN', '评论回执缺少有效标识，请核对原操作，不要重发')
 
 
 def check_write(request):
@@ -42,7 +64,7 @@ async def write(request, connection, runner, http, settings, *, media=None, befo
         payload = await runner.run('bili-bridge', [], input_json={'request': request.model_dump(exclude={'media'}),
             'account_id': connection['account_id'], 'secret': connection['secret'], 'media': media})
         return ReachResult(platform, 'bilibili-api', receipt=payload['receipt'], status='partial',
-            warnings=['已提交视频投稿，平台处理与审核状态尚未核验。'])
+            warnings=[UPLOAD_WARNINGS['submitted']])
     if platform == 'youtube':
         video_id = youtube_id(request.url)
         token = connection['secret'].get('access_token')
@@ -51,8 +73,9 @@ async def write(request, connection, runner, http, settings, *, media=None, befo
         headers = {'Authorization': 'Bearer ' + token}
         # Check current identity before any external write.
         identity = json.loads(await http.get('https://www.googleapis.com/youtube/v3/channels?part=id&mine=true', headers=headers))
-        ids = [row['id'] for row in identity.get('items', [])]
-        if connection['account_id'] not in ids:
+        if request.action == 'create_comment':
+            verify_youtube_channel(identity, connection['account_id'])
+        elif connection['account_id'] not in [row['id'] for row in identity.get('items', [])]:
             raise ReachError('ACCOUNT_MISMATCH', '当前授权账号与组织连接不一致')
         if request.action == 'set_like':
             url = 'https://www.googleapis.com/youtube/v3/videos/rate?id=' + video_id + '&rating=' + ('like' if request.liked else 'none')
@@ -64,8 +87,15 @@ async def write(request, connection, runner, http, settings, *, media=None, befo
             await after_identity()
             data = json.loads(await http.request('POST', 'https://www.googleapis.com/youtube/v3/commentThreads?part=snippet',
                                                  headers=headers, json=payload))
-            if not data.get('id'):
-                raise ReachError('WRITE_UNCERTAIN', 'YouTube没有返回评论ID，请勿重复提交')
+            if not isinstance(data, dict) or not _comment_id(platform, data.get('id')):
+                raise ReachError('WRITE_UNCERTAIN', 'YouTube没有返回有效评论ID，请勿重复提交')
+            snippet = data.get('snippet', {})
+            top = snippet.get('topLevelComment', {}) if isinstance(snippet, dict) else None
+            comment = top.get('snippet', {}) if isinstance(top, dict) else None
+            author = comment.get('authorChannelId', {}) if isinstance(comment, dict) else None
+            if (not isinstance(author, dict) or author.get('value', connection['account_id']) != connection['account_id']
+                    or snippet.get('videoId', video_id) != video_id or comment.get('videoId', video_id) != video_id):
+                raise ReachError('WRITE_UNCERTAIN', 'YouTube返回的评论归属不一致，请勿重复提交')
             receipt = {'action': 'create_comment', 'remote_id': data['id'], 'target': request.url}
         return ReachResult(platform, 'youtube-api', receipt=receipt)
     if platform == 'reddit':
@@ -101,6 +131,13 @@ async def write(request, connection, runner, http, settings, *, media=None, befo
     receipt = payload.get('data', {}) if 'ok' in payload else payload
     if not isinstance(receipt, dict) or receipt.get('success') is not True:
         raise ReachError('WRITE_UNCERTAIN', '平台未返回明确操作回执，请勿重复提交')
+    if request.action == 'create_comment' and (
+            not _comment_id(platform, receipt.get('id', receipt.get('dynamic_id')))
+            or receipt.get('confirmed', True) is not True
+            or receipt.get('target', request.url) != request.url
+            or receipt.get('action', request.action) != request.action
+            or receipt.get('account_id', connection['account_id']) != connection['account_id']):
+        raise ReachError('WRITE_UNCERTAIN', '评论回执无法核验，请勿重复提交')
     if request.action != 'set_like' and not (receipt.get('id') or receipt.get('dynamic_id')):
         raise ReachError('WRITE_UNCERTAIN', '平台未返回发布ID，请勿重复提交')
     safe = {'action': request.action, 'target': request.url,

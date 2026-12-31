@@ -399,3 +399,37 @@ def test_historical_image_edit_is_not_reinterpreted_as_a_current_attachment():
 def test_plain_list_index_does_not_invent_item_boundaries_inside_code(fence):
     text = f'以下是格式示例：\n\n{fence}text\n1. 标题\n\n示例段落一。\n\n2. 标题\n\n示例段落二。\n{fence}'
     assert index_document(text, allow_plain=True) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["web", "wecom"])
+async def test_save_budget_survives_real_tool_compression(monkeypatch, source):
+    from core.config import get_settings
+    from services.handlers.chat.tool_loop import compact_tool_context
+    from types import SimpleNamespace
+    settings = get_settings()
+    for field in ("context_web_tool_token_budget", "context_tool_token_budget"):
+        monkeypatch.setattr(settings, field, 100)
+    runtime = SimpleNamespace(task_id="task", checkpoint_base={})
+    request = SimpleNamespace()
+    messages = [{"role": "user", "content": "保存"}]
+    for i, name in enumerate([co.SAVE, co.SAVE, "file_search", "file_search"]):
+        messages.extend([
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": str(i), "type": "function", "function": {"name": name, "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": str(i), "content": json.dumps(
+                {"ok": False, "code": "BAD_ARGUMENT", "detail": "x" * 8000})},
+        ])
+    assert not co.save_repair_exhausted(messages, runtime, request)
+    await compact_tool_context(messages=messages, conversation_source=source, turn=2)
+    runtime.checkpoint_base = json.loads(json.dumps(runtime.checkpoint_base))
+    messages.extend([
+        {"role": "assistant", "tool_calls": [{"id": "last", "function": {"name": co.SAVE}}]},
+        {"role": "tool", "tool_call_id": "last", "content": '{"ok":false}'},
+    ])
+    assert not co.save_repair_exhausted(messages)
+    assert co.save_repair_exhausted(messages, runtime, request)
+    assert co.save_repair_exhausted(messages, runtime, request)
+    messages.extend([{"role": "user", "content": "改稿"}])
+    request.context_anchor = SimpleNamespace(input_message_id="next")
+    assert not co.save_repair_exhausted(messages, runtime, request)

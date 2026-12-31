@@ -305,8 +305,8 @@ async def test_workspace_results_project_per_item_without_touching_upload(monkey
 
 
 @pytest.mark.parametrize("granted", [True, False])
-@pytest.mark.parametrize("action", ["browse", "read"])
-async def test_workspace_receipt_progress_after_persistent_replay(tmp_path, monkeypatch, granted, action):
+@pytest.mark.parametrize("action,isolated", [("browse", False), ("read", True), ("read", False)])
+async def test_workspace_receipt_progress_after_persistent_replay(tmp_path, monkeypatch, granted, action, isolated):
     from pathlib import Path
     from core.config import get_settings
     from services.agent.agent_result import AgentResult
@@ -336,6 +336,8 @@ async def test_workspace_receipt_progress_after_persistent_replay(tmp_path, monk
     codec = FileReferenceCodec(org_id=context.org_id, owner_id=context.workspace_owner_id, scope=context.context_scope)
     ref = codec.issue(path.name, version)
     raw = AgentResult(summary="restricted", status="success", metadata={"workspace_sources": {action: [ref]}})
+    if isolated:
+        raw.metadata['isolated_file_analysis'] = True
     decision = runtime.policy.decide(call.name, context, call.arguments)
     binding = dict(call=call, context=context, decision=decision)
     stored = encode_result(ToolResult.wrap(raw, **binding))
@@ -348,8 +350,9 @@ async def test_workspace_receipt_progress_after_persistent_replay(tmp_path, monk
     handler = SimpleNamespace(_execution_sink=sink, _push_tool_step_update=AsyncMock(), _emit_tool_audit=MagicMock())
     ctx = ToolResultContext("task", "conv", "msg", context.actor_user_id, call.name, "call", 0, {}, 1, scope)
     await ChatToolResultMixin._process_tool_result(handler, {"id": "call", "name": call.name}, envelope, ctx)
-    assert ("restricted" in sink.on_tool_result.await_args.kwargs["summary"]) == granted
-    assert ("restricted" in handler._push_tool_step_update.await_args.kwargs["output"]) == granted
+    visible = granted and (action == 'browse' or isolated)
+    assert ("restricted" in sink.on_tool_result.await_args.kwargs["summary"]) == visible
+    assert ("restricted" in handler._push_tool_step_update.await_args.kwargs["output"]) == visible
     assert restore_result(stored, **binding).display["text"] == "restricted"
 
 

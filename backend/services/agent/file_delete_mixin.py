@@ -29,6 +29,10 @@ class FileDeleteMixin:
         执行到这里时用户已经点了确认。
         """
         from services.agent.agent_result import AgentResult
+        from services.conversation_state import ConversationPauseRequested
+        from services.tools.feedback import BudgetExhausted, LeaseExpired
+        from services.tools.file_calls import check_delete
+        from services.file_resources import deletion_label, FileTarget
         from services.tools.file_calls import active_file_call, resolve_file_call
         operation = active_file_call("file_delete")
         is_prepared = operation is not None
@@ -38,26 +42,53 @@ class FileDeleteMixin:
                 await operation.prepare()
             targets = [(str(target.path) if is_prepared else operation.labels[index], str(target.path))
                        for index, target in enumerate(operation.targets)]
-            skipped = []
+        except (BudgetExhausted, LeaseExpired):
+            raise
         except (ValueError, OSError) as error:
             return AgentResult(summary=str(error), status="error", error_message=str(error),
                                metadata={"retryable": False})
 
         resume=getattr(operation,'_native_delete_resume',None)
-        if resume is not None:
-            from services.task_execution.file_delete_resume import execute_remaining
-            return await execute_remaining(executor,operation,resume)
-        from services.task_execution.file_deletions import prepare,delete
-        session=await prepare(self,args,operation)
-        if session is not None:return await delete(executor,operation,session)
+        try:
+            if resume is not None:
+                from services.task_execution.file_delete_resume import execute_remaining
+                return await execute_remaining(executor,operation,resume)
+            from services.task_execution.file_deletions import prepare,delete
+            session=await prepare(self,args,operation)
+            if session is not None:
+                return await delete(executor,operation,session)
+        except (ConversationPauseRequested, BudgetExhausted, LeaseExpired):
+            raise
+        except Exception:
+            if resume is None and not getattr(operation, "_delete_dispatch_started", False):
+                raise
+            message = "删除结果未明，请核对原单和回收记录，不要重复删除。"
+            return AgentResult(summary=message, status="error", error_message=message,
+                               metadata={"retryable": False, "submission_state": "uncertain", "completed": False})
 
         # 整批校验结束后才执行。保留 OSS 副本和原恢复记录，不能改用
         # FileExecutor.file_delete（它会立即删除 OSS，破坏 30 天恢复）。
+        labels = [deletion_label(target.path, executor.workspace_root) for target in operation.targets]
         deleted = []
         try:
-            for name, abs_path in targets:
-                operation.check()
-                os.remove(abs_path)
+            for index, (name, abs_path) in enumerate(targets):
+                try:
+                    path, version, _ = operation.versions[index]
+                    if path != abs_path:
+                        raise ValueError()
+                    FileTarget(Path(path), tuple(version)).validate()
+                    check_delete(operation, Path(path))
+                except (BudgetExhausted, LeaseExpired):
+                    raise
+                except (ValueError, OSError):
+                    message = f"已删除 {len(deleted)} 个文件，其余未执行。目标或授权已变化，请核对原操作。"
+                    return AgentResult(summary=message, status="error", error_message=message,
+                                       metadata={"retryable": False})
+                try:
+                    os.remove(abs_path)
+                except OSError:
+                    # A failed call cannot prove that the target is still present.
+                    break
                 deleted.append((name, abs_path))
                 logger.info(f"file_delete | path={name} | resolved={abs_path}")
         finally:
@@ -67,21 +98,16 @@ class FileDeleteMixin:
                     {"raw": name, "resolved": ap} for name, ap in deleted
                 ])
 
-        # 构建回复
-        lines = []
-        if deleted:
-            lines.append(f"已删除 {len(deleted)} 个文件：")
-            for name, _ in deleted:
-                lines.append(f"  ✓ {name}")
-        if skipped:
-            lines.append(f"跳过 {len(skipped)} 个（不存在或未找到）：")
-            for name in skipped:
-                lines.append(f"  ✗ {name}")
-        if not deleted and not skipped:
-            lines.append("未执行任何删除操作")
-
-        status = "success" if deleted else "error"
-        return AgentResult(summary="\n".join(lines), status=status)
+        count = len(deleted)
+        lines = [f"已删除 {count} 个文件："] if count else []
+        lines.extend(f"  ✓ {label}" for label in labels[:count])
+        if count < len(labels):
+            lines.append(f"删除结果未明：{labels[count]}。请先核对文件和回收记录，不要重复删除。")
+            lines.extend(f"未执行：{label}" for label in labels[count + 1:])
+            message = "\n".join(lines)
+            return AgentResult(summary=message, status="error", error_message=message,
+                               metadata={"retryable": False, "submission_state": "uncertain"})
+        return AgentResult(summary="\n".join(lines), status="success")
 
     # ================================================================
     # restore_file：精确匹配备份文件名（不依赖 registry）
@@ -100,6 +126,8 @@ class FileDeleteMixin:
         from services.tools.file_calls import active_file_call
         prepared = active_file_call("restore_file")
         from services.task_execution.file_restores import prepare,restore
+        if prepared is not None:
+            prepared.check_restore()
         session=await prepare(self,args,prepared)
         if session is not None:return await restore(self,executor,prepared,session)
         filename = args.get("filename", "").strip()
@@ -116,7 +144,7 @@ class FileDeleteMixin:
             filename, **({"record_id": args["record_id"]} if args.get("record_id") else {}))
         if not record:
             return AgentResult(
-                summary=f"未找到「{filename}」的删除记录。文件可能未被删除，或已超过 30 天恢复期。",
+                summary="未找到可恢复的删除记录。文件可能未被删除，或已超过 30 天恢复期。",
                 status="empty",
             )
 
@@ -132,8 +160,14 @@ class FileDeleteMixin:
         if target_path.exists():
             return AgentResult(summary="恢复位置已有文件，未覆盖", status="error",
                                error_message="RESOURCE_DESTINATION_EXISTS", metadata={"retryable": False})
+        workspace_path = target_path.relative_to(executor.workspace_root).as_posix()
+        if prepared is not None:
+            prepared.check_restore(target_path)
         target_path.parent.mkdir(parents=True, exist_ok=True)
 
+        from services.conversation_state import ConversationPauseRequested
+        from services.tools.feedback import BudgetExhausted
+        from services.tools.resource_access import ResourceAccessError
         import tempfile
         temporary = None
         try:
@@ -145,16 +179,17 @@ class FileDeleteMixin:
             options = {"headers": {"If-Match": f'"{prepared.backup_etag}"'}} if prepared is not None else {}
             await finish_file_io(oss.bucket.get_object_to_file, oss_key, temporary, **options)
             if prepared is not None:
-                prepared.check()
+                prepared.check_restore(target_path)
             # link is an atomic no-clobber publication on the same filesystem.
             os.link(temporary, target_path)
+        except (ResourceAccessError, ConversationPauseRequested, BudgetExhausted):
+            raise
         except Exception as e:
+            if prepared is not None:
+                prepared.check_restore(target_path)
             logger.error(f"restore_file OSS download failed | key={oss_key} | error={e}")
-            return AgentResult(
-                summary=f"从 OSS 恢复「{filename}」失败: {e}",
-                status="error",
-                error_message=str(e),
-            )
+            message = f"恢复 {workspace_path!r} 失败，请核对备份和目标位置。"
+            return AgentResult(summary=message, status="error", error_message=message)
 
         finally:
             if temporary is not None:
@@ -166,22 +201,36 @@ class FileDeleteMixin:
         logger.info(f"restore_file | file={filename} | oss_key={oss_key} | target={target_path}")
 
         return AgentResult(
-            summary=f"已恢复「{filename}」到 {rel_path}",
+            summary=f"已恢复到 {workspace_path!r}",
             status="success",
         )
 
     async def _find_deleted_record(self, filename: str, *, record_id=None) -> dict | None:
         """从 deleted_files 表查找匹配的删除记录（未过期、未清理）"""
+        from uuid import uuid4
+        from services.file_resources import FileTargetError
+        from services.tools.file_calls import active_file_call, guarded_restore_path
+        from services.conversation_state import ConversationPauseRequested
+        from services.tools.feedback import BudgetExhausted
+        from services.tools.resource_access import ResourceAccessError
+        from services.knowledge_config import get_pg_connection, is_kb_available
+
+        operation = active_file_call("restore_file")
+        if operation is not None and operation.resolver.owner is not self:
+            raise ResourceAccessError("RESOURCE_ACTION_DENIED", "恢复操作身份不一致。")
+        org_id, user_id = self.org_id, self.user_id
+        matches = []
+        candidates = []
         try:
-            from services.knowledge_config import get_pg_connection, is_kb_available
-            if not is_kb_available():
-                return None
-            conn_ctx = await get_pg_connection()
+            conn_ctx = await get_pg_connection() if is_kb_available() else None
             if conn_ctx is None:
-                return None
+                if operation is None:
+                    return None
+                raise FileTargetError("RESOURCE_LOOKUP_FAILED", "暂时无法核验删除记录。")
             async with conn_ctx as conn:
-                async with conn.cursor() as cur:
-                    # 路径/文件名按字面匹配；同名多记录必须显式选择。
+                async with conn.cursor(name="restore_" + uuid4().hex) as cur:
+                    if operation:
+                        operation.check_restore()
                     await cur.execute(
                         """
                         SELECT id, relative_path, oss_object_key
@@ -194,23 +243,48 @@ class FileDeleteMixin:
                           AND ((%(record_id)s::bigint IS NOT NULL AND id = %(record_id)s::bigint)
                             OR (%(record_id)s::bigint IS NULL AND (relative_path = %(name)s
                               OR right(relative_path, length(%(name)s) + 1) = '/' || %(name)s)))
-                        ORDER BY relative_path, deleted_at DESC
-                        LIMIT 101
+                        ORDER BY id DESC
                         """,
-                        {"org_id": self.org_id, "user_id": self.user_id, "name": filename, "record_id": record_id},
+                        {"org_id": org_id, "user_id": user_id, "name": filename, "record_id": record_id},
                     )
-                    rows = await cur.fetchall()
-                    if len(rows) > 1:
-                        from services.file_resources import FileTargetError
-                        raise FileTargetError("RESOURCE_AMBIGUOUS", "找到多条删除记录，请指定 record_id",
-                                              [f"{row[1]} (record_id={row[0]})" for row in rows[:30]])
-                    if rows:
-                        row = rows[0]
-                        return {"id": row[0], "relative_path": row[1], "oss_object_key": row[2]}
-        except ValueError:
+                    while len(matches) < 31:
+                        if operation:
+                            operation.check_restore()
+                        batch = await cur.fetchmany(64)
+                        for row in batch:
+                            if operation:
+                                operation.check_restore()
+                                resolver = operation.resolver
+                                try:
+                                    path = guarded_restore_path(resolver, row[1])
+                                except ResourceAccessError:
+                                    continue
+                                label = path.relative_to(resolver.root).as_posix()
+                                candidates.append(f"{label!r} (record_id={row[0]})")
+                            matches.append(row)
+                            if len(matches) == 31:
+                                break
+                        if len(batch) < 64:
+                            break
+        except (FileTargetError, ResourceAccessError, ConversationPauseRequested, BudgetExhausted):
             raise
-        except Exception as e:
-            logger.warning(f"restore_file query failed | error={e}")
+        except Exception:
+            if operation:
+                operation.check_restore()
+            raise FileTargetError("RESOURCE_LOOKUP_FAILED", "暂时无法核验删除记录。") from None
+
+        if operation:
+            operation.check_restore()
+        if len(matches) > 1:
+            if not operation:
+                return None
+            hint = "请指定 record_id"
+            if len(matches) > 30:
+                hint += "，仅列出前 30 条，还有更多候选，请用具体路径缩小范围"
+            raise FileTargetError("RESOURCE_AMBIGUOUS", hint, candidates[:30])
+        if matches:
+            row = matches[0]
+            return {"id": row[0], "relative_path": row[1], "oss_object_key": row[2]}
         return None
 
     async def _mark_restored(self, record_id: int) -> None:

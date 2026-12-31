@@ -21,7 +21,7 @@ class WorkingPlanUpdate(WorkingPlan):
         description='修改历史计划时，从同一候选逐字复制版本。')
 
 
-SAVE_IMAGE_PLAN = 'save_task_image_plan'
+RETIRED_IMAGE_SAVE = 'save_task_image_plan'
 
 
 PREFIX = '[Model-directed execution]\n'
@@ -174,8 +174,8 @@ def record_calls(state, bootstrap, calls, registry,*,input_sha256=None,media_slo
     for call in calls:
         slot = media_slots.get(call.call_id)
         spec = registry.get(call.name)
-        if call.name in {SAVE_IMAGE_PLAN, 'save_task_text'}:
-            capability = 'task.image_plan.save' if call.name == SAVE_IMAGE_PLAN else 'task.text.save'
+        if call.name == 'save_task_text':
+            capability = 'task.text.save'
         elif spec is not None and spec.capability:
             capability = spec.capability
         else:
@@ -229,7 +229,7 @@ def record_calls(state, bootstrap, calls, registry,*,input_sha256=None,media_slo
             suffix = digest([call.call_id, call.name])[:32]
             rid, step_id = 'host.result.' + suffix, 'host.call.' + suffix
             kind = ('image' if call.name == 'generate_image' else
-                    'text' if call.name in {SAVE_IMAGE_PLAN, 'save_task_text'} else 'receipt')
+                    'text' if call.name == 'save_task_text' else 'receipt')
             requirements.append(Requirement(id=rid,
                 source_message_id=state.source_message_ids[0] if state else bootstrap.input_message_id,
                 description='本次工具调用的真实执行结果：' + call.name,

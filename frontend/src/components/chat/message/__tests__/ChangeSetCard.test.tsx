@@ -152,18 +152,47 @@ describe('ChangeSetCard', () => {
 
   it('renders deletion as a destructive confirmation instead of an editing plan', async () => {
     vi.mocked(changeSetService.get).mockResolvedValue(makeChangeSet({
-      operation: 'delete', risk_level: 'high',
+      operation: 'delete', risk_level: 'high', diff: { archive_contract_version: 1 },
       base_snapshot: { name: '日报任务', status: 'active', cron_expr: '0 9 * * *' },
       proposed_snapshot: { name: '日报任务', status: 'active', cron_expr: '0 9 * * *' },
     }));
     render(<ChangeSetCard changeSetId="change-1" />);
 
     expect(await screen.findByRole('heading', { name: '删除定时任务' })).toBeInTheDocument();
-    expect(screen.getByRole('alert')).toHaveTextContent('删除后该任务将停止执行，且不能从此处恢复。');
+    expect(screen.getByRole('alert')).toHaveTextContent('删除后任务将停止执行，无法恢复。你仍可在“已删除”中按权限查看执行历史摘要。已发出的通知无法撤回。');
     expect(screen.getByRole('button', { name: '确认删除' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '保留任务' })).toBeInTheDocument();
     expect(screen.queryByText('AI 规划的执行路径')).not.toBeInTheDocument();
     expect(screen.queryByText(/^Diff/)).not.toBeInTheDocument();
+  });
+
+  it('explains why superseded deletion proposals only allow cancellation', async () => {
+    vi.mocked(changeSetService.get).mockResolvedValue(makeChangeSet({
+      operation: 'delete', diff: {}, approval_actions: [
+        { action: 'reject', enabled: true, method: 'POST', path: '/cancel' },
+      ],
+    }));
+    render(<ChangeSetCard changeSetId="change-1" />);
+    expect(await screen.findByText(/旧方案不能确认/)).toBeVisible();
+    expect(screen.getByRole('button', { name: '保留任务' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '确认删除' })).toBeNull();
+  });
+
+  it('presents the retention policy supplied by the proposal', async () => {
+    vi.mocked(changeSetService.get).mockResolvedValue(makeChangeSet({
+      operation: 'delete', diff: { archive_contract_version: 1, retention_notice: '有待投递记录时暂不能删除。' },
+    }));
+    render(<ChangeSetCard changeSetId="change-1" />);
+    expect(await screen.findByText('有待投递记录时暂不能删除。')).toBeVisible();
+  });
+
+  it('explains why in-flight delivery blocked deletion', async () => {
+    vi.mocked(changeSetService.get).mockResolvedValue(makeChangeSet({
+      status: 'conflicted', operation: 'delete', conflict: { reason: 'task_delivery_pending' },
+    }));
+    render(<ChangeSetCard changeSetId="change-1" />);
+    expect(await screen.findByText(/仍有通知待发送或正在发送/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: '确认删除' })).not.toBeInTheDocument();
   });
 
   it('renders pause as a state confirmation without an AI plan or read-only trial claim', async () => {
@@ -254,7 +283,7 @@ describe('ChangeSetCard', () => {
 
 
   it('checks the original order after losing confirmation and blocks writes while offline', async () => {
-    const order = makeChangeSet({ operation: 'delete' });
+    const order = makeChangeSet({ operation: 'delete', diff: { archive_contract_version: 1 } });
     const service = vi.mocked(changeSetService);
     service.get.mockResolvedValueOnce(order).mockRejectedValueOnce(new Error('offline'))
       .mockResolvedValueOnce({ ...order, status: 'applied', revision: 3 });

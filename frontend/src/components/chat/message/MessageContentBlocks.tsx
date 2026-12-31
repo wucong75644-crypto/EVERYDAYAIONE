@@ -18,7 +18,7 @@ import MarkdownRenderer from './MarkdownRenderer';
 import { TableBlock } from './TableBlock';
 import ThinkingBlock from './ThinkingBlock';
 import ToolStepGroup from './ToolStepGroup';
-import { taskStepPresentation, toolRuns } from './taskStepPresentation';
+import { needsDirectAction, taskStepPresentation, toolRuns } from './taskStepPresentation';
 import ToolResultBlock from './ToolResultBlock';
 import ToolStepCard from './ToolStepCard';
 import ChangeSetCard from './ChangeSetCard';
@@ -120,6 +120,8 @@ export default function MessageContentBlocks({
         if (part.type === 'tool_step') {
           const run = runs.get(idx);
           if (!run) return null;
+          const direct = needsDirectAction(steps.get(idx)!);
+          const actionLabel = (index: number) => recovery.has(index) ? '查找与复用已有成果' : undefined;
           const cards = run.map(index => {
             const ts = steps.get(index)!;
             // Image slots own the preview. Raw generator diagnostics are not a user-facing result.
@@ -128,7 +130,8 @@ export default function MessageContentBlocks({
               <div key={JSON.stringify([message.id, ts.tool_call_id, ts.tool_name, ts.business_facts?.source_ref, index])} className={MESSAGE_CONTENT_LAYOUT.compact}>
                 <ToolStepCard
                   toolName={ts.tool_name || 'tool'}
-                  displayLabel={recovery.has(index) ? '查找与复用已有成果' : undefined}
+                  initiallyExpanded={!direct && run.length === 1}
+                  displayLabel={actionLabel(index)}
                   toolCallId={ts.tool_call_id || String(index)}
                   executionStatus={ts.execution_status}
                   businessFacts={ts.business_facts}
@@ -143,10 +146,10 @@ export default function MessageContentBlocks({
               </div>
             );
           });
-          if (run.length === 1) return cards[0];
+          if (direct) return cards[0];
           return (
             <div key={JSON.stringify([message.id, 'tools', idx])} className={MESSAGE_CONTENT_LAYOUT.compact}>
-              <ToolStepGroup steps={run.map(index => steps.get(index)!)}>
+              <ToolStepGroup firstLabel={actionLabel(idx)} steps={run.map(index => steps.get(index)!)}>
                 {cards}
               </ToolStepGroup>
             </div>

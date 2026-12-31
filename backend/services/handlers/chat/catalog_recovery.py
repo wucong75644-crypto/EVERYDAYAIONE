@@ -148,10 +148,14 @@ class Capture:
         shape = _shape(self.registry, self.offers, name)
         if shape is None:
             return
-        action = self.arguments.get(key, {}).get('action')
+        arguments = self.arguments.get(key, {})
+        action = arguments.get('action')
         if action is not None and not isinstance(action, str):
             return
         fact = {k: detail[k] for k in ('code', 'submission_state', 'handler_started', 'business_stage') if k in detail}
+        # Keep the submitted shape locally, never the user's argument values.
+        if key in self.arguments and fact['code'] == tool_argument_repairs.INVALID:
+            fact['argument_fields'] = frozenset(arguments)
         fact['issues'] = [{'path': item['path']} for item in detail.get('issues') or ()
                           if isinstance(item, dict) and isinstance(item.get('path'), str)]
         if isinstance(detail.get('recovery'), dict) and detail['recovery'].get('action') == 'stop':

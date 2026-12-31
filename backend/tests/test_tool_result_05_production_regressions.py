@@ -142,8 +142,11 @@ async def test_search_read_call_uses_verified_reference(fixture, monkeypatch, en
         return raw
     e._handlers["file_analyze"] = AsyncMock(side_effect=analyze)
     found = await e.execute("file_search", search)
+    e._handlers["file_analyze"].assert_not_awaited()
     args = json.loads(re.search(r"read_call \(file_analyze\): (.+)", found.summary)[1])
     assert set(args) == {"resource_ref"}
+    assert found.summary.count("read_call") == 1
+    assert f"按需读表 read_call (file_analyze): {json.dumps(args, ensure_ascii=False)}" in found.summary
     path, version = FileTargetResolver(e).codec.decode(args["resource_ref"])
     assert path == "reports/report.csv" and version
     assert f"resource_ref: {args['resource_ref']}" in found.summary

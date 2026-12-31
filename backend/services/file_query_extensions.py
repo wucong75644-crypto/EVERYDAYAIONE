@@ -34,6 +34,22 @@ def listing_count(total: int, truncated: bool) -> str:
     return f"仅显示 {total} 项（结果不完整）" if truncated else f"共 {total} 项"
 
 
+def directory_children(target: Path, show_hidden: bool = False, *, check_entry=None):
+    """Candidates for both a one-level listing and its version check."""
+    from services.file_executor import _BLOCKED_EXTENSIONS, _BLOCKED_NAMES
+
+    for index, item in enumerate(target.iterdir(), 1):
+        if check_entry is not None:
+            check_entry(index)
+        if not show_hidden and item.name.startswith("."):
+            continue
+        if item.name in _BLOCKED_NAMES or item.name == "staging":
+            continue
+        if item.suffix.lower() in _BLOCKED_EXTENSIONS or item.is_symlink():
+            continue
+        yield item
+
+
 class FileQueryExtensionsMixin:
     """文件查询 + 编辑操作扩展"""
 
@@ -49,7 +65,7 @@ class FileQueryExtensionsMixin:
             {"path": str, "dirs": [...], "files": [...], "error": str|None,
              "truncated": bool}
         """
-        from services.file_executor import _BLOCKED_NAMES, _MAX_LIST_ENTRIES
+        from services.file_executor import _MAX_LIST_ENTRIES
 
         target = self.resolve_safe_path(path)
 
@@ -63,11 +79,7 @@ class FileQueryExtensionsMixin:
         truncated = False
         try:
             count = 0
-            for item in sorted(target.iterdir()):
-                if not show_hidden and item.name.startswith("."):
-                    continue
-                if item.name in _BLOCKED_NAMES or item.name == "staging":
-                    continue
+            for item in sorted(directory_children(target, show_hidden)):
                 if path_filter is not None and not path_filter(item):
                     continue
                 try:

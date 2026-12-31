@@ -56,12 +56,27 @@ def compile_contract(contract, allowed):
             raise ValueError(f"第 {index} 项目标重复、超出授权或条件冲突")
         for prior in goals.values():
             if (prior["kind"] == goal.kind
-                    and set(prior["tools"] or allowed).intersection(goal.tools or allowed)
+                    # Text proof is the same final synthesis, even with no tool scope.
+                    and (goal.kind == "text" or set(prior["tools"] or allowed).intersection(goal.tools or allowed))
                     and set(prior["sources"]) == set(goal.sources)
                     and all(prior.get(k) == getattr(goal, k) for k in ("period", "revision", "format"))):
                 raise ValueError("相同目标请按不同来源、期间、版本或数量区分")
         goals[goal.id] = goal.model_dump(exclude_none=True)
     return dict(output, evidence_version=1, goals=list(goals.values()), allow_partial=partial)
+
+
+def text_only_contract(contract):
+    """Only a compiled, explicit text target can justify a zero-tool plan."""
+    if not isinstance(contract, dict) or not contract.get("goals"):
+        return False
+    try:
+        compiled = compile_contract(contract, set())
+    except ValueError:
+        return False
+    goals = compiled["goals"]
+    return (compiled == contract and all(goal["kind"] == "text" for goal in goals)
+            and type(compiled["allow_empty_result"]) is bool
+            and set(compiled["required_evidence"]) <= {goal["id"] for goal in goals})
 
 
 def evidence_hash(candidate):
@@ -91,6 +106,16 @@ def approved_contract(plan_snapshot, policy):
         contract = plan.get("output_contract", {})
         if not isinstance(contract, dict):
             raise ValueError
+        if not policy.allowed_tools:
+            if (not policy.evidence_hash or not text_only_contract(contract)
+                    or not plan["steps"] or any(s["tools"] != [] for s in plan["steps"])
+                    or plan["candidate_tools"] != []):
+                raise ValueError
+            if "candidate" in snapshot:
+                bound = snapshot["tool_policy"]
+                if (bound["allowed_tools"] != [] or bound["required_tools"] != []
+                        or bound["evidence_hash"] != policy.evidence_hash):
+                    raise ValueError
         if (not policy.evidence_hash and not snapshot.get("tool_policy", {}).get("evidence_hash")
                 and not {"goals", "allow_partial", "evidence_version"}.intersection(contract)):
             return contract
@@ -134,7 +159,7 @@ def _proofs(goal, outcomes, allowed):
         # A single unrestricted business result needs no extra source or quantity proof.
         if (goal["kind"] == "result" and goal["minimum"] == 1 and not goal["sources"]
                 and not any(goal.get(k) for k in ("period", "revision", "fresh"))):
-            yield "result", None, row["tool_name"], None
+            yield "result", None, row["tool_name"], None, row
             continue
         for item in row.get("evidence") or ():
             if not isinstance(item, dict) or not isinstance(item.get("identity"), str) or not item["identity"]:
@@ -157,10 +182,10 @@ def _proofs(goal, outcomes, allowed):
                     continue
             # Different references to the same origin are only one source.
             identity = source if goal["kind"] in ("source", "read") else item["identity"]
-            yield identity, source, None if builtin else row["tool_name"], item
+            yield identity, source, None if builtin else row["tool_name"], item, row
 
 
-def _measure(goal, result, allowed, method_proofs):
+def _measure(goal, result, allowed, method_proofs, matched_reads):
     from services.agent.scheduled_evidence import source_key
     required = {source_key(s) for s in goal["sources"]}
     seen, identities = set(), set()
@@ -168,12 +193,16 @@ def _measure(goal, result, allowed, method_proofs):
         if getattr(result, "is_llm_synthesis", False) is True and (result.text or "").strip():
             identities.add("text")
     else:
-        for identity, source, tool, item in _proofs(goal, getattr(result, "tool_outcomes", ()) or (), allowed):
+        for identity, source, tool, item, row in _proofs(goal, getattr(result, "tool_outcomes", ()) or (), allowed):
             if required and source not in required:
                 continue
             seen.add(source)
             identities.add(identity)
             if tool and source:
+                # Keep the exact matched item, never other evidence on the same call.
+                if (matched_reads is not None and goal["kind"] in ("source", "read")
+                        and item.get("kind") == "read" and item.get("metrics")):
+                    matched_reads.append((row, item))
                 observed = (source, item.get("period"), item.get("revision"))
                 method_proofs.setdefault(tool, {}).setdefault(observed, set()).add(goal["kind"])
     missing = len(required - seen) if goal["source_mode"] == "all" else int(bool(required) and not seen)
@@ -189,10 +218,10 @@ def evidence_coverage(*, result, policy, plan_snapshot):
     return evaluate_coverage(contract, plan_snapshot, policy, result)
 
 
-def evaluate_coverage(contract, plan_snapshot, policy, result):
+def evaluate_coverage(contract, plan_snapshot, policy, result, *, matched_reads=None):
     goals = contract.get("goals", [])
     method_proofs = {}
-    details = [_measure(goal, result, policy.allowed_tools, method_proofs) for goal in goals]
+    details = [_measure(goal, result, policy.allowed_tools, method_proofs, matched_reads) for goal in goals]
     reasons = ["goal_missing:" + d["id"] for d in details if d["status"] != "complete"]
     # Prose has no trusted binding. Reading it as executable constraints would
     # silently change the user's approval. Keep the existing snapshot readable.

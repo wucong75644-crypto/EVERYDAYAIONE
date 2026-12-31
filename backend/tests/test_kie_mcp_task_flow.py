@@ -19,7 +19,8 @@ from services import kie_mcp_task_flow as flow
 from services import kie_video_mcp as mcp_service
 
 
-@pytest.fixture(scope='session')
+# Each importing test module owns a separate cluster. Release it before the next module.
+@pytest.fixture(scope='module')
 def kie_pg_root():
     """Only an isolated socket-only cluster, never an application DSN or production data."""
     import psycopg

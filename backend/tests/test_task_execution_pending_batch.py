@@ -32,7 +32,8 @@ async def test_recovery_closes_pending_legacy_save_without_repeating_its_assista
 
     runtime, prepared, handler, request = direct_case()
     pending = {'id': 'pending-save', 'name': 'save_task_image_plan', 'arguments': '{}'}
-    prepared.messages.append(_assistant_tool_message('', [pending]))
+    sibling = {'id': 'previous-image', 'name': 'generate_image', 'arguments': '{}'}
+    prepared.messages.append(_assistant_tool_message('', [pending, sibling]))
 
     await recover_pending_batch(prepared=prepared, runtime=runtime, request=request, handler=handler,
         sink=CollectingExecutionSink(), totals=StreamTotals(), blocks=[],
@@ -41,7 +42,16 @@ async def test_recovery_closes_pending_legacy_save_without_repeating_its_assista
 
     assert not pending_calls(prepared.messages)[0]
     assert len([m for m in prepared.messages if m.get('tool_calls')]) == 1
-    assert json.loads(prepared.messages[-1]['content'])['code'] == 'TASK_IMAGE_METHOD_NOT_ACTIVE'
+    assert json.loads(prepared.messages[-2]['content'])['code'] == 'CONTENT_SAVE_PATH_RETIRED'
+    assert json.loads(prepared.messages[-1]['content'])['submission_state'] == 'unknown'
+    from tests.test_model_directed_loop import execute as execute_direct, call
+    from services.task_execution.direct_loop import schemas
+    assert pending['name'] not in {s['function']['name'] for s in schemas(runtime)}
+    prepared.messages.append({'role':'user','content':'重新整理任务'})
+    await execute_direct(runtime, prepared, handler, request, [
+        call('update_task_plan', {'steps':[{'step':'整理','status':'in_progress'}]}, 'notes')])
+    assert prepared.messages[-1]['tool_call_id'] == 'notes'
+    assert json.loads(prepared.messages[-1]['content'])['ok']
     handler._execute_tool_calls.assert_not_awaited()
 
 

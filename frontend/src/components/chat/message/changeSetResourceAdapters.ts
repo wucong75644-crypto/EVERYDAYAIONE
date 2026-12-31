@@ -23,6 +23,7 @@ export interface ChangeSetPresentation {
   confirmationLabel?: string;
   cancellationLabel?: string;
   notice?: string;
+  conflictMessage?: string;
   showDiff?: boolean;
   showPlan?: boolean;
   nonExecutionPreflightLabel?: string;
@@ -168,6 +169,16 @@ function scheduledDiff(changeSet: ChangeSet): ChangeSetDiffEntry[] {
 }
 
 /** 定时任务仅解释自己的字段，不把 scheduled_task_* 状态带入通用卡片。 */
+function deletionNotice(changeSet: ChangeSet): string | undefined {
+  if (changeSet.status !== 'awaiting_approval') return undefined;
+  if (changeSet.diff.archive_contract_version !== 1) {
+    return '删除规则已更新，旧方案不能确认。请先保留任务，再从任务列表重新发起删除。';
+  }
+  const notice = changeSet.diff.retention_notice;
+  return typeof notice === 'string' && notice.trim() ? notice
+    : '删除后任务将停止执行，无法恢复。你仍可在“已删除”中按权限查看执行历史摘要。已发出的通知无法撤回。';
+}
+
 export const scheduledTaskChangeSetAdapter: ChangeSetResourceAdapter = {
   id: 'scheduled-task',
   matches: (changeSet) => /scheduled.?task/i.test(changeSet.resource_type),
@@ -181,6 +192,8 @@ export const scheduledTaskChangeSetAdapter: ChangeSetResourceAdapter = {
   getSummary: (changeSet) => {
     const snapshot = changeSet.proposed_snapshot;
     const name = typeof snapshot.name === 'string' ? snapshot.name : '定时任务';
+    if (changeSet.operation === 'delete' && changeSet.status === 'awaiting_approval'
+      && changeSet.diff.archive_contract_version !== 1) return `「${name}」的旧删除方案已失效。`;
     const action = ({ create: '创建', update: '修改', pause: '暂停', resume: '恢复', delete: '删除' } as Record<string, string>)[changeSet.operation] || '修改';
     if (changeSet.status === 'applied') return `已${action}「${name}」${changeSet.operation === 'pause' ? '的后续定时；已经开始的本次运行会继续完成。' : '。'}`;
     if (['failed', 'rejected', 'conflicted', 'cancelled', 'expired'].includes(changeSet.status)) return `本次${action}「${name}」未生效。`;
@@ -191,7 +204,7 @@ export const scheduledTaskChangeSetAdapter: ChangeSetResourceAdapter = {
       update: `将修改「${name}」的配置和执行路径`,
       pause: `将暂停「${name}」，暂停期间不会自动执行`,
       resume: `将恢复「${name}」的自动执行`,
-      delete: `将永久删除「${name}」`,
+      delete: `将删除「${name}」`,
     }[changeSet.operation] || `将变更「${name}」`);
   },
   getFields: (changeSet) => (changeSet.policy_snapshot.submission as Record<string, unknown> | undefined)?.mode === 'apply_if_allowed'
@@ -213,11 +226,18 @@ export const scheduledTaskChangeSetAdapter: ChangeSetResourceAdapter = {
     if (changeSet.operation === 'delete') {
       return {
         mode: 'destructive',
+        conflictMessage: ({
+          task_delivery_pending: '仍有通知待发送或正在发送。任务未删除，请在投递结束后重试。',
+          task_running: '任务正在执行，尚未删除。请在执行结束后重试。',
+          task_archived: '任务已归档，不能再次删除。',
+          delete_contract_outdated: '删除规则已更新，请重新发起删除。',
+          delete_confirmation_required: '删除规则已更新，请重新确认删除。',
+        } as Record<string, string>)[String(changeSet.conflict?.reason)],
         summaryTitle: '将删除的任务',
         checksTitle: '删除前检查',
         confirmationLabel: '确认删除',
         cancellationLabel: '保留任务',
-        notice: '删除后该任务将停止执行，且不能从此处恢复。',
+        notice: deletionNotice(changeSet),
         showDiff: false,
         showPlan: false,
         nonExecutionPreflightLabel: '版本确认',

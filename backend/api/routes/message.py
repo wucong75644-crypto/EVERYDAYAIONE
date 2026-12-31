@@ -175,6 +175,10 @@ async def generate_message(
     - retry: 重试失败的 AI 消息（不创建用户消息 + 原地更新）
     - regenerate: 重新生成成功的 AI 消息（创建用户消息 + 创建 AI 消息）
     """
+    return await _submit_generation(request, conversation_id, body, ctx, db, task_limit_service)
+
+
+async def _submit_generation(request, conversation_id, body, ctx, db, task_limit_service):
     user_id = ctx.user_id
 
     from services.chat_quotes import verify_submission_sources
@@ -198,7 +202,13 @@ async def generate_message(
                 body.params = {}
             body.params["_task_slot_id"] = slot_id
 
+        restricted = {}
+        if getattr(body, "single_file_ref", None):
+            from services.single_file_turn import prepare_grant
+            restricted["single_file_grant"] = await asyncio.to_thread(
+                prepare_grant, db, ctx, conversation_id, body.single_file_ref, idempotency_claim)
         response = await _do_generate_message(
+            **restricted,
             request=request,
             conversation_id=conversation_id,
             body=body,
@@ -231,6 +241,7 @@ async def _do_generate_message(
     ctx: OrgCtx,
     db: ScopedDB,
     user_id: str,
+    single_file_grant=None,
 ) -> GenerateResponse | ConversationControlResponse:
     """generate_message 的实际执行逻辑（拆分以支持 try/except 槽位释放）"""
 
@@ -268,7 +279,7 @@ async def _do_generate_message(
     # 控制语义不是新的业务 turn。先读取现有 Actor 状态，再让专用
     # Function Calling 路由器判断；普通消息继续沿用原生成链路。
     # 已核实的卡片改稿与明确生图授权属于定向输入，避免转为对话控制。
-    if body.operation == MessageOperation.SEND and not verified_replacement and image_grant is None:
+    if body.operation == MessageOperation.SEND and not verified_replacement and image_grant is None and single_file_grant is None:
         control_text = " ".join(
             str(getattr(part, "text", ""))
             for part in body.content
@@ -315,6 +326,9 @@ async def _do_generate_message(
     # 1.5+2. 解析生成类型与请求位置上下文
     if not verified_replacement:
         gen_type = await resolve_generation_context(request, body)
+    if single_file_grant is not None and gen_type != GenerationType.CHAT:
+        raise HTTPException(422, '单文件会话只支持文字提问')
+
     from services.skills.media import resolve_task_mode
     from services.skills.retry import original_intent, capture_intent
     skill_intent = None
@@ -458,6 +472,7 @@ async def _do_generate_message(
             operation=body.operation,
             input_message_id=input_message_id,
             turn_id=turn_id,
+            **({'single_file_grant': single_file_grant} if single_file_grant else {}),
             **({'image_grant': image_grant, 'image_target': image_target} if image_grant is not None else {}),
         )
     except AppException as exc:
@@ -621,3 +636,7 @@ async def delete_message(
         org_id=ctx.org_id,
     )
     return result
+
+
+from api.routes.single_file_turn import router as single_file_router
+router.include_router(single_file_router)

@@ -287,11 +287,24 @@ def apply_tool_results(
             sources = None
         elif workspace_result(call['name']) and not sources:
             sources = {}
+        # An error line or stdout without a path can contain workspace data too.
+        if call['name'] == 'code_execute' and isinstance(raw, AgentResult):
+            sources = {'kernel_workspace': True, 'sources': sources}
+        elif call['name'] == 'file_analyze' and isinstance(raw, AgentResult):
+            sources = {'isolated_file_analysis': raw.metadata.get('isolated_file_analysis') is True,
+                       'sources': sources}
         facts = result.business_facts() if isinstance(result, (ToolResult, AgentResult)) else None
         if call["id"] in recorded_tool_call_ids:
             facts = dict(dispatch='not_started', business_status='not_started',
                          submission_state='not_dispatched', coverage='unknown')
-        if call["id"] not in recorded_tool_call_ids:
+            # The argument validator already appended this receipt. Keep the
+            # same host dispatch evidence on the message and its step.
+            if call["name"] in ("code_execute", "file_analyze"):
+                for message in reversed(messages):
+                    if message.get("role") == "tool" and message.get("tool_call_id") == call["id"]:
+                        message["_business_facts"] = facts
+                        break
+        else:
             content = unpack_tool_result(result)
             receipt = video_receipt_kind(result) if call['name'] == 'generate_video' and not is_error else None
             if receipt:
@@ -531,13 +544,13 @@ async def compact_tool_context(
 
 
 def control_operation(name):
-    from services.task_execution.direct_loop import READ_CONTROLS, SAVE_IMAGE_PLAN
+    from services.task_execution.direct_loop import READ_CONTROLS
     from services.task_execution.controller import CONTROL_INPUTS
     from . import content_tools
 
     if name in READ_CONTROLS or name in (content_tools.READ, content_tools.LIST_IMAGES):
         return 'read'
-    if name in CONTROL_INPUTS or name == SAVE_IMAGE_PLAN:
+    if name in CONTROL_INPUTS:
         return 'proposal'
     return None
 
@@ -588,11 +601,11 @@ def public_tool_step(name):
     """Internal controls have their own presentation, including on early denial."""
     from services.skills.runtime import SKILL_CONTROL_TOOLS
     from services.task_execution import content_objects
-    from services.task_execution.model_directed import SAVE_IMAGE_PLAN
+    from services.task_execution.model_directed import RETIRED_IMAGE_SAVE
     from . import content_tools
 
     return (name not in SKILL_CONTROL_TOOLS and name not in content_tools.CONTROLS
-            and name not in {SAVE_IMAGE_PLAN, content_objects.SAVE, "get_conversation_context"})
+            and name not in {RETIRED_IMAGE_SAVE, content_objects.SAVE, "get_conversation_context"})
 
 
 def _denial_groups(runtime, request, scope, offer, blocks, steps):

@@ -9,7 +9,7 @@ from datetime import datetime
 from uuid import UUID
 from enum import Enum
 from typing import Annotated, Any, Dict, Iterable, List, Literal, Optional, Union
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 import json
 
 from config.message_presentation import validate_cell_styles
@@ -379,6 +379,13 @@ class Message(BaseModel):
 
 # ❌ MessageCreate 已删除 - 请使用 GenerateRequest
 
+def reject_unbound_workspace_scope(*sources):
+    """Reject client-supplied authority, including on ordinary generation."""
+    for source in sources:
+        if isinstance(source, dict) and source.keys() & {"resource_access", "resource_access_boundary", "resource_versions", "single_file_grant"}:
+            raise ValueError("WORKSPACE_SCOPE_UNAVAILABLE")
+
+
 class GenerateRequest(BaseModel):
     """
     统一消息生成请求
@@ -421,6 +428,18 @@ class GenerateRequest(BaseModel):
     created_at: Optional[datetime] = None
     assistant_message_id: Optional[str] = Field(None, max_length=100)
     placeholder_created_at: Optional[datetime] = None  # 占位符创建时间（确保前后端时间戳一致）
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_untrusted_workspace_fields(cls, data):
+        # Check before unknown top-level fields can be discarded or replayed.
+        if isinstance(data, dict):
+            reject_unbound_workspace_scope(data, data.get("params"))
+            if ("single_file_ref" in data and "single_file_ref" not in cls.model_fields
+                    or "workspace_mode" in data or isinstance(data.get("params"), dict)
+                    and {"single_file_ref", "workspace_mode"} & data["params"].keys()):
+                raise ValueError("WORKSPACE_SCOPE_UNAVAILABLE")
+        return data
 
     def model_post_init(self, __context) -> None:
         """验证操作参数完整性"""

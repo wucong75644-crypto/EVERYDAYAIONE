@@ -20,15 +20,35 @@ def resume_db(deletion_db):return deletion_db
 @pytest.mark.asyncio
 async def test_resume_original_remaining_files_preserves_new_same_name_and_original_native_result(resume_db,tmp_path,monkeypatch):
     f,runtime,executor,run,controller,paths,bucket,objects,originals=await setup(resume_db,tmp_path,monkeypatch,mode='lost_settlement',count=2)
+    def check_receipts(c, original_id=None, resumed_id=None):
+        rows=c.execute("SELECT tool_call_id,status,id FROM tool_invocations WHERE task_id=%s ORDER BY tool_call_id",
+                       (f['task'],)).fetchall()
+        links=c.execute("SELECT original_native_id,native_invocation_id FROM agent_task_file_delete_resumptions WHERE owner_task_id=%s",
+                        (f['task'],)).fetchall()
+        if original_id is None:
+            assert [(call,status) for call,status,_ in rows]==[('delete-original','uncertain')]
+            assert links==[]
+            return rows[0][2]
+        assert [(call,status) for call,status,_ in rows]==[
+            ('delete-original','uncertain'),('resume-original-remaining','succeeded')]
+        assert rows[0][2]==original_id
+        if resumed_id is not None:
+            assert rows[1][2]==resumed_id
+        assert links==[(original_id,rows[1][2])]
+        return rows[1][2]
+
     await run();assert not paths[0].exists() and paths[1].read_bytes()==originals[1]
     with scoped(f) as c:
+        original_id=check_receipts(c)
         native_before=c.execute("SELECT result FROM tool_invocations WHERE task_id=%s AND tool_call_id='delete-original'",(f['task'],)).fetchone()[0]
         cp_before=c.execute('SELECT state FROM conversation_turn_checkpoints WHERE task_id=%s',(f['task'],)).fetchone()[0]
     paths[0].write_bytes(b'new user file must survive')
     resumed=await run('resume-original-remaining')
     assert resumed.status=='success',repr(resumed.exception)
     assert paths[0].read_bytes()==b'new user file must survive' and not paths[1].exists()
+    with scoped(f) as c:resumed_id=check_receipts(c,original_id)
     replayed=await run('resume-original-remaining');assert replayed.execution.replayed,repr(replayed.exception)
+    with scoped(f) as c:check_receipts(c,original_id,resumed_id)
     assert bucket.put_object_from_file.call_count==2 and list(objects.values())==originals
     ctrl=controller();op=ctrl.state.operations[-1]
     read=await ctrl.control('read_task_write_result',{'expected_revision':ctrl.state.revision,'operation_id':op.id},call_id='read')
@@ -41,7 +61,7 @@ async def test_resume_original_remaining_files_preserves_new_same_name_and_origi
         assert c.execute("SELECT result FROM tool_invocations WHERE task_id=%s AND tool_call_id='delete-original'",(f['task'],)).fetchone()[0]==native_before
         current=c.execute('SELECT state FROM conversation_turn_checkpoints WHERE task_id=%s',(f['task'],)).fetchone()[0]
         assert current['messages']==cp_before['messages'] and current['opaque_context']==cp_before['opaque_context']
-        assert c.execute('SELECT tool_call_id,status FROM tool_invocations WHERE task_id=%s ORDER BY started_at',(f['task'],)).fetchall()==[('delete-original','uncertain'),('resume-original-remaining','succeeded')]
+        check_receipts(c,original_id,resumed_id)
 
 
 @pytest.mark.asyncio

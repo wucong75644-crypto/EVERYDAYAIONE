@@ -106,7 +106,72 @@ def normalize_observations(raw, now, started_at=None):
     return rows
 
 
-def evaluate(policy, observations, history, state, now):
+def _metric_id(item, key):
+    # Include the sample instant: an older value for the same entity is not proof.
+    moment = _date(item.get("collected_at"))
+    if not moment or not all(isinstance(item.get(k), str) and item[k] for k in ("platform", "entity_id")):
+        return None
+    payload = [item["platform"], item["entity_id"], moment.isoformat(), key]
+    return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
+
+
+def metric_proofs(matched_reads):
+    """Hash only structured values from the exact items admitted by the goal matcher."""
+    proofs = {}
+    for row, item in matched_reads:
+        if (not row.get("tool_call_id") or row.get("coverage") != "complete"
+                or row.get("dispatch") != "started" or row.get("business_status") != "success"
+                or item.get("fresh") is not True or not isinstance(item.get("metrics"), dict)):
+            continue
+        for name, value in item["metrics"].items():
+            if not isinstance(name, str) or not _number(value):
+                continue
+            identity = _metric_id(item, name)
+            if identity:
+                digest = hashlib.sha256(json.dumps(value).encode()).hexdigest()
+                if identity in proofs and proofs[identity] != digest:
+                    proofs[identity] = None  # conflicting original values cannot prove either one
+                else:
+                    proofs[identity] = digest
+    return proofs
+
+
+def mark_observations(observations, gate):
+    proofs = (gate or {}).get("metric_proofs") if isinstance(gate, dict) and gate.get("passed") is True else None
+    for item in observations:
+        item["metric_status"] = {
+            name: "verified" if isinstance(proofs, dict) and proofs.get(_metric_id(item, name)) ==
+            hashlib.sha256(json.dumps(value).encode()).hexdigest() else "unverified"
+            for name, value in item["metrics"].items()
+        }
+
+
+METRIC_NOTICE = "监测数值尚未逐项核实，请按采集时间、对象和指标核对原始记录。"
+
+
+def missing_result_evidence(gate):
+    """Only a partial delivery with explicit zero counts can disprove all business evidence."""
+    coverage = gate.get("coverage") if isinstance(gate, dict) else None
+    if not isinstance(coverage, dict) or coverage.get("partial_delivery") is not True:
+        return False
+    goals = coverage.get("goals")
+    if not isinstance(goals, list):
+        return False
+    has_result = False
+    for goal in goals:
+        if not isinstance(goal, dict):
+            return False
+        kind = goal.get("kind")
+        if kind == "text":
+            continue
+        matched = goal.get("matched")
+        if kind not in ("result", "source", "read", "file") or type(matched) is not int or matched != 0:
+            return False
+        has_result |= kind == "result"
+    return has_result
+
+
+def evaluate(policy, observations, history, state, now, *, overflow_indices=None):
     """Reserve notifications at enqueue, atomically committed with the run/outbox.
 
     Pending deliveries own the reservation and retry without rerunning the Agent.
@@ -125,7 +190,7 @@ def evaluate(policy, observations, history, state, now):
         return {"status": "incomplete", "matches": [], "state": state, "reason": "监测素材达到5000条，请缩小范围或新建任务"}
     metric, comparison = policy["metric"], policy["comparison"]
     matches, outcomes = [], []
-    for item in observations:
+    for index, item in enumerate(observations):
         key = json.dumps([item["platform"], item["entity_id"]], ensure_ascii=False)
         current = item["metrics"].get(metric)
         if not _number(current):
@@ -140,6 +205,7 @@ def evaluate(policy, observations, history, state, now):
             outcomes.append("baseline")
             continue
         value = current
+        verified = (item.get("metric_status") or {}).get(metric) == "verified"
         if comparison != "value":
             target = sampled - timedelta(minutes=policy["window_minutes"])
             tolerance = timedelta(minutes=max(1, policy["window_minutes"] * .2))
@@ -147,12 +213,19 @@ def evaluate(policy, observations, history, state, now):
             if not candidates:
                 outcomes.append("incomplete")
                 continue
-            baseline = max(candidates, key=lambda row: _date(row["collected_at"]))["metrics"][metric]
+            reference = max(candidates, key=lambda row: _date(row["collected_at"]))
+            baseline = reference["metrics"][metric]
+            verified = verified and (reference.get("metric_status") or {}).get(metric) == "verified"
             if comparison == "percent" and baseline == 0:
                 outcomes.append("incomplete")
                 continue
-            value = current - baseline if comparison == "delta" else (current - baseline) * 100 / baseline
+            try:
+                value = current - baseline if comparison == "delta" else (current - baseline) * 100 / baseline
+            except OverflowError:
+                value = math.inf
         if not math.isfinite(value):
+            if overflow_indices is not None:
+                overflow_indices.add(index)
             outcomes.append("incomplete")
             continue
         previous = entities.get(key, {})
@@ -172,7 +245,8 @@ def evaluate(policy, observations, history, state, now):
             outcomes.append("incomplete")
             continue
         if cooled and changed and (new_trigger or increased):
-            match = {**item, "metric": metric, "comparison_value": value}
+            match = {**item, "metric": metric, "comparison_value": value,
+                     "comparison_status": "verified" if verified else "unverified"}
             matches.append(match)
             entities[key] = {"matched": True, "value": current, "reserved_at": sampled.isoformat()}
             outcomes.append("matched")
@@ -186,6 +260,8 @@ def evaluate(policy, observations, history, state, now):
 def notification_text(task, decision):
     policy = task["notification_policy"]
     lines = [f"任务「{task['name']}」达到通知条件：{policy['metric']} / {policy['comparison']} ≥ {policy['threshold']}"]
+    if any(item.get("comparison_status") != "verified" for item in decision["matches"]):
+        lines.append(METRIC_NOTICE)
     for item in decision["matches"]:
         lines.extend([f"\n{item['title'] or item['entity_id']}", item["url"],
                       f"采集时间：{item['collected_at']}",

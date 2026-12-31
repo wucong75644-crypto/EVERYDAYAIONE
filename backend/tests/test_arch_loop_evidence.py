@@ -124,6 +124,10 @@ async def test_live_task_view_excludes_poll_time_and_stale_cache(setup, monkeypa
     from services.agent.tool_executor import ToolExecutor
     from tests.tool_runtime_support import IdentityDB
 
+    async def task_permission(db, user_id, org_id, permission):
+        return (user_id, org_id, permission) == ('u1', 'o1', 'task.view')
+    monkeypatch.setattr('services.permissions.checker.check_permission', task_permission)
+
     class DB(IdentityDB):
         polls = 0
 
@@ -136,6 +140,9 @@ async def test_live_task_view_excludes_poll_time_and_stale_cache(setup, monkeypa
                 def select(self, *_): return self
                 def eq(self, *_): return self
                 def order(self, *_, **kw): return self
+                def is_(self, field, value):
+                    assert (field, value) == ('archived_at', 'null')
+                    return self
                 def limit(self, *_): return self
 
                 def execute(self):

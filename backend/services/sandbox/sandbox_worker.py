@@ -24,10 +24,12 @@ import sys
 import time as _time
 import traceback
 from collections import Counter, defaultdict, OrderedDict
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timedelta, date, time as dt_time, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Literal
 
 
 # 预导入数据分析库
@@ -197,7 +199,105 @@ def _apply_resource_limits():
         pass  # Windows 无 resource 模块
 
 
-def _build_sandbox_globals(workspace_dir: str, staging_dir: str, output_dir: str, skills_dir: str = "") -> Dict[str, Any]:
+@dataclass
+class _ReadWarnings:
+    large: bool = False
+    limited: bool = False
+    closed: bool = False
+
+
+_read_warnings: ContextVar[_ReadWarnings | None] = ContextVar("_read_warnings", default=None)
+
+
+_CSV_WINDOW = 8192
+_CSV_CONFLICT = "CSV 分列依据冲突，请明确指定 sep 或 delimiter。"
+
+
+def _csv_sample_sep(sample, *, check, full):
+    """只核对本次嗅探窗口，不推断字段语义。"""
+    import csv
+
+    try:
+        sep = csv.Sniffer().sniff(sample).delimiter
+    except csv.Error:
+        sep = ","  # 未嗅出时，实际读取仍按逗号解析
+    if not check:
+        return sep
+
+    def records(text, delimiter):
+        stream = io.StringIO(text, newline="")
+        rows, spans = [], []
+        start = 0
+        try:
+            for row in csv.reader(stream, delimiter=delimiter, strict=True):
+                end = stream.tell()
+                if full and end == len(text) and not text.endswith(("\n", "\r")):
+                    break  # 窗口可能在逻辑记录中间结束
+                if row:
+                    rows.append(row)
+                    spans.append((start, end))
+                start = end
+        except csv.Error:
+            pass  # 不把未闭合的记录计入证据
+        return rows, spans
+
+    rows, spans = records(sample, sep)
+    if sep == '"':
+        commas, _ = records(sample, ",")
+        if commas and all(len(row) == 1 for row in commas):
+            return None
+    if len(rows) < 2:
+        if full and not rows and not any(c in sample for c in '\r\n"'):
+            fields = sample.split(sep)
+            values = [field for field in fields if field]
+            if not values:
+                raise ValueError(_CSV_CONFLICT)
+            if len(values) == 1:
+                before, _, after = sample.partition(values[0])
+                if max(len(before), len(after)) - 1 > len(values[0]):
+                    raise ValueError(_CSV_CONFLICT)
+        return sep
+
+    header, *data = rows
+    if len(data[0]) > len(header):
+        if sep != "," and len(header) == 1 and all(not any(row) for row in data):
+            commas, boundaries = records(sample, ",")
+            if boundaries == spans and all(len(row) == 1 and row[0] for row in commas):
+                return None  # 仅数据中的重复值被当成分隔符，拆后全空
+        raise ValueError(_CSV_CONFLICT)
+    if len(data) >= 2 and len(header) > 1 and all(len(row) == len(header) for row in data):
+        # 根据严格解析出的字段长度还原原文切分位置，双写引号占两个字符。
+        def positions(parsed):
+            for row, (pos, _) in zip(parsed, spans):
+                for index, field in enumerate(row):
+                    quoted = sample.startswith('"', pos)
+                    end = pos + len(field) + (field.count('"') + 2 if quoted else 0)
+                    yield pos, end, quoted, index < len(row) - 1
+                    pos = end + 1
+
+        protected = set()
+        for start, end, quoted, _ in positions(rows):
+            if quoted:
+                protected.update(range(start, end))
+        empty_column = any(header) and any(not any(column) for column in zip(*data))
+        for other in ",;|\t":
+            data_only = other not in sample[slice(*spans[0])]
+            if other == sep or (data_only and (not empty_column or other not in sample)):
+                continue
+            alternate, boundaries = records(sample, other)
+            if boundaries != spans:
+                continue
+            width = len(alternate[1])
+            # 另一个分隔符只在数据中出现时，仅在主解析有整列空值时核对。
+            if (width < 2 or len(alternate[0]) != (1 if data_only else width)
+                    or any(len(row) != width for row in alternate[1:])):
+                continue
+            if all(end not in protected for _, end, _, cut in positions(alternate) if cut):
+                raise ValueError(_CSV_CONFLICT)
+    return sep
+
+
+def _build_sandbox_globals(workspace_dir: str, staging_dir: str, output_dir: str, skills_dir: str = "", *, text_only=False) -> Dict[str, Any]:
     """构建受限执行环境（在子进程中调用）"""
     import builtins as _builtins
     from services.sandbox.scoped_os import (
@@ -242,20 +342,6 @@ def _build_sandbox_globals(workspace_dir: str, staging_dir: str, output_dir: str
         _DEFAULT_NROWS = 2000
         _SIZE_WARN_BYTES = 500 * 1024 * 1024  # 500MB
 
-        def _post_clean(df):
-            """POST-READ 清洗：空 Unnamed 列 + 尾部空行"""
-            # 合并单元格拆开后产生的全空 Unnamed 列（ERP 导出常见）
-            unnamed_empty = [
-                c for c in df.columns
-                if str(c).startswith("Unnamed:") and df[c].isna().all()
-            ]
-            if unnamed_empty:
-                df.drop(columns=unnamed_empty, inplace=True)
-            # 尾部全空行
-            while len(df) > 0 and df.iloc[-1].isna().all():
-                df = df.iloc[:-1]
-            return df
-
         def _check_file_size(file_arg):
             """PRE-READ 文件大小预检"""
             import os as _os
@@ -264,29 +350,29 @@ def _build_sandbox_globals(workspace_dir: str, staging_dir: str, output_dir: str
                 if _os.path.isfile(path):
                     size = _os.path.getsize(path)
                     if size > _SIZE_WARN_BYTES:
-                        print(f"\u26a0\ufe0f 文件 {size // 1048576}MB，建议用 duckdb 直接聚合 Parquet。")
+                        warnings = _read_warnings.get()
+                        if warnings is not None and not warnings.closed:
+                            warnings.large = True
             except Exception:
                 pass
 
         def _nrows_read(original_fn, args, kwargs):
-            """统一的 nrows 截断 + 清洗 + 提示逻辑"""
-            if "nrows" not in kwargs:
+            default_limit = "nrows" not in kwargs
+            if default_limit:
                 kwargs["nrows"] = _DEFAULT_NROWS
-                result = original_fn(*args, **kwargs)
-                result = _post_clean(result)
-                if len(result) >= _DEFAULT_NROWS:
-                    print(
-                        f"\u26a0\ufe0f 数据已截断到前 {_DEFAULT_NROWS} 行。"
-                        f"如需全量分析，用 duckdb 直接聚合 Parquet 或传 nrows=None。"
-                    )
-                return result
-            if kwargs["nrows"] is None:
+            elif kwargs["nrows"] is None:
                 del kwargs["nrows"]
             result = original_fn(*args, **kwargs)
-            return _post_clean(result)
+            if default_limit:
+                frames = result.values() if isinstance(result, dict) else (result,)
+                if any(len(frame) >= _DEFAULT_NROWS for frame in frames):
+                    warnings = _read_warnings.get()
+                    if warnings is not None and not warnings.closed:
+                        warnings.limited = True
+            return result
 
         def _wrap_pd_read_excel(original_fn):
-            """read_excel 管道：预检 → 引擎 → sheet纠错 → 表头检测 → 读取 → 清洗 → 截断提示"""
+            """read_excel 管道：预检 → 引擎 → 读取 → 限行提示"""
             import functools
 
             @functools.wraps(original_fn)
@@ -295,42 +381,19 @@ def _build_sandbox_globals(workspace_dir: str, staging_dir: str, output_dir: str
                 # ① 文件大小预检
                 if file_arg is not None:
                     _check_file_size(file_arg)
-                # ② 引擎选择：未指定 → fastexcel（calamine 同速，混合类型不崩）
-                if "engine" not in kwargs:
-                    kwargs["engine"] = "calamine"
-                # ②b sheet 名模糊匹配（防全角/半角/空格等不精确匹配）
-                sheet_arg = kwargs.get("sheet_name")
-                if isinstance(sheet_arg, str) and file_arg is not None:
-                    try:
-                        import fastexcel as _fe
-                        from services.agent.data_query_cache import fuzzy_match_sheet
-                        _reader = _fe.read_excel(str(file_arg))
-                        kwargs["sheet_name"] = fuzzy_match_sheet(sheet_arg, _reader.sheet_names)
-                    except Exception:
-                        pass
-                # ③ 表头检测：未指定 header → 自动检测
-                if "header" not in kwargs and file_arg is not None:
-                    try:
-                        from services.agent.data_query_cache import detect_header_row
-                        probe = original_fn(
-                            file_arg, header=None, nrows=20,
-                            engine=kwargs.get("engine", "calamine"),
-                        )
-                        header_row = detect_header_row(probe.values.tolist())
-                        if header_row > 0:
-                            kwargs["header"] = header_row
-                    except Exception:
-                        pass
-                # ④⑤⑥ 读取 + 清洗 + 截断
+                kwargs.setdefault("engine", "calamine")
                 return _nrows_read(original_fn, args, kwargs)
             return wrapper
 
         def _wrap_pd_read_csv(original_fn):
-            """read_csv 管道：预检 → 编码检测 → 分隔符检测 → 读取 → 清洗 → 截断提示"""
+            """read_csv 管道：预检 → 编码检测 → 分隔符检测 → 读取 → 限行提示"""
             import functools
 
             @functools.wraps(original_fn)
             def wrapper(*args, **kwargs):
+                # TextFileReader.read() 可超过 nrows，创建读取器也会推进调用方的流。
+                if kwargs.get("chunksize") is not None or kwargs.get("iterator"):
+                    raise ValueError("预置 pd.read_csv 目前不支持 chunksize 或 iterator=True。")
                 file_arg = args[0] if args else kwargs.get("filepath_or_buffer")
                 # ① 文件大小预检
                 if file_arg is not None:
@@ -345,29 +408,50 @@ def _build_sandbox_globals(workspace_dir: str, staging_dir: str, output_dir: str
                     except Exception:
                         pass
                 # ③ 分隔符检测：未指定 → csv.Sniffer
+                retry_sample = None
                 if "sep" not in kwargs and "delimiter" not in kwargs and file_arg is not None:
+                    custom = {"quotechar", "quoting", "escapechar", "doublequote", "dialect",
+                              "skiprows", "skipfooter", "comment", "names", "lineterminator",
+                              "skipinitialspace", "skip_blank_lines", "index_col", "encoding_errors"}
+                    check = kwargs.get("header", "infer") in ("infer", 0) and custom.isdisjoint(kwargs)
                     try:
-                        import csv as _csv
                         enc = kwargs.get("encoding", "utf-8")
-                        with open(str(file_arg), encoding=enc, errors="ignore") as _f:
-                            sample = _f.read(8192)
-                        dialect = _csv.Sniffer().sniff(sample)
-                        if dialect.delimiter != ",":
-                            kwargs["sep"] = dialect.delimiter
+                        with open(str(file_arg), encoding=enc, errors="surrogateescape" if check else "ignore") as _f:
+                            sample = _f.read(_CSV_WINDOW)
                     except Exception:
                         pass
-                # ④⑤⑥ 读取 + 清洗 + 截断（含 UnicodeDecodeError 降级 GBK）
+                    else:
+                        full = len(sample) == _CSV_WINDOW
+                        if check and any(0xDC80 <= ord(c) <= 0xDCFF for c in sample):
+                            # 不以丢字样本判冲突。先让原读取尝试解码。
+                            if "encoding" not in kwargs:
+                                retry_sample = sample.encode("utf-8", "surrogateescape")
+                        else:
+                            sep = _csv_sample_sep(sample, check=check, full=full)
+                            if sep and sep != ",":
+                                kwargs["sep"] = sep
+                # ④⑤⑥ 读取 + 限行提示（含 UnicodeDecodeError 降级 GBK）
                 try:
-                    return _nrows_read(original_fn, args, kwargs)
+                    return _nrows_read(original_fn, args, kwargs.copy())
                 except UnicodeDecodeError:
-                    if "encoding" not in kwargs:
-                        kwargs["encoding"] = "gbk"
-                        return _nrows_read(original_fn, args, kwargs)
-                    raise
+                    if "encoding" in kwargs:
+                        raise
+                retry = {**kwargs, "encoding": "gbk"}
+                if retry_sample is not None:
+                    import codecs
+                    try:
+                        sample = codecs.getincrementaldecoder("gbk")().decode(retry_sample, final=not full)
+                    except UnicodeDecodeError:
+                        pass  # 交给原读取报告解码失败
+                    else:
+                        sep = _csv_sample_sep(sample, check=True, full=full)
+                        if sep and sep != ",":
+                            retry["sep"] = sep
+                return _nrows_read(original_fn, args, retry)
             return wrapper
 
         class _PandasProxy:
-            """pd 代理：Excel 表头/引擎 + CSV 编码/分隔符 + nrows 截断 + 数据清洗"""
+            """pd 代理：Excel 引擎、CSV 编码与分隔符、默认限行"""
             def __init__(self, real_pd):
                 self._pd = real_pd
                 self.read_excel = _wrap_pd_read_excel(real_pd.read_excel)
@@ -422,6 +506,9 @@ def _build_sandbox_globals(workspace_dir: str, staging_dir: str, output_dir: str
     # emit 协议:沙盒主动声明产物 → buffer 收集 → _exec_code 返回 (stdout, payloads)
     # → kernel_worker JSON-Line IPC 独立字段(stdout vs emit_payloads)
     # 见 services/sandbox/emit_protocol.py(流派 2 多字段协议)
+    if text_only:
+        g["_emit_buffer"] = []
+        return g
     from services.sandbox.emit_protocol import install_emit_in_globals
     g["_emit_buffer"] = []  # _exec_code 每次执行前 clear,收尾时读
     install_emit_in_globals(g, g["_emit_buffer"])
@@ -454,8 +541,32 @@ def _build_sandbox_globals(workspace_dir: str, staging_dir: str, output_dir: str
 
 def _exec_code(
     code: str, sandbox_globals: Dict[str, Any], timeout: float,
-) -> tuple[str, list[Dict[str, Any]]]:
-    """执行代码,返回 (stdout 文本, emit_payloads 列表)。
+) -> tuple[Literal["ok", "error", "timeout"], str, list[Dict[str, Any]]]:
+    """将代理读取提示绑定到本次调用，不能写入进程的协议输出流。"""
+    warnings = _ReadWarnings()
+    token = _read_warnings.set(warnings)
+    try:
+        status, stdout, payloads = _execute_cell(code, sandbox_globals, timeout)
+    finally:
+        # 复制过的上下文仍可能持有本次对象，先关闭再恢复上层绑定。
+        warnings.closed = True
+        _read_warnings.reset(token)
+
+    if status == "ok":
+        hints = []
+        if warnings.large:
+            hints.append("本次至少一个输入大于 500 MiB。")
+        if warnings.limited:
+            hints.append("本次至少一次读取达到 2,000 行限制，是否还有后续行未知。")
+        if hints:
+            stdout = "\n".join([*hints, stdout])
+    return status, stdout, payloads
+
+
+def _execute_cell(
+    code: str, sandbox_globals: Dict[str, Any], timeout: float,
+) -> tuple[Literal["ok", "error", "timeout"], str, list[Dict[str, Any]]]:
+    """执行代码，返回 (status, stdout, emit_payloads)。运行时异常由外层处理。
 
     流派 2 多字段协议(对齐 OpenAI/Anthropic Code Execution):
       - stdout: print 输出 + 错误信息 + 超时消息,受截断管控(进 LLM 上下文)
@@ -472,7 +583,7 @@ def _exec_code(
         for node in ast.walk(tree)
     )
     if has_await:
-        return "❌ 子进程沙盒不支持 async/await 语法", []
+        return "error", "❌ 子进程沙盒不支持 async/await 语法", []
 
     # stdout 重定向
     stdout_buffer = io.StringIO()
@@ -547,7 +658,7 @@ def _exec_code(
     except TimeoutError:
         # 超时:返回已收集的 emit 部分(避免半成品丢失)
         emit_snapshot = list(_emit_buf) if _emit_buf else []
-        return TIMEOUT_MESSAGE.format(timeout=timeout), emit_snapshot
+        return "timeout", TIMEOUT_MESSAGE.format(timeout=timeout), emit_snapshot
     finally:
         sys.settrace(old_trace)
         if alarm_installed:
@@ -571,4 +682,4 @@ def _exec_code(
 
     stdout_result = "\n".join(parts) if parts else "代码执行成功（无输出）"
     emit_payloads = list(_emit_buf) if _emit_buf else []
-    return stdout_result, emit_payloads
+    return "ok", stdout_result, emit_payloads

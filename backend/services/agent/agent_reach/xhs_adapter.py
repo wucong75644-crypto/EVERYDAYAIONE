@@ -5,6 +5,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
+from .video_upload import UPLOAD_WARNINGS
 from .contracts import ReachError, ReachItem, ReachResult
 from .network import MAX_BYTES
 
@@ -94,19 +95,31 @@ class XHSAdapter:
             return await read_commerce(self, request, target)
         if request.action == 'search':
             data = await self.call('POST', 'feeds/search', {'keyword': request.query})
-            rows = data.get('feeds')
+            rows = data.get('feeds') if isinstance(data, dict) else None
             if not isinstance(rows, list):
                 raise ReachError('UPSTREAM_CHANGED', '小红书搜索格式变化')
             items = []
             from urllib.parse import urlencode
             for row in rows[:request.max_results]:
-                note = row.get('noteCard') or {}
-                items.append(ReachItem(note.get('displayTitle') or '小红书帖子',
-                    'https://www.xiaohongshu.com/explore/' + row['id'] + '?' +
-                    urlencode({'xsec_token': row.get('xsecToken', ''), 'xsec_source': 'pc_search'}),
-                    'note_id：' + str(row['id']) + '\n' + (note.get('displayTitle') or ''), 'snippet'))
+                if not isinstance(row, dict) or not isinstance(row.get('id'), str) or not re.fullmatch(r'[a-zA-Z0-9]+', row['id']):
+                    raise ReachError('UPSTREAM_CHANGED', '小红书搜索结果缺少有效帖子ID')
+                note = row.get('noteCard')
+                if note is not None and not isinstance(note, dict):
+                    raise ReachError('UPSTREAM_CHANGED', '小红书搜索卡片格式变化')
+                title = note.get('displayTitle') if note else None
+                if title is not None and not isinstance(title, str):
+                    raise ReachError('UPSTREAM_CHANGED', '小红书搜索标题格式变化')
+                title = title or ''
+                url = 'https://www.xiaohongshu.com/explore/' + row['id']
+                content = 'note_id：' + row['id'] + '\n' + title
+                token = row.get('xsecToken')
+                if isinstance(token, str) and token.strip():
+                    url += '?' + urlencode({'xsec_token': token, 'xsec_source': 'pc_search'})
+                else:
+                    content += '\n缺少详情令牌，链接仅供定位，不能直接读取详情。'
+                items.append(ReachItem(title or '小红书帖子', url, content, 'snippet'))
             return ReachResult('xiaohongshu', 'xhs-rest', items,
-                warnings=['搜索仅返回卡片摘要，需读取帖子详情；读取时原样复制完整URL，必须保留xsec_token和xsec_source参数，不能只传笔记ID或删去问号后的内容。'] if items else [])
+                warnings=['搜索仅返回卡片摘要。仅含详情令牌的链接可用于读取详情，需原样保留xsec_token和xsec_source。'] if items else [])
         comments_mode = request.action == 'read_comments'
         end = request.page * request.max_results
         data = await self.call('POST', 'feeds/detail', {**self.target(request.url),
@@ -179,7 +192,7 @@ class XHSAdapter:
             return ReachResult('xiaohongshu', 'xhs-rest', status='partial',
                 receipt={'action':request.action,'account_id':self.account_id,'stage':'backend_submitted',
                     'visibility':request.visibility,'remote_id':''},
-                warnings=['执行服务报告提交完成，未返回帖子ID；需在平台核验发布及审核状态。'])
+                warnings=[UPLOAD_WARNINGS['backend_submitted']])
         body = self.target(request.url)
         if request.action == 'create_comment':
             body['content'] = request.content

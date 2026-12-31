@@ -95,21 +95,27 @@ async def restore(executor,files,prepared,session):
     from services.oss_service import get_oss_service
     target=files.resolve_safe_path(str(Path(files._workspace_base)/session.intent['relative_path']))
     if target!=prepared.targets[0].path:raise TaskError('TASK_FILE_RESTORE_TARGET_CHANGED')
+    prepared.check_restore(target)
     snapshot=snapshot_path(files,session.bound['operation_id'],session.bound['native_id'],create=True)
     # Never overwrite an old snapshot, even after a lost handler return.
     with snapshot.open('xb'):pass
+    dispatch_started=False
     try:
         await finish_file_io(get_oss_service().bucket.get_object_to_file,session.intent['oss_object_key'],str(snapshot),
             headers={'If-Match':f'"{prepared.backup_etag}"'})
+        prepared.check_restore(target)
         await finish_file_io(sync_file,snapshot)
         checksum=await finish_file_io(content_digest,snapshot,prepared.check)
         evidence={'method':'restore_file','relative_path':session.intent['relative_path'],
             'workspace_path':target.relative_to(Path(files.workspace_root)).as_posix(),
             'backup_etag':prepared.backup_etag,'sha256':checksum,'identity':identity(snapshot)}
         await prepared.verify()
+        prepared.check_restore(target)
+        dispatch_started=True
         await session.dispatch(evidence)
-        prepared.check()
+        prepared.check_restore(target)
         target.parent.mkdir(parents=True,exist_ok=True)
+        prepared.check_restore(target)
         os.link(snapshot,target)
         await finish_file_io(sync_file,target)
         if identity(target)!=evidence['identity'] or await finish_file_io(content_digest,target,prepared.check)!=checksum:
@@ -117,9 +123,17 @@ async def restore(executor,files,prepared,session):
         await session.complete(evidence)
         # A lost settlement acknowledgement retains the snapshot for recovery.
         await finish_file_io(cleanup,snapshot)
-        return AgentResult(summary=f'已恢复「{target.name}」到 {session.intent["relative_path"]}',status='success')
-    except BaseException:
-        if not session.dispatched:await finish_file_io(cleanup,snapshot)
+        return AgentResult(summary=f'已恢复到 {evidence["workspace_path"]!r}',status='success')
+    except BaseException as error:
+        from services.conversation_state import ConversationPauseRequested
+        from services.tools.feedback import BudgetExhausted
+        if (dispatch_started and isinstance(error, Exception)
+                and not isinstance(error, (ConversationPauseRequested, BudgetExhausted))):
+            message = "恢复结果未明，请核对原单，不要重复执行。"
+            return AgentResult(summary=message, status="error", error_message=message,
+                               metadata={"submission_state": "uncertain", "retryable": False})
+        if not dispatch_started:
+            await finish_file_io(cleanup,snapshot)
         raise
 
 

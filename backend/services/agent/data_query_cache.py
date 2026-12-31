@@ -351,6 +351,8 @@ def _maybe_cleanup_staging(staging_dir: str) -> None:
     last = _last_cleanup_ts.get(staging_dir, 0)
     if now - last < _STAGING_CLEANUP_INTERVAL:
         return
+    if len(_last_cleanup_ts) >= _FAILURE_CACHE_MAX:
+        _last_cleanup_ts.pop(min(_last_cleanup_ts, key=_last_cleanup_ts.get))
     _last_cleanup_ts[staging_dir] = now
 
     try:
@@ -598,6 +600,7 @@ async def ensure_parquet_cache(
     excel_path: str,
     sheet: str | None,
     staging_dir: str,
+    *, failure_scope: str | None = None,
 ) -> tuple[str, list[str] | None]:
     """确保 Excel 文件有对应的 Parquet 缓存（V2 编排）。
 
@@ -665,7 +668,10 @@ async def ensure_parquet_cache(
         return str(cache_path), None
 
     # V2.2 #12: 软熔断 — 同 fingerprint 文件 5 分钟内不重跑（避免 AI 反复失败烧钱）
-    failure = _check_failure_cache(fingerprint)
+    # Same bytes in a different conversation or restricted task are independent.
+    from services.task_execution.reducer import digest
+    failure_key = digest([failure_scope or str(staging.resolve()), fingerprint])
+    failure = _check_failure_cache(failure_key)
     if failure is not None:
         category, user_msg = failure
         from services.agent.file_ai_judge import FileAnalyzeError
@@ -847,7 +853,7 @@ async def ensure_parquet_cache(
                 # V2.2 #12: AI 失败 → 记录软熔断（5 分钟内不再重试同 fingerprint）
                 _cat = getattr(ai_err, "error_category", "internal_error")
                 _msg = getattr(ai_err, "user_message", str(ai_err))
-                _record_failure(fingerprint, _cat, _msg or _cat)
+                _record_failure(failure_key, _cat, _msg or _cat)
                 logger.info(
                     f"AI adjudicate end | src={_fn} | status=failed "
                     f"| elapsed={time.monotonic()-_ai_t0:.1f}s | category={_cat}"
@@ -871,7 +877,7 @@ async def ensure_parquet_cache(
         # 线程池中执行 Excel → Parquet 转换
         # V3.1: scanner 作为最后一个参数传入,复用 _cached_df / _cached_sheet_dfs
         if evidence.path_type == "D":
-            # 路径 D：传 decision + strategy（按 sheets[i].role 过滤 meta/aggregated/skip）
+            # 路径 D：传 decision + strategy（按 sheets[i].role 分开明细与汇总）
             sheet_names = await finish_file_io(
                 _convert_all_sheets_to_parquet,
                 excel_path, str(cache_path), src_mtime, src_size,
@@ -1999,6 +2005,10 @@ def _convert_excel_to_parquet_with_reader(
 _MAX_MERGE_ROWS = 1_000_000  # 合并后总行数上限（防 OOM）
 
 
+class SheetMergeError(ValueError):
+    """No result was produced. Expose only reason categories, never workbook data."""
+
+
 def _convert_all_sheets_to_parquet(
     excel_path: str, cache_path: str,
     src_mtime: float, src_size: int, snapshot_path: str,
@@ -2046,16 +2056,23 @@ def _convert_all_sheets_to_parquet_with_reader(
     from services.agent.session_files import update_session_files
 
     frames: list = []
+    merged_sheets: list[str] = []
+    empty_sheets: list[str] = []
+    failed_sheets: list[str] = []
     skipped_sheets: list[tuple[str, str]] = []  # (sheet_name, role)
     # 仅有表头无数据行的"空模板" sheet：列名透传给 AI，避免误报"读取失败"
     empty_template_sheets: list[tuple[str, list[str]]] = []
     total_rows = 0
     merged_report = CleaningReport()
     first_data_start_row: int = 2  # 取第一个 Sheet 的行号映射，后续赋值
+    # 只在没有任何明细候选时读汇总。明细读取失败不能用汇总冒充。
+    excluded_roles = {"meta", "skip"}
+    if any(sheet_role_map.get(name, "data") not in excluded_roles | {"aggregated"}
+           for name in sheet_names):
+        excluded_roles.add("aggregated")
     for name in sheet_names:
-        # 按 AI 决策跳过非数据 sheet（meta/aggregated/skip）
         role = sheet_role_map.get(name, "data")
-        if role in ("meta", "aggregated", "skip"):
+        if role in excluded_roles:
             skipped_sheets.append((name, role))
             logger.info(
                 f"Sheet skipped per AI decision | sheet={name} | role={role} "
@@ -2094,7 +2111,7 @@ def _convert_all_sheets_to_parquet_with_reader(
                 df = sheet_data.to_pandas()
 
             if df.empty:
-                # 区分两类：有列名 = 空白模板（透传 schema），无列名 = 真读取失败
+                # 读取成功但无可用列，不能算作读取失败。
                 visible_cols = [
                     str(c) for c in df.columns if not str(c).startswith("_is_")
                 ]
@@ -2108,13 +2125,14 @@ def _convert_all_sheets_to_parquet_with_reader(
                         f"Sheet is empty template | sheet={name} "
                         f"| columns={len(visible_cols)} | src={Path(excel_path).name}"
                     )
+                else:
+                    empty_sheets.append(name)
                 continue
 
             total_rows += len(df)
             if total_rows > _MAX_MERGE_ROWS:
-                raise ValueError(
-                    f"合并后总行数（{total_rows:,}）超过上限（{_MAX_MERGE_ROWS:,}），"
-                    f"请用 sheet 参数逐个读取。"
+                raise SheetMergeError(
+                    f"待合并行数超过上限（{_MAX_MERGE_ROWS:,}），本次未生成合并结果。"
                 )
 
             df, sheet_report = clean_excel(
@@ -2127,14 +2145,30 @@ def _convert_all_sheets_to_parquet_with_reader(
                 first_data_start_row = actual_start + header_depth + 1
             df.insert(0, "_sheet", name)
             frames.append(df)
-        except ValueError:
+            if len(df):
+                merged_sheets.append(name)
+            else:
+                empty_sheets.append(name)
+        except SheetMergeError:
             raise
+        except ValueError as error:
+            # Preserve the hard stop without disclosing arbitrary reader diagnostics.
+            raise SheetMergeError("工作表读取或处理失败，本次未生成合并结果。") from error
         except Exception as e:
+            failed_sheets.append(name)
             logger.warning(f"Sheet merge skip | sheet={name} | error={e}")
-            continue
 
     if not frames:
-        raise ValueError(f"所有 Sheet 均为空或读取失败: {Path(excel_path).name}")
+        reasons = []
+        if skipped_sheets:
+            roles = {r for _, r in skipped_sheets}
+            labels = {"meta": "说明表", "aggregated": "汇总表", "skip": "标记跳过的表"}
+            reasons.append("按工作表分类排除了" + "、".join(v for k, v in labels.items() if k in roles))
+        if empty_sheets:
+            reasons.append("有工作表未读到可用行列")
+        if failed_sheets:
+            reasons.append("有工作表读取或处理失败")
+        raise SheetMergeError("本次无可合并明细，未生成合并结果。" + "。".join(reasons))
 
     # 有数据的 frame 优先合并；全空模板时再合并 schema-only 0 行 DataFrame
     # 拆分避免 pandas concat 因空 frame 推断 dtype 走 object 兜底（FutureWarning）
@@ -2166,15 +2200,13 @@ def _convert_all_sheets_to_parquet_with_reader(
         formulas=formulas,
         formula_skip_reason=formula_skip,
     )
-    # 多 Sheet 元数据：让 AI 知道(1)已合并到 _sheet 列(2)哪些 sheet 被 AI 跳过
-    # 通过 evidence_summary['sheets'] 透传给 view 层，避免改 FileMeta dataclass 与 generate_file_meta 签名
-    merged_sheets = [
-        n for n in sheet_names
-        if sheet_role_map.get(n, "data") not in ("meta", "aggregated", "skip")
-    ]
+    # 只有实际贡献数据行的工作表才算已合并。旧缓存仅记录候选，不能据此推断覆盖范围。
     file_meta.evidence_summary["sheets"] = {
         "total": len(sheet_names),
-        "merged": merged_sheets,           # 已并入 Parquet（_sheet 列区分）
+        "merged": merged_sheets,
+        "aggregated": [n for n in merged_sheets if sheet_role_map.get(n) == "aggregated"],
+        "empty": empty_sheets,
+        "failed": failed_sheets,
         "skipped": [                       # AI 判定跳过：role + 原因
             {"name": n, "role": r} for n, r in skipped_sheets
         ],

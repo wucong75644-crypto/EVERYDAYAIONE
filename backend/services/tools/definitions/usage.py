@@ -17,6 +17,8 @@ class Example:
 
 # Bind examples to their owner, not to a same-named replacement or a different action.
 _OWNERS = {
+    'restore_file': file_sandbox, 'agent_reach': general,
+    'list_personal_skills_for_edit': skills, 'get_personal_skill_for_edit': skills,
     'generate_image': media, 'generate_video': media,
     'web_search': general, 'file_search': file_sandbox, 'file_analyze': file_sandbox,
     'file_delete': file_sandbox, 'manage_scheduled_task': task, 'prepare_skill_draft': skills,
@@ -24,6 +26,29 @@ _OWNERS = {
 
 
 def _sample(name, action, parameters):
+    if name == 'restore_file':
+        return Example({'record_id': 3}, {'record_id': 'three'}, 'record_id',
+                       '从可恢复候选中复制实际正整数记录号，不能使用文件展示序号。',
+                       '须核对恢复回执，列出候选不等于已恢复')
+    if name == 'list_personal_skills_for_edit':
+        return Example({'query': '月报', 'limit': 5}, {'query': ['月报'], 'limit': 5}, 'query',
+                       '使用单个检索字符串。仅列本人可编辑的条目，不自动选择同名项。', '候选及是否还有后页')
+    if name == 'get_personal_skill_for_edit':
+        return Example({'skill_key': 'monthly-report'}, {'skill_key': ['monthly-report']}, 'skill_key',
+                       '使用候选的单个真实 skill_key，或用精确名称，两者仅填一项。', '当前方法及版本，读取不等于修改')
+    if name == 'agent_reach' and action in {'auto', 'search'}:
+        valid = dict(task='查找公开资料', action=action, query='古代印刷术')
+        return Example(valid, dict(valid, query=[valid['query']]), 'query',
+                       '仅提交获准公开检索的字符串，不以整个任务代替检索词。', '搜索候选，不能据此断言已阅读全文')
+    if name == 'agent_reach' and action in {'create_comment', 'set_like'}:
+        valid = dict(task='操作选中的帖子', platform='bilibili', action=action,
+                     connection_id='00000000-0000-4000-8000-000000000001',
+                     url='https://www.bilibili.com/video/BV1xx411c7mD')
+        if action == 'set_like':
+            return Example(dict(valid, liked=True), dict(valid, liked='yes'), 'liked',
+                           '从当前授权账号和目标取得真实引用。点赞状态须为布尔值。', '只按回执报告状态，未确认结果不得重发')
+        return Example(dict(valid, content='谢谢分享'), dict(valid, content=['谢谢分享']), 'content',
+                       '使用实际选定账号与目标，正文须为已确认的单个字符串。', '确认、受理与最终发布分开核实')
     if name == 'generate_image':
         valid = dict(mode='text_to_image', prompt='白底静物照，一支绿色铅笔。')
         return Example(valid, dict(valid, mode='smart'), 'mode',
@@ -38,7 +63,8 @@ def _sample(name, action, parameters):
         return Example({'query': query}, {'q': query}, 'q', '完整保留日期、来源和查询条件。', '搜索结果、来源及未解决事项')
     if name == 'file_search':
         return Example({'keyword': '销售明细'}, {'keyword': ['销售明细']}, 'keyword',
-                       '按文件名定位。例如销售月报提供汇总，销售明细可含逐单数据，范围以内容为准。', '可见文件及定位信息')
+                       'keyword 是文件名关键词字符串，不接收列表。',
+                       '获准范围内的定位信息。命中表格不代表已读内容，文件名不能证明是汇总还是逐单明细。')
     if name in {'file_analyze', 'file_delete'}:
         field = 'file_id' if name == 'file_analyze' else 'file_ids'
         valid = next((row for row in parameters.get('examples', ()) if field in row), None)
@@ -52,6 +78,10 @@ def _sample(name, action, parameters):
             return Example(dict(action=action, definition=definition), dict(action=action, definition='每天八点'),
                            'definition', '执行内容与时间放在 definition 对象内；收件人放顶层。',
                            '先返回待确认表单，只有 applied 才表示生效')
+        if action == 'update':
+            valid = dict(action=action, task_id='a1b2c3d4', definition=dict(name='每日提醒'))
+            return Example(valid, dict(valid, definition='每日提醒'), 'definition',
+                           '用当前任务真实标识，只在 definition 对象中提供变更字段。', '核对 applied，提案不等于已变更')
         if action == 'list':
             return Example({'action': 'list'}, {'action': 1}, 'action', '无需指定任务。', '任务、时间、状态及短 ID')
         if action in {'pause', 'delete', 'resume'}:
@@ -75,6 +105,13 @@ def _native_accepts(name, args, parameters):
         if name == 'prepare_skill_draft':
             from services.skills.chat_creation import ChatSkillCandidate
             ChatSkillCandidate.model_validate(decoded)
+        elif name == 'agent_reach':
+            from services.agent.agent_reach.contracts import ReachRequest
+            ReachRequest.model_validate(decoded)
+        elif name in {'get_personal_skill_for_edit', 'list_personal_skills_for_edit'}:
+            from services.skills.chat_creation import PersonalSkillEditRequest, PersonalSkillQueryRequest
+            model = PersonalSkillEditRequest if name == 'get_personal_skill_for_edit' else PersonalSkillQueryRequest
+            model.model_validate(decoded)
         elif name == 'manage_scheduled_task':
             from services.scheduler.task_definition_input import validate_task_parameters
             validate_task_parameters(decoded, parameters)
@@ -108,6 +145,13 @@ def checked_guide(name, action, parameters, *, version, version_of, projection=N
         return None
     guide = _checked_sample(name, parameters, native, sample)
     if guide and name == 'file_search':
+        filters = dict(path='上传/', file_pattern='*.csv')
+        mixed = _checked_sample(name, parameters, native, Example(
+            dict(filters, keyword='销售明细'), dict(filters, query='销售明细'), 'query',
+            '按文件名检索用 keyword，不支持 query。可用 path 限目录、file_pattern 限格式。已知完整相对路径时可单传 path 区分同名文件。',
+            '无匹配只针对本次范围和筛选条件。结果截断时可缩小目录或细化关键词，不能据此认定目标唯一。'))
+        if mixed:
+            guide['mixed'] = mixed
         path = '报表/销售明细.xlsx'
         for key, example in (
             ('path', Example({'path': path}, {'path': [path]}, 'path',

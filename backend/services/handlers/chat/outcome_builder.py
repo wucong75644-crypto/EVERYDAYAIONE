@@ -94,8 +94,8 @@ def _build_part(block: dict[str, Any]) -> ContentPart | None:
     if block_type == "tool_step":
         if block.get("internal_image_repair"):
             return None
-        from services.task_execution.model_directed import SAVE_IMAGE_PLAN
-        if block.get("tool_name") in {SAVE_IMAGE_PLAN, "get_conversation_context"}:
+        from services.task_execution.model_directed import RETIRED_IMAGE_SAVE
+        if block.get("tool_name") in {RETIRED_IMAGE_SAVE, "get_conversation_context"}:
             return None
         return ToolStepPart(
             tool_name=block["tool_name"],

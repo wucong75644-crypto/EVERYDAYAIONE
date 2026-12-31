@@ -29,6 +29,8 @@ async def enqueue_web_chat(
     task_protocol: str | None = None,
 ) -> str:
     """原子 enqueue Web Chat，并以 Redis 进行 best-effort 唤醒。"""
+    from schemas.message import reject_unbound_workspace_scope
+    reject_unbound_workspace_scope(params)
     if not metadata.input_message_id or not metadata.turn_id:
         raise RuntimeError("ACTOR_ENQUEUE_TURN_ANCHOR_MISSING")
     request_params = {
@@ -68,9 +70,23 @@ async def enqueue_web_chat(
         delivery_context['image_grant'] = envelope(metadata.image_grant, task_id=task_data['id'],
             message=handler._extract_text_content(content), input_message_id=metadata.input_message_id,
             target=metadata.image_target)
-    response = handler.db.rpc(
-        "enqueue_generation_turn",
+    grant = getattr(metadata, 'single_file_grant', None)
+    database, rpc, extra = handler.db, "enqueue_generation_turn", {}
+    if grant is not None:
+        from services.task_execution.user_control import scope_database
+        if (not isinstance(grant, dict) or metadata.execution_mode != 'serial'
+                or delivery_context.get('image_grant') or delivery_context['task_protocol'] != 'model_directed'
+                or grant.get('workspace_owner_id') != user_id):
+            raise ValueError('SINGLE_FILE_SCOPE_INVALID')
+        database = scope_database(handler.db, user_id, handler.org_id)
+        rpc = 'enqueue_single_file_turn_v1'
+        delivery_context['workspace_mode'] = 'single_file_v1'
+        task_data['request_params']['workspace_mode'] = 'single_file_v1'
+        extra = {'p_org_id': handler.org_id, 'p_grant': Jsonb(grant)}
+    response = database.rpc(
+        rpc,
         {
+            **extra,
             "p_task_data": Jsonb(task_data),
             "p_input_message_id": metadata.input_message_id,
             "p_turn_id": metadata.turn_id,

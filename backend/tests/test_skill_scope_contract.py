@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
-from services.skills.authoring_contracts import CreateSkill, SaveDraft, DraftContent, new_draft_content, reviewed_document
+from services.skills.authoring_contracts import CreateSkill, SaveDraft, DraftContent, RevisionContent, new_draft_content, reviewed_document
 from services.skills.chat_creation import read_personal_skill_for_edit
 from services.skills.contracts import SkillCatalogMetadata, SkillError, SkillPackage
 from services.skills.repository import SkillRepository
@@ -82,9 +82,9 @@ def test_details_read_but_unreviewed_publication_refuses_scope(storage, monkeypa
     document = DOCUMENT.replace('revision: v1', 'revision: v1\ncatalog:\n  tool_scope:\n    mode: none')
     raw = document.encode()
     validated = storage.validate_bytes(PACKAGE, publication(document), raw)
-    draft = DraftContent(description='用途', body='正文', catalog_metadata=validated.catalog_metadata)
+    draft = RevisionContent(description='用途', body='正文', catalog_metadata=validated.catalog_metadata)
     author = Mock()
-    author.list.return_value = [dict(package_id=str(uuid4()), skill_key='report', scope_kind='personal', status='published')]
+    author.list.return_value = [dict(package_id=str(uuid4()), skill_key='report', scope_kind='personal', status='published', available_revision='v1')]
     author.detail.return_value = dict(scope_kind='personal', editable=True, available_revision='v1')
     author.read_revision_for_chat_edit.return_value = dict(revision='v1', content=draft)
     monkeypatch.setattr('services.skills.chat_creation._personal_skill_authoring', lambda *a, **kw: author)
@@ -176,3 +176,62 @@ def test_editor_scope_save_and_approved_release(storage, scope, required):
     cloned = cursor.execute.call_args.args[1][2].obj
     assert DraftContent.model_validate(cloned) == content
     assert storage.validate(package, release) == validated
+
+
+def test_chat_edit_detail_checks_body_without_opening_assets(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from services.skills.assets import SkillAsset
+    from services.skills.authoring import SkillAuthoring
+
+    package_id = uuid4()
+    author = Mock(spec=SkillAuthoring)
+    cursor = Mock()
+    cursor.fetchone.return_value = dict(
+        id=uuid4(), package_id=package_id, revision='v1', content_sha256='a'*64,
+        body_sha256='b'*64, nas_path='private/SKILL.md', summary='用途',
+        created_at=datetime.now(timezone.utc), status='published',
+    )
+    author._transaction.return_value = nullcontext(cursor)
+    author._package.return_value = SimpleNamespace(scope_kind='personal')
+    author.list.return_value = [dict(package_id=str(package_id), skill_key='report',
+                                     scope_kind='personal', status='published', available_revision='v1')]
+    author.detail.return_value = dict(scope_kind='personal', editable=True, available_revision='v1')
+    author.read_revision_for_chat_edit = SkillAuthoring.read_revision_for_chat_edit.__get__(author)
+    store = author._storage.return_value
+    store.read_assets.side_effect = store.read_source.side_effect = AssertionError('unexpected asset read')
+    asset = SkillAsset(id='note', name='说明', kind='reference', summary='用途', format='md',
+                       loading='on_demand', path='assets/note.md', sha256='c'*64, bytes=42)
+    store.validate.return_value = SimpleNamespace(
+        body='正文', summary='用途', catalog_metadata=SkillCatalogMetadata(),
+        resources=SimpleNamespace(assets=[asset], template_variables={}),
+    )
+    monkeypatch.setattr('services.skills.chat_creation._personal_skill_authoring', lambda *a, **kw: author)
+
+    def read():
+        return read_personal_skill_for_edit(None, None, actor_id='u', org_id=None,
+                                            conversation_id='c', arguments={'skill_key': 'report'})
+
+    import json
+    summary = read().summary
+    assert json.loads(summary.split('\n', 1)[1])['assets'] == [{
+        'id': 'note', 'name': '说明', 'kind': 'reference', 'summary': '用途',
+        'format': 'md', 'loading': 'on_demand',
+    }]
+    author._package.assert_called_once_with(cursor, package_id, owned=True)
+    assert store.validate.call_args.kwargs['verify_assets'] is False
+    assert '未加载或校验' in summary and '"loading":"on_demand"' in summary and '"body":"正文"' in summary
+    assert all(value not in summary for value in ('assets/note.md', 'private/', 'c'*64, '"bytes"'))
+    author.detail.return_value['available_revision'] = 'v2'
+    with pytest.raises(ValueError, match='SKILL_PERSONAL_TARGET_UNAVAILABLE'):
+        read()
+    assert store.validate.call_count == 1
+    author.detail.return_value['available_revision'] = 'v1'
+    store.validate.side_effect = SkillError('SKILL_BODY_HASH_MISMATCH')
+    with pytest.raises(SkillError, match='SKILL_BODY_HASH_MISMATCH'):
+        read()
+    store.read_assets.assert_not_called()
+    store.read_source.assert_not_called()
+    author.read_revision_for_chat_edit = Mock(return_value={'revision': 'v2'})
+    with pytest.raises(ValueError, match='SKILL_PERSONAL_TARGET_UNAVAILABLE'):
+        read()

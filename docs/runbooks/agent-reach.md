@@ -2,15 +2,29 @@
 
 当前为基础集成，未通过真实组织账号验收。豆包网页搜索继续使用原有配置。
 
+## 自动选择与外部查询
+
+自动只读操作有链接时按真实目标选择。有明确搜索意图或无链接转入外搜时，必须由模型另填可向外部平台发送的 `query`。只提供 `task` 或传空白检索词不能让[执行器](../../backend/services/agent/agent_reach/service.py)用整段任务代填。显式 `search` 在原生入参阶段校验检索词，自动转搜索时缺词返回 `QUERY_REQUIRED`。补充检索词也不得扩大原授权。按动作查询 `find_available_tools` 的当前用法，检查本轮能否提供示例。不要把合成账号、链接或正文当作发布凭证。
+
 ## 独立运行环境
 
 在需要运行服务的机器执行 `scripts/setup-agent-reach.sh /absolute/path/to/new/runtime`。脚本拒绝覆盖已有目录，将 Agent Reach 及具体 CLI 安装到独立 venv；固定上游提交和已验证依赖版本。不要运行上游自动安装来更改全局环境。Node需提前安装；脚本将既有Node链接到该独立环境，字幕调用显式使用该路径。依赖清单位于backend/requirements-agent-reach*.txt；freeze来自本次macOS环境，生产Linux仍需安装验收。
 
-服务器设置：AGENT_REACH_BIN_DIR指向环境bin目录；总开关AGENT_REACH_ENABLED；查询渠道AGENT_REACH_PLATFORMS逗号分隔。默认总开关关闭，查询渠道web,github,rss。Exa需要AGENT_REACH_EXA_API_KEY；YouTube评论读取使用获授权连接或AGENT_REACH_YOUTUBE_API_KEY，API key放请求头，避免URL日志泄露。组织凭据使用现有CONFIG_KEK_CURRENT_VERSION/CONFIG_KEK_KEYRING_JSON信封加密，不生成或打印生产密钥。
+服务器设置：AGENT_REACH_BIN_DIR指向环境bin目录；总开关AGENT_REACH_ENABLED；查询渠道AGENT_REACH_PLATFORMS逗号分隔。默认总开关关闭，查询渠道web,github,rss。Exa需要AGENT_REACH_EXA_API_KEY；YouTube评论读取按下文账号规则使用获授权连接或AGENT_REACH_YOUTUBE_API_KEY，API key放请求头，避免URL日志泄露。组织凭据使用现有CONFIG_KEK_CURRENT_VERSION/CONFIG_KEK_KEYRING_JSON信封加密，不生成或打印生产密钥。
 
 AGENT_REACH_WRITE_ACTIONS为显式允许的platform:action列表，如twitter:set_like；默认空。逐项通过真实账号验收再放行，无管理员逐条审核。
 
 小红书需锁定xpzouying/xiaohongshu-mcp提交a5c8f7799980ba1fdd501999843eb2d17e4c9a9f，每个连接一个独立REST实例、独立cookies目录、认证Token，绑定本机回环地址。AGENT_REACH_XHS_ORIGINS_JSON为连接UUID到http://127.0.0.1:端口的映射；同实例不能分给不同连接。仅使用REST，不向模型暴露其MCP或任意接口。写入前通过login/status核对user_id，旧版本无该字段会拒绝使用。组织账号ID需填写真实平台ID（YouTube为频道ID，Reddit为me.id，小红书为个人主页ID），不要填写昵称。
+
+## 点赞与取消点赞的回执
+
+调用 `set_like` 时明确指定站点、组织连接和目标链接，并传布尔值 `liked`。传 `true` 表示请求点赞，传 `false` 表示请求取消点赞。重复设置同一目标值时，不要反向切换。
+
+Twitter、B站、小红书、YouTube 和 Reddit 的成功回执只表明渠道已受理请求。五个渠道均未在写入后独立读取该账号对目标的点赞状态。YouTube 和 Reddit 的历史回执中，`liked` 来自请求。其他渠道的成功标志也不能证明最终状态。回执缺少 `liked` 时，不能将其解读为已取消点赞。向用户说明请求的目标值和受理情况，并将最终状态标为未核实。
+
+首次提交后无法从回执核实渠道是否受理时，核对 `TOOL_OUTCOME_UNKNOWN`。回放原单时，若此前操作的结果仍不确定，核对 `TOOL_PREVIOUS_UNCERTAIN`。两种情况都应核对原单，不重发。已确认受理但未核实最终状态时，仍按受理情况说明。
+
+同一操作回放时沿用原回执。任务独立恢复通过[原单核对](../../backend/services/task_execution/reach_operations.py)重建回执时也保留目标点赞状态和受理范围，不会重新读取站点状态。若受理情况未知、回执冲突或操作仍在执行，先查原单并核对原账号和目标，不自动重发，也不另建调用重试。
 
 ## 组织账号
 
@@ -18,9 +32,25 @@ AGENT_REACH_WRITE_ACTIONS为显式允许的platform:action列表，如twitter:se
 
 API前缀/api/agent-reach：GET connections、POST connections、DELETE connections/{id}；GET operations只返回当前操作者最近50条回执。组织身份来自服务端OrgCtx，不接收请求中的org_id覆盖。数据库迁移291至294必须按顺序在启用前完成，生产迁移只走项目既有受控发布流程。
 
-AI使用list_connections取得本组织连接ID，查询时每次一个明确动作；发帖和评论在现有确认界面由操作者确认最终内容。点赞使用liked目标状态。所有写入走既有公共工具执行入口，不能直接调用handler绕过权限。出现uncertain/executing先人工核对目标账号页面，不创建新调用重发。
+`list_connections` 只列出当前组织内获准查看的活跃连接。省略 `platform` 或传 `auto` 时列出全部获准连接，指定站点时只列该站点的连接。无匹配时返回 `empty`。同名账号可用连接 `id` 区分。列表不会自动选择账号，也不证明登录仍然有效或授予写入权限。
+
+普通读取省略 `connection_id` 时，工具不会枚举或自动选用组织账号。B站仅沿用已有的公开读取能力。Twitter、Reddit、小红书和 B站评论第 2 页起须显式指定获授权的 `connection_id`。缺少 ID 时不向目标站点发起该请求，也不能据此推断组织尚未连接。已知 ID 可直接指定，需要查找时再用 `list_connections`。
+
+读取 YouTube 评论时，只有省略 `connection_id` 且满足以下任一条件，才可使用已配置的服务密钥 `AGENT_REACH_YOUTUBE_API_KEY`。一是请求没有组织上下文，二是通过原有的组织成员校验并确认组织没有有效的 YouTube 连接。组织有有效连接时须显式指定 ID，即使只有一个连接也不代选。检查仅判断有无有效连接，不枚举账号。成员校验失败或查询异常时停止读取，不按无连接处理。服务密钥不代表组织频道身份。指定账号后须使用该连接的授权，连接失效或凭据不可用时不回退到服务密钥。YouTube 搜索、简介和字幕沿用公开渠道，不能据此认定已读取账号专属内容。读取失败不自动换号、转为公开读取或提升权限。
+
+查询时每次一个明确动作。发帖和评论在现有确认界面由操作者确认最终内容。点赞使用liked目标状态。所有写入走既有公共工具执行入口，不能直接调用handler绕过权限。出现uncertain/executing先人工核对目标账号页面，不创建新调用重发。
 
 账号锁协调同一主机的多个进程。当前部署拓扑只支持单主机；扩到多实例前必须替换为分布式锁并验收。撤销阻止下一次派发，已发送到平台的请求无法撤回。每条写入仅派发一次，并保存回执；这不等于跨不同调用身份的永久内容去重。
+
+## 发表评论的回执核对
+
+`create_comment` 需要操作者确认当前账号、目标和最终正文。换帖、换账号或改正文后须重新确认。验收时用同一调用重复取回原单，核对首次成功时仅提交一次评论，回放不再提交。
+
+YouTube 提交评论前会查询频道身份。仅当返回的频道列表结构可信、非空且明确不含目标频道时，才可据此判断身份查询已发生、评论未提交。核对原单的 `failed` 和 `stage=not_dispatched`，已发生的身份访问照常结算。不能只凭 `ACCOUNT_MISMATCH` 推断未提交，也不能自动换号或重发。
+
+首次提交后结果不明时，核对 `TOOL_OUTCOME_UNKNOWN`。取回尚未确定的原单时，核对 `TOOL_PREVIOUS_UNCERTAIN`。两种情况均查原单，不重复发送。
+
+首次返回和处理器回放均须核对回执动作及目标链接。回执含账号 ID 时须与当前连接一致。Twitter、Reddit、B站须返回有效评论 ID。YouTube 须返回有效评论串 ID，首次响应若含视频或作者频道标识，还须核对归属。小红书回执未提供评论 ID 时，可凭 `confirmed=true` 确认渠道受理，不能据此推断评论已公开可见。缺少必要证据或回执与原请求冲突时，按结果未知处理，保留原单核查，不另行发送。隔离验证不覆盖真实账号登录、审核或评论可见性。
 
 ## 可重复本地测试
 
@@ -32,7 +62,17 @@ PostgreSQL专用测试：在全新临时cluster中，用bootstrap.sql建立最�
 
 已接入小红书图文/视频发布及YouTube/B站视频上传；GitHub只接公开仓库，私有仓库不纳入。媒体需当前授权工作区的签名文件引用，禁止传服务器路径或素材URL。图片单张20MB，MP4视频单个100MB，合计120MB。发布须明确可见性；B站须封面、分区、标签和原创声明，转载须来源URL；YouTube须分类。
 
-AGENT_REACH_MEDIA_STAGING_DIR默认/tmp/everydayai-reach-media，目录由服务账号独占；小红书REST实例需共享同一绝对路径及服务账号，否则上传不能读取素材。写动作放行项为xiaohongshu:create_post及各平台:upload_video。上传受60至180秒总预算限制，无自动续传或重发。回执submitted/uploaded/backend_submitted仅表示提交或上传，发布与审核状态需在平台核验。
+AGENT_REACH_MEDIA_STAGING_DIR默认/tmp/everydayai-reach-media，目录由服务账号独占；小红书REST实例需共享同一绝对路径及服务账号，否则上传不能读取素材。写动作放行项为xiaohongshu:create_post及各平台:upload_video。上传受60至180秒总预算限制，无自动续传或重发。
+
+### 视频上传的阶段与回放
+
+`upload_video` 取得有效阶段回执后，首次返回和处理器原单回放都要保留 `partial`。YouTube 的 `uploaded` 表示已上传并取得视频 ID，B站的 `submitted` 表示已提交投稿并取得 BV 号，小红书的 `backend_submitted` 仅表示执行服务报告提交，尚无可核实的帖子 ID。三种回执都不能证明审核通过、发布完成或最终可见范围。
+
+YouTube 回执中的 `requested_visibility` 是请求值，`visibility` 是上传响应报告的可见范围。两者可能不同，例如请求公开但实际返回私密。响应缺少可见范围时保留 `unknown`，不能以请求值补齐。B站和小红书回执里的可见范围只反映投稿设置。
+
+YouTube 创建上传会话前，只有身份查询返回结构可信、非空且明确不含目标频道的列表，才可据此认定已查身份、未发起上传。核对原单的 `failed` 和 `stage=not_dispatched`，保留身份访问结算。会话请求已发但未取得上传地址时，首次结果不明应核对 `TOOL_OUTCOME_UNKNOWN`，取回仍不确定的原单时核对 `TOOL_PREVIOUS_UNCERTAIN`。两者都须查原单，不重建会话或重发。此路径依赖评论工具共用的处理器，须组合验证。
+
+验收时对照原账号、素材版本和渠道回执，确认原单回放不再上传。阶段与站点不符、缺少必要凭据或提交后断线时，先核对原单，不自动重发。隔离验证不覆盖真实上传、站点审核或独立任务恢复流程。
 
 ## 交互登录配置（2026-10-11）
 
@@ -121,6 +161,12 @@ Google Cloud OAuth测试应用、两项YouTube范围、Web客户端和已确认�
 
 发布集成：受控deploy执行器在生产锁内调用`deploy/xhs/install-login-fix.py`，核对版本化artifact清单与补丁/候选SHA256，备份并原子替换二进制，重启配置内的专用服务并检查本机health。失败恢复备份；重复发布已安装版本跳过替换。候选仍放在服务器预构建目录，不提交二进制；重新构建若SHA变化须更新清单再发布。安装成功、错误候选拒绝、重启失败回滚三项定向验证通过。
 
+### 站内搜索的空结果与格式错误
+
+GitHub 仓库搜索使用 `items`，YouTube 视频搜索使用 `entries`。有效空列表表示本次没有返回结果。缺少列表、列表类型错误或可展示条目的关键字段无效时，工具返回 `UPSTREAM_CHANGED`，不能据此判断没有命中。GitHub 搜索跳过私有仓库，两种搜索均按返回顺序展示元数据。
+
+小红书搜索卡片有有效帖子 ID 但缺少详情令牌时，仍保留摘要和定位链接，注明无法直接读取详情。不要补空令牌。读取可用详情时原样保留链接中的 `xsec_token` 和 `xsec_source`。
+
 ### Exa 管理员密钥配置
 
 账号连接的 Exa 行提供“配置 API Key”入口，在右侧账号登录区域显示配置表单。管理员提交密钥后，服务端先用一次最小搜索验证，再使用既有 KEK 加密保存当前组织的覆盖值；验证失败保留旧配置。接口只返回 configured/source/verified_at，不回显密钥。迁移293新增独立组织密钥表并启用强制RLS，仅活跃组织管理员可写，活跃成员的工具执行可读取组织内加密配置。运行时优先组织密钥，未设置时继续使用服务器 AGENT_REACH_EXA_API_KEY；保存立即生效、不改服务器.env、不影响其他组织，也不需要重启。
@@ -135,23 +181,33 @@ Google Cloud OAuth测试应用、两项YouTube范围、Web客户端和已确认�
 
 Exa 已配置状态修复：列表有组织密钥时操作显示“管理 API Key”；右侧重新读取配置状态，已有组织密钥时显示配置摘要，点击“更换 API Key”才展开空白输入框。保存后清空输入并回到摘要，避免已保存状态仍显示初次配置表单。15项前端定向测试通过。
 
-2026-10-11 搜索调用修复：生产 bili CLI 搜索的 data 实际是列表，适配器现在兼容列表与 items 包装，保留作者并清理标题标记。组织平台只读调用省略 connection_id 时，后端从可信组织上下文自动选择唯一同平台连接；多个连接要求选择，写操作仍必须显式指定。定向38项通过；使用生产已连接账号、数据库只读事务和未发布模块的进程内加载实测，B站与小红书均返回2条来源（partial 为搜索摘要/元数据的正常标记），未更改线上代码或业务数据。截图中的 Responses 流终止异常未在本次只读工具实测中复现，聊天模型后续响应仍需发布后验收。
+2026-10-11 搜索调用修复：生产 bili CLI 搜索的 data 实际是列表，适配器现在兼容列表与 items 包装，保留作者并清理标题标记。当时省略 `connection_id` 会自动选用唯一连接或要求从多个连接中选择。此规则已失效，现行读取规则见上方 `list_connections` 说明。写入仍须显式指定账号。定向38项通过；使用生产已连接账号、数据库只读事务和未发布模块的进程内加载实测，B站与小红书均返回2条来源（partial 为搜索摘要/元数据的正常标记），未更改线上代码或业务数据。截图中的 Responses 流终止异常未在本次只读工具实测中复现，聊天模型后续响应仍需发布后验收。
 
 2026-10-11 工具后续回答修复：Agent Reach 搜索成功并不代表模型最终回答成功。生产失败轮次 checkpoint 证实工具结果是 text 内容块；百炼 Responses 要求 function_call_output 数组元素为 input_text/input_image。DashScope response_input 现按协议转换并保持原始模型消息不变；HTTP200下无type的code/message错误帧不再被忽略。74项适配器定向测试通过；原失败轮次工具结果经修复转换真实调用千问，正常完成并返回696字符回答。无生产业务写入，未部署。
 
 
 ## 长内容续读与评论分页
 
-`read`、`transcript`、`read_comments`每次返回最多4500字的已加载正文，使用`pagination.next_cursor`保持相同平台、URL、账号、评论页码和max_results继续调用，直到`has_more_text=false`。续读标记绑定目标与内容摘要，无服务端缓存；每次重取上游资料，资料变化返回CONTENT_CHANGED，需要从当前页重新读取，不能拼接变化前后的内容冒充完整正文。文本已读完仅代表本次已加载内容，不代表整部合集或全部评论。
+`read`、`transcript`、`read_comments`每次返回最多4500字的已加载正文，使用`pagination.next_cursor`保持相同平台、URL、账号、评论页码和max_results继续调用，直到`has_more_text=false`。
+
+处理器先校验请求参数。`cursor` 类型错误或超过 160 个字符时，处理器返回 `INVALID_ARGUMENTS`。通过请求参数校验后，工具在预占账号访问额度和请求渠道前检查非空续读标记的格式，格式无效时返回 `INVALID_CURSOR`。通过格式检查且获准续读后，工具不缓存续读内容，会重新获取上游资料，核对目标、读取参数和内容摘要，再检查续读位置。摘要不匹配返回 `CONTENT_CHANGED`，位置越界返回 `INVALID_CURSOR`。遇到这两种错误，清空 `cursor` 从当前页重新读取，不能拼接变化前后的内容冒充完整正文。文本已读完仅代表本次已加载内容，不代表整部合集或全部评论。
+
+GitHub 公开仓库根链接可用 `read` 读取 README。若用 `read_comments` 请求仓库根链接，GitHub 适配器会在发出首个 HTTP 请求前返回 `UNSUPPORTED_OPERATION`。请改用具体 Issue 的 `/issues/编号` 或 PR 的 `/pull/编号` 链接。返回的评论仅覆盖本次取得的页面，不能据此声称已读完全部讨论。
+
+核对 B站和小红书的 `read_comments` 时，先确认目标页已成功加载。当前页没有评论，但有有效的 `next_page` 或 `platform_has_more=true` 时，结果为 `partial`，仅说明本页为空。第 100 页仍有后续时保留上限提示，不提供第 101 页。没有后续的空末页返回 `empty`。列表分页与正文续读分开判断，不能据此生成文字游标。
 
 小红书正文单独提取标题、作者和desc，不混入评论/媒体原始数据。评论每页严格按max_results返回顶层评论及已展开回复；`next_page`存在时先读完当前页文本，再清空cursor并用page继续。上游通过有界递增加载到目标页，最大100页，受现有工具超时限制；平台hasMore为真但未加载到目标页时明确失败，不伪报空结果。楼中楼不保证完整，未加载范围在警告中说明。
 
-已连接B站账号的评论通过现有固定bridge按时间顺序分页，适配平台20条页边界，不跳过末尾不足max_results的条目；未登录CLI仍限于当次评论。B站CLI字幕仅为第1分P，长字幕可续读，但不能把第1分P宣称为全部集数。评论为动态列表，跨页过程中平台新增、删除或重排评论可能改变结果，不能保证静态快照。
+已连接B站账号的评论通过现有固定bridge按时间顺序分页，适配平台20条页边界，不跳过末尾不足max_results的条目；未使用账号时，B站公开评论仅支持首页，按 CLI 返回顺序最多展示 `max_results` 条评论（默认 5，范围 1–10）。该参数限制本次展示条数，不保证上游只加载这些评论或返回足量结果。B站CLI字幕仅为第1分P，长字幕可续读，但不能把第1分P宣称为全部集数。评论为动态列表，跨页过程中平台新增、删除或重排评论可能改变结果，不能保证静态快照。
 
 本次仅完成本地适配与定向回归，真实平台翻页验收需部署后执行。
 
 2026-10-11 小红书发布校验修复：生产原始调用中首次缺少必填task；补齐后的参数独立通过ReachRequest校验，但ToolCall将media/tags冻结为tuple，action_rules仅浅拷贝导致严格list校验拒绝。现使用统一thaw恢复JSON嵌套类型后校验，不改变权限和发布确认要求。新增回归覆盖图文/视频的真实ToolCall规划路径，合法请求仍要求确认、含额外字段的请求仍拒绝；连同Agent Reach与工具策略615项通过。尚未部署、尚未完成真实平台发布验收。invalid_agent_reach_arguments表示参数校验失败，不能据此断言账号缺少写权限或平台不支持private。
 
+
+### 指定链接的目标核对
+
+读取 Twitter 帖子时只返回指定主帖，不能用回复替代。Reddit 帖子按帖子 ID 和站内永久链接核对，正文引用的外站链接不能代替帖子地址。YouTube 和 B站读取视频资料或字幕时，若返回的视频标识与目标明确冲突，工具返回 `UPSTREAM_CHANGED`。这些检查不保证每个来源都会提供独立的对象标识。
 
 ### 2026-10-14 搜索页等待与超时提示修复（候选验证，未部署）
 
@@ -171,6 +227,12 @@ Exa 已配置状态修复：列表有组织密钥时操作显示“管理 API Ke
 修复：预算拒绝附带interval/daily_limit/access_window原因；普通interactive只读调用仅对短暂interval等待一次（最多约30秒，且至少留15秒平台执行时间），之后重新进行原子预算预留；等待时已退出数据库事务，沿用同账号跨进程锁与本轮外层总超时。额度不足、访问时段、长冷却或剩余时间不足不等待；后台scheduled/preflight与写操作不引入等待逻辑。拒绝summary直接包含最早重试时间、原因、本次未派发及禁止提前重复调用的说明，使聊天模型实际可见；工具说明补充逐条读取与停止立即重试规则。不改额度、最小间隔、熔断及真实平台限频保护。
 
 验证：真实handler同账号3个并发输入经账号锁/预算准入后全部成功，接受时刻符合最小间隔，平台调用与成功扣费一一对应；覆盖取消不继续访问、后台不sleep、长等待/剩余时间不足、一次重检后仍受限立即返回、3种预算原因及TEXT可见重试时间。结合Agent Reach、安装回滚、媒体、分页与评论游标回归87项通过、2项数据库集成跳过；没有修改生产账号配置、生产额度或重放线上查询。此补丁尚未部署，线上仍为ab432432。
+
+### 字幕读取范围
+
+B站只支持第一个分 P 的字幕。链接省略 `p` 或指定 `p=1` 时可请求字幕。若任一 `p` 值不是 `1`，显式字幕读取和自动转入字幕的请求都会在访问渠道前返回 `UNSUPPORTED_OPERATION`。不能用第一分 P 的字幕概括整部合集。即使链接带有 `p=2`，`read` 返回的标题、作者和简介也只是视频元数据，不能代替第二分 P 的字幕。
+
+YouTube 会跳过只有空白的字幕片段。任一站点没有可用字幕文本时返回 `NO_TRANSCRIPT`，不能用简介或时间戳代替。YouTube 片段结构损坏或 B站标为可用的字幕文本类型错误时返回 `UPSTREAM_CHANGED`。
 
 ### 2026-10-15 查询等待预算
 

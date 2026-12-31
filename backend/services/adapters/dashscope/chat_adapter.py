@@ -12,11 +12,15 @@ from decimal import Decimal
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 import httpx
+import regex
 from loguru import logger
 
 from .responses import BUILTIN_TOOLS, CACHE_MODELS, ResponseProviderError, ResponseStream, chat_messages, response_input, response_tools, stable_tools, usage_fields
 
-from services.model_tool_offer import post_with_offer, stream_with_offer, with_response_offer
+from services.public_output import PublicOutput
+from services.model_tool_offer import (
+    declare_tools, post_with_offer, prepared_declaration, stream_with_offer, with_response_offer,
+)
 from ..base import (
     BaseChatAdapter,
     ChatResponse,
@@ -54,12 +58,73 @@ DASHSCOPE_PRICING: Dict[str, DashScopeModelPricing] = {
 # 默认超时（秒）— 当工厂未传入 stream_timeout 时的兜底值
 _DEFAULT_STREAM_TIMEOUT = 120.0
 CONNECT_TIMEOUT = 15.0
-_QWEN_TOOL_XML_TAG_RE = re.compile(r"</?(?:parameter|function|invoke)\b", re.IGNORECASE)
 
 
-def _is_qwen_tool_xml_content(content: Optional[str]) -> bool:
-    """DashScope/Qwen may leak internal tool-call XML via delta.content."""
-    return bool(content and _QWEN_TOOL_XML_TAG_RE.search(content))
+class _ToolContent:
+    """Isolate reserved XML before public framing, independently of SSE cuts."""
+
+    _tag = regex.compile(r"<(/?)(parameter|function|invoke)(?=[\s=>/])", regex.I)
+
+    def __init__(self):
+        self.public = PublicOutput()
+        self.pending = ""
+        self.redacted = False
+        self.hidden = None
+        self.depth = 0
+        self.tag = False
+        self.opening = False
+        self.slash = False
+
+    def finish(self):
+        tail = self.pending if not self.depth else ""
+        self.pending = ""
+        return tail
+
+    def feed(self, delta):
+        if not delta or self.public.opened:
+            return delta
+        text = self.pending + delta
+        self.pending = ""
+        parts = []
+        pos = 0
+        while pos < len(text):
+            if self.tag:
+                end = text.find(">", pos)
+                if end == -1:
+                    self.slash = text.endswith("/")
+                    break
+                if self.opening and (self.slash if end == pos else text[end - 1] == "/"):
+                    self.depth -= 1
+                self.tag = False
+                pos = end + 1
+                continue
+            match = self._tag.search(text, pos, partial=True)
+            end = match.start() if match else len(text)
+            if not self.depth:
+                prefix = text[pos:end]
+                if self.redacted and prefix:
+                    prefix = self.public.after_redaction(prefix)
+                    self.redacted = False
+                self.public.feed(prefix)
+                if self.public.opened:
+                    parts.append(prefix + text[end:])
+                    break
+                parts.append(prefix)
+            if not match or match.partial:
+                # Only a possible reserved tag name survives across frames.
+                self.pending = text[end:]
+                break
+            self.redacted = True
+            name = match[2].lower()
+            if not self.depth:
+                self.hidden = name
+            if name == self.hidden:
+                self.depth = max(0, self.depth + (-1 if match[1] else 1))
+            self.opening = name == self.hidden and not match[1]
+            self.slash = False
+            self.tag = True
+            pos = match.end()
+        return "".join(parts) or None
 
 
 class DashScopeChatAdapter(BaseChatAdapter):
@@ -123,18 +188,51 @@ class DashScopeChatAdapter(BaseChatAdapter):
         # Responses reserves approximately 20% for tool execution and generation.
         return 800_000 if self.supports_builtin_search and self._model_id in CACHE_MODELS else None
 
-    async def _stream_responses(self, messages, thinking_mode, reasoning_effort, **kwargs):
+    @property
+    def tool_preparer(self):
+        # Wrapped/overridden streams cannot promise to use the same encoder.
+        return self._prepare_tools if uses_deferred_dispatch(self) else None
+
+    def _uses_responses(self, kwargs):
+        return (kwargs.get("enable_builtin_tools", False) and self.supports_builtin_search
+                and any(tool.get("type") == "function" and tool.get("function", {}).get("name") == "web_search"
+                        for tool in kwargs.get("tools") or ()))
+
+    def _chat_tools(self, kwargs):
+        tools = kwargs.get("tools")
+        if not tools:
+            return {}
+        fields = {"tools": stable_tools(tools) if self._model_id in CACHE_MODELS else tools}
+        if kwargs.get("tool_choice") is not None:
+            fields["tool_choice"] = kwargs["tool_choice"]
+        return fields
+
+    def _response_tools(self, kwargs, effort):
         builtins = BUILTIN_TOOLS[self._model_id]
         # web_extractor is rejected by Bailian in non-thinking mode.
+        if effort == "none":
+            builtins = tuple(name for name in builtins if name != "web_extractor")
+        fields = {"tools": response_tools(kwargs.get("tools") or [], builtins)}
+        if choice := kwargs.get("tool_choice"):
+            fields["tool_choice"] = (choice if isinstance(choice, str) else
+                                     {"type": "function", "name": choice["function"]["name"]})
+        return fields
+
+    def _prepare_tools(self, kwargs, thinking_mode, reasoning_effort):
+        if self._uses_responses(kwargs):
+            from services.model_reasoning import dashscope_effort
+            effort = dashscope_effort(self._model_id, thinking_mode, reasoning_effort)
+            return declare_tools(self._response_tools(kwargs, effort), "dashscope.responses")
+        return declare_tools(self._chat_tools(kwargs), "dashscope.chat_completions")
+
+    async def _stream_responses(self, messages, thinking_mode, reasoning_effort, **kwargs):
         from services.model_reasoning import dashscope_effort
         effort = dashscope_effort(self._model_id, thinking_mode, reasoning_effort)
-        thinking = effort != "none"
-        if not thinking:
-            builtins = tuple(name for name in builtins if name != "web_extractor")
+        declaration = prepared_declaration(self)
         request = {
             "model": self._model_id, "input": response_input(messages, self._model_id),
             "stream": True, "store": False,
-            "tools": response_tools(kwargs.get("tools") or [], builtins),
+            **(declaration.fields() if declaration else self._response_tools(kwargs, effort)),
         }
         if self._model_id == "kimi-k3":
             request["enable_thinking"] = True
@@ -144,9 +242,6 @@ class DashScopeChatAdapter(BaseChatAdapter):
             request["temperature"] = kwargs["temperature"]
         if kwargs.get("max_tokens") is not None:
             request["max_output_tokens"] = kwargs["max_tokens"]
-        if choice:=kwargs.get('tool_choice'):
-            request['tool_choice']=(choice if isinstance(choice,str) else
-                {'type':'function','name':choice['function']['name']})
         headers = {"x-dashscope-session-cache": "enable" if self._session_cache_enabled else "disable"}
         from services.agent.observability.model_request import record_request, record_responses_event
         record_request(request, 'dashscope.responses')
@@ -207,10 +302,8 @@ class DashScopeChatAdapter(BaseChatAdapter):
                 "enable_thinking": self._model_id == "kimi-k3" or (thinking_mode in ("enabled", "deep_think") and reasoning_effort != "none")}
         if stream:
             body["stream_options"] = {"include_usage": True}
-        if kwargs.get("tools"):
-            body["tools"] = stable_tools(kwargs["tools"]) if self._model_id in CACHE_MODELS else kwargs["tools"]
-            if kwargs.get('tool_choice') is not None:
-                body['tool_choice']=kwargs['tool_choice']
+        declaration = prepared_declaration(self) if stream else None
+        body.update(declaration.fields() if declaration else self._chat_tools(kwargs))
         if kwargs.get("temperature") is not None:
             body["temperature"] = kwargs["temperature"]
         desktop = kwargs.get("desktop_sampling") is DESKTOP_SAMPLING
@@ -284,10 +377,8 @@ class DashScopeChatAdapter(BaseChatAdapter):
         self._check_desktop_access(kwargs)
         tools = kwargs.get("tools")
         # Only replace the search function actually offered for this attempt.
-        if kwargs.get("enable_builtin_tools", False) and self.supports_builtin_search and any(
-            tool.get("type") == "function" and tool.get("function", {}).get("name") == "web_search"
-            for tool in (tools or ())
-        ):
+        declaration = prepared_declaration(self)
+        if (declaration.protocol == "dashscope.responses" if declaration else self._uses_responses(kwargs)):
             async for chunk in self._stream_responses(messages, thinking_mode, reasoning_effort, **kwargs):
                 yield chunk
             return
@@ -310,6 +401,7 @@ class DashScopeChatAdapter(BaseChatAdapter):
                         getattr(response, "headers", {}).get("x-request-id"),
                     )
 
+                tool_content = _ToolContent() if tools else None
                 terminal = False
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):
@@ -359,12 +451,10 @@ class DashScopeChatAdapter(BaseChatAdapter):
                                 for tc in raw_tcs
                             ]
 
-                    # Provider boundary: Qwen sometimes emits internal tool-call XML
-                    # in delta.content while tools are enabled. That is protocol data,
-                    # not assistant-visible text, so never expose it as StreamChunk.content.
-                    if tools and _is_qwen_tool_xml_content(content):
-                        logger.debug("Suppressed Qwen tool XML from stream content")
-                        content = None
+                    if tool_content:
+                        content = tool_content.feed(content)
+                        if finish_reason and (tail := tool_content.finish()):
+                            content = (content or "") + tail
 
                     # 提取 usage（通常在最后一个 chunk，中间 chunk 为 null）
                     usage = chunk.get("usage") or {}
@@ -397,6 +487,8 @@ class DashScopeChatAdapter(BaseChatAdapter):
                         tool_calls=tc_deltas,
                     )
 
+                if terminal and tool_content and (tail := tool_content.finish()):
+                    yield StreamChunk(content=tail)
                 if not terminal:
                     raise DashScopeStreamProtocolError("Stream ended without a terminal event")
         except DashScopeAPIError:

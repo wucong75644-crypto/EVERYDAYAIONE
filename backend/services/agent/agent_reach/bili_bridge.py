@@ -66,6 +66,8 @@ async def execute(payload):
         return {'receipt': {'action':'upload_video','remote_id':bvid,'account_id':payload['account_id'],
             'url':'https://www.bilibili.com/video/' + bvid,'stage':'submitted','visibility':'public'}}
     info = await video.Video(bvid=payload['bvid'], credential=credential).get_info()
+    if info.get('bvid', payload['bvid']) != payload['bvid']:
+        raise ValueError('VIDEO_MISMATCH')
     response = await comment.send_comment(payload['request']['content'], oid=int(info['aid']),
         type_=comment.CommentResourceType.VIDEO, credential=credential)
     remote_id = str(response.get('rpid_str') or response.get('rpid') or '')

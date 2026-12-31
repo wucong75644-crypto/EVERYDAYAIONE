@@ -13,7 +13,7 @@ import { CheckCircle2, XCircle, Clock, Loader2, FileText } from 'lucide-react';
 import { useScheduledTaskStore } from '../../stores/useScheduledTaskStore';
 import { cn } from '../../utils/cn';
 import { DeliveryCoverage } from './DeliveryGoals';
-import type { RunDelivery, TaskRun } from '../../types/scheduledTask';
+import type { ArchivedRun, RunDelivery, TaskRun } from '../../types/scheduledTask';
 
 interface Props {
   taskId: string;
@@ -92,8 +92,9 @@ function ResultBlock({ block, runId }: { block: ContentPart; runId: string }) {
   return null;
 }
 
-function RunRow({ run }: { run: TaskRun }) {
-  const gate = run.completion_gate;
+export function RunRow({ run }: { run: TaskRun | ArchivedRun }) {
+  const detail = 'archived_at' in run ? null : run;
+  const gate = detail?.completion_gate;
   const partial = run.status === 'success' && gate?.passed === true && gate.coverage?.status === 'partial';
   const config = partial ? { ...STATUS_CONFIG.success, label: '部分交付', color: 'text-warning' }
     : STATUS_CONFIG[run.status] || STATUS_CONFIG.skipped;
@@ -115,8 +116,8 @@ function RunRow({ run }: { run: TaskRun }) {
             {formatRelativeTime(run.started_at)}
           </span>
           <span className={cn('font-medium', config.color)}>{config.label}</span>
-          {run.notification_decision && <span className="text-[var(--s-text-tertiary)]">
-            {NOTIFICATION_LABELS[run.notification_decision.status] || '通知判断待确认'}
+          {detail?.notification_decision && <span className="text-[var(--s-text-tertiary)]">
+            {NOTIFICATION_LABELS[detail.notification_decision.status] || '通知判断待确认'}
           </span>}
           {!run.deliveries?.length && run.push_status && <span className="text-[var(--s-text-tertiary)]">
             {PUSH_LABELS[run.push_status] || '通知状态待确认'}
@@ -133,52 +134,61 @@ function RunRow({ run }: { run: TaskRun }) {
             目标 {index + 1} · {receiptText(receipt)}
           </p>
         ))}
-        <DeliveryCoverage gate={gate} />
-        {run.notification_decision?.reason && <p className="text-xs">{run.notification_decision.reason}</p>}
-        {run.result_summary && (
-          <p className="text-xs text-[var(--s-text-secondary)] mt-0.5 whitespace-pre-wrap">
-            {run.result_summary}
-          </p>
-        )}
-        {run.result_text && <details className="mt-1 text-xs">
-          <summary className="cursor-pointer">查看完整执行报告</summary>
-          <p className="mt-1 whitespace-pre-wrap">{run.result_text}</p>
-        </details>}
-        {run.error_message && (
-          <p className="text-xs text-[var(--s-error)] mt-0.5 line-clamp-2">
-            {gate?.coverage && Array.isArray(gate.reasons) && gate.reasons.some(reason => run.error_message?.includes(reason))
-              ? '交付检查未通过，请核对任务要求。' : run.error_message}
-          </p>
-        )}
-        {run.events && run.events.length > 0 && (
-          <div className="mt-1 space-y-0.5 border-l border-[var(--s-border-subtle)] pl-2">
-            {run.events.filter(event => !gate?.coverage || event.event_type !== 'completion_gate').map((event, index) => (
-              <p key={`${event.event_type}-${event.tool_name || index}`} className="text-[11px] text-[var(--s-text-tertiary)]">
-                {event.tool_name || event.event_type} · {event.status}
-                {event.summary ? ` · ${event.summary}` : ''}
-              </p>
-            ))}
-          </div>
-        )}
-        {run.content_blocks?.map((block, index) => <ResultBlock key={index} block={block} runId={run.id} />)}
-        {!run.content_blocks?.length && run.result_files && run.result_files.length > 0 && (
-          <div className="flex flex-wrap gap-1 mt-1">
-            {run.result_files.filter((file) => file.url).map((f, i) => (
-              <a
-                key={i}
-                href={f.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 text-xs text-[var(--s-accent)] hover:underline"
-              >
-                <FileText className="w-3 h-3" />
-                {f.name}
-              </a>
-            ))}
-          </div>
-        )}
+        {detail && <RunDetails run={detail} />}
       </div>
     </div>
+  );
+}
+
+function RunDetails({ run }: { run: TaskRun }) {
+  const gate = run.completion_gate;
+  return (
+    <>
+      <DeliveryCoverage gate={gate} />
+      {run.notification_decision?.reason && <p className="text-xs">{run.notification_decision.reason}</p>}
+      {run.result_summary && (
+        <p className="text-xs text-[var(--s-text-secondary)] mt-0.5 whitespace-pre-wrap">
+          {run.result_summary}
+        </p>
+      )}
+      {run.result_text && <details className="mt-1 text-xs">
+        <summary className="cursor-pointer">查看完整执行报告</summary>
+        <p className="mt-1 whitespace-pre-wrap">{run.result_text}</p>
+      </details>}
+      {run.error_message && (
+        <p className="text-xs text-[var(--s-error)] mt-0.5 line-clamp-2">
+          {gate?.coverage && Array.isArray(gate.reasons) && gate.reasons.some(reason => run.error_message?.includes(reason))
+            ? '交付检查未通过，请核对任务要求。' : run.error_message}
+        </p>
+      )}
+      {run.events && run.events.length > 0 && (
+        <div className="mt-1 space-y-0.5 border-l border-[var(--s-border-subtle)] pl-2">
+          {run.events.filter(event => !gate?.coverage || event.event_type !== 'completion_gate').map((event, index) => (
+            <p key={`${event.event_type}-${event.tool_name || index}`} className="text-[11px] text-[var(--s-text-tertiary)]">
+              {event.tool_name || event.event_type} · {event.status}
+              {event.summary ? ` · ${event.summary}` : ''}
+            </p>
+          ))}
+        </div>
+      )}
+      {run.content_blocks?.map((block, index) => <ResultBlock key={index} block={block} runId={run.id} />)}
+      {!run.content_blocks?.length && run.result_files && run.result_files.length > 0 && (
+        <div className="flex flex-wrap gap-1 mt-1">
+          {run.result_files.filter((file) => file.url).map((f, i) => (
+            <a
+              key={i}
+              href={f.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-xs text-[var(--s-accent)] hover:underline"
+            >
+              <FileText className="w-3 h-3" />
+              {f.name}
+            </a>
+          ))}
+        </div>
+      )}
+    </>
   );
 }
 

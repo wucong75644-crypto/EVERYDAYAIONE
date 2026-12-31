@@ -60,6 +60,8 @@ class ChatHandler(ChatGenerateMixin, ChatToolMixin, ChatStreamSupportMixin, Chat
         from core.config import get_settings
 
         settings = get_settings()
+        if metadata.single_file_grant and not settings.web_chat_uses_actor:
+            raise RuntimeError('WORKSPACE_SCOPE_UNAVAILABLE')
         if settings.web_chat_uses_actor:
             from services.handlers.chat.actor_enqueue import enqueue_web_chat
 

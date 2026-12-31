@@ -196,8 +196,7 @@ async def test_creation_source_is_current_raw_text_without_lexical_history_recon
     ]
     definition = {"name": "A店日报", "prompt": "读取A店销售", "schedule_type": "daily", "time_str": "15:00"}
     args = {"action": "create", "description": "模型整理的多轮描述", "definition": definition}
-    with patch("services.scheduler.task_request_context.current_creation_text", side_effect=AssertionError("lexical reconstruction")), \
-         patch.object(ChatTaskManager, "handle", AsyncMock(return_value={"type": "text", "text": "test"})) as handle:
+    with patch.object(ChatTaskManager, "handle", AsyncMock(return_value={"type": "text", "text": "test"})) as handle:
         await executor.execute("manage_scheduled_task", args, call_id="current-raw-source")
     actual = handle.await_args.args[1]
     assert actual["description"] == "改成下午三点，内容还是前面说的"

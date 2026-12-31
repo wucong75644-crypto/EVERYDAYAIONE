@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape, quoteattr
 
-from services.agent.file_meta import FileMeta
+from services.agent.file_meta import FileMeta, _SAMPLE_BOUNDARY_MAX
 
 
 # ── 动态 sample 行数自适应 ──
@@ -42,7 +42,7 @@ def sample_segment_sizes(total_rows: int) -> tuple[int, int, int]:
 
 def render_xml(
     meta: FileMeta,
-    parquet_path: str,
+    parquet_path: str | None,
     original_path: str = "",
     related_files: list[dict] | None = None,
 ) -> str:
@@ -50,16 +50,21 @@ def render_xml(
     parts: list[str] = ["<file_analysis>\n"]
 
     # 1. 数据访问地址（主 Agent 第一眼看的关键节点）
-    parts.append(_render_data_access(parquet_path, original_path))
+    if parquet_path is None:
+        parts.append('  <data_access ready="false">当前仅返回获准文件的分析结果，未提供可供代码读取的缓存。</data_access>\n')
+    else:
+        parts.append(_render_data_access(parquet_path, original_path))
 
     # 2. 文件基本信息
     parts.append(_render_file_meta(meta, original_path))
+    parts.append(_render_sheet_results(meta))
 
     # 3. AI 裁决总结
     parts.append(_render_ai_decision(meta))
 
     # 4. 查询规则（usage_hints + code_example）
-    parts.append(_render_usage_hints(meta, parquet_path))
+    if parquet_path is not None:
+        parts.append(_render_usage_hints(meta, parquet_path))
 
     # 5. 列 schema
     parts.append(_render_column_schema(meta))
@@ -94,13 +99,20 @@ def _render_data_access(parquet_path: str, original_path: str) -> str:
         '\n  <data_access priority="critical" ready="true">\n'
         f"    <parquet_path>{escape(parquet_path)}</parquet_path>\n"
         f"    <original_path>{escape(original_path or parquet_path)}</original_path>\n"
+        "    <usage>quick_start 仅为可选示例，仅在本轮获准使用相应工具和数据时参考。</usage>\n"
         f"    <quick_start><![CDATA[\n{quick_start}\n]]></quick_start>\n"
         "  </data_access>\n"
     )
 
 
+def _result_rows(meta: FileMeta) -> int | None:
+    count = (meta.summary or {}).get("row_count")
+    return count if type(count) is int and count >= 0 else None
+
+
 def _render_file_meta(meta: FileMeta, original_path: str) -> str:
     s = meta.summary or {}
+    rows = _result_rows(meta)
     # 路径协议:展示给 LLM 的 <path> 用 caller 传的相对路径(沙盒视角)
     # I/O 用 meta.source_file(host 绝对路径,主进程文件系统操作)
     display_path = original_path or (Path(meta.source_file).name if meta.source_file else "")
@@ -119,13 +131,37 @@ def _render_file_meta(meta: FileMeta, original_path: str) -> str:
         f"    <path>{escape(display_path)}</path>\n"
         f"    <filename>{escape(Path(display_path).name if display_path else '')}</filename>\n"
         f"    <size_mb>{size_mb}</size_mb>\n"
-        f"    <rows>{s.get('row_count', 0)}</rows>\n"
+        f"    <rows>{rows if rows is not None else 'unknown'}</rows>\n"
         f"    <cols>{s.get('col_count', 0)}</cols>\n"
         f"    <sheet_count>{s.get('sheet_count', 1)}</sheet_count>\n"
         f"    <processed_at>{escape(meta.processed_at)}</processed_at>\n"
         f"    <path_type>{escape(path_type)}</path_type>\n"
         "  </file_meta>\n"
     )
+
+
+def _render_sheet_results(meta: FileMeta) -> str:
+    """Report actual Parquet coverage independently of the proposed sheet roles."""
+    sheets = (meta.evidence_summary or {}).get("sheets") or {}
+    if not sheets:
+        return ""
+    if "failed" not in sheets:
+        return "  <sheet_results>旧缓存未记录实际合并范围。</sheet_results>\n"
+    parts = ["  <sheet_results>\n"]
+    if sheets.get("aggregated"):
+        parts.append("    <scope>仅含汇总表，按 _sheet 分开查看，不代表明细，不要跨表重复合计。</scope>\n")
+    for key, label in (
+        ("merged", "已并入数据行"), ("empty_templates", "仅表头"),
+        ("empty", "无可用数据行或列"), ("skipped", "按分类排除"),
+        ("failed", "读取或处理失败"),
+    ):
+        for item in sheets.get(key) or []:
+            name = item.get("name") if isinstance(item, dict) else item
+            if not isinstance(name, str):
+                continue
+            parts.append(f"    <sheet name={quoteattr(name)}>{label}</sheet>\n")
+    parts.append("  </sheet_results>\n")
+    return "".join(parts)
 
 
 def _render_ai_decision(meta: FileMeta) -> str:
@@ -201,11 +237,11 @@ def _render_ai_decision(meta: FileMeta) -> str:
         parts.append("    <sheets>\n")
         for s in sheets:
             attrs = (
-                f'name="{escape(s.get("name", ""))}" '
-                f'role="{escape(s.get("role", "unknown"))}"'
+                f'name={quoteattr(s.get("name", ""))} '
+                f'role={quoteattr(s.get("role", "unknown"))}'
             )
             if s.get("merge_group"):
-                attrs += f' merge_group="{escape(s["merge_group"])}"'
+                attrs += f' merge_group={quoteattr(s["merge_group"])}'
             content = escape(s.get("skip_reason", "") or "")
             parts.append(f"      <sheet {attrs}>{content}</sheet>\n")
         parts.append("    </sheets>\n")
@@ -245,7 +281,8 @@ def _render_usage_hints(meta: FileMeta, parquet_path: str) -> str:
     table_role = ai.get("table_role") or "unknown"
     has_summary = bool(ai.get("summary_rows") or [])
     summary_filter = ' WHERE "_is_summary" = false' if has_summary else ""
-    rows = (meta.summary or {}).get("row_count", 0)
+    rows = _result_rows(meta)
+    row_label = f"{rows:,} 行" if rows is not None else "行数未知"
 
     # 从 column_semantics 提取候选列
     cs_list = ai.get("column_semantics", []) or []
@@ -311,7 +348,7 @@ def _render_usage_hints(meta: FileMeta, parquet_path: str) -> str:
             keys_str = "/".join(join_keys[:3])
             hint_lines.append(
                 '    <hint severity="info">\n'
-                f"      本文件是维度/映射表（{rows:,} 行 × {len(cs_list)} 列），"
+                f"      本文件是维度/映射表（{row_label} × {len(cs_list)} 列），"
                 f"主要用于 JOIN 补充信息，不是聚合主体。\n"
                 f"      关联键候选: {escape(keys_str)}。\n"
                 "    </hint>\n"
@@ -343,7 +380,7 @@ def _render_usage_hints(meta: FileMeta, parquet_path: str) -> str:
             time_col = datetime_cols[0]
             hint_lines.append(
                 '    <hint severity="must">\n'
-                f"      本文件是日志/事件流（{rows:,} 行），按 \"{escape(time_col)}\" 排序。\n"
+                f"      本文件是日志/事件流（{row_label}），按 \"{escape(time_col)}\" 排序。\n"
                 "      查询时应先按时间窗口过滤，避免全表扫描。\n"
                 "    </hint>\n"
             )
@@ -370,7 +407,7 @@ def _render_usage_hints(meta: FileMeta, parquet_path: str) -> str:
             '<code>WHERE "_is_summary" = false</code>，否则会把合计算入明细，数字虚高 2 倍。\n'
             "    </hint>\n"
         )
-    if rows >= 100_000:
+    if rows is not None and rows >= 100_000:
         hint_lines.append(
             '    <hint severity="info">\n'
             f"      {rows:,} 行规模，禁止 SELECT * .df() 全量加载会 OOM，"
@@ -427,18 +464,103 @@ def _render_column_schema(meta: FileMeta) -> str:
 # V3：删 _render_grain 函数。表角色识别下沉到 AI ai_decision.table_role（P4 接入）。
 
 
+def _covers_merged_rows(meta: FileMeta, rows: list[dict]) -> bool:
+    """Only the current multi-sheet writer resets the concatenated row index."""
+    sheets = (meta.evidence_summary or {}).get("sheets") or {}
+    start = (meta.cleaning or {}).get("data_start_row")
+    columns = meta.schema or {}
+    if (type(start) is not int or start < 1 or not rows or len(rows) != _result_rows(meta)
+            or "_row" in columns or "_sheet" not in columns or sheets.get("failed") != []):
+        return False
+    count = sheets.get("total")
+    if (type(count) is not int or count < 2 or type(meta.summary.get("sheet_count")) is not int
+            or count != meta.summary["sheet_count"]):
+        return False
+    classified = set()
+    for group in ("merged", "empty", "skipped", "empty_templates"):
+        entries = sheets.get(group)
+        if not isinstance(entries, list):
+            return False
+        for item in entries:
+            if group == "skipped":
+                if not isinstance(item, dict) or item.get("role") not in ("meta", "aggregated", "skip"):
+                    return False
+            elif group == "empty_templates":
+                if not isinstance(item, dict) or not isinstance(item.get("columns"), list) or not item["columns"]:
+                    return False
+            elif not isinstance(item, str):
+                return False
+            name = item.get("name") if isinstance(item, dict) else item
+            if not isinstance(name, str) or not name.strip() or name in classified:
+                return False
+            classified.add(name)
+    merged = sheets["merged"]
+    if len(classified) != count:
+        return False
+    positions, sources = set(), set()
+    for row in rows:
+        position = row.get("_row")
+        if (type(position) is not int or not start <= position < start + len(rows)
+                or row.keys() != columns.keys() | {"_row"} or row["_sheet"] not in merged):
+            return False
+        positions.add(position)
+        sources.add(row["_sheet"])
+    return len(positions) == len(rows) and sources == set(merged)
+
+
 def _render_sample_data(meta: FileMeta) -> str:
-    """动态采样行数 + 顶部 column_index 映射。"""
+    """Select from stored samples only. A segment may repeat a row from another."""
     import json as _json
+    from itertools import islice
 
     sample = meta.sample or {}
-    if not any(sample.get(seg) for seg in ("head", "middle", "tail", "boundary")):
+    total = _result_rows(meta)
+    n_head, n_mid, n_tail = sample_segment_sizes(total or 0)
+    has_row_column = "_row" in (meta.schema or {})
+    seen = set()
+    displayed_records = []
+
+    def row_key(position, fields):
+        return position, _json.dumps(fields, ensure_ascii=False, default=str, sort_keys=True)
+
+    def render_rows(records):
+        for record in records:
+            # A source column named _row overwrites the builder's position.
+            position = None if has_row_column else record.get("_row")
+            fields = record if has_row_column else {k: v for k, v in record.items() if k != "_row"}
+            if type(position) is int and position > 0:
+                # A repeated position with different data is ambiguous. Keep both.
+                key = row_key(position, fields)
+                if key in seen:
+                    continue
+                seen.add(key)
+            else:
+                position = "?"
+            payload = _json.dumps(fields, ensure_ascii=False, default=str)
+            displayed_records.append(record)
+            yield f'      <row n="{position}">{escape(payload)}</row>\n'
+
+    # Keep the first available head and last available tail. Either end can
+    # use the other's spare slots, without relabelling head rows as tail rows.
+    head_rows = render_rows(sample.get("head") or [])
+    head = list(islice(head_rows, n_head))
+    budget = n_head + n_tail
+    tail = list(islice(render_rows(reversed(sample.get("tail") or [])), budget - len(head)))
+    head.extend(islice(head_rows, budget - len(head) - len(tail)))
+    segments = {
+        "head": head,
+        "middle": list(islice(render_rows(sample.get("middle") or []), n_mid)),
+        "tail": tail[::-1],
+        "boundary": list(islice(render_rows(sample.get("boundary") or []), _SAMPLE_BOUNDARY_MAX)),
+    }
+    displayed = sum(map(len, segments.values()))
+    if not displayed:
         return ""
 
-    rows = (meta.summary or {}).get("row_count", 0)
-    n_head, n_mid, n_tail = sample_segment_sizes(rows)
-
-    parts: list[str] = ['\n  <sample_data priority="medium">\n']
+    parts = [
+        f'\n  <sample_data priority="medium" displayed_rows="{displayed}" '
+        f'result_rows="{total if total is not None else "unknown"}">\n',
+    ]
 
     # column_index 顶部映射
     ai = meta.ai_decision or {}
@@ -447,25 +569,22 @@ def _render_sample_data(meta: FileMeta) -> str:
         idx_parts = [f"{cs.get('letter', '?')}={cs.get('business_name', '?')}" for cs in cs_list]
         parts.append(f"    <column_index>{escape(' | '.join(idx_parts))}</column_index>\n")
 
-    def _emit_segment(name: str, rows_list: list, limit: int):
-        if not rows_list or limit <= 0:
-            return
-        parts.append(f'    <segment name="{name}">\n')
-        for rd in rows_list[:limit]:
-            row_num = rd.get("_row", "?")
-            fields = {k: v for k, v in rd.items() if k != "_row"}
-            parts.append(
-                f'      <row n="{row_num}">{escape(_json.dumps(fields, ensure_ascii=False, default=str))}</row>\n'
-            )
-        parts.append("    </segment>\n")
+    for name, records in segments.items():
+        if records:
+            parts.append(f'    <segment name="{name}">\n')
+            parts.extend(records)
+            parts.append("    </segment>\n")
 
-    _emit_segment("head", sample.get("head") or [], n_head)
-    _emit_segment("middle", sample.get("middle") or [], n_mid)
-    _emit_segment("tail", sample.get("tail") or [], n_tail)
-    boundary = sample.get("boundary") or []
-    if boundary:
-        _emit_segment("boundary", boundary, len(boundary))
-
+    # An unrendered segment can still contradict a displayed position.
+    if _covers_merged_rows(meta, displayed_records) and all(
+        isinstance(row, dict) and type(row.get("_row")) is int
+        and row_key(row["_row"], {k: v for k, v in row.items() if k != "_row"}) in seen
+        for name in segments for row in sample.get(name) or []
+    ):
+        scope = "已展示本次转换结果的全部数据行，不代表原工作簿完整或每列无损。n 不是原工作表行号。"
+    else:
+        scope = "仅为样本，n 是样本位置标记，不能据此定位原工作表行。"
+    parts.append(f"    <scope>{scope}</scope>\n")
     parts.append("  </sample_data>\n")
     return "".join(parts)
 

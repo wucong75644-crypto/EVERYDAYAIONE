@@ -2,6 +2,8 @@
 import base64
 import html
 import json
+import math
+import time
 import re
 import xml.etree.ElementTree as ET
 from urllib.parse import quote, urlencode, urlsplit, urljoin, parse_qs
@@ -53,6 +55,13 @@ async def read_rss(request, http):
                        warnings=['返回订阅源提供的条目，未逐条读取文章全文。'] if items else [])
 
 
+def _search_rows(payload, key):
+    rows = payload.get(key) if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ReachError('UPSTREAM_CHANGED', '上游未返回有效的搜索结果列表')
+    return rows
+
+
 async def github(request, http):
     headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'EVERYDAYAI-Agent-Reach',
                'X-GitHub-Api-Version': '2022-11-28'}
@@ -61,8 +70,14 @@ async def github(request, http):
     if request.action == 'search':
         data = await get('search/repositories?' + urlencode({'q': request.query,
                                                              'per_page': request.max_results}))
-        items = [ReachItem(row['full_name'], row['html_url'], row.get('description') or '', 'metadata')
-                 for row in data.get('items', []) if not row.get('private')]
+        items = []
+        for row in _search_rows(data, 'items'):
+            if row.get('private'):
+                continue
+            if (not all(isinstance(row.get(k), str) and row[k].strip() for k in ('full_name', 'html_url'))
+                    or not isinstance(row.get('description'), (str, type(None)))):
+                raise ReachError('UPSTREAM_CHANGED', 'GitHub搜索结果缺少有效仓库信息')
+            items.append(ReachItem(row['full_name'], row['html_url'], row.get('description') or '', 'metadata'))
         return ReachResult('github', 'github-api', items,
                            warnings=['仓库搜索仅返回项目简介，需读取仓库了解完整说明。'] if items else [])
     parts = urlsplit(request.url).path.strip('/').split('/')
@@ -70,6 +85,8 @@ async def github(request, http):
         raise ReachError('INVALID_URL', '请指定GitHub仓库或Issue链接')
     repo = '/'.join(parts[:2])
     if len(parts) == 2:
+        if request.action == 'read_comments':
+            raise ReachError('UNSUPPORTED_OPERATION', '读取GitHub评论需要指定Issue或PR链接')
         info = await get('repos/' + repo)
         if info.get('private'):
             raise ReachError('UNSUPPORTED_OPERATION', '当前仅支持公开仓库')
@@ -121,11 +138,23 @@ async def youtube(request, runner, http):
         args.append('--flat-playlist')
     payload = await runner.run('yt-dlp', [*args, '--', target])
     if request.action == 'search':
-        return ReachResult('youtube', 'yt-dlp', [ReachItem(row.get('title', ''),
-            'https://www.youtube.com/watch?v=' + row['id'], row.get('description') or '', 'metadata')
-            for row in payload.get('entries', []) if re.fullmatch(r'[\w-]{11}', row.get('id', ''))],
-            warnings=['仅返回视频元数据，未读取视频字幕。'])
+        items = []
+        for row in _search_rows(payload, 'entries'):
+            if (not isinstance(row.get('id'), str) or not re.fullmatch(r'[A-Za-z0-9_-]{11}', row['id'])
+                    or not isinstance(row.get('title', ''), str) or not isinstance(row.get('description'), (str, type(None)))):
+                raise ReachError('UPSTREAM_CHANGED', 'YouTube搜索结果缺少有效视频信息')
+            items.append(ReachItem(row.get('title', ''), 'https://www.youtube.com/watch?v=' + row['id'],
+                                   row.get('description') or '', 'metadata'))
+        return ReachResult('youtube', 'yt-dlp', items, warnings=['仅返回视频元数据，未读取视频字幕。'])
+    if not isinstance(payload, dict) or payload.get('id', video_id) != video_id:
+        raise ReachError('UPSTREAM_CHANGED', 'YouTube返回的视频ID与请求不一致')
     title, url = payload.get('title', ''), payload.get('webpage_url', request.url)
+    try:
+        matches = isinstance(url, str) and youtube_id(url) == video_id
+    except ReachError:
+        matches = False
+    if not matches:
+        raise ReachError('UPSTREAM_CHANGED', 'YouTube返回的视频链接与请求不一致')
     if request.action == 'read':
         return ReachResult('youtube', 'yt-dlp', [ReachItem(title, url, payload.get('description') or '', 'metadata')],
                            warnings=['视频简介不能代替视频内容；总结视频需获取字幕。'])
@@ -137,22 +166,48 @@ async def youtube(request, runner, http):
     if not selected:
         raise ReachError('NO_TRANSCRIPT', '未找到可读取字幕，不能据视频简介总结视频内容')
     data = json.loads(await http.get(selected['url']))
-    lines = [f'[{row.get("tStartMs", 0) / 1000:.1f}s] ' +
-             ''.join(segment.get('utf8', '') for segment in row.get('segs', []))
-             for row in data.get('events', []) if row.get('segs')]
+    events = data.get('events') if isinstance(data, dict) else None
+    if not isinstance(events, list):
+        raise ReachError('UPSTREAM_CHANGED', 'YouTube字幕结构变化')
+    lines = []
+    for row in events:
+        segments = row.get('segs', []) if isinstance(row, dict) else None
+        if not isinstance(segments, list) or any(
+                not isinstance(segment, dict) or not isinstance(segment.get('utf8', ''), str)
+                for segment in segments):
+            raise ReachError('UPSTREAM_CHANGED', 'YouTube字幕片段格式变化')
+        text = ''.join(segment.get('utf8', '') for segment in segments)
+        if text.strip():
+            lines.append(f'[{row.get("tStartMs", 0) / 1000:.1f}s] {text}')
     if not lines:
         raise ReachError('NO_TRANSCRIPT', '字幕没有返回可用文本')
     return ReachResult('youtube', 'yt-dlp', [ReachItem(title, url, '\n'.join(lines), 'transcript')],
                        warnings=[f'字幕语言：{language}；自动字幕可能有识别错误。'])
 
 
+def youtube_comment_token(connection):
+    secret = connection.get('secret') if isinstance(connection, dict) else None
+    token = secret.get('access_token') if isinstance(secret, dict) else None
+    try:
+        expiry = float(secret['expires_at']) if isinstance(secret, dict) and 'expires_at' in secret else None
+    except (ValueError, TypeError, OverflowError):
+        expiry = 0
+    if (not isinstance(token, str) or not re.fullmatch(r'[A-Za-z0-9._~+/-]+=*', token)
+            or expiry is not None and (not math.isfinite(expiry) or expiry <= time.time())):
+        raise ReachError('AUTH_EXPIRED', '所选频道授权不可用，请核对 connection_id 或重新授权')
+    return token
+
+
 async def youtube_comments(request, http, api_key, connection=None):
     video_id = youtube_id(request.url)
-    token = (connection or {}).get('secret', {}).get('access_token')
-    if not token and not api_key:
-        raise ReachError('CONFIG_REQUIRED', 'YouTube评论读取需要配置API key或获授权的频道连接')
+    if request.connection_id:
+        token = youtube_comment_token(connection)
+        headers = {'Authorization': 'Bearer ' + token}
+    else:
+        if not isinstance(api_key, str) or not api_key.strip():
+            raise ReachError('CONFIG_REQUIRED', '本次读取YouTube评论需明确指定获授权的 connection_id')
+        headers = {'X-Goog-Api-Key': api_key}
     params = {'part':'snippet','videoId':video_id,'maxResults':request.max_results,'textFormat':'plainText'}
-    headers = {'Authorization':'Bearer ' + token} if token else {'X-Goog-Api-Key': api_key}
     data = json.loads(await http.get('https://www.googleapis.com/youtube/v3/commentThreads?' + urlencode(params), headers=headers))
     if not isinstance(data.get('items'), list):
         raise ReachError('UPSTREAM_CHANGED', 'YouTube未返回可解析评论列表')

@@ -195,7 +195,7 @@ class FileExecutor(FileQueryExtensionsMixin, FileWriteExtensionsMixin):
         Raises:
             PermissionError: 路径越界、符号链接、或访问被禁止的文件
         """
-        path_str = path_input.strip()
+        path_str = path_input  # 首尾空格是合法文件名的一部分，不能改指同名文件。
 
         # ① 绝对路径（已在 workspace 内）
         if Path(path_str).is_absolute():

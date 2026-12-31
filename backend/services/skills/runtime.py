@@ -41,8 +41,8 @@ ACTIVATE_SKILL_SCHEMA = {
     "function": {
         "name": ACTIVATE_SKILL,
         "description": (
-            "显式激活本 Turn 的 Skill。skill_id 使用目录中的稳定 ID；模板值由服务端提供。"
-            "仅在本轮执行该方法时使用。编写 Skill 时不因方法主题相似而激活。不能创建、升级或移除会话固定绑定。"
+            "显式激活本 Turn 的 Skill。skill_id 使用目录中的稳定 ID；模板值由服务端提供。同名时按介绍和适用范围核对稳定ID，不能用名称代替，无法区分先询问。"
+            "仅在本轮执行该方法时使用。编写 Skill 时不因方法主题相似而激活。不能创建、升级或移除会话固定绑定。冲突时核对conflicting_skills，只能退出不再适用且可退出的自动方法，不能覆盖固定选择。"
             "此调用是批次屏障，请在下一轮请求业务工具。"
         ),
         "parameters": {
@@ -431,7 +431,11 @@ class SkillRuntime:
 
     @measure_skill('assets')
     async def read_asset(self, arguments):
-        return await read_skill_asset(self, arguments)
+        result = await read_skill_asset(self, arguments)
+        if not result['ok']:
+            result['instruction'] = ('核对当前已激活方法和该版本声明的skill_id、asset_id。'
+                                     '资源失效、变更或无权访问时停止引用，不能猜测路径或沿用旧版本。')
+        return result
 
     def _check_cancelled(self):
         if self.cancellation_event.is_set():
