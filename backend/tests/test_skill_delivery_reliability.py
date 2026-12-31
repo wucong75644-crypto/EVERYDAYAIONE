@@ -198,21 +198,45 @@ async def test_authored_items_recover_from_proposal_without_another_model_call()
 
 
 @pytest.mark.asyncio
-async def test_streaming_preference_does_not_replace_revisions_or_execution_protocols():
+@pytest.mark.parametrize('use_method', [True, False])
+async def test_actual_draft_offers_follow_the_projected_request_and_bound_planner(use_method):
+    from services.handlers.chat.execution_engine import _content_offer
+    from services.task_execution.direct_loop import schemas
+    from services.tools import build_legacy_catalog
+
     r, p, h, q = await writing_case()
-    assert content_tools.prefers_reference_text(q, r)
+    if not use_method:
+        r.skill_runtime = None
+
+    async def offer(intent, **context):
+        request = semantic_request(q, intent, **context)
+        tools = [*schemas(r), build_legacy_catalog().require('generate_image').to_schema()]
+        live, _, server, reuse, *_ = await _content_offer(tools, p, r, request, h, [], None)
+        return {t['function']['name']: t['function']['parameters']['properties'] for t in live}, server, reuse
+
     for media in ({'tool': 'generate_image', 'wait_all': True},
                   {'tool': 'generate_image', 'wait_for': [1, 2, 3]}):
-        waiting = semantic_request(q, 'write', media=media)
-        assert content_tools.prefers_reference_text(waiting, r)
-    assert not content_tools.prefers_reference_text(q, r, saved_source_available=True)
-    assert not content_tools.prefers_reference_text(q, r, server_image_plan=True)
-    assert not content_tools.prefers_reference_text(semantic_request(replace(q, content=[TextPart(text='生成一张图片')]), 'generate'), r)
+        live, server, reuse = await offer('write', media=media)
+        assert not server and not reuse
+        assert 'confirmation' in live[co.SAVE] and 'document' in live[co.SAVE]
+        assert live[co.SAVE]['continue_execution']['const'] is False
+    changed, _, _ = await offer('write', target=dict(
+        kind='content', basis='explicit_reference', artifact_id='sample', revision=1, item_indices=[2]))
+    assert {'base', 'updates'} <= changed[co.SAVE].keys()
+    assert not {'document', 'text'} & changed[co.SAVE].keys()
     r._steer_messages.append('写完后把第一套做成图片')
-    assert not content_tools.prefers_reference_text(q, r)
+    continued, _, _ = await offer('write_then_submit_images')
+    assert 'const' not in continued[co.SAVE]['continue_execution']
+    assert 'content_source' in continued['generate_image']
     r._steer_messages.clear()
-    r.skill_runtime = None
-    assert not content_tools.prefers_reference_text(q, r)
+    selected, _, reuse = await offer('execute_saved')
+    assert reuse and 'content_source' in selected['generate_image'] and 'draft' not in selected['generate_image']
+    generated, _, _ = await offer('generate')
+    assert 'generate_image' in generated
+    p.ecom_workflow = SimpleNamespace(value=SimpleNamespace(kind='main_images'), server_selected=lambda: True)
+    bound, server, _ = await offer('write')
+    assert server and co.SAVE not in bound
+    h._execute_tool_calls.assert_not_awaited()
 
 
 REJECTION = '<400> InternalError.Algo.DataInspectionFailed: Input image data may contain inappropriate content.'

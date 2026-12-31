@@ -439,11 +439,8 @@ class ImageReferences:
         from .content_update_wire import public_error
         return public_error(result)
 
-    def tools(self, tools, *, plain_text_registration=False):
-        # Pure fresh text already has a frozen, durable host-registration path.
-        # Do not offer a second authoring protocol for that same delivery.
-        return self.schema([tool for tool in tools if not (plain_text_registration
-            and tool.get('function', {}).get('name') == 'save_task_text')])
+    def tools(self, tools):
+        return self.schema(tools)
 
     def selection_repair(self, rejection, arguments, parameters, *, projected=False):
         """Explain the offered form; never infer or repair a user's selection."""

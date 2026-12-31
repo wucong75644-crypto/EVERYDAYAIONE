@@ -375,58 +375,6 @@ def authored_text_request(request, runtime=None):
     return semantic_intent(request, runtime) in {'write', 'write_then_submit_images'}
 
 
-# Historical v1 delivery contracts; current preparation never selects these paths.
-REFERENCE_TEXT_INSTRUCTION = (
-    '[Reference prompt delivery]\n'
-    '直接按已激活方法要求流式输出完整 Markdown 正文。保留参考图判断、各方案的方案内容、'
-    '视觉设定、参考图使用方式，以及完整生图提示词和负面提示词；保留原版编号和全部限制。'
-    '后台在正文完成后校验、保存并生成可引用编号，本轮无需调用保存工具，也不要把正文改写成保存参数。'
-    '用户对新稿设置的后续确认条件由后台从真实请求绑定到保存稿，不在正文之外提交JSON或调用保存工具。'
-)
-
-from services.task_execution.content_block_contract import guidance as _content_delivery_guidance
-CONTENT_DELIVERY_INSTRUCTION = _content_delivery_guidance()
-
-
-PLAIN_IMAGE_TEXT_INSTRUCTION = (
-    '[Image prompt delivery]\n'
-    '按用户要求交付方案，用同级编号标题分开各项。每项最终生图提示词及其全部执行限制'
-    '写在一个独立的 ```prompt 代码块中；方案说明放在块外。整组比较、总结或追问放在'
-    '单独同级的无编号标题下，避免混入最后一项提示词。后台保存正文和原编号，无需调用保存工具。'
-    '若用户设置了后续确认条件，改用save_task_text的confirmation保存整组，不适用此正文快路径。'
-)
-
-
-def prefers_reference_text(request, runtime, *, saved_source_available=False, server_image_plan=False):
-    """Only a verified, fresh writing phase may use host text registration."""
-    from services.task_execution.direct_loop import active_image_methods
-    from services.task_execution.methods import REFERENCE_PROMPTS_PROFILE
-
-    if (server_image_plan or saved_source_available or image_execution_request(request, runtime)
-            or requires_continued_delivery(request, runtime) or getattr(runtime, 'task_image_completion', None) is not None
-            or getattr(getattr(runtime, 'task_user_changes', None), 'items', ())
-            or getattr(runtime, '_steer_messages', ())):
-        return False
-    methods = active_image_methods(runtime)
-    return len(methods) == 1 and next(iter(methods.values()))[0] == REFERENCE_PROMPTS_PROFILE
-
-
-def prefers_plain_image_text(request, runtime, *, saved_source_available=False, server_image_plan=False):
-    """Fresh prompt writing is host-registered using the frozen semantic intent."""
-    from services.task_execution.direct_loop import active_image_methods
-    from services.task_execution import item_confirmation
-    if (server_image_plan or saved_source_available or selects_previous_item(request, runtime) or active_image_methods(runtime)
-            or requires_continued_delivery(request, runtime)
-            or getattr(runtime, 'task_image_completion', None) is not None):
-        return False
-    media = item_confirmation.directive(request, runtime)
-    return semantic_intent(request, runtime) == 'write' and not (media.wait_for or media.wait_all)
-
-
-
-
-
-
 def selects_previous_item(request, runtime=None):
     from services.task_execution.action_target_contract import uses_saved_protocol
     frame = semantic_context(request, runtime)

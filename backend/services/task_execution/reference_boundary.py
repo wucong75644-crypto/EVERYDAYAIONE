@@ -108,9 +108,9 @@ class ModelReferenceBoundary:
         require_native(value, context=True)
         return self.catalog.encode(value) if self.catalog else copy.deepcopy(value)
 
-    def model_input(self, messages, tools, *, plain_text_registration=False):
+    def model_input(self, messages, tools):
         if self.catalog:
-            offer = self.catalog.tools(tools, plain_text_registration=plain_text_registration)
+            offer = self.catalog.tools(tools)
             shared = any(t.get('function', {}).get('name') == 'save_task_text'
                          and 'shared_input' in t['function']['parameters'].get('properties', {}) for t in offer)
             wire = self.catalog.messages(messages, shared_input=True) if shared else self.catalog.messages(messages)

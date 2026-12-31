@@ -14,14 +14,25 @@ from tests.tool_runtime_support import IdentityDB
 
 
 @pytest.fixture
-def scheduled(setup, monkeypatch):
+def scheduled(setup, monkeypatch, tmp_path, request):
+    from contextlib import ExitStack
+    from core.config import get_settings
+    from services.sandbox.scheduled_workspace import ScheduledWorkspace
+    from services.agent.scheduled_task_agent import ScheduledTaskAgent
+    monkeypatch.setattr(get_settings(), "file_workspace_root", str(tmp_path))
+    agent = ScheduledTaskAgent(IdentityDB(), dict(id="schedule", user_id="u1", org_id="o1"))
     monkeypatch.setattr(ToolExecutor, "_record_sandbox_metric", Mock())
     monkeypatch.setattr(ToolExecutor, "_record_sandbox_knowledge", Mock())
-    return ToolExecutor(
+    executor = ToolExecutor(
         IdentityDB(), "u1", "c1", "o1", agent_domain="general", task_id="schedule",
-        execution_mode="scheduled", tool_entrypoint="model", allowed_tool_names={"code_execute"},
+        resource_access_boundary=agent._file_boundary(),
+        execution_mode=getattr(request, "param", "scheduled"), tool_entrypoint="model", allowed_tool_names={"code_execute"},
         tool_policy_snapshot={"version": 1, "allowed_tools": ["code_execute"]},
     )
+
+    with ExitStack() as stack:
+        executor.scheduled_workspace = ScheduledWorkspace(stack, executor, str(tmp_path), agent._history_directory())
+        yield executor
 
 
 def arguments(code, description="计算"):
@@ -108,3 +119,133 @@ async def test_real_kernel_partial_effect_and_corrected_code(scheduled, km, monk
     assert corrected.status == "success"
     assert corrected.raw.metadata["kernel_session"] == "reused"
     assert corrected.raw.summary.strip().splitlines() == ["已复用当前内核。", "1"]
+
+
+@pytest.mark.parametrize("scheduled", ["scheduled", "preflight"], indirect=True)
+async def test_private_workspace_and_deliveries(scheduled, km, monkeypatch):
+    from pathlib import Path
+    from services.sandbox.output_receipts import validate_output
+    from services.file_executor import FileExecutor
+    from services.agent.scheduled_evidence import verify_workspace
+
+    monkeypatch.setattr("services.sandbox.kernel_manager.get_kernel_manager", lambda: km)
+    upload = AsyncMock(return_value={"workspace_path": "下载/result.csv", "url": "https://example.invalid"})
+    monkeypatch.setattr("services.file_upload.upload_to_payload", upload)
+    view = scheduled.scheduled_workspace
+    scheduled.scheduled_file_sources = ("下载/result.csv",)
+    history = view.host / view.history / "count.csv"
+    history.parent.mkdir(parents=True)
+    history.write_text("before")
+    (view.host / "secret.csv").write_text("secret")
+    (view.host / "下载" / "unrelated.csv").write_text("other")
+    (view.staging / "input.csv").write_text("a\n1\n")
+    await view.prepare()
+    result = await scheduled.tool_runtime.execute("code_execute", arguments(
+        "assert not Path('secret.csv').exists()\n"
+        "assert not Path('下载/unrelated.csv').exists()\n"
+        "assert Path('下载/任务历史/schedule/count.csv').read_text() == 'before'\n"
+        "data = pd.read_csv('staging/input.csv')\n"
+        "Path('下载/任务历史/schedule/count.csv').write_text('after')\n"
+        "data.to_csv('下载/result.csv', index=False)"), call_id="first")
+    assert result.status == "success", result.raw
+    assert upload.await_count == int(not view.preflight)
+    assert history.read_text() == ("before" if view.preflight else "after")
+    assert (view.host / "下载/result.csv").exists() == (not view.preflight)
+    assert result.workspace_sources is None
+    stamps = result.metadata["generated_output_digests"]
+    row = {}
+    await verify_workspace(scheduled.tool_runtime, [(row, None, stamps)], result.raw.emit_payloads)
+    assert row["evidence"][0]["kind"] == "file"
+    root = view.root if view.preflight else view.host
+    (root / "下载/result.csv").write_text("changed")
+    files = FileExecutor(str(root), create_root=False)
+    assert validate_output(files, result.raw.emit_payloads[0], stamps) is None
+    assert set(km._kernels) == {view.kernel_id}
+    await km.destroy(view.kernel_id)
+    assert not km._kernels
+
+
+async def test_history_changed_after_prepare(scheduled):
+    view = scheduled.scheduled_workspace
+    path = view.host / view.history / "history.csv"
+    path.parent.mkdir(parents=True)
+    path.write_text("before")
+    await view.prepare()
+    path.write_text("new version")
+    with pytest.raises(PermissionError, match="SCHEDULED_FILE_CHANGED"):
+        view.check()
+
+
+@pytest.mark.parametrize("key", ["user_id", "org_id", "conversation_id"])
+async def test_cannot_rebind_kernel_owner(scheduled, key):
+    from services.sandbox.functions import build_sandbox_executor
+
+    args = dict(user_id=scheduled.workspace_user_id, org_id=scheduled.org_id,
+                conversation_id=scheduled.conversation_id)
+    args[key] = "foreign"
+    with pytest.raises(PermissionError, match="SCHEDULED_SCOPE_CHANGED"):
+        build_sandbox_executor(**args, scheduled_view=scheduled.scheduled_workspace)
+
+
+async def test_concurrent_runs_same_schedule_are_isolated(scheduled):
+    from contextlib import ExitStack
+    from pathlib import Path
+    from core.config import get_settings
+    from core.workspace import resolve_staging_dir
+    from services.sandbox.scheduled_workspace import ScheduledWorkspace
+
+    outer = scheduled.scheduled_workspace
+    key = (get_settings().file_workspace_root, *outer.identity[:3])
+    staged = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def work(first):
+        with ExitStack() as stack:
+            view = ScheduledWorkspace(stack, scheduled, key[0], outer.history)
+            await view.prepare()
+            assert Path(resolve_staging_dir(*key)) == view.staging
+            item = view.staging / "input.txt"
+            assert not item.exists()
+            item.write_text(str(first))
+            if first:
+                staged.set()
+                await asyncio.wait_for(closed.wait(), 3)
+            else:
+                await asyncio.wait_for(staged.wait(), 3)
+            assert item.read_text() == str(first)
+        assert not view.root.exists()
+        assert Path(resolve_staging_dir(*key)) == outer.staging
+        with pytest.raises(PermissionError):
+            view.check()
+        if not first:
+            closed.set()
+        return view.kernel_id
+
+    ids = await asyncio.gather(work(True), work(False))
+    assert len(set(ids + [outer.kernel_id])) == 3
+
+
+async def test_reemit_requires_last_successful_private_version(scheduled, km, monkeypatch):
+    monkeypatch.setattr("services.sandbox.kernel_manager.get_kernel_manager", lambda: km)
+    relative = "下载/result.csv"
+    upload = AsyncMock(return_value={"workspace_path": relative, "url": "https://example.invalid"})
+    monkeypatch.setattr("services.file_upload.upload_to_payload", upload)
+    scheduled.scheduled_file_sources = (relative,)
+    view = scheduled.scheduled_workspace
+    await view.prepare()
+
+    async def run(code, call):
+        return await scheduled.tool_runtime.execute("code_execute", arguments(code), call_id=call)
+
+    first = await run("p = Path('下载/result.csv')\np.write_text('a\\n1\\n')", "first")
+    assert first.status == "success" and first.metadata["generated_output_digests"]
+    repeated = await run("emit_file(str(p))", "repeat")
+    assert repeated.status == "success" and repeated.metadata["generated_output_digests"] == {}
+    assert upload.await_count == 2
+    failed = await run("p.write_text('a\\n2\\n')\n1/0", "failed")
+    assert failed.status == "error"
+    assert (view.host / relative).read_text() == "a\n1\n"
+    assert (view.root / relative).read_text() == "a\n2\n"
+    rejected = await run("emit_file('下载/result.csv')", "reject")
+    assert rejected.status == "error"
+    assert upload.await_count == 2

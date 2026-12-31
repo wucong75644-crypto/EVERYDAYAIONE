@@ -60,7 +60,18 @@ def test_selected_request_cannot_degrade_to_normal_chat(selected):
         files.prepare_grant(db, ctx, 'c', ref, NS(request_id='req'))
 
 
-async def test_private_file_analysis_stream_and_result(selected, monkeypatch, staged_csv):
+@pytest.mark.parametrize("first_failure", [None, "invalid", "error", "await", "async_for", "async_with"])
+async def test_private_file_analysis_stream_and_result(selected, monkeypatch, staged_csv, manager, first_failure):
+    import hashlib
+    send = manager._send_and_recv
+    async def execute(path, code, timeout, *, response_observer):
+        if code == 'print(missing)':
+            response_observer(dict(status="error", request_id="r", private_error={"category": "NameError", "user_line": 1},
+                                   code_sha256=hashlib.sha256(code.encode()).hexdigest()))
+            return "error", "", []
+        return await send(path, code, timeout, response_observer=response_observer)
+    monkeypatch.setattr(manager, "_send_and_recv", execute)
+    claims, completed = [], []
     ctx, db, path, ref = selected
     grant = files.prepare_grant(db, ctx, 'c', ref, NS(request_id='req'))
     grant.update(outcome='active', workspace_mode=files.MODE, task_id='task', conversation_id='c',
@@ -74,6 +85,10 @@ async def test_private_file_analysis_stream_and_result(selected, monkeypatch, st
             assert running and params['p_execution_token'] == 'token'
         elif name == 'read_single_file_grant_v1':
             assert not running and 'p_execution_token' not in params
+        if name == 'claim_single_file_operation_v1':
+            claims.append(params['p_call_id'])
+        if name == 'complete_tool_invocation':
+            completed.append(params['p_result'].obj)
         if name == 'store_single_file_result_v1':
             stored['text'] = params['p_text']
         if name == 'revoke_single_file_grant_v1':
@@ -81,7 +96,7 @@ async def test_private_file_analysis_stream_and_result(selected, monkeypatch, st
         data = {'read_running_single_file_grant_v1': grant.copy(),
                 'read_single_file_grant_v1': grant.copy(),
                 'begin_tool_invocation': {'outcome': 'execute'},
-                'complete_tool_invocation': {'outcome': 'completed'},
+                'complete_tool_invocation': {'outcome': params.get('p_status')},
                 'claim_single_file_operation_v1': {'outcome': 'claimed'},
                 'store_single_file_result_v1': {'outcome': 'stored'},
                 'read_single_file_result_v1': dict(outcome='available', result_text=stored.get('text')),
@@ -93,7 +108,28 @@ async def test_private_file_analysis_stream_and_result(selected, monkeypatch, st
     monkeypatch.setattr(PermissionChecker, 'check_many', AsyncMock(return_value=set()))
     async def stream_chat(messages, tools, **kwargs):
         assert {tool['function']['name'] for tool in tools} == {'code_execute'}
-        if messages[-1]['role'] == 'user':
+        if first_failure and messages[-1]['role'] == 'user':
+            first_code = {"invalid": "print(", "error": "print(missing)", "await": "await work()",
+                          "async_for": "async for x in rows:\n    pass",
+                          "async_with": "async with data:\n    pass"}[first_failure]
+            args = json.dumps({"code": first_code,
+                               "description": "检查数据"})
+            yield StreamChunk(tool_calls=[ToolCallDelta(0, 'first', 'code_execute', args)],
+                              finish_reason='tool_calls')
+            return
+        if messages[-1]['role'] == 'user' or messages[-1].get('tool_call_id') == 'first':
+            if first_failure:
+                response = json.loads(messages[-1]['content'])
+                assert response['submission_state'] == ('failed' if first_failure == 'error' else 'not_dispatched')
+                assert response['code'] in response['message']
+                assert 'PRIVATE_TRACEBACK' not in str(messages)
+                assert '新的调用编号' in response['message']
+                if first_failure in ('await', 'async_for', 'async_with'):
+                    assert response['category'] == 'UnsupportedAsyncSyntax' and response['user_line'] == 1
+                    assert '同步 Python' in response['message']
+                if first_failure == 'error':
+                    assert response['category'] == 'NameError' and response['user_line'] == 1
+                assert completed == [{k: response[k] for k in ('status', 'code', 'submission_state')}]
             args = json.dumps({"code": "print(pd.read_csv('sample.csv').to_string(index=False))",
                                "description": "读取表格"})
             yield StreamChunk(tool_calls=[ToolCallDelta(0, 'call', 'code_execute', args)],
@@ -111,6 +147,7 @@ async def test_private_file_analysis_stream_and_result(selected, monkeypatch, st
         ChatHandler(db), dict(grant, model_id='offline'), claim, scope,
         [NS(type='text', text='统计')], asyncio.Event())
     running = False
+    assert claims == (['first', 'call'] if first_failure == 'error' else ['call'])
     assert outcome.result_content == [{'type': 'text', 'text': files.STATUS}]
     assert web.result('c', ctx, db, Response()) == {'status': 'available', 'text': 'Alice 42'}
     assert web.revoke('c', ctx, db) == {'status': 'revoked'}
@@ -195,3 +232,35 @@ async def test_stale_offer_is_rejected_before_ledger():
     row = dict(name='file_analyze', id='stale', arguments='{}')
     assert await turn.run_call(row, {'file_analyze': {}}) == {
         'submission_state': 'not_dispatched', 'code': 'TOOL_NOT_OFFERED'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["unknown", "mismatch", "lost", "duplicate"])
+async def test_unconfirmed_operation_stops_without_replay(monkeypatch, mode):
+    turn = object.__new__(session.RestrictedTurn)
+    turn.user, turn.org, turn.boundary, turn.version = "u", None, object(), ()
+    turn.grant = {"resource_version": "v1"}
+    turn.claim = NS(task_id="t", turn_id="r", execution_token="token", conversation_id="c")
+    turn.authorize = AsyncMock()
+    turn.policy = NS(decide=lambda *_: NS(outcome="allow"))
+    turn.ledger = MagicMock()
+    turn.ledger.begin.return_value = {"outcome": "duplicate" if mode == "duplicate" else "execute"}
+    turn.ledger.complete.return_value = {"outcome": "ownership_lost" if mode == "lost" else "uncertain"}
+    execution = dict(phase="unknown" if mode == "unknown" else "finished", kernel_status="error")
+    result = NS(status="error", metadata=dict(code_execution=execution,
+                verified_kernel_error=mode == "lost", public_error_code="TOOL_EXECUTION_FAILED",
+                submission_state="failed"), summary="private")
+    execute = AsyncMock(return_value=result)
+    monkeypatch.setattr(session, "root", lambda *_: None)
+    monkeypatch.setattr(session, "SingleFileKernel", lambda *a, **kw: NS(execute=execute))
+    row = dict(name="code_execute", id="call", arguments='{"code":"print(1)","description":"test"}')
+    offers = {"code_execute": dict(function=dict(parameters={"type": "object"}))}
+    with pytest.raises(RuntimeError, match="SINGLE_FILE_"):
+        await turn.run_call(row, offers)
+    if mode == "duplicate":
+        execute.assert_not_awaited()
+        turn.ledger.complete.assert_not_called()
+    else:
+        execute.assert_awaited_once()
+        assert turn.ledger.complete.call_args.kwargs["status"] == ("succeeded" if mode == "lost" else "uncertain")
+        assert "private" not in str(turn.ledger.complete.call_args)

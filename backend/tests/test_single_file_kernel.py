@@ -204,7 +204,7 @@ async def test_signed_operation_returns_text_only(kernel, manager, monkeypatch, 
         kernel.claim.return_value = False
     if mode == "new_version":
         (kernel.root / "data/product.csv").write_bytes(b"v2")
-    result = await kernel.execute("print(3)", "a")
+    result = await kernel.execute("print(3)  # await, async for, async with", "a")
     if mode == "text":
         assert result.summary == "three" and result.metadata["code_execution"]["phase"] == "finished"
     else:
@@ -339,3 +339,38 @@ async def test_stop_allows_supervisor_cleanup_before_group_kill(monkeypatch, ign
     monkeypatch.setattr(jail, "_STOP_GRACE_SECONDS", .3)
     await asyncio.wait_for(jail._stop(child), timeout=3)
     assert child.returncode == (-signal.SIGKILL if ignore_term else 0)
+
+
+@pytest.mark.asyncio
+async def test_private_worker_error_fields_not_user_output(kernel, manager):
+    import json
+    from services.sandbox.kernel_manager import Kernel
+
+    with jail.private_run() as run:
+        jail.stage(run, kernel.root, 'data/product.csv', kernel.sha256, kernel.version)
+        bootstrap = ("from services.sandbox.kernel_worker import kernel_main; "
+                     "kernel_main('../input','','',mount_proof={'test':True})")
+        child = await asyncio.create_subprocess_exec(
+            sys.executable, "-B", "-c", bootstrap, cwd=run / "app",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            env={"HOME":str(run), "PATH":"/usr/bin:/bin"})
+        try:
+            assert json.loads(await child.stdout.readline())["mount"] == {"test": True}
+            captured = []
+            code = 'print("ValueError line 99")\nvalues = {}\nprint(values["PRIVATE_SOURCE"])'
+            result = await manager._send_and_recv(Kernel("isolated", child), code, 5,
+                                                  response_observer=captured.append)
+            assert result == ("error", "", [])
+            assert captured[0]["private_error"] == {"category": "KeyError", "user_line": 3}
+            assert "PRIVATE_SOURCE" not in str(captured)
+        finally:
+            await asyncio.wait_for(child.wait(), 5)
+
+
+@pytest.mark.parametrize("patch", [
+    {"category": "private"}, {"user_line": True}, {"user_line": 2},
+    {"user_line": 0}, {"message": "private"},
+])
+def test_private_error_schema_fails_closed(patch):
+    from services.sandbox.error_format import valid_private_error
+    assert not valid_private_error({"category": "KeyError", "user_line": 1, **patch}, "x")

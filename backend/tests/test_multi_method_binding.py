@@ -156,3 +156,54 @@ async def test_format_only_writer_cannot_coauthor_an_exclusive_server_plan():
     failure = await skills.activate(activate('writer'))
     assert failure['code'] == 'SKILL_WORKFLOW_CONFLICT'
     assert skills.checkpoint() == before
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+async def test_no_implicit_writer_even_with_different_method_roles(mixed):
+    r, *_ = case()
+    r.skill_runtime, _ = await writers(mixed=mixed, action='other')
+    r.skill_runtime.set_action(ActionContext(action='plan'))
+    registry = build_capability_catalog()
+    choices = co.save_schema(r)['function']['parameters']['properties']['method_skill_id']
+    assert set(choices['enum']) == {'first', 'second'} and 'default' not in choices
+    with pytest.raises(TaskError, match='CONTENT_METHOD_SELECTION_REQUIRED'):
+        co.save(r, call(co.SAVE, {'document': document()}), registry)
+    assert r.task_execution_state is None
+    for key in ('second', 'first'):
+        _, artifact, *_ = co.save(r, call(co.SAVE, {'document': document(), 'method_skill_id': key}), registry)
+        assert artifact.image_method.skill_key == key
+
+
+def test_current_declaration_precedes_historical_identity_and_binding_replay_stays_exact():
+    from services.task_execution.contracts import MethodBinding
+    from services.task_execution.methods import PROFILES, binding_profile, profile_for
+
+    for (package, key, revision, checksum), (profile, retire) in PROFILES.items():
+        active = SimpleNamespace(revision=revision, body_sha256=checksum)
+        old = item(key).model_copy(update={'package_id': package})
+        assert profile_for(old, active) == (profile, retire, 'reviewed')
+        current = item(key, task_stage={'output_profile': 'content-blocks-v1', 'restriction_scope': 'phase'})
+        current = current.model_copy(update={'package_id': package})
+        assert profile_for(current, active) == ('content-blocks-v1', True, 'declared')
+        binding = MethodBinding(package_id=package, skill_key=key, revision=revision, body_sha256=checksum,
+                                profile_id=profile, retire_on_complete=retire, requirement_ids=('req',))
+        assert binding_profile(MethodBinding.model_validate_json(binding.model_dump_json())) == (profile, retire)
+        with pytest.raises(TaskError, match='TASK_METHOD_PROFILE_UNAVAILABLE'):
+            binding_profile(binding.model_copy(update={'body_sha256': '0' * 64}))
+
+
+def test_bound_planner_can_resume_without_reviving_on_fresh_chat():
+    from services.skills.resolver import SkillResolver
+    from tests.test_skill_resolver import context
+
+    ctx = context(task_mode='smart')
+    planner = item('ecommerce-main-images')
+    current = item('writer')
+    resolver = SkillResolver()
+    assert resolver.select(ctx, [planner, current]) == [current]
+    assert resolver.select(ctx, [planner], restoring=True) == [planner]
+    assert resolver.select(ctx, [planner], bound_server_planning=True) == [planner]
+    assert resolver.select(ctx, [planner]) == []
+    personal = planner.model_copy(update={'scope_kind': 'personal', 'assignment_org_id': None,
+                                          'package_user_id': ctx.actor_user_id})
+    assert resolver.select(ctx, [personal]) == [personal]

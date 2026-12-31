@@ -62,14 +62,14 @@ def _workspace_evidence(context, files, refs):
     return items
 
 
-def _resolve(context, files, pending, outputs):
+def _resolve(context, files, pending, outputs, output_files=None):
     from services.sandbox.output_receipts import validate_output
     for row, refs, stamps in pending:
         try:
             items = _workspace_evidence(context, files, refs) if refs else []
             if stamps:
                 for payload in outputs:
-                    item = validate_output(files, payload, stamps)
+                    item = validate_output(output_files or files, payload, stamps)
                     if item:
                         items.append(item)
             if items:
@@ -90,4 +90,10 @@ async def verify_workspace(runtime, pending, outputs):
     files = FileExecutor(get_settings().file_workspace_root, context.workspace_owner_id,
                          context.org_id, create_root=False)
     async with workspace_lock(files.workspace_root):
-        await finish_file_io(_resolve, context, files, pending, outputs)
+        view = getattr(getattr(runtime, "executor", None), "scheduled_workspace", None)
+        output_files = None
+        if view is not None:
+            view.check()
+            if view.preflight:
+                output_files = FileExecutor(str(view.root), create_root=False)
+        await finish_file_io(_resolve, context, files, pending, outputs, output_files)

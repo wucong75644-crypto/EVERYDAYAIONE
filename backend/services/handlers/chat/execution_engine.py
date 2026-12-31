@@ -1550,11 +1550,9 @@ async def _run_loop(
             and not fast_knowledge and not coverage_blocked(runtime)
             and not (runtime.task_execution_state is not None and revision_blocked(runtime)))
         prepared.content_output_available = False
-        prepared.reference_text_delivery = False
         prepared.content_preview_available = False
         prepared.reply_content_available = False
         prepared.image_plan_authoring = False
-        prepared.plain_image_text_delivery = False
         prepared.saved_image_repeat = False
         prepared.allow_image_call_repair = False
         prepared.image_call_repair_needed = False
@@ -1619,12 +1617,8 @@ async def _run_loop(
                         tools[index] = reply_content_source.offer(tool, image_plan=prepared.image_plan_authoring)
                         prepared.reply_content_available = True
             prepared.content_output_available = not server_image_plan
-            prepared.reference_text_delivery = False
-            prepared.plain_image_text_delivery = False
             prepared.content_preview_available = any(
                 t.get('function', {}).get('name') == content_objects.SAVE for t in tools)
-            if prepared.reference_text_delivery:
-                tools = [tool for tool in tools if tool.get('function', {}).get('name') != content_objects.SAVE]
             if content_tools.image_writing_only_request(request, runtime):
                 tools = [tool for tool in tools if tool.get('function', {}).get('name') != 'generate_image']
             prepared.saved_delivery_available = saved_source_available and not server_image_plan
@@ -1937,13 +1931,7 @@ async def _run_loop(
                 and (not calls or mixed_draft)):
             from services.task_execution.content_groups import index_document
             try:
-                indexed = index_document(turn_text, allow_plain=(not prepared.reference_text_delivery
-                                         and content_tools.authored_text_request(request, runtime)),
-                    fenced_prompts=prepared.plain_image_text_delivery and content_tools.semantic_intent(request,runtime)=='write')
-                if indexed is None and prepared.plain_image_text_delivery:
-                    # Existing numbered/quoted drafts retain their exact boundaries.
-                    # A format variation cannot silently lose next-turn references.
-                    indexed = index_document(turn_text, allow_plain=True)
+                indexed = index_document(turn_text, allow_plain=content_tools.authored_text_request(request, runtime))
                 if (indexed is None and not calls and not getattr(runtime, 'chat_input_facts', None)
                         and content_tools.semantic_runtime(runtime)
                         and content_tools.semantic_intent(request,runtime) is None):
@@ -1970,8 +1958,7 @@ async def _run_loop(
                     document = indexed.document
             except ValueError:
                 indexed = None  # An unindexable answer is still the user's completed reply.
-        reference_unregistered = prepared.reference_text_delivery and not calls and not indexed
-        if indexed or tagged or reference_unregistered:
+        if indexed or tagged:
             await _append_turn_blocks(blocks, sink, thinking=turn_thinking, text='',
                                       thinking_duration_ms=getattr(prepared, 'last_thinking_duration_ms', None))
             # A content delivery is terminal for this round. It must not be
@@ -1979,7 +1966,7 @@ async def _run_loop(
             if not indexed:
                 document = None
             rejection = 'mixed_tool_call' if calls else 'incomplete_output'
-            if not indexed and not reference_unregistered and not calls and totals.last_finish_reason != 'length':
+            if not indexed and not calls and totals.last_finish_reason != 'length':
                 try:
                     document = content_objects.document_from_output(turn_text, references=prepared.content_output_references)
                 except ValueError:
@@ -2003,7 +1990,7 @@ async def _run_loop(
                 if blocks and blocks[-1].get('content_delivery_final') is True:
                     return None
                 rejection = 'registration_rejected'
-            text = turn_text if indexed or reference_unregistered else content_objects.render_unregistered_output(turn_text) + prepared.content_output_references
+            text = turn_text if indexed else content_objects.render_unregistered_output(turn_text) + prepared.content_output_references
             logger.info('Legacy draft shown without registration | task={} | reason={} | chars={} | finish={}',
                         request.task_id, rejection, len(turn_text), totals.last_finish_reason)
             notice = {'type': 'text', 'text': text or content_objects.SAVE_FAILED_TEXT,
@@ -2017,7 +2004,7 @@ async def _run_loop(
                     await sink.on_block_update(block)
             blocks.append(notice)
             if not indexed:
-                totals.text += notice['text'][len(turn_text):] if reference_unregistered else notice['text']
+                totals.text += notice['text']
             prepared.messages.append({'role': 'assistant', 'content': notice['text']})
             await sink.on_block(notice)
             return None
@@ -2501,11 +2488,7 @@ async def _read_turn_impl(
     from services.task_execution.image_reference_catalog import for_runtime
     image_references = for_runtime(runtime) if not task_review else None
     from services.task_execution.reference_boundary import ModelReferenceBoundary
-    if image_references is not None:
-        model_messages, tools = ModelReferenceBoundary(image_references).model_input(
-            model_messages, tools, plain_text_registration=getattr(prepared, 'plain_image_text_delivery', False))
-    else:
-        model_messages, tools = ModelReferenceBoundary(None).model_input(model_messages, tools)
+    model_messages, tools = ModelReferenceBoundary(image_references).model_input(model_messages, tools)
     strict_reply = None
     strict_calls = False
     if strict_request:
@@ -4718,8 +4701,8 @@ async def _execute_tools_impl(
                 args = {'content_source': reference}
             else:
                 args = None
-            check_format = (call['name'] in REVIEWED_MODEL_TOOLS
-                            or (scoped_content and not server_image_plan and call['name'] == 'generate_image'))
+            check_format = tool_argument_repairs.checks_format(
+                call['name'], scoped_content and not server_image_plan)
             try:
                 if not is_inline:
                     if not recover_call and check_format:

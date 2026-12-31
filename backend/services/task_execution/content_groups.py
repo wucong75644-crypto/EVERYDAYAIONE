@@ -52,7 +52,7 @@ def _heading_number(title, *, allow_chinese=False):
     return None
 
 
-def index_document(text: str, *, allow_plain=False, fenced_prompts=False) -> IndexedGroup | None:
+def index_document(text: str, *, allow_plain=False) -> IndexedGroup | None:
     """Use explicit execution blocks in numbered peers, preserving their original spans."""
     if not text or len(text.encode()) > 100000:
         return None
@@ -66,7 +66,6 @@ def index_document(text: str, *, allow_plain=False, fenced_prompts=False) -> Ind
             opened = None
     if opened:
         return None
-    fenced_prompts = fenced_prompts and bool(fences)
     headings = [h for h in _HEADING.finditer(text)
                 if not any(a.start() < h.start() < b.end() for a, b in fences)]
     numbered = [(h, _heading_number(h[2],allow_chinese=allow_plain)) for h in headings]
@@ -93,8 +92,6 @@ def index_document(text: str, *, allow_plain=False, fenced_prompts=False) -> Ind
         end = next((other.start() for other in headings
                     if other.start() > h.start() and len(other[1]) <= depth), len(text))
         contained = [(a, b) for a, b in fences if h.end() <= a.start() < end]
-        if fenced_prompts and len(contained) != 1:
-            return None
         children = [other for other in headings if h.end() < other.start() < end]
         body_sections = children[-len(REFERENCE_PROMPTS_BODY_HEADINGS):]
         if tuple(child[2].strip() for child in body_sections) == REFERENCE_PROMPTS_BODY_HEADINGS:
@@ -106,7 +103,7 @@ def index_document(text: str, *, allow_plain=False, fenced_prompts=False) -> Ind
             stop = len(text[:separator.start() if separator else end].rstrip('\r\n'))
             kind = 'reference'
         elif (len(contained) == 1 and contained[0][0][2].strip().lower() in ('', 'text', 'plaintext', 'prompt')
-              and (fenced_prompts or not allow_plain or not _RULE.sub('', text[contained[0][1].end():end]).strip())):
+              and (not allow_plain or not _RULE.sub('', text[contained[0][1].end():end]).strip())):
             left, right = contained[0]
             start = text.index('\n', left.end()) + 1
             stop = right.start()
@@ -115,7 +112,7 @@ def index_document(text: str, *, allow_plain=False, fenced_prompts=False) -> Ind
             # A separate instruction after the fence has no proven execution boundary.
             # Only a new section or an explicit horizontal rule ends the item.
             tail = text[right.end():end].strip()
-            if tail and not fenced_prompts and not _RULE.match(tail):
+            if tail and not _RULE.match(tail):
                 return None
             kind = 'fence'
         elif not contained and not allow_plain and (quote := re.search(r'^> ([^>\s][^\r\n]*)\r?$', text[h.end():end], re.M)):

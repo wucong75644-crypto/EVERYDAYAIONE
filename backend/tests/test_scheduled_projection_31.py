@@ -82,12 +82,24 @@ async def test_builtin_only_last_consumed_hosted_attempt(setup):
     assert item["kind"] == "source" and item["source"] == source_key("https://current.example")
 
 
+@pytest.fixture
+def private_preflight(setup):
+    from contextlib import ExitStack
+    from services.sandbox.scheduled_workspace import ScheduledWorkspace
+    owner = scheduled("code_execute", mode="preflight")
+    history = "下载/任务历史/schedule"
+    owner.resource_access_boundary = ResourceAccessBoundary(
+        (ResourceRule(("list", "read"), directories=(history,)),), "scheduled_task_resources", True)
+    with ExitStack() as stack:
+        owner.scheduled_workspace = ScheduledWorkspace(stack, owner, setup[1], history)
+        yield owner
+
+
 @pytest.mark.parametrize("case", ["new", "old", "fake", "deleted", "changed", "foreign", "touch", "link"])
-async def test_generated_workbook_must_survive_same_call_and_terminal_checks(setup, monkeypatch, case):
+async def test_generated_workbook_must_survive_same_call_and_terminal_checks(setup, monkeypatch, case, private_preflight):
     from openpyxl import Workbook, load_workbook
     _, folder = setup
-    path = folder / "org/o1/u1/下载/receipt.xlsx"
-    path.parent.mkdir(parents=True)
+    path = private_preflight.scheduled_workspace.root / "下载/receipt.xlsx"
 
     def create():
         book = Workbook()
@@ -111,7 +123,7 @@ async def test_generated_workbook_must_survive_same_call_and_terminal_checks(set
             create()
         response_observer(dict(request_id="local", status="ok",
                                code_sha256=hashlib.sha256(code.encode()).hexdigest()))
-        return "ok", "report", [dict(kind="file", name=path.name, path=str(path), size=path.stat().st_size)]
+        return "ok", "report", [dict(kind="file", name=path.name, path=relative, size=path.stat().st_size)]
 
     manager = Mock(get_or_create=AsyncMock(return_value=True), execute=AsyncMock(side_effect=execute))
     monkeypatch.setattr("services.sandbox.kernel_manager.get_kernel_manager", lambda: manager)
@@ -120,7 +132,7 @@ async def test_generated_workbook_must_survive_same_call_and_terminal_checks(set
     relative = "下载/receipt.xlsx" if case != "foreign" else "../u2/下载/receipt.xlsx"
     upload = AsyncMock(return_value=dict(url="https://cdn.test/f", workspace_path=relative))
     monkeypatch.setattr("services.file_upload.upload_to_payload", upload)
-    loop, ctx = loop_for(scheduled("code_execute", mode="preflight"))
+    loop, ctx = loop_for(private_preflight)
     loop.executor.scheduled_file_sources = (relative,)
     call = tc("code_execute", {"code": "print(1)", "description": "write"})
     await loop._execute_tools([call], ctx.selected_tools, "", ctx)
@@ -130,13 +142,14 @@ async def test_generated_workbook_must_survive_same_call_and_terminal_checks(set
     elif case == "changed":
         path.write_text("changed")
     row = await finish(loop, ctx, call)
-    if case == "link":
+    if case in ("link", "foreign"):
         # 越界链接在上传之前即被工作区校验拒绝。
         upload.assert_not_awaited()
         assert row["dispatch"] == "started" and row["business_status"] == "error"
         assert "evidence" not in row
         return
-    upload.assert_awaited_once()
+    upload.assert_not_awaited()
+    assert not (folder / "org/o1/u1/下载/receipt.xlsx").exists()
     assert row["business_status"] == "success"
     if case != "new":
         assert "evidence" not in row

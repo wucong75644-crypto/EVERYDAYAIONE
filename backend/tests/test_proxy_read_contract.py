@@ -169,3 +169,28 @@ def test_checked_csv_small_buffer_preserves_record_and_limit():
     assert reader.read(1) == ""
     assert reader.rows == 2 and not reader.eof
     assert source.read() == "3,bad,width\n"
+
+
+def test_offered_excel_example_reads_past_preview(scope, tmp_path, monkeypatch):
+    from services.tools import build_legacy_catalog
+    from tests.test_catalog_usage_24 import lookup
+
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / '报表'
+    folder.mkdir()
+    frame = pd.DataFrame({'编号': range(2001)})
+    with pd.ExcelWriter(folder / '销售明细.xlsx', engine='openpyxl') as writer:
+        frame.to_excel(writer, sheet_name='数据', index=False, startrow=1)
+        writer.sheets['数据']['A1'] = '标题'
+        frame.iloc[:2].to_excel(writer, sheet_name='摘要', index=False, startrow=1)
+    page = lookup(build_legacy_catalog(), 'code_execute')
+    assert page['example_status'] == 'verified'
+    assert 'duckdb_excel_available' in page['description']
+    assert '24h 自动清' not in page['description']
+    sample = page['excel']['examples']
+    assert sample['invalid']['field'] == 'description'
+    status, text, _ = _exec_code(sample['valid']['code'], scope, 10)
+    assert status == 'ok' and '(2001, 1)' in text
+    pd.testing.assert_frame_equal(scope['df'], frame)
+    preview = scope['pd'].read_excel(scope['path'], sheet_name=None, header=1)
+    assert {key: len(value) for key, value in preview.items()} == {'数据': 2000, '摘要': 2}

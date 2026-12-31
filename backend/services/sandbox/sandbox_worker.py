@@ -192,9 +192,14 @@ def _apply_resource_limits():
         # 此处 setrlimit 仅作为本地 macOS 开发的轻量兜底,不再设 RLIMIT_AS
         # (macOS 不支持 + Python 内部分配易触发 false positive,生产由 cgroup 替代)
         try:
-            resource.setrlimit(resource.RLIMIT_NPROC, (32, 32))
+            limits = resource.getrlimit(resource.RLIMIT_NPROC)
+            cap = min([32] + [n for n in limits if n != resource.RLIM_INFINITY])
+            resource.setrlimit(resource.RLIMIT_NPROC, (cap, cap))
+            if sys.platform.startswith("linux") and resource.getrlimit(resource.RLIMIT_NPROC) != (cap, cap):
+                raise RuntimeError("sandbox process limit not applied")
         except (ValueError, OSError, AttributeError):
-            pass  # 某些平台不支持
+            if sys.platform.startswith("linux"):
+                raise
     except ImportError:
         pass  # Windows 无 resource 模块
 
@@ -509,11 +514,11 @@ def _build_sandbox_globals(workspace_dir: str, staging_dir: str, output_dir: str
     # 目录存在性由主进程 core/workspace.resolve_* 契约保证,子进程不再 mkdir
 
     # DuckDB 磁盘模式预注入：数据全程在磁盘，内存只做缓存
-    # AI 直接用 duckdb.sql() 即可，不需要自己配置连接
     # 关键：DuckDB 在容器内无法正确读 cgroup（issue #15080），
     # 必须显式 SET memory_limit，否则 DuckDB 会默认按宿主机 80% 内存自适应。
     # 沙盒 cgroup 上限 4GB（deploy/sandbox.cfg），DuckDB 给 3GB，留 1GB 给 Python + pandas。
-    if staging_dir:
+    if staging_dir and not text_only:
+        g["duckdb_excel_available"] = False
         try:
             import duckdb as _duckdb
             _db_path = str(Path(staging_dir) / ".duckdb.db")
@@ -522,9 +527,11 @@ def _build_sandbox_globals(workspace_dir: str, staging_dir: str, output_dir: str
             _con = _duckdb.connect(_db_path)
             _con.execute("SET memory_limit = '3GB'")
             _con.execute(f"SET temp_directory = '{_temp_dir}'")
-            # 注入为默认连接：duckdb.sql() 自动使用这个连接
+            # 通过 duckdb.default_connection.execute 显式使用受限连接。
             _duckdb.default_connection = _con
             g["duckdb"] = _duckdb
+            from services.sandbox.duckdb_excel import enable_excel
+            g["duckdb_excel_available"] = enable_excel(_con)
         except Exception:
             pass  # duckdb 不可用时降级，不影响其他功能
 

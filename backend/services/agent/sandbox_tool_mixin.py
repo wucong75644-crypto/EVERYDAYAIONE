@@ -68,20 +68,29 @@ class SandboxToolMixin:
             scoped = getattr(self, "resource_access_boundary", None) is not None
             bound = request_context(self, call_id=call_id) if dispatched or scoped else None
             check_workspace = None
+            view = None
             if bound is not None and bound.execution_mode == "interactive":
                 from services.sandbox.workspace_scope import check_current
                 from functools import partial
                 check_workspace = partial(check_current, self, bound)
                 check_workspace()
 
+            elif getattr(self, "execution_mode", None) in ("scheduled", "preflight"):
+                view = getattr(self, "scheduled_workspace", None)
+                if view is None or view.owner is not self:
+                    raise PermissionError("SCHEDULED_WORKSPACE_UNAVAILABLE")
+                check_workspace = view.check
+                check_workspace()
+
             # 路径协议:不再写 manifest(沙盒 get_file 已删除)
             # 仍维护 file_path_cache 状态(file_search/file_delete 用)
-            from services.agent.file_path_cache import get_file_cache
-            _cache = get_file_cache(self.conversation_id)
-            if not _cache._staging_dir:
-                _staging = self._get_staging_dir()
-                if _staging:
-                    _cache.set_staging_dir(_staging)
+            if view is None:
+                from services.agent.file_path_cache import get_file_cache
+                _cache = get_file_cache(self.conversation_id)
+                if not _cache._staging_dir:
+                    _staging = self._get_staging_dir()
+                    if _staging:
+                        _cache.set_staging_dir(_staging)
 
             from services.sandbox.kernel_manager import get_kernel_manager
             executor = build_sandbox_executor(
@@ -91,9 +100,11 @@ class SandboxToolMixin:
                 org_id=self.org_id,
                 conversation_id=self.conversation_id,
                 kernel_manager=get_kernel_manager(),
+                **({"scheduled_view": view} if view is not None else {}),
                 **({"managed_task": True} if managed else {}),
             )
-            if call_id and getattr(self, "execution_mode", None) in ("scheduled", "preflight"):
+            if view is not None:
+                view.manager = executor._kernel_manager
                 executor.scheduled_file_sources = getattr(self, "scheduled_file_sources", ())
             if check_workspace is not None:
                 executor._check_workspace = check_workspace
@@ -107,7 +118,7 @@ class SandboxToolMixin:
             # 此处不再需要 _chart_options/_image_dims 透传 (沙盒 IO 统一协议)
 
             # 从 stdout 提取文件名注册到路径缓存（替代 file_list 的缓存注册）
-            if result.status == "success" and result.summary:
+            if view is None and result.status == "success" and result.summary:
                 self._register_files_from_output(result.summary)
 
             # AgentResult 状态 → 指标状态

@@ -29,7 +29,7 @@ CODE_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
 
 _DESCRIPTION = (
     "Python 计算与可视化沙盒。底层是 stateful Jupyter kernel,cwd=/workspace,可用执行时间受沙盒配置、单工具时限和本轮剩余预算共同限制，长任务请分步执行。\n"
-    "预装 pandas/duckdb/openpyxl/pdfplumber/python-docx 等。\n"
+    "已预置 pd，直接使用 pd.read_excel(path, nrows=5) 可快速检查表头。大表用原生 pandas 默认引擎逐行解析容易超时。直接 print(duckdb_excel_available) 查看 Excel 扩展状态，不能调用 globals()。openpyxl、pdfplumber、docx、pptx、PIL 等按需导入。\n"
     "\n"
     "同一内核中变量、import、DataFrame 跨调用保留。新建或重建后请从已有文件恢复所需数据，不要重复执行已交付的操作。\n"
     "支持计算/统计/聚合/排序/筛选、数据表格和导出 Excel/CSV/PDF。\n"
@@ -53,7 +53,7 @@ _DESCRIPTION = (
     "\n"
     "FILE / TABLE / IMAGE — 其他产物渲染\n"
     "  仅自动检测 '下载/' 第一层新增或修改的 .xlsx .xls .csv .tsv .png .jpg .jpeg .svg .pdf .docx .pptx 文件。\n"
-    "  其他格式或子目录请显式调用 emit_file('下载/说明.txt')。交付状态以工具回执为准。\n"
+    "  其他格式或子目录请显式调用 emit_file('下载/说明.txt')。交付状态以工具回执为准。仅有工作区路径不能声称已可下载。emit_table 最多展示 200 行，需要完整明细可另交付文件。\n"
     "     例: df.to_excel('下载/x.xlsx')  # 不需显式调 emit\n"
     "  cell 末尾的表达式 → 自动 display 富表示(Jupyter 风格)\n"
     "     例: df.head()  # 表格自动渲染\n"
@@ -78,7 +78,7 @@ _DESCRIPTION = (
     "- 读 parquet: pd.read_parquet('staging/x.parquet')    attachments 给 parquet 字段\n"
     "- 读 ERP 结果: pd.read_parquet('staging/erp_xxx.parquet')\n"
     "- 写产物: df.to_excel('下载/x.xlsx')\n"
-    "- 写缓存: df.to_parquet('staging/x.parquet')           跨调用复用,24h 自动清\n"
+    "- 写缓存: df.to_parquet('staging/x.parquet')           复用前确认存在、版本和范围\n"
     "⚠ attachments 的 path/parquet 字段是字面字符串,**完整 copy 不要修改任何字符**\n"
     "  (尤其中英文混排的文件名:'4月销售-按订单' 不要美化为 '4 月销售 - 按订单',\n"
     "   文件名带空格/连字符也保留原样,否则路径不存在报 IOException)\n"
@@ -87,6 +87,8 @@ _DESCRIPTION = (
     "文件 ID 和资源引用不是路径，不得绕过局部读取限制。\n"
     "预注入的 pd.read_excel、pd.read_csv 省略 nrows 时默认最多读取 2000 行，恰好 2000 行不能判断是否读全。"
     "nrows=None 只取消此行数限制。Excel 原件限 100 MiB，多表按每表限行，核对工作表和表头。另行导入的 pandas 按原生规则读取。\n"
+    "预置 pd.read_excel 默认用 calamine；重新 import pandas as pd 会覆盖预置 pd，原生读取可显式选 engine='calamine'。Excel 不支持 chunksize。第二行是表头时可用 pd.read_excel(path, sheet_name=0, header=1, nrows=None)，sheet_name=None 返回各表字典。可将核实范围的数据另存 Parquet 复用。\n"
+    "仅当预置 duckdb_excel_available 为 True 时，duckdb.default_connection 已验证支持 read_xlsx。首行有标题时自动推断可能漏列，可按实测表头和列宽指定 range。中间可能有空行时用 stop_at_empty=false 并核实尾部；COUNT(*) 可能计入空行。扩展不可用时可选预置 pd。\n"
     "大型 CSV 可在同一次执行中用 for part in pd.read_csv(path, chunksize=50000): 分块累计至末尾，"
     "显式分块不受默认预览行数限制，支持 usecols、dtype、encoding、单字符 sep，要求各记录列数一致。"
     "大表全量聚合也可用预置受限连接 duckdb.default_connection.execute('SELECT count(*) FROM read_csv_auto(?)', [path]).fetchone()。分块节省内存，仍受单次执行时限约束。全量结论须覆盖至文件末尾，不跳过坏行，不将最大值当末行。解析报错时核对编码、分隔符、引号和换行；遇到超时或部分结果需说明未核实的范围。\n"
@@ -104,7 +106,7 @@ _DESCRIPTION = (
     "- Excel 导出: engine='xlsxwriter',自动处理 NaN/Timestamp\n"
     "- 代码语法全英文半角(中文 ,();: 会让 SQL 解析失败)\n"
     "- 大数据处理（SQL GROUP BY、LIMIT、merge/groupby/pivot/rename）受 4GB 内存限制，全量加载可能导致 OOM。\n"
-    "- 无网络 / 禁止 sys/subprocess / 删文件用 file_delete 工具"
+    "- 无网络，勿尝试联网安装包或扩展 / 禁止 sys/subprocess / 删文件用 file_delete 工具"
 )
 
 def build_code_tools(

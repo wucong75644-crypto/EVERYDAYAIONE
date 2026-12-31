@@ -27,6 +27,8 @@
 | 工具和任务隔离 | 仅提供 `code_execute`。通过[一次性内核](../../backend/services/sandbox/single_file.py)在 [nsjail](../../backend/services/sandbox/single_file_jail.py) 中只读挂载单件副本，按原相对路径访问。每次调用独立，使用 `print` 返回文字。禁用联网、写回、上传和跨次变量。停止时先向仍在运行的 nsjail 发送 SIGTERM，最多等待 2 秒，让它回收子进程并清理 cgroup。超时且进程仍存活时，确认它是独立进程组组长才向整组发送 SIGKILL，否则只终止该进程。用不同用户同名文件、同账号并发、原操作重复认领与异常退出检查结果隔离和清理。 |
 | 交付和撤回 | 普通历史仅用于核对状态。查看正文时重新核对本人、组织、许可和原件，只有 `available` 携带文字。`unavailable` 不证明操作未执行，不得据此重发。撤回后清空许可中的结果与令牌，恢复权限不能复活旧许可。核对断线、历史、重放和普通相邻会话，禁止暴露下载链接。撤回无法收回已经发送的内容。 |
 
+[单件会话](../../backend/services/handlers/chat/single_file_session.py)在授权有效、账本回执匹配时区分明确未提交、已确认的内核失败与执行结果未知。明确失败向模型提供公开错误及提交状态，账本外层成功表示收到了确定回执，分析是否成功看内层状态。原始异常内容不写入单件回执。结果未知时停止，不能自动重放、扩大读取范围或复用旧许可。
+
 ### 迁移 415 与回退
 
 [415 正向脚本](../../backend/migrations/415_single_file_turn.sql)要求暂停 Actor 消费者并在事务内安装。原任务的 `tasks.workspace_mode` 默认 `ordinary`。新增 `message_generation_requests.single_file_ref`、`single_file_turn_grants` 和 `tool_invocations.single_file_started_at`，分别记录选件、逐单许可与原操作启动事实。复用 277 串行领取机制，受限任务经 `claim_next_single_file_turn_v1` 领取。升级须核对角色、函数权限、普通领取与受限领取的隔离，确认所有消费者兼容后再考虑开放入口。
@@ -42,6 +44,9 @@
 `file_analyze` 已从本候选工具目录移除。原件不再经该工具自动清洗、合并工作表或转换成 Parquet。模型根据目标、实际列名和权限决定读取方法。已知可读相对路径时，可在 `code_execute` 里直接使用。仅有文件编号时见[跨轮定位](TECH_文件ID协议化.md#2026-12-31-工作区文件跨轮选择)。旧回执仍按当前权限过滤，不产生新许可。
 
 - [预置 pd](../../backend/services/sandbox/sandbox_worker.py) 的普通 `read_csv`、`read_excel` 省略 `nrows` 时默认最多 2000 行。达到上限会提示，恰好 2000 行也不能推断已读完。`nrows=None` 取消默认行数限制，仍受内存和时间约束。Excel 原件限 100 MiB，多表逐表限行，统计前逐张核实范围、表头与计量单位。另行导入的 pandas 按原生规则执行。
+- 预置 `pd.read_excel` 默认使用 Calamine。再次执行 `import pandas as pd` 会替换预置对象。首行标题、第二行表头时，可用 `pd.read_excel(path, sheet_name=0, header=1, nrows=None)`。多表可指定表名列表或 `sheet_name=None`，不同表头分别处理。Excel 不支持 `chunksize`。可按需将核对后的数据写入授权的 Parquet 缓存，复用前检查文件存在、原件版本及覆盖范围，不保证固定存活时长。
+- 普通带 staging 的内核用[预置连接](../../backend/services/sandbox/duckdb_excel.py)加载[依赖包](../../backend/requirements.txt)中的 Excel 扩展。扩展与 DuckDB 1.2.2 同版，按平台锁定安装包摘要，保留引擎签名检查。禁止运行时联网安装。仅当 `duckdb_excel_available` 为真时，当前预置连接已核实加载状态和 `read_xlsx` 函数。缺包或不兼容时仍可用预置 pd。新连接不继承此核验。读取 XLSX 时按实际工作表、标题和类型选参数。中间空行可能使默认读取提前结束，使用 `stop_at_empty=false` 时，`COUNT(*)` 可能包含空行。独立核对尾部、有效记录和合计。
+- [工具首轮说明](../../backend/services/tools/definitions/code_schemas.py)给出约束和可用条件。[用法查询](../../backend/services/tools/definitions/usage.py)补充分块、Excel、文档解析及纠错示例。预览最多展示 200 行表格，文件交付须核对下载回执。扫描件没有提取到文字时不能推断文件为空。升级依赖时用[预置读取契约测试](../../backend/tests/test_proxy_read_contract.py)执行模型实际拿到的示例，并在匹配平台的断网内核核对扩展。回退时一起恢复版本匹配的依赖和工具说明，原文件无需迁移。
 - [CSV 分块](../../backend/services/sandbox/csv_chunks.py) 使用路径和正整数 `chunksize`，可指定 `usecols`、`dtype`、`encoding`。须在同次执行中迭代至末尾。显式分块不套用默认预览行数。若限制了行数、提前退出或未确认读至末尾，应注明实际覆盖，不能上报全量合计。下面的示例假设销售数量是非空整数。
 
 ```python
@@ -60,6 +65,8 @@ print(rows, total)
 
 [`KernelManager`](../../backend/services/sandbox/kernel_manager.py) 启动时开启定期清理，首次使用会话时才创建内核。每个管理器最多容纳 4 个内核，启动中和退出中的进程也占名额。取消启动须等进程退出后才能腾出名额。其他会话有空位时仍可并发启动。
 
+- [Linux 启动参数](../../backend/services/sandbox/kernel_manager.py)仅在已提供 Skill 目录时使用 nsjail 的 `-R <来源>:/skills` 只读挂载。工作区与 staging 按本次模式单独挂载，定时任务只传入[本次隔离副本](TECH_定时任务心跳系统.md#定时沙盒隔离与回执)。
+- [内核进程](../../backend/services/sandbox/kernel_worker.py)在外层 nsjail、cgroup 保护下初始化预置变量。普通模式加载已签名 Excel 扩展时，验签可能临时创建线程，因此在初始化后、发送 `__ready__` 和读取任何请求之前施加进程限制。单件模式仍先限进程，再初始化纯文本环境，不加载扩展。[资源限制](../../backend/services/sandbox/sandbox_worker.py)取 32 与继承的有限软硬上限中的最小值设置 `RLIMIT_NPROC`，Linux 设置失败或读回不符时不得就绪。扩展缺失与验签失败仅停用对应能力，不能放宽进程限制或开启联网安装。用[离线扩展测试](../../backend/tests/test_sandbox_excel_environment.py)复核新建、重建及不可用分支，真实挂载和限制另在部署同构环境核验。
 - 从子进程创建成功起，普通内核默认等待 10 秒。只有在期限内收到 `__startup__` 的 `imports` 进度，才将同一截止时间延后一次，最多等到第 15 秒。随后须按顺序收到 `setup` 进度和成功的 `__ready__`。兼容直接返回成功就绪帧的旧进程。[单文件内核](../../backend/services/sandbox/single_file_jail.py)仍在 10 秒内核验就绪和挂载证明。进度消息不能触发派发或延长代码执行时间。
 - 普通内核启动超时、取消或协议异常时回收已启动的进程。查启动日志中的 `spawn`、`bootstrap`、`imports`、`setup` 分段耗时和停止阶段，不记录子进程标准错误原文。
 - 满池时只回收未持锁且最久未活动的内核。没有可回收者、同一会话正在创建或退出、超龄内核仍在执行时，`get_or_create` 返回 `False`，本次未派发。执行器不会另起无状态进程补跑。
@@ -84,6 +91,8 @@ print(rows, total)
 
 [`_exec_code`](../../backend/services/sandbox/sandbox_worker.py) 分别返回执行状态 `status`、文本 `stdout` 和产物 `emit_payloads`。例如，正常打印“❌ 2 条不合格”或“⏱ 用时 3 秒”时，状态均为 `ok`。[内核进程](../../backend/services/sandbox/kernel_worker.py)只截断过长的文本，保留执行分支给出的状态和独立产物。
 
+[执行器](../../backend/services/sandbox/executor.py)在提交内核前做 AST 检查。明确拒绝时返回 `TOOL_ARGUMENTS_INVALID` 和 `not_dispatched`。[聊天纠错](../../backend/services/handlers/chat/tool_argument_repairs.py)核实当前工具、调用编号、执行允许、处理器正常返回、业务未派发且可纠正等事实后，将该拒绝计入同一输入版本的既有预算。同一采样轮同一目标只计一次，上限为 3。由模型根据错误调整参数，不由宿主修改代码或自动重放。取消、缓存、回放、执行结果不确定以及已提交后的失败不能按这条路径计入。参见[提交前拒绝与矛盾回执测试](../../backend/tests/test_returned_input_repair.py)。
+
 代码校验失败或一般运行异常返回 `error`，执行期间捕获 `TimeoutError` 时返回 `timeout`，捕获用户中断时返回 `interrupted`。内核返回的部分产物不能证明执行成功或文件已交付。超时和中断也不能证明代码没有产生副作用，执行结果未确认时禁止自动重放。
 
 [沙箱进程](../../backend/services/sandbox/sandbox_worker.py)发现输入超过 500 MiB 时给出大小提示。预置的 `pd.read_excel` 和 `pd.read_csv` 在非分块读取中省略 `nrows` 时默认每张表最多读取 2,000 行。Excel 多表读取返回工作表字典，任一返回表达到默认上限即触发限行提示，不累加各表行数。恰有 2,000 行不能证明还有后续行，没有提示也不保证已读全。显式整数（含 0）保持不变，`nrows=None` 仅取消默认限行。
@@ -98,7 +107,7 @@ print(rows, total)
 
 ## 历史设计
 
-下文保留原设计、伪代码和任务清单。旧示例中的单一 `result` 字段已由[当前执行回执](#当前代码输入与执行回执)取代。满池后改用无状态进程的设想已失效，隔离方式见[沙盒安全架构](TECH_沙盒安全架构.md)。
+下文保留原设计、伪代码和任务清单。旧示例中的单一 `result` 字段已由[当前执行回执](#当前代码输入与执行回执)取代。旧表中的 `RLIMIT_NPROC=0` 和满池后改用无状态进程的设想均已失效，现行顺序见[启动与回收](#当前内核的启动与回收)，隔离方式见[沙盒安全架构](TECH_沙盒安全架构.md)。
 
 > 版本：v2.0（2026-05-02）
 > 状态：技术设计完成，待实施

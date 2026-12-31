@@ -423,7 +423,7 @@ class KernelManager:
                 "-B", f"{staging_dir}:/workspace/staging",
             ]
             if skills_dir:
-                cmd.extend(["-B", f"{skills_dir}:/skills:ro"])
+                cmd.extend(["-R", f"{skills_dir}:/skills"])
             cmd.extend([
                 "--cwd", "/app",
                 "--", "/venv/bin/python3", "-u",
@@ -524,7 +524,14 @@ class KernelManager:
                 or any(not isinstance(item, dict) for item in response.get('emit_payloads', []))):
                 return 'error','❌ Kernel 回复无法与原代码调用核对',[]
             import hashlib
-            response_observer({'kernel_session':session,'request_id':req_id,'status':response['status'],
+            detail = {}
+            if 'private_error' in response:
+                from services.sandbox.error_format import valid_private_error
+                if (response['status'] != 'error' or response['stdout'] or response.get('emit_payloads') != []
+                        or not valid_private_error(response['private_error'], code)):
+                    return 'error', '无法核对单文件执行回执', []
+                detail['private_error'] = response['private_error']
+            response_observer({**detail, 'kernel_session':session,'request_id':req_id,'status':response['status'],
                 'code_sha256':hashlib.sha256(code.encode()).hexdigest()})
         return (
             response.get("status", "error"),

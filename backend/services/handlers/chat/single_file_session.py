@@ -13,6 +13,7 @@ from services.task_execution.user_control import scope_database
 from services.tool_invocation_store import DatabaseToolInvocationStore, hash_tool_arguments
 from services.tools import ToolPolicy, build_legacy_catalog
 from services.tools.argument_validation import _issues, decode_tool_arguments
+from services.tools.feedback import feedback
 from services.tools.resource_access import ResourceAccessBoundary, ResourceRule
 from services.tools.runtime_context import chat_context, prepare_initial_context
 from .stream_session import StreamDelivery, StreamTotals, read_stream_turn
@@ -101,7 +102,7 @@ class RestrictedTurn:
         fn = self.registry.get(name).to_schema()['function']
         fn['description'] = ('在独立 Python 内核中只读指定原件。工作区相对路径为 '
                              + json.dumps(self.path, ensure_ascii=False)
-                             + '。可用预置 pd.read_csv，默认限行，统计全表可遍历 chunksize 分块或用 nrows=None，须核实读取范围。'
+                             + '。预置 pd.read_csv 省略 nrows 默认最多 2000 行，达到上限不能视为已读全。统计全表可遍历 chunksize 分块或用 nrows=None，须核实读取范围。仅按公开回执更正，结果未知不得重放。'
                                '每次执行独立，不复用变量，不联网、不写回、不交付文件。用 print 返回分析结果。')
         fn['parameters']['additionalProperties'] = False
         return {name: dict(type='function', function=fn)}
@@ -132,12 +133,33 @@ class RestrictedTurn:
                                   self.verify_kernel, self.claim_once, version=self.version)
         result = await kernel.execute(args['code'], key)
         await self.authorize()
-        phase = ((result.metadata or {}).get('code_execution') or {}).get('phase')
-        ok = result.status == 'success' and phase == 'finished'
-        await asyncio.to_thread(self.ledger.complete, **operation, status='succeeded' if ok else 'uncertain',
-                                result={'status': 'completed' if ok else 'unconfirmed'})
-        if not ok:
+        metadata = result.metadata or {}
+        execution = metadata.get('code_execution') or {}
+        phase = execution.get('phase')
+        code = metadata.get('public_error_code')
+        ok = result.status == 'success' and phase == 'finished' and execution.get('kernel_status') == 'ok'
+        rejected = (phase == 'not_started' and metadata.get('submission_state') == 'not_dispatched'
+                    and code == 'TOOL_ARGUMENTS_INVALID')
+        failed = (phase == 'finished' and execution.get('kernel_status') == 'error'
+                  and metadata.get('verified_kernel_error') is True and code == 'TOOL_EXECUTION_FAILED')
+        # Invocation RPC acknowledges a definite return (including a business error)
+        # or uncertainty. Only the private model stream receives public feedback.
+        known = ok or rejected or failed
+        status = 'succeeded' if known else 'uncertain'
+        receipt = {'status': 'completed' if ok else 'unconfirmed'}
+        if rejected or failed:
+            receipt = dict(status='error', code=code, submission_state=metadata['submission_state'])
+        completion = await asyncio.to_thread(self.ledger.complete, **operation, status=status, result=receipt)
+        if not known or completion.get('outcome') != status:
             raise RuntimeError('SINGLE_FILE_RESULT_UNCONFIRMED')
+        if not ok:
+            message = feedback(code, 'not_started' if rejected else 'failed', model=True)
+            if rejected and 'unsupported_async_line' in metadata:
+                receipt = dict(receipt, category='UnsupportedAsyncSyntax', user_line=metadata['unsupported_async_line'])
+                message += '此环境只支持同步 Python，请改用同步写法。'
+            if failed:
+                receipt = dict(receipt, **metadata['private_error'])
+            return dict(receipt, message=message + '只读执行未写回。可在本轮授权内更正代码并使用新的调用编号，勿重放原调用。')
         return {'status': 'success', 'data': result.summary}
 
     async def before_provider(self):

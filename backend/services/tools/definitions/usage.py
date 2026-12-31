@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import json
 
 from ..model_contracts import decode_model_arguments, offered_argument_error
-from . import file_sandbox, general, media, skills, task
+from . import file_sandbox, general, knowledge, media, skills, task
 
 
 @dataclass(frozen=True)
@@ -16,7 +16,19 @@ class Example:
 
 
 # Bind examples to their owner, not to a same-named replacement or a different action.
+_KNOWLEDGE = {
+    'knowledge_discover': (dict(query='退货说明'), 'query', '按问题查授权知识根，不能指定其他用户或空间。'),
+    'knowledge_outline': (dict(root_handle='sample-root', limit=10), 'limit', '列一层目录，切换父节点不沿用旧游标。'),
+    'knowledge_search': (dict(root_handle='sample-root', query='退货说明', mode='evidence'),
+                         'query', '摘录用于定位，还需核对适用条件和正文。'),
+    'knowledge_read': (dict(root_handle='sample-root', item_handles=['sample-item']),
+                       'item_handles', '传节点句柄数组，附件另读，不把节点当原件复制。'),
+    'knowledge_follow_reference': (dict(root_handle='sample-root', link_handle='sample-link'),
+                                   'link_handle', '从已读来源的 links 复制真实关联句柄，不传任意对象 ID。'),
+}
+
 _OWNERS = {
+    **dict.fromkeys(_KNOWLEDGE, knowledge), 'social_crawler': general,
     'restore_file': file_sandbox, 'agent_reach': general,
     'list_personal_skills_for_edit': skills, 'get_personal_skill_for_edit': skills,
     'generate_image': media, 'generate_video': media,
@@ -26,6 +38,18 @@ _OWNERS = {
 
 
 def _sample(name, action, parameters):
+    if name in _KNOWLEDGE:
+        from copy import deepcopy
+        valid, field, purpose = _KNOWLEDGE[name]
+        value = valid[field]
+        bad = value[0] if isinstance(value, list) else [value]
+        return Example(deepcopy(valid), deepcopy({**valid, field: bad}), field,
+                       '仅按当前授权范围查询，句柄须来自当前快照的真实回执。', purpose)
+    if name == 'social_crawler':
+        valid = dict(platform='bili', keywords='装帧,印刷')
+        return Example(valid, dict(valid, keywords=['装帧', '印刷']), 'keywords',
+                       '仅按用户明确指定的平台发送可公开关键词，多个词用英文逗号分隔。',
+                       '本次返回的结果可能不完整，未命中不能证明不存在。')
     if name == 'restore_file':
         return Example({'record_id': 3}, {'record_id': 'three'}, 'record_id',
                        '从可恢复候选中复制实际正整数记录号，不能使用文件展示序号。',
@@ -40,6 +64,30 @@ def _sample(name, action, parameters):
         valid = dict(task='查找公开资料', action=action, query='古代印刷术')
         return Example(valid, dict(valid, query=[valid['query']]), 'query',
                        '仅提交获准公开检索的字符串，不以整个任务代替检索词。', '搜索候选，不能据此断言已阅读全文')
+    if name == 'agent_reach' and action == 'list_connections':
+        valid = dict(task='查看可用连接', action=action, platform='bilibili')
+        return Example(valid, dict(valid, platform=['bilibili']), 'platform',
+                       '按单个平台筛选本组织已授权的连接。', '连接清单不代表选定账号或授权写入。')
+    if name == 'agent_reach' and action in {'read', 'transcript', 'read_comments'}:
+        purpose = {'read': '读取视频简介', 'transcript': '读取第一分P字幕', 'read_comments': '读取视频评论'}[action]
+        valid = dict(task=purpose, platform='bilibili', action=action, url='https://www.bilibili.com/video/BV1xx411c7mD')
+        if action == 'read_comments':
+            valid['connection_id'] = '00000000-0000-4000-8000-000000000001'
+        return Example(valid, dict(valid, url=[valid['url']]), 'url',
+                       '使用已核实的单个完整目标链接，账号须来自当前授权。', purpose + '，仅按回执报告覆盖范围。')
+    if name == 'agent_reach' and action in {'create_post', 'upload_video'}:
+        valid = dict(task='发布已确认的内容', action=action,
+                     connection_id='00000000-0000-4000-8000-000000000001')
+        if action == 'create_post':
+            valid.update(platform='twitter', content='手工装帧过程记录')
+            field = 'content'
+        else:
+            valid.update(platform='youtube', title='手工装帧', visibility='private', category_id=27,
+                         media=[dict(role='video', name='装帧.mp4', resource_ref='fref1_synthetic')])
+            field = 'media'
+        return Example(valid, {**valid, field: valid[field][0] if field == 'media' else [valid[field]]}, field,
+                       '仅演示参数格式。使用本轮明确选择的真实平台、授权连接与内容，素材须用真实签名引用。',
+                       '等待操作者确认并核对最终回执，受理不代表完成，结果未知不重发。')
     if name == 'agent_reach' and action in {'create_comment', 'set_like'}:
         valid = dict(task='操作选中的帖子', platform='bilibili', action=action,
                      connection_id='00000000-0000-4000-8000-000000000001',
@@ -150,6 +198,31 @@ def checked_guide(name, action, parameters, *, version, version_of, projection=N
     if not sample:
         return None
     guide = _checked_sample(name, parameters, native, sample)
+    if guide and name == 'code_execute':
+        xlsx = dict(
+            description='读取第二行是表头的首张表，核对数据范围',
+            code="path = '报表/销售明细.xlsx'\n"
+                 "df = pd.read_excel(path, sheet_name=0, header=1, nrows=None)\n"
+                 "print(df.shape, df.columns.tolist())",
+        )
+        excel = _checked_sample(name, parameters, native, Example(
+            xlsx, dict(xlsx, description=[xlsx['description']]), 'description',
+            '按实际标题行调整 header。预置 pd 默认用 calamine，多表逐张核对。'
+            'python_calamine 的 CalamineWorkbook 实例用 sheet_names，勿套用 openpyxl 的 sheetnames。'
+            '不要给 read_excel 传 chunksize 或把预览当全表。',
+            '行列数量和列名不能证明值完整，另核对尾部、空行、编号和合计。'))
+        if excel:
+            guide['excel'] = excel
+        guide['usage_notes'] = [
+            '仅预置 duckdb_excel_available 为真且首行是表头时可参考 '
+            'duckdb.default_connection.execute("SELECT * FROM read_xlsx(?, header=true, stop_at_empty=false) LIMIT 5", [path]).fetchall()。'
+            '这是预览。默认遇空行可能提前结束，核实类型推断与实际记录数。',
+            'pdfplumber 逐页提取文字和表格，空文本不能证明扫描页为空。'
+            'docx 分查 paragraphs 和 tables，pptx 逐页查 shapes，PIL.Image.open(path).size 只描述尺寸。',
+            'JSONL 按行解析并定位坏行，不能将多行独立记录当作一个 JSON 文档。'
+            '表格预览或图表不能证明明细已交付，以下载回执为准。',
+            '遇到错误按实际异常核实变量和已完成操作。不要捕获异常只打印后宣称成功，也不要原样重放结果未确认的写入。',
+        ]
     if guide and name == 'file_search':
         filters = dict(path='上传/', file_pattern='*.csv')
         mixed = _checked_sample(name, parameters, native, Example(
