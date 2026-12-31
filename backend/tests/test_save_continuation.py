@@ -364,3 +364,73 @@ def test_only_truncated_json_can_enter_continuation(raw, truncated):
     with pytest.raises(json.JSONDecodeError) as captured:
         json.loads(raw)
     assert is_json_truncation(raw, captured.value) is truncated
+
+
+async def test_invalid_invisible_last_item_only_offers_append_of_remaining_items():
+    r, p, h, q = await prompt_case()
+    first, second = delivery_document(TEXTS[:2])['items']
+    draft = json.dumps({'document': {'items': [first, {'items': [second]}]}}, ensure_ascii=False)
+    malformed = draft[:-3] + '}}'
+    rounds = 0
+
+    async def model(**kwargs):
+        nonlocal rounds
+        rounds += 1
+        raw = malformed
+        if rounds > 1:
+            assert rounds == 2
+            state = repair.read(r, q)
+            assert state['items_only']
+            assert state['arguments'] == {'document': {'items': [first]}}
+            schema = repair.schema(r, q)
+            validate = Draft202012Validator(schema).is_valid
+            args = {'continuation': state['proposal_ref'], 'items': [second]}
+            assert validate(args)
+            from services.task_execution.reference_prompt_format import FormatArgumentsError
+            with pytest.raises(FormatArgumentsError) as rejected:
+                repair.expand(r, q, {**args, 'continuation': 'stale'})
+            assert rejected.value.issues[0]['path'] == '$.continuation'
+            for forbidden in ({'items': []}, {'continuation': 'stale'}, {'continue_execution': True},
+                              {'patches': []}, {'shared_input': {}}, {'options': {}}):
+                assert not validate({**args, **forbidden})
+            raw = json.dumps(args, ensure_ascii=False)
+        yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id='draft', name=co.SAVE, arguments_delta=raw)])
+        yield StreamChunk(finish_reason='tool_calls')
+
+    await run_content_loop(r, p, h, q, model)
+    assert rounds == 2
+    row, = co.catalog(r.task_execution_state)
+    _, doc, _ = co.load(r.task_execution_state, ref(row))
+    assert [it.blocks[0].text for it in doc.items] == TEXTS[:2]
+    h._execute_tool_calls.assert_not_awaited()
+
+
+@pytest.mark.parametrize('variant', ['valid_tail', 'duplicate', 'nonfinite', 'revision',
+                                     'changed_preview', 'displayed_tail', 'extra_field', 'trailing'])
+def test_ambiguous_or_visible_item_is_never_discarded(variant):
+    item = {'type': 'object', 'required': ['blocks'], 'additionalProperties': False,
+            'properties': {'blocks': {'type': 'array'}}}
+    schema = {'type': 'object', 'properties': {'document': {'type': 'object', 'properties': {
+        'items': {'type': 'array', 'items': item}}}}}
+    first = '{"blocks":[{"text":"one"}]}'
+    last = '{"items":[]}'
+    root = '{"document":{"items":['
+    visible = 'one'
+    if variant == 'valid_tail':
+        last = '{"blocks":[]}'
+    elif variant == 'duplicate':
+        first = '{"blocks":[],"blocks":[{"text":"one"}]}'
+    elif variant == 'nonfinite':
+        last = '{"bad":NaN}'
+    elif variant == 'revision':
+        root = '{"base":{},' + root[1:]
+    elif variant == 'changed_preview':
+        visible = 'different'
+    elif variant == 'displayed_tail':
+        last = '{"unknown":1,"blocks":[{"text":"two"}]}'
+    elif variant == 'extra_field':
+        last += ',"unexpected":true'
+    raw = root + first + ',' + last + '}}' + ('[]' if variant == 'trailing' else '')
+    with pytest.raises(json.JSONDecodeError) as error:
+        json.loads(raw)
+    assert repair._complete_items(raw, error.value, schema, visible, 'markdown_complete_v1') is None

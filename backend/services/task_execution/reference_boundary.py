@@ -206,6 +206,14 @@ class ModelReferenceBoundary:
                 from .reference_prompt_format import save_recovery_fields
                 result['required_fields'], result['allowed_forms'] = save_recovery_fields(public['parameters'], set())
                 result['tool_name'] = public.get('name')
+                if result['tool_name'] == 'save_task_text':
+                    result['recovery'] = {'action': 'repair_arguments', 'original_arguments_visible': False}
+                    result['message'] = (
+                        '原调用未执行、未保存。错误的 JSON 参数在历史中显示为 null，不能从中复制正文。'
+                        '按本次工具定义重新提交完整参数。新建时按原始用户要求、所用方法和可见素材完整创作，'
+                        '每个可选方案各占 document.items 数组的一项，条目内不要再嵌套 items。'
+                        '修改或要求逐字保留时须先核实原稿和版本，缺少依据时停止并询问，不得猜写或改为新建。'
+                    )
                 result['message'] += ' 当前只允许所附allowed_forms的完整根对象，不能提交空对象或单独的条目；不要丢弃已有字段。'
             if str(error) == 'CONTENT_OBJECT_INVALID' and not isinstance(error, ArgumentSyntaxError):
                 from .reference_prompt_format import save_recovery_fields

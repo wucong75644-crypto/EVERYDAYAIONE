@@ -69,5 +69,15 @@ export function toolStepReceipt({
   const receipt = receiptLabel();
   const successful = status === 'completed' && business === 'success' && !executionStatus
     && (!stage || stage === 'completed') && !undispatched && !restricted;
-  return { receipt, successful, allowDetails, restricted, isCancelled };
+  const uncertain = unknown || restricted || executionStatus === 'uncertain' || business === 'unknown'
+    || stage === 'uncertain' || stage === 'acceptance_unknown' || stage === 'outcome_unknown';
+  const failed = status === 'error' || business === 'error' || business === 'timeout'
+    || stage === 'not_accepted' || stage === 'failed';
+  const partial = executionStatus === 'partial' || stage === 'partial' || business === 'partial'
+    || businessFacts?.coverage === 'partial';
+  const accepted = status === 'completed' && !uncertain && !failed && !pending && !isCancelled
+    && !undispatched && !partial && (!business || business === 'waiting' || business === 'success')
+    && (!stage || stage === 'accepted' || stage === 'submitted')
+    && (executionStatus === 'accepted' || stage === 'accepted' || stage === 'submitted');
+  return { receipt, successful, allowDetails, restricted, isCancelled, uncertain, failed, accepted, partial, pending };
 }

@@ -251,3 +251,95 @@ async def test_trailing_space_in_folder_selector_is_not_discarded(fixture, scope
     result = await e.execute("file_search", {"scope": scope, "path": "reports ", "file_pattern": "*.csv"})
     ref, = listing_references(result.summary)
     assert resolve_file_call(e, "file_analyze", {"resource_ref": ref}).targets[0].path == target
+
+
+@pytest.mark.parametrize("selector", [{"keyword": "REPort"}, {"file_pattern": "sales/report*.csv"}])
+@pytest.mark.parametrize("change", ["unrelated", "append", "same_name", "delete", "replace", "revoke"])
+async def test_filtered_search_rechecks_all_matches_including_beyond_first_page(
+        fixture, monkeypatch, selector, change):
+    e, files, create = fixture
+    monkeypatch.setattr("services.file_executor._MAX_SEARCH_RESULTS", 1)
+    create("sales/report1.csv")
+    last = create("sales/report2.csv")
+    other = create("sales/other.csv")
+    call = resolve_file_call(e, "file_search", selector, files=files)
+    await call.prepare()
+    if change == "unrelated":
+        other.write_text("different")
+        create("sales/unrelated.txt")
+        await call.verify()
+        return
+    if change == "append":
+        create("sales/report3.csv")
+    elif change == "same_name":
+        create("sales/reports/report1.csv")
+    elif change == "delete":
+        last.unlink()
+    elif change == "replace":
+        other.replace(last)
+    else:
+        e.resource_access_boundary = ResourceAccessBoundary((), "revoked", True)
+    if change == "revoke":
+        with pytest.raises(PermissionError, match="RESOURCE_ACTION_DENIED"):
+            call.recheck_access(force=True)
+    else:
+        from services.file_resources import FileTargetError
+        with pytest.raises(FileTargetError, match="RESOURCE_CHANGED"):
+            await call.verify()
+
+
+async def test_unrelated_insertion_refreshes_coverage_before_cache_hit(fixture, monkeypatch):
+    from services.agent.tool_result_cache import ToolResultCache
+    e, _, create = fixture
+    create("reports/report.csv")
+    cache = ToolResultCache()
+
+    async def search():
+        return await e.tool_runtime.execute("file_search", {"keyword": "report"}, cache=cache)
+
+    first = await search()
+    assert "完整文件清单" in first.raw.summary and "直属条目已全部列出" in first.raw.summary
+    assert (await search()).execution.cached
+    prepare = PreparedFileCall.prepare
+
+    async def insert_after_preparation(call):
+        await prepare(call)
+        create("reports/other.csv")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PreparedFileCall, "prepare", insert_after_preparation)
+        updated = await search()
+    assert updated.execution.handler_started and updated.status == "success"
+    assert "完整文件清单" not in updated.raw.summary and "直属条目已全部列出" not in updated.raw.summary
+    cached = await search()
+    assert cached.execution.cached and cached.raw.summary == updated.raw.summary
+
+
+async def test_filtered_search_cache_tracks_coverage_without_directory_hits(fixture):
+    from services.agent.tool_result_cache import ToolResultCache
+    e, _, create = fixture
+    create("archive/report.csv")
+    cache = ToolResultCache()
+
+    async def search():
+        return await e.tool_runtime.execute("file_search", {"keyword": "report"}, cache=cache)
+
+    assert "完整文件清单" in (await search()).raw.summary
+    unrelated = create("archive/other.txt")
+    partial = await search()
+    assert partial.execution.handler_started and "完整文件清单" not in partial.raw.summary
+    unrelated.write_text("not relevant")
+    assert (await search()).execution.cached
+    unrelated.unlink()
+    assert "完整文件清单" in (await search()).raw.summary
+
+
+async def test_content_search_still_checks_unmatched_names(fixture):
+    from services.file_resources import FileTargetError
+    e, files, create = fixture
+    path = create("archive/other.txt")
+    call = resolve_file_call(e, "file_search", {"keyword": "report", "search_content": True}, files=files)
+    await call.prepare()
+    path.write_text("report")
+    with pytest.raises(FileTargetError, match="RESOURCE_CHANGED"):
+        await call.verify()

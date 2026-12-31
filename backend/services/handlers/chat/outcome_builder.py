@@ -97,7 +97,9 @@ def _build_part(block: dict[str, Any]) -> ContentPart | None:
         from services.task_execution.model_directed import RETIRED_IMAGE_SAVE
         if block.get("tool_name") in {RETIRED_IMAGE_SAVE, "get_conversation_context"}:
             return None
+        from services.public_tool_steps import public_step
         return ToolStepPart(
+            resolves_tool_call_ids=public_step(block).get('resolves_tool_call_ids'),
             tool_name=block["tool_name"],
             tool_call_id=block["tool_call_id"],
             status=block.get("status", "completed"),

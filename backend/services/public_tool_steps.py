@@ -17,6 +17,18 @@ def _restricted(block):
             or "_workspace_sources" in block or "_workspace_requires_boundary" in block)
 
 
+def can_resolve(block):
+    facts = block.get('business_facts') or {}
+    if (not isinstance(facts, dict) or _restricted(block) or block.get('status') != 'completed'
+            or block.get('execution_status') not in (None, 'accepted')
+            or facts.get('dispatch') != 'started' or facts.get('coverage') == 'partial'
+            or facts.get('truncated') or facts.get('has_more')):
+        return False
+    status, stage = facts.get('business_status'), facts.get('submission_state')
+    return ((status == 'waiting' and stage in ('accepted', 'submitted'))
+            or (status == 'success' and stage in (None, 'completed') and facts.get('coverage') == 'complete'))
+
+
 def public_step(block, denied=()):
     if not isinstance(block, dict):
         return block
@@ -34,6 +46,12 @@ def public_step(block, denied=()):
     facts = facts if isinstance(facts, dict) else {}
     if facts:
         base["business_facts"] = {k: v for k, v in facts.items() if k in BusinessFacts.model_fields}
+    links = block.get("resolves_tool_call_ids")
+    if (isinstance(links, list) and 0 < len(links) <= 100 and can_resolve(block)
+            and all(isinstance(key, str) and 0 < len(key) <= 300 and key != block.get("tool_call_id")
+                    and (block.get("tool_name"), key) not in denied for key in links)
+            and len(set(links)) == len(links)):
+        base["resolves_tool_call_ids"] = list(links)
     if "elapsed_ms" in block:
         base["elapsed_ms"] = block["elapsed_ms"]
     if (block.get("execution_status") in ("not_started", "confirmation_required", "cancelled")

@@ -5,6 +5,7 @@
 sandbox_globals 在进程生命周期内持续存在，变量跨调用保留。
 
 通信协议：
+  - 普通内核显式请求启动进度时，依次通知加载依赖、初始化环境，最终仍以 __ready__ 为准。
   - 输入（stdin）：{"id": "req_001", "code": "...", "timeout": 120}
   - 输出（stdout）：{"id": "req_001", "status": "ok|error|timeout", "result": "...", "elapsed_ms": 230}
 
@@ -20,6 +21,12 @@ import sys
 import time as _time
 import traceback
 from typing import Dict, Any, Optional
+
+# Only the managed CLI requests progress. The legacy CLI and the single-file
+# worker importing kernel_main must receive exactly one mount-aware ready frame.
+_report_startup = __name__ == "__main__" and sys.argv[6:] == ["--startup-progress"]
+if _report_startup:
+    print(json.dumps({"id": "__startup__", "phase": "imports"}), flush=True)
 
 from services.sandbox.sandbox_worker import (
     _clean_env,
@@ -321,4 +328,6 @@ if __name__ == "__main__":
     _max_chars = int(_sys.argv[4]) if len(_sys.argv) > 4 else 8000
     _skills = _sys.argv[5] if len(_sys.argv) > 5 else ""
 
+    if _report_startup:
+        _write_response({"id": "__startup__", "phase": "setup"})
     kernel_main(_workspace, _staging, _output, _max_chars, skills_dir=_skills)

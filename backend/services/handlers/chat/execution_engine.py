@@ -3589,6 +3589,9 @@ async def _execute_tools_impl(
         return None
     direct_errors={}
     input_rejections = {}
+    waiting_slots = {}
+    from . import repair_receipts
+    from services.public_tool_steps import public_step
     repair_batch = None
     lookup_context = None
     reads = []
@@ -4049,12 +4052,13 @@ async def _execute_tools_impl(
                 else:
                     block.update(status='error', execution_status='not_started',
                                  output=tool_argument_repairs.display_rejection(output) if repair else output)
+                    marked = repair_receipts.mark_waiting(block, waiting_slots)
                     if repair and tool_argument_repairs.internal_image_rejection(call['name'], output):
                         block['internal_image_repair'] = True
                     elif key in previewed_call_ids:
-                        await sink.on_block_update(block)
+                        await sink.on_block_update(public_step(block) if marked else block)
                     elif repair:
-                        await sink.on_block(block)
+                        await sink.on_block(public_step(block) if marked else block)
             if repair_batch and repair_rejections.keys() <= failed:
                 repair_batch.record(runtime, prepared.messages, blocks, internal_images=repair_chat_images)
             remaining = [c for c in batch if c['id'] not in failed]
@@ -4211,9 +4215,11 @@ async def _execute_tools_impl(
         if scoped_content and not recovery_only and not content_output_registration:
             from services.task_execution.content_source import call_state
             confirmation_gates = {}
+            proposal_field = item_confirmation.current_proposal_field(model_offer, runtime, request)
             for call in calls:
                 confirmation_state = call_state(runtime, call, proposal_arguments=proposal_arguments)
                 gate = item_confirmation.check(call, confirmation_state, '', semantic=media,
+                    proposal_field=proposal_field,
                     allow_new=(content_tools.semantic_intent(request,runtime) in {'generate','edit','write_then_submit_images'}
                         or (call['name'] == 'generate_video' and 'video' in content_tools.requested_deliveries(request,runtime))))
                 if gate is not None:
@@ -4225,6 +4231,8 @@ async def _execute_tools_impl(
                 if checked_calls is not calls and runtime.task_execution_state is None:
                     handoff_proposals = calls
                 calls = checked_calls
+            if confirmation_gates:
+                waiting_slots = repair_receipts.waiting_slots(runtime, request, calls, confirmation_gates)
             if ordinary and confirmation_gates and len(confirmation_gates) < len(calls):
                 calls = await close_rejected(calls, {key: dict(ok=False, accepted=False, code=code,
                     message=message, submission_state='not_dispatched')
@@ -5380,6 +5388,14 @@ async def _execute_tools_impl(
     _flush_visual_receipt(runtime, prepared.messages)
     append_tool_images(prepared.messages, image_urls, image_sources=image_sources)
     prepared.messages[:], blocks[:] = project_workspace_receipts(prepared.execution_context, prepared.messages, blocks)
+    if waiting_slots:
+        stopped = {call['id'] for call, *_ in rejected}
+        for block in blocks:
+            if block.get('tool_call_id') in stopped and repair_receipts.mark_waiting(block, waiting_slots):
+                await sink.on_block_update(public_step(block))
+    if not recovery_only:
+        for block in repair_receipts.resolved_steps(runtime, request, blocks, results, batch_keys, guard):
+            await sink.on_block_update(public_step(block))
     # Cancellation sees completed, permission-filtered receipts. It must
     # still precede plan delivery, task advancement and the next model turn.
     await _check_cancelled(

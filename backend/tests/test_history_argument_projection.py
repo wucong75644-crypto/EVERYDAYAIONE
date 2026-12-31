@@ -68,3 +68,20 @@ def test_tool_body_cannot_suppress_valid_draft_or_reuse_stale_rejection():
     entry['function']['arguments'] = draft
     assert refs.messages(source)[0] == source[0]
     assert refs.messages(json.loads(json.dumps(source)))[0] == source[0]
+
+
+def test_rejected_save_explains_hidden_input_without_revealing_it():
+    from services.task_execution.reference_boundary import ArgumentSyntaxError, ModelReferenceBoundary
+
+    raw = '{"document":{"items":[{"text":"private"} }'
+    with pytest.raises(json.JSONDecodeError) as invalid:
+        json.loads(raw)
+    error = ArgumentSyntaxError(raw, invalid.value, 'save_task_text')
+    offered = {'name': 'save_task_text', 'parameters': {'type': 'object', 'properties': {
+        'document': {'type': 'object', 'properties': {'items': {'type': 'array'}}}}}}
+    feedback = ModelReferenceBoundary(ImageReferences(snapshot())).repair(error, offered, projected=True)
+    assert feedback['submission_state'] == 'not_dispatched'
+    assert feedback['recovery'] == {'action': 'repair_arguments', 'original_arguments_visible': False}
+    assert feedback['issues'][0]['character_offset'] == invalid.value.pos
+    assert 'null' in feedback['message'] and '核实原稿和版本' in feedback['message']
+    assert 'private' not in str(feedback)

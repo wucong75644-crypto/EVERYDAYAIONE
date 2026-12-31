@@ -172,6 +172,7 @@ const contentPartSchema = z.preprocess(normalizeNullEquivalentFields, z.discrimi
   }).passthrough(),
   z.object({
     type: z.literal('tool_step'),
+    resolves_tool_call_ids: z.array(z.string().min(1)).optional().catch(undefined),
     presentation: z.literal('model_directed').optional(),
     tool_name: z.string(),
     tool_call_id: z.string(),

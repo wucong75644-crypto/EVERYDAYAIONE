@@ -855,6 +855,14 @@ async def test_five_drafts_revision_wait_and_explicit_item_proof(monkeypatch):
     confirmation.offer_proposal(tools, r, q, r.task_execution_state)
     params = tools[0]['function']['parameters']['properties']
     source, = params['confirmation_proposal']['enum']
+    assert source == confirmation._proposal_source(r, q)
+    from services.tools.model_contracts import offered_argument_error
+    example = json.dumps({'confirmation_proposal': source})
+    assert example in tools[0]['function']['description']
+    for invalid in (True, 'True', 'input_expired'):
+        error = offered_argument_error('generate_image', dict(confirmation_proposal=invalid),
+                                       tools[0]['function']['parameters'], public=True)
+        assert example in json.loads(error)['message']
     candidate = call('generate_image', dict(content_source=ref(latest, 2), confirmation_proposal=source), 'suggest')
     gate = confirmation.check(candidate, r.task_execution_state, '', semantic=confirmation.directive(q, r))
     assert confirmation.check_proposal(r, q, candidate, gate) is None
@@ -888,6 +896,20 @@ async def test_five_drafts_revision_wait_and_explicit_item_proof(monkeypatch):
     errors = {'suggest':gate, 'duplicate':gate}
     confirmation.resolve_proposals(r, q, [candidate, duplicate], errors)
     assert len(errors) == 2 and not r.checkpoint_base['_media_decisions_v1']['items']
+    from services.handlers.chat import repair_receipts
+    prior = call('generate_image', dict(content_source=ref(latest, 2)), 'waiting-2')
+    from types import SimpleNamespace as Offer
+    for offered, visible in ((tools[0]['function'], True), (None, False),
+                             (dict(parameters=dict(properties=dict(content_source={}, confirmation_proposal=dict(
+                                 type='string', enum=['input_expired'])))), False)):
+        offer = Offer(functions={'generate_image': offered}) if offered else None
+        field = confirmation.current_proposal_field(offer, r, q)
+        code, notice = confirmation.check(prior, r.task_execution_state, '', semantic=confirmation.directive(q, r),
+                                          proposal_field=field)
+        assert code == 'CHAT_MEDIA_AWAITING_USER' and (example in notice) == visible
+        assert 'input_expired' not in notice
+    waiting = repair_receipts.waiting_slots(r, q, [prior], {'waiting-2': gate})
+    assert set(waiting) == {'waiting-2'}
     gates = {'suggest': gate, 'fourth': gate}
     cleaned = confirmation.resolve_proposals(r, q, [candidate, fourth], gates)
     assert not gates and all('confirmation_proposal' not in c['arguments'] for c in cleaned)
@@ -909,7 +931,7 @@ async def test_five_drafts_revision_wait_and_explicit_item_proof(monkeypatch):
         confirmation.record_decision(r, q, r.task_execution_state, decision.model_copy(update={'approved': [1]}))
     assert not confirmation.directive(q, r).approved
     assert confirmation._proposal_source(r, q) == source
-    await _exercise_approved_slots(r, p, q, latest, decision, h, monkeypatch)
+    await _exercise_approved_slots(r, p, q, latest, decision, h, monkeypatch, waiting)
     capture(r, change(r, '先不生成'))
     assert confirmation.check_proposal(r, q, candidate, gate)[0] == 'CONTENT_CONFIRMATION_PROPOSAL_INVALID'
     r.consume_steer_messages()
@@ -1131,7 +1153,7 @@ async def _explicit_saved_image_offer(monkeypatch, mode):
     return r
 
 
-async def _exercise_approved_slots(r, p, q, latest, decision, h, monkeypatch):
+async def _exercise_approved_slots(r, p, q, latest, decision, h, monkeypatch, waiting):
 
     from types import SimpleNamespace
     from uuid import UUID
@@ -1184,11 +1206,14 @@ async def _exercise_approved_slots(r, p, q, latest, decision, h, monkeypatch):
         task_id=str(uuid4()), message_id=str(uuid4()), submission_state='queued')) for _ in batch])
     service = ToolExecutionService(store.registry, ToolDispatcher({('legacy', 'generate_image'): io}))
     context = p.execution_context
+    results = []
     for raw in batch:
         tool = ToolCall(raw['id'], raw['name'], json.loads(raw['arguments']))
         lifecycle = coordinator.lifecycle(handler, context, raw['id'])
         result = await service.execute(tool, context, before_dispatch=lifecycle.begin, on_result=lifecycle.complete)
         assert result.metadata['accepted']
+        results.append((raw, result, False, '已受理'))
+    _check_repair_projection(r, q, results, waiting)
     assert io.await_count == 2 and len(r.task_execution_state.operations) == 2
     op = next(o for o in r.task_execution_state.operations if o.invocation_id == 'image-2')
     child_id = op.receipt_ref.split(':')[1]
@@ -1990,3 +2015,36 @@ async def _show_published(monkeypatch, previous, prepared, handler, request, his
     assert len(images) == 1 and images[0]['source_message_id'] == child['message_id']
     assert resolver.resolve.call_count == 1
     h._execute_tool_calls.assert_not_awaited()
+
+
+def _check_repair_projection(runtime, request, results, waiting):
+    from services.handlers.chat import repair_receipts
+    from services.handlers.chat.actor_sink import _merge_tool_step
+    from services.handlers.chat.outcome_builder import build_content_parts
+    from services.public_tool_steps import public_blocks, public_step
+    old = dict(type='tool_step', tool_call_id='waiting-2', tool_name='generate_image', status='error')
+    assert repair_receipts.mark_waiting(old, waiting)
+    blocks = [old] + [dict(type='tool_step', tool_name='generate_image', status='completed',
+                          tool_call_id=c['id'], execution_status='accepted', business_facts=result.business_facts())
+                      for c, result, *_ in results]
+    def resolve(parts):
+        return repair_receipts.resolved_steps(runtime, request, parts, results, {'image-2', 'image-4'}, None)
+    for conflict in ({'restricted': True}, {'business_status': 'unknown'}, {'coverage': 'partial'},
+                     {'submission_state': 'uncertain'}, {'dispatch': 'not_started'}):
+        bad = copy.deepcopy(blocks)
+        bad[1]['business_facts'].update(conflict)
+        assert resolve(bad) == []
+    assert resolve([old, *blocks]) == []
+    assert resolve(blocks[1:]) == []
+    assert resolve([dict(old, _waiting_image_slot='other'), *blocks[1:]]) == []
+    streamed = public_blocks(blocks)
+    changed, = resolve(blocks)
+    assert changed['tool_call_id'] == 'image-2'
+    assert _merge_tool_step(streamed, public_step(changed))
+    saved = [part.model_dump(exclude_none=True) for part in build_content_parts(blocks, fallback_text='')]
+    for rows in (streamed, saved, public_blocks(saved)):
+        assert rows[1]['resolves_tool_call_ids'] == ['waiting-2']
+        assert 'resolves_tool_call_ids' not in rows[2]
+        assert '_waiting_image_slot' not in rows[0]
+    blocks[0]['business_facts']['restricted'] = True
+    assert 'resolves_tool_call_ids' not in public_blocks(blocks)[1]

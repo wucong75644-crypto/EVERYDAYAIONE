@@ -37,23 +37,27 @@
 
 ## 当前内核的启动与回收
 
-[`KernelManager`](../../backend/services/sandbox/kernel_manager.py) 启动时开启定期清理，首次使用会话时才创建内核，等待就绪最多 10 秒。每个管理器最多容纳 4 个内核，启动中和退出中的进程也占名额。取消启动须等进程退出后才能腾出名额。其他会话有空位时仍可并发启动。
+[`KernelManager`](../../backend/services/sandbox/kernel_manager.py) 启动时开启定期清理，首次使用会话时才创建内核。每个管理器最多容纳 4 个内核，启动中和退出中的进程也占名额。取消启动须等进程退出后才能腾出名额。其他会话有空位时仍可并发启动。
 
+- 从子进程创建成功起，普通内核默认等待 10 秒。只有在期限内收到 `__startup__` 的 `imports` 进度，才将同一截止时间延后一次，最多等到第 15 秒。随后须按顺序收到 `setup` 进度和成功的 `__ready__`。兼容直接返回成功就绪帧的旧进程。[单文件内核](../../backend/services/sandbox/single_file_jail.py)仍在 10 秒内核验就绪和挂载证明。进度消息不能触发派发或延长代码执行时间。
+- 普通内核启动超时、取消或协议异常时回收已启动的进程。查启动日志中的 `spawn`、`bootstrap`、`imports`、`setup` 分段耗时和停止阶段，不记录子进程标准错误原文。
 - 满池时只回收未持锁且最久未活动的内核。没有可回收者、同一会话正在创建或退出、超龄内核仍在执行时，`get_or_create` 返回 `False`，本次未派发。执行器不会另起无状态进程补跑。
 - 定时清理逐个复核实例与锁，跳过正在使用的内核，回收已退出、空闲超过 20 分钟或已存活 30 分钟的内核。排队调用取得锁后复核实例、存活状态和寿命，原实例失效时不会改投新实例。执行期间达到寿命上限时，先处理本次执行或取消回执，再销毁内核。
 - [执行器](../../backend/services/sandbox/executor.py)每次调用最多派发一次。未派发时为 `submission_state=not_dispatched`。已提交却无法确认结果时为 `uncertain`，禁止自动重放。有内核回执时，`kernel_session` 标明新建（`new`）、复用（`reused`）或重建（`rebuilt`）。只有同一内核仍在用时才可依赖先前变量。
 
-[内核测试](../../backend/tests/test_kernel_manager.py)覆盖启动取消、满池驱逐、排队失效和超龄收尾。[会话测试](../../backend/tests/test_sandbox_stateful_e2e.py)分别记录首次创建表格和 Word 对象、再次读取的耗时。两次工作内容不同，不能据此计算冷启动提速比例。
+[内核测试](../../backend/tests/test_kernel_manager.py)覆盖启动进度与截止时间、启动取消、满池驱逐、排队失效和超龄收尾。[会话测试](../../backend/tests/test_sandbox_stateful_e2e.py)分别记录首次创建表格和 Word 对象、再次读取的耗时。两次工作内容不同，不能据此计算冷启动提速比例。
 
 ### macOS 本机隔离联验的冷启动
 
-[内核进程](../../backend/services/sandbox/kernel_worker.py)发出就绪信号前会导入[沙盒工作进程模块](../../backend/services/sandbox/sandbox_worker.py)。即使任务只要求加法，Matplotlib 首次建立字体缓存时也可能调用 `system_profiler` 扫描字体，耗尽 10 秒就绪等待时间。此时用户代码尚未派发。执行阶段超时须另查提交状态和内核回执。
+[内核进程](../../backend/services/sandbox/kernel_worker.py)发出就绪信号前会导入[沙盒工作进程模块](../../backend/services/sandbox/sandbox_worker.py)。即使任务只要求加法，Matplotlib 首次建立字体缓存时也可能调用 `system_profiler` 扫描字体，耗尽就绪等待时间。仅凭导入阶段较慢，不能断定耗时来自字体扫描。此时用户代码尚未派发。执行阶段超时须另查提交状态和内核回执。
 
 首次联验前，参照[后端测试预热流程](../../scripts/ci/release_tests.py)中的 `WARM`，用与内核相同的 Python 解释器、`PATH` 和[子进程环境](../../backend/services/sandbox/functions.py)，在相同隔离权限下提前导入 `matplotlib.font_manager`。确认本次专用的 `MPLCONFIGDIR` 已生成字体索引，再核对内核复用了该索引且在原时限内就绪。预建耗时和就绪耗时分别记录。共享热更新入口未自动执行这一步。
 
 ## 当前代码输入与执行回执
 
 [`code_execute`](../../backend/services/tools/definitions/code_schemas.py) 接受同步 Python 代码。使用 `print()` 输出文字。沙盒不支持 `await`、`async for` 或 `async with` 语法，顶层也不例外。
+
+核实[分析回执](TECH_file_analyze_重构.md#当前工具回执)后，大表可使用预置的 DuckDB 1.2.2 受限连接。用 `con = duckdb.default_connection`，将可读路径作为参数绑定。先用 `con.execute('DESCRIBE SELECT * FROM read_parquet(?)', [path]).fetchall()` 核对真实列名，再按需筛选、聚合。列名和别名用双引号，别名显式写 `AS "行数"`，避免与关键字冲突。遇到错误时根据实际异常和行号修正，核实变量是否仍在，避免重复已完成的写入。
 
 普通内核把 `emit_*` 函数注入全局作用域。在 `code_execute` 的 `code` 内直接调用，无需导入 `chat_tools`，也不能把这些函数作为独立工具派发。单文件受限模式仍只允许文字输出。
 

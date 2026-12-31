@@ -447,6 +447,8 @@ class ToolRuntime:
                     args["_action_limit"] = context.action_limit
                 if file_call is not None:
                     args["_resource_versions"] = thaw(context.resource_versions)
+                    if file_call.search_coverage is not None:
+                        args["_search_coverage"] = thaw(file_call.search_coverage)
                     if not file_call.targets:
                         args["_resource_access"] = file_call.resolver.access.as_dict()
                 return args

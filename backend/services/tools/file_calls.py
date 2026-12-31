@@ -31,6 +31,7 @@ class PreparedFileCall:
     backup_etag: str | None = None
     browse_directory: str | None = None
     search_name: str | None = None
+    search_coverage: tuple | None = field(default=None, init=False)
     check: object = field(default=lambda: None, repr=False)
 
     restore_identity: tuple | None = field(default=None, repr=False)
@@ -53,6 +54,37 @@ class PreparedFileCall:
             raise FileTargetError("RESOURCE_VERSION_UNAVAILABLE", "无法核验备份版本，工具未执行")
         return etag.strip('"')
 
+    def _search_inventory(self, root, entries):
+        """Bind ordered hits across pages. Coverage changes invalidate only the cache."""
+        import stat
+        from services.file_query_extensions import search_name_match
+
+        keyword = self.arguments.get("keyword", "")
+        pattern = self.arguments.get("file_pattern")
+        values, directories = [], []
+        all_files_matched = True
+        for path in entries:
+            self.check()
+            relative = str(path.relative_to(self.resolver.root))
+            if path != root and not search_name_match(path, relative, keyword, pattern):
+                if not path.is_dir():
+                    all_files_matched = False
+                continue
+            try:
+                st = path.stat()
+            except FileNotFoundError:
+                values.append((str(path), None))
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                # Directory timestamps change even when only unrelated children change.
+                values.append((str(path), st.st_dev, st.st_ino))
+                if path != root:
+                    directories.append((st.st_mtime_ns, st.st_ctime_ns))
+            else:
+                values.append((str(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+        self.search_coverage = (all_files_matched, tuple(directories))
+        return tuple(values)
+
     def _inventory(self):
         from services.file_resources import workspace_entries
         resolver = self.resolver
@@ -71,6 +103,8 @@ class PreparedFileCall:
                 )
             paths = [p for p in [search_root, *entries]
                      if resolver.access.permits("list", str(p.relative_to(resolver.root)), browse=True)]
+            if (self.arguments.get("keyword") or self.arguments.get("file_pattern")) and not self.arguments.get("search_content"):
+                return self._search_inventory(search_root, paths)
         values = []
         for path in sorted(set(paths)):
             self.check()

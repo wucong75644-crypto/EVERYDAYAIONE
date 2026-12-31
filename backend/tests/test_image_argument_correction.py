@@ -217,6 +217,7 @@ async def run_actor(monkeypatch, enabled, corrected, *, auto_skill=False, replay
 async def test_actual_actor_automatically_activates_corrects_once_and_accepts_one(monkeypatch, enabled):
     good = {"prompt": "  exact\n", "mode": "text_to_image", "resolution": "1K", "output_format": "png"}
     exe, prepared, blocks, totals, requests, source = await run_actor(monkeypatch, enabled, good, auto_skill=True)
+    assert not any(b.get("resolves_tool_call_ids") for b in blocks)  # No native ledger receipt.
     assert len(requests) == 3  # activation, bad arguments, one correction
     source.load.assert_awaited_once()
     exe.handler.assert_awaited_once_with("generate_image", good)
@@ -445,3 +446,40 @@ async def test_model_activation_cannot_add_internal_args(monkeypatch, enabled):
     source.load.assert_not_awaited()
     assert 'MODEL_TOOL_ARGUMENTS_INVALID' in str(requests[1]['messages'])
     exe.handler.assert_awaited_once_with("generate_image", good)
+
+
+def test_only_reserved_correction_with_owned_operation_receipt_resolves(enabled):
+    from services.handlers.chat.repair_receipts import resolved_steps
+    guard, blocks = guard_for(enabled, {"prompt": "exact", "format": "PNG"})
+    blocks[0].update(status="error", execution_status="not_started")
+    assert guard.start_round(1)
+    good = call(dict(mode="text_to_image", prompt="exact", output_format="png"), "fix")
+    ready, refused = guard.filter_calls([good])
+    assert ready == [good] and not refused
+    guard.reserve_dispatch(ready)
+    blocks.append(dict(type="tool_step", tool_name="generate_image", tool_call_id="fix", status="completed",
+                       execution_status="accepted", business_facts=dict(dispatch="started", coverage="unknown",
+                           business_status="waiting", submission_state="accepted")))
+    result = AgentResult("accepted", metadata=dict(task_id="child", accepted=True, completed=False))
+    results = [(good, result, False, "ok")]
+    guard.observe(results)
+    state = SimpleNamespace(operations=[])
+    runtime = SimpleNamespace(task_id="task", turn_id="turn", task_execution_state=state)
+    def resolve():
+        return resolved_steps(runtime, None, blocks, results, set(), guard)
+    assert not resolve()
+    op = dict(owner_task_id="task", owner_turn_id="turn", receipt_ref="task:child",
+              tool_name="generate_image", invocation_id="fix", status="accepted")
+    for field in op:
+        state.operations = [SimpleNamespace(**{**op, field: "other"})]
+        assert not resolve()
+    state.operations = [SimpleNamespace(**op)]
+    guard.repair["dispatch_reserved"] = False
+    assert not resolve()
+    guard.repair["dispatch_reserved"] = True
+    blocks[0]["internal_image_repair"] = True
+    assert not resolve()
+    del blocks[0]["internal_image_repair"]
+    assert resolve() == [blocks[1]]
+    assert blocks[1]["resolves_tool_call_ids"] == ["bad"]
+    assert not resolve()

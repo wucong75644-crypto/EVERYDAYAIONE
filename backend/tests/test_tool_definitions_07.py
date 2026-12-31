@@ -33,6 +33,13 @@ for before, after in (
      "nrows=None 只取消此行数限制。可按格式选择分批处理，超出直接处理能力时再考虑用可承载的 file_analyze 辅助转换，按需计算。"
      "转换仍可能耗尽内存，以下 _num、_date 列以实际转换结果为准。\n"
      "Excel 多表按每表限行，工作表名须准确，表头按读取参数解析。预置 pd.read_csv 目前不支持 chunksize 或 iterator=True。另行导入的 pandas 按原生规则读取。原件列以实际读取为准。\n"
+     "全量统计先核对工作表、覆盖范围和真实列名。已有同版本且范围足够的授权 Parquet 时，优先复用，"
+     "大表可用 DuckDB 1.2.2 按需选列、筛选、聚合，不把样本当全量。路径用参数绑定，例如\n"
+     "  con = duckdb.default_connection  # 使用预置的受限连接，path 取自可读回执\n"
+     "  print(con.execute('DESCRIBE SELECT * FROM read_parquet(?)', [path]).fetchall())\n"
+     "  print(con.execute('SELECT count(*) AS \"行数\" FROM read_parquet(?)', [path]).fetchone())\n"
+     "列名和别名用双引号，别名显式写 AS。不要写 SELECT sum(x) total 这类省略 AS 的形式，别名可能与关键字冲突。"
+     "遇到错误按实际异常和行号修正，先确认依赖变量是否仍在，不重复执行已完成的写入。\n"
      "CLEAN DATA\n"),
     ("ragged 列(金额+%混合)已在 file_analyze 阶段预清洗为 {列名}_num float 列。",
      "若 file_analyze 转换结果含 {列名}_num 列，先核对数值类型和单位再计算。"),
@@ -147,7 +154,7 @@ for _key in ('resource_ref', 'file_id'):
 # Pin scope and coverage separately from selector and discovery wording.
 for _before, _after in (
     ("- 需要 Parquet 路径供 code_execute 中 duckdb/pandas 查询",
-     "- 仅整区读权下可返回 Parquet 路径。单件授权只返回分析结果，不提供缓存路径。若回执已满足需求，无需另行调用工具。"),
+     "- 仅整区读权下可返回 Parquet 路径。单件授权只返回分析结果，不提供缓存路径。若回执已满足需求，无需另行调用工具。仍需计算且有代码执行权限时，可将回执给出的同版本 Parquet 路径交给 code_execute 用 DuckDB 或 pandas 分析，先核对覆盖范围。"),
     ("读取数据文件（.xlsx/.xls/.csv/.tsv）的完整结构，自动转为 Parquet 缓存。",
      "读取数据文件（.xlsx/.xls/.csv/.tsv）并整份暂存，生成 Parquet 缓存。分析可能仅覆盖部分数据，以回执标明的范围为准。"),
     ("比手动 openpyxl 读取更准确。\n\n",
