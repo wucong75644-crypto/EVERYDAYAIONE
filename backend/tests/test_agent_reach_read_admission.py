@@ -155,7 +155,7 @@ async def test_same_account_batch_reads_obey_interval_and_all_reach_platform(mon
         agent_reach_platforms='xiaohongshu', social_ops_enabled=True))
     class Store:
         def __init__(self, pool, scope): self.scope = scope
-        def list(self): return [{'platform':'xiaohongshu','id':identity}]
+        def list(self): pytest.fail('explicit account must not enumerate connections')
         def load(self, *args, **kw): return {'id':identity,'account_id':'interval-test','secret':{}}
     admissions = []
     settlements = []
@@ -182,7 +182,64 @@ async def test_same_account_batch_reads_obey_interval_and_all_reach_platform(mon
     executor = SimpleNamespace(execution_budget=None,execution_mode='interactive',db=SimpleNamespace(pool=None),
         org_id='00000000-0000-0000-0000-000000000001',user_id='00000000-0000-0000-0000-000000000011')
     results = await asyncio.gather(*(handler.execute_reach(executor,
-        {'task':'读取详情','platform':'xiaohongshu','action':'read','url':f'https://www.xiaohongshu.com/explore/note{i}?xsec_token=test'}) for i in range(3)))
+        {'task':'读取详情','connection_id':identity,'platform':'xiaohongshu','action':'read','url':f'https://www.xiaohongshu.com/explore/note{i}?xsec_token=test'}) for i in range(3)))
     assert [result.status for result in results] == ['success']*3
     assert len(requests) == len(set(requests)) == len(settlements) == 3
     assert all((second-first).total_seconds()>=.08 for first,second in zip(admissions,admissions[1:]))
+
+
+@pytest.mark.parametrize('platform,action,page,expected', [
+    ('xiaohongshu', 'read_comments', 1, 3),
+    ('xiaohongshu', 'read_comments', 3, 5),
+    ('xiaohongshu', 'read', 1, 2),
+    ('bilibili', 'read_comments', 3, 1),
+])
+@pytest.mark.asyncio
+async def test_access_estimate_matches_reserved_units(monkeypatch, platform, action, page, expected):
+    from unittest.mock import Mock
+    from uuid import uuid4
+    from core import config
+    from services.agent.agent_reach import handler, access_budget
+    from services.agent.agent_result import AgentResult
+
+    now = datetime.now(timezone.utc)
+    cursor = Mock()
+    cursor.fetchone.return_value = dict(timezone='UTC', day=now.date(), daily_limit=100,
+        consumed=0, min_interval_seconds=30, max_comment_pages=10, breaker='',
+        next_allowed_at=now, allowed_start_hour=0, allowed_end_hour=24)
+    settled = Mock()
+
+    class Budget(access_budget.AccessBudgetService):
+        @contextmanager
+        def cursor(self):
+            yield cursor
+
+        settle = settled
+
+    identity = str(uuid4())
+    account = dict(id=identity, platform=platform, account_id='sample', credential_version=1)
+    store = Mock()
+    store.load.return_value = account
+    monkeypatch.setattr(handler, 'Connections', lambda *_: store)
+    monkeypatch.setattr(access_budget, 'AccessBudgetService', Budget)
+    monkeypatch.setattr(config, 'get_settings', lambda: SimpleNamespace(
+        agent_reach_enabled=True, agent_reach_timeout_seconds=60,
+        agent_reach_platforms=platform, social_ops_enabled=True))
+
+    async def execute(request, *args, **kwargs):
+        assert (request.platform, request.action, request.page) == (platform, action, page)
+        return AgentResult(summary='合成结果', status='success')
+
+    monkeypatch.setattr(handler, 'execute', execute)
+    url = ('https://www.xiaohongshu.com/explore/note1?xsec_token=test'
+           if platform == 'xiaohongshu' else 'https://www.bilibili.com/video/BV1234567890')
+    executor = SimpleNamespace(execution_budget=None, db=SimpleNamespace(pool=None),
+                               org_id=str(uuid4()), user_id=str(uuid4()))
+    result = await handler.execute_reach(executor, dict(
+        task='读取', action=action, url=url, page=page, connection_id=identity))
+    assert result.status == 'success'
+    attempt, = [c.args[1] for c in cursor.execute.call_args_list
+                if 'INSERT INTO reach_access_attempts' in c.args[0]]
+    settled.assert_called_once_with(account, attempt[0])
+    assert attempt[4:6] == (action, expected)
+    assert result.metadata['access_cost']['estimated_units'] == expected

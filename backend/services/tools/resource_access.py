@@ -64,6 +64,12 @@ class ResourceAccessBoundary:
             return "RESOURCE_AUTHORIZATION_EXPIRED"
         return None
 
+    @property
+    def can_read_workspace(self):
+        return not self.unavailable_reason and any(
+            "read" in rule.actions and "." in rule.directories for rule in self.rules
+        )
+
     def permits(self, action, path=None, *, browse=False):
         if self.unavailable_reason:
             return False
@@ -102,6 +108,11 @@ class ResourceAccessBoundary:
 
 def resource_boundary(owner):
     explicit = getattr(owner, "resource_access_boundary", None)
+    # The chat executor may have waited for a workspace or kernel lock.
+    # Rebinding belongs to the next trusted request, never the pending call.
+    read = getattr(owner, "_current_workspace_boundary", None)
+    if read is not None and read() != explicit:
+        return ResourceAccessBoundary()
     if explicit is not None:
         if not isinstance(explicit, ResourceAccessBoundary):
             raise ValueError("Resource boundary must be supplied by a trusted adapter")
@@ -243,9 +254,9 @@ class ResourceSelections:
 def manifest_matches(manifest, args, access):
     """One selector implementation for preflight and the legacy search handler."""
     from fnmatch import fnmatch
-    path = str(args.get("path") or "").strip()
-    keyword = str(args.get("keyword") or "").strip().lower()
-    pattern = str(args.get("file_pattern") or "").strip()
+    path = str(args.get("path") or "")
+    keyword = str(args.get("keyword") or "").lower()
+    pattern = str(args.get("file_pattern") or "")
     assets = [a for a in manifest.assets if access.permits("list", a.workspace_path)]
     if path and path != ".":
         prefix = str(PurePosixPath(path)).rstrip("/") + "/"
@@ -271,12 +282,38 @@ def workspace_result(name):
     return FILE_ACTIONS.get(name) in ('list', 'read')
 
 
+def computation_view(scope, sources, *, kernel, isolated=False, legacy=False):
+    """Progress, commit and replay must agree about shared staging and kernel state."""
+    from services.file_resources import WorkspaceView, workspace_view
+    from services.sandbox.workspace_scope import full_workspace
+    if kernel:
+        allowed = full_workspace(scope)
+    elif isolated:
+        allowed = bool(sources)
+    else:
+        try:
+            allowed = ResourceAccessBoundary.from_dict(scope.resource_access).can_read_workspace
+        except (KeyError, AttributeError, ValueError, TypeError):
+            allowed = False
+    if not allowed:
+        return WorkspaceView("当前权限无法核实原操作内容，保留原状态，请勿重发。", frozenset(), protected_output=True)
+    if sources is None:
+        return WorkspaceView(None, frozenset())
+    view = workspace_view(scope, sources, legacy=legacy)
+    if view.replacement is not None:
+        return WorkspaceView(view.replacement, view.image_refs, protected_output=True)
+    return view
+
+
 class WorkspaceReceipts:
     """Collect call evidence before rendering any of the delivery copies."""
 
     def __init__(self, messages, *copies):
+        self._messages, self._copies = messages, copies
         self._sources = {}
         self._requires_boundary = set()
+        self._kernels = set()
+        self._analysis = set()
         names = {}
         completed = set()
         for message in messages:
@@ -302,9 +339,15 @@ class WorkspaceReceipts:
                 self._requires_boundary.add(key)
             typed = [m['_workspace_sources'] for m in items if '_workspace_sources' in m]
             tools = names.get(key, set())
+            if 'code_execute' in tools or any(isinstance(t, dict) and t.get('kernel_workspace') is True for t in typed):
+                self._kernels.add(key)
+            if 'file_analyze' in tools or any(isinstance(t, dict) and 'isolated_file_analysis' in t for t in typed):
+                self._analysis.add(key)
             if typed:
                 self._sources[key] = (typed[0] if key and len(tools) <= 1 and all(
                     value == typed[0] for value in typed) else {}, False)
+            elif key in self._kernels or (key in self._analysis and key not in completed):
+                self._sources[key] = (None, True)
             elif any(workspace_result(n) for n in tools):
                 # Old signed rows can locate individual files, never authorize a whole receipt.
                 refs = dict.fromkeys(ref for m in items for text in (m.get('output'), m.get('content'))
@@ -323,34 +366,148 @@ class WorkspaceReceipts:
     def evaluate(self, context):
         from services.file_resources import workspace_view
         defaulted = (getattr(context, 'resource_access', None) or {}).get('source') == 'interactive_workspace'
-        return {key: workspace_view(None if defaulted and key in self._requires_boundary else context,
-                                    sources, legacy=legacy)
-                for key, (sources, legacy) in self._sources.items()}
+        views = {}
+        for key, (sources, legacy) in self._sources.items():
+            scope = None if defaulted and key in self._requires_boundary else context
+            if key in self._kernels or key in self._analysis:
+                isolated = isinstance(sources, dict) and sources.get("isolated_file_analysis") is True
+                if isinstance(sources, dict) and ("kernel_workspace" in sources or "isolated_file_analysis" in sources):
+                    sources = sources.get("sources")
+                views[key] = computation_view(scope, sources, kernel=key in self._kernels,
+                                              isolated=isolated, legacy=legacy)
+            else:
+                views[key] = workspace_view(scope, sources, legacy=legacy)
+        if any(view.protected_output for view in views.values()):
+            self._protect_followups(views)
+        return views
+
+    def _protect_followups(self, views):
+        """Resolve dependencies before projecting independent checkpoint copies."""
+        from dataclasses import replace
+        from services.file_resources import WorkspaceView
+        withheld = WorkspaceView("当前权限无法核实关联操作内容，保留原状态，请勿重发。", frozenset(),
+                                 protected_output=True)
+        known = set()
+        derived = False
+        turn = None
+        for message in self._messages:
+            role = message.get('role')
+            if _turn_boundary(message, turn):
+                derived = False
+                turn = message.get('turn_id')
+            if role == 'assistant':
+                # Parallel calls proposed before the first protected result
+                # cannot have consumed it. Bind only subsequent proposals.
+                for call in message.get('tool_calls') or ():
+                    if isinstance(call, dict) and (key := call.get('id')):
+                        known.add(key)
+                        if derived:
+                            views[key] = withheld
+            elif role == 'tool':
+                key = message.get('tool_call_id')
+                if derived and key not in known:
+                    views[key] = withheld
+                known.add(key)
+                if key in views and views[key].protected_output:
+                    derived = True
+                elif derived:
+                    # This sibling was proposed before the result arrived.
+                    # Its answer is independent, but the enclosing reply is not.
+                    peer = views.get(key, WorkspaceView(None, frozenset()))
+                    views[key] = replace(peer, protected_followup=True)
+
+        # A compacted checkpoint may retain only ordered steps. Never let
+        # card order override a known independent proposal in the transcript.
+        for batch in self._copies:
+            derived = False
+            turn = None
+            for item in batch or ():
+                if not isinstance(item, dict):
+                    continue
+                if _turn_boundary(item, turn):
+                    derived = False
+                    turn = item.get('turn_id')
+                if item.get('type') != 'tool_step':
+                    continue
+                key = item.get('tool_call_id')
+                if derived and key not in known:
+                    views[key] = withheld
+                derived = key in views and (views[key].protected_output or views[key].protected_followup)
+
+
+def _turn_boundary(item, turn):
+    if item.get('turn_id') and item['turn_id'] != turn:
+        return True
+    # Tool image returns use the user role, but carry host provenance.
+    if item.get('role') != 'user':
+        return False
+    from services.task_execution.image_visual_input import SOURCES, HOST_CONTEXT
+    parts = item.get('content')
+    return (SOURCES not in item and HOST_CONTEXT not in item
+            and not (isinstance(parts, list) and any(
+                isinstance(p, dict) and '_workspace_image' in p for p in parts)))
 
 
 def public_receipt(item):
-    return {k: v for k, v in item.items() if k not in ('_workspace_sources', '_workspace_requires_boundary', '_file_listing_archive')}
+    return {k: v for k, v in item.items() if k not in ('_workspace_sources', '_workspace_requires_boundary', '_file_listing_archive', '_workspace_input_rejection')}
 
 
 def receipt_copy(items, views, *, public=False):
     """Keep private provenance on internal copies only. Never mutate the evidence."""
+    protected = {key: view for key, view in views.items() if view.protected_output}
+    restricted = next(iter(protected.values()), None)
+    derived = False
+    # A detached final answer can lack all of the corresponding step blocks.
+    hide_blocks = bool(restricted) and not any(isinstance(row, dict) and row.get('type') == 'tool_step'
+                                              for row in items)
+    turn = None
     output = []
     for item in items:
         if not isinstance(item, dict):
             output.append(item)
             continue
+        if restricted:
+            # Derived turn output and assistant arguments have no independent
+            # source proof. Only project a copy, preserving protocol call IDs.
+            if _turn_boundary(item, turn):
+                derived = hide_blocks = False
+                turn = item.get('turn_id')
+            if item.get('type') == 'tool_step':
+                step = views.get(item.get('tool_call_id'))
+                hide_blocks = step and (step.protected_output or step.protected_followup)
+            if item.get('role') == 'assistant':
+                calls = item.get('tool_calls') or ()
+                if derived or any(c.get('id') in protected for c in calls if isinstance(c, dict)):
+                    item = dict(item, content=restricted.replacement)
+                    if calls:
+                        item['tool_calls'] = [
+                            dict(c, function=dict(c['function'], arguments='{}'))
+                            if isinstance(c, dict) and isinstance(c.get('function'), dict)
+                            and (derived or c.get('id') in protected) else c for c in calls]
+            elif item.get('role') == 'tool' and item.get('tool_call_id') in protected:
+                derived = True
+            elif hide_blocks and item.get('type') and item.get('type') != 'tool_step' and not item.get('role'):
+                if not output or not isinstance(output[-1], dict) or output[-1].get('type') != 'text':
+                    output.append({'type': 'text', 'text': restricted.replacement})
+                continue
         view = views.get(item.get('tool_call_id'))
+        rejection = item.get('_workspace_input_rejection')
+        if public and rejection:
+            item = public_receipt(item)
         if view is not None and (item.get('role') == 'tool' or item.get('type') == 'tool_step'):
             item = public_receipt(item) if public else dict(item)
             if view.replacement is not None:
                 replacement = view.replacement
+                if rejection and item.get('role') == 'tool':
+                    import json
+                    replacement = json.dumps(dict(ok=False, code=rejection, submission_state='not_dispatched'))
                 item.pop("_file_listing_archive", None)
                 if not view.verified_empty:
                     item.pop("_business_facts", None)
                     if item.get('type') == 'tool_step':
                         from .business_facts import restricted_facts
                         item['business_facts'] = restricted_facts()
-                        for key in ('input', 'code', 'emitted_kinds'):
+                        for key in ('input', 'code', 'emitted_kinds', 'result_files'):
                             item.pop(key, None)
                 item['content' if item.get('role') == 'tool' else 'output'] = replacement
         parts = item.get('content')

@@ -1,5 +1,21 @@
 # file_analyze 工具重构方案
 
+整文件授权、缓存和多工作表实际合并范围见[内容版本与分析缓存](TECH_文件目标解析与确认闭环.md#35-内容版本与分析缓存)。下文路径 D 的工作表分类说明用于理解候选筛选，实际并入的数据行以本次转换结果为准。
+
+### 当前工具回执
+
+“完整结构”仅用于检索 `file_analyze`，不授予整份文件的读取权限，也不保证分析结果覆盖全部工作表或字段。
+
+[文件分析服务](../../backend/services/agent/file_analysis_service.py)会暂存整份文件。只获准查看表头、指定工作表或单元格时，不能使用此工具。整份暂存也不保证所有数据都已并入结果。遇到部分成功或旧缓存范围未知时，按回执说明已覆盖的数据和仍无法核实的范围，不能据此推断整表总数。
+
+整区与单件缓存必须隔离。无整区读取权限时，不以旧附件上的转换状态或临时路径证明可读。单件转换的结果按本次实际工作表记录解释。转换超时的公开反馈为 `TOOL_TIMEOUT`，不能由此直接推断无副作用或重发许可。
+
+[分析回执](../../backend/services/agent/file_xml_renderer.py)默认将展示的数据称为样本。仅当新版多工作表合并记录没有失败项、工作表分类与字段证据齐全、展示行所属的工作表与实际并入的工作表一致，且展示位置从本次结果的起点到最后一行逐一覆盖、无重复也无遗漏时，才在样本末尾说明本次转换结果的所有行均已展示。缺少任何一项证据时，即使 `displayed_rows` 与 `result_rows` 相等，也只能按样本解读。结果行全部展示不代表原工作簿完整并入或每列内容无损。位置标记 `n` 不能用作原工作表行号。
+
+`quick_start` 是可选的查询示例。模型可根据用户目标判断是否需要进一步计算，仅在当轮工具可用且操作已获授权时使用。展示示例不会自动执行查询，也不改变读取权限或缓存范围。
+
+下文 §5 的异常对象和尝试记录用于说明内部处理。工具对外报告可公开的失败原因和纠正建议。对于结构化分析错误，文件规模、尝试序号、用时和已知错误类别可保留，内部异常原文、尝试详情中的原始报错和模型名不随回执发给调用方。无法分类的解析错误使用固定提示。重试建议不授予新的读取权限。
+
 > 2026-11-01 实施更新：按用户要求，表格解析内部三次尝试统一使用 `qwen3.8-max`，保留 default／simplified／default 提示词变体、90／120／180 秒超时以及 SDK 不自动重试的限制。JSON 调用显式关闭思考模式。已有有效缓存与历史结果中的模型来源保留，不强制重新解析。以下 turbo／plus 失败链、耗时和成本比较属于历史设计，不能作为新模型的性能或计价依据；当前实现以 `backend/services/agent/file_ai_judge.py` 为准。本次仅替换内部模型，数据库作用域与 NAS 文件清理问题另行修复；未运行付费验收，尚未部署此更新。
 
 
@@ -453,7 +469,7 @@ grep -rn "process_file|FileProcessResult|check_l2_result|build_l3_message" backe
 **本次动作**：
 - Phase 6 直接删除整个 `file_processor.py`（271 行）
 - 删除 `tests/test_file_processor.py`（157 行）
-- 删除 skill `backend/skills/file-fix.md`（如果存在且仅 file_processor 引用）
+- 当时计划在确认仅旧文件处理器引用时，一并移除文件修复技能。
 - 工作量 -1 天（不再需要"改造 process_file"）
 
 ### 1.10 session_files 跨文件关联（本次内部不动，输出整合）
@@ -716,7 +732,7 @@ _MAX_XML_SIZE = 500 * 1024 * 1024
 |---|---|
 | `file_prescan.py`（整个文件） | AI 调用挪到末尾，prescan 整体废弃，被 file_scanners + file_ai_judge 替代 |
 | `file_processor.py`（整个文件） | **V1.1 确认 dead code**，grep 无外部调用方，整体删除 |
-| `backend/skills/file-fix.md` | 仅 file_processor 引用，随之删除 |
+| 旧版文件修复技能 | 当时仅由旧文件处理器引用，随该处理器一并移除 |
 | `FileMeta.confidence` | 新架构二元状态（success/raise） |
 | `FileMeta.prescan` | 被 ai_decision 替代 |
 | `FileMeta.processed_by` | L1/L2 概念废弃 |
@@ -2428,7 +2444,7 @@ def _fix_int_columns_with_strategy(df, report, strategy):
 
 ### 8.1 顶级节点结构
 
-新文件：`backend/services/agent/file_xml_renderer.py`
+以下 XML 保留原设计示例。现行节点以[渲染器](../../backend/services/agent/file_xml_renderer.py)为准，样本范围见下节。
 
 ```xml
 <file_analysis>
@@ -2521,6 +2537,14 @@ duckdb.sql("SELECT * FROM read_parquet('...') LIMIT 5").df()
 ```
 
 ### 8.2 动态 sample 行数规则
+
+**读懂样本回执。** `<sample_data>` 的 `displayed_rows` 是本次展示的记录条数，`result_rows` 是转换结果的总行数，缺少可靠总数时为 `unknown`。没有可展示记录时省略此节点。`<row n="…">` 的 `n` 只标记样本位置，不能定位原工作表行。位置缺失、无效或源列名为 `_row` 时显示 `?`，同名源列仍作为数据保留。
+
+[渲染器](../../backend/services/agent/file_xml_renderer.py)只用[元数据中已有的样本](../../backend/services/agent/file_meta/builders.py)。位置可信且内容相同的重复记录只展示一次。不同位置的同值记录不会因值相同而被渲染器合并。头尾两段共用原行数上限，先取开头和可用的末尾记录，空位可由另一段补齐，保留记录原来的段名。中段单独限量，边界样本最多再展示两条。
+
+例如，头段已有位置 2、3、4、5，尾段只重复位置 2 时，展示头段四条，省略尾段。[样本用例](../../backend/tests/test_file_xml_renderer.py)核对展示范围。旧缓存、构建时的特征去重或大表预采样都可能缺行，渲染时不会补读文件。核对总量还要看实际并入的工作表和转换结果，不能仅凭展示条数推断整份源文件已覆盖。
+
+以下代码保留原分段上限，实际展示条数取决于可用样本。
 
 ```python
 def _sample_segment_size(total_rows: int) -> tuple[int, int, int]:
@@ -2816,7 +2840,7 @@ except FileAnalyzeError as e:
 |---|---|
 | `services/agent/file_prescan.py` | **删除整个文件**（被 file_scanners.py + file_ai_judge.py 替代） |
 | `services/agent/file_processor.py` | **删除整个文件**（V1.1 确认 dead code，无外部调用方） |
-| `backend/skills/file-fix.md` | 删除（仅 file_processor 引用） |
+| 旧版文件修复技能 | 随唯一调用方 file_processor 一并移除 |
 | `services/agent/data_query_cache.py` | **重做** `ensure_parquet_cache`：调 make_scanner → adjudicate → CleaningStrategy.from_decision → 走 clean_excel/convert_multi_region/_convert_all_sheets_to_parquet |
 | `services/agent/data_query_cache.py` | **删除** `_prescan_schema` / `_infer_segment_type` / `_unify_column_types` / 大文件分支中的相关代码 |
 | `services/agent/data_query_cache.py` | 大文件 schema 推断改用 `EvidencePool.columns` 的 classified_dist |

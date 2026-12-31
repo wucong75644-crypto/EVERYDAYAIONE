@@ -171,6 +171,7 @@ class ChatToolMixin(ChatToolResultMixin):
         runtime = getattr(self, "_actor_runtime", None)
         bootstrap = getattr(runtime, "task_bootstrap", None)
         executor.check_input = input_guard(runtime)
+        executor._current_workspace_boundary = lambda: getattr(self, "_resource_access_boundary", None)
         executor.knowledge_candidates = knowledge_candidates
         executor._chat_input_facts = getattr(getattr(self, '_actor_runtime', None), 'chat_input_facts', None)
         executor._task_image_operations = task_image_operations
@@ -267,6 +268,18 @@ class ChatToolMixin(ChatToolResultMixin):
             if not isinstance(result, ToolResult) or result.kind != "agent":
                 continue
             payloads = result.collect_payloads("chat")
+            computation = tc["name"] in {"code_execute", "file_analyze"}
+            display = _display if computation else result.display["text"]
+            # Progress delivery awaited the transport. Recheck before enqueuing
+            # files or images from a result whose scope may now have narrowed.
+            if payloads and computation:
+                from services.tools.resource_access import computation_view
+                view = computation_view(executor.tool_runtime.context(tc["id"]), result.workspace_sources,
+                                        kernel=tc["name"] == "code_execute",
+                                        isolated=result.metadata.get("isolated_file_analysis") is True)
+                if view.protected_output:
+                    payloads = []
+                    display = view.replacement
             logger.info(
                 f"AgentResult emit_payloads check | tool={tc['name']} | "
                 f"count={len(payloads)} | "
@@ -277,7 +290,7 @@ class ChatToolMixin(ChatToolResultMixin):
                     self._pending_emit_payloads = []
                 self._pending_emit_payloads.extend(payloads)
             # 展示文本(供 content_block_add 推送)
-            self._last_erp_display_text = result.display["text"]
+            self._last_erp_display_text = display
             self._last_erp_display_files = payloads
             # token 统计
             self._erp_agent_tokens = (
@@ -370,7 +383,7 @@ class ChatToolMixin(ChatToolResultMixin):
             return await ChatToolResultMixin._process_tool_exception(self, tc, error, result_ctx)
         result_ctx = replace(result_ctx, elapsed_ms=int((time.monotonic() - started_at) * 1000))
         from services.tools.resource_access import workspace_result
-        if workspace_result(tc['name']):
+        if workspace_result(tc['name']) or tc['name'] == 'code_execute':
             result_ctx = replace(result_ctx, execution_context=runtime.context(tc['id']))
         # Delivery errors are outside the business/ledger completion boundary.
         try:

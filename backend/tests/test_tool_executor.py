@@ -707,7 +707,7 @@ class TestSocialCrawler:
     @patch("services.crawler.service.CrawlerService")
     @patch("core.config.get_settings")
     async def test_crawler_not_installed(self, mock_settings, MockService):
-        """爬虫未安装→返回安装提示"""
+        """爬虫未安装时仅说明依赖状态"""
         mock_settings.return_value = MagicMock(crawler_enabled=True)
         mock_svc = MagicMock()
         mock_svc.is_available.return_value = False
@@ -716,6 +716,8 @@ class TestSocialCrawler:
         exe = _make_executor()
         result = await exe._social_crawler({"platform": "xhs", "keywords": "测试"})
         assert "未安装" in result
+        assert "pip install" not in result and "git clone" not in result
+        assert result.metadata == {"error_code": "dependency", "retryable": False}
 
     @pytest.mark.asyncio
     @patch("services.crawler.service.CrawlerService")
@@ -757,20 +759,21 @@ class TestSocialCrawler:
         """正常爬取→返回格式化结果"""
         mock_settings.return_value = MagicMock(crawler_enabled=True)
 
-        from services.crawler.models import CrawlItem, CrawlResult
+        from services.crawler.models import CrawlItem, CrawlPreview, CrawlResult
         items = [CrawlItem(platform="xhs", title="好物推荐")]
         mock_svc = MagicMock()
         mock_svc.is_available.return_value = True
         mock_svc.execute = AsyncMock(
             return_value=CrawlResult(platform="xhs", items=items, total_found=1),
         )
-        mock_svc.format_for_brain.return_value = "从小红书找到 1 条结果"
+        mock_svc.format_preview.return_value = CrawlPreview("从小红书找到 1 条结果", 1, False)
         MockService.return_value = mock_svc
 
         exe = _make_executor()
         result = await exe._social_crawler({"platform": "xhs", "keywords": "防晒霜"})
         assert "小红书" in result
-        mock_svc.format_for_brain.assert_called_once_with(items)
+        mock_svc.format_preview.assert_called_once_with(items)
+        assert result.status == "success" and result.metadata["displayed_count"] == 1
 
     @pytest.mark.asyncio
     @patch("services.crawler.service.CrawlerService")
@@ -785,7 +788,8 @@ class TestSocialCrawler:
         mock_svc.execute = AsyncMock(
             return_value=CrawlResult(platform="xhs"),
         )
-        mock_svc.format_for_brain.return_value = "无结果"
+        from services.crawler.models import CrawlPreview
+        mock_svc.format_preview.return_value = CrawlPreview("无结果", 0, False)
         MockService.return_value = mock_svc
 
         exe = _make_executor()

@@ -11,6 +11,13 @@ AUTH_ERRORS = {"AUTH_REQUIRED", "AUTH_EXPIRED", "ACCOUNT_MISMATCH"}
 PLATFORM_ERRORS = {"PLATFORM_BLOCKED", "CAPTCHA_REQUIRED", "RATE_LIMITED"}
 
 
+def estimated_access_units(request) -> int:
+    """XHS identity and action, plus a conservative comment page estimate."""
+    if request.platform != "xiaohongshu":
+        return 1
+    return 2 + (request.page if request.action == "read_comments" else 0)
+
+
 def account_key(connection):
     return hashlib.sha256(
         (connection["platform"] + ":" + connection["account_id"]).encode()
@@ -53,13 +60,7 @@ class AccessBudgetService(Connections):
 
     def reserve(self, connection, request):
         key = account_key(connection)
-        # XHS checks identity then performs the action. Browser-internal traffic
-        # is unobservable; comments incur an explicit conservative page estimate.
-        units = (
-            2 + (request.page if request.action == "read_comments" else 0)
-            if request.platform == "xiaohongshu"
-            else 1
-        )
+        units = estimated_access_units(request)
         with self.cursor() as c:
             c.execute(
                 "INSERT INTO reach_access_budgets(account_key) VALUES(%s) ON CONFLICT DO NOTHING",

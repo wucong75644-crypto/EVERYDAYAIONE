@@ -23,6 +23,7 @@ from ..base import (
 )
 from .client import KieClient, KieAPIError, KieTaskFailedError, KieTaskTimeoutError
 from .models import (
+    valid_native_task_id,
     CreateTaskRequest,
     QueryTaskResponse,
     Sora2TextToVideoInput,
@@ -265,7 +266,7 @@ class KieVideoAdapter(BaseVideoAdapter):
             raise
         except (ValueError,TypeError,AttributeError) as error:
             raise KieVideoSubmissionUncertainError('Malformed video submission acknowledgement') from error
-        if not response.is_success or not isinstance(response.task_id,str) or not response.task_id.strip():
+        if not response.is_success or not valid_native_task_id(response.task_id):
             raise KieVideoSubmissionUncertainError('Video submission has no accepted native task ID')
         if observer is not None:await observer('accepted',request=payload,external_task_id=response.task_id)
         return VideoGenerateResult(task_id=response.task_id,status=TaskStatus.PENDING,video_url=None,

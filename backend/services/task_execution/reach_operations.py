@@ -122,7 +122,11 @@ class ReachOperationLifecycle(ActorToolLifecycle):
             proof=validate_receipt(write.receipt,call=call)
             original=ToolCall(write.operation.invocation_id,call.name,thaw(call.arguments))
             source=replace(context,task_id=str(write.operation.owner_task_id))
-            result=ToolResult.wrap(AgentResult('已核实原平台操作回执，复用原结果继续任务。',source='native_reach_reconciliation',
+            summary = '已核实原平台操作回执，复用原结果继续任务。'
+            if proof['receipt']['action'] == 'set_like':
+                from services.agent.agent_reach.contracts import like_acceptance
+                summary += like_acceptance(call.arguments['liked'])
+            result=ToolResult.wrap(AgentResult(summary,source='native_reach_reconciliation',
                 metadata={'platform':proof['platform'],'receipt':proof['receipt'],'reconciled':True}),
                 call=original,context=source,decision=decision)
             return result.reused(call=call,context=context,decision=decision,replayed=True)

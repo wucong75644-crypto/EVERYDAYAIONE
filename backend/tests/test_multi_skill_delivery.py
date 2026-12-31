@@ -49,6 +49,8 @@ class CombinedTrial(RecordedTrial):
             save = next(t['function'] for t in tools if t['function']['name'] == 'save_task_text')
             assert '用户或已选方法' in save['parameters']['properties']['confirmation']['description']
             assert '上传图可见不等于已绑定' in save['description']
+            material_help = str(save['parameters']['properties']['document'])
+            assert '逐项绑定原图' in material_help and '只交付文字时可省略' not in material_help
             assert 'document.items[].materials' in save['description']
             assert '"usage": "input"' in save['description'] and '"image_ref"' in save['description']
             assert '普通选稿' in save['description'] and '等待条件' in save['description']

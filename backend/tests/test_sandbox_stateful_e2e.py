@@ -2,11 +2,12 @@
 有状态沙盒 E2E 集成测试
 
 完整链路：SandboxExecutor → KernelManager → kernel_worker
-验证：有状态执行、降级无状态、文件上传、变量保留。
+验证：有状态执行、内核复用、文件上传、变量保留。
 """
 
 import asyncio
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -59,14 +60,30 @@ class TestStatefulExecution:
         assert "84" in result.summary
 
     @pytest.mark.asyncio
-    async def test_dataframe_persists(self, stateful_executor):
-        """DataFrame 跨调用保留"""
-        await stateful_executor.execute(
-            "import pandas as pd\ndf = pd.DataFrame({'a': [1,2,3]})",
-            "创建 DataFrame",
+    async def test_dataframe_persists(self, stateful_executor, km, record_property):
+        """首轮在内存中处理表格和 Word，后续直接复用数据及文档对象。"""
+        start = time.perf_counter()
+        first = await stateful_executor.execute(
+            "import openpyxl\n"
+            "import docx\n"
+            "df = pd.DataFrame({'a': [1, 2, 3]})\n"
+            "book = openpyxl.Workbook()\n"
+            "book.active['A1'] = int(df['a'].sum())\n"
+            "word = docx.Document()\n"
+            "word.add_paragraph(str(book.active['A1'].value))",
+            "创建表格和 Word 文档",
         )
-        result = await stateful_executor.execute("print(df['a'].sum())", "聚合")
-        assert "6" in result.summary
+        record_property("cold_start_and_office_ms", (time.perf_counter() - start) * 1000)
+        assert first.status == "success", first.summary
+        assert first.metadata["kernel_session"] == "new"
+        kernel = km._kernels["test_conv_001"]
+
+        start = time.perf_counter()
+        result = await stateful_executor.execute("print(df['a'].sum(), word.paragraphs[0].text)")
+        record_property("reused_read_ms", (time.perf_counter() - start) * 1000)
+        assert result.status == "success" and "6 6" in result.summary
+        assert result.metadata["kernel_session"] == "reused"
+        assert km._kernels["test_conv_001"] is kernel
 
     @pytest.mark.asyncio
     async def test_function_persists(self, stateful_executor):

@@ -14,6 +14,32 @@ from uuid import uuid4
 from loguru import logger
 
 
+def _video_rejection(reason: str, model_id: str):
+    """Only native pre-acceptance failures may use these public receipts."""
+    from config.kie_models import get_model_config
+    from services.agent.agent_result import AgentResult
+
+    hints = {
+        "VIDEO_PROMPT_REQUIRED": "请仅提供非空的文字脚本。",
+        "VIDEO_CONTEXT_NOT_ADAPTED": "仅支持在本人工作区提交，请核对当前工作区。",
+        "VIDEO_DEFAULT_MODEL_UNAVAILABLE": "默认视频模型暂不可用，请告知用户。",
+    }
+    if reason == "VIDEO_PROMPT_TOO_LONG":
+        limit = (get_model_config(model_id) or {}).get("max_prompt_length")
+        hint = f"文字脚本最多 {limit} 个字符。" if limit else "文字脚本超出长度限制。"
+        hint += "请与用户确认精简内容，不要自行截断或改稿。"
+    elif reason in hints:
+        hint = hints[reason]
+    else:
+        reason = "VIDEO_NOT_ACCEPTED"
+        hint = "请核对当前工具的输入和使用条件。"
+    return AgentResult(
+        summary=f"视频任务未受理（{reason}）。{hint}",
+        status="error", error_message=reason,
+        metadata={"accepted": False, "completed": False, "submission_state": "not_accepted"},
+    )
+
+
 class MediaToolMixin:
     """图片/视频生成工具 Mixin"""
 
@@ -80,8 +106,7 @@ class MediaToolMixin:
             from services.task_execution.video_operations import accept,VideoNotAccepted
             try:accepted=await accept(self,args)
             except VideoNotAccepted as error:
-                return AgentResult(summary=str(error),status='error',error_message=str(error),
-                    metadata={'accepted':False,'completed':False,'submission_state':'not_accepted'})
+                return _video_rejection(str(error), CHAT_VIDEO_MODEL_ID)
             return AgentResult(summary='视频任务已受理，完成后在独立视频消息交付。',status='success',
                 metadata={**accepted,'accepted':True,'completed':False})
 

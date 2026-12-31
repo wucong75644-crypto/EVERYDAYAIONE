@@ -124,8 +124,18 @@ def _schema_issues(value, schema, root, path, depth, image_hints, on_issue=None,
     if expected and not any(matches.get(kind, False) for kind in (expected if isinstance(expected, list) else [expected])):
         add(f"类型必须为 {expected}")
         return issues
-    if "anyOf" in schema and not any(not nested(value, branch, probe=True) for branch in schema['anyOf']):
-        add('不符合anyOf参数分支')
+    if "anyOf" in schema:
+        branches = schema['anyOf']
+        if len(branches) == 1:
+            # Projection can leave just one alternative. Surface its actual
+            # failing fields, but keep repair eligibility at the parent.
+            details = nested(value, branches[0], probe=True)
+            if details:
+                if on_issue is not None:
+                    on_issue(location)
+                issues.extend(details)
+        elif not any(not nested(value, branch, probe=True) for branch in branches):
+            add('不符合anyOf参数分支')
     if "if" in schema:
         branch = schema.get('then') if not nested(value, schema['if'], probe=True) else schema.get('else')
         if branch is not None:
@@ -387,6 +397,50 @@ def parse_model_image_arguments(spec, raw, *, proposal=None, call=None):
     return value
 
 
+def _complete_root(raw):
+    try:
+        json.JSONDecoder().raw_decode(raw, len(raw) - len(raw.lstrip(' \t\r\n')))
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+def is_json_truncation(raw: str, error: json.JSONDecodeError) -> bool:
+    """Probe syntax only. A partial token must be legal at this exact position."""
+    if error.pos == len(raw):
+        return True
+    tail = raw[error.pos:]
+    if tail.startswith('"'):
+        escapes = len(raw) - len(raw.rstrip('\\'))
+        suffix = '""' if escapes % 2 else '"'
+    elif tail in ('-', '.', 'e', 'E', 'e+', 'e-', 'E+', 'E-'):
+        suffix = '0'
+    elif error.pos and raw[error.pos - 1] == '\\' and re.fullmatch(r'u[0-9a-fA-F]{0,3}', tail):
+        suffix = '0' * (5 - len(tail)) + '"'
+    else:
+        suffix = next((t[len(tail):] for t in ('true', 'false', 'null') if t.startswith(tail)), '')
+        if not suffix:
+            return False
+    probe = raw + suffix
+    try:
+        _decode_strict(probe)
+    except json.JSONDecodeError as exc:
+        return exc.pos == len(probe)
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+def object_before_trailing_closers(raw: str, error: json.JSONDecodeError):
+    """Return a strictly validated proposal only. Never dispatch this prefix."""
+    if not re.fullmatch(r'[}\]][}\]\t\r\n ]*', raw[error.pos:]):
+        return None
+    try:
+        return _decode_strict(raw[:error.pos]) if error.pos else None
+    except (ValueError, RecursionError):
+        return None
+
+
 def argument_syntax_issue(raw, error, *, include_path=True):
     """Keep offsets, never echo the input. Only structured drafts need authored paths."""
     position = getattr(error, 'pos', None) if isinstance(raw, str) else None
@@ -399,6 +453,10 @@ def argument_syntax_issue(raw, error, *, include_path=True):
     except UnicodeEncodeError:
         # A lone surrogate has a character position but no UTF-8 byte offset.
         return issue
+    actual = text[position:position + 1]
+    if actual in ('}', ']') and _complete_root(raw):
+        return {**issue, 'kind': 'unexpected_closing_token', 'actual_token': actual,
+                'message': f'根值已经完整，后面出现多余的 {actual}。请核对后重新提交完整参数，保留原文。'}
     if not include_path:
         return issue
     stack = []
@@ -424,7 +482,6 @@ def argument_syntax_issue(raw, error, *, include_path=True):
         elif token.startswith('"') and colon.match(text, match.end(), position):
             key = json.loads(token)
     diagnostic = {}
-    actual = text[position:position + 1]
     if stack and actual in ('}', ']'):
         expected = ']' if stack[-1]['array'] else '}'
         if actual != expected:

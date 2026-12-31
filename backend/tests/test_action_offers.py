@@ -133,8 +133,12 @@ async def test_provider_cannot_add_background_writes(monkeypatch, mode):
     assert set(wire[0]['tools'][0]['function']['parameters']['properties']['action']['enum']) == READ_ACTIONS
     exe.handler.assert_awaited_once()
     req = ReachRequest.model_validate(exe.handler.await_args.args[1])
-    req = resolve(req)
-    assert req.action == 'search'
+    from services.agent.agent_reach.contracts import ReachError
+    with pytest.raises(ReachError) as rejected:
+        resolve(req)
+    assert rejected.value.code == 'QUERY_REQUIRED'
+    scoped = resolve(req.model_copy(update={'query': 'public'}))
+    assert scoped.action == 'search' and scoped.query == 'public'
     receipts = paired(messages)
     assert all(json.loads(receipts[a])['submission_state'] == 'not_dispatched' for a in WRITE_ACTIONS)
 
@@ -339,7 +343,8 @@ async def test_list_summary_does_not_select_same_name_or_change_time():
             for key in ('12345678-abcd', '87654321-abcd')]
     query.execute.return_value = SimpleNamespace(data=rows)
     manager = ChatTaskManager(db, 'u1', 'o1', structured_input=True, submission_mode='apply_if_allowed')
-    summary = await manager.handle('list', {'action': 'list'})
+    with patch("services.permissions.checker.check_permission", AsyncMock(return_value=True)):
+        summary = await manager.handle('list', {'action': 'list'})
     assert '09:00' in summary['text'] and '12345678' in summary['text']
     assert 'timezone' not in query.select.call_args.args[0] and 'revision' not in query.select.call_args.args[0]
     with patch.object(manager, '_begin_request', AsyncMock()) as submit:

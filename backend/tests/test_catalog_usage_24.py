@@ -155,7 +155,7 @@ def test_guide_follows_full_discovery_version(catalog, attribute):
 @pytest.mark.parametrize('action,fields,confirmation', [
     ('search', {'query', 'max_results'}, False),
     ('create_comment', {'content', 'url', 'url_ref'}, True),
-    ('create_post', {'title', 'content', 'media', 'visibility', 'tags'}, True),
+    ('create_post', {'title', 'content', 'media', 'visibility', 'tags', 'url', 'url_ref'}, True),
     ('set_like', {'liked', 'url', 'url_ref'}, False),
     ('upload_video', {'content', 'title', 'media', 'visibility', 'tags', 'category_id', 'original', 'source_url'}, True),
 ])
@@ -175,6 +175,11 @@ def test_reach_only_selected_action(catalog, action, fields, confirmation):
         assert 'image' not in props['media']['items']['properties']['role']['enum']
     if action == 'create_post':
         assert 'youtube' not in props['platform']['enum']
+        assert 'reddit' in props['platform']['enum']
+        assert all(term in page['description'] for term in ('Reddit', '正文', '标题', '/r/<社区>'))
+        for key in ('url', 'url_ref'):
+            assert '互斥' in props[key]['description']
+            assert key not in page['parameters']['required']
         assert props['media']['items']['properties']['role']['enum'] == ['image']
         assert '评论' not in str(page) and '点赞' not in str(page)
     offer['parameters']['properties']['action']['enum'] = [action]
@@ -198,6 +203,21 @@ def test_explicit_search_validates_before_auto_fallback(catalog, fields):
     assert '原生校验要求非空 query' in search['description']
     with pytest.raises(ValueError, match='搜索必须指定query'):
         ReachRequest.model_validate(args)
-    automatic = resolve(ReachRequest.model_validate(dict(args, action='auto')))
-    assert automatic.query == args['task'] and automatic.action == 'search'
-    assert '使用 task' in lookup(catalog, name, 'auto', ctx=ctx)['description']
+    from services.agent.agent_reach.contracts import ReachError
+    with pytest.raises(ReachError, match='query'):
+        resolve(ReachRequest.model_validate(dict(args, action='auto')))
+    assert resolve(ReachRequest(task='private', query='public')).query == 'public'
+    assert '非空 query' in lookup(catalog, name, 'auto', ctx=ctx)['description']
+
+@pytest.mark.parametrize('name,action', [
+    ('manage_scheduled_task', 'update'), ('restore_file', None),
+    ('list_personal_skills_for_edit', None), ('get_personal_skill_for_edit', None),
+    *(('agent_reach', a) for a in ('auto', 'search', 'set_like', 'create_comment')),
+])
+def test_reviewed_examples_are_valid_only_for_current_action(catalog, name, action):
+    ctx = context(feature_flags={'agent_reach_enabled': True}) if name == 'agent_reach' else actor()
+    page = lookup(catalog, name, action, ctx=ctx)
+    assert page['example_status'] == 'verified'
+    pair = page['examples']
+    assert not offered_argument_error(name, pair['valid'], page['parameters'])
+    assert offered_argument_error(name, pair['invalid']['arguments'], page['parameters'])

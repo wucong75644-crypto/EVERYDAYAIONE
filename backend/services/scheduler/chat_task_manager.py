@@ -519,21 +519,40 @@ class ChatTaskManager:
 
     async def _handle_list(self, _args: Dict[str, Any]) -> Dict[str, Any]:
         """列出当前用户的定时任务"""
+        from services.permissions.checker import check_permission
+
+        self.list_revision = None
+        allowed = False
+        if all(isinstance(value, str) and value.strip() for value in (self.user_id, self.org_id)):
+            try:
+                allowed = await check_permission(self.db, self.user_id, self.org_id, "task.view")
+            except Exception:
+                return {"type": "text", "text": "无法核实定时任务查看权限。",
+                        "success": False, "retryable": False}
+        if allowed is not True:
+            return {"type": "text", "text": "无权查看定时任务。",
+                    "success": False, "retryable": False}
+
+        display_limit = 20
         result = self.db.table("scheduled_tasks") \
-            .select("id, name, status, schedule_enabled, schedule_type, cron_expr, next_run_at, run_count") \
+            .select("id, name, status, schedule_enabled, schedule_type, cron_expr, next_run_at, run_count").is_("archived_at", "null") \
             .eq("user_id", self.user_id) \
             .eq("org_id", self.org_id) \
             .order("created_at", desc=True) \
-            .limit(20) \
+            .order("id") \
+            .limit(display_limit + 1) \
             .execute()
 
-        tasks = result.data or []
+        rows = result.data or []
+        tasks = rows[:display_limit]
+        truncated = len(rows) > display_limit
         # Compare visible business state only. Request clock, polling timestamps
         # and row order do not indicate progress. This is never a write receipt.
         from services.task_execution.reducer import digest
         fields = ("id", "name", "status", "schedule_enabled", "schedule_type", "cron_expr", "run_count")
-        self.list_revision = digest([[row.get(key) for key in fields]
-                                     for row in sorted(tasks, key=lambda item: item["id"])])
+        visible = [[row.get(key) for key in fields]
+                   for row in sorted(tasks, key=lambda item: item["id"])]
+        self.list_revision = digest({"tasks": visible, "truncated": True} if truncated else visible)
         if not tasks:
             return {"type": "text", "text": "你还没有定时任务。可以说「每天早上9点推销售日报」来创建一个。"}
 
@@ -549,7 +568,12 @@ class ChatTaskManager:
                 f"已执行 {t.get('run_count', 0)} 次 | ID: `{t['id'][:8]}`"
             )
 
-        lines.append("\n要修改或暂停某个任务，告诉我任务名称即可。")
+        if truncated:
+            lines.append(
+                f"\n仅展示按创建时间倒序排列的前 {display_limit} 项，还有更多任务。"
+                "可在有查看权限的「定时任务」面板核对。"
+            )
+        lines.append("\n要修改或暂停某个任务，可提供任务名称或 ID。")
         return {"type": "text", "text": "\n".join(lines)}
 
     async def _handle_update(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -686,6 +710,8 @@ class ChatTaskManager:
         if task.get("_ambiguous"):
             return self._ambiguous_task_result(task)
         if task["status"] == "paused" or task.get("schedule_enabled") is False:
+            if task["status"] == "running":
+                return {"type": "text", "text": f"任务「{task['name']}」本次仍在执行，后续自动运行已暂停。"}
             return {"type": "text", "text": f"任务「{task['name']}」已经是暂停状态。"}
         return await self._propose_chat_change("pause", task)
 
@@ -700,7 +726,9 @@ class ChatTaskManager:
         if task.get("_ambiguous"):
             return self._ambiguous_task_result(task)
         if task["status"] == "active" or task["status"] == "running" and task.get("schedule_enabled") is True:
-            return {"type": "text", "text": f"任务「{task['name']}」已经在运行中。"}
+            if task["status"] == "running":
+                return {"type": "text", "text": f"任务「{task['name']}」本次仍在执行，后续自动运行已启用。"}
+            return {"type": "text", "text": f"任务「{task['name']}」已处于启用状态。"}
         return await self._propose_chat_change("resume", task)
 
     async def _handle_delete(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -727,6 +755,8 @@ class ChatTaskManager:
                 .eq("org_id", self.org_id) \
                 .execute()
             rows = list(result.data or [])
+            if any(t.get("archived_at") and t["id"].startswith(task_id) for t in rows):
+                return None  # Never retarget an archived ID by name or a reused prefix.
             exact = [t for t in rows if t["id"] == task_id]
             matches = exact or [t for t in rows if t["id"].startswith(task_id)]
             if len(matches) == 1:
@@ -743,7 +773,7 @@ class ChatTaskManager:
                 .eq("org_id", self.org_id) \
                 .ilike("name", f"%{task_name}%") \
                 .execute()
-            rows = list(result.data or [])
+            rows = [row for row in result.data or [] if not row.get("archived_at")]
             if len(rows) == 1:
                 return rows[0]
             if len(rows) > 1:
@@ -1001,7 +1031,7 @@ async def _submit_update(
         .eq("user_id", user_id) \
         .eq("org_id", org_id) \
         .execute()
-    if not result.data:
+    if not result.data or result.data[0].get("archived_at"):
         return {"success": False, "message": "任务不存在或无权修改"}
 
     name = (data.get("name") or "").strip()

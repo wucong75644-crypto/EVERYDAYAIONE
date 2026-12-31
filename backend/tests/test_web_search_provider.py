@@ -315,6 +315,33 @@ async def test_explicit_doubao_mode_without_key_fails_before_any_provider_call()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("count,truncated", [(8, False), (9, True)])
+async def test_legacy_reports_only_valid_source_overflow_without_implying_citations(count, truncated):
+    from services.agent.tool_executor import ToolExecutor
+
+    query = "杭州市气象台 2026年4月1日天气"
+    settings = SimpleNamespace(web_search_provider="legacy", web_search_ark_api_key=None,
+                               kie_api_key="configured", dashscope_api_key=None)
+    urls = [f"https://weather.example/{i}" for i in range(1, count + 1)]
+    sources = [{"url": "not-a-url"}, None, *(
+        {"url": url, "published_at": "2026-04-01"} for url in urls
+    )]
+    legacy = AsyncMock(return_value={"content": "天气预报", "sources": sources})
+    with patch("core.config.get_settings", return_value=settings), \
+         patch("services.agent.web_search_engine.search_with_grounding", legacy):
+        result = await ToolExecutor._web_search(SimpleNamespace(execution_budget=None), {"query": query})
+
+    legacy.assert_awaited_once_with(query)
+    assert result.status == "partial"
+    assert result.metadata["status_reason"] == "sources_unmapped"
+    assert result.metadata["sources_truncated"] is truncated
+    assert [row["url"] for row in result.metadata["sources"]] == urls[:8]
+    assert "2026-04-01" in result.summary and "[S8]" in result.summary and "[S9]" not in result.summary
+    assert ("超过返回上限" in result.summary) is truncated
+    assert "可验证映射" in result.summary and "〔S" not in result.summary
+
+
+@pytest.mark.asyncio
 async def test_legacy_ambiguous_none_is_error_not_empty():
     settings = SimpleNamespace(
         web_search_provider="legacy", web_search_ark_api_key=None,
@@ -456,3 +483,80 @@ async def test_external_cancellation_propagates_and_releases_search_slot():
         assert cancelled.is_set()
         await asyncio.wait_for(slots.acquire(), timeout=0.1)
         slots.release()
+
+
+@pytest.mark.parametrize("url", [
+    "https://user:FAKE_CANARY@example.org/",
+    "https://example.org:65536/test",
+    "https://example.org:0/test",
+    "https://bad host.example/",
+    "https://[invalid/",
+    "https://example.org/\nunsafe",
+    "javascript:alert(1)",
+    "https://example.org/?id=1&%61CCESS%5FToken=FAKE_CANARY&id=2",
+    "https://example.org/?token=a&token=FAKE_CANARY",
+    "https://example.org/?X-Amz-Signature=FAKE_CANARY",
+    "https://example.org/?api-key=FAKE_CANARY",
+    "https://example.org/?x-oss-credential=FAKE_CANARY",
+    "https://example.org/?access_key_secret=FAKE_CANARY",
+    "https://example.org/?secret_access_key=FAKE_CANARY",
+    "https://example.org/#access_token=FAKE_CANARY",
+    "https://example.org/#/view?id=1&xsec_token=FAKE_CANARY",
+    "https://example.org/" + "x" * 1024,
+])
+def test_reject_unsafe_source_links(url):
+    from services.agent.source_links import source_link
+
+    assert not source_link(url, max_chars=1024).url
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["legacy", "doubao", "direct"])
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_withheld_sources_are_partial_and_do_not_shift_citations(path, mixed):
+    from services.agent.tool_executor import ToolExecutor
+    from services.agent.web_search.contracts import SearchSource
+    from services.agent.web_search.service import _search_legacy
+
+    safe = "https://example.org/watch?v=AbC&q=%E4%B8%AD+X&id=3&id=4#chapter-2"
+    urls = ["https://example.org/?access_token=FAKE_CANARY"]
+    if mixed:
+        urls.append(safe)
+    answer = "甲乙" if mixed or path == "legacy" else ""
+    if path == "legacy":
+        payload = {"content": answer, "sources": [{"url": url} for url in urls]}
+        with patch("services.agent.web_search_engine.search_with_grounding", AsyncMock(return_value=payload)):
+            response = await _search_legacy("query", timeout=2)
+    elif path == "doubao":
+        annotations = [
+            {"type": "url_citation", "url": url, "start_index": i, "end_index": i + 1}
+            for i, url in enumerate(urls)
+        ]
+        client = _http_client(_response({"output": [
+            {"type": "web_search_call"},
+            {"type": "message", "content": [
+                {"type": "output_text", "text": answer, "annotations": annotations},
+            ]},
+        ]}))
+        provider = DoubaoSearchProvider(api_key="fixture", base_url="https://example.org", model="fixture")
+        with patch("services.agent.web_search.doubao_provider.httpx.AsyncClient", return_value=client):
+            response = await provider.search("query", timeout=2)
+        assert response.status == "partial"
+    else:
+        response = SearchResponse(answer=answer, sources=tuple(
+            SearchSource(title="", url=url, citation_spans=((i, i + 1),)) for i, url in enumerate(urls)
+        ))
+    with patch("services.agent.web_search.service.search_web", AsyncMock(return_value=response)):
+        result = await ToolExecutor._web_search(SimpleNamespace(execution_budget=None), {"query": "query"})
+    assert result.status == "partial"
+    assert result.metadata["sources_withheld"] and not result.metadata["sources_truncated"]
+    assert "已隐藏" in result.summary and "没有找到" not in result.summary
+    assert "FAKE_CANARY" not in str((result.metadata, result.to_message_content(), result.to_tool_content()))
+    rows = result.metadata["sources"]
+    if mixed:
+        assert len(rows) == 1 and rows[0]["url"] == safe and rows[0]["id"] == "S1"
+        assert safe in result.summary and "[S2]" not in result.summary
+        if path != "legacy":
+            assert "甲乙〔S1〕" in result.summary and rows[0]["citation_spans"] == [[1, 2]]
+    else:
+        assert not rows and "[S1]" not in result.summary

@@ -101,8 +101,8 @@ export function TaskCard({ task, onEdit, onChangeRequested }: Props) {
     try {
       setChangeError('');
       await onChangeRequested('delete', task);
-    } catch {
-      setChangeError('暂时无法生成变更方案，请稍后重试。');
+    } catch (error) {
+      setChangeError(error instanceof ApiRequestError ? error.message : '暂时无法生成变更方案，请稍后重试。');
     } finally {
       setPendingChange(false);
     }

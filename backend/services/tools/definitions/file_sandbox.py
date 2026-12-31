@@ -46,7 +46,10 @@ def build_specs():
     schemas.update((s["function"]["name"], s) for s in code_schemas.build_code_tools())
     return (
         ToolSpec(
-            discovery=(DiscoveryEntry(aliases=('文件搜索', '文件检索')),),
+            discovery=(DiscoveryEntry(
+                aliases=('文件搜索', '文件检索', '搜文件'),
+                purposes=('按文件名查找', '查找附件', '列目录', '查看文件名', '文件列表'),
+            ),),
             name='file_search', capability='workspace.file.search', schema=schemas['file_search'],
             domain='general', availability=ToolAvailability(feature_flags=('file_workspace_enabled',)),
             risk_level='safe', parallelizable=True, cacheable=True,
@@ -65,7 +68,7 @@ def build_specs():
             ),
         ),
         ToolSpec(
-            discovery=(DiscoveryEntry(aliases=('文件分析', '文件读取')),),
+            discovery=(DiscoveryEntry(aliases=('文件分析', '文件读取', '完整结构')),),
             name='file_analyze', capability='platform.file_analyze', schema=schemas['file_analyze'],
             domain='general', availability=ToolAvailability(feature_flags=('file_workspace_enabled',)),
             risk_level='safe', parallelizable=True, cacheable=True,

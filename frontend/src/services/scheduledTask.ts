@@ -5,6 +5,8 @@
  */
 import api, { request, type RequestOwner } from './api';
 import type {
+  ArchivedRun,
+  ArchivedTask,
   ScheduledTask,
   ScheduledSkillChoice,
   TaskRun,
@@ -72,6 +74,13 @@ export const scheduledTaskService = {
     return res.data.data;
   },
 
+  /** 归档只提供摘要，不混入可执行列表。 */
+  async listArchived(view: 'default' | 'mine' | 'dept', deptId?: string): Promise<ArchivedTask[]> {
+    const params = { view, archived: true, ...(view === 'dept' && deptId ? { dept_id: deptId } : {}) };
+    const res = await api.get<ApiResponse<ArchivedTask[]>>(BASE, { params });
+    return res.data.data.filter((task) => task.archived_at);
+  },
+
   /** 任务详情 */
   async get(id: string): Promise<ScheduledTask> {
     const res = await api.get<ApiResponse<ScheduledTask>>(`${BASE}/${id}`);
@@ -85,9 +94,10 @@ export const scheduledTaskService = {
     return res.data.data;
   },
 
-  /** 删除任务 */
-  async delete(id: string): Promise<void> {
-    await api.delete(`${BASE}/${id}`);
+  /** 兼容入口返回变更单，提案不代表删除已生效。 */
+  async delete(id: string): Promise<ChangeSet> {
+    const res = await api.delete<ApiResponse<ChangeSet>>(`${BASE}/${id}`);
+    return res.data.data;
   },
 
   /** 暂停 */
@@ -106,8 +116,8 @@ export const scheduledTaskService = {
   },
 
   /** 执行历史 */
-  async listRuns(id: string, limit = 20): Promise<TaskRun[]> {
-    const res = await api.get<ApiResponse<TaskRun[]>>(`${BASE}/${id}/runs`, {
+  async listRuns(id: string, limit = 20): Promise<Array<TaskRun | ArchivedRun>> {
+    const res = await api.get<ApiResponse<Array<TaskRun | ArchivedRun>>>(`${BASE}/${id}/runs`, {
       params: { limit },
     });
     return res.data.data;

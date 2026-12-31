@@ -223,6 +223,9 @@ def project_derivatives(messages, context, conversation_id):
         if digest(suffix) != proof.get('digest') or not isinstance(proof.get('files'), dict):
             continue
         boundary = ResourceAccessBoundary.from_dict(context.resource_access)
+        # A file grant does not make the conversation's shared staging readable.
+        if not boundary.can_read_workspace:
+            continue
         cache = get_file_cache(conversation_id)
         parts = suffix.split('  <file>')
         for i, block in enumerate(parts[1:], 1):

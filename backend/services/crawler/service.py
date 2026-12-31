@@ -9,14 +9,17 @@ import json
 import shutil
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from loguru import logger
 
 from core.config import get_settings
+from services.agent.source_links import source_link
 from services.crawler.errors import (
-    CrawlerLoginRequiredError,
+    CrawlFailure,
+    CrawlerError,
     CrawlerNotInstalledError,
     CrawlerProcessError,
     CrawlerTimeoutError,
@@ -25,6 +28,7 @@ from services.crawler.models import (
     PLATFORM_NAMES,
     SUPPORTED_PLATFORMS,
     CrawlItem,
+    CrawlPreview,
     CrawlResult,
 )
 
@@ -78,18 +82,13 @@ class CrawlerService:
             CrawlResult 包含爬取结果或错误信息
         """
         if not self.is_available():
-            raise CrawlerNotInstalledError(
-                f"MediaCrawler 未安装，路径：{self._crawler_dir}"
-            )
+            raise CrawlerNotInstalledError(CrawlFailure.DEPENDENCY)
 
         if platform not in SUPPORTED_PLATFORMS:
-            return CrawlResult(
-                platform=platform,
-                error=f"不支持的平台：{platform}，支持：{', '.join(sorted(SUPPORTED_PLATFORMS))}",
-            )
+            return CrawlResult(platform=platform, error=CrawlFailure.INVALID_PLATFORM)
 
         if type(max_notes) is not int or max_notes < 1 or self._max_notes < 1:
-            return CrawlResult(platform=platform, error="最大返回条数及配置上限必须为正整数")
+            return CrawlResult(platform=platform, error=CrawlFailure.INVALID_LIMIT)
         max_notes = min(max_notes, self._max_notes)
         start_time = time.monotonic()
         output_dir = tempfile.mkdtemp(prefix="crawl_")
@@ -103,45 +102,22 @@ class CrawlerService:
                 output_dir=output_dir,
             )
 
-            platform_name = PLATFORM_NAMES.get(platform, platform)
-            kw_str = ",".join(keywords)
+            failure = None
+            try:
+                await self._run_subprocess(cli_args)
+            except CrawlerError as exc:
+                # 超时或异常退出前可能已写入部分可读文件。
+                failure = exc.failure
+
+            result = self._parse_results(output_dir, platform)
+            result.error = failure or result.error
+            result.items = result.items[:max_notes]
+            result.elapsed_seconds = round(time.monotonic() - start_time, 1)
             logger.info(
-                f"CrawlerService start | platform={platform_name} | "
-                f"keywords={kw_str} | max={max_notes} | type={crawl_type}"
+                "CrawlerService | platform={} | valid={} | elapsed={} | error={}",
+                platform, result.total_found, result.elapsed_seconds, result.error,
             )
-
-            stdout, stderr = await self._run_subprocess(cli_args)
-            elapsed = time.monotonic() - start_time
-
-            items = self._parse_results(output_dir, platform)
-
-            logger.info(
-                f"CrawlerService done | platform={platform_name} | "
-                f"items={len(items)} | elapsed={elapsed:.1f}s"
-            )
-
-            return CrawlResult(
-                platform=platform,
-                items=items[:max_notes],
-                total_found=len(items),
-                elapsed_seconds=round(elapsed, 1),
-            )
-
-        except CrawlerTimeoutError:
-            elapsed = time.monotonic() - start_time
-            return CrawlResult(
-                platform=platform,
-                elapsed_seconds=round(elapsed, 1),
-                error=f"爬取超时（{self._timeout}秒），请缩小搜索范围或稍后重试",
-            )
-        except CrawlerLoginRequiredError as e:
-            return CrawlResult(platform=platform, error=str(e))
-        except CrawlerProcessError as e:
-            logger.error(
-                f"CrawlerService error | platform={platform} | "
-                f"code={e.returncode} | stderr={e.stderr[:500]}"
-            )
-            return CrawlResult(platform=platform, error=f"爬虫进程异常：{e.stderr[:200]}")
+            return result
         finally:
             shutil.rmtree(output_dir, ignore_errors=True)
 
@@ -179,70 +155,90 @@ class CrawlerService:
 
         return args
 
-    async def _run_subprocess(
-        self, cli_args: List[str]
-    ) -> tuple[str, str]:
+    async def _run_subprocess(self, cli_args: List[str]) -> None:
         """启动子进程并等待完成"""
         process = await asyncio.create_subprocess_exec(
             *cli_args,
-            stdout=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
             cwd=str(self._crawler_dir),
         )
 
+        # 删除临时目录前收回本次进程。等待退出时保持 stderr 消费，避免 PIPE 填满。
+        communication = asyncio.create_task(process.communicate())
         try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                process.communicate(), timeout=self._timeout
-            )
-        except asyncio.TimeoutError:
-            process.kill()
-            await process.wait()
-            raise CrawlerTimeoutError(self._timeout)
-
-        stdout = stdout_bytes.decode("utf-8", errors="replace")
-        stderr = stderr_bytes.decode("utf-8", errors="replace")
+            _, stderr_bytes = await asyncio.wait_for(asyncio.shield(communication), self._timeout)
+        except (asyncio.CancelledError, TimeoutError) as exc:
+            # 后续取消只中断本次等待。回收任务始终是同一个，目录由 execute 最后清理。
+            cancelled = exc if isinstance(exc, asyncio.CancelledError) else None
+            cleanup = asyncio.create_task(self._reap_process(process, communication))
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError as signal:
+                    cancelled = cancelled or signal
+                except Exception:
+                    break
+            try:
+                cleanup.result()
+            finally:
+                if cancelled is not None:
+                    raise cancelled from None
+            raise CrawlerTimeoutError(self._timeout) from exc
 
         if process.returncode != 0:
-            stderr_lower = stderr.lower()
-            if "login" in stderr_lower or "登录" in stderr:
-                platform_name = PLATFORM_NAMES.get("", "")
-                raise CrawlerLoginRequiredError(platform_name)
-            raise CrawlerProcessError(process.returncode, stderr)
+            raise CrawlerProcessError(process.returncode, stderr_bytes.decode("utf-8", errors="replace"))
 
-        return stdout, stderr
+    @staticmethod
+    async def _reap_process(process: asyncio.subprocess.Process, communication: asyncio.Task) -> None:
+        with suppress(ProcessLookupError):
+            process.kill()
+        try:
+            await process.wait()
+        finally:
+            # 原 communicate 仍在排空 PIPE，不能用第二次读取或提前取消代替。
+            await communication
 
-    def _parse_results(self, output_dir: str, platform: str) -> List[CrawlItem]:
-        """解析 JSON 输出文件"""
-        items: List[CrawlItem] = []
-        output_path = Path(output_dir)
+    def _parse_results(self, output_dir: str, platform: str) -> CrawlResult:
+        """只有成功读取全部内容文件且记录列表为空，才是可信的空结果。"""
+        result = CrawlResult(platform=platform)
+        json_dir = Path(output_dir) / platform / "json"
+        files = sorted(json_dir.glob("*contents*.json"))
+        if not files:
+            result.error = CrawlFailure.MISSING_OUTPUT
 
-        # MediaCrawler 输出路径: {save_data_path}/{platform}/json/search_contents_{date}.json
-        json_dir = output_path / platform / "json"
-        if not json_dir.exists():
-            logger.warning(f"JSON output dir not found: {json_dir}")
-            return items
-
-        for json_file in json_dir.glob("*contents*.json"):
+        for json_file in files:
             try:
                 raw_items = json.loads(json_file.read_text(encoding="utf-8"))
-                if not isinstance(raw_items, list):
-                    raw_items = [raw_items]
-                for raw in raw_items:
-                    item = self._normalize_item(raw, platform)
-                    if item:
-                        items.append(item)
-            except (json.JSONDecodeError, OSError) as e:
-                logger.warning(f"Failed to parse {json_file}: {e}")
+            except (ValueError, OSError, RecursionError):
+                result.error = CrawlFailure.INVALID_OUTPUT
+                continue
+            if not isinstance(raw_items, list):
+                raw_items = [raw_items]
+            for raw in raw_items:
+                item = self._normalize_item(raw, platform)
+                if item is None:
+                    result.error = CrawlFailure.INVALID_OUTPUT
+                else:
+                    result.items.append(item)
 
-        return items
+        result.total_found = len(result.items)
+        return result
 
     def _normalize_item(self, raw: Dict, platform: str) -> Optional[CrawlItem]:
         """将各平台原始数据标准化为 CrawlItem"""
-        title = raw.get("title") or raw.get("desc", "")
-        if not title:
+        if not isinstance(raw, dict):
+            return None
+        title = raw.get("title") or raw.get("desc")
+        if not isinstance(title, str) or not title.strip():
             return None
 
-        content = raw.get("desc", "") or raw.get("content", "")
+        content = raw.get("desc") or raw.get("content") or ""
+        if not isinstance(content, str) or any(
+            raw.get(key) and not isinstance(raw[key], str)
+            for key in ("image_list", "tag_list", "nickname", "note_url", "url")
+        ):
+            return None
 
         # 图片列表：多平台字段名不同
         images_str = raw.get("image_list", "")
@@ -258,6 +254,7 @@ class CrawlerService:
         return CrawlItem(
             platform=platform,
             title=title[:255],
+            title_truncated=len(title) > 255,
             content=content[:2000],
             author=raw.get("nickname", ""),
             url=url,
@@ -272,17 +269,29 @@ class CrawlerService:
         )
 
     def format_for_brain(self, items: List[CrawlItem], max_chars: int = 4000) -> str:
-        """格式化为大脑可读文本"""
+        """格式化为大脑可读文本。"""
+        return self.format_preview(items, max_chars).summary
+
+    def format_preview(self, items: List[CrawlItem], max_chars: int = 4000) -> CrawlPreview:
+        """展示数量及裁剪事实与正文在同一处计算。"""
         if not items:
-            return "未找到相关内容"
+            return CrawlPreview("未找到相关内容", 0, False)
+
+        # 外部资料只能占本字段所在行，正文中的换行不能伪造下一条记录或来源栏。
+        def inline(text: str) -> str:
+            return " ".join(text.splitlines())
 
         platform_name = PLATFORM_NAMES.get(items[0].platform, items[0].platform)
-        lines = [f"从{platform_name}找到 {len(items)} 条结果：\n"]
+        header = f"{platform_name}本次返回 {len(items)} 条结果。仅展示平台资料，未核验链接可达性和帖子内容。"
+        if len(header) > max_chars:
+            return CrawlPreview("结果未显示"[:max(0, max_chars)], 0, True)
+        lines = [header]
+        used = len(header)
+        displayed = 0
+        truncated = False
 
         for i, item in enumerate(items, 1):
-            entry = f"{i}. 【{item.title}】\n"
-            if item.author:
-                entry += f"   作者：{item.author}"
+            entry = f"{i}. 【{inline(item.title)}】\n"
             stats = []
             if item.liked_count:
                 stats.append(f"赞{item.liked_count}")
@@ -290,24 +299,34 @@ class CrawlerService:
                 stats.append(f"藏{item.collected_count}")
             if item.comment_count:
                 stats.append(f"评{item.comment_count}")
-            if stats:
-                entry += f" | {'/'.join(stats)}"
-            entry += "\n"
+            if item.author or stats:
+                author = f"作者：{inline(item.author)}" if item.author else ""
+                entry += " | ".join(filter(None, [author, "/".join(stats)])) + "\n"
             if item.content and item.content != item.title:
-                preview = item.content[:200]
+                preview = inline(item.content[:200])
                 if len(item.content) > 200:
+                    truncated = True
                     preview += "..."
-                entry += f"   {preview}\n"
-            if item.url:
-                entry += f"   链接：{item.url}\n"
+                entry += f"摘要：{preview}\n"
 
-            # 字符数限制
-            if len("\n".join(lines)) + len(entry) > max_chars:
-                lines.append(f"\n...还有 {len(items) - i + 1} 条结果未显示")
+            if item.url:
+                url = source_link(item.url).url
+                entry += f"来源链接：{url}" if url else "来源链接已隐藏，无法通过该链接核验。"
+            else:
+                entry += "来源链接：未提供"
+
+            # 只展示完整记录，不能截断来源网址。
+            if used + 1 + len(entry) > max_chars:
+                omitted = f"...还有 {len(items) - displayed} 条结果未显示"
+                if used + 1 + len(omitted) <= max_chars:
+                    lines.append(omitted)
                 break
             lines.append(entry)
+            used += 1 + len(entry)
+            displayed += 1
+            truncated |= item.title_truncated
 
-        return "\n".join(lines)
+        return CrawlPreview("\n".join(lines), displayed, truncated or displayed < len(items))
 
 
 def _safe_int(value) -> int:
@@ -316,5 +335,5 @@ def _safe_int(value) -> int:
         return 0
     try:
         return int(value)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return 0

@@ -65,6 +65,7 @@ def test_revoke(v3_db):
     handle=run.execute('outline',{'root_handle':root})['items'][0]['handle']
     run.execute('read',{'root_handle':root,'item_handles':[handle]})
     owner.command(command('set_member',{'container_id':obj['container_id'],'user_id':actors[1],'role':'viewer','status':'removed'}))
+    with pytest.raises(AppException):run.execute('outline',{'root_handle':root})
     with pytest.raises(AppException):run.execute('read',{'root_handle':root,'item_handles':[handle]})
     with pytest.raises(AppException):run.revalidate()
 
@@ -131,6 +132,154 @@ def test_reference_scope_rules_and_real_tool_handler(v3_db):
     assert result['items'][0]['rules'][0]['body']=='仅支持签收后七天内退货'
     assert not result['coverage']['full_framework_ready']
     with pytest.raises(AppException):run.execute('follow_reference',{'root_handle':root,'link_handle':str(uuid4())})
+
+
+@pytest.mark.asyncio
+async def test_reference_source_receipt_public_refusal(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from services.agent.tool_executor import ToolExecutor
+
+    cursor = Mock()
+    cursor.fetchone.return_value = None
+    source = dict(type='object', id='a', root_handle='r', handle='private-source')
+    link = dict(handle='private-link', root_handle='r', source_object_id='a', target_object_id='x')
+    run = KnowledgeRun(SimpleNamespace(cursor=lambda: nullcontext(cursor)), 'snap',
+                       dict(roots=[{'handle':'r'}], items=[source], refs=[], links=[link]))
+    monkeypatch.setattr(run, '_retrieval_charge', lambda *a: None)
+    authorize = Mock()
+    monkeypatch.setattr(run, '_authorize', authorize)
+    executor = SimpleNamespace(knowledge_run=run, personal_context_allowed=True)
+    args = dict(root_handle='r', link_handle='private-link')
+    handle = ToolExecutor._knowledge_handler(executor, 'follow_reference')
+    result = await handle(args)
+    authorize.assert_called_once_with(cursor, source)
+    assert cursor.execute.call_args.args[1] == ('snap', 'private-source')
+    assert result.status == 'error' and result.metadata == {'retryable': False}
+    assert result.summary == result.error_message and '来源回执' in result.summary
+    assert 'private' not in str(result) and not getattr(run, 'knowledge_used', False)
+
+    from services.knowledge_workspace.chat import MissingReferenceSourceReceipt
+    code = 'KNOWLEDGE_READ_REFERENCE_SOURCE_FIRST'
+    for action, error in (
+        ('follow_reference', AppException(code, 'private')),
+        ('follow_reference', MissingReferenceSourceReceipt('OTHER', 'private')),
+        ('read', MissingReferenceSourceReceipt(code, 'private')),
+    ):
+        authorize.side_effect = error
+        with pytest.raises(AppException) as caught:
+            if action == 'read':
+                monkeypatch.setattr(run, 'execute', Mock(side_effect=error))
+                await ToolExecutor._knowledge_handler(executor, action)(args)
+            else:
+                await handle(args)
+        assert caught.value is error
+
+
+@pytest.mark.asyncio
+async def test_reference_blank_handle_public_refusal(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from services.agent.tool_executor import ToolExecutor
+
+    run = KnowledgeRun(SimpleNamespace(cursor=lambda: nullcontext(Mock())), 'snap',
+                       dict(roots=[{'handle':'r'}], items=[], refs=[], links=[{'handle':'ok','root_handle':'r'}]))
+    monkeypatch.setattr(run, '_retrieval_charge', lambda *a: None)
+    executor = SimpleNamespace(knowledge_run=run, personal_context_allowed=True)
+    handle = ToolExecutor._knowledge_handler(executor, 'follow_reference')
+    for key in ('', '  ', '\t'):
+        result = await handle(dict(root_handle='r', link_handle=key))
+        assert result.status == 'error' and result.metadata == {'retryable': False}
+        assert result.summary == result.error_message and 'links' in result.summary
+        assert not getattr(run, 'knowledge_used', False)
+    for args in ({'root_handle':'r'}, {'root_handle':'r','link_handle':' ok '},
+                 {'root_handle':'other','link_handle':''}):
+        with pytest.raises(AppException) as error:
+            await handle(args)
+        assert error.value.code == 'KNOWLEDGE_NOT_FOUND'
+    monkeypatch.setattr(run, '_retrieval_charge', lambda *a: {'stop_reason': 'budget_exhausted'})
+    assert run.execute('follow_reference', {'root_handle':'r','link_handle':''}) == {'stop_reason':'budget_exhausted'}
+
+    from services.knowledge_workspace.chat import BlankReferenceHandle
+    code = 'KNOWLEDGE_BLANK_REFERENCE_HANDLE'
+    for action, args, error in (
+        ('follow_reference', {'link_handle':''}, AppException(code, 'private')),
+        ('follow_reference', {'link_handle':''}, BlankReferenceHandle('OTHER', 'private')),
+        ('follow_reference', {}, BlankReferenceHandle(code, 'private')),
+        ('follow_reference', {'link_handle':'x'}, BlankReferenceHandle(code, 'private')),
+        ('read', {'link_handle':''}, BlankReferenceHandle(code, 'private')),
+    ):
+        monkeypatch.setattr(run, 'execute', Mock(side_effect=error))
+        with pytest.raises(AppException) as raised:
+            await ToolExecutor._knowledge_handler(executor, action)(args)
+        assert raised.value is error
+
+
+def test_reference_hop_provenance_and_rollback(monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    receipts = [('A', 'outline_seen')]
+    visible = {'a', 'b', 'c'}
+    class Cursor:
+        def execute(self, sql, params):
+            if sql.startswith('SELECT id FROM public.kb_objects'):
+                self.row = {'id':params[0]} if params[0] in visible else None
+            elif sql.startswith('SELECT 1 FROM public.kb_read_receipts'):
+                assert params[0] == 'snap'
+                self.row = next(({'exists':1} for handle, state in receipts
+                                 if handle == params[1] and ('reference_followed' not in sql
+                                                             or state == 'reference_followed')), None)
+            elif sql.startswith('INSERT INTO public.kb_read_receipts'):
+                receipts.append((params[1], params[2]))
+            else:
+                raise AssertionError(sql)
+
+        def fetchone(self):
+            return self.row
+
+    @contextmanager
+    def cursor():
+        count = len(receipts)
+        try:
+            yield Cursor()
+        except Exception:
+            del receipts[count:]
+            raise
+
+    items = [dict(id=i, handle=i.upper(), title='同名', type='object', revision=1, root_handle='r',
+                  reference_only=i!='a') for i in 'abc']
+    links = [dict(handle=a+b, source_object_id=a, target_object_id=b, relation_type='reference',
+                  root_handle='r') for a,b in ('ab','ba','ac','ad')]
+    run = KnowledgeRun(SimpleNamespace(cursor=cursor), 'snap',
+                       dict(roots=[{'handle':'r'},{'handle':'other'}], refs=[], items=items, links=links))
+    monkeypatch.setattr(run, '_retrieval_charge', lambda *args: None)
+
+    def follow(link, root='r'):
+        return run.execute('follow_reference', dict(root_handle=root, link_handle=link))
+
+    for link, root in [('ab','other'), ('missing','r'), ('ad','r')]:
+        with pytest.raises(AppException):
+            follow(link,root)
+    assert receipts == [('A','outline_seen')]
+    first = follow('ab')
+    assert (first['snapshot_id'], first['root_handle'], first['link_handle']) == ('snap','r','ab')
+    assert (first['source_handle'], first['relation_type'], first['item_handle']) == ('A','reference','B')
+    assert not first['target_previously_followed'] and 'object=b' in first['source']['url']
+    assert receipts == [('A','outline_seen'), ('B','reference_followed')]
+    assert not follow('ba')['target_previously_followed']  # A had only been listed.
+    assert follow('ab')['target_previously_followed']
+    previous = receipts.copy()
+    for denied in ('c','a'):
+        visible.remove(denied)
+        with pytest.raises(AppException) as error:
+            follow('ac')
+        assert error.value.code == 'KNOWLEDGE_NOT_FOUND' and receipts == previous
+        visible.add(denied)
+    monkeypatch.setattr(run, '_retrieval_charge', lambda *args: {'stop_reason':'budget_exhausted'})
+    assert follow('ac') == {'stop_reason':'budget_exhausted'} and receipts == previous
 
 
 @pytest.mark.asyncio
@@ -518,3 +667,261 @@ def test_default_preparation_query_comparison_uses_same_native_source(current_sn
     assert metrics['deferred']['sql_calls']<metrics['baseline']['sql_calls']
     # Component-local loopback evidence, not a live-provider or page latency SLO.
     print('LOCAL_PREPARATION_COMPARISON '+json.dumps(metrics))
+
+
+@pytest.fixture
+def read_range_run(monkeypatch):
+    """Only synthetic snapshot data. Keep the real cursor, receipt and coverage logic."""
+    from unittest.mock import MagicMock
+    from services.knowledge_workspace import chat, navigation
+
+    item = dict(type='file', id='obj', handle='file', root_handle='r', title='附件',
+                binding_id='binding', revision=9, version_id='v9')
+    owner = dict(type='object', id='obj', handle='node', root_handle='r', title='节点', revision=2)
+    item['parent_id'] = owner['id']
+    run = KnowledgeRun(MagicMock(), 'snap', dict(roots=[{'handle':'r'}], refs=[],
+                       items=[item, owner], cursor_key='synthetic', read_protocol='hierarchical-v1'))
+    cursor = run.repo.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = {'enabled':False, 'id':'obj', 'version':{'version_id':'v9'}}
+    monkeypatch.setattr(chat, 'check_roots', lambda *a, **kw: None)
+    monkeypatch.setattr(navigation, 'guard_read', lambda *a: None)
+    monkeypatch.setattr(navigation, 'entered', lambda *a: {})
+    view = {'text_status':'ready', 'extracted_text':'样本'}
+    monkeypatch.setattr(run, '_file_view', lambda *a: view)
+    return run, cursor, view, {'root_handle':'r', 'item_handles':['file']}
+
+
+@pytest.mark.parametrize('status,text,expected', [
+    ('ready', '完整', 'complete'), ('truncated', '可见部分', 'partial'),
+    ('failed', '', 'unavailable'), ('unsupported', '', 'unavailable'),
+])
+def test_file_read_range_matches_receipt(read_range_run, status, text, expected):
+    run, cursor, view, args = read_range_run
+    view.update(text_status=status, extracted_text=text)
+    result = run.execute('read', args)
+    receipt, = [c.args[1] for c in cursor.execute.call_args_list
+                if c.args[0].startswith('INSERT INTO public.kb_read_receipts')]
+    state = 'body_complete' if expected == 'complete' else 'body_partial'
+    assert receipt == ('snap', 'file', state, 0, len(text))
+    item, = result['items']
+    assert item['status'] == expected and item['body'] == text and not item['next_cursor']
+    assert (item['start_offset'], item['end_offset']) == (0, len(text))
+    assert result['coverage']['complete'] is (expected == 'complete')
+    assert 'workspace_path' not in item
+
+
+def test_read_range_tail_and_revalidation(read_range_run):
+    run, cursor, view, args = read_range_run
+    view['extracted_text'] = '甲' * 8000 + '乙' * 8000 + '末段'
+    first = run.execute('read', args)['items'][0]
+    middle = run.execute('read', dict(args, cursor=first['next_cursor']))['items'][0]
+    resume = dict(args, cursor=middle['next_cursor'])
+    result = run.execute('read', resume)
+    last, = result['items']
+    assert not last['next_cursor'] and not result['coverage']['complete']
+    assert first['body'] + middle['body'] + last['body'] == view['extracted_text']
+    for page, start in zip((first, middle, last), (0, 8000, 16000)):
+        assert page['source']['revision'] == 9 and page['status'] == 'partial'
+        assert (page['start_offset'], page['end_offset']) == (start, start + len(page['body']))
+    cursor.fetchall.return_value = [{'item_handle':'file', 'start_offset':p['start_offset'],
+                                     'end_offset':p['end_offset']} for p in (first, last)]
+    cursor.fetchone.return_value['body'] = '节点'
+    cursor.fetchall.return_value.append(dict(item_handle='node', start_offset=0, end_offset=2))
+    assert not run._coverage(cursor, run.snapshot['items'])['full_framework_ready']
+    cursor.fetchall.return_value.insert(1, dict(item_handle='file', start_offset=8000, end_offset=16000))
+    assert run._coverage(cursor, run.snapshot['items'])['full_framework_ready']
+    with pytest.raises(AppException, match='分页条件'):
+        run.execute('read', dict(resume, context=True))
+    cursor.execute.reset_mock()
+    for version in ({'version_id':'v10'}, None):
+        cursor.fetchone.return_value['version'] = version
+        with pytest.raises(AppException) as error:
+            run.execute('read', resume)
+        assert error.value.code == 'KNOWLEDGE_NOT_FOUND'
+    assert not any(c.args[0].startswith('INSERT INTO public.kb_read_receipts')
+                   for c in cursor.execute.call_args_list)
+
+
+@pytest.mark.parametrize('state,start,end,shown', [
+    ('file_materialized', 0, 0, False), ('body_partial', 0, 0, False),
+    ('body_complete', 0, 0, False), ('body_partial', 1, 2, True),
+    ('body_complete', 0, 2, True),
+])
+def test_read_range_footer_requires_body_text(read_range_run, state, start, end, shown):
+    run, cursor, _, _ = read_range_run
+    row = dict(item_handle='file', start_offset=start, end_offset=end)
+
+    def fetch():
+        sql = cursor.execute.call_args.args[0]
+        if 'state IN' in sql:
+            if f"'{state}'" not in sql or ('end_offset>start_offset' in sql.replace(' ', '') and end <= start):
+                return []
+        return [row]
+
+    cursor.fetchall.side_effect = fetch
+    footer = run.evidence_footer()
+    assert ('本次实际读取' in footer) is shown
+    assert ('尚未读取' in footer) is not shown
+    assert ('/knowledge?' in footer) is shown
+
+
+@pytest.mark.asyncio
+async def test_read_cursor_refusal_is_safe_and_does_not_materialize(read_range_run, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from services.agent.tool_executor import ToolExecutor
+
+    run, cursor, view, args = read_range_run
+    view['extracted_text'] = '字' * 8001
+    token = run.execute('read', args)['items'][0]['next_cursor']
+    cursor.execute.reset_mock()
+    materialize = Mock(side_effect=AssertionError('unexpected materialization'))
+    monkeypatch.setattr('services.knowledge_workspace.materialize.materialize', materialize)
+    executor = SimpleNamespace(knowledge_run=run, personal_context_allowed=True)
+    handle = ToolExecutor._knowledge_handler(executor, 'read')
+    for invalid in (dict(args, cursor=token, context=True), dict(args, cursor='bad-secret'),
+                    dict(args, cursor=token, item_handles=['file','file'])):
+        result = await handle(dict(invalid, materialize=True))
+        assert result.status == 'error' and result.metadata['retryable'] is False
+        assert result.summary == result.error_message == '分页条件已改变或游标无效。保持原查询条件继续，或省略cursor重新查询。'
+        assert not getattr(run, 'knowledge_used', False)
+    materialize.assert_not_called()
+    assert not any(c.args[0].startswith('INSERT INTO public.kb_read_receipts')
+                   for c in cursor.execute.call_args_list)
+    result = await handle(dict(args, cursor=token))
+    assert result.status == 'success' and run.knowledge_used
+    assert json.loads(result.summary)['items'][0]['body'] == '字'
+
+
+@pytest.mark.asyncio
+async def test_cursor_refusal_does_not_swallow_other_errors(read_range_run, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from services.agent.tool_executor import ToolExecutor
+    from services.knowledge_workspace.chat import InvalidKnowledgeCursor
+
+    run, _, _, args = read_range_run
+    executor = SimpleNamespace(knowledge_run=run, personal_context_allowed=True)
+    for action, error in (
+        ('read', AppException('KNOWLEDGE_INVALID_CURSOR', 'ordinary fault')),
+        ('read', InvalidKnowledgeCursor('OTHER_ERROR', 'other fault')),
+        ('outline', InvalidKnowledgeCursor('KNOWLEDGE_INVALID_CURSOR', 'other action')),
+        ('search', InvalidKnowledgeCursor('KNOWLEDGE_INVALID_CURSOR', 'other action')),
+    ):
+        monkeypatch.setattr(run, 'execute', Mock(side_effect=error))
+        with pytest.raises(AppException) as caught:
+            await ToolExecutor._knowledge_handler(executor, action)(args)
+        assert caught.value is error and not getattr(run, 'knowledge_used', False)
+    monkeypatch.setattr(run, 'execute', Mock(side_effect=InvalidKnowledgeCursor(
+        'KNOWLEDGE_INVALID_CURSOR', 'private-detail')))
+    result = await ToolExecutor._knowledge_handler(executor, 'read')(args)
+    assert result.status == 'error' and 'private-detail' not in str(result)
+    assert not getattr(run, 'knowledge_used', False)
+
+
+@pytest.mark.parametrize('duplicate', [False, True])
+def test_attachment_owner_must_be_unique_in_root(read_range_run, duplicate):
+    run, cursor, _, args = read_range_run
+    owner = run.snapshot['items'][1]
+    run.snapshot['items'].append(dict(owner, root_handle='foreign', handle='unrelated'))
+    if duplicate:
+        run.snapshot['items'].append(dict(owner, handle='duplicate'))
+    else:
+        run.snapshot['items'].remove(owner)
+    with pytest.raises(AppException) as error:
+        run.execute('read', args)
+    assert error.value.code == 'KNOWLEDGE_NOT_FOUND'
+    assert not any(c.args[0].startswith('INSERT INTO public.kb_read_receipts')
+                   for c in cursor.execute.call_args_list)
+
+
+@pytest.mark.parametrize('sequence', ['direct', 'node_first', 'mixed'])
+@pytest.mark.parametrize('case', ['normal', 'long', 'revoked'])
+def test_attachment_owner_ancestor_rule(read_range_run, monkeypatch, sequence, case):
+    from services.knowledge_workspace import navigation
+
+    run, cursor, _, args = read_range_run
+    file, node = run.snapshot['items']
+    node['parent_id'] = 'parent'
+    parent = dict(node, id='parent', handle='parent', parent_id='root')
+    rule = dict(node, id='rule', handle='rule', kind='rule', revision=4, title='规则')
+    run.snapshot['items'].extend([parent, rule, dict(rule, id='other', handle='other', parent_id='sibling'),
+                                  dict(node, root_handle='foreign', handle='foreign', parent_id='sibling')])
+    monkeypatch.setattr(navigation, 'reveal', lambda *a: None)
+    text = '限制' * (2100 if case == 'long' else 2)
+
+    def fetch():
+        sql, *params = cursor.execute.call_args.args
+        if sql.startswith('SELECT id FROM public.kb_objects') and params[0][0] == 'rule' and case == 'revoked':
+            return None
+        if sql.startswith('SELECT body FROM public.kb_object_versions'):
+            return {'body': {('obj', 2): '节点', ('rule', 4): text}[params[0]]}
+        return {'enabled': False, 'id': 'obj', 'version': {'version_id': 'v9'}}
+
+    cursor.fetchone.side_effect = fetch
+    if sequence == 'mixed':
+        args = dict(args, item_handles=['node', 'file'])
+    if sequence == 'node_first':
+        if case == 'revoked':
+            with pytest.raises(AppException):
+                run.execute('read', dict(args, item_handles=['node']))
+        else:
+            assert run.execute('read', dict(args, item_handles=['node']))['items'][0]['rules']
+        cursor.execute.reset_mock()
+    if case == 'revoked':
+        with pytest.raises(AppException) as error:
+            run.execute('read', args)
+        assert error.value.code == 'KNOWLEDGE_NOT_FOUND'
+        return
+    result = run.execute('read', args)
+    if sequence == 'mixed':
+        first, item = result['items']
+        assert first['content_scope'] == 'node_only' and first['source']['revision'] == 2
+        assert first['body'] == '节点' and first['rules'] == item['rules']
+    else:
+        item, = result['items']
+    budget = 4000 // len(args['item_handles'])
+    shown, = item['rules']
+    assert item['body'] == '样本' and item['source']['revision'] == 9
+    assert shown['source']['revision'] == 4 and shown['handle'] == 'rule'
+    assert shown['body'] == text[:budget] and shown['truncated'] is (case == 'long')
+    assert item['rules_complete'] is result['coverage']['complete'] is (case == 'normal')
+    state = 'body_partial' if case == 'long' else 'body_complete'
+    assert ('snap', 'rule', state, 0, len(text[:budget])) in [
+        c.args[1] for c in cursor.execute.call_args_list if c.args[0].startswith('INSERT INTO public.kb_read_receipts')]
+
+
+def test_read_projects_only_authorized_object_links(read_range_run, monkeypatch):
+    run, cursor, _, args = read_range_run
+    file, node = run.snapshot['items']
+    link = dict(handle='edge', root_handle='r', source_object_id='obj',
+                target_object_id='hidden-target', relation_type='reference')
+    run.snapshot['links'] = [link, dict(link, root_handle='foreign', handle='other-root'),
+                             dict(link, source_object_id='other', handle='other-source')]
+    cursor.fetchone.return_value['body'] = '来源'
+    result = run.execute('read', dict(args, item_handles=['node', 'file']))
+    shown, attachment = result['items']
+    assert shown['links'] == [{'handle': 'edge', 'relation_type': 'reference'}]
+    assert 'hidden-target' not in str(result) and not attachment.get('links')
+    assert any(c.args[0].startswith('INSERT INTO public.kb_read_receipts') and c.args[1][1] == 'node'
+               for c in cursor.execute.call_args_list)
+    node.update(support_only=True, rule_for=['obj'])
+    assert not run.execute('read', dict(args, item_handles=['node']))['items'][0].get('links')
+    node.update(support_only=False, reference_only=True)
+    authorized = cursor.fetchone.return_value
+    cursor.fetchone.side_effect = lambda: (
+        None if 'reference_followed' in cursor.execute.call_args.args[0] else authorized
+    )
+    with pytest.raises(AppException) as error:
+        run.execute('read', dict(args, item_handles=['node']))
+    assert error.value.code == 'KNOWLEDGE_FOLLOW_REFERENCE_FIRST'
+    cursor.fetchone.side_effect = None
+    assert run.execute('read', dict(args, item_handles=['node']))['items'][0]['links'] == shown['links']
+    generated = dict(node, type='generated', handle='derived', reference_only=False,
+                     generation_id='g', chunk_id='chunk')
+    run.snapshot['items'].append(generated)
+    monkeypatch.setattr(run, '_generated_document', lambda *a: {})
+    monkeypatch.setattr(run, '_generated_text', lambda *a: '派生文字')
+    assert not run.execute('read', dict(args, item_handles=['derived']))['items'][0].get('links')
+    monkeypatch.setattr(run, '_retrieval_charge', lambda *a: {'stop_reason': 'budget_exhausted'})
+    assert run.execute('read', dict(args, item_handles=['node'])) == {'stop_reason': 'budget_exhausted'}

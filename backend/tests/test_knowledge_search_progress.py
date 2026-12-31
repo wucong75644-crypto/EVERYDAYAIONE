@@ -130,3 +130,137 @@ def test_snippet_only_citations_cannot_bypass_fixed_source_url_validation(derive
  normalized=run.normalize_citations('[正确]('+url+') [错误]('+bad+')')
  assert url in normalized and bad not in normalized and '来源未核验' in normalized
  assert '尚未读取' in run.evidence_footer()
+
+
+def test_optional_routing_signals_are_not_execution_orders():
+    from services.knowledge_workspace.answer_plan import message
+    from services.knowledge_workspace.navigation import INSTRUCTIONS
+    from services.tools.definitions.knowledge import build_specs
+
+    step = {'tool': 'knowledge_read', 'item_handles': ['leaf']}
+    packet = message({'reason': 'hierarchical_route', 'path': [], 'scope': 'root',
+                      'items': [{'next_step': step}]})['content']
+    definition = next(s for s in build_specs() if s.name == 'knowledge_search')
+    assert '先outline' not in INSTRUCTIONS
+    assert '逐项执行' not in packet and 'knowledge_read' in packet
+    assert '可选' in definition.schema['function']['description']
+    state = {}
+    route = feedback(state, 'root', None, True, {'mode': 'route'}, result(['leaf']))
+    assert '目录' in route['search_guidance'] and 'search_progress' not in state
+    hit = feedback(state, 'root', None, True, {}, result(['leaf']))
+    assert '必须read' not in hit['search_guidance'] and '正文' in hit['search_guidance']
+
+
+@pytest.mark.parametrize('hierarchical,mode,coverage', [
+    (True, 'evidence', 'outline_only'),
+    (False, 'route', 'outline_only'),
+    (False, 'evidence', 'snippets_only'),
+])
+def test_search_scope_facts(monkeypatch, hierarchical, mode, coverage):
+    from unittest.mock import MagicMock
+    from services.knowledge_workspace import chat, navigation
+
+    parent = dict(id='0', handle='scope', type='object', root_handle='root', title='目录')
+    item = dict(id='1', parent_id='0', handle='leaf', type='object', root_handle='root', title='样本', revision=3)
+    snapshot = dict(refs=[], roots=[{'handle':'root'}], items=[parent, item], links=[])
+    if hierarchical:
+        snapshot['read_protocol'] = 'hierarchical-v1'
+    run = chat.KnowledgeRun(MagicMock(), 'snapshot', snapshot)
+    monkeypatch.setattr(chat, 'check_roots', lambda *a, **kw: None)
+    monkeypatch.setattr(navigation, 'reveal', lambda *a: None)
+    monkeypatch.setattr(navigation, 'pending', lambda *a: [])
+    monkeypatch.setattr(run, '_retrieval_charge', lambda *a: None)
+    monkeypatch.setattr(run, '_authorize', lambda *a: None)
+    monkeypatch.setattr(run, '_receipt', lambda *a: None)
+    monkeypatch.setattr(chat, 'record_search_progress', lambda *a: feedback({}, *a[2:]))
+    monkeypatch.setattr(run, '_text', lambda *a: '正文样本')
+    monkeypatch.setattr(run, '_search_candidates', lambda *a: ([item], 'scope'))
+    args = dict(root_handle='root', query='样本', mode=mode, scope_handle='scope')
+    hit = run.execute('search', args)
+    assert hit['coverage'] == coverage and hit['scope_handle'] == 'scope'
+    assert hit['snapshot_id'] == 'snapshot' and hit['items'][0]['revision'] == 3
+    assert ('正文样本' in hit['items'][0]['excerpt']) == (coverage == 'snippets_only')
+    if hierarchical:
+        assert hit['next_step']['item_handles'] == ['leaf']
+        assert '可选' in hit['search_guidance'] and '执行next_step' not in str(hit)
+    monkeypatch.setattr(run, '_search_candidates', lambda *a: ([], 'scope'))
+    miss = run.execute('search', args)
+    assert miss['stop_reason'] == 'not_found_in_scope'
+    if coverage == 'snippets_only':
+        run._semantic_degraded = True
+        degraded = run.execute('search', args)
+        assert degraded['retrieval_status'] == 'semantic_unavailable'
+        assert degraded['stop_reason'] is None
+
+
+@pytest.mark.asyncio
+async def test_route_closure_and_steer_recheck_access(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from core.exceptions import AppException
+    from services.knowledge_workspace import answer_plan, chat
+
+    item = {'handle': 'leaf', 'root_handle': 'root'}
+    run = chat.KnowledgeRun(MagicMock(), 'snapshot', dict(roots=[{'handle':'root'}], refs=[], items=[item]))
+    plan = {'reason':'hierarchical_route', 'items':[{'next_step':{'item_handles':['leaf']}}]}
+    prepared = SimpleNamespace(messages=[answer_plan.message(dict(plan, path=[], scope='root'))],
+                               knowledge_answer_plan=plan)
+    cursor = run.repo.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = {'state': {'directory_navigation': {'plan':plan}}}
+    monkeypatch.setattr(chat, 'check_roots', lambda *a, **kw: None)
+    monkeypatch.setattr(run, '_authorize', lambda *a: None)
+    monkeypatch.setattr(run, '_text', lambda *a: 'abcd')
+    cursor.fetchall.return_value = [{'item_handle':'leaf', 'start_offset':2, 'end_offset':4}]
+    await answer_plan.refresh_route(prepared, run)
+    assert not run._retrieval_closed
+    cursor.fetchall.return_value.append({'item_handle':'leaf', 'start_offset':0, 'end_offset':2})
+    await answer_plan.refresh_route(prepared, run)
+    assert run._retrieval_closed and prepared.messages[-1]['content'].startswith(answer_plan.CHECKPOINT_PREFIX)
+    run.repo.cursor.reset_mock()
+    with pytest.raises(AppException) as exc:
+        run.execute('search', {'root_handle':'root', 'query':'原问题'})
+    assert exc.value.code == 'KNOWLEDGE_ANSWER_PHASE'
+    run.repo.cursor.assert_not_called()
+    answer_plan.invalidate_for_steer(prepared, run)
+    assert not run._retrieval_closed
+    assert not any(m['content'].startswith(answer_plan.CHECKPOINT_PREFIX) for m in prepared.messages)
+    monkeypatch.setattr(run, '_retrieval_charge', lambda *a: None)
+    monkeypatch.setattr(chat, 'check_roots', lambda *a, **kw: chat.unavailable())
+    with pytest.raises(AppException) as exc:
+        run.execute('search', {'root_handle':'root', 'query':'追加问题'})
+    assert exc.value.code == 'KNOWLEDGE_NOT_FOUND'
+
+
+@pytest.mark.asyncio
+async def test_search_cursor_public_refusal(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from core.exceptions import AppException
+    from services.agent.tool_executor import ToolExecutor
+    from services.knowledge_workspace.chat import KnowledgeRun
+
+    run = KnowledgeRun(SimpleNamespace(cursor=lambda: nullcontext(Mock())), 'snap',
+                       dict(roots=[{'handle': 'r'}], items=[], refs=[], cursor_key='local'))
+    monkeypatch.setattr(run, '_retrieval_charge', lambda *a: None)
+    executor = SimpleNamespace(knowledge_run=run, personal_context_allowed=True)
+    args = dict(root_handle='r', query='private-query', cursor='private-cursor')
+    handle = ToolExecutor._knowledge_handler(executor, 'search')
+    result = await handle(args)
+    assert result.status == 'error' and result.metadata == {'retryable': False}
+    assert result.summary == result.error_message and '省略cursor' in result.summary
+    assert 'private' not in str(result) and not getattr(run, 'knowledge_used', False)
+
+    from services.knowledge_workspace.chat import InvalidKnowledgeCursor
+    code = 'KNOWLEDGE_INVALID_CURSOR'
+    for action, values, error in (
+        ('search', args, AppException(code, 'private')),
+        ('search', args, InvalidKnowledgeCursor('OTHER', 'private')),
+        ('search', {}, InvalidKnowledgeCursor(code, 'private')),
+        ('search', {'cursor': ''}, InvalidKnowledgeCursor(code, 'private')),
+        ('follow_reference', args, InvalidKnowledgeCursor(code, 'private')),
+    ):
+        monkeypatch.setattr(run, 'execute', Mock(side_effect=error))
+        with pytest.raises(AppException) as caught:
+            await ToolExecutor._knowledge_handler(executor, action)(values)
+        assert caught.value is error

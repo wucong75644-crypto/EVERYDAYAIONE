@@ -6,6 +6,8 @@
 from dataclasses import dataclass, field
 from typing import List, Optional
 
+from services.crawler.errors import CrawlFailure
+
 
 # MediaCrawler 支持的平台代码
 SUPPORTED_PLATFORMS = {"xhs", "dy", "ks", "bili", "wb", "tieba", "zhihu"}
@@ -39,6 +41,7 @@ class CrawlItem:
     images: List[str] = field(default_factory=list)
     tags: List[str] = field(default_factory=list)
     source_keyword: str = ""
+    title_truncated: bool = False
 
 
 @dataclass
@@ -47,6 +50,13 @@ class CrawlResult:
 
     platform: str
     items: List[CrawlItem] = field(default_factory=list)
-    total_found: int = 0
+    total_found: int = 0  # 本次输出中有效的记录数，按上限裁剪之前
     elapsed_seconds: float = 0.0
-    error: Optional[str] = None
+    error: Optional[CrawlFailure] = None  # 同时有可用条目时，表示本次仅部分成功
+
+
+@dataclass(frozen=True)
+class CrawlPreview:
+    summary: str
+    displayed_count: int
+    truncated: bool

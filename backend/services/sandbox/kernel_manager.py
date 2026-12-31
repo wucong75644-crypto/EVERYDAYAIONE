@@ -2,7 +2,7 @@
 Kernel 进程池管理器
 
 按 conversation_id 分配持久 Python 进程，变量跨调用保留。
-空闲超时回收，最大进程数限制，超出降级为无状态 subprocess。
+空闲超时回收，满池时仅驱逐空闲内核，全部忙时拒绝创建。
 
 生命周期：
   - main.py lifespan 启动时初始化（start）
@@ -36,7 +36,7 @@ _instance: Optional["KernelManager"] = None
 
 
 def get_kernel_manager() -> Optional["KernelManager"]:
-    """获取全局 KernelManager 实例（未初始化时返回 None → 降级无状态）"""
+    """获取全局 KernelManager 实例（未初始化时返回 None）"""
     return _instance
 
 
@@ -94,7 +94,11 @@ class KernelManager:
             nsjail_cfg: nsjail 配置文件路径（None 则不使用 nsjail）
         """
         self._kernels: Dict[str, Kernel] = {}
+        # 同一事件循环内先占位再 await。替换时旧进程退出前仍占用原槽。
+        self._creating: set[str] = set()  # 包含正在等待驱逐的创建请求
+        self._reserved: set[str] = set()  # 启动中或退出中的进程
         self._retired: dict[str, None] = {}  # 仅记最近回收的会话，不保存代码或数据
+        self._isolated_runs: set[asyncio.Task] = set()
         self._nsjail_cfg = nsjail_cfg
         self._cleanup_task: Optional[asyncio.Task] = None
         self._pdeathsig_fn = _make_pdeathsig_fn()
@@ -106,6 +110,12 @@ class KernelManager:
         """启动清理定时任务"""
         if self._started:
             return
+        if self._nsjail_cfg and _NSJAIL_PATH:
+            from .single_file_jail import recover_abandoned
+            try:
+                await asyncio.to_thread(recover_abandoned)
+            except OSError:
+                logger.error("Isolated run cleanup unavailable")
         self._started = True
         self._cleanup_task = asyncio.create_task(self._cleanup_loop())
         logger.info("KernelManager started | max_kernels=%d idle_timeout=%ds",
@@ -114,6 +124,11 @@ class KernelManager:
     async def shutdown(self) -> None:
         """关闭所有 Kernel 并停止清理任务"""
         self._started = False
+        runs = tuple(self._isolated_runs)
+        for run in runs:
+            run.cancel()
+        if runs:
+            await asyncio.gather(*runs, return_exceptions=True)
         if self._cleanup_task:
             self._cleanup_task.cancel()
             try:
@@ -153,28 +168,25 @@ class KernelManager:
             skills_dir: 文件处理技能目录（只读）
 
         Returns:
-            True = Kernel 可用，False = 降级为无状态
+            True = Kernel 可用，False = 本次无法派发
         """
-        # 复用已有 Kernel
+        if conversation_id in self._creating or conversation_id in self._reserved:
+            return False
         kernel = self._kernels.get(conversation_id)
-        if kernel and self._is_alive(kernel):
-            kernel.last_active = time.monotonic()
-            return True
-
-        # 已死亡的 Kernel 清理
         if kernel:
+            if self._is_alive(kernel) and not self._expired(kernel):
+                kernel.last_active = time.monotonic()
+                return True
+            if kernel.lock.locked():
+                return False
             await self._destroy_kernel(conversation_id)
 
-        # 尝试创建新 Kernel
-        if len(self._kernels) >= self.MAX_KERNELS:
-            # 驱逐最久空闲的
-            evicted = await self._evict_idle()
-            if not evicted:
-                logger.warning("KernelManager 降级为无状态 | active=%d max=%d conv=%s",
-                               len(self._kernels), self.MAX_KERNELS, conversation_id[:8])
-                return False
-
+        self._creating.add(conversation_id)
         try:
+            if len(self._kernels) + len(self._reserved) >= self.MAX_KERNELS:
+                if not await self._evict_idle():
+                    return False
+            self._reserved.add(conversation_id)
             kernel = await self._spawn_kernel(
                 conversation_id, workspace_dir, staging_dir, output_dir,
                 skills_dir=skills_dir,
@@ -187,9 +199,12 @@ class KernelManager:
                         conversation_id[:8], len(self._kernels))
             return True
         except Exception as e:
-            logger.error("Kernel 创建失败，降级为无状态 | conv=%s error_type=%s error=%r",
+            logger.error("Kernel 创建失败 | conv=%s error_type=%s error=%r",
                          conversation_id[:8], type(e).__name__, e)
             return False
+        finally:
+            self._reserved.discard(conversation_id)
+            self._creating.remove(conversation_id)
 
     async def execute(
         self,
@@ -215,12 +230,16 @@ class KernelManager:
             KeyError: conversation_id 对应的 Kernel 不存在
         """
         kernel = self._kernels.get(conversation_id)
-        if not kernel or not self._is_alive(kernel):
-            if kernel:
-                await self._destroy_kernel(conversation_id)
-            raise KeyError(f"Kernel 不存在或已死亡: {conversation_id[:8]}")
+        if not kernel:
+            raise KeyError(f"Kernel 不存在: {conversation_id[:8]}")
 
         async with kernel.lock:
+            # 排队期间旧实例可能已被回收，禁止向新旧任一内核转派本次请求。
+            if self._kernels.get(conversation_id) is not kernel:
+                raise KeyError(f"Kernel 已更换: {conversation_id[:8]}")
+            if not self._is_alive(kernel) or self._expired(kernel):
+                await self._destroy_kernel(conversation_id)
+                raise KeyError(f"Kernel 已失效: {conversation_id[:8]}")
             submitted = False
 
             async def send():
@@ -245,17 +264,23 @@ class KernelManager:
                     raise
 
                 async def settle():
-                    self.interrupt(conversation_id)
+                    if self._kernels.get(conversation_id) is kernel:
+                        self.interrupt(conversation_id)
                     try:
                         await asyncio.wait_for(asyncio.shield(pending), timeout=5)
                     except Exception:
-                        await self._destroy_kernel(conversation_id)
+                        if self._kernels.get(conversation_id) is kernel:
+                            await self._destroy_kernel(conversation_id)
                     finally:
                         if not pending.done():
                             pending.cancel()
                         await asyncio.gather(pending, return_exceptions=True)
                 await drain_file_task(asyncio.create_task(settle()))
                 raise
+            finally:
+                # 先收完执行或取消回执，再释放超龄实例，不能带到下一轮。
+                if self._kernels.get(conversation_id) is kernel and self._expired(kernel):
+                    await self._destroy_kernel(conversation_id)
 
     async def destroy(self, conversation_id: str) -> None:
         """销毁指定 Kernel"""
@@ -297,6 +322,9 @@ class KernelManager:
         """检查 Kernel 进程是否存活"""
         return kernel.process.returncode is None
 
+    def _expired(self, kernel: Kernel) -> bool:
+        return time.monotonic() - kernel.created_at >= self.MAX_LIFETIME
+
     async def _spawn_kernel(
         self,
         conversation_id: str,
@@ -326,6 +354,7 @@ class KernelManager:
         )
 
         # 等待 ready 信号
+        started = False
         try:
             ready_line = await asyncio.wait_for(
                 process.stdout.readline(), timeout=self.READY_TIMEOUT,
@@ -333,6 +362,7 @@ class KernelManager:
             ready = json.loads(ready_line) if ready_line else None
             if not ready or ready.get("status") != "ok":
                 raise RuntimeError(f"Kernel ready 失败: line={ready_line!r}")
+            started = True
         except (asyncio.TimeoutError, json.JSONDecodeError, RuntimeError) as e:
             # 进程已死或协议错误:抓 stderr + returncode 给后续诊断
             stderr_bytes = b""
@@ -341,14 +371,13 @@ class KernelManager:
             except (asyncio.TimeoutError, Exception):
                 pass
             rc = process.returncode
-            if rc is None:
-                process.kill()
-                await process.wait()
-                rc = process.returncode
             stderr_tail = stderr_bytes.decode("utf-8", "replace").strip()[-600:]
             raise RuntimeError(
                 f"Kernel 启动失败 reason={e!r} rc={rc} stderr_tail={stderr_tail!r}"
             ) from e
+        finally:
+            if not started:
+                await self._kill_process(process)
 
         kernel = Kernel(
             conversation_id=conversation_id,
@@ -458,7 +487,8 @@ class KernelManager:
             )
         except asyncio.TimeoutError:
             from services.sandbox.sandbox_constants import TIMEOUT_MESSAGE
-            await self._destroy_kernel(kernel.conversation_id)
+            if self._kernels.get(kernel.conversation_id) is kernel:
+                await self._destroy_kernel(kernel.conversation_id)
             return "timeout", TIMEOUT_MESSAGE.format(timeout=timeout), []
 
         if not response_line:
@@ -521,6 +551,23 @@ class KernelManager:
 
         return " | ".join(parts) if parts else "未知原因（无 stderr、无 returncode）"
 
+    @staticmethod
+    async def _kill_process(process: asyncio.subprocess.Process) -> None:
+        """启动取消、异常或关闭超时时，等待子进程真正退出再释放名额。"""
+        if process.returncode is not None:
+            return
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        waiter = asyncio.create_task(process.wait())
+        try:
+            await asyncio.shield(waiter)
+        except asyncio.CancelledError:
+            from services.workspace_coordination import drain_file_task
+            await drain_file_task(waiter)
+            raise
+
     async def _destroy_kernel(self, conversation_id: str) -> None:
         """安全销毁 Kernel"""
         kernel = self._kernels.pop(conversation_id, None)
@@ -530,30 +577,29 @@ class KernelManager:
         self._retired[conversation_id] = None
         if len(self._retired) > 256:
             del self._retired[next(iter(self._retired))]
-        if self._is_alive(kernel):
-            try:
-                kernel.process.stdin.close()
-                # 等待进程正常退出
-                await asyncio.wait_for(kernel.process.wait(), timeout=5)
-            except (asyncio.TimeoutError, ProcessLookupError, OSError):
-                # 强制杀死
+        self._reserved.add(conversation_id)
+        try:
+            if self._is_alive(kernel):
                 try:
-                    kernel.process.kill()
-                    await kernel.process.wait()
-                except (ProcessLookupError, OSError):
+                    kernel.process.stdin.close()
+                    await asyncio.wait_for(kernel.process.wait(), timeout=5)
+                except (asyncio.TimeoutError, OSError):
                     pass
+                finally:
+                    await self._kill_process(kernel.process)
+        finally:
+            self._reserved.remove(conversation_id)
 
         logger.info("Kernel 已销毁 | conv=%s lifetime=%.0fs",
                     conversation_id[:8], time.monotonic() - kernel.created_at)
 
     async def _evict_idle(self) -> bool:
         """驱逐最久空闲的 Kernel，返回是否成功"""
-        if not self._kernels:
+        idle = (kernel for kernel in self._kernels.values() if not kernel.lock.locked())
+        oldest = min(idle, key=lambda kernel: kernel.last_active, default=None)
+        if oldest is None:
             return False
-
-        # 按 last_active 升序排序，驱逐最久未活跃的
-        oldest_id = min(self._kernels, key=lambda k: self._kernels[k].last_active)
-        await self._destroy_kernel(oldest_id)
+        await self._destroy_kernel(oldest.conversation_id)
         return True
 
     async def _cleanup_loop(self) -> None:
@@ -569,18 +615,18 @@ class KernelManager:
 
     async def _cleanup_idle(self) -> None:
         """清理空闲和超龄 Kernel"""
-        now = time.monotonic()
-        to_destroy = []
-
         for conv_id, kernel in list(self._kernels.items()):
+            # 等上一进程退出期间，其他会话可能已经重建或开始执行。
+            if self._kernels.get(conv_id) is not kernel or kernel.lock.locked():
+                continue
             if not self._is_alive(kernel):
-                to_destroy.append((conv_id, "dead"))
-            elif now - kernel.last_active > self.IDLE_TIMEOUT:
-                to_destroy.append((conv_id, "idle"))
-            elif now - kernel.created_at > self.MAX_LIFETIME:
-                to_destroy.append((conv_id, "expired"))
-
-        for conv_id, reason in to_destroy:
+                reason = "dead"
+            elif time.monotonic() - kernel.last_active > self.IDLE_TIMEOUT:
+                reason = "idle"
+            elif self._expired(kernel):
+                reason = "expired"
+            else:
+                continue
             await self._destroy_kernel(conv_id)
             logger.info("Kernel 自动回收 | conv=%s reason=%s active=%d",
                         conv_id[:8], reason, len(self._kernels))

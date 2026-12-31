@@ -185,6 +185,31 @@ def _is_push_to_self(db: Any, current_user_id: str, push_target: Dict[str, Any])
     return False
 
 
+async def _recheck_task_views(db, scoped_db, user_id, org_id, tasks, *, listing=False):
+    """Fence responses built across multiple reads, including delivery and attachment projection."""
+    if not tasks:
+        return
+    from services.websocket_manager import active_task_identity
+    if not await asyncio.to_thread(active_task_identity, db, user_id, org_id):
+        raise HTTPException(403, "当前身份无法查看任务")
+    ids = [task["id"] for task in tasks]
+    query = scoped_db.table("scheduled_tasks").select("id,user_id,org_id,revision,archived_at").in_("id", ids)
+    if listing:
+        if not await check_permission(db, user_id, org_id, "task.view"):
+            raise HTTPException(403, "当前身份无法查看任务")
+        query = await apply_data_scope(db, query, user_id, org_id, "task.view")
+    elif not await check_permission(db, user_id, org_id, "task.view", tasks[0]):
+        raise HTTPException(403, "当前身份无法查看任务")
+    # No further I/O after this check. Any changed owner invalidates the preceding permission check.
+    current = {row["id"]: row for row in query.execute().data or []}
+    for task in tasks:
+        row = current.get(task["id"])
+        if (not row or row.get("org_id") != org_id or not row.get("user_id")
+                or type(row.get("revision")) is not int
+                or any(row.get(key) != task.get(key) for key in ("org_id", "user_id", "revision", "archived_at"))):
+            raise HTTPException(409, "任务或可见范围已变化，请刷新后查看")
+
+
 def _format_task(row: Dict[str, Any]) -> Dict[str, Any]:
     """格式化任务对象（加 cron_readable）"""
     if not row:
@@ -567,6 +592,10 @@ async def get_task_draft(
     if draft.get("latest_preflight_id"):
         runs = scoped_db.table("scheduled_task_preflight_runs").select("*").eq("id", draft["latest_preflight_id"]).execute()
         draft["latest_preflight"] = runs.data[0] if runs.data else None
+    for original_id in {draft.get("source_task_id"), draft.get("confirmed_task_id")} - {None}:
+        original = scoped_db.table("scheduled_tasks").select("archived_at").eq("id", original_id).execute()
+        if not original.data or original.data[0].get("archived_at"):
+            raise HTTPException(404, "任务草稿不存在")
     return {"success": True, "data": draft}
 
 
@@ -629,10 +658,14 @@ async def confirm_task_draft(
     if not result.data:
         raise HTTPException(404, "任务草稿不存在")
     draft = result.data[0]
+    if draft.get("confirmed_task_id"):
+        original = scoped_db.table("scheduled_tasks").select("archived_at").eq("id", draft["confirmed_task_id"]).execute()
+        if not original.data or original.data[0].get("archived_at"):
+            raise HTTPException(409, "原任务无法再次启用")
     source_task_id = draft.get("source_task_id")
     if source_task_id:
         source = scoped_db.table("scheduled_tasks").select("*").eq("id", source_task_id).execute()
-        if not source.data or not await check_permission(db, user_id, org_id, "task.edit", source.data[0]):
+        if not source.data or source.data[0].get("archived_at") or not await check_permission(db, user_id, org_id, "task.edit", source.data[0]):
             raise HTTPException(403, "无权修改此定时任务")
     elif not await check_permission(db, user_id, org_id, "task.create"):
         raise HTTPException(403, "无权创建定时任务")
@@ -663,6 +696,8 @@ async def confirm_task_draft(
     task = scoped_db.table("scheduled_tasks").select("*").eq("id", final_id).execute()
     if not task.data:
         raise HTTPException(503, "任务已确认但读取失败，请刷新后检查")
+    if task.data[0].get("archived_at"):
+        raise HTTPException(409, "原任务已删除，不能通过旧草稿重新启用")
     return {"success": True, "data": _format_task(task.data[0])}
 
 
@@ -674,6 +709,7 @@ async def list_tasks(
     db: Database,
     view: str = Query("default", description="default=按权限自动过滤 | mine=只看自己 | dept=按部门"),
     dept_id: Optional[str] = None,
+    archived: bool = False,
 ) -> Dict[str, Any]:
     org_id = _require_org(org_ctx)
 
@@ -681,7 +717,26 @@ async def list_tasks(
     if not await check_permission(db, user_id, org_id, "task.view"):
         raise HTTPException(403, "无权查看定时任务")
 
-    query = scoped_db.table("scheduled_tasks").select("*")
+    if archived:
+        from services.websocket_manager import active_task_identity
+        if not await asyncio.to_thread(active_task_identity, db, user_id, org_id):
+            raise HTTPException(403, "无权查看已删除任务")
+        fields = ("id", "name", "archived_at", "run_count", "last_run_at")
+        query = scoped_db.table("scheduled_tasks").select(",".join(fields)).not_.is_("archived_at", "null")
+        query = await apply_data_scope(db, query, user_id, org_id, "task.view")
+        if view == "mine":
+            query = query.eq("user_id", user_id)
+        elif view == "dept" and dept_id:
+            from services.permissions.scope_filter import get_users_in_depts
+            ids = await get_users_in_depts(db, [dept_id])
+            if not ids:
+                return {"success": True, "data": [], "total": 0}
+            query = query.in_("user_id", list(ids))
+        result = query.order("archived_at", desc=True).execute()
+        summaries = [{key: row.get(key) for key in fields} for row in result.data or [] if row.get("archived_at")]
+        return {"success": True, "data": summaries, "total": len(summaries)}
+
+    query = scoped_db.table("scheduled_tasks").select("*").is_("archived_at", "null")
 
     if view == "mine":
         query = query.eq("user_id", user_id)
@@ -701,6 +756,7 @@ async def list_tasks(
     tasks = list(result.data or [])
     tasks = await _enrich_with_creator(db, tasks)
     tasks = [_format_task(t) for t in tasks]
+    await _recheck_task_views(db, scoped_db, user_id, org_id, tasks, listing=True)
 
     return {"success": True, "data": tasks, "total": len(tasks)}
 
@@ -736,7 +792,7 @@ async def list_task_skill_options(user_id: CurrentUserId, org_ctx: OrgCtx, scope
     resource = None
     if task_id:
         result = scoped_db.table("scheduled_tasks").select("*").eq("id", task_id).execute()
-        if not result.data:
+        if not result.data or result.data[0].get("archived_at"):
             raise HTTPException(404, "任务不存在")
         resource = result.data[0]
         owner = resource["user_id"]
@@ -762,7 +818,7 @@ async def get_task(
     org_id = _require_org(org_ctx)
 
     result = scoped_db.table("scheduled_tasks").select("*").eq("id", task_id).execute()
-    if not result.data:
+    if not result.data or result.data[0].get("archived_at"):
         raise HTTPException(404, "任务不存在")
     task = result.data[0]
 
@@ -770,6 +826,7 @@ async def get_task(
         raise HTTPException(403, "无权查看此任务")
 
     enriched = await _enrich_with_creator(db, [task])
+    await _recheck_task_views(db, scoped_db, user_id, org_id, enriched)
     return {"success": True, "data": _format_task(enriched[0])}
 
 
@@ -786,7 +843,7 @@ async def update_task(
 
     # 查任务
     result = scoped_db.table("scheduled_tasks").select("*").eq("id", task_id).execute()
-    if not result.data:
+    if not result.data or result.data[0].get("archived_at"):
         raise HTTPException(404, "任务不存在")
     task = result.data[0]
 
@@ -846,7 +903,7 @@ async def delete_task(
     org_id = _require_org(org_ctx)
 
     result = scoped_db.table("scheduled_tasks").select("*").eq("id", task_id).execute()
-    if not result.data:
+    if not result.data or result.data[0].get("archived_at"):
         raise HTTPException(404, "任务不存在")
     task = result.data[0]
 
@@ -872,7 +929,7 @@ async def pause_task(
     org_id = _require_org(org_ctx)
 
     result = scoped_db.table("scheduled_tasks").select("*").eq("id", task_id).execute()
-    if not result.data:
+    if not result.data or result.data[0].get("archived_at"):
         raise HTTPException(404, "任务不存在")
     task = result.data[0]
 
@@ -898,7 +955,7 @@ async def resume_task(
     org_id = _require_org(org_ctx)
 
     result = scoped_db.table("scheduled_tasks").select("*").eq("id", task_id).execute()
-    if not result.data:
+    if not result.data or result.data[0].get("archived_at"):
         raise HTTPException(404, "任务不存在")
     task = result.data[0]
 
@@ -941,7 +998,7 @@ async def run_task_now(
     org_id = _require_org(org_ctx)
 
     result = scoped_db.table("scheduled_tasks").select("*").eq("id", task_id).execute()
-    if not result.data:
+    if not result.data or result.data[0].get("archived_at"):
         raise HTTPException(404, "任务不存在")
     task = result.data[0]
 
@@ -1003,6 +1060,17 @@ async def list_runs(
     if not await check_permission(db, user_id, org_id, "task.view", task):
         raise HTTPException(403, "无权查看此任务的执行历史")
 
+    if task.get("archived_at"):
+        from services.scheduler.delivery_history import project_run_deliveries
+        fields = ("id", "task_id", "status", "started_at", "finished_at", "duration_ms", "credits_used", "push_status")
+        rows = (scoped_db.table("scheduled_task_runs").select(",".join(fields))
+                .eq("task_id", task_id).order("started_at", desc=True).limit(limit).execute())
+        summaries = [{**{key: row.get(key) for key in fields}, "archived_at": task["archived_at"]}
+                     for row in rows.data or []]
+        await asyncio.to_thread(project_run_deliveries, scoped_db, summaries, task, user_id, org_id)
+        await _recheck_task_views(db, scoped_db, user_id, org_id, [task])
+        return {"success": True, "data": summaries}
+
     runs = scoped_db.table("scheduled_task_runs") \
         .select("*") \
         .eq("task_id", task_id) \
@@ -1036,6 +1104,7 @@ async def list_runs(
             for item in (run.get("result_files") or []) if isinstance(item, dict)
         ]
         run["content_blocks"] = build_content_blocks_from_payloads(payloads)
+    await _recheck_task_views(db, scoped_db, user_id, org_id, [task])
     return {"success": True, "data": run_rows}
 
 

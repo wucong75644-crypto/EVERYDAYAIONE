@@ -32,6 +32,7 @@ from services.scheduler.scheduled_task_change_adapter import (
     ScheduledTaskChangeAdapter,
     ScheduledTaskChangeSetService,
     build_change_set_approval_actions,
+    outdated_archive_request,
 )
 from services.skills.chat_creation import commit_draft, content_digest, _org_admin
 from services.skills.authoring_contracts import DraftContent
@@ -291,6 +292,8 @@ async def confirm_change_set(
         return {"success": True, "data": _to_dto(row, repo.list_checks(change_set_id, org_id))}
     if row.get("resource_type") != "scheduled_task":
         raise HTTPException(422, "当前 ChangeSet 没有可用的业务适配器")
+    if outdated_archive_request(row):
+        raise HTTPException(409, "删除规则已更新。请取消旧提案，重新申请并确认历史保留说明。")
     adapter = ScheduledTaskChangeAdapter(db, user_id=user_id, org_id=org_id)
     try:
         updated = await ChangeSetService(repo).confirm(

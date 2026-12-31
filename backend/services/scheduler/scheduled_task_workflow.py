@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List
 from uuid import uuid4
 
-from services.scheduler.scheduled_evidence import compile_contract, evidence_hash
+from services.scheduler.scheduled_evidence import compile_contract, evidence_hash, text_only_contract
 from services.planner import CapabilityRegistry, PlanCandidate, PlanStep, PlannerFramework
 
 
@@ -162,10 +162,10 @@ def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec
     ceiling = available_tools
     if "allowed_tools" in raw:
         declared = raw["allowed_tools"]
-        if not isinstance(declared, list) or not declared or not all(
+        if not isinstance(declared, list) or not all(
             isinstance(name, str) and name.strip() for name in declared
         ):
-            raise PlanInputError("allowed_tools 必须是非空工具名数组")
+            raise PlanInputError("allowed_tools 必须是工具名数组")
         ceiling = {name.strip() for name in declared}
         if not ceiling <= available_tools:
             raise PlanInputError("规划包含未授权工具")
@@ -179,7 +179,7 @@ def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec
         if not isinstance(step, dict):
             raise PlanInputError("规划步骤格式无效")
         names = step.get("tools")
-        if not isinstance(names, list) or not names:
+        if not isinstance(names, list):
             raise PlanInputError(f"第 {index} 步缺少执行工具")
         if not all(isinstance(name, str) and name.strip() for name in names):
             raise PlanInputError(f"第 {index} 步工具名无效")
@@ -192,10 +192,10 @@ def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec
             raise PlanInputError(f"第 {index} 步 required 必须是布尔值")
         normalized_steps.append({
             "id": str(step.get("id") or f"step-{index}"),
-            "intent": str(step.get("intent") or "执行数据查询").strip(),
+            "intent": str(step.get("intent") or ("执行数据查询" if tools else "生成文字答复")).strip(),
             "tools": sorted(tools),
             "required": required,
-            "verify": str(step.get("verify") or "工具返回可用结果").strip(),
+            "verify": str(step.get("verify") or ("工具返回可用结果" if tools else "生成非空文字答复")).strip(),
         })
 
     contract = raw.get("output_contract", {})
@@ -210,6 +210,9 @@ def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec
         output = compile_contract(contract, allowed)
     except ValueError as exc:
         raise PlanInputError(str(exc)) from None
+    for index, step in enumerate(normalized_steps, start=1):
+        if not step["tools"] and (allowed or not text_only_contract(output)):
+            raise PlanInputError(f"第 {index} 步缺少执行工具")
     evidence = output["required_evidence"]
     pins = {name: specs[name].capability for name in allowed if specs and getattr(specs[name], "managed_read", None)}
     candidate = PlanCandidate(
@@ -231,7 +234,7 @@ def validate_plan(raw: Dict[str, Any], *, available_tools: set[str], timeout_sec
     )
     capabilities = (CapabilityRegistry.from_specs(specs[name] for name in available_tools)
                     if specs is not None else CapabilityRegistry.from_names(available_tools))
-    validation = PlannerFramework(capabilities).validator.validate(
+    validation = PlannerFramework(capabilities, tool_free_contract=text_only_contract).validator.validate(
         candidate, execution_mode="scheduled",
     )
     if not validation.valid:
@@ -319,7 +322,7 @@ async def create_plan(*, db: Any, org_id: str, definition: Dict[str, Any], regis
         },
         "available_tools": tool_descriptions,
         "evidence_rules": (
-            "将每一项必交成果分别放在 goals，工具步骤可选不代表成果可选。纯说明用 text，"
+            "将每一项必交成果分别放在 goals，工具步骤可选不代表成果可选。纯说明用 text，仅需文字且无需外部操作时所有步骤显式填 tools: []，不要填占位工具。"
             "来源定位用 source，原文读取用 read，真实业务结果用 result，新文件用 file 并可指定 format 扩展名。"
             "保留指定来源、期间 period、版本 revision、最新 fresh、数量 minimum。未指定条件省略，禁止编造。"
             "同一来源要求全部命中选 all，明确可替代才选 any。仅用户允许时才声明允许空、部分或内置来源。"
@@ -386,9 +389,10 @@ def completion_gate(*, result: Any, policy: ScheduledExecutionPolicy, plan_snaps
         reasons.append("final_synthesis_missing")
     if not isinstance(getattr(result, "text", None), str) or not result.text.strip():
         reasons.append("empty_final_output")
+    matched_reads = []
     try:
         contract = approved_contract(plan_snapshot, policy)
-        coverage = evaluate_coverage(contract, plan_snapshot, policy, result)
+        coverage = evaluate_coverage(contract, plan_snapshot, policy, result, matched_reads=matched_reads)
     except (TypeError, ValueError, AttributeError, KeyError):
         contract = {}
         coverage = dict(status="missing", goals=[], reasons=["scheduled_goal_snapshot_invalid"])
@@ -410,6 +414,8 @@ def completion_gate(*, result: Any, policy: ScheduledExecutionPolicy, plan_snaps
                 successful.add(name)
 
     coverage["empty_tools"] = sorted((empty & successful) - nonempty)
+    from services.scheduler.monitoring import metric_proofs
+    proofs = metric_proofs(matched_reads)
     missing = policy.required_tools - successful
     if missing:
         reasons.append(f"required_tools_missing:{','.join(sorted(missing))}")
@@ -421,6 +427,7 @@ def completion_gate(*, result: Any, policy: ScheduledExecutionPolicy, plan_snaps
         "passed": not reasons,
         "reasons": reasons,
         "coverage": coverage,
+        **({"metric_proofs": proofs} if proofs and not reasons else {}),
         "tools_called": sorted(set(getattr(result, "tools_called", []) or [])),
         "successful_tools": sorted(successful),
         "required_tools": sorted(policy.required_tools),

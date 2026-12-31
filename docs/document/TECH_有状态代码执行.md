@@ -1,5 +1,76 @@
 # 有状态代码执行（Stateful Code Execution）
 
+## 文件读取与内核边界
+
+有权查找资源、看见附件或取得单件分析结果，均不能直接授权代码读取整个工作区。仅在本次有代码执行权限且具备实际环境要求的读权时，才可以使用真实路径。拒绝或权限收窄后不能靠缓存、历史来源或重放重新取得超出范围的内容。单件分析的[临时转换目录](TECH_文件目标解析与确认闭环.md#35-内容版本与分析缓存)不提供给普通内核。
+
+[Web 生成请求](../../backend/schemas/message.py)的顶层和 `params` 均不能传入内部字段 `resource_access`、`resource_access_boundary`、`resource_versions`。出现这些字段时返回 `WORKSPACE_SCOPE_UNAVAILABLE`。[入队](../../backend/services/handlers/chat/actor_enqueue.py)和[恢复](../../backend/services/handlers/chat/executor.py)同样拒绝残留字段。普通聊天不签发单件许可。下面的专用入口单独校验本人选择与原件版本。
+
+[执行器](../../backend/services/sandbox/executor.py)按[工作区范围](../../backend/services/sandbox/workspace_scope.py)核对执行器与宿主的当前权限，提交前、回传前、上传前和扫描漏报产物前再次检查。撤权后查询历史与核对原操作也受当前权限约束，结果未确认时不得重新派发。
+
+[回执可见性核对](../../backend/services/tools/resource_access.py)依据同轮消息顺序与调用 ID 追踪受限结果派生的后续调用。模型和用户看到的副本同步隐藏相关正文、参数、附件和业务回执，保留调用 ID、工具名、状态与不可重发提示。同批已发起的并行调用独立判断，后续汇总仍可能引用受限结果。原账本、检查点和已交付历史保持原样。
+
+受限回执需要隐藏正文时，只有[聊天引擎](../../backend/services/handlers/chat/execution_engine.py)确认本批调用 ID 同时出现在宿主输入拒绝记录和实际拦截名单中，才给本批新增的 `role=tool` 回执标记拒绝码。此时替换正文仅保留 `ok=false`、宿主提供的 `code` 和 `submission_state=not_dispatched`。工具自报的错误和 `tool_step` 卡片不适用此例外。
+
+## 单文件分析的四项门槛
+
+**候选实现，默认关闭。** [开关检查](../../backend/services/single_file_turn.py)要求 `single_file_turn_enabled`、Web Actor、`model_directed` 协议、文件工作区、沙盒及 Linux 隔离环境同时就绪。四项独立验收和同版复核完成前保持关闭。以下约束仅适用于 `single_file_v1`。后文的变量保留和会话内核复用仅适用于普通模式。
+
+[本人 Web 面板](../../frontend/src/components/chat/SingleFilePanel.tsx)在新空会话提交一个工作区相对路径和问题。仅支持 CSV、TSV 原件，最大 10 MiB。选择前应明确告知用户，本轮聊天模型可见相对路径、结构、样本和分析结果。一个会话仅接一个受限任务，分析另一份文件须另开会话。切换 Skill 或重连不能扩大范围。
+
+[接口](../../backend/api/routes/single_file_turn.py)相对路径为 `/conversations/{id}/messages/single-file/v1`。[客户端](../../frontend/src/services/singleFile.ts)先用 `GET /capabilities` 区分入口可用性与会话受限状态。用 `POST /select` 提交原样路径取得 `single_file_ref`，它仅定位原件。用 `POST /generate` 连同问题和幂等键提交。通过 `GET /result` 查看当前可见结果，通过 `POST /revoke` 撤回。关闭新接单后仍可请求撤回。
+
+| 验收门槛 | 需要核对的行为 |
+|---|---|
+| 入队和防重 | [入队](../../backend/services/handlers/chat/actor_enqueue.py)在同一事务建立受限任务与许可，绑定本人、组织、会话、轮次、消息、输入修订、原件、权限版本与到期点。许可按准备时刻起算 15 分钟。并发抢占空会话、请求键冲突、缓存清除及提交后断线均须核对原单，重送不续期。普通消费者不得领取受限任务。 |
+| 在途权限和原件版本 | [专用会话](../../backend/services/handlers/chat/single_file_session.py)用当前执行令牌核对运行租约、许可与现权。[原件读取](../../backend/services/agent/original_file_analysis.py)核对签名引用中的版本和冻结的 SHA-256。等锁、复制、启动、再次请求模型及结果交付期间分别验证撤权、过期、失租和同内容换版，条件失效即停止，不退回普通内核。 |
+| 工具和任务隔离 | 模型按当前策略选择 `file_analyze` 或 `code_execute`。两者读取同一版本，前者使用原件，后者通过[一次性内核](../../backend/services/sandbox/single_file.py)在 [nsjail](../../backend/services/sandbox/single_file_jail.py) 中只读挂载单件副本，按原相对路径访问。每次调用独立，使用 `print` 返回文字。禁用联网、写回、上传和跨次变量。停止时先向仍在运行的 nsjail 发送 SIGTERM，最多等待 2 秒，让它回收子进程并清理 cgroup。超时且进程仍存活时，确认它是独立进程组组长才向整组发送 SIGKILL，否则只终止该进程。用不同用户同名文件、同账号并发、原操作重复认领与异常退出检查结果隔离和清理。 |
+| 交付和撤回 | 普通历史仅用于核对状态。查看正文时重新核对本人、组织、许可和原件，只有 `available` 携带文字。`unavailable` 不证明操作未执行，不得据此重发。撤回后清空许可中的结果与令牌，恢复权限不能复活旧许可。核对断线、历史、重放和普通相邻会话，禁止暴露下载链接。撤回无法收回已经发送的内容。 |
+
+### 迁移 415 与回退
+
+[415 正向脚本](../../backend/migrations/415_single_file_turn.sql)要求暂停 Actor 消费者并在事务内安装。原任务的 `tasks.workspace_mode` 默认 `ordinary`。新增 `message_generation_requests.single_file_ref`、`single_file_turn_grants` 和 `tool_invocations.single_file_started_at`，分别记录选件、逐单许可与原操作启动事实。复用 277 串行领取机制，受限任务经 `claim_next_single_file_turn_v1` 领取。升级须核对角色、函数权限、普通领取与受限领取的隔离，确认所有消费者兼容后再考虑开放入口。
+
+回退先停新接单并隔离遗留任务。[逆向脚本](../../backend/migrations/rollback/415_single_file_turn_rollback.sql)发现任何许可（含已撤销）、非普通任务或带单件引用的请求时，抛出 `SINGLE_FILE_COMPATIBLE_RUNTIME_REQUIRED`。此时保留兼容运行版本和原始证据，不能删除许可或改写任务模式以强行降级。
+
+核对[事务及领取](../../backend/tests/test_single_file_turn_postgres.py)、[Actor 调用](../../backend/tests/test_single_file_actor_chain.py)、[隔离内核](../../backend/tests/test_single_file_kernel.py)和[网页交付](../../backend/tests/test_single_file_web_acceptance.py)。模拟进程的通过记录不能证明真实 Linux 隔离环境已经验收。
+
+## 当前内核的启动与回收
+
+[`KernelManager`](../../backend/services/sandbox/kernel_manager.py) 启动时开启定期清理，首次使用会话时才创建内核，等待就绪最多 10 秒。每个管理器最多容纳 4 个内核，启动中和退出中的进程也占名额。取消启动须等进程退出后才能腾出名额。其他会话有空位时仍可并发启动。
+
+- 满池时只回收未持锁且最久未活动的内核。没有可回收者、同一会话正在创建或退出、超龄内核仍在执行时，`get_or_create` 返回 `False`，本次未派发。执行器不会另起无状态进程补跑。
+- 定时清理逐个复核实例与锁，跳过正在使用的内核，回收已退出、空闲超过 20 分钟或已存活 30 分钟的内核。排队调用取得锁后复核实例、存活状态和寿命，原实例失效时不会改投新实例。执行期间达到寿命上限时，先处理本次执行或取消回执，再销毁内核。
+- [执行器](../../backend/services/sandbox/executor.py)每次调用最多派发一次。未派发时为 `submission_state=not_dispatched`。已提交却无法确认结果时为 `uncertain`，禁止自动重放。有内核回执时，`kernel_session` 标明新建（`new`）、复用（`reused`）或重建（`rebuilt`）。只有同一内核仍在用时才可依赖先前变量。
+
+[内核测试](../../backend/tests/test_kernel_manager.py)覆盖启动取消、满池驱逐、排队失效和超龄收尾。[会话测试](../../backend/tests/test_sandbox_stateful_e2e.py)分别记录首次创建表格和 Word 对象、再次读取的耗时。两次工作内容不同，不能据此计算冷启动提速比例。
+
+### macOS 本机隔离联验的冷启动
+
+[内核进程](../../backend/services/sandbox/kernel_worker.py)发出就绪信号前会导入[沙盒工作进程模块](../../backend/services/sandbox/sandbox_worker.py)。即使任务只要求加法，Matplotlib 首次建立字体缓存时也可能调用 `system_profiler` 扫描字体，耗尽 10 秒就绪等待时间。此时用户代码尚未派发。执行阶段超时须另查提交状态和内核回执。
+
+首次联验前，参照[后端测试预热流程](../../scripts/ci/release_tests.py)中的 `WARM`，用与内核相同的 Python 解释器、`PATH` 和[子进程环境](../../backend/services/sandbox/functions.py)，在相同隔离权限下提前导入 `matplotlib.font_manager`。确认本次专用的 `MPLCONFIGDIR` 已生成字体索引，再核对内核复用了该索引且在原时限内就绪。预建耗时和就绪耗时分别记录。共享热更新入口未自动执行这一步。
+
+## 当前代码输入与执行回执
+
+[`code_execute`](../../backend/services/tools/definitions/code_schemas.py) 接受同步 Python 代码。使用 `print()` 输出文字。沙盒不支持 `await`、`async for` 或 `async with` 语法，顶层也不例外。
+
+[`_exec_code`](../../backend/services/sandbox/sandbox_worker.py) 分别返回执行状态 `status`、文本 `stdout` 和产物 `emit_payloads`。例如，正常打印“❌ 2 条不合格”或“⏱ 用时 3 秒”时，状态均为 `ok`。[内核进程](../../backend/services/sandbox/kernel_worker.py)只截断过长的文本，保留执行分支给出的状态和独立产物。
+
+代码校验失败或一般运行异常返回 `error`，执行期间捕获 `TimeoutError` 时返回 `timeout`，捕获用户中断时返回 `interrupted`。内核返回的部分产物不能证明执行成功或文件已交付。超时和中断也不能证明代码没有产生副作用，执行结果未确认时禁止自动重放。
+
+[沙箱进程](../../backend/services/sandbox/sandbox_worker.py)发现输入超过 500 MiB 时给出大小提示。预置的 `pd.read_excel` 和 `pd.read_csv` 省略 `nrows` 时默认每张表最多读取 2,000 行。Excel 多表读取返回工作表字典，任一返回表达到默认上限即触发限行提示，不累加各表行数。恰有 2,000 行不能证明还有后续行，没有提示也不保证已读全。显式整数（含 0）保持不变，`nrows=None` 仅取消默认限行。
+
+预置读取不额外删除空列或尾部空行，实际行列以底层读取结果为准。按名称选择 Excel 工作表时须提供准确表名，工具不替换为近似名称，也不另读首张表推断表头。表头按读取参数和引擎规则解析。
+
+预置 `pd.read_csv` 收到非 `None` 的 `chunksize` 或 `iterator=True` 时，在打开文件或读取传入流前报错，不返回分块读取器。若解码失败且读取参数中仍无 `encoding`，用 GBK 重试时沿用原来的行数选择。另行导入的 pandas 按原生规则读取，授权范围不变。
+
+未指定分隔符时，预置`pd.read_csv` 依据样本推断分列方式。默认表头和常规解析条件下，即使按逗号能稳定分成多列，也可能存在另一种解释。例如，表头和至少两条完整数据记录按分号也能稳定分成多列，记录边界相同且分号切分点位于原解析的引号外时，读取会停止并提示“CSV 分列依据冲突，请明确指定 sep 或 delimiter。”若样本中一列数据全空，另一种分隔符只在数据中出现且能稳定分出多列，也可能触发同一提示。合法的空列与误拆的文本可能完全相同，仅凭空列无法判断。核实文件格式后，用 `sep` 或 `delimiter` 其中一个明确指定实际分隔符再读取。自动检查只对照有限的分隔符，未提示冲突也不能证明分列正确。
+
+## 历史设计
+
+下文保留原设计、伪代码和任务清单。旧示例中的单一 `result` 字段已由[当前执行回执](#当前代码输入与执行回执)取代。满池后改用无状态进程的设想已失效，隔离方式见[沙盒安全架构](TECH_沙盒安全架构.md)。
+
 > 版本：v2.0（2026-05-02）
 > 状态：技术设计完成，待实施
 > 任务等级：A级（涉及 5+ 文件 + sandbox 核心架构 + 新外部依赖 nsjail）

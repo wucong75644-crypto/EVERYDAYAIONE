@@ -12,6 +12,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { ChangeSet } from '../../types/changeset';
 import { useScheduledTaskStore } from '../useScheduledTaskStore';
 import type { ScheduledTask, TaskRun } from '../../types/scheduledTask';
 
@@ -233,11 +234,38 @@ describe('updateTask', () => {
 // ════════════════════════════════════════════════════════
 
 describe('deleteTask', () => {
+  const applied = { status: 'applied', operation: 'delete', resource_type: 'scheduled_task', resource_id: 't1' } as ChangeSet;
+
+  it.each([{ status: 'awaiting_approval' }, { status: 'conflicted' }, { resource_id: 'other' }] as const)(
+    '未确认或回执不匹配，保留任务 %o', async (patch) => {
+      useScheduledTaskStore.setState({ tasks: [makeTask()] });
+      mockDelete.mockResolvedValueOnce({ ...applied, ...patch });
+      expect(await useScheduledTaskStore.getState().deleteTask('t1')).toBe(false);
+      expect(useScheduledTaskStore.getState().tasks).toHaveLength(1);
+    });
+
+  it('删除后清除历史，拒绝旧的列表与历史请求回填', async () => {
+    useScheduledTaskStore.setState({ tasks: [makeTask()], runs: { t1: [], t2: [] } });
+    const state = useScheduledTaskStore.getState();
+    let finishList!: (tasks: ScheduledTask[]) => void;
+    let finishRuns!: (runs: TaskRun[]) => void;
+    mockList.mockReturnValueOnce(new Promise((resolve) => { finishList = resolve; }));
+    mockListRuns.mockReturnValueOnce(new Promise((resolve) => { finishRuns = resolve; }));
+    const pending = [state.fetchTasks(), state.fetchRuns('t1')];
+    mockDelete.mockResolvedValueOnce(applied);
+    await state.deleteTask('t1');
+    finishList([makeTask()]);
+    finishRuns([{ task_id: 't1', result_text: '旧正文' } as TaskRun]);
+    await Promise.all(pending);
+    expect(useScheduledTaskStore.getState().tasks).toEqual([]);
+    expect(useScheduledTaskStore.getState().runs).toEqual({ t2: [] });
+  });
+
   it('成功时从列表中移除', async () => {
     useScheduledTaskStore.setState({
       tasks: [makeTask({ id: 't1' }), makeTask({ id: 't2' })],
     });
-    mockDelete.mockResolvedValueOnce();
+    mockDelete.mockResolvedValueOnce(applied);
 
     const ok = await useScheduledTaskStore.getState().deleteTask('t1');
 
@@ -251,7 +279,7 @@ describe('deleteTask', () => {
       tasks: [makeTask({ id: 't1' })],
       expandedTaskId: 't1',
     });
-    mockDelete.mockResolvedValueOnce();
+    mockDelete.mockResolvedValueOnce(applied);
 
     await useScheduledTaskStore.getState().deleteTask('t1');
 
@@ -325,7 +353,16 @@ describe('pauseTask / resumeTask', () => {
 // ════════════════════════════════════════════════════════
 
 describe('fetchRuns', () => {
+  it('现权丢失时清理展开状态和旧缓存', async () => {
+    useScheduledTaskStore.setState({ tasks: [makeTask()], expandedTaskId: 't1', runs: { t1: [] } });
+    mockListRuns.mockRejectedValueOnce(new Error('denied'));
+    await useScheduledTaskStore.getState().fetchRuns('t1');
+    expect(useScheduledTaskStore.getState().expandedTaskId).toBeNull();
+    expect(useScheduledTaskStore.getState().runs).toEqual({});
+  });
+
   it('拉取后存入 runs[task_id]', async () => {
+    useScheduledTaskStore.setState({ tasks: [makeTask()] });
     const runs: TaskRun[] = [
       {
         id: 'r1',

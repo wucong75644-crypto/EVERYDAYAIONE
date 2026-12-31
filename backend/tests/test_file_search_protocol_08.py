@@ -20,6 +20,70 @@ def manifest(e, files, paths):
         for i, p in enumerate(paths)), "input_message")
 
 
+def test_file_lookup_terms_share_one_visible_definition():
+    from services.handlers.chat.content_tools import discover
+    from tests.test_tool_policy import context
+
+    visible = context()
+    revoked = context(authorized_tool_names=frozenset())
+    exact, = discover(visible, "file_search")
+    for term in ("文件搜索", "文件检索", "搜文件", "按文件名查找", "查找附件", "列目录", "查看文件名", "文件列表"):
+        assert discover(visible, term)[0] == exact
+        assert discover(revoked, term) == []
+    analysis, = discover(visible, "file_analyze")
+    assert analysis in discover(visible, "查看文件名")
+    for term in ("读取文件", "找回文件", "删除文件", "查看文件名对应的数据"):
+        assert exact not in discover(visible, term)
+
+
+def test_file_query_recovery_preserves_filters_and_requires_a_current_example():
+    import json
+    from services.tools import build_legacy_catalog
+    from services.tools.definitions.recovery import recovery_guide
+    from services.tools.model_contracts import offered_argument_error
+    from tests.test_catalog_usage_24 import actor, lookup, offered
+
+    registry = build_legacy_catalog()
+    guide = lookup(registry, "file_search")
+    invalid = {"query": "销售明细", "path": "上传/", "file_pattern": "*.csv"}
+    receipt = json.loads(offered_argument_error("file_search", invalid, guide["parameters"], public=True))
+    assert receipt["submission_state"] == "not_dispatched"
+    receipt["argument_fields"] = frozenset(invalid)  # 与 Capture.reject 一致，不复制真实参数值
+    page = recovery_guide(guide, receipt["code"], receipt)
+    assert page["examples"]["invalid"]["arguments"] == invalid
+    assert page["examples"]["valid"] == {"keyword": "销售明细", "path": "上传/", "file_pattern": "*.csv"}
+    assert "examples" not in recovery_guide(guide, receipt["code"], dict(receipt, remaining=0))
+    narrowed = offered(registry, "file_search", actor())
+    del narrowed["parameters"]["properties"]["path"]
+    limited = lookup(registry, "file_search", offers={"file_search": narrowed})
+    assert "mixed" not in limited and limited["examples"] == guide["examples"]
+    assert "examples" not in recovery_guide(limited, receipt["code"], receipt)
+
+
+async def test_file_guide_can_narrow_truncated_results_without_reading(fixture, monkeypatch):
+    from services.tools import build_legacy_catalog
+    from tests.test_catalog_usage_24 import lookup
+
+    e, files, create = fixture
+    manifest(e, files, [create("历史/销售明细.csv")])
+    create("上传/销售明细.csv", "PRIVATE_HEADER\n1\n")
+    create("上传/销售明细.txt")
+    create("上传/汇总.csv")
+    monkeypatch.setattr("services.file_executor._MAX_SEARCH_RESULTS", 1)
+    guide = lookup(build_legacy_catalog(), "file_search")
+    broad = await e.execute("file_search", guide["examples"]["valid"])
+    assert broad.metadata["coverage"] == "partial" and "结果不完整" in broad.summary
+    args = guide["mixed"]["examples"]["valid"]
+    narrowed = await e.execute("file_search", args)
+    assert narrowed.metadata["coverage"] == "complete"
+    assert "上传/销售明细.csv" in narrowed.summary and "resource_ref: fref1_" in narrowed.summary
+    assert all(text not in narrowed.summary for text in ("历史/", "销售明细.txt", "汇总.csv", "PRIVATE_HEADER"))
+    assert "read" not in narrowed.metadata["workspace_sources"]
+    current = await e.execute("file_search", dict(args, scope="current"))
+    assert current.status == "empty" and current.metadata["resource_scope"] == "current"
+    assert "上传/销售明细.csv" not in current.summary
+
+
 @pytest.mark.parametrize("scope", ["current", "workspace"])
 @pytest.mark.parametrize("name", [NAME, SPACED])
 async def test_full_name_uses_existing_scoped_identity(fixture, scope, name):

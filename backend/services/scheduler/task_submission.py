@@ -23,7 +23,9 @@ def submission_receipt(row: Mapping) -> str:
     action = labels.get(row.get("operation"), "变更")
     status = row.get("status")
     if status == "applied":
-        return f"任务已{action}。" + ("本次若已开始会继续完成，之后不再自动运行。" if action == "暂停" else "")
+        return f"任务已{action}。" + ("后续不再自动运行。暂停不会中断已开始的执行。" if action == "暂停" else "")
+    if status == "awaiting_approval" and row.get("operation") == "delete":
+        return "请在卡片中确认删除。删除后停止运行，历史摘要按原权限保留，任务不可恢复。"
     if status == "awaiting_approval":
         return f"{action}方案已准备好，请在卡片中确认。"
     if status in {"failed", "rejected", "conflicted", "cancelled", "expired"}:
@@ -31,16 +33,31 @@ def submission_receipt(row: Mapping) -> str:
     return f"正在检查{action}请求，结果将在卡片中更新。"
 
 
-def valid_execution_policy(value: Any) -> bool:
-    return (isinstance(value, Mapping) and value.get("version") == 1
-            and isinstance(value.get("allowed_tools"), (list, tuple))
-            and bool(value["allowed_tools"])
-            and all(isinstance(name, str) and name for name in value["allowed_tools"]))
+def valid_execution_policy(value: Any, plan_snapshot=None, definition=None) -> bool:
+    if (not isinstance(value, Mapping) or type(value.get("version")) is not int or value["version"] != 1
+            or not isinstance(value.get("allowed_tools"), (list, tuple))):
+        return False
+    if value["allowed_tools"]:
+        return all(isinstance(name, str) and name.strip() for name in value["allowed_tools"])
+    definition = definition or {}
+    if definition.get("template_file") or (definition.get("notification_policy") or {}).get("mode") == "conditional":
+        return False
+    # Empty authorization must be explicit and bound to this exact approved plan.
+    if (value.get("required_tools") not in ([], ()) or not value.get("evidence_hash")
+            or type(value.get("allow_empty_result")) is not bool):
+        return False
+    from .scheduled_evidence import approved_contract
+    from .scheduled_task_workflow import ScheduledExecutionPolicy
+    try:
+        approved_contract(plan_snapshot, ScheduledExecutionPolicy.from_dict(value, timeout_sec=180))
+    except (TypeError, ValueError, AttributeError, OverflowError):
+        return False
+    return True
 
 
-def readonly_tool_scope(policy: Mapping[str, Any]) -> bool:
+def readonly_tool_scope(policy: Mapping[str, Any], plan_snapshot=None) -> bool:
     from services.tools.catalog import build_tool_catalog
-    if not valid_execution_policy(policy):
+    if not valid_execution_policy(policy, plan_snapshot):
         return False
     registry = build_tool_catalog()
     for name in policy["allowed_tools"]:
@@ -63,7 +80,7 @@ def _same_skill_binding(base, proposed):
 def plan_inputs_unchanged(base: Mapping, proposed: Mapping) -> bool:
     return all(base.get(key) == proposed.get(key) for key in (
         "prompt", "data_scope", "template_file", "push_target",
-    )) and (base.get("notification_policy") or {"mode": "always"}) == (proposed.get("notification_policy") or {"mode": "always"}) and _same_skill_binding(base, proposed) and valid_execution_policy(base.get("execution_policy")) and bool(base.get("plan_snapshot"))
+    )) and (base.get("notification_policy") or {"mode": "always"}) == (proposed.get("notification_policy") or {"mode": "always"}) and _same_skill_binding(base, proposed) and valid_execution_policy(base.get("execution_policy"), base.get("plan_snapshot"), base) and bool(base.get("plan_snapshot"))
 
 
 def _frequency(snapshot: Mapping) -> float:
@@ -122,14 +139,15 @@ def submission_assessment(operation: str, base: Mapping, proposed: Mapping,
     if operation == "delete":
         return RiskAssessment(RiskLevel.HIGH, True, ("destructive_operation",))
     policy = proposed.get("execution_policy") or base.get("execution_policy") or {}
-    if not valid_execution_policy(policy):
+    plan = proposed.get("plan_snapshot", base.get("plan_snapshot"))
+    if not valid_execution_policy(policy, plan, proposed):
         reasons.append("execution_authorization_required")
     if operation == "resume":
         return RiskAssessment(RiskLevel.HIGH if reasons else RiskLevel.MEDIUM, bool(reasons),
                               tuple(reasons or ["resume_existing_definition"]))
     if not self_target and (operation == "create" or proposed.get("push_target") != base.get("push_target")):
         reasons.append("recipient_changed")
-    if not readonly_tool_scope(policy):
+    if not readonly_tool_scope(policy, plan):
         reasons.append("execution_requires_review")
     if operation == "create":
         if (int(proposed.get("max_credits") or 0) > 10 or _frequency(proposed) > 1

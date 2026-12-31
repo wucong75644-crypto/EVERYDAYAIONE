@@ -103,7 +103,79 @@ def test_existing_snapshot_retains_hierarchy_after_new_parent_is_saved(branch_db
     run,_,_=start(make,r,[ref(root)]);handle=run.introduction()['roots'][0]['handle']
     top=next(x for x in run.execute('outline',{'root_handle':handle})['items'] if x['title']=='快照根')
     args={'root_handle':handle,'parent_handle':top['handle']}
-    assert '快照分支A' in [x['title'] for x in run.execute('outline',args)['items']]
+    before=run.execute('outline',args)
+    assert '快照分支A' in [x['title'] for x in before['items']]
     r.command(command('move_branch',payload(r,a,b,'child')))
-    assert '快照分支A' in [x['title'] for x in run.execute('outline',args)['items']]
+    create(r,root['container_id'],root['id'],'快照分支A')
+    replay=run.execute('outline',args)
+    assert replay['snapshot_id']==run.id and replay['parent_handle']==top['handle']
+    assert replay['items']==before['items']
     assert r.object(a['id'])['parent_id']==b['id']
+
+
+@pytest.mark.asyncio
+async def test_outline_cursor_public_refusal(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from core.exceptions import AppException
+    from services.agent.tool_executor import ToolExecutor
+    from services.knowledge_workspace.chat import KnowledgeRun
+
+    run = KnowledgeRun(SimpleNamespace(cursor=lambda: nullcontext(Mock())), 'snap',
+                       dict(roots=[{'handle': 'r'}], items=[], refs=[], cursor_key='local'))
+    monkeypatch.setattr(run, '_retrieval_charge', lambda *a: None)
+    executor = SimpleNamespace(knowledge_run=run, personal_context_allowed=True)
+    args = dict(root_handle='r', cursor='private-cursor')
+    handle = ToolExecutor._knowledge_handler(executor, 'outline')
+    result = await handle(args)
+    assert result.status == 'error' and result.metadata == {'retryable': False}
+    assert result.summary == result.error_message and '省略cursor' in result.summary
+    assert 'private' not in str(result) and not getattr(run, 'knowledge_used', False)
+
+    from services.knowledge_workspace.chat import InvalidKnowledgeCursor
+    code = 'KNOWLEDGE_INVALID_CURSOR'
+    for action, values, error in (
+        ('outline', args, AppException(code, 'private')),
+        ('outline', args, InvalidKnowledgeCursor('OTHER', 'private')),
+        ('outline', {}, InvalidKnowledgeCursor(code, 'private')),
+        ('outline', {'cursor': ''}, InvalidKnowledgeCursor(code, 'private')),
+        ('follow_reference', args, InvalidKnowledgeCursor(code, 'private')),
+    ):
+        monkeypatch.setattr(run, 'execute', Mock(side_effect=error))
+        with pytest.raises(AppException) as caught:
+            await ToolExecutor._knowledge_handler(executor, action)(values)
+        assert caught.value is error
+
+
+@pytest.mark.asyncio
+async def test_outline_parent_public_refusal(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from core.exceptions import AppException
+    from services.agent.tool_executor import ToolExecutor
+    from services.knowledge_workspace import navigation
+    from services.knowledge_workspace.chat import KnowledgeRun
+
+    items = [dict(root_handle='r', type=kind, handle=kind, id=kind) for kind in ('object', 'file')]
+    run = KnowledgeRun(SimpleNamespace(cursor=lambda: nullcontext(Mock())), 'snap',
+                       dict(roots=[{'handle':'r'}], items=items, refs=[], read_protocol='hierarchical-v1'))
+    monkeypatch.setattr(run, '_retrieval_charge', lambda *a: None)
+    state = {'navigation': {'known': [], 'entered': []}}
+    monkeypatch.setattr(navigation, 'load', lambda *a: (state, state['navigation']))
+    monkeypatch.setattr(navigation, 'save', Mock())
+    executor = SimpleNamespace(knowledge_run=run, personal_context_allowed=True)
+    handle = ToolExecutor._knowledge_handler(executor, 'outline')
+    for parent in ('private-unknown', 'file', 'object'):
+        result = await handle(dict(root_handle='r', parent_handle=parent))
+        assert result.status == 'error' and result.metadata == {'retryable': False}
+        assert result.summary == result.error_message == (
+            '当前目录入口不可用。可省略 parent_handle 和 cursor 查看根层，或用已知节点的 handle 进入分支。'
+        )
+    with pytest.raises(AppException) as error:
+        navigation.layer(run, None, items, 'object')
+    assert error.value.code == 'KNOWLEDGE_NAVIGATE_PARENT_FIRST'
+    state['navigation']['known'].append('object')
+    assert navigation.layer(run, None, items, 'object', outline=True)[1] == items[0]
+    assert state['navigation']['entered'] == ['object']

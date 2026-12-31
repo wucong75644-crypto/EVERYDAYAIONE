@@ -18,7 +18,9 @@ from uuid import uuid4
 from weakref import WeakSet
 
 from services.model_dispatch import DispatchEvidence, bind_dispatch
-from services.model_tool_offer import ModelToolOffer, OfferCapture, capture_offer
+from services.model_tool_offer import (
+    ModelToolOffer, OfferCapture, capture_offer, declared_functions, projection_slot,
+)
 from services.model_gateway_concurrency import ModelConcurrencyGate, ModelConcurrencyLease
 
 from services.model_gateway_retry import (
@@ -481,16 +483,34 @@ class ModelGatewaySession:
             outgoing = {**kwargs, "messages": messages}
             # Retry projection runs first. The host's authorization boundary
             # also covers single-attempt requests without a routing policy.
-            for prepare in (policy.prepare_stream if isinstance(policy, ModelRetryPolicy) else None,
-                            self.request.prepare_stream):
+            preparer = getattr(type(self._adapter), "tool_preparer", None)
+            prepare_tools = self._adapter.tool_preparer if preparer is not None else None
+            project = None
+            hooks = (policy.prepare_stream if isinstance(policy, ModelRetryPolicy) else None,
+                     self.request.prepare_stream)
+            for index, prepare in enumerate(hooks):
                 if prepare is None:
                     continue
-                outgoing = prepare(self, outgoing)
-                if isawaitable(outgoing):
-                    try:
-                        outgoing = await asyncio.wait_for(outgoing, timeout=self._remaining_timeout(deadline))
-                    except asyncio.TimeoutError as error:
-                        raise ModelGatewayTimeoutError(self.model_id, stream_timeout, "first_chunk") from error
+                with projection_slot(index == 0 and prepare_tools is not None) as slot:
+                    outgoing = prepare(self, outgoing)
+                    if isawaitable(outgoing):
+                        try:
+                            outgoing = await asyncio.wait_for(outgoing, timeout=self._remaining_timeout(deadline))
+                        except asyncio.TimeoutError as error:
+                            raise ModelGatewayTimeoutError(self.model_id, stream_timeout, "first_chunk") from error
+                if slot.project is not None:
+                    project = slot.project
+                check_dispatch()
+            if project is not None:
+                capture.adapter = self._adapter
+                capture.model = self._adapter.model_id
+                capture.prepared = prepare_tools(outgoing, thinking_mode, reasoning_effort)
+                visible = declared_functions(capture.prepared)
+                choice = outgoing.get("tool_choice")
+                if ((isinstance(choice, dict) and visible.target not in visible.functions)
+                        or (choice == "required" and not (visible.functions or visible.hosted))):
+                    raise ValueError("TOOL_CHOICE_UNAVAILABLE")
+                outgoing = {**outgoing, "messages": project(outgoing["messages"], visible)}
                 check_dispatch()
             if skill_context:
                 from services.skills.context_budget import assess_context
@@ -507,6 +527,11 @@ class ModelGatewaySession:
                     raise ModelGatewayTimeoutError(self.model_id, stream_timeout, "first_chunk") from error
                 check_dispatch()
                 self._check_provider_available()
+            if capture.prepared is not None and (
+                self._adapter is not capture.adapter or self._adapter.tool_preparer != prepare_tools
+                or self.model_id != attempt_context.model_id
+            ):
+                raise ValueError("TOOL_DECLARATION_MISMATCH")
             evidence = self.request.dispatch_evidence
             if evidence is not None:
                 from services.adapters.dashscope.chat_adapter import uses_deferred_dispatch

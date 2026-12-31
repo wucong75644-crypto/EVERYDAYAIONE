@@ -108,12 +108,31 @@ def _argument_case(page, usage, receipt):
     if usage['status'] != 'ready' or usage.get('example_status') != 'verified':
         return
     paths = {issue['path'] for issue in receipt.get('issues', ())}
-    for case in (usage, usage.get('mixed'), usage.get('create')):
-        if not case or 'invalid' not in case['examples']:
+    fields = receipt.get('argument_fields')
+    matches = []
+    # checked_guide returns the main pair plus named sibling pairs. Never
+    # traverse schema examples or treat third-party data as reviewed cases.
+    for case in (usage, *usage.values()):
+        if not isinstance(case, dict) or case is usage.get('parameters'):
             continue
-        invalid = case['examples']['invalid']
+        examples = case.get('examples')
+        if not isinstance(examples, dict) or examples.get('synthetic') is not True:
+            continue
+        invalid = examples.get('invalid')
+        if not invalid or not case.get('condition'):
+            continue
         path = '$' if invalid['field'] == '$' else '$.' + invalid['field']
-        if invalid['code'] == page['error_code'] and path in paths:
-            page.update(example_status='verified', examples=case['examples'],
-                        guidance='未派发。合成案例仅供核对字段，保留用户原始条件。' + case['condition'])
-            return
+        if invalid['code'] != page['error_code'] or path not in paths:
+            continue
+        if examples['valid'].get('action') != usage.get('action'):
+            continue
+        required = set(invalid['arguments'])
+        if fields is not None and (not required <= fields or
+                                   not fields - required <= usage['parameters'].get('properties', {}).keys()):
+            continue
+        matches.append((required, case))
+    # Use a more specific case only if its fields subsume every alternative.
+    best = [case for keys, case in matches if all(other <= keys for other, _ in matches)]
+    if len(best) == 1 and (fields is not None or len(matches) == 1):
+        page.update(example_status='verified', examples=best[0]['examples'],
+                    guidance='未派发。合成案例仅供核对字段，保留用户原始条件。' + best[0]['condition'])

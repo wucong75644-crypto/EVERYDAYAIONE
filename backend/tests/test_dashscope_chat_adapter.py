@@ -839,3 +839,55 @@ async def test_mixed_sse_spacing_preserves_tool_fragments():
         adapter._client = client
         chunks = [chunk async for chunk in adapter.stream_chat([])]
     assert [tc.arguments_delta for chunk in chunks for tc in chunk.tool_calls] == args
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+async def test_public_xml_and_tool_channels_survive_arbitrary_sse_splits(newline):
+    from services.public_output import OPEN, PublicOutput
+    example = '示例：<function name="test"><parameter name="code">x</parameter></function>'
+    wire = '<invoke><parameter name="code">hidden</parameter></invoke>' + newline + OPEN + newline + example
+    adapter = _make_adapter()
+    adapter._client = MagicMock(is_closed=False)
+
+    @asynccontextmanager
+    async def mock_stream(*args, **kwargs):
+        yield MockStreamResponse(lines)
+
+    adapter._client.stream = mock_stream
+    for parts in [list(wire), *([wire[:i], wire[i:]] for i in range(len(wire) + 1))]:
+        frames = [_make_chunk(content=part) for part in parts]
+        frames[0]['choices'][0]['delta'].update(reasoning_content='private', tool_calls=[
+            {'index': 0, 'id': 'c1', 'function': {'name': 'read', 'arguments': '{}'}}])
+        lines = [*map(_sse_line, frames), 'data: [DONE]']
+        gate = PublicOutput()
+        chunks = [chunk async for chunk in adapter.stream_chat(
+            messages=[{'role': 'user', 'content': 'hi'}],
+            tools=[{'type': 'function', 'function': {'name': 'read', 'parameters': {}}}])]
+        assert chunks[0].thinking_content == 'private'
+        assert chunks[0].tool_calls[0].arguments_delta == '{}'
+        text = ''.join(chunk.content or '' for chunk in chunks)
+        assert 'hidden' not in text and 'private' not in text
+        assert gate.feed(text) == example
+
+
+@pytest.mark.parametrize("wire,expected", [
+    ('<function>private</function>ok', 'ok'),
+    ('<invoke name="a"/>ok', 'ok'),
+    ('<parameter name="x">private', ''),
+    ('a < b <', 'a < b <'),
+])
+def test_protocol_prefix_state_is_scoped_to_one_stream(wire, expected):
+    from services.adapters.dashscope.chat_adapter import _ToolContent
+    for index in range(len(wire) + 1):
+        gate = _ToolContent()
+        assert ''.join(gate.feed(part) or '' for part in (wire[:index], wire[index:])) + gate.finish() == expected
+
+
+def test_redacting_protocol_never_constructs_a_public_delimiter():
+    from services.adapters.dashscope.chat_adapter import _ToolContent
+    from services.public_output import OPEN, PublicOutput
+    for index in range(len(OPEN) + 1):
+        wire = OPEN[:index] + "<invoke>hidden</invoke>" + OPEN[index:] + "\nprivate\n" + OPEN + "\nvisible"
+        gate = _ToolContent()
+        text = ''.join(gate.feed(char) or '' for char in wire)
+        assert PublicOutput().feed(text) == 'visible'

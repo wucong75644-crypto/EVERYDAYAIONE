@@ -104,7 +104,7 @@
     "type": "function",
     "function": {
       "name": "file_delete",
-      "description": "删除工作区文件。传入文件名或相对路径列表。\n\n路径从 file_search 返回的结果中获取，无需手动拼写。\n执行前会弹窗让用户确认，用户拒绝则不删除。\n删除后 30 天内可从 CDN 恢复。",
+      "description": "删除工作区文件。优先将 file_search 返回的目标 resource_ref 原样放入 resource_refs 列表。\n也可将附件或搜索结果的 file_id 放入 file_ids，或用 files 指定文件名或相对路径。file_ids 与 files 合并去重，若同时传 resource_refs，两边必须指向同一组文件。\n须通过权限和确认检查。按回执逐项核对，结果未明时先查原单，不要重复删除。\n只有删除记录未过期且备份可用时，才可能恢复。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -230,6 +230,27 @@
             "file_ids": "fid_a3f2b1c9"
           }
         ]
+      }
+    }
+  },
+  "restore_file": {
+    "type": "function",
+    "function": {
+      "name": "restore_file",
+      "description": "恢复已删除的文件，用于撤销删除或找回文件。至少提供非空文件名 filename 或正整数删除记录号 record_id，同时提供时须指向同一记录。\n范围受限时按名称或路径仅列出获准候选，即使只有一条也须指定 record_id 才能恢复。拥有完整工作区恢复权限时，名称唯一匹配可直接恢复；多条匹配须明确记录号。\n仅可恢复未过期且备份可用的记录，原位置已占用时不覆盖。结果未明时先查原单，不要重复恢复。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "record_id": {
+            "type": "integer",
+            "description": "删除记录 ID；同名有多条记录时从候选中选择。"
+          },
+          "filename": {
+            "type": "string",
+            "description": "要恢复的文件名（如 '销售报表.xlsx'）"
+          }
+        },
+        "required": []
       }
     }
   }

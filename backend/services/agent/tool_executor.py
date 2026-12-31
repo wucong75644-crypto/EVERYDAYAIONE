@@ -246,12 +246,45 @@ class ToolExecutor(
         async def execute(args):
             import asyncio, json
             from services.agent.agent_result import AgentResult
-            from services.knowledge_workspace.chat import unavailable
+            from services.knowledge_workspace.chat import (
+                InvalidKnowledgeCursor, INVALID_CURSOR_MESSAGE,
+                InvalidOutlineParent, INVALID_PARENT_MESSAGE,
+                BlankReferenceHandle, BLANK_REFERENCE_MESSAGE,
+                MissingReferenceSourceReceipt, MISSING_SOURCE_MESSAGE,
+                unavailable,
+            )
             if self.knowledge_run is None or not self.personal_context_allowed: unavailable()
-            result = await asyncio.to_thread(self.knowledge_run.execute, action, args)
+            try:
+                result = await asyncio.to_thread(self.knowledge_run.execute, action, args)
+            except InvalidKnowledgeCursor as exc:
+                if exc.code != 'KNOWLEDGE_INVALID_CURSOR' or not (
+                    action == 'read' or (action in ('outline', 'search') and args.get('cursor'))
+                ):
+                    raise
+                return AgentResult(status='error', summary=INVALID_CURSOR_MESSAGE,
+                                   error_message=INVALID_CURSOR_MESSAGE, metadata={'retryable': False})
+            except InvalidOutlineParent as exc:
+                if action != 'outline' or not args.get('parent_handle') or exc.code != 'KNOWLEDGE_NAVIGATE_PARENT_FIRST':
+                    raise
+                return AgentResult(status='error', summary=INVALID_PARENT_MESSAGE,
+                                   error_message=INVALID_PARENT_MESSAGE, metadata={'retryable': False})
+            except BlankReferenceHandle as exc:
+                key = args.get('link_handle')
+                if (action != 'follow_reference' or not isinstance(key, str) or key.strip()
+                        or exc.code != 'KNOWLEDGE_BLANK_REFERENCE_HANDLE'):
+                    raise
+                return AgentResult(status='error', summary=BLANK_REFERENCE_MESSAGE,
+                                   error_message=BLANK_REFERENCE_MESSAGE, metadata={'retryable': False})
+            except MissingReferenceSourceReceipt as exc:
+                if action != 'follow_reference' or exc.code != 'KNOWLEDGE_READ_REFERENCE_SOURCE_FIRST':
+                    raise
+                return AgentResult(status='error', summary=MISSING_SOURCE_MESSAGE,
+                                   error_message=MISSING_SOURCE_MESSAGE, metadata={'retryable': False})
             self.knowledge_run.knowledge_used = True
             from services.knowledge_workspace.model_view import present
-            return AgentResult(summary=json.dumps(present(result), ensure_ascii=False), status='success')
+            from services.knowledge_workspace.model_view import coverage_metadata
+            return AgentResult(summary=json.dumps(present(result), ensure_ascii=False),
+                               status='success', metadata=coverage_metadata(result))
         return execute
 
     async def _search_knowledge(self, args: Dict[str, Any]) -> "AgentResult":
@@ -338,7 +371,10 @@ class ToolExecutor(
                           "provider_attempts": error.provider_attempts},
             )
         summary, metadata = present_search_response(result, query=query)
-        return AgentResult(summary=summary, status=result.status, source="web_search", metadata=metadata)
+        status = result.status
+        if status in {"success", "empty"} and (metadata["sources_withheld"] or metadata["sources_truncated"]):
+            status = "partial"
+        return AgentResult(summary=summary, status=status, source="web_search", metadata=metadata)
 
     async def _agent_reach(self, args: Dict[str, Any]) -> "AgentResult":
         from services.agent.agent_reach.handler import execute_reach

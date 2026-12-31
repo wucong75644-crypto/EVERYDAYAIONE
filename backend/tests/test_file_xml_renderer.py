@@ -11,8 +11,10 @@
 """
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
+from xml.etree import ElementTree
 
 backend_dir = Path(__file__).parent.parent
 if str(backend_dir) not in sys.path:
@@ -180,6 +182,101 @@ class TestColumnSchemaAndGrain:
 # ── sample_data + column_index ──
 
 class TestSampleData:
+    @staticmethod
+    def sample_xml(meta):
+        xml = ElementTree.fromstring(render_xml(meta, parquet_path="staging/report.parquet"))
+        sample = xml.find("sample_data")
+        assert "仅为样本" in sample.findtext("scope")
+        assert sample.get("result_rows") == xml.findtext("file_meta/rows")
+        assert int(sample.get("displayed_rows")) == len(sample.findall("./segment/row"))
+        return sample
+
+    def test_cached_workbook_displays_four_details_without_the_summary(self, tmp_path):
+        import pandas as pd
+        from services.agent.data_query_cache import _convert_all_sheets_to_parquet
+        from services.agent.file_ai_decision import AIDecision, SheetDecision
+        from services.agent.file_meta import read_file_meta
+
+        source, target = tmp_path / "report.xlsx", tmp_path / "report.parquet"
+        with pd.ExcelWriter(source, engine="openpyxl") as writer:
+            for name, records in (
+                ("春", [("甲", 4), ("乙", 7)]), ("秋", [("丙", 6), ("丁", 5)]), ("汇总", [("合计", 22)]),
+            ):
+                pd.DataFrame(records, columns=["商品", "金额"]).to_excel(writer, sheet_name=name, index=False)
+        decision = AIDecision(header_row=1, data_start_row=2, sheets=[
+            SheetDecision("春", "data"), SheetDecision("秋", "data"), SheetDecision("汇总", "aggregated"),
+        ])
+        _convert_all_sheets_to_parquet(
+            str(source), str(target), source.stat().st_mtime, source.stat().st_size,
+            str(target.with_suffix(".snapshot")), decision=decision,
+        )
+        expected = [("春", "甲", 4), ("春", "乙", 7), ("秋", "丙", 6), ("秋", "丁", 5)]
+        assert list(pd.read_parquet(target).itertuples(index=False, name=None)) == expected
+        source.unlink()  # Existing samples must suffice without reopening the workbook.
+        meta = read_file_meta(str(target))
+        sample = ElementTree.fromstring(render_xml(meta, "staging/report.parquet")).find("sample_data")
+        assert "本次转换结果的全部数据行" in sample.findtext("scope")
+        assert sample[-1].tag == "scope"
+        assert sample.get("result_rows") == "4"
+        details = [json.loads(row.text) for row in sample.findall("./segment/row")]
+        assert [(r["_sheet"], r["商品"], int(r["金额"])) for r in details] == expected
+        assert meta.sample == read_file_meta(str(target)).sample
+
+    @pytest.mark.parametrize("size", range(1, 9))
+    def test_small_workbook_uses_available_rows_within_six_slots(self, size):
+        import pandas as pd
+        from services.agent.file_meta.builders import _build_sample
+
+        data = pd.DataFrame({"value": range(1, size + 1)})
+        meta = FileMeta(summary={"row_count": size}, sample=_build_sample(data, data_start_row=2))
+        sample = self.sample_xml(meta)
+        expected = list(range(1, size + 1)) if size <= 6 else [1, 2, 3, size - 2, size - 1, size]
+        assert [int(json.loads(r.text)["value"]) for r in sample.findall("./segment/row")] == expected
+        assert sample.get("result_rows") == str(size)
+
+    def test_old_cache_recovers_fourth_head_row_without_inventing_tail(self):
+        head = [{"_row": i, "amount": 5, "unit": "元"} for i in (1, 2, 3, 4)]
+        repeated = {"unit": "元", "amount": 5, "_row": 1}
+        meta = FileMeta(summary={"row_count": 8}, sample={"head": head, "tail": [repeated]})
+        sample = self.sample_xml(meta)
+        assert [r.get("n") for r in sample.findall('./segment[@name="head"]/row')] == ["1", "2", "3", "4"]
+        assert sample.find('./segment[@name="tail"]') is None
+        assert sample.get("displayed_rows") == "4" and sample.get("result_rows") == "8"
+
+    def test_same_position_conflicting_payload_and_unknown_positions_are_preserved(self):
+        meta = FileMeta(sample={
+            "head": [{"_row": 1, "amount": 5}, {"amount": 5}, {"amount": 5}],
+            "tail": [{"_row": 1, "amount": 6}, {"_row": True, "amount": 5}, {"_row": None, "amount": 5}],
+        })
+        sample = self.sample_xml(meta)
+        rows = sample.findall("./segment/row")
+        assert [r.get("n") for r in rows] == ["1", "?", "?", "1", "?", "?"]
+        assert [json.loads(r.text)["amount"] for r in rows] == [5, 5, 5, 6, 5, 5]
+        assert sample.get("result_rows") == "unknown"
+
+    def test_business_column_named_row_is_not_a_position(self):
+        item = {"_row": 2, "amount": 7}
+        meta = FileMeta(schema={"_row": {"type": "integer"}}, sample={"head": [item], "tail": [item.copy()]})
+        rows = self.sample_xml(meta).findall("./segment/row")
+        assert [r.get("n") for r in rows] == ["?", "?"]
+        assert [json.loads(r.text) for r in rows] == [item, item]
+
+    def test_large_cache_uses_last_available_tail_and_caps_other_segments(self):
+        def rows(*numbers):
+            return [{"_row": number, "value": 1} for number in numbers]
+
+        meta = FileMeta(summary={"row_count": 50_000}, sample={
+            "head": rows(1, 2, 3, 4, 5),
+            "middle": rows(1, 200, 201, 202),
+            "tail": rows(495, 496, 497, 498, 499, 500),
+            "boundary": rows(500, 200, 91, 93, 95),
+        })
+        sample = self.sample_xml(meta)
+        assert sample.get("result_rows") == "50000" and sample.get("displayed_rows") == "12"
+        assert {s.get("name"): [int(r.get("n")) for r in s] for s in sample.findall("segment")} == {
+            "head": [1, 2, 3, 4], "middle": [200, 201], "tail": [497, 498, 499, 500], "boundary": [91, 93],
+        }
+
     def test_column_index_at_top_of_sample(self):
         meta = _build_meta()
         xml = render_xml(meta, parquet_path="/x.parquet")
@@ -375,3 +472,57 @@ class TestDegradeGracefully:
         meta.sample = {"head": [], "middle": [], "tail": [], "boundary": []}
         xml = render_xml(meta, parquet_path="/x.parquet")
         assert "<sample_data" not in xml
+
+
+@pytest.mark.parametrize("case", [
+    "hidden_conflict", "unknown_role", "exact", "overlap", "conflict", "gap", "start", "count", "missing_column", "collision",
+    "source", "partial", "old", "unknown", "incomplete", "duplicate", "missing_class",
+])
+def test_merged_row_coverage_requires_positive_evidence(case):
+    rows = [{"_row": i, "_sheet": name, "value": i} for i, name in enumerate(("A", "B"), 3)]
+    sheets = dict(total=2, merged=["A", "B"], failed=[], empty=[], empty_templates=[], skipped=[])
+    meta = FileMeta(summary=dict(row_count=2, sheet_count=2, col_count=2),
+                    cleaning=dict(data_start_row=3), schema={"_sheet": {}, "value": {}},
+                    sample={"head": rows}, evidence_summary={"sheets": sheets})
+    if case == "overlap":
+        meta.sample["tail"] = [dict(rows[0])]
+    elif case == "hidden_conflict":
+        meta.sample["middle"] = [dict(rows[0], value=-1)]
+    elif case == "unknown_role":
+        sheets["total"] = meta.summary["sheet_count"] = 3
+        sheets["skipped"] = [{"name": "C", "role": "unknown"}]
+    elif case == "conflict":
+        rows[1]["_row"] = 3
+    elif case == "gap":
+        rows[1]["_row"] = 5
+    elif case == "start":
+        meta.cleaning["data_start_row"] = True
+    elif case == "count":
+        meta.summary["row_count"] = 2.0
+    elif case == "missing_column":
+        del rows[0]["value"]
+    elif case == "collision":
+        meta.schema["_row"] = {}
+    elif case == "source":
+        rows[1]["_sheet"] = "A"
+    elif case == "partial":
+        sheets["failed"] = ["C"]
+    elif case == "old":
+        del sheets["failed"]
+    elif case == "unknown":
+        sheets["failed"] = None
+    elif case == "incomplete":
+        sheets["total"] = meta.summary["sheet_count"] = 3
+    elif case == "duplicate":
+        sheets["empty"] = ["A"]
+    elif case == "missing_class":
+        del sheets["empty"]
+    xml = ElementTree.fromstring(render_xml(meta, "staging/report.parquet"))
+    assert "可选" in xml.findtext("data_access/usage")
+    assert "本轮获准" in xml.findtext("data_access/usage")
+    scope = xml.findtext("sample_data/scope")
+    if case in {"exact", "overlap"}:
+        assert "本次转换结果的全部数据行" in scope
+        assert xml.find("sample_data")[-1].tag == "scope"
+    else:
+        assert "仅为样本" in scope

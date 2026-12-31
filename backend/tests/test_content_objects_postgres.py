@@ -3182,3 +3182,28 @@ async def exercise_transfer(content_db,monkeypatch,route, *, read_chain=None):
     if route=='before_file':
         assert proof['attachments']==saved['_task_user_changes']['items'][0]['attachments']
     assert co.catalog(r.task_execution_state,for_model=True)[0]['items'][2]['awaiting_confirmation']
+
+
+def test_model_directed_content_append_is_atomic_and_preserves_prior_native_records(content_db):
+    from types import SimpleNamespace
+    from services.skills.contracts import SkillCatalogMetadata
+    from tests.test_model_directed_records_postgres import Registry, initial, read, connect
+    f, b, s, payload = initial(content_db)
+    candidate = SimpleNamespace(package_id=UUID(f['user']), catalog_metadata=SkillCatalogMetadata(task_stage={
+        'output_profile': 'reference-prompts-v1',
+    }))
+    skills = SimpleNamespace(directory={'planner': candidate}, active={'planner': SimpleNamespace(revision='v1', body_sha256='a' * 64)})
+    runtime = SimpleNamespace(task_id=f['task'], task_bootstrap=b, task_execution_state=s, checkpoint_base={}, skill_runtime=skills)
+    import json
+    call = {'name': 'save_task_text', 'id': 'save-five',
+            'arguments': json.dumps({'document': {'items': [
+                {'title':str(i),'blocks':[{'title':'方案','purpose':'display','text':'完整稿件'+str(i)},{'title':'提示词','purpose':'input','text':'执行内容'+str(i)}]} for i in range(5)]}})}
+    proposed, artifact, _, _ = co.save(runtime, call, Registry())
+    with connect(f) as c:
+        assert save(c, f, {**payload, '_task_execution': proposed.model_dump(mode='json')},
+                    expected=s.revision)['outcome'] == 'saved'
+    stored, checkpoint = read(f)
+    assert stored == checkpoint['_task_execution']
+    assert stored['root_task_id'] == f['task']
+    assert stored['artifacts'][-1]['id'] == artifact.id
+    assert stored['call_bindings'][0] == s.call_bindings[0].model_dump(mode='json')

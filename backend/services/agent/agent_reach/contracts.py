@@ -19,6 +19,20 @@ class ReachError(Exception):
         self.code, self.retryable = code, retryable
 
 
+class YouTubeChannelMismatch(ReachError):
+    """A completed channel check stopped the adapter before its first write."""
+
+
+def verify_youtube_channel(identity, account_id):
+    rows = identity.get('items') if isinstance(identity, dict) and 'error' not in identity else None
+    ids = [row.get('id') if isinstance(row, dict) else None for row in rows] if isinstance(rows, list) else []
+    if not ids or not all(isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_-]+', value)
+                          for value in [account_id, *ids]):
+        raise ReachError('UPSTREAM_CHANGED', '无法核验当前授权频道')
+    if account_id not in ids:
+        raise YouTubeChannelMismatch('ACCOUNT_MISMATCH', '已查询授权频道，与组织连接不一致，未派发平台写入。')
+
+
 class ReachMedia(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     name: str = Field(min_length=1, max_length=255)
@@ -197,14 +211,23 @@ class ReachResult:
             summary += '\n说明：' + '；'.join(self.warnings)
         if self.pagination:
             summary += '\n续读信息：' + json.dumps(self.pagination, ensure_ascii=False)
-        if self.status == 'empty':
+        if self.status == 'empty' and self.pagination.get('empty_comment_page'):
+            summary += '\n本页没有返回评论，仅代表当前页。'
+        elif self.status == 'empty':
             summary += '\n查询已完成，没有返回匹配资料。'
         if self.receipt:
+            if request is not None and request.action == 'set_like' and self.status == 'success':
+                summary += like_acceptance(request.liked)
             summary += '\n操作回执：' + str(self.receipt)
         return AgentResult(summary=summary, status=self.status, source='agent_reach',
                            metadata={'platform': self.platform, 'backend': self.backend,
                                      'sources': sources, 'receipt': self.receipt,
                                      'warnings': self.warnings, 'pagination': self.pagination})
+
+
+def like_acceptance(liked: bool) -> str:
+    target = '点赞' if liked else '取消点赞'
+    return f'\n目标：{target}。原操作已受理，最终状态未核实，请勿据此认定已生效，不要重发。'
 
 
 def youtube_id(url):

@@ -88,12 +88,60 @@ def _host_notice(name, facts):
     return True
 
 
-def _discovery(facts, offered, candidate_allowed, browse_visible, usage_visible, query_id):
+def _control_batch(messages, index, discover):
+    """Pair a single assistant batch. Never infer a lookup from the reply text."""
+    pending, lookups = {}, {}
+    for call in messages[index].get('tool_calls') or ():
+        if not isinstance(call, dict) or not isinstance(key := call.get('id'), str):
+            continue
+        fn = call.get('function')
+        fn = fn if isinstance(fn, dict) else {}
+        if fn.get('name') != discover:
+            pending[key] = fn.get('name')
+        elif key in lookups or not key.strip() or call.get('type') != 'function':
+            lookups[key] = None
+        else:
+            lookups[key] = fn
+
+    # Duplicate replies still require visibility filtering, but cannot prove
+    # a unique query or recovery ID. Non-discovery controls remain single-use.
+    if lookups:
+        seen = set()
+        for i in range(index + 1, len(messages)):
+            if messages[i].get('role') != 'tool':
+                break
+            key = messages[i].get('tool_call_id')
+            if isinstance(key, str) and key in lookups:
+                if key in seen:
+                    lookups[key] = None
+                seen.add(key)
+    return pending, lookups, pending.keys() & lookups.keys()
+
+
+def _hosted_query(raw, hosted):
+    """An empty exact result has no name. Only its paired request can identify it."""
+    from services.handlers.chat.content_tools import discovery_key, lookup_error
+    from services.tools.argument_validation import decode_tool_arguments
+
+    if not hosted or not isinstance(raw, str):
+        return False
+    try:
+        args = decode_tool_arguments(raw)
+        return (set(args) == {'query'} and not lookup_error(args)
+                and discovery_key(args['query']) in hosted)
+    except (ValueError, TypeError, RecursionError):
+        return False
+
+
+def _discovery(facts, offered, candidate_allowed, browse_visible, usage_visible, query_id,
+               hosted, arguments):
     """Reproject each visible lookup item, never treating history as a definition."""
     from services.handlers.chat.content_tools import DISCOVER
     mode = facts.get('mode')
     if mode in ('browse', 'usage', 'recovery') and facts.get('ok') is True:
         visible = usage_visible if mode != 'browse' else browse_visible
+        if mode == 'recovery' and query_id is None:
+            visible = None
         options = {'query_id': query_id} if mode == 'recovery' else {}
         # Keep the original page for the gateway's per-attempt scope check.
         # An altered page would falsely imply the same continuation boundary.
@@ -110,6 +158,14 @@ def _discovery(facts, offered, candidate_allowed, browse_visible, usage_visible,
         facts.update(ok=True, status='historical', tools=[])
         return True
     rows = facts.get('tools')
+    if status == 'hosted' and rows == []:
+        # Reference filtering runs first. The provider has not selected its
+        # protocol yet, so defer only while discovery itself is still offered.
+        if DISCOVER in offered and (candidate_allowed is None or _hosted_query(arguments, hosted)):
+            return False
+        facts.clear()
+        facts.update(ok=True, status='historical', tools=[])
+        return True
     if status not in ('ready', 'check_next_turn', 'mixed', 'hosted', 'prerequisite') or not isinstance(rows, list) or not rows:
         return False
     itemized = status == 'mixed' or any(isinstance(row, dict) and 'status' in row for row in rows)
@@ -120,6 +176,8 @@ def _discovery(facts, offered, candidate_allowed, browse_visible, usage_visible,
             continue
         state = row.get('status') if itemized else status
         if state not in ('ready', 'check_next_turn', 'hosted', 'prerequisite'):
+            continue
+        if hosted is not None and state == 'hosted' and name.casefold() not in hosted:
             continue
         if name not in offered and (state == 'ready' or DISCOVER not in offered
                                     or (candidate_allowed is not None and not candidate_allowed(name))):
@@ -133,7 +191,8 @@ def _discovery(facts, offered, candidate_allowed, browse_visible, usage_visible,
         item = {'name': name, 'status': state}
         # The adapter may still replace a local function with a hosted tool.
         # A preliminary offer can never promote an old candidate to ready.
-        if state in ('hosted', 'prerequisite') or (state == 'check_next_turn' and name in offered):
+        if ((state == 'hosted' and hosted is None) or state == 'prerequisite'
+                or (state == 'check_next_turn' and name in offered)):
             item['historical_status'] = state
         current.append(item)
     if not current:
@@ -146,7 +205,7 @@ def _discovery(facts, offered, candidate_allowed, browse_visible, usage_visible,
 
 
 def project_control_hints(messages, tools, *, originals=None, candidate_allowed=None, browse_visible=None,
-                          usage_visible=None):
+                          usage_visible=None, hosted=None):
     """Project only paired host controls and marked context, never authored payloads."""
     from services.handlers.chat.content_tools import CONTROLS, DISCOVER
     from .request_resolution import SELECT
@@ -157,18 +216,28 @@ def project_control_hints(messages, tools, *, originals=None, candidate_allowed=
                and isinstance(f := t.get('function'), dict) and isinstance(f.get('name'), str)}
     controls = CONTROLS.union((SELECT, SAVE))
     result = list(messages)
-    pending = {}
-    for index, source in enumerate(originals if originals is not None else messages):
+    sources = originals if originals is not None else messages
+    pending, lookups, mixed = {}, {}, set()
+    for index, source in enumerate(sources):
         role = source.get('role')
         name = None
+        mixed_source = False
         if role == 'assistant':
-            pending = {call['id']: call['function'].get('name') for call in source.get('tool_calls') or ()
-                       if isinstance(call, dict) and isinstance(call.get('id'), str)
-                       and isinstance(call.get('function'), dict)}
+            pending, lookups, mixed = _control_batch(sources, index, DISCOVER)
             continue
+        if role != 'tool':
+            pending.clear()
+            lookups.clear()
+            mixed.clear()
         if role == 'tool':
             key = source.get('tool_call_id')
-            name = pending.pop(key, None) if isinstance(key, str) else None
+            if not isinstance(key, str):
+                continue
+            name = pending.pop(key, None)
+            if key in lookups:
+                name = DISCOVER
+                mixed_source = key in mixed
+                query = None if mixed_source else lookups[key]
             if not isinstance(name, str) or name not in controls:
                 continue
         elif role != 'system' or source.get('_host_context_kind') not in ('task_execution', 'existing_image_delivery'):
@@ -186,9 +255,14 @@ def project_control_hints(messages, tools, *, originals=None, candidate_allowed=
             continue
         if not isinstance(facts, dict):
             continue
+        # A conflicting external call ID cannot identify authored JSON as
+        # a control. Only the exact anonymous hosted marker is recognizable.
+        if mixed_source and facts != {'ok': True, 'status': 'hosted', 'tools': []}:
+            continue
         changed = _host_notice(name, facts) | _narrow(facts, forms) | _images(facts, forms)
         if name == DISCOVER:
-            changed |= _discovery(facts, offered, candidate_allowed, browse_visible, usage_visible, key)
+            changed |= _discovery(facts, offered, candidate_allowed, browse_visible, usage_visible,
+                                  key if query else None, hosted, query.get('arguments') if query else None)
         request = facts.get('current_request')
         if role == 'system' and isinstance(request, dict):
             resolution = request.get('resolution')

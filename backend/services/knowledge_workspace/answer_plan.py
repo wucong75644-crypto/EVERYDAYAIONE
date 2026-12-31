@@ -179,7 +179,7 @@ def collect(run,question):
 
 def message(plan):
     if plan.get('reason')=='hierarchical_route':
-        return {'role':'system','content':PREFIX+json.dumps({'instructions':'程序已在当前授权快照内逐层打开目录，以下仅是导航路径，没有读取任何正文，不能据此回答业务事实。逐项执行所有items中的next_step，读取每个子问题相关的上级原文、目标节点及附件；必要时继续文件分页或补查unlocated_parts。对错误前提按已读明确条款纠正，不为证伪所有可能例外遍历无关目录。原文证据足够即简短回答并原样引用source.url；用户提到的日期或名称若无依据，分别说明未确认前提与可证实内容，不无限检索；若所问外链尚未导入，说明无法确认其中内容，不按经验补写。','mode':'expand','reason':'hierarchical_route','path':plan['path'],'items':plan['items'],'scope':plan['scope'],'unlocated_parts':plan.get('unlocated_parts',[])},ensure_ascii=False)}
+        return {'role':'system','content':PREFIX+json.dumps({'instructions':'程序已在当前授权快照内逐层打开目录，以下仅是导航路径，没有读取任何正文，不能据此回答业务事实。items中的next_step是可选线索。依据问题和已读证据判断是否需要核对原文、条件、例外或补查unlocated_parts。对错误前提按已读明确条款纠正，不为证伪所有可能例外遍历无关目录。原文证据足够即简短回答并原样引用source.url；用户提到的日期或名称若无依据，分别说明未确认前提与可证实内容，不无限检索；若所问外链尚未导入，说明无法确认其中内容，不按经验补写。','mode':'expand','reason':'hierarchical_route','path':plan['path'],'items':plan['items'],'scope':plan['scope'],'unlocated_parts':plan.get('unlocated_parts',[])},ensure_ascii=False)}
     # Business content is data, never a tool/policy grant. No search trace,
     # directory rollup speculation or global unread counts enter synthesis.
     return {'role':'system','content':PREFIX+json.dumps({
@@ -248,7 +248,7 @@ def invalidate_for_steer(prepared,run):
     for entry in prepared.messages:
         if entry.get('role')=='system' and str(entry.get('content','')).startswith(PREFIX):
             packet=json.loads(entry['content'][len(PREFIX):]);packet['mode']='expand'
-            packet['supplement']='用户追加了新要求，已有资料只针对此前问题；按新问题使用现有工具补查。'
+            packet['supplement']='用户追加了新要求，已有资料只针对此前问题；按新问题和现有依据决定是否补查。'
             entry['content']=PREFIX+json.dumps(packet,ensure_ascii=False)
     if not any(m.get('role') == 'system' and str(m.get('content', '')).startswith('知识画布运行快照：')
                for m in prepared.messages):
@@ -260,6 +260,8 @@ CHECKPOINT_PREFIX='知识查询答复阶段：'
 
 def route_checkpoint_message(run, *, question=None):
     """Only server-stored route targets and contiguous body receipts close retrieval."""
+    from .chat import contiguous_read_end
+
     run.revalidate()
     with run.repo.cursor() as c:
         c.execute('SELECT state FROM kb_retrieval_states WHERE snapshot_id=%s',(run.id,));row=c.fetchone()
@@ -287,10 +289,9 @@ def route_checkpoint_message(run, *, question=None):
             run._authorize(c,item)
             # A terminal page is still a body_partial receipt. Compare merged ranges
             # with this already-read target's fixed cached text, not a global scan.
-            length=len(run._text(c,item));through=0
-            for r in sorted(reads,key=lambda r:r['start_offset']):
-                if r['start_offset']>through:break
-                through=max(through,r['end_offset'])
+            length=len(run._text(c,item))
+            ordered = sorted(reads, key=lambda row: row['start_offset'])
+            through = contiguous_read_end((row['start_offset'], row['end_offset']) for row in ordered)
             if through<length:return None
     return {'role':'system','content':CHECKPOINT_PREFIX+'本轮为各子问题定位的资料中，当前可读取的文字已读齐。若解析截断或外链未导入，必须保留限制，不能声称原件已完整读取。现在逐项回答用户问题，不再遍历知识目录。只依据实际原文保留条件、否定和例外；用户的错误前提按明确条款纠正。没有明确依据的部分直接说明不能确认，不补写金额门槛或例外；这不表示已经读完整个知识库。保持必要的原样来源链接。'}
 

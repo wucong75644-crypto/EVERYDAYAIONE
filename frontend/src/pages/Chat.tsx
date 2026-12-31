@@ -15,6 +15,8 @@ import Sidebar from '../components/chat/layout/Sidebar';
 import InvitationNotice from '../components/admin/InvitationNotice';
 import MessageArea from '../components/chat/message/MessageArea';
 import { DraftProvider } from '../hooks/useDraftSlot';
+import SingleFilePanel from '../components/chat/SingleFilePanel';
+import { getTextContent } from '../utils/messageUtils';
 import InputArea from '../components/chat/input/InputArea';
 import { ChatHeader } from '../components/chat/layout/ChatHeader';
 import SearchPanel from '../components/chat/search/SearchPanel';
@@ -411,17 +413,24 @@ export default function Chat() {
           />
 
           {/* 输入框区域 */}
-          <InputArea
+          <SingleFilePanel
             conversationId={currentConversationId}
-            conversationModelId={conversationModelId}
-            conversationChatSettings={conversationChatSettings}
-            onConversationCreated={handleConversationCreated}
-            onMessagePending={handleMessagePending}
-            onMessageSent={handleMessageSent}
-            onModelChange={setCurrentSelectedModel}
-            onOpenWorkspace={handleToggleWorkspace}
-            workspaceOpen={view === 'workspace'}
-          />
+            finished={mergedMessages.some(message => message.role === 'assistant'
+              && getTextContent(message) === '单文件分析已结束，请在授权范围内查看结果。')}
+            onCreated={handleConversationCreated}
+          >
+            <InputArea
+              conversationId={currentConversationId}
+              conversationModelId={conversationModelId}
+              conversationChatSettings={conversationChatSettings}
+              onConversationCreated={handleConversationCreated}
+              onMessagePending={handleMessagePending}
+              onMessageSent={handleMessageSent}
+              onModelChange={setCurrentSelectedModel}
+              onOpenWorkspace={handleToggleWorkspace}
+              workspaceOpen={view === 'workspace'}
+            />
+          </SingleFilePanel>
         </div>
 
         {/* 工作区面板（固定定位在右侧）+ 拖拽分割线 */}

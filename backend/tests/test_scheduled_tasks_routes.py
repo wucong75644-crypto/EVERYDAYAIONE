@@ -40,6 +40,13 @@ class FakeQueryBuilder:
     def delete(self):
         self._is_delete = True
         return self
+    @property
+    def not_(self):
+        self._not = True
+        return self
+    def is_(self, column, value):
+        self._data = [r for r in self._data if (r.get(column) is not None) == getattr(self, "_not", False)]
+        return self
     def eq(self, *a): return self
     def in_(self, *a): return self
     def order(self, *a, **kw): return self
@@ -541,6 +548,8 @@ class TestListTasks:
                 "next_run_at": None, "run_count": 0,
             },
         ]
+        tasks[0]["revision"] = 1
+        db.add("scheduled_tasks", tasks)
         db.add("scheduled_tasks", tasks)
         # creator enrichment 需要的查询
         db.add("users", [])
@@ -555,7 +564,8 @@ class TestListTasks:
             side_effect=lambda db, q, *a, **kw: q,
         ):
             client = TestClient(app)
-            resp = client.get("/api/scheduled-tasks")
+            with patch("services.websocket_manager.active_task_identity", return_value=True):
+                resp = client.get("/api/scheduled-tasks")
 
         assert resp.status_code == 200
         body = resp.json()
@@ -790,11 +800,13 @@ class TestRunsAndChatTargets:
             "status": "active", "push_target": {},
             "next_run_at": None, "run_count": 0,
         }
+        task["revision"] = 1
         db.add("scheduled_tasks", [task])
         return db, task
 
     def test_list_runs_returns_history(self):
         db, _task = self._make_task_db_with_runs()
+        db.add("scheduled_tasks", [_task])
         # 任务存在性查询会返回 task
         runs = [
             {
@@ -836,7 +848,8 @@ class TestRunsAndChatTargets:
 
     def test_run_delivery_receipts_are_batched_and_owner_only(self):
         for actor in ("user_1", "auditor"):
-            db, _ = self._make_task_db_with_runs()
+            db, original = self._make_task_db_with_runs()
+            db.add("scheduled_tasks", [original])
             db.add("scheduled_task_runs", [
                 dict(id=key, task_id="t1", org_id="org_1", result_message_id="other-private-message")
                 for key in ("r1", "r2")
@@ -1147,3 +1160,71 @@ class TestConfirmFrozenSchedule:
         assert method == "confirm_scheduled_task_draft"
         assert args["p_next_run_at"] == "2030-01-31T16:17:00+00:00"
         assert definition == dict(schedule_type=kind, cron_expr="17 0 * * *", **zone)
+
+
+def test_archive_is_summary_only_and_cannot_be_restarted():
+    task = dict(id='t1', user_id='user_1', org_id='org_1', name='日报', revision=2, archived_at='2026-01-01T00:00:00Z',
+                prompt='private', push_target={'chatid': 'private'}, run_count=1, last_run_at=None)
+    run = dict(id='r1', task_id='t1', status='success', result_message_id='private', result_files=['private'],
+               error_message='private', observations=['private'], result_text='private')
+    db = FakeDB()
+    for _ in range(7):
+        db.add('scheduled_tasks', [task])
+    db.add('scheduled_task_runs', [run])
+    client = TestClient(_build_app(db))
+    with patch('api.routes.scheduled_tasks.check_permission', AsyncMock(return_value=True)), \
+         patch('api.routes.scheduled_tasks.apply_data_scope', side_effect=lambda _db, query, *_: query), \
+         patch('services.websocket_manager.active_task_identity', return_value=True):
+        listing = client.get('/api/scheduled-tasks?archived=true').json()['data']
+        assert set(listing[0]) == {'id','name','archived_at','last_run_at','run_count'}
+        assert client.get('/api/scheduled-tasks').json()['data'] == []
+        assert client.get('/api/scheduled-tasks/t1').status_code == 404
+        assert client.post('/api/scheduled-tasks/t1/run').status_code == 404
+        assert client.post('/api/scheduled-tasks/t1/resume').status_code == 404
+        history = client.get('/api/scheduled-tasks/t1/runs')
+        assert history.json()['data'][0]['archived_at'] == task['archived_at']
+        assert 'private' not in history.text
+        assert db.rpc_calls == []
+
+
+def test_archived_view_rechecks_active_identity():
+    with patch('api.routes.scheduled_tasks.check_permission', AsyncMock(return_value=True)), \
+         patch('services.websocket_manager.active_task_identity', return_value=False):
+        client = TestClient(_build_app(FakeDB()))
+        assert client.get('/api/scheduled-tasks?archived=true').status_code == 403
+        assert client.get('/api/scheduled-tasks/t1/runs').status_code == 403
+
+
+@pytest.mark.parametrize('change,code', [
+    ('archive',409), ('revision',409), ('owner',409), ('organization',409),
+    ('lost_grant',403), ('inactive',403), ('missing',409)
+])
+async def test_run_view_rechecks_after_inflight_projection(change, code):
+    import asyncio
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from api.routes.scheduled_tasks import list_runs
+
+    task = dict(id='t1', user_id='user_1', org_id='org_1', revision=1, archived_at=None)
+    db = FakeDB()
+    db.add('scheduled_tasks', [task])
+    db.add('scheduled_task_runs', [dict(id='r1',task_id='t1',result_text='private',result_files=[])])
+    started, resume = asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def project(*_):
+        loop.call_soon_threadsafe(started.set)
+        asyncio.run_coroutine_threadsafe(resume.wait(), loop).result(timeout=3)
+
+    with patch('services.websocket_manager.active_task_identity', side_effect=[True, change != 'inactive']), \
+         patch('api.routes.scheduled_tasks.check_permission', AsyncMock(side_effect=[True, change != 'lost_grant'])), \
+         patch('services.scheduler.delivery_history.project_run_deliveries', side_effect=project):
+        pending = asyncio.create_task(list_runs('t1','user_1',SimpleNamespace(org_id='org_1'),db,db,20))
+        await asyncio.wait_for(started.wait(), timeout=3)
+        altered = dict(archive={'archived_at':'now'}, revision={'revision':2}, owner={'user_id':'other'},
+                       organization={'org_id':'other'}).get(change, {})
+        db.add('scheduled_tasks', [] if change == 'missing' else [{**task, **altered}])
+        resume.set()
+        with pytest.raises(HTTPException) as exc:
+            await pending
+        assert exc.value.status_code == code and 'private' not in exc.value.detail

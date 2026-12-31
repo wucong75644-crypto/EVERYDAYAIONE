@@ -1,5 +1,5 @@
 import { projectToolSteps } from '../../../utils/toolStepProjection';
-import type { Message } from '../../../types/message';
+import type { Message, ToolStepPart } from '../../../types/message';
 
 const internal = new Set([
   'resume_task_execution',
@@ -41,6 +41,12 @@ export function taskStepPresentation(content: Message['content']) {
   return { steps, hidden, recovery };
 }
 
+export function needsDirectAction(step: ToolStepPart) {
+  return step.execution_status === 'confirmation_required'
+    || step.business_facts?.submission_state === 'confirmation_required'
+    || !!step.result_files?.length;
+}
+
 /** Only group visible neighbours. Keep original offsets for quotes and media. */
 export function toolRuns(content: Message['content'], { steps, hidden }: ReturnType<typeof taskStepPresentation>) {
   const runs = new Map<number, number[]>();
@@ -56,9 +62,7 @@ export function toolRuns(content: Message['content'], { steps, hidden }: ReturnT
     if (!step || hidden.has(index) || step.tool_name === 'save_task_image_plan'
         || step.tool_name === 'get_conversation_context') return;
     // A confirmation or a download must remain directly accessible.
-    if (step.execution_status === 'confirmation_required'
-        || step.business_facts?.submission_state === 'confirmation_required'
-        || step.result_files?.length) {
+    if (needsDirectAction(step)) {
       runs.set(index, [index]);
       current = undefined;
       return;

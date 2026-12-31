@@ -10,7 +10,7 @@
 - StopDecision：运行时决策（CONTINUE/WRAP_UP/HARD_FAIL）
 - FailureTracker：连续失败追踪器
 - StopPolicyConfig：可配置阈值（不同 Agent 可调）
-- classify_tool_result()：结构化信号优先 + 关键词 fallback
+- classify_tool_result()：按执行回执分类
 - evaluate()：运行时主决策函数
 - synthesize_wrap_up()：Final Synthesis Turn（不传 tools，强制纯文本）
 """
@@ -102,7 +102,7 @@ def classify_tool_result(
 ) -> ResultClass:
     """分类工具执行结果。
 
-    优先级：audit_status > AgentResult 结构化状态 > 关键词 fallback。
+    旧接口缺少副作用凭据时，不以自然语言判定能否重试。
     """
     from services.tools.result import ToolResult
     if isinstance(result, ToolResult):
@@ -165,45 +165,8 @@ def classify_tool_result(
         # is_failure = True（error / timeout）
         if result.status == "timeout":
             return ResultClass.RETRYABLE
-        # status == "error"：从 error_message 进一步细分
-        return _classify_error_text(result.error_message)
-
-    # ── 第三优先级：纯字符串结果（老工具 fallback） ──
-    if isinstance(result, str) and audit_status == "error":
-        return _classify_error_text(result)
-
-    return ResultClass.RETRYABLE  # 未知错误默认可重试一次
-
-
-# ── 关键词 fallback（仅处理纯字符串错误） ──
-
-_FATAL_PATTERNS = (
-    "权限", "permission", "forbidden", "401", "403",
-    "not found", "不存在", "schema", "invalid",
-)
-_NEEDS_INPUT_PATTERNS = (
-    "缺少", "missing", "未指定", "请提供", "请确认",
-    "无法确定", "need", "require",
-)
-_AMBIGUOUS_PATTERNS = (
-    "匹配到", "多个", "候选", "multiple", "ambiguous",
-    "哪一个", "which",
-)
-
-
-def _classify_error_text(text: str) -> ResultClass:
-    """关键词 fallback 分类（仅在无结构化信号时使用）"""
-    if not text:
-        return ResultClass.RETRYABLE
-    sample = text[:200].lower()
-    # 顺序：fatal > needs_input > ambiguous > retryable
-    if any(p in sample for p in _FATAL_PATTERNS):
-        return ResultClass.FATAL
-    if any(p in sample for p in _NEEDS_INPUT_PATTERNS):
-        return ResultClass.NEEDS_INPUT
-    if any(p in sample for p in _AMBIGUOUS_PATTERNS):
-        return ResultClass.AMBIGUOUS
-    return ResultClass.RETRYABLE
+    # No structured execution proof. Preserve the caller's conservative stop.
+    return ResultClass.FATAL
 
 
 # ============================================================

@@ -4,7 +4,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import wraps
 import json
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import httpx
 
@@ -12,13 +12,12 @@ from services.model_dispatch import mark_http_possible
 
 
 @dataclass(frozen=True)
-class ModelToolOffer:
-    """Keep one immutable snapshot per attempt. Decode only on explicit access."""
+class ToolDeclaration:
+    """Immutable provider fields for projection. No evidence of a sent request."""
     protocol: str
     _tools: str = field(repr=False)
     _choice: str = field(repr=False)
     hosted_indices: tuple[int, ...]
-    evidence: Literal["http_response", "transport_error", "sdk_response"]
 
     @property
     def tools(self) -> list[dict[str, Any]]:
@@ -27,6 +26,14 @@ class ModelToolOffer:
     @property
     def tool_choice(self) -> str | dict[str, Any] | None:
         return json.loads(self._choice)
+
+    def fields(self):
+        tools = self.tools
+        fields = {"tools": tools} if tools else {}
+        choice = self.tool_choice
+        if choice is not None:
+            fields["tool_choice"] = choice
+        return fields
 
     @property
     def functions(self):
@@ -39,9 +46,51 @@ class ModelToolOffer:
         return tuple(tools[i] for i in self.hosted_indices)
 
 
+@dataclass(frozen=True)
+class ModelToolOffer(ToolDeclaration):
+    """A transport observation, separate from a prepared declaration."""
+    evidence: Literal["http_response", "transport_error", "sdk_response"]
+
+
 @dataclass
 class OfferCapture:
     offer: ModelToolOffer | None = None
+    prepared: ToolDeclaration | None = None
+    adapter: Any = field(default=None, repr=False)
+    model: str | None = None
+
+
+@dataclass
+class _Projection:
+    active: bool = True
+    project: Callable | None = None
+
+
+_projection: ContextVar[_Projection | None] = ContextVar("attempt_tool_projection", default=None)
+
+
+@contextmanager
+def projection_slot(enabled):
+    # wait_for may run prepare_stream in a child task. Close the shared slot
+    # when that hook returns, before the host performs its final narrowing.
+    slot = _Projection(active=enabled)
+    token = _projection.set(slot)
+    try:
+        yield slot
+    finally:
+        slot.active = False
+        _projection.reset(token)
+
+
+def defer_tool_projection(project):
+    """Return False for direct preparation and adapters without a wire declaration."""
+    slot = _projection.get()
+    if slot is None or not slot.active:
+        return False
+    if slot.project is not None:
+        raise ValueError("DUPLICATE_TOOL_PROJECTION")
+    slot.project = project
+    return True
 
 
 _capture: ContextVar[OfferCapture | None] = ContextVar("adapter_tool_offer", default=None)
@@ -57,14 +106,30 @@ def capture_offer(target: OfferCapture):
         _capture.reset(token)
 
 
-def _snapshot(body, protocol, evidence, hosted_indices=()):
+def prepared_declaration(adapter):
+    target = _capture.get()
+    if target is None or target.prepared is None:
+        return None
+    if target.adapter is not adapter or target.model != adapter.model_id:
+        raise ValueError("TOOL_DECLARATION_MISMATCH")
+    return target.prepared
+
+
+def _fields(body, protocol, hosted_indices):
     tools = body.get("tools") or []
-    return ModelToolOffer(
+    return (
         protocol, json.dumps(tools, ensure_ascii=False), json.dumps(body.get("tool_choice")),
         tuple(i for i, tool in enumerate(tools)
               if not isinstance(tool, dict) or tool.get("type") != "function" or i in hosted_indices),
-        evidence,
     )
+
+
+def declare_tools(body, protocol):
+    return ToolDeclaration(*_fields(body, protocol, ()))
+
+
+def _snapshot(body, protocol, evidence, hosted_indices=()):
+    return ModelToolOffer(*_fields(body, protocol, hosted_indices), evidence)
 
 
 def sdk_offer(config, protocol):
@@ -85,6 +150,11 @@ def _dispatch(body, protocol, hosted_indices):
         snapshot = _snapshot(body, protocol, "http_response", hosted_indices)
     except (TypeError, ValueError, OverflowError, RecursionError):
         snapshot = None  # Leave validation/errors to the original transport.
+    if target.prepared is not None:
+        if (snapshot is None or body.get("model") != target.model
+                or ToolDeclaration(snapshot.protocol, snapshot._tools, snapshot._choice,
+                                   snapshot.hosted_indices) != target.prepared):
+            raise ValueError("TOOL_DECLARATION_MISMATCH")
     try:
         yield snapshot
     except httpx.TransportError as error:
@@ -143,6 +213,11 @@ def consumed_functions(attempt) -> ConsumedTools:
     offer = getattr(attempt, 'tool_offer', None)
     if not isinstance(offer, ModelToolOffer) or offer.evidence not in ('http_response', 'sdk_response'):
         return ConsumedTools(unavailable='TOOL_OFFER_UNVERIFIED')
+    return declared_functions(offer)
+
+
+def declared_functions(offer: ToolDeclaration) -> ConsumedTools:
+    """Decode the effective shape without granting dispatch or consumption."""
     choice = offer.tool_choice
     target = None
     if isinstance(choice, dict) and choice.get('type') == 'function':

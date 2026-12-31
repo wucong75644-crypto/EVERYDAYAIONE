@@ -368,6 +368,7 @@ async def start_generation_task(
     input_message_id: str,
     turn_id: str,
     execution_mode: str = "serial",
+    single_file_grant=None,
     image_grant=None,
     image_target=None,
 ) -> str:
@@ -407,6 +408,7 @@ async def start_generation_task(
         input_message_id=input_message_id,
         turn_id=turn_id,
         execution_mode=execution_mode,
+        single_file_grant=single_file_grant,
         image_grant=image_grant,
         image_target=image_target,
     )

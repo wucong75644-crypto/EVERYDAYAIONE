@@ -101,10 +101,19 @@ CONTROL_INPUTS = {'update_task_plan': WorkPlan, 'save_task_text': SaveTextInput,
                   'read_task_text': ReadTextInput,'bind_task_image_sources':BindImageResources,
                   'review_task_plan':ReviewPlanInput,'import_task_result':ImportNativeResult,'read_task_result':ReadNativeResult,
                   'read_task_write_result':ImportWriteReceipt,'import_task_receipt':ImportWriteReceipt,'read_task_scheduled_result':ImportWriteReceipt,'read_task_code_result':ImportWriteReceipt,'import_task_code_result':ImportCodeResult}
+STEP_HINTS = {
+    'read_task_write_result': '已核实完成且可导入时再用import_task_receipt；受管MCP仍由宿主核验。',
+    'read_task_scheduled_result': '核实完成后再用import_task_receipt。',
+    'find_task_text': '历史任务用reuse_task_text，复制source_logical_task_id及artifact_id到source_artifact_id；旧来源用import_task_source。',
+}
+IMAGE_STATUS_HINT = ('查询当前生图受理状态时，如已披露read_conversation_text，用image_task_status单独传原受理task_id。'
+                     '已登记的图片用artifact_id查read_task_result，未知不重发。')
+OPERATION_HINT = ('按当前operations核对工具和operation_id，不用tool_call_id或artifact_id替代。'
+                  '代码、计划任务、写操作分别查对应原单。' + IMAGE_STATUS_HINT)
 CONTROL_DESCRIPTIONS = {
     'reuse_task_image':'复用已发布且当前可访问、与当前规划参数及原图字节一致的真实成图，不新增图片生成计费。arguments复制该槽generate_image完整参数；source_task_id可指定原任务。找不到精确匹配返回NOT_FOUND，再按新规划生成。',
-    'read_task_write_result':'核实 ERP 写操作、视频、文件删除／恢复和受管 MCP 写操作的持久化回执。受管 MCP 仅查看已保存的状态，原单由宿主核验。按当前operations复制operation_id；未知结果不重新提交，异步或部分受理不是完成。核实到实际完成回执后可import_task_receipt；文件删除部分完成时按返回resume说明沿原参数继续剩余原版本。',
-    'read_task_scheduled_result':'核实原计划任务操作的表单/ChangeSet和真实业务回执。只读取当前operations中的operation_id；等待确认/检查不等于创建完成。核实到原事务回执后推进原操作，不重新提交或绕过表单确认。之后import_task_receipt导入真实回执。',
+    'read_task_write_result':'核实 ERP 写操作、视频、文件删除／恢复和受管 MCP 写操作的持久化回执。受管 MCP 仅查看已保存的状态，原单由宿主核验。按当前operations复制operation_id；未知结果不重新提交，异步或部分受理不是完成。不查生图；文件删除部分完成时按返回resume说明沿原参数继续剩余原版本。' + IMAGE_STATUS_HINT,
+    'read_task_scheduled_result':'核实原计划任务操作的表单/ChangeSet和真实业务回执。只读取当前operations中的operation_id；等待确认/检查不等于创建完成。核实到原事务回执后推进原操作，不重新提交或绕过表单确认。',
 
     'read_task_code_result':'读取当前code_execute操作的原生状态、原stdout与已返回产物列表（含真实payload_index）。上下文压缩后按operations中的ID读取，不重跑代码。错误或不确定执行不等于完成用户交付。',
     'import_task_code_result':'从已完成的原code_execute原生结果导入实际text或file。file只复制原返回中真实产物的payload_index，宿主核验当前文件/权限/字节。不能传路径、URL或伪造结果；失败产物不能当作用户要求已完成。',
@@ -113,10 +122,10 @@ CONTROL_DESCRIPTIONS = {
     'update_task_plan': '组织当前用户任务的执行步骤和依赖，覆盖系统列出的全部交付要求。不能修改要求或授予权限。此调用是批次屏障，下一轮再执行业务工具。',
     'save_task_text': '保存当前步骤实际编写的分析、方案或完整提示词作为文本成果。不代表执行了外部操作，不授予后续工具权限。',
     'complete_task_step': '引用系统已保存的真实成果完成步骤。缺少证据或必要交付时会返回原因，不能用自称完成代替成果。',
-    'find_task_text': '查找当前会话、当前权限和固定历史边界内已经交付的真实文本成果。返回当前任务、历史任务成果与旧消息来源；已有完整规划/提示词时先查找复用，避免重新分析。',
-    'reuse_task_text': '将find_task_text返回的真实成果复用到当前就绪步骤。宿主重新核对来源与内容，不能伪造正文或验证标签。已有结构化逐图规划可直接导入当前原稿执行步骤，仍重新核验当前事实/资源，不重写原规划。返回完整已存正文，按其继续执行。',
-    'import_task_source': '导入当前会话固定历史中的原助手消息或已保存ready电商方案。只提供真实source_id和方案revision，不能传正文。保留原文且重新核验；导入不等于新分析。ready方案逐图按返回的plan_source执行。普通文本先返回prompt_candidates；选定prompt_ids并填写已确定的aspect_ratio后再导入，宿主复制原文片段，不重写提示词。',
-    'read_task_text': '读取当前任务已保存文本成果的完整原文。上下文压缩或恢复后，按事实中的artifact_id读取，不凭摘要重建提示词或重复规划。',
+    'find_task_text': '查找当前会话、当前权限和固定历史边界内已经交付的真实文本成果。返回当前任务、历史任务成果与旧消息来源；本任务artifact_id可用read_task_text读取。历史候选不能当作本任务ID。已登记稿件如有content_source，按当前目录完整引用用已披露的read_conversation_text读回，勿用历史artifact_id拼接。列表有限，截断或未列出不证明不存在。',
+    'reuse_task_text': '返回的reused_artifact_id是本任务可读的artifact_id。将find_task_text返回的真实成果复用到当前就绪步骤。宿主重新核对来源与内容，不能伪造正文或验证标签。已有结构化逐图规划可直接导入当前原稿执行步骤，仍重新核验当前事实/资源，不重写原规划。返回完整已存正文，按其继续执行。',
+    'import_task_source': '导入当前会话固定历史中的原助手消息或已保存ready电商方案。复制真实source_id，ecom_plan必填source_revision，legacy_message省略版本。返回的imported_artifact_id是本任务可读的artifact_id，不能传正文。保留原文且重新核验；导入不等于新分析。ready方案逐图按返回的plan_source执行。普通文本先返回prompt_candidates；选定prompt_ids并填写已确定的aspect_ratio后再导入，宿主复制原文片段，不重写提示词。',
+    'read_task_text': '读取当前任务已保存文本成果的完整原文。上下文压缩或恢复后，按事实中的本任务artifact_id读取，不填content_ref、source_id或操作编号，不凭摘要重建提示词或重复规划。',
     'bind_task_image_sources':'完整逐图规划保存并完成步骤后，为指定planning_artifact_id和image_item_index绑定原图。'
         '这是执行图片步骤前的控制动作，不是生成图片，不另建占用同一图片交付槽位的步骤。'
         '从真实图片来源目录复制reference定位并填写role，保留本张需要的原图顺序和组合；不传路径、URL或哈希。'
@@ -127,7 +136,7 @@ CONTROL_DESCRIPTIONS = {
     'import_task_result':'把本任务真实已返回的只读工具成果导入对应就绪步骤。填写原tool_call_id与arguments；'
         '宿主读取Actor原账本、核对原参数哈希与当前权限；text/data为真实返回内容，file须为原结果FileRef且当前文件存在、未过期和获准读取。'
         'step.capability须与原工具目录一致；不执行查询、不重收费，不能当作写入、删除、发帖等动作的完成回执。',
-    'read_task_result':'不填artifact_id时列出本任务原工具账本的调用定位与状态；填native.read.result成果ID时读取已存数据/文本或核验文件；填本任务image成果ID时核验并展示原图片。'
+    'read_task_result':'不填artifact_id时列出最多100条本任务原工具账本的调用定位与状态，tool_call_id不等于artifact_id，调用成功不代表业务完成；填native.read.result成果ID时读取已存数据/文本或核验文件；填本任务image成果ID时核验并展示原图片。'
         '上下文压缩或续接后按原成果读取，不凭摘要重造查询结果，也不重新执行业务工具。',
 }
 
@@ -136,6 +145,13 @@ CONTROL_DESCRIPTIONS = {
 class ControlOutcome:
     result: dict
     display_text: str | None = None
+
+
+def _truncated(rows, limit):
+    # Discovery RPCs cap their own result sets at 20, with no total count.
+    if len(rows) == limit == 20:
+        return None
+    return len(rows) > limit
 
 
 class TaskController:
@@ -158,7 +174,7 @@ class TaskController:
 
     def schemas(self):
         return [{'type': 'function', 'function': {'name': name,
-                 'description': CONTROL_DESCRIPTIONS[name], 'parameters': model.model_json_schema()}}
+                 'description': CONTROL_DESCRIPTIONS[name] + ('' if self.state.model_directed else STEP_HINTS.get(name, '')), 'parameters': model.model_json_schema()}}
                 for name, model in CONTROL_INPUTS.items() if (name!='reuse_task_image' or self.state.execution_identity.context_scope=='user')
                 and (self.state.image_binding_version>=3 or name not in {'reuse_task_image','review_task_plan','import_task_result','read_task_result','import_task_receipt','read_task_code_result','import_task_code_result','read_task_scheduled_result','read_task_write_result'})]
 
@@ -293,7 +309,9 @@ class TaskController:
         context=await self.result_context() if callable(self.result_context) else self.result_context
         from services.tools.catalog import build_capability_catalog
         from services.tools.policy import ToolPolicy
-        if (context.actor_user_id!=str(self.state.actor_user_id) or context.workspace_owner_id!=self.state.execution_identity.workspace_owner_id
+        from services.sandbox.workspace_scope import full_workspace
+        if (not full_workspace(context)
+            or context.actor_user_id!=str(self.state.actor_user_id) or context.workspace_owner_id!=self.state.execution_identity.workspace_owner_id
             or context.org_id!=(str(self.state.org_id) if self.state.org_id else None)
             or context.conversation_id!=str(self.state.conversation_id)
             or context.context_scope!=self.state.execution_identity.context_scope
@@ -351,8 +369,13 @@ class TaskController:
         try:
             value = CONTROL_INPUTS[name].model_validate(arguments)
         except ValidationError:
+            hint = {}
+            if CONTROL_INPUTS[name] is ImportWriteReceipt:
+                hint['instruction'] = OPERATION_HINT
+            elif name in {'import_task_source', 'read_task_text', 'reuse_task_text', 'read_task_result'}:
+                hint['instruction'] = CONTROL_DESCRIPTIONS[name]
             return ControlOutcome({'ok': False, 'code': 'TASK_CONTROL_INPUT_INVALID',
-                                   'state_unchanged': True})
+                                   'state_unchanged': True, **hint})
         if value.expected_revision != self.state.revision:
             return ControlOutcome({'ok': False, 'code': 'TASK_REVISION_STALE',
                                    'revision': self.state.revision, 'state_unchanged': True})
@@ -398,7 +421,7 @@ class TaskController:
                             'remaining_paths':[i['manifest']['workspace_path'] for i in remaining],
                             'instruction':'原批次尚未完成。可用原file_delete完整参数和新call_id继续；不要删减已完成项或重新选择文件。'
                                 '宿主仅处理原版本的剩余文件，并重新执行当前权限、资源和确认检查；不再上传原备份。'
-                                '版本或授权变化则停止；原未知物理动作先核实，不能重做。续接后再读此回执并导入完成。'}
+                                '版本或授权变化则停止；原未知物理动作先核实，不能重做。续接后再读此回执确认实际状态。'}
             elif name=='read_task_scheduled_result':
                 from .scheduled_operations import receipt_value,negative_fact
                 from .reducer import record_operation
@@ -519,6 +542,7 @@ class TaskController:
                             extra['results']=[{k:row[k] for k in ('tool_call_id','tool_name','status','completed_at') if k in row}
                                               for row in found.get('results',[])]
                             extra['status_scope']='invocation_only'
+                            extra['results_limit_reached'] = len(extra['results']) >= 100
                         else:
                             from .native_results import read_result
                             artifact=next((a for a in self.state.artifacts if a.id==value.artifact_id),None)
@@ -563,15 +587,22 @@ class TaskController:
                     raise TaskError('TASK_ARTIFACT_READER_UNAVAILABLE')
                 candidate = self.state
                 if name == 'find_task_text':
-                    extra['artifacts'] = await self.artifact_reader.list_text(self.state, limit=value.limit)
+                    probe = min(value.limit + 1, 20)
+                    history = await self.artifact_reader.list_text(self.state, limit=probe)
                     committed={key for result in self.state.results for key in result.artifact_ids}
                     current=[{'source_logical_task_id':str(self.state.root_task_id),'artifact_id':a.id,
                         'source_goal':self.state.original_goal[:500],'reference':a.reference,'sha256':a.sha256}
                         for a in self.state.artifacts if a.id in committed and a.kind=='text' and a.inline_text]
-                    extra['artifacts']=(current+extra['artifacts'])[:value.limit]
+                    for row in current:
+                        row['scope'] = 'current'
+                    rows = current + [dict(row, scope='historical') for row in history]
+                    extra['artifacts'] = rows[:value.limit]
+                    extra['artifacts_truncated'] = _truncated(rows, value.limit)
                     discover=getattr(self.artifact_reader,'list_legacy',None)
                     if discover is not None:
-                        extra['legacy_sources']=await discover(self.state,limit=value.limit)
+                        legacy = await discover(self.state, limit=probe)
+                        extra['legacy_sources'] = legacy[:value.limit]
+                        extra['legacy_sources_truncated'] = _truncated(legacy, value.limit)
                 else:
                     if value.step_id not in {s.id for s in ready_steps(self.state)}:
                         raise TaskError('TASK_STEP_NOT_READY')
@@ -632,7 +663,16 @@ class TaskController:
             if str(exc) == 'TASK_EXECUTION_NOT_SAVED':
                 raise  # uncertain persistence is never a model-correctable plan error
             repair = {}
-            if str(exc)=='TASK_NATIVE_EFFECT_REUSE_REQUIRES_IMPORT':
+            if name in {'read_task_write_result', 'read_task_scheduled_result', 'read_task_code_result'} and str(exc) in {
+                    'TASK_NATIVE_WRITE_PROOF_UNCONFIRMED', 'TASK_SCHEDULED_RECEIPT_UNCONFIRMED',
+                    'TASK_WRITE_RECEIPT_UNCONFIRMED', 'TASK_EFFECT_RESULT_UNAVAILABLE'}:
+                repair = {'instruction': OPERATION_HINT}
+            elif name == 'import_task_source' and str(exc).startswith('TASK_LEGACY_SOURCE'):
+                repair = {'instruction': CONTROL_DESCRIPTIONS[name]}
+            elif name == 'read_task_text' and str(exc) == 'TASK_ARTIFACT_NOT_FOUND':
+                repair = {'instruction': CONTROL_DESCRIPTIONS['find_task_text'] +
+                          ('' if self.state.model_directed else STEP_HINTS['find_task_text'])}
+            elif str(exc)=='TASK_NATIVE_EFFECT_REUSE_REQUIRES_IMPORT':
                 repair={'instruction':'保留原代码执行成果的来源验证。当前任务用read_task_code_result读取，再按原operation_id导入；跨任务先读取当前获准真实文件，不剥离验证标记复制。'}
             elif str(exc)=='TASK_NATIVE_CONNECTOR_REUSE_REQUIRES_IMPORT':
                 repair={'instruction':'此成果保留原连接器验证身份，不能跨逻辑任务复制成无验证的普通文本。'

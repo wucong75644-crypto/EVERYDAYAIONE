@@ -20,6 +20,7 @@ def test_recovery_hints_are_bounded_and_do_not_grant_retries():
         assert "ask_user" in content and "private" not in content
     raw.metadata["suggested_action"] = "retry_immediately"
     assert "check_state" in str(result.model_content("chat"))
+    assert "无法核实" in str(result.model_content("tool_loop"))
     raw.metadata["suggested_action"] = "private"
     assert "private" not in str(result.model_content("chat"))
 

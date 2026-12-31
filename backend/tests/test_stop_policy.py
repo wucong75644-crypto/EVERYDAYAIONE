@@ -2,7 +2,7 @@
 Agent 停止策略单元测试
 
 覆盖：
-- ResultClass 分类器（classify_tool_result）：结构化信号优先 + 关键词 fallback
+- ResultClass 分类器（classify_tool_result）：分类只依赖结构化执行事实
 - StopDecision 决策器（evaluate）：决策场景
 - most_severe：多工具并行取最严重
 - FailureTracker：连续失败追踪 + 签名匹配 + 重置
@@ -32,7 +32,6 @@ from services.agent.stop_policy import (
     StopPolicyConfig,
     build_synthesis_context,
     _slim_messages_for_synthesis,
-    _classify_error_text,
     synthesize_wrap_up,
 )
 
@@ -42,7 +41,7 @@ from services.agent.stop_policy import (
 # ============================================================
 
 class TestClassifyToolResult:
-    """结构化信号优先 + 关键词 fallback"""
+    """分类只依赖结构化执行事实"""
 
     def test_audit_success_returns_success(self):
         """audit_status=success → SUCCESS，不看 result"""
@@ -65,76 +64,14 @@ class TestClassifyToolResult:
         r = AgentResult(summary="超时", status="timeout")
         assert classify_tool_result(r, "error") == ResultClass.RETRYABLE
 
-    def test_agent_result_error_with_fatal_keyword(self):
-        """AgentResult(status=error, error_message 含权限关键词) → FATAL"""
+    def test_unstructured_failure_never_derives_permission_from_text(self):
         from services.agent.agent_result import AgentResult
-        r = AgentResult(
-            summary="失败", status="error",
-            error_message="403 Forbidden: 权限不足",
-        )
-        assert classify_tool_result(r, "error") == ResultClass.FATAL
-
-    def test_agent_result_error_generic(self):
-        """AgentResult(status=error, error_message 无特殊关键词) → RETRYABLE"""
-        from services.agent.agent_result import AgentResult
-        r = AgentResult(
-            summary="失败", status="error",
-            error_message="连接被重置",
-        )
-        assert classify_tool_result(r, "error") == ResultClass.RETRYABLE
-
-    def test_string_error_with_needs_input_keyword(self):
-        """纯字符串 + audit_status=error + 含缺少关键词 → NEEDS_INPUT"""
-        assert classify_tool_result(
-            "缺少必要参数: time_range", "error",
-        ) == ResultClass.NEEDS_INPUT
-
-    def test_string_error_with_ambiguous_keyword(self):
-        """纯字符串 + audit_status=error + 含多候选关键词 → AMBIGUOUS"""
-        assert classify_tool_result(
-            "匹配到多个商品，哪一个是目标", "error",
-        ) == ResultClass.AMBIGUOUS
-
-    def test_string_success_not_classified_as_error(self):
-        """纯字符串 + audit_status=success → SUCCESS（不走关键词）"""
-        assert classify_tool_result(
-            "权限不足（这是数据内容不是错误）", "success",
-        ) == ResultClass.SUCCESS
-
-    def test_unknown_result_type_defaults_retryable(self):
-        """未知类型 + audit_status=error → RETRYABLE"""
-        assert classify_tool_result(12345, "error") == ResultClass.RETRYABLE
-
-
-# ============================================================
-# _classify_error_text
-# ============================================================
-
-class TestClassifyErrorText:
-    """关键词 fallback 分类"""
-
-    def test_empty_text_returns_retryable(self):
-        assert _classify_error_text("") == ResultClass.RETRYABLE
-
-    def test_fatal_patterns(self):
-        assert _classify_error_text("permission denied") == ResultClass.FATAL
-        assert _classify_error_text("HTTP 403 forbidden") == ResultClass.FATAL
-        assert _classify_error_text("工具不存在") == ResultClass.FATAL
-
-    def test_needs_input_patterns(self):
-        assert _classify_error_text("缺少参数 time_range") == ResultClass.NEEDS_INPUT
-        assert _classify_error_text("missing required field") == ResultClass.NEEDS_INPUT
-
-    def test_ambiguous_patterns(self):
-        assert _classify_error_text("匹配到3个候选商品") == ResultClass.AMBIGUOUS
-        assert _classify_error_text("multiple results found") == ResultClass.AMBIGUOUS
-
-    def test_no_match_returns_retryable(self):
-        assert _classify_error_text("连接超时请重试") == ResultClass.RETRYABLE
-
-    def test_fatal_takes_priority_over_needs_input(self):
-        """同时含 fatal 和 needs_input 关键词 → FATAL（优先级更高）"""
-        assert _classify_error_text("permission denied, 请提供凭证") == ResultClass.FATAL
+        for text in ("403", "缺少参数", "重试", "multiple results", ""):
+            raw = AgentResult(summary="失败", status="error", error_message=text)
+            assert classify_tool_result(raw, "error") == ResultClass.FATAL
+            assert classify_tool_result(text, "error") == ResultClass.FATAL
+            assert classify_tool_result(text, "success") == ResultClass.SUCCESS
+        assert classify_tool_result(12345, "error") == ResultClass.FATAL
 
 
 # ============================================================

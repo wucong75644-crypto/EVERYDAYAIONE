@@ -21,7 +21,7 @@ RESPOND = 'respond_without_execution'
 SELECT = 'resolve_request_target'
 RESPONSE_SCHEMA = {'type': 'function', 'function': {'name': RESPOND,
     'description': '缺少信息或目标有歧义时，单独提交本轮澄清问题或解释并结束本轮，不执行业务。'
-                   '仅填写需要用户回答的问题或事实说明，不声称已受理/生成。写方案用保存正文工具。',
+                   '仅填写需要用户回答的问题或事实说明，不声称已受理/生成。此调用会立即结束本轮，不能当进度通知或行动预告。若信息已足够，直接调用对应业务工具。写方案用保存正文工具。',
     'parameters': {'type': 'object', 'additionalProperties': False, 'required': ['purpose'],
         'properties': {'purpose': {'type': 'string', 'enum': ['clarification', 'explanation', 'finish_delivery']},
             'text': {'type': 'string', 'minLength': 1, 'maxLength': 4000},

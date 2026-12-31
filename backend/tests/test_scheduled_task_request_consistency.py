@@ -2,30 +2,40 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from services.scheduler.task_request_context import current_creation_text
+from services.scheduler.task_request_context import latest_user_text
 from services.scheduler.task_nl_parser import parse_task_request
 
 
-def test_clarification_context_is_bounded_by_current_request_and_execution():
-    original = {'role': 'user', 'content': '创建定时任务，查询A店昨天订单'}
-    question = {'role': 'assistant', 'content': '每天几点执行？'}
-    answer = {'role': 'user', 'content': '每天8点'}
-    assert current_creation_text([original, question, answer]) == original['content'] + '\n每天8点'
-    # More than one clarification is kept, but a new request supersedes it.
-    target_question = {'role': 'assistant', 'content': '推送给谁？'}
-    target_answer = {'role': 'user', 'content': '发给我'}
-    assert current_creation_text([original, question, answer, target_question, target_answer]).endswith('每天8点\n发给我')
-    new = {'role': 'user', 'content': '创建B店日报，每天10点'}
-    assert current_creation_text([original, question, new]) == new['content']
-    for boundary in [
-        {'role': 'assistant', 'content': '已创建，几点执行？', 'tool_calls': [{'id': 'c'}]},
+def test_latest_user_text_only_uses_current_user_input():
+    history = [
+        {'role': 'user', 'content': '创建定时任务，查询A店昨天订单'},
+        {'role': 'assistant', 'content': '每天几点执行？'},
+        {'role': 'user', 'content': '每天8点'},
+    ]
+    assert latest_user_text(history) == '每天8点'
+    history.extend([
+        {'role': 'assistant', 'content': '推送给谁？'},
+        {'role': 'user', 'content': [
+            {'type': 'image_url'}, {'type': 'text', 'text': ' 发给我 '},
+            {'type': 'text', 'text': '附件引用'},
+        ]},
         {'role': 'tool', 'content': '补充任务表单'},
-        {'role': 'assistant', 'content': '已创建。'},
-    ]:
-        assert current_creation_text([original, boundary, answer]) == '每天8点'
-    assert current_creation_text([original, question, {'role': 'user', 'content': '算了'}, target_question, target_answer]) == '发给我'
-    assert current_creation_text([{'role': 'user', 'content': '谈谈昨天的新闻'}, question, answer]) == '每天8点'
-    assert current_creation_text(None) == ''
+    ])
+    assert latest_user_text(history) == '发给我'
+    assert latest_user_text([*history, {'role': 'user', 'content': []}]) == ''
+    assert latest_user_text(None) == ''
+
+
+@pytest.mark.parametrize('action', ['create', 'list', 'update', 'pause', 'resume', 'delete'])
+async def test_management_actions_reject_misplaced_fields_before_dispatch(action):
+    from services.scheduler.chat_task_manager import ChatTaskManager
+
+    manager = ChatTaskManager(None, 'user', 'org')
+    with patch.object(manager, f'_handle_{action}', new_callable=AsyncMock) as handler:
+        result = await manager.handle(action, {'time_str': '09:00'})
+    handler.assert_not_awaited()
+    assert result['success'] is False and result['retryable'] is True
+    assert 'definition.time_str' in result['text']
 
 
 @pytest.mark.parametrize(('source', 'clock', 'accepted'), [
@@ -91,3 +101,18 @@ async def test_explicit_frequency_must_match_source():
     with patch('services.scheduler.task_nl_parser._call_llm', AsyncMock(return_value=raw)):
         result = await parse_task_request('改到每天9点', operation='update')
     assert result['missing_fields'] == ['schedule_type']
+
+
+def test_original_multipart_request_precedes_generated_attachment_descriptions():
+    from schemas.message import TextPart
+    from services.handlers.chat.stream_setup import chat_input_text
+    from services.prompt_builder.layers.user_layer import UserLayer, UserMessageInput
+
+    parts = [TextPart(text='每天早上查看库存'), {'type': 'file', 'name': '每周一次.csv'},
+             {'type': 'text', 'text': '时间改为九点，发给我'}]
+    source = chat_input_text(None, parts)
+    assert source == '每天早上查看库存\n时间改为九点，发给我'
+    rendered = UserLayer.render(UserMessageInput(text=source, org_id='org', workspace_files=[
+        {'name': '每周一次.csv', 'workspace_path': '附件/每周一次.csv'}]))
+    assert '每周一次.csv' in rendered.user_message['content'][1]['text']
+    assert latest_user_text([rendered.user_message]) == source

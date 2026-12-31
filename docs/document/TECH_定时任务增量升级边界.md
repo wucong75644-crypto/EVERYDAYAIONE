@@ -158,6 +158,14 @@ ChangeSet 新增提交分支时同时更新 Python 和 SQL 的迁移规则及条
 
 ## 8. 已实现的接口与运行机制
 
+### 聊天只读列表（A8.1）
+
+`manage_scheduled_task` 的 `list` 先核对用户、组织和 `task.view`。身份信息缺失、权限未明确通过或权限检查异常时，返回不可重试的失败结果，不读取任务表，也不生成列表比较标记。授权通过后只查询当前组织内本人的任务，不创建或修改任务。[查询处理器](../../backend/services/scheduler/chat_task_manager.py)按创建时间降序、同一时间按完整 ID 升序取最多 21 条，只展示前 20 条。恰好 20 条时不提示截断。查到第 21 条只说明还有更多，不返回该条信息，也不推算总数。
+
+[工具执行器](../../backend/services/agent/tool_executor.py)内部用 `list_revision` 比较列表变化。未截断时沿用原摘要，按 ID 归序后比较 ID、名称、状态、调度开关、调度类型、Cron 表达式和执行次数。截断时另计入有更多任务这一事实。前 20 条相同时，20 条变成 21 条会改变标记，21 条变成 50 条或仅隐藏项变化时标记保持不变。
+
+已知完整 ID 可直接指定目标，无需先列任务。名称或展示的 8 位短 ID 匹配多个任务时，在本人当前组织的授权范围内消歧，不能只凭前 20 条选定目标。`list` 没有翻页参数。具备查看权限的用户可在「定时任务」面板核对，[面板接口](../../backend/api/routes/scheduled_tasks.py)按 `task.view` 校验范围、按下次运行时间排序，不能用作聊天列表的下一页。
+
 ### 提交契约
 
 `POST /scheduled-tasks/changesets` 增量接受 `submission_mode: proposal | apply_if_allowed`，缺省 `proposal`；原 `begin/propose`、ChatTaskManager 三个位置参数、旧草稿/表单/API 继续有效。新任务面板和带 `_submission_mode` 的新聊天表单表达 `apply_if_allowed`，原表单保留提案。`parse-nl` 增加可选 `explicit_fields_only` 和 `operation`；旧解析仍保留预填行为。
@@ -171,6 +179,8 @@ ChangeSet 新增提交分支时同时更新 Python 和 SQL 的迁移规则及条
 只改名称/时间时复用并重新校验原 PlanRelease；普通任务仅省略完整 Agent 试跑，仍调用现有 ToolRuntime 检查实际任务所有者的组织成员资格、可用工具与授权范围。需要确认的直接请求同样先检查所有者范围，再运行原只读试跑。正式运行仍执行原 ScheduledTaskAgent 和权限快照。旧 data_scope 仍是 task_prompt 时，任意指令改写不能证明等价；确定的展示格式追加保留整个原指令并直接应用，其他改写展示差异确认。
 
 ### 调度状态与认领
+
+[暂停回执](../../backend/services/scheduler/task_submission.py)区分待确认和已生效。待确认时不能声称已经暂停。生效后停止后续自动运行，已开始的执行不会因此中断，也不能据此保证执行成功。聊天中重复暂停时，若任务仍为 `running` 且 `schedule_enabled=false`，同时说明本次仍在执行、后续已暂停，不重复提出变更。
 
 迁移 255 在原 scheduled_tasks 增加 `schedule_enabled`、`run_token`、`claimed_at`、`run_manual`、`run_previous_status`、`run_claim_revision`。`status=running` 仍保持本次互斥占用；`schedule_enabled` 表示后续调度意图。
 
@@ -209,6 +219,6 @@ eeccf3bd 发布后的复验暴露“原文保真”实现错误：把全文写�
 
 面板新建 NL 解析完整替换草稿，编辑保持补丁；缺失信息不能继承上一份请求。recipient 只匹配现有授权选项的唯一名称，未解决对象保留并阻止提交，用户明确选择后继续原授权流程。
 
-模型工具入口通过 `task_request_context.current_creation_text` 恢复紧邻当前创建请求的用户澄清原文，遇新请求/取消/工具边界停止，辅助模块不保存请求状态。`parse_task_request` 的严格创建及更新增加 `task_schedule_evidence`，核验明确时钟/常见频率/单次明确日期和时区，矛盾字段列为缺失；可识别的业务内容保留，旧 `parse_task_nl` 不变。
+现行[交互式模型工具入口](../../backend/services/agent/tool_executor.py)在结构化 `create` 调用时，通过 `task_request_context.latest_user_text` 取最近一条用户消息的文本。渲染前，经过认证的多段用户文本以换行拼接。读取渲染后的多模态消息时仅取首个文本段，排除后续生成的附件说明。文本非空时写入表单来源说明 `description`，不拼接历史问答，也不改写模型提交的 `definition`。`parse_task_request` 的严格创建及更新增加 `task_schedule_evidence`，核验明确时钟/常见频率/单次明确日期和时区，矛盾字段列为缺失；可识别的业务内容保留，旧 `parse_task_nl` 不变。
 
 ChangeSetCard 将 WS 事件作为刷新提示；处理态 5 秒补查、online/focus 补查、终态停止，待人工确认不持续轮询。复用原查询 API，带请求序列和修订保护；没有后台任务/通知或权限内核改造。详见 [ST-14～18 验收](SCHEDULED_TASK_CONSISTENCY_ACCEPTANCE.md)，本批未部署。

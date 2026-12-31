@@ -165,8 +165,8 @@ async def test_phase_reopen_at_capacity_requests_original_coordination_without_m
 async def test_kernel_guard_runs_after_original_lock_and_prevents_ipc(monkeypatch):
     import asyncio
     from unittest.mock import AsyncMock
-    from services.sandbox.kernel_manager import KernelManager
-    manager=KernelManager();kernel=SimpleNamespace(lock=asyncio.Lock())
+    from services.sandbox.kernel_manager import Kernel, KernelManager
+    manager=KernelManager();kernel=Kernel("revision", process=None)
     manager._kernels['revision']=kernel
     monkeypatch.setattr(manager,'_is_alive',lambda _:True)
     send=AsyncMock();monkeypatch.setattr(manager,'_send_and_recv',send)

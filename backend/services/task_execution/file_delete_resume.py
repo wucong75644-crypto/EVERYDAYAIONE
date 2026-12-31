@@ -1,11 +1,12 @@
 """Resume only verified untouched originals, through the existing file Policy."""
 from dataclasses import replace
 
-from services.file_resources import FileTarget,content_digest
+from services.file_resources import FileTarget,content_digest,deletion_label
 from services.workspace_coordination import finish_file_io
 from services.tools.result import UncertainToolInvocationError
 from services.tool_invocation_store import hash_tool_arguments
 from services.tools.spec import thaw
+from services.tools.file_calls import check_delete
 from .contracts import TaskError
 from .file_deletions import read_verified,validate_proof,sync_directory
 from .file_restores import snapshot_path,identity,sync_file,cleanup
@@ -75,10 +76,11 @@ async def execute_remaining(files,prepared,bound):
     import os
     from services.agent.agent_result import AgentResult
     lifecycle=bound['lifecycle'];proof=bound['proof']
-    directory=snapshot_path(files,proof['operation_id'],proof['native_id'],create=True).parent
     completed=[]
     for item in bound['items']:
         manifest=item['manifest'];source=files.resolve_safe_path(manifest['workspace_path'])
+        label=deletion_label(source,files.workspace_root)
+        directory=snapshot_path(files,proof['operation_id'],proof['native_id'],create=True).parent
         quarantine=directory/f'deleted-{item["index"]}'
         if quarantine.exists() or quarantine.is_symlink():raise TaskError('TASK_FILE_DELETE_QUARANTINE_EXISTS')
         prepared.check();FileTarget(source,tuple(manifest['version'])).validate()
@@ -86,6 +88,7 @@ async def execute_remaining(files,prepared,bound):
         grant=await rpc(lifecycle,'authorize_agent_task_file_delete_resume',p_call_id=lifecycle.call.call_id,p_item_index=item['index'])
         if grant.get('outcome')!='ready' or grant.get('native_id')!=proof['native_id']:raise TaskError('TASK_FILE_RESUME_DISPATCH_DENIED')
         prepared.check();FileTarget(source,tuple(manifest['version'])).validate()
+        check_delete(prepared,source)
         os.rename(source,quarantine)
         await finish_file_io(sync_file,quarantine);await finish_file_io(sync_directory,source.parent)
         if identity(quarantine)!=manifest['version'][:3] or await finish_file_io(content_digest,quarantine)!=manifest['sha256']:
@@ -98,14 +101,14 @@ async def execute_remaining(files,prepared,bound):
             'p_operation_id':proof['operation_id'],'p_dispatch_token':grant['dispatch_token'],
             'p_item_index':item['index'],'p_evidence':manifest}).execute())
         if not response or response.data.get('outcome')!='recorded':raise TaskError('TASK_FILE_DELETE_EVIDENCE_UNCONFIRMED')
-        completed.append(source.name);await finish_file_io(cleanup,quarantine)
+        completed.append(label);await finish_file_io(cleanup,quarantine)
     return AgentResult('原批次剩余 '+str(len(completed))+' 个文件已删除，原备份继续保留30天：\n'+'\n'.join(completed),status='success')
 
 
 async def complete_resume(lifecycle,result):
     from services.tools.result_payload import encode_result
     from services.conversation_state import ConversationStopRequested
-    status='uncertain' if result.exception is not None or result.execution.cancelled else 'succeeded'
+    status='uncertain' if result.is_failure or result.execution.cancelled else 'succeeded'
     try:
         response=await rpc(lifecycle,'complete_agent_task_file_delete_resume',p_call_id=lifecycle.call.call_id,p_status=status,p_result=encode_result(result))
         if response.get('outcome')!=status:raise TaskError('TASK_FILE_RESUME_COMPLETION_UNCONFIRMED')

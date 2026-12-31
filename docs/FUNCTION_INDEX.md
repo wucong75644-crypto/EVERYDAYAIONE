@@ -14,6 +14,10 @@ rg -n 'prepare_tool_turn\(|tool_runtime\.execute\(|ToolRuntime\(' backend
 
 ## 从界面反查
 
+**单文件分析入口或结果不可用。** 先查[四项门槛与迁移 415](document/TECH_有状态代码执行.md#单文件分析的四项门槛)，再查[开关和结果复核](../backend/services/single_file_turn.py)与[本轮调用](../backend/services/handlers/chat/single_file_session.py)。
+
+**用法查得到，报错却没有对应案例。** 对照[控制工具说明](document/TECH_工具可见性与发现盘点.md#内部控制的参数与回执)、[本次可见定义](../backend/services/handlers/chat/catalog_usage.py)、[原调用关联](../backend/services/handlers/chat/catalog_recovery.py)和[示例匹配](../backend/services/tools/definitions/recovery.py)。跟踪同一次输入的调用编号及结构化错误字段。归档后纠错次数不一致时对照[保存检查点](development/CONTENT_BLOCKS_PROTOCOL.md#保存纠错与旧入口)。
+
 **有扣费却找不到工具记录。** 先按[工具审计与聊天积分](document/TECH_平台架构与职责边界.md#工具审计与聊天积分)核对任务及流水。再查[审计派发](../backend/services/handlers/chat_tool_mixin.py)、[写入](../backend/services/agent/tool_audit.py)与[分区告警](../backend/services/scheduler/tool_audit_partitions.py)。同一会话内按调用逐项核实，工具调用次数不能推算扣费次数。
 
 **正文缺项或定时预览看似消失。** 先区分[严格正文的澄清与登记](development/CONTENT_BLOCKS_PROTOCOL.md#严格正文的澄清与登记)和普通文字。[消息展示](../frontend/src/components/chat/message/MessageContentBlocks.tsx)只在助手消息已完成且未流式输出或重新生成时，折叠紧跟空字段 `scheduled_task_confirm` 表单的完整旧版确认副本。可展开查看原文。含“任务预览”的普通说明、引用、成果和未完成正文保留。见[展示测试](../frontend/src/components/chat/message/__tests__/MessageContentBlocks.test.tsx)。
@@ -56,6 +60,8 @@ rg -n 'prepare_tool_turn\(|tool_runtime\.execute\(|ToolRuntime\(' backend
 **工具确认后丢失回包。** 按[原决定查证](document/TECH_平台架构与职责边界.md#通用工具确认与原决定查证)核对 [WS 处理](../backend/api/routes/ws.py)和[确认窗口](../backend/services/tool_confirmation_receipts.py)。先查用户决定，再查实际执行结果。
 
 **确认弹窗未送出、等待核实或已到期。** 按[断线恢复](document/TECH_平台架构与职责边界.md#确认弹窗与断线恢复)查[队列](../frontend/src/contexts/toolConfirmationQueue.ts)与[连接归属](../frontend/src/contexts/WebSocketContext.tsx)。同号重试还需核对[执行预占](../backend/services/tools/execution.py)。
+
+**定时任务已删除或仍在投递。** 先查[删除与只读历史](document/TECH_定时任务可靠投递.md#删除与只读历史)，再核对[确认与锁后复核](../backend/services/scheduler/scheduled_task_change_adapter.py)、[归档条件](../backend/migrations/416_scheduled_task_archive.sql)和[历史摘要](../backend/api/routes/scheduled_tasks.py)。
 
 **定时任务表单断线或缺少变更单号。** 按[原表单与迁移 401](document/TECH_平台架构与职责边界.md#定时任务表单提交与断线核对)查[提交和读回](../frontend/src/components/chat/message/useFormReceipt.ts)、[原单关联与重规划](../backend/services/scheduler/chat_form_receipts.py)。
 

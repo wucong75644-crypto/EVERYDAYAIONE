@@ -21,6 +21,7 @@ from services.wecom_account_merge import merge_users, _merge_credits, _add_login
 def _make_db_mock():
     """按表名隔离的 DB mock"""
     db = MagicMock()
+    db.cursor.fetchone.return_value = None
     table_mocks: Dict[str, MagicMock] = {}
 
     def _table(name: str):

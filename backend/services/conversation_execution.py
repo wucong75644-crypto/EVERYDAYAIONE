@@ -29,6 +29,7 @@ class GenerationClaim:
     context_through_message_id: str | None
     execution_attempt: int
     execution_mode: str
+    workspace_mode: str = "ordinary"
 
     @classmethod
     def from_rpc(
@@ -56,6 +57,7 @@ class GenerationClaim:
             context_through_message_id=data.get("context_through_message_id"),
             execution_attempt=attempt,
             execution_mode=execution_mode,
+            workspace_mode=data.get("workspace_mode", "ordinary"),
         )
 
 
@@ -148,6 +150,16 @@ class ConversationExecutionService:
                 "p_max_attempts": self._max_attempts,
             },
         )
+        if data.get("outcome") == "single_file_v1":
+            from core.config import get_settings
+            if not get_settings().single_file_turn_enabled:
+                return None
+            data = await self._rpc("claim_next_single_file_turn_v1", {
+                "p_conversation_id": conversation_id, "p_lease_seconds": self._lease_seconds,
+                "p_max_attempts": self._max_attempts,
+            })
+            if data.get("outcome") == "claimed" and data.get("workspace_mode") != "single_file_v1":
+                raise RuntimeError("ACTOR_CLAIM_RESULT_INVALID")
         claim = GenerationClaim.from_rpc(data, conversation_id, "serial")
         if claim is not None:
             from services.agent.observability.chat_lifecycle import chat_phase

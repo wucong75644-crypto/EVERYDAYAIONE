@@ -38,7 +38,7 @@ def read(runtime, request=None):
         return None
     continuation = repair.get('kind') == 'continuation'
     source = repair.get('raw_arguments') if continuation else repair.get('arguments')
-    if (continuation and repair.get('parameters_sha256') != digest(repair.get('original_parameters'))
+    if (repair.get('kind') in ('continuation', 'trailing_closers') and repair.get('parameters_sha256') != digest(repair.get('original_parameters'))
             or continuation and repair.get('parsed_sha256') != digest(repair.get('arguments'))
             or repair.get('version') not in (1, 2) or repair.get('source_sha256') != digest(source)
             or repair.get('status') not in {'ready', 'blocked'}
@@ -56,6 +56,9 @@ def _body(args, removals=()):
     if 'document' not in args or any(k in args for k in ('text', 'base', 'message_source')):
         raise ValueError('not a complete authoring proposal')
     document = copy.deepcopy(args['document'])
+    for key in ROOT_METADATA:
+        if f'/document/{key}' in removals:
+            document.pop(key, None)
     for index, item in enumerate(document['items']):
         for key in ITEM_METADATA:
             item.pop(key, None)
@@ -280,6 +283,15 @@ def _purpose_paths(arguments, parameters):
             for j in range(len(item['blocks']))}
 
 
+def _plan_note_fields():
+    # Only optional prose in the non-executing work plan. Never generalize this
+    # to arbitrary unknown keys (they may be misplaced materials or consent).
+    from .contracts import WorkingPlan
+    return {key for key, field in WorkingPlan.model_fields.items()
+            if field.annotation is str and not field.is_required()
+            and key not in co.SaveContent.model_fields}
+
+
 def validate_arguments(arguments, parameters):
     """Collect one repair location per editable field in the wire validation pass."""
     from services.tools.argument_validation import _issues
@@ -303,6 +315,11 @@ def validate_arguments(arguments, parameters):
             affected.add('/method_skill_id')
         elif location[:1] == ('shared_input',) and 'shared_input' in parameters['properties']:
             affected.add('/shared_input')
+        elif (len(location) == 2 and location[0] == 'document' and location[1] in ROOT_METADATA
+              and location[1] in parameters['properties'] and location[1] not in document.get('properties', {})):
+            affected.add('/document/' + location[1])
+            if location[1] not in arguments:
+                affected.add('/' + location[1])
         elif editable_item_field(location):
             affected.add(f'/document/items/{location[2]}/{location[3]}')
         elif len(location) == 1 and location[0] in ITEM_METADATA:
@@ -321,6 +338,17 @@ def validate_arguments(arguments, parameters):
         probe = {k: v for k, v in arguments.items() if k != RETIRED_MARKER}
         if not _issues(probe, parameters, image_hints=False):
             return public, (set(RETIRED_METADATA), [])
+    if (public and blocked and not affected and isinstance(arguments, dict)
+            and isinstance(arguments.get('document'), dict)
+            and arguments.get('continue_execution') is False
+            and arguments.get('delivery_complete') is True
+            and not {'base', 'message_source'} & arguments.keys()):
+        extras = arguments.keys() - parameters['properties'].keys()
+        if len(extras) == 1 and extras <= _plan_note_fields():
+            field, = extras
+            probe = {k: v for k, v in arguments.items() if k != field}
+            if type(arguments[field]) is str and not _issues(probe, parameters, image_hints=False):
+                return public, ({'/' + field}, [])
     if public and blocked and not affected:
         paths = _purpose_paths(arguments, parameters)
         if paths:
@@ -328,14 +356,20 @@ def validate_arguments(arguments, parameters):
     return public, (affected, blocked) if public else None
 
 
+def _metadata_sources(document):
+    yield '/document', document
+    for index, item in enumerate(document.get('items', [])):
+        yield f'/document/items/{index}', item
+
+
 def _root_removals(args, parameters, affected):
     """Only identical, contract-valid metadata can share one root destination."""
     from services.tools.argument_validation import _issues
     removals = {}
     values = {key: args[key] for key in ROOT_METADATA if key in args}
-    for index, item in enumerate(args.get('document', {}).get('items', [])):
+    for prefix, item in _metadata_sources(args.get('document', {})):
         for key in ROOT_METADATA:
-            path = f'/document/items/{index}/{key}'
+            path = f'{prefix}/{key}'
             if path not in affected:
                 continue
             value = item[key]
@@ -376,21 +410,30 @@ def arm(runtime, request, blocks, parameters, *, issues=None, proposal_arguments
             preview = last
     if preview is None or not preview.get('text'):
         return
+    trailing_closers = False
     continuation = False
     from_reply = value.get('reply_source') is True
     from services.tools.argument_validation import ProposalArguments, decode_tool_arguments
     try:
         args = (proposal_arguments.decode_staged(calls[0]) if type(proposal_arguments) is ProposalArguments
                 else decode_tool_arguments(raw))
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as error:
+        from services.tools.argument_validation import is_json_truncation, object_before_trailing_closers
         if from_reply:
-            return  # Metadata retries reuse the parsed reply document.
-        from pydantic_core import from_json
-        try:
-            args = from_json(raw, allow_partial='trailing-strings')
-            continuation = True
-        except ValueError:
             return
+        if is_json_truncation(raw, error):
+            from pydantic_core import from_json
+            try:
+                args = from_json(raw, allow_partial='trailing-strings')
+                continuation = True
+            except ValueError:
+                return
+        else:
+            args = object_before_trailing_closers(raw, error)
+            if args is None:
+                return
+            trailing_closers = True
+            _, issues = validate_arguments(args, parameters)
     except (ValueError, RecursionError):
         args = {}  # Duplicate/invalid fields cannot be repaired by appending.
     if from_reply:
@@ -443,9 +486,13 @@ def arm(runtime, request, blocks, parameters, *, issues=None, proposal_arguments
                     and args.get(RETIRED_MARKER) is True):
                 removals = RETIRED_METADATA.copy()
                 paths = {}
+            if (issues and not continuation and not from_reply and len(extra) == 1
+                    and extra[0] in _plan_note_fields() and issues == ({'/' + extra[0]}, [])):
+                removals = {'/' + extra[0]: extra[0]}
+                paths = {}
             removals.update({f'/{k}': k for k in extra if k in fields})
             definitions = copy.deepcopy(parameters.get('$defs', {}))
-            if paths or removals:
+            if paths or removals or trailing_closers:
                 status = 'ready'
     except (ValueError, TypeError, KeyError, AttributeError, StopIteration):
         # Unrelated prose cannot stand in for a missing tool body. Leave the
@@ -482,6 +529,13 @@ def arm(runtime, request, blocks, parameters, *, issues=None, proposal_arguments
         'body_sha256': body_hash, 'display_text': preview['text'], 'display_sha256': digest(preview['text']),
         'text_format': value.get('text_format'), 'paths': paths, 'removals': removals,
         'definitions': definitions}
+    if trailing_closers:
+        if not body_hash or display != preview['text'] or not args or extra:
+            return
+        repair.update(kind='trailing_closers', original_parameters=copy.deepcopy(parameters),
+                      parameters_sha256=digest(parameters))
+        if not issues:
+            repair['paths'] = {}
     if continuation:
         repair.update(version=2, kind='continuation', raw_arguments=raw, source_sha256=digest(raw),
                       original_parameters=copy.deepcopy(parameters), parameters_sha256=digest(parameters),
@@ -499,7 +553,7 @@ def arm(runtime, request, blocks, parameters, *, issues=None, proposal_arguments
         elif not any(key in ITEM_METADATA for key in removals.values()):
             # A misplaced field may need several destinations to preserve its value.
             repair['paths'] = {key: node for key, node in paths.items() if key in affected}
-    if not (paths or removals or repair.get('append_paths')):
+    if not (paths or removals or repair.get('append_paths') or trailing_closers):
         repair['status'] = 'blocked'
     runtime.checkpoint_base[KEY] = checked_size({**value, FIELD: repair})
 
@@ -519,7 +573,7 @@ def schema(runtime, request=None):
     for path in repair['removals']:
         branches.append({'type': 'object', 'additionalProperties': False,
             'required': ['op', 'path'], 'properties': {'op': {'const': 'remove'}, 'path': {'const': path}}})
-    if not branches:
+    if not branches and repair.get('kind') != 'trailing_closers':
         return None
     patch = {'oneOf': branches}
     definitions, needed = {}, list(branches)
@@ -538,6 +592,13 @@ def schema(runtime, request=None):
             'type': 'object', 'additionalProperties': False, 'required': ['proposal_ref', 'patches'],
             'properties': {'proposal_ref': {'type': 'string', 'const': repair['proposal_ref']},
                 'patches': {'type': 'array', 'minItems': 1, 'maxItems': max(1, len(branches)), 'items': patch}}}}}
+    if repair.get('kind') == 'trailing_closers':
+        form = result['properties']['repair']
+        form['properties']['discard_trailing_closers'] = {'type': 'boolean', 'const': True}
+        form['required'].append('discard_trailing_closers')
+        if not branches:
+            del form['properties']['patches']
+            form['required'].remove('patches')
     if repair.get('kind') == 'continuation':
         form = result['properties'].pop('repair')
         form['required'] = ['proposal_ref', 'patches']
@@ -555,6 +616,16 @@ def _purpose_repair(repair):
 
 
 def _guidance(repair):
+    if repair.get('kind') == 'trailing_closers':
+        return ('根对象完整，尾部多出闭合符。原稿已冻结，尚未保存。若确认只丢弃多余的尾部闭合符，'
+                '调用save_task_text，repair中复制proposal_ref并明确填discard_trailing_closers=true。'
+                '不重交正文。' + ('仅用patches修正所列参数，逐项复制path。' if repair['paths'] else '')
+                + '收到成功回执才表示已保存。')
+    if (repair['removals'] and set(repair['removals'].values()) <= _plan_note_fields()
+            and not repair['paths']):
+        return (f'原稿已冻结。工作计划说明不属于稿件保存参数。若确认只是多余的计划说明，调用{co.SAVE}，'
+                '仅以repair引用当前proposal_ref，在patches中用remove移除指定路径'
+                + ', '.join(repair['removals']) + '。不重写正文，不改变权限，不继续执行。')
     if repair['removals'] == RETIRED_METADATA:
         patches = [{'op': 'remove', 'path': path} for path in repair['removals']]
         return (f'原稿已冻结。请调用{co.SAVE}，在repair参数中复制当前proposal_ref，'
@@ -587,6 +658,11 @@ def feedback(runtime, request, result):
     repair = read(runtime, request)
     continuation = repair.get('kind') == 'continuation'
     extra = {}
+    if repair.get('kind') == 'trailing_closers':
+        from services.tools.argument_validation import _issues
+        extra['recovered_issues'] = _issues(repair['arguments'], repair['original_parameters'], image_hints=False)
+        result = {**result, 'issues': [
+            {k: v for k, v in item.items() if k != 'message'} for item in result.get('issues', [])]}
     if _purpose_repair(repair):
         extra['purpose_items'] = [
             {'item': i + 1, 'required': ['display', 'input'],
@@ -599,8 +675,8 @@ def feedback(runtime, request, result):
         extra['metadata_destinations'] = nested
         extra['original_values'] = {
             '/' + key: copy.deepcopy(item[key])
-            for index, item in enumerate(repair['arguments']['document']['items'])
-            for key in ROOT_METADATA if f'/document/items/{index}/{key}' in nested}
+            for prefix, item in _metadata_sources(repair['arguments']['document'])
+            for key in ROOT_METADATA if f'{prefix}/{key}' in nested}
         extra['mapping_rule'] = ('逐项 remove 所列错位路径。目标缺失时，同一批补丁用 set 在目标路径填入完整原值。'
                                  '相同目标只填一次，禁止变更原值。')
     if continuation:
@@ -682,7 +758,8 @@ def expand(runtime, request, raw):
         if patch['op'] == 'remove':
             field = repair['removals'][path]
             if field in ROOT_METADATA:
-                original = candidate['document']['items'][int(parts[2])].pop(field)
+                parent = candidate['document'] if len(parts) == 2 else candidate['document']['items'][int(parts[2])]
+                original = parent.pop(field)
             else:
                 original = candidate.pop(parts[0], None)
             removed.append((field, original))
@@ -696,6 +773,14 @@ def expand(runtime, request, raw):
         if field in ROOT_METADATA and path not in seen:
             raise TaskError('CONTENT_REPAIR_MAPPING_REQUIRED')
     for field, value in removed:
+        if field in _plan_note_fields():
+            original = repair['arguments']
+            if (repair['removals'] != {'/' + field: field} or type(value) is not str
+                    or original.get('continue_execution') is not False
+                    or original.get('delivery_complete') is not True
+                    or digest(candidate) != digest({k: v for k, v in original.items() if k != field})):
+                raise TaskError('CONTENT_REPAIR_BODY_CHANGED')
+            continue
         if field == RETIRED_MARKER and repair['removals'] == RETIRED_METADATA:
             original = repair['arguments']
             if (value is not True or digest(candidate) != digest(
@@ -709,6 +794,12 @@ def expand(runtime, request, raw):
         targets = [item.get(field) for item in candidate.get('document', {}).get('items', [])]
         if not _preserved(value, targets):
             raise TaskError('CONTENT_REPAIR_MAPPING_REQUIRED')
+    if repair.get('kind') == 'trailing_closers':
+        from services.tools.argument_validation import _issues
+        issues = _issues(candidate, repair['original_parameters'], image_hints=False)
+        if issues:
+            from .reference_prompt_format import FormatArgumentsError
+            raise FormatArgumentsError(issues, code=co.INVALID_OBJECT)
     if continuation:
         error = next(Draft202012Validator(repair['original_parameters']).iter_errors(candidate), None)
         if error is not None:

@@ -13,14 +13,14 @@ from services.tools.argument_validation import decode_tool_arguments, proposal_i
 from dataclasses import replace
 from uuid import UUID
 
-from pydantic import Field, ValidationError
+from pydantic import ValidationError
 from services.conversation_commands import SafePoint
 from services.tools import ToolCall
 from services.tools.policy import ToolPolicy
 from services.tools.spec import thaw
-from .contracts import Artifact, Fact, MethodBinding, TaskError, TaskState, WorkingPlan
+from .contracts import Artifact, TaskError, TaskState, WorkingPlan
 from .model_directed import (
-    INSTRUCTIONS, PREFIX, PLAN_SCHEMA, SAVE_IMAGE_PLAN, WorkingPlanUpdate, enabled, record_calls,
+    INSTRUCTIONS, PREFIX, PLAN_SCHEMA, WorkingPlanUpdate, enabled, record_calls,
 )
 from .methods import ImageMethodDocument, profile_for
 from .reducer import digest, register_artifacts, complete_step
@@ -51,11 +51,6 @@ NATIVE_TOOLS=frozenset({'generate_image','generate_video','code_execute',
     'agent_reach','manage_scheduled_task','file_delete','restore_file','erp_execute'})
 
 
-class SaveImagePlan(Fact):
-    image_count: int = Field(strict=True, ge=1, le=100)
-    document: ImageMethodDocument
-
-
 def active_image_methods(runtime):
     skills = getattr(runtime, 'skill_runtime', None)
     if skills is None:
@@ -73,74 +68,6 @@ def saved_image_plans(state):
         return ()
     committed = {artifact_id for result in state.results for artifact_id in result.artifact_ids}
     return tuple(a for a in state.artifacts if a.id in committed and 'image.direct.plan' in a.validations)
-
-
-def save_image_plan(runtime, call, registry):
-    methods = active_image_methods(runtime)
-    if len(methods) != 1:
-        raise TaskError('TASK_IMAGE_METHOD_NOT_ACTIVE' if not methods else 'TASK_IMAGE_METHOD_CONFLICT')
-    key, (profile, retire, source) = next(iter(methods.items()))
-    skills = runtime.skill_runtime
-    candidate, active = skills.directory[key], skills.active[key]
-    value = SaveImagePlan.model_validate_json(call['arguments'])
-    plans = value.document.image_plans
-    distinct = {tuple(' '.join(text.split()) for text in (p.layout, p.prompt, p.negative_prompt)) for p in plans}
-    prompts = {(p.prompt, p.negative_prompt, p.aspect_ratio) for p in plans}
-    if (len(plans) != value.image_count or len(distinct) != value.image_count
-            or len(prompts) != value.image_count or any(p.plan_source for p in plans)):
-        raise TaskError('TASK_IMAGE_PLAN_EVIDENCE_INVALID')
-    text = value.document.model_dump_json(exclude_none=True)
-    if len(text.encode()) > 50_000:
-        raise TaskError('TASK_IMAGE_PLAN_TOO_LARGE')
-    state = runtime.task_execution_state
-    owner = UUID(str(runtime.task_id))
-    checksum = hashlib.sha256(text.encode()).hexdigest()
-    for saved in saved_image_plans(state):
-        if saved.sha256 == checksum:
-            return state, saved
-        if saved.delivery_task_id == owner:
-            raise TaskError('TASK_IMAGE_PLAN_ALREADY_SAVED')
-    parsed = ToolCall(call['id'], SAVE_IMAGE_PLAN, value.model_dump(mode='json'))
-    state = record_calls(state, runtime.task_bootstrap, [parsed], registry)
-    from .model_directed import call_binding
-    step, requirement = call_binding(state, parsed)
-    artifact_id = 'direct-image-plan-' + digest(step.id)[:32]
-    artifact = Artifact(id=artifact_id, kind='text', reference=f'task-text:{state.root_task_id}:{artifact_id}',
-        sha256=checksum, inline_text=text, source_task_id=owner, delivery_task_id=owner,
-        source_call_id=call['id'], step_id=step.id,
-        validations=('artifact.exists', 'image.plan.valid', 'image.direct.plan', profile),
-        image_method=MethodBinding(package_id=candidate.package_id, skill_key=key, revision=active.revision,
-            body_sha256=active.body_sha256, profile_id=profile, contract_source=source,
-            requirement_ids=(requirement.id,), image_count=value.image_count, retire_on_complete=retire))
-    state = register_artifacts(state, [artifact])
-    return complete_step(state, step.id, [artifact.id], owner_task_id=owner), artifact
-
-
-def stage_image_plan_batch(runtime, prepared, blocks, calls, assistant, registry, *, assistant_already_present=False):
-    """Close a pending historical plan save without replaying the assistant message."""
-    if not assistant_already_present:
-        prepared.messages.append(copy.deepcopy(assistant))
-    candidate = runtime.task_execution_state
-    for call in calls:
-        result = {'ok': False, 'code': 'TASK_IMAGE_PLAN_SAVE_BARRIER'}
-        if call['name'] == SAVE_IMAGE_PLAN and candidate is runtime.task_execution_state:
-            try:
-                candidate, artifact = save_image_plan(runtime, call, registry)
-                working_plan = getattr(runtime, 'task_direct_plan', None)
-                if working_plan is not None and working_plan != candidate.working_plan:
-                    from .model_directed import update_working_plan
-                    candidate = update_working_plan(candidate, working_plan.model_dump(mode='json'))
-                result = {'ok': True, 'artifact_id': artifact.id, 'reference': artifact.reference,
-                          'task_id': str(candidate.root_task_id)}
-            except (ValueError, TypeError, KeyError) as error:
-                result['code'] = str(error) if isinstance(error, TaskError) else 'TASK_IMAGE_PLAN_EVIDENCE_INVALID'
-        output = json.dumps(result, ensure_ascii=False)
-        prepared.messages.append({'role': 'tool', 'tool_call_id': call['id'], 'content': output})
-        blocks[:] = [b for b in blocks if b.get('tool_call_id') != call['id']]
-        if call['name'] != SAVE_IMAGE_PLAN:
-            blocks.append({'type': 'tool_step', 'tool_name': call['name'], 'tool_call_id': call['id'],
-                'presentation': 'model_directed', 'status': 'error', 'output': output})
-    return candidate
 
 
 def retire_saved_image_method(runtime, candidate):

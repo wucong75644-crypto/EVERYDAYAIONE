@@ -10,6 +10,7 @@ from typing import Any
 
 from fastapi import Request
 from loguru import logger
+from psycopg.errors import RaiseException
 
 from core.exceptions import AppException
 from schemas.message import (
@@ -86,7 +87,10 @@ class MessageIdempotencyService:
     ) -> IdempotencyClaim | None:
         """抢占执行权；旧客户端未传幂等键时保持原行为。"""
         key = self._resolve_key(request, body)
+        selection = getattr(body, "single_file_ref", None)
         if key is None:
+            if selection is not None:
+                raise AppException(code="SINGLE_FILE_REQUEST_KEY_REQUIRED", message="单文件分析需要请求标识", status_code=400)
             return None
         if not 1 <= len(key) <= 100:
             raise AppException(
@@ -102,9 +106,16 @@ class MessageIdempotencyService:
             )
 
         fingerprint = self.build_fingerprint(conversation_id, body)
-        result = self.db.rpc(
-            "claim_message_generation_request",
+        database, rpc, extra = self.db, "claim_message_generation_request", {}
+        if selection is not None:
+            from services.task_execution.user_control import scope_database
+            database = scope_database(self.db, self.user_id, self.org_id)
+            rpc = "claim_single_file_request_v1"
+            extra = {"p_resource_id": selection}
+        query = database.rpc(
+            rpc,
             {
+                **extra,
                 "p_org_id": self.org_id,
                 "p_user_id": self.user_id,
                 "p_conversation_id": conversation_id,
@@ -113,7 +124,14 @@ class MessageIdempotencyService:
                 "p_client_task_id": body.client_task_id,
                 "p_assistant_message_id": body.assistant_message_id,
             },
-        ).execute()
+        )
+        try:
+            result = query.execute()
+        except RaiseException as exc:
+            if exc.diag.message_primary not in {"SINGLE_FILE_TURN_NOT_EMPTY", "SINGLE_FILE_TURN_CLOSED"}:
+                raise
+            raise AppException(code=exc.diag.message_primary, message="单文件分析仅支持全新会话，请新建会话",
+                               status_code=409) from exc
         data = result.data
         if not isinstance(data, dict) or not data.get("request_id"):
             raise AppException(
@@ -129,6 +147,17 @@ class MessageIdempotencyService:
             f"user_id={self.user_id} | conversation_id={conversation_id} | "
             f"client_request_id={key} | outcome={outcome}"
         )
+        if selection is not None and outcome == "admitted":
+            from schemas.message import Message
+            # Never replay prior content or model metadata, even if the grant remains active.
+            status = {"pending": "pending", "running": "generating", "completed": "completed",
+                      "paused": "interrupted", "cancelled": "interrupted"}.get(data.get("status"), "failed")
+            return IdempotencyClaim(request_id=request_id, replay_response=GenerateResponse(
+                task_id=data["task_id"], operation=body.operation, generation_type="chat",
+                assistant_message=Message(id=str(data["assistant_message_id"]), conversation_id=conversation_id,
+                                          role="assistant", status=status, content=[], created_at=data["created_at"])))
+        if selection is not None and outcome in {"failed", "completed"}:
+            raise AppException(code="SINGLE_FILE_REQUEST_UNAVAILABLE", message="原请求不可继续，请核对原单状态", status_code=409)
         if outcome == "claimed":
             return IdempotencyClaim(request_id=request_id)
         if outcome == "fingerprint_mismatch":
@@ -184,6 +213,9 @@ class MessageIdempotencyService:
             "assistant_message_id": body.assistant_message_id,
             "client_task_id": body.client_task_id,
         }
+        if getattr(body, "single_file_ref", None) is not None:
+            payload["single_file"] = {"mode": "single_file_v1", "reference": body.single_file_ref,
+                                      "actions": ["read", "analysis"], "input_revision": 0}
         if body.knowledge_refs:
             payload["knowledge_refs"] = [r.model_dump(mode="json") for r in body.knowledge_refs]
         if body.skill_task_mode is not None:

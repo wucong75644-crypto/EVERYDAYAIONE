@@ -22,6 +22,8 @@ def db(pool):
             CREATE TABLE admin_action_logs(target_user_id uuid);
             CREATE TABLE image_generations(user_id uuid);
             CREATE TABLE tasks(user_id uuid);
+            CREATE TABLE scheduled_tasks(user_id uuid REFERENCES users(id) ON DELETE CASCADE);
+            CREATE TABLE scheduled_task_drafts(user_id uuid REFERENCES users(id) ON DELETE CASCADE);
             CREATE TABLE user_subscriptions(user_id uuid);
             CREATE TABLE user_memory_settings(user_id uuid);
         """)
@@ -87,3 +89,20 @@ async def test_bind_conflict_redirect_explains_recovery_without_login():
         'error': ['merge_blocked'], 'message': [message],
     }
     svc.login_or_create.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("table", ["scheduled_tasks", "scheduled_task_drafts"])
+async def test_merge_cannot_cascade_scheduled_history(pool, db, subject, table):
+    _, actor = subject
+    keep, old, external = str(uuid4()), actor.user_id, str(uuid4())
+    with pool.connection() as conn:
+        conn.execute("INSERT INTO users(id,credits) VALUES(%s,10)", (keep,))
+        conn.execute(f"INSERT INTO {table}(user_id) VALUES(%s)", (old,))
+        conn.execute("INSERT INTO wecom_user_mappings(user_id,corp_id,wecom_userid) VALUES(%s,'corp',%s)",
+                     (old, external))
+    with pytest.raises(MergeBlocked, match='定时任务'):
+        await merge_users(db, keep, old, external, 'corp', 'test')
+    with pool.connection() as conn:
+        assert conn.execute(f"SELECT count(*) FROM {table} WHERE user_id=%s", (old,)).fetchone() == (1,)
+        assert conn.execute("SELECT credits FROM users WHERE id=%s", (keep,)).fetchone() == (10,)

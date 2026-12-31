@@ -4,6 +4,7 @@ from dataclasses import asdict
 import json
 from uuid import uuid4
 
+from psycopg import Error as DatabaseError
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -43,6 +44,21 @@ class Connections:
         if self._secrets is None:
             self._secrets = SecretMaterialService(LocalKEKProvider.from_environment())
         return self._secrets
+
+    def check_youtube_comment_key_scope(self):
+        """A service key was only available when this org had no active channel."""
+        try:
+            with self.cursor() as cursor:
+                cursor.execute('''SELECT EXISTS (SELECT 1 FROM public.reach_connections
+                    WHERE org_id=%s AND platform='youtube' AND status='active') AS present''',
+                    (self.scope.org_id,))
+                row = cursor.fetchone()
+        except DatabaseError as exc:
+            raise ReachError('ACCESS_DENIED', '无法核验本次读取权限') from exc
+        if not isinstance(row, dict) or type(row.get('present')) is not bool:
+            raise ReachError('ACCESS_DENIED', '无法核验本次读取权限')
+        if row['present']:
+            raise ReachError('AUTH_REQUIRED', '本次读取YouTube评论需明确指定获授权的 connection_id')
 
     def list(self):
         with self.cursor() as cursor:

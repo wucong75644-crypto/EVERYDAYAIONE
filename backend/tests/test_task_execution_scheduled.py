@@ -183,15 +183,16 @@ async def test_original_manager_receives_stable_identity_without_changing_form_o
     executor=ToolExecutor(SimpleNamespace(rpc=rpc),ctx.actor_user_id,ctx.conversation_id,ctx.org_id,
         task_id=ctx.task_id,tool_entrypoint='model',image_execution_token=handler._actor_execution_token)
     if managed:executor._task_execution_state=runtime.task_execution_state
+    executor._parent_messages = [{'role': 'user', 'content': '真正的用户要求'}]
     original_form={'type':'form','form_type':'scheduled_task_create','form_id':'original-random','title':'确认创建',
         'fields':[{'type':'text','name':'prompt','default_value':'原执行内容'}]}
     manager=SimpleNamespace(handle=AsyncMock(return_value=original_form))
     with patch('services.tools.dispatcher.current_dispatch_call_id',return_value=call.call_id), \
-         patch('services.scheduler.task_request_context.current_creation_text',return_value='真正的用户要求'), \
          patch('services.scheduler.chat_task_manager.ChatTaskManager',return_value=manager) as factory:
         result=await executor._manage_scheduled_task(args)
     assert result.form['fields']==original_form['fields']
-    assert manager.handle.call_args.args[1]['description']==args['description']
+    assert manager.handle.call_args.args[1]['description'] == '真正的用户要求'
+    assert args['description'] == '模型整理的描述'
     assert manager.handle.call_args.args[1]['definition']==args['definition']
     if managed:
         assert result.form['form_id']=='task_effect_'+'a'*64

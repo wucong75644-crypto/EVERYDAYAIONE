@@ -149,13 +149,9 @@ class TestSocialCrawlerExecution:
         settings = MagicMock()
         settings.crawler_enabled = True
 
-        mock_result = MagicMock()
-        mock_result.error = "network timeout"
-        mock_result.items = []
-
         mock_service = MagicMock()
         mock_service.is_available.return_value = True
-        mock_service.execute = AsyncMock(return_value=mock_result)
+        mock_service.execute = AsyncMock(side_effect=TimeoutError("network timeout: private-marker"))
 
         with patch("core.config.get_settings", create=True, return_value=settings), \
              patch("services.crawler.service.CrawlerService", return_value=mock_service):
@@ -163,25 +159,27 @@ class TestSocialCrawlerExecution:
 
         assert isinstance(result, AgentResult)
         assert result.is_failure
-        assert "network timeout" in result.summary
+        assert result.status == "timeout" and "超时" in result.summary
+        assert result.metadata["error_code"] == "timeout"
+        assert "private-marker" not in repr(result)
+        mock_service.execute.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_crawl_success(self, mixin):
         settings = MagicMock()
         settings.crawler_enabled = True
 
-        mock_result = MagicMock()
-        mock_result.error = None
-        mock_result.items = [{"title": "小红书笔记"}]
+        from services.crawler.models import CrawlItem, CrawlPreview, CrawlResult
+        mock_result = CrawlResult("xhs", [CrawlItem("xhs", "小红书笔记")], total_found=1)
 
         mock_service = MagicMock()
         mock_service.is_available.return_value = True
         mock_service.execute = AsyncMock(return_value=mock_result)
-        mock_service.format_for_brain.return_value = "搜索结果: 小红书笔记"
+        mock_service.format_preview.return_value = CrawlPreview("搜索结果: 小红书笔记", 1, False)
 
         with patch("core.config.get_settings", create=True, return_value=settings), \
              patch("services.crawler.service.CrawlerService", return_value=mock_service):
-            result = await mixin._social_crawler({"keywords": "测试"})
+            result = await mixin._social_crawler({"keywords": "测试", "platform": "xhs"})
 
         assert isinstance(result, AgentResult)
         assert result.status == "success"
@@ -205,6 +203,7 @@ class TestRestoreFile:
         # 用真实的 resolve_safe_path 逻辑：realpath + workspace 白名单
         from pathlib import Path as _Path
         _root = _Path(ws_path).resolve()
+        executor.workspace_root = str(_root)
 
         def _resolve(path_input):
             p = path_input.strip()
@@ -547,7 +546,7 @@ class TestDescribeSingleFileMultimodal:
         assert isinstance(result, AgentResult)
         assert result.status == "success"
         assert "report.xlsx" in result.summary
-        # 数据文件路径协议:引导用 file_analyze 治理
+        # 表格只提供可选的读取参数。
         assert "file_analyze" in result.summary
 
     @pytest.mark.asyncio
@@ -567,8 +566,25 @@ class TestDescribeSingleFileMultimodal:
         assert isinstance(result, AgentResult)
         assert result.status == "success"
         assert "shot.jpg" in result.summary
-        # CDN 拿不到时退回标准文本输出(非数据文件:相对路径引导)
-        assert "shot.jpg" in result.summary and "相对路径" in result.summary
+        assert "相对路径" in result.summary and "未核图" in result.summary
+        assert "code_execute" not in result.summary and "已注入视觉" not in result.summary
+        assert result.metadata["workspace_sources"]["list"][0] in result.summary
+
+    @pytest.mark.asyncio
+    async def test_document_located_without_claiming_content_or_routing(self, tmp_path):
+        ws = tmp_path / "workspace"
+        folder = ws / "资料"
+        folder.mkdir(parents=True)
+        doc = folder / "报告.pdf"
+        doc.write_bytes(b"placeholder")
+        result = await FakeMixin()._describe_single_file(FileExecutor(str(ws)), str(doc))
+
+        assert result.status == "success"
+        assert "资料/报告.pdf" in result.summary and "相对路径" in result.summary
+        assert "尚未读取正文" in result.summary and "未核图" not in result.summary
+        assert "code_execute" not in result.summary and "read_call" not in result.summary
+        assert result.metadata["workspace_sources"]["list"][0] in result.summary
+        assert str(ws) not in result.summary
 
 
 # ============================================================
@@ -581,7 +597,7 @@ class TestDescribeSingleFile:
 
     @pytest.mark.asyncio
     async def test_returns_workspace_path(self, tmp_path):
-        """返回 workspace 相对路径(新协议:数据文件引导 file_analyze)"""
+        """返回工作区相对路径及按需读表的参数。"""
         ws = tmp_path / "workspace"
         ws.mkdir()
         f = ws / "report.xlsx"
@@ -593,8 +609,16 @@ class TestDescribeSingleFile:
 
         assert result.status == "success"
         assert "report.xlsx" in result.summary
-        # 数据文件引导调 file_analyze 治理
         assert "file_analyze" in result.summary
+        import json
+        note = "已定位文件。下方仅为可选的表格分析参数示例。若本轮允许执行代码、读权覆盖整个工作区且有实际可读路径，也可用 Python 直接分析支持的原件。文件编号和资源引用不能作路径。"
+        assert result.summary.count(note) == 1
+        assert result.summary.splitlines()[-2].strip() == note
+        prefix = "按需读表 read_call (file_analyze): "
+        last = result.summary.splitlines()[-1].strip()
+        assert last.startswith(prefix)
+        assert json.loads(last[len(prefix):]) == {"resource_ref": result.metadata["workspace_sources"]["list"][0]}
+        assert "直接复制" not in result.summary and "Parquet" not in result.summary
 
 
 # ============================================================
@@ -610,6 +634,7 @@ class TestRestoreFilePreciseMatch:
         executor = MagicMock()
         from pathlib import Path as _Path
         _root = _Path(ws_path).resolve()
+        executor.workspace_root = str(_root)
 
         def _resolve(path_input):
             p = path_input.strip()

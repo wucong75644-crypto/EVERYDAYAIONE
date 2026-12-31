@@ -375,6 +375,8 @@ v3 code_execute通过341/139预留，351读取原native结果；每次kernel独�
 
 现已在原tasks/messages/credit_transactions、原media并发、原回调/poller/worker及资产服务之上实现v3 generate_video：冻结model/input/价格、one-shot派发、丢ACK的nonce关联、平台承担未知费用的有界退款、owned MP4持久化与原事务发布。受理不算成果；原generation权限保持，不新造ask确认规则。paused先不领取并发，claim后尚未派发时保留同一账本等待恢复；dispatch当前组织也须active。宿主标记与冻结snapshot不可由普通请求字段冒充。
 
+聊天原生视频任务收到 KIE 成功响应时，`taskId` 须为 1 至 100 个字符的字符串，首尾不得有空白，且不能为 `unknown`。编号缺失或不合规时，受理状态保持未明，不触发影子上传，不绑定该编号，不重发生成请求。沿原单核对结果，供应商明确拒绝仍按原失败流程处理。
+
 视频结果提示使用原343通用continuation source及353完整CP流程，358只提供领域事实/路由hint；后台实际连接池逐源Actor重绑定，保留原history/opaque/要求，未关闭原用户Turn第二次。详情、证据、剩余边界见IMPL同名增量。视频仅完成原generate_video工具的text-to-video/10秒契约，本地机制验证不替代供应商/UI验收；其它视频API保留旧路径，不据此宣称已全部纳入任务编排。文件partial/ERP剩余方法/目标修订/多入口/UI等仍未完成，开关false，未部署。
 
 

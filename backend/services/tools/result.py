@@ -282,12 +282,12 @@ class ToolResult:
             if self.error and self.status == "error":
                 # Only expose known actions. Never project arbitrary metadata or grant a retry.
                 action = raw.metadata.get("suggested_action")
-                if action in ("ask_user", "escalate", "retry_after_delay", "retry_immediately"):
+                if action in ("ask_user", "escalate", "check_state", "retry_after_delay", "retry_immediately"):
                     if action.startswith("retry_") and not self.error.safe_to_retry:
                         action = "check_state"
                     hint = f"[outcome=error suggested_action={action}]"
                     if action == "check_state":
-                        hint += " 先核实已有结果和本轮权限，勿自动重复执行。"
+                        hint += " 先核实已有结果和本轮权限，勿自动重复执行。仅按本轮已提供的查询入口和原回执核查，缺少入口或凭据时明确告知无法核实。"
                     return [*content, {"type": "text", "text": hint}] if isinstance(content, list) else hint + " " + content
             return content
         if self.kind == "file_read":

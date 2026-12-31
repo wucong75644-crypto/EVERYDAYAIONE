@@ -486,13 +486,15 @@ async def test_scheduled_crawler_recovery(setup, monkeypatch):
     )
     executor._handlers[name] = executor._social_crawler
     monkeypatch.setattr(get_settings(), "crawler_enabled", True)
+    from services.crawler.errors import CrawlFailure
+    from services.crawler.models import CrawlItem, CrawlPreview, CrawlResult
     service = Mock()
     service.execute = AsyncMock(side_effect=[
-        SimpleNamespace(error="temporary"),
-        SimpleNamespace(error=None, items=["ok"]),
-        SimpleNamespace(error=None, items=["fresh"]),
+        CrawlResult("dy", error=CrawlFailure.PROCESS_ERROR),
+        CrawlResult("dy", [CrawlItem("dy", "ok")], total_found=1),
+        CrawlResult("dy", [CrawlItem("dy", "fresh")], total_found=1),
     ])
-    service.format_for_brain.side_effect = lambda items: items[0]
+    service.format_preview.side_effect = lambda items: CrawlPreview(items[0].title, 1, False)
     monkeypatch.setattr("services.crawler.service.CrawlerService", lambda: service)
     loop, ctx = loop_for(executor)
     loop.hooks = [ToolAuditHook()]

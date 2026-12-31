@@ -13,8 +13,7 @@
 """
 from __future__ import annotations
 
-import re
-from fnmatch import fnmatch
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Callable, Coroutine, Dict
 
@@ -79,6 +78,9 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
             org_id=self.org_id,
         )
 
+        from services.conversation_state import ConversationPauseRequested
+        from services.tools.feedback import BudgetExhausted, LeaseExpired
+        from services.tools.resource_access import ResourceAccessError
         try:
             if tool_name == "file_search":
                 return await self._file_search(executor, args, settings)
@@ -88,6 +90,8 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
                 return await self._file_delete(executor, args, settings)
             if tool_name == "restore_file":
                 return await self._restore_file(executor, args, settings)
+        except (ConversationPauseRequested, BudgetExhausted, LeaseExpired):
+            raise
         except FileTargetError as e:
             return AgentResult(
                 summary=str(e), status="error", error_message=str(e),
@@ -97,15 +101,15 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
             )
         except PermissionError as e:
             return AgentResult(
-                summary=f"权限不足: {e}", status="error",
-                error_message=f"PermissionError: {e}",
+                summary=str(e) if isinstance(e, ResourceAccessError) else "权限不足，请核对当前文件授权。",
+                status="error", error_message=getattr(e, "code", "RESOURCE_ACTION_DENIED"),
                 metadata={"retryable": False},
             )
         except Exception as e:
-            logger.error(f"ToolExecutor {tool_name} | error={e}")
+            logger.error("ToolExecutor {} | reason={}", tool_name, type(e).__name__)
             return AgentResult(
-                summary=f"文件操作失败: {e}", status="error",
-                error_message=str(e), metadata={"retryable": False},
+                summary="文件操作未完成，请先核实已有结果和当前授权。", status="error",
+                error_message="FILE_OPERATION_FAILED", metadata={"retryable": False},
             )
 
         return AgentResult(
@@ -137,11 +141,11 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
         if path and not keyword and not file_pattern:
             try:
                 target = executor.resolve_safe_path(path)
-            except Exception as e:
+            except (ValueError, OSError):
                 return AgentResult(
-                    summary=f"路径无效: {path} ({e})",
+                    summary="路径无效，请核对工作区相对路径和访问权限。",
                     status="error",
-                    error_message=str(e),
+                    error_message="FILE_PATH_UNAVAILABLE",
                     metadata={"retryable": True},
                 )
             if Path(path).parent == Path(".") and not path.startswith(".") and not target.is_dir():
@@ -165,6 +169,17 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
         # ── 无参数 → 列出根目录 ──
         return await self._list_directory(executor, args)
 
+    def _listing_read_hint(self, executor, lines: list[str], paths: Iterable[Path]) -> bool:
+        """仅一张可用表格时保留逐行示例，多张表格共用一次参数说明。"""
+        from services.tools.resource_access import resource_boundary
+        access = resource_boundary(self)
+        if sum(path.suffix.lower() in self._ANALYZE_EXTENSIONS
+               and access.permits("read", str(path.relative_to(executor.workspace_root)))
+               for path in paths) > 1:
+            lines.append("按需读表时，file_analyze 只需传入目标表格下方的完整 resource_ref。")
+            return False
+        return True
+
     async def _search_manifest(
         self,
         executor: Any,
@@ -172,10 +187,8 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
     ) -> Any:
         """只检索当前任务冻结的资源，不扫描 Workspace。"""
         from services.agent.agent_result import AgentResult
-        from services.agent.file_id import compute_fid
-        from services.agent.file_path_cache import get_file_cache
 
-        path = str(args.get("path") or "").strip()
+        path = str(args.get("path") or "")
         from services.tools.resource_access import manifest_matches, resource_boundary
         if path and path != "." and not path.endswith("/") and not args.get("keyword") and not args.get("file_pattern"):
             candidate = executor.resolve_safe_path(path)
@@ -203,16 +216,17 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
                 )
             return await self._describe_single_file(executor, str(target), scope="current")
 
-        cache = get_file_cache(self.conversation_id)
         lines = [f"当前任务资源 | 共 {len(assets)} 项", "─" * 50]
         sources = {}
         rows = []
-        for position, asset in enumerate(assets, 1):
-            target = executor.resolve_safe_path(asset.workspace_path)
-            if not target.is_file():
+        targets = (executor.resolve_safe_path(asset.workspace_path) for asset in assets)
+        available = [target if target.is_file() else None for target in targets]
+        include_read_call = self._listing_read_hint(executor, lines, (path for path in available if path is not None))
+        for position, (asset, target) in enumerate(zip(assets, available), 1):
+            if target is None:
                 lines.append(f"  [不可用] {asset.workspace_path}（文件不存在）")
                 continue
-            lines.append(self._file_reference_line(executor, target, sources=sources))
+            lines.append(self._file_reference_line(executor, target, sources=sources, include_read_call=include_read_call))
             rows.append((position, asset.workspace_path, sources["list"][-1]))
         if rows:
             lines.insert(1, FILE_LISTING_GUIDANCE)
@@ -256,7 +270,6 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
     ) -> Any:
         """列出目录内容，返回文件列表和 workspace 相对路径，注册到共享缓存"""
         from services.agent.agent_result import AgentResult
-        from services.agent.file_path_cache import get_file_cache
 
         data = await executor.file_list_entries(**self._resource_query_options(executor), **{
             k: v for k, v in args.items() if k in ("path", "show_hidden")
@@ -278,17 +291,14 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
         lines = [f"目录: {data['path']} | {listing_count(total, data['truncated'])}"]
         lines.append("─" * 50)
 
-        cache = get_file_cache(self.conversation_id)
-        from services.agent.file_id import compute_fid
-        _org_id = getattr(self, "org_id", None)
-
+        include_read_call = self._listing_read_hint(executor, lines, (Path(entry["abs_path"]) for entry in data["files"]))
         for d in data["dirs"]:
             lines.append(f"  [目录] {d['name']}/")
 
         rows = []
         for position, entry in enumerate(data["files"], len(data["dirs"]) + 1):
             path = Path(entry["abs_path"])
-            lines.append(self._file_reference_line(executor, path, sources=sources))
+            lines.append(self._file_reference_line(executor, path, sources=sources, include_read_call=include_read_call))
             rows.append((position, str(path.relative_to(executor.workspace_root)), sources["list"][-1]))
 
         if rows:
@@ -314,29 +324,50 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
                 summary="工作区获准搜索范围内未找到匹配文件", status="empty",
                 metadata={"resource_scope": "workspace", **_listing_facts(data, empty_search_sources(access))},
             )
-        lines = [f"搜索结果 | {listing_count(len(data['entries']), data['truncated'])}"]
+        total = len(data["entries"])
+        file_count = sum(not hit["is_dir"] for hit in data["entries"])
+        lines = [f"搜索结果 | {listing_count(total, data['truncated'])}"]
+        # A complete page of matches need not be a complete file inventory.
+        # Report the enumerator's verdict before the potentially long signed rows.
+        complete_inventory = data["truncated"] is False and data.get("all_files_matched") is True
+        if file_count and complete_inventory:
+            whole = not options and args.get("path", ".") in ("", ".")
+            scope = "整个获准工作区" if whole else "本次检索目录内的获准范围"
+            lines.extend([
+                f"文件覆盖：本次已递归扫描{scope}。可检索文件总数 {file_count}，已列出 {file_count}，未列出 0。"
+                "所有可检索文件均已列出，包括其他命名和格式。",
+                "以下是本次范围内的完整文件清单，可直接按用户要求筛选并展示。"
+                "同一范围换词搜索只能得到其中的子集，不能发现新文件。",
+            ])
+        elif not data["truncated"]:
+            lines.append("已递归查找本次授权范围，以下仅包含匹配项。")
+        count_label = "本页列出" if data["truncated"] else "命中"
+        lines.append(f"{count_label} {file_count} 个文件、{total - file_count} 个目录。目录单独计数。")
+        if total > file_count:
+            lines.append("目录也属于候选，不代表用户限定范围。")
+        include_read_call = self._listing_read_hint(executor, lines, (
+            Path(hit["abs_path"]) for hit in data["entries"] if not hit["is_dir"]
+        ))
         sources = self._directory_sources(executor, [
             Path(hit["abs_path"]) for hit in data["entries"] if hit["is_dir"]
         ])
         rows = []
-        total = len(data["entries"])
         for position, hit in enumerate(data["entries"], 1):
             if hit["is_dir"]:
                 suffix = "（本次可检索范围内直属条目已全部列出，无需再展开）" if hit.get("children_complete") else ""
                 lines.append(f"  [目录] {hit['path']}{suffix}")
             else:
-                lines.append(self._file_reference_line(executor, Path(hit["abs_path"]), sources=sources))
+                lines.append(self._file_reference_line(
+                    executor, Path(hit["abs_path"]), sources=sources, include_read_call=include_read_call,
+                ))
                 rows.append((position, hit["path"], sources["list"][-1]))
                 if hit["preview"] is not None:
                     sources.setdefault("read", []).append(sources["list"][-1])
                     lines.append(f"    行 {hit['line']}: {hit['preview']}")
         if rows:
-            lines.insert(1, f"已递归查找授权范围，以下命中 {len(rows)} 个文件、{total - len(rows)} 个目录。"
-                         "目录也属于候选，不代表用户限定范围。")
-            # Keep the coverage verdict next to the end of long result sets.
-            if data.get("all_files_matched"):
-                lines.append(f"扫描完成：本次范围内所有可检索文件均已列出（共 {len(rows)} 个）。"
-                             "更换关键词、格式或进入子目录不会增加文件。")
+            if complete_inventory:
+                lines.append(f"覆盖核对：上面 {file_count} 个文件就是本次获准范围的全部可检索文件，"
+                             "已包含所列目录及各级子目录中的文件。若只需列出符合条件的文件，可直接依据上述清单回答。")
             lines.append(FILE_LISTING_GUIDANCE)
         if data["truncated"]:
             lines.append("结果不完整，请缩小搜索范围；不能据此断言目标唯一。")

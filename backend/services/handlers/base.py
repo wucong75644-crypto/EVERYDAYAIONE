@@ -43,6 +43,7 @@ class TaskMetadata:
     turn_id: Optional[str] = None
     execution_mode: str = "serial"
     context_anchor: Optional["ContextAnchor"] = None
+    single_file_grant: Optional[Dict[str, Any]] = None
     image_grant: Any = None
     image_target: Optional[Dict[str, Any]] = None
 

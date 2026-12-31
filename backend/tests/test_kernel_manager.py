@@ -4,7 +4,7 @@ KernelManager 进程池管理器测试
 验证：
   - Kernel 创建/复用/销毁
   - 变量跨调用保留（通过 KernelManager 接口）
-  - 最大 Kernel 数限制 + 降级
+  - 最大 Kernel 数限制及忙时拒绝
   - 空闲超时回收
   - 超龄强制回收
   - 崩溃检测 + 自动重建
@@ -79,6 +79,15 @@ class TestBasic:
         status, stdout, payloads = await km.execute("conv1", "print('hello')", 10)
         assert status == "ok"
         assert "hello" in stdout
+
+    async def test_output_prefix_does_not_set_execution_status(self, km, temp_dirs):
+        ws, st, out = temp_dirs()
+        assert await km.get_or_create("prefix", ws, st, out)
+        for text in ("❌ 2 条不合格", "⏱ 用时 3 秒"):
+            code = f"emit_chart({{'series': [{{'type': 'bar', 'data': [1]}}]}}, '统计')\nprint({text!r})"
+            status, stdout, payloads = await km.execute("prefix", code, 10)
+            assert (status, stdout) == ("ok", text)
+            assert [item["title"] for item in payloads] == ["统计"]
 
     async def test_variable_persistence(self, km, temp_dirs):
         ws, st, out = temp_dirs()
@@ -202,10 +211,64 @@ class TestMultiKernel:
 
 
 # ============================================================
-# 降级
+# 满池驱逐和启动占位
 # ============================================================
 
 class TestDegradation:
+
+    async def test_cancel_cold_start_releases_process_and_slot(self, km, temp_dirs, monkeypatch):
+        """启动期间保留会话和名额；取消后须确认旧进程退出。"""
+        km.MAX_KERNELS = 1
+        dirs = temp_dirs()
+        created = asyncio.Event()
+        spawn = asyncio.create_subprocess_exec
+        processes = []
+
+        async def pause_ready(*args, **kwargs):
+            process = await spawn(*args, **kwargs)
+            processes.append(process)
+            patch.setattr(process.stdout, "readline", asyncio.Event().wait)
+            created.set()
+            return process
+
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "create_subprocess_exec", pause_ready)
+            task = asyncio.create_task(km.get_or_create("first", *dirs))
+            try:
+                await asyncio.wait_for(created.wait(), 5)
+                assert not await km.get_or_create("second", *temp_dirs())
+                km.MAX_KERNELS = 2
+                assert not await km.get_or_create("first", *dirs)
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        assert len(processes) == 1 and processes[0].returncode is not None
+        km.MAX_KERNELS = 1
+        assert await km.get_or_create("first", *dirs)
+
+    async def test_eviction_reserves_replacement_until_exit(self, km, temp_dirs, monkeypatch):
+        km.MAX_KERNELS = 1
+        assert await km.get_or_create("old", *temp_dirs())
+        process = km._kernels["old"].process
+        closing, release = asyncio.Event(), asyncio.Event()
+        wait = process.wait
+
+        async def pause_exit():
+            closing.set()
+            await release.wait()
+            return await wait()
+
+        monkeypatch.setattr(process, "wait", pause_exit)
+        task = asyncio.create_task(km.get_or_create("new", *temp_dirs()))
+        try:
+            await asyncio.wait_for(closing.wait(), 5)
+            for cid in ("new", "old", "other"):
+                assert not await km.get_or_create(cid, *temp_dirs())
+        finally:
+            release.set()
+            assert await task
+        assert set(km._kernels) == {"new"}
 
     async def test_max_kernels_eviction(self, km, temp_dirs):
         """超过 MAX_KERNELS 时驱逐最久空闲的"""
@@ -226,19 +289,28 @@ class TestDegradation:
         assert "conv1" not in km._kernels
 
     async def test_max_kernels_fallback(self, km, temp_dirs):
-        """所有 Kernel 都在使用时返回 False（降级）"""
+        """唯一内核已取得执行锁，其他会话不得驱逐或复用它。"""
         km.MAX_KERNELS = 1
+        assert await km.get_or_create("conv1", *temp_dirs())
+        started = asyncio.Event()
+        release = asyncio.Event()
 
-        ws1, st1, out1 = temp_dirs()
-        ws2, st2, out2 = temp_dirs()
+        async def before_dispatch():
+            started.set()
+            await release.wait()
 
-        await km.get_or_create("conv1", ws1, st1, out1)
-
-        # 锁住 conv1 模拟正在执行，再请求新 Kernel
-        # 驱逐仍然会成功（evict 不检查锁），所以这里只验证 evict 能工作
-        ok = await km.get_or_create("conv2", ws2, st2, out2)
-        assert ok is True
-        assert km.active_count() == 1
+        task = asyncio.create_task(
+            km.execute("conv1", "kept = 42", 10, before_dispatch=before_dispatch)
+        )
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            assert not await km.get_or_create("conv2", *temp_dirs())
+        finally:
+            release.set()
+            result = await task
+        assert result[0] == "ok"
+        status, output, _ = await km.execute("conv1", "print(kept)", 10)
+        assert status == "ok" and output == "42"
 
 
 # ============================================================
@@ -283,6 +355,70 @@ class TestCrashRecovery:
 # ============================================================
 
 class TestCleanup:
+
+    async def test_queued_dispatch_checks_lifetime_after_lock(self, km, temp_dirs):
+        assert await km.get_or_create("queue", *temp_dirs())
+        kernel = km._kernels["queue"]
+        sent = asyncio.Event()
+
+        async def before_dispatch():
+            sent.set()
+
+        async with kernel.lock:
+            task = asyncio.create_task(
+                km.execute("queue", "print(1)", 10, before_dispatch=before_dispatch)
+            )
+            await asyncio.sleep(0)
+            kernel.created_at -= km.MAX_LIFETIME + 1
+        with pytest.raises(KeyError):
+            await task
+        assert not sent.is_set() and km.active_count() == 0
+
+    @pytest.mark.parametrize("cancel", [False, True])
+    async def test_expired_execution_drains_before_rebuild(self, km, temp_dirs, cancel):
+        """超龄后不再接受新工作，当前真实执行或中断回执仍归原内核。"""
+        from pathlib import Path
+        dirs = temp_dirs()
+        assert await km.get_or_create("busy", *dirs)
+        kernel = km._kernels["busy"]
+        marker = Path(dirs[0]) / "started"
+        release = Path(dirs[0]) / "finish"
+        code = (
+            f"import time, os\nopen({str(marker)!r}, 'w').close()\n"
+            f"while not os.path.exists({str(release)!r}):\n    time.sleep(0.01)\n"
+            "print(42)"
+        )
+        replies = []
+        task = asyncio.create_task(km.execute("busy", code, 10, response_observer=replies.append))
+        tasks = [task]
+        try:
+            async with asyncio.timeout(5):
+                while not marker.exists():
+                    await asyncio.sleep(0.01)
+            queued = asyncio.create_task(km.execute("busy", "print(99)", 10))
+            tasks.append(queued)
+            await asyncio.sleep(0)
+            kernel.created_at -= km.MAX_LIFETIME + 1
+            await km._cleanup_idle()
+            assert km._kernels["busy"] is kernel
+            assert not await km.get_or_create("busy", *dirs)
+            if cancel:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                release.touch()
+                assert (await task)[:2] == ("ok", "42")
+            with pytest.raises(KeyError):
+                await queued
+        finally:
+            release.touch()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        assert [reply["status"] for reply in replies] == ["interrupted" if cancel else "ok"]
+        assert kernel.process.returncode is not None and km.active_count() == 0
+        assert await km.get_or_create("busy", *dirs)
+        await km.execute("busy", "print(1)", 10, response_observer=replies.append)
+        assert replies[-1]["kernel_session"] == "rebuilt"
 
     async def test_idle_cleanup(self, km, temp_dirs):
         """空闲超时的 Kernel 被清理"""

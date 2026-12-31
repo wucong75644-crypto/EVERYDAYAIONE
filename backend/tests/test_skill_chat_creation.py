@@ -15,7 +15,7 @@ from services.skills.chat_creation import (
     list_personal_skills_for_edit,
     read_personal_skill_for_edit,
 )
-from services.skills.authoring_contracts import DraftContent
+from services.skills.authoring_contracts import DraftContent, RevisionContent
 from services.skills.contracts import SkillCatalogMetadata
 from services.skills.creation_policy import from_features
 from services.skills.trials import (
@@ -204,7 +204,7 @@ def test_read_personal_skill_for_edit_returns_only_exact_owned_published_target(
         def list(self):
             return [
                 {'package_id': str(package_id), 'skill_key': 'my-skill', 'scope_kind': 'personal',
-                 'status': 'published', 'name': '我的 Skill'},
+                 'status': 'published', 'available_revision': 'v1', 'name': '我的 Skill'},
                 {'package_id': str(uuid4()), 'skill_key': 'foreign', 'scope_kind': 'org',
                  'status': 'published', 'name': '我的 Skill'},
             ]
@@ -212,9 +212,10 @@ def test_read_personal_skill_for_edit_returns_only_exact_owned_published_target(
             assert target_id == package_id
             return {'scope_kind': 'personal', 'editable': True, 'available_revision': 'v1',
                     'draft': {'status': 'published', 'version': 4}}
-        def read_revision_for_chat_edit(self, target_id, revision):
+        def read_revision_for_chat_edit(self, target_id, revision, *, summaries_only):
+            assert summaries_only
             assert target_id == package_id and revision == 'v1'
-            return {'revision': 'v1', 'content': DraftContent(description='用途', body=body)}
+            return {'revision': 'v1', 'content': RevisionContent(description='用途', body=body, catalog_metadata=SkillCatalogMetadata())}
 
     import services.skills.chat_creation as creation
     monkeypatch.setattr(creation, 'SkillRepository', Repository)
@@ -261,6 +262,14 @@ def test_list_personal_skills_for_edit_returns_bounded_metadata_only_results(mon
         {'package_id': str(uuid4()), 'skill_key': 'org-secret', 'scope_kind': 'org',
          'status': 'published', 'available_revision': 'v1', 'name': '组织 Skill',
          'description': '不应出现'},
+        {'skill_key': 'no-revision', 'scope_kind': 'personal', 'status': 'published',
+         'available_revision': None, 'name': '无可用版本'},
+        {'skill_key': 'pending', 'scope_kind': 'personal', 'status': 'draft',
+         'available_revision': 'v1', 'name': '有旧版本的草稿'},
+        {'skill_key': 'platform-only', 'scope_kind': 'platform', 'status': 'published',
+         'available_revision': 'v1', 'name': '平台方法'},
+        {'skill_key': 'report', 'scope_kind': 'personal', 'status': 'published',
+         'available_revision': 'v7', 'name': '日报'},
     ]
 
     class Authoring:
@@ -297,9 +306,31 @@ def test_list_personal_skills_for_edit_returns_bounded_metadata_only_results(mon
     )
     assert '"total":2' in first_page.summary
     assert '"has_more":true' in first_page.summary
-    assert '"skill_key":"draft-only"' in second_page.summary
-    assert '"can_edit_in_chat":false' in second_page.summary
-    assert 'org-secret' not in first_page.summary + second_page.summary
+    assert '"skill_key":"report"' in second_page.summary
+    assert '"revision":"v7"' in second_page.summary
+    assert '"has_more":false' in second_page.summary
+    for excluded in ('org-secret', 'platform-only', 'draft-only', 'pending', 'no-revision'):
+        assert excluded not in first_page.summary + second_page.summary
+
+    beyond = list_personal_skills_for_edit(
+        db, settings(), actor_id=actor_id, org_id=org_id, conversation_id='conversation-1',
+        arguments={'offset': 2},
+    )
+    assert beyond.status == 'empty' and '当前页' in beyond.summary
+    assert '"total":2' in beyond.summary and '"has_more":false' in beyond.summary
+    unmatched = list_personal_skills_for_edit(
+        db, settings(), actor_id=actor_id, org_id=org_id, conversation_id='conversation-1',
+        arguments={'query': '草稿'},
+    )
+    assert unmatched.status == 'empty' and '匹配' in unmatched.summary
+    assert '"total":0' in unmatched.summary and '"skills":[]' in unmatched.summary
+
+    db.rows['conversations']['user_id'] = str(uuid4())
+    with pytest.raises(PermissionError, match='SKILL_CONVERSATION_UNAVAILABLE'):
+        list_personal_skills_for_edit(
+            db, settings(), actor_id=actor_id, org_id=org_id, conversation_id='conversation-1',
+            arguments={},
+        )
 
 
 def test_list_personal_skills_for_edit_reports_empty_and_rejects_disabled_flag(monkeypatch):
@@ -327,7 +358,7 @@ def test_list_personal_skills_for_edit_reports_empty_and_rejects_disabled_flag(m
         arguments={},
     )
     assert result.status == 'empty'
-    assert '没有个人 Skill' in result.summary
+    assert '没有可在聊天中编辑的个人 Skill' in result.summary
 
     with pytest.raises(PermissionError, match='SKILL_CHAT_CREATION_DISABLED'):
         list_personal_skills_for_edit(
@@ -1209,6 +1240,55 @@ async def test_chat_proposal_get_returns_access_outside_signed_content(monkeypat
     assert await read() is None
 
 
+
+
+@pytest.mark.parametrize('arguments', [{'name': 'Private Name'}, {'skill_key': 'private-key'}])
+def test_edit_detail_empty_only_after_authorized_lookup(monkeypatch, arguments):
+    author = Mock()
+    monkeypatch.setattr('services.skills.chat_creation._personal_skill_authoring', lambda *a, **kw: author)
+
+    def read():
+        return read_personal_skill_for_edit(None, None, actor_id='u', org_id='o',
+                                            conversation_id='c', arguments=arguments)
+
+    item = dict(name='Private Name', skill_key='private-key', scope_kind='personal',
+                status='published', package_id=str(uuid4()), available_revision='v1')
+    author.list.return_value = [dict(item, scope_kind='org'), dict(item, status='draft')]
+    result = read()
+    assert result.status == 'empty'
+    assert result.summary == '未找到匹配的已发布个人 Skill。'
+    author.detail.assert_not_called()
+    author.read_revision_for_chat_edit.assert_not_called()
+
+    author.list.return_value = [item, item]
+    ambiguous = read()
+    assert ambiguous.status == 'error' and ambiguous.metadata == {'retryable': False}
+    assert ambiguous.summary == ambiguous.error_message == '匹配到多个个人 Skill，请明确要编辑的目标。'
+    author.detail.assert_not_called()
+    author.list.return_value = [item]
+    author.detail.return_value = dict(scope_kind='personal', editable=True, available_revision='v1',
+                                      draft={'status': 'draft', 'body': 'PRIVATE_DRAFT'})
+    conflict = read()
+    assert conflict.status == 'error' and conflict.metadata == {'retryable': False}
+    assert conflict.summary == conflict.error_message == '该个人 Skill 已有未发布草稿，请先处理现有草稿。'
+    author.read_revision_for_chat_edit.assert_not_called()
+    author.detail.side_effect = ValueError('SKILL_EDIT_DRAFT_CONFLICT')
+    with pytest.raises(ValueError, match='SKILL_EDIT_DRAFT_CONFLICT'):
+        read()
+    author.detail.side_effect = None
+    author.list.side_effect = ValueError('SKILL_TARGET_AMBIGUOUS')
+    with pytest.raises(ValueError, match='SKILL_TARGET_AMBIGUOUS'):
+        read()
+    author.list.side_effect = None
+    author.detail.return_value = dict(scope_kind='personal', editable=False, available_revision='v1')
+    with pytest.raises(ValueError, match='SKILL_PERSONAL_TARGET_UNAVAILABLE'):
+        read()
+    author.list.side_effect = PermissionError('revoked')
+    with pytest.raises(PermissionError, match='revoked'):
+        read()
+    author.list.side_effect = RuntimeError('lookup failed')
+    with pytest.raises(RuntimeError, match='lookup failed'):
+        read()
 @pytest.mark.parametrize('role,status', [('user', 'completed'), ('assistant', 'streaming')])
 def test_model_only_unavailable_source_reports_no_write(role, status):
     db = admin_db()

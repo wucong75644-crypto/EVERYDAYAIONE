@@ -178,7 +178,8 @@ async def _execute_stream(
         await asyncio.gather(cancellation_monitor, return_exceptions=True)
 
     result.permission_mode = request.permission_mode
-    result.text_content = handler._extract_text_content(request.content)
+    from .stream_setup import chat_input_text
+    result.text_content = chat_input_text(handler, request.content)
     result.accumulated_text = sink.text
     result.usage = execution.usage
     result.model_id = getattr(execution, "model_id", None) or request.model_id

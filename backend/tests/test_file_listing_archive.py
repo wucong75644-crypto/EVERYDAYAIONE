@@ -97,6 +97,10 @@ async def test_truncated_listing_retains_scope_and_original_prefix(fixture):
         create(f"{i:03}/pair.csv")
     found = await owner.execute("file_search", {"scope": "workspace", "keyword": "pair"})
     index = found.metadata["file_listing_archive"]
+    assert found.summary.splitlines()[0] in {
+        "搜索结果 | 已列 100 项", "搜索结果 | 仅显示 100 项（结果不完整）",
+    }
+    assert "共 100 项" not in found.summary
     assert found.metadata["truncated"] and "已截断" in index and "范围 workspace" in index
     assert len(index) <= 800 and "重新选择" in index
     assert listing_references(index)[:2] == listing_references(found.summary)[:2]
@@ -156,3 +160,100 @@ async def test_listing_keeps_file_number_separate_from_display_order(fixture, ar
     assert FILE_LISTING_GUIDANCE in search["description"] and FILE_LISTING_GUIDANCE in result.summary
     assert f"[{compute_fid(owner.org_id, name)}]" in result.summary
     assert len(listing_references(result.summary)) == 1
+
+
+@pytest.mark.parametrize("count", [200, 201])
+async def test_bulk_table_listing_preserves_each_identity_and_true_limit(fixture, count):
+    from services.agent.file_id import compute_fid
+    from services.file_resources import FileTargetResolver
+
+    owner, files, create = fixture
+    paths = [create(f"{i:03}.csv") for i in range(count)]
+    found = await owner.execute("file_search", {"scope": "workspace"})
+    references = listing_references(found.summary)
+    resolver = FileTargetResolver(owner, files)
+    assert references == found.metadata["workspace_sources"]["list"]
+    assert references == [resolver.reference(path) for path in paths[:200]]
+    assert found.summary.count("file_analyze") == 1 and "read_call" not in found.summary
+    assert found.summary.count("fref1_") == 200
+    assert found.metadata["truncated"] is (count > 200)
+    assert found.metadata["coverage"] == ("partial" if count > 200 else "complete")
+    heading = found.summary.splitlines()[0]
+    if count > 200:
+        assert heading in {"目录: . | 已列 200 项", "目录: . | 仅显示 200 项（结果不完整）"}
+        assert "共 200 项" not in found.summary
+    else:
+        assert heading == "目录: . | 共 200 项"
+    assert ("结果不完整" in found.summary) is (count > 200)
+    assert "200.csv" not in found.summary
+    # Same signed objects, rendered with the old per-table examples.
+    full_rows = []
+    for path, ref in zip(paths, references):
+        fid = compute_fid(owner.org_id, path.name)
+        assert f'[{fid}] "{path.name}"\n    resource_ref: {ref}' in found.summary
+        full_rows.append(owner._file_reference_line(files, path, reference=ref))
+    assert len(found.summary.encode()) < len("\n".join(full_rows).encode())
+
+
+@pytest.mark.parametrize("args", [{}, {"keyword": "mixed"}])
+async def test_single_table_in_mixed_listing_keeps_copyable_example(fixture, args):
+    owner, _, create = fixture
+    create("mixed-note.txt")
+    create("mixed-table.CSV")
+    found = await owner.execute("file_search", {"scope": "workspace", **args})
+    refs = listing_references(found.summary)
+    assert len(refs) == 2
+    calls = [line.split("read_call (file_analyze): ")[1] for line in found.summary.splitlines()
+             if "read_call (file_analyze): " in line]
+    assert [json.loads(call) for call in calls] == [{"resource_ref": refs[1]}]
+
+
+@pytest.mark.parametrize("second_available", [False, True])
+async def test_manifest_counts_only_available_tables_for_examples(fixture, second_available):
+    from services.handlers.resource_manifest import ResourceAsset, ResourceManifest
+
+    owner, _, create = fixture
+    owner.resource_manifest = ResourceManifest("task1", "input1", tuple(
+        ResourceAsset(name, name, name, "text/csv", 4, "") for name in ("a.csv", "b.csv")
+    ), "input_message")
+    if second_available:
+        create("b.csv")
+    create("a.csv")
+    found = await owner.execute("file_search", {"scope": "current"})
+    refs = listing_references(found.summary)
+    assert refs == found.metadata["workspace_sources"]["list"]
+    assert len(refs) == (2 if second_available else 1)
+    assert found.summary.count("read_call") == (0 if second_available else 1)
+    assert found.summary.count("file_analyze") == 1
+
+
+async def test_second_same_name_delete_confirmation_uses_listed_version_only(fixture):
+    from services.file_resources import file_version
+
+    owner, _, create = fixture
+    first = create("00/same.csv")
+    second = create("01/same.csv")
+    found = await owner.execute("file_search", {"scope": "workspace", "keyword": "same"})
+    assert "read_call" not in found.summary and found.summary.count("file_analyze") == 1
+    refs = listing_references(found.summary)
+    owner.tool_confirmer.return_value = False
+    await owner.tool_runtime.execute("file_delete", {"resource_refs": [refs[1]]})
+    owner.tool_confirmer.assert_awaited_once()
+    versions = owner.tool_confirmer.await_args.args[1].resource_versions["files"]
+    assert [(path, version) for path, version, _ in versions] == [(str(second), file_version(second))]
+    owner._handlers["file_delete"].assert_not_awaited()
+    assert first.exists() and second.exists()
+
+
+async def test_image_selection_keeps_its_own_reference_in_mixed_listing(fixture, monkeypatch):
+    owner, files, create = fixture
+    for name in ("a.csv", "b.tsv", "c.png", "d.png"):
+        create(name)
+    found = await owner.execute("file_search", {"scope": "workspace"})
+    refs = listing_references(found.summary)
+    assert len(refs) == 4 and "read_call" not in found.summary
+    monkeypatch.setattr(type(files), "get_cdn_url", lambda *_: "https://example.invalid/shared.png")
+    images = [await owner.execute("file_search", {"scope": "workspace", "path": name})
+              for name in ("c.png", "d.png")]
+    assert images[0].image_url == images[1].image_url
+    assert [image._resource_ref for image in images] == refs[2:]

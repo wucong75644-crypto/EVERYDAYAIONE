@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Mapping
@@ -57,6 +58,7 @@ from services.scheduler.cron_utils import (
 
 
 TASK_RESOURCE_TYPE = "scheduled_task"
+_RESUME_FIELDS = "id, revision, status, user_id, org_id, push_target"
 TASK_OPERATIONS = frozenset({"create", "update", "pause", "resume", "delete"})
 DEFAULT_TASK_LIMITS = {
     "max_credits": 10,
@@ -243,6 +245,9 @@ def build_scheduled_task_diff(
         "origin_conversation_id": pair("origin_conversation_id", base.get("origin_conversation_id"), proposed.get("origin_conversation_id")),
         "next_run_at": pair("next_run_at", base.get("next_run_at"), proposed.get("next_run_at")),
     }
+    if operation == "delete":
+        diff["archive_contract_version"] = 1
+        diff["retention_notice"] = "删除后停止运行且不可恢复，执行历史摘要仍可按权限查看。已发出的通知无法撤回，有待投递记录时暂不能删除。"
     return patch, diff
 
 
@@ -421,12 +426,14 @@ class ScheduledTaskChangeAdapter(ChangeSetAdapter):
         if context.operation not in TASK_OPERATIONS:
             return ValidationResult(False, {}, ("unsupported_operation",))
         if context.operation != "create":
-            current = self.db.table("scheduled_tasks").select("id, org_id, revision, status").eq(
+            current = self.db.table("scheduled_tasks").select("id, org_id, revision, status, archived_at").eq(
                 "id", context.resource_id,
             ).eq("org_id", self.org_id).limit(1).execute()
             row = (current.data or [None])[0]
             if not row:
                 return ValidationResult(False, {}, ("task_not_found",))
+            if row.get("archived_at"):
+                return ValidationResult(False, {}, ("task_archived",))
             if str(row.get("revision", 0)) != str(context.base_revision):
                 return ValidationResult(False, {"current_revision": str(row.get("revision", 0))}, ("base_revision_conflict",))
             if row.get("status") == "running" and context.operation in {"update", "delete"}:
@@ -442,22 +449,51 @@ class ScheduledTaskChangeAdapter(ChangeSetAdapter):
         )
         return DiffResult(patch=patch, diff=diff)
 
+    async def _resume_checks(self, context: ChangeSetContext, resource: Mapping[str, Any]) -> tuple[str, ...]:
+        from services.scheduler.task_submission import resume_time, valid_execution_policy
+
+        from services.permissions.checker import check_permission
+
+        if not await self._is_self_target(resource.get("push_target")):
+            if not await check_permission(self.db, self.user_id, self.org_id, "task.push_to_others", resource):
+                return ("permission_denied:task.push_to_others",)
+        value, base = context.proposed_snapshot, context.base_snapshot
+        policy = value.get("execution_policy")
+        if not valid_execution_policy(policy, value.get("plan_snapshot"), value):
+            return ("execution_authorization_required",)
+        reasons = await self._check_execution_scope(context, policy)
+        if reasons:
+            return reasons
+        # Scope checks can take time. Check the frozen instant last, never roll it forward.
+        now = datetime.now(timezone.utc)
+        try:
+            next_run = datetime.fromisoformat(str(value.get("next_run_at")).replace("Z", "+00:00"))
+            if next_run.tzinfo is None or next_run <= now:
+                return ("resume_time_invalid",)
+            if not base.get("schedule_type") or base["schedule_type"] != value.get("schedule_type"):
+                return ("resume_time_invalid",)
+            if base["schedule_type"] == "once":
+                if next_run != datetime.fromisoformat(resume_time(base, now=now)):
+                    return ("resume_time_invalid",)
+        except ValueError:
+            return ("resume_time_invalid",)
+        return ()
+
     async def preflight(self, request: PreflightRequest) -> PreflightResult:
         context = request.context
         if context.operation not in {"create", "update"}:
-            if context.operation == "resume" and (context.policy_snapshot.get("submission") or {}).get("mode") == "apply_if_allowed":
-                from services.scheduler.task_submission import valid_execution_policy
-                policy = context.proposed_snapshot.get("execution_policy") or {}
-                if not valid_execution_policy(policy):
-                    return PreflightResult(False, {}, ("execution_authorization_required",))
-                reasons = await self._check_execution_scope(context, policy)
-                if reasons:
-                    return PreflightResult(False, {"full_run": False}, reasons)
-            current = self.db.table("scheduled_tasks").select("id, revision, status").eq(
+            fields = _RESUME_FIELDS if context.operation == "resume" else "id, revision, status"
+            current = self.db.table("scheduled_tasks").select(fields).eq(
                 "id", context.resource_id,
             ).eq("org_id", self.org_id).limit(1).execute()
             row = (current.data or [None])[0]
+            if context.operation == "resume" and type((row or {}).get("revision")) is not int:
+                return PreflightResult(False, {"full_run": False}, ("resume_revision_invalid",))
             passed = bool(row and str(row.get("revision", 0)) == str(context.base_revision))
+            if passed and context.operation == "resume":
+                reasons = await self._resume_checks(context, row)
+                if reasons:
+                    return PreflightResult(False, {"full_run": False}, reasons)
             return PreflightResult(
                 passed=passed,
                 result={"mode": "deterministic_read_only", "full_run": False},
@@ -473,7 +509,10 @@ class ScheduledTaskChangeAdapter(ChangeSetAdapter):
         }
         from services.scheduler.scheduled_evidence import approved_contract
         from services.scheduler.scheduled_task_workflow import ScheduledExecutionPolicy
-        from services.scheduler.task_submission import readonly_tool_scope
+        from services.scheduler.task_submission import readonly_tool_scope, valid_execution_policy
+
+        if not execution_policy["allowed_tools"] and not valid_execution_policy(tool_policy, release, context.proposed_snapshot):
+            return PreflightResult(False, {"full_run": False}, ("scheduled_goal_snapshot_invalid",))
 
         try:
             approved_contract(release, ScheduledExecutionPolicy.from_dict(
@@ -488,7 +527,7 @@ class ScheduledTaskChangeAdapter(ChangeSetAdapter):
                 return PreflightResult(False, {"mode": "validated_capability_scope", "full_run": False}, reasons)
         if (direct
                 and context.policy_snapshot.get("requires_approval") is False
-                and readonly_tool_scope(execution_policy)
+                and readonly_tool_scope(execution_policy, release)
                 and (context.proposed_snapshot.get("notification_policy") or {}).get("mode") != "conditional"):
             return PreflightResult(True, {
                 "mode": "validated_capability_scope", "full_run": False,
@@ -543,6 +582,8 @@ class ScheduledTaskChangeAdapter(ChangeSetAdapter):
             return ("execution_authorization_unavailable",)
         runtime = executor.tool_runtime
         trusted = await refresh_context(executor, runtime.context(), runtime.registry)
+        if not policy["allowed_tools"] and trusted.authorization_snapshot.get("access_denied_reason"):
+            return ("execution_authorization_unavailable",)
         reasons = []
         for name in policy["allowed_tools"]:
             access = runtime.registry.check_access(name, trusted, policy=runtime.policy)
@@ -550,7 +591,61 @@ class ScheduledTaskChangeAdapter(ChangeSetAdapter):
                 reasons.append(f"{name}:{access.reason}")
         return tuple(reasons)
 
+    def _resume_transaction(self):
+        from core.db_scope import DatabaseAccessKind, DatabaseScope, ScopedDatabaseClient, database_scope_from_client
+
+        scope = database_scope_from_client(self.db)
+        if scope is None:
+            scope = DatabaseScope(self.user_id, self.org_id, DatabaseAccessKind.RUNTIME)
+        if (scope.actor_user_id, scope.org_id) != (self.user_id, self.org_id):
+            raise PermissionError("SCHEDULED_RESUME_IDENTITY_MISMATCH")
+        return ScopedDatabaseClient(self.db, scope).transaction()
+
+    def _lock_resume(self, tx, request):
+        # Match 410 in order. Permission and Skill readers keep their original
+        # scope; no external execution is performed while holding these rows.
+        cur = tx._cursor
+        context = request.context
+        cur.execute("SET LOCAL lock_timeout = '2s'")
+        cur.execute("""SELECT id FROM public.change_sets
+                       WHERE org_id=%s AND id=%s AND resource_type='scheduled_task'
+                         AND resource_id=%s AND operation=%s FOR UPDATE""",
+                    (self.org_id, context.id, str(context.resource_id), context.operation))
+        if not cur.fetchone():
+            return False
+        cur.execute("""SELECT task_id FROM public.scheduled_task_change_receipts
+                       WHERE org_id=%s AND idempotency_key=%s FOR UPDATE""",
+                    (self.org_id, request.idempotency_key))
+        cur.execute("""SELECT user_id FROM public.scheduled_tasks
+                       WHERE org_id=%s AND id=%s FOR UPDATE""", (self.org_id, context.resource_id))
+        task = cur.fetchone()
+        if not task:
+            return False
+        # Protect the editor's and execution owner's existing assignments
+        # across the fresh grant checks and the RPC, without deriving rights.
+        cur.execute("""SELECT user_id FROM public.org_member_assignments
+                       WHERE org_id=%s AND user_id IN (%s, %s) AND is_primary
+                       ORDER BY user_id FOR SHARE""", (self.org_id, self.user_id, task["user_id"]))
+        return True
+
     async def commit(self, request: CommitRequest) -> CommitResult:
+        if request.context.operation not in {"resume", "delete"}:
+            return await self._commit_checked(request, self.db)
+        from psycopg.errors import LockNotAvailable
+        operation = request.context.operation
+        try:
+            with self._resume_transaction() as tx:
+                if not await asyncio.to_thread(self._lock_resume, tx, request):
+                    return CommitResult(False, None, conflict={"reason": f"{operation}_target_changed"})
+                if operation == "delete":
+                    from services.websocket_manager import active_task_identity
+                    if not await asyncio.to_thread(active_task_identity, tx, self.user_id, self.org_id):
+                        return CommitResult(False, None, conflict={"reason": "permission_revoked"})
+                return await self._commit_checked(request, tx)
+        except LockNotAvailable:
+            return CommitResult(False, None, conflict={"reason": f"{operation}_lock_timeout"})
+
+    async def _commit_checked(self, request: CommitRequest, tx) -> CommitResult:
         context = request.context
         # Permission can be revoked while planning or awaiting confirmation.
         authorization = await self.authorize(AuthorizeRequest(
@@ -558,7 +653,22 @@ class ScheduledTaskChangeAdapter(ChangeSetAdapter):
         ))
         if not authorization.allowed:
             return CommitResult(False, None, conflict={"reason": "permission_revoked"})
-        response = self.db.rpc("commit_scheduled_task_changeset", {
+        if context.operation == "resume":
+            rows = self.db.table("scheduled_tasks").select(_RESUME_FIELDS).eq(
+                "id", context.resource_id,
+            ).eq("org_id", self.org_id).limit(1).execute()
+            resource = (rows.data or [{}])[0] or {}
+            revision = resource.get("revision")
+            base = str(context.base_revision)
+            if (type(revision) is not int or not 0 <= revision < 2**63
+                    or not base.isascii() or not base.isdecimal() or len(base) > 19 or int(base) >= 2**63):
+                return CommitResult(False, None, conflict={"reason": "resume_revision_invalid"})
+            # With a changed revision the RPC can only replay a bound receipt or reject.
+            if revision == int(base):
+                reasons = await self._resume_checks(context, resource)
+                if reasons:
+                    return CommitResult(False, None, conflict={"reason": reasons[0]})
+        response = tx.rpc("commit_scheduled_task_changeset", {
             "p_change_set_id": context.id,
             "p_org_id": self.org_id,
             "p_user_id": self.user_id,
@@ -575,10 +685,14 @@ class ScheduledTaskChangeAdapter(ChangeSetAdapter):
             return CommitResult(False, None, conflict=dict(data))
         if data.get("outcome") not in {"created", "updated", "paused", "resumed", "deleted", "duplicate"}:
             raise RuntimeError(str(data.get("error") or "SCHEDULED_TASK_CHANGE_FAILED"))
+        result = data.get("result") if data["outcome"] == "duplicate" else data
+        retention = {}
+        if context.operation == "delete" and isinstance(result, Mapping) and result.get("retention") == "archived":
+            retention = {"retention": "archived", "archived_at": result["archived_at"]}
         return CommitResult(
             applied=True,
             new_revision=str(data.get("new_revision")) if data.get("new_revision") is not None else None,
-            receipt={"operation": context.operation, "task_id": context.resource_id, "outcome": data.get("outcome"), "task": data.get("task")},
+            receipt={"operation": context.operation, "task_id": context.resource_id, "outcome": data.get("outcome"), "task": data.get("task"), **retention},
         )
 
     async def restore(self, request: RestoreRequest) -> RestoreResult:
@@ -589,6 +703,8 @@ class ScheduledTaskChangeAdapter(ChangeSetAdapter):
         changed = [str(value.get("category")) for value in (diff.get("fields") or {}).values() if isinstance(value, Mapping)]
         title = f"定时任务{request.context.operation}变更"
         summary = f"将变更定时任务「{request.context.proposed_snapshot.get('name') or request.context.base_snapshot.get('name') or request.context.resource_id}」"
+        if request.context.operation == "delete":
+            summary += "。" + str(diff.get("retention_notice") or "删除后停止运行，历史摘要仍可查看，任务不可恢复。")
         return RenderResult(title=title, summary=summary, sections=[
             {"key": "diff", "title": "变更内容", "value": diff},
             {"key": "changed_categories", "title": "变更类别", "value": sorted(set(changed))},
@@ -675,6 +791,8 @@ class ScheduledTaskChangeSetService:
                     status_code=409,
                 )
             return self._with_projection(existing, repo)
+        if (base_snapshot or {}).get("archived_at"):
+            raise ScheduledTaskChangeError("原任务已删除，不可恢复或修改", status_code=409)
         authorization = await self.adapter.authorize(AuthorizeRequest(context=context, actor_id=self.user_id, actor_type="user"))
         validation = await self.adapter.validate(ValidateRequest(context=context))
         if not authorization.allowed:
@@ -1016,7 +1134,9 @@ class ScheduledTaskChangeSetService:
                     owner = self.user_id
             registry = await planning_catalog(self.db, self.org_id, owner) if owner else None
             managed = [s for s in registry.specs() if getattr(s, "managed_read", None)] if registry else []
-            framework = PlannerFramework(CapabilityRegistry.from_specs((*get_core_specs(org_id=self.org_id), *managed)))
+            from services.scheduler.scheduled_evidence import text_only_contract
+            framework = PlannerFramework(CapabilityRegistry.from_specs((*get_core_specs(org_id=self.org_id), *managed)),
+                                         tool_free_contract=text_only_contract)
             if operation == "update" and base and plan_inputs_unchanged(base, snapshot):
                 from services.scheduler.scheduled_evidence import approved_contract
                 from services.scheduler.scheduled_task_workflow import ScheduledExecutionPolicy
@@ -1094,11 +1214,21 @@ class ScheduledTaskChangeSetService:
         return row
 
 
+def outdated_archive_request(row: Mapping[str, Any]) -> bool:
+    if (row.get("resource_type"), row.get("operation"), row.get("status")) != (
+            "scheduled_task", "delete", "awaiting_approval"):
+        return False
+    diff = row.get("diff")
+    version = diff.get("archive_contract_version") if isinstance(diff, Mapping) else None
+    return type(version) is not int or version != 1
+
+
 def build_change_set_approval_actions(row: Mapping[str, Any]) -> list[dict[str, Any]]:
     status = str(row.get("status"))
     actions: list[dict[str, Any]] = []
     if status == "awaiting_approval":
-        actions.append({"action": "confirm", "enabled": True, "method": "POST", "path": f"/api/change-sets/{row.get('id')}/confirm"})
+        if not outdated_archive_request(row):
+            actions.append({"action": "confirm", "enabled": True, "method": "POST", "path": f"/api/change-sets/{row.get('id')}/confirm"})
         actions.append({"action": "reject", "enabled": True, "method": "POST", "path": f"/api/change-sets/{row.get('id')}/cancel"})
     elif status in {"draft", "resolving", "proposed", "validating", "preflighting"}:
         actions.append({"action": "cancel", "enabled": True, "method": "POST", "path": f"/api/change-sets/{row.get('id')}/cancel"})

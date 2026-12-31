@@ -20,6 +20,7 @@ from ..base import (
 )
 from .client import KieClient, KieAPIError, KieTaskFailedError, KieTaskTimeoutError, KieSubmissionUncertainError
 from .models import (
+    valid_native_task_id,
     CreateTaskRequest,
     QueryTaskResponse,
     NanoBananaInput,
@@ -231,6 +232,8 @@ class KieImageAdapter(BaseImageAdapter):
                     submitted = await self.submit_prepared_fallback(
                         request, strict=legacy or bool(kwargs.get("_image_fetch_fallback"))
                     )
+                    if kwargs.get("_chat_image_single_submit") and not valid_native_task_id(submitted.task_id):
+                        raise KieSubmissionUncertainError("Image submission has no accepted native task ID")
                     if kwargs.get("_chat_image_single_submit") and "_chat_reference_hashes" in kwargs:
                         # Staging cannot invalidate a supplier receipt we already hold.
                         try:

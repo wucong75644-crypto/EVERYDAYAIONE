@@ -537,6 +537,29 @@ class TestEmptyStringColumnDetection:
 class TestPathDDecisionFiltering:
     """修 1：路径 D 按 AI 决策过滤 sheets。"""
 
+    @pytest.mark.parametrize("case", ["empty", "broken", "limit"])
+    def test_no_merge_does_not_guess_or_offer_a_sheet_parameter(self, tmp_path, monkeypatch, case):
+        from services.agent import data_query_cache as cache
+        from types import SimpleNamespace
+
+        def load_sheet(*args, **kwargs):
+            if case == "broken":
+                raise ValueError("private reader error")
+            frame = pd.DataFrame() if case == "empty" else pd.DataFrame({"id": [1, 2]})
+            return SimpleNamespace(to_pandas=lambda: frame)
+
+        monkeypatch.setattr(cache, "_MAX_MERGE_ROWS", 1)
+        output = tmp_path / "out.parquet"
+        with pytest.raises(cache.SheetMergeError) as failure:
+            cache._convert_all_sheets_to_parquet_with_reader(
+                SimpleNamespace(sheet_names=["A", "B"], load_sheet=load_sheet),
+                "private.xlsx", str(output), 0, 0, str(tmp_path / "out.snapshot"),
+            )
+        text = str(failure.value)
+        assert {"empty": "未读到可用行列", "broken": "读取或处理失败", "limit": "超过上限"}[case] in text
+        assert ("失败" in text) == (case == "broken")
+        assert "private" not in text and "sheet 参数" not in text and not output.exists()
+
     def test_skip_meta_and_aggregated_sheets(self, tmp_path):
         """带 decision 参数：meta/aggregated/skip role 的 sheet 不进 Parquet。"""
         import pandas as pd
@@ -633,6 +656,7 @@ class TestPathDDecisionFiltering:
         meta = read_file_meta(str(cache_path))
         assert meta is not None
         sheets_info = meta.evidence_summary.get("sheets", {})
+        assert sheets_info["merged"] == [] and sheets_info["failed"] == []
         empty = sheets_info.get("empty_templates", [])
         assert {e["name"] for e in empty} == {"订单", "商品"}
         order_cols = next(e["columns"] for e in empty if e["name"] == "订单")
@@ -670,6 +694,7 @@ class TestPathDDecisionFiltering:
         meta = read_file_meta(str(cache_path))
         assert meta is not None
         sheets_info = meta.evidence_summary.get("sheets", {})
+        assert sheets_info["merged"] == ["实际数据"]
         empty = sheets_info.get("empty_templates", [])
         assert [e["name"] for e in empty] == ["空模板"]
 

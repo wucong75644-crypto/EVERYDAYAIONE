@@ -47,6 +47,10 @@ async def test_reordered_sales_table_cold_followup_uses_signed_original(fixture,
     output = result.summary
     refs = listing_references(output)
     assert len(refs) == 25
+    header = output.split('[文件]', 1)[0]
+    assert '整个获准工作区' in header
+    assert '可检索文件总数 25，已列出 25，未列出 0' in header
+    assert '换词搜索' in header and '不能发现新文件' in header
     resolver = FileTargetResolver(owner, files, scope='workspace', action='read')
     paths = [resolver.codec.decode(ref)[0] for ref in refs]
     fid = compute_fid(owner.org_id, paths[19])
@@ -59,6 +63,10 @@ async def test_reordered_sales_table_cold_followup_uses_signed_original(fixture,
     entry = json.loads(wire[0]['content'].splitlines()[-1])
     assert entry['path'] == paths[19] and entry['read_call'] == {'file_id':fid}
     assert json.loads(wire[1]['content'].splitlines()[-1]) == {'16': entry['read_call']}
+    guidance = wire[1]['content']
+    assert 'file_analyze' in guidance and 'read_call' in guidance
+    assert 'code_execute' in guidance and '完整相对路径 path' in guidance
+    assert '通配符' in guidance and entry['path'] not in guidance
     assert paths[15] not in wire[0]['content']
     for public in (wire, project_messages(messages)):
         assert '_workspace_sources' not in str(public) and 'fref1_' not in str(public)
@@ -79,6 +87,7 @@ async def test_reordered_sales_table_cold_followup_uses_signed_original(fixture,
         target.validate()
     wire, _ = project_workspace_receipts(access(owner), messages, [], wire=True)
     assert paths[19] not in wire[0]['content']
+    assert len(wire) == 1  # No guidance or lookup after version invalidation.
     assert paths[15] not in wire[0]['content']
 
 
@@ -167,10 +176,49 @@ async def test_recursive_results_distinguish_directory_matches_from_files(fixtur
     assert '相关/相关.csv' in result.summary and '其他/相关.csv' in result.summary
     assert '所有可检索文件均已列出' in result.summary
     assert '直属条目已全部列出' in result.summary
+    assert '覆盖核对：上面 2 个文件' in result.summary.rsplit('resource_ref:', 1)[1]
     create('相关/not-matched.csv')
     partial = await owner.execute('file_search', {'scope':'workspace','keyword':'相关'})
     assert '所有可检索文件均已列出' not in partial.summary
     assert '直属条目已全部列出' not in partial.summary
+    assert '覆盖核对' not in partial.summary
+    assert partial.metadata['coverage'] == 'complete'
+    assert '仅包含匹配项' in partial.summary.split('[目录]', 1)[0]
+
+
+async def test_exhaustive_search_claim_limited_to_granted_directory(fixture):
+    owner, _, create = fixture
+    empty(owner)
+    create('approved/a.csv')
+    create('outside/z.csv')
+    subtree = await owner.execute('file_search', dict(scope='workspace', path='approved', keyword='csv'))
+    assert '整个获准工作区' not in subtree.summary
+    assert '本次检索目录内的获准范围' in subtree.summary
+    owner.resource_access_boundary = grant(directories=('approved',))
+    for path in ('.', 'approved'):
+        result = await owner.execute('file_search', dict(scope='workspace', path=path, keyword='csv'))
+        header = result.summary.split('[文件]', 1)[0]
+        assert '整个获准工作区' not in header
+        assert '可检索文件总数 1，已列出 1，未列出 0' in header
+        assert 'outside' not in result.summary
+        assert len(listing_references(result.summary)) == 1
+
+
+async def test_filter_and_truncation_never_claim_inventory(fixture, monkeypatch):
+    owner, _, create = fixture
+    empty(owner)
+    create('a.csv')
+    create('b.txt')
+    filtered = await owner.execute('file_search', dict(scope='workspace', file_pattern='*.csv'))
+    assert '仅包含匹配项' in filtered.summary
+    assert '未列出 0' not in filtered.summary
+    monkeypatch.setattr('services.file_executor._MAX_SEARCH_RESULTS', 1)
+    truncated = await owner.execute('file_search', dict(scope='workspace', file_pattern='*'))
+    assert truncated.metadata['coverage'] == 'partial'
+    assert '结果不完整' in truncated.summary.split('[文件]', 1)[0]
+    assert '未列出 0' not in truncated.summary
+    assert '覆盖核对' not in truncated.summary
+    assert '所有可检索文件均已列出' not in truncated.summary
 
 
 async def test_only_exact_visible_labels_are_projected_as_data(fixture):

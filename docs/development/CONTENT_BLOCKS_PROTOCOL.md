@@ -2,6 +2,14 @@
 
 本页说明通用成果存储、编辑与执行。先核对 [宿主与任务协议](../document/TECH_平台架构与职责边界.md)，再查 [内容对象](../../backend/services/task_execution/content_objects.py)、[模型参数](../../backend/services/task_execution/content_block_contract.py) 与 [组装规则](../../backend/services/task_execution/content_blocks.py)。旧正文快路径和 prompt_items 双入口已退出当前设计。
 
+## 保存纠错与旧入口
+
+新稿、修改、基于旧稿另创均使用当轮 `save_task_text` 定义。修改沿用可核对的基稿和版本，另创不覆盖原件。模型按实际展示的方案数登记，未绑定明确数量时不能由自然语言猜定数量。保存已提交与用户要求是否全部满足分别核对。
+
+[保存纠错](../../backend/services/task_execution/content_objects.py)将当前输入版本、最近处理的调用编号、失败调用编号和停止状态保存在原检查点 `_content_repair_budget_v1`。普通失败累计三次停止，稿件冲突时累计两次停止。同编号失败不重复计数，成功清除失败状态，输入修订后按新版本重新核对。Web 和企微压缩历史不恢复额度。检查点不重复保存正文或内部异常。参数允许修正时只按当前回执给出的路径修补，回执不明时核原记录。
+
+[聊天执行入口](../../backend/services/handlers/chat/execution_engine.py)不再执行或恢复 `save_task_image_plan`。遇到旧名返回 `CONTENT_SAVE_PATH_RETIRED`，不转为新请求，不自动补存。同批其他新调用未派发，历史恢复中的同批其他操作保持未知，按原单查证，不能重放。原有可读成果与普通历史任务接回不受此项退役影响。
+
 ## 目标和边界
 
 沿用 `save_task_text`、Artifact、proposal journal 和原提交检查点。模型在一次创作中按 Skill 完整写出多个方案及板块，后台确定性组装；不再按中文标题识别章节，也不再追加模型调用整理。会话上下文、图片供应商 HTTP、媒体队列与计费不迁移。原服务器电商策划的事实、连续性及 `plan_source` 保持原生结构。
@@ -18,7 +26,11 @@
 
 同批提案中，原始调用对象、工具名、调用编号和完整参数串均未改变时，可复用[严格参数解码](../../backend/services/tools/argument_validation.py)结果。参数变化或从持久记录恢复时按对应版本重新解析。解码成功不授予保存或执行权限。
 
-**新稿参数错层。** 以本轮实际提供的保存定义为准。若顶层声明了 `shared_input` 或 `method_skill_id`，单稿未声明该字段，模型却将有效值放进 `document.items[i]`，则[修参机制](../../backend/services/task_execution/save_parameter_repair.py)核对同名值是否一致。原稿可冻结且其余错误均可修正时，回执提供错位路径、目标位置及原值。模型按原 `proposal_ref` 显式移除每个错位字段，若顶层缺失，在同批补丁中设一次原值。平台校验映射和原文，不代填或改选方法。值冲突、引用失效、正文结构损坏时不走这条路径。参见[共享原图错层与反例](../../backend/tests/test_reference_prompts_v7.py)和[多方法绑定](../../backend/tests/test_multi_method_binding.py)。
+**误带工作计划说明。** 新建完整文档只保存、交付已结束（`continue_execution=false`、`delivery_complete=true`），且仅多出一个工作计划可选的非执行字符串说明、去掉后其余参数有效时，[修参机制](../../backend/services/task_execution/save_parameter_repair.py)冻结原稿。模型确认该说明多余后，须用当前 `proposal_ref` 和 `remove` 补丁显式移除回执指定的顶层字段。平台不自动删除，不重写正文，不扩大授权，不接着执行。此规则不适用于修订、从回复取稿、半稿续写或任意未知字段。
+
+**逐稿核对素材。** 两稿都要用当前商品图时，模型应核对两稿的执行输入。若当轮定义允许整组共用原图，可按 `shared_input` 约定提交一次。逐稿指定时，在各自的 `document.items[].materials` 复制当前目录中的真实引用，用于生成的图片标为 `input`。只给第一稿绑定素材不能证明第二稿也有该图。选第二稿时核对该稿及适用的共享输入，不能凭说明文字推定原图。
+
+**新稿参数错层。** 以本轮实际提供的保存定义为准。若顶层声明了 `shared_input` 或 `method_skill_id`，模型却将有效值直接写在 `document` 下或放进 `document.items[i]`，且该层未声明此字段，则[修参机制](../../backend/services/task_execution/save_parameter_repair.py)核对同名值是否一致。原稿可冻结且其余错误均可修正时，回执提供错位路径、目标位置及原值。模型沿用原 `proposal_ref`，对每个错位路径显式提交 `remove`。仅当顶层缺少该字段时，才在同批补丁中用 `set` 写入一次原值。例如将 `/document/shared_input` 移到缺失的 `/shared_input`，需要同时提交这两项操作。平台校验映射和原文，不代填或改选方法。值冲突、引用失效、正文结构损坏时不走这条路径。参见[共享原图错层与反例](../../backend/tests/test_reference_prompts_v7.py)和[多方法绑定](../../backend/tests/test_multi_method_binding.py)。
 
 **补丁错误定位。** 当 `oneOf` 没有分支通过，且必填常量能唯一定位分支时，[参数校验器](../../backend/services/tools/argument_validation.py)返回该分支内的错误位置。例如将 `options` 放在追加补丁外层时，错误指向 `$.continuation.patches[2].options`。补丁只接受当前定义允许的字段，逐稿规格放在相应方案内。无法唯一定位时保留组合错误。诊断不扩大可修改范围。
 

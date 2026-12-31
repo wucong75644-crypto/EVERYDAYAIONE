@@ -413,7 +413,7 @@ class ScheduledTaskExecutor:
             next_status = "active"
             next_run = calc_next_run(cron_expr, tz)
 
-        from services.scheduler.monitoring import evaluate, normalize_observations, notification_text
+        from services.scheduler.monitoring import evaluate, missing_result_evidence, normalize_observations, notification_text
         policy = task.get("notification_policy") or {"mode": "always"}
         managed = policy.get("mode") == "conditional" or bool(task.get("origin_conversation_id"))
         decision, observations = None, []
@@ -434,7 +434,19 @@ class ScheduledTaskExecutor:
             history = [item for row in history_rows for item in (row.get("observations") or [])]
             fresh_state = self.db.table("scheduled_tasks").select("notification_state").eq("id", task["id"]).eq("org_id", task["org_id"]).execute()
             state = (fresh_state.data or [{}])[0].get("notification_state") or {}
-            decision = evaluate(policy, observations, history, state, now)
+            if missing_result_evidence(getattr(result, "completion_gate", None)):
+                observations = []
+                decision = {"status": "incomplete", "matches": [], "state": state}
+            else:
+                from services.scheduler.monitoring import mark_observations, METRIC_NOTICE
+                mark_observations(observations, getattr(result, "completion_gate", None))
+                overflow_indices = set()
+                decision = evaluate(policy, observations, history, state, now, overflow_indices=overflow_indices)
+                if overflow_indices:
+                    observations = [item for index, item in enumerate(observations) if index not in overflow_indices]
+                if (any("unverified" in row["metric_status"].values() for row in observations)
+                        or any(row["comparison_status"] == "unverified" for row in decision["matches"])):
+                    decision["verification_notice"] = METRIC_NOTICE
             if decision["matches"]:
                 from copy import copy
                 delivery_result = copy(result)

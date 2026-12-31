@@ -57,6 +57,10 @@ interface ScheduledTaskState {
   clear: () => void;
 }
 
+// 拒绝在换身份、换视图或删除后迟到的响应，避免重新展示已失效的正文。
+let listRequest = 0;
+const historyRequests = new Map<string, symbol>();
+
 export const useScheduledTaskStore = create<ScheduledTaskState>((set, get) => ({
   tasks: [],
   loading: false,
@@ -67,19 +71,30 @@ export const useScheduledTaskStore = create<ScheduledTaskState>((set, get) => ({
   runs: {},
 
   fetchTasks: async (options) => {
+    const request = ++listRequest;
     if (!options?.quiet) set({ loading: true, error: null });
     try {
       const { viewMode, viewDeptId } = get();
       const tasks = await scheduledTaskService.list(viewMode, viewDeptId || undefined);
-      set({ tasks, loading: false });
+      if (request !== listRequest) return;
+      const visible = new Set(tasks.map((task) => task.id));
+      for (const id of historyRequests.keys()) if (!visible.has(id)) historyRequests.delete(id);
+      set((state) => ({
+        tasks, loading: false, error: null,
+        expandedTaskId: state.expandedTaskId && visible.has(state.expandedTaskId) ? state.expandedTaskId : null,
+        runs: Object.fromEntries(Object.entries(state.runs).filter(([id]) => visible.has(id))),
+      }));
     } catch (error) {
+      if (request !== listRequest) return;
+      historyRequests.clear();
       logger.error('scheduled-task', 'fetchTasks failed', error);
-      set({ error: '加载定时任务失败', loading: false });
+      set({ tasks: [], runs: {}, expandedTaskId: null, error: '加载定时任务失败', loading: false });
     }
   },
 
   setViewMode: (mode, deptId) => {
-    set({ viewMode: mode, viewDeptId: deptId || null });
+    historyRequests.clear();
+    set({ viewMode: mode, viewDeptId: deptId || null, tasks: [], runs: {}, expandedTaskId: null });
     get().fetchTasks();
   },
 
@@ -107,7 +122,9 @@ export const useScheduledTaskStore = create<ScheduledTaskState>((set, get) => ({
 
   deleteTask: async (id) => {
     try {
-      await scheduledTaskService.delete(id);
+      const change = await scheduledTaskService.delete(id);
+      if (change.status !== 'applied' || change.operation !== 'delete'
+        || change.resource_type !== 'scheduled_task' || change.resource_id !== id) return false;
       get().optimisticRemove(id);
       return true;
     } catch (error) {
@@ -157,13 +174,26 @@ export const useScheduledTaskStore = create<ScheduledTaskState>((set, get) => ({
   },
 
   fetchRuns: async (taskId) => {
+    if (!get().tasks.some((task) => task.id === taskId)) return;
+    const token = Symbol();
+    historyRequests.set(taskId, token);
     try {
-      const runs = await scheduledTaskService.listRuns(taskId);
-      set((state) => ({
-        runs: { ...state.runs, [taskId]: runs },
-      }));
+      const rows = await scheduledTaskService.listRuns(taskId);
+      if (historyRequests.get(taskId) !== token) return;
+      if (rows.some((row) => 'archived_at' in row)) {
+        get().optimisticRemove(taskId);
+        return;
+      }
+      const runs = rows.filter((run): run is TaskRun => run.task_id === taskId && !('archived_at' in run));
+      set((state) => ({ runs: { ...state.runs, [taskId]: runs } }));
     } catch (error) {
+      if (historyRequests.get(taskId) !== token) return;
+      const runs = { ...get().runs };
+      delete runs[taskId];
+      set({ runs, expandedTaskId: null });
       logger.error('scheduled-task', 'fetchRuns failed', error);
+    } finally {
+      if (historyRequests.get(taskId) === token) historyRequests.delete(taskId);
     }
   },
 
@@ -172,7 +202,12 @@ export const useScheduledTaskStore = create<ScheduledTaskState>((set, get) => ({
   },
 
   optimisticRemove: (id) => {
+    listRequest++;
+    historyRequests.delete(id);
+    const runs = { ...get().runs };
+    delete runs[id];
     set((state) => ({
+      runs, loading: false,
       tasks: state.tasks.filter((t) => t.id !== id),
       expandedTaskId: state.expandedTaskId === id ? null : state.expandedTaskId,
     }));
@@ -185,6 +220,8 @@ export const useScheduledTaskStore = create<ScheduledTaskState>((set, get) => ({
   },
 
   clear: () => {
+    listRequest++;
+    historyRequests.clear();
     set({
       tasks: [],
       loading: false,

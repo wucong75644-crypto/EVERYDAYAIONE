@@ -67,9 +67,9 @@
 |---|---|---|
 | `backend/services/tools/definitions/general.py` | `web_search` 的 schema 与 ToolSpec 在此定义；输入为 query；声明并行、缓存和多执行模式 | 在此更新唯一工具定义，不能另建注册表 |
 | `backend/config/common_tools.py` | 工厂从 Spec catalog 投影工具 schema | 保留兼容入口，不在这里重复维护定义 |
-| `backend/services/agent/tool_executor.py` | `_web_search` 调用搜索服务，来源放在 AgentResult.metadata | 已改为调用内部 `web_search` service，并把完整来源投影进摘要 |
+| `backend/services/agent/tool_executor.py` | `_web_search` 调用搜索服务，来源放在 AgentResult.metadata | 摘要展示有界来源列表，保留截断和引用映射提示 |
 | `backend/services/agent/web_search/` | 搜索响应合同、方舟豆包 provider、provider 选择和有界展示 | 首版新增；豆包内部改写/补搜由 Responses API 托管 |
-| `backend/services/agent/web_search_engine.py` | Gemini Google Search Grounding，失败降级千问；失败与无结果混为 None | 作为无豆包凭证时的兼容路径；None 现在报告 provider 错误，不再报告 empty |
+| `backend/services/agent/web_search_engine.py` | Gemini Google Search Grounding，失败降级千问，失败与无结果均可能返回 None | [兼容入口](../../backend/services/agent/web_search/service.py) 将 None 报为错误。有摘要和可用来源时仍为 `partial`，来源未映射到具体句子。最多返回 8 条有效来源，第 9 条有效来源触发 `sources_truncated`，同时保留未映射提示。[边界用例](../../backend/tests/test_web_search_provider.py) |
 | `backend/services/agent/agent_result.py` | chat 输出不自动展示 metadata；TEXT 的 tool_loop 输出主要为 summary | 证据必须进入明确的模型投影，不能只保存在 metadata |
 | `backend/services/tools/result.py` | ToolResult 统一事实、状态、审计与 chat/tool_loop 输出；支持模型投影覆盖 | 复用此结果外壳，避免独立展示、计费和审计流程 |
 | `backend/services/tools/result_payload.py` | v1 持久化有类型、大小和深度限制，并保留旧格式外壳 | 搜索结果必须有界并兼容当前读写版本，不能全量正文塞进 metadata |
@@ -181,7 +181,7 @@ flowchart TD
 
 ### 5.1 输入与兼容
 
-目标接口可以使用 `task` 和可选 `conversation_context`；当前代码继续保留已经发布的 `query` 字段，主 AI 应把完整问题和必要条件传入 query。当前版本不传整段聊天或 ERP 数据；缺失、非字符串、空白或超过4000字符的 query 会返回参数错误。
+当前工具只接收 `query`。模型应保留城市、日期、来源等必要查询条件，只向外部搜索服务发送公开信息，不附带内部资料、个人隐私或整段聊天。此要求由工具说明传达，执行器不会自动脱敏。缺失、非字符串、空白或超过 4000 字符的查询会返回参数错误。下方 `task` 和可选 `conversation_context` 仅为目标接口示例。
 
 ```json
 {
@@ -231,6 +231,10 @@ flowchart TD
 用户取消沿用现有取消异常传播，不发明成功或普通错误来吞掉取消。公共框架的“执行成功”与搜索任务“全部查清”不同；partial 即使不是 is_failure，也必须在模型可见内容和显示中保留。
 
 主 AI 回答使用工具实际返回的链接；证据 ID 与链接由程序映射。首版使用普通 URL 与〔S1〕编号，无需引用卡片；API 给出文字区间时将编号放在对应文字后，并同时附来源及摘要。无映射时会返回 partial 提示，避免把来源列表误当作逐句证据验证。
+
+**公开来源链接（41、50 联合验证范围）**　[来源链接检查](../../backend/services/agent/source_links.py) 由 41 维护，供网页搜索和社交采集复用。可展示的 HTTP(S) 链接保留查询参数、重复项顺序、编码及普通锚点。地址未通过格式检查、带用户信息或在查询串、片段中命中已知令牌或签名参数时，隐藏整条链接，不拼接删去签名的替代地址。该检查仅用于结构化来源链接，不改写站点执行引用，也不保证查询、正文或摘要中的任意文本已脱敏。
+
+核对豆包、兼容入口和直接传入的搜索响应时，应先筛选可展示来源，再为正文引用、来源列表和 `metadata.sources` 统一编号。保留每条引用原有的正文区间。因凭据受限隐藏来源时须提示核验缺口，不能把仅有受限来源的结果报作查无资料。用混合来源和全部受限两组样例检查聊天与工具循环消息，确认无敏感链接回显、无引用错配，另核来源条数上限。
 
 ## 6 搜索决策与证据处理细节
 

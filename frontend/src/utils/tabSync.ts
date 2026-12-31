@@ -19,7 +19,7 @@ import { logger } from './logger';
 
 const CHANNEL_NAME = 'everydayai-sync';
 
-export type TabSyncEventType =
+export type TabSyncEventType = 'single_file_hidden'
   | 'chat_started'         // 聊天开始（用于显示"正在输入"）
   | 'chat_completed'       // 聊天完成（刷新消息列表）
   | 'chat_failed'          // 聊天失败
@@ -70,7 +70,7 @@ class TabSyncManager {
         this.channel.onmessage = this.handleMessage.bind(this);
         this.isInitialized = true;
         return;
-      } catch (error) {
+      } catch {
         logger.warn('tabSync', 'BroadcastChannel failed, falling back to localStorage');
       }
     }
