@@ -48,7 +48,7 @@ async def test_complete_skill_body_before_saving(monkeypatch, manual, count, rev
 
 
 async def prepare_drafts(monkeypatch, manual, count, *, return_host=False, repair_missing=False,
-                         misplaced=False, uniform=None, duplicate=False, revision='v7'):
+                         misplaced=False, uniform=None, duplicate=False, revision='v7', truncated=False):
     skill = read_skill(revision)
     item = candidate(skill_key=KEY, revision=skill.revision, description=skill.summary,
                      catalog_metadata=skill.catalog_metadata)
@@ -91,6 +91,20 @@ async def prepare_drafts(monkeypatch, manual, count, *, return_host=False, repai
             assert not any(skill.body in text for text in messages)
             assert KEY in json.dumps(tools['activate_skill'])
             name, args = 'activate_skill', {'skill_id': KEY}
+        elif truncated and co.SAVE in emitted:
+            from services.task_execution.save_parameter_repair import read
+            assert emitted.count(co.SAVE) == 1
+            frozen = read(runtime, request)
+            assert frozen['kind'] == 'continuation'
+            assert 'shared_blocks' not in frozen['arguments']['document']
+            assert len(frozen['arguments']['document']['items']) == count
+            name = co.SAVE
+            args = {'continuation': {'proposal_ref': frozen['proposal_ref'], 'patches': [
+                {'op': 'append', 'path': f'/document/items/{count - 1}/blocks/1/text',
+                 'value': '禁止变形、禁止水印。'},
+                {'op': 'set', 'path': '/shared_input',
+                 'value': {**for_runtime(runtime).encode(image), 'role': '商品参考图'}},
+            ]}}
         elif uniform and co.SAVE in emitted:
             from services.task_execution import save_parameter_repair as repair
             from services.task_execution.contracts import TaskError
@@ -156,6 +170,7 @@ async def prepare_drafts(monkeypatch, manual, count, *, return_host=False, repai
             assert 'generate_image' not in tools
             schema = tools[co.SAVE]['parameters']
             assert set(schema['properties']) == {'document', 'shared_input'}
+            assert '上传图可见不等于已绑定' not in tools[co.SAVE]['description']
             assert '## 负面提示词' in tools[co.SAVE]['description']
             assert all('document.items[].materials' not in msg and '图片素材填写' not in msg
                        and '素材项的reference必须' not in msg for msg in messages)
@@ -167,6 +182,14 @@ async def prepare_drafts(monkeypatch, manual, count, *, return_host=False, repai
                                    dict(purpose='input', text=entry['blocks'][0]['text'])]
             name = co.SAVE
             args = dict(document=doc, shared_input={**for_runtime(runtime).encode(image), 'role': '商品参考图'})
+            if truncated:
+                doc.pop('shared_blocks')
+                raw = json.dumps({'document': doc}, ensure_ascii=False)
+                emitted.append(name)
+                yield StreamChunk(attempt_context=attempt, finish_reason='length', tool_calls=[
+                    ToolCallDelta(index=0, id='draft', name=name,
+                                  arguments_delta=raw[:raw.rindex('禁止变形、禁止水印。')])])
+                return
             if uniform:
                 for item in doc['items'][:2]:
                     for block in item['blocks']:
@@ -203,7 +226,7 @@ async def prepare_drafts(monkeypatch, manual, count, *, return_host=False, repai
         assert repair.schema(runtime, request) is None
         handler._execute_tool_calls.assert_not_awaited()
         return
-    assert emitted == ([] if manual else ['activate_skill']) + [co.SAVE] * (2 if repair_missing or misplaced or uniform else 1)
+    assert emitted == ([] if manual else ['activate_skill']) + [co.SAVE] * (2 if repair_missing or misplaced or uniform or truncated else 1)
     state, = saved
     entry, = co.catalog(state)
     assert len(entry['items']) == count
@@ -253,6 +276,11 @@ async def test_third_revision_preserves_other_drafts_and_bindings(monkeypatch):
     assert all(item['awaiting_confirmation'] for item in current['items'])
     native, _ = co.compile_input(r.task_execution_state, 'generate_image', {}, ref(current, 3))
     assert native['prompt'] == text
+
+
+@pytest.mark.asyncio
+async def test_truncated_fifth_item_without_shared_display_can_finish_with_shared_input(monkeypatch):
+    await prepare_drafts(monkeypatch, True, 5, truncated=True)
 
 
 @pytest.mark.asyncio

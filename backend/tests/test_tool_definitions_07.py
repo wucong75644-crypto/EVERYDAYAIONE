@@ -42,8 +42,6 @@ COMPATIBILITY_UPGRADE = {
 }
 BASELINE = json.loads((Path(__file__).parent / 'fixtures/tool_catalog_07_baseline.json').read_text())
 FILE_SEARCH_UPGRADE = json.loads((Path(__file__).parent / 'fixtures/file_search_protocol_08_schema.json').read_text())
-FILE_SEARCH_UPGRADE['function']['description'] = FILE_SEARCH_UPGRADE['function']['description'].replace(
-    '列目录：使用 path 指定目录，根目录为 .。', '工作区内仅用 path 列目录时只列一层，根目录为 .。加 keyword 或 file_pattern 会递归查找获准的子目录。')
 FILE_SELECTOR_UPGRADE = json.loads((Path(__file__).parent / 'fixtures/file_selector_contract_upgrade.json').read_text())
 TASK_UPGRADE = json.loads((Path(__file__).parent / 'fixtures/scheduled_task_structured_schema.json').read_text())
 SMART_IMAGE_UPGRADE = json.loads((Path(__file__).parent / 'fixtures/smart_image_25_config_upgrade.json').read_text())
@@ -297,6 +295,9 @@ def test_old_imports_signatures_and_constant_values(module):
         if module == 'chat_tools' and name == '_CONCURRENT_SAFE_TOOLS':
             assert 'generate_image' in value and 'generate_video' not in value
             value = sorted(set(value) - {'generate_image'})
+        if module == 'file_tools' and name == 'FILE_ANALYZE_SELECTOR_GUIDANCE':
+            assert value == FILE_SELECTOR_UPGRADE['file_analyze']['function']['description'].splitlines()[-1]
+            value = BASELINE['specs']['file_analyze']['schema']['function']['description'].splitlines()[-1]
         if module == 'code_tools' and name == '_DESCRIPTION':
             assert value == CODE_DELIVERY_UPGRADE['function']['description']
             value = BASELINE['specs']['code_execute']['schema']['function']['description']

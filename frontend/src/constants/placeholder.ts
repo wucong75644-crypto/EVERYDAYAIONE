@@ -223,6 +223,8 @@ const TOOL_CALL_MAP: Record<string, string> = {
   web_search: '正在搜索互联网',
   web_extractor: '正在读取网页',
   social_crawler: '正在搜索社交平台',
+  file_search: '正在查找文件',
+  file_analyze: '正在分析文件',
   code_execute: '正在执行代码',
   generate_image: '正在生成图片',
   generate_video: '正在生成视频',

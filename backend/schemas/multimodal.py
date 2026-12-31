@@ -29,3 +29,4 @@ class FileReadResult:
     text: str = ""      # 文本内容（始终有值，作为工具结果的可见摘要）
     image_url: str = "" # 图片 URL（仅 type="image" 时有值）
     _resource_ref: str | None = None  # Internal provenance, never a model argument.
+    _file_listing_archive: str | None = None  # Private projection for archived search results.

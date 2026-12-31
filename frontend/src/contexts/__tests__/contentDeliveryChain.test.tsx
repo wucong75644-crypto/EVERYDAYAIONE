@@ -587,9 +587,14 @@ it.each([true, false])('preserves event order across updates, replay and reload 
   const draw = (message = current(), live = true) => <MessageContentBlocks message={message} imageAssets={[]}
     fileBlocks={[]} isStreaming={live} isRegenerating={false} textContent="" onImageClick={vi.fn()} />;
   const label = '已启用 Skill · 主图联验 · v1';
-  const read = '执行 file_search';
+  const read = '查找文件';
   const order = skillFirst ? [label, read] : [read, label];
-  const labels = () => screen.getAllByText(/已启用 Skill|执行 file_search|执行 plan_ecommerce_images|方案已保存/).map(el => el.textContent);
+  const labels = () => {
+    for (const button of screen.queryAllByRole('button', { name: /次工具调用/, expanded: false })) {
+      fireEvent.click(button);
+    }
+    return screen.getAllByText(/已启用 Skill|查找文件|执行 plan_ecommerce_images|方案已保存/).map(el => el.textContent);
+  };
   push(skillFirst ? skill : search);
   const view = render(draw());
   expect(labels()).toEqual(order.slice(0, 1));

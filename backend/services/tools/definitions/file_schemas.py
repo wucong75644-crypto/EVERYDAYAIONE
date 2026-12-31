@@ -8,7 +8,7 @@ restore_file 恢复文件。
 
 from typing import Any, Dict, List, Set
 
-from config.file_call_contract import FILE_ANALYZE_SELECTOR_GUIDANCE
+from config.file_call_contract import FILE_ANALYZE_SELECTOR_GUIDANCE, FILE_LISTING_GUIDANCE
 
 FILE_INFO_TOOLS: Set[str] = {
     "file_search",
@@ -65,13 +65,15 @@ def build_file_tools() -> List[Dict[str, Any]]:
             "function": {
                 "name": "file_search",
                 "description": (
-                    "在指定范围定位文件或发现候选，返回 resource_ref 和兼容 file_id；不转换文件。\n"
+                    "在指定范围定位文件或发现候选，返回 resource_ref 和兼容 file_id；不转换文件。只用已声明参数，不支持 max_results。\n"
                     "- 用户给出完整文件名或完整相对路径：通过 path 原样复制，不增删空格或改写标点。\n"
-                    "- 只知道关键词：使用 keyword；按类型查找使用 file_pattern（如 *.csv）。\n"
+                    "- 按主题找文件时，优先用 keyword 一次检索全部格式，直接筛选返回的匹配项。仅需特定格式时才用 file_pattern（如 *.csv）。结果已覆盖请求时不再逐个扩展名重搜。\n"
                     "- 工作区内仅用 path 列目录时只列一层，根目录为 .。加 keyword 或 file_pattern 会递归查找获准的子目录。\n"
                     "普通聊天默认检索获准工作区，其中包含本轮和历史聊天上传文件。只有用户明确限定本轮附件时才用 scope=current。"
-                    "多个候选先选择完整路径；找到后将 resource_ref 原样传给分析或删除工具，"
-                    "已有附件 ID 则直接使用 ID，不再拼写文件名。"
+                    "列表仅定位文件，不能据此判断画面。看图时用 path 原样复制单张图片的工作区相对路径，收到图片后再分析。\n"
+                    "多个候选按文件编号与路径区分；新搜索返回的 resource_ref 可直接用于分析或删除，"
+                    "已有附件 ID 则直接使用 ID，不再拼写文件名。\n"
+                    + FILE_LISTING_GUIDANCE
                 ),
                 "parameters": {
                     "type": "object",
@@ -85,11 +87,11 @@ def build_file_tools() -> List[Dict[str, Any]]:
                         },
                         "keyword": {
                             "type": "string",
-                            "description": "搜索关键词（按文件名匹配）",
+                            "description": "文件名包含的主题词。找某类内容但未指定扩展名时，只传此项即可同时覆盖所有格式，按返回的文件名和类型筛选。",
                         },
                         "file_pattern": {
                             "type": "string",
-                            "description": "文件名通配符（如 *.csv、report*）",
+                            "description": "可选的额外文件名过滤条件，与 keyword 取交集。仅用户限定具体扩展名或明确的名称模式时填写。泛指表格、图片等类别时省略，避免逐格式搜索。",
                         },
                         "scope": {
                             "type": "string",
@@ -131,7 +133,7 @@ def build_file_tools() -> List[Dict[str, Any]]:
                         "file_id": {
                             "type": "string",
                             "pattern": "^fid_[a-z0-9]{8}$",
-                            "description": "文件 ID（fid_xxx），从 <attachments> 的 <id> 字段 copy。新搜索结果优先使用 resource_ref。",
+                            "description": "文件 ID（fid_xxx），从历史文件目录或 <attachments> 的 <id> 原样复制。新搜索结果优先使用 resource_ref。",
                         },
                         "path": {
                             "type": "string",

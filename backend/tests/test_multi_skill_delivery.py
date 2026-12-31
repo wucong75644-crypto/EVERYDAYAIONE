@@ -48,6 +48,9 @@ class CombinedTrial(RecordedTrial):
             assert self.pinned_body in str(messages)
             save = next(t['function'] for t in tools if t['function']['name'] == 'save_task_text')
             assert '用户或已选方法' in save['parameters']['properties']['confirmation']['description']
+            assert '上传图可见不等于已绑定' in save['description']
+            assert 'document.items[].materials' in save['description']
+            assert '"usage": "input"' in save['description'] and '"image_ref"' in save['description']
             assert '普通选稿' in save['description'] and '等待条件' in save['description']
             current = next(m['content'] for m in messages if str(m.get('content')).startswith('[Current Skill task]'))
             assert save['description'].splitlines()[0] in current

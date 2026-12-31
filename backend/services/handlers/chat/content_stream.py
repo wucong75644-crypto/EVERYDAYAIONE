@@ -263,9 +263,11 @@ class PromptPreview:
 
     async def update(self, calls, blocks, sink, *, force=False, narrative_totals=None):
         from services.task_execution.save_parameter_repair import read
-        repair = read(self.runtime)
-        if repair is not None and repair.get('kind') != 'continuation':
-            return  # Metadata repair never authors another visible body.
+        # A repair is a patch against the original proposal. Even a closed
+        # patch may fail native validation. Publish only its committed block
+        # so a rejected attempt never advances the append-only preview.
+        if read(self.runtime) is not None:
+            return
         now = time.monotonic()
         first_parameters = (narrative_totals is not None
             and not self.runtime.checkpoint_base['_content_preview_v1'].get('narrative_from_parameters'))
@@ -283,21 +285,6 @@ class PromptPreview:
         except UnicodeError:
             return
         self.updated_at = now
-        if repair is not None:
-            try:
-                wire = from_json(raw, allow_partial='trailing-strings').get('continuation', {})
-                from services.task_execution.save_parameter_repair import preview_arguments
-                candidate = preview_arguments(repair, wire)
-                if candidate is None:
-                    return
-                import json
-                raw = json.dumps(candidate, ensure_ascii=False)
-            except (ValueError, AttributeError):
-                return
-        try:
-            value = from_json(raw, allow_partial='trailing-strings')
-        except ValueError:
-            return
         text = partial_text(raw, self.text_format)
         if text is None:
             await self.update_revision(raw, blocks=blocks, sink=sink)
@@ -305,8 +292,7 @@ class PromptPreview:
         # A split escape may temporarily omit the trailing string. Keep the last
         # readable draft instead of flashing an older prefix while it completes.
         if (text == self.text or self.text.startswith(text)
-                or self.text_format == 'markdown_complete_v1' and not text.startswith(self.text)
-                or repair is not None and not text.startswith(repair['display_text'])):
+                or self.text_format == 'markdown_complete_v1' and not text.startswith(self.text)):
             return
         try:
             text.encode('utf-8')
@@ -314,9 +300,6 @@ class PromptPreview:
             return
         previous = self.text
         self.text = text
-        if repair is not None:
-            from services.task_execution.reducer import digest
-            repair.update(display_text=text, display_sha256=digest(text))
         if narrative_totals is not None:
             await self.update_narrative(text, blocks, sink, narrative_totals, force=True, from_parameters=True)
             return

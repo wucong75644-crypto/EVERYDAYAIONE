@@ -17,7 +17,8 @@ import LoadingPlaceholder from './LoadingPlaceholder';
 import MarkdownRenderer from './MarkdownRenderer';
 import { TableBlock } from './TableBlock';
 import ThinkingBlock from './ThinkingBlock';
-import { taskStepPresentation } from './taskStepPresentation';
+import ToolStepGroup from './ToolStepGroup';
+import { taskStepPresentation, toolRuns } from './taskStepPresentation';
 import ToolResultBlock from './ToolResultBlock';
 import ToolStepCard from './ToolStepCard';
 import ChangeSetCard from './ChangeSetCard';
@@ -76,7 +77,9 @@ export default function MessageContentBlocks({
   onRegenerateSingle,
   animateInitialTail = false,
 }: MessageContentBlocksProps) {
-  const { steps, hidden, recovery } = taskStepPresentation(message.content);
+  const presentation = taskStepPresentation(message.content);
+  const { steps, recovery } = presentation;
+  const runs = toolRuns(message.content, presentation);
   const saveStatusUnconfirmed = !isStreaming && !isRegenerating
     && Array.from(steps.values()).some(part => part.tool_name === 'save_task_text' && ['error', 'cancelled'].includes(part.status))
     && !message.content.some(part => part.type === 'text'
@@ -115,27 +118,37 @@ export default function MessageContentBlocks({
           );
         }
         if (part.type === 'tool_step') {
-          const ts = steps.get(idx);
-          if (!ts || hidden.has(idx) || ts.tool_name === 'save_task_image_plan'
-              || ts.tool_name === 'get_conversation_context') return null;
-          // Image slots own the preview. Raw generator diagnostics are not a user-facing result.
-          const details = ts.tool_name === 'generate_image' ? undefined : ts;
+          const run = runs.get(idx);
+          if (!run) return null;
+          const cards = run.map(index => {
+            const ts = steps.get(index)!;
+            // Image slots own the preview. Raw generator diagnostics are not a user-facing result.
+            const details = ts.tool_name === 'generate_image' ? undefined : ts;
+            return (
+              <div key={JSON.stringify([message.id, ts.tool_call_id, ts.tool_name, ts.business_facts?.source_ref, index])} className={MESSAGE_CONTENT_LAYOUT.compact}>
+                <ToolStepCard
+                  toolName={ts.tool_name || 'tool'}
+                  displayLabel={recovery.has(index) ? '查找与复用已有成果' : undefined}
+                  toolCallId={ts.tool_call_id || String(index)}
+                  executionStatus={ts.execution_status}
+                  businessFacts={ts.business_facts}
+                  resultFiles={ts.result_files}
+                  conversationId={message.conversation_id}
+                  status={ts.status}
+                  code={details?.code}
+                  output={details?.output}
+                  input={details?.input}
+                  elapsedMs={ts.elapsed_ms}
+                />
+              </div>
+            );
+          });
+          if (run.length === 1) return cards[0];
           return (
-            <div key={JSON.stringify([message.id, ts.tool_call_id, ts.tool_name, ts.business_facts?.source_ref, idx])} className={MESSAGE_CONTENT_LAYOUT.compact}>
-              <ToolStepCard
-                toolName={ts.tool_name || 'tool'}
-                displayLabel={recovery.has(idx) ? '查找与复用已有成果' : undefined}
-                toolCallId={ts.tool_call_id || String(idx)}
-                executionStatus={ts.execution_status}
-                businessFacts={ts.business_facts}
-                resultFiles={ts.result_files}
-                conversationId={message.conversation_id}
-                status={ts.status}
-                code={details?.code}
-                output={details?.output}
-                input={details?.input}
-                elapsedMs={ts.elapsed_ms}
-              />
+            <div key={JSON.stringify([message.id, 'tools', idx])} className={MESSAGE_CONTENT_LAYOUT.compact}>
+              <ToolStepGroup steps={run.map(index => steps.get(index)!)}>
+                {cards}
+              </ToolStepGroup>
             </div>
           );
         }

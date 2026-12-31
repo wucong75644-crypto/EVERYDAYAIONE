@@ -112,18 +112,38 @@ def test_unknown_original_dimensions_cannot_be_inferred_visually():
         resolve(refs=[{"workspace_path":"x","content_sha256":"a"*64,"role":"竖向笔记本"}])
 
 
-def test_canvas_prompt_conflict_blocked_before_freeze():
-    with pytest.raises(ValueError,match="PROMPT_CONFLICT"):
-        resolve(prompt="产品摄影，画布比例3:4")
+@pytest.mark.parametrize("prompt", [
+    "笔记本，A5竖版比例约1:1.4",
+    "花团整体宽高比约 1:1.15",
+    "灯笼形主体，宽高比约1:0.8",
+    "产品摄影，画布比例3:4",
+    "保持原图比例3:4。输出比例1:1。",
+    "参考图分辨率2K",
+])
+def test_prompt_is_opaque_to_structured_canvas_resolution(prompt):
+    intent = {"aspect_ratio": "3:4", "resolution": "1K"}
+    args, target = resolve(prompt=prompt, intent=intent)
+    assert args["prompt"] == prompt
+    assert args["aspect_ratio"] == target["aspect_ratio"] == "3:4"
+    assert args["resolution"] == "1K"
+    assert target["source"] == target["resolution_source"] == "user"
+
+
+def test_legacy_single_reference_canvas_is_independent_of_prompt():
+    args, target = resolve(prompt="产品摄影，画布比例3:4")
+    assert args["aspect_ratio"] == "1:1" and target["source"] == "reference"
+
+
+@pytest.mark.parametrize("prompt", ["竖向产品", "输出比例3:4", "参考图分辨率2K"])
+def test_structured_orientation_conflict_still_rejected(prompt):
+    with pytest.raises(ValueError, match="IMAGE_SIZE_CONFLICT"):
+        resolve(prompt=prompt, intent={"orientation": "portrait"}, aspect_ratio="16:9")
 
 
 def test_complete_source_keeps_original_canvas_facts_without_overriding_output():
     prompt = '原图画布比例为80:79。\n原图宽高比：80:79。\n输出比例1:1。'
     args, _ = resolve('使用1:1', intent={'aspect_ratio': '1:1'}, prompt=prompt)
     assert args['aspect_ratio'] == '1:1' and args['prompt'] == prompt
-    assert args['aspect_ratio'] == '1:1'
-    with pytest.raises(ValueError, match='PROMPT_CONFLICT'):
-        resolve(prompt='保持原图比例3:4。输出比例1:1。')
 
 
 def test_frozen_target_does_not_change_with_user_next_turn():
@@ -183,9 +203,15 @@ def test_pixel_width_height_words_are_not_approximated():
         resolve("宽1920高1080", intent={'width': 1920, 'height': 1080})
 
 
-def test_output_resolution_declaration_must_match_the_user_target():
-    with pytest.raises(ValueError,match="PROMPT_CONFLICT"):
-        resolve("提高到4K", intent={'resolution': '4K'},prompt="分辨率2K")
+def test_user_resolution_overrides_old_prompt_without_rewriting_it():
+    args, target = resolve("提高到4K", intent={"resolution": "4K"}, prompt="分辨率2K")
+    assert args["resolution"] == "4K" and args["prompt"] == "分辨率2K"
+    assert target["resolution_source"] == "user"
+
+
+def test_unsupported_resolution_still_rejected_even_if_prompt_matches_supported_tier():
+    with pytest.raises(ValueError, match="IMAGE_RESOLUTION_UNSUPPORTED"):
+        resolve(intent={"resolution": "8K"}, prompt="分辨率2K")
 
 
 def test_historic_questions_do_not_become_task_size_requirements():

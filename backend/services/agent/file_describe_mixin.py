@@ -34,6 +34,7 @@ class FileDescribeMixin:
         self,
         executor: Any,
         abs_path: str,
+        *, scope: str = "workspace",
     ) -> Any:
         """描述单文件，图片直接返回多模态引用。"""
         from services.agent.agent_result import AgentResult
@@ -44,12 +45,9 @@ class FileDescribeMixin:
         reference = FileTargetResolver(self, executor, action="list").reference(Path(abs_path))
         reference_line = self._file_reference_line(executor, Path(abs_path), reference=reference)
         size_text = self._fmt_size(os.path.getsize(abs_path))
-        try:
-            relative_path = str(
-                Path(abs_path).relative_to(Path(executor.workspace_root))
-            )
-        except ValueError:
-            relative_path = name
+        from services.agent.file_listing_archive import listing_index
+        relative_path = str(Path(abs_path).relative_to(executor.workspace_root))
+        archive = listing_index([(1, relative_path, reference)], 1, scope=scope, truncated=False)
         cache = get_file_cache(self.conversation_id)
         cache.register(name, workspace=abs_path)
         cache.register(relative_path, workspace=abs_path)
@@ -72,6 +70,7 @@ class FileDescribeMixin:
                     text=f"{name} ({size_text}) — 图片已注入视觉，可直接观察。\n{reference_line}",
                     image_url=cdn_url,
                     _resource_ref=reference,
+                    _file_listing_archive=archive,
                 )
             logger.warning(f"file_search image | no CDN URL for {abs_path}")
         if extension in self._ANALYZE_EXTENSIONS:
@@ -86,7 +85,8 @@ class FileDescribeMixin:
             )
         return AgentResult(
             summary="\n".join([f"{name} ({size_text})", reference_line, "", hint]),
-            status="success", metadata={"workspace_sources": {"list": [reference]}},
+            status="success", metadata={"workspace_sources": {"list": [reference]},
+                                        "file_listing_archive": archive},
         )
 
     @staticmethod

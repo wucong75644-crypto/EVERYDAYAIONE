@@ -700,26 +700,27 @@ def model_tools(tools, *, selected_saved=False, selectable_source_images=False, 
                 from services.task_execution.content_block_contract import guidance, examples
                 parameters['examples'] = examples(execution_requested=execution_requested)
                 function['description'] = guidance()
-            if current_images and not reuse_source:
-                candidates = material_candidates(current_images)
-                refs = json.dumps(ModelReferenceBoundary(image_reference_catalog).value(candidates), ensure_ascii=False)
-                function['description'] += (
-                    ' 本轮上传图可填写在document.items[].materials[].reference（每个方案各自绑定，顶层没有materials，必须为数组而非字符串）：' + refs
-                )
-                # The example follows the same nested location as the schema.
-                # Use actual current catalog references, never fabricated IDs.
-                if not saved_revision and 'document' in parameters['properties']:
-                    sample = next((copy.deepcopy(e) for e in reversed(parameters.get('examples', ()))
-                                   if e.get('document', {}).get('items')), None)
-                    if sample is not None:
-                        for item in sample['document']['items']:
-                            item['materials'] = [{'reference': json.loads(refs)[0],
-                                'role': '产品参考图', 'usage': 'input'}]
-                        if len(json.loads(refs)) > 1:
-                            sample['document']['items'][0]['materials'].append({
-                                'reference': json.loads(refs)[1], 'role': '其他图的风格参考', 'usage': 'input'})
-                        parameters.setdefault('examples', []).append(sample)
-                        function['description'] += ' 结构案例不替用户选图；各方案显式materials为完整集合，按真实用途填写，风格图需用于生图时也是input。'
+            if current_images and not saved_revision and 'document' in parameters['properties']:
+                refs = ModelReferenceBoundary(image_reference_catalog).value(material_candidates(current_images))
+                # A method choice removes whole-draft examples. Keep the material
+                # fragment on the authoring tool without selecting a method or binding a file.
+                material = {'reference': refs[0], 'role': '产品参考图', 'usage': 'input'}
+                function['description'] = (
+                    '本轮上传图可见不等于已绑定。用原图生成时，每个用图方案都要在 document.items[].materials '
+                    '填写所选素材，即使本轮只写方案、选稿后再生图。只写在正文里不会传图。'
+                    '仅已确认的共享素材可省略继承。只供分析的图用analysis。'
+                    '从本轮目录按实际用途选择：' + json.dumps(refs, ensure_ascii=False)
+                    + '。单稿字段示例（不默认选图）：' + json.dumps({'materials': [material]}, ensure_ascii=False)
+                    + '。\n' + function['description'])
+                sample = next((copy.deepcopy(e) for e in reversed(parameters.get('examples', ()))
+                               if e.get('document', {}).get('items')), None)
+                if sample is not None:
+                    for item in sample['document']['items']:
+                        item['materials'] = [copy.deepcopy(material)]
+                    if len(refs) > 1:
+                        sample['document']['items'][0]['materials'].append({
+                            'reference': refs[1], 'role': '其他图的风格参考', 'usage': 'input'})
+                    parameters.setdefault('examples', []).append(sample)
             if saved_text_available:
                 from services.task_execution.content_objects import IMAGE_REVISION_GUIDANCE
                 function['description'] += ' 调用generate_image时，' + IMAGE_REVISION_GUIDANCE
