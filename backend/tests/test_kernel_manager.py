@@ -500,3 +500,64 @@ class TestShutdown:
 
         await km.shutdown()
         assert km.active_count() == 0
+
+
+_IMPORTS = b'{"id":"__startup__","phase":"imports"}'
+_SETUP = b'{"id":"__startup__","phase":"setup"}'
+_READY = b'{"id":"__ready__","status":"ok"}'
+
+
+@pytest.mark.parametrize("frames,stage", [
+    ([_READY], None),
+    ([_IMPORTS, _SETUP, _READY], None),
+    ([], "bootstrap"),
+    ([_SETUP], "bootstrap"),
+    ([b'{"id":"private-content","status":"ok"}'], "bootstrap"),
+    ([_IMPORTS, _IMPORTS], "imports"),
+    ([_IMPORTS, _READY], "imports"),
+    ([_IMPORTS, _SETUP], "setup"),
+    ([_IMPORTS, _SETUP, b"private-content"], "setup"),
+])
+async def test_startup_handshake(empty_kernel_manager, temp_dirs, monkeypatch, caplog, frames, stage):
+    """Only progress can extend the deadline, once. No code is sent while starting."""
+    from unittest.mock import AsyncMock, Mock
+
+    manager = empty_kernel_manager
+    manager.READY_TIMEOUT = 0.1
+    manager.COLD_START_GRACE = 0.1
+    process = Mock(returncode=None, wait=AsyncMock())
+    pending = iter(frames)
+    deadlines = []
+
+    async def read():
+        frame = next(pending, None)
+        if frame is None:
+            await asyncio.Event().wait()
+        return frame
+
+    def observe_timeout(when):
+        deadlines.append(when)
+        timer = asyncio.Timeout(when)
+        timer.reschedule = Mock(wraps=timer.reschedule)
+        deadlines.append(timer)
+        return timer
+
+    process.stdout.readline = read
+    spawn = AsyncMock(return_value=process)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(asyncio, "timeout_at", observe_timeout)
+    assert bool(await manager.get_or_create("test", *temp_dirs())) == (stage is None)
+    spawn.assert_awaited_once()
+    process.stdin.write.assert_not_called()
+    assert not manager._reserved
+    initial, timer = deadlines
+    assert [call.args[0] for call in timer.reschedule.call_args_list] == (
+        [initial, initial + manager.COLD_START_GRACE] if frames[:1] == [_IMPORTS] else [initial]
+    )
+    if stage:
+        process.kill.assert_called_once()
+        process.wait.assert_awaited_once()
+        assert f"stage={stage}" in caplog.text
+        assert "private-content" not in caplog.text
+    else:
+        process.returncode = 0

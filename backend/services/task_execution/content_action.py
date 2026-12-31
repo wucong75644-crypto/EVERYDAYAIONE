@@ -24,12 +24,12 @@ def evaluate(runtime, request, *, include_delivery=True, execution_check=None):
     from . import content_objects as co
     from services.handlers.chat.content_tools import semantic_context, semantic_intent
     from .delivery_evidence import read
-    from .save_parameter_repair import read as read_repair, GUIDANCE, CONTINUATION_GUIDANCE
+    from .save_parameter_repair import read as read_repair, _guidance
     repair = read_repair(runtime, request)
     if repair is not None and repair['status'] == 'ready':
         return ActionView(completion={'stage':'save_repair_required', 'next_tool':co.SAVE,
             'proposal_ref':repair['proposal_ref'],
-            'message':CONTINUATION_GUIDANCE if repair.get('kind') == 'continuation' else GUIDANCE})
+            'message':_guidance(repair)})
     observed = read(runtime, request)
     delivery = {**observed.generic, 'state': observed.state}
     if delivery['state'] == 'unconfirmed':

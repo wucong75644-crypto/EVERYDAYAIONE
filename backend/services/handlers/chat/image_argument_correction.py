@@ -60,13 +60,14 @@ class ImageArgumentCorrection:
         self.blocks = blocks
         self.repair = None
         self.pending = []
+        self.corrections = {}
         self.stop_message = ""
         for block in blocks:
             facts = block.get(KEY)
             if not isinstance(facts, dict):
                 continue
             if facts.get("initial") and facts.get("repairable"):
-                self.pending.append(facts.get("protected"))
+                self.pending.append((block.get("tool_call_id"), facts.get("protected")))
             if isinstance(facts.get("repair"), dict):
                 self.repair = facts["repair"]
 
@@ -110,6 +111,7 @@ class ImageArgumentCorrection:
         repairing = self.repair and self.repair.get("used")
         if not repairing and parameters is None:
             return calls, []
+        self.corrections.clear()
         remaining = list(self.pending)
         ready, rejected = [], []
         for call in calls:
@@ -130,10 +132,11 @@ class ImageArgumentCorrection:
                 ready.append(call)
                 continue
             values = _protected(_arguments(call, proposal))
-            matches = [index for index, original in enumerate(remaining)
+            matches = [index for index, (_, original) in enumerate(remaining)
                        if original and values and all(values.get(key) == digest for key, digest in original.items())]
             if not self.repair.get("done") and len(matches) == 1:
-                remaining.pop(matches[0])
+                previous, _ = remaining.pop(matches[0])
+                self.corrections[call["id"]] = previous
                 ready.append(call)
             else:
                 result = AgentResult(summary=_STOP, status="error", error_message="IMAGE_ARGUMENT_CORRECTION_STOPPED",
@@ -178,7 +181,7 @@ class ImageArgumentCorrection:
             block[KEY] = facts
             if invalid and not repairing and protected:
                 facts["protected"] = protected
-                self.pending.append(protected)
+                self.pending.append((call["id"], protected))
                 if self.repair is None:
                     self.repair = {"used": False, "done": False, "model_round": None}
                     facts["repair"] = self.repair

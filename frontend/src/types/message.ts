@@ -159,6 +159,8 @@ export interface ThinkingPart {
 
 /** 工具调用步骤块（折叠式卡片，对标 Vercel AI SDK tool part） */
 export interface ToolStepPart {
+  /** Earlier calls explicitly resolved by this trusted receipt, within this message. */
+  resolves_tool_call_ids?: string[];
   type: 'tool_step';
   tool_name: string;
   presentation?: 'model_directed';

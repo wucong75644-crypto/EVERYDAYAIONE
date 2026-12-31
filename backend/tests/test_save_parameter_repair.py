@@ -428,3 +428,30 @@ async def test_document_metadata_moves_only_by_explicit_matching_patch(field):
     assert repair.read(r, q)['arguments'] == args
     with pytest.raises(ValueError, match='Conflicting'):
         repair._root_removals({**args, field: other}, parameters, {source})
+
+
+@pytest.mark.parametrize('change', ['same', 'owner', 'input_revision', 'logical_delivery_id',
+                                     'reply_source', 'phase', 'projection_source'])
+def test_syntax_repair_only_returns_current_public_preview(monkeypatch, change):
+    from types import SimpleNamespace
+    monkeypatch.setattr(delivery, 'input_revision', lambda *_: 'current')
+    preview = dict(owner='task:turn', id='public', visible_text='第一稿\n\n保留原文')
+    record = dict(owner_task_id='task', input_revision='current', phase='rejected',
+                  projection_source='tool', logical_delivery_id='public', calls=[{'arguments': 'private'}])
+    if change in ('owner', 'reply_source'):
+        preview[change] = 'other'
+    elif change != 'same':
+        record[change] = 'other'
+    runtime = SimpleNamespace(task_id='task', turn_id='turn', checkpoint_base={
+        delivery.KEY: record, '_content_preview_v1': preview})
+    original = dict(tool_name=co.SAVE, code=co.INVALID_OBJECT,
+                    recovery={'original_arguments_visible': False})
+    result = repair.feedback(runtime, None, original)
+    assert 'private' not in str(result)
+    if change == 'same':
+        assert result['visible_prefix'] == preview['visible_text']
+        repair.verify_display(runtime, None, preview['visible_text'] + '续文')
+        with pytest.raises(TaskError, match='CONTENT_REPAIR_BODY_CHANGED'):
+            repair.verify_display(runtime, None, '替换原文')
+    else:
+        assert 'visible_prefix' not in result and '保留原文' not in str(result)

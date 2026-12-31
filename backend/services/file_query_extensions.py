@@ -23,6 +23,14 @@ from loguru import logger
 from services.workspace_coordination import coordinated_file_write
 
 
+def search_name_match(item, relative, keyword, file_pattern):
+    """None excludes even content search. False leaves content search eligible."""
+    from fnmatch import fnmatch
+    if file_pattern and not (fnmatch(item.name, file_pattern) or fnmatch(relative, file_pattern)):
+        return None
+    return keyword.lower() in item.name.lower()
+
+
 # 搜索时跳过的目录（从 file_executor 搬过来，搜索专用）
 _SKIP_SEARCH_DIRS = frozenset({
     "staging", "__pycache__", "node_modules",
@@ -143,7 +151,6 @@ class FileQueryExtensionsMixin:
         path_filter=None,
     ) -> Dict[str, Any]:
         """Structured hits are authoritative; presentation never feeds identity."""
-        from fnmatch import fnmatch
         from services.file_executor import _MAX_READ_SIZE, _MAX_SEARCH_RESULTS
         from services.file_resources import workspace_entries
         target = self.resolve_safe_path(path)
@@ -159,7 +166,8 @@ class FileQueryExtensionsMixin:
             if path_filter is not None and not path_filter(item):
                 continue
             relative = str(item.relative_to(self._root))
-            if file_pattern and not (fnmatch(item.name, file_pattern) or fnmatch(relative, file_pattern)):
+            matches = search_name_match(item, relative, keyword, file_pattern)
+            if matches is None:
                 if not item.is_dir():
                     all_files_matched = False
                 if item.parent in matched_dirs:
@@ -167,7 +175,6 @@ class FileQueryExtensionsMixin:
                 continue
             hit = {"path": relative, "abs_path": str(item), "name": item.name,
                    "is_dir": item.is_dir(), "line": None, "preview": None}
-            matches = keyword.lower() in item.name.lower()
             if not matches and search_content and item.is_file() and self._is_text_file(item):
                 if item.stat().st_size <= _MAX_READ_SIZE:
                     text = item.read_text(encoding="utf-8", errors="ignore")

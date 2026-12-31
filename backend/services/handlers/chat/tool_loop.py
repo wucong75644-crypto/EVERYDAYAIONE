@@ -257,6 +257,7 @@ def apply_tool_results(
     """把工具结果写回模型消息和 tool_step，返回待注入的图片 URL。"""
     image_urls: list[str] = []
     from services.tools.result import ToolResult
+    from services.tools.argument_validation import ToolArgumentValidationError
     from services.agent.agent_result import AgentResult
     from services.tools.resource_access import workspace_result
     from services.handlers.chat.content_tools import video_receipt_kind
@@ -328,7 +329,7 @@ def apply_tool_results(
             sources=sources, business_facts=facts,
             # Pre-dispatch repairs already have a host rejection and return plain
             # text. They must not lose that fact when the batch is finalized.
-            not_started=(call["id"] in recorded_tool_call_ids or
+            not_started=(call["id"] in recorded_tool_call_ids or isinstance(result, ToolArgumentValidationError) or
                          isinstance(result, ToolResult) and result.execution.status == "not_started"),
             refinement=execution_status(result) if isinstance(result, ToolResult) else None,
             artifacts=(result.artifacts if call['name'] in delivery_providers and isinstance(result, ToolResult)

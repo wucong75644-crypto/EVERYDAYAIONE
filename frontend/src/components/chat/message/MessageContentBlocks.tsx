@@ -78,7 +78,7 @@ export default function MessageContentBlocks({
   animateInitialTail = false,
 }: MessageContentBlocksProps) {
   const presentation = taskStepPresentation(message.content);
-  const { steps, recovery } = presentation;
+  const { steps, recovery, corrected } = presentation;
   const runs = toolRuns(message.content, presentation);
   const saveStatusUnconfirmed = !isStreaming && !isRegenerating
     && Array.from(steps.values()).some(part => part.tool_name === 'save_task_text' && ['error', 'cancelled'].includes(part.status))
@@ -129,6 +129,7 @@ export default function MessageContentBlocks({
             return (
               <div key={JSON.stringify([message.id, ts.tool_call_id, ts.tool_name, ts.business_facts?.source_ref, index])} className={MESSAGE_CONTENT_LAYOUT.compact}>
                 <ToolStepCard
+                  corrected={corrected.has(ts)}
                   toolName={ts.tool_name || 'tool'}
                   initiallyExpanded={!direct && run.length === 1}
                   displayLabel={actionLabel(index)}
@@ -149,7 +150,7 @@ export default function MessageContentBlocks({
           if (direct) return cards[0];
           return (
             <div key={JSON.stringify([message.id, 'tools', idx])} className={MESSAGE_CONTENT_LAYOUT.compact}>
-              <ToolStepGroup firstLabel={actionLabel(idx)} steps={run.map(index => steps.get(index)!)}>
+              <ToolStepGroup corrected={corrected} firstLabel={actionLabel(idx)} steps={run.map(index => steps.get(index)!)}>
                 {cards}
               </ToolStepGroup>
             </div>

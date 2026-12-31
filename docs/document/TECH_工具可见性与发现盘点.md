@@ -40,7 +40,7 @@
 
 | 用户要求 | 模型按当前定义提交 |
 | --- | --- |
-| 按第二稿原样出图 | 只传所选稿件的 `content_source`。若投放短引用，使用当轮 `content_ref` 和实际稿号 `item_index`。不混填 `draft`，顶层和引用内部均不传 `options`。后台按所选版本组装正文、素材和规格。 |
+| 按第二稿原样出图 | 无需确认时只传所选稿件的 `content_source`。若为待确认稿、用户本条消息明确要求执行且投放了确认字段，同时按[逐项提议](../development/CONTENT_BLOCKS_PROTOCOL.md#展示与执行的边界)填写顶层 `confirmation_proposal`。若投放短引用，使用当轮 `content_ref` 和实际稿号 `item_index`。不混填 `draft`，顶层和引用内部均不传 `options`。后台按所选版本组装正文、素材和规格。 |
 | 明确改变已有稿件规格 | 先核对已存规格和默认值。确有变化时，用 `save_task_text` 的 `base` 和 `updates` 更新规格，执行新回执所指版本。默认规格不变时无需另存。 |
 | 独立创作一张新图 | 仅在本轮开放 `draft` 时使用。正文用 `draft.body` 或非空 `draft.blocks`，二选一。用户明确指定的规格放在 `draft.options`。 |
 | 编辑所选图片或执行已有原生策划 | 单图编辑使用当轮 `image_ref` 和编辑指令。仅在投放原始定位字段时改用底图消息和从零起算的内容索引定位。只开放 `plan_source` 时，使用相应的真实策划条目。两个入口的参数不能互换。 |

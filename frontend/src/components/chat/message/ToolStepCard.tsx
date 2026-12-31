@@ -27,6 +27,7 @@ interface ToolStepCardProps {
   elapsedMs?: number;
   displayLabel?: string;
   initiallyExpanded?: boolean;
+  corrected?: boolean;
 }
 
 /** 格式化耗时 */
@@ -61,6 +62,7 @@ export default memo(function ToolStepCard({
   input: streamedInput,
   elapsedMs,
   initiallyExpanded = false,
+  corrected = false,
   displayLabel,
 }: ToolStepCardProps) {
   const [expanded, setExpanded] = useState(initiallyExpanded);
@@ -119,7 +121,7 @@ export default memo(function ToolStepCard({
         {/* 状态标签 */}
         <span className={`flex min-w-0 flex-wrap items-center gap-1 ${successful
           ? 'text-green-600 dark:text-green-400' : 'text-text-secondary'}`}>
-          <span>{receipt}</span>
+          <span>{receipt}{corrected && ' · 已纠正'}</span>
           {!restricted && elapsedMs != null && <span className="text-text-disabled">{formatElapsed(elapsedMs)}</span>}
         </span>
       </button>

@@ -3,8 +3,9 @@ import type { ToolStepPart } from '../../../types/message';
 import { getToolCallText } from '../../../constants/placeholder';
 import { getToolLabel, toolStepReceipt } from './toolStepReceipt';
 
-export default function ToolStepGroup({ steps, firstLabel, children }: {
+export default function ToolStepGroup({ steps, firstLabel, children, corrected }: {
   firstLabel?: string;
+  corrected: ReadonlySet<ToolStepPart>;
   steps: ToolStepPart[];
   children: ReactNode;
 }) {
@@ -12,30 +13,31 @@ export default function ToolStepGroup({ steps, firstLabel, children }: {
   const id = useId();
   const single = steps.length === 1 ? steps[0] : undefined;
   const running = steps.find(step => step.status === 'running');
-  const errors = steps.filter(step => step.status === 'error'
-    || step.business_facts?.business_status === 'error'
-    || step.business_facts?.business_status === 'timeout'
-    || step.business_facts?.submission_state === 'not_accepted'
-    || step.business_facts?.submission_state === 'failed');
-  const uncertain = steps.some(step => step.status === 'unknown' || step.execution_status === 'uncertain'
-    || ['uncertain', 'acceptance_unknown', 'outcome_unknown'].includes(step.business_facts?.submission_state ?? '')
-    || step.business_facts?.business_status === 'unknown');
+  const states = steps.map(step => ({ ...toolStepReceipt(step), corrected: corrected.has(step) }));
+  const errors = states.filter(state => state.failed && !state.corrected && !state.pending);
+  const uncertain = states.some(state => state.uncertain);
+  const accepted = states.filter(state => state.accepted).length;
+  const repaired = states.filter(state => state.corrected).length;
+  const completed = states.every(state => state.corrected || (state.successful && !state.partial));
   return (
     <div className="min-w-0 py-0.5">
       <button type="button" aria-expanded={expanded} aria-controls={id}
         onClick={() => setExpanded(open => !open)}
-        className="group flex min-h-8 max-w-full items-center gap-1.5 rounded-md text-left text-[13px] text-text-secondary hover:text-text-primary focus-visible:outline-offset-2">
+        className="group flex flex-wrap min-h-8 max-w-full items-center gap-1.5 rounded-md text-left text-[13px] text-text-secondary hover:text-text-primary focus-visible:outline-offset-2">
         {running && <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-current motion-safe:animate-pulse" />}
         {single ? (
           <>
             <span className="truncate">{firstLabel || getToolLabel(single.tool_name || 'tool')}</span>
             <span className={errors.length ? 'text-amber-700 dark:text-amber-400' : undefined}>
-              {toolStepReceipt(single).receipt}
+              {states[0].corrected ? '已纠正' : states[0].receipt}
             </span>
           </>
-        ) : <span className="shrink-0">{steps.length} 次工具调用</span>}
+        ) : <span className="shrink-0">{completed && '已完成 '}{steps.length} 次工具调用</span>}
         {!single && running && <span className="truncate">· {getToolCallText(running.tool_name)}</span>}
-        {!single && errors.length > 0 && <span className="shrink-0 text-amber-700 dark:text-amber-400">· {errors.length} 项异常</span>}
+        {!single && errors.length > 0 && <span className="shrink-0 text-amber-700 dark:text-amber-400">· {errors.length} 项异常未解决</span>}
+        {!single && repaired > 0 && <span className="shrink-0">· {repaired} 项已纠正</span>}
+        {!single && accepted > 0 && <span className="shrink-0">· {accepted} 项已受理</span>}
+        {!single && states.some(state => state.partial) && <span className="shrink-0">· 部分完成</span>}
         {!single && uncertain && <span className="shrink-0">· 状态待核实</span>}
         <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor"
           className={`h-3.5 w-3.5 shrink-0 motion-safe:transition-transform ${expanded ? 'rotate-90' : ''}`}>

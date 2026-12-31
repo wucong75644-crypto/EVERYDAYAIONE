@@ -16,7 +16,7 @@ GUIDANCE = (
     '用户要求创作或修订可复用成果时使用本工具；普通问答直接回复。'
     'Skill和用户要求决定内容、章节顺序及Markdown格式；JSON字段只是承载位置，不是创作清单。'
     '在同一次生成中按Skill完整创作并通过save_task_text提交，不先回复再复制保存。'
-    '单段无分组正文用text。多稿用document.items逐项保存完整方案，沿用前文扩写新稿也如此。'
+    '单段无分组正文用text。多稿用document.items逐项保存完整方案，沿用前文扩写新稿也如此。每个可单独选择的方案对应一个 item。两稿应有两个 item，不能把两稿写成同一 item 下的多个 blocks。'
     '各方案blocks保留原顺序，只有修改已保存条目才用base和updates。'
     '文档、方案和板块的title均为可选索引名称，仅供搜索定位，不用于显示或组装正文；没有则省略，不为填JSON新增内容。'
     '新建时text承载完整可见Markdown，实际副标题也写入text；方案主标题用首个普通板块的text保存，整组标题用document.shared_blocks的首个板块保存，没有标题不补。后台不从title重建标题，不依赖JSON字段顺序。'

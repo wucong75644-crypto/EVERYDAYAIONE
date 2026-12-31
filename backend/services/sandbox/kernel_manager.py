@@ -85,7 +85,8 @@ class KernelManager:
     MAX_KERNELS = 4           # 最大同时存活 Kernel 数
     IDLE_TIMEOUT = 1200.0     # 空闲 20 分钟回收
     MAX_LIFETIME = 1800.0     # 最大存活 30 分钟强制重建
-    READY_TIMEOUT = 10.0      # Kernel 启动就绪超时
+    READY_TIMEOUT = 10.0      # 无进度及单文件内核的就绪上限
+    COLD_START_GRACE = 5.0    # 普通内核确认开始加载依赖后最多额外等待一次
     CLEANUP_INTERVAL = 60.0   # 清理扫描间隔
 
     def __init__(self, nsjail_cfg: Optional[str] = None):
@@ -199,8 +200,8 @@ class KernelManager:
                         conversation_id[:8], len(self._kernels))
             return True
         except Exception as e:
-            logger.error("Kernel 创建失败 | conv=%s error_type=%s error=%r",
-                         conversation_id[:8], type(e).__name__, e)
+            # Exception text may include stderr, command arguments and host paths.
+            logger.error("Kernel 创建失败 | error_type=%s", type(e).__name__)
             return False
         finally:
             self._reserved.discard(conversation_id)
@@ -336,48 +337,62 @@ class KernelManager:
         """启动 Kernel 子进程"""
         from services.sandbox.functions import build_sandbox_environment
 
-        cmd = self._build_command(workspace_dir, staging_dir, output_dir, skills_dir=skills_dir)
-
-        process = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            # asyncio StreamReader 默认 64KB 行长度限制,plotly 完整 fig spec
-            # (含 default template)+ stdout 截断 50KB 合并 JSON-Line 容易超 64KB
-            # → readline() 抛 LimitOverrunError,整个 IPC 协议崩。
-            # 提高到 10MB 容纳任意大小产物(emit_payloads 不计入 stdout 截断预算)。
-            limit=10 * 1024 * 1024,
-            cwd=self._backend_dir,
-            env=build_sandbox_environment(),
-            preexec_fn=self._pdeathsig_fn,
-        )
-
-        # 等待 ready 信号
+        loop = asyncio.get_running_loop()
+        begin = loop.time()
+        phase = "spawn"
+        timings = {}
+        process = None
         started = False
         try:
-            ready_line = await asyncio.wait_for(
-                process.stdout.readline(), timeout=self.READY_TIMEOUT,
+            cmd = self._build_command(workspace_dir, staging_dir, output_dir, skills_dir=skills_dir)
+
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                # asyncio StreamReader 默认 64KB 行长度限制,plotly 完整 fig spec
+                # (含 default template)+ stdout 截断 50KB 合并 JSON-Line 容易超 64KB
+                # → readline() 抛 LimitOverrunError,整个 IPC 协议崩。
+                # 提高到 10MB 容纳任意大小产物(emit_payloads 不计入 stdout 截断预算)。
+                limit=10 * 1024 * 1024,
+                cwd=self._backend_dir,
+                env=build_sandbox_environment(),
+                preexec_fn=self._pdeathsig_fn,
             )
-            ready = json.loads(ready_line) if ready_line else None
-            if not ready or ready.get("status") != "ok":
-                raise RuntimeError(f"Kernel ready 失败: line={ready_line!r}")
+            spawned = loop.time()
+            timings[phase] = round((spawned - begin) * 1000)
+            phase = "bootstrap"
+            since = spawned
+            deadline = spawned + self.READY_TIMEOUT
+
+            # One absolute deadline. Progress can neither renew the lease nor
+            # dispatch code. An older worker may return __ready__ directly.
+            async with asyncio.timeout_at(deadline) as timer:
+                frame = json.loads(await process.stdout.readline())
+                if frame == {"id": "__startup__", "phase": "imports"}:
+                    now = loop.time()
+                    timings[phase] = round((now - since) * 1000)
+                    since, phase = now, "imports"
+                    timer.reschedule(deadline + self.COLD_START_GRACE)
+                    if json.loads(await process.stdout.readline()) != {"id": "__startup__", "phase": "setup"}:
+                        raise RuntimeError("Invalid kernel startup sequence")
+                    now = loop.time()
+                    timings[phase] = round((now - since) * 1000)
+                    since, phase = now, "setup"
+                    frame = json.loads(await process.stdout.readline())
+                if not isinstance(frame, dict) or frame.get("id") != "__ready__" or frame.get("status") != "ok":
+                    raise RuntimeError("Invalid kernel ready frame")
             started = True
-        except (asyncio.TimeoutError, json.JSONDecodeError, RuntimeError) as e:
-            # 进程已死或协议错误:抓 stderr + returncode 给后续诊断
-            stderr_bytes = b""
-            try:
-                stderr_bytes = await asyncio.wait_for(process.stderr.read(4000), timeout=2.0)
-            except (asyncio.TimeoutError, Exception):
-                pass
-            rc = process.returncode
-            stderr_tail = stderr_bytes.decode("utf-8", "replace").strip()[-600:]
-            raise RuntimeError(
-                f"Kernel 启动失败 reason={e!r} rc={rc} stderr_tail={stderr_tail!r}"
-            ) from e
+            timings[phase] = round((loop.time() - since) * 1000)
+            logger.info("Kernel ready | stage_ms=%s", timings)
         finally:
             if not started:
-                await self._kill_process(process)
+                logger.warning("Kernel startup stopped | stage=%s elapsed_ms=%d completed_ms=%s rc=%s",
+                               phase, round((loop.time() - begin) * 1000), timings,
+                               process.returncode if process else None)
+                if process is not None:
+                    await self._kill_process(process)
 
         kernel = Kernel(
             conversation_id=conversation_id,
@@ -415,8 +430,7 @@ class KernelManager:
                 "-m", "services.sandbox.kernel_worker",
                 "/workspace", "/workspace/staging", "/workspace/下载", "8000",
             ])
-            if skills_dir:
-                cmd.append("/skills")
+            cmd.extend(["/skills" if skills_dir else "", "--startup-progress"])
             return cmd
 
         # 裸 python 模式: symlink staging/下载 到 workspace 子目录,
@@ -427,8 +441,7 @@ class KernelManager:
             "-m", "services.sandbox.kernel_worker",
             workspace_dir, staging_dir, output_dir, "8000",
         ]
-        if skills_dir:
-            cmd.append(skills_dir)
+        cmd.extend([skills_dir, "--startup-progress"])
         return cmd
 
     @staticmethod

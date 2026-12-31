@@ -93,8 +93,32 @@ def confirmation_rows(runtime, state=None):
 PROPOSAL_GUIDANCE = (
     '仅当用户本条消息明确要求执行对应待确认项时，同时提交 content_source 和顶层 confirmation_proposal。'
     '原样复制当前工具 confirmation_proposal.enum 中的唯一值，不拼接消息编号，不猜测。'
-    '没有明确确认时保持等待，不重复提交。'
+    '目录中 awaiting_confirmation=true 表示该项正在等待。用户明确要求生成该项时，首次调用就要带上确认提议。'
+    '选择偏好、询问评价或讨论方案不代表要求生成，没有明确确认时保持等待，不重复提交。'
+    '有 input 板块的整项执行可省略 block_ids，不猜测板块编号。'
 )
+
+
+def proposal_guidance(field):
+    values = field.get('enum') if isinstance(field, dict) else None
+    if not isinstance(values, list) or len(values) != 1 or not isinstance(values[0], str):
+        return PROPOSAL_GUIDANCE
+    example = json.dumps({'confirmation_proposal': values[0]}, ensure_ascii=False)
+    return PROPOSAL_GUIDANCE + f'本轮顶层字段示例（另需同级 content_source）：{example}。'
+
+
+def current_proposal_field(offer, runtime, request):
+    """Show only a consumed field still bound to the same authenticated input."""
+    if not offer:
+        return None
+    parameters = offer.functions.get('generate_image', {}).get('parameters', {})
+    fields = parameters.get('properties', {})
+    field = fields.get('confirmation_proposal')
+    if 'content_source' in fields and isinstance(field, dict) and field.get('type') == 'string':
+        source = _proposal_source(runtime, request)
+        if source and field.get('enum') == [source]:
+            return field
+    return None
 
 
 def offer_proposal(tools, runtime, request, state):
@@ -112,7 +136,7 @@ def offer_proposal(tools, runtime, request, state):
         from .chat_grant import selection_hint
         description = tool.get('description', '')
         if not description.startswith(PROPOSAL_GUIDANCE):
-            tool['description'] = PROPOSAL_GUIDANCE + description
+            tool['description'] = proposal_guidance({'enum': [source]}) + description
         tool['parameters']['properties']['confirmation_proposal'] = {
             'type': 'string', 'enum': [source],
             'description': '仅在最新用户消息明确确认已有等待项时引用该消息，配合对应版本的content_source逐项提议。同一消息确认多项时在同一批逐项调用，不重复询问。' + selection_hint(runtime, request)}
@@ -296,7 +320,7 @@ def record_slot(runtime, state, call, reference, *, compiled=None):
     bindings[call['id']] = proof
 
 
-def _check_directive(call, state, value, *, allow_new=False):
+def _check_directive(call, state, value, *, allow_new=False, proposal_field=None):
     from . import content_objects as content
     approval = set(value.approved) if value.tool==call['name'] else set()
     current_wait = value.tool==call['name'] and bool(value.wait_all or value.wait_for)
@@ -331,7 +355,7 @@ def _check_directive(call, state, value, *, allow_new=False):
     if (value.tool==call['name'] and (value.wait_all or index in value.wait_for) or index in record.confirmation_items) and index not in approval:
         message = f'第 {index} 项在等待用户确认，本次未派发。'
         if call['name'] == 'generate_image':
-            message += '如本轮工具提供确认提议字段，' + PROPOSAL_GUIDANCE
+            message += '如本轮工具提供确认提议字段，' + proposal_guidance(proposal_field)
         return ('CHAT_MEDIA_AWAITING_USER', message)
     return None
 
@@ -359,9 +383,10 @@ def slot(state, tool, reference):
     return None
 
 
-def check(call, state, user_text, *, latest_directive=None, semantic=None, allow_new=False):
+def check(call, state, user_text, *, latest_directive=None, semantic=None, allow_new=False, proposal_field=None):
     if call['name'] not in MEDIA:
         return None
     # Missing semantics cannot approve anything. Previously committed conditions
     # still apply; the normal semantic/model path can identify their real target.
-    return _check_directive(call, state, semantic or MediaDirective(), allow_new=allow_new)
+    return _check_directive(call, state, semantic or MediaDirective(), allow_new=allow_new,
+                            proposal_field=proposal_field)

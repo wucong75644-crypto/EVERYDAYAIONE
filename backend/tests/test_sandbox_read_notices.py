@@ -95,3 +95,29 @@ def test_failure_and_timeout_reset_notices(cell, capsys):
         assert _read_warnings.get() is None
         assert _exec_code("print('next')", cell, 10)[1] == "next"
     assert capsys.readouterr().out == ""
+
+
+def test_advertised_parquet_examples_use_constrained_connection(tmp_path, monkeypatch, capsys):
+    import duckdb
+    from services.tools.definitions.code_schemas import build_code_tools
+
+    # The worker installs its own connection in the isolated interpreter.
+    monkeypatch.setattr(duckdb, 'default_connection', duckdb.default_connection)
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    namespace = _build_sandbox_globals(str(tmp_path), str(staging), "")
+    con = namespace["duckdb"].default_connection
+    try:
+        path = staging / "季度 ' 销售.parquet"
+        con.sql("SELECT * FROM range(2031)").write_parquet(str(path))
+        namespace["path"] = str(path)
+        guide = build_code_tools()[0]["function"]["description"]
+        example = guide[guide.index("  con = duckdb.default_connection"):].splitlines()[:3]
+        code = "\n".join(line.strip() for line in example)
+        status, output, _ = _exec_code(code, namespace, 10)
+        assert status == "ok" and "(2031,)" in output
+        assert namespace["con"] is con
+        assert duckdb.__version__ in guide
+        assert 'AS "行数"' in code and "read_parquet(?)" in code
+    finally:
+        con.close()
