@@ -31,7 +31,7 @@ usage() {
   ./deploy/release.sh --message "type: description" --file path/to/file --migration-file backend/migrations/NNN_name.sql
   ./deploy/release.sh --message "type: description" --file-list /tmp/release-files.txt
   ./deploy/release.sh --deploy-task <commit-sha> [--migration-file backend/migrations/NNN_name.sql]
-  ./deploy/release.sh --recover-lock <old-owner> --failed-commit <full-sha> [--before-attempt-docs]
+  ./deploy/release.sh --recover-lock <old-owner> --failed-commit <full-sha> [--before-attempt-docs | --repair-probe-416]
   ./deploy/release.sh --resume-cutover <old-owner> <full-sha>
   ./deploy/release.sh --accept-and-close
   ./deploy/release.sh --deploy-main <commit-sha>
@@ -72,6 +72,7 @@ main_repo_root=$(git -C "$repo_root" worktree list --porcelain \
 cd "$repo_root"
 
 before_attempt_docs=false
+repair416=false
 recover_owner=''
 failed_commit=''
 message=''
@@ -111,6 +112,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --before-attempt-docs)
             before_attempt_docs=true; shift ;;
+        --repair-probe-416) repair416=true; shift ;;
         --recover-lock)
             [[ $# -ge 2 ]] || fail "--recover-lock 缺少原锁所有者"
             recover_owner=$2; shift 2 ;;
@@ -304,6 +306,9 @@ elif [[ ! -f "$repo_root/deploy/config.env" && -f "$main_repo_root/deploy/config
 fi
 [[ "$full_test" == false || "$skip_test" == false ]] || fail "--full-test 与 --skip-test 互斥"
 
+if [[ "$repair416" == true ]]; then
+    [[ -n "$recover_owner" && "$before_attempt_docs" == false ]] || fail "探针修复只可用于原锁恢复"
+fi
 if [[ -n "$recover_owner" ]]; then
     [[ "$recover_owner" =~ ^[A-Za-z0-9-]+$ && "$failed_commit" =~ ^[0-9a-f]{40}$ ]] || fail "恢复要求原锁所有者和完整失败提交"
     set +u
@@ -325,8 +330,15 @@ if [[ -n "$recover_owner" ]]; then
             "refs/heads/$previous_source:refs/remotes/origin/$previous_source" || fail "无法核验远程任务及基座"
         evidence_args+=(--before-attempt "$previous_source")
     fi
+    if [[ "$repair416" == true ]]; then
+        evidence_args+=(--repair-probe-416)
+    fi
     manifest=$(python3 "$repo_root/deploy/recovery-evidence.py" "${evidence_args[@]}") \
         || fail "无法核验失败候选及发布前阶段证据"
+    if [[ "$repair416" == true ]]; then
+        remote_exec /var/www/everydayai/backend/venv/bin/python - --repair-probe-416 "$recover_owner" "$failed_commit" "$branch" "$manifest" < "$repo_root/deploy/recover-release.py"
+        exit $?
+    fi
     remote_exec /var/www/everydayai/backend/venv/bin/python - "$recover_owner" "$failed_commit" "$branch" "$manifest" \
         < "$repo_root/deploy/recover-release.py"
     exit $?

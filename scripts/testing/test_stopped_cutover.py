@@ -157,6 +157,29 @@ class WindowTests(unittest.TestCase):
 
 
 class BatchTests(unittest.TestCase):
+    def historical_root(self):
+        """Keep the immutable 397–410 cutover separate from the current startup probe."""
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        for name in PATHS + ['backend/core/release_pool.py']:
+            target = root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((ROOT / name).read_bytes())
+        probe = root / 'backend/core/release_probe.sql'
+        probe.write_bytes(Path(__file__).with_name('fixtures').joinpath('release_probe_410.sql.fixture').read_bytes())
+        probe.chmod(0o644)
+        return root
+
+    def test_current_probe_cannot_approve_historical_batch(self):
+        m = load('verify-cutover')
+        m.ROOT = self.historical_root()
+        name = 'backend/core/release_probe.sql'
+        (m.ROOT / name).write_bytes((ROOT / name).read_bytes())
+        with patch.dict(sys.modules, psycopg=MagicMock(), dotenv=MagicMock()):
+            with self.assertRaisesRegex(ValueError, 'probe identity'):
+                m.verify('synced', m.BATCH, PATHS)
+
     def test_complete_ordered_paths_only(self):
         m = load('verify-cutover')
         self.assertEqual(list(m.batch(ROOT, PATHS)), PATHS)
@@ -167,14 +190,9 @@ class BatchTests(unittest.TestCase):
 
     def test_synced_probe_identity_permissions_and_links(self):
         m = load('verify-cutover')
-        with TemporaryDirectory() as directory, patch.dict(sys.modules, psycopg=MagicMock(), dotenv=MagicMock()):
-            m.ROOT = Path(directory)
-            for name in PATHS + ['backend/core/release_pool.py', 'backend/core/release_probe.sql']:
-                target = m.ROOT / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes((ROOT / name).read_bytes())
-            probe = m.ROOT / 'backend/core/release_probe.sql'
-            probe.chmod(0o644)
+        m.ROOT = self.historical_root()
+        probe = m.ROOT / 'backend/core/release_probe.sql'
+        with patch.dict(sys.modules, psycopg=MagicMock(), dotenv=MagicMock()):
             m.verify('synced', m.BATCH, PATHS)
             for mode in (0o664, 0o646):
                 probe.chmod(mode)
@@ -197,8 +215,8 @@ class BatchTests(unittest.TestCase):
 
     def test_resume_requires_contiguous_verified_ledger_and_matching_database(self):
         m = load('verify-cutover')
-        m.ROOT = ROOT
-        checks = m.batch(ROOT, PATHS)
+        m.ROOT = self.historical_root()
+        checks = m.batch(m.ROOT, PATHS)
         pg = MagicMock()
         conn = pg.connect.return_value.__enter__.return_value
         with patch.dict(sys.modules, psycopg=pg, dotenv=MagicMock()):
@@ -222,8 +240,8 @@ class BatchTests(unittest.TestCase):
 
     def test_partial_ledger_and_probe_failure_stop_cutover(self):
         m = load('verify-cutover')
-        m.ROOT = ROOT
-        checks = m.batch(ROOT, PATHS)
+        m.ROOT = self.historical_root()
+        checks = m.batch(m.ROOT, PATHS)
         pg, dotenv = MagicMock(), MagicMock()
         conn = pg.connect.return_value.__enter__.return_value
         with patch.dict(sys.modules, psycopg=pg, dotenv=dotenv):

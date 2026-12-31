@@ -172,3 +172,30 @@ def test_pre_archive_confirmation_rejected_but_existing_receipt_still_replays(ga
     assert "retention" not in replay["result"]
     assert not taskrow(db, env.task)["archived_at"]
     assert db.execute("SELECT count(*) FROM scheduled_task_change_receipts").fetchone()[0] == 1
+
+
+def test_managed_pool_requires_final_scheduled_rpc_and_original_permissions(gate):
+    """Run the actual signed probe's two change-set checks on their migrated catalog."""
+    from core.release_pool import _probe
+    from tests.test_scheduled_resume_deadline import RPC
+
+    db, _ = gate
+    probe = _probe()
+    targets = probe[probe.index("targets(sig,sha) AS"):probe.index(", evidence AS")]
+    checks = probe[probe.index("checks410 AS"):probe.index(", objects(")]
+    query = f"WITH {targets}, {checks} SELECT count(*) = 2 AND bool_and(good IS TRUE) FROM checks410"
+
+    def accepted():
+        return db.execute(query).fetchone()[0]
+
+    assert not accepted()  # 410
+    install(db)
+    assert accepted()  # 416
+    with db.transaction(force_rollback=True):
+        db.execute("GRANT EXECUTE ON FUNCTION " + RPC + " TO PUBLIC")
+        assert not accepted()
+    with db.transaction(force_rollback=True):
+        db.execute("ALTER FUNCTION " + RPC + " SET work_mem TO 4096")
+        assert not accepted()
+    db.execute(DOWN)
+    assert not accepted()  # 414

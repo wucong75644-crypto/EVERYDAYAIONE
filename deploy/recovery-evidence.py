@@ -159,14 +159,14 @@ def evidence(repo, owner, failed, previous):
                                stages=[v.decode() for v in stages]))
 
 
-def resume_cutover(repo, owner, failed):
+def resume_cutover(repo, owner, failed, *, repair416=False):
     match = re.fullmatch(r'([0-9]{14})-([1-9][0-9]*)-[0-9]+-[0-9]+', owner)
     if not match or not re.fullmatch('[0-9a-f]{40}', failed):
         raise RuntimeError('Original lock and full candidate required')
     check_publishers(int(match[2]))
     branch = git(repo, 'symbolic-ref', '--short', 'HEAD').decode().strip()
     if (not re.fullmatch(r'codex/task/[A-Za-z0-9_.-]+', branch)
-            or git(repo, 'status', '--porcelain', '--untracked-files=all')
+            or (not repair416 and git(repo, 'status', '--porcelain', '--untracked-files=all'))
             or git(repo, 'rev-parse', 'HEAD', 'refs/remotes/origin/'+branch).decode().splitlines()
                != [failed, failed]):
         raise RuntimeError('Clean original task candidate required')
@@ -188,6 +188,16 @@ def resume_cutover(repo, owner, failed):
     expected = [b'DEPLOY_STAGE stage='+stage for stage in (
         b'preflight', b'tests_and_build', b'remote_mutation', b'frontend_sync',
         b'backend_sync', b'database_migrations', b'services_and_readiness')]
+    if repair416:
+        if (failed != 'bb3b32c759b56ac3387ad8d21714babca5b98e59' or stages != expected
+                or b'managed connection refused' not in raw
+                or git(repo, 'ls-remote', '--refs', 'origin', 'refs/heads/'+branch).decode().strip()
+                != failed+'\trefs/heads/'+branch):
+            raise RuntimeError('Exact failed probe attempt required')
+        for name, digest in (('release_probe.sql','b2dce5b3b92b607961c5fe3bea5823c775bf835302609d6d6db082ba985b06aa'),
+                             ('release_pool.py','05259f344dc4a8ea4433ab2266fe89e610c8892ff6f745e8107be239906840c4')):
+            if hashlib.sha256((repo/'backend/core'/name).read_bytes()).hexdigest() != digest:
+                raise RuntimeError('Local repair does not match reviewed bytes')
     if (len(stages) < 3 or stages != expected[:len(stages)]
             or re.search(rb'^(?:RELEASE|DEPLOY)_RESULT .*status=(?:success|completed)\b', raw, re.M)):
         raise RuntimeError('Original incomplete cutover stages required')
@@ -203,8 +213,13 @@ if __name__=='__main__':
         raise SystemExit(0)
     parser=argparse.ArgumentParser()
     for name in ('repo','owner','failed','previous'):parser.add_argument(name)
+    parser.add_argument('--repair-probe-416', action='store_true')
     parser.add_argument('--before-attempt', metavar='PREVIOUS_SOURCE')
     args=parser.parse_args()
+    if args.repair_probe_416:
+        if args.previous or args.before_attempt:
+            raise SystemExit('Unexpected provenance or recovery option')
+        resume_cutover(Path(args.repo),args.owner,args.failed,repair416=True)
     if args.before_attempt is not None:
         result = before_attempt(Path(args.repo), args.owner, args.failed, args.previous, args.before_attempt)
     else:

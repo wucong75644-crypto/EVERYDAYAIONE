@@ -12,7 +12,7 @@ WITH wrappers(entry,core,wrap_sha,direct_sha,core_sha) AS (VALUES
   ('public.save_scheduled_web_delivery(uuid,uuid)', '4eeb6d4dd9b0efc4dc7a4b95b5fa84a1')
 ), targets(sig,sha) AS (VALUES
   ('public.transition_change_set(uuid,uuid,text,text,text,text,text,jsonb)', 'd00757a6089fdf0254cab307988c0b5f8d9372ff3b0fc77588abd1fcdda39776'),
-  ('public.commit_scheduled_task_changeset(uuid,uuid,uuid,uuid,text,bigint,jsonb,text)', 'ece833e985a81a0ee942559b1a29c445c2e66b84d935c05bab9344fae0d27a49')
+  ('public.commit_scheduled_task_changeset(uuid,uuid,uuid,uuid,text,bigint,jsonb,text)', '2072aa3ddbc85be7182c0d9957457ffe4b45a536d58a7fac6b6036ec1b71a78b')
 ), evidence AS (
  SELECT p.*,encode(sha256(convert_to(p.prosrc,'UTF8')),'hex') AS body_sha
  FROM pg_proc p WHERE p.oid='public.delivery_item_evidence(text,uuid,uuid,jsonb,text,jsonb,text,text,uuid)'::regprocedure

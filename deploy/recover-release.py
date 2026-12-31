@@ -14,6 +14,8 @@ from pathlib import Path
 import re
 import subprocess
 import tarfile
+import tempfile
+import time
 
 APP = Path('/var/www/everydayai')
 
@@ -211,7 +213,146 @@ def resume_cutover(owner, failed, branch, nonce, app=APP):
                 os.close(directory)
 
 
-def recover(owner, failed_commit, branch, manifest, app=APP):
+# A one-incident repair. The new bytes are fixed replacements in verified old
+# files, never supplied as executable content by the recovery caller.
+PROBE_416 = 'backend/core/release_probe.sql'
+POOL_416 = 'backend/core/release_pool.py'
+BEFORE_416 = {PROBE_416: '1bf037732ad1ed1577e66d42661f87ae352096e3393123623748c3ba076d49f9',
+              POOL_416: '2f45a731578c3319544603249306e32137ce9f8a8d5f47224a75865f7d450ed3'}
+AFTER_416 = {PROBE_416: 'b2dce5b3b92b607961c5fe3bea5823c775bf835302609d6d6db082ba985b06aa',
+             POOL_416: '05259f344dc4a8ea4433ab2266fe89e610c8892ff6f745e8107be239906840c4'}
+UNITS_416 = ('everydayai-backend', 'everydayai-sync', 'everydayai-wecom', 'everydayai-conversation-actor')
+
+
+def probe_bytes(app):
+    validate_manifest(app, BEFORE_416)
+    result = {}
+    for name, (old, new) in {
+        PROBE_416: ('ece833e985a81a0ee942559b1a29c445c2e66b84d935c05bab9344fae0d27a49',
+                    '2072aa3ddbc85be7182c0d9957457ffe4b45a536d58a7fac6b6036ec1b71a78b'),
+        POOL_416: (BEFORE_416[PROBE_416], AFTER_416[PROBE_416]),
+    }.items():
+        path = app / name
+        st = path.stat()
+        require(path.resolve() == path and st.st_uid == os.getuid() and st.st_nlink == 1 and
+                st.st_mode & 0o7777 == 0o644, 'Unexpected probe ownership or permissions')
+        result[name] = path.read_bytes().replace(old.encode(), new.encode(), 1)
+        require(hashlib.sha256(result[name]).hexdigest() == AFTER_416[name], 'Unexpected repair bytes')
+    return result
+
+
+def check_probe_state(app, files, ledger, sql, *, stopped):
+    import psycopg
+    from dotenv import dotenv_values
+    require(hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest() ==
+            '61566b98e6e2228589f50822a1ff48a35bc90b63b30603d3ded3f87e595ad708', 'Candidate manifest mismatch')
+    migrations = {p: v for p, v in files.items() if re.match(r'backend/migrations/41[456]_', p)}
+    require(len(migrations) == 3 and all(dict(ledger).get(p) == v for p,v in migrations.items()),
+            'Unexpected migration ledger')
+    identity = json.loads((app / '.production-database-identity.json').read_text())
+    with psycopg.connect(dotenv_values(app/'backend/.env')['DATABASE_URL'], connect_timeout=10) as conn:
+        conn.execute('SET TRANSACTION READ ONLY')
+        conn.execute("SET LOCAL statement_timeout='5s'")
+        require(conn.execute("SELECT pg_try_advisory_xact_lock(hashtextextended('everydayai:migrations',0))").fetchone() == (True,),
+                'Migration in progress')
+        if stopped:
+            require(conn.execute("""SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+                AND pid<>pg_backend_pid() AND usename IN ('everydayai','everydayai_worker','everydayai_sync')
+                AND (state IS DISTINCT FROM 'idle' OR xact_start IS NOT NULL)""").fetchone() == (0,), 'Active database clients')
+        rows = conn.execute(sql.decode()).fetchall()
+        require(len(rows) == 1, 'Probe row count')
+        row, = rows[0]
+        require(row['database'] == identity['database'] and row['db_oid'] == identity['database_oid']
+                and row['session_user'] == row['current_user'] == 'everydayai'
+                and row['backend_pid'] == conn.info.backend_pid and row['started'] > 0
+                and 0 <= time.time() - row['observed_at'] <= 60
+                and all(row.get(k) is True for k in ('ok','role_ok','boundary_ok','conversation_ok','scheduled_ok',
+                        'gate410_ok','evidence_ok','conversation_rpc','scheduled_rpc','rpc410')), 'Updated probe rejected')
+        conn.rollback()
+
+
+def repair_probe(app, lock, owner, failed, branch, files, ledger):
+    require(failed == 'bb3b32c759b56ac3387ad8d21714babca5b98e59' and
+            branch == 'codex/task/20261231135710-phase3-unified-controls', 'Wrong repair target')
+
+    def verify():
+        check_owner(lock, owner)
+        require(set(lock.iterdir()) == {lock/'owner', lock/'attempt'} and
+                (lock/'attempt').read_text() == f'commit={failed}\nsource={branch}\n'
+                and all(not p.is_symlink() and p.is_file() and p.stat().st_nlink == 1 for p in lock.iterdir())
+                and not any(app.glob('.release-provenance*')) and not any(app.glob('.release-recovery*'))
+                and not active_writers(), 'Repair evidence changed')
+        validate_manifest(app, files)
+
+    verify()
+    backup = app/'.incident-evidence'/('probe-416-'+owner)
+    if os.path.lexists(backup):
+        # A completed file repair may be waiting for systemd's start limit.
+        # Never overwrite evidence, accept mixed versions, or reset limits.
+        require(backup.resolve() == backup and backup.is_dir() and backup.stat().st_uid == os.getuid()
+                and not backup.stat().st_mode & 0o077, 'Unsafe original backup')
+        for name, digest in BEFORE_416.items():
+            saved = backup/Path(name).name
+            require(not saved.is_symlink() and saved.is_file() and saved.stat().st_nlink == 1
+                    and hashlib.sha256(saved.read_bytes()).hexdigest() == digest, 'Backup mismatch')
+        snapshot = backup/'ledger.json'
+        require(not snapshot.is_symlink() and snapshot.is_file() and snapshot.stat().st_nlink == 1
+                and snapshot.read_text() == json.dumps(ledger), 'Backup ledger mismatch')
+        validate_manifest(app, AFTER_416)
+        for name in AFTER_416:
+            st = (app/name).stat()
+            require((app/name).resolve() == app/name and st.st_uid == os.getuid() and st.st_nlink == 1
+                    and st.st_mode & 0o7777 == 0o644, 'Repaired file metadata mismatch')
+        check_probe_state(app, files, ledger, (app/PROBE_416).read_bytes(), stopped=False)
+        verify()
+    else:
+        contents = probe_bytes(app)
+        check_probe_state(app, files, ledger, contents[PROBE_416], stopped=False)
+        backup.mkdir(parents=True, mode=0o700)
+        for name in contents:
+            (backup/Path(name).name).write_bytes((app/name).read_bytes())
+        (backup/'ledger.json').write_text(json.dumps(ledger))
+        subprocess.run(['systemctl','stop',*UNITS_416], check=True, timeout=180)
+        for unit in UNITS_416:
+            status = subprocess.check_output(['systemctl','show','-p','ActiveState','--value',unit]).strip()
+            require(status in (b'inactive',b'failed') and subprocess.check_output(
+                ['systemctl','show','-p','MainPID','--value',unit]).strip() == b'0', 'Unit still running')
+        verify()
+        require(database_snapshot(app) == ledger and probe_bytes(app) == contents, 'Repair inputs changed')
+        check_probe_state(app, files, ledger, contents[PROBE_416], stopped=True)
+        for name, data in contents.items():
+            dest = app/name
+            with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
+                tmp.write(data)
+                tmp.flush()
+                os.fchmod(tmp.fileno(), 0o644)
+                os.fsync(tmp.fileno())
+            os.replace(tmp.name, dest)
+        validate_manifest(app, AFTER_416)
+        check_owner(lock, owner)
+    pending = []
+    for unit in UNITS_416:
+        status = subprocess.check_output(['systemctl','show','-p','ActiveState','--value',unit]).strip()
+        require(status in (b'active', b'inactive', b'failed'), 'Unit state changing')
+        if status != b'active':
+            pending.append(unit)
+    if pending:
+        subprocess.run(['systemctl','start',*pending], check=True, timeout=180)
+    for _ in range(40):
+        reply = subprocess.run(['curl','--silent','--fail','--max-time','3','http://127.0.0.1:8000/api/health'],
+                               capture_output=True)
+        if reply.returncode == 0 and json.loads(reply.stdout).get('status') == 'ok':
+            break
+        time.sleep(2)
+    else:
+        raise RuntimeError('Application not ready after probe repair')
+    verify()
+    validate_manifest(app, AFTER_416)
+    require(database_snapshot(app) == ledger, 'Ledger changed after repair')
+    return {**files, **AFTER_416}
+
+
+def recover(owner, failed_commit, branch, manifest, app=APP, *, repair416=False):
     require(os.geteuid() == 0, 'Recovery requires the existing management connection')
     require(re.fullmatch(r'[A-Za-z0-9-]+', owner), 'Invalid owner')
     require(re.fullmatch(r'[a-f0-9]{40}', failed_commit), 'Full failed commit required')
@@ -262,6 +403,9 @@ def recover(owner, failed_commit, branch, manifest, app=APP):
         if pre_mutation:
             require(not any(path in files and files[path] is None for path, _ in ledger),
                     'Failed candidate migration was already applied')
+        if repair416:
+            require(not proof and attempt.exists(), 'Full candidate evidence required')
+            files = repair_probe(app, lock, owner, failed_commit, branch, files, ledger)
         for unit in ('everydayai-backend','everydayai-sync','everydayai-wecom','everydayai-conversation-actor','nginx'):
             require(subprocess.run(['systemctl','is-active','--quiet',unit]).returncode == 0, 'Service not active: ' + unit)
         require(subprocess.run(['curl','--fail','--silent','--max-time','10','-o','/dev/null',
@@ -299,13 +443,16 @@ def recover(owner, failed_commit, branch, manifest, app=APP):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument('--resume-cutover', action='store_true')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--resume-cutover', action='store_true')
+    modes.add_argument('--repair-probe-416', action='store_true')
     parser.add_argument('owner'); parser.add_argument('failed_commit'); parser.add_argument('branch'); parser.add_argument('manifest')
     args = parser.parse_args()
     try:
         if args.resume_cutover:
             resume_cutover(args.owner, args.failed_commit, args.branch, args.manifest)
         else:
-            recover(args.owner, args.failed_commit, args.branch, json.loads(base64.b64decode(args.manifest)))
+            recover(args.owner, args.failed_commit, args.branch, json.loads(base64.b64decode(args.manifest)),
+                    repair416=args.repair_probe_416)
     except Exception as error:
         raise SystemExit('RELEASE_RECOVERY_FAILED ' + str(error))
