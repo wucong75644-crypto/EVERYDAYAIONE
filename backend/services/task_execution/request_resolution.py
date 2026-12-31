@@ -895,7 +895,7 @@ def check(runtime, request, call, *, root_task_id=None, proposal_arguments=None)
         if args.get('base') or args.get('message_source') or args.get('new_content'):
             return ('REQUEST_TARGET_NEW_DRAFT_REQUIRED',
                     '本次要求新写文字方案。使用document新建，素材放document.items[].materials；'
-                    '省略new_content，不修订无关旧稿。continue_execution=false。')
+                    '仅提交新稿，不修订无关旧稿。continue_execution=false。')
     try:
         action_target_contract.validate(semantic_intent(request, runtime), target['kind'])
     except TaskError:

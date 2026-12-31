@@ -9,6 +9,7 @@ import pytest
 from schemas.message import GenerationType, TextPart
 from services.adapters.base import CostEstimate, StreamChunk
 from services.handlers.chat_handler import ChatHandler
+from services.handlers.chat.public_output import CONTRACT, OPEN
 from services.handlers.base import TaskMetadata
 from services.handlers.context_snapshot import ContextAnchor
 
@@ -153,7 +154,8 @@ class TestStreamGenerate:
 
         # Mock adapter
         async def mock_stream_chat(**kwargs):
-            yield StreamChunk(content="你", prompt_tokens=0, completion_tokens=0)
+            assert kwargs["messages"][-1]["content"] == CONTRACT
+            yield StreamChunk(content=OPEN + "\n你", prompt_tokens=0, completion_tokens=0)
             yield StreamChunk(content="好", prompt_tokens=0, completion_tokens=0)
             yield StreamChunk(
                 content="！", finish_reason="stop",

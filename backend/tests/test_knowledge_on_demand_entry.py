@@ -15,6 +15,7 @@ from core.config import get_settings
 from config.chat_tools import TOOL_SYSTEM_PROMPT
 from schemas.message import TextPart,ImagePart
 from services.adapters.types import StreamChunk
+from services.handlers.chat.public_output import CONTRACT, OPEN
 from services.handlers.context_snapshot import ContextAnchor
 from services.handlers.chat.stream_runner import run_legacy_chat_stream
 from services.prompt_builder.builder import PromptBuilder
@@ -69,7 +70,8 @@ async def test_full_entry_starts_model_without_default_snapshot_and_obeys_releas
     h._build_llm_messages=AsyncMock(side_effect=build)
     ready=asyncio.Event();finish=asyncio.Event();provider_done=asyncio.Event()
     async def stream(**kwargs):
-        yield StreamChunk(content='第一段',prompt_tokens=3)
+        assert any(m.get('role') == 'system' and m.get('content') == CONTRACT for m in kwargs['messages'])
+        yield StreamChunk(content=OPEN + '\n第一段',prompt_tokens=3)
         ready.set()
         await finish.wait()
         yield StreamChunk(content='第二段',completion_tokens=2)

@@ -18,6 +18,7 @@ from core.config import get_settings
 from core.local_db import LocalDBClient
 from schemas.message import TextPart
 from services.adapters.types import StreamChunk
+from services.handlers.chat.public_output import CONTRACT, OPEN
 from services.handlers.context_snapshot import ContextAnchor
 from services.handlers.chat_context_mixin import ChatContextMixin
 from services.handlers.chat.stream_runner import run_legacy_chat_stream
@@ -73,7 +74,8 @@ async def test_native_text_input_and_parallel_preparation_never_force_audit(
     h._build_llm_messages=MethodType(ChatContextMixin._build_llm_messages,h)
     ready=asyncio.Event();finish=asyncio.Event()
     async def stream(**kwargs):
-        yield StreamChunk(content='第一段',prompt_tokens=3)
+        assert kwargs['messages'][-1]['content'] == CONTRACT
+        yield StreamChunk(content=OPEN + '\n第一段',prompt_tokens=3)
         ready.set();await finish.wait()
         yield StreamChunk(content='第二段',completion_tokens=2)
     adapter=make_adapter();adapter.stream_chat=Mock(side_effect=stream)

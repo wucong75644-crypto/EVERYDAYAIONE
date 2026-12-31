@@ -10,6 +10,7 @@ from schemas.message import GenerationType, TextPart
 from services.adapters.types import StreamChunk, CostEstimate
 from services.conversation_execution import ConversationExecutionService, GenerationClaim
 from services.handlers.chat.executor import ChatGenerationExecutor
+from services.handlers.chat.public_output import CONTRACT, OPEN
 from services.handlers.chat.stream_runner import LegacyStreamRequest, run_legacy_chat_stream
 from services.handlers.chat.execution_sink import CollectingExecutionSink
 from services.handlers.chat_handler import ChatHandler
@@ -98,7 +99,7 @@ def websocket():
 @pytest.mark.parametrize("api_credits,expected", [(1.25, 3), (None, 7)])
 async def test_web_fallback_settles_once_using_successful_model_usage(environment, api_credits, expected):
     first = make_adapter(ConnectionError("down"), price=99)
-    second = make_adapter(StreamChunk(content="ok", prompt_tokens=4, completion_tokens=2, credits_consumed=api_credits), price=7)
+    second = make_adapter(StreamChunk(content=OPEN + "\nok", prompt_tokens=4, completion_tokens=2, credits_consumed=api_credits), price=7)
     factory = environment.configure(first, second)
     handler = environment.handler
     request = web_request()
@@ -126,7 +127,7 @@ async def test_web_fallback_settles_once_using_successful_model_usage(environmen
 @pytest.mark.asyncio
 @pytest.mark.parametrize("partial", [False, True])
 async def test_web_failure_saves_partial_without_retry_or_charge(environment, partial):
-    first = make_adapter(*([StreamChunk(content="partial", prompt_tokens=10, credits_consumed=2)] if partial else []), ConnectionError("down"))
+    first = make_adapter(*([StreamChunk(content=OPEN + "\npartial", prompt_tokens=10, credits_consumed=2)] if partial else []), ConnectionError("down"))
     factory = environment.configure(first, make_adapter(ConnectionError("down again")))
     handler = environment.handler
     await run_legacy_chat_stream(handler=handler, request=web_request(), websocket=websocket())
@@ -178,7 +179,7 @@ def actor_service(environment, monkeypatch, owned=True):
 async def test_actor_uses_same_gateway_policy_and_commits_usage_once(environment, monkeypatch):
     factory = environment.configure(
         make_adapter(ConnectionError("down")),
-        make_adapter(StreamChunk(content="ok", prompt_tokens=4, completion_tokens=2, credits_consumed=1.25)),
+        make_adapter(StreamChunk(content=OPEN + "\nok", prompt_tokens=4, completion_tokens=2, credits_consumed=1.25)),
     )
     service, claim, db, sink = actor_service(environment, monkeypatch)
     assert await service.execute_claim(claim) == {"outcome": "committed"}
@@ -205,7 +206,7 @@ async def test_actor_uses_same_gateway_policy_and_commits_usage_once(environment
 @pytest.mark.parametrize("partial", [False, True])
 async def test_actor_final_failure_uses_web_error_code_without_commit(environment, monkeypatch, partial):
     factory = environment.configure(
-        make_adapter(*([StreamChunk(content="partial", credits_consumed=1.5)] if partial else []), ConnectionError("down")),
+        make_adapter(*([StreamChunk(content=OPEN + "\npartial", credits_consumed=1.5)] if partial else []), ConnectionError("down")),
         make_adapter(ConnectionError("down again")),
     )
     service, claim, db, sink = actor_service(environment, monkeypatch)
@@ -239,7 +240,7 @@ async def test_fallback_rebuilds_provider_search_tools_without_mutating_common_t
     environment.handler.db.table().select().eq().maybe_single().execute.return_value.data = {"user_id": owner}
     from dataclasses import replace
     first = make_adapter(ConnectionError("down"))
-    second = make_adapter(StreamChunk(content="ok"))
+    second = make_adapter(StreamChunk(content=OPEN + "\nok"))
     search = {"type": "function", "function": {"name": "googleSearch"}}
     for provider, enabled in ((first, first_search), (second, second_search)):
         provider.supports_google_search = enabled
@@ -364,6 +365,12 @@ def recovery_round(environment, monkeypatch):
                 yield StreamChunk(tool_calls=[ToolCallDelta(0, "search", "file_search", '{"keyword":"月报"}')],
                                   finish_reason="tool_calls")
             else:
+                # Preserve genuinely empty responses and exercise the same
+                # framing on normal, fallback and tool-free synthesis rounds.
+                if value.strip():
+                    assert any(m.get("role") == "system" and m.get("content") == CONTRACT
+                               for m in kw["messages"])
+                    value = OPEN + "\n" + value
                 yield StreamChunk(content=value, finish_reason="stop")
 
         def adapter():

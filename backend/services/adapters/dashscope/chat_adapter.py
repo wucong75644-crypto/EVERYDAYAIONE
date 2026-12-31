@@ -148,7 +148,7 @@ class DashScopeChatAdapter(BaseChatAdapter):
             request['tool_choice']=(choice if isinstance(choice,str) else
                 {'type':'function','name':choice['function']['name']})
         headers = {"x-dashscope-session-cache": "enable" if self._session_cache_enabled else "disable"}
-        from services.agent.observability.model_request import record_request
+        from services.agent.observability.model_request import record_request, record_responses_event
         record_request(request, 'dashscope.responses')
         parser = ResponseStream(self._model_id)
         client = await self._get_client()
@@ -170,6 +170,7 @@ class DashScopeChatAdapter(BaseChatAdapter):
                     if isinstance(event, dict) and not event.get("type") and (event.get("error") or event.get("code")):
                         raise DashScopeAPIError.from_http(data.encode(), response.status_code,
                             getattr(response, "headers", {}).get("x-request-id"))
+                    record_responses_event(event)
                     for chunk in parser.consume(event):
                         if chunk.prompt_tokens or chunk.cache_creation_input_tokens:
                             logger.info("LLM cache | model={} | protocol=responses | prompt={} cached={} created={}",

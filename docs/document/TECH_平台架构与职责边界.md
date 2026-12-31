@@ -82,6 +82,12 @@
 | 平台回执 → 前端恢复 | 分开核对交回模型的工具结果、任务状态、消息分块与事件。[状态同步](../../frontend/src/hooks/useTaskStatusSync.ts)负责调度，[恢复逻辑](../../frontend/src/utils/taskRestoration.ts)对齐任务与消息。重连本身不能证明漏掉的决定或事件已补齐。 |
 | 界面展示 → 用户操作 | 多块回复的可见文字和整条复制各有取值路径。核对重开历史后的正文、复制内容及下一步实际提交的对象。按钮也可能只显示提示，例如[消息操作](../../frontend/src/components/chat/message/MessageActions.tsx)中的朗读。 |
 
+**哪些文字可以交付？** [流式准备](../../backend/services/handlers/chat/stream_setup.py)显式启用 `public_reply_contract` 后，[聊天引擎](../../backend/services/handlers/chat/execution_engine.py)仅向当前普通答复请求附加[公开正文协议](../../backend/services/handlers/chat/public_output.py)。模型用独占一行的 `::public-reply::` 声明公开正文起点。平台跨分片识别这行，从下一行起按原交付顺序处理文字。标记及之前的文字不进入正文流、消息正文或后续助手正文历史。平台不按关键词判断内容，也无法保证标记之后的文字在语义上都适合公开。旧消息不做追溯清洗。
+
+工具可直接调用，进度沿用执行事件，续写保留调用标识、回执和供应商协议所需状态。普通答复缺少公开正文且没有调用时，按已有空回复和交付恢复规则处理，不拿未交付文字补正文。专用文稿、结构化输出、任务评审和静默修复仍遵守各自协议。
+
+**怎样定位正文来源？** [模型请求诊断](../../backend/services/agent/observability/model_request.py)在检查点 `_model_wire_history_v1` 最多保留最近 24 条请求记录。按轮核对请求的思考模式、实际参数及 `stream`。在已接入的 Responses 路径，分别比较正文与思考通道的增量、完成快照和网关输出的分片数、字符数与 SHA-256。不同阶段不要累加。摘要不含原文，缺少上游事件证据不能推断上游没有输出。网关输出发生在公开正文筛选之前。每轮最后一条请求上的 `turn_projection` 记录聊天引擎返回的本轮文本长度、摘要及有无工具调用。判断实际送达仍需核对用户收到的消息块。
+
 **本次请求实际提供了哪些工具？** 按[网关](../../backend/services/model_gateway.py)返回的请求与尝试 ID 对齐 `attempt_context` 中的[工具快照](../../backend/services/model_tool_offer.py)。聊天与[通用工具循环](../../backend/services/agent/tool_loop_executor.py)按轮重置 `consumed_attempt`，只查本轮消费的尝试。直接调用适配器的 `chat_sync` 没有网关身份。
 
 - `tool_offer` 为空表示缺证。有快照且 `tools` 为空表示本次未提供。按 `protocol` 对照原结构，`functions` 和 `hosted` 分列声明的函数与供应商工具。核对 `tool_choice` 的禁用、必选或指定目标后才能判断模型选择范围。快照仅留内存，不能替代调用权限或执行回执。

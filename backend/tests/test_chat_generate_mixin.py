@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from schemas.message import ContentPart, ImagePart, TextPart, VideoPart
+from services.handlers.chat.public_output import CONTRACT, OPEN
 from tests.prompt_builder_test_utils import isolated_parallel_fetch
 
 
@@ -51,7 +52,8 @@ class TestGenerateCompleteBasic:
         handler = _make_handler()
 
         async def mock_stream(*args, **kwargs):
-            yield MockChunk(content="你好，有什么可以帮你？")
+            assert kwargs["messages"][-1]["content"] == CONTRACT
+            yield MockChunk(content=OPEN + "\n你好，有什么可以帮你？")
 
         mock_adapter = MagicMock()
         mock_adapter.stream_chat = mock_stream
@@ -101,7 +103,8 @@ class TestGenerateCompleteBasic:
         handler = _make_handler()
 
         async def mock_stream(*args, **kwargs):
-            yield MockChunk(content="图片已生成：\nhttps://cdn.example.com/cat.png")
+            assert kwargs["messages"][-1]["content"] == CONTRACT
+            yield MockChunk(content=OPEN + "\n图片已生成：\nhttps://cdn.example.com/cat.png")
 
         mock_adapter = MagicMock()
         mock_adapter.stream_chat = mock_stream
@@ -172,7 +175,8 @@ class TestGenerateCompleteBasic:
         handler = _make_handler()
 
         async def mock_stream(*args, **kwargs):
-            yield MockChunk(content="回复内容")
+            assert kwargs["messages"][-1]["content"] == CONTRACT
+            yield MockChunk(content=OPEN + "\n回复内容")
 
         mock_adapter = MagicMock()
         mock_adapter.stream_chat = mock_stream

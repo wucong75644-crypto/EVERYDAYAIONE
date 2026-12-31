@@ -230,28 +230,33 @@ async def test_new_input_after_rejected_draft_does_not_inherit_old_visible_const
 
 
 @pytest.mark.asyncio
-async def test_text_only_new_content_mistake_gets_specific_repair_without_execution_grant():
+@pytest.mark.parametrize('flags', [{}, {'continue_execution': False}])
+async def test_text_only_new_content_mistake_gets_specific_repair_without_execution_grant(flags):
     from tests.test_task_execution_model_bridge import call
     from tests.test_model_directed_loop import execute
     r, p, h, q = case()
-    await execute(r, p, h, q, [call(co.SAVE, {'document': document(), 'new_content': True}, 'invalid-new')])
+    await execute(r, p, h, q, [call(co.SAVE, {'document': document(), 'new_content': True, **flags}, 'invalid-new')])
     failure = json.loads(p.messages[-1]['content'])
     assert failure['ok'] is False
-    assert '删除 new_content' in failure['message']
-    assert '不要改成 continue_execution=true' in failure['message']
+    assert failure['recovery']['action'] == 'repair_arguments'
+    assert 'new_content=true' not in failure['message']
+    assert 'continue_execution=true' not in failure['message']
     assert not co.catalog(r.task_execution_state)
     h._execute_tool_calls.assert_not_awaited()
 
 
-def test_advertised_new_content_dependency_matches_runtime_validation():
+def test_legacy_execution_marker_is_private_and_still_validated():
     import jsonschema
     parameters = co.save_parameters()
     invalid = {'document': document(), 'new_content': True}
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate(invalid, parameters)
     jsonschema.validate({'document': document()}, parameters)
-    jsonschema.validate({'document': document(), 'new_content': None}, parameters)
-    jsonschema.validate({**invalid, 'continue_execution': True}, parameters)
+    for marker in (None, True):
+        legacy = {'document': document(), 'new_content': marker, 'continue_execution': True}
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(legacy, parameters)
+        assert co.SaveContent.model_validate(legacy).model_dump()['new_content'] is marker
     revision = {'base': {'artifact_id': 'saved', 'item_index': 1},
                 'updates': [{'item_index': 1, 'item': {'body': '修订正文'}}], 'continue_execution': True}
     jsonschema.validate(revision, parameters)
@@ -259,3 +264,35 @@ def test_advertised_new_content_dependency_matches_runtime_validation():
         jsonschema.validate({**revision, 'new_content': True}, parameters)
     with pytest.raises(ValueError, match='CONTENT_NEW_SOURCE_INVALID'):
         co.SaveContent.model_validate(invalid)
+
+
+@pytest.mark.parametrize('projection', [{'first_delivery': True}, {}, {'saved_text_available': True}])
+def test_ordinary_draft_never_advertises_internal_execution_marker(projection):
+    from services.handlers.chat.content_tools import model_tools, ordinary_draft_tools
+
+    tool, = ordinary_draft_tools(model_tools([co.save_schema(None)], **projection))
+    assert 'new_content' not in json.dumps(tool)
+    fields = tool['function']['parameters']['properties']
+    assert {'text', 'document', 'continue_execution'} <= fields.keys()
+    if projection.get('saved_text_available'):
+        assert {'base', 'updates', 'message_source'} <= fields.keys()
+
+
+@pytest.mark.asyncio
+async def test_new_group_from_existing_draft_preserves_both_without_execution():
+    from schemas.message import TextPart
+    from tests.test_content_objects import registered, execute, call
+
+    r, p, h, q, prior = await registered()
+    q = replace(q, content=[TextPart(text='参考之前的再给我两个方案')])
+    draft = {'items': [{'blocks': [{'text': text, 'purpose': 'input'}]}
+                       for text in ('第一份新稿', '第二份新稿')]}
+    block, = await execute(r, p, h, q, [call(co.SAVE, {
+        'document': draft, 'continue_execution': False,
+    }, 'new-group')])
+    assert block['content_delivery_final'] and '第二份新稿' in block['text']
+    state = r.task_execution_state
+    new, = [row for row in co.catalog(state) if row['artifact_id'] != prior['artifact_id']]
+    assert co.compile_input(state, 'generate_image', {}, ref(new, 2))[0]['prompt'] == '第二份新稿'
+    assert 'ORIGINAL-2' in co.compile_input(state, 'generate_image', {}, ref(prior, 2))[0]['prompt']
+    h._execute_tool_calls.assert_not_awaited()
