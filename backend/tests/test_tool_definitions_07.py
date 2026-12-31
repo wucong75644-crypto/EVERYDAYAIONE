@@ -154,7 +154,7 @@ for _key in ('resource_ref', 'file_id'):
 # Pin scope and coverage separately from selector and discovery wording.
 for _before, _after in (
     ("- 需要 Parquet 路径供 code_execute 中 duckdb/pandas 查询",
-     "- 仅整区读权下可返回 Parquet 路径。单件授权只返回分析结果，不提供缓存路径。若回执已满足需求，无需另行调用工具。仍需计算且有代码执行权限时，可将回执给出的同版本 Parquet 路径交给 code_execute 用 DuckDB 或 pandas 分析，先核对覆盖范围。"),
+     "- 仅整区读权下可返回 Parquet 路径。单件授权只返回分析结果，不提供缓存路径。若回执已满足需求，无需另行调用工具。复用回执中的 Parquet 路径前，核对文件版本、授权和覆盖范围。"),
     ("读取数据文件（.xlsx/.xls/.csv/.tsv）的完整结构，自动转为 Parquet 缓存。",
      "读取数据文件（.xlsx/.xls/.csv/.tsv）并整份暂存，生成 Parquet 缓存。分析可能仅覆盖部分数据，以回执标明的范围为准。"),
     ("比手动 openpyxl 读取更准确。\n\n",
