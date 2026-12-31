@@ -226,10 +226,6 @@ async def prepare_chat_stream(
             for bound in (*previous_runs, run):
                 if bound is not None:
                     await asyncio.to_thread(bound.revalidate)
-        if kwargs.get('messages'):
-            view = None if context.authorization_snapshot.get('access_denied_reason') else context
-            messages, _ = project_workspace_receipts(view, kwargs['messages'], [], wire=True)
-
         policy = ToolPolicy(registry)
 
         def eligible(name):
@@ -240,6 +236,16 @@ async def prepare_chat_stream(
         if kwargs.get('messages'):
             from services.tools.business_facts import project_messages
             from .managed_receipts import project_attempt
+            view = None if context.authorization_snapshot.get('access_denied_reason') else context
+            messages = kwargs['messages']
+            if any(m.get('role') == 'assistant' and '_workspace_sources' in m for m in messages):
+                from services.tools.resource_access import public_receipt
+                if not view or not eligible('file_search'):
+                    messages = [public_receipt(m) if m.get('role') == 'assistant' else m for m in messages]
+                # Revalidating large lists needs filesystem IO, outside the event loop.
+                messages, _ = await asyncio.to_thread(project_workspace_receipts, view, messages, [], wire=True)
+            else:
+                messages, _ = project_workspace_receipts(view, messages, [], wire=True)
             visible = await project_attempt(messages, registry, eligible, view,
                 db=getattr(handler, 'db', None), turn_id=getattr(handler, '_actor_turn_id', None),
                 runtime=getattr(handler, '_actor_runtime', None))

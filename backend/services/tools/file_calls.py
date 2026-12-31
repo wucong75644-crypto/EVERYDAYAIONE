@@ -186,6 +186,15 @@ def resolve_file_call(owner, name, arguments, *, files=None, check=lambda: None,
     access.require(FILE_ACTIONS[name])
     files = files or FileTargetResolver(owner).files
     selections = selections or getattr(getattr(owner, "_tool_runtime", None), "resource_selections", None) or ResourceSelections()
+    # A model-selected short ID in a search receipt has a signed version.
+    # Pass it through normal scope, path and version checks, never a fuzzy lookup.
+    if name == "file_analyze" and isinstance(args.get("file_id"), str) and not args.get("resource_ref"):
+        refs = selections.image_references.get(args["file_id"], ())
+        if len(refs) > 1:
+            raise FileTargetError("RESOURCE_SELECTOR_CONFLICT", "文件编号对应多个来源或版本，请核实后使用完整资源引用")
+        if refs:
+            args["resource_ref"] = next(iter(refs))
+            del args["file_id"]
     scope = selections.scope(owner, name, args, files)
     resolver = FileTargetResolver(owner, files, scope=scope, check=check, action=FILE_ACTIONS[name])
     if name in {"file_search", "file_analyze"}:

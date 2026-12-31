@@ -423,11 +423,13 @@ RUN_CONVERSATION_ACTOR_DB_TEST=1 python -m pytest -q tests/test_message_writer_c
 
 [操作存储](../../backend/services/task_execution/operation_store.py)按当前调用和处理结果选择需要的领域凭证。图片和视频核明确未受理且无子任务或消息编号，沙盒核执行阶段，文件与 ERP 核原生登记，社交操作核关联调用及未派发凭证。缺证或矛盾不能认定明确拒绝，也不因此取得重发权限。[F063](../../backend/migrations/341_agent_task_operations.sql) 的 `agent_task_rejection_verified(jsonb,jsonb)` 在开始时复核旧拒绝、完成时核对本次拒绝，仍在原事务内验证。
 
-本机开发入口按模板核对历史迁移，并要求后续编号连续。当前分支在 396 后接[迁移 397](../../backend/migrations/397_agent_task_video_rejection_evidence.sql)，保留原签名和权限，收紧 F063 调用的视频核证函数。未受理回执若同时携带任务或消息编号，不再通过该项核证。按[迁移执行器](../../backend/scripts/migration_runner.py)核对完整文件名和账本，旧分支的 `397_restore_stable_execution_contract.sql` 虽然同号，但属于另一条迁移历史。若账本或模板已包含旧文件，保留原库，停止混用并核实基线，禁止改名顶替或覆盖账本。[回退脚本](../../backend/migrations/rollback/397_agent_task_video_rejection_evidence_rollback.sql)会恢复旧函数，也会撤销编号冲突检查。受控回退前先核在途原单和应用版本，不重发业务。用[数据库对照](../../backend/tests/test_task_execution_video_queue_postgres.py)验证前进、回退与旧回执。
+主线已合并两条迁移历史，397–404 各有两份正向文件。旧链从 [397 恢复执行契约](../../backend/migrations/397_restore_stable_execution_contract.sql) 到 [404 详情摘要](../../backend/migrations/404_detail_runtime_summary.sql)，后并入的链从 [397 视频核证](../../backend/migrations/397_agent_task_video_rejection_evidence.sql) 到 [410 提交门禁](../../backend/migrations/410_change_set_commit_gate.sql)。按[迁移执行器](../../backend/scripts/migration_runner.py)核对完整文件名、摘要和账本，不能仅凭编号推断已执行或按文件名字典序交错执行两条链。本机开发入口须先核对模板与已验收历史，仅在已核实的全新开发库中依序构建。已有实例不自动补跑，不改名顶替或覆盖账本。正式发布按[受控入口](../development/APPROVED_DELIVERY.md)核验相对主线的迁移差异。
+
+视频核证迁移保留原签名和权限，收紧 F063 调用的视频核证函数。未受理回执若同时携带任务或消息编号，不再通过该项核证。[回退脚本](../../backend/migrations/rollback/397_agent_task_video_rejection_evidence_rollback.sql)会恢复旧函数，也会撤销编号冲突检查。受控回退前先核在途原单和应用版本，不重发业务。用[数据库对照](../../backend/tests/test_task_execution_video_queue_postgres.py)验证前进、回退与旧回执。
 
 ### 宿主事件迁移与回退
 
-在本分支 397 后接[迁移 398](../../backend/migrations/398_agent_task_host_events.sql)。核对完整文件名、内容摘要与安装账本。同号异名或函数定义与预期不符时保留现场，不能改名顶替。六个函数保持原签名、执行角色和权限，不新增表或改写历史检查点。
+视频核证迁移后接[迁移 398](../../backend/migrations/398_agent_task_host_events.sql)。核对完整文件名、内容摘要与安装账本。出现未核实的同号文件或函数定义与预期不符时保留现场，不能改名顶替。六个函数保持原签名、执行角色和权限，不新增表或改写历史检查点。
 
 1. **先准备兼容读写的宿主。** 397 的读取函数未声明事件版本，写入仍沿用旧消息。新宿主可读取旧消息和结构化事件。升级前排空旧写入、核实消费者版本，避免读取和保存跨越迁移。发布与恢复仍走[受控入口](../development/APPROVED_DELIVERY.md)。
 2. **再切换数据库契约。** 两个续接读取函数和用户接回来源返回 `host_event_version=1`。相应写入函数在原事务内核对历史前缀、角色、事件版本与来源。图片核真实发布和摘要，视频及定时核关联操作与原生回执，接回核真实输入消息和执行模式。末条系统消息正文为空，`_task_host_event` 只装核实过的事实。[宿主](../../backend/services/task_execution/host_events.py)在[恢复模型上下文](../../backend/services/handlers/chat/stream_setup.py)时渲染副本。未知版本、额外指令、来源或回执不符均不得据此推进。

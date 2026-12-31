@@ -100,3 +100,59 @@ async def test_truncated_listing_retains_scope_and_original_prefix(fixture):
     assert found.metadata["truncated"] and "已截断" in index and "范围 workspace" in index
     assert len(index) <= 800 and "重新选择" in index
     assert listing_references(index)[:2] == listing_references(found.summary)[:2]
+
+
+@pytest.mark.parametrize("scope", ["current", "workspace"])
+@pytest.mark.parametrize("ext", ["csv", "png"])
+async def test_single_file_archive_uses_original_reference(fixture, monkeypatch, scope, ext):
+    from services.agent.file_listing_archive import archive_field
+    from services.handlers.resource_manifest import ResourceAsset, ResourceManifest
+
+    owner, files, create = fixture
+    path = f"uploads/商品 (1).{ext}"
+    target = create(path)
+    mime = "image/png" if ext == "png" else "text/csv"
+    asset = ResourceAsset("a", target.name, path, mime, target.stat().st_size, "")
+    owner.resource_manifest = ResourceManifest("t", "m", (asset,), "input_message")
+    monkeypatch.setattr(type(files), "get_cdn_url", lambda *_: "https://cdn.invalid/private")
+    raw = await owner.execute("file_search", {"scope": scope, "path": path})
+    if ext == "png":
+        assert raw.image_url and raw._resource_ref
+        output = raw.text
+    else:
+        output = raw.summary
+    refs = listing_references(output)
+    assert len(refs) == 1
+    archived = archive_receipt(archive_field("file_search", raw), "untrusted", "file_search")
+    assert scope in archived and path in archived and "cdn.invalid" not in archived
+    assert listing_references(archived) == refs
+    assert not archive_field("file_analyze", raw)
+
+
+def test_file_search_declares_only_supported_selectors_and_explains_image_access():
+    from services.tools.definitions.file_schemas import build_file_tools
+
+    search = next(t["function"] for t in build_file_tools() if t["function"]["name"] == "file_search")
+    assert "max_results" not in search["parameters"]["properties"]
+    assert all(term in search["description"] for term in
+               ("不支持 max_results", "工作区相对路径", "收到图片", "resource_ref"))
+
+
+@pytest.mark.parametrize("args", [{"scope": "current"}, {"scope": "workspace"},
+                                   {"scope": "workspace", "keyword": "清单"}])
+async def test_listing_keeps_file_number_separate_from_display_order(fixture, args):
+    from config.file_call_contract import FILE_LISTING_GUIDANCE
+    from services.agent.file_id import compute_fid
+    from services.handlers.resource_manifest import ResourceAsset, ResourceManifest
+    from services.tools.definitions.file_schemas import build_file_tools
+
+    owner, _, create = fixture
+    name = "清单 01.csv"
+    create(name)
+    asset = ResourceAsset("a", name, name, "text/csv", 4, "")
+    owner.resource_manifest = ResourceManifest("t", "m", (asset,), "input_message")
+    result = await owner.execute("file_search", args)
+    search = next(t["function"] for t in build_file_tools() if t["function"]["name"] == "file_search")
+    assert FILE_LISTING_GUIDANCE in search["description"] and FILE_LISTING_GUIDANCE in result.summary
+    assert f"[{compute_fid(owner.org_id, name)}]" in result.summary
+    assert len(listing_references(result.summary)) == 1

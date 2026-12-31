@@ -139,11 +139,19 @@ class FileQueryExtensionsMixin:
             return {"entries": [], "truncated": False, "error": f"目录不存在: {path}"}
         entries = []
         truncated = False
+        # os.walk yields directories before their children. Record coverage of
+        # matching directories in this same pass, after access filtering.
+        matched_dirs = {}
+        all_files_matched = True
         for item in workspace_entries(self, path):
             if path_filter is not None and not path_filter(item):
                 continue
             relative = str(item.relative_to(self._root))
             if file_pattern and not (fnmatch(item.name, file_pattern) or fnmatch(relative, file_pattern)):
+                if not item.is_dir():
+                    all_files_matched = False
+                if item.parent in matched_dirs:
+                    matched_dirs[item.parent]['children_complete'] = False
                 continue
             hit = {"path": relative, "abs_path": str(item), "name": item.name,
                    "is_dir": item.is_dir(), "line": None, "preview": None}
@@ -161,7 +169,19 @@ class FileQueryExtensionsMixin:
                     truncated = True
                     break
                 entries.append(hit)
-        return {"entries": entries, "truncated": truncated, "error": None}
+                if hit['is_dir']:
+                    matched_dirs[item] = hit
+                    hit['children_complete'] = True
+            else:
+                if not hit['is_dir']:
+                    all_files_matched = False
+                if item.parent in matched_dirs:
+                    matched_dirs[item.parent]['children_complete'] = False
+        if truncated:
+            for hit in matched_dirs.values():
+                hit['children_complete'] = False
+        return {"entries": entries, "truncated": truncated, "error": None,
+                "all_files_matched": all_files_matched and not truncated}
 
     async def file_search(
         self, keyword: str = "", path: str = ".", search_content: bool = False,

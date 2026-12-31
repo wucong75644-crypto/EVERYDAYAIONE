@@ -182,6 +182,9 @@ def _estimate_message_tokens(messages: List[Dict[str, Any]]) -> int:
                 for part in content
                 if isinstance(part, dict) and part.get("type") == "text"
             )
+        # Charge private provenance against the history budget too. It will
+        # only be rendered on the authorized attempt, in compact form.
+        chars += sum(len(ref) for ref in message.get('_workspace_sources', {}).get('list', []))
         chars += sum(
             len(call.get("function", {}).get("arguments", ""))
             for call in (message.get("tool_calls") or [])
@@ -346,6 +349,10 @@ async def build_context_messages(
                 )
                 if row["role"] == "assistant":
                     _append_tool_digest(messages, row)
+                    if (not preserve_tool_protocol and messages
+                            and row.get("status") == "completed" and messages[0].get("role") == "assistant"):
+                        from services.agent.file_listing_archive import retain_listing
+                        retain_listing(messages[0], parts)
                 if not messages:
                     continue
                 context.extend(messages)

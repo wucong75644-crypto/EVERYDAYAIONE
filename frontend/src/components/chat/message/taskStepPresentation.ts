@@ -40,3 +40,34 @@ export function taskStepPresentation(content: Message['content']) {
   });
   return { steps, hidden, recovery };
 }
+
+/** Only group visible neighbours. Keep original offsets for quotes and media. */
+export function toolRuns(content: Message['content'], { steps, hidden }: ReturnType<typeof taskStepPresentation>) {
+  const runs = new Map<number, number[]>();
+  let current: number[] | undefined;
+  content.forEach((part, index) => {
+    if (part.type === 'task_progress' || (part.type === 'text' && !part.text)
+        || (part.type === 'thinking' && !part.text && part.duration_ms == null)) return;
+    if (part.type !== 'tool_step') {
+      current = undefined;
+      return;
+    }
+    const step = steps.get(index);
+    if (!step || hidden.has(index) || step.tool_name === 'save_task_image_plan'
+        || step.tool_name === 'get_conversation_context') return;
+    // A confirmation or a download must remain directly accessible.
+    if (step.execution_status === 'confirmation_required'
+        || step.business_facts?.submission_state === 'confirmation_required'
+        || step.result_files?.length) {
+      runs.set(index, [index]);
+      current = undefined;
+      return;
+    }
+    if (!current) {
+      current = [];
+      runs.set(index, current);
+    }
+    current.push(index);
+  });
+  return runs;
+}

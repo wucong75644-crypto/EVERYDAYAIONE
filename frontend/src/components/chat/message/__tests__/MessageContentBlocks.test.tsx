@@ -395,6 +395,7 @@ describe('Legacy receipt filtering requires a matching result', () => {
     view.unmount();
     render(renderReply(false, true));
     expect(screen.getByText(reply)).toBeInTheDocument();
+    if (search && status === 'error') fireEvent.click(screen.getByRole('button', { name: /次工具调用/ }));
     if (status === 'error') expect(screen.getByText('失败')).toBeInTheDocument();
   });
 });
@@ -414,6 +415,7 @@ describe('Request denial receipts', () => {
     });
     render(<MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
       isStreaming={streaming} isRegenerating={false} textContent="" onImageClick={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: /次工具调用/ }));
     expect(screen.getByText('未执行')).toBeInTheDocument();
     expect(screen.getByText('失败')).toBeInTheDocument();
     expect(screen.getByText('说明：本轮只查看资料，未生成图片。')).toBeInTheDocument();
@@ -432,6 +434,7 @@ describe('Tool execution receipts', () => {
     });
     const { container } = render(<MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
       isStreaming={streaming} isRegenerating={false} textContent="" onImageClick={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: /次工具调用/ }));
     for (const label of ['状态未知', '部分完成', '已受理', '待确认', '已取消']) {
       expect(screen.getByText(label)).toBeInTheDocument();
     }
@@ -453,6 +456,7 @@ describe('Business facts at the chat boundary', () => {
     });
     const { container } = render(<MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
       isStreaming={streaming} isRegenerating={false} textContent="" onImageClick={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: /次工具调用/ }));
     for (const label of ['查询为空', '仅提供计划', '等待处理', '部分完成', '执行超时', '失败', '状态未知']) {
       expect(screen.getByText(label)).toBeInTheDocument();
     }
@@ -490,10 +494,54 @@ it('keeps independent image receipts and repeated rows in two tables after a hea
   message.content.push({ type: 'text', text });
   render(<MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
     isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />);
+  fireEvent.click(screen.getByRole('button', { name: /次工具调用/ }));
   fireEvent.click(screen.getByText('未执行'));
   expect(screen.queryByText('private')).toBeNull();
   expect(screen.getByText('已受理')).toBeVisible();
   expect(screen.getAllByRole('table')).toHaveLength(2);
   expect(screen.getAllByText('浅灰色')).toHaveLength(4);
   expect(getTextContent(message)).toContain(text);
+});
+
+it('keeps the chosen disclosure state as calls arrive, without swallowing reply text', () => {
+  const step = (tool_call_id: string, status = 'completed') => ({
+    type: 'tool_step', tool_name: 'file_search', tool_call_id, status,
+  });
+  const view = (done: boolean) => {
+    const message = normalizeMessage({
+      id: 'group', conversation_id: 'c1', role: 'assistant', status: done ? 'completed' : 'streaming',
+      content: [step('a'), step('b', done ? 'completed' : 'running'),
+        ...(done ? [step('c', 'error'), { type: 'text', text: '已找到表格' }, step('d'), step('e')] : [])],
+    });
+    return <MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
+      isStreaming={!done} isRegenerating={false} textContent="" onImageClick={vi.fn()} />;
+  };
+  const { rerender } = render(view(false));
+  const group = screen.getByRole('button', { name: /2 次工具调用.*正在查找文件/ });
+  expect(group).toHaveAttribute('aria-expanded', 'false');
+  fireEvent.click(group);
+  rerender(view(true));
+  expect(group).toHaveAttribute('aria-expanded', 'true');
+  expect(group).toHaveTextContent('3 次工具调用');
+  expect(screen.getByText('失败')).toBeVisible();
+  fireEvent.click(group);
+  expect(screen.queryByText('失败')).toBeNull();
+  expect(group).toHaveTextContent('1 项异常');
+  expect(screen.getByText('已找到表格')).toBeVisible();
+  expect(screen.getByRole('button', { name: /2 次工具调用/ })).toHaveAttribute('aria-expanded', 'false');
+});
+
+it.each(['uncertain', 'acceptance_unknown', 'outcome_unknown'])('surfaces %s and rejection while folded', state => {
+  const message = normalizeMessage({
+    id: 'submission', conversation_id: 'c1', role: 'assistant', status: 'completed',
+    content: [state, 'not_accepted'].map(submission_state => ({
+      type: 'tool_step', tool_name: 'generate_image', tool_call_id: submission_state, status: 'completed',
+      business_facts: { business_status: 'waiting', coverage: 'unknown', dispatch: 'started', submission_state },
+    })),
+  });
+  render(<MessageContentBlocks message={message} imageAssets={[]} fileBlocks={[]}
+    isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />);
+  const group = screen.getByRole('button', { name: /次工具调用/ });
+  expect(group).toHaveTextContent('状态待核实');
+  expect(group).toHaveTextContent('1 项异常');
 });

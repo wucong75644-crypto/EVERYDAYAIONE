@@ -5113,14 +5113,15 @@ async def _execute_tools_impl(
             guard.observe([])
             handler._tool_result_stop_reason = guard.stop_message
         return None
-    # Only this task's authenticated replay blocks supply browse provenance.
-    # No new checkpoint fields and no parsing of model prose/tool output.
+    # Previous completed listings contribute signed locators only. Only this
+    # task's own completed steps can restore an implicit browsing scope.
     handler._tool_selection_history_task_id = request.task_id
     handler._tool_selection_history = tuple(
         dict(block) for block in blocks
         if block.get("type") == "tool_step" and block.get("tool_name") == "file_search"
         and block.get("status") == "completed"
-    )
+    ) + tuple({"role": "assistant", "_workspace_sources": m["_workspace_sources"]}
+              for m in prepared.messages if m.get("role") == "assistant" and "_workspace_sources" in m)
     async def persist_workflow_binding(value):
         workflow = getattr(prepared, 'ecom_workflow', None)
         if workflow is None or runtime is None:
