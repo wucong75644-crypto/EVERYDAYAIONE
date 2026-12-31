@@ -125,7 +125,7 @@ def test_tool_steps_keep_status_without_old_code_or_success_inference():
 
 
 def result(status="success", call_id="c1", filename="a.csv", effects=("none",)):
-    call = {"id": call_id, "name": "file_analyze", "arguments": json.dumps({"path": filename})}
+    call = {"id": call_id, "name": "file_search", "arguments": json.dumps({"path": filename})}
     typed_call = ToolCall(call_id, call["name"], {"path": filename})
     context = catalog_context("o1")
     decision = ToolDecision("allow", "", "safe", "read", True, True, effects, "none")
@@ -197,7 +197,7 @@ def test_failure_then_success_appends_snapshots_without_erasing_failure(second_f
     assert "failed-call" not in latest and "上轮失败工具" not in latest
     assert "已恢复" not in latest
     assert_original_result_with_metadata(next(m for m in messages if m.get("tool_call_id") == "failed-call")["content"], failed[1].model_content("chat"))
-    assert ctx.failed_tools == ["file_analyze"]
+    assert ctx.failed_tools == ["file_search"]
 
 
 def test_parallel_batch_preserves_each_call_and_legacy_history():

@@ -92,7 +92,7 @@ def validate_output(files, payload, stamps):
             return None
         extension = path.suffix[1:].lower()
         if extension == "xlsx":
-            from services.agent.data_query_cache import validate_xlsx_safety, _MAX_EXCEL_FILE_SIZE_MB
+            from services.sandbox.input_checks import validate_xlsx_safety, _MAX_EXCEL_FILE_SIZE_MB
             from openpyxl import load_workbook
             if path.stat().st_size > _MAX_EXCEL_FILE_SIZE_MB * 1024 * 1024:
                 return None

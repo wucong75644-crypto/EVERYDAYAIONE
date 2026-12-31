@@ -8,9 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from services.agent.file_analysis_service import _build_analysis_result, _resolve_analysis_path, analyze_file
 from services.agent.file_id import compute_fid, resolve_fid_to_workspace
-from services.agent.file_meta import FileMeta
 from services.agent.file_path_cache import FilePathCache
 from services.agent.file_tool_mixin import FileToolMixin
 from services.handlers.chat_context.attachments import build_workspace_prompt, format_attachments
@@ -135,30 +133,11 @@ async def test_discovery_then_real_attachment_registration_resolves_id(tmp_path,
     rendered = format_attachments(files, conversation_id="conv", org_id="org")
     attachment_fid = re.search(r"<id>(.*?)</id>", rendered).group(1)
     assert attachment_fid == fid
-    assert _resolve_analysis_path(owner, executor, {"file_id": attachment_fid}, cache) == (str(source), fid)
-    assert _resolve_analysis_path(owner, executor, {"path": relative}, cache) == (str(source), relative)
-    # 实际分析编排只 mock 外部转换和元数据读取，验证首次 ID 调用就执行一次。
-    owner.workspace_user_id = "user"
-    staging = tmp_path / "staging"
-    staging.mkdir()
-    parquet = staging / "report.parquet"
-    parquet.write_bytes(b"isolated parquet placeholder")
-    convert = AsyncMock(return_value=(str(parquet), None))
-    monkeypatch.setattr("services.agent.file_analysis_service._convert_to_parquet", convert)
-    monkeypatch.setattr("services.agent.file_meta.read_file_meta", lambda _: FileMeta(source_file=str(source), summary={"row_count": 1, "col_count": 2, "sheet_count": 1}))
-    result = await analyze_file(owner, executor, {"file_id": fid}, SimpleNamespace(file_workspace_root=str(tmp_path)))
-    assert result.status == "success"
-    from services.file_resources import FileReferenceCodec, file_version
-    ref, = result.metadata["workspace_sources"]["read"]
-    assert FileReferenceCodec(org_id="org", owner_id="user").decode(ref) == (relative, file_version(source))
-    convert.assert_awaited_once_with(executor, cache, str(source), str(staging))
-    assert cache.resolve(relative) == str(parquet)
-
-    convert.reset_mock()
-    result = await analyze_file(owner, executor, {"file_id": "fid_00000000"}, SimpleNamespace(file_workspace_root=str(tmp_path)))
-    assert result.is_failure
-    assert "未找到" in result.summary
-    convert.assert_not_awaited()
+    from services.file_resources import FileTargetResolver
+    targets = FileTargetResolver(owner, executor)
+    assert targets.resolve(attachment_fid).path == source
+    assert targets.resolve(relative).path == source
+    assert resolve_fid_to_workspace("fid_00000000", "org", cache) is None
 
 
 def test_analysis_and_attachment_status_target_full_path(tmp_path, monkeypatch):
@@ -174,9 +153,8 @@ def test_analysis_and_attachment_status_target_full_path(tmp_path, monkeypatch):
     parquet = tmp_path / "first.parquet"
     parquet.write_bytes(b"isolated parquet placeholder")
     source = tmp_path / files[0]["workspace_path"]
-    monkeypatch.setattr("services.agent.file_meta.read_file_meta", lambda _: FileMeta(source_file=str(source), summary={"row_count": 1, "col_count": 1, "sheet_count": 1}))
-    result = _build_analysis_result(SimpleNamespace(workspace_root=str(tmp_path)), cache, str(source), str(parquet), str(tmp_path), None, 0.1)
-    assert result.status == "success"
+    cache.set_parquet(str(source), str(parquet))
+    cache.set_analyzed(str(source))
     assert cache.resolve(files[0]["workspace_path"]) == str(parquet)
     assert cache.resolve(files[1]["workspace_path"]) is None
     rendered = format_attachments(files, conversation_id="conv", org_id="org")
@@ -219,4 +197,37 @@ def test_directory_qualified_path_does_not_gain_basename_fuzzy_fallback(tmp_path
     assert cache.resolve("乙/report-.csv", usage="analyze") is None
     executor = FileExecutor(str(tmp_path))
     owner = SimpleNamespace(user_id="u", org_id="org", conversation_id="c")
-    assert _resolve_analysis_path(owner, executor, {"path": "乙/report-.csv"}, cache) == (str(second), "乙/report-.csv")
+    from services.file_resources import FileTargetResolver
+    assert FileTargetResolver(owner, executor).resolve("乙/report-.csv").path == second
+
+
+def test_attachment_derivative_requires_existing_file_inside_staging(tmp_path):
+    from services.agent.file_path_cache import _sandbox_parquet_path
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    other = tmp_path / "other.parquet"
+    other.write_bytes(b"outside")
+    with pytest.raises(FileNotFoundError):
+        _sandbox_parquet_path(str(staging / "missing.parquet"), str(staging))
+    link = staging / "link.parquet"
+    link.symlink_to(other)
+    with pytest.raises(ValueError, match="outside staging"):
+        _sandbox_parquet_path(str(link), str(staging))
+
+
+def test_limited_read_grant_does_not_project_an_old_attachment_cache(monkeypatch):
+    from services.handlers.chat_context.attachments import bind_derivatives, project_derivatives
+    from services.tools.resource_access import ResourceAccessBoundary, ResourceRule
+    xml = "<attachments>  <file><path>a.csv</path><status>raw</status></file></attachments>"
+    proof = ("staging/shared.parquet", "proof")
+    message = {"content": xml}
+    bind_derivatives(message, xml, {"a.csv": proof})
+    cache = MagicMock()
+    cache.attachment_parquet.return_value = proof
+    monkeypatch.setattr("services.agent.file_path_cache.get_file_cache", lambda _: cache)
+    for dirs in [(), (".",)]:
+        access = ResourceAccessBoundary((ResourceRule(("read",), paths=("a.csv",), directories=dirs),), "test", True)
+        wire = [message]
+        project_derivatives(wire, SimpleNamespace(resource_access=access.as_dict()), "conv")
+        assert ("staging/shared.parquet" in wire[0]["content"]) == bool(dirs)
+    cache.attachment_parquet.assert_called_once_with("a.csv")

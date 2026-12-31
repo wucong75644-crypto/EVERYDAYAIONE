@@ -13,7 +13,7 @@ from .contracts import Artifact,TaskError,TaskState
 from .reducer import digest,ready_steps
 from services.handlers.chat.tool_lifecycle import ActorToolLifecycle
 
-PLAIN_READS=frozenset({'file_search','file_analyze','web_search','search_knowledge','get_conversation_context','erp_api_search',
+PLAIN_READS=frozenset({'file_search','web_search','search_knowledge','get_conversation_context','erp_api_search',
     'local_data','local_product_stats','local_stock_query','local_product_identify','local_platform_map_query',
     'local_compare_stats','local_shop_list','local_warehouse_list','local_supplier_list',
     'knowledge_outline','knowledge_search','knowledge_read','knowledge_follow_reference','knowledge_discover'})

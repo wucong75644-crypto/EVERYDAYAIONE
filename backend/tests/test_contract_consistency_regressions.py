@@ -152,9 +152,10 @@ def test_resource_backed_edit_roundtrips_with_one_public_image_ref(key):
     ('file_delete', {'file_ids': 'wrong'}, False), ('file_delete', {'file_ids': ['wrong']}, False),
     ('file_delete', {'file_ids': 'fid_a3f2b1c9'}, True),
     ('file_delete', {'file_ids': [], 'files': ['客户文件.csv']}, True),
-    ('file_analyze', {}, False), ('file_analyze', {'file_id': 'wrong'}, False),
-    ('file_analyze', {'file_id': 'fid_a3f2b1c9'}, True),
-    ('file_analyze', {'file_id': 'fid_a3f2b1c9', 'path': '客户文件.csv'}, True),
+    ('file_search', {'path': ['客户文件.csv']}, False),
+    ('file_search', {'scope': 'invalid'}, False),
+    ('file_search', {'path': '客户文件.csv'}, True),
+    ('file_search', {'path': '客户文件.csv', 'scope': 'workspace'}, True),
 ])
 def test_file_selector_model_and_runtime_shape_checks_agree(name, args, valid):
     native = build_tool_catalog().require(name).to_schema()

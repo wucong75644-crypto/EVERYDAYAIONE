@@ -33,7 +33,7 @@ async def test_one_turn_discovery(monkeypatch, query, status, expected):
     h._execute_tool_calls.assert_not_awaited()
 
 
-@pytest.mark.parametrize('name', ['file_analyze', 'code_execute'])
+@pytest.mark.parametrize('name', ['file_delete', 'code_execute'])
 async def test_hidden_unoffered(monkeypatch, name):
     r, p, h, q = mixed(monkeypatch)
     blocks = []
@@ -81,7 +81,7 @@ def test_long_actor_ids_keep_the_previous_five_calls_and_truncation_marker():
     from services.handlers.tool_digest import build_tool_digest
     observations = [(content_tools.DISCOVER, 'miss'), (content_tools.LIST_IMAGES, 'returned'),
                     (content_tools.DISCOVER, 'miss'), ('file_search', 'returned'),
-                    ('code_execute', 'not_dispatched'), ('file_analyze', 'not_dispatched')]
+                    ('code_execute', 'not_dispatched'), ('file_delete', 'not_dispatched')]
     calls, receipts = [], {}
     for i, (name, state) in enumerate(observations):
         key = str(i).zfill(63 if i == 3 else 88)

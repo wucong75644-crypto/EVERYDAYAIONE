@@ -763,7 +763,7 @@ async def test_unbound_plan_id_cannot_dispatch_legacy_planner(request_case, monk
 @pytest.mark.parametrize("name,args", [
     ("web_search", {"query": "x"}),
     ("social_crawler", {"platform": "xhs", "keywords": "x"}),
-    ("file_analyze", {"path": "report.csv"}),
+    ("file_search", {"path": "report.csv"}),
     ("plan_ecommerce_images", {"continue_plan_id": str(uuid4())}),
     ("list_personal_skills_for_edit", {}),
     ("get_personal_skill_for_edit", {"name": "example"}),
@@ -814,7 +814,7 @@ async def test_task_dispatch(request_case, monkeypatch, name, args, change, tmp_
         assert dispatch.await_count == int(change == "normal"), str(result.exception)
     if change == "normal":
         assert result.execution.handler_started
-        recorded = name in {"web_search", "prepare_skill_draft", "list_personal_skills_for_edit",
+        recorded = name in {"web_search", "file_search", "prepare_skill_draft", "list_personal_skills_for_edit",
                             "get_personal_skill_for_edit"}
         assert case.status() == ([("succeeded",)] if recorded else [])
     else:
@@ -973,7 +973,7 @@ async def test_cache_delivery_deadline(request_case, monkeypatch, expired):
     assert not case.status()
 
 
-async def test_file_verification_outlives_gate(request_case, monkeypatch, tmp_path):
+async def test_search_lease_expires_between_verification_and_gate(request_case, monkeypatch, tmp_path):
     from core.config import get_settings
     from services.file_executor import FileExecutor
     from services.tools.file_calls import PreparedFileCall
@@ -986,15 +986,21 @@ async def test_file_verification_outlives_gate(request_case, monkeypatch, tmp_pa
     (root / "report.csv").write_text("a,b")
     verify = PreparedFileCall.verify
 
-    async def delayed(prepared):
-        await verify(prepared)
-        await asyncio.sleep(.55)
+    verified = []
 
-    monkeypatch.setattr(PreparedFileCall, "verify", delayed)
+    async def expire_after_verification(prepared):
+        await verify(prepared)
+        verified.append(prepared.name)
+        # Managed search verifies the inventory before the locked admission gate.
+        # Expire the real task lease in that window, without a timing race.
+        set_lease(case, -1)
+
+    monkeypatch.setattr(PreparedFileCall, "verify", expire_after_verification)
     dispatch = AsyncMock()
-    set_lease(case, .5)
-    result = await case.run(sample=("file_analyze", {"path": "report.csv"}, dispatch))
-    assert str(result.exception) == "task_lease_expired"
+    result = await case.run(sample=("file_search", {"path": "report.csv"}, dispatch))
+    assert verified == ["file_search"]
+    assert_membership_denial(result)
+    assert not result.execution.handler_started
     dispatch.assert_not_awaited()
     assert not case.status()
 

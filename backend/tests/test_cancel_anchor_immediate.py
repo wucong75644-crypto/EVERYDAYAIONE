@@ -62,7 +62,7 @@ class TestAnchorImmediately:
             {"type": "text", "text": "正在查"},
             {
                 "type": "tool_step",
-                "tool_name": "file_analyze",
+                "tool_name": "code_execute",
                 "tool_call_id": "call_A",
                 "status": "running",
             },

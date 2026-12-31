@@ -40,8 +40,8 @@ async def test_observed_progress(monkeypatch, kind):
         if kind in ('same', 'alternating', 'pair'):
             args = {'query': 'zzzz' + str(index % 2 if kind == 'alternating' else 0)}
         if kind == 'denied':
-            name = 'file_analyze' if index < 13 else 'code_execute'
-            args = {'path': 'a.csv', 'question': str(index)}
+            name = 'code_execute' if index < 13 else 'file_delete'
+            args = {'code': f'print({index})', 'description': '打印轮次'} if index < 13 else {'files': ['a.csv']}
         if kind == 'changed' and index == 2:
             args = {'query': 'web_search'}
         if kind == 'changed' and index == 3:
@@ -108,9 +108,9 @@ async def test_locate_then_repeated_refusal(monkeypatch):
         if index == 0:
             name, args = 'file_search', {'keyword': '样本'}
         elif index <= 13:
-            name, args = 'file_analyze', {'file_id': 'fid_8329eaf0', 'question': str(index)}
+            name, args = 'code_execute', {'code': f'print({index})', 'description': '打印轮次'}
         else:
-            name, args = 'code_execute', {'code': 'print(1)'}
+            name, args = 'file_delete', {'file_ids': ['fid_8329eaf0']}
         seen.append([index, input_revision(r, q), sorted(t['function']['name'] for t in kwargs['tools']),
                      name, list(started), identity.call_count, reads.call_count])
         yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id=f'id{index}', name=name,
@@ -242,7 +242,7 @@ async def test_resource_stop_transfers_once_before_steer(fixture, monkeypatch, s
     executor, _, create = fixture
     empty(executor)
     executor.conversation_id, executor.task_id = 'c1', 'task1'
-    create('bad.pdf')
+
     handler = actor_harness(InvocationStore())
     handler._resource_manifest = executor.resource_manifest
     handler._tool_executor = executor
@@ -262,9 +262,8 @@ async def test_resource_stop_transfers_once_before_steer(fixture, monkeypatch, s
         seen.append(len(seen))
         if len(seen) == 4:
             return '完成', '', [], set()
-        path = ('missing.csv' if initial_limit else 'bad.pdf') if len(seen) <= 2 else 'new.csv'
-        tool = 'file_search' if initial_limit else 'file_analyze'
-        return '', '', [model_call(path, len(seen), tool)], set()
+        path = 'missing.csv' if len(seen) <= 2 else 'new.csv'
+        return '', '', [model_call(path, len(seen), 'file_search')], set()
 
     def steer():
         if supplement and len(seen) == 2:
@@ -282,10 +281,9 @@ async def test_resource_stop_transfers_once_before_steer(fixture, monkeypatch, s
         cancellation_event=asyncio.Event(), sink=sink, totals=StreamTotals(), blocks=[], runtime=None)
     assert len(seen) == 4
     assert not prepared.progress_stop_reason
-    if initial_limit:
-        assert any('new.csv' in str(m) for m in prepared.messages if m['role'] == 'tool')
-    else:
-        assert executor._handlers['file_analyze'].await_count == int(supplement)
+    tool_messages = [m for m in prepared.messages if m['role'] == 'tool']
+    assert 'new.csv' in str(tool_messages[-1])
+    assert ('RESOURCE_NOT_FOUND' in str(tool_messages[-1])) != supplement
     assert not executor.tool_runtime.resource_stop_reason
 
 @pytest.mark.asyncio
@@ -300,7 +298,7 @@ async def test_host_only_denial_without_actor_checkpoint():
     p.execution_context = replace(p.execution_context, feature_flags={'file_workspace_enabled': True})
     offer = SimpleNamespace(functions={'file_search': {}}, hosted=(), target=None)
     await _execute_tools(runtime=None, prepared=p, handler=h, request=q, calls=[
-        call('file_analyze', {'file_id': 'fid_8329eaf0'}, 'file')], blocks=[],
+        call('code_execute', {'code': 'print(1)', 'description': '打印数字'}, 'file')], blocks=[],
         turn=0, turn_text='', next_model_round=1, previewed_call_ids=set(), model_offer=offer,
         cancellation_event=r.cancellation_event, sink=CollectingExecutionSink())
     assert 'REQUEST_ACTION_RESTRICTED' in str(p.messages[-1]['content'])

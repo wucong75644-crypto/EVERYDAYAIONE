@@ -483,8 +483,9 @@ class TestBuildLlmMessagesWorkspace:
         assert att_msg["role"] == "system"
         assert "<attachments" in att_msg["content"]
         assert "<name>sales.csv</name>" in att_msg["content"]
-        # 新协议:纯状态 <status>raw</status>(数据文件未分析),LLM 看 tools 自主选 file_analyze
+        # 新协议:纯状态 <status>raw</status>(数据文件未分析),由模型根据授权工具选择后续操作
         assert "<status>raw</status>" in att_msg["content"]
+        assert "file_analyze" not in att_msg["content"] and "<read_call" not in att_msg["content"]
 
     @pytest.mark.asyncio
     async def test_mixed_pdf_and_workspace(self, chat_handler, mock_db):

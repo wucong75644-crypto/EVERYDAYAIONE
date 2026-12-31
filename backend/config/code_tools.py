@@ -19,7 +19,7 @@ def build_code_tools(include_workspace: bool = False) -> List[Dict[str, Any]]:
 
 CODE_ROUTING_PROMPT = (
     "## 工作流\n"
-    "- code_execute 只算数据,不取数据(取数据用 file_search / fetch_all_pages / erp_*)\n"
+    "- code_execute 可读取已授权的工作区原件并计算，file_search 仅定位文件；业务数据用 fetch_all_pages / erp_*\n"
     "- 典型流程: 取数据 → code_execute 算 → emit_chart/emit_diagram/emit_file/emit_table 给用户看\n"
     "- 完整 API/路径/CAVEATS 见 code_execute 工具 description,不重复约定\n"
     "\n"

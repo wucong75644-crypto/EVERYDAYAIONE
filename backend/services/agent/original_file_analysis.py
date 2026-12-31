@@ -2,16 +2,12 @@
 
 from __future__ import annotations
 
-import csv
 import hashlib
-import io
-import json
 import os
 import stat
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from services.agent.agent_result import AgentResult
 from services.file_executor import _BLOCKED_NAMES, _MAX_READ_SIZE
 from services.file_resources import FileTargetError
 
@@ -76,61 +72,3 @@ def read_original(
         return data
     except (OSError, TypeError, ValueError):
         raise FileTargetError("RESOURCE_CHANGED", "原件不可用或版本已变化。") from None
-
-
-def _preview(data: bytes, suffix: str) -> dict:
-    from services.agent.data_query_cache import _CSV_FALLBACK_ENCODINGS
-
-    if suffix not in ORIGINAL_SUFFIXES or not 0 < len(data) <= ORIGINAL_MAX_BYTES or b"\0" in data:
-        raise ValueError
-    # Same CSV fallback ordering. Consume BOM and reject arbitrary binary (latin-1).
-    for encoding in _CSV_FALLBACK_ENCODINGS:
-        if encoding in {"utf-8", "latin-1"}:
-            continue
-        try:
-            text = data.decode(encoding)
-            break
-        except UnicodeDecodeError:
-            continue
-    else:
-        raise ValueError
-    # Count logical records, including quoted newlines. Never infer numeric IDs.
-    with io.StringIO(text, newline="") as stream:
-        reader = csv.reader(stream, delimiter="\t" if suffix == ".tsv" else ",", strict=True)
-        records = (row for row in reader if row)
-        header = next(records, None)
-        if not header:
-            raise ValueError
-        samples = []
-        truncated = False
-        count = 0
-        for count, row in enumerate(records, 1):
-            if len(row) != len(header):
-                raise ValueError
-            if count <= 3:
-                truncated |= any(len(value) > 80 for value in row[:16])
-                samples.append([value[:80] for value in row[:16]])
-        return {
-            "first_record": [value[:80] for value in header[:16]],
-            "column_count": len(header), "records_after_first": count,
-            "first_samples_after_first": samples,
-            "columns_truncated": len(header) > 16,
-            "values_truncated": truncated or any(len(value) > 80 for value in header[:16]),
-            "rows_truncated": count > len(samples),
-        }
-
-
-def analyze_original(data: bytes, suffix: str) -> AgentResult:
-    """Return only bounded structure and samples. No staging, cache or model calls."""
-    try:
-        preview = _preview(data, suffix.lower())
-    except (ValueError, csv.Error):
-        return AgentResult(
-            status="error", summary="无法解析该原件，请核对 CSV 或 TSV 格式和列数。",
-            error_message="FILE_FORMAT_INVALID", metadata={"retryable": False},
-        )
-    return AgentResult(
-        summary="按非空记录统计，首行未假定为表头。以下为原件数据。\n"
-                + json.dumps(preview, ensure_ascii=False),
-        metadata={"isolated_file_analysis": True},
-    )

@@ -52,7 +52,7 @@ async def test_resource_progress_after_denial(fixture, monkeypatch, mode):
                 create(path)
             if mode in ('mixed', 'reroute', 'limited'):
                 path = 'valid.csv'
-        batch = [model_call(path, index, 'file_analyze')]
+        batch = [model_call(path, index, 'file_search')]
         if mode == 'mixed' and index == 1:
             batch.append(model_call('valid.csv', 90, 'file_search'))
         return '', '', batch, set()
@@ -68,14 +68,16 @@ async def test_resource_progress_after_denial(fixture, monkeypatch, mode):
         cancellation_event=asyncio.Event(), sink=sink, totals=StreamTotals(), blocks=[], runtime=None)
     receipts = [m for m in prepared.messages if m['role'] == 'tool']
     if mode == 'limited':
-        assert 'RESOURCE_ACTION_DENIED' in str(receipts[0])
-    starts = executor._handlers['file_analyze'].await_count
+        # Search hides out-of-scope hits as missing, unlike an action on a selected target.
+        assert all('RESOURCE_NOT_FOUND' in str(row) and 'resource_ref:' not in str(row)
+                   for row in receipts[:2])
+    starts = executor._handlers['file_search'].await_count
     print(mode, 'samples', len(sampled), 'receipts', len(receipts), 'handler', starts)
     if mode == 'unchanged':
         assert len(sampled) < 13 and prepared.progress_stop_reason and not starts
     else:
         assert len(sampled) == 4 and not prepared.progress_stop_reason
-        assert starts == (3 if mode == 'updated' else 1)
+        assert starts == (3 if mode == 'updated' else 1 + int(mode == 'mixed'))
         assert len(receipts) == 3 + int(mode == 'mixed')
 
 

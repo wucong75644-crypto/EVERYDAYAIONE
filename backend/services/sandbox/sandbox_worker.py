@@ -25,10 +25,10 @@ import time as _time
 import traceback
 from collections import Counter, defaultdict, OrderedDict
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, date, time as dt_time, timezone
 from decimal import Decimal, ROUND_HALF_UP
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any, Dict, Literal
 
 
@@ -204,6 +204,8 @@ class _ReadWarnings:
     large: bool = False
     limited: bool = False
     closed: bool = False
+    ambiguous_encoding: bool = False
+    pending: set = field(default_factory=set)
 
 
 _read_warnings: ContextVar[_ReadWarnings | None] = ContextVar("_read_warnings", default=None)
@@ -381,6 +383,15 @@ def _build_sandbox_globals(workspace_dir: str, staging_dir: str, output_dir: str
                 # ① 文件大小预检
                 if file_arg is not None:
                     _check_file_size(file_arg)
+                if isinstance(file_arg, (str, PurePath)):
+                    from services.sandbox.input_checks import _MAX_EXCEL_FILE_SIZE_MB, validate_xlsx_safety
+                    with open(file_arg, "rb") as source:
+                        actual = Path(source.name)
+                        zipped = source.read(2) == b"PK"
+                    if actual.stat().st_size > _MAX_EXCEL_FILE_SIZE_MB * 1024**2:
+                        raise ValueError(f"Excel 超过 {_MAX_EXCEL_FILE_SIZE_MB} MiB 上限，请拆分后读取")
+                    if zipped or actual.suffix.lower() in {".xlsx", ".xlsm", ".xlsb"}:
+                        validate_xlsx_safety(str(actual))
                 kwargs.setdefault("engine", "calamine")
                 return _nrows_read(original_fn, args, kwargs)
             return wrapper
@@ -391,22 +402,35 @@ def _build_sandbox_globals(workspace_dir: str, staging_dir: str, output_dir: str
 
             @functools.wraps(original_fn)
             def wrapper(*args, **kwargs):
-                # TextFileReader.read() 可超过 nrows，创建读取器也会推进调用方的流。
-                if kwargs.get("chunksize") is not None or kwargs.get("iterator"):
-                    raise ValueError("预置 pd.read_csv 目前不支持 chunksize 或 iterator=True。")
                 file_arg = args[0] if args else kwargs.get("filepath_or_buffer")
+                chunk = kwargs.get("chunksize")
+                if chunk is not None or kwargs.get("iterator"):
+                    if (type(chunk) is not int or chunk <= 0 or not isinstance(file_arg, (str, PurePath))
+                            or len(args) > 1 or (args and "filepath_or_buffer" in kwargs)):
+                        raise ValueError("请使用文件路径和正整数 chunksize，iterator=True 也需要指定块大小")
+                    if "sep" in kwargs and "delimiter" in kwargs:
+                        raise ValueError("sep 与 delimiter 只能指定一个")
+                if kwargs.get("nrows", _DEFAULT_NROWS) is None and (
+                    len(args) > 1 or (args and "filepath_or_buffer" in kwargs)
+                    or ("sep" in kwargs and "delimiter" in kwargs)
+                ):
+                    raise ValueError("全量读取请只指定一个文件和一种分隔符")
                 # ① 文件大小预检
                 if file_arg is not None:
                     _check_file_size(file_arg)
                 # ② 编码检测：未指定 → chardet 自动检测
                 if "encoding" not in kwargs and file_arg is not None:
-                    try:
-                        from services.agent.data_query_cache import detect_encoding
-                        enc = detect_encoding(str(file_arg))
-                        if enc.lower() not in ("utf-8", "ascii"):
-                            kwargs["encoding"] = enc
-                    except Exception:
-                        pass
+                    from services.sandbox.input_checks import detect_encoding
+                    enc = detect_encoding(str(file_arg))
+                    if enc is None:
+                        warnings = _read_warnings.get()
+                        if warnings is not None and not warnings.closed:
+                            warnings.ambiguous_encoding = True
+                        else:
+                            import warnings as _warnings
+                            _warnings.warn("CSV 编码不确定，请核对原文并指定 encoding", UserWarning)
+                    elif enc.lower() not in ("utf-8", "ascii"):
+                        kwargs["encoding"] = enc
                 # ③ 分隔符检测：未指定 → csv.Sniffer
                 retry_sample = None
                 if "sep" not in kwargs and "delimiter" not in kwargs and file_arg is not None:
@@ -431,8 +455,18 @@ def _build_sandbox_globals(workspace_dir: str, staging_dir: str, output_dir: str
                             if sep and sep != ",":
                                 kwargs["sep"] = sep
                 # ④⑤⑥ 读取 + 限行提示（含 UnicodeDecodeError 降级 GBK）
+                def read(options):
+                    if chunk is not None:
+                        from services.sandbox.csv_chunks import CsvChunks
+                        return CsvChunks(original_fn, file_arg, options, _read_warnings.get())
+                    if (options.get("nrows", _DEFAULT_NROWS) is None
+                            and isinstance(file_arg, (str, PurePath))):
+                        from services.sandbox.csv_chunks import read_complete
+                        return read_complete(original_fn, file_arg, options)
+                    return _nrows_read(original_fn, args, options)
+
                 try:
-                    return _nrows_read(original_fn, args, kwargs.copy())
+                    return read(kwargs.copy())
                 except UnicodeDecodeError:
                     if "encoding" in kwargs:
                         raise
@@ -447,7 +481,7 @@ def _build_sandbox_globals(workspace_dir: str, staging_dir: str, output_dir: str
                         sep = _csv_sample_sep(sample, check=True, full=full)
                         if sep and sep != ",":
                             retry["sep"] = sep
-                return _nrows_read(original_fn, args, retry)
+                return read(retry)
             return wrapper
 
         class _PandasProxy:
@@ -513,10 +547,6 @@ def _build_sandbox_globals(workspace_dir: str, staging_dir: str, output_dir: str
     g["_emit_buffer"] = []  # _exec_code 每次执行前 clear,收尾时读
     install_emit_in_globals(g, g["_emit_buffer"])
 
-    # V3.3: 删除 safe_float / safe_int 注入 — 清洗职责完全归 cleaning 层
-    # ragged 列在 file_analyze 阶段已预清洗为 {col}_num 干净 float 列
-    # LLM 直接用 _num 列,沙盒不需要清洗能力
-
     # 自动 hook(行业范本):plt.show() / plotly fig.show() / altair Chart 无感 emit
     # 让 LLM 不显式调 emit 也能自动渲染(对标 matplotlib_inline post_execute)
     try:
@@ -551,6 +581,8 @@ def _exec_code(
         # 复制过的上下文仍可能持有本次对象，先关闭再恢复上层绑定。
         warnings.closed = True
         _read_warnings.reset(token)
+        for reader in warnings.pending:
+            reader.close()
 
     if status == "ok":
         hints = []
@@ -558,6 +590,10 @@ def _exec_code(
             hints.append("本次至少一个输入大于 500 MiB。")
         if warnings.limited:
             hints.append("本次至少一次读取达到 2,000 行限制，是否还有后续行未知。")
+        if warnings.ambiguous_encoding:
+            hints.append("CSV 编码不确定，已按 UTF-8 或 GBK 严格解码，请核对中文并按原件指定 encoding。")
+        if warnings.pending:
+            hints.append("本次至少一次 CSV 分块读取未确认到达文件末尾，不可据此认定已读全。")
         if hints:
             stdout = "\n".join([*hints, stdout])
     return status, stdout, payloads

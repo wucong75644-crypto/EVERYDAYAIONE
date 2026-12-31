@@ -20,7 +20,7 @@ _OWNERS = {
     'restore_file': file_sandbox, 'agent_reach': general,
     'list_personal_skills_for_edit': skills, 'get_personal_skill_for_edit': skills,
     'generate_image': media, 'generate_video': media,
-    'web_search': general, 'file_search': file_sandbox, 'file_analyze': file_sandbox,
+    'web_search': general, 'file_search': file_sandbox, 'code_execute': file_sandbox,
     'file_delete': file_sandbox, 'manage_scheduled_task': task, 'prepare_skill_draft': skills,
 }
 
@@ -61,17 +61,23 @@ def _sample(name, action, parameters):
     if name == 'web_search':
         query = '查询2026年12月国家统计局官网发布的工业数据'
         return Example({'query': query}, {'q': query}, 'q', '完整保留日期、来源和查询条件。', '搜索结果、来源及未解决事项')
+    if name == 'code_execute':
+        code = "path = '报表/销售明细.csv'\nprint(sum(len(part) for part in pd.read_csv(path, chunksize=50000)))"
+        valid = dict(code=code, description='分块统计销售明细数据行数')
+        return Example(valid, dict(valid, code=[code]), 'code',
+                       '代码须为单个字符串。替换为本轮实际可读的完整相对路径，不要传文件编号。',
+                       '分块迭代到末尾后打印数据行数。提前结束或读取失败时不能声称已读全')
     if name == 'file_search':
         return Example({'keyword': '销售明细'}, {'keyword': ['销售明细']}, 'keyword',
                        'keyword 是文件名关键词字符串，不接收列表。',
                        '获准范围内的定位信息。命中表格不代表已读内容，文件名不能证明是汇总还是逐单明细。')
-    if name in {'file_analyze', 'file_delete'}:
-        field = 'file_id' if name == 'file_analyze' else 'file_ids'
+    if name == 'file_delete':
+        field = 'file_ids'
         valid = next((row for row in parameters.get('examples', ()) if field in row), None)
         if not valid:
             return None
         return Example(valid, {field: 'invalid'}, field, '只使用实际提供的文件标识，示例不代表真实文件或授权。',
-                       '数据结构及治理结果。例如可据新明细生成月报，或复用同版本同范围的已有月报' if name == 'file_analyze' else '须确认，按实际删除回执核实结果')
+                       '须确认，按实际删除回执核实结果')
     if name == 'manage_scheduled_task':
         if action == 'create':
             definition = dict(name='每日提醒', prompt='提醒检查日程', schedule_type='daily', time_str='08:00')
@@ -115,7 +121,7 @@ def _native_accepts(name, args, parameters):
         elif name == 'manage_scheduled_task':
             from services.scheduler.task_definition_input import validate_task_parameters
             validate_task_parameters(decoded, parameters)
-        elif name in {'file_analyze', 'file_delete'}:
+        elif name == 'file_delete':
             from services.tools.file_calls import validate_selectors
             validate_selectors(decoded)
     except ValueError:

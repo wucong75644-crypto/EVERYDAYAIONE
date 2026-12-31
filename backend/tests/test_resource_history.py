@@ -18,25 +18,31 @@ from tests.test_resource_scope_continuity import empty, reference
     ("id", "RESOURCE_NOT_FOUND"),
     ("directory", "RESOURCE_NOT_FILE"),
     ("changed", "RESOURCE_CHANGED"),
+    ("conflicting", "RESOURCE_SELECTOR_CONFLICT"),
 ])
 async def test_resource_receipt_cannot_authorize_reselection(fixture, case, code):
     e, _, create = fixture
     empty(e)
-    args = {"scope": "workspace", "path": "report.csv"}
+    args = {"files": ["report.csv"]}
     if case == "id":
-        args = {"scope": "workspace", "file_id": compute_fid(e.org_id, "gone.csv")}
+        args = {"file_ids": [compute_fid(e.org_id, "gone.csv")]}
     elif case == "directory":
         create("one/folder.csv/data.csv")
-        args["path"] = "one/folder.csv"
+        args["files"] = ["one/folder.csv"]
+    elif case == "conflicting":
+        original = create("selected.csv")
+        other = create("other.csv")
+        from services.file_resources import FileTargetResolver
+        args = {"resource_refs": [FileTargetResolver(e).reference(original)], "files": [other.name]}
     elif case == "changed":
         path = create("report.csv")
         found = await e.execute("file_search", {"scope": "workspace", "keyword": "report.csv"})
-        args = {"resource_ref": reference(found.summary)}
+        args = {"resource_refs": [reference(found.summary)]}
         path.write_text("updated contents")
 
-    live = await e.tool_runtime.execute("file_analyze", args, call_id="old")
+    live = await e.tool_runtime.execute("file_delete", args, call_id="old")
     assert live.error.kind == code
-    binding = dict(call=ToolCall("old", "file_analyze", live.audit["args"]),
+    binding = dict(call=ToolCall("old", "file_delete", live.audit["args"]),
                    context=e.tool_runtime.context(), decision=live.decision)
     payload = encode_result(live)
     restored = restore_result(payload, **binding)
@@ -46,10 +52,10 @@ async def test_resource_receipt_cannot_authorize_reselection(fixture, case, code
     assert restored.chargeable_tokens == live.chargeable_tokens == 0
     from services.tools.result_payload import ToolPayloadError
     with pytest.raises(ToolPayloadError, match="tool_payload_origin_mismatch"):
-        ActorToolLifecycle._replayed(payload, **{**binding, "call": ToolCall("other", "file_analyze", live.audit["args"])})
+        ActorToolLifecycle._replayed(payload, **{**binding, "call": ToolCall("other", "file_delete", live.audit["args"])})
     with pytest.raises(PermissionError, match="ACTOR_TOOL_INVOCATION_RESULT_NOT_COMPLETED"):
         ActorToolLifecycle._replayed(payload, **binding)
-    e._handlers["file_analyze"].assert_not_awaited()
+    e._handlers["file_delete"].assert_not_awaited()
     assert classify_tool_result(restored, "error") == ResultClass.FATAL
     for message in ("", "try another file", "权限不足", "not found", "请提供文件"):
         error = replace(live.error, message=message)
@@ -60,7 +66,7 @@ async def test_resource_receipt_cannot_authorize_reselection(fixture, case, code
 async def test_resource_recovery_requires_consistent_current_evidence(fixture):
     e, _, _ = fixture
     empty(e)
-    live = await e.tool_runtime.execute("file_analyze", {"path": "permission.csv", "scope": "workspace"})
+    live = await e.tool_runtime.execute("file_search", {"path": "permission.csv", "scope": "workspace"})
     assert classify_tool_result(live, "error") == ResultClass.RETRYABLE
     error = replace(live.error, message="try again")
     for invalid in (
@@ -80,16 +86,16 @@ async def test_resource_recovery_requires_consistent_current_evidence(fixture):
         )),
     ):
         assert classify_tool_result(invalid, "error") == ResultClass.FATAL
-    e._handlers["file_analyze"].assert_not_awaited()
+    e._handlers["file_search"].assert_not_awaited()
 
 
 async def test_legacy_receipt_without_public_code_keeps_generic_failure_contract(fixture):
     e, _, _ = fixture
     empty(e)
-    result = await e.tool_runtime.execute("file_analyze", {"path": "report.csv", "scope": "workspace"})
+    result = await e.tool_runtime.execute("file_search", {"path": "report.csv", "scope": "workspace"})
     payload = encode_result(result)
     payload["tool_result"].pop("public_error_code")
-    old = restore_result(payload, call=ToolCall("old", "file_analyze", {}),
+    old = restore_result(payload, call=ToolCall("old", "file_search", {}),
                          context=e.tool_runtime.context(), decision=result.decision)
     assert old.error.kind == "TOOL_EXECUTION_FAILED"
     assert old.error.retry_context is None
@@ -110,28 +116,28 @@ async def test_scheduled_live_selection_before_unique_target(fixture, monkeypatc
     create("y.csv")
     create("z.csv")
     e.execution_mode, e.task_id = "scheduled", "task1"
-    e.allowed_tool_names = {"file_analyze"}
-    e.tool_policy_snapshot = {"version": 1, "allowed_tools": ["file_analyze"]}
+    e.allowed_tool_names = {"file_search"}
+    e.tool_policy_snapshot = {"version": 1, "allowed_tools": ["file_search"]}
     e.resource_access_boundary = grant(directories=(".",))
     loop, ctx = loop_for(e)
     monkeypatch.setattr("services.agent.stop_policy.synthesize_wrap_up", AsyncMock(return_value="stop"))
     good = {"scope": "workspace", "path": "y.csv"}
-    bad = {"scope": "workspace", "file_id": compute_fid(e.org_id, "y.csv"), "path": "z.csv"}
+    bad = {"scope": "workspace", "path": "missing.csv"}
     if case == "ambiguous":
         create("one/x.csv")
         create("two/x.csv")
         bad = {"scope": "workspace", "path": "x.csv"}
     choices = [bad, bad, good] if case == "repeat" else [bad, good]
     loop._stream_one_turn = AsyncMock(side_effect=[
-        ({0: tc("file_analyze", args, str(i))}, "", 1, 1, 1) for i, args in enumerate(choices)
+        ({0: tc("file_search", args, str(i))}, "", 1, 1, 1) for i, args in enumerate(choices)
     ] + [({}, "done", 1, 1, 1)])
     result = await loop.run([], e.tool_runtime.advertised(), [], ctx, ExecutionBudget(max_turns=8))
     first = next(m["content"] for m in ctx.messages if m["role"] == "tool")
-    assert ("RESOURCE_AMBIGUOUS" if case == "ambiguous" else "RESOURCE_SELECTOR_CONFLICT") in first
+    assert ("RESOURCE_AMBIGUOUS" if case == "ambiguous" else "RESOURCE_NOT_FOUND") in first
     if case == "correct":
         assert result.text == "done"
-        e._handlers["file_analyze"].assert_awaited_once()
+        e._handlers["file_search"].assert_awaited_once()
     else:
         assert result.stop_reason == ("resource_access_blocked" if case == "repeat" else "wrap_up_failure")
         assert loop._stream_one_turn.await_count == (2 if case == "repeat" else 1)
-        e._handlers["file_analyze"].assert_not_awaited()
+        e._handlers["file_search"].assert_not_awaited()

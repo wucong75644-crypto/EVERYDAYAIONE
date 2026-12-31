@@ -2,9 +2,7 @@
 import asyncio
 import json
 from datetime import datetime
-from pathlib import Path
 
-from services.agent.original_file_analysis import analyze_original
 from services.conversation_execution import GenerationOutcome
 from services.file_resources import FileReferenceCodec
 from services.workspace_coordination import workspace_lock
@@ -96,28 +94,22 @@ class RestrictedTurn:
 
     async def offers(self):
         context = await self.authorize()
-        tools = {}
-        for name, args in [('file_analyze', {'path': self.path}),
-                           ('code_execute', {'code': 'print(1)', 'description': '读取本次原件'})]:
-            if self.policy.decide(name, context, args).outcome != 'allow':
-                continue
-            fn = self.registry.get(name).to_schema()['function']
-            if name == 'file_analyze':
-                fn['description'] = '只读本次选定表格的结构和有限样本，不生成转换文件。'
-                fn['parameters'] = dict(type='object', additionalProperties=False, required=['path'],
-                                        properties={'path': {'type': 'string', 'enum': [self.path]}})
-            else:
-                fn['description'] = ('在独立 Python 内核中只读指定原件。工作区相对路径为 '
-                                     + json.dumps(self.path, ensure_ascii=False)
-                                     + '。每次执行独立，不复用变量，不联网、不写回、不交付文件。用 print 返回分析结果。')
-                fn['parameters']['additionalProperties'] = False
-            tools[name] = dict(type='function', function=fn)
-        return tools
+        name = 'code_execute'
+        args = {'code': 'print(1)', 'description': '读取本次原件'}
+        if self.policy.decide(name, context, args).outcome != 'allow':
+            return {}
+        fn = self.registry.get(name).to_schema()['function']
+        fn['description'] = ('在独立 Python 内核中只读指定原件。工作区相对路径为 '
+                             + json.dumps(self.path, ensure_ascii=False)
+                             + '。可用预置 pd.read_csv，默认限行，统计全表可遍历 chunksize 分块或用 nrows=None，须核实读取范围。'
+                               '每次执行独立，不复用变量，不联网、不写回、不交付文件。用 print 返回分析结果。')
+        fn['parameters']['additionalProperties'] = False
+        return {name: dict(type='function', function=fn)}
 
     async def run_call(self, row, offers):
         name, key = row['name'], row['id']
         denied = {'submission_state': 'not_dispatched'}
-        if name not in offers:
+        if name != 'code_execute' or name not in offers:
             return dict(denied, code='TOOL_NOT_OFFERED')
         try:
             args = decode_tool_arguments(row['arguments'])
@@ -135,18 +127,13 @@ class RestrictedTurn:
                                         tool_name=name, args_hash=hash_tool_arguments(args))
         if begin.get('outcome') != 'execute':
             raise RuntimeError('SINGLE_FILE_ORIGINAL_OPERATION_ONLY')
-        if name == 'file_analyze':
-            if not await self.claim_once(key):
-                raise PermissionError('SINGLE_FILE_CLAIM_DENIED')
-            result = await asyncio.to_thread(analyze_original, await self.read(), Path(self.path).suffix)
-        else:
-            self.code_args = args
-            kernel = SingleFileKernel(self.boundary, root(self.user, self.org), self.grant['resource_version'],
-                                      self.verify_kernel, self.claim_once, version=self.version)
-            result = await kernel.execute(args['code'], key)
+        self.code_args = args
+        kernel = SingleFileKernel(self.boundary, root(self.user, self.org), self.grant['resource_version'],
+                                  self.verify_kernel, self.claim_once, version=self.version)
+        result = await kernel.execute(args['code'], key)
         await self.authorize()
         phase = ((result.metadata or {}).get('code_execution') or {}).get('phase')
-        ok = result.status == 'success' and (name == 'file_analyze' or phase == 'finished')
+        ok = result.status == 'success' and phase == 'finished'
         await asyncio.to_thread(self.ledger.complete, **operation, status='succeeded' if ok else 'uncertain',
                                 result={'status': 'completed' if ok else 'unconfirmed'})
         if not ok:

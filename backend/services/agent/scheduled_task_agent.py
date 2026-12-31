@@ -189,9 +189,6 @@ class ScheduledTaskAgent:
                     )
                 )
 
-            if not policy.managed_capabilities:
-                model_gateway = open_session()
-
             # 6. 创建 ToolExecutor
             from services.agent.tool_executor import ToolExecutor
             executor = ToolExecutor(
@@ -221,9 +218,14 @@ class ScheduledTaskAgent:
                 and not any(c in source for c in ":\\*?[]\x00")
             )
             from services.scheduler.scheduled_task_workflow import bind_scheduled_catalog
-            if not await bind_scheduled_catalog(executor, raw_policy):
+            # Never silently drop a retired tool from a previously approved mixed plan.
+            if (not await bind_scheduled_catalog(executor, raw_policy)
+                    or any(executor.tool_runtime.registry.get(name) is None
+                           for name in policy.allowed_tools | policy.required_tools)):
                 return ScheduledTaskResult(text="任务工具版本或授权已变化，需重新确认", status="error",
                                            error_message="execution_authorization_unavailable")
+            if not policy.managed_capabilities:
+                model_gateway = open_session()
             all_tools = executor.tool_runtime.advertised(policy.allowed_tools)
             if not all_tools and policy.allowed_tools:
                 return ScheduledTaskResult(text="任务授权已不可用，工具未执行", status="error",

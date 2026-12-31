@@ -1,18 +1,17 @@
 """
 文件操作工具定义
 
-file_search 仅定位文件；file_analyze 单独治理表格并转 staging。
+file_search 定位文件，表格分析由获准的代码环境执行。
 file_search 命中图片时直接返回多模态（FileReadResult type=image）。
 restore_file 恢复文件。
 """
 
 from typing import Any, Dict, List, Set
 
-from config.file_call_contract import FILE_ANALYZE_SELECTOR_GUIDANCE, FILE_LISTING_GUIDANCE
+from config.file_call_contract import FILE_LISTING_GUIDANCE
 
 FILE_INFO_TOOLS: Set[str] = {
     "file_search",
-    "file_analyze",
     "file_delete",
     "restore_file",
 }
@@ -34,15 +33,6 @@ FILE_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "record_id": {"type": "integer"},
         },
     },
-    "file_analyze": {
-        "required": [],
-        "properties": {
-            "resource_ref": {"type": "string"},
-            "file_id": {"type": "string"},
-            "path": {"type": "string"},
-            "scope": {"type": "string", "enum": ["current", "workspace"]},
-        },
-    },
     "file_delete": {
         "required": [],
         "properties": {
@@ -58,7 +48,7 @@ FILE_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
 }
 
 def build_file_tools() -> List[Dict[str, Any]]:
-    """构建文件操作工具定义（file_search / file_analyze / file_delete / restore_file）"""
+    """构建文件操作工具定义（file_search / file_delete / restore_file）"""
     tools = [
         {
             "type": "function",
@@ -72,8 +62,8 @@ def build_file_tools() -> List[Dict[str, Any]]:
                     "普通聊天默认检索获准工作区，其中包含本轮和历史聊天上传文件。只有用户明确限定本轮附件时才用 scope=current。"
                     "只查文件是否存在、文件数或相对路径时，可直接按命中项回答。结果不完整时注明已查范围。\n"
                     "列表仅定位文件，不能据此判断画面。看图时用 path 原样复制单张图片的工作区相对路径，收到图片后再判断。\n"
-                    "多个候选按文件编号与路径区分；新搜索返回的 resource_ref 可直接用作后续工具的文件选择器，"
-                    "已有附件 ID 则直接使用 ID，不再拼写文件名。\n"
+                    "多个候选按文件编号与路径区分。resource_ref 和附件 ID 仅供声明接受对应引用的工具使用。"
+                    "读取表格时，获准的 code_execute 使用命中行的完整相对路径；搜索不会加载数据。\n"
                     + FILE_LISTING_GUIDANCE
                 ),
                 "parameters": {
@@ -100,51 +90,6 @@ def build_file_tools() -> List[Dict[str, Any]]:
                             "description": (
                                 "可省略。普通聊天默认 workspace，检索获准工作区及其中的聊天历史附件；"
                                 "current 仅本轮附件，只在用户明确限定时使用。定时/预检任务仍受原授权资源范围约束。"
-                            ),
-                        },
-                    },
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "file_analyze",
-                "description": (
-                    "表格分析：读取数据文件（.xlsx/.xls/.csv/.tsv）并整份暂存，生成 Parquet 缓存。分析可能仅覆盖部分数据，以回执标明的范围为准。\n"
-                    "自动处理多级表头、合并单元格、表头偏移、特殊行检测，"
-                    "内部暂存完整的源文件快照，可登记文件索引。仅在获准处理整份文件时使用。\n\n"
-                    "When to use:\n"
-                    "- 需要核对表头、字段、行数、样本或表内数据时进行首次治理。attachments 中 status=raw 仅表示尚未处理。\n"
-                    "- 仅整区读权下可返回 Parquet 路径。单件授权只返回分析结果，不提供缓存路径。若回执已满足需求，无需另行调用工具。复用回执中的 Parquet 路径前，核对文件版本、授权和覆盖范围。\n\n"
-                    "When NOT to use:\n"
-                    "- 只允许读取表头、指定工作表或单元格时，无法限定读取范围。\n"
-                    "- 不支持图片（.png/.jpg/.jpeg/.gif/.webp/.bmp）、PDF、Word、PPT 或普通文本。\n\n"
-                    "Returns: 列名、数据类型、行数、样本数据、Parquet 缓存相对路径。\n"
-                    "多表分类可能排除汇总表等，按实际合并范围解读。已有同版本、同范围的可用结果时可复用。\n"
-                    + FILE_ANALYZE_SELECTOR_GUIDANCE
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "resource_ref": {
-                            "type": "string", "description": "file_search 返回的资源引用，原样传入；可自动确定位置，系统仍检查当前动作权限。文件变化后需重新搜索。",
-                        },
-                        "file_id": {
-                            "type": "string",
-                            "pattern": "^fid_[a-z0-9]{8}$",
-                            "description": "文件 ID（fid_xxx），从历史文件目录或 <attachments> 的 <id> 原样传入。新搜索结果优先使用 resource_ref。",
-                        },
-                        "path": {
-                            "type": "string",
-                            "description": "（兼容老协议）文件名或相对路径。与其他选择器同时提供时必须指向同一文件。",
-                        },
-                        "scope": {
-                            "type": "string",
-                            "enum": ["current", "workspace"],
-                            "description": (
-                                "省略时根据已验证资源引用或本轮明确浏览范围定位，无绑定时为 current；显式 current 不扩大。用户指定工作区文件时"
-                                "才使用 workspace。"
                             ),
                         },
                     },

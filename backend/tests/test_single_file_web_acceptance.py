@@ -1,5 +1,6 @@
 """Offline Web → selected original → private stream → result/revoke contract."""
 import asyncio
+import json
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -9,6 +10,7 @@ from fastapi import FastAPI, Response
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from tests.test_single_file_kernel import manager, staged_csv  # noqa: F401
 from api.routes import single_file_turn as web
 from core.config import get_settings
 from core.exceptions import AppException
@@ -58,7 +60,7 @@ def test_selected_request_cannot_degrade_to_normal_chat(selected):
         files.prepare_grant(db, ctx, 'c', ref, NS(request_id='req'))
 
 
-async def test_private_file_analysis_stream_and_result(selected, monkeypatch):
+async def test_private_file_analysis_stream_and_result(selected, monkeypatch, staged_csv):
     ctx, db, path, ref = selected
     grant = files.prepare_grant(db, ctx, 'c', ref, NS(request_id='req'))
     grant.update(outcome='active', workspace_mode=files.MODE, task_id='task', conversation_id='c',
@@ -90,10 +92,12 @@ async def test_private_file_analysis_stream_and_result(selected, monkeypatch):
         monkeypatch.setattr(module, 'scope_database', lambda client, *_: client)
     monkeypatch.setattr(PermissionChecker, 'check_many', AsyncMock(return_value=set()))
     async def stream_chat(messages, tools, **kwargs):
-        assert {tool['function']['name'] for tool in tools} == {'file_analyze', 'code_execute'}
+        assert {tool['function']['name'] for tool in tools} == {'code_execute'}
         if messages[-1]['role'] == 'user':
-            yield StreamChunk(tool_calls=[ToolCallDelta(0, 'call', 'file_analyze',
-                                                        '{"path":"sample.csv"}')], finish_reason='tool_calls')
+            args = json.dumps({"code": "print(pd.read_csv('sample.csv').to_string(index=False))",
+                               "description": "读取表格"})
+            yield StreamChunk(tool_calls=[ToolCallDelta(0, 'call', 'code_execute', args)],
+                              finish_reason='tool_calls')
         else:
             assert messages[-1]['role'] == 'tool' and 'Alice' in messages[-1]['content']
             yield StreamChunk(content='Alice 42', finish_reason='stop', credits_consumed=1)
@@ -183,3 +187,11 @@ async def test_actor_enqueue_carries_private_grant_separately(selected, monkeypa
     assert data['request_params']['workspace_mode'] == files.MODE
     assert data['external_task_id'] == metadata.client_task_id
     assert ref not in str(data)
+
+
+@pytest.mark.asyncio
+async def test_stale_offer_is_rejected_before_ledger():
+    turn = object.__new__(session.RestrictedTurn)
+    row = dict(name='file_analyze', id='stale', arguments='{}')
+    assert await turn.run_call(row, {'file_analyze': {}}) == {
+        'submission_state': 'not_dispatched', 'code': 'TOOL_NOT_OFFERED'}

@@ -27,12 +27,13 @@ for before, after in (
     ("以下函数已注入当前 kernel 的全局作用域，直接调用，无需 import；它们不是 chat_tools 模块。",
      "以下 emit_* 是 code_execute 的 code 内置函数，已注入当前 kernel 的全局作用域，仅在 Python 代码中调用，无需 import，不是独立工具或 chat_tools 模块。"),
     ("CLEAN DATA\n",
-     "本轮获准执行代码、读取授权覆盖整个工作区且有真实可读路径时，可直接用 Python 读取原件分析，无需先调用 file_analyze。"
+     "本轮获准执行代码、读取授权覆盖整个工作区且有真实可读路径时，可直接用 Python 读取原件分析。"
      "文件 ID 和资源引用不是路径，不得绕过局部读取限制。\n"
      "预注入的 pd.read_excel、pd.read_csv 省略 nrows 时默认最多读取 2000 行，恰好 2000 行不能判断是否读全。"
-     "nrows=None 只取消此行数限制。可按格式选择分批处理，超出直接处理能力时再考虑用可承载的 file_analyze 辅助转换，按需计算。"
-     "转换仍可能耗尽内存，以下 _num、_date 列以实际转换结果为准。\n"
-     "Excel 多表按每表限行，工作表名须准确，表头按读取参数解析。预置 pd.read_csv 目前不支持 chunksize 或 iterator=True。另行导入的 pandas 按原生规则读取。原件列以实际读取为准。\n"
+     "nrows=None 只取消此行数限制。Excel 原件限 100 MiB，多表按每表限行，核对工作表和表头。另行导入的 pandas 按原生规则读取。\n"
+     "大型 CSV 可在同一次执行中用 for part in pd.read_csv(path, chunksize=50000): 分块累计至末尾，"
+     "显式分块不受默认预览行数限制，支持 usecols、dtype、encoding、单字符 sep，要求各记录列数一致。"
+     "大表全量聚合也可用预置受限连接 duckdb.default_connection.execute('SELECT count(*) FROM read_csv_auto(?)', [path]).fetchone()。分块节省内存，仍受单次执行时限约束。全量结论须覆盖至文件末尾，不跳过坏行，不将最大值当末行。解析报错时核对编码、分隔符、引号和换行；遇到超时或部分结果需说明未核实的范围。\n"
      "全量统计先核对工作表、覆盖范围和真实列名。已有同版本且范围足够的授权 Parquet 时，优先复用，"
      "大表可用 DuckDB 1.2.2 按需选列、筛选、聚合，不把样本当全量。路径用参数绑定，例如\n"
      "  con = duckdb.default_connection  # 使用预置的受限连接，path 取自可读回执\n"
@@ -41,10 +42,10 @@ for before, after in (
      "列名和别名用双引号，别名显式写 AS。不要写 SELECT sum(x) total 这类省略 AS 的形式，别名可能与关键字冲突。"
      "遇到错误按实际异常和行号修正，先确认依赖变量是否仍在，不重复执行已完成的写入。\n"
      "CLEAN DATA\n"),
-    ("ragged 列(金额+%混合)已在 file_analyze 阶段预清洗为 {列名}_num float 列。",
-     "若 file_analyze 转换结果含 {列名}_num 列，先核对数值类型和单位再计算。"),
-    ("日期混乱列同样预清洗为 {列名}_date datetime 列。",
-     "若转换结果含 {列名}_date 列，先核对日期类型和缺失值再使用。"),
+    ("ragged 列(金额+%混合)已在 file_analyze 阶段预清洗为 {列名}_num float 列。\n"
+     "  X_num 示例:df['X_num'].sum() 像普通 float 列。\n"
+     "  日期混乱列同样预清洗为 {列名}_date datetime 列。",
+     "按实际列检查数值类型、单位、日期和缺失值，保留编号前导零时指定 dtype=str。"),
     ('cwd=/workspace,执行超时 120 秒。',
      'cwd=/workspace,可用执行时间受沙盒配置、单工具时限和本轮剩余预算共同限制，长任务请分步执行。'),
     ('同一内核中变量、import、DataFrame 跨调用保留。',
@@ -83,20 +84,28 @@ _crawler_fields['keywords']['description'] = '可向目标平台公开发送的�
 _crawler_fields['max_results']['description'] = '本次最多返回的条数（默认10，最大30，还受服务配置限制），不限制外部抓取量。'
 FILE_SEARCH_UPGRADE = json.loads((Path(__file__).parent / 'fixtures/file_search_protocol_08_schema.json').read_text())
 FILE_SELECTOR_UPGRADE = json.loads((Path(__file__).parent / 'fixtures/file_selector_contract_upgrade.json').read_text())
-# Keep the captured schemas intact. Only search and analysis guidance changes.
+# Apply the retirement only to the captured catalog views where it was present.
+RETIRED = "file_analyze"
+del FILE_SELECTOR_UPGRADE[RETIRED]
+RETIRED_SPEC = BASELINE["specs"].pop(RETIRED)
+del BASELINE["planner"][RETIRED]
+for _names in (*BASELINE["handlers"].values(), BASELINE["phase"]["erp"], BASELINE["phase"]["computer"]):
+    _names.remove(RETIRED)
+for _modes in BASELINE["helpers"].values():
+    for _key in ("chat", "core", "ask", "auto", "plan"):
+        _modes[_key].remove(RETIRED)
+_knowledge = BASELINE["specs"]["search_knowledge"]["schema"]["function"]
+_knowledge["description"] = _knowledge["description"].replace(
+    "file_search + file_analyze + code_execute", "按需用 file_search 定位，获准后用 code_execute 读取")
 for _schema, _before, _after in (
     (FILE_SEARCH_UPGRADE, '分析表格时，历史目录用对应 file_id，新搜索优先使用对应 read_call 中的 resource_ref。签名引用和 read_call ',
-     '读取表格时，历史目录用对应 file_id，新搜索优先使用目标行的 resource_ref。签名引用和调用示例 '),
+     '读取时核对同一行的完整相对路径。文件编号和资源引用不是路径。签名引用和调用示例 '),
     (FILE_SEARCH_UPGRADE,
      '列表仅定位文件，不能据此判断画面。看图时用 path 原样复制单张图片的工作区相对路径，收到图片后再分析。',
      '只查文件是否存在、文件数或相对路径时，可直接按命中项回答。结果不完整时注明已查范围。\n'
      '列表仅定位文件，不能据此判断画面。看图时用 path 原样复制单张图片的工作区相对路径，收到图片后再判断。'),
     (FILE_SEARCH_UPGRADE, 'resource_ref 可直接用于分析或删除，', 'resource_ref 可直接用作后续工具的文件选择器，'),
-    (FILE_SELECTOR_UPGRADE['file_analyze'],
-     '读取数据文件', '表格分析：读取数据文件'),
-    (FILE_SELECTOR_UPGRADE['file_analyze'],
-     'attachments 中 status=raw 的 .xlsx/.xls/.csv/.tsv 文件首次治理',
-     '需要核对表头、字段、行数、样本或表内数据时进行首次治理。attachments 中 status=raw 仅表示尚未处理。'),
+    (FILE_SEARCH_UPGRADE, '多个候选按文件编号与路径区分；新搜索返回的 resource_ref 可直接用作后续工具的文件选择器，已有附件 ID 则直接使用 ID，不再拼写文件名。', '多个候选按文件编号与路径区分。resource_ref 和附件 ID 仅供声明接受对应引用的工具使用。读取表格时，获准的 code_execute 使用命中行的完整相对路径；搜索不会加载数据。'),
 ):
     _description = _schema['function']['description']
     assert _description.count(_before) == 1
@@ -140,36 +149,6 @@ def _knowledge_guidance_upgrade(value):
         for v in value:_knowledge_guidance_upgrade(v)
 _knowledge_guidance_upgrade(BASELINE)
 _knowledge_guidance_upgrade(ERP_SCOPE_UPGRADE)
-
-# Only the example wording changes. Keep the frozen selector rules and full schema checks.
-_OLD_ANALYZE_HINT = 'file_analyze 读取历史目录或本轮附件时用对应 file_id，'
-_NEW_ANALYZE_HINT = '确需读取表格结构、样本或表内数据时可用 file_analyze。' + _OLD_ANALYZE_HINT
-_analyze_function = FILE_SELECTOR_UPGRADE['file_analyze']['function']
-assert _analyze_function['description'].count(_OLD_ANALYZE_HINT) == 1
-_analyze_function['description'] = _analyze_function['description'].replace(_OLD_ANALYZE_HINT, _NEW_ANALYZE_HINT)
-_analyze_function['description'] = _analyze_function['description'].replace('直接复制其中的', '原样传入其中的')
-for _key in ('resource_ref', 'file_id'):
-    _field = _analyze_function['parameters']['properties'][_key]
-    _field['description'] = _field['description'].replace('原样复制', '原样传入')
-# Pin scope and coverage separately from selector and discovery wording.
-for _before, _after in (
-    ("- 需要 Parquet 路径供 code_execute 中 duckdb/pandas 查询",
-     "- 仅整区读权下可返回 Parquet 路径。单件授权只返回分析结果，不提供缓存路径。若回执已满足需求，无需另行调用工具。复用回执中的 Parquet 路径前，核对文件版本、授权和覆盖范围。"),
-    ("读取数据文件（.xlsx/.xls/.csv/.tsv）的完整结构，自动转为 Parquet 缓存。",
-     "读取数据文件（.xlsx/.xls/.csv/.tsv）并整份暂存，生成 Parquet 缓存。分析可能仅覆盖部分数据，以回执标明的范围为准。"),
-    ("比手动 openpyxl 读取更准确。\n\n",
-     "内部暂存完整的源文件快照，可登记文件索引。仅在获准处理整份文件时使用。\n\n"),
-    ("- 已 status=analyzed 的文件 — 直接用 <parquet> 字段 pd.read_parquet，禁止重复治理\n"
-     "- 图片文件（.png/.jpg/.jpeg/.gif/.webp/.bmp）— 已通过视觉通道注入\n"
-     "- PDF/Word/PPT/文本文件 — 用 code_execute + 对应库读取\n\n",
-     "- 只允许读取表头、指定工作表或单元格时，无法限定读取范围。\n"
-     "- 不支持图片（.png/.jpg/.jpeg/.gif/.webp/.bmp）、PDF、Word、PPT 或普通文本。\n\n"),
-    ("支持扩展名: .xlsx .xls .csv .tsv（其他不支持）\n",
-     "多表分类可能排除汇总表等，按实际合并范围解读。已有同版本、同范围的可用结果时可复用。\n"),
-):
-    assert _analyze_function['description'].count(_before) == 1
-    _analyze_function['description'] = _analyze_function['description'].replace(_before, _after)
-
 
 @pytest.fixture(scope='module', autouse=True)
 def image_upgrade_settings():
@@ -224,15 +203,15 @@ def catalog():
     return build_legacy_catalog()
 
 
-def test_analysis_discovery_does_not_advertise_file_copy(catalog):
+def test_retired_analyzer_is_absent(catalog):
     from services.handlers.chat.content_tools import discover
-    from services.tools.registry import ToolRegistry
     from tests.test_tool_policy import context
 
-    registry = ToolRegistry([catalog.require('file_analyze')])
-    assert discover(context(), '读取数据文件', registry=registry)
-    for term in ('复制', '复制整份文件', '复制文件'):
-        assert not discover(context(), term, registry=registry), term
+    for spec in catalog.specs():
+        assert spec.name != RETIRED
+        assert RETIRED not in str(spec.to_schema())
+    for term in ('读取数据文件', '分析表格', RETIRED):
+        assert not any(item['name'] == RETIRED for item in discover(context(), term))
 
 
 @pytest.mark.parametrize('name', BASELINE['specs'])
@@ -340,7 +319,7 @@ def test_old_imports_signatures_and_constant_values(module):
     for name, signature in BASELINE['modules'][module]['functions'].items():
         assert str(inspect.signature(getattr(current, name))) == signature, (module, name)
     for name, digest in BASELINE['modules'][module]['constants'].items():
-        if module == 'chat_tools' and name == 'IMAGE_AGENT_PROMPT':
+        if (module, name) in {('chat_tools', 'IMAGE_AGENT_PROMPT'), ('file_tools', 'FILE_ANALYZE_SELECTOR_GUIDANCE')}:
             # The retired routing prompt is no longer imported/injected by chat.
             assert not hasattr(current, name)
             continue
@@ -388,6 +367,9 @@ def test_old_imports_signatures_and_constant_values(module):
             value = value.replace(description, TASK_UPGRADE['legacy_guidance'])
             assert CHAT_IMAGE_UPGRADE['current_guidance'] in value
             value = value.replace(CHAT_IMAGE_UPGRADE['current_guidance'], CHAT_IMAGE_UPGRADE['legacy_guidance'])
+            read_guidance = '### code_execute — 工作区表格读取\n使用附件或搜索结果中的完整相对路径。预览不等于全量，按需分块读取并核对总行数。\n\n'
+            assert value.count(read_guidance) == 1
+            value = value.replace(read_guidance, "### file_analyze — 读取数据文件结构\n读取 Excel/CSV 文件的完整结构,自动转为 Parquet 缓存,返回 schema + parquet 相对路径。\n自动处理多级表头、合并单元格、表头偏移、特殊行检测,比手动 openpyxl 读取更准确。\n使用场景: attachments 中 status=raw 的 xlsx/csv 文件必须先调此工具治理。\n完成后下一轮 attachments 自动更新 status=analyzed,带 parquet 字段,\ncode_execute 直接 pd.read_parquet('staging/x.parquet') 即可。\n\n")
             value += IMAGE_AGENT_PROMPT
         if module == 'chat_tools' and name in {'_CORE_TOOLS', '_PLAN_MODE_BLOCKED'}:
             assert 'generate_image' in value and 'image_agent' not in value
@@ -398,9 +380,32 @@ def test_old_imports_signatures_and_constant_values(module):
         if module == 'chat_tools' and name == '_CONCURRENT_SAFE_TOOLS':
             assert 'generate_image' in value and 'generate_video' not in value
             value = sorted(set(value) - {'generate_image'})
-        if module == 'file_tools' and name == 'FILE_ANALYZE_SELECTOR_GUIDANCE':
-            assert value == FILE_SELECTOR_UPGRADE['file_analyze']['function']['description'].splitlines()[-1]
-            value = BASELINE['specs']['file_analyze']['schema']['function']['description'].splitlines()[-1]
+        if ((module == 'chat_tools' and name in {'_CONCURRENT_SAFE_TOOLS', '_CORE_TOOLS'})
+                or (module in {'agent_tools', 'file_tools'} and name in {
+                    'FILE_INFO_TOOLS', 'INFO_TOOLS', 'ALL_TOOLS', 'SYNC_TOOLS'})):
+            assert RETIRED not in value
+            value = sorted([*value, RETIRED])
+        if module in {'agent_tools', 'file_tools'} and name in {'FILE_TOOL_SCHEMAS', 'TOOL_SCHEMAS'}:
+            assert RETIRED not in value
+            value = {**value, RETIRED: RETIRED_SPEC["legacy_validation_schema"]}
+        if module == 'code_tools' and name == 'CODE_ROUTING_PROMPT':
+            assert '- code_execute 可读取已授权的工作区原件并计算，file_search 仅定位文件；业务数据用 fetch_all_pages / erp_*\n' in value
+            value = value.replace('- code_execute 可读取已授权的工作区原件并计算，file_search 仅定位文件；业务数据用 fetch_all_pages / erp_*\n', '- code_execute 只算数据,不取数据(取数据用 file_search / fetch_all_pages / erp_*)\n')
+        if module == 'erp_tools' and name == 'ERP_ROUTING_PROMPT':
+            assert '- code_execute 可读已授权的工作区文件并计算，不直接查询 ERP\n\n' in value
+            value = value.replace('- code_execute 可读已授权的工作区文件并计算，不直接查询 ERP\n\n', '- code_execute 是纯计算沙盒，不能查数据\n\n')
+        if module == 'erp_tools' and name == 'ERP_ROUTING_PROMPT':
+            assert '- **file_search**：定位工作区文件，返回相对路径，不转换文件\n\n' in value
+            value = value.replace('- **file_search**：定位工作区文件，返回相对路径，不转换文件\n\n', '- **file_search**：搜索/准备工作区文件，数据文件自动转 Parquet 存 staging\n\n')
+        if module == 'file_tools' and name == 'FILE_ROUTING_PROMPT':
+            current_line = "- 已授权的表格可用 code_execute 直接读取工作区相对路径。\n"
+            assert value.count(current_line) == 1
+            value = value.replace(current_line, (
+                "- 数据文件(Excel/CSV)用 file_analyze 治理 → 生成 staging/x.parquet\n"
+                "- code_execute 直接读 parquet:\n"
+                "  df = pd.read_parquet('staging/x.parquet')\n"
+                "  或 duckdb.sql(\"SELECT * FROM 'staging/x.parquet'\").df()\n"
+            ))
         if module == 'code_tools' and name == '_DESCRIPTION':
             assert value == CODE_DELIVERY_UPGRADE['function']['description']
             value = BASELINE['specs']['code_execute']['schema']['function']['description']
@@ -649,7 +654,7 @@ def test_legacy_diagnostic_imports_are_compatible_projections(catalog):
                               if s['compatibility_notes']}
     expected_notes.update(COMPATIBILITY_UPGRADE)
     assert _COMPATIBILITY == expected_notes
-    assert set(_EFFECTS) == {'code_execute', 'file_analyze', 'restore_file', 'manage_scheduled_task',
+    assert set(_EFFECTS) == {'code_execute', 'restore_file', 'manage_scheduled_task',
                             'fetch_all_pages', 'get_conversation_context'}
     assert all(value == catalog.require(name).effects for name, value in _EFFECTS.items())
     assert _INTERNAL_SOURCES == {
@@ -671,9 +676,9 @@ importlib.import_module(sys.argv[1])
 from config.chat_tools import get_chat_tools
 from services.tools import build_tool_catalog
 from services.tool_executor import ToolExecutor
-assert len(get_chat_tools('org-a')) == 41
-assert len(build_tool_catalog().specs()) == 45
-assert len(ToolExecutor(None, 'actor-a', 'c1', 'org-a')._handlers) == 45
+assert len(get_chat_tools('org-a')) == 40
+assert len(build_tool_catalog().specs()) == 44
+assert len(ToolExecutor(None, 'actor-a', 'c1', 'org-a')._handlers) == 44
 '''
     run = subprocess.run([sys.executable, '-c', script, first], text=True, capture_output=True, timeout=30)
     assert run.returncode == 0, run.stderr

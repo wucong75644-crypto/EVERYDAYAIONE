@@ -33,8 +33,6 @@ _MISSING = '暂无匹配案例，不能据此推断原调用状态。'
 def _description(name, code):
     if code in FEEDBACK:
         return FEEDBACK[code][1]
-    if name == 'file_analyze' and code == 'RESOURCE_TYPE_UNSUPPORTED':
-        return '格式不支持。仅适用 Excel、CSV、TSV，核对原目标的格式，不凭扩展名替换用户文件。'
     if name in FILE_ACTIONS and code in _FILE:
         return _FILE[code]
     if name == 'save_task_text':
@@ -87,9 +85,6 @@ def recovery_guide(usage, error_code, receipt, *, spec=None):
         page['guidance'] = '请求未受理，核对拒绝原因及实际提交条件。'
     elif state == 'failed':
         page['guidance'] = '执行失败，核对已有结果及实际影响。'
-        if usage['tool'] == 'file_analyze' and error_code == 'TOOL_EXECUTION_FAILED':
-            page['guidance'] += ('例如，已读到汇总表但无可合并明细时可核对工作表类型；实际读取失败时核对来源和可读性。'
-                                 '缺少这些事实时不能断言空表或读取失败。')
     elif error_code == _INVALID:
         _argument_case(page, usage, receipt)
     else:

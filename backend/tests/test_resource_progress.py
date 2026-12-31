@@ -1,4 +1,4 @@
-"""Resource failure attribution, with real Runtime/search and mock analysis IO."""
+"""Resource failure attribution, with real Runtime/search and synthetic files."""
 import asyncio
 from dataclasses import replace
 from types import SimpleNamespace
@@ -19,27 +19,25 @@ def check_feedback(messages):
 
 
 INTERLEAVED = ("a.csv", "y.csv", "b.csv", "z.csv")
-UNSUPPORTED = ("one/x.pdf", "two/x.pdf", "z.csv")
+DISTINCT_PDFS = ("one/x.pdf", "two/x.pdf", "z.csv")
 MISSING = ("a.csv", "b.csv", "c.csv", "d.csv")
 
 
-def model_call(path, i, tool):
+def model_call(path, i):
     if path == "search":
         return tc("file_search", {"scope": "workspace"}, str(i))
     if path == "current":
-        return tc("file_analyze", {"path": "z.csv", "scope": "current"}, str(i))
-    return tc(tool, {"path": path, "scope": "workspace"}, str(i))
+        return tc("file_search", {"path": "z.csv", "scope": "current"}, str(i))
+    return tc("file_search", {"path": path, "scope": "workspace"}, str(i))
 
 
-BOTH_TOOLS = [(tool, sequence) for tool in ("file_analyze", "file_search")
-              for sequence in (INTERLEAVED, ("a.csv", "b.csv", "z.csv"))]
+SEARCH_CASES = [INTERLEAVED, ("a.csv", "b.csv", "z.csv"), DISTINCT_PDFS]
 
 
-@pytest.mark.parametrize("tool,sequence", BOTH_TOOLS + [
-    ("file_analyze", MISSING), ("file_analyze", ("a.csv", "search", "z.csv")),
-    ("file_analyze", ("current", "z.csv")), ("file_analyze", UNSUPPORTED),
+@pytest.mark.parametrize("sequence", SEARCH_CASES + [
+    MISSING, ("a.csv", "search", "z.csv"), ("current", "z.csv"),
 ])
-async def test_scheduled(fixture, monkeypatch, tool, sequence):
+async def test_scheduled(fixture, monkeypatch, sequence):
     from services.agent.execution_budget import ExecutionBudget
     e, _, create = fixture
     empty(e)
@@ -48,14 +46,14 @@ async def test_scheduled(fixture, monkeypatch, tool, sequence):
     create("one/x.pdf")
     create("two/x.pdf")
     e.execution_mode, e.task_id = "scheduled", "task1"
-    e.allowed_tool_names = {"file_search", "file_analyze"}
+    e.allowed_tool_names = {"file_search"}
     e.tool_policy_snapshot = {"version": 1, "allowed_tools": list(e.allowed_tool_names)}
     e.resource_access_boundary = grant(directories=(".",))
     loop, ctx = loop_for(e)
     loop.config = replace(loop.config, max_turns=8)
     monkeypatch.setattr("services.agent.stop_policy.synthesize_wrap_up", AsyncMock(return_value="stop"))
     loop._stream_one_turn = AsyncMock(side_effect=[
-        ({0: model_call(name, i, tool)}, "", 1, 1, 1) for i, name in enumerate(sequence)
+        ({0: model_call(name, i)}, "", 1, 1, 1) for i, name in enumerate(sequence)
     ] + [({}, "done", 1, 1, 1)])
     result = await loop.run([], e.tool_runtime.advertised(), [], ctx, ExecutionBudget(max_turns=8))
     if sequence == MISSING:
@@ -66,20 +64,17 @@ async def test_scheduled(fixture, monkeypatch, tool, sequence):
     assert result.text == "done", result.stop_reason
     if "b.csv" in sequence:
         check_feedback(ctx.messages)
-    if tool == "file_analyze":
-        assert e._handlers[tool].await_count == (2 if "y.csv" in sequence else 1)
+    assert e._handlers["file_search"].await_count == sum(x not in MISSING + ("current",) for x in sequence)
 
 
-@pytest.mark.parametrize("tool,sequence", BOTH_TOOLS + [("file_analyze", UNSUPPORTED)])
-async def test_chat_actor_real_engine_uses_progress_across_model_rounds(fixture, monkeypatch, tool, sequence):
+@pytest.mark.parametrize("sequence", SEARCH_CASES)
+async def test_chat_actor_real_engine_uses_progress_across_model_rounds(fixture, monkeypatch, sequence):
     from services.handlers.chat.execution_engine import _run_loop, ChatExecutionRequest
     from services.handlers.chat.stream_session import StreamTotals
     from services.agent.execution_budget import ExecutionBudget
     from tests.test_tool_production_integration import actor_harness, InvocationStore
     e, _, create = fixture
-    analyze = e._handlers["file_analyze"]
     empty(e)
-    e._handlers["file_analyze"] = AsyncMock(wraps=analyze)
     e.conversation_id, e.task_id = "c1", "task1"
     create("y.csv")
     create("z.csv")
@@ -103,7 +98,7 @@ async def test_chat_actor_real_engine_uses_progress_across_model_rounds(fixture,
         turns += 1
         if turns > len(sequence):
             return "完成", "", [], set()
-        call = model_call(sequence[turns - 1], turns, tool)
+        call = model_call(sequence[turns - 1], turns)
         return "", "", [call], set()
     monkeypatch.setattr("services.handlers.chat.execution_engine._read_turn", model)
     monkeypatch.setattr("services.handlers.chat.execution_engine.compact_tool_context", AsyncMock())
@@ -117,12 +112,11 @@ async def test_chat_actor_real_engine_uses_progress_across_model_rounds(fixture,
     assert turns == len(sequence) + 1
     if "b.csv" in sequence:
         check_feedback(prepared.messages)
-    if tool == "file_analyze":
-        assert e._handlers[tool].await_count == (2 if "y.csv" in sequence else 1)
+    assert e._handlers["file_search"].await_count == sum(x not in MISSING + ("current",) for x in sequence)
 
 
 async def read(e, path):
-    return await e.tool_runtime.execute("file_analyze", {"scope": "workspace", "path": path})
+    return await e.tool_runtime.execute("file_search", {"scope": "workspace", "path": path})
 
 
 @pytest.mark.parametrize("intervening", ["folder", "empty", "other", "restored"])
@@ -141,7 +135,7 @@ async def test_only_live_same_target_success_clears_missing(fixture, intervening
     else:
         result = await read(e, "folder/y.csv")
     assert not result.is_failure
-    assert (await read(e, "./a.csv")).error.kind == "RESOURCE_NOT_FOUND"
+    assert (await read(e, "a.csv")).error.kind == "RESOURCE_NOT_FOUND"
     assert bool(e.tool_runtime.resource_stop_reason) == (intervening != "restored")
 
 
@@ -150,15 +144,15 @@ async def test_distinct_targets_and_manifest(fixture):
     e, files, _ = fixture
     empty(e)
     for path in ("one/a.csv", "two/a.csv", "b.csv"):
-        result = await read(e, path)
+        result = await e.tool_runtime.execute("file_delete", {"files": [path]})
         assert path in result.model_content("chat")
         assert str(files.workspace_root) not in result.model_content("chat")
     assert not e.tool_runtime.resource_stop_reason
     asset = ResourceAsset("a", "b.csv", "b.csv", "text/csv", 4, "")
     e.resource_manifest = replace(e.resource_manifest, assets=(asset,))
-    await read(e, "b.csv")
+    await e.tool_runtime.execute("file_delete", {"files": ["b.csv"]})
     assert not e.tool_runtime.resource_stop_reason
-    await read(e, "b.csv")
+    await e.tool_runtime.execute("file_delete", {"files": ["b.csv"]})
     assert e.tool_runtime.resource_stop_reason
 
 
@@ -167,15 +161,15 @@ async def test_old_reference_tracks_observed_version(fixture):
     empty(e)
     path = create("a.csv")
     found = await e.execute("file_search", {"scope": "workspace", "keyword": "a.csv"})
-    args = {"resource_ref": reference(found.summary)}
+    args = {"resource_refs": [reference(found.summary)]}
     for content in ("changed", "changed again"):
         path.write_text(content)
-        result = await e.tool_runtime.execute("file_analyze", args)
+        result = await e.tool_runtime.execute("file_delete", args)
         assert result.error.kind == "RESOURCE_CHANGED"
         assert not e.tool_runtime.resource_stop_reason
-    await e.tool_runtime.execute("file_analyze", args)
+    await e.tool_runtime.execute("file_delete", args)
     assert e.tool_runtime.resource_stop_reason
-    e._handlers["file_analyze"].assert_not_awaited()
+    e._handlers["file_delete"].assert_not_awaited()
 
 
 async def test_structured_recovery_over_text(fixture):
@@ -191,7 +185,7 @@ async def test_structured_recovery_over_text(fixture):
     assert classify(replace(result, error=replace(result.error, retry_context=None))) == ResultClass.FATAL
     assert classify(replace(result, exception=ValueError("other"))) == ResultClass.FATAL
     e.resource_access_boundary = grant(paths=("allowed.csv",))
-    denied = await read(e, "secret.csv")
+    denied = await read(e, "private/secret.csv")
     assert "secret.csv" not in denied.model_content("chat")
     assert classify(replace(denied, error=replace(denied.error, message="try again"))) == ResultClass.FATAL
     assert e.tool_runtime.resource_stop_reason
@@ -211,7 +205,7 @@ async def test_history_cannot_supply_recovery_authority(fixture):
     }
     assert result.exception._resource_failure_key not in str(payload)
     assert result.exception._resource_failure_key not in result.model_content("chat")
-    restored = restore_result(payload, call=ToolCall("old", "file_analyze", {}),
+    restored = restore_result(payload, call=ToolCall("old", "file_search", {}),
                               context=e.tool_runtime.context(), decision=result.decision)
     assert classify_tool_result(restored, "error") == ResultClass.FATAL
     assert restored.model_content("tool_loop") == result.model_content("tool_loop")

@@ -62,9 +62,9 @@ def test_inline_content_contract():
 
 @pytest.mark.parametrize('term, name', [
     ('生成主图', 'generate_image'), ('第二稿出图', 'generate_image'),
-    ('文件搜索', 'file_search'), ('文件分析', 'file_analyze'),
+    ('文件搜索', 'file_search'), ('文件分析', 'code_execute'),
     ('图生图', 'generate_image'), ('修图', 'generate_image'),
-    ('分析文件', 'file_analyze'), ('找文件', 'file_search'),
+    ('分析文件', 'code_execute'), ('找文件', 'file_search'),
 ])
 def test_directory_terms_only_return_visible_tools(term, name):
     from services.handlers.chat.content_tools import discover_by_key

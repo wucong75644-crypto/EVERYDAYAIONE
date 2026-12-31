@@ -16,6 +16,13 @@ def test_gbk_retry_preserves_limit(tmp_path, monkeypatch, limit, expected):
     path.write_bytes(("id,v\n1," + "x" * 66000 + "春\n" +
                       "".join(f"{i},ok\n" for i in range(2, 2002))).encode("gbk"))
     attempts = []
+    source_encodings = []
+    def observe_source(*args, **kwargs):
+        source_encodings.append(kwargs["encoding"])
+        return open(*args, **kwargs)
+
+    from services.sandbox import csv_chunks
+    monkeypatch.setattr(csv_chunks, "open", observe_source, raising=False)
     original = pd.read_csv
 
     def observe(*args, **kwargs):
@@ -30,7 +37,12 @@ def test_gbk_retry_preserves_limit(tmp_path, monkeypatch, limit, expected):
     params = {"sep": ","}
     if "None" not in limit:
         params["nrows"] = expected
-    assert attempts == [params, dict(params, encoding="gbk")]
+    if "None" in limit:
+        # The checked stream owns decoding, pandas gets decoded text.
+        assert source_encodings == ["utf-8-sig", "gbk"]
+        assert attempts == [params, params]
+    else:
+        assert attempts == [params, dict(params, encoding="gbk")]
     assert status == "ok"
     prefix = "" if limit else "本次至少一次读取达到 2,000 行限制，是否还有后续行未知。\n"
     assert text == prefix + str(expected)

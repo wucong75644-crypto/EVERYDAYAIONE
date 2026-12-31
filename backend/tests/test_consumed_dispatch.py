@@ -173,7 +173,7 @@ async def test_no_proposal_preview_or_plan(monkeypatch, mode, name):
         await p.model_gateway.close()
 
 
-@pytest.mark.parametrize('name,purpose', [('file_analyze', '分析文件'), ('code_execute', '导出报告'),
+@pytest.mark.parametrize('name,purpose', [('file_search', '搜索文件'), ('code_execute', '导出报告'),
                                           ('manage_scheduled_task', '定时提醒')])
 async def test_discovery_scope_after_wait(monkeypatch, name, purpose):
     from dataclasses import replace

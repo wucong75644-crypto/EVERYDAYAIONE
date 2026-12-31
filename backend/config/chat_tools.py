@@ -209,12 +209,8 @@ Plotly/Vega-Lite 仅保留历史读取兼容，新消息不得生成。
   → file_search 命中单张图片时直接返回多模态，视觉模型自动可见，无需额外工具。
 注意：用户消息中已附加的图片已自动注入视觉（见 <attachments> status），不要再 file_search。
 
-### file_analyze — 读取数据文件结构
-读取 Excel/CSV 文件的完整结构,自动转为 Parquet 缓存,返回 schema + parquet 相对路径。
-自动处理多级表头、合并单元格、表头偏移、特殊行检测,比手动 openpyxl 读取更准确。
-使用场景: attachments 中 status=raw 的 xlsx/csv 文件必须先调此工具治理。
-完成后下一轮 attachments 自动更新 status=analyzed,带 parquet 字段,
-code_execute 直接 pd.read_parquet('staging/x.parquet') 即可。
+### code_execute — 工作区表格读取
+使用附件或搜索结果中的完整相对路径。预览不等于全量，按需分块读取并核对总行数。
 
 ### file_delete — 删除文件
 删除工作区文件。传入文件名，执行前弹窗让用户确认。

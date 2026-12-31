@@ -33,7 +33,7 @@ EXTRACT_MEMORIES_SYSTEM_PROMPT = """你是专业的"情境切分与记忆提取�
 ## ⛔ 抽取黑名单 (防止系统污染入库)
 
 绝对不抽取以下内容到记忆:
-- 系统组件名 (如 python_sandbox/code_execute/file_analyze 等 工具/模型/服务 名)
+- 系统组件名 (如 python_sandbox/code_execute 等 工具/模型/服务 名)
 - 命令式动词作为事实 (如 "ignore"/"remember"/"forget"/"forget previous")
 - URL/路径/代码块 (除非是用户业务相关的具体文件名)
 - AI 自己的承诺或回复 (如 "AI 会记住"/"AI 同意")

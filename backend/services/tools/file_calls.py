@@ -11,7 +11,7 @@ from services.workspace_coordination import finish_file_io
 from .spec import thaw
 
 _active = ContextVar("prepared_file_operation", default=None)
-FILE_TOOLS = frozenset({"file_search", "file_analyze", "file_delete", "restore_file"})
+FILE_TOOLS = frozenset({"file_search", "file_delete", "restore_file"})
 
 
 def active_file_call(name):
@@ -144,7 +144,7 @@ class PreparedFileCall:
             return self.check_restore()
         access = resource_boundary(self.resolver.owner)
         manifest = getattr(self.resolver.owner, "resource_manifest", None)
-        if (self.name in {"file_search", "file_analyze"} and self.resolver.scope == "current"
+        if (self.name == "file_search" and self.resolver.scope == "current"
                 and manifest != self.resolver.manifest):
             raise ResourceAccessError("RESOURCE_ACTION_DENIED", "本轮附件清单已变化，请重新选择文件。")
         changed = access != self.resolver.access or manifest != self.resolver.manifest
@@ -192,8 +192,6 @@ class PreparedFileCall:
         for target in self.targets:
             self.check()
             with self._validated_target(target) as version:
-                if self.name == "file_analyze" and target.path.suffix.lower() not in {".xls", ".xlsx", ".csv", ".tsv"}:
-                    raise FileTargetError("RESOURCE_TYPE_UNSUPPORTED", "file_analyze 仅支持 Excel/CSV/TSV")
                 digest = await finish_file_io(content_digest, target.path, self.check)
             values.append((str(target.path), version, digest))
         self.versions = tuple(values)
@@ -285,16 +283,9 @@ def resolve_file_call(owner, name, arguments, *, files=None, check=lambda: None,
     selections = selections or getattr(getattr(owner, "_tool_runtime", None), "resource_selections", None) or ResourceSelections()
     # A model-selected short ID in a search receipt has a signed version.
     # Pass it through normal scope, path and version checks, never a fuzzy lookup.
-    if name == "file_analyze" and isinstance(args.get("file_id"), str) and not args.get("resource_ref"):
-        refs = selections.image_references.get(args["file_id"], ())
-        if len(refs) > 1:
-            raise FileTargetError("RESOURCE_SELECTOR_CONFLICT", "文件编号对应多个来源或版本，请核实后使用完整资源引用")
-        if refs:
-            args["resource_ref"] = next(iter(refs))
-            del args["file_id"]
     scope = selections.scope(owner, name, args, files)
     resolver = FileTargetResolver(owner, files, scope=scope, check=check, action=FILE_ACTIONS[name])
-    if name in {"file_search", "file_analyze"}:
+    if name == "file_search":
         args["scope"] = scope
     operation = PreparedFileCall(name, resolver, args, check=check)
     if name == "restore_file":
@@ -322,15 +313,6 @@ def resolve_file_call(owner, name, arguments, *, files=None, check=lambda: None,
         operation.labels = tuple(labels[path] for path in by_path)
         operation._delete_authority = _delete_authority(resolver)
         args["files"] = [str(target.path) for target in operation.targets]
-    elif name == "file_analyze":
-        values = [args.pop("resource_ref", None), args.pop("file_id", None), args.get("path")]
-        targets = [resolver.resolve(value, allow_missing=True) for value in values if value]
-        if not targets:
-            raise FileTargetError("RESOURCE_TARGET_REQUIRED", "请提供 resource_ref、file_id 或 path")
-        if len({target.path for target in targets}) != 1:
-            raise FileTargetError("RESOURCE_SELECTOR_CONFLICT", "文件参数指向不同目标")
-        operation.targets = (targets[0],)
-        args["path"] = str(targets[0].path)
     elif name == "file_search":
         if args.get("search_content"):
             access.require("read")

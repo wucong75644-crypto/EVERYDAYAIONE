@@ -24,7 +24,7 @@ export interface UploadImageResponse {
  * 上传图片（FormData）
  *
  * 双写到工作区 + OSS：
- * - 工作区落盘 上传/{YYYY-MM}/xxx.png，供 file_search/file_analyze 等工具读取
+ * - 工作区落盘 上传/{YYYY-MM}/xxx.png，供 file_search/code_execute 等工具读取
  * - OSS CDN URL 供视觉模型多模态注入 + 前端展示
  * 返回字段除 url 外还含 name + workspace_path，前端构造 ImagePart 时透传。
  */

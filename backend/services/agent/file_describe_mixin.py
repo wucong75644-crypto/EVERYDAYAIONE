@@ -11,7 +11,7 @@ from loguru import logger
 
 class FileDescribeMixin:
     def _file_reference_line(
-        self, executor, path: Path, *, sources=None, reference=None, include_read_call=True, single_file=False,
+        self, executor, path: Path, *, sources=None, reference=None, single_file=False,
     ) -> str:
         import json
         from services.file_resources import FileTargetResolver
@@ -26,17 +26,12 @@ class FileDescribeMixin:
         cache.register(relative, workspace=str(path))
         line = (f"  [文件] [{compute_fid(self.org_id, relative)}] {json.dumps(relative, ensure_ascii=False)}"
                 f"\n    resource_ref: {reference}")
-        if path.suffix.lower() in self._ANALYZE_EXTENSIONS:
+        if path.suffix.lower() in self._TABLE_EXTENSIONS:
             from services.tools.resource_access import resource_boundary
             if not resource_boundary(self).permits("read", relative):
                 return line + "\n    已定位文件，当前仅允许列出，未获得读取权限。"
-            if not include_read_call:
-                return line
-            from config.file_call_contract import file_analyze_arguments
-            arguments = file_analyze_arguments(resource_ref=reference)
             if single_file:
-                line += "\n    已定位文件。下方仅为可选的表格分析参数示例。若本轮允许执行代码、读权覆盖整个工作区且有实际可读路径，也可用 Python 直接分析支持的原件。文件编号和资源引用不能作路径。"
-            line += f"\n    按需读表 read_call (file_analyze): {json.dumps(arguments, ensure_ascii=False)}"
+                line += "\n    已定位，尚未读取。获准执行代码且可读时，使用该工作区相对路径。"
         return line
 
     async def _describe_single_file(
@@ -82,7 +77,7 @@ class FileDescribeMixin:
                 )
             logger.warning(f"file_search image | no CDN URL for {abs_path}")
         summary = f"{name} ({size_text})\n{reference_line}"
-        if extension not in self._ANALYZE_EXTENSIONS:
+        if extension not in self._TABLE_EXTENSIONS:
             detail = "未核图" if is_image else "尚未读取正文"
             summary += f"\n\n已定位工作区相对路径，{detail}。"
         return AgentResult(

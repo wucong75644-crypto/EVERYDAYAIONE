@@ -165,15 +165,16 @@ def test_only_approved_existing_file_is_fingerprinted(tmp_path):
     assert len(generated_outputs(tmp_path, root, snapshot, [payload])) == 1
 
 
-async def test_authorized_read_is_distinct_from_location(setup):
-    _, folder = setup
-    path = folder / "org/o1/u1/private/source.csv"
-    path.parent.mkdir(parents=True)
-    path.write_text("date,count\n2026,42\n")
-    loop, ctx = loop_for(scheduled("file_analyze"))
-    call = tc("file_analyze", {"path": "private/source.csv", "scope": "workspace"})
-    await loop._execute_tools([call], ctx.selected_tools, "", ctx)
-    row = await finish(loop, ctx, call)
-    assert row["business_status"] == "success"
-    item, = row["evidence"]
-    assert item["kind"] == "read" and item["source"] == source_key("private/source.csv")
+@pytest.mark.parametrize("mode", ["production", "preflight"])
+@pytest.mark.parametrize("other", [[], ["file_search"], ["code_execute"]])
+async def test_retired_tool_snapshot_never_falls_back_to_other_tools(setup, monkeypatch, mode, other):
+    from services.agent.scheduled_task_agent import ScheduledTaskAgent
+    tools = ["file_analyze", *other]
+    task = dict(id="schedule", user_id="u1", org_id="o1", prompt="分析历史",
+                execution_policy=dict(version=1, allowed_tools=tools))
+    gateway = Mock()
+    monkeypatch.setattr("services.model_gateway.get_model_gateway", gateway)
+    result = await ScheduledTaskAgent(IdentityDB(), task, execution_mode=mode).execute()
+    assert result.status == "error" and result.error_message == "execution_authorization_unavailable"
+    gateway.assert_not_called()
+    assert task["execution_policy"]["allowed_tools"] == ["file_analyze", *other]

@@ -17,8 +17,8 @@ from tests.test_managed_read_boundary_postgres import managed_case, read_db, req
 pytest_plugins = ["tests.test_content_objects_postgres"]
 
 
-@pytest.mark.parametrize("change", ["revoke", "permission", "resource", "allowed", "executor_only", "owner_only", "normal"])
-async def test_managed_digest(request_case, change, monkeypatch, tmp_path):
+@pytest.mark.parametrize("change", ["revoke", "permission", "resource", "narrowed", "executor_only", "owner_only", "normal"])
+async def test_managed_inventory(request_case, change, monkeypatch, tmp_path):
     from services.file_executor import FileExecutor
     from services.tools import file_calls
     from services.tools.resource_access import ResourceAccessBoundary
@@ -29,17 +29,17 @@ async def test_managed_digest(request_case, change, monkeypatch, tmp_path):
     from pathlib import Path
     Path(root).mkdir(parents=True, exist_ok=True)
     (Path(root) / "report.csv").write_text("a,b")
-    digest = file_calls.content_digest
+    inventory = file_calls.PreparedFileCall._inventory
     calls = []
 
     def observed(*args):
         calls.append(1)
         if len(calls) == 2:
-            if change in {"allowed", "executor_only", "owner_only"}:
+            if change in {"narrowed", "executor_only", "owner_only"}:
                 from services.tools.resource_access import ResourceRule
                 grant = ResourceAccessBoundary(
-                    (ResourceRule(("read",), paths=("report.csv",)),), "narrow", True)
-                # A narrow read remains valid only if both trusted views agree.
+                    (ResourceRule(("list", "read"), paths=("report.csv",)),), "narrow", True)
+                # An inventory cannot be rebound to a changed scope, even when both views agree.
                 if change != "owner_only":
                     case.handlers[-1]._tool_executor.resource_access_boundary = grant
                 if change != "executor_only":
@@ -48,14 +48,14 @@ async def test_managed_digest(request_case, change, monkeypatch, tmp_path):
                 case.handlers[-1]._tool_executor.resource_access_boundary = ResourceAccessBoundary()
             else:
                 case.change(change)
-        return digest(*args)
+        return inventory(*args)
 
-    monkeypatch.setattr(file_calls, "content_digest", observed)
+    monkeypatch.setattr(file_calls.PreparedFileCall, "_inventory", observed)
     dispatch = AsyncMock(return_value="private")
-    result = await case.run(sample=("file_analyze", {"path": "report.csv"}, dispatch))
+    result = await case.run(sample=("file_search", {"path": "report.csv"}, dispatch))
     assert len(calls) == 2
-    assert dispatch.await_count == int(change in {"normal", "allowed"})
-    assert ("private" in str(result.raw)) == (change in {"normal", "allowed"})
+    assert dispatch.await_count == int(change == "normal")
+    assert ("private" in str(result.raw)) == (change == "normal")
 
 
 def kernel_pipe(monkeypatch, tmp_path, change):

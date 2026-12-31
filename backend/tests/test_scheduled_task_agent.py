@@ -322,9 +322,12 @@ class TestScheduledHistoryAuthorization:
                 {'path': agent._history_directory(), 'scope': 'workspace'}, files=files)
             await search.prepare()
             assert search.versions
-            read = resolve_file_call(owner, 'file_analyze',
+            exact = resolve_file_call(owner, 'file_search',
                 {'path': path, 'scope': 'workspace'}, files=files)
-            assert read.targets[0].path == files.resolve_safe_path(path)
+            await exact.prepare()
+            assert exact.versions[0][0] == str(files.resolve_safe_path(path))
+            files.resolve_safe_path('下载/任务历史/other').mkdir()
+            files.resolve_safe_path('下载/任务历史/other/history.csv').write_text('other')
             with pytest.raises(ResourceAccessError, match='RESOURCE_ACTION_DENIED'):
-                resolve_file_call(owner, 'file_analyze',
+                resolve_file_call(owner, 'file_search',
                     {'path': '下载/任务历史/other/history.csv', 'scope': 'workspace'}, files=files)

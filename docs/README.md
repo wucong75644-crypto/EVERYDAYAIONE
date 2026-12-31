@@ -15,8 +15,8 @@
 | 选稿生图、重新生成后核对版本、授权入口 | [普通发送与选稿](document/TECH_智能聊天单次授权与技能读取.md#员工如何操作) | [动态参数与请求排查](document/TECH_工具可见性与发现盘点.md#选稿生图与逐轮排查) |
 | 工具能查到却不能直接调用、目录翻页失效 | [查找与浏览复核](document/TECH_工具可见性与发现盘点.md#查找与浏览复核) | [从能力到真实调用](document/TECH_平台架构与职责边界.md#从能力到真实调用) |
 | 控制工具的用法、正反例、稿件修正与旧入口 | [内部控制的参数与回执](document/TECH_工具可见性与发现盘点.md#内部控制的参数与回执) | [保存纠错与旧入口](development/CONTENT_BLOCKS_PROTOCOL.md#保存纠错与旧入口) |
-| 单文件分析、撤回与回退 | [单轮四项门槛](document/TECH_有状态代码执行.md#单文件分析的四项门槛) | [迁移 415 与回退](document/TECH_有状态代码执行.md#迁移-415-与回退) |
-| 文件搜索后读取、表格合并、内核读权 | [文件搜索与复核](document/TECH_文件目标解析与确认闭环.md#当前文件搜索范围与复核) | [表格回执](document/TECH_file_analyze_重构.md#当前工具回执) 和 [内核边界](document/TECH_有状态代码执行.md#文件读取与内核边界) |
+| 单文件分析、撤回与回退 | [单轮四项门槛](document/TECH_有状态代码执行.md#单文件分析的四项门槛) | [迁移 415、417 与回退](document/TECH_有状态代码执行.md#迁移-415-与回退) |
+| 文件搜索后读取、大表分块、内核读权 | [文件搜索与复核](document/TECH_文件目标解析与确认闭环.md#当前文件搜索范围与复核) | [表格读取与完整性](document/TECH_有状态代码执行.md#表格读取与完整性) 和 [内核边界](document/TECH_有状态代码执行.md#文件读取与内核边界) |
 | 删除定时任务后怎样查看历史 | [删除与只读历史](document/TECH_定时任务可靠投递.md#删除与只读历史) | [已删除列表](../frontend/src/components/scheduled-tasks/ArchivedTaskList.tsx) |
 | 定时任务恢复时过期或撤权 | [恢复时刻的最后校验](document/TECH_定时任务可靠投递.md#恢复时刻的最后校验) | [变更提交](../backend/services/scheduler/scheduled_task_change_adapter.py) |
 | 工具报错后能否改参、怎样核实原单 | [按公开错误查恢复案例](document/TECH_工具可见性与发现盘点.md#按公开错误查恢复案例) | [回执关联](../backend/services/handlers/chat/catalog_recovery.py) 和 [纠错记录](../backend/services/handlers/chat/tool_argument_repairs.py) |
