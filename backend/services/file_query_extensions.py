@@ -14,6 +14,7 @@ FileExecutor 通过继承 FileQueryExtensionsMixin 获得这些能力。
 """
 
 import mimetypes
+import re
 import stat
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,12 +24,42 @@ from loguru import logger
 from services.workspace_coordination import coordinated_file_write
 
 
-def search_name_match(item, relative, keyword, file_pattern):
+def upload_search_name(item: Path) -> str | None:
+    """Search hint only. Mirrors FileExecutor.generate_unique_filename, never a locator."""
+    if not item.suffix or not re.search(r"_[0-9a-f]{6}\Z", item.stem):
+        return None
+    if not item.is_file():
+        return None
+    return item.stem[:-7] + item.suffix
+
+
+def upload_name_matches(item, query, *, aliases_only=False):
+    """Use the existing name equivalence for discovery, never for a file grant."""
+    from services.agent.file_path_cache import normalize_filename
+    alias = upload_search_name(item)
+    if aliases_only and alias is None:
+        return False
+
+    def matches(name):
+        return name == query or normalize_filename(name) == normalize_filename(query)
+
+    return bool(alias and matches(alias)) or (not aliases_only and matches(item.name) and item.is_file())
+
+
+def search_name_match(item, relative, keyword, file_pattern, *, original_name=None):
     """None excludes even content search. False leaves content search eligible."""
     from fnmatch import fnmatch
-    if file_pattern and not (fnmatch(item.name, file_pattern) or fnmatch(relative, file_pattern)):
+    if original_name is not None:
+        return True if upload_name_matches(item, original_name) else None
+    alias = upload_search_name(item)
+    if file_pattern and not (
+        fnmatch(item.name, file_pattern) or fnmatch(relative, file_pattern)
+        or (alias and (fnmatch(alias, file_pattern)
+                       or fnmatch(str(Path(relative).with_name(alias)), file_pattern)))
+    ):
         return None
-    return keyword.lower() in item.name.lower()
+    needle = keyword.lower()
+    return needle in item.name.lower() or (alias is not None and needle in alias.lower())
 
 
 # 搜索时跳过的目录（从 file_executor 搬过来，搜索专用）
@@ -162,11 +193,14 @@ class FileQueryExtensionsMixin:
         # matching directories in this same pass, after access filtering.
         matched_dirs = {}
         all_files_matched = True
+        from services.tools.file_calls import active_file_call
+        prepared = active_file_call("file_search")
+        original_name = prepared.upload_name if prepared is not None else None
         for item in workspace_entries(self, path):
             if path_filter is not None and not path_filter(item):
                 continue
             relative = str(item.relative_to(self._root))
-            matches = search_name_match(item, relative, keyword, file_pattern)
+            matches = search_name_match(item, relative, keyword, file_pattern, original_name=original_name)
             if matches is None:
                 if not item.is_dir():
                     all_files_matched = False

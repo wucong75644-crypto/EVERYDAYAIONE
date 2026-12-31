@@ -52,9 +52,9 @@ async def test_resource_progress_after_denial(fixture, monkeypatch, mode):
                 create(path)
             if mode in ('mixed', 'reroute', 'limited'):
                 path = 'valid.csv'
-        batch = [model_call(path, index, 'file_search')]
+        batch = [model_call(path, index)]
         if mode == 'mixed' and index == 1:
-            batch.append(model_call('valid.csv', 90, 'file_search'))
+            batch.append(model_call('valid.csv', 90))
         return '', '', batch, set()
 
     monkeypatch.setattr(engine, '_read_turn', model)

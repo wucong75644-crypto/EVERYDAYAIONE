@@ -31,6 +31,7 @@ class PreparedFileCall:
     backup_etag: str | None = None
     browse_directory: str | None = None
     search_name: str | None = None
+    upload_name: str | None = None
     search_coverage: tuple | None = field(default=None, init=False)
     check: object = field(default=lambda: None, repr=False)
 
@@ -66,7 +67,9 @@ class PreparedFileCall:
         for path in entries:
             self.check()
             relative = str(path.relative_to(self.resolver.root))
-            if path != root and not search_name_match(path, relative, keyword, pattern):
+            if path != root and not search_name_match(
+                path, relative, keyword, pattern, original_name=self.upload_name,
+            ):
                 if not path.is_dir():
                     all_files_matched = False
                 continue
@@ -83,6 +86,8 @@ class PreparedFileCall:
             else:
                 values.append((str(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
         self.search_coverage = (all_files_matched, tuple(directories))
+        if self.upload_name is not None:
+            self.search_coverage += (self.upload_name,)
         return tuple(values)
 
     def _inventory(self):
@@ -322,9 +327,20 @@ def resolve_file_call(owner, name, arguments, *, files=None, check=lambda: None,
                 # Use the same scoped identity resolver for current attachments
                 # and workspace names. Ambiguity/incomplete discovery must not
                 # turn into a keyword miss or select a partial candidate set.
-                target = resolver.resolve_search(args["path"]).path
-                if resolver.name_query is not None:
-                    operation.search_name = args["path"]
+                try:
+                    target = resolver.resolve_search(args["path"]).path
+                except FileTargetError as error:
+                    if not error.upload_candidates:
+                        raise
+                    # A bare original name is a literal discovery query. Reuse the
+                    # listing, inventory and cache checks without selecting a file.
+                    from glob import escape
+                    operation.upload_name = args.pop("path")
+                    args["file_pattern"] = escape(operation.upload_name)
+                    target = resolver.root
+                else:
+                    if resolver.name_query is not None:
+                        operation.search_name = args["path"]
             if target.is_file():
                 resolver.guarded(str(target))
                 relative = target.relative_to(resolver.root)

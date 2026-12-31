@@ -1,4 +1,18 @@
-# 工作区资源选择与授权衔接（已实施，待部署/用户验收）
+# 工作区资源选择与授权衔接
+
+## 在新对话中查找上传原件
+
+普通聊天的 [`file_search`](../../backend/services/tools/definitions/file_schemas.py) 默认检索当前获准的工作区。即使新会话没有上次的附件清单和路径缓存，模型仍可根据用户目标，按文件名、主题或目录查找已经存入该工作区的原件。已有可读路径时无需再查。用户限定“这次上传的附件”时用 `scope=current`，缺少清单不能扩大到整个工作区。
+
+例如，两次上传“红笔销售.csv”可能得到两个不同的相对路径。[名称匹配](../../backend/services/file_query_extensions.py)同时检查实际名称和去掉扩展名前六位十六进制随机后缀的候选名。自然带这类后缀的文件也可能命中。模型可用 `keyword="红笔销售.csv"` 找候选，不能由此认定上传来源。仅有一个候选也不能将原名直接当作真实路径或授权依据。同名且无法确定目标时，展示候选请用户辨认。后续操作用命中行的真实定位信息，按当前身份、权限和操作重新核验。见[候选复核用例](../../backend/tests/test_upload_name_candidates.py)。
+
+启用工作区后，新的 [Web 图片上传](../../backend/api/routes/image.py) 支持表单和 base64 原件。base64 先经[字节和图片类型校验](../../backend/services/image_input.py)，再走已有工作区与 OSS 上传流程。没有客户端文件名时使用 `image` 和实际格式生成名称。以成功回执中的 `workspace_path` 定位原件。关闭工作区时仍走原 base64 存储流程。本次没有回填过去只存在于 OSS 的图片，历史链接不能证明文件已进入工作区。见[新会话检索用例](../../backend/tests/test_workspace_upload_recall.py)。
+
+普通查找沿用[资源边界](../../backend/services/tools/resource_access.py)。个人与群会话分别核验工作区身份，群内不能借个人历史附件获得个人工作区权限。知识库资料和录音仍受各自入口的授权限制，不因普通文件检索开放跨库读取。仅获准列举时只能说明可见文件，不据此声称已读取内容。
+
+<!-- docs:history -->
+
+## 原实施记录
 
 日期：2026-09-10。基于 bb4449a0 与 [生产诊断](FILE_WORKSPACE_SCOPE_DIAGNOSIS_20260910.md)。用户明确“开始开发吧”后已实施；2960 项相关测试通过，2 项既有真实模型测试未验证。当前代码为原任务未提交差异，尚未部署；完整版本与 A/G 证据见 [最新验收记录](TOOL_UNIFICATION_ACCEPTANCE_04.md)。
 

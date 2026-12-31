@@ -13,6 +13,7 @@
 | 产品能力、模型和页面 | [项目概览](PROJECT_OVERVIEW.md)、[前端入口](../frontend/README.md)、[消息处理](../frontend/src/hooks/handlers/README.md) | [模型接口](../backend/api/routes/models.py)、[页面路由](../frontend/src/App.tsx) |
 | Skill 如何限制工具、怎样从回复整理候选 | [Skill 工具范围与编辑](document/TECH_Skill聊天编辑.md#工具范围与必要能力) | [选中回复的来源校验](document/TECH_ARCHITECTURE.md#从聊天回复整理-skill) |
 | 选稿生图、重新生成后核对版本、授权入口 | [普通发送与选稿](document/TECH_智能聊天单次授权与技能读取.md#员工如何操作) | [动态参数与请求排查](document/TECH_工具可见性与发现盘点.md#选稿生图与逐轮排查) |
+| 新对话里查找已上传文件和图片 | [上传原件与授权范围](document/TECH_工作区资源选择与授权衔接.md#在新对话中查找上传原件) | [文件名候选复核](../backend/tests/test_upload_name_candidates.py) |
 | 工具能查到却不能直接调用、目录翻页失效 | [查找与浏览复核](document/TECH_工具可见性与发现盘点.md#查找与浏览复核) | [从能力到真实调用](document/TECH_平台架构与职责边界.md#从能力到真实调用) |
 | 控制工具的用法、正反例、稿件修正与旧入口 | [内部控制的参数与回执](document/TECH_工具可见性与发现盘点.md#内部控制的参数与回执) | [保存纠错与旧入口](development/CONTENT_BLOCKS_PROTOCOL.md#保存纠错与旧入口) |
 | 单文件分析、撤回与回退 | [单轮四项门槛](document/TECH_有状态代码执行.md#单文件分析的四项门槛) | [迁移 415、417 与回退](document/TECH_有状态代码执行.md#迁移-415-与回退) |

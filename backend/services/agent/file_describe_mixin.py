@@ -17,8 +17,9 @@ class FileDescribeMixin:
         from services.file_resources import FileTargetResolver
         from services.agent.file_id import compute_fid
         from services.agent.file_path_cache import get_file_cache
+        resolver = FileTargetResolver(self, executor, action="list")
         if reference is None:
-            reference = FileTargetResolver(self, executor, action="list").reference(path)
+            reference = resolver.reference(path)
         if sources is not None:
             sources.setdefault('list', []).append(reference)
         relative = str(path.relative_to(Path(executor.workspace_root)))
@@ -26,6 +27,10 @@ class FileDescribeMixin:
         cache.register(relative, workspace=str(path))
         line = (f"  [文件] [{compute_fid(self.org_id, relative)}] {json.dumps(relative, ensure_ascii=False)}"
                 f"\n    resource_ref: {reference}")
+        if not single_file:
+            # Match the signed listing version without a second filesystem lookup.
+            _, version = resolver.codec.decode(reference)
+            line += f"\n    大小：{version[1]} 字节"
         if path.suffix.lower() in self._TABLE_EXTENSIONS:
             from services.tools.resource_access import resource_boundary
             if not resource_boundary(self).permits("read", relative):

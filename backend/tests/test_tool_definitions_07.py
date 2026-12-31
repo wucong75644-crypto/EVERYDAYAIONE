@@ -98,6 +98,7 @@ _knowledge = BASELINE["specs"]["search_knowledge"]["schema"]["function"]
 _knowledge["description"] = _knowledge["description"].replace(
     "file_search + file_analyze + code_execute", "按需用 file_search 定位，获准后用 code_execute 读取")
 for _schema, _before, _after in (
+    (FILE_SEARCH_UPGRADE, '普通聊天默认检索获准工作区，其中包含本轮和历史聊天上传文件。', '普通聊天默认检索获准工作区，其中包含本轮和历史聊天上传文件。用户提及已上传文件但当前缺少路径时，可按原文件名、主题或目录查找。已有可用路径无需重搜。同名或指向不明时展示候选请用户辨认。'),
     (FILE_SEARCH_UPGRADE, '分析表格时，历史目录用对应 file_id，新搜索优先使用对应 read_call 中的 resource_ref。签名引用和 read_call ',
      '读取时核对同一行的完整相对路径。文件编号和资源引用不是路径。签名引用和调用示例 '),
     (FILE_SEARCH_UPGRADE,

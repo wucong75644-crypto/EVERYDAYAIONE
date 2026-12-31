@@ -263,7 +263,7 @@ async def test_resource_stop_transfers_once_before_steer(fixture, monkeypatch, s
         if len(seen) == 4:
             return '完成', '', [], set()
         path = 'missing.csv' if len(seen) <= 2 else 'new.csv'
-        return '', '', [model_call(path, len(seen), 'file_search')], set()
+        return '', '', [model_call(path, len(seen))], set()
 
     def steer():
         if supplement and len(seen) == 2:

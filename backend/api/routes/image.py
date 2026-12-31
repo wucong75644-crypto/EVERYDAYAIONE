@@ -5,7 +5,9 @@
 注：图像生成功能已迁移到统一消息 API (/messages/generate)
 """
 
+import asyncio
 import hashlib
+from io import BytesIO
 
 from services.workspace_coordination import workspace_lock, receive_workspace_upload
 
@@ -14,6 +16,7 @@ from typing import Optional
 
 from fastapi import APIRouter, UploadFile, File, Form
 from loguru import logger
+from starlette.datastructures import Headers
 
 from api.deps import Database, OrgCtx, ScopedDB
 from core.exceptions import (
@@ -44,14 +47,7 @@ async def upload_image(
     file: Optional[UploadFile] = File(None),
     image_data: Optional[str] = Form(None),
 ):
-    """上传图片：FormData 方式走双写（工作区+OSS）；base64 方式仅 OSS（保持兼容）。
-
-    返回 url + workspace_path：
-      - url 供视觉模型/前端展示
-      - workspace_path 供后端 file_path_cache 注册 + AI 历史回看
-    base64 路径不落工作区（无原始文件名，仅 OSS）。
-    """
-
+    """启用工作区时，表单和 base64 原件都走现有上传路径，返回可定位的相对路径。"""
     from core.config import get_settings
     from core.workspace import resolve_upload_relpath
     from services.file_executor import FileExecutor
@@ -61,7 +57,17 @@ async def upload_image(
     org_id = ctx.org_id
 
     try:
-        # ── FormData 路径：双写工作区 + OSS ──
+        if not file and image_data and settings.file_workspace_enabled:
+            from services.image_input import decode_image
+            try:
+                raw, mime = await asyncio.to_thread(decode_image, image_data)
+            except ValueError as exc:
+                raise ValidationError(message=str(exc)) from exc
+            file = UploadFile(
+                BytesIO(raw), filename="image." + StorageService.ALLOWED_IMAGE_TYPES[mime],
+                headers=Headers({"content-type": mime}),
+            )
+
         if file:
             if not settings.file_workspace_enabled:
                 # 工作区禁用时退回仅 OSS（兼容兜底）
@@ -169,7 +175,7 @@ async def upload_image(
                 mime_type=mime_type,
             )
 
-        # ── base64 路径：仅 OSS（兼容旧版） ──
+        # ── 工作区关闭时保留原 base64 存储方式 ──
         if image_data:
             storage = StorageService(db)
             url = await storage.upload_base64_image(
