@@ -1,8 +1,16 @@
 """Model-facing file selectors. Runtime resolution remains the authority."""
 
+FILE_LISTING_GUIDANCE = (
+    "列出多个文件供选择时，用「序号 | 文件名 | 文件编号」逐行展示。序号从1连续递增，文件编号原样复制该行的 file_id（fid_ 开头）。"
+    "可缩短显示名、自由排序，展示序号不等于搜索序号。不从显示名拼路径。"
+    "分析表格时，历史目录用对应 file_id，新搜索优先使用对应 read_call 中的 resource_ref。"
+    "签名引用和 read_call 仅用于工具调用，不写进用户可见回复。"
+)
+
 FILE_ANALYZE_SELECTOR_GUIDANCE = (
-    "file_analyze 的读取参数直接复制 read_call：本轮附件提供 file_id，"
-    "搜索结果提供 resource_ref。只传给出的一个选择器，不再补文件名或路径。"
+    "file_analyze 读取历史目录或本轮附件时用对应 file_id，"
+    "新搜索有 read_call 时直接复制其中的 resource_ref，仅用于工具调用，不展示签名引用。"
+    "只传给出的一个选择器，不再补文件名或路径。"
     "没有 resource_ref 时省略；它只能是搜索返回的完整 fref1_ 引用，不能填 name、path 或 file_id。"
     "旧版合法多选择器调用仍支持，但必须全部指向同一文件。"
 )

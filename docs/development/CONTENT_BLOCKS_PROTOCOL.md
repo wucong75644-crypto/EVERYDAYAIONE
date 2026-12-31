@@ -20,6 +20,8 @@
 
 **新稿参数错层。** 以本轮实际提供的保存定义为准。若顶层声明了 `shared_input` 或 `method_skill_id`，单稿未声明该字段，模型却将有效值放进 `document.items[i]`，则[修参机制](../../backend/services/task_execution/save_parameter_repair.py)核对同名值是否一致。原稿可冻结且其余错误均可修正时，回执提供错位路径、目标位置及原值。模型按原 `proposal_ref` 显式移除每个错位字段，若顶层缺失，在同批补丁中设一次原值。平台校验映射和原文，不代填或改选方法。值冲突、引用失效、正文结构损坏时不走这条路径。参见[共享原图错层与反例](../../backend/tests/test_reference_prompts_v7.py)和[多方法绑定](../../backend/tests/test_multi_method_binding.py)。
 
+**补丁错误定位。** 当 `oneOf` 没有分支通过，且必填常量能唯一定位分支时，[参数校验器](../../backend/services/tools/argument_validation.py)返回该分支内的错误位置。例如将 `options` 放在追加补丁外层时，错误指向 `$.continuation.patches[2].options`。补丁只接受当前定义允许的字段，逐稿规格放在相应方案内。无法唯一定位时保留组合错误。诊断不扩大可修改范围。
+
 **修正块用途。** 当新稿定义要求每稿兼有 `display` 和 `input`，且唯一问题是某些稿件的所有块都标成同一种用途时，模型可按 `purpose_items` 的提示，仅对这些稿件中列出的 `purpose` 路径提交修正。稿号从 1 起算，块索引从 0 起算。正文、顺序、已符合要求的稿件及确认条件保持不变。修正后每稿仍须同时具备两种用途。
 
 [暂存](../../backend/services/task_execution/content_delivery.py)按当次实际发给模型的参数定义核验。[登记前](../../backend/services/handlers/chat/execution_engine.py)跨过异步边界后重新核对当前定义。新增必填项未满足时返回当前缺失字段，不登记稿件。若暂存时已经拒绝，之后放宽定义也不能补办原登记。排查时对照[提案复用](../../backend/tests/test_proposal_arguments.py)和[定义切换测试](../../backend/tests/test_structure_boundaries.py)，同时检查公开参数、原生解析和最终成果目录。
@@ -43,6 +45,10 @@
 **缺稿提示。** 当前目标已核实、需要交付新稿但仍缺稿时，[动作反馈](../../backend/services/task_execution/content_action.py)提示按本轮实发定义提交原稿。单段用 `text`，多稿用 `document.items`，提供方法枚举时同时选定本稿方法。普通选稿不追加批次确认。已有明确审稿或批准要求时保留等待条件，`confirmation` 不能用来批准执行。共享原图简化协议仍按[原有整组等待规则](../document/TECH_Skill聊天编辑.md#激活退出与定时执行)处理。
 
 **修正选择。** 漏选或选到枚举外的方法时，只有[修参定义](../../backend/services/task_execution/save_parameter_repair.py)开放 `/method_skill_id` 才能按当前提案引用用 `set` 补选。除允许续写的情形外，须有正文摘要、展示内容与预览一致且响应未截断。修正其他参数不得更换有效选择。修参后仍须通过登记校验，保存本身不授权生图。见[多方法绑定测试](../../backend/tests/test_multi_method_binding.py)。
+
+**多方法下的素材示例。** 有当前上传图且新稿工具提供 `document` 时，[工具说明](../../backend/services/handlers/chat/content_tools.py)保留单稿 `materials` 示例，即使整稿示例因方法待选而移除。示例不绑定图片或指定方法。选稿后才生图的方案也要在保存时逐稿填写所选原图引用、角色和用途。用于生成填 `input`，仅供分析填 `analysis`，只有已确认的共享素材可以继承。正文提及图片不能代替绑定。
+
+**单张参考图新稿。** 当[本轮保存定义](../../backend/services/task_execution/content_block_contract.py)要求整组绑定原图时，顶层 `shared_input` 仍必填。每份方案保留 `display` 和 `input` 两种用途，保存后整组待确认，用户可按项选择。公共说明有需要才放在 `document.shared_blocks`，已有可见方案后不能通过续写在前面插入公共说明。
 
 公开调用保留原工具名。Skill及用户要求决定内容、顺序和Markdown，JSON字段不是创作清单。未要求选择方法时，单段无分组文字可以直接提交 `{"text":"完整原文"}`，与document/base/message_source互斥；接收器只将它包装为一个无标题方案的一个无标题板块，不解析或拆分正文。新建的文档、方案及板块title均可省略；提供时为有效非空文字，公开输入不使用null。宿主仍分配稳定ID，目录可用“第N项”作为定位标签，但该标签不写回正文、不进入生图提示词。普通问答仍按原聊天路径回复。
 
@@ -108,6 +114,14 @@ proposal journal 读 v1/v2、写 v2，沿用原 key。记录 logical_delivery_id
 
 `content_stream.PromptPreview` 按冻结的新建格式把可解码的完整text投影到现有 text 内容块，不显示参数与素材引用。修订预览先核实 base、读取证明，再在副本应用已完整可解析操作。预览始终 incomplete，不可执行。候选 Artifact、journal 结果、等待条件和最终消息投影沿用 `commit_projection` / `SafePoint.AFTER_TOOL`；确认提交后才发送 final。提交失败不发布成果引用。最终内容不能被迟到预览降级；Actor、收集器、WebSocket 和前端按原交付事件重放。
 
+**半稿续写。** 首次创作仍流式展示。[预览器](../../backend/services/handlers/chat/content_stream.py)在修参期间保留冻结原稿，未校验的补丁不推进可见正文。续写回执用 `issue_scope` 区分初稿（`original_draft`）和当前提交（`current_submission`）。再次截断或补丁无效时，模型按当前错误和允许路径一次重交仍需的补丁，不能只提交相对于失败补丁的差量。后台从冻结原稿组装并核对原协议、可见前缀及授权，提交成功后才交付完整正文。见[连续截断回归](../../backend/tests/test_save_continuation.py)。
+
+**续写进度与补丁。** 将本次 `proposal_ref` 传入 `save_task_text.continuation`，不能当作已保存的 `content_ref` 读取。若回执提供 `remaining_items`，该数已扣除保存项，仍包括已开始的 `frozen_items`。按用户要求核对总量，在同一次续写中依次补齐以下内容。
+
+1. 对截断的 `text` 仅追加缺少的尾文。
+2. 若回执标出 `missing_purposes`，按允许路径向本项 `blocks` 追加独立板块。例如已有 `display` 时可以只追加缺少的 `input`。后台按合并后的整项核验用途，不要求增量重复已有板块。
+3. 尚未开始的方案用一次 `append` 追加到 `/document/items`。将各稿的 `options` 和 `materials` 放在 `value` 数组对应的方案对象内。已有方案的参数、顶层共享输入和方法编号仅可按本次开放的路径分别 `set`。
+
 保存内部卡片在成功和参数错误分支均不显示；模型仍得到完整工具错误回执，达到纠错上限时用户收到未完整保存的说明。交付完成、继续执行与图片任务受理是三个独立状态。
 
 ## 组装与执行
@@ -119,6 +133,8 @@ proposal journal 读 v1/v2、写 v2，沿用原 key。记录 logical_delivery_id
 上游现有动作合同增加 content_change：none 原样执行，options 只改输出规格，body 修改内容。新模型 schema、案例和准入一致；旧持久快照允许缺省以维持回放。none 不要求重新保存，options 禁止夹带改稿，body 不能只保存 options 冒充内容修改。读取不授予执行权限。明确“改后执行”的批准只绑定成功保存的新版本和选定条目；记录方案 ID、组装正文/实际素材/规格的 recipe hash，派发槽另记编译参数 hash；包含默认规格和实际资源的最终请求仍由现有生图冻结协议及其 hash 保证，不把编译前参数摘要冒充最终供应商请求。共享修改影响整组，旧图受理凭据不会被错误继承。
 
 当前返回 affected_plan_ids、共享块目录及实际 format_contract。图片长度预算按实际所选文本判断，整方案预算只作目录参考。视频和文件复用同一格式渲染，但不增加图片选块必填要求。未改方案保留原素材、规格及等待条件；已受理图片使用冻结的旧请求，不重发。
+
+**图片规格。** 模型将商品外形写入正文，将输出规格放在相应方案的 `options`。[尺寸解析](../../backend/services/handlers/image_size_requirements.py)按本轮结构化意图、已绑定规格和实际参考图确定目标，保留供应商能力校验。提示词中的比例和分辨率不参与二次裁决。例如产品自身比例为 1:1.4，可以输出 3:4 画布。旧稿仍沿用[历史画布适配](../../backend/services/handlers/chat_image_preparation.py)。
 
 ## 历史兼容和容量
 

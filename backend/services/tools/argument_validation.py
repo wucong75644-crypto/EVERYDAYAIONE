@@ -57,6 +57,26 @@ def _json_equal(value, expected):
     return isinstance(value, bool) == isinstance(expected, bool) and value == expected
 
 
+def _tagged_branch(value, branches):
+    """Select diagnostics only when required constants rule out every alternative."""
+    if not isinstance(value, Mapping):
+        return None
+    selected = None
+    for branch in branches:
+        if not isinstance(branch, Mapping) or branch.get('type') != 'object':
+            return None
+        fields = branch.get('properties', {})
+        tags = {k: fields[k]['const'] for k in branch.get('required', ())
+                if isinstance(fields.get(k), Mapping) and 'const' in fields[k]}
+        if not tags:
+            return None
+        if all(k in value and _json_equal(value[k], expected) for k, expected in tags.items()):
+            if selected is not None:
+                return None
+            selected = branch
+    return selected
+
+
 def _issues(value, schema, *, image_hints=True, on_issue=None):
     try:
         return _schema_issues(value, schema, schema, "$", 0, image_hints, on_issue)
@@ -66,13 +86,14 @@ def _issues(value, schema, *, image_hints=True, on_issue=None):
         return [{"path": str(error), "reason": "工具合同引用无效"}]
 
 
-def _schema_issues(value, schema, root, path, depth, image_hints, on_issue=None, location=()):
+def _schema_issues(value, schema, root, path, depth, image_hints, on_issue=None, location=(), *, tagged=False):
     # Report only failing assertions, never speculative branches of a choice.
     # Consumers can aggregate paths while the public diagnostic list stays bounded.
-    def nested(child, definition, child_path=path, *, key=None, probe=False):
+    def nested(child, definition, child_path=path, *, key=None, probe=False, choice=False):
         report = None if probe else on_issue
         position = location + (key,) if report is not None and key is not None else location
-        return _schema_issues(child, definition, root, child_path, depth + 1, image_hints, report, position)
+        return _schema_issues(child, definition, root, child_path, depth + 1, image_hints, report, position,
+                              tagged=choice)
 
     issues = []
     def add(reason, field=path, *, key=None):
@@ -119,8 +140,23 @@ def _schema_issues(value, schema, root, path, depth, image_hints, on_issue=None,
     if "enum" in schema and not any(_json_equal(value, option) for option in schema["enum"]):
         add("可选值为 " + json.dumps(thaw(schema["enum"]), ensure_ascii=False))
     if "oneOf" in schema:
-        count = sum(not nested(value, branch, probe=True) for branch in schema["oneOf"])
-        if count != 1:
+        branches = schema["oneOf"]
+        selected = _tagged_branch(value, branches)
+        details = []
+        count = 0
+        for branch in branches:
+            failed = nested(value, branch, probe=True, choice=branch is selected)
+            if not failed:
+                count += 1
+            elif branch is selected:
+                details = failed
+        if count == 0 and details:
+            # Only refine the public diagnostic. Never expand a repair scope
+            # from a failed branch or let a branch probe authorize a write.
+            if on_issue is not None:
+                on_issue(location)
+            issues.extend(details)
+        elif count != 1:
             add("必须且只能选择一种参数形式")
     if isinstance(value, Mapping):
         for bound, violates in (('minProperties', len(value) < schema.get('minProperties', 0)),
@@ -141,6 +177,8 @@ def _schema_issues(value, schema, root, path, depth, image_hints, on_issue=None,
             if key not in properties:
                 if schema.get("additionalProperties") is False:
                     reason = "未知字段"
+                    if tagged and properties and sum(map(len, properties)) <= 120:
+                        reason += "；本层仅允许 " + "、".join(properties)
                     alias = {"format": "output_format", "size": "resolution"}.get(key)
                     if image_hints and path == "$" and alias:
                         reason += f"；请使用 {alias}，实际值须符合该字段定义"

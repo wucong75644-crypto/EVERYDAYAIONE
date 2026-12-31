@@ -419,7 +419,7 @@ async def test_chat_executes_from_registration_to_page_receipt(content_db, monke
     elif new_output:
         question = '参考上传图写五套产品封面提示词。每条输出比例为3:4，输出分辨率为2K。'
         later_question = ('第三个方案 你不能再帮我生成一次？' if regeneration else '用第三条和原图生成一张图片。')
-        body = '  保留纸品的标识和边缘。\n输出比例：3:4\n输出分辨率：2K\n不要添加水印。  '
+        body = '  笔记本，A5竖版比例约1:1.4，保留纸品的标识和边缘。\n输出比例：3:4\n输出分辨率：2K\n不要添加水印。  '
         output_items = [{'title': f'封面方向{i}', 'body': body if i == 3 else f'第{i}套独立正文。'} for i in range(1, 6)]
         first_output = model_content_output('五套封面', output_items)
         if history_import:

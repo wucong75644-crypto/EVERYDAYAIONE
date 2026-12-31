@@ -147,6 +147,9 @@ def project_messages(messages):
     """Attach facts to this sampling copy only. Compact history may have removed the body."""
     projected = []
     for message in messages:
+        if message.get('role') == 'assistant' and '_workspace_sources' in message:
+            from .resource_access import public_receipt
+            message = public_receipt(message)
         if '_business_facts' in message or '_file_listing_archive' in message:
             message = dict(message)
             message.pop('_file_listing_archive', None)

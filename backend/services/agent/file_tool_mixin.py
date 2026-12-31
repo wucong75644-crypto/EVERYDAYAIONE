@@ -20,6 +20,7 @@ from typing import Any, Callable, Coroutine, Dict
 
 from loguru import logger
 
+from config.file_call_contract import FILE_LISTING_GUIDANCE
 from services.agent.crawler_tool_mixin import CrawlerToolMixin
 from services.agent.file_delete_mixin import FileDeleteMixin
 from services.agent.file_describe_mixin import FileDescribeMixin
@@ -147,7 +148,7 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
                 from services.file_resources import FileTargetResolver
                 target = FileTargetResolver(self, executor, scope=scope, action="list").resolve_search(path).path
             if target.is_file():
-                return await self._describe_single_file(executor, str(target))
+                return await self._describe_single_file(executor, str(target), scope=scope)
             if target.is_dir():
                 return await self._list_directory(executor, args)
             return AgentResult(
@@ -181,7 +182,7 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
             if not candidate.is_dir():
                 from services.file_resources import FileTargetResolver
                 target = FileTargetResolver(self, executor, scope="current", action="list").resolve_search(path).path
-                return await self._describe_single_file(executor, str(target))
+                return await self._describe_single_file(executor, str(target), scope="current")
         assets = manifest_matches(self.resource_manifest, args, resource_boundary(self))
         if not assets:
             return AgentResult(
@@ -200,7 +201,7 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
                     error_message=str(error),
                     metadata={"resource_scope": "current", "retryable": False},
                 )
-            return await self._describe_single_file(executor, str(target))
+            return await self._describe_single_file(executor, str(target), scope="current")
 
         cache = get_file_cache(self.conversation_id)
         lines = [f"当前任务资源 | 共 {len(assets)} 项", "─" * 50]
@@ -213,6 +214,8 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
                 continue
             lines.append(self._file_reference_line(executor, target, sources=sources))
             rows.append((position, asset.workspace_path, sources["list"][-1]))
+        if rows:
+            lines.insert(1, FILE_LISTING_GUIDANCE)
         return AgentResult(
             summary="\n".join(lines),
             status="success",
@@ -288,6 +291,8 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
             lines.append(self._file_reference_line(executor, path, sources=sources))
             rows.append((position, str(path.relative_to(executor.workspace_root)), sources["list"][-1]))
 
+        if rows:
+            lines.insert(1, FILE_LISTING_GUIDANCE)
         if data["truncated"]:
             lines.append("结果不完整，请缩小搜索范围；不能据此断言目标唯一。")
         return AgentResult(summary="\n".join(lines), status="success", metadata=_listing_facts(data, sources, rows, total))
@@ -317,13 +322,22 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
         total = len(data["entries"])
         for position, hit in enumerate(data["entries"], 1):
             if hit["is_dir"]:
-                lines.append(f"  [目录] {hit['path']}")
+                suffix = "（本次可检索范围内直属条目已全部列出，无需再展开）" if hit.get("children_complete") else ""
+                lines.append(f"  [目录] {hit['path']}{suffix}")
             else:
                 lines.append(self._file_reference_line(executor, Path(hit["abs_path"]), sources=sources))
                 rows.append((position, hit["path"], sources["list"][-1]))
                 if hit["preview"] is not None:
                     sources.setdefault("read", []).append(sources["list"][-1])
                     lines.append(f"    行 {hit['line']}: {hit['preview']}")
+        if rows:
+            lines.insert(1, f"已递归查找授权范围，以下命中 {len(rows)} 个文件、{total - len(rows)} 个目录。"
+                         "目录也属于候选，不代表用户限定范围。")
+            # Keep the coverage verdict next to the end of long result sets.
+            if data.get("all_files_matched"):
+                lines.append(f"扫描完成：本次范围内所有可检索文件均已列出（共 {len(rows)} 个）。"
+                             "更换关键词、格式或进入子目录不会增加文件。")
+            lines.append(FILE_LISTING_GUIDANCE)
         if data["truncated"]:
             lines.append("结果不完整，请缩小搜索范围；不能据此断言目标唯一。")
         return AgentResult(summary="\n".join(lines), status="success", metadata=_listing_facts(data, sources, rows, total))

@@ -1,7 +1,6 @@
 """Resolve size intent separately from product analysis, before image acceptance."""
 from copy import deepcopy
 from math import log
-import re
 
 from services.handlers.image_dimensions import ratio_for
 
@@ -220,23 +219,8 @@ def resolve_size_requirement(args: dict, references: list[dict], *, intent=None,
     args.update(aspect_ratio=ratio)
     if resolution is not None:
         args["resolution"] = resolution
-    # Only declarations about canvas/output count; a product shape may differ.
-    prompt = args.get("prompt", "")
-    declarations = []
-    pattern = r"(?:宽高比|画布比例|输出比例|aspect[_ ]ratio|比例)\s*[:：为是约]?\s*(\d+\s*[:：]\s*\d+)"
-    for match in re.finditer(pattern, prompt, re.I):
-        if source_canvas_fact(prompt, match.start()):
-            continue
-        prefix = prompt[max(0, match.start() - 8):match.start()]
-        if re.search(r"(?:产品|主体|笔记本|包装盒).{0,4}$", prefix) and not re.search(r"画布|输出", match.group(0)):
-            continue
-        declarations.append(match.group(1))
-    if ratio != "auto" and any(ratio_for(*map(int, re.split(r"[:：]", value))) != ratio for value in declarations):
-        raise ImageSizeError("IMAGE_SIZE_PROMPT_CONFLICT", f"服务器已确定输出比例{ratio}；请在系统内纠正方案与提示词尺寸声明，不要求用户重复确认，不提交矛盾参数。")
-    declared_resolutions = re.findall(r"(?:分辨率|resolution|清晰度)\s*[:：=为]?\s*(\d+[kK])", prompt, re.I)
-    effective_resolution = resolution or ("1K" if config.get("supports_resolution") else None)
-    if any(value.upper() != effective_resolution for value in declared_resolutions):
-        raise ImageSizeError("IMAGE_SIZE_PROMPT_CONFLICT", f"服务器已确定分辨率{effective_resolution}；请在系统内纠正提示词声明，不重复询问已明确的用户要求。")
+    # The verified intent and structured options own the canvas. Preserve the
+    # prompt verbatim, including product dimensions and source-image facts.
     target = {"mode": mode, "aspect_ratio": ratio, "source": source,
               "resolution_source": "user" if intent.get("resolution") else "task" if previous.get("resolution") else "model"}
     if intent.get('approximate_pixels'):
@@ -249,14 +233,3 @@ def resolve_size_requirement(args: dict, references: list[dict], *, intent=None,
         target.update(reference_index=reference_index, reference_sha256=ref.get("content_sha256"),
                       original_width=ref.get("width"), original_height=ref.get("height"))
     return args, target
-
-
-
-
-
-
-def source_canvas_fact(text, start):
-    """Source-image metadata is data, not a competing output requirement."""
-    prefix = text[max(0, start - 20):start]
-    return bool(re.search(r'(?:原图|参考图)(?:的)?(?:画布)?\s*$', prefix)
-                and not re.search(r'(?:保持|沿用|保留|输出).{0,8}$', prefix))

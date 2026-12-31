@@ -3,7 +3,7 @@
     "type": "function",
     "function": {
       "name": "file_analyze",
-      "description": "读取数据文件（.xlsx/.xls/.csv/.tsv）的完整结构，自动转为 Parquet 缓存。\n自动处理多级表头、合并单元格、表头偏移、特殊行检测，比手动 openpyxl 读取更准确。\n\nWhen to use:\n- attachments 中 status=raw 的 .xlsx/.xls/.csv/.tsv 文件首次治理\n- 需要 Parquet 路径供 code_execute 中 duckdb/pandas 查询\n\nWhen NOT to use:\n- 已 status=analyzed 的文件 — 直接用 <parquet> 字段 pd.read_parquet，禁止重复治理\n- 图片文件（.png/.jpg/.jpeg/.gif/.webp/.bmp）— 已通过视觉通道注入\n- PDF/Word/PPT/文本文件 — 用 code_execute + 对应库读取\n\nReturns: 列名、数据类型、行数、样本数据、Parquet 缓存相对路径。\n支持扩展名: .xlsx .xls .csv .tsv（其他不支持）\nfile_analyze 的读取参数直接复制 read_call：本轮附件提供 file_id，搜索结果提供 resource_ref。只传给出的一个选择器，不再补文件名或路径。没有 resource_ref 时省略；它只能是搜索返回的完整 fref1_ 引用，不能填 name、path 或 file_id。旧版合法多选择器调用仍支持，但必须全部指向同一文件。",
+      "description": "读取数据文件（.xlsx/.xls/.csv/.tsv）的完整结构，自动转为 Parquet 缓存。\n自动处理多级表头、合并单元格、表头偏移、特殊行检测，比手动 openpyxl 读取更准确。\n\nWhen to use:\n- attachments 中 status=raw 的 .xlsx/.xls/.csv/.tsv 文件首次治理\n- 需要 Parquet 路径供 code_execute 中 duckdb/pandas 查询\n\nWhen NOT to use:\n- 已 status=analyzed 的文件 — 直接用 <parquet> 字段 pd.read_parquet，禁止重复治理\n- 图片文件（.png/.jpg/.jpeg/.gif/.webp/.bmp）— 已通过视觉通道注入\n- PDF/Word/PPT/文本文件 — 用 code_execute + 对应库读取\n\nReturns: 列名、数据类型、行数、样本数据、Parquet 缓存相对路径。\n支持扩展名: .xlsx .xls .csv .tsv（其他不支持）\nfile_analyze 读取历史目录或本轮附件时用对应 file_id，新搜索有 read_call 时直接复制其中的 resource_ref，仅用于工具调用，不展示签名引用。只传给出的一个选择器，不再补文件名或路径。没有 resource_ref 时省略；它只能是搜索返回的完整 fref1_ 引用，不能填 name、path 或 file_id。旧版合法多选择器调用仍支持，但必须全部指向同一文件。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -17,7 +17,7 @@
             "type": "string",
             "minLength": 1,
             "pattern": "^fid_[a-z0-9]{8}$",
-            "description": "文件 ID（fid_xxx），从 <attachments> 的 <id> 字段 copy。新搜索结果优先使用 resource_ref。"
+            "description": "文件 ID（fid_xxx），从历史文件目录或 <attachments> 的 <id> 原样复制。新搜索结果优先使用 resource_ref。"
           },
           "path": {
             "type": "string",

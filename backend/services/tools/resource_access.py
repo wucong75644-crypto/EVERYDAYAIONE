@@ -193,12 +193,16 @@ class ResourceSelections:
             self.browses.add((operation.resolver.scope, operation.browse_directory))
 
     def record_image_result(self, owner, text):
+        if isinstance(text, str):
+            self._record_references(owner, listing_references(text))
+
+    def _record_references(self, owner, references):
         from services.file_resources import FileReferenceCodec
         from services.agent.file_id import compute_fid
         codec = FileReferenceCodec(org_id=owner.org_id, owner_id=owner.workspace_user_id, scope=owner.context_scope)
-        if not isinstance(text, str):
-            return
-        for reference in listing_references(text)[:200]:
+        for reference in references[:200]:
+            if not isinstance(reference, str):
+                continue
             try:
                 path, _ = codec.decode(reference)
             except (ValueError, PermissionError):
@@ -211,6 +215,11 @@ class ResourceSelections:
         from services.file_resources import FileTargetResolver
         files = FileTargetResolver(owner).files
         for block in records:
+            if block.get("role") == "assistant":
+                sources = block.get("_workspace_sources")
+                if isinstance(sources, dict) and isinstance(sources.get("list"), list):
+                    self._record_references(owner, sources["list"])
+                continue
             if block.get("type") != "tool_step" or block.get("tool_name") != "file_search" or block.get("status") != "completed":
                 continue
             self.record_image_result(owner, block.get("output") or "")
@@ -363,6 +372,26 @@ def receipt_copy(items, views, *, public=False):
 
 def project_workspace_receipts(context, messages, blocks, *, wire=False):
     views = WorkspaceReceipts(messages, blocks).evaluate(context)
+    if wire and any(m.get('role') == 'assistant' and '_workspace_sources' in m for m in messages):
+        from services.agent.file_listing_archive import HISTORY_USAGE, project_listing
+        # Retain older versions for execution checks but do not replay every
+        # old listing on each sample. Never substitute another listing on denial.
+        messages = list(messages)
+        latest = True
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if message.get('role') == 'assistant' and '_workspace_sources' in message:
+                display_calls = {}
+                messages[index] = project_listing(message, context, display_calls) if latest else public_receipt(message)
+                if latest and messages[index].get('content') != message.get('content'):
+                    usage = HISTORY_USAGE
+                    if display_calls:
+                        import json
+                        usage += ('\n上次清单可核验的展示序号 → 文件选择参数。按序号查键，原样复制该键的对象。'
+                                  '没有对应键时询问用户，不能改选其他编号。\n'
+                                  + json.dumps(display_calls, separators=(',', ':')))
+                    messages.insert(index + 1, {'role': 'system', 'content': usage})
+                latest = False
     projected = receipt_copy(messages, views, public=wire), receipt_copy(blocks, views, public=wire)
     # Remember the need to refresh a non-default scope, never the grant itself.
     access = getattr(context, 'resource_access', None)

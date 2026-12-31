@@ -273,13 +273,16 @@ def _reference_draft_tool(tool, handle):
         item['properties']['options'] = copy.deepcopy(original['options'])
     document = obj(shared_blocks=blocks('display'),
                    items={'type': 'array', 'minItems': 1, 'maxItems': 100, 'items': item})
+    # Shared display text is optional, just as in ContentDocument. It cannot
+    # be inserted before items once their visible prefix has been frozen.
+    document['required'] = ['items']
     params = obj(shared_input=obj(image_ref={'type': 'string', 'enum': [handle]},
                                   role={'type': 'string', 'minLength': 1, 'maxLength': 200}),
                  document=document)
     description = (
         '一次调用保存本组全部参考图新稿，等待用户确认，不执行生图。原图用于全组出图时，'
         f'与 document 并列，在顶层只填一次 shared_input={{"image_ref":"{handle}","role":"商品参考图"}}，role 按实际用途填写。'
-        'document.shared_blocks 放参考图判断，document.items 每稿一个对象，blocks 按 Skill 顺序写完整 Markdown。'
+        '有公共说明时才填 document.shared_blocks，先于各稿展示；document.items 每稿一个对象，blocks 按 Skill 顺序写完整 Markdown。'
         '板块只填 purpose 和 text。标题、方案内容、视觉设定、参考图使用方式放 display；'
         '完整生图提示词与负面提示词分别放 input，text 内分别以“## 完整生图提示词”和“## 负面提示词”开头，负面要求明确写禁止事项，不使用无标题的动作清单。每稿必须兼有两种板块。可见标题直接写入 text。'
         'document.items 内不填 shared_input，每稿不重复填写素材。不在工具外重写正文，成功后不重复保存。' + OUTPUT_GUIDANCE)

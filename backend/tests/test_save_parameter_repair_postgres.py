@@ -25,6 +25,7 @@ async def test_original_sql_recovery_never_resamples_or_replaces_the_authored_bo
     switches={'crashed':False};rounds=0
     full=json.dumps({'document':delivery_document(TEXTS[:2])},ensure_ascii=False)
     cut=full.index('不改变扣带')+3
+    proposals = []
     def continued(runtime):
         from tests.test_save_continuation import continuation_for
         return continuation_for(runtime)
@@ -48,6 +49,7 @@ async def test_original_sql_recovery_never_resamples_or_replaces_the_authored_bo
                 yield StreamChunk(finish_reason='tool_calls')
                 return
             args=continued(r)
+            proposals.append(copy.deepcopy(args))
         elif rounds==1:
             args={'document':delivery_document(TEXTS[:2])};args['document']['items'][0]['options']={'aspect_ratio':'invalid'}
         else:args=patches(r)
@@ -60,8 +62,23 @@ async def test_original_sql_recovery_never_resamples_or_replaces_the_authored_bo
     if failure!='lost_save_reply':
         assert repair.FIELD in cp['_content_response_v1']
         visible = cp['_content_response_v1'][repair.FIELD]['display_text']
-        if continuation and failure=='after_rejection':
-            assert visible and TEXTS[0].startswith(visible)
+        if continuation:
+            # A durable proposal can be replayed, but it is not committed
+            # text. Both the repair cursor and user-facing block must still
+            # be the exact prefix seen before the rejected save.
+            journal = cp['_content_response_v1']
+            assert journal[repair.FIELD]['raw_arguments'] == full[:cut]
+            assert visible == TEXTS[0][:TEXTS[0].index('不改变扣带') + 3]
+            preview, = [b for b in cp['content_blocks']
+                        if b.get('content_delivery_id') == journal['logical_delivery_id']]
+            assert preview['text'] == visible and not preview.get('content_artifact_id')
+            if failure == 'before_save_commit':
+                assert journal['phase'] == 'proposed'
+                pending, = journal['calls']
+                assert pending['name'] == co.SAVE
+                assert proposals == [json.loads(pending['arguments'])]
+            else:
+                assert journal['phase'] == 'rejected' and not proposals
         else:
             assert TEXTS[0] in visible
     r2,p2,h2,_=case(callback)

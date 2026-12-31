@@ -17,10 +17,13 @@ ITEM_METADATA = ('materials', 'options')
 RETIRED_MARKER = 'new_content'
 RETIRED_METADATA = {f'/{RETIRED_MARKER}': RETIRED_MARKER}
 ROOT_METADATA = ('shared_input', 'method_skill_id')
-CONTINUATION_GUIDANCE = ('原始保存参数未闭合，已显示原稿由后台保留。仅调用continuation，复制proposal_ref，'
-    'patches按所附路径append未写完的末段或后续板块/方案；append字符串只填末尾新增部分，append数组只填新增条目。'
-    '已有正文不能替换、重交或重复追加；素材/规格仅用所列set/remove路径修正。'
-    '不用拼JSON续串，不输出保存说明。按Skill和用户完成交付，保存回执成功才表示已保存。')
+CONTINUATION_GUIDANCE = (
+    '原始保存参数未闭合。直接调用save_task_text，复制proposal_ref到continuation.proposal_ref。'
+    '它不是content_ref，不能用于read_conversation_text。frozen_items只表示已开始的条目，不是目标数量。'
+    '按用户原要求在同一次continuation中先补完截断的末段和本项剩余板块，再补齐所有尚未开始的方案。'
+    '有剩余方案时用一个append补丁，path为/document/items，value为剩余方案对象数组。'
+    '每个补丁只填op、path及定义要求的value。不得重交或改写已有正文。不用拼JSON续串，不输出保存说明。'
+    '按所附路径与字段定义提交，保存回执成功才表示已保存。')
 GUIDANCE = ('本轮完整原稿已由后台保留。仅用repair引用当前proposal_ref，按所附路径修正参数；'
             '不提交text/document/base，不改变正文、标题、purpose、方案数量、顺序或执行授权，不输出保存说明。'
             'patches逐项复制允许的path和op。set的value填该路径完整值，素材是数组，reference是对象。仅允许remove的错放字段可移除，同时须用set保留原有内容和用途，不能丢弃以通过校验。'
@@ -121,6 +124,53 @@ def _unfinished_string_path(raw):
     return None
 
 
+def _required_purposes(blocks):
+    """Only infer completeness from the exact array constraint, not an enum alone."""
+    from .content_block_contract import purpose_requirements
+    purposes = blocks.get('items', {}).get('properties', {}).get('purpose', {}).get('enum', [])
+    if len(purposes) == 2 and blocks.get('allOf') == purpose_requirements(purposes):
+        return purposes
+    return []
+
+
+def _block_progress(repair, arguments):
+    if not isinstance(arguments.get('document'), dict):
+        return []
+    schema = _item_properties(repair['original_parameters']).get('blocks', {})
+    required = _required_purposes(schema)
+    rows = []
+    for i, item in enumerate(arguments['document'].get('items') or []):
+        if not isinstance(item, dict):
+            continue
+        blocks = item.get('blocks')
+        blocks = blocks if isinstance(blocks, list) else []
+        row = {'index': i, 'title': item.get('title'), 'blocks': len(blocks)}
+        if required:
+            present = [p for p in required if any(isinstance(b, dict) and b.get('purpose') == p for b in blocks)]
+            row.update(required_purposes=required, present_purposes=present,
+                       missing_purposes=[p for p in required if p not in present])
+        rows.append(row)
+    return rows
+
+
+def _continuation_issues(repair, candidate):
+    from services.tools.argument_validation import _issues
+    issues = _issues(candidate, repair['original_parameters'], image_hints=False)
+    details = []
+    for row in _block_progress(repair, candidate):
+        if not row.get('missing_purposes'):
+            continue
+        index = row['index']
+        path = f'/document/items/{index}/blocks'
+        reason = '整项缺少独立板块 purpose=' + '、'.join(row['missing_purposes'])
+        if path in repair['append_paths']:
+            reason += f'；用append向{path}追加缺少的板块对象数组，不要塞进末段text。'
+        elif index >= len(repair['arguments']['document'].get('items', [])):
+            reason += '；在/document/items的append数组中补齐该新方案的blocks。'
+        details.append({'path': f'$.document.items[{index}].blocks', 'reason': reason})
+    return (details + issues)[:16]
+
+
 def _append_paths(args, parameters, raw):
     """Only trailing content can grow. Every final render must retain its prefix."""
     text = {'type': 'string', 'minLength': 1, 'maxLength': 32000}
@@ -144,7 +194,11 @@ def _append_paths(args, parameters, raw):
         item, prefix = items[-1], f'/document/items/{len(items)-1}'
         props = _item_properties(parameters)
         if isinstance(item.get('blocks'), list):
-            result[prefix+'/blocks'] = {**copy.deepcopy(props['blocks']), 'minItems':1}
+            additions = {**copy.deepcopy(props['blocks']), 'minItems': 1}
+            # Cross-block coverage belongs to the merged draft, not the delta.
+            if _required_purposes(additions):
+                del additions['allOf']
+            result[prefix+'/blocks'] = additions
             blocks = item['blocks']
             if blocks and isinstance(blocks[-1],dict) and isinstance(blocks[-1].get('text'),str):
                 path = prefix+f'/blocks/{len(blocks)-1}/text'
@@ -154,7 +208,7 @@ def _append_paths(args, parameters, raw):
     return result
 
 
-def _apply(repair, patches, *, preview=False):
+def _apply(repair, patches):
     candidate = copy.deepcopy(repair['arguments'])
     unfinished = _unfinished_string_path(repair.get('raw_arguments',''))
     if unfinished in repair.get('append_paths', {}) and repair['append_paths'][unfinished].get('type') == 'string':
@@ -172,23 +226,11 @@ def _apply(repair, patches, *, preview=False):
             current, value = parent.get(key, []) if isinstance(parent,dict) else parent[key], patch.get('value')
             if isinstance(current,str) and isinstance(value,str) or isinstance(current,list) and isinstance(value,list):
                 parent[key] = current + copy.deepcopy(value)
-            elif not preview:
+            else:
                 raise TaskError('CONTENT_CONTINUATION_INCOMPLETE')
-        elif not preview and op == 'append':
+        elif op == 'append':
             raise TaskError('CONTENT_REPAIR_BODY_CHANGED')
     return candidate
-
-
-def preview_arguments(repair, wire):
-    if wire.get('proposal_ref') != repair['proposal_ref'] or not isinstance(wire.get('patches'), list):
-        return None
-    try:
-        paths = [patch['path'] for patch in wire['patches'] if isinstance(patch,dict) and 'path' in patch]
-        if len(paths) != len(set(paths)):
-            return None
-        return _apply(repair, wire['patches'], preview=True)
-    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
-        return None
 
 
 def _document_arguments(value):
@@ -563,17 +605,31 @@ def feedback(runtime, request, result):
                                  '相同目标只填一次，禁止变更原值。')
     if continuation:
         args = repair['arguments']
-        items = args.get('document', {}).get('items', [])
-        from jsonschema import Draft202012Validator
-        issues = [{'path': '$' + ''.join(f'[{k}]' if isinstance(k,int) else '.'+k for k in e.absolute_path),
-                   'reason':e.message[:250]}
-                  for e in Draft202012Validator(repair['original_parameters']).iter_errors(args)]
-        extra = {'recovered_issues':issues[:16],
+        from .content_delivery import current, receipt
+        # IDs can repeat across model rounds. Only the original incomplete
+        # wire can be diagnosed from the frozen arguments, never its patches.
+        calls = current(runtime, request).get('calls') or []
+        original = len(calls) == 1 and calls[0].get('arguments') == repair['raw_arguments']
+        extra['recovered_issues'] = _continuation_issues(repair, args) if original else []
+        extra['issue_scope'] = 'original_draft' if original else 'current_submission'
+        if not original:
+            extra['resubmit_rule'] = '本次纠正尚未保存。按当前错误修正后，一并重交本轮仍需的补丁，不重复原稿。'
+        delivery = receipt(runtime, request)
+        if delivery.get('remaining_items') and delivery['state'] != 'unconfirmed':
+            # A frozen item is started but not yet counted as saved.
+            extra['remaining_items'] = delivery['remaining_items']
+            extra['saved_item_count'] = delivery['saved_item_count']
+        extra.update({
                  'unfinished_value_path': _unfinished_string_path(repair['raw_arguments']),
                  'append_paths': list(repair['append_paths']),
-                 'frozen_items': [{'index':i,'title':v.get('title'),
-                    'blocks':len(v.get('blocks',[]))} for i,v in enumerate(items) if isinstance(v,dict)],
-                 'continuation_rules': '未闭合的是正文text时必须先补完该末段，不能跳过并把截断正文当完整稿。append只提交新增内容，不重复原稿。补末段只追加缺少的文字；新增方案用/document/items数组追加。当前方案的错误素材可set对应materials完整数组。不要自行新增原稿没有的说明段落或输出参数。'}
+                 'frozen_items': _block_progress(repair, args),
+                 'continuation_rules': (
+                     '核对原要求数量。remaining_items若提供，是扣除已保存项后仍须交付的总数，含frozen_items。'
+                     '末段text只append该段尾文；missing_purposes需在blocks另用append追加各自的板块对象数组，不能写入末段文字。'
+                     '不可只补末段而漏掉剩余方案，新增方案用/document/items一次append完整对象数组。'
+                     '按工具定义，新增方案的options和materials放在value数组各自的方案对象内，'
+                     '已有方案用允许的对应路径set，不能放在补丁外层。'
+                     'shared_input、method_skill_id仅在允许时按各自顶层路径单独set。')})
     return {**{k: v for k, v in result.items() if k not in ('parameters', 'required_fields', 'allowed_forms', 'message')},
         'message': _guidance(repair), 'parameters': parameters, 'proposal_ref': repair['proposal_ref'],
         'recovery': {'action': 'continue_arguments' if continuation else 'repair_parameters'},
@@ -658,7 +714,9 @@ def expand(runtime, request, raw):
         if error is not None:
             from .reference_prompt_format import FormatArgumentsError
             path = '$' + ''.join(f'[{k}]' if isinstance(k,int) else '.'+k for k in error.absolute_path)
-            raise FormatArgumentsError([{'path':path,'reason':error.message[:250]}], code=co.INVALID_OBJECT)
+            issues = _continuation_issues(repair, candidate)
+            raise FormatArgumentsError(issues or [{'path': path, 'reason': f'未满足原稿约束 {error.validator}'}],
+                                       code=co.INVALID_OBJECT)
     # Compare every original field except the precise labels the model patched.
     checked = candidate
     if _purpose_repair(repair):

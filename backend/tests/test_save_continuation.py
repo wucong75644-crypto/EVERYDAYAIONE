@@ -131,11 +131,51 @@ def test_null_items_in_partial_arguments_do_not_crash_display():
     assert partial_text('{"document":{"items":null}}','markdown_complete_v1') in (None,'')
 
 
-def test_invalid_duplicate_append_cannot_poison_the_visible_prefix():
-    state={'proposal_ref':'protected','arguments':{'text':'原稿'},'append_paths':{'/text':{'type':'string'}}}
-    duplicate={'proposal_ref':'protected','patches':[{'op':'append','path':'/text','value':'后缀'}]*2}
-    assert repair.preview_arguments(state,duplicate) is None
-    assert state['arguments']=={'text':'原稿'}
+@pytest.mark.parametrize('rejected', ['truncated', 'duplicate', 'invalid_metadata'])
+async def test_invalid_continuation_cannot_poison_the_visible_prefix(rejected):
+    r, p, h, q = await prompt_case()
+    full = json.dumps({'document': delivery_document(TEXTS[:2])}, ensure_ascii=False)
+    prefix = full[:full.index('不改变扣带') + 3]
+    rounds = 0
+    frozen = None
+    sink = CollectingExecutionSink()
+
+    async def model(**kwargs):
+        nonlocal rounds, frozen
+        rounds += 1
+        if rounds == 1:
+            raw = prefix
+        else:
+            wire = continuation_for(r, q)
+            state = repair.read(r, q)
+            if rounds == 2:
+                frozen = state['display_text']
+                assert frozen and sink.text == frozen
+                patches = wire['continuation']['patches']
+                patches[0]['value'] = '尚未通过校验的尾稿'
+                if rejected == 'duplicate':
+                    patches.append(patches[0])
+                if rejected == 'invalid_metadata':
+                    patches[1]['options'] = {'aspect_ratio': '3:4'}
+            else:
+                assert rounds == 3
+                assert state['display_text'] == sink.text == frozen
+            raw = json.dumps(wire, ensure_ascii=False)
+            if rounds == 2 and rejected == 'truncated':
+                raw = raw[:raw.index('青色封面') + 2]
+        yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id=f'draft-{rounds}',
+                                                    name=co.SAVE, arguments_delta=raw)])
+        yield StreamChunk(finish_reason='length' if rounds == 1 or (
+            rounds == 2 and rejected == 'truncated') else 'tool_calls')
+
+    await run_content_loop(r, p, h, q, model, sink=sink)
+    assert rounds == 3
+    row, = co.catalog(r.task_execution_state)
+    _, doc, _ = co.load(r.task_execution_state, ref(row))
+    assert [item.blocks[0].text for item in doc.items] == TEXTS[:2]
+    assert sink.text == co.render(doc) and sink.text.startswith(frozen)
+    assert repair.read(r, q) is None
+    h._execute_tool_calls.assert_not_awaited()
 
 
 async def test_new_items_cannot_close_delivery_while_the_original_text_is_still_cut():
@@ -169,3 +209,81 @@ async def test_unrecognized_rejection_still_cannot_reset_the_host_visible_prefix
     await PromptPreview(r).update({0:{'name':co.SAVE,'arguments':changed}},blocks,sink,force=True)
     assert sink.text==original and r.checkpoint_base['_content_preview_v1']['visible_text']==original
     assert blocks[0]['text']==original
+
+
+@pytest.mark.parametrize('bound_count', [None, 5])
+async def test_third_item_cut_five_requested_preserves_count_scope(monkeypatch, bound_count):
+    from services.task_execution import content_delivery
+    from dataclasses import replace
+    from schemas.message import TextPart
+
+    r, p, h, q = await prompt_case()
+    q = replace(q, content=[TextPart(text='参考这个图，做五个新品方案'), *q.content[1:]])
+    monkeypatch.setattr(content_delivery, '_expected_items', lambda *_: bound_count)
+    doc = delivery_document(TEXTS[:5])
+    original = json.dumps({'document': doc}, ensure_ascii=False)
+    prefix = original[:original.index('保留商品') + 2]
+    rounds = 0
+
+    async def model(**kwargs):
+        nonlocal rounds
+        rounds += 1
+        assert rounds <= 2
+        if rounds == 1:
+            raw = prefix
+        else:
+            receipt = repair.feedback(r, q, {})
+            assert len(receipt['frozen_items']) == 3
+            assert receipt.get('remaining_items') == bound_count
+            assert '不是目标数量' in receipt['message'] and '不是content_ref' in receipt['message']
+            assert '新增方案用/document/items' in receipt['continuation_rules']
+            assert '不能放在补丁外层' in receipt['continuation_rules']
+            raw = json.dumps({'continuation': {'proposal_ref': receipt['proposal_ref'], 'patches': [
+                {'op': 'append', 'path': '/document/items/2/blocks/0/text',
+                 'value': TEXTS[2][TEXTS[2].index('保留商品')+2:]},
+                {'op': 'append', 'path': '/document/items', 'value': doc['items'][3:]},
+            ]}}, ensure_ascii=False)
+        yield StreamChunk(tool_calls=[ToolCallDelta(index=0, id=f'draft-{rounds}',
+                                                    name=co.SAVE, arguments_delta=raw)])
+        yield StreamChunk(finish_reason='length' if rounds == 1 else 'tool_calls')
+
+    sink, _, _ = await run_content_loop(r, p, h, q, model)
+    row, = co.catalog(r.task_execution_state)
+    _, saved, _ = co.load(r.task_execution_state, ref(row))
+    assert [item.blocks[0].text for item in saved.items] == TEXTS[:5]
+    assert sink.text == co.render(saved)
+
+
+def test_append_single_missing_purpose_validates_complete_item_without_echo(monkeypatch):
+    from services.task_execution.content_block_contract import _reference_draft_tool, save_schema
+    from services.task_execution.reference_prompt_format import FormatArgumentsError
+
+    schema = _reference_draft_tool(save_schema(), 'img_one')['function']['parameters']
+    display = {'purpose': 'display', 'text': '不可回显的详细正文' * 100}
+    execution = {'purpose': 'input', 'text': '完整执行提示'}
+    original = {'shared_input': {'image_ref': 'img_one', 'role': '商品'},
+                'document': {'items': [{'blocks': [display, execution]} for _ in range(2)]
+                                     + [{'blocks': [display]}]}}
+    raw = json.dumps(original, ensure_ascii=False)
+    raw = raw[:raw.rindex(display['text']) + len(display['text'])]
+    state = dict(status='ready', kind='continuation', arguments=original, raw_arguments=raw,
+                 original_parameters=schema, proposal_ref='proposal_example', paths={}, removals={},
+                 append_paths=repair._append_paths(original, schema, raw))
+    monkeypatch.setattr(repair, 'read', lambda *_: state)
+    progress = repair._block_progress(state, original)
+    assert progress[0]['missing_purposes'] == []
+    assert progress[2]['present_purposes'] == ['display']
+    assert progress[2]['missing_purposes'] == ['input']
+    path = '/document/items/2/blocks'
+    patches = [{'op': 'append', 'path': path + '/0/text', 'value': '末段补完。'}]
+    wire = {'continuation': {'proposal_ref': state['proposal_ref'], 'patches': patches}}
+    with pytest.raises(FormatArgumentsError) as failure:
+        repair.expand(None, None, wire)
+    issue = failure.value.issues[0]
+    assert '不可回显' not in str(failure.value.issues)
+    assert issue['path'] == '$.document.items[2].blocks'
+    assert path in issue['reason'] and 'input' in issue['reason']
+    patches.append({'op': 'append', 'path': path, 'value': [execution]})
+    expanded = repair.expand(None, None, wire)
+    assert expanded['document']['items'][2]['blocks'][-1] == execution
+    assert len(original['document']['items'][2]['blocks']) == 1
