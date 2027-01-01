@@ -1,3 +1,4 @@
+import { isToolErrorCategory, toolErrorCategories } from '../../../constants/toolErrorCategories';
 /**
  * 工具调用步骤折叠卡片
  *
@@ -20,6 +21,8 @@ interface ToolStepCardProps {
   toolName: string;
   toolCallId: string;
   notStarted?: boolean;
+  conflict?: true;
+  errorCategory?: ToolStepPart['error_category'];
   status?: ToolStepPart['status'];
   code?: string;
   output?: string;
@@ -27,7 +30,7 @@ interface ToolStepCardProps {
   elapsedMs?: number;
   displayLabel?: string;
   initiallyExpanded?: boolean;
-  corrected?: boolean;
+  corrected?: '已纠正' | '参数已纠正';
 }
 
 /** 格式化耗时 */
@@ -56,21 +59,24 @@ export default memo(function ToolStepCard({
   resultFiles,
   conversationId,
   notStarted,
+  conflict,
+  errorCategory,
   status,
   code: streamedCode,
   output: streamedOutput,
   input: streamedInput,
   elapsedMs,
   initiallyExpanded = false,
-  corrected = false,
+  corrected,
   displayLabel,
 }: ToolStepCardProps) {
   const [expanded, setExpanded] = useState(initiallyExpanded);
   const label = displayLabel || getToolLabel(toolName);
-  const { receipt, successful, allowDetails, restricted, isCancelled } = toolStepReceipt({
-    business_facts: businessFacts, execution_status: executionStatus, status: status ?? 'unknown',
+  const { receipt, successful, failed, allowDetails, restricted, isCancelled } = toolStepReceipt({
+    projection_conflict: conflict, business_facts: businessFacts, execution_status: executionStatus, status: status ?? 'unknown',
   }, notStarted);
-  const canExpand = allowDetails && !!(streamedCode || streamedOutput || streamedInput);
+  const category = failed && isToolErrorCategory(errorCategory) ? toolErrorCategories[errorCategory] : undefined;
+  const canExpand = allowDetails && !!(category || streamedCode || streamedOutput || streamedInput);
   const code = streamedCode;
   const input = streamedInput;
   const output = streamedOutput;
@@ -121,7 +127,7 @@ export default memo(function ToolStepCard({
         {/* 状态标签 */}
         <span className={`flex min-w-0 flex-wrap items-center gap-1 ${successful
           ? 'text-green-600 dark:text-green-400' : 'text-text-secondary'}`}>
-          <span>{receipt}{corrected && ' · 已纠正'}</span>
+          <span>{receipt}{corrected && !restricted && <> · {corrected}</>}</span>
           {!restricted && elapsedMs != null && <span className="text-text-disabled">{formatElapsed(elapsedMs)}</span>}
         </span>
       </button>
@@ -133,6 +139,7 @@ export default memo(function ToolStepCard({
       {/* 折叠内容区：Input（调用参数）+ Result（返回结果），对齐 Claude 风格 */}
       {expanded && canExpand && (
         <div className="border-t border-border-default/40 px-3 py-2 space-y-2">
+          {category && <div>失败类别：{category}</div>}
           {/* Input：调用参数（code_execute 显示代码，其他工具显示 JSON 参数） */}
           {code && (
             <div>

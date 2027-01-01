@@ -4,7 +4,7 @@ import json
 
 from services.task_execution import item_confirmation
 from services.task_execution.reducer import digest
-from services.public_tool_steps import can_resolve, _restricted
+from services.public_tool_steps import can_resolve, is_argument_rejection, _restricted
 
 _WAIT = '_waiting_image_slot'
 
@@ -134,3 +134,74 @@ def resolved_steps(runtime, request, blocks, results, batch_keys, guard):
     for block, key in changes:
         block['resolves_tool_call_ids'] = [key]
     return [block for block, _ in changes]
+
+
+def argument_resolution(runtime, request, blocks, results, rejected, offers, proposal, context):
+    """Only a unique unchanged request minus validator-rejected extra fields.
+
+    The private fingerprint binds the original offer and input. It is not a
+    retry grant, a provider field, or a reason to change invocation arguments.
+    """
+    from services.tools.argument_validation import decode_tool_arguments
+    from services.tools.spec import thaw
+    from services.tools.result import ToolResult
+    from . import tool_argument_repairs as repairs
+
+    if not runtime or not context or len(results) != 1:
+        return
+    call, result, failed, _ = results[0]
+    name, key = call['name'], call['id']
+    steps = [b for b in blocks if b.get('type') == 'tool_step']
+    if not steps or steps[-1].get('tool_call_id') != key:
+        return
+    block = steps[-1]
+    if (block.get('tool_name') != name or block.get('internal_image_repair') or _restricted(block)
+            or block.get('resolves_tool_call_ids') or sum(b.get('tool_call_id') == key for b in steps) != 1):
+        return
+    params = offers.get(name, {}).get('parameters') or {}
+    if not params.get('required') or params.get('additionalProperties') is not False:
+        return
+    state = repairs.current(runtime, request)
+    if not state or state.stopped:
+        return
+    try:
+        args = decode_tool_arguments(call.get('arguments'), proposal=proposal, call=call)
+        if not isinstance(args, dict) or not set(params['required']).issubset(args):
+            return
+        identity = [str(runtime.task_id), str(runtime.turn_id), state.input_version, name, params]
+        if key in rejected:
+            detail = json.loads(rejected[key])
+            fields = set(params.get('properties', ()))
+            extra = args.keys() - fields
+            if (failed and block.get('execution_status') == 'not_started' and extra
+                    and detail.get('code') == repairs.INVALID and detail.get('stage') == 'validate'
+                    and detail.get('submission_state') == 'not_dispatched'
+                    and set(detail.get('allowed_fields', ())) == fields
+                    and {issue['path'] for issue in detail.get('issues', ())} == {'$.' + k for k in extra}):
+                block['_argument_repair'] = digest([*identity, {k: v for k, v in args.items() if k in fields}])
+            return
+        if failed or not isinstance(result, ToolResult) or len(steps) < 2 or not can_resolve(block, arguments=True):
+            return
+        prior = steps[-2]
+        proof = digest([*identity, args])
+        audit, execution = result.audit, result.execution
+        if (prior.get('_argument_repair') != proof or prior.get('tool_name') != name
+                or not is_argument_rejection(prior)
+                or sum(b.get('_argument_repair') == proof for b in steps) != 1
+                or result.decision.outcome != 'allow' or not execution.handler_started
+                or execution.cached or execution.replayed or execution.cancelled or execution.status != 'succeeded'
+                or audit.get('tool_name') != name or audit.get('tool_call_id') != key
+                or any(audit.get(k) != getattr(context, k, None)
+                       for k in ('actor_user_id', 'workspace_owner_id', 'org_id'))
+                or str(audit.get('task_id')) != str(runtime.task_id)
+                or str(audit.get('conversation_id')) != str(request.conversation_id)
+                or digest(thaw(audit.get('args'))) != digest(args)):
+            return
+        previous = prior.get('tool_call_id')
+        if previous and sum(b.get('tool_call_id') == previous for b in steps) == 1:
+            block['resolution_kind'] = 'arguments'
+            block['resolves_tool_call_ids'] = [previous]
+            return block
+    except (ValueError, KeyError, TypeError, RecursionError):
+        # No serializable identity means no presentation link.
+        return

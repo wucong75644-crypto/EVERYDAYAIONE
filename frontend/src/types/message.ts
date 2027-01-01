@@ -1,3 +1,5 @@
+import type { ToolErrorCategory } from '../constants/toolErrorCategories';
+
 /**
  * 消息相关类型定义
  *
@@ -159,7 +161,11 @@ export interface ThinkingPart {
 
 /** 工具调用步骤块（折叠式卡片，对标 Vercel AI SDK tool part） */
 export interface ToolStepPart {
+  error_category?: ToolErrorCategory;
+  /** Local projection only. Conflicting terminal receipts need an authoritative snapshot. */
+  projection_conflict?: true;
   /** Earlier calls explicitly resolved by this trusted receipt, within this message. */
+  resolution_kind?: 'arguments';
   resolves_tool_call_ids?: string[];
   type: 'tool_step';
   tool_name: string;

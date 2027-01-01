@@ -11,6 +11,9 @@ def _control_input(name, parameters):
     if name == 'find_available_tools':
         return DISCOVERY_SCHEMA, {'mode': 'browse'}, 'mode', '仅浏览当前可见分类，不加载或执行候选。'
     if name == 'read_conversation_text':
+        if 'list_tool_steps' in parameters.get('properties', {}):
+            return (READ_SCHEMA, {'list_tool_steps': True}, 'list_tool_steps',
+                    '仅核对所列历史消息的工具步骤，按消息时间与轮内序号定位。调用返回不证明业务成功。')
         return READ_SCHEMA, {'list_images': True}, 'list_images', '仅定位图片，未核图或交付。'
     if name == 'list_conversation_images':
         from services.task_execution.image_history import ListImages

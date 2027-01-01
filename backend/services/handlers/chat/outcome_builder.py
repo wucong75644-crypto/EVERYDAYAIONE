@@ -98,8 +98,11 @@ def _build_part(block: dict[str, Any]) -> ContentPart | None:
         if block.get("tool_name") in {RETIRED_IMAGE_SAVE, "get_conversation_context"}:
             return None
         from services.public_tool_steps import public_step
+        public = public_step(block)
         return ToolStepPart(
-            resolves_tool_call_ids=public_step(block).get('resolves_tool_call_ids'),
+            error_category=public.get('error_category'),
+            resolution_kind=public.get('resolution_kind'),
+            resolves_tool_call_ids=public.get('resolves_tool_call_ids'),
             tool_name=block["tool_name"],
             tool_call_id=block["tool_call_id"],
             status=block.get("status", "completed"),

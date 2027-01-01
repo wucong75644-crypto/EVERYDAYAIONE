@@ -70,6 +70,18 @@
 
 复核时比较同一轮实际定义、原错误回执和下一次出站消息。切换模式、输入版本或权限后，不能沿用前一轮的查询结果。
 
+## 核对历史工具回执
+
+用户问“刚才第二次为什么失败”时，先区分消息与步骤。[历史投影](../../backend/services/handlers/chat_context/history_outcomes.py)从公开的已结束步骤生成摘要，按工具名和调用编号唯一匹配宿主记录。消息时间按北京时间展示，缺失时不推断日期。每条消息的 `step_index` 从 1 重新计数。相邻两轮都用了同一工具时，分轮说明或澄清指代。
+
+当轮实际提供 [read_conversation_text](../../backend/services/handlers/chat/content_tools.py) 时，模型可按需核实更多步骤。
+
+1. 传 `{"list_tool_steps":true}`，从最近 8 条闭合消息中列出助手消息，每条最多 4 步。按 `context_revision` 降序排列，`recency_rank=1` 表示查询范围内最近的助手消息，仍需核实用户所指。查询先校验来源权限、任务操作者、组织和会话，只取任务冻结版本及之前的已完成消息。
+2. 指定原助手消息的 `message_id` 后仍受同一权限和版本约束，每页最多 20 步。单条查询无法判断该消息是否最近。需要续页时保留该编号和 `list_tool_steps=true`，把 `next_step_offset` 原值传给 `step_offset`。不混传图片列表或文本匹配参数。每组 `overview.total` 和 `overview.counts` 统计该消息全部可见已结束步骤及其状态分布，`steps` 只列本页明细。受限结果按未知处理。
+3. 核对 `state`、`business_status` 及可见的覆盖范围和[纠正关联](TECH_平台架构与职责边界.md#工具结果与业务状态)。`returned` 仅表示调用返回。标准派发前校验失败可见未启动状态与 `arguments` 类别，实际已运行的错误保留原业务事实。只采用受信公开错误类别，受限或无可靠分类时省略。查询不回放原参数、代码和原始输出，不授予资源权限，也不重新执行。
+
+**投放复核。** 在同一请求分别查实际工具定义中的查询参数、查询回执、下一次发给模型的工具输出和页面公开步骤。历史摘要或页面可见不能单独证明模型收到了完整回执。用[历史查询测试](../../backend/tests/test_history_tool_receipts.py)复核跨消息、重复编号、受限内容、分页与越界访问。
+
 ## 按公开错误查恢复案例
 
 例如网页搜索收到参数错误，模型可以直接核对当前定义，也可以向 `find_available_tools` 传 `{"mode":"recovery","tool":"web_search","error_code":"MODEL_TOOL_ARGUMENTS_INVALID"}`。有动作时带原 `action`，同码有多笔时可带宿主回传的原调用 `call_id`。不混传查找、分类或分页条件，不接受自报的提交状态。

@@ -102,7 +102,9 @@ def _row_to_oai_messages(
     role = row["role"]
     if role == "assistant" and not preserve_tool_protocol:
         params = row.get("generation_params")
-        text = project_completed_assistant(raw_content, params.get("tool_digest") if isinstance(params, dict) else None)
+        text = project_completed_assistant(
+            raw_content, params.get("tool_digest") if isinstance(params, dict) else None, row=row,
+        )
         messages = [{"role": "assistant", "content": text}] if text else []
         _append_image_locators(messages, row, org_id=org_id)
         return messages, 0  # Completed assistant results are represented by metadata.
@@ -202,6 +204,9 @@ def _append_tool_digest(
     if not isinstance(digest, dict) or not isinstance(digest.get('tools'), list):
         return
 
+    from services.public_tool_steps import _denied
+    from .history_outcomes import content_blocks
+    denied = _denied(content_blocks(row.get('content')))
     represented = completed_steps(row.get("content"))
     if represented:
         # Only old summaries lack call identity. Suppress those ambiguous legacy
@@ -215,6 +220,8 @@ def _append_tool_digest(
             if legacy and entry['name'] in names:
                 continue
             key = entry['name'], entry.get('call_id')
+            if isinstance(key[1], str) and key in denied:
+                continue
             if not legacy and isinstance(key[1], str) and represented[key]:
                 represented[key] -= 1
                 continue

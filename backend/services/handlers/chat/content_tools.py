@@ -16,6 +16,7 @@ from services.tools.runtime_context import _check_identity
 DISCOVER = 'find_available_tools'
 READ = 'read_conversation_text'
 from services.task_execution.image_history import TOOL as LIST_IMAGES, SCHEMA as LIST_IMAGES_SCHEMA
+from services.handlers.chat_context.history_outcomes import TOOL_HISTORY_SCOPE
 CONTROLS = frozenset({DISCOVER, READ, LIST_IMAGES, 'respond_without_execution'})
 
 
@@ -463,14 +464,16 @@ def material_candidates(images):
 READ_MODE_GUIDANCE = (
     '若当前输入中已能看清原图，直接使用现有图片及引用。仅在需要查看未见的图片时用 view_image，无需重复读取同一已可见图片。'
     '每次只选一种读取方式。content_source、view_image、show_image、image_task_id、image_task_status 各自单独传。'
-    '按消息读取时可传 message_id，并在 list_images=true、text_exact、text_exacts 中至多选一个。'
+    '按消息读取时可传 message_id，并在 list_images=true、list_tool_steps=true、text_exact、text_exacts 中至多选一个。'
+    '历史消息中的结构化回执可直接用于回答。缺少执行记录时用 list_tool_steps=true，默认按新到旧查最近8条闭合消息中的助手消息，每条最多4步；'
+    '按助手 message_id 查缺失步骤，每页20步。不要用用户消息 ID。错误分类是可获取的最细诊断，无需重复读取。' + TOOL_HISTORY_SCOPE
 )
 
 
 from services.task_execution.content_objects import ContentReadReference
 
 READ_SCHEMA = schema(READ, '在当前会话固定历史中读取资料。修订已保存提示词时用content_source读取指定版本的完整条目及format_contract；'
-                 '每个待修改条目均须先成功读取。后台记录当前输入、版本和条目；历史摘要不能代替读取。'
+                 '每个待修改条目均须先成功读取。后台记录当前输入、版本和条目；稿件摘要不能代替修订前的原文读取。'
                  '按原图重做用image_task_id读取所选成图的原始输入、实际提示词和规格。查询当前任务内已登记的图片受理或结果用image_task_status。'
                  '用message_id查看指定消息。定位历史图时设list_images=true，仅返回图片分组和定位。图片序号只在所属消息或成果组内有效，仍有多个候选时请用户选择。'
                  '最近目录不是全部历史；未列出不代表不存在。历史图按实际来源核实后选择其image_ref。'
@@ -478,6 +481,10 @@ READ_SCHEMA = schema(READ, '在当前会话固定历史中读取资料。修订�
                  'text_exact/text_exacts读取逐字片段。'
                  '执行已登记稿件时把其content_source交给目标工具。' + READ_MODE_GUIDANCE,
            {'content_source': ContentReadReference.model_json_schema(),
+            'list_tool_steps': {'type': 'boolean', 'const': True,
+                                'description': '仅查历史调用状态，不读取参数、原始输出或当前轮状态，不重新执行。'},
+            'step_offset': {'type': 'integer', 'minimum': 0, 'maximum': 1000000,
+                            'description': '仅限 list_tool_steps=true 且指定 message_id，续页复制 next_step_offset。'},
             'view_image': {'type': 'object', 'x-reference-kind': 'image', 'additionalProperties': False,
                            'required': ['message_id', 'content_index'],
                            'properties': {'message_id': {'type': 'string'}, 'content_index': {'type': 'integer'}}},
@@ -498,6 +505,10 @@ READ_PARAMETERS['oneOf'] = [
      'properties': {'message_id': {}, key: {'const': True} if key == 'list_images' else {}}}
     for key in ('list_images', 'text_exact', 'text_exacts')
 ] + [
+    {'type': 'object', 'required': ['list_tool_steps'], 'additionalProperties': False,
+     'properties': {'list_tool_steps': {}}},
+    {'type': 'object', 'required': ['list_tool_steps', 'message_id'], 'additionalProperties': False,
+     'properties': {'list_tool_steps': {}, 'message_id': {}, 'step_offset': {}}},
     {'type': 'object', 'additionalProperties': False, 'properties': {'message_id': {}}},
 ]
 
@@ -1198,7 +1209,7 @@ def source_text(db, task_id, context, args):
             or str(parent['conversation_id']) != str(context.conversation_id)
             or parent['base_context_revision'] is None):
         raise PermissionError('CHAT_SOURCE_DENIED')
-    query = db.table('messages').select('id,role,content,context_revision,generation_params,conversation_id').eq(
+    query = db.table('messages').select('id,role,content,context_revision,generation_params,conversation_id,created_at').eq(
         'conversation_id', context.conversation_id).eq('message_kind', 'conversation').eq(
         'status', 'completed').in_('role', ['user', 'assistant']).lte(
         'context_revision', parent['base_context_revision'])
@@ -1207,6 +1218,16 @@ def source_text(db, task_id, context, args):
     if message_id is not None:
         query = query.eq('id', str(UUID(message_id)))
     rows = query.order('context_revision', desc=True).limit(8).execute().data or []
+    if 'list_tool_steps' in args or 'step_offset' in args:
+        from services.handlers.chat_context.history_outcomes import tool_history_page
+        offset = args.get('step_offset', 0)
+        if (args.get('list_tool_steps') is not True or set(args) - {'list_tool_steps', 'message_id', 'step_offset'}
+                or type(offset) is not int or not 0 <= offset <= 1000000
+                or ('step_offset' in args and message_id is None)):
+            raise ValueError('CHAT_CONTENT_ARGUMENTS_INVALID')
+        if message_id is not None and (len(rows) != 1 or rows[0].get('role') != 'assistant'):
+            raise PermissionError('CHAT_SOURCE_DENIED')
+        return tool_history_page(rows, selected=message_id is not None, offset=offset)
     if message_id is not None and not rows and not args.get('_for_execution'):
         # Legacy/interrupted text uses the same frozen-history proof as native image sources.
         from services.task_execution.image_resources import native_resolver
