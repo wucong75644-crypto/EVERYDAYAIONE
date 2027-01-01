@@ -284,6 +284,6 @@ def project_completed_assistant(content: Any, digest=None, *, row=None) -> str:
     overview = _overview(facts for key, (_, facts) in outcomes.items() if key[0] == 'tool_step')
     if row and overview['total']:
         lines.append("以下仅属此历史消息 " + json.dumps(dict(_locator(row), 可见已结束步骤=overview), ensure_ascii=False)
-                     + "（context_revision 越大越新，step_index 每条消息从1重新计数。北京时间，非调用时刻；缺失不推断日期。调用返回不证明业务成功。）" + TOOL_HISTORY_SCOPE)
+                     + "（context_revision 越大越新，step_index 每条消息从1重新计数。北京时间，非调用时刻；缺失不推断日期。returned 仅表示收到回执，业务结果以 business_status 为准。）" + TOOL_HISTORY_SCOPE)
     lines.extend(f"- {label}: {json.dumps(facts, ensure_ascii=False)}" for label, facts in outcomes.values())
     return "\n".join(lines)

@@ -701,8 +701,9 @@ async def publish_request_denials(denied, *, prepared, handler, runtime, request
                 steps[anchor] = {'type': 'tool_step', 'tool_name': name, 'tool_call_id': anchor, 'status': 'error'}
                 blocks.append(steps[anchor])
             block = steps[anchor]
-            block['execution_status'] = result.execution.status
-            block['business_facts'] = result.business_facts()
+            # A folded denial has no single source receipt. Per-call IDs remain
+            # on the individual model results, never on this shared summary.
+            mark_undispatched(block)
             if result.error.category != 'tool':
                 block['error_category'] = result.error.category
             block['output'] = output if len(ids) == 1 else f'{output}（共 {len(ids)} 次请求，均未执行）'

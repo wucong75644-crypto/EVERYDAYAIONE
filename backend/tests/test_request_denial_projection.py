@@ -95,9 +95,13 @@ async def test_actor_terminal_only_persists_once_and_replays(monkeypatch):
     receipts = paired(case[1].messages)
     assert list(receipts) == [str(i) for i in range(13)] + ['c']
     assert all('REQUEST_ACTION_RESTRICTED' in str(value) for value in receipts.values())
-    # The internal denial summary retains the count. Public steps carry only the terminal state.
+    # The public denial must agree across live events, replay and storage.
+    # A group must not inherit a single call's source, inputs or diagnostics.
     public = [dict(type='tool_step', tool_name=name, tool_call_id=key, status='error',
-                   execution_status='not_started') for name, key in [('file_delete', '0'), ('code_execute', 'c')]]
+                   execution_status='not_started', error_category='access',
+                   business_facts=dict(dispatch='not_started', business_status='not_started',
+                                       submission_state='not_dispatched', coverage='unknown'))
+              for name, key in [('file_delete', '0'), ('code_execute', 'c')]]
     assert [{k: v for k, v in block.items() if k != 'output'} for block in blocks] == public
     assert '13' in blocks[0]['output'] and all('未执行' in block['output'] for block in blocks)
     assert [data['block'] for kind, data in store.events if kind == 'content_block_add'] == public
