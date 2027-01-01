@@ -153,7 +153,7 @@ def test_explicit_permission_denial():
 
 
 @pytest.mark.parametrize("name", [
-    "web_search", "file_analyze", "prepare_skill_draft", "plan_ecommerce_images",
+    "web_search", "file_search", "prepare_skill_draft", "plan_ecommerce_images",
 ])
 async def test_same_scope_check_same_feedback(setup, monkeypatch, name):
     from core.config import get_settings

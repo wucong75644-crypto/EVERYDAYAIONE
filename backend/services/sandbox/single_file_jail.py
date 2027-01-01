@@ -18,7 +18,7 @@ from . import kernel_manager as pool
 
 _VENV = Path("/var/www/everydayai/backend/venv")
 _MODULES = ("single_file_worker", "kernel_worker", "sandbox_worker", "sandbox_constants",
-            "validators", "error_format", "scoped_os")
+            "validators", "error_format", "scoped_os", "input_checks", "csv_chunks")
 
 
 def _network_namespace():
@@ -81,7 +81,7 @@ def private_run():
 
 
 def stage(run, root, relative, digest, version, stop=None):
-    """Share the signed original reader with analysis. Never mount its derivatives."""
+    """Recheck the signed original while staging. Never mount its derivatives."""
     from services.agent.original_file_analysis import read_original
     data = read_original(root, relative, version, expected_digest=digest)
     if stop is not None and stop.is_set():

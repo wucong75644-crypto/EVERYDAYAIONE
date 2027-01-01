@@ -50,45 +50,72 @@ def test_ambiguous_or_nonconsecutive_chinese_labels_are_not_silently_numbered(he
     assert index_document('\n\n'.join('### '+heading+'\n完整正文' for heading in headings),allow_plain=True) is None
 
 
-def test_only_fresh_image_writing_uses_host_registration_without_model_save():
-    from types import SimpleNamespace
+@pytest.mark.parametrize('text,count', [
+    ('帮我写5套图片提示词，先不要生图', 5),
+    ('写一个图片提示词，先不要生图', 1),
+    ('参考这张图写提示词，不要生图', 1),
+])
+async def test_ordinary_authoring_offers_save_once_and_never_executes_images(text, count):
+    from dataclasses import replace
     from schemas.message import TextPart
-    from services.handlers.chat.content_tools import prefers_plain_image_text
-    from tests.test_model_directed_loop import case
-    runtime,_,_,_=case()
+    from services.task_execution import content_objects as co
+    from tests.test_content_objects import case, run_content_loop, ref
+    from tests.test_prompt_items_delivery import delivery_chunks, delivery_document
     from tests.semantic_fixtures import semantic_request
-    request=semantic_request(SimpleNamespace(content=[TextPart(text='帮我写5套图片提示词，先不要生图')]),'write')
-    assert prefers_plain_image_text(request,runtime)
-    assert not prefers_plain_image_text(request,runtime,saved_source_available=True)
-    assert not prefers_plain_image_text(request,runtime,server_image_plan=True)
-    request=semantic_request(SimpleNamespace(content=[TextPart(text='帮我把第一套生成图片')]),'execute_saved')
-    assert not prefers_plain_image_text(request,runtime)
+
+    r, p, h, q = case()
+    q = semantic_request(replace(q, content=[TextPart(text=text)]), 'write')
+    bodies = [f'第{i}稿，保留原形。' for i in range(1, count + 1)]
+    offers = []
+
+    async def model(**kwargs):
+        names = [tool['function']['name'] for tool in kwargs['tools']]
+        offers.append(names)
+        assert names.count(co.SAVE) == 1 and 'generate_image' not in names
+        params = next(t['function']['parameters'] for t in kwargs['tools'] if t['function']['name'] == co.SAVE)
+        assert 'document' in params['properties'] and 'base' not in params['properties']
+        assert params['properties']['continue_execution']['const'] is False
+        for chunk in delivery_chunks(delivery_document(bodies)):
+            yield chunk
+
+    await run_content_loop(r, p, h, q, model)
+    assert len(offers) == 1
+    row, = co.catalog(r.task_execution_state)
+    saved = co.load(r.task_execution_state, ref(row))[1]
+    assert [item.blocks[0].text for item in saved.items] == bodies
+    h._execute_tool_calls.assert_not_awaited()
 
 
-def test_consumed_additional_material_does_not_transfer_writing_back_to_model_save():
+async def test_additional_material_and_frozen_execution_keep_distinct_offers():
     from types import SimpleNamespace
-    from schemas.message import TextPart
-    from services.handlers.chat.content_tools import prefers_plain_image_text
+    from services.handlers.chat.execution_engine import _content_offer
+    from services.task_execution.direct_loop import schemas
+    from services.tools import build_legacy_catalog
     from tests.test_model_directed_loop import case
-    runtime,_,_,_=case()
     from tests.semantic_fixtures import semantic_request
-    request=semantic_request(SimpleNamespace(content=[TextPart(text='帮我写3套图片提示词，先不要生成图片')]),'write')
-    runtime.task_user_changes=SimpleNamespace(items=(SimpleNamespace(owner_task_id=runtime.task_id,
-        message='补充一张观察照片，背景浅灰色。',delivered=True),))
-    assert prefers_plain_image_text(request,runtime)
-    runtime.task_user_changes.items+=(SimpleNamespace(owner_task_id=runtime.task_id,message='现在生成第一套图片',delivered=True),)
-    runtime.workflow_projection={'intent':'execute_saved','request_context':{'media':{'tool':'generate_image','wait_for':[1]}}}
-    assert not prefers_plain_image_text(request,runtime)
 
+    r, p, h, q = case()
+    q = semantic_request(q, 'write')
+    r.task_user_changes = SimpleNamespace(items=(SimpleNamespace(owner_task_id=r.task_id,
+        message='补充一张观察照片，背景浅灰色。', delivered=True, message_sha256='a'*64),))
 
-@pytest.mark.parametrize('text',['写一个图片提示词，先不要生图','参考这张图写提示词，不要生图'])
-def test_single_or_unspecified_writing_keeps_original_structured_save_contract(text):
-    from types import SimpleNamespace
-    from schemas.message import TextPart
-    from services.handlers.chat.content_tools import prefers_plain_image_text
-    from tests.test_model_directed_loop import case
-    runtime,_,_,_=case()
-    assert not prefers_plain_image_text(SimpleNamespace(content=[TextPart(text=text)]),runtime)
+    async def offer():
+        source = [*schemas(r), build_legacy_catalog().require('generate_image').to_schema()]
+        tools, _, server, reuse, *_ = await _content_offer(source, p, r, q, h, [], None)
+        assert not server
+        return reuse, {t['function']['name']: t['function']['parameters']['properties'] for t in tools}
+
+    reuse, first = await offer()
+    assert not reuse and 'document' in first['save_task_text']
+    assert first['save_task_text']['continue_execution']['const'] is False
+    r.task_user_changes.items += (SimpleNamespace(owner_task_id=r.task_id,
+        message='现在生成第一套图片', delivered=True, message_sha256='b'*64),)
+    r.workflow_projection = {'intent': 'execute_saved', 'request_context': {
+        'media': {'tool': 'generate_image', 'wait_for': [1]}}}
+    reuse, second = await offer()
+    assert reuse and 'document' not in second['save_task_text']
+    assert 'content_source' in second['generate_image'] and 'draft' not in second['generate_image']
+    h._execute_tool_calls.assert_not_awaited()
 
 
 def test_explicit_prompt_fences_keep_presentation_and_summary_out_of_execution_without_losing_visible_bytes():
@@ -105,15 +132,29 @@ def test_explicit_prompt_fences_keep_presentation_and_summary_out_of_execution_w
     assert '总结' not in ''.join(item.body for item in result.document.items)
 
 
-def test_declared_prompt_fences_keep_arbitrary_presentation_outside_execution():
+def test_declared_blocks_keep_presentation_outside_execution_and_conserve_legacy_bytes():
+    from services.task_execution import content_objects as co
+    from services.tools.catalog import build_capability_catalog
+    from tests.test_content_objects import case, ref
+    from tests.test_task_execution_model_bridge import call
+
+    r, *_ = case()
+    items = [dict(blocks=[dict(purpose='display', text=f'### 方案{i}：方向{i}\n解释{i}'),
+                          dict(purpose='input', text=f'完整执行稿{i}，禁止变形。')]) for i in range(1, 4)]
+    items[-1]['blocks'].append(dict(purpose='display', text='**比较说明**\n这些是给用户看的介绍，包括对限制的解释。'))
+    saved, _, doc, _ = co.save(r, call(co.SAVE, dict(document=dict(items=items))), build_capability_catalog())
+    row, = co.catalog(saved)
+    for i, item in enumerate(doc.items, 1):
+        assert [b.text for b in item.blocks] == [b['text'] for b in items[i - 1]['blocks']]
+        selection = dict(ref(row, i), block_ids=[item.blocks[1].id])
+        args, _ = co.compile_input(saved, 'generate_image', {}, selection)
+        assert args['prompt'] == f'完整执行稿{i}，禁止变形。'
+
     text='简介\n\n'+ '\n\n'.join(
         f'### 方案{i}：方向{i}\n解释{i}\n\n```prompt\n完整执行稿{i}，禁止变形。\n```'
         for i in range(1,4))+'\n\n---\n\n**比较说明**\n这些是给用户看的介绍，包括对限制的解释。'
-    indexed=index_document(text,allow_plain=True,fenced_prompts=True)
-    assert [item.body for item in indexed.document.items]==[f'完整执行稿{i}，禁止变形。' for i in range(1,4)]
-    rebuilt=indexed.gaps[0]
-    for item,gap in zip(indexed.document.items,indexed.gaps[1:],strict=True):rebuilt+=item.body+gap
-    assert rebuilt==text
     # Existing untyped documents retain their original conservative tail handling.
     legacy=index_document(text,allow_plain=True)
     assert '**比较说明**' in legacy.document.items[-1].body
+    from services.task_execution.content_objects import render
+    assert render(legacy.document, legacy.gaps) == text

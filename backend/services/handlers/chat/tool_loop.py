@@ -291,16 +291,13 @@ def apply_tool_results(
         # An error line or stdout without a path can contain workspace data too.
         if call['name'] == 'code_execute' and isinstance(raw, AgentResult):
             sources = {'kernel_workspace': True, 'sources': sources}
-        elif call['name'] == 'file_analyze' and isinstance(raw, AgentResult):
-            sources = {'isolated_file_analysis': raw.metadata.get('isolated_file_analysis') is True,
-                       'sources': sources}
         facts = result.business_facts() if isinstance(result, (ToolResult, AgentResult)) else None
         if call["id"] in recorded_tool_call_ids:
             facts = dict(dispatch='not_started', business_status='not_started',
                          submission_state='not_dispatched', coverage='unknown')
             # The argument validator already appended this receipt. Keep the
             # same host dispatch evidence on the message and its step.
-            if call["name"] in ("code_execute", "file_analyze"):
+            if call["name"] == "code_execute":
                 for message in reversed(messages):
                     if message.get("role") == "tool" and message.get("tool_call_id") == call["id"]:
                         message["_business_facts"] = facts

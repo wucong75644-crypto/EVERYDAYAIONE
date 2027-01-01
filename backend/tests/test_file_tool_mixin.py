@@ -547,7 +547,7 @@ class TestDescribeSingleFileMultimodal:
         assert result.status == "success"
         assert "report.xlsx" in result.summary
         # 表格只提供可选的读取参数。
-        assert "file_analyze" in result.summary
+        assert "file_analyze" not in result.summary
 
     @pytest.mark.asyncio
     async def test_image_no_cdn_falls_back_to_text(self, tmp_path):
@@ -609,15 +609,8 @@ class TestDescribeSingleFile:
 
         assert result.status == "success"
         assert "report.xlsx" in result.summary
-        assert "file_analyze" in result.summary
-        import json
-        note = "已定位文件。下方仅为可选的表格分析参数示例。若本轮允许执行代码、读权覆盖整个工作区且有实际可读路径，也可用 Python 直接分析支持的原件。文件编号和资源引用不能作路径。"
-        assert result.summary.count(note) == 1
-        assert result.summary.splitlines()[-2].strip() == note
-        prefix = "按需读表 read_call (file_analyze): "
-        last = result.summary.splitlines()[-1].strip()
-        assert last.startswith(prefix)
-        assert json.loads(last[len(prefix):]) == {"resource_ref": result.metadata["workspace_sources"]["list"][0]}
+        assert "file_analyze" not in result.summary and "read_call" not in result.summary
+        assert "相对路径" in result.summary
         assert "直接复制" not in result.summary and "Parquet" not in result.summary
 
 

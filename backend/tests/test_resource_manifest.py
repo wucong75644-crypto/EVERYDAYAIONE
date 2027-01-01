@@ -5,7 +5,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from services.agent.file_analysis_service import _validate_resource_scope
+from services.file_resources import FileTargetResolver
+from services.tools.resource_access import ResourceAccessError
 from services.agent.file_tool_mixin import FileToolMixin
 from services.handlers.resource_manifest import (
     ResourceAsset,
@@ -134,36 +135,15 @@ async def test_file_search_explicit_current_manifest(tmp_path) -> None:
     executor.file_list_entries.assert_not_called()
 
 
-def test_file_analyze_rejects_historical_workspace_path(tmp_path) -> None:
-    workspace = tmp_path / "workspace"
-    old_file = workspace / "旧数据.csv"
-    old_file.parent.mkdir()
+def test_historical_workspace_path_requires_workspace_scope(tmp_path) -> None:
+    from services.file_executor import FileExecutor
+
+    old_file = tmp_path / "旧数据.csv"
     old_file.write_text("a,b\n1,2")
     owner = SimpleNamespace(resource_manifest=_manifest())
-    executor = SimpleNamespace(workspace_root=str(workspace))
-
-    result = _validate_resource_scope(
-        owner, executor, {}, str(old_file), "旧数据.csv",
-    )
-
-    assert result is not None
-    assert result.error_message == "RESOURCE_PATH_NOT_IN_MANIFEST"
-
-
-def test_workspace_scope_requires_explicit_argument(tmp_path) -> None:
-    workspace = tmp_path / "workspace"
-    old_file = workspace / "旧数据.csv"
-    old_file.parent.mkdir()
-    old_file.write_text("a,b\n1,2")
-    owner = SimpleNamespace(resource_manifest=_manifest())
-    executor = SimpleNamespace(workspace_root=str(workspace))
-
-    result = _validate_resource_scope(
-        owner,
-        executor,
-        {"scope": "workspace"},
-        str(old_file),
-        "旧数据.csv",
-    )
-
-    assert result is None
+    files = FileExecutor(str(tmp_path))
+    current = FileTargetResolver(owner, files, scope="current")
+    with pytest.raises(ResourceAccessError, match="RESOURCE_PATH_NOT_IN_MANIFEST"):
+        current.guarded(old_file.name)
+    workspace = FileTargetResolver(owner, files, scope="workspace")
+    assert workspace.guarded(old_file.name) == old_file

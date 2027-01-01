@@ -5,6 +5,7 @@ from time import perf_counter
 
 import pytest
 
+from services.file_resources import FileTargetResolver
 from services.tools.file_calls import PreparedFileCall, resolve_file_call
 from services.tools.resource_access import ResourceAccessBoundary, ResourceRule
 from tests.test_file_search_protocol_08 import manifest
@@ -212,7 +213,7 @@ async def test_old_attachment_reference_never_redirects_to_a_namesake(fixture, c
     else:
         e.resource_access_boundary = ResourceAccessBoundary(
             (ResourceRule(("list", "read"), directories=("b",)),), "test", True)
-    result = await e.tool_runtime.execute("file_analyze", {"scope": "current", "resource_ref": ref})
+    result = await e.tool_runtime.execute("file_delete", {"resource_refs": [ref]})
     assert not result.execution.handler_started
     assert ("RESOURCE_CHANGED" if change == "replace" else "RESOURCE_ACTION_DENIED") in str(result.exception)
 
@@ -227,8 +228,7 @@ async def test_exact_selector_preserves_edge_spaces(fixture, scope, selector):
     manifest(e, files, [target, create("report.csv")])
     result = await e.execute("file_search", {"scope": scope, **selector})
     ref, = listing_references(result.summary)
-    prepared = resolve_file_call(e, "file_analyze", {"resource_ref": ref})
-    assert prepared.targets[0].path == target
+    assert FileTargetResolver(e, files, scope=scope).resolve(ref).path == target
 
 
 async def test_list_only_does_not_advertise_a_read(fixture):
@@ -250,7 +250,7 @@ async def test_trailing_space_in_folder_selector_is_not_discarded(fixture, scope
     manifest(e, files, [target, create("reports/item.csv")])
     result = await e.execute("file_search", {"scope": scope, "path": "reports ", "file_pattern": "*.csv"})
     ref, = listing_references(result.summary)
-    assert resolve_file_call(e, "file_analyze", {"resource_ref": ref}).targets[0].path == target
+    assert FileTargetResolver(e, files, scope=scope).resolve(ref).path == target
 
 
 @pytest.mark.parametrize("selector", [{"keyword": "REPort"}, {"file_pattern": "sales/report*.csv"}])

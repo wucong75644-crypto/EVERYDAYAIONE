@@ -219,11 +219,15 @@ def source_rejections(calls, errors):
             and (call['name'] == 'generate_image' or errors[call['id']][0] not in _IMAGE_INPUT_RECOVERY)}
 
 
+def checks_format(name, repair_chat_images):
+    'Use the same decoder for fresh chat inputs at proposal and projection.'
+    return name in REVIEWED_MODEL_TOOLS or (repair_chat_images and name == 'generate_image')
+
+
 def owns(name, offer, repair_chat_images, registry=None):
     return offer.get('parameters') is not None and (
-        name in REVIEWED_MODEL_TOOLS or name == 'plan_ecommerce_images'
+        checks_format(name, repair_chat_images) or name == 'plan_ecommerce_images'
         or (registry is not None and managed_binding(registry.get(name)) is not None)
-        or (repair_chat_images and name == 'generate_image')
     )
 
 
@@ -283,6 +287,23 @@ def correction(spec, result):
     if isinstance(detail, dict) and spec.error_case(detail.get('code')):
         return detail
     return None
+
+
+def _returned_argument_rejection(spec, call, result):
+    """A completed handler can attest an input refusal before business execution."""
+    from services.tools.result import ToolResult
+    return (
+        isinstance(result, ToolResult) and spec is not None
+        and spec.name == call['name'] and spec.name in REVIEWED_MODEL_TOOLS
+        and result.audit.get('tool_call_id') == call['id']
+        and result.audit.get('tool_name') == spec.name
+        and result.decision.outcome == 'allow'
+        and result.kind == 'agent' and result.status == 'error'
+        and result.execution.status == 'succeeded' and result.execution.handler_started
+        and not result.execution.cancelled and result.outcome == 'not_dispatched'
+        and result.recovery_code == 'TOOL_ARGUMENTS_INVALID'
+        and result.error is not None and result.error.retryable is True
+    )
 
 
 @dataclass
@@ -390,9 +411,14 @@ class Batch:
         if registry is None or runtime is None:
             return None
         targets = {}
+        service_targets = set()
         for call, result, _, _ in results:
             spec = registry.get(call['name'])
-            if not correction(spec, result) or result.execution.replayed or result.execution.cached:
+            if correction(spec, result):
+                service_targets.add(call['id'])
+            elif not _returned_argument_rejection(spec, call, result):
+                continue
+            if result.execution.replayed or result.execution.cached:
                 continue
             args = result.audit.get('args', {})
             targets[call['id']] = _target(call['name'], _operation(args, spec.schema['function']['parameters']))
@@ -405,7 +431,7 @@ class Batch:
         batch = cls(Checkpoint(input_id=input_id, input_version=version, counts=counts,
                                stopped=False), {}, {**already, **targets})
         batch.finish(calls, charged=set(already.values()))
-        if batch.state.stopped:
+        if batch.state.stopped and service_targets.intersection(targets):
             batch.state.reason = 'service_rejection'
         runtime.checkpoint_base[KEY] = batch.state.model_dump(mode='json', exclude_none=True)
         return batch

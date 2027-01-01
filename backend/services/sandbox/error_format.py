@@ -105,3 +105,29 @@ def format_sandbox_error(
 
     parts.append("</sandbox_error>")
     return "\n".join(parts)
+
+
+# The private worker never serializes exception strings, filenames or source lines.
+_PRIVATE_ERRORS = (NameError, KeyError, IndexError, TypeError, AttributeError,
+                   FileNotFoundError, PermissionError, UnicodeDecodeError,
+                   ModuleNotFoundError, ImportError, ZeroDivisionError,
+                   OverflowError, ValueError, MemoryError, SyntaxError)
+
+
+def private_error(exc, source):
+    category = next((kind.__name__ for kind in _PRIVATE_ERRORS if isinstance(exc, kind)), "Exception")
+    line = None
+    for frame, number in traceback.walk_tb(exc.__traceback__):
+        if frame.f_code.co_filename == _SANDBOX_FILENAME:
+            line = number
+    if line is not None and not 1 <= line <= len(source.splitlines()):
+        line = None
+    return {"category": category, "user_line": line}
+
+
+def valid_private_error(detail, source):
+    if not isinstance(detail, dict) or set(detail) != {"category", "user_line"}:
+        return False
+    line = detail["user_line"]
+    return (detail["category"] in ("Exception", *(kind.__name__ for kind in _PRIVATE_ERRORS))
+            and (line is None or (type(line) is int and 1 <= line <= len(source.splitlines()))))

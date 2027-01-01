@@ -2,9 +2,7 @@
 import asyncio
 import json
 from datetime import datetime
-from pathlib import Path
 
-from services.agent.original_file_analysis import analyze_original
 from services.conversation_execution import GenerationOutcome
 from services.file_resources import FileReferenceCodec
 from services.workspace_coordination import workspace_lock
@@ -15,6 +13,7 @@ from services.task_execution.user_control import scope_database
 from services.tool_invocation_store import DatabaseToolInvocationStore, hash_tool_arguments
 from services.tools import ToolPolicy, build_legacy_catalog
 from services.tools.argument_validation import _issues, decode_tool_arguments
+from services.tools.feedback import feedback
 from services.tools.resource_access import ResourceAccessBoundary, ResourceRule
 from services.tools.runtime_context import chat_context, prepare_initial_context
 from .stream_session import StreamDelivery, StreamTotals, read_stream_turn
@@ -96,28 +95,22 @@ class RestrictedTurn:
 
     async def offers(self):
         context = await self.authorize()
-        tools = {}
-        for name, args in [('file_analyze', {'path': self.path}),
-                           ('code_execute', {'code': 'print(1)', 'description': '读取本次原件'})]:
-            if self.policy.decide(name, context, args).outcome != 'allow':
-                continue
-            fn = self.registry.get(name).to_schema()['function']
-            if name == 'file_analyze':
-                fn['description'] = '只读本次选定表格的结构和有限样本，不生成转换文件。'
-                fn['parameters'] = dict(type='object', additionalProperties=False, required=['path'],
-                                        properties={'path': {'type': 'string', 'enum': [self.path]}})
-            else:
-                fn['description'] = ('在独立 Python 内核中只读指定原件。工作区相对路径为 '
-                                     + json.dumps(self.path, ensure_ascii=False)
-                                     + '。每次执行独立，不复用变量，不联网、不写回、不交付文件。用 print 返回分析结果。')
-                fn['parameters']['additionalProperties'] = False
-            tools[name] = dict(type='function', function=fn)
-        return tools
+        name = 'code_execute'
+        args = {'code': 'print(1)', 'description': '读取本次原件'}
+        if self.policy.decide(name, context, args).outcome != 'allow':
+            return {}
+        fn = self.registry.get(name).to_schema()['function']
+        fn['description'] = ('在独立 Python 内核中只读指定原件。工作区相对路径为 '
+                             + json.dumps(self.path, ensure_ascii=False)
+                             + '。预置 pd.read_csv 省略 nrows 默认最多 2000 行，达到上限不能视为已读全。统计全表可遍历 chunksize 分块或用 nrows=None，须核实读取范围。仅按公开回执更正，结果未知不得重放。'
+                               '每次执行独立，不复用变量，不联网、不写回、不交付文件。用 print 返回分析结果。')
+        fn['parameters']['additionalProperties'] = False
+        return {name: dict(type='function', function=fn)}
 
     async def run_call(self, row, offers):
         name, key = row['name'], row['id']
         denied = {'submission_state': 'not_dispatched'}
-        if name not in offers:
+        if name != 'code_execute' or name not in offers:
             return dict(denied, code='TOOL_NOT_OFFERED')
         try:
             args = decode_tool_arguments(row['arguments'])
@@ -135,22 +128,38 @@ class RestrictedTurn:
                                         tool_name=name, args_hash=hash_tool_arguments(args))
         if begin.get('outcome') != 'execute':
             raise RuntimeError('SINGLE_FILE_ORIGINAL_OPERATION_ONLY')
-        if name == 'file_analyze':
-            if not await self.claim_once(key):
-                raise PermissionError('SINGLE_FILE_CLAIM_DENIED')
-            result = await asyncio.to_thread(analyze_original, await self.read(), Path(self.path).suffix)
-        else:
-            self.code_args = args
-            kernel = SingleFileKernel(self.boundary, root(self.user, self.org), self.grant['resource_version'],
-                                      self.verify_kernel, self.claim_once, version=self.version)
-            result = await kernel.execute(args['code'], key)
+        self.code_args = args
+        kernel = SingleFileKernel(self.boundary, root(self.user, self.org), self.grant['resource_version'],
+                                  self.verify_kernel, self.claim_once, version=self.version)
+        result = await kernel.execute(args['code'], key)
         await self.authorize()
-        phase = ((result.metadata or {}).get('code_execution') or {}).get('phase')
-        ok = result.status == 'success' and (name == 'file_analyze' or phase == 'finished')
-        await asyncio.to_thread(self.ledger.complete, **operation, status='succeeded' if ok else 'uncertain',
-                                result={'status': 'completed' if ok else 'unconfirmed'})
-        if not ok:
+        metadata = result.metadata or {}
+        execution = metadata.get('code_execution') or {}
+        phase = execution.get('phase')
+        code = metadata.get('public_error_code')
+        ok = result.status == 'success' and phase == 'finished' and execution.get('kernel_status') == 'ok'
+        rejected = (phase == 'not_started' and metadata.get('submission_state') == 'not_dispatched'
+                    and code == 'TOOL_ARGUMENTS_INVALID')
+        failed = (phase == 'finished' and execution.get('kernel_status') == 'error'
+                  and metadata.get('verified_kernel_error') is True and code == 'TOOL_EXECUTION_FAILED')
+        # Invocation RPC acknowledges a definite return (including a business error)
+        # or uncertainty. Only the private model stream receives public feedback.
+        known = ok or rejected or failed
+        status = 'succeeded' if known else 'uncertain'
+        receipt = {'status': 'completed' if ok else 'unconfirmed'}
+        if rejected or failed:
+            receipt = dict(status='error', code=code, submission_state=metadata['submission_state'])
+        completion = await asyncio.to_thread(self.ledger.complete, **operation, status=status, result=receipt)
+        if not known or completion.get('outcome') != status:
             raise RuntimeError('SINGLE_FILE_RESULT_UNCONFIRMED')
+        if not ok:
+            message = feedback(code, 'not_started' if rejected else 'failed', model=True)
+            if rejected and 'unsupported_async_line' in metadata:
+                receipt = dict(receipt, category='UnsupportedAsyncSyntax', user_line=metadata['unsupported_async_line'])
+                message += '此环境只支持同步 Python，请改用同步写法。'
+            if failed:
+                receipt = dict(receipt, **metadata['private_error'])
+            return dict(receipt, message=message + '只读执行未写回。可在本轮授权内更正代码并使用新的调用编号，勿重放原调用。')
         return {'status': 'success', 'data': result.summary}
 
     async def before_provider(self):

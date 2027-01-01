@@ -18,7 +18,7 @@ def read(tmp_path):
 
 @pytest.mark.parametrize("codec,header", [("utf-8", "x"), ("gbk", "春")])
 def test_preserve_one_column(read, codec, header, monkeypatch):
-    monkeypatch.setattr("services.agent.data_query_cache.detect_encoding", lambda _: "ascii")
+    monkeypatch.setattr("services.sandbox.input_checks.detect_encoding", lambda _: "ascii")
     df = read(header + "\n" + "1\n" * 2001, codec, nrows=None)
     assert list(df) == [header]
     assert df.iloc[:, 0].tolist() == [1] * 2001

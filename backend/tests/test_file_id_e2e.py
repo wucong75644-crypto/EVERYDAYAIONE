@@ -5,15 +5,10 @@
 get_file(name, usage) 按用途返回对应路径 + 自检拦截
 """
 
-import json
-import os
-import tempfile
-from pathlib import Path
-
 import pytest
 
-from services.agent.file_path_cache import FilePathCache, FileEntry, get_file_cache, normalize_filename
-from services.handlers.chat_tool_mixin import _resolve_file_ids
+from services.agent.file_path_cache import get_file_cache, normalize_filename
+from services.tools.file_calls import resolve_file_call
 
 
 @pytest.fixture
@@ -190,66 +185,24 @@ class TestResolve:
         assert cache.resolve("产品库存表", "analyze") == str(f)
 
 
-# ============================================================
-# 路径协议:manifest 机制已删除(沙盒 get_file 同步删,改走相对路径协议)
-# TestManifest 整组测试已删除
-# ============================================================
+@pytest.mark.parametrize("name,args", [
+    ("code_execute", {"code": "pd.read_csv('data.csv')", "description": "test"}),
+    ("erp_agent", {"query": "查订单"}),
+])
+def test_non_file_arguments_are_not_translated(name, args):
+    before = dict(args)
+    assert resolve_file_call(None, name, args) is None
+    assert args == before
 
 
-class TestToolResolve:
-    """_resolve_file_ids 按工具名选 usage"""
-
-    def test_file_analyze_gets_workspace(self, cache, workspace, conv_id):
-        f = workspace / "4月销售分析.xlsx"
-        cache.register(f.name, workspace=str(f))
-
-        args = {"path": f.name}
-        _resolve_file_ids(args, conv_id, "file_analyze")
-        assert args["path"] == str(f)
-
-    def test_file_delete_keeps_input_for_handler_boundary_validation(self, cache, workspace, conv_id):
-        f = workspace / "4月销售分析.xlsx"
-        cache.register(f.name, workspace=str(f))
-
-        args = {"files": [f.name]}
-        _resolve_file_ids(args, conv_id, "file_delete")
-        assert args["files"][0] == f.name
-
-    def test_code_execute_not_translated(self, cache, workspace, conv_id):
-        """code_execute 不走翻译层（沙盒内用 get_file）"""
-        f = workspace / "4月销售分析.xlsx"
-        cache.register(f.name, workspace=str(f))
-
-        args = {"code": "get_file('xxx')", "description": "test"}
-        _resolve_file_ids(args, conv_id, "code_execute")
-        # 不翻译
-        assert args["code"] == "get_file('xxx')"
-
-    def test_erp_agent_not_translated(self, cache, conv_id):
-        args = {"query": "查订单"}
-        _resolve_file_ids(args, conv_id, "erp_agent")
-        assert args["query"] == "查订单"
-
-
-class TestFullFlow:
-    """完整流程：上传 → analyze → code_execute"""
-
-    def test_upload_analyze_code(self, cache, workspace, staging, conv_id):
-        """完整流程:上传 → analyze → code_execute(新协议:相对路径,无 manifest)"""
-        xlsx = workspace / "4月销售分析.xlsx"
-
-        # 1. 上传注册（只有 workspace）
-        cache.register(xlsx.name, workspace=str(xlsx))
-        assert cache.resolve(xlsx.name, "analyze") == str(xlsx)
-        assert cache.resolve(xlsx.name, "code") is None
-
-        # 2. file_analyze → set_parquet
-        parquet = staging / "_cache.parquet"
-        parquet.write_bytes(b"parquet")
-        cache.set_parquet(xlsx.name, str(parquet))
-        assert cache.resolve(xlsx.name, "code") == str(parquet)
-        assert cache.resolve(xlsx.name, "analyze") == str(xlsx)
-
-        # 3. 重复注册不覆盖 parquet
-        cache.register(xlsx.name, workspace=str(xlsx))
-        assert cache.resolve(xlsx.name, "code") == str(parquet)
+def test_existing_derivative_survives_repeated_registration(cache, workspace, staging):
+    source = workspace / "4月销售分析.xlsx"
+    cache.register(source.name, workspace=str(source))
+    assert cache.resolve(source.name, "analyze") == str(source)
+    assert cache.resolve(source.name, "code") is None
+    parquet = staging / "_cache.parquet"
+    parquet.write_bytes(b"parquet")
+    cache.set_parquet(source.name, str(parquet))
+    cache.register(source.name, workspace=str(source))
+    assert cache.resolve(source.name, "code") == str(parquet)
+    assert cache.resolve(source.name, "analyze") == str(source)

@@ -296,7 +296,7 @@ async def prepare_chat_stream(
         tools = [current for tool in tools if (current := project(tool)) is not None]
         if kwargs.get('messages'):
             from services.handlers.chat_context.attachments import project_derivatives
-            can_read = any(FILE_ACTIONS.get(t.get('function', {}).get('name')) == 'read'
+            can_read = any(t.get('function', {}).get('name') == 'code_execute'
                            for t in tools if isinstance(t, dict))
             project_derivatives(kwargs['messages'], view if can_read else None, conversation_id)
         choice = kwargs.get('tool_choice')

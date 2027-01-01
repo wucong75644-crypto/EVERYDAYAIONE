@@ -15,7 +15,6 @@ from services.agent.file_tool_mixin import FileToolMixin
 from services.agent.sandbox_tool_mixin import SandboxToolMixin
 from services.agent.tool_output import FileRef
 from services.file_executor import FileExecutor
-from services.handlers.chat_tool_helpers import resolve_file_ids
 
 
 class Owner(FileToolMixin, SandboxToolMixin):
@@ -127,9 +126,8 @@ async def test_chat_keeps_explicit_delete_path_until_scoped_handler(env):
     env.cache.register("same.csv", workspace=str(safe))
     args = {"files": [str(outside)]}
     # 即使缓存有同名合法文件，不能在守卫之前改写原始路径。
-    prepared = resolve_file_ids(args, "conv", "file_delete")
-    assert prepared == {"files": [str(outside)]}
-    result = await env.owner._file_dispatch("file_delete", prepared)
+    result = await env.owner._file_dispatch("file_delete", args)
+    assert args == {"files": [str(outside)]}
     assert result.is_failure
     env.remove.assert_not_called()
 

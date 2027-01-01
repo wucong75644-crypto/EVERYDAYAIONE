@@ -69,7 +69,7 @@ async def test_each_attempt_uses_current_authority_and_version(monkeypatch, envi
     p = await prepare_chat_stream(handler=environment.handler, content=[TextPart(text=text)],
         user_id='user', conversation_id='conv', task_id='task', model_id=A, permission_mode='auto',
         needs_google_search=False, params={"_is_smart_mode": True}, context_anchor=object())
-    tools = [build_legacy_catalog().require('file_analyze').to_schema()]
+    tools = [build_legacy_catalog().require('code_execute').to_schema()]
     single = ResourceAccessBoundary((ResourceRule(('read',), paths=('a/a.csv',)),), 'test', True)
     boundary = ResourceAccessBoundary((ResourceRule(('read',), directories=('.',)),), 'test', True)
     base = replace(p.execution_context, resource_access=boundary.as_dict(), feature_flags={

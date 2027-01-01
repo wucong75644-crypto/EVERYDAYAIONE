@@ -1,22 +1,20 @@
-"""Single-original reader and local preview regressions with synthetic tables."""
+"""Single-original reader regressions with synthetic tables."""
 import hashlib
-import json
 import os
 
 import pytest
 
-from services.agent.file_analysis_service import (
-    ORIGINAL_MAX_BYTES, analyze_original, read_original,
+from services.agent.original_file_analysis import (
+    ORIGINAL_MAX_BYTES, read_original,
 )
 from services.file_resources import FileTargetError, file_version
 
 
-def test_private_previews_do_not_use_shared_state(tmp_path, monkeypatch):
+def test_private_reads_do_not_use_shared_state(tmp_path, monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("shared state or conversion was used")
 
     monkeypatch.setattr("services.agent.file_path_cache.get_file_cache", forbidden)
-    monkeypatch.setattr("services.agent.data_query_cache.ensure_parquet_cache_csv", forbidden)
     for user in ("one", "two"):
         root = tmp_path.resolve() / user
         root.mkdir()
@@ -27,37 +25,10 @@ def test_private_previews_do_not_use_shared_state(tmp_path, monkeypatch):
         assert read_original(root, path.name, version, expected_digest=hashlib.sha256(raw).hexdigest()) == raw
         with pytest.raises(FileTargetError):
             read_original(root, path.name, version, expected_digest="0" * 64)
-        result = analyze_original(raw, ".CSV")
-        assert result.metadata == {"isolated_file_analysis": True}
-        view = json.loads(result.summary.split("\n", 1)[1])
-        assert view["first_samples_after_first"] == [["001", f"{user},\nvalue"]]
-        assert view["records_after_first"] == 1
         assert list(root.iterdir()) == [path]
         path.write_bytes(b"id,label\n1,changed")
         with pytest.raises(FileTargetError):
             read_original(root, path.name, version)
-
-
-def test_coverage_without_sample_overflow():
-    row = "\t".join(["宽" * 81] * 16 + ["HIDDEN"])
-    raw = ("\n".join([row] * 4 + [row.replace("宽", "LAST")])).encode("gbk")
-    result = analyze_original(raw, ".tsv")
-    view = json.loads(result.summary.split("\n", 1)[1])
-    assert view["records_after_first"] == 4 and view["column_count"] == 17
-    assert view["first_record"][0] == "宽" * 80
-    assert view["values_truncated"] and view["columns_truncated"] and view["rows_truncated"]
-    assert "HIDDEN" not in result.summary and "LAST" not in result.summary
-
-
-@pytest.mark.parametrize("raw,ext", [
-    (b"", ".csv"), (b"private\0", ".csv"), (b"private", ".xlsx"),
-    (b"id\nprivate,2", ".csv"), (b'id\n"private', ".csv"),
-    (b"x" * (ORIGINAL_MAX_BYTES + 1), ".csv"),
-])
-def test_failed_preview_does_not_reveal_values(raw, ext):
-    result = analyze_original(raw, ext)
-    assert result.status == "error" and "private" not in repr(result)
-    assert analyze_original(b"id\n1", ".csv").status == "success"
 
 
 def test_reject_links_aliases_and_directories(tmp_path):

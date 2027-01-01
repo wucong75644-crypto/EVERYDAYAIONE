@@ -1,6 +1,7 @@
 """Execute one operation against one immutable, service-authorized workspace original."""
 from __future__ import annotations
 
+import ast
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from services.agent.agent_result import AgentResult
 from services.tools.resource_access import ResourceAccessBoundary
 from services.workspace_coordination import drain_file_task, workspace_lock
 from .executor import execution_metadata, failure_result
+from .error_format import valid_private_error
 from .kernel_manager import get_kernel_manager
 from .single_file_jail import isolation_ready, isolated, private_run, stage
 from .validators import validate_code
@@ -77,9 +79,10 @@ class SingleFileKernel:
                 worker, code, settings.sandbox_timeout,
                 response_observer=lambda reply: setattr(state, "_kernel_reply", reply))
         await self._verify()
-        if status != "ok" or payloads or not state._kernel_reply:
+        if (payloads or not state._kernel_reply or status not in ("ok", "error")
+                or status != state._kernel_reply.get("status")):
             raise RuntimeError
-        return text
+        return text if status == "ok" else None
 
     async def _monitored(self, code, call_id, state, manager, run, settings):
         work = asyncio.create_task(self._run(code, call_id, state, manager, run, settings))
@@ -106,6 +109,13 @@ class SingleFileKernel:
             if not call_id or not isinstance(call_id, str) or validate_code(code):
                 return failure_result(execution_metadata(code, managed_task=True, executor=state, failed=True),
                                       rejection="TOOL_ARGUMENTS_INVALID")
+            # Match the worker's synchronous execution contract before claiming the operation.
+            async_node = next((node for node in ast.walk(ast.parse(code))
+                               if isinstance(node, (ast.Await, ast.AsyncFor, ast.AsyncWith))), None)
+            if async_node is not None:
+                metadata = execution_metadata(code, managed_task=True, executor=state, failed=True)
+                metadata['unsupported_async_line'] = async_node.lineno
+                return failure_result(metadata, rejection="TOOL_ARGUMENTS_INVALID")
             manager = get_kernel_manager()
             if len(manager._kernels) + len(manager._reserved) >= manager.MAX_KERNELS:
                 raise PermissionError
@@ -121,8 +131,16 @@ class SingleFileKernel:
                     manager._isolated_runs.discard(asyncio.current_task())
             await self._verify()
             metadata = execution_metadata(code, managed_task=True, executor=state)
-            if metadata["code_execution"]["phase"] != "finished" or state._kernel_reply["status"] != "ok":
+            if metadata["code_execution"]["phase"] != "finished":
                 return failure_result(execution_metadata(code, managed_task=True, executor=state, failed=True))
+            if state._kernel_reply["status"] == "error":
+                # Only a bound kernel response after all authorization checks is public.
+                # Never pass stderr, stdout or a user-controlled exception string.
+                detail = state._kernel_reply.get("private_error")
+                if not valid_private_error(detail, code):
+                    return failure_result(execution_metadata(code, managed_task=True, executor=state, failed=True))
+                metadata.update(submission_state="failed", verified_kernel_error=True, private_error=detail)
+                return failure_result(metadata)
             return AgentResult(summary=text or "代码执行完成，无文字输出。", metadata=metadata)
         except Exception as error:
             metadata = execution_metadata(code, managed_task=True, executor=state, failed=True)

@@ -164,7 +164,7 @@ rows.sort_values('金额', ascending=False).to_excel('下载/sorted-1.xlsx', ind
 emit_file('下载/sorted-1.xlsx')
 print(rows['金额'].sum())"""
     call = ToolCall('sort-v1', 'code_execute', {'code': code, 'description': goal})
-    names = {'file_search', 'file_analyze', 'code_execute'}
+    names = {'file_search', 'code_execute'}
 
     class Methods(Source):
         async def _load(self, c, *, restoring=False):

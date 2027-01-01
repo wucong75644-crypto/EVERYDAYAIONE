@@ -232,7 +232,7 @@ class TestExtractOaiMessagesFromContent:
     def test_tool_step_missing_id_gets_stable_hash(self, chat_handler):
         content = [{
             "type": "tool_step",
-            "tool_name": "file_analyze",
+            "tool_name": "file_search",
             "status": "completed",
             "input": '{"path": "a.xlsx"}',
             "output": "ok",
@@ -275,11 +275,11 @@ class TestExtractOaiMessagesFromContent:
             {"type": "thinking", "text": "我来分析一下"},
             {
                 "type": "tool_step",
-                "tool_name": "file_analyze",
+                "tool_name": "file_search",
                 "tool_call_id": "call_fa",
                 "status": "completed",
                 "input": '{"path": "sales.xlsx"}',
-                "output": "schema...",
+                "output": "文件定位结果",
             },
             {"type": "text", "text": "分析完成"},
         ]
@@ -288,9 +288,9 @@ class TestExtractOaiMessagesFromContent:
         )
         # thinking 跳过 → assistant.tool_calls → tool → assistant.text
         assert len(msgs) == 3
-        assert msgs[0]["tool_calls"][0]["function"]["name"] == "file_analyze"
+        assert msgs[0]["tool_calls"][0]["function"]["name"] == "file_search"
         assert msgs[1]["role"] == "tool"
-        assert msgs[1]["content"] == "schema..."
+        assert msgs[1]["content"] == "文件定位结果"
         assert msgs[2] == {"role": "assistant", "content": "[T] 分析完成"}
 
     def test_multiple_tool_calls_emit_pairs_in_order(self, chat_handler):
@@ -711,7 +711,7 @@ class TestBuildContextMessages:
         # 两条共 9600 token > 8000 预算
         # V3.3: history_loader 不再做 budget 截断,完整加载历史
         # 压缩责任移交给上层 compress_messages_if_needed 统一入口,
-        # 避免旧版"超 budget 直接 break 砍最新 file_analyze tool_result"的跨轮失忆 bug
+        # 避免旧版"超 budget 直接 break 砍最新 file_search tool_result"的跨轮失忆 bug
         long_text = "x" * 12000
         mock_db.set_table_data("messages", [
             _make_msg("user", "当前"),
@@ -1652,7 +1652,7 @@ class TestBuildContextMessagesInterruptMarker:
         marker_content = [
             {
                 "type": "tool_step",
-                "tool_name": "file_analyze",
+                "tool_name": "file_search",
                 "tool_call_id": "call-recover",
                 "status": "cancelled",
                 "input": '{"path":"current.csv"}',

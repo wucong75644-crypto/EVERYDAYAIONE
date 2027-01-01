@@ -19,7 +19,7 @@ export interface UploadFileResponse {
  * 上传文档文件（FormData）
  *
  * 双写到工作区 + OSS：
- * - 工作区落盘 上传/{YYYY-MM}/xxx.ext，供 file_analyze/code_execute 等工具读取
+ * - 工作区落盘 上传/{YYYY-MM}/xxx.ext，供 code_execute 等工具读取
  * - OSS CDN URL 供前端展示 + 多模态消息引用
  * 返回字段含 workspace_path，前端构造 FilePart 时透传。
  */

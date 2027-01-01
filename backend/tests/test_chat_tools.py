@@ -176,7 +176,8 @@ class TestCoreToolsExpanded:
         from config.chat_tools import get_core_tools
         names = {t["function"]["name"] for t in get_core_tools(org_id="test")}
         # P2: file_read 工具已删，仅核对剩余文件工具
-        for ft in ("file_search", "file_analyze"):
+        assert "file_analyze" not in names
+        for ft in ("file_search", "code_execute"):
             assert ft in names, f"{ft} 应在核心工具中"
         assert "file_read" not in names
         assert "file_write" not in names

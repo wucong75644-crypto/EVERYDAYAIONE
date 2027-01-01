@@ -2,6 +2,8 @@
 
 ## 查找与浏览复核
 
+下方历史矩阵中的 `file_analyze` 已从本候选移除。读表见[沙盒读取与完整性](TECH_有状态代码执行.md#表格读取与完整性)，原有读取权限不自动转换为代码执行权限。
+
 排查“目录里能看到，为什么这轮不能调”时，先取同一请求、同一轮、同一次采样实际发送的工具定义和托管记录，再核当前权限、查找回执、检查点及下一次实发。职责和调用链见[从能力到真实调用](TECH_平台架构与职责边界.md#从能力到真实调用)。模型可直接使用已提供且获准的工具，不必先查目录。
 
 | 要核对的现象 | 在隔离请求中如何复查 | 判据 |
@@ -21,8 +23,14 @@
 通过 `find_available_tools` 传 `{"mode":"usage","tool":"manage_scheduled_task","action":"list"}` 查列表动作。无动作区分时省略 `action`，例如 `{"mode":"usage","tool":"web_search"}`。用法请求不能混传 `query`、`category` 或 `cursor`。对照[入口与历史测试](../../backend/tests/test_usage_entry_24.py)，核实仅查用法时业务调用为零，撤销动作后重试不再发送旧参数和案例。
 
 - 先看 `status`。仅 `ready` 提供当前本地参数。`available` 表示可发现，`prerequisite` 表示尚有前置条件，`hosted` 表示由供应商托管。后者不提供本地调用样例。无权与不存在的请求核对 `error=unavailable`。
-- 再看 `example_status`。仅 `verified` 返回[合成正反例](../../backend/services/tools/definitions/usage.py)。核对当前公开结构与隔离的原生参数校验，正例应通过，反例应被拒绝。验证不执行示例，也不能证明真实业务已完成。`missing` 时没有适用专例，不能照搬旧版本。托管工具标为 `hosted`。
+- 再看 `example_status`。顶层 `examples` 仅在相应状态为 `verified` 时提供[合成正反例](../../backend/services/tools/definitions/usage.py)。核对当前公开结构与隔离的原生参数校验，正例应通过，反例应被拒绝。验证不执行示例，也不能证明真实业务已完成。`missing` 时没有适用的顶层示例，不能照搬旧版本。托管工具标为 `hosted`。
 - 对照[用法测试](../../backend/tests/test_catalog_usage_24.py)，把网页搜索反例中的 `q` 与正例的 `query` 对比，日期和来源应保持一致。文件检索用 `keyword`。反例的 `MODEL_TOOL_ARGUMENTS_INVALID` 和 `not_dispatched` 描述示例预期，不能据此对用户请求自动改参、重试或判定执行结果。
+
+[按投放形状核对示例](../../backend/tests/test_checked_tool_examples.py)。Agent Reach 的 10 种动作分别按当前可用的单一动作查验，发帖和上传用合成账号与素材占位符。社交检索与知识发现、目录、搜索、正文、关联查询沿用工具版本核对。验证只覆盖参数结构与适用的原生输入约束，不验证外部账号、签名、知识条目存在或当前业务权限。不得照抄样例发起操作。
+
+[控制工具用法](../../backend/services/handlers/chat/control_usage.py)只在当轮已投放且可见时核对，既不创建目录授权，也不增补动作。工作计划和稿件保存按当轮参数区分版本，修订示例必须替换为读取回执中的真实编号。不可用的合成样例、仅允许特定 Skill 编号或依赖既有资源的控制项仍按原有规则显示内嵌格式示例或 `missing`。不从候选中替模型选择真实账号、方法或处理目标。若 `example_status=verified`，验证范围仅限返回的 `examples.valid` 与 `examples.invalid` 这一对，不外推到参数定义内的其他示例。
+
+图片复用、原图绑定和历史来源导入的正反例只验证合成参数。图片复用还核对嵌套生图参数。查询示例不触发读取、绑定、生成或计费。`respond_without_execution` 的原内嵌示例继续保留 `embedded` 状态，没有内嵌示例时为 `missing`。仅在本轮允许澄清且公开、原生参数检查均通过时，另附 `checked_pair`，其中的 `verified` 只适用于合成澄清示例。仅允许结束交付时不返回该配对，不从当前稿件复制引用构造正例。
 
 **核对模型下一轮能看到什么**　在同一隔离会话中对照用法回执与下一次实际请求中对应调用编号的工具结果。用 [DashScope](../../backend/services/adapters/dashscope/chat_adapter.py) 做以下对照，逐次核实权限、实际工具定义和选择限制，不能只看开关或字符数。
 

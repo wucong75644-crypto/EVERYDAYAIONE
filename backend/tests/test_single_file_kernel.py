@@ -38,6 +38,30 @@ def manager(monkeypatch):
     return instance
 
 
+@pytest.fixture
+def staged_csv(manager, monkeypatch, tmp_path):
+    """Simulate only the isolated process. Exercise real staging and operation claims."""
+    from core.config import get_settings
+    monkeypatch.setattr(get_settings(), "sandbox_enabled", True)
+    monkeypatch.setattr(get_settings(), "file_workspace_enabled", True)
+    monkeypatch.setattr(jail.tempfile, "tempdir", str(tmp_path))
+
+    @asynccontextmanager
+    async def worker(pool, run, limit, timeout, relative, digest):
+        path = run / "input" / relative
+        assert [f for f in (run / "input").rglob("*") if f.is_file()] == [path]
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
+        yield path
+
+    async def send(path, code, timeout, *, response_observer):
+        assert code == f"print(pd.read_csv('{path.name}').to_string(index=False))"
+        response_observer(dict(status="ok", request_id="r", code_sha256=hashlib.sha256(code.encode()).hexdigest()))
+        return "ok", path.read_text(), []
+
+    monkeypatch.setattr(sf, "isolated", worker)
+    monkeypatch.setattr(manager, "_send_and_recv", send)
+
+
 def test_single_file_copy_and_lease_recovery(kernel):
     with jail.private_run() as run:
         jail.stage(run, kernel.root, "data/product.csv", kernel.sha256, kernel.version)
@@ -180,7 +204,7 @@ async def test_signed_operation_returns_text_only(kernel, manager, monkeypatch, 
         kernel.claim.return_value = False
     if mode == "new_version":
         (kernel.root / "data/product.csv").write_bytes(b"v2")
-    result = await kernel.execute("print(3)", "a")
+    result = await kernel.execute("print(3)  # await, async for, async with", "a")
     if mode == "text":
         assert result.summary == "three" and result.metadata["code_execution"]["phase"] == "finished"
     else:
@@ -191,24 +215,38 @@ async def test_signed_operation_returns_text_only(kernel, manager, monkeypatch, 
 
 
 @pytest.mark.asyncio
-async def test_staged_worker_is_one_shot_without_artifacts(kernel):
+@pytest.mark.parametrize("suffix,delimiter", [("csv", ","), ("tsv", "\t")])
+async def test_staged_worker_is_one_shot_without_artifacts(kernel, suffix, delimiter):
     """Exercise worker imports and protocol with fixed synthetic input, no model or user code."""
     import json
+    relative = "data/product." + suffix
+    path = kernel.root / relative
+    rows = [f'{i}{delimiter}"a,{i}\nb"' for i in range(1, 2004)]
+    data = (f"value{delimiter}label\n" + "\n".join(rows)).encode()
+    path.write_bytes(data)
     with jail.private_run() as run:
-        jail.stage(run, kernel.root, "data/product.csv", kernel.sha256, kernel.version)
+        jail.stage(run, kernel.root, relative, hashlib.sha256(data).hexdigest(), file_version(path))
         bootstrap = ("from services.sandbox.kernel_worker import kernel_main; "
                      "kernel_main('../input','','',mount_proof={'test':True})")
         child = await asyncio.create_subprocess_exec(
             sys.executable, "-B", "-c", bootstrap, cwd=run / "app",
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             env={"HOME":str(run), "PATH":"/usr/bin:/bin"})
-        code = "print(open('data/product.csv').read())"
+        code = (f"print(open('{relative}').readline().strip())\n"
+                f"df = pd.read_csv('{relative}', sep={delimiter!r}, nrows=None)\n"
+                "print(len(df), df.value.sum(), df.label.iloc[-1])\n"
+                f"chunks = pd.read_csv('{relative}', sep={delimiter!r}, chunksize=500)\n"
+                "rows = total = 0\nfor part in chunks:\n    rows += len(part)\n    total += part.value.sum()\n"
+                "print('streamed', rows, total, part.label.iloc[-1])")
         request = json.dumps(dict(id="r", code=code, timeout=2)).encode() + b"\n"
         stdout, _ = await child.communicate(request * 2)
         assert child.returncode == 0
         ready, result = map(json.loads, stdout.splitlines())
         assert ready["mount"] == {"test": True}
-        assert result["status"] == "ok" and "value\n1\n2" in result["stdout"]
+        assert result["status"] == "ok", result
+        assert f"value{delimiter}label" in result["stdout"]
+        expected = f"2003 {sum(range(1, 2004))} a,2003\nb"
+        assert f"\n{expected}\nstreamed {expected}" in result["stdout"]
         assert not result["emit_payloads"]
 
 
@@ -301,3 +339,38 @@ async def test_stop_allows_supervisor_cleanup_before_group_kill(monkeypatch, ign
     monkeypatch.setattr(jail, "_STOP_GRACE_SECONDS", .3)
     await asyncio.wait_for(jail._stop(child), timeout=3)
     assert child.returncode == (-signal.SIGKILL if ignore_term else 0)
+
+
+@pytest.mark.asyncio
+async def test_private_worker_error_fields_not_user_output(kernel, manager):
+    import json
+    from services.sandbox.kernel_manager import Kernel
+
+    with jail.private_run() as run:
+        jail.stage(run, kernel.root, 'data/product.csv', kernel.sha256, kernel.version)
+        bootstrap = ("from services.sandbox.kernel_worker import kernel_main; "
+                     "kernel_main('../input','','',mount_proof={'test':True})")
+        child = await asyncio.create_subprocess_exec(
+            sys.executable, "-B", "-c", bootstrap, cwd=run / "app",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            env={"HOME":str(run), "PATH":"/usr/bin:/bin"})
+        try:
+            assert json.loads(await child.stdout.readline())["mount"] == {"test": True}
+            captured = []
+            code = 'print("ValueError line 99")\nvalues = {}\nprint(values["PRIVATE_SOURCE"])'
+            result = await manager._send_and_recv(Kernel("isolated", child), code, 5,
+                                                  response_observer=captured.append)
+            assert result == ("error", "", [])
+            assert captured[0]["private_error"] == {"category": "KeyError", "user_line": 3}
+            assert "PRIVATE_SOURCE" not in str(captured)
+        finally:
+            await asyncio.wait_for(child.wait(), 5)
+
+
+@pytest.mark.parametrize("patch", [
+    {"category": "private"}, {"user_line": True}, {"user_line": 2},
+    {"user_line": 0}, {"message": "private"},
+])
+def test_private_error_schema_fails_closed(patch):
+    from services.sandbox.error_format import valid_private_error
+    assert not valid_private_error({"category": "KeyError", "user_line": 1, **patch}, "x")

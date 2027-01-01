@@ -4,7 +4,6 @@
 对齐 Claude 模式：
 - file_search: 搜索/列目录/定位文件 → 返回 workspace 相对路径；
                命中单张图片时直接返回 FileReadResult(type=image) 多模态注入视觉模型
-- file_analyze: Excel/CSV 结构化读取转 Parquet
 - file_delete / restore_file: 删除/恢复文件（拆到 file_delete_mixin.py）
 - social_crawler: 社交媒体爬虫（拆到 crawler_tool_mixin.py）
 
@@ -13,7 +12,6 @@
 """
 from __future__ import annotations
 
-from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Callable, Coroutine, Dict
 
@@ -84,8 +82,6 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
         try:
             if tool_name == "file_search":
                 return await self._file_search(executor, args, settings)
-            if tool_name == "file_analyze":
-                return await self._file_analyze(executor, args, settings)
             if tool_name == "file_delete":
                 return await self._file_delete(executor, args, settings)
             if tool_name == "restore_file":
@@ -169,17 +165,6 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
         # ── 无参数 → 列出根目录 ──
         return await self._list_directory(executor, args)
 
-    def _listing_read_hint(self, executor, lines: list[str], paths: Iterable[Path]) -> bool:
-        """仅一张可用表格时保留逐行示例，多张表格共用一次参数说明。"""
-        from services.tools.resource_access import resource_boundary
-        access = resource_boundary(self)
-        if sum(path.suffix.lower() in self._ANALYZE_EXTENSIONS
-               and access.permits("read", str(path.relative_to(executor.workspace_root)))
-               for path in paths) > 1:
-            lines.append("按需读表时，file_analyze 只需传入目标表格下方的完整 resource_ref。")
-            return False
-        return True
-
     async def _search_manifest(
         self,
         executor: Any,
@@ -221,12 +206,11 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
         rows = []
         targets = (executor.resolve_safe_path(asset.workspace_path) for asset in assets)
         available = [target if target.is_file() else None for target in targets]
-        include_read_call = self._listing_read_hint(executor, lines, (path for path in available if path is not None))
         for position, (asset, target) in enumerate(zip(assets, available), 1):
             if target is None:
                 lines.append(f"  [不可用] {asset.workspace_path}（文件不存在）")
                 continue
-            lines.append(self._file_reference_line(executor, target, sources=sources, include_read_call=include_read_call))
+            lines.append(self._file_reference_line(executor, target, sources=sources))
             rows.append((position, asset.workspace_path, sources["list"][-1]))
         if rows:
             lines.insert(1, FILE_LISTING_GUIDANCE)
@@ -291,14 +275,13 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
         lines = [f"目录: {data['path']} | {listing_count(total, data['truncated'])}"]
         lines.append("─" * 50)
 
-        include_read_call = self._listing_read_hint(executor, lines, (Path(entry["abs_path"]) for entry in data["files"]))
         for d in data["dirs"]:
             lines.append(f"  [目录] {d['name']}/")
 
         rows = []
         for position, entry in enumerate(data["files"], len(data["dirs"]) + 1):
             path = Path(entry["abs_path"])
-            lines.append(self._file_reference_line(executor, path, sources=sources, include_read_call=include_read_call))
+            lines.append(self._file_reference_line(executor, path, sources=sources))
             rows.append((position, str(path.relative_to(executor.workspace_root)), sources["list"][-1]))
 
         if rows:
@@ -345,9 +328,6 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
         lines.append(f"{count_label} {file_count} 个文件、{total - file_count} 个目录。目录单独计数。")
         if total > file_count:
             lines.append("目录也属于候选，不代表用户限定范围。")
-        include_read_call = self._listing_read_hint(executor, lines, (
-            Path(hit["abs_path"]) for hit in data["entries"] if not hit["is_dir"]
-        ))
         sources = self._directory_sources(executor, [
             Path(hit["abs_path"]) for hit in data["entries"] if hit["is_dir"]
         ])
@@ -358,7 +338,7 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
                 lines.append(f"  [目录] {hit['path']}{suffix}")
             else:
                 lines.append(self._file_reference_line(
-                    executor, Path(hit["abs_path"]), sources=sources, include_read_call=include_read_call,
+                    executor, Path(hit["abs_path"]), sources=sources,
                 ))
                 rows.append((position, hit["path"], sources["list"][-1]))
                 if hit["preview"] is not None:
@@ -373,21 +353,4 @@ class FileToolMixin(FileDescribeMixin, FileDeleteMixin):
             lines.append("结果不完整，请缩小搜索范围；不能据此断言目标唯一。")
         return AgentResult(summary="\n".join(lines), status="success", metadata=_listing_facts(data, sources, rows, total))
 
-    # ================================================================
-    # file_analyze：数据文件结构读取（Excel/CSV → prescan → Parquet）
-    # ================================================================
-
-    _ANALYZE_EXTENSIONS = {".xlsx", ".xls", ".csv", ".tsv"}
-
-    async def _file_analyze(
-        self, executor: Any, args: Dict[str, Any], settings: Any,
-    ) -> Any:
-        """Analyze tabular files via the staged service.
-
-        Security and timeout behavior remains explicit in the service:
-        FileNotFoundError, PermissionError, retryable=False, wait_for,
-        and _ENSURE_CACHE_TIMEOUT.
-        """
-        from services.agent.file_analysis_service import analyze_file
-
-        return await analyze_file(self, executor, args, settings)
+    _TABLE_EXTENSIONS = {".xlsx", ".xls", ".csv", ".tsv"}

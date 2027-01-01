@@ -130,7 +130,7 @@ def test_legacy_generation_keeps_supported_uses(term):
 
 def test_leading_public_alias_precedes_mentions_in_other_text():
     registry = build_tool_catalog()
-    assert names(registry, '查看文件但不删除文件') == ['file_analyze']
+    assert names(registry, '查看文件但不删除文件') == ['code_execute']
     assert names(registry, '查找文件，不要删除文件') == ['file_search']
     assert names(registry, '删除文件') == ['file_delete']
     assert names(registry, '设置提醒') == ['manage_scheduled_task']
@@ -142,4 +142,4 @@ def test_leading_public_alias_precedes_mentions_in_other_text():
                                   '查找文件和删除文件', '删除文件并查找文件'])
 def test_multiple_positive_query_terms_keep_both_candidates(term):
     result = names(build_tool_catalog(), term)
-    assert {'file_search', 'file_delete' if '删除' in term else 'file_analyze'} <= set(result)
+    assert {'file_search', 'file_delete' if '删除' in term else 'code_execute'} <= set(result)

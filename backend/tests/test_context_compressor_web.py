@@ -337,8 +337,8 @@ class TestWebFullPipelineRespectsCapacity:
     def test_low_capacity_no_step_triggers(self):
         """上下文远低于阈值时，全部 4 步都不应归档任何 tool 消息。
 
-        防回归：之前 Step 2 用 6K 桶，Web 上 2-3 轮就把 file_analyze schema 干掉了。
-        本测试模拟 12 轮 file_analyze + code_execute（约 24K，占 200K 的 12%）。
+        防回归：之前 Step 2 用 6K 桶，Web 上 2-3 轮就把 code_execute schema 干掉了。
+        本测试模拟 12 轮表结构检查与计算（约 24K，占 200K 的 12%）。
         """
         from services.handlers.context_compressor import (
             enforce_tool_budget, enforce_history_budget_sync,
@@ -347,7 +347,7 @@ class TestWebFullPipelineRespectsCapacity:
         msgs = []
         for i in range(12):
             msgs.append(_user(f"q{i}"))
-            msgs.append(_assistant_tc(f"fa{i}", name="file_analyze"))
+            msgs.append(_assistant_tc(f"fa{i}", name="code_execute"))
             # 包含 schema 关键信息
             msgs.append({
                 "role": "tool", "tool_call_id": f"fa{i}",
@@ -373,12 +373,12 @@ class TestWebFullPipelineRespectsCapacity:
         )
         assert archived == 0, f"低容量时不应归档，但有 {archived} 条被归档"
 
-        # 验证：file_analyze 的 schema 仍可读取
+        # 验证：code_execute 的 schema 仍可读取
         for m in msgs:
             if m.get("role") == "tool" and isinstance(m.get("content"), str):
                 if "schema: 销售金额" in m["content"]:
                     return  # 至少有一个 schema 完整保留
-        assert False, "应至少有一个 file_analyze schema 完整保留"
+        assert False, "应至少有一个 code_execute schema 完整保留"
 
     def test_wecom_small_budget_still_aggressive(self):
         """企微链路用小预算时仍能正常归档（验证企微行为不变）"""

@@ -305,7 +305,7 @@ async def test_workspace_results_project_per_item_without_touching_upload(monkey
 
 
 @pytest.mark.parametrize("granted", [True, False])
-@pytest.mark.parametrize("action,isolated", [("browse", False), ("read", True), ("read", False)])
+@pytest.mark.parametrize("action,isolated", [("browse", False), ("read", True), ("read", False), ("kernel", False)])
 async def test_workspace_receipt_progress_after_persistent_replay(tmp_path, monkeypatch, granted, action, isolated):
     from pathlib import Path
     from core.config import get_settings
@@ -332,7 +332,12 @@ async def test_workspace_receipt_progress_after_persistent_replay(tmp_path, monk
     else:
         path.write_text("private")
         version = file_version(path)
-        call = ToolCall("call", "file_analyze", {"path": path.name})
+        if action == "kernel":
+            call = ToolCall("call", "code_execute", {"code": "print(42)", "description": "核对"})
+            action = "read"
+        else:
+            # A saved result from the retired tool must still respect its original scope.
+            call = ToolCall("call", "file_analyze", {"path": path.name})
     codec = FileReferenceCodec(org_id=context.org_id, owner_id=context.workspace_owner_id, scope=context.context_scope)
     ref = codec.issue(path.name, version)
     raw = AgentResult(summary="restricted", status="success", metadata={"workspace_sources": {action: [ref]}})

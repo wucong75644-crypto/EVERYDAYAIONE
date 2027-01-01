@@ -1,5 +1,6 @@
 """The single-file capability stays private through the real queue and ledger."""
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -9,6 +10,7 @@ import psycopg
 import pytest
 from psycopg.types.json import Jsonb
 
+from tests.test_single_file_kernel import manager, staged_csv  # noqa: F401
 from api.routes.single_file_turn import SingleFileRequest
 from core.config import get_settings
 from core.local_db import LocalDBClient
@@ -32,10 +34,12 @@ class ReadTable:
 
     async def stream_chat(self, **kwargs):
         await self.request.before_provider()
-        assert {t['function']['name'] for t in kwargs['tools']} == {'file_analyze', 'code_execute'}
+        assert {t['function']['name'] for t in kwargs['tools']} == {'code_execute'}
         if kwargs['messages'][-1]['role'] == 'user':
             yield StreamChunk(tool_calls=[ToolCallDelta(
-                index=0, name='file_analyze', id='analysis', arguments_delta='{"path":"one.csv"}')],
+                index=0, name='code_execute', id='analysis', arguments_delta=json.dumps({
+                    "code": "print(pd.read_csv('one.csv').to_string(index=False))",
+                    "description": "读取表格"}))],
                 finish_reason='tool_calls')
         else:
             assert 'pencil' in kwargs['messages'][-1]['content']
@@ -66,7 +70,7 @@ def settlement(single_db):
 
 @pytest.mark.parametrize("revoke_waiting", [False, True])
 @pytest.mark.asyncio
-async def test_selection_to_private_readback_and_revocation(monkeypatch, tmp_path, single_db, settlement, revoke_waiting):
+async def test_selection_to_private_readback_and_revocation(monkeypatch, tmp_path, single_db, settlement, revoke_waiting, staged_csv):
     user, conv, prompt, reply, turn = [str(uuid4()) for _ in range(5)]
     with psycopg.connect(single_db) as conn:
         conn.execute("ALTER TABLE conversations ADD COLUMN IF NOT EXISTS scope_id uuid")

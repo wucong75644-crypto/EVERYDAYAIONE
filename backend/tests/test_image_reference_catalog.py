@@ -320,14 +320,19 @@ def test_saved_options_are_data_even_when_they_resemble_a_schema():
     assert json.loads(refs.text(json.dumps(value))) == value
 
 
-@pytest.mark.parametrize('plain_text', [False, True])
-def test_only_verified_host_registered_text_drops_duplicate_model_save_protocol(plain_text):
-    refs = ImageReferences(snapshot())
-    tools = [{'type': 'function', 'function': {'name': name, 'parameters': {'type': 'object'}}}
-             for name in ['save_task_text', 'read_conversation_text']]
-    public = refs.tools(tools, plain_text_registration=plain_text)
-    assert [t['function']['name'] for t in public] == (['read_conversation_text'] if plain_text else ['save_task_text', 'read_conversation_text'])
-    assert tools[0]['function']['name'] == 'save_task_text'
+@pytest.mark.parametrize('has_catalog', [False, True])
+def test_catalog_projects_authoring_without_hiding_or_adding_save(has_catalog):
+    from services.task_execution.reference_boundary import ModelReferenceBoundary
+    from services.task_execution.content_objects import save_schema
+    from services.handlers.chat.content_tools import READ_SCHEMA
+
+    boundary = ModelReferenceBoundary(ImageReferences(snapshot()) if has_catalog else None)
+    tools = [save_schema(None), READ_SCHEMA]
+    original = copy.deepcopy(tools)
+    for offered in (tools, tools[1:]):
+        _, public = boundary.model_input([], offered)
+        assert [t['function']['name'] for t in public] == [t['function']['name'] for t in offered]
+    assert tools == original
 
 
 @pytest.mark.asyncio

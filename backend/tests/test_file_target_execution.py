@@ -248,24 +248,6 @@ async def test_restore_lookup_cannot_use_stale_grants(fixture, monkeypatch, dele
     e.tool_confirmer.assert_not_awaited()
 
 
-async def test_cache_file_lock_wait_is_cancellable(tmp_path):
-    from services.agent.data_query_cache import _FileLock
-    path = str(tmp_path / "cache.lock")
-    entered = asyncio.Event()
-    async def waiter():
-        entered.set()
-        async with _FileLock(path):
-            pytest.fail("lock entered before owner released")
-    async with _FileLock(path):
-        task = asyncio.create_task(waiter())
-        await asyncio.wait_for(entered.wait(), 2)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-    async with _FileLock(path):
-        pass  # cancelled waiter did not retain ownership
-
-
 async def test_cold_actor_resumes_signed_target_without_second_dialog(fixture, monkeypatch):
     from dataclasses import asdict, replace
     from services.tools.file_calls import resolve_file_call
@@ -410,33 +392,15 @@ async def test_cancel_between_batch_deletes_stops_remaining_and_records_complete
     e._record_deleted_files.assert_called_once_with([{"raw": str(first), "resolved": str(first)}])
 
 
-async def test_csv_and_tsv_same_bytes_have_distinct_conversion_identity(tmp_path):
-    import pandas as pd
-    from services.agent.data_query_cache import ensure_parquet_cache_csv
+def test_csv_and_tsv_same_bytes_obey_requested_separator(tmp_path):
+    from services.sandbox.sandbox_worker import _build_sandbox_globals
+
+    proxy = _build_sandbox_globals(str(tmp_path), "", "")["pd"]
     csv, tsv = tmp_path / "table.csv", tmp_path / "table.tsv"
     csv.write_text("a\tb\n1\t2\n")
     tsv.write_bytes(csv.read_bytes())
-    staging = tmp_path / "staging"
-    staging.mkdir()
-    comma, _ = await ensure_parquet_cache_csv(str(csv), str(staging))
-    tab, _ = await ensure_parquet_cache_csv(str(tsv), str(staging))
-    assert comma != tab
-    assert len(pd.read_parquet(comma).columns) == 1
-    assert len(pd.read_parquet(tab).columns) == 2
-
-
-async def test_shared_content_cache_does_not_rebind_its_metadata_to_each_caller(fixture):
-    from services.agent.file_path_cache import get_file_cache
-    e, _, create = fixture
-    first, second = create("a/report.csv"), create("b/another.csv")
-    result_a = await e.execute("file_analyze", {"path": str(first), "scope": "workspace"})
-    path = get_file_cache(e.conversation_id).resolve(str(first))
-    metadata = Path(path.replace(".parquet", ".meta.json"))
-    before = metadata.read_bytes()
-    result_b = await e.execute("file_analyze", {"path": str(second), "scope": "workspace"})
-    assert get_file_cache(e.conversation_id).resolve(str(second)) == path
-    assert metadata.read_bytes() == before
-    assert "a/report.csv" in result_a.summary and "b/another.csv" in result_b.summary
+    assert list(proxy.read_csv(csv, sep=",")) == ["a\tb"]
+    assert list(proxy.read_csv(tsv, sep="\t")) == ["a", "b"]
 
 
 @pytest.fixture
@@ -520,7 +484,10 @@ async def test_explicit_path_does_not_use_same_named_cache(fixture):
     e, files, create = fixture
     target = create("uploads/report.csv")
     get_file_cache(e.conversation_id).register("uploads/report.csv", workspace=str(target))
-    result = await e.tool_runtime.execute("file_analyze", {"path": "other/report.csv", "scope": "workspace"})
+    search = await e.execute("file_search", {"path": "other/report.csv", "scope": "workspace"})
+    assert search.is_failure
+    assert "other/report.csv" in search.summary and "uploads/report.csv" not in search.summary
+    result = await e.tool_runtime.execute("file_delete", {"files": ["other/report.csv"]})
     assert not result.execution.handler_started
     assert target.exists()
 
@@ -592,19 +559,22 @@ async def test_restore_receipt_uses_guarded_target(fixture, monkeypatch, native)
         e._mark_restored.assert_not_awaited()
 
 
-async def test_csv_tail_change_rebuilds_real_conversion(fixture, tmp_path):
-    import pandas as pd
-    from services.agent.data_query_cache import ensure_parquet_cache_csv
-    e, _, create = fixture
+def test_csv_tail_change_seen_by_next_original_read(tmp_path):
+    from services.sandbox.sandbox_worker import _build_sandbox_globals
+
+    proxy = _build_sandbox_globals(str(tmp_path), "", "")["pd"]
+    source = tmp_path / "large.csv"
     prefix = "value\n" + "1\n" * 524288
-    source = create("uploads/large.csv", prefix + "2\n")
-    staging = tmp_path / "staging"
-    staging.mkdir()
-    first, _ = await ensure_parquet_cache_csv(str(source), str(staging))
-    source.write_text(prefix + "9\n")
-    second, _ = await ensure_parquet_cache_csv(str(source), str(staging))
-    assert first != second
-    assert pd.read_parquet(second).iloc[-1, 0] == 9
+    for tail in (2, 9):
+        source.write_text(prefix + str(tail) + "\n")
+        count, total = 0, 0
+        with proxy.read_csv(source, chunksize=2000, sep=",") as rows:
+            for block in rows:
+                count += len(block)
+                total += block["value"].sum()
+        assert count == 524289
+        assert total == 524288 + tail
+        assert block.iloc[-1, 0] == tail
 
 
 async def test_cross_conversation_writer_waits_for_readers(fixture):
@@ -667,22 +637,18 @@ async def test_complete_filename_does_not_select_another_extension(fixture):
     e.tool_confirmer.assert_not_called()
 
 
-async def test_analysis_uses_real_conversion_and_invalidates_source_cache(fixture):
-    import pandas as pd
+def test_changed_source_invalidates_cached_derivative(fixture, tmp_path):
     from services.agent.file_path_cache import get_file_cache
     e, _, create = fixture
     source = create("uploads/report.csv", "value\n2\n")
-    result = await e.execute("file_analyze", {"path": "uploads/report.csv", "scope": "workspace"})
-    assert result.status == "success"
     cache = get_file_cache(e.conversation_id)
-    first = cache.resolve(str(source))
-    assert pd.read_parquet(first).iloc[0, 0] == 2
+    cache.register("uploads/report.csv", workspace=str(source))
+    derived = tmp_path / "report.parquet"
+    derived.write_bytes(b"placeholder")
+    cache.set_parquet(str(source), str(derived))
+    assert cache.resolve(str(source)) == str(derived)
     source.write_text("value\n9\n")
     assert cache.resolve(str(source)) is None
-    result = await e.execute("file_analyze", {"path": "uploads/report.csv", "scope": "workspace"})
-    assert result.status == "success"
-    second = cache.resolve(str(source))
-    assert first != second and pd.read_parquet(second).iloc[0, 0] == 9
 
 
 async def test_changed_backup_and_denied_invocation_never_enter_handler(fixture, monkeypatch):

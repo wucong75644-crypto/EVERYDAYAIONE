@@ -89,16 +89,18 @@ async def test_attachment_call_is_valid_without_inventing_reference(fixture, mon
     e.resource_manifest = ResourceManifest("task1", "input1", (
         ResourceAsset("asset1", file["name"], file["workspace_path"], "text/csv", 12, ""),
     ), "input_message")
-    raw = AgentResult("文件已读取：1 行，字段 x", source="file_analyze")
-    e._handlers["file_analyze"] = AsyncMock(return_value=raw)
+    raw = AgentResult("文件已读取：1 行，字段 x", source="code_execute")
+    e._handlers["code_execute"] = AsyncMock(return_value=raw)
     xml = format_attachments([file], org_id="o1")
     root = ElementTree.fromstring(xml[:xml.index("</attachments>") + len("</attachments>")].strip())
     assert root.find("file/read_call") is None
-    args = {"file_id": root.findtext("file/id")}
-    assert args["file_id"].startswith("fid_")
-    result = await invoke(entry, e, [tc("file_analyze", args)], monkeypatch)
-    e._handlers["file_analyze"].assert_awaited_once()
-    assert "resource_ref" not in e._handlers["file_analyze"].call_args.args[0]
+    path = root.findtext("file/path")
+    assert path == file["workspace_path"]
+    assert root.findtext("file/id") == compute_fid("o1", path)
+    args = {"code": f"print(pd.read_csv({path!r}).head())", "description": "查看附件表头"}
+    result = await invoke(entry, e, [tc("code_execute", args)], monkeypatch)
+    e._handlers["code_execute"].assert_awaited_once()
+    assert e._handlers["code_execute"].call_args.args[0]["code"] == args["code"]
     # The normal consumer still receives its original projection; no model/WS format change.
     if entry == "chat":
         assert result[0].model_content("chat") == raw.to_message_content()
@@ -110,13 +112,12 @@ async def test_bad_extra_reference_stays_rejected_before_dispatch(fixture):
     from services.agent.file_id import compute_fid
     e, _, create = fixture
     create("report.csv")
-    e._handlers["file_analyze"] = AsyncMock()
-    result = await e.tool_runtime.execute("file_analyze", {
-        "file_id": compute_fid("o1", "report.csv"), "resource_ref": "report.csv",
+    result = await e.tool_runtime.execute("file_delete", {
+        "file_ids": [compute_fid("o1", "report.csv")], "resource_refs": ["report.csv"],
     })
     assert "RESOURCE_REFERENCE_INVALID" in str(result.exception)
     assert not result.execution.handler_started
-    e._handlers["file_analyze"].assert_not_awaited()
+    e._handlers["file_delete"].assert_not_awaited()
 
 
 @pytest.mark.parametrize("entry", ["chat", "loop"])
@@ -126,7 +127,7 @@ async def test_bad_extra_reference_stays_rejected_before_dispatch(fixture):
     {"path": "reports/report.csv", "scope": "workspace"},
     {"scope": "current"},
 ])
-async def test_search_read_call_uses_verified_reference(fixture, monkeypatch, entry, search):
+async def test_search_supplies_direct_code_path_and_verified_reference(fixture, monkeypatch, entry, search):
     from tests.test_tool_production_integration import invoke, tc
     from services.file_resources import FileTargetResolver
     e, _, create = fixture
@@ -134,43 +135,33 @@ async def test_search_read_call_uses_verified_reference(fixture, monkeypatch, en
     e.resource_manifest = ResourceManifest("task1", "input1", (
         ResourceAsset("asset1", target.name, "reports/report.csv", "text/csv", 4, ""),
     ), "input_message")
-    raw_results = []
-    original = e._handlers["file_analyze"]
-    async def analyze(args):
-        raw = await original(args)
-        raw_results.append(raw)
-        return raw
-    e._handlers["file_analyze"] = AsyncMock(side_effect=analyze)
+    raw = AgentResult("数据行数：1", source="code_execute")
+    e._handlers["code_execute"] = AsyncMock(return_value=raw)
     found = await e.execute("file_search", search)
-    e._handlers["file_analyze"].assert_not_awaited()
-    args = json.loads(re.search(r"read_call \(file_analyze\): (.+)", found.summary)[1])
-    assert set(args) == {"resource_ref"}
-    assert found.summary.count("read_call") == 1
-    assert f"按需读表 read_call (file_analyze): {json.dumps(args, ensure_ascii=False)}" in found.summary
-    path, version = FileTargetResolver(e).codec.decode(args["resource_ref"])
+    e._handlers["code_execute"].assert_not_awaited()
+    assert "read_call" not in found.summary and "file_analyze" not in found.summary
+    ref = re.search(r"resource_ref: (fref1_\S+)", found.summary)[1]
+    path, version = FileTargetResolver(e).codec.decode(ref)
     assert path == "reports/report.csv" and version
-    assert f"resource_ref: {args['resource_ref']}" in found.summary
-    assert "file_analyze('" not in found.summary  # No misleading positional/path example.
-    result = await invoke(entry, e, [tc("file_analyze", args)], monkeypatch)
-    e._handlers["file_analyze"].assert_awaited_once()
-    assert e._handlers["file_analyze"].call_args.args[0]["path"] == str(target)
-    raw = raw_results[0]
-    assert raw.status == "success" and "<file_analysis>" in raw.summary
+    assert path in found.summary
+    args = {"code": f"print(len(pd.read_csv({path!r}, nrows=None)))", "description": "统计数据行数"}
+    result = await invoke(entry, e, [tc("code_execute", args)], monkeypatch)
+    e._handlers["code_execute"].assert_awaited_once()
+    assert e._handlers["code_execute"].call_args.args[0]["code"] == args["code"]
     assert (result[0].model_content("chat") if entry == "chat" else result[0]) == (
         raw.to_message_content() if entry == "chat" else raw.to_tool_content())
 
 
-async def test_generated_search_read_call_rejects_changed_file(fixture):
+async def test_generated_search_reference_rejects_changed_file(fixture):
     e, _, create = fixture
     target = create("report.csv")
     found = await e.execute("file_search", {"keyword": "report", "scope": "workspace"})
-    args = json.loads(re.search(r"read_call \(file_analyze\): (.+)", found.summary)[1])
+    args = {"resource_refs": [re.search(r"resource_ref: (fref1_\S+)", found.summary)[1]]}
     target.write_text("x\nchanged\n")
-    e._handlers["file_analyze"] = AsyncMock()
-    result = await e.tool_runtime.execute("file_analyze", args)
+    result = await e.tool_runtime.execute("file_delete", args)
     assert "RESOURCE_CHANGED" in str(result.exception)
     assert not result.execution.handler_started
-    e._handlers["file_analyze"].assert_not_awaited()
+    e._handlers["file_delete"].assert_not_awaited()
 
 
 async def test_non_tabular_search_has_no_analyze_call(fixture):
@@ -181,15 +172,11 @@ async def test_non_tabular_search_has_no_analyze_call(fixture):
 
 
 def test_attachment_and_tool_schemas_share_selector_contract():
-    from config.file_call_contract import FILE_ANALYZE_SELECTOR_GUIDANCE, file_analyze_arguments
     from config.file_tools import build_file_tools
-    assert FILE_ANALYZE_SELECTOR_GUIDANCE not in format_attachments([attachment()], org_id="o1")
+    xml = format_attachments([attachment()], org_id="o1")
+    assert "file_analyze" not in xml and "read_call" not in xml
     schemas = {tool["function"]["name"]: tool["function"] for tool in build_file_tools()}
-    assert FILE_ANALYZE_SELECTOR_GUIDANCE in schemas["file_analyze"]["description"]
-    # Search advertises discovery only; its results still supply the unchanged
-    # read_call contract tested above, without duplicating analysis instructions.
-    assert FILE_ANALYZE_SELECTOR_GUIDANCE not in schemas["file_search"]["description"]
+    assert "file_analyze" not in schemas
     assert "resource_ref" in schemas["file_search"]["description"]
-    for args in ({}, {"file_id": "fid_12345678", "resource_ref": "fref1_test"}):
-        with pytest.raises(ValueError, match="exactly one"):
-            file_analyze_arguments(**args)
+    assert "完整相对路径" in schemas["file_search"]["description"]
+    assert "resource_refs" in schemas["file_delete"]["parameters"]["properties"]
