@@ -21,7 +21,7 @@ from services.desktop_inference import InferenceError, InferenceRoute, authorize
 from services.desktop_kie_gateway import KieSession
 from services.desktop_kie_messages import build_payload
 from services.desktop_kie_models import KIE_CHATS, valid_cost
-from services.desktop_kie_provider import KieRejected
+from services.desktop_kie_provider import KieConnectionTimeout, KieNotConnected, KieRejected
 from services.desktop_sessions import AccessExpired, Denied, Forbidden
 from services.model_dispatch import DispatchEvidence
 from services.model_gateway import ModelCallRequest, ModelGatewaySession, ModelGatewayTimeoutError
@@ -164,7 +164,7 @@ async def _sample(session, args, op, completion, maximum):
                 if delta:
                     yield delta
         completion.verify()
-    except (ProviderUnavailableError, ModelGatewayTimeoutError, DashScopeAPIError, KieRejected) as exc:
+    except (ProviderUnavailableError, ModelGatewayTimeoutError, DashScopeAPIError, KieRejected, KieNotConnected) as exc:
         if isinstance(exc, DashScopeAPIError):
             logger.warning(
                 'Desktop chat upstream failed | request_id={} model={} status={} rejected={} code={} hint={}',
@@ -172,6 +172,8 @@ async def _sample(session, args, op, completion, maximum):
             )
         rejected = completion.first and (
             isinstance(exc, (ProviderUnavailableError, KieRejected))
+            or (type(session) is KieSession and session.request.retry_policy is None
+                and isinstance(exc, (KieConnectionTimeout, KieNotConnected)))
             or (isinstance(exc, ModelGatewayTimeoutError) and exc.phase == 'queue')
             or (isinstance(exc, DashScopeAPIError) and exc.request_rejected)
         )
