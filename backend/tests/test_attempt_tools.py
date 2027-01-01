@@ -294,7 +294,7 @@ async def test_transport_and_consumption_boundaries(case, record_property):
             assert attempt.context.tool_offer.evidence == ("transport_error" if case == "disconnect" else "http_response")
         else:
             assert attempt.context.tool_offer is None
-        assert len(seen) == {"partial": 2, "idle": 1, "complete": 3}.get(case, 0)
+        assert len(seen) == {"partial": 2, "idle": 1, "complete": 4}.get(case, 0)
         assert result.partial_output == (case in {"partial", "idle"})
         assert all(c.attempt_context.attempt_id == attempt.context.attempt_id for c in seen)
         assert all(c.attempt_context.request_id == result.request_id for c in seen)
@@ -303,7 +303,15 @@ async def test_transport_and_consumption_boundaries(case, record_property):
         if len(seen) > 1:
             assert seen[1].content == "ok"
         if case == "complete":
+            # The adapter holds inline totals until the terminal event so
+            # a later standalone receipt can supersede them without double billing.
+            assert seen[2].finish_reason == "tool_calls"
             assert seen[2].tool_calls[0].name == "lookup"
+            assert seen[2].tool_calls[0].arguments_delta == "{}"
+            assert all(not (c.prompt_tokens or c.completion_tokens) for c in seen[:3])
+            receipt = seen[3]
+            assert (receipt.prompt_tokens, receipt.completion_tokens) == (4, 2)
+            assert not (receipt.content or receipt.thinking_content or receipt.tool_calls or receipt.finish_reason)
             assert result.usage["prompt_tokens"] == 4 and result.usage["completion_tokens"] == 2
         if case == "idle":
             assert result.error_code == "MODEL_TIMEOUT"
