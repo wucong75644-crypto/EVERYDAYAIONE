@@ -22,6 +22,7 @@ from services.handlers.context_compressor.tokens import (
 )
 from services.handlers.context_compressor.archive import (
     _build_tc_name_map,
+    protected_content,
     archive_receipt,
     _identify_tool_turns,
 )
@@ -108,11 +109,14 @@ def enforce_budget(
     # 切点之前的非 system 消息归档
     compacted = 0
     names = _build_tc_name_map(messages)
+    latest_user = next((i for i in reversed(range(len(messages))) if messages[i].get("role") == "user"), None)
     for i in range(cut_point):
+        if i == latest_user:
+            continue
         msg = messages[i]
         if msg.get("role") == "system":
             continue  # system 消息始终保留
-        if _is_archived(msg):
+        if _is_archived(msg) or protected_content(msg, names):
             continue
         if msg.get("role") == "tool" and names.get(msg.get("tool_call_id")) == "file_search":
             msg["content"] = archive_receipt(msg, msg.get("content"), "file_search")
@@ -186,7 +190,7 @@ def enforce_tool_budget(
         for idx in turn:
             if tool_tokens <= max_tokens:
                 break
-            if _is_archived(messages[idx]):
+            if _is_archived(messages[idx]) or protected_content(messages[idx], tc_id_to_name):
                 continue
             old = messages[idx].get("content", "")
             saved = _msg_tokens(messages[idx])
@@ -228,6 +232,7 @@ def _enforce_history_budget_core(
     if not scoreable_indices:
         return
 
+    latest_user = next((i for i in reversed(hist_indices) if messages[i].get("role") == "user"), None)
     ranked = sorted(
         zip(scoreable_indices, scoreable_scores),
         key=lambda x: x[1],  # 低分先删
@@ -237,6 +242,8 @@ def _enforce_history_budget_core(
     for idx, _score in ranked:
         if hist_tokens <= max_tokens:
             break
+        if idx == latest_user or protected_content(messages[idx]):
+            continue
         saved = _msg_tokens(messages[idx])
         msg = messages[idx]
         msg["content"] = (

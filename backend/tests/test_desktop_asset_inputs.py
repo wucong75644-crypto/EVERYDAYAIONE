@@ -75,7 +75,7 @@ def test_chat_permissions_and_limits_before_billing(system):
     mm.blocked(system, mm.question(ref('https://untrusted.invalid/x')), 'invalid_request')
     mm.enable(system, mm.replace(mm.FAST, max_workspace_images=8, max_inline_images=8))
     mm.blocked(system, mm.question(*([ref()] * 8), mm.image()), 'invalid_media')
-    mm.blocked(system, mm.question(ref(), {'type': 'text', 'text': 'x' * (4 << 20)}), 'invalid_request')
+    mm.blocked(system, mm.question(ref(), {'type': 'text', 'text': 'x' * (8 << 20)}), 'invalid_request')
     mm.enable(system, video=False)
     mm.blocked(system, mm.question(ref(B, 'video_url')), 'unsupported_capability')
     workspace.resolve.assert_not_called()

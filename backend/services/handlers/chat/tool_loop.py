@@ -512,6 +512,7 @@ async def compact_tool_context(
     conversation_source: str,
     turn: int,
     context_window: int | None = None,
+    summary_scope=None,
 ) -> None:
     """按 Web/企微既有预算压缩已完成工具轮次。"""
     from core.config import get_settings
@@ -538,7 +539,7 @@ async def compact_tool_context(
             await compact_loop_with_summary(
                 messages,
                 settings.context_max_tokens,
-                settings.context_loop_summary_trigger,
+                settings.context_loop_summary_trigger, summary_scope=summary_scope,
             )
         return
 
@@ -557,8 +558,13 @@ async def compact_tool_context(
         await compact_loop_with_summary(
             messages,
             min(settings.context_web_max_tokens, context_window or settings.context_web_max_tokens),
-            settings.context_web_compact_trigger,
+            settings.context_web_compact_trigger, summary_scope=summary_scope, website=True,
         )
+    from services.handlers.context_compressor.archive import archive_long_tool_run
+    archive_long_tool_run(
+        messages, min(settings.context_web_max_tokens, context_window or settings.context_web_max_tokens),
+        settings.context_web_compact_trigger,
+    )
 
 
 def control_operation(name):

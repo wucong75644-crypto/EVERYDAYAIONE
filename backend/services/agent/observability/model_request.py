@@ -107,6 +107,11 @@ def record_request(body, protocol):
         tools = body.get('tools') or []
         encoded = _encoded(tools)
         messages = body.get('messages', body.get('input', []))
+        from .website_wire import measure
+        sizes = measure(messages, body, protocol) if isinstance(messages, list) else None
+        # Compact JSON array = message bytes, delimiters and commas. Avoid
+        # creating another complete copy of long multimodal histories.
+        wire_bytes = sum(sizes) + max(1, len(sizes)) + 1 if sizes is not None else len(_encoded(messages))
         reasoning = body.get('reasoning')
         if isinstance(reasoning, dict):
             reasoning = {key: reasoning[key] for key in ('enabled', 'effort')
@@ -117,7 +122,7 @@ def record_request(body, protocol):
                    'function_tools': sum(t.get('type') == 'function' for t in tools),
                    'hosted_tools': [t.get('type') for t in tools if t.get('type') != 'function'],
                    'tool_bytes': len(encoded), 'tool_sha256': hashlib.sha256(encoded).hexdigest(),
-                   'input_wire_bytes': len(_encoded(messages)),
+                   'input_wire_bytes': wire_bytes,
                    'message_count': len(messages) if isinstance(messages, list) else 0,
                    'reasoning': reasoning, 'enable_thinking': body.get('enable_thinking'),
                    'reasoning_effort': body.get('reasoning_effort'),
@@ -128,7 +133,6 @@ def record_request(body, protocol):
             metrics.update(task_id=attempt.task_id, request_id=attempt.request_id, attempt_id=attempt.attempt_id)
         if isinstance(messages, list):
             metrics["tool_feedback"] = _feedback_fingerprints(messages)
-            sizes = [len(_encoded(m)) for m in messages]
             metrics['role_bytes'] = {role: sum(size for m, size in zip(messages, sizes)
                                               if isinstance(m, dict) and m.get('role') == role)
                                      for role in ('system', 'developer', 'user', 'assistant', 'tool')}

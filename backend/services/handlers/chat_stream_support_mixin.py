@@ -86,7 +86,7 @@ class ChatStreamSupportMixin:
             )
         )
         asyncio.create_task(
-            self._update_summary_if_needed(conversation_id)
+            self._update_summary_if_needed(conversation_id, user_id=user_id)
         )
         asyncio.create_task(
             self._record_knowledge_metric(

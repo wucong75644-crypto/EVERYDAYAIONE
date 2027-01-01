@@ -78,11 +78,11 @@ async def _call_summary_model(
     Args:
         system_prompt_override: 自定义 system prompt（不传则用默认对话摘要 prompt）
     """
-    client = await _ds_client.get()
     max_chars = settings.context_summary_max_chars
     system_prompt = system_prompt_override or SUMMARY_SYSTEM_PROMPT.format(max_chars=max_chars)
 
     try:
+        client = await _ds_client.get()
         response = await client.post(
             "/chat/completions",
             json={
@@ -114,7 +114,7 @@ async def _call_summary_model(
         logger.warning(f"Context summary timeout | model={model}")
         return None
     except Exception as e:
-        logger.warning(f"Context summary failed | model={model} | error={type(e).__name__}: {e or 'no detail'}")
+        logger.warning(f"Context summary failed | model={model} | error={type(e).__name__}")
         return None
 
 
@@ -144,7 +144,7 @@ def _validate_summary(summary: str, source_messages: List[Dict[str, Any]]) -> st
     if source_numbers:
         missing_nums = source_numbers - set(re.findall(r'\d{6,}', summary))
         if missing_nums:
-            logger.warning(f"Summary lost numbers: {missing_nums}")
+            logger.warning(f"Summary lost number count={len(missing_nums)}")
             summary += f"\n\n### 遗漏实体补充\n- 数字/编码：{', '.join(sorted(missing_nums))}"
 
     return summary
@@ -195,24 +195,18 @@ async def update_summary(
     system_prompt = UPDATE_SUMMARY_PROMPT.format(max_chars=max_chars)
     user_content = f"【旧摘要】\n{existing_summary}\n\n【新增对话】\n{new_text}"
 
-    # 主模型
-    summary = await _call_summary_model(
-        settings.context_summary_model, user_content,
-        system_prompt_override=system_prompt,
-    )
-    if summary:
-        return _validate_summary(summary, new_messages)
+    summary = await first_summary(user_content, system_prompt_override=system_prompt)
+    return _validate_summary(summary, new_messages) if summary else None
 
-    # 备用模型
-    logger.info("Incremental summary: falling back to secondary model")
-    summary = await _call_summary_model(
-        settings.context_summary_fallback_model, user_content,
-        system_prompt_override=system_prompt,
-    )
-    if summary:
-        return _validate_summary(summary, new_messages)
 
-    logger.warning("Incremental summary: all models failed")
+async def first_summary(text: str, **kwargs) -> Optional[str]:
+    """Try each distinct configured model once, including legacy alias upgrades."""
+    from config.model_aliases import canonical_model_id
+    models = (settings.context_summary_model, settings.context_summary_fallback_model)
+    for model in dict.fromkeys(canonical_model_id(m.strip()) for m in models if m and m.strip()):
+        result = await _call_summary_model(model, text, **kwargs)
+        if result and result.strip():
+            return result
     return None
 
 
@@ -234,24 +228,8 @@ async def summarize_messages(
 
     messages_text = _build_summary_prompt(messages)
 
-    # 第一级：主模型
-    summary = await _call_summary_model(
-        settings.context_summary_model, messages_text
-    )
-    if summary:
-        return _validate_summary(summary, messages)
-
-    # 第二级：备用模型
-    logger.info("Context summary: falling back to secondary model")
-    summary = await _call_summary_model(
-        settings.context_summary_fallback_model, messages_text
-    )
-    if summary:
-        return _validate_summary(summary, messages)
-
-    # 第三级：跳过
-    logger.warning("Context summary: all models failed, skipping")
-    return None
+    summary = await first_summary(messages_text)
+    return _validate_summary(summary, messages) if summary else None
 
 
 async def close() -> None:

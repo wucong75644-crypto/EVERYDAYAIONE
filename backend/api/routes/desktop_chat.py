@@ -11,7 +11,8 @@ from loguru import logger
 from starlette.concurrency import run_in_threadpool
 
 from core.exceptions import TaskQueueFullError
-from services import desktop_chat_media, desktop_workspace_inputs
+from services.desktop_chat_limits import INLINE_BYTES
+from services import desktop_chat_capacity, desktop_chat_media, desktop_workspace_inputs
 from services.adapters.dashscope.chat_adapter import DashScopeAPIError
 from services.adapters.types import ProviderUnavailableError
 from services.adapters.factory import get_model_config
@@ -61,11 +62,32 @@ class _ChatRoute(InferenceRoute):
     async def before_body(self, request, length):
         if length >= 512 << 10:
             await desktop_chat_media.admit(request.scope)
+            if length > INLINE_BYTES:
+                actor = request.state.desktop_actor
+                await desktop_chat_capacity.acquire(request.scope, actor.user_id)
+            elif desktop_chat_capacity.available_mib() < 512:
+                raise desktop_chat_capacity.busy()
+            # Starlette caches these bytes for FastAPI. Reject dense JSON
+            # before it fans out into hundreds of thousands of Python objects.
+            raw = await request.body()
+            if len(raw) != length:
+                raise InferenceError(400, 'invalid_request', '请求长度不符')
+            # A slow upload can outlive the original headroom measurement.
+            if desktop_chat_capacity.available_mib() < (1536 if length > INLINE_BYTES else 512):
+                raise desktop_chat_capacity.busy()
+            try:
+                request.scope['desktop.structure'] = await run_in_threadpool(
+                    desktop_chat_capacity.check_structure, raw)
+            except ValueError:
+                raise InferenceError(400, 'invalid_request', '请求结构过于复杂或编码无效') from None
+            request.scope['desktop.chat_bytes'] = length
 
     async def handle(self, scope, receive, send):
         try:
             await super().handle(scope, receive, send)
         finally:
+            with anyio.CancelScope(shield=True):
+                await desktop_chat_capacity.release(scope)
             desktop_chat_media.release(scope)
             held = scope.pop('desktop.chat_slot', None)
             if held:
@@ -216,6 +238,12 @@ def chat_router(*, catalog, provider):
     async def chat(body: ChatRequest, request: Request):
         actor = await authorize(request)
         model = await run_in_threadpool(catalog.chat, actor.org_id, actor.user_id, body.model)
+        if model.model_id.startswith('claude-'):
+            try:
+                await run_in_threadpool(desktop_chat_capacity.check_arguments, body.messages,
+                                        request.scope.get('desktop.structure', 0))
+            except ValueError:
+                raise InferenceError(400, 'invalid_request', '工具参数结构过于复杂') from None
         payload = await desktop_chat_media.billing_payload(request.scope, body, model)
         args = body.sampling(model)
         await _acquire_chat_slot(request, actor)
@@ -225,7 +253,7 @@ def chat_router(*, catalog, provider):
         if kie:
             args['stream'] = body.stream
             # Check all wire constraints before touching the balance.
-            build_payload(model.model_id, args)
+            validated_wire = await run_in_threadpool(build_payload, model.model_id, args)
 
 
         async def recheck():
@@ -257,9 +285,11 @@ def chat_router(*, catalog, provider):
                 decision = args['_kie_decision'] = dict(scope='none', reason='invalid_branch')
                 if len(branches) <= 1 and request.headers.get('Idempotency-Key'):
                     ticket = await plan_cache(model.model_id, args, actor, branches[0] if branches else None,
-                                              request.headers['Idempotency-Key'], diagnostic=decision)
+                                              request.headers['Idempotency-Key'], diagnostic=decision,
+                                              validated_wire=validated_wire)
                     if ticket is not None:
                         args['_kie_cache'] = ticket
+                del validated_wire
             # Bound native token pricing against the configured provider window.
             # Never estimate a lower limit from untrusted client token counts.
             maximum = kie.hold(args['max_tokens'], explicit=bool(args.get('_kie_cache'))) if kie else estimate_credits(session,

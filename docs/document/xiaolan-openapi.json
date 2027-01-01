@@ -4357,7 +4357,7 @@
     },
     "/api/v1/chat/completions": {
       "post": {
-        "description": "UTF-8 JSON 整包最多 4194304 字节，必须提供 Content-Length。保留字符串正文。system 可传 1–64 个纯 text 段，按顺序无分隔拼接。user 可传 1–64 段多模态内容，按目录 vision / video_input 分别授权。忽略顶层 cache_control、prompt_cache_key、prompt_cache_retention 和 store=false。拒绝 store=true 与 previous_response_id。忽略工具、消息、内容段外层 cache_control，工具参数 schema 内的同名属性保持原样。全历史按模型 max_workspace_images/videos 与 max_inline_images/videos 分项计数，混合时同类总数不超过两上限较大值。每段仅允许标准 Base64 data URI 或本人当前企业工作区的 asset_id，二者互斥。仅 tools=true 时提交工具定义、调用和续传结果。新一轮工具结果使用新幂等键。流式请求设置 stream_options.include_usage=true 后，成功的用量帧与普通 JSON 的 usage 结构一致，只统计一次。只按聊天实际用量结算。KIE 聊天的费用和余数见原订单查询，不从聊天 Token 数推算实扣。",
+        "description": "UTF-8 JSON 整包最多 8388608 字节，必须提供 Content-Length。保留字符串正文。历史或当前消息含内联媒体时整包最多 4194304 字节。工作区 asset_id 不算内联媒体。按模型目录 max_chat_request_bytes 和 max_inline_media_request_bytes 预检。system 可传 1–64 个纯 text 段，按顺序无分隔拼接。user 可传 1–64 段多模态内容，按目录 vision / video_input 分别授权。忽略顶层 cache_control、prompt_cache_key、prompt_cache_retention 和 store=false。拒绝 store=true 与 previous_response_id。忽略工具、消息、内容段外层 cache_control，工具参数 schema 内的同名属性保持原样。全历史按模型 max_workspace_images/videos 与 max_inline_images/videos 分项计数，混合时同类总数不超过两上限较大值。每段仅允许标准 Base64 data URI 或本人当前企业工作区的 asset_id，二者互斥。仅 tools=true 时提交工具定义、调用和续传结果。新一轮工具结果使用新幂等键。流式请求设置 stream_options.include_usage=true 后，成功的用量帧与普通 JSON 的 usage 结构一致，只统计一次。只按聊天实际用量结算。KIE 聊天的费用和余数见原订单查询，不从聊天 Token 数推算实扣。",
         "operationId": "chat_api_v1_chat_completions_post",
         "parameters": [
           {
@@ -4385,7 +4385,7 @@
             }
           },
           {
-            "description": "Haiku 5.5、Sonnet 5.6 可选缓存观察。同一会话分支使用同一随机标识。切换账号、组织、模型、权限、分支或压缩上下文后更换。缺失时仅允许经服务端审核的企业公共前缀参与显式写入。重复或非法时禁止显式写入。有效值还可参与个人分支观察，不替代认证或幂等键，不保证命中。",
+            "description": "Haiku 5.5、Sonnet 5.6 可选缓存观察。同一会话分支使用同一随机标识。切换账号、组织、模型、权限、分支或重置对话后更换。同一分支原生压缩后保留原值，由服务端重新评估。缺失时仅允许经服务端审核的企业公共前缀参与显式写入。重复或非法时禁止显式写入。有效值还可参与个人分支观察，不替代认证或幂等键，不保证命中。",
             "in": "header",
             "name": "X-Cache-Branch",
             "required": false,
@@ -4560,6 +4560,91 @@
               "X-Request-Id": {
                 "schema": {
                   "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "type": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message",
+                        "type"
+                      ],
+                      "type": "object"
+                    },
+                    "request_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "request_id"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "请求校验失败。整包超限返回 invalid_request。"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "type": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message",
+                        "type"
+                      ],
+                      "type": "object"
+                    },
+                    "request_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "request_id"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "资源繁忙 media_capacity 时返回 Retry-After，其他服务故障可能不含该头。",
+            "headers": {
+              "Retry-After": {
+                "description": "media_capacity 时至少等待 3 秒。",
+                "schema": {
+                  "const": 3,
+                  "type": "integer"
                 }
               }
             }
@@ -5318,6 +5403,12 @@
                               "image_claim_per_minute": {
                                 "type": "integer"
                               },
+                              "max_chat_request_bytes": {
+                                "description": "聊天完整 UTF-8 JSON 字节上限，含工具和历史。旧目录缺失时按 4194304。",
+                                "example": 8388608,
+                                "minimum": 1,
+                                "type": "integer"
+                              },
                               "max_concurrent_tasks": {
                                 "type": "integer"
                               },
@@ -5325,6 +5416,12 @@
                                 "description": "单次全历史按出现次数计数，0 禁用。缺失或非法回退图片 8、视频 1。",
                                 "maximum": 9007199254740991,
                                 "minimum": 0,
+                                "type": "integer"
+                              },
+                              "max_inline_media_request_bytes": {
+                                "description": "含任意内联媒体时的整包上限，与聊天总上限取较小值。缺失时按 4194304。",
+                                "example": 4194304,
+                                "minimum": 1,
                                 "type": "integer"
                               },
                               "max_inline_videos": {

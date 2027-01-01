@@ -1,4 +1,5 @@
 """Single-attempt KIE desktop transport. No prompt, link or response logging."""
+import asyncio
 import json
 from contextlib import aclosing
 from decimal import Decimal, InvalidOperation
@@ -6,6 +7,7 @@ from decimal import Decimal, InvalidOperation
 from services.adapters.kie.client import KieClient
 from services.adapters.types import StreamChunk
 from services.desktop_kie_cache import CachePlan
+from services.desktop_kie_rolling import RollingTicket
 from services.desktop_kie_usage import normalize
 from services.desktop_kie_messages import build_payload
 from services.desktop_kie_output import ClaudeOutput, GeminiOutput, ResponsesOutput
@@ -70,12 +72,15 @@ def _check_event(event, first):
 
 
 async def stream_kie(model_id, api_key, args):
-    payload = build_payload(model_id, args)
+    payload = await asyncio.to_thread(build_payload, model_id, args)
     path, output_type = _ROUTES[model_id]
     headers = {'anthropic-version': '2023-06-01'} if output_type is ClaudeOutput else {}
     output = output_type()
     plan = args.get('_kie_cache')
-    matched = output_type is ClaudeOutput and isinstance(plan, CachePlan) and plan.mark(payload, args)
+    rolling = isinstance(plan, CachePlan) and isinstance(plan.ticket, RollingTicket)
+    matched = False
+    if output_type is ClaudeOutput and isinstance(plan, CachePlan):
+        matched = await asyncio.to_thread(plan.mark, payload, args) if rolling else plan.mark(payload, args)
     if isinstance(plan, CachePlan) and not matched:
         # The approved breakpoint was never sent. Do not record this ordinary
         # request against a stale scope or hold up its other eligible callers.
@@ -109,7 +114,9 @@ async def stream_kie(model_id, api_key, args):
     if amount is None or not output.finish:
         raise ValueError('Missing KIE receipt')
     usage = normalize(output)
-    if matched:
+    if matched and rolling:
+        await plan.ticket.report(usage, amount)
+    elif matched:
         await plan.ticket.finish(usage['prompt_tokens'], usage['prompt_tokens_details'] or {})
     chunk = StreamChunk(finish_reason=output.finish, credits_consumed=amount, **usage)
     def diagnostic(read, write):
@@ -134,6 +141,9 @@ async def stream_kie(model_id, api_key, args):
         result = dict(request_id=str(UUID(str(args['_kie_order']))), scope=scope,
                       reason=reason, write_requested=requested, read_source=read_source,
                       write_source=write_source, outcome=outcome)
+        if rolling:
+            result.update({k: info[k] for k in ('turn', 'matched_chars', 'boundary', 'change', 'observations_required') if k in info})
+            result['feedback'] = plan.ticket.feedback
         if 'public_reason' in info:
             result['public_reason'] = info['public_reason']
         return result

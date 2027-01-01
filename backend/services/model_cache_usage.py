@@ -33,6 +33,7 @@ def record_usage(model: str, protocol: str, receipt, *, desktop: bool, kie_credi
 
 
 def _emit(model, protocol, receipt, desktop, kie_credits, cache_decision):
+    from config.model_aliases import canonical_model_id
     from services.adapters.factory import get_model_config
     from services import model_gateway
 
@@ -40,7 +41,7 @@ def _emit(model, protocol, receipt, desktop, kie_credits, cache_decision):
     kind = "unattributed"
     if desktop:
         kind = "desktop_chat"
-    elif context and context.model_id == model:
+    elif context and canonical_model_id(context.model_id) == model:
         kind = "task" if context.task_id else "gateway"
         if context.turn_index is not None:
             kind = "tool_loop"
@@ -66,6 +67,12 @@ def _emit(model, protocol, receipt, desktop, kie_credits, cache_decision):
                cache_creation_input_tokens=write, uncached_tokens=normal,
                reasoning_tokens=details.get("completion_tokens_details", {}).get("reasoning_tokens"),
                kie_credits=credit)
+    if kind == "website_chat" and protocol.startswith("dashscope."):
+        from services.agent.observability.website_wire import current
+        trace = current.get()
+        if trace and trace.get("summary"):
+            row["website_wire"] = dict(trace["summary"], request_index=context.request_index,
+                                       turn_index=token_count(context.turn_index), attempt=trace["attempt"])
     if cache_decision is not None and desktop and protocol.startswith("kie."):
         try:
             row["cache_decision"] = cache_decision(read, write)

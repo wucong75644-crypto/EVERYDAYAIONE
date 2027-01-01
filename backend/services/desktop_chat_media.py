@@ -8,6 +8,7 @@ from threading import BoundedSemaphore
 from starlette.concurrency import run_in_threadpool
 
 from services.desktop_images import inspect_image_source, low_memory
+from services.desktop_chat_limits import INLINE_BYTES
 from services.desktop_inference import InferenceError
 from services.desktop_video_provider import VideoAsset, probe_reference
 
@@ -95,6 +96,9 @@ async def billing_payload(scope, body, model):
              for p in m['content'] if p['type'] in _MIMES]
     if not parts:
         return payload
+    if scope.get('desktop.chat_bytes', 0) > INLINE_BYTES and any(
+            'url' in part[part['type']] for part in parts):
+        raise InferenceError(400, 'invalid_request', '含内联媒体的完整请求不能超过 4 MiB')
     if any(not model.allows_media(p['type']) for p in parts):
         raise InferenceError(400, 'unsupported_capability', '当前模型未开放所需的附件能力')
     limits = model.media_limits()

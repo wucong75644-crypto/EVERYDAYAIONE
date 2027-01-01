@@ -133,7 +133,10 @@ async def test_abandon_before_dispatch_without_owner_leak(isolated):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('model,ordinary,prefix', [('claude-sonnet-5-6',9370,9346),
                                                    ('claude-haiku-5-5',9369,9351)])
-async def test_claude_real_policy_with_synthetic_receipts(isolated, model, ordinary, prefix):
+async def test_claude_real_policy_with_synthetic_receipts(isolated, model, ordinary, prefix, monkeypatch):
+    # Exercise the legacy static ticket and its finish() lifecycle on rollback.
+    from core.config import get_settings
+    monkeypatch.setattr(get_settings(), "kie_rolling_cache_models", "")
     from services.desktop_kie_cache import plan_cache
     from services.desktop_kie_messages import build_payload
     actor = SimpleNamespace(user_id='u', org_id='org')

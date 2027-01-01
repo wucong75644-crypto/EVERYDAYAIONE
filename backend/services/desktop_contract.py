@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from fastapi import FastAPI
 
 from api.routes.desktop import DesktopServices, mount_desktop
+from services.desktop_chat_limits import CHAT_BYTES, INLINE_BYTES
 
 
 def _header(name, required=True):
@@ -43,6 +44,10 @@ def _responses():
         **{f'max_{mode}_{kind}': dict(type='integer', minimum=0, maximum=2**53-1,
               description='单次全历史按出现次数计数，0 禁用。缺失或非法回退图片 8、视频 1。')
            for mode in ('workspace', 'inline') for kind in ('images', 'videos')},
+        'max_chat_request_bytes': dict(type='integer', minimum=1, example=CHAT_BYTES,
+            description='聊天完整 UTF-8 JSON 字节上限，含工具和历史。旧目录缺失时按 4194304。'),
+        'max_inline_media_request_bytes': dict(type='integer', minimum=1, example=INLINE_BYTES,
+            description='含任意内联媒体时的整包上限，与聊天总上限取较小值。缺失时按 4194304。'),
         'vision': dict(type='boolean', description='当前员工可输入图片，缺失按关闭处理'),
         'video_input': dict(type='boolean', description='当前员工可输入 MP4，独立于图片理解及视频生成'),
         'thinking': dict(type='boolean', description='当前是否启用深度思考，按模型选择，不在请求体中设置'),
@@ -260,13 +265,15 @@ def export():
                     branch = _header('X-Cache-Branch', False)
                     branch['schema'].update(pattern=r'^[A-Za-z0-9_-]{16,128}$')
                     branch['description'] = (
-                        'Haiku 5.5、Sonnet 5.6 可选缓存观察。同一会话分支使用同一随机标识。切换账号、组织、模型、权限、分支或压缩上下文后更换。'
+                        'Haiku 5.5、Sonnet 5.6 可选缓存观察。同一会话分支使用同一随机标识。切换账号、组织、模型、权限、分支或重置对话后更换。同一分支原生压缩后保留原值，由服务端重新评估。'
                         '缺失时仅允许经服务端审核的企业公共前缀参与显式写入。'
                         '重复或非法时禁止显式写入。有效值还可参与个人分支观察，不替代认证或幂等键，不保证命中。'
                     )
                     operation['parameters'].append(branch)
                     operation['description'] = (
-                        'UTF-8 JSON 整包最多 4194304 字节，必须提供 Content-Length。保留字符串正文。'
+                        f'UTF-8 JSON 整包最多 {CHAT_BYTES} 字节，必须提供 Content-Length。保留字符串正文。'
+                        f'历史或当前消息含内联媒体时整包最多 {INLINE_BYTES} 字节。工作区 asset_id 不算内联媒体。'
+                        '按模型目录 max_chat_request_bytes 和 max_inline_media_request_bytes 预检。'
                         'system 可传 1–64 个纯 text 段，按顺序无分隔拼接。user 可传 1–64 段多模态内容，按目录 vision / video_input 分别授权。'
                         '忽略顶层 cache_control、prompt_cache_key、prompt_cache_retention 和 store=false。拒绝 store=true 与 previous_response_id。'
                         '忽略工具、消息、内容段外层 cache_control，工具参数 schema 内的同名属性保持原样。'
@@ -288,6 +295,12 @@ def export():
                     }}},
                 }
                 _queue_contract(operation, responses, path)
+                if path == '/api/v1/chat/completions':
+                    responses['400'] = dict(responses['default'], description='请求校验失败。整包超限返回 invalid_request。')
+                    responses['503'] = dict(responses['default'],
+                        description='资源繁忙 media_capacity 时返回 Retry-After，其他服务故障可能不含该头。',
+                        headers={'Retry-After': {'schema': {'type': 'integer', 'const': 3},
+                                                 'description': 'media_capacity 时至少等待 3 秒。'}})
                 if path == '/api/desktop/ws-ticket':
                     operation['description'] = '空 POST，沿用小蓝登录和组织头，申请一次性 60 秒图片通知票据。'
                 if path == '/api/desktop/images/status':

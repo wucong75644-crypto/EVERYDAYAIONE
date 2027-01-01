@@ -7,6 +7,7 @@ from config.kie_models import KIE_MODEL_CONFIGS
 from services.adapters.dashscope.chat_adapter import DASHSCOPE_PRICING, DashScopeModelPricing
 from services.adapters.factory import DESKTOP_QWEN, get_model_config
 from services.desktop_kie_models import KIE_CHATS
+from services.desktop_chat_limits import CHAT_BYTES, INLINE_BYTES
 from services.desktop_inference import InferenceError
 from services.desktop_claims import CLAIM_PARALLEL, CLAIM_RATE
 from core.config import settings
@@ -190,6 +191,8 @@ class DesktopCatalog:
                     **common, id=chat.alias, context_window=chat.context_window,
                     max_output_tokens=chat.max_output_tokens,
                     capabilities=dict(type='chat', stream=chat.stream, tools=chat.tools,
+                                      max_chat_request_bytes=CHAT_BYTES,
+                                      max_inline_media_request_bytes=INLINE_BYTES,
                                       vision=False, **self._effective_chat(chat).media_limits()),
                 ))
                 if spec := KIE_CHATS.get(chat.model_id):
