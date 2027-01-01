@@ -61,10 +61,10 @@ async def test_reordered_sales_table_cold_followup_uses_signed_original(fixture,
     wire, _ = project_workspace_receipts(access(owner), messages, [], wire=True)
     import json
     entry = json.loads(wire[0]['content'].splitlines()[-1])
-    assert entry['path'] == paths[19] and entry['read_call'] == {'file_id':fid}
-    assert json.loads(wire[1]['content'].splitlines()[-1]) == {'16': entry['read_call']}
+    assert entry['path'] == paths[19] and entry['file_id'] == fid and 'read_call' not in entry
+    assert json.loads(wire[1]['content'].splitlines()[-1]) == {'16': {'file_id':fid}}
     guidance = wire[1]['content']
-    assert 'file_analyze' in guidance and 'read_call' in guidance
+    assert 'file_analyze' not in guidance and 'read_call' not in guidance
     assert 'code_execute' in guidance and '完整相对路径 path' in guidance
     assert '通配符' in guidance and entry['path'] not in guidance
     assert paths[15] not in wire[0]['content']
@@ -76,7 +76,7 @@ async def test_reordered_sales_table_cold_followup_uses_signed_original(fixture,
     def forbidden(*args, **kwargs):
         pytest.fail('an identified file must not trigger a new inventory walk')
     monkeypatch.setattr(FileTargetResolver, 'candidates', forbidden)
-    operation = resolve_file_call(owner, 'file_analyze', {'file_id':fid}, files=files, selections=selections)
+    operation = resolve_file_call(owner, 'file_delete', {'resource_refs':sorted(selections.image_references[fid])}, files=files, selections=selections)
     target, = operation.targets
     assert target.path == Path(files.workspace_root) / paths[19]
     assert target.path != Path(files.workspace_root) / paths[15]
@@ -124,7 +124,7 @@ async def test_conflicting_versions_are_not_selected_by_order(fixture):
     selected = ResourceSelections()
     selected.restore(owner, [dict(role='assistant', _workspace_sources={'list':[old,new]})])
     with pytest.raises(FileTargetError, match='RESOURCE_SELECTOR_CONFLICT'):
-        resolve_file_call(owner, 'file_analyze', {'file_id':compute_fid(owner.org_id,'reports/a.csv')},
+        resolve_file_call(owner, 'file_delete', {'resource_refs':sorted(selected.image_references[compute_fid(owner.org_id,'reports/a.csv')])},
                           files=files, selections=selected)
 
 
@@ -159,7 +159,7 @@ async def test_prior_listing_keeps_version_even_when_only_newest_directory_proje
     first.write_text('changed\nafter listing\n')
     selections = ResourceSelections()
     selections.restore(owner, messages)
-    call = resolve_file_call(owner, 'file_analyze', {'file_id':compute_fid('o1','a/first.csv')},
+    call = resolve_file_call(owner, 'file_delete', {'resource_refs':sorted(selections.image_references[compute_fid('o1','a/first.csv')])},
                              files=files, selections=selections)
     with pytest.raises(FileTargetError, match='RESOURCE_CHANGED'):
         call.targets[0].validate()
@@ -257,7 +257,7 @@ def test_explicit_numeric_cells_only_never_guess_from_labels_or_prose():
     ) == {'1': None, '2': None, '3': None}
 
 
-async def test_display_calls_exclude_non_tabular_files_and_duplicate_numbers(fixture):
+async def test_display_calls_include_text_but_exclude_duplicate_numbers(fixture):
     import json
 
     owner, files, create = fixture
@@ -272,7 +272,7 @@ async def test_display_calls_exclude_non_tabular_files_and_duplicate_numbers(fix
     wire, _ = project_workspace_receipts(access(owner), history, [], wire=True)
     rows = [json.loads(line) for line in wire[0]['content'].splitlines()[-3:]]
     assert rows[1] == {'file_id': b, 'path': paths[1]}
-    assert json.loads(wire[1]['content'].splitlines()[-1]) == {'1': rows[0]['read_call']}
+    assert json.loads(wire[1]['content'].splitlines()[-1]) == {'1': {'file_id':a}, '2': {'file_id':b}}
 
 
 def test_display_calls_and_count_only_include_rows_within_budget(monkeypatch):
@@ -294,5 +294,5 @@ def test_display_calls_and_count_only_include_rows_within_budget(monkeypatch):
     expected = {}
     for line in lines:
         row = json.loads(line)
-        expected[str(paths.index(row['path']) + 1)] = row['read_call']
+        expected[str(paths.index(row['path']) + 1)] = {'file_id':row['file_id']}
     assert calls == expected

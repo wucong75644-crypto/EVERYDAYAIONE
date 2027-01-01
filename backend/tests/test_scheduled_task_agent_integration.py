@@ -109,6 +109,7 @@ class FakeToolExecutor(MockHandlerExecutor):
                          task_id="task_int_001", execution_mode="scheduled",
                          allowed_tool_names={"erp_agent", "code_execute"},
                          tool_policy_snapshot={"version": 1, "allowed_tools": ["erp_agent", "code_execute"]})
+        self.resource_access_boundary = ScheduledTaskAgent(self.db, make_task())._file_boundary()
         self.handler.side_effect = self._mock_handler
         self.results = results or {}
         self.calls: list = []
@@ -505,7 +506,10 @@ class TestTemplatePreparation:
             "url": "https://cdn.x.com/tpl.xlsx",
         })
         agent = ScheduledTaskAgent(MagicMock(), task)
-        messages = agent._build_light_context()
+        from pathlib import Path
+        from types import SimpleNamespace
+        assert "staging/" not in agent._build_light_context()[-1]["content"]
+        messages = agent._build_light_context(template=SimpleNamespace(staged=Path("销售模板.xlsx")))
 
         user_msg = messages[-1]["content"]
         assert "模板文件" in user_msg

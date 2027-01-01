@@ -54,7 +54,7 @@ async def test_restricted_turn_never_starts_full_table_or_general_kernel(limit):
     dispatcher = AsyncMock()
     before = AsyncMock()
     service = ToolExecutionService(build_legacy_catalog(), dispatcher)
-    calls = [ToolCall("sheet", "file_analyze", {"file_id": "fid_8329eaf0"})]
+    calls = [ToolCall("sheet", "code_execute", {"code": "print(pd.read_csv('orders.csv'))", "description": "读取整表"})]
     for key, code in [
         ("sum", "print(1 + 2)"),
         ("explicit", "emit_file('下载/合计.csv')"),

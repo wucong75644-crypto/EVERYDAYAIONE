@@ -24,6 +24,7 @@ class FileTargetError(ValueError):
         self.target = None
         self.query = None
         self.observed_version = None
+        self.upload_candidates = False
         self.recovery = "search_again" if code in {"RESOURCE_CHANGED", "RESOURCE_REFERENCE_INVALID", "RESOURCE_NOT_FOUND"} else "select_resource"
         self.candidates = tuple(candidates)
         detail = "\n".join(f"- {value}" for value in self.candidates)
@@ -277,6 +278,14 @@ class FileTargetResolver:
         # Only a name lookup over the filtered inventory. Never a file grant.
         if self.action == "list":
             self.name_query = (self.action, self.scope, "name", normalized)
+        if self.action == "list" and self.scope == "workspace" and Path(value).suffix:
+            from services.file_query_extensions import upload_name_matches
+            # Even a real namesake must not be opened for a bare original name.
+            # Explicit paths returned above retain their precise identity.
+            if any(upload_name_matches(path, value, aliases_only=True) for path in paths):
+                error = FileTargetError("RESOURCE_AMBIGUOUS", "请从候选中选择实际文件路径")
+                error.upload_candidates = True
+                raise error
         exact = [p for p in paths if p.name == value]
         if exact:
             return FileTarget(self._unique(exact, missing=value))

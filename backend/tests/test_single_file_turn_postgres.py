@@ -37,6 +37,14 @@ def single_db(postgres_socket):
         c.execute(DOWN)
         c.execute(DOWN)
         c.execute(UP)
+        code_only = (M / '417_single_file_code_only.sql').read_text()
+        revert = (M / 'rollback/417_single_file_code_only_rollback.sql').read_text()
+        permissions = """SELECT proowner, proacl, prosecdef, proconfig FROM pg_proc
+                         WHERE oid='public.claim_single_file_operation_v1(uuid,uuid,uuid,uuid,text)'::regprocedure"""
+        expected = c.execute(permissions).fetchone()
+        for migration in (code_only, code_only, revert, revert, code_only):
+            c.execute(migration)
+            assert c.execute(permissions).fetchone() == expected
     return dsn
 
 
@@ -84,6 +92,19 @@ def submit(f):
 def rpc(c,f,name,*args):
     params=(f['t'],f['u'],f['org'],*args)
     return c.execute('SELECT '+name+'('+','.join(['%s']*len(params))+')',params).fetchone()[0]
+
+
+def test_retired_tool_cannot_claim_original(single_db):
+    f = seed(single_db)
+    submit(f)
+    with session(f) as c:
+        claim = c.execute("SELECT claim_next_single_file_turn_v1(%s)", (f['c'],)).fetchone()[0]
+        token = claim['execution_token']
+        c.execute("SELECT begin_tool_invocation(%s,%s,%s,%s,'old','file_analyze',%s)",
+                  (f['t'], f['c'], f['turn'], token, 'a'*64))
+        assert rpc(c, f, 'claim_single_file_operation_v1', token, 'old')['outcome'] == 'unavailable'
+        assert c.execute("SELECT single_file_started_at FROM tool_invocations WHERE task_id=%s",
+                         (f['t'],)).fetchall() == [(None,)]
 
 
 def test_duplicate_revoke_and_lease(single_db):

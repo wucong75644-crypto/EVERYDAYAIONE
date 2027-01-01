@@ -4,7 +4,7 @@
 注册表结构：每个文件三个字段
 - name: 显示名（原始文件名）
 - workspace: 工作区绝对路径（原始文件位置）
-- parquet: staging 里的 parquet 路径（file_analyze 后才有）
+- parquet: staging 里的 parquet 路径（可选衍生文件）
 
 归一化规则：NFKC + 只保留中文/字母/数字 + 扩展名点
 匹配策略：完整路径 → 唯一名字 → 唯一归一化 → 唯一 stem → 唯一前缀
@@ -14,13 +14,12 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import unicodedata
 from pathlib import Path
 from threading import Lock
-from typing import Any, Optional
+from typing import Optional
 
 from loguru import logger
 
@@ -44,6 +43,19 @@ def normalize_filename(name: str) -> str:
 # ============================================================
 # 三字段文件条目
 # ============================================================
+
+def _sandbox_parquet_path(cache_path: str, staging_dir: str) -> str:
+    """把真实缓存路径投影为 code_execute 可直接读取的 staging 相对路径。"""
+    resolved_cache = Path(cache_path).resolve()
+    if not resolved_cache.is_file():
+        raise FileNotFoundError("converted parquet does not exist")
+    resolved_staging = Path(staging_dir).resolve()
+    try:
+        relative = resolved_cache.relative_to(resolved_staging)
+    except ValueError as error:
+        raise ValueError("converted parquet is outside staging") from error
+    return (Path("staging") / relative).as_posix()
+
 
 class FileEntry:
     """An attachment derivative is usable only while both versions match."""
@@ -174,7 +186,6 @@ class FilePathCache:
 
     def attachment_parquet(self, relative: str) -> tuple[str, str] | None:
         """Never use the cache's filename aliases to identify a current attachment."""
-        from services.agent.file_analysis_service import _sandbox_parquet_path
         from services.file_resources import file_version
 
         entry = self._unique(self._paths.get(relative, set()))
@@ -191,19 +202,19 @@ class FilePathCache:
             return None
 
     def set_parquet(self, filename: str, parquet_path: str) -> None:
-        """设置 parquet 路径（file_analyze 完成后调用）。"""
+        """设置 parquet 路径。"""
         entry = self._resolve_entry(filename)
         if entry:
             entry.bind_parquet(parquet_path)
 
     def set_analyzed(self, filename: str, analyzed: bool = True) -> None:
-        """标记文件已被 file_analyze 处理过（驱动 attachments status 切换）。"""
+        """标记文件已有分析结果（驱动 attachments status 切换）。"""
         entry = self._resolve_entry(filename)
         if entry:
             entry.analyzed = analyzed
 
     def is_analyzed(self, filename: str) -> bool:
-        """查询文件是否已被 file_analyze 处理过。"""
+        """查询文件是否已有分析结果。"""
         entry = self._resolve_entry(filename)
         return entry.analyzed if entry else False
 
@@ -212,12 +223,12 @@ class FilePathCache:
 
         usage:
             "code"    → 返回 parquet（沙盒 duckdb 查询用）
-            "analyze" → 返回 workspace（file_analyze 源文件 / file_search 命中图片走多模态时复用）
+            "analyze" → 返回 workspace（工作区源文件与图片共用）
             "delete"  → 返回 workspace（file_delete 删除源文件）
 
         自检拦截：
             - 文件未注册 → FileNotFoundError
-            - code 但没 parquet → FileNotFoundError（提示调 file_analyze）
+            - code 但没 parquet → FileNotFoundError（提示读取源文件）
             - 路径文件不存在 → FileNotFoundError（提示重新操作）
         """
         entry = self._resolve_entry(name)
@@ -231,7 +242,7 @@ class FilePathCache:
             if not path:
                 raise FileNotFoundError(
                     f"文件 '{entry.name}' 尚未分析，"
-                    f"请先调用 file_analyze(path=\"{entry.name}\")"
+                    "请用 code_execute 读取工作区源文件"
                 )
         else:
             path = entry.workspace
@@ -243,10 +254,10 @@ class FilePathCache:
         if not os.path.exists(path):
             if usage == "code":
                 raise FileNotFoundError(
-                    f"Parquet 缓存已失效，"
-                    f"请重新调用 file_analyze(path=\"{entry.name}\")"
+                    "Parquet 缓存已失效，"
+                    "请用 code_execute 读取工作区源文件"
                 )
-            raise FileNotFoundError(f"文件不存在: {path}")
+            raise FileNotFoundError(f"文件不存在: {entry.name}")
 
         return path
 

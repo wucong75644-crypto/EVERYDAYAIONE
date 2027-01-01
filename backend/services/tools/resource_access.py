@@ -9,7 +9,8 @@ import math
 import time
 
 
-FILE_ACTIONS = {"file_search": "list", "file_analyze": "read",
+RESOURCE_ACTIONS = ("list", "read", "delete", "restore")
+FILE_ACTIONS = {"file_search": "list",
                 "file_delete": "delete", "restore_file": "restore"}
 
 
@@ -35,7 +36,7 @@ class ResourceRule:
     directories: tuple[str, ...] = ()
 
     def __post_init__(self):
-        if not self.actions or not set(self.actions) <= set(FILE_ACTIONS.values()):
+        if not self.actions or not set(self.actions) <= set(RESOURCE_ACTIONS):
             raise ValueError("Invalid file actions")
         object.__setattr__(self, "actions", tuple(self.actions))
         for key in ("paths", "directories"):
@@ -120,7 +121,7 @@ def resource_boundary(owner):
     if getattr(owner, "execution_mode", "interactive") == "interactive":
         # Preserve existing interactive workspace eligibility. Runtime identity,
         # mode, business policy and dangerous confirmation still limit it.
-        return ResourceAccessBoundary((ResourceRule(tuple(FILE_ACTIONS.values()), directories=(".",)),),
+        return ResourceAccessBoundary((ResourceRule(RESOURCE_ACTIONS, directories=(".",)),),
                                       "interactive_workspace", True)
     manifest = getattr(owner, "resource_manifest", None)
     if manifest is None:
@@ -146,7 +147,7 @@ class ResourceSelections:
             if explicit not in {"current", "workspace"}:
                 raise ResourceAccessError("RESOURCE_SCOPE_INVALID", "scope 只能是 current 或 workspace。",
                                           recovery="select_scope")
-            if (explicit == "current" and name in {"file_search", "file_analyze"}
+            if (explicit == "current" and name == "file_search"
                     and getattr(owner, "resource_manifest", None) is None):
                 raise ResourceAccessError("RESOURCE_SCOPE_UNAVAILABLE",
                     "缺少本轮资源清单，请重新附加文件或明确选择 workspace。",
@@ -157,7 +158,7 @@ class ResourceSelections:
             # owner workspace. Search that authorized inventory by default;
             # current is an explicit restriction, never an implicit empty scope.
             return "workspace"
-        if name not in {"file_search", "file_analyze"}:
+        if name != "file_search":
             return "workspace"  # legacy write arguments/ledger hashes unchanged
         from services.file_resources import FileTargetResolver, FileReferenceCodec
         reference = args.get("resource_ref")
@@ -279,7 +280,7 @@ def listing_references(text):
 
 
 def workspace_result(name):
-    return FILE_ACTIONS.get(name) in ('list', 'read')
+    return name in ('file_search', 'file_analyze')  # historical receipt visibility only
 
 
 def computation_view(scope, sources, *, kernel, isolated=False, legacy=False):
@@ -563,7 +564,7 @@ def project_workspace_receipts(context, messages, blocks, *, wire=False):
                     usage = HISTORY_USAGE
                     if display_calls:
                         import json
-                        usage += ('\n上次清单可核验的展示序号 → 文件选择参数。按序号查键，原样复制该键的对象。'
+                        usage += ('\n上次清单可核验的展示序号 → 文件定位信息。按序号查键，按 file_id 从文件索引数据取 path，不能把整个对象当作工具参数。'
                                   '没有对应键时询问用户，不能改选其他编号。\n'
                                   + json.dumps(display_calls, separators=(',', ':')))
                     messages.insert(index + 1, {'role': 'system', 'content': usage})

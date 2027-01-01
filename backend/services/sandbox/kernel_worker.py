@@ -175,7 +175,8 @@ def kernel_main(workspace_dir: str, staging_dir: str, output_dir: str,
 
     # 1. 安全初始化（进程生命周期内只做一次）
     _clean_env()
-    _apply_resource_limits()
+    if mount_proof is not None:
+        _apply_resource_limits()
 
     # 2. 切换到 workspace
     if workspace_dir:
@@ -199,6 +200,11 @@ def kernel_main(workspace_dir: str, staging_dir: str, output_dir: str,
         workspace_dir, staging_dir, output_dir, skills_dir=skills_dir,
         **({"text_only": True} if mount_proof is not None else {}),
     )
+
+    # DuckDB uses transient verifier threads while loading the signed extension.
+    # Keep the outer jail limits throughout. No request is read before the cap.
+    if mount_proof is None:
+        _apply_resource_limits()
 
     # 取 scoped 引用（_reset_security 每次执行前重置用）
     _scoped_os = sandbox_globals.get("os")
@@ -301,6 +307,16 @@ def kernel_main(workspace_dir: str, staging_dir: str, output_dir: str,
             except (BrokenPipeError, OSError):
                 break
         except Exception as e:
+            if mount_proof is not None:
+                if sandbox_globals.get("_emit_buffer"):
+                    break  # 只读协议不接收产物，不能把异常载荷转为可纠正回执
+                from services.sandbox.error_format import private_error
+                _write_response({
+                    "id": req_id, "status": "error", "stdout": "", "emit_payloads": [],
+                    "elapsed_ms": int((_time.monotonic() - start) * 1000),
+                    "private_error": private_error(e, code),
+                })
+                break
             from services.sandbox.error_format import format_sandbox_error
             elapsed = int((_time.monotonic() - start) * 1000)
             # 即使异常,已 emit 的产物也传回

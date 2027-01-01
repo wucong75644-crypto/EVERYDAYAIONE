@@ -99,8 +99,8 @@ HISTORY_USAGE = (
     '文件索引仅用于定位，既不是文件内容，也不是本轮执行回执。'
     '用户按序号选文件时，依据可见清单中该行的 file_id。display_table_row 表示[表序号,行位置]。'
     '若没有该行或对应关系不唯一，请先询问用户，不要把批号、文件名或搜索位置当作展示序号。'
-    '按 file_id 在索引中查同一行的完整相对路径 path 和表格参数 read_call。'
-    '沙盒读取指定表格时，可将 read_call 原样传给 file_analyze，再用 code_execute 读取回执中的数据路径。'
+    '按 file_id 在索引中查同一行的完整相对路径 path。'
+    '索引不创建变量或缓存。没有当前内核的读取回执时，不要假设已有 DataFrame、列名或转换文件。'
     '若本轮获准直接读取原件，code_execute 可原样使用该行 path，无需再查目录。'
     '用批号或缩写拼路径、用通配符取首个匹配项都可能读错文件。'
     'emit_table 仅在沙盒代码内使用。需要实际读取时先调用工具，收到读取结果后才能报告数据。'
@@ -149,7 +149,7 @@ def project_listing(message, context, display_calls):
     # Only expose the compact selector. Full signed versions stay in the
     # original checkpoint for the runtime, never in an assistant's reply.
     rows = []
-    included_calls = {}
+    unique_files = {}
     remaining = 12000
     positions = {}
     for table, cells in enumerate(sources.get('tables', ()), 1):
@@ -166,12 +166,8 @@ def project_listing(message, context, display_calls):
     for fid, path in candidates:
         by_label.setdefault(fid, []).append(path)
     shown = [(fid, path) for fid in labels for path in by_label.get(fid, ())]
-    from config.file_call_contract import file_analyze_arguments
-    from services.agent.file_tool_mixin import FileToolMixin
     for fid, path in (shown if labels else candidates):
         item = dict(file_id=fid, path=path)
-        if Path(path).suffix.lower() in FileToolMixin._ANALYZE_EXTENSIONS:
-            item['read_call'] = file_analyze_arguments(file_id=fid)
         if fid in positions:
             item['display_table_row'] = positions[fid]
         row = json.dumps(item, ensure_ascii=False, separators=(',', ':'))
@@ -179,15 +175,15 @@ def project_listing(message, context, display_calls):
             complete = False
             continue
         rows.append(row)
-        if 'read_call' in item and len(by_label[fid]) == 1:
-            included_calls[fid] = item['read_call']
+        if len(by_label[fid]) == 1:
+            unique_files[fid] = dict(file_id=fid)
         remaining -= len(row) + 1
     if rows:
         # Only validated short IDs and explicit numeric cells can reach the
         # host contract. No arbitrary filenames or model prose are promoted.
         for label, fid in _display_labels(content).items():
-            if fid in included_calls:
-                display_calls[label] = included_calls[fid]
+            if fid in unique_files:
+                display_calls[label] = unique_files[fid]
         note = f'工作区文件索引（数据）：展示的可核验文件编号共 {len(rows)} 个。'
         if not complete or len(rows) < len(candidates):
             note += '目录仅含部分可核验条目。'

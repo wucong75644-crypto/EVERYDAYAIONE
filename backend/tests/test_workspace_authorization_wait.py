@@ -62,24 +62,35 @@ async def test_wait_for_workspace(setup, name, warm, monkeypatch):
     assert restored.execution.cached == (warm and name == "file_search")
 
 
-@pytest.mark.parametrize("change", ["member", "scope", "resource", "allowed"])
+@pytest.mark.parametrize("change", ["member", "scope", "resource", "narrowed", "unchanged"])
 @pytest.mark.parametrize("warm", [True, False])
-async def test_second_digest(setup, monkeypatch, change, warm):
+async def test_second_inventory(setup, monkeypatch, change, warm):
     from services.tools import file_calls
     from services.tools.resource_access import ResourceAccessBoundary, ResourceRule
     from services.agent.tool_result_cache import ToolResultCache
     existing_files(setup[1], "下载/任务历史/schedule/a.csv")
-    executor = scheduled("file_analyze")
+    executor = scheduled("file_search")
     cache = ToolResultCache()
     path = "下载/任务历史/schedule/a.csv"
 
     async def run(key):
-        return await executor.tool_runtime.execute("file_analyze", {"path": path}, call_id=key, cache=cache)
+        return await executor.tool_runtime.execute("file_search", {"path": path, "scope": "workspace"}, call_id=key, cache=cache)
 
     if warm:
         assert (await run("prime")).status == "success"
         executor.handler.reset_mock()
-    digest = file_calls.content_digest
+    # A search inventory is synchronous. If lock acquisition suspended, the
+    # runtime must also refresh membership, even for an otherwise reusable hit.
+    from contextlib import asynccontextmanager
+    from services.tools import runtime
+
+    @asynccontextmanager
+    async def queued(*args, **kwargs):
+        async with workspace_lock(*args, **kwargs):
+            yield True
+
+    monkeypatch.setattr(runtime, "workspace_lock", queued)
+    inventory = file_calls.PreparedFileCall._inventory
     calls = []
 
     def observed(*args):
@@ -89,17 +100,17 @@ async def test_second_digest(setup, monkeypatch, change, warm):
                 executor.db.active = False
             elif change == "resource":
                 executor.resource_access_boundary = ResourceAccessBoundary()
-            elif change == "allowed":
+            elif change == "narrowed":
                 executor.resource_access_boundary = ResourceAccessBoundary(
-                    (ResourceRule(("read",), paths=(path,)),), "narrow", True)
-            else:
+                    (ResourceRule(("list",), paths=(path,)),), "narrow", True)
+            elif change == "scope":
                 executor.allowed_tool_names = set()
-        return digest(*args)
+        return inventory(*args)
 
-    monkeypatch.setattr(file_calls, "content_digest", observed)
-    result = await run("digest")
+    monkeypatch.setattr(file_calls.PreparedFileCall, "_inventory", observed)
+    result = await run("inventory")
     assert len(calls) == 2
-    if change == "allowed":
+    if change == "unchanged":
         assert result.status == "success"
         assert result.execution.cached == warm
     else:
@@ -109,7 +120,7 @@ async def test_second_digest(setup, monkeypatch, change, warm):
 
 @pytest.mark.parametrize("name,args,count", [
     ("file_search", {"path": "下载/任务历史/schedule", "scope": "workspace"}, 5),
-    ("file_analyze", {"path": "下载/任务历史/schedule/a.csv"}, 5),
+    ("file_search", {"path": "下载/任务历史/schedule/a.csv", "scope": "workspace"}, 5),
     ("code_execute", {"code": "print(42)", "description": "test"}, 3),
 ])
 async def test_last_decision_owns_dispatch(setup, monkeypatch, name, args, count):
@@ -131,7 +142,7 @@ async def test_last_decision_owns_dispatch(setup, monkeypatch, name, args, count
     result = await runtime.execute(name, args)
     assert result.status == "success" and len(decisions) == count
     assert approve.call_args.args[-1] is decisions[-1] is result.decision
-    assert executor.db.reads.count("org_members") == (2 if name == "file_analyze" else 1)
+    assert executor.db.reads.count("org_members") == 1
 
 
 @pytest.mark.parametrize("allowed", [False, True])

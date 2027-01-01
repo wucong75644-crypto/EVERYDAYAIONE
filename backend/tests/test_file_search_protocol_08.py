@@ -30,8 +30,7 @@ def test_file_lookup_terms_share_one_visible_definition():
     for term in ("文件搜索", "文件检索", "搜文件", "按文件名查找", "查找附件", "列目录", "查看文件名", "文件列表"):
         assert discover(visible, term)[0] == exact
         assert discover(revoked, term) == []
-    analysis, = discover(visible, "file_analyze")
-    assert analysis in discover(visible, "查看文件名")
+    assert not discover(visible, "file_analyze")
     for term in ("读取文件", "找回文件", "删除文件", "查看文件名对应的数据"):
         assert exact not in discover(visible, term)
 

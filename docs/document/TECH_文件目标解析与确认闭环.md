@@ -2,7 +2,7 @@
 
 ## 当前文件搜索范围与复核
 
-只问某份表格是否存在、在哪里或有几份时，模型可按 `file_search` 的实际范围、命中项和结果完整性回答。结果不完整时，只能报告已查到的部分。[搜索结果](../../backend/services/agent/file_describe_mixin.py)中的 `read_call` 提供可复用的参数，不会自动发起分析。需要核对表头、样本或具体数据时，模型可另选 [`file_analyze`](../../backend/services/tools/definitions/file_schemas.py) 读取表格，该操作可能生成 Parquet 缓存。
+只问某份表格是否存在、在哪里或有几份时，模型可按 `file_search` 的实际范围、命中项和结果完整性回答。结果不完整时，只能报告已查到的部分。[搜索结果](../../backend/services/agent/file_describe_mixin.py)给出定位信息，不再生成旧分析调用示例。需要表内数据且已有相应权限时，模型可使用同一行的完整相对路径读取，见[沙盒读取与完整性](TECH_有状态代码执行.md#表格读取与完整性)。
 
 在获准的工作区目录调用 `file_search`，不传 `keyword` 和 `file_pattern` 时只列直接子项。[准备与派发前复核](../../backend/services/tools/file_calls.py)和[列表展示](../../backend/services/file_query_extensions.py)使用相同的单层候选，按权限和隐藏项设置过滤，跳过禁用扩展名及符号链接。传入关键词或文件名模式时仍可递归查找。
 
@@ -16,9 +16,13 @@
 
 **递归检索的完整性。** 只有[同次枚举](../../backend/services/file_query_extensions.py)在授权过滤后确认所有可检索文件均匹配、未截断且至少命中一个文件，[搜索回执](../../backend/services/agent/file_tool_mixin.py)才说明已列全。目录单独计数。子目录的完整清单仅覆盖该范围。列全后同范围换词只能筛出子集，模型可直接按用户要求展示。仅列完匹配项不足以证明已列出所有文件。
 
-**按上轮列表定位。** [历史索引](../../backend/services/agent/file_listing_archive.py)按当前可核验来源关联 `file_id` 与完整相对路径。只有实际写入索引、能唯一对应展示编号的受支持表格才给出该编号的 `read_call`。超出预算时标明部分条目。编号冲突、来源失效或列表不全时不能凭位置猜文件。读取仍需校验当前权限和版本。见[跨轮定位用例](../../backend/tests/test_file_search_followup.py)。
+**按上轮列表定位。** [历史索引](../../backend/services/agent/file_listing_archive.py)按当前可核验来源关联 `file_id` 与完整相对路径。只有实际写入索引、能唯一对应展示编号的文件才提供序号到短编号的映射。超出预算时标明部分条目。编号冲突、来源失效或列表不全时不能凭位置猜文件。索引投影时复核签名版本。普通沙盒在提交时复核工作区授权，按执行当时的路径读取，不固定历史文件版本。单文件专用会话另有版本绑定。见[跨轮定位用例](../../backend/tests/test_file_search_followup.py)。
+
+<!-- docs:history -->
 
 ## 原方案与验收记录
+
+> 以下保留原设计与当时的代码路径。涉及旧分析工具、调用示例、自动清洗与缓存的内容不再适用于本候选，现行读取方式见[沙盒读取与完整性](TECH_有状态代码执行.md#表格读取与完整性)。
 
 日期：2026-09-10。用户已明确授权完整根因修复。**代码、本地回归及 NAS 不覆盖发布实测已完成，技术验收通过；用户已指令提交部署，用户验收未关闭。** 详细状态和证据以 [04 最新验收记录](TOOL_UNIFICATION_ACCEPTANCE_04.md) 为准。
 

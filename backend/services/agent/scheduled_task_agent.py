@@ -131,6 +131,9 @@ class ScheduledTaskAgent:
         total_tokens = 0
         tools_called: List[str] = []
         model_gateway = None
+        from contextlib import ExitStack
+        resources = ExitStack()
+        view = None
 
         try:
             # 245 起，所有自动执行的任务都必须绑定已确认的工具范围。
@@ -157,8 +160,7 @@ class ScheduledTaskAgent:
             plan_snapshot = self.task.get("plan_snapshot")
             contract = approved_contract(plan_snapshot, policy)
 
-            # 3. 构建轻量上下文
-            messages = self._build_light_context(contract)
+            template = None
 
             # 4. 多维执行预算；模型会话与工具循环共享同一墙钟预算。
             from services.agent.execution_budget import ExecutionBudget
@@ -189,9 +191,6 @@ class ScheduledTaskAgent:
                     )
                 )
 
-            if not policy.managed_capabilities:
-                model_gateway = open_session()
-
             # 6. 创建 ToolExecutor
             from services.agent.tool_executor import ToolExecutor
             executor = ToolExecutor(
@@ -221,9 +220,14 @@ class ScheduledTaskAgent:
                 and not any(c in source for c in ":\\*?[]\x00")
             )
             from services.scheduler.scheduled_task_workflow import bind_scheduled_catalog
-            if not await bind_scheduled_catalog(executor, raw_policy):
+            # Never silently drop a retired tool from a previously approved mixed plan.
+            if (not await bind_scheduled_catalog(executor, raw_policy)
+                    or any(executor.tool_runtime.registry.get(name) is None
+                           for name in policy.allowed_tools | policy.required_tools)):
                 return ScheduledTaskResult(text="任务工具版本或授权已变化，需重新确认", status="error",
                                            error_message="execution_authorization_unavailable")
+            if not policy.managed_capabilities:
+                model_gateway = open_session()
             all_tools = executor.tool_runtime.advertised(policy.allowed_tools)
             if not all_tools and policy.allowed_tools:
                 return ScheduledTaskResult(text="任务授权已不可用，工具未执行", status="error",
@@ -234,7 +238,7 @@ class ScheduledTaskAgent:
             if trusted.authorization_snapshot.get("access_denied_reason"):
                 return ScheduledTaskResult(text="任务权限已失效，工具未执行", status="error",
                                            error_message=str(trusted.authorization_snapshot["access_denied_reason"]))
-            if policy.allowed_tools:
+            if policy.allowed_tools and self.execution_mode != "preflight":
                 await self._prepare_history_directory()
             from services.skills.scheduled import EMPTY_SNAPSHOT, ScheduledSkillSnapshot, source_for_executor
             from services.skills.runtime import SkillRuntime, SkillReplayError, skill_budget_options
@@ -264,10 +268,17 @@ class ScheduledTaskAgent:
                 all_tools = executor.tool_runtime.advertised(executor.allowed_tool_names)
                 if not policy.required_tools <= executor.allowed_tool_names:
                     raise SkillReplayError("SKILL_SCHEDULED_TOOL_DENIED")
-                self.skill_runtime.ensure_messages(messages)
             from services.agent.tool_result_envelope import set_staging_dir, STAGED_MARKER
             if policy.allowed_tools:
-                await self._prepare_template()
+                if "code_execute" in executor.allowed_tool_names:
+                    from services.sandbox.scheduled_workspace import ScheduledWorkspace
+                    view = ScheduledWorkspace(resources, executor, settings.file_workspace_root,
+                                              self._history_directory())
+                    executor.scheduled_workspace = view
+                    if self.task.get("template_file"):
+                        template = await self._prepare_template(staging=view.staging)
+                        executor.scheduled_template = template
+                    await view.prepare()
                 from core.workspace import resolve_staging_dir
                 set_staging_dir(resolve_staging_dir(
                     settings.file_workspace_root,
@@ -277,6 +288,9 @@ class ScheduledTaskAgent:
                 return ScheduledTaskResult(text="任务工具超出授权范围", status="error",
                                            error_message="execution_authorization_invalid")
 
+            messages = self._build_light_context(contract, template=template)
+            if pins.skills:
+                self.skill_runtime.ensure_messages(messages)
             guard = None
             if policy.managed_capabilities:
                 from services.scheduler.managed_stream import ManagedStream
@@ -309,7 +323,7 @@ class ScheduledTaskAgent:
 
             # 8. 提取沙盒输出的产物(ToolLoopExecutor 已在独立通道透传 emit_payloads)
             from services.handlers.emit_payloads import build_content_blocks_from_payloads
-            files = result.emit_payloads or []
+            files = [] if self.execution_mode == "preflight" else result.emit_payloads or []
             content_blocks = build_content_blocks_from_payloads(files)
 
             # 定时任务没有交互方可接管未完成的循环。若工具循环未形成 LLM
@@ -400,6 +414,11 @@ class ScheduledTaskAgent:
                 error_message=str(e)[:500],
             )
         finally:
+            try:
+                if view is not None and view.manager is not None:
+                    await view.manager.destroy(view.kernel_id)
+            finally:
+                resources.close()
             if model_gateway is not None:
                 try:
                     await model_gateway.close()
@@ -475,7 +494,7 @@ class ScheduledTaskAgent:
         )
         return tool_loop, hook_ctx
 
-    def _build_light_context(self, contract=None) -> List[Dict[str, Any]]:
+    def _build_light_context(self, contract=None, *, template=None) -> List[Dict[str, Any]]:
         """轻量上下文：任务指令 + 模板提示 + 上次摘要"""
         system_prompt = (
             "你是一个定时任务执行器。执行以下任务并生成结果。\n"
@@ -555,14 +574,15 @@ class ScheduledTaskAgent:
         if target_type:
             user_msg += f"\n\n## 结果交付\n目标类型：{target_type}。由调度器负责投递；你只需返回任务结果。"
 
-        # 模板文件提示
-        if self.task.get("template_file"):
-            tpl = self.task["template_file"]
+        if template is not None:
             user_msg += (
-                f"\n\n## 模板文件\n"
-                f"模板文件路径: staging/{tpl['name']}\n"
-                "读取模板结构，按模板格式填入数据，输出到工作区相对目录 '下载/' 内的获准位置。"
+                f"\n\n## 模板文件\n模板文件路径: staging/{template.staged.name}\n"
+                "用 code_execute 读取模板结构，按模板格式填入数据，输出到工作区相对目录 '下载/' 内的获准位置。"
             )
+        elif self.task.get("template_file"):
+            user_msg += "\n\n本轮未向沙盒提供模板文件，不要假设已读取模板。"
+        if self.execution_mode == "preflight":
+            user_msg += "\n\n本轮为预检，沙盒文件仅保留在隔离目录内，不回写历史、不外发。"
 
         # 上次执行摘要（跨次状态，借鉴 LangGraph stateful cron）
         if self.task.get("last_summary") and not (self.task.get("execution_policy") or {}).get("managed_capabilities"):
@@ -646,49 +666,20 @@ class ScheduledTaskAgent:
                           "application/octet-stream", None, ""),
         ), "approved_task_template")
 
-    async def _prepare_template(self) -> None:
-        """模板文件复制到 staging 目录"""
-        if not self.task.get("template_file"):
-            return
+    async def _prepare_template(self, *, staging=None):
+        """Only the approved original can populate this run's template slot."""
+        from core.config import get_settings
+        from services.file_executor import FileExecutor
+        from services.sandbox.scheduled_template import stage_template
 
-        tpl = self.task["template_file"]
+        manifest = self._template_manifest()
+        if manifest is None:
+            raise PermissionError("SCHEDULED_TEMPLATE_NOT_AUTHORIZED")
+        files = FileExecutor(get_settings().file_workspace_root, self.user_id, self.org_id)
         try:
-            from core.config import get_settings
-            from services.file_executor import FileExecutor
-            from pathlib import Path
-            import shutil
-
-            settings = get_settings()
-            workspace_root = settings.file_workspace_root
-
-            from core.workspace import resolve_staging_dir as _resolve_staging
-            staging_dir = Path(_resolve_staging(
-                workspace_root, self.user_id, self.org_id, self.conversation_id,
-            ))
-
-            fe = FileExecutor(
-                workspace_root=workspace_root,
-                user_id=self.user_id,
-                org_id=self.org_id,
-            )
-            src = fe.resolve_safe_path(tpl["path"])
-            dst = staging_dir / tpl["name"]
-
-            if src.exists():
-                from services.workspace_coordination import workspace_lock, finish_file_io
-                async with workspace_lock(fe.workspace_root):
-                    src = fe.resolve_safe_path(tpl["path"])
-                    await finish_file_io(shutil.copy2, src, dst)
-                logger.info(
-                    f"Template prepared | task={self.task_id} | dst={dst}"
-                )
-            else:
-                logger.warning(
-                    f"Template not found | task={self.task_id} | path={tpl['path']}"
-                )
-        except Exception as e:
-            logger.error(
-                f"_prepare_template failed | task={self.task_id} | error={e}"
-            )
+            return await stage_template(files, self._file_boundary(), self.conversation_id, manifest.assets[0],
+                                        staging=staging)
+        except (ValueError, OSError) as error:
+            raise PermissionError("SCHEDULED_TEMPLATE_UNAVAILABLE") from error
 
     # NAS 替代后不再需要 staging 清理（容量充足）

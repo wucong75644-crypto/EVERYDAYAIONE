@@ -104,12 +104,12 @@ async def test_same_calls_despite_wrong_delivery(monkeypatch, mode, text, stage)
                   feature_flags={'sandbox_enabled':True,'file_workspace_enabled':True})
     policy = ToolPolicy(build_legacy_catalog())
     for name, allowed in [('file_search',stage in (None,'read')),
-                          ('file_analyze',stage is None), ('code_execute',stage is None)]:
+                          ('code_execute',stage is None)]:
         decision = policy.decide(name,ctx,{})
         assert (decision.outcome == 'allow') == allowed
     if stage == 'explain':
         p.execution_context = ctx
-        await execute(r,p,h,q,[call('file_analyze',{'file_id':'fid_8329eaf0'},'a'),
+        await execute(r,p,h,q,[call('file_search',{'path':'orders.csv'},'a'),
                                call('code_execute',{'code':'print(1)'},'b')])
         h._execute_tool_calls.assert_not_awaited()
         assert [m['tool_call_id'] for m in p.messages[-2:]] == ['a','b']
@@ -124,7 +124,7 @@ async def test_denied_before_cache_or_dispatch(monkeypatch):
     service = ToolExecutionService(build_legacy_catalog(), dispatcher)
     ctx = replace(p.execution_context, action_limit=window.action_limit(r,q),
                   feature_flags={'file_workspace_enabled':True})
-    result = await service.execute(ToolCall('one','file_analyze',{'file_id':'fid_8329eaf0'}),ctx,
+    result = await service.execute(ToolCall('one','file_search',{'path':'orders.csv'}),ctx,
                                    before_dispatch=cache)
     assert result.decision.reason == 'request_action_restricted'
     cache.assert_not_called()
@@ -175,7 +175,7 @@ async def test_reselection_does_not_approve_and_steer_is_version_bound(monkeypat
     assert window.action_limit(r,replace(q,user_id=str(uuid4()))) == 'explain'
     r.task_user_changes = UserChanges(root_task_id=r.task_id, items=(*r.task_user_changes.items,event('暂停处理')))
     assert window.action_limit(r,q) == 'explain'
-    await execute(r,p,h,q,[call('file_analyze',{'file_id':'fid_8329eaf0'},'late')])
+    await execute(r,p,h,q,[call('file_search',{'path':'orders.csv'},'late')])
     h._execute_tool_calls.assert_not_awaited()
 
 
@@ -193,7 +193,12 @@ async def test_new_turn_only_resumes_same_source_version(monkeypatch, changed):
     r.checkpoint_base.pop(rr.KEY)
     r.task_id = str(uuid4())
     q = replace(q, task_id=r.task_id,context_anchor=SimpleNamespace(input_message_id=new_id,base_revision=9))
-    rr.freeze(r,q,{'kind':'request','source_message_id':source['message_id'],'basis':'explicit_reference'})
+    from services.agent.image.ecommerce_planner.workflow import ImageRequestContext
+    frame = ImageRequestContext(
+        target={'kind':'request','source_message_id':source['message_id'],'basis':'explicit_reference'},
+        focus='selected_target', deliveries=['file'], continue_delivery=True,
+    )
+    rr.freeze_frame(r, q, frame, 'other')
     window.bind_limit(r,q,'resume',[{'type':'text','text':'继续吧'}])
     assert window.action_limit(r,q) == ('explain' if changed else None)
     await check_analysis(monkeypatch,r,p,h,q,expected=0 if changed else 1)
@@ -205,7 +210,7 @@ async def test_invalid_business_route_keeps_user_boundary(monkeypatch,error):
     r,p,h,q,rows = await route(monkeypatch,WAIT,'explain',error=error)
     assert window.action_limit(r,q) == 'explain'
     rr.freeze(r,q,CURRENT)
-    await execute(r,p,h,q,[call('file_analyze',{'file_id':'fid_8329eaf0'},'analyze')])
+    await execute(r,p,h,q,[call('file_search',{'path':'orders.csv'},'analyze')])
     assert 'REQUEST_ACTION_RESTRICTED' in str(p.messages[-1]['content'])
     h._execute_tool_calls.assert_not_awaited()
 
@@ -248,7 +253,7 @@ async def test_correction_back_to_waiting_request_recovers_limit(monkeypatch):
                                                  source_message_id=source['message_id'])}})
     assert result['status'] == 'target_selected'
     assert window.action_limit(r,q) == 'explain'
-    await execute(r,p,h,q,[call('file_analyze',{'file_id':'fid_8329eaf0'},'late')])
+    await execute(r,p,h,q,[call('file_search',{'path':'orders.csv'},'late')])
     h._execute_tool_calls.assert_not_awaited()
     assert 'REQUEST_ACTION_RESTRICTED' in str(p.messages[-1]['content'])
 
@@ -308,7 +313,7 @@ async def test_partial_read_no_full_preparation_or_existing_output(monkeypatch):
     r,p,h,q,_ = await route(monkeypatch,'只看列名，先不要导出','partial_read')
     prepare = AsyncMock(side_effect=AssertionError('unexpected source preparation'))
     monkeypatch.setattr('services.task_execution.content_source.prepare_calls',prepare)
-    await execute(r,p,h,q,[call('file_analyze',{'file_id':'fid_8329eaf0'},'f'),
+    await execute(r,p,h,q,[call('file_search',{'path':'orders.csv'},'f'),
                            call('code_execute',{'code':'print(42)'},'c'),
                            call('generate_image',{'prompt':'test'},'i')])
     assert all('REQUEST_ACTION_RESTRICTED' in str(m['content']) for m in p.messages[-3:])
@@ -319,13 +324,13 @@ async def test_partial_read_no_full_preparation_or_existing_output(monkeypatch):
 async def check_analysis(monkeypatch,r,p,h,q,*,expected):
     monkeypatch.setattr('services.handlers.chat.execution_engine.compact_tool_context',AsyncMock())
     p.execution_context = replace(p.execution_context,task_id=r.task_id,
-                                  feature_flags={'file_workspace_enabled':True})
+                                  feature_flags={'file_workspace_enabled':True,'sandbox_enabled':True})
     async def run(calls,*args,**kwargs):
-        assert len(calls)==1 and calls[0]['name']=='file_analyze'
+        assert len(calls)==1 and calls[0]['name']=='code_execute'
         return [(calls[0],'分析完成',False,'分析完成')]
     h._execute_tool_calls.side_effect = run
-    await execute(r,p,h,q,[call('file_analyze',{'file_id':'fid_8329eaf0'},'file')])
-    assert h._execute_tool_calls.await_count == expected
+    await execute(r,p,h,q,[call('code_execute',{'code':"print(pd.read_csv('orders.csv'))", 'description':'分析表格'},'file')])
+    assert h._execute_tool_calls.await_count == expected, str(p.messages[-1]["content"])
 
 
 @pytest.mark.asyncio

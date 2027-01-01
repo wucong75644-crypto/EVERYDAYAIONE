@@ -41,8 +41,16 @@ def usage(context, args, *, scope, registry, offers, hosted, blocked, restricted
                     description=tool.get('description', ''), parameters=deepcopy(tool['parameters']),
                     notice='本轮控制工具。仅按当前参数使用，没有可声明的业务能力标识。')
         embedded = page['parameters'].get('examples')
-        if isinstance(embedded, list) and embedded:
-            page.update(example_status='embedded', notice=page['notice'] + '参数内有格式示例，未作正反例成对验证。')
+        from .control_usage import checked_control_guide
+        guide = checked_control_guide(name, page['parameters'])
+        if guide and name != 'respond_without_execution':
+            page.update(guide, example_status='verified')
+        else:
+            if isinstance(embedded, list) and embedded:
+                page.update(example_status='embedded', notice=page['notice'] + '参数内有格式示例，未作正反例成对验证。')
+            if guide:
+                # Only attest the synthetic clarification, never live delivery IDs.
+                page['checked_pair'] = dict(guide, example_status='verified')
         page['version'] = digest(page)
         return page
     blocked = discovery.blocked_names(registry, offers, hosted, blocked, restricted)

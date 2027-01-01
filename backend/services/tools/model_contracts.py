@@ -12,7 +12,7 @@ REVIEWED_MODEL_TOOLS = frozenset({
     'list_personal_skills_for_edit', 'get_personal_skill_for_edit', 'prepare_skill_draft',
     'knowledge_discover', 'knowledge_outline', 'knowledge_search',
     'knowledge_read', 'knowledge_follow_reference',
-    'file_search', 'file_analyze', 'file_delete', 'restore_file', 'code_execute',
+    'file_search', 'file_delete', 'restore_file', 'code_execute',
     'generate_video', 'manage_scheduled_task',
     'erp_agent', 'erp_analyze', 'erp_api_search', 'erp_info_query', 'erp_product_query', 'erp_trade_query',
     'erp_aftersales_query', 'erp_warehouse_query', 'erp_purchase_query',
@@ -47,7 +47,7 @@ def model_parameters(name, parameters):
         constrain('code', minLength=1)
     elif name == 'search_knowledge':
         constrain('query', minLength=1)
-    elif name in {'file_delete', 'file_analyze'}:
+    elif name == 'file_delete':
         from config.file_call_contract import selector_parameters
         projected = selector_parameters(name, projected)
     elif name in {'erp_agent', 'erp_analyze'}:

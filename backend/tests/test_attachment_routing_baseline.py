@@ -279,60 +279,36 @@ class TestBuildWorkspacePromptStateAware:
 # ============================================================
 
 
-class TestFileAnalyzeDescriptionContract:
-    """file_analyze description 应符合 Anthropic 四段标准结构"""
-
-    def _get_desc(self):
-        from config.file_tools import build_file_tools
-        return next(
-            t["function"]["description"] for t in build_file_tools()
-            if t["function"]["name"] == "file_analyze"
-        )
-
-    def test_has_when_to_use_section(self):
-        assert "When to use" in self._get_desc(), \
-            "description 应含 When to use 段"
-
-    def test_has_when_not_to_use_section(self):
-        assert "When NOT to use" in self._get_desc(), \
-            "description 应含 When NOT to use 段（Anthropic 标准）"
-
-    def test_explicitly_excludes_image_extensions(self):
-        desc = self._get_desc()
-        for ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"):
-            assert ext in desc, \
-                f"description 应显式排除图片扩展名 {ext}"
-
-    def test_mentions_image_visual_injection(self):
-        desc = self._get_desc()
-        assert "视觉" in desc or "图片" in desc, \
-            "description 应说明图片走视觉通道"
-
-    def test_within_anthropic_1024_char_limit(self):
-        desc = self._get_desc()
-        assert len(desc) <= 1024, \
-            f"description {len(desc)} 字符超过 Anthropic 1024 限制"
-
-
-@pytest.mark.xfail(
-    reason="P3 范围：file_search description 加图片多模态说明（B 方案未含）",
-    strict=False,
-)
 class TestFileSearchDescriptionContract:
-    """file_search description 应说明图片自动多模态行为"""
+    """定位、看图与分析的边界必须与当前目录一致。"""
 
     def _get_desc(self):
         from config.file_tools import build_file_tools
-        return next(
-            t["function"]["description"] for t in build_file_tools()
-            if t["function"]["name"] == "file_search"
-        )
+        functions = {t["function"]["name"]: t["function"] for t in build_file_tools()}
+        assert "file_analyze" not in functions
+        return functions["file_search"]["description"]
+
+    def test_has_location_guidance(self):
+        assert "完整相对路径" in self._get_desc()
+
+    def test_explains_limits_of_listing(self):
+        assert "不能据此判断画面" in self._get_desc()
 
     def test_mentions_image_multimodal(self):
         desc = self._get_desc()
-        assert "图片" in desc, "description 应提及图片"
-        assert "多模态" in desc or "视觉" in desc, \
-            "description 应说明命中图片返回多模态/视觉通道"
+        assert "单张图片" in desc and "收到图片" in desc and "path" in desc
+
+    def test_within_anthropic_1024_char_limit(self):
+        assert len(self._get_desc()) <= 1024
+
+    def test_analysis_uses_workspace_authorized_code(self):
+        from services.tools import build_legacy_catalog
+        catalog = build_legacy_catalog()
+        assert catalog.get("file_analyze") is None
+        desc = catalog.require("code_execute").to_schema()["function"]["description"]
+        assert "工作区" in desc and "授权" in desc
+        assert "pd.read_csv" in desc and "chunksize" in desc
+        assert "file_analyze" not in desc
 
 
 @pytest.mark.xfail(

@@ -13,11 +13,11 @@ from services.tools.model_contracts import ModelArgumentError, decode_model_argu
 
 def test_original_and_nested_isolation():
     raw = '{"expected_revision":1,"x":[{"field":["a"]}]}'
-    call = dict(name="file_analyze", id="same", arguments=raw)
+    call = dict(name="code_execute", id="same", arguments=raw)
     audit = json.dumps(call)
     proposal = ProposalArguments([call])
     with patch.object(json, 'loads', wraps=json.loads) as loads:
-        batch_fingerprint([call], revision_fences={"file_analyze"}, proposal=proposal)
+        batch_fingerprint([call], revision_fences={"code_execute"}, proposal=proposal)
         args = decode_model_arguments(call["name"], raw, call=call, proposal=proposal)
         args["x"][0]["field"].append("b")
         fingerprint = batch_fingerprint([call], proposal=proposal)
@@ -30,7 +30,7 @@ def test_original_and_nested_isolation():
 
 @pytest.mark.parametrize('raw', ['{"中文":[}', '{"x":0,"x":1}', '{"x":[1e999]}', 'null'])
 def test_same_failure_new_diagnostics(raw):
-    call = dict(name='file_analyze', arguments=raw)
+    call = dict(name='code_execute', arguments=raw)
     proposal = ProposalArguments([call])
     with pytest.raises(ModelArgumentError) as direct:
         decode_model_arguments(call["name"], raw)

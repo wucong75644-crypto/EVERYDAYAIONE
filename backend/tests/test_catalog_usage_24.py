@@ -47,7 +47,7 @@ def test_model_description_preserves_exact_personal_keys(catalog):
     ('web_search', None, 'q'), ('file_search', None, 'keyword'),
     ('manage_scheduled_task', 'list', 'action'), ('manage_scheduled_task', 'pause', 'task_id'),
     ('manage_scheduled_task', 'delete', 'task_id'), ('prepare_skill_draft', None, 'expected_target_draft_version'),
-    ('file_analyze', None, 'file_id'), ('file_delete', None, 'file_ids'),
+    ('code_execute', None, 'code'), ('file_delete', None, 'file_ids'),
 ])
 def test_example_pair_is_checked_against_real_shape(catalog, name, action, field):
     page = lookup(catalog, name, action)
@@ -102,8 +102,10 @@ def test_version_or_shape_change_cannot_reuse_sample(catalog):
     changed = offered(catalog, name, actor())
     changed['parameters']['properties']['query']['enum'] = ['custom']
     replacement = ToolRegistry([replace(catalog.require(name), source='other')])
+    code = offered(catalog, 'code_execute', actor())
+    code['parameters']['properties']['code']['enum'] = ['print(1)']
     for page in (lookup(replacement, name), lookup(catalog, name, offers={name: changed}),
-                 lookup(catalog, 'code_execute')):
+                 lookup(catalog, 'code_execute', offers={'code_execute': code})):
         assert page['ok'] and page['example_status'] == 'missing' and 'examples' not in page
         assert page['version'] != full['version']
 

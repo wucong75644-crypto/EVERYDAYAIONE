@@ -18,7 +18,9 @@ from tests.test_response_evidence import routed, CURRENT, answer, chunks, run_co
 
 @pytest.mark.parametrize('resume', [True, False])
 @pytest.mark.parametrize('host_limit', [None, 'explain'])
-async def test_change_subject(monkeypatch, resume, host_limit):
+@pytest.mark.parametrize("scope", ["unknown", "file", "workspace"])
+async def test_change_subject(monkeypatch, resume, host_limit, scope):
+    from tests.test_resource_scope_continuity import grant
     from tests.test_chat_request_updates import setup
     from services.task_execution.contracts import TaskError
 
@@ -29,10 +31,13 @@ async def test_change_subject(monkeypatch, resume, host_limit):
     previous['resolution'] = dict(status='resolved', input_message_id=previous['message_id'],
         action_limit=dict(stage='explain', source=previous['message_id'], actor=q.user_id, thread=q.conversation_id))
     rows.append(previous)
-    p.execution_context = replace(p.execution_context, action_limit=host_limit)
+    boundary = {"unknown": {}, "file": grant(paths=("orders.csv",)).as_dict(),
+                "workspace": grant(directories=(".",)).as_dict()}[scope]
+    p.execution_context = replace(p.execution_context, action_limit=host_limit,
+                                  resource_access=boundary)
     r.chat_input_facts = window.chat_input(r, q, p.execution_context)
     assert window.chat_action_limit(r, q, p) == host_limit
-    await check_analysis(monkeypatch, r, p, h, q, expected=int(host_limit is None))
+    await check_analysis(monkeypatch, r, p, h, q, expected=int(host_limit is None and scope == "workspace"))
     assert previous['resolution']['action_limit']['stage'] == 'explain'
     assert rr.KEY not in r.checkpoint_base
     with pytest.raises(TaskError, match='REQUEST_CONTEXT_READ_UNCONFIRMED'):

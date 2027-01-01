@@ -64,11 +64,11 @@ def test_verified_case_requires_actual_field_and_live_allowance(web):
 
 
 @pytest.mark.parametrize('name,code,state,phrase', [
-    ('file_analyze', 'RESOURCE_TYPE_UNSUPPORTED', 'not_started', '格式不支持'),
-    ('file_analyze', 'RESOURCE_NOT_FOUND', 'not_started', '目标已失效'),
-    ('file_analyze', 'RESOURCE_CHANGED', 'not_started', '版本'),
-    ('file_analyze', 'RESOURCE_ACTION_DENIED', 'not_started', '授权'),
-    ('file_analyze', 'TOOL_EXECUTION_FAILED', 'failed', '无可合并明细'),
+    ('file_search', 'RESOURCE_REFERENCE_INVALID', 'not_started', '引用无效'),
+    ('file_search', 'RESOURCE_NOT_FOUND', 'not_started', '目标已失效'),
+    ('file_search', 'RESOURCE_CHANGED', 'not_started', '版本'),
+    ('file_search', 'RESOURCE_ACTION_DENIED', 'not_started', '授权'),
+    ('file_search', 'RESOURCE_AUTHORIZATION_EXPIRED', 'not_started', '已过期'),
     ('save_task_text', 'CONTENT_OBJECT_INVALID', 'not_dispatched', '未知字段'),
     ('code_execute', 'TOOL_NOT_OFFERED', 'not_dispatched', '本轮实际提供'),
     ('manage_scheduled_task', 'TOOL_CONFIRMATION_REQUIRED', 'not_started', '确认'),
@@ -77,8 +77,6 @@ def test_verified_case_requires_actual_field_and_live_allowance(web):
 def test_only_public_facts(name, code, state, phrase):
     page = recovery_guide(dict(tool=name, status='ready'), code, receipt(state, code))
     assert phrase in page['guidance'] and 'examples' not in page
-    if name == 'file_analyze' and state == 'failed':
-        assert '实际读取失败' in page['guidance'] and '不能断言' in page['guidance']
 
 
 @pytest.mark.parametrize('code', ['RESOURCE_TYPE_UNSUPPORTED', 'RESOURCE_CHANGED', 'UNREVIEWED_CODE'])

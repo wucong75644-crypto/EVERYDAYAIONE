@@ -16,11 +16,11 @@ from config.file_tools import (
 
 class TestFileInfoTools:
 
-    def test_has_four_tools(self):
-        assert len(FILE_INFO_TOOLS) == 4
+    def test_has_three_tools(self):
+        assert len(FILE_INFO_TOOLS) == 3
 
     def test_tool_names(self):
-        expected = {"file_analyze", "file_delete", "file_search", "restore_file"}
+        expected = {"file_delete", "file_search", "restore_file"}
         assert FILE_INFO_TOOLS == expected
 
     def test_file_read_removed(self):
@@ -49,9 +49,9 @@ class TestFileToolSchemas:
 
 class TestBuildFileTools:
 
-    def test_returns_four_tools(self):
+    def test_returns_three_tools(self):
         tools = build_file_tools()
-        assert len(tools) == 4
+        assert len(tools) == 3
 
     def test_all_function_type(self):
         tools = build_file_tools()
@@ -82,20 +82,12 @@ def test_file_discovery_distinguishes_location_analysis_and_deletion():
     from tests.test_tool_policy import context
 
     catalog = build_tool_catalog()
-    names = ("file_search", "file_analyze", "file_delete")
+    names = ("file_search", "file_delete")
     files = ToolRegistry([catalog.require(name) for name in names])
     for query, expected in (
         ("定位文件", "file_search"),
         ("查找文件", "file_search"),
         ("文件是否存在", "file_search"),
-        ("分析", "file_analyze"),
-        ("表格分析", "file_analyze"),
-        ("读取数据文件", "file_analyze"),
-        ("数据文件", "file_analyze"),
-        ("完整结构", "file_analyze"),
-        ("特殊行检测", "file_analyze"),
-        ("核对表头", "file_analyze"),
-        ("读取文件", "file_analyze"),
         ("删除", "file_delete"),
     ):
         hits = discover(context(), query, registry=files)
@@ -112,7 +104,6 @@ def test_model_can_distinguish_search_evidence_from_reading_data():
         for tool in build_file_tools()
     }
     search = offered["file_search"]["description"]
-    analyze = offered["file_analyze"]["description"]
     assert "文件是否存在" in search and "结果不完整" in search
     assert "直接按命中项回答" in search and "resource_ref" in search
     parameters = offered["file_search"]["parameters"]
@@ -120,9 +111,7 @@ def test_model_can_distinguish_search_evidence_from_reading_data():
     assert "file_pattern" not in parameters.get("required", [])
     assert "*.csv" in pattern and "report*" in pattern and "未指定格式时可省略" in pattern
     assert "本次筛选无匹配" in pattern and "不能据此排除其他格式" in pattern
-    assert "读取数据文件" in analyze and "Parquet 缓存" in analyze
-    assert "status=raw 仅表示尚未处理" in analyze
-    assert "样本数据" in analyze and "read_call" in analyze
+    assert "file_analyze" not in offered and "file_analyze" not in search
 
 
 class TestFileRoutingPrompt:
@@ -143,8 +132,8 @@ class TestFileRoutingPrompt:
         assert "code_execute" in FILE_ROUTING_PROMPT
 
     def test_mentions_duckdb_for_data(self):
-        """数据查询通过 file_analyze → code_execute + duckdb"""
-        assert "duckdb" in FILE_ROUTING_PROMPT
+        """数据查询通过 code_execute + duckdb"""
+        assert "file_analyze" not in FILE_ROUTING_PROMPT and "code_execute" in FILE_ROUTING_PROMPT
 
     def test_mentions_multimodal_for_image(self):
         """图片走 file_search 自动多模态注入"""

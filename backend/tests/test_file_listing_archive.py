@@ -64,13 +64,13 @@ async def test_second_same_name_after_archive(fixture, monkeypatch, route):
     assert ref not in str(receipt_copy([msg], restricted))
     owner._handlers["file_search"] = AsyncMock(side_effect=AssertionError("unexpected search"))
     owner._tool_runtime = None
-    io = owner._handlers["file_analyze"]
-    result = await owner.tool_runtime.execute("file_analyze", {"resource_ref": ref}, call_id="actual")
-    assert result.execution.handler_started and "01/same.csv" in str(io.call_args)
+    from services.file_resources import FileTargetResolver, FileTargetError
+    selected = FileTargetResolver(owner, fixture[1], action="read").resolve(ref)
+    assert selected.path == target
+    selected.validate()
     target.write_text("x\nchanged\n")
-    denied = await owner.tool_runtime.execute("file_analyze", {"resource_ref": ref}, call_id="stale")
-    assert not denied.execution.handler_started
-    io.assert_awaited_once()
+    with pytest.raises(FileTargetError, match="RESOURCE_CHANGED"):
+        selected.validate()
     owner._handlers["file_search"].assert_not_awaited()
 
 
@@ -174,7 +174,7 @@ async def test_bulk_table_listing_preserves_each_identity_and_true_limit(fixture
     resolver = FileTargetResolver(owner, files)
     assert references == found.metadata["workspace_sources"]["list"]
     assert references == [resolver.reference(path) for path in paths[:200]]
-    assert found.summary.count("file_analyze") == 1 and "read_call" not in found.summary
+    assert "file_analyze" not in found.summary and "read_call" not in found.summary
     assert found.summary.count("fref1_") == 200
     assert found.metadata["truncated"] is (count > 200)
     assert found.metadata["coverage"] == ("partial" if count > 200 else "complete")
@@ -191,7 +191,7 @@ async def test_bulk_table_listing_preserves_each_identity_and_true_limit(fixture
     for path, ref in zip(paths, references):
         fid = compute_fid(owner.org_id, path.name)
         assert f'[{fid}] "{path.name}"\n    resource_ref: {ref}' in found.summary
-        full_rows.append(owner._file_reference_line(files, path, reference=ref))
+        full_rows.append(owner._file_reference_line(files, path, reference=ref) + str({"resource_ref": ref}))
     assert len(found.summary.encode()) < len("\n".join(full_rows).encode())
 
 
@@ -203,9 +203,7 @@ async def test_single_table_in_mixed_listing_keeps_copyable_example(fixture, arg
     found = await owner.execute("file_search", {"scope": "workspace", **args})
     refs = listing_references(found.summary)
     assert len(refs) == 2
-    calls = [line.split("read_call (file_analyze): ")[1] for line in found.summary.splitlines()
-             if "read_call (file_analyze): " in line]
-    assert [json.loads(call) for call in calls] == [{"resource_ref": refs[1]}]
+    assert "read_call" not in found.summary and "mixed-table.CSV" in found.summary
 
 
 @pytest.mark.parametrize("second_available", [False, True])
@@ -223,8 +221,8 @@ async def test_manifest_counts_only_available_tables_for_examples(fixture, secon
     refs = listing_references(found.summary)
     assert refs == found.metadata["workspace_sources"]["list"]
     assert len(refs) == (2 if second_available else 1)
-    assert found.summary.count("read_call") == (0 if second_available else 1)
-    assert found.summary.count("file_analyze") == 1
+    assert "read_call" not in found.summary
+    assert "file_analyze" not in found.summary
 
 
 async def test_second_same_name_delete_confirmation_uses_listed_version_only(fixture):
@@ -234,7 +232,7 @@ async def test_second_same_name_delete_confirmation_uses_listed_version_only(fix
     first = create("00/same.csv")
     second = create("01/same.csv")
     found = await owner.execute("file_search", {"scope": "workspace", "keyword": "same"})
-    assert "read_call" not in found.summary and found.summary.count("file_analyze") == 1
+    assert "read_call" not in found.summary and "file_analyze" not in found.summary
     refs = listing_references(found.summary)
     owner.tool_confirmer.return_value = False
     await owner.tool_runtime.execute("file_delete", {"resource_refs": [refs[1]]})

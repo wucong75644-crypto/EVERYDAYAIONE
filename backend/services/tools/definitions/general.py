@@ -25,7 +25,7 @@ def _schema_search_knowledge():
                 "返回：匹配的文档片段列表（含来源和相关度），无匹配时返回空列表。\n\n"
                 "不要用于：查询业务数据（订单/库存/销售额）→ erp_agent；"
                 "查询实时信息（天气/新闻）→ web_search；"
-                "查看工作区文件内容 → file_search + file_analyze + code_execute。"
+                "查看工作区文件内容 → 按需用 file_search 定位，获准后用 code_execute 读取。"
             ),
             "parameters": {
                 "type": "object",

@@ -159,7 +159,7 @@ async def test_legacy_policy_cannot_separate_computation_from_export(monkeypatch
                   feature_flags={'sandbox_enabled': True, 'file_workspace_enabled': True})
     policy = ToolPolicy(build_legacy_catalog())
     for name, arguments in (
-        ('file_analyze', {'file_id': 'fid_8329eaf0'}),
+        ('code_execute', {'code': "print(pd.read_csv('a.csv').columns)", 'description': '查看表头'}),
         ('code_execute', {'code': 'print(2+2)', 'description': '本地计算'}),
         ('code_execute', {'code': 'open("out.csv", "w").write("4")', 'description': '导出文件'}),
     ):
@@ -236,7 +236,7 @@ async def test_same_input_rebuilds_facts_and_limit():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('name,arguments,expected', [
-    ('file_analyze', {'file_id': 'fid_8329eaf0'}, 1),
+    ('file_search', {'path': 'a.csv'}, 1),
     ('code_execute', {'code': 'open("out.csv","w").write("4")', 'description': '导出文件'}, 0),
 ])
 async def test_offered_call_does_not_turn_input_into_approval(monkeypatch, name, arguments, expected):
@@ -776,7 +776,9 @@ async def test_restored_actor_with_plan_cannot_gain_write(monkeypatch, damage, w
 @pytest.mark.asyncio
 @pytest.mark.parametrize('name,text,stage,args', [
     ('web_search', '只解释，不许执行或联网', 'explain', {'query': '城市气候'}),
-    ('file_analyze', '只看列名，不分析数据，不生成文件', 'partial_read', {'file_id': 'fid_8329eaf0'}),
+    ('file_search', '只定位文件，不分析数据，不生成文件', 'partial_read', {'path': 'a.csv'}),
+    ('code_execute', '只看列名，不分析数据，不生成文件', 'partial_read',
+     {'code': "print(pd.read_csv('a.csv', nrows=0).columns)", 'description': '查看列名'}),
 ])
 @pytest.mark.parametrize('source', ['legacy', 'host', 'saved', 'revoked', 'v1_host'])
 @pytest.mark.parametrize('discover', [False, True])
@@ -804,7 +806,7 @@ async def test_existing_controls_reach_ordinary_turn(monkeypatch, name, text, st
     prepared.execution_context = replace(prepared.execution_context,
         action_limit=stage if source in ('host', 'v1_host') else None,
         authorized_tool_names=frozenset() if source == 'revoked' else None,
-        feature_flags={**prepared.execution_context.feature_flags, 'file_workspace_enabled': True})
+        feature_flags={**prepared.execution_context.feature_flags, 'file_workspace_enabled': True, 'sandbox_enabled': True})
     if not discover:
         prepared.core_tools.append(build_legacy_catalog().require(name).to_schema())
     settings = get_settings().model_copy(update=dict(skill_catalog_enabled=False,
@@ -813,11 +815,13 @@ async def test_existing_controls_reach_ordinary_turn(monkeypatch, name, text, st
     monkeypatch.setattr(engine, 'prepare_chat_stream', AsyncMock(return_value=prepared))
     prepared.stream_kwargs = {}
     seen = []
+    rounds = []
 
     async def model(**kwargs):
         attempt = sampled_attempt(kwargs['tools'], kwargs.get('tool_choice'))
         offered = {t['function']['name'] for t in kwargs['tools']}
         seen.append(offered)
+        rounds.append(kwargs["messages"].copy())
         if discover and len(seen) == 1 and 'find_available_tools' in offered:
             yield StreamChunk(attempt_context=attempt, finish_reason='tool_calls', tool_calls=[
                 ToolCallDelta(index=0, id='find', name='find_available_tools',
@@ -837,7 +841,12 @@ async def test_existing_controls_reach_ordinary_turn(monkeypatch, name, text, st
     await engine.execute_chat(handler=handler, request=request, runtime=runtime)
     if source in ('legacy', 'saved'):
         assert any(name in offered for offered in seen)
-        handler._execute_tool_calls.assert_awaited_once()
+        if name == "code_execute":
+            # An available computation tool still requires a bound action.
+            handler._execute_tool_calls.assert_not_awaited()
+            assert "REQUEST_TARGET_ACTION_REQUIRED" in str(rounds[-1])
+        else:
+            handler._execute_tool_calls.assert_awaited_once()
     else:
         handler._execute_tool_calls.assert_not_awaited()
         assert seen and all(name not in offered for offered in seen)

@@ -48,11 +48,19 @@
 
 - Planner Agent 选择初始工具与验证步骤；系统只接受在当前租户可用工具集合内的 JSON 计划。
 - 用户确认的是**工具/数据能力范围与结果契约**，不是将每一条未来调用写死。运行时模型仍能在此范围内重规划；范围外调用被执行器拒绝。
-- 预检沿用正式的 `ScheduledTaskAgent`，但处于 `preflight` 模式：禁止业务写操作、推送和积分锁定，输出隔离在 staging。
+- 预检沿用正式的 `ScheduledTaskAgent`，但处于 `preflight` 模式：禁止业务写操作、推送和积分锁定，沙盒输出隔离在本次私有工作区，临时数据使用同一运行的 staging。
 - `wrap_up_failure`、超时、循环检测、预算耗尽、缺少必需工具或最终结论，均不能通过 Completion Gate；失败只记录诊断、退款且不产生结果投递。
 - `scheduled_task_drafts`、`scheduled_task_preflight_runs` 和 `scheduled_task_execution_events` 保存草稿、试跑证据和实际运行路径；`tool_audit_log` 继续承担全局工具审计。
 - 聊天表单的 `open → submitting → submitted/cancelled` 状态和下一张确认表单写回 assistant 消息内容，定位键为 `conversation_id + message_id + form_id`。刷新、跨端打开和重复点击均读取同一事实，不依赖浏览器本地状态。
 - 编辑 active 任务生成带 `source_task_id` 的修订草稿。仅在预检通过且用户确认后，RPC 锁定源任务并原子替换定义；源任务运行中则拒绝替换。没有 `execution_policy` 的历史任务自动暂停，必须重新预检后才可恢复。
+
+### 定时沙盒隔离与回执
+
+[执行入口](../../backend/services/agent/scheduled_task_agent.py)在最终允许的工具包含 `code_execute` 时，为每次运行创建[独立工作区](../../backend/services/sandbox/scheduled_workspace.py)、内核编号和 [staging](../../backend/core/workspace.py)。同一任务的并发运行也不共用这些位置。只复制当前任务的 `下载/任务历史/<任务编号>` 和已经授权的模板。模板按[原件与副本的版本绑定](../../backend/services/sandbox/scheduled_template.py)复核，缺失或变更时不能沿用旧缓存。用户、组织、会话、执行模式或读取边界变化时停止使用原副本。结束时销毁本次内核并关闭临时资源，子任务中的过期 staging 绑定不能继续使用。
+
+[沙盒执行器](../../backend/services/sandbox/executor.py)在运行前后核对允许的目录和文件版本。正式运行仅将通过路径和冲突检查的下载区变更逐文件复制回工作区。预检在私有副本内验证产物，不回写正式工作区或任务历史，不上传文件或生成可交付链接，也不把预检产物当作正式交付。核对[内核隔离与产物测试](../../backend/tests/test_scheduled_kernel_failure.py)和[模板变更与并发测试](../../backend/tests/test_scheduled_template_binding.py)。
+
+[证据收集](../../backend/services/agent/scheduled_evidence.py)只采纳与实际调用对应、业务成功且无已知截断或未完分页的回执。工作区来源还须通过当前权限和版本复核。`list` 仅计作 `source`，只有可核实的 `read` 才能证明实际读取。复制原件、挂载模板、运行代码、打印路径或产生文件都不能自动生成读取凭证。若[完成条件](../../backend/services/scheduler/scheduled_evidence.py)要求 `read`，缺少独立读取凭证时不能以文件产物替代。预检的文件凭证在私有副本内核对，正式运行在实际工作区核对。
 
 接口对应如下：
 

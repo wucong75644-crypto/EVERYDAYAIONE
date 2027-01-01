@@ -1,5 +1,6 @@
 import asyncio
 import json
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -17,8 +18,8 @@ from tests.test_managed_read_boundary_postgres import managed_case, read_db, req
 pytest_plugins = ["tests.test_content_objects_postgres"]
 
 
-@pytest.mark.parametrize("change", ["revoke", "permission", "resource", "allowed", "executor_only", "owner_only", "normal"])
-async def test_managed_digest(request_case, change, monkeypatch, tmp_path):
+@pytest.mark.parametrize("change", ["revoke", "permission", "resource", "narrowed", "executor_only", "owner_only", "normal"])
+async def test_managed_inventory(request_case, change, monkeypatch, tmp_path):
     from services.file_executor import FileExecutor
     from services.tools import file_calls
     from services.tools.resource_access import ResourceAccessBoundary
@@ -29,17 +30,17 @@ async def test_managed_digest(request_case, change, monkeypatch, tmp_path):
     from pathlib import Path
     Path(root).mkdir(parents=True, exist_ok=True)
     (Path(root) / "report.csv").write_text("a,b")
-    digest = file_calls.content_digest
+    inventory = file_calls.PreparedFileCall._inventory
     calls = []
 
     def observed(*args):
         calls.append(1)
         if len(calls) == 2:
-            if change in {"allowed", "executor_only", "owner_only"}:
+            if change in {"narrowed", "executor_only", "owner_only"}:
                 from services.tools.resource_access import ResourceRule
                 grant = ResourceAccessBoundary(
-                    (ResourceRule(("read",), paths=("report.csv",)),), "narrow", True)
-                # A narrow read remains valid only if both trusted views agree.
+                    (ResourceRule(("list", "read"), paths=("report.csv",)),), "narrow", True)
+                # An inventory cannot be rebound to a changed scope, even when both views agree.
                 if change != "owner_only":
                     case.handlers[-1]._tool_executor.resource_access_boundary = grant
                 if change != "executor_only":
@@ -48,14 +49,14 @@ async def test_managed_digest(request_case, change, monkeypatch, tmp_path):
                 case.handlers[-1]._tool_executor.resource_access_boundary = ResourceAccessBoundary()
             else:
                 case.change(change)
-        return digest(*args)
+        return inventory(*args)
 
-    monkeypatch.setattr(file_calls, "content_digest", observed)
+    monkeypatch.setattr(file_calls.PreparedFileCall, "_inventory", observed)
     dispatch = AsyncMock(return_value="private")
-    result = await case.run(sample=("file_analyze", {"path": "report.csv"}, dispatch))
+    result = await case.run(sample=("file_search", {"path": "report.csv"}, dispatch))
     assert len(calls) == 2
-    assert dispatch.await_count == int(change in {"normal", "allowed"})
-    assert ("private" in str(result.raw)) == (change in {"normal", "allowed"})
+    assert dispatch.await_count == int(change == "normal")
+    assert ("private" in str(result.raw)) == (change == "normal")
 
 
 def kernel_pipe(monkeypatch, tmp_path, change):
@@ -96,25 +97,43 @@ def kernel_pipe(monkeypatch, tmp_path, change):
     return kernel, ready, writes
 
 
+@pytest.fixture
+def scheduled_workspace(tmp_path):
+    from services.sandbox.scheduled_workspace import ScheduledWorkspace
+
+    async def bind(stack, executor, agent):
+        view = ScheduledWorkspace(stack, executor, str(tmp_path), agent._history_directory())
+        executor.scheduled_workspace = view
+        await view.prepare()
+
+    return bind
+
+
 @pytest.mark.parametrize("managed", [True, False])
 @pytest.mark.parametrize("change", ["normal", "revoke", "permission", "timeout", "cancel",
                                     "broken", "lost", "expired", "error", "kernel_timeout", "database", "steer",
                                     "construct", "disabled", "post_ok", "pause"])
-async def test_kernel_boundary(read_db, monkeypatch, tmp_path, managed, change):
+async def test_kernel_boundary(read_db, monkeypatch, tmp_path, managed, change, scheduled_workspace):
     from services.tools.feedback import LeaseExpired
     call = ToolCall("original", "code_execute", {"code": "print(42)", "description": "test"})
     kernel, ready, writes = kernel_pipe(monkeypatch, tmp_path, change)
-    with managed_case(read_db, monkeypatch, model_call=call) as case:
+    with managed_case(read_db, monkeypatch, model_call=call) as case, ExitStack() as stack:
         f = case.facts
         db = AsyncLocalDBClient(case.dsn)
         await db.open()
         try:
             operations = TaskOperationStore(db, task_id=f["task"], execution_token=f["token"],
                                             turn_id=f["turn"], registry=build_capability_catalog())
+            from services.agent.scheduled_task_agent import ScheduledTaskAgent
+            agent = ScheduledTaskAgent(case.executor.db, dict(id=f["task"], user_id=f["user"], org_id=case.org))
             executor = ToolExecutor(case.executor.db, f["user"], f["conv"], case.org,
+                resource_access_boundary=agent._file_boundary(),
                 task_id=f["task"], execution_mode="scheduled", tool_entrypoint="model",
                 execution_budget=case.executor.execution_budget, cancellation_event=case.executor.cancellation_event,
                 allowed_tool_names={call.name}, tool_policy_snapshot={"version": 1, "allowed_tools": [call.name]})
+
+            if not managed:
+                await scheduled_workspace(stack, executor, agent)
 
             from services.conversation_state import ConversationPauseRequested
             from services.sandbox import functions
@@ -123,8 +142,11 @@ async def test_kernel_boundary(read_db, monkeypatch, tmp_path, managed, change):
                 failure = pause if change == "pause" else OSError("internal-trace")
                 monkeypatch.setattr(functions, "build_sandbox_executor", Mock(side_effect=failure))
             if change == "post_ok":
-                monkeypatch.setattr(ToolExecutor, "_register_files_from_output",
-                                    Mock(side_effect=OSError("internal-trace")))
+                failure = Mock(side_effect=OSError("internal-trace"))
+                if managed:
+                    monkeypatch.setattr(ToolExecutor, "_register_files_from_output", failure)
+                else:
+                    monkeypatch.setattr(executor.scheduled_workspace, "publish", failure)
 
             async def dispatch(args):
                 if change == "disabled":
@@ -209,6 +231,7 @@ async def test_kernel_boundary(read_db, monkeypatch, tmp_path, managed, change):
                 await run("repeat")
                 assert len(writes) == 1
             elif change == "post_ok":
+                failure.assert_called_once()
                 assert result.outcome == "failed"
                 if managed:
                     assert result.metadata["code_execution"]["kernel_status"] == "ok"
@@ -260,3 +283,20 @@ async def test_unmanaged_kernel_membership(request_case, tmp_path, monkeypatch, 
     result = await task
     assert len(writes) == int(change == "normal")
     assert (result.status == "success") == (change == "normal")
+
+
+async def test_scheduled_kernel_requires_workspace(request_case, tmp_path, monkeypatch):
+    from services.agent.scheduled_task_agent import ScheduledTaskAgent
+    case = request_case
+    f = case.facts
+    _, ready, writes = kernel_pipe(monkeypatch, tmp_path, "normal")
+    agent = ScheduledTaskAgent(case.executor.db, dict(id=f["task"], user_id=f["user"], org_id=case.org))
+    executor = ToolExecutor(case.executor.db, f["user"], f["conv"], case.org,
+        resource_access_boundary=agent._file_boundary(), task_id=f["task"], execution_mode="scheduled",
+        tool_entrypoint="model", allowed_tool_names={"code_execute"},
+        tool_policy_snapshot={"version": 1, "allowed_tools": ["code_execute"]})
+    result = await executor.tool_runtime.execute("code_execute", {"code": "print(42)", "description": "test"},
+                                                 call_id="missing")
+    assert result.error.kind == "TOOL_PERMISSION_DENIED"
+    assert result.outcome == "not_dispatched"
+    assert not ready.is_set() and not writes

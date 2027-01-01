@@ -126,7 +126,7 @@ class ToolExecutor(
             "generate_image": self._generate_image,
             "plan_ecommerce_images": self._plan_ecommerce_images,
             "generate_video": self._generate_video,
-            # 数据查询：file_analyze → code_execute + duckdb（沿用沙盒查询能力）
+            # 数据查询：code_execute + duckdb（沿用沙盒查询能力）
             "erp_agent": self._erp_agent,
             "erp_analyze": self._erp_analyze,
             "manage_scheduled_task": self._manage_scheduled_task,
@@ -384,7 +384,7 @@ class ToolExecutor(
     # 数据查询工具
     # ========================================
 
-    # 数据查询统一走 file_analyze → code_execute + duckdb（沙盒内直接 SQL Parquet）
+    # 数据查询统一走 code_execute + duckdb（沙盒内直接 SQL Parquet）
 
     # ========================================
     # ERP Agent（独立 Agent 作为工具调用）

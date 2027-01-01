@@ -69,6 +69,9 @@ zipstream-ng==1.7.1
 
 # DuckDB（嵌入式 OLAP 引擎，大报表导出用）
 duckdb==1.2.2
+# DuckDB 官方签名扩展的第三方 wheel，仅使用离线数据文件。与引擎同步核验版本及平台。
+duckdb-extension-excel @ https://files.pythonhosted.org/packages/3d/58/df777e3d3613868fc47500b7c6480883659d02e58f419a77a3be862db803/duckdb_extension_excel-1.2.2-py3-none-manylinux2014_x86_64.whl#sha256=aea28e80f6e05dd95d0533e8b9b34b4af6fc597d20be67c559ec9639750f99e9 ; sys_platform == "linux" and platform_machine == "x86_64"
+duckdb-extension-excel @ https://files.pythonhosted.org/packages/bd/57/0161cfdfe05df71bd1d59b3bc84edd49b74db846e154780ba6268985c8a3/duckdb_extension_excel-1.2.2-py3-none-macosx_11_0_arm64.whl#sha256=16410144be789e35718c1d8638672e7a21e39c2632746021eaaf334a0c072bbc ; sys_platform == "darwin" and platform_machine == "arm64"
 
 # 数据分析（沙盒代码执行）
 numpy==2.2.6
@@ -127,6 +130,7 @@ xlrd==2.0.1                     # 读 .xls 老格式（淘宝/拼多多旧版导
 regex==2024.11.6                # 增强 Unicode 中文正则
 rapidfuzz==3.10.1               # 商品名/客户名模糊匹配
 pyyaml==6.0.2                   # YAML 配置/规则文件
+pdfplumber==0.11.9
 pypdf==5.1.0                    # PDF 合并/拆分（已有 pdfplumber 只读，pypdf 可写）
 psutil==6.1.1                   # 沙盒内监控内存（防 OOM）
 

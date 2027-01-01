@@ -34,6 +34,7 @@ def build_sandbox_executor(
     files_dict: Optional[Dict[str, str]] = None,  # 兼容保留,已不使用
     kernel_manager=None,
     managed_task: bool = False,
+    scheduled_view=None,
 ) -> SandboxExecutor:
     """构建沙盒执行器(Kernel 模式)。
 
@@ -50,31 +51,44 @@ def build_sandbox_executor(
     from core.workspace import (
         resolve_workspace_dir, resolve_output_dir, resolve_staging_dir,
     )
-    _workspace_dir = resolve_workspace_dir(
-        _file_settings.file_workspace_root, user_id, org_id,
-    )
-    _output_dir = resolve_output_dir(
-        _file_settings.file_workspace_root, user_id, org_id,
-    )
-    _staging_dir = resolve_staging_dir(
-        _file_settings.file_workspace_root, user_id, org_id, _conv_id,
-    )
+    if scheduled_view is not None:
+        scheduled_view.check()
+        if scheduled_view.identity[:3] != (user_id, org_id, conversation_id):
+            raise PermissionError("SCHEDULED_SCOPE_CHANGED")
+        _conv_id = scheduled_view.kernel_id
+        root = scheduled_view.root if scheduled_view.preflight else scheduled_view.host
+        _workspace_dir = str(root)
+        _output_dir = str(root / "下载")
+        _staging_dir = str(scheduled_view.staging)
+    else:
+        _workspace_dir = resolve_workspace_dir(
+            _file_settings.file_workspace_root, user_id, org_id,
+        )
+        _output_dir = resolve_output_dir(
+            _file_settings.file_workspace_root, user_id, org_id,
+        )
+        _staging_dir = resolve_staging_dir(
+            _file_settings.file_workspace_root, user_id, org_id, _conv_id,
+        )
 
     _skills_dir = str(Path(__file__).resolve().parent.parent.parent / "skills")
 
-    return SandboxExecutor(
+    executor = SandboxExecutor(
         timeout=timeout,
         max_result_chars=max_result_chars,
         output_dir=_output_dir,
         staging_dir=_staging_dir,
         workspace_dir=_workspace_dir,
         kernel_manager=kernel_manager,
-        conversation_id=conversation_id,
+        conversation_id=_conv_id if scheduled_view is not None else conversation_id,
         skills_dir=_skills_dir,
         user_id=user_id,
         org_id=org_id,
         managed_task=managed_task,
     )
+    if scheduled_view is not None:
+        executor._scheduled_view = scheduled_view
+    return executor
 
 
 def compute_code_hash(code: str) -> str:

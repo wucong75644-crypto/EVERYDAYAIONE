@@ -21,7 +21,6 @@ from services.websocket_manager import ws_manager
 from services.handlers.chat_tool_helpers import (
     accumulate_tool_call_delta,
     partition_tool_calls as _partition_tool_calls,
-    resolve_file_ids as _resolve_file_ids,
 )
 from services.handlers.chat_tool_result_mixin import (
     ChatToolResultMixin,

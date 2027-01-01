@@ -23,7 +23,7 @@ def __getattr__(name: str):
         return {s.name: s.compatibility_notes for s in specs if s.compatibility_notes}
     if name == "_EFFECTS":
         # Original diagnostic subset, not a source used by execution.
-        selected = {"code_execute", "file_analyze", "restore_file", "manage_scheduled_task",
+        selected = {"code_execute", "restore_file", "manage_scheduled_task",
                     "fetch_all_pages", "get_conversation_context"}
         return {s.name: s.effects for s in specs if s.name in selected}
     original_sources = {

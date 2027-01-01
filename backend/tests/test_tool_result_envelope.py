@@ -237,28 +237,13 @@ class TestNoTruncate:
         result = "路径: big_report.xlsx\n类型: 文件\n大小: 56.2MB"
         assert wrap("file_info", result) == result
 
-    def test_file_analyze_no_truncate(self):
-        """file_analyze 返回结构化说明书（schema+样本+get_file用法），尾部用法不能被截"""
-        schema_lines = [
-            f"  {chr(65 + i % 26)} | 列{i:02d}名称 | string | 空值: 5.0% | "
-            f"范围: 2026-01-01 ~ 2026-05-23 | 枚举: A类目, B类目, C类目, D类目"
-            for i in range(30)
-        ]
-        result = (
-            "[文件已就绪] 销售明细.xlsx\n\n"
-            "数据概览：8500行 × 30列\n\n"
-            "字段 schema（30列）：\n"
-            + "\n".join(schema_lines)
-            + "\n\n样本数据：\n  Row 1: {...}\n\n"
-            "## 后续操作\n"
-            "  path = get_file('销售明细.xlsx')\n"
-            "  df = duckdb.sql(f\"SELECT * FROM read_parquet('{path}')\").df()"
-        )
+    def test_file_search_retains_last_path_and_reference(self):
+        result = "\n".join(f"报表/{i}/销售明细.xlsx resource_ref: fref1_{i}" for i in range(250))
         assert len(result) > MAIN_AGENT_BUDGET
-        wrapped = wrap("file_analyze", result)
+        wrapped = wrap("file_search", result)
         assert wrapped == result
-        assert "get_file('销售明细.xlsx')" in wrapped
-        assert "## 后续操作" in wrapped
+        assert "报表/249/销售明细.xlsx resource_ref: fref1_249" in wrapped
+
 
 
 # ============================================================

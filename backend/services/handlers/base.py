@@ -365,7 +365,7 @@ class BaseHandler(TaskMixin, CreditMixin, MessageMixin, ABC):
 
         统一上传链路后图片也带 workspace_path，需一并收集，
         用于：
-          - 注册到 file_path_cache（让 file_search/file_analyze 等工具能按文件名匹配）
+          - 注册到 file_path_cache（让 file_search 等工具能按文件名匹配）
           - 生成 <attachments> XML 块（让 LLM 看到文件名 + status 行动指引）
         """
         from schemas.message import FilePart, ImagePart

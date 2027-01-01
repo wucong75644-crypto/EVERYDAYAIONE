@@ -1,4 +1,4 @@
-"""Production scope omission, with real Runtime/search and mock analysis IO."""
+"""Production scope omission, with real Runtime/search and synthetic files."""
 import asyncio
 import json
 import re
@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from services.file_resources import FileTargetResolver
 from services.agent.agent_result import AgentResult
 from services.handlers.resource_manifest import ResourceAsset, ResourceManifest
 from services.tools.resource_access import ResourceAccessBoundary, ResourceRule
@@ -17,7 +18,7 @@ from tests.test_tool_production_integration import tc, invoke, loop_for
 
 def empty(e):
     e.resource_manifest = ResourceManifest("task1", "input1", (), "input_message")
-    e._handlers["file_analyze"] = AsyncMock(return_value=AgentResult(summary="analysis-ok"))
+    e._handlers["file_search"] = AsyncMock(wraps=e._handlers["file_search"])
 
 
 def grant(*, actions=("list", "read"), paths=(), directories=()):
@@ -29,23 +30,19 @@ def reference(output):
 
 
 @pytest.mark.parametrize("entry", ["legacy", "chat", "loop"])
-@pytest.mark.parametrize("selector", ["resource_ref", "file_id", "path"])
-async def test_workspace_search_to_analysis_omitted_scope(fixture, monkeypatch, entry, selector):
+async def test_workspace_search_to_original_path_omitted_scope(fixture, monkeypatch, entry):
     e, _, create = fixture
     empty(e)
     create("downloads/report.csv")
-    found = await e.execute("file_search", {"scope": "workspace", "keyword": "report"})
-    value = {"resource_ref": reference(found), "file_id": re.search(r"fid_[a-z0-9]{8}", str(found))[0],
-             "path": "downloads/report.csv"}[selector]
-    await invoke(entry, e, [tc("file_analyze", {selector: value})], monkeypatch)
-    e._handlers["file_analyze"].assert_awaited_once()
-    assert e._handlers["file_analyze"].call_args.args[0]["scope"] == "workspace"
+    await invoke(entry, e, [tc("file_search", {"path": "downloads/report.csv"})], monkeypatch)
+    e._handlers["file_search"].assert_awaited_once()
+    assert e._handlers["file_search"].call_args.args[0]["scope"] == "workspace"
 
 
 async def test_real_loop_browses_directories_then_uses_reference(fixture):
     e, _, create = fixture
     empty(e)
-    create("downloads/report.csv")
+    source = create("downloads/report.csv")
     loop, ctx = loop_for(e)
     turn = 0
     async def model(*_):
@@ -55,13 +52,14 @@ async def test_real_loop_browses_directories_then_uses_reference(fixture):
                  2: tc("file_search", {"path": "downloads/", "scope": "workspace"}, "directory")}
         if turn == 3:
             result = [m["content"] for m in ctx.messages if m["role"] == "tool"][-1]
-            calls[3] = tc("file_analyze", {"resource_ref": reference(result)}, "analyze")
-        return ({0: calls[turn]} if turn in calls else {}, "done" if turn == 4 else "", 1, 1, 1)
+            assert reference(result) and "downloads/report.csv" in result
+            assert FileTargetResolver(e).resolve(reference(result)).path == source
+        return ({0: calls[turn]} if turn in calls else {}, "done" if turn == 3 else "", 1, 1, 1)
     loop._stream_one_turn = AsyncMock(side_effect=model)
     from services.agent.execution_budget import ExecutionBudget
     result = await loop.run([], e.tool_runtime.advertised(), [], ctx, ExecutionBudget(max_turns=8))
     assert result.text == "done" and result.is_llm_synthesis
-    e._handlers["file_analyze"].assert_awaited_once()
+    assert e._handlers["file_search"].await_count == 2
 
 
 async def test_explicit_current_never_inherits_workspace(fixture):
@@ -69,17 +67,18 @@ async def test_explicit_current_never_inherits_workspace(fixture):
     empty(e)
     create("report.csv")
     found = await e.execute("file_search", {"scope": "workspace"})
-    result = await e.tool_runtime.execute("file_analyze", {"resource_ref": reference(found), "scope": "current"})
+    assert reference(found)
+    result = await e.tool_runtime.execute("file_search", {"path": "./report.csv", "scope": "current"})
     assert not result.execution.handler_started
     assert "RESOURCE_PATH_NOT_IN_MANIFEST" in str(result.exception)
     assert result.error.retry_context["recovery_action"] == "select_scope"
 
 
-async def test_old_unqualified_path_keeps_current_without_selection(fixture):
+async def test_explicit_current_path_is_restricted_without_selection(fixture):
     e, _, create = fixture
     empty(e)
     create("downloads/report.csv")
-    result = await e.tool_runtime.execute("file_analyze", {"path": "downloads/report.csv"})
+    result = await e.tool_runtime.execute("file_search", {"path": "downloads/report.csv", "scope": "current"})
     assert not result.execution.handler_started
     assert "当前任务附件" in str(result.exception)
 
@@ -91,14 +90,15 @@ async def test_cold_actor_selection_rebuild_has_no_handler_replay(fixture, recov
     create("downloads/report.csv")
     found = await e.execute("file_search", {"scope": "workspace", "keyword": "report"})
     e._tool_runtime = None
+    e._handlers["file_search"].reset_mock()
     if recovery == "cold_reference":
-        args = {"resource_ref": reference(found)}
+        assert FileTargetResolver(e).resolve(reference(found)).path.name == "report.csv"
     else:
-        e.tool_runtime.resource_selections.restore(e, [{"type": "tool_step", "tool_name": "file_search",
+        selections = e.tool_runtime.resource_selections
+        selections.restore(e, [{"type": "tool_step", "tool_name": "file_search",
             "status": "completed", "input": json.dumps({"scope": "workspace"})}])
-        args = {"path": "downloads/report.csv"}
-    e._handlers["file_search"] = AsyncMock(side_effect=AssertionError("must not replay business search"))
-    assert str(await e.execute("file_analyze", args)) == "analysis-ok"
+        assert ("workspace", ".") in selections.browses
+    e._handlers["file_search"].assert_not_awaited()
 
 
 @pytest.mark.parametrize("status", ["running", "error"])
@@ -108,8 +108,7 @@ async def test_failed_checkpoint_search_is_not_a_selection(fixture, status):
     create("downloads/report.csv")
     e.tool_runtime.resource_selections.restore(e, [{"type": "tool_step", "tool_name": "file_search",
         "status": status, "input": '{"scope":"workspace"}'}])
-    result = await e.tool_runtime.execute("file_analyze", {"path": "downloads/report.csv"})
-    assert not result.execution.handler_started
+    assert not e.tool_runtime.resource_selections.browses
 
 
 async def test_task_switch_discards_browse_selection(fixture):
@@ -119,8 +118,9 @@ async def test_task_switch_discards_browse_selection(fixture):
     e.task_id = "first"
     await e.execute("file_search", {"scope": "workspace"})
     e.task_id = "second"
-    result = await e.tool_runtime.execute("file_analyze", {"path": "report.csv"})
-    assert not result.execution.handler_started
+    assert ("workspace", ".") in e.tool_runtime.resource_selections.browses
+    e.tool_runtime.context()
+    assert not e.tool_runtime.resource_selections.browses
 
 
 @pytest.mark.parametrize("entry", ["legacy", "chat", "loop"])
@@ -131,17 +131,19 @@ async def test_list_permission_does_not_grant_read_or_hit_cache(fixture, entry, 
     create("report.csv")
     e.execution_mode = mode
     e.task_id = "task1"
-    e.allowed_tool_names = {"file_search", "file_analyze"}
-    e.tool_policy_snapshot = {"version": 1, "allowed_tools": ["file_search", "file_analyze"]}
+    e.allowed_tool_names = {"file_search"}
+    e.tool_policy_snapshot = {"version": 1, "allowed_tools": ["file_search"]}
     e.resource_access_boundary = grant(actions=("list",), paths=("report.csv",))
     found = await e.execute("file_search", {"scope": "workspace"})
     cache = SimpleNamespace(get=Mock(side_effect=AssertionError("unauthorized cache")), put=Mock())
     lifecycle = SimpleNamespace(replay=AsyncMock(side_effect=AssertionError("unauthorized ledger")), begin=AsyncMock())
-    args = {"resource_ref": reference(found), "scope": "workspace"}
-    result = await e.tool_runtime.execute("file_analyze", args, cache=cache, lifecycle=lifecycle)
+    assert reference(found)
+    e._handlers["file_search"].reset_mock()
+    args = {"keyword": "secret", "search_content": True, "scope": "workspace"}
+    result = await e.tool_runtime.execute("file_search", args, cache=cache, lifecycle=lifecycle)
     assert not result.execution.handler_started and result.execution.status == "not_started"
-    await invoke(entry, e, [tc("file_analyze", args)], monkeypatch)
-    e._handlers["file_analyze"].assert_not_awaited()
+    await invoke(entry, e, [tc("file_search", args)], monkeypatch)
+    e._handlers["file_search"].assert_not_awaited()
 
 
 async def test_finite_boundary_filters_inventory_before_limits_and_output(fixture):
@@ -153,7 +155,7 @@ async def test_finite_boundary_filters_inventory_before_limits_and_output(fixtur
     e.resource_access_boundary = grant(paths=("approved/report.csv",))
     result = await e.execute("file_search", {"scope": "workspace", "file_pattern": "*.csv"})
     assert "approved/report.csv" in str(result) and "private" not in str(result)
-    result = await e.tool_runtime.execute("file_analyze", {"path": "private/a001.csv", "scope": "workspace"})
+    result = await e.tool_runtime.execute("file_search", {"path": "private/a001.csv", "scope": "workspace"})
     assert not result.execution.handler_started
 
 
@@ -188,14 +190,14 @@ async def test_scheduled_manifest_limits_explicit_workspace_and_reference(fixtur
     create("allowed.csv")
     create("other.csv")
     e.execution_mode, e.task_id = "scheduled", "task1"
-    e.allowed_tool_names = {"file_search", "file_analyze"}
+    e.allowed_tool_names = {"file_search"}
     e.tool_policy_snapshot = {"version": 1, "allowed_tools": list(e.allowed_tool_names)}
     e.resource_manifest = ResourceManifest("task1", "input1", (
         ResourceAsset("a", "allowed.csv", "allowed.csv", "text/csv", 4, ""),), "approved")
     found = await e.execute("file_search", {"scope": "workspace", "file_pattern": "*.csv"})
     assert "allowed.csv" in str(found) and "other.csv" not in str(found)
-    assert str(await e.execute("file_analyze", {"resource_ref": reference(found)})) == "analysis-ok"
-    result = await e.tool_runtime.execute("file_analyze", {"path": "other.csv", "scope": "workspace"})
+    assert FileTargetResolver(e).resolve(reference(found)).path.name == "allowed.csv"
+    result = await e.tool_runtime.execute("file_search", {"path": "./other.csv", "scope": "workspace"})
     assert not result.execution.handler_started
 
 
@@ -204,11 +206,11 @@ async def test_repeated_scope_error_stops_even_when_model_changes_target(fixture
     empty(e)
     create("a.csv")
     create("b.csv")
-    await e.tool_runtime.execute("file_analyze", {"path": "a.csv"})
+    await e.tool_runtime.execute("file_search", {"path": "./a.csv", "scope": "current"})
     assert not e.tool_runtime.resource_stop_reason
-    await e.tool_runtime.execute("file_analyze", {"path": "b.csv"})
+    await e.tool_runtime.execute("file_search", {"path": "./b.csv", "scope": "current"})
     assert "停止" in e.tool_runtime.resource_stop_reason
-    e._handlers["file_analyze"].assert_not_awaited()
+    e._handlers["file_search"].assert_not_awaited()
 
 
 async def test_parallel_browse_uses_scoped_set_not_last_completion(fixture):
@@ -218,9 +220,11 @@ async def test_parallel_browse_uses_scoped_set_not_last_completion(fixture):
     create("two/b.csv")
     await asyncio.gather(e.execute("file_search", {"scope": "workspace", "path": "one/"}),
                          e.execute("file_search", {"scope": "workspace", "path": "two/"}))
-    await e.execute("file_analyze", {"path": "one/a.csv"})
-    await e.execute("file_analyze", {"path": "two/b.csv"})
-    assert e._handlers["file_analyze"].await_count == 2
+    assert e.tool_runtime.resource_selections.browses == {("workspace", "one"), ("workspace", "two")}
+    e._handlers["file_search"].reset_mock()
+    await e.execute("file_search", {"path": "one/a.csv"})
+    await e.execute("file_search", {"path": "two/b.csv"})
+    assert e._handlers["file_search"].await_count == 2
 
 
 @pytest.mark.parametrize("resume,blocked", [(False, False), (True, False), (False, True)])
@@ -232,7 +236,7 @@ async def test_chat_actor_real_engine_uses_scope_across_model_rounds(fixture, mo
     e, _, create = fixture
     empty(e)
     e.conversation_id, e.task_id = "c1", "task1"
-    create("downloads/report.csv")
+    source = create("downloads/report.csv")
     h = actor_harness(InvocationStore())
     h._resource_manifest = e.resource_manifest
     if blocked:
@@ -262,8 +266,8 @@ async def test_chat_actor_real_engine_uses_scope_across_model_rounds(fixture, mo
             call = tc("file_search", {"path": "downloads/"}, "directory")
         elif turns == 3:
             found = [m["content"] for m in prepared.messages if m["role"] == "tool"][-1]
-            call = tc("file_analyze", {"resource_ref": reference(found)}, "analysis")
-        else:
+            assert reference(found) and "downloads/report.csv" in str(found)
+            assert FileTargetResolver(e).resolve(reference(found)).path == source
             return "完成", "", [], set()
         return "", "", [call], set()
     monkeypatch.setattr("services.handlers.chat.execution_engine._read_turn", model)
@@ -277,11 +281,11 @@ async def test_chat_actor_real_engine_uses_scope_across_model_rounds(fixture, mo
         cancellation_event=asyncio.Event(), sink=sink, totals=StreamTotals(), blocks=blocks, runtime=None)
     if blocked:
         assert turns == 1 and "授权" in blocks[-1]["text"]
-        e._handlers["file_analyze"].assert_not_awaited()
+        e._handlers["file_search"].assert_not_awaited()
         return
-    assert turns == 4
+    assert turns == 3
     assert all(b["status"] == "completed" for b in blocks if b["type"] == "tool_step")
-    e._handlers["file_analyze"].assert_awaited_once()
+    assert e._handlers["file_search"].await_count == 2
     assert not h._actor_invocation_store.completed  # safe reads never create side-effect ledger rows
 
 
@@ -320,7 +324,9 @@ async def test_recovered_reference_rechecks_revoked_access(fixture):
     found = await e.execute("file_search", {"scope": "workspace"})
     e._tool_runtime = None
     e.resource_access_boundary = grant(actions=("list",), paths=("report.csv",))
-    result = await e.tool_runtime.execute("file_analyze", {"resource_ref": reference(found)})
+    with pytest.raises(PermissionError, match="RESOURCE_ACTION_DENIED"):
+        FileTargetResolver(e).resolve(reference(found))
+    result = await e.tool_runtime.execute("file_search", {"keyword":"x", "search_content": True})
     assert not result.execution.handler_started
 
 
@@ -329,11 +335,13 @@ async def test_cancelled_selection_never_reaches_handler(fixture):
     empty(e)
     create("report.csv")
     found = await e.execute("file_search", {"scope": "workspace"})
+    assert reference(found)
+    e._handlers["file_search"].reset_mock()
     e.cancellation_event = asyncio.Event()
     e.cancellation_event.set()
     with pytest.raises(asyncio.CancelledError):
-        await e.execute("file_analyze", {"resource_ref": reference(found)})
-    e._handlers["file_analyze"].assert_not_awaited()
+        await e.execute("file_search", {"path": "report.csv"})
+    e._handlers["file_search"].assert_not_awaited()
 
 
 async def test_actor_checkpoint_from_another_task_cannot_seed_scope(fixture, monkeypatch):
@@ -345,8 +353,8 @@ async def test_actor_checkpoint_from_another_task_cannot_seed_scope(fixture, mon
     h._tool_selection_history_task_id = "another-task"
     h._tool_selection_history = ({"type": "tool_step", "tool_name": "file_search",
         "status": "completed", "input": '{"scope":"workspace"}'},)
-    await invoke("chat", e, [tc("file_analyze", {"path": "report.csv"})], monkeypatch, h)
-    e._handlers["file_analyze"].assert_not_awaited()
+    await invoke("chat", e, [tc("file_search", {"path": "./report.csv", "scope": "current"})], monkeypatch, h)
+    e._handlers["file_search"].assert_not_awaited()
 
 
 def test_scheduled_template_manifest_uses_only_approved_template_field():
@@ -360,16 +368,18 @@ def test_scheduled_template_manifest_uses_only_approved_template_field():
         ScheduledTaskAgent._template_manifest(owner)
 
 
-async def test_real_search_reference_to_real_csv_conversion(fixture):
-    import pandas as pd
-    from services.agent.file_path_cache import get_file_cache
-    e, _, create = fixture
-    e.resource_manifest = ResourceManifest("t", "m", (), "input_message")
+async def test_real_search_reference_to_original_csv(fixture):
+    from services.sandbox.sandbox_worker import _build_sandbox_globals
+    e, files, create = fixture
+    empty(e)
     path = create("approved/report.csv", "value\n17\n")
     found = await e.execute("file_search", {"scope": "workspace", "keyword": "report"})
-    result = await e.execute("file_analyze", {"resource_ref": reference(found)})
-    assert result.status == "success"
-    assert pd.read_parquet(get_file_cache(e.conversation_id).resolve(str(path))).iloc[0, 0] == 17
+    assert "approved/report.csv" in found.summary
+    source = FileTargetResolver(e, files).resolve(reference(found))
+    assert source.path == path
+    proxy = _build_sandbox_globals(str(files.workspace_root), "", "")["pd"]
+    assert proxy.read_csv(source.path).iloc[0, 0] == 17
+    e._handlers["file_search"].assert_awaited_once()
 
 
 @pytest.mark.parametrize("at_confirmation", [False, True])
@@ -392,7 +402,7 @@ async def test_expired_resource_authority_never_executes(fixture, at_confirmatio
     assert e.tool_confirmer.await_count == int(at_confirmation)
 
 
-async def test_sibling_parallel_analysis_cannot_inherit_a_later_completed_search(fixture, monkeypatch):
+async def test_sibling_parallel_current_search_cannot_inherit_a_later_completed_search(fixture, monkeypatch):
     from services.tools import runtime as module
     e, _, create = fixture
     empty(e)
@@ -405,14 +415,15 @@ async def test_sibling_parallel_analysis_cannot_inherit_a_later_completed_search
             await root_done.wait()
         return await original(owner, context, registry)
     monkeypatch.setattr(module, "refresh_context", refresh)
-    child = asyncio.create_task(e.execute("file_analyze", {"path": "downloads/report.csv"}, call_id="child"))
+    child = asyncio.create_task(e.execute("file_search", {"path": "downloads/report.csv", "scope": "current"}, call_id="child"))
     await asyncio.wait_for(child_started.wait(), 2)
     await e.execute("file_search", {"scope": "workspace"}, call_id="root")
     root_done.set()
     with pytest.raises(PermissionError, match="RESOURCE_PATH_NOT_IN_MANIFEST"):
         await asyncio.wait_for(child, 2)
-    e._handlers["file_analyze"].assert_not_awaited()
-    assert "analysis-ok" in str(await e.execute("file_analyze", {"path": "downloads/report.csv"}, call_id="next-round"))
+    e._handlers["file_search"].assert_awaited_once()
+    result = await e.execute("file_search", {"path": "downloads/report.csv"}, call_id="next-round")
+    assert result.status == "success"
 
 
 async def test_finite_listing_does_not_fail_on_hidden_staging(fixture):
@@ -437,7 +448,10 @@ async def test_manifest_fid_is_intersected_with_action_grants(fixture):
         ResourceAsset(name, name, name, "text/csv", 4, "") for name in ("allowed.csv", "other.csv")
     ), "input_message")
     e.resource_access_boundary = grant(actions=("read",), paths=("allowed.csv",))
-    assert str(await e.execute("file_analyze", {"file_id": compute_fid("o1", "allowed.csv")})) == "analysis-ok"
+    resolver = FileTargetResolver(e, scope="current")
+    assert resolver.resolve(compute_fid("o1", "allowed.csv")).path.name == "allowed.csv"
+    with pytest.raises(ValueError, match="RESOURCE_NOT_FOUND"):
+        resolver.resolve(compute_fid("o1", "other.csv"))
 
 
 @pytest.mark.parametrize("path", ["image.png", "image", "png"])

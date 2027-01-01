@@ -184,17 +184,9 @@ class TestResolveFidToWorkspace:
 class TestFileIdSchemaConsistency:
     """验证工具 schema 真的暴露了 file_id 字段（pattern 锁死格式）。"""
 
-    def test_file_analyze_schema_has_file_id(self):
+    def test_analysis_removed(self):
         from config.file_tools import build_file_tools
-        tools = build_file_tools()
-        analyze = next(
-            t for t in tools if t["function"]["name"] == "file_analyze"
-        )
-        props = analyze["function"]["parameters"]["properties"]
-        assert "file_id" in props
-        assert props["file_id"].get("pattern") == r"^fid_[a-z0-9]{8}$"
-        # path 字段保留作为老协议兼容
-        assert "path" in props
+        assert all(t["function"]["name"] != "file_analyze" for t in build_file_tools())
 
     def test_file_delete_schema_has_file_ids(self):
         from config.file_tools import build_file_tools

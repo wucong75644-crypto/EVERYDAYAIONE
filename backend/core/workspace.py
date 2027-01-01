@@ -24,6 +24,8 @@ Workspace 路径计算 — 全局唯一真相源
 import hashlib
 from datetime import datetime
 from pathlib import Path
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Optional
 
 
@@ -113,6 +115,21 @@ def resolve_output_dir(
     return str(_ensure_dir(Path(ws_dir) / "下载"))
 
 
+_run_staging = ContextVar("scheduled_run_staging", default=None)
+
+
+@contextmanager
+def scheduled_staging(root, user, org, conversation, directory):
+    """Redirect only this scheduled execution, including asyncio.to_thread copies."""
+    binding = [(Path(root).resolve(), user, org, conversation), directory]
+    token = _run_staging.set(binding)
+    try:
+        yield
+    finally:
+        binding[1] = None  # Child tasks may still hold a copied Context.
+        _run_staging.reset(token)
+
+
 def resolve_staging_dir(
     workspace_root: str,
     user_id: str = "",
@@ -127,5 +144,10 @@ def resolve_staging_dir(
     用户隔离：不同用户的 staging 在不同目录下，互不可见。
     会话隔离：同一用户不同会话的 staging 用 conversation_id 区分。
     """
+    binding = _run_staging.get()
+    if binding and binding[0] == (Path(workspace_root).resolve(), user_id, org_id, conversation_id):
+        if binding[1] is None:
+            raise PermissionError("SCHEDULED_STAGING_EXPIRED")
+        return str(binding[1])
     ws_dir = resolve_workspace_dir(workspace_root, user_id, org_id)
     return str(_ensure_dir(Path(ws_dir) / "staging" / (conversation_id or "default")))

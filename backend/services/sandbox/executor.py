@@ -177,6 +177,7 @@ class SandboxExecutor:
         self._org_id = org_id                # 给 emit_file/image 上传 OSS 用
         self._managed_task = managed_task
         self.scheduled_file_sources: tuple[str, ...] | None = None
+        self._scheduled_view = None
         self._kernel_reply = None
         self._code_submitted = False
 
@@ -211,7 +212,7 @@ class SandboxExecutor:
         from services.workspace_coordination import workspace_lock
         if not self._workspace_dir:
             return await self._execute_coordinated(code, description)
-        async with workspace_lock(self._workspace_dir, write=True):
+        async with workspace_lock(self._scheduled_view.host if self._scheduled_view else self._workspace_dir, write=True):
             return await self._execute_coordinated(code, description)
 
     async def _execute_coordinated(
@@ -235,7 +236,7 @@ class SandboxExecutor:
                 summary=f"代码验证失败:\n{error}",
                 status="error",
                 error_message=error,
-                metadata={"retryable": True, **execution_metadata(
+                metadata={"retryable": True, "public_error_code": "TOOL_ARGUMENTS_INVALID", **execution_metadata(
                     code, managed_task=self._managed_task, executor=self, failed=True)},
             )
 
@@ -257,6 +258,10 @@ class SandboxExecutor:
             )
 
         # 3. 执行代码 → 拿到 stdout(截断后) + emit_payloads(完整)
+        view = self._scheduled_view
+        if view is not None:
+            from services.workspace_coordination import finish_file_io
+            private_before = await finish_file_io(view.snapshot)
         status, stdout, payloads = await self._execute_code(code)
         self._verify_workspace()
         # Only a successful host-side fingerprint can identify a delivered file.
@@ -287,6 +292,8 @@ class SandboxExecutor:
                 metadata={"retryable": True, **metadata},
             )
 
+        if view is not None:
+            self._scheduled_changes = await finish_file_io(view.publish, private_before, payloads)
         # 4. file/image 类 payload 上传 OSS(原地写回 url/workspace_path)
         if payloads:
             await self._upload_payload_files(payloads)
@@ -337,8 +344,10 @@ class SandboxExecutor:
 
         try:
             ready = await self._kernel_manager.get_or_create(
-                self._conversation_id, self._workspace_dir or "", self._staging_dir or "",
-                self._output_dir or "", skills_dir=self._skills_dir,
+                self._conversation_id, str(self._scheduled_view.root) if self._scheduled_view else self._workspace_dir or "",
+                self._staging_dir or "",
+                str(self._scheduled_view.root / "下载") if self._scheduled_view else self._output_dir or "",
+                skills_dir=self._skills_dir,
             )
             if not ready:
                 return "error", "❌ 沙盒内核启动失败,请稍后重试", []
@@ -371,6 +380,15 @@ class SandboxExecutor:
         对 kind in (file, image) 的 payload 调 upload_to_payload 拿 CDN url,
         把 url/mime_type/workspace_path 写回 payload(原地修改)。
         """
+        if self._scheduled_view and self._scheduled_view.preflight:
+            for payload in payloads:
+                if payload.get("kind") in ("file", "image"):
+                    path = Path(payload["path"])
+                    if path.is_absolute():
+                        path = path.relative_to(self._scheduled_view.root)
+                    payload.update(path=path.as_posix(), workspace_path=path.as_posix())
+                    payload.pop("url", None)
+            return
         from services.file_upload import upload_to_payload
 
         file_image = [p for p in payloads if p.get("kind") in ("file", "image")]
@@ -445,6 +463,8 @@ class SandboxExecutor:
 
         new_payloads: list[dict] = []
         for f in dp.iterdir():
+            if self._scheduled_view and f.relative_to(workspace) not in self._scheduled_changes:
+                continue
             if not f.is_file():
                 continue
             if f.suffix.lower() not in _PRODUCT_EXTS:

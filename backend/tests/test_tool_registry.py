@@ -212,7 +212,7 @@ def test_three_representative_parameter_contracts_field_by_field(registry):
     ("file_delete", {"files": ["report.csv"]}), ("file_delete", {"file_ids": ["fid_12345678"]}),
     ("file_delete", {"file_ids": ["fid_12345678"], "files": ["other.csv"]}),
     ("file_delete", {"files": '["report.csv"]'}),
-    ("erp_agent", {"query": "订单统计"}), ("file_analyze", {"path": "report.csv"}),
+    ("erp_agent", {"query": "订单统计"}), ("code_execute", {"code": "print(1)", "description": "打印数字"}),
 ])
 def test_parameter_reading_and_legacy_aliases_unchanged(registry, name, args):
     old = validate_tool_args(name, deepcopy(args), get_chat_tools("org-a"))
@@ -677,7 +677,7 @@ def test_full_dispatcher_contract_and_single_faults(registry):
         assert check(public=[*schemas, schema]) == ("duplicate_schema:file_search",)
         assert check(public=[s for s in schemas if s != schema]) == ("unexpected_public_spec:file_search",)
         assert check(public=[*schemas, {"function": {"name": "unknown"}}]) == ("missing_public_spec:unknown",)
-        key, other = ("legacy", "file_search"), ("legacy", "file_analyze")
+        key, other = ("legacy", "file_search"), ("legacy", "file_delete")
         assert check(table={k: v for k, v in bindings.items() if k != key}) == (f"missing_binding:file_search:{key}",)
         original = executor._handlers.pop("file_search")
         assert check() == ("missing_handler:file_search:file_search",)
@@ -686,7 +686,7 @@ def test_full_dispatcher_contract_and_single_faults(registry):
         assert check(changed) == ("missing_binding:file_search:('mcp', 'file_search')",)
         swapped = {**bindings, key: bindings[other], other: bindings[key]}
         assert check(table=swapped) == ("wrong_target:file_search",)
-        exchanged = {"file_search": "file_analyze", "file_analyze": "file_search"}
+        exchanged = {"file_search": "file_delete", "file_delete": "file_search"}
         wrong = ToolRegistry(replace(s, handler_key=exchanged[s.name]) if s.name in exchanged else s
                              for s in registry.specs())
         assert check(wrong) == ("wrong_target:file_search",)
@@ -696,7 +696,7 @@ def test_full_dispatcher_contract_and_single_faults(registry):
 
 @pytest.mark.parametrize("name,other", [
     ("generate_image", "generate_video"),
-    ("file_search", "file_analyze"),
+    ("file_search", "file_delete"),
     ("knowledge_outline", "knowledge_read"),
     ("erp_info_query", "erp_product_query"),
     ("local_data", "local_product_stats"),

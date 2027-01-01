@@ -138,7 +138,7 @@ export interface FilePart {
   name: string;
   mime_type: string;
   size?: number;
-  /** 工作区相对路径（有值时后端注册 file_path_cache，AI 可用 file_analyze/code_execute 读取） */
+  /** 工作区相对路径（有值时后端注册 file_path_cache，AI 可用 code_execute 读取） */
   workspace_path?: string;
 }
 

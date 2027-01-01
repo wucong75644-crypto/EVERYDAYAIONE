@@ -17,7 +17,7 @@ def batch(messages, blocks, *receipts):
         step = dict(type='tool_step', tool_call_id=key, tool_name=name, status=status, output=output)
         if status == 'not_started':
             step.update(status='error', execution_status=status)
-        if name in ('file_search', 'file_analyze') and status == 'completed':
+        if name in ('file_search', 'code_execute') and status == 'completed':
             message.update(_workspace_sources={'list': ['fixture']}, _workspace_requires_boundary=True)
             step.update(_workspace_sources=message['_workspace_sources'])
         messages.append(message)
@@ -43,7 +43,7 @@ async def capture(messages, blocks):
 
 
 FIND = ('file_search', '测试合同.txt', 'completed')
-DENIED = ('file_analyze', 'RESOURCE_TYPE_UNSUPPORTED', 'not_started')
+DENIED = ('code_execute', 'RESOURCE_ACTION_DENIED', 'not_started')
 DISCOVER = ('find_available_tools', 'no_match', 'completed')
 ERP = ('erp_agent', 'error', 'error')
 CODE = ('code_execute', 'TOOL_NOT_OFFERED', 'not_started')
@@ -73,10 +73,10 @@ async def test_history_five(request_text, rounds):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('receipt', [
-    DISCOVER, FIND, DENIED, ('file_analyze', '读取失败', 'error'),
-    ('file_analyze', '受理情况未知', 'uncertain'),
-    ('file_analyze', 'v1 日期 品类 销售金额', 'completed'),
-    ('file_analyze', '月计300、400，合计700', 'completed'),
+    DISCOVER, FIND, DENIED, ('code_execute', '读取失败', 'error'),
+    ('code_execute', '受理情况未知', 'uncertain'),
+    ('code_execute', 'v1 日期 品类 销售金额', 'completed'),
+    ('code_execute', '月计300、400，合计700', 'completed'),
 ])
 async def test_p8_two_turns(receipt):
     messages = [dict(role='user', content='只读取这个表格的列名，不要分析数据，不要生成文件')]

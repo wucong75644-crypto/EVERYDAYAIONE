@@ -234,7 +234,7 @@ register(ToolEntry(
 register(ToolEntry(
     name="file_search",
     domain="computer",
-    description="搜索/准备工作区文件；数据文件自动转 Parquet 存 staging；命中单张图片时直接返回多模态视觉",
+    description="定位工作区文件并返回相对路径；命中单张图片时直接返回多模态视觉",
     tags=["搜索", "查找", "文件", "目录", "列表", "ls", "图片", "图像", "看图", "视觉"],
     priority=1,
 ))
