@@ -93,6 +93,8 @@ class StreamChunk:
     cache_creation_input_tokens: int = 0
 
     attempt_context: Optional["ModelAttemptContext"] = field(default=None, repr=False, compare=False)
+    prompt_tokens_details: Optional[Dict[str, int]] = None
+    completion_tokens_details: Optional[Dict[str, int]] = None
 
     @property
     def has_content(self) -> bool:
@@ -121,6 +123,8 @@ class ChatResponse:
     cached_tokens: int = 0
     cache_creation_input_tokens: int = 0
     tool_offer: Optional["ModelToolOffer"] = field(default=None, repr=False, compare=False)
+    prompt_tokens_details: Optional[Dict[str, int]] = None
+    completion_tokens_details: Optional[Dict[str, int]] = None
 
 
 @dataclass

@@ -76,7 +76,9 @@ class RequirementAssistService:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError()
-            session = get_model_gateway().open_chat(ModelCallRequest(model_id=_MODEL, timeout=remaining))
+            session = get_model_gateway().open_chat(ModelCallRequest(
+                usage_kind="requirement_assist",
+                model_id=_MODEL, timeout=remaining))
             try:
                 response = await asyncio.wait_for(
                     _collect_stream_response(session, messages=messages, reasoning_effort="low", **options),

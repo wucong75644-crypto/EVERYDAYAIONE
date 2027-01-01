@@ -53,15 +53,41 @@ def _responses():
     caps = _object(chat=flag, image_generation=flag, image_edit=flag, embeddings=flag)
     caps['properties'].update(video_generation=flag, workspace=flag, workspace_edit=flag,
                               workspace_chat=flag, workspace_outputs=flag)
+    usage = _object(prompt_tokens=number, completion_tokens=number, total_tokens=number)
+    count = dict(type='integer', minimum=0)
+    usage['properties'].update(
+        prompt_tokens_details=dict(
+            type='object', description='缓存读取和写入均已计入输入，缺报字段省略，0 表示确认未命中或未写入。',
+            properties=dict(cached_tokens=count, cache_creation_input_tokens=count)),
+        completion_tokens_details=dict(
+            type='object', description='思考 Token 为输出明细，不重复加总。缺报字段省略。',
+            properties=dict(reasoning_tokens=count)),
+    )
     receipt_usage = {
         'type': 'object',
         'properties': {
+            **usage['properties'],
             'kie_cost_micros': dict(type='integer', minimum=0,
                                     description='该笔 KIE 聊天的实际费用，1,000,000 单位为 1 积分。'),
             'kie_carry_micros': dict(type='integer', minimum=0, maximum=999999,
                                      description='该笔结算后同企业同员工四款 KIE 聊天共享的余数快照，1,000,000 单位为 1 积分。'),
         },
     }
+    employee = _object(user_id=text, alias=text, model_id=text, phase=text,
+                       requests=number, credits=optional_int, tokens=optional_int,
+                       videos=optional_int, images=optional_int)
+    ratio = dict(type=['number', 'null'], minimum=0, maximum=1)
+    employee['properties'].update(
+        prompt_tokens=optional_int, completion_tokens=optional_int,
+        cached_tokens=optional_int, cache_creation_input_tokens=optional_int,
+        reasoning_tokens=optional_int, cache_reported_requests=optional_int,
+        cache_eligible_prompt_tokens=optional_int,
+        cache_coverage=dict(ratio, description='可比较读取量的订单数除以本组订单数。'),
+        cache_hit_rate=dict(ratio, description='已知读取量合计除以对应可比输入量，分母为零时为 null。'),
+        kie_cost_micros=dict(optional_int, description='供应商实耗的百万分之一单位，不含员工历史余数。'),
+        kie_credits=dict(type=['string', 'null'], pattern=r'^[0-9]+[.][0-9]{6}$',
+                         description='KIE 实耗，十进制六位小数字符串。credits 仍为员工实扣整数积分。'),
+    )
     return {
         'start': attempt, 'result': {'oneOf': [grant, status]}, 'cancel': _object(status={'const': 'cancelled'}),
         'phone': grant, 'password': grant, 'send-code': _object(message=text),
@@ -71,13 +97,10 @@ def _responses():
                              default_model=optional_text, capabilities=caps),
         'models': _object(object=text, data=_array(model)),
         'completions': _object(id=text, created=number, model=text, object=text,
-                               usage=_object(prompt_tokens=number, completion_tokens=number,
-                                             total_tokens=number),
+                               usage=usage,
                                choices=_array(_object(index=number, message=message, finish_reason=text))),
         '{request_id}': _object(request_id=text, phase=text, actual=optional_int, usage=receipt_usage),
-        'usage': _object(data=_array(_object(user_id=text, alias=text, model_id=text, phase=text,
-                                             requests=number, credits=optional_int, tokens=optional_int,
-                                             videos=optional_int, images=optional_int))),
+        'usage': _object(data=_array(employee)),
     }
 
 
@@ -127,10 +150,37 @@ def _queue_contract(operation, responses, path):
         operation['description'] = operation.get('description', '') + (
             'actual 是本次从余额扣除的整数积分，未结算为 null。KIE 聊天按供应商实耗 1:1 累计，满 1 分才扣整分。'
             'confirmed 且 actual=0 也可能产生费用，详见 usage 中两个可选的 KIE 字段。'
+            '聊天订单可返回与聊天 usage 同结构的缓存与思考计数，缺报及旧记录不补零。'
             '图片队列订单返回 queued / running 和 actual=null，或 confirmed / released / refunded 和实际积分。'
         )
         schema = responses['200']['content']['application/json']['schema']
         schema['required'] = ['request_id', 'phase', 'actual']
+
+
+def _chat_compatibility(schemas):
+    """Describe tolerated input before ChatRequest removes provider cache hints."""
+    hint = dict(description='兼容旧客户端，服务端忽略该提示，不向供应商透传。')
+    for name in ('ChatRequest', 'Tool', 'Message', 'TextPart', 'ImagePart', 'VideoPart'):
+        schemas[name]['properties']['cache_control'] = hint
+    schemas['ChatRequest']['properties'].update(
+        prompt_cache_key=hint, prompt_cache_retention=hint,
+        store=dict(type='boolean', const=False, description='仅接受 false，忽略该值。不支持 previous_response_id。'),
+    )
+    tools = schemas['ChatRequest']['properties']['tools']
+    tools['description'] = '空数组与未传工具等价，未定义工具时不能指定 tool_choice。'
+    for option in tools.get('anyOf', ()):
+        if option.get('type') == 'array':
+            option.pop('minItems', None)
+    schemas['Message']['allOf'] = [
+        {'if': {'properties': {'role': {'const': 'system'}}},
+         'then': {'properties': {'content': {'items': {'$ref': '#/components/schemas/TextPart'}}}}},
+        {'if': {'properties': {'role': {'enum': ['assistant', 'tool']}}},
+         'then': {'properties': {'content': {'type': ['string', 'null']}}}},
+    ]
+    schemas['Message']['properties']['content']['description'] = (
+        'system 可用字符串或 1–64 个纯 text 段，依次无分隔拼接。'
+        '仅 user 可传图片与视频。assistant 和 tool 不接受数组。'
+    )
 
 
 def export():
@@ -149,6 +199,7 @@ def export():
         'payload': {'$ref': '#/components/schemas/DesktopImageSnapshot'},
         'description': '每次重连需要新票据。1–50 个不同 UUID，替换订阅。按订单只应用更大的 sequence。',
     }
+    _chat_compatibility(doc['components']['schemas'])
     schemas = _responses()
     for path, methods in doc['paths'].items():
         for method, operation in methods.items():
@@ -166,6 +217,13 @@ def export():
                 params = [p for p in operation.get('parameters', [])
                           if p['name'].lower() not in ('authorization', 'x-org-id')]
                 operation['parameters'] = params + [_header('X-Org-Id')]
+            if path == '/api/org/desktop/usage':
+                operation['description'] = (
+                    '只允许网站当前企业 owner 或 admin。按创建时间筛选，since 包含、until 不含，'
+                    '均带时区，区间大于零且不超过 31 天。按 user_id、alias、model_id、phase 分组。'
+                    '缓存、思考和 KIE 费用汇总仅适用于已确认聊天。可比订单需输入为正且明确上报读取量，含实报零。'
+                    '缺少可比样本时命中率为 null。不要将 KIE 实耗与员工积分相加。'
+                )
             if path == '/api/v1/models':
                 operation['description'] = (
                     '按当前企业、员工和后端配置返回可选模型。蓝创可选 KIE 聊天 ID 包括 claude-haiku-5-5、'
@@ -199,11 +257,22 @@ def export():
                 operation['parameters'].extend([_header('Idempotency-Key'), _header('X-Task-Id', False)])
                 responses['202' if '202' in responses else '200']['headers'] = {'X-Request-Id': {'schema': {'type': 'string'}}}
                 if path.endswith('completions'):
+                    branch = _header('X-Cache-Branch', False)
+                    branch['schema'].update(pattern=r'^[A-Za-z0-9_-]{16,128}$')
+                    branch['description'] = (
+                        'Haiku 5.5、Sonnet 5.6 可选缓存观察。同一会话分支使用同一随机标识。切换账号、组织、模型、权限、分支或压缩上下文后更换。'
+                        '缺失时仅允许经服务端审核的企业公共前缀参与显式写入。'
+                        '重复或非法时禁止显式写入。有效值还可参与个人分支观察，不替代认证或幂等键，不保证命中。'
+                    )
+                    operation['parameters'].append(branch)
                     operation['description'] = (
                         'UTF-8 JSON 整包最多 4194304 字节，必须提供 Content-Length。保留字符串正文。'
-                        '仅 user 可传 1–64 段内容数组。按目录 vision / video_input 分别授权。'
+                        'system 可传 1–64 个纯 text 段，按顺序无分隔拼接。user 可传 1–64 段多模态内容，按目录 vision / video_input 分别授权。'
+                        '忽略顶层 cache_control、prompt_cache_key、prompt_cache_retention 和 store=false。拒绝 store=true 与 previous_response_id。'
+                        '忽略工具、消息、内容段外层 cache_control，工具参数 schema 内的同名属性保持原样。'
                         '全历史按模型 max_workspace_images/videos 与 max_inline_images/videos 分项计数，混合时同类总数不超过两上限较大值。每段仅允许标准 Base64 data URI 或本人当前企业工作区的 asset_id，二者互斥。'
                         '仅 tools=true 时提交工具定义、调用和续传结果。新一轮工具结果使用新幂等键。'
+                        '流式请求设置 stream_options.include_usage=true 后，成功的用量帧与普通 JSON 的 usage 结构一致，只统计一次。'
                         '只按聊天实际用量结算。KIE 聊天的费用和余数见原订单查询，不从聊天 Token 数推算实扣。'
                     )
                     responses['200']['content']['text/event-stream'] = {'schema': {'type': 'string'}}

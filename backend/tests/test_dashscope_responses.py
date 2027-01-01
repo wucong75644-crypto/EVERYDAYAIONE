@@ -84,7 +84,7 @@ def test_cache_markers_history_endpoint_and_no_input_mutation():
     messages = [{"role": "system", "content": "stable rules"}, {"role": "user", "content": "tenant A private prompt"}]
     original = copy.deepcopy(messages)
     cached = chat_messages(messages, cache=True)
-    assert all(m["content"][-1]["cache_control"] == {"type": "ephemeral"} for m in cached)
+    assert cached == original  # only the admission layer can add paid boundaries
     assert messages == original
     assert not any("cache_control" in p for m in chat_messages(cached, cache=False) for p in m["content"])
     assert chat_messages(messages, cache=None) == messages
@@ -136,7 +136,7 @@ async def test_protocol_selection_cache_header_and_offline_aux_calls(
         assert {t["type"] for t in body["tools"]} == expected
         if path.endswith("responses"):
             assert [t["name"] for t in body["tools"] if t["type"] == "function"] == ["lookup"]
-            assert request.headers["x-dashscope-session-cache"] == "enable"
+            assert request.headers["x-dashscope-session-cache"] == "disable"
             assert body["store"] is False and "previous_response_id" not in body
         else:
             assert {t["function"]["name"] for t in body["tools"]} == (

@@ -1,7 +1,7 @@
 # 百炼内置工具接入与千问 3.8 升级
 
 日期：2026-10-10  
-状态：已按用户授权实施并完成定向验证；后端内置工具、缓存默认开启；未提交、推送或部署。  
+状态更新（2027-01-01 本地候选）：内置工具沿用原配置。缓存按第 10 节和 [XL-01 交接](XL-01_缓存优化交接.md)执行。第 11 节为历史测试数据。
 任务分支：`codex/task/20261010102444-bailian-builtin-tools`  
 调查基座：`6d9b235c0652e82b66a65b522a9c63730ba9b0bd`
 
@@ -121,10 +121,12 @@ Responses 接入必须覆盖消息历史、图片等现有输入、函数定义�
 
 ## 10. 默认缓存与 SaaS 隔离
 
-用户追加要求：缓存必须接入且后端默认开启。本次沿用现有 PromptBuilder、网关日志和 Langfuse，没有新增缓存服务或业务表。
+复用 PromptBuilder、已有 Redis 和网关日志，无新增业务表。先按协议判断，再按企业、用户、会话、模型和稳定前缀观察复用情况。
 
 - `DASHSCOPE_BUILTIN_TOOLS_ENABLED=true`：支持型号且本轮权限允许联网的 Agent 请求使用 Responses；摘要、记忆等辅助调用继续走 Chat Completions。
-- `DASHSCOPE_SESSION_CACHE_ENABLED=true`：Responses 发送 `x-dashscope-session-cache: enable`；Chat 为千问保留已有标记，并在最新 user 消息添加历史缓存端点，无标记时补充首条 system 缓存端点，最多四个标记。关闭只撤销本次增加的显式/Session 缓存，模型自带隐式缓存行为由百炼控制。
+- 无状态 Responses 从首轮固定发送 `x-dashscope-session-cache: disable`，不受旧配置开启值影响，保留供应商隐式缓存机会。
+- `DASHSCOPE_SESSION_CACHE_ENABLED=true` 只允许 Flash Chat 评估稳定系统前缀。先剥离原付费标记，不再给最新用户提问加断点。仅在可信网站会话中，对相同工具与符合要求的首条系统文本前缀，前两次实际回执均确认读零、没有创建记录时，第三次起才可能写入。缺报读取、已有自动命中、Redis 不可用、动态内容、未知型号均不主动写入。关闭配置则只走被动缓存。
+- 按[共用保护策略](../../backend/services/model_cache_policy.py)协调同一范围并发，连续两笔各创建至少 80% 输入时暂停，正常读取加少量增写不受此条件影响。缓存异常不得触发模型重放。
 - 继续 `store: false` + 平台管理完整历史；不创建/保存/共享 `previous_response_id`，不复用跨用户会话指针。适配器只转换本请求上下文，不将用户结果保存到共享应用缓存。
 - 工具名及 schema key 按稳定顺序发送，避免无意义顺序变化破坏缓存。原始消息不被适配器修改；DeepSeek 保持原型号、协议选择及缓存参数行为。
 - Qwen3.5+ 合并多条 system 消息；拆分 system 不能保证独立缓存端点，因此不改公共 PromptBuilder 的角色或顺序。动态 system 内容、工具集合变化、前缀不足 1024 Token 或缓存过期均可能影响命中；开启不代表每次一定命中。

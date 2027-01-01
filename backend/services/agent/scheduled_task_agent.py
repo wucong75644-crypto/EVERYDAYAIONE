@@ -181,6 +181,7 @@ class ScheduledTaskAgent:
             def open_session(guard=None):
                 return get_model_gateway().open_chat(
                     ModelCallRequest(
+                        usage_kind="scheduled_agent",
                         model_id=model_id,
                         org_id=self.org_id,
                         db=self.db,

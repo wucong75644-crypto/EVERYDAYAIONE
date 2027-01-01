@@ -18,6 +18,7 @@ from loguru import logger
 from .responses import BUILTIN_TOOLS, CACHE_MODELS, ResponseProviderError, ResponseStream, chat_messages, response_input, response_tools, stable_tools, usage_fields
 
 from services.public_output import PublicOutput
+from services.model_cache_usage import record_usage
 from services.model_tool_offer import (
     declare_tools, post_with_offer, prepared_declaration, stream_with_offer, with_response_offer,
 )
@@ -242,7 +243,9 @@ class DashScopeChatAdapter(BaseChatAdapter):
             request["temperature"] = kwargs["temperature"]
         if kwargs.get("max_tokens") is not None:
             request["max_output_tokens"] = kwargs["max_tokens"]
-        headers = {"x-dashscope-session-cache": "enable" if self._session_cache_enabled else "disable"}
+        # Full replay, store=False and no previous_response_id. Never pay to
+        # start a fresh Session cache for this stateless protocol.
+        headers = {"x-dashscope-session-cache": "disable"}
         from services.agent.observability.model_request import record_request, record_responses_event
         record_request(request, 'dashscope.responses')
         parser = ResponseStream(self._model_id)
@@ -267,9 +270,9 @@ class DashScopeChatAdapter(BaseChatAdapter):
                             getattr(response, "headers", {}).get("x-request-id"))
                     record_responses_event(event)
                     for chunk in parser.consume(event):
-                        if chunk.prompt_tokens or chunk.cache_creation_input_tokens:
-                            logger.info("LLM cache | model={} | protocol=responses | prompt={} cached={} created={}",
-                                        self._model_id, chunk.prompt_tokens, chunk.cached_tokens, chunk.cache_creation_input_tokens)
+                        if chunk.finish_reason and (event.get("response") or {}).get("usage"):
+                            record_usage(self._model_id, "dashscope.responses", chunk,
+                                         desktop=kwargs.get("desktop_sampling") is DESKTOP_SAMPLING)
                         yield chunk
                 if not parser.finished:
                     raise DashScopeAPIError("Responses stream ended without a terminal response")
@@ -298,7 +301,7 @@ class DashScopeChatAdapter(BaseChatAdapter):
     def _request_body(self, messages, *, stream, reasoning_effort, thinking_mode, **kwargs):
         from services.model_reasoning import validate_reasoning
         validate_reasoning(self._model_id, 'dashscope', thinking_mode)
-        body = {"model": self._model_id, "messages": chat_messages(messages, cache=self._session_cache_enabled if self._model_id in CACHE_MODELS else None), "stream": stream,
+        body = {"model": self._model_id, "messages": chat_messages(messages, cache=False), "stream": stream,
                 "enable_thinking": self._model_id == "kimi-k3" or (thinking_mode in ("enabled", "deep_think") and reasoning_effort != "none")}
         if stream:
             body["stream_options"] = {"include_usage": True}
@@ -384,6 +387,8 @@ class DashScopeChatAdapter(BaseChatAdapter):
             return
         request_body = self._request_body(messages, stream=True, reasoning_effort=reasoning_effort,
             thinking_mode=thinking_mode, **kwargs)
+        from .prefix_cache import admit_prefix
+        ticket = await admit_prefix(request_body, messages, self._session_cache_enabled)
 
         client = await self._get_client()
 
@@ -402,6 +407,9 @@ class DashScopeChatAdapter(BaseChatAdapter):
                     )
 
                 tool_content = _ToolContent() if tools else None
+                desktop = kwargs.get("desktop_sampling") is DESKTOP_SAMPLING
+                pending_usage = None
+                usage_sent = False
                 terminal = False
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):
@@ -456,37 +464,24 @@ class DashScopeChatAdapter(BaseChatAdapter):
                         if finish_reason and (tail := tool_content.finish()):
                             content = (content or "") + tail
 
-                    # 提取 usage（通常在最后一个 chunk，中间 chunk 为 null）
-                    usage = chunk.get("usage") or {}
-                    prompt_tokens = usage.get("prompt_tokens", 0)
-                    completion_tokens = usage.get("completion_tokens", 0)
+                    # Token counts on content frames can be cumulative. Emit one
+                    # receipt, preferring the final standalone usage frame.
+                    usage = chunk.get("usage")
+                    if choices and not usage_sent:
+                        pending_usage = usage if finish_reason else None
+                    if not choices and usage:
+                        if usage_sent and desktop:
+                            # Preserve the desktop ledger's ambiguous-receipt guard.
+                            yield StreamChunk(**usage_fields(usage, responses=False))
+                        elif not usage_sent:
+                            usage_sent = True
+                            yield await self._chat_receipt(usage, desktop, ticket)
+                        continue
+                    yield StreamChunk(content=content, thinking_content=thinking_content,
+                                      finish_reason=finish_reason, tool_calls=tc_deltas)
 
-                    # V2: 读 prompt cache 命中指标 (千问 OpenAI 兼容字段)
-                    # 用于监控 cache 命中率, 验证 cache_control 配置是否生效
-                    if prompt_tokens > 0:
-                        details = usage.get("prompt_tokens_details") or {}
-                        cached_tokens = details.get("cached_tokens", 0)
-                        cache_creation = usage_fields(usage, responses=False)["cache_creation_input_tokens"]
-                        if cached_tokens > 0 or cache_creation > 0:
-                            hit_rate = cached_tokens / prompt_tokens if prompt_tokens else 0
-                            logger.info(
-                                f"LLM cache | model={self._model_id} | "
-                                f"prompt={prompt_tokens} cached={cached_tokens} "
-                                f"created={cache_creation} hit_rate={hit_rate:.1%}"
-                            )
-
-                    cache_usage = usage_fields(usage, responses=False)
-                    yield StreamChunk(
-                        cached_tokens=cache_usage["cached_tokens"],
-                        cache_creation_input_tokens=cache_usage["cache_creation_input_tokens"],
-                        content=content,
-                        thinking_content=thinking_content,
-                        finish_reason=finish_reason,
-                        prompt_tokens=prompt_tokens,
-                        completion_tokens=completion_tokens,
-                        tool_calls=tc_deltas,
-                    )
-
+                if terminal and pending_usage and not usage_sent:
+                    yield await self._chat_receipt(pending_usage, desktop, ticket)
                 if terminal and tool_content and (tail := tool_content.finish()):
                     yield StreamChunk(content=tail)
                 if not terminal:
@@ -498,6 +493,16 @@ class DashScopeChatAdapter(BaseChatAdapter):
         except Exception as e:
             logger.error(f"DashScope stream error | model={self._model_id} | kind={type(e).__name__}")
             raise DashScopeAPIError(f"Stream failed: {e}") from e
+
+    async def _chat_receipt(self, usage, desktop, ticket):
+        from services.model_cache_usage import token_count
+        if desktop and any(token_count(usage.get(field)) is None
+                           for field in ("prompt_tokens", "completion_tokens")):
+            raise DashScopeStreamProtocolError("Incomplete final usage")
+        receipt = StreamChunk(**usage_fields(usage, responses=False))
+        record_usage(self._model_id, "dashscope.chat_completions", receipt, desktop=desktop)
+        await ticket.finish(receipt.prompt_tokens, receipt.prompt_tokens_details or {})
+        return receipt
 
     @with_response_offer
     async def chat_sync(
@@ -511,6 +516,8 @@ class DashScopeChatAdapter(BaseChatAdapter):
         self._check_desktop_access(kwargs)
         request_body = self._request_body(messages, stream=False, reasoning_effort=reasoning_effort,
             thinking_mode=thinking_mode, **kwargs)
+        from .prefix_cache import admit_prefix
+        ticket = await admit_prefix(request_body, messages, self._session_cache_enabled)
 
         client = await self._get_client()
 
@@ -531,11 +538,16 @@ class DashScopeChatAdapter(BaseChatAdapter):
                 content = choices[0].get("message", {}).get("content", "")
                 finish_reason = choices[0].get("finish_reason")
 
-            return ChatResponse(
+            result = ChatResponse(
                 content=content,
                 finish_reason=finish_reason,
                 **{k: v for k, v in usage_fields(usage, responses=False).items() if k != "builtin_tool_usage"},
             )
+            if usage:
+                record_usage(self._model_id, "dashscope.chat_completions", result,
+                             desktop=kwargs.get("desktop_sampling") is DESKTOP_SAMPLING)
+                await ticket.finish(result.prompt_tokens, result.prompt_tokens_details or {})
+            return result
 
         except DashScopeAPIError:
             raise

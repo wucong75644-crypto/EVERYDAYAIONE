@@ -146,6 +146,21 @@ class Settings(BaseSettings):
     # DashScope（阿里云灵积）配置
     dashscope_builtin_tools_enabled: bool = True
     dashscope_session_cache_enabled: bool = True
+    # Only uniformly public, reviewed wire prefixes may share admission state.
+    enterprise_cache_enabled: bool = True
+    enterprise_cache_approvals: str = ""
+    # Paid prefix writes still require protocol, price and reuse admission.
+    llm_cache_writes_enabled: bool = True
+    dashscope_cache_mode: str = "explicit"
+    kie_cache_mode: str = "explicit"
+    llm_cache_model_modes: str = "{}"
+
+    @field_validator("llm_cache_writes_enabled", mode="before")
+    @classmethod
+    def paid_writes_switch(cls, value):
+        # Invalid optional configuration must not prevent ordinary generation.
+        return value is True or (isinstance(value, str) and value.lower() in {"1", "true", "on", "yes"})
+
     # Independent kill switches. The desktop assembly also pins the verified channel.
     desktop_workspace_enabled: bool = True
     desktop_workspace_chat: bool = True
