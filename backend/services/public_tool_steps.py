@@ -17,7 +17,15 @@ def _restricted(block):
             or "_workspace_sources" in block or "_workspace_requires_boundary" in block)
 
 
-def can_resolve(block):
+def is_argument_rejection(block):
+    facts = block.get('business_facts')
+    return (isinstance(facts, dict) and not _restricted(block) and block.get('status') == 'error'
+            and block.get('error_category') == 'arguments' and block.get('execution_status') == 'not_started'
+            and facts.get('business_status') == facts.get('dispatch') == 'not_started'
+            and facts.get('submission_state') == 'not_dispatched')
+
+
+def can_resolve(block, *, arguments=False):
     facts = block.get('business_facts') or {}
     if (not isinstance(facts, dict) or _restricted(block) or block.get('status') != 'completed'
             or block.get('execution_status') not in (None, 'accepted')
@@ -25,6 +33,11 @@ def can_resolve(block):
             or facts.get('truncated') or facts.get('has_more')):
         return False
     status, stage = facts.get('business_status'), facts.get('submission_state')
+    if arguments:
+        # Validation succeeded and the handler returned success. This does not
+        # certify that the returned data covers the user's entire request.
+        return (status == 'success' and stage in (None, 'completed')
+                and block.get('execution_status') is None and facts.get('coverage') in ('complete', 'unknown'))
     return ((status == 'waiting' and stage in ('accepted', 'submitted'))
             or (status == 'success' and stage in (None, 'completed') and facts.get('coverage') == 'complete'))
 
@@ -46,12 +59,22 @@ def public_step(block, denied=()):
     facts = facts if isinstance(facts, dict) else {}
     if facts:
         base["business_facts"] = {k: v for k, v in facts.items() if k in BusinessFacts.model_fields}
+    category = block.get("error_category")
+    if block.get("status") == "error" and isinstance(category, str):
+        from services.tools.feedback import FEEDBACK
+        if any(category == item[0] for item in FEEDBACK.values()):
+            base["error_category"] = category
     links = block.get("resolves_tool_call_ids")
-    if (isinstance(links, list) and 0 < len(links) <= 100 and can_resolve(block)
+    kind = block.get("resolution_kind")
+    if (isinstance(links, list) and 0 < len(links) <= 100
+            and (kind is None or kind == 'arguments' and len(links) == 1)
+            and can_resolve(block, arguments=kind == 'arguments')
             and all(isinstance(key, str) and 0 < len(key) <= 300 and key != block.get("tool_call_id")
                     and (block.get("tool_name"), key) not in denied for key in links)
             and len(set(links)) == len(links)):
         base["resolves_tool_call_ids"] = list(links)
+        if kind:
+            base["resolution_kind"] = kind
     if "elapsed_ms" in block:
         base["elapsed_ms"] = block["elapsed_ms"]
     if (block.get("execution_status") in ("not_started", "confirmation_required", "cancelled")

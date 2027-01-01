@@ -526,7 +526,7 @@ it('keeps the chosen disclosure state as calls arrive, without swallowing reply 
   expect(screen.getByText('失败')).toBeVisible();
   fireEvent.click(group);
   expect(screen.queryByText('失败')).toBeNull();
-  expect(group).toHaveTextContent('1 项异常');
+  expect(group).toHaveTextContent('1 次调用失败');
   expect(screen.getByText('已找到表格')).toBeVisible();
   expect(screen.getByRole('button', { name: /2 次工具调用/ })).toHaveAttribute('aria-expanded', 'false');
 });
@@ -543,7 +543,7 @@ it.each(['uncertain', 'acceptance_unknown', 'outcome_unknown'])('surfaces %s and
     isStreaming={false} isRegenerating={false} textContent="" onImageClick={vi.fn()} />);
   const group = screen.getByRole('button', { name: /次工具调用/ });
   expect(group).toHaveTextContent('状态待核实');
-  expect(group).toHaveTextContent('1 项异常');
+  expect(group).toHaveTextContent('1 次调用失败');
 });
 
 it('updates the first action in place and keeps the chosen disclosure when calls arrive', () => {
@@ -572,6 +572,6 @@ it('updates the first action in place and keeps the chosen disclosure when calls
   rerender(view('completed', 'completed', 'error'));
   expect(summary).toHaveAttribute('aria-expanded', 'false');
   expect(summary).toHaveTextContent('3 次工具调用');
-  expect(summary).toHaveTextContent('1 项异常');
+  expect(summary).toHaveTextContent('1 次调用失败');
   expect(screen.queryByText('首项内容')).toBeNull();
 });

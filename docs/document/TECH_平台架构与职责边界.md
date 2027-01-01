@@ -273,9 +273,16 @@
 | 范围与缺口 | `coverage` 记录完整、部分或未知。查 `has_more`、截断和续页依据。[文件搜索](../../backend/services/agent/file_tool_mixin.py)在已核范围内返回有效空结果。若仍有后页或结果被截断，保留部分覆盖，不能从页长推断全量。[工作区空结果](../../backend/services/file_resources.py)按检索范围核对。只有当前授权与原范围吻合时才保留查空事实。范围变化时由[资源校验](../../backend/services/tools/resource_access.py)重新核实可见来源。原范围无法核实时，受限步骤标记 `restricted=true`，去掉旧来源和产物引用，不再沿用原结果与覆盖结论。 |
 | 来源与产物 | [结果存储](../../backend/services/tools/result_payload.py)在 v1 扩展中保留原回执的 `receipt_id`。公开的 `source_ref` 和 `artifact_ref` 只供关联，不授予读取权限。旧回执缺少标识时不补造，产物是否可读仍须按当前授权查验。 |
 
-**怎样认定已纠正。** 当前[聊天宿主](../../backend/services/handlers/chat/repair_receipts.py)只为可核实的生图纠错建立关联。原调用须未派发，后续调用须能沿参数纠错记录唯一定位原调用，或在同一用户输入、同稿同版本同条目上取得批次批准。两条路径都要核对本轮操作与实际子任务的受理或完成回执。受理只证明已接单，图片是否可用仍查产物。
+**怎样认定已纠正。** [聊天宿主](../../backend/services/handlers/chat/repair_receipts.py)核实原请求和后续执行的关系，模型决定是否修改参数和继续调用。关联只说明纠正经过，不授权重发。
+
+- **生图。** 原调用须未派发，后续调用须能沿参数纠错记录唯一定位原调用，或在同一用户输入、同稿同版本同条目上取得批次批准。两条路径都要核对本轮操作与实际子任务的受理或完成回执。受理只证明已接单，图片是否可用仍查产物。
+- **通用参数校验。** 同一输入版本和工具定义下，原调用在派发前被校验器明确拒绝，紧邻的唯一调用只删掉指出的多余字段，其余参数完全一致。工具须声明必填项并禁止额外字段。宿主核实任务、会话、调用与参数审计。后续步骤须已实际派发且业务成功，覆盖范围为 `complete` 或 `unknown`，没有截断、剩余页或部分完成标记。仅受理时不建立通用参数关联。步骤根字段 `resolution_kind="arguments"` 配合 `resolves_tool_call_ids` 指向唯一的原失败调用，只表示“参数已纠正”。覆盖范围未知时仍须核实数据是否齐全，不能据此宣称完整交付。缓存、回放、歧义或同时改了其他参数时，不建立该关联。内部比对凭据不进入公开步骤。
 
 [公开步骤](../../backend/services/public_tool_steps.py)在后续 `tool_step` 上用可选的 `resolves_tool_call_ids` 列出被纠正的原调用编号。[前端](../../frontend/src/components/chat/message/taskStepPresentation.ts)在流式更新和历史展示时都只认同一消息内、同工具、编号唯一且位于前面的可见失败步骤。展开仍能查原失败。缺少关联的旧记录、受限或结果不明的调用保留原状态，不能凭同名工具后来成功推定已纠正。
+
+**怎样核对页面与模型。** [前端状态判定](../../frontend/src/utils/toolStepState.ts)供流式、回放、收起与展开共用。分别表达未派发、待确认、已取消、部分完成和已受理。受限、证据冲突或结果不明时不能报成功。页面文案不参与状态推断。模型能否核对原步骤见[历史工具回执](TECH_工具可见性与发现盘点.md#核对历史工具回执)。
+
+[OpenAI 工具调用指南](https://platform.openai.com/docs/guides/function-calling)用调用编号配对请求与输出，[MCP 工具规范](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)区分工具执行错误与协议错误，[AI SDK 界面指南](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-tool-usage)分开展示工具输出与错误。本项目另外核验业务受理和跨调用纠正，单次返回无法证明这两件事。
 
 **原单与旧版读取。** [原生写入](../../backend/services/task_execution/native_writes.py)按同一操作的证据判定业务阶段。已受理为 `waiting`，结果不确定为 `unknown`，完成须有可核证明。调用结束、入库及回放核对同一回执和执行身份，技术状态 `succeeded` 不能代替业务完成。
 

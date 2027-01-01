@@ -1,3 +1,4 @@
+import { toolStepState } from '../../../utils/toolStepState';
 import { getToolCallText } from '../../../constants/placeholder';
 import type { ToolStepPart } from '../../../types/message';
 
@@ -30,20 +31,14 @@ export function getToolLabel(toolName: string): string {
   return raw.replace(/^正在/, '');
 }
 
-export function toolStepReceipt({
-  business_facts: businessFacts, execution_status: executionStatus, status,
-}: Pick<ToolStepPart, 'business_facts' | 'execution_status' | 'status'>, notStarted = false) {
-  const business = businessFacts?.business_status;
-  const stage = businessFacts?.submission_state;
-  const restricted = businessFacts?.restricted === true;
-  const pending = executionStatus === 'confirmation_required' || stage === 'confirmation_required';
-  const isCancelled = executionStatus === 'cancelled' || business === 'cancelled' || status === 'cancelled';
-  const undispatched = notStarted || executionStatus === 'not_started' || business === 'not_started' || businessFacts?.dispatch === 'not_started'
-    || stage === 'not_dispatched' || stage === 'not_started' || stage === 'not_submitted';
-  const unknown = !status || status === 'unknown';
-  const allowDetails = !restricted && !pending && !undispatched && !unknown && status !== 'running';
+export function toolStepReceipt(step: Parameters<typeof toolStepState>[0], notStarted = false) {
+  const { status, execution_status: executionStatus } = step;
+  const state = toolStepState(step, notStarted);
+  const { business, stage, restricted, pending, isCancelled, undispatched, unknown, conflict } = state;
+  const allowDetails = !restricted && !conflict && !pending && !undispatched && !unknown && status !== 'running';
   const receiptLabel = () => {
     if (restricted) return '无权查看';
+    if (conflict) return '状态待核实';
     if (isCancelled && (stage === 'accepted' || stage === 'submitted')) return '已停止等待，操作已受理';
     if (isCancelled && (stage === 'acceptance_unknown' || stage === 'outcome_unknown' || stage === 'uncertain')) {
       return '已停止等待，结果待核实';
@@ -63,21 +58,10 @@ export function toolStepReceipt({
     if (status === 'error') return '失败';
     if (unknown) return '状态未知';
     if (status === 'running') return '执行中';
+    if (state.partial && business === 'success') return '部分完成';
     if (business && Object.hasOwn(businessLabels, business)) return businessLabels[business];
     return status === 'completed' ? '调用已返回' : '状态未知';
   };
   const receipt = receiptLabel();
-  const successful = status === 'completed' && business === 'success' && !executionStatus
-    && (!stage || stage === 'completed') && !undispatched && !restricted;
-  const uncertain = unknown || restricted || executionStatus === 'uncertain' || business === 'unknown'
-    || stage === 'uncertain' || stage === 'acceptance_unknown' || stage === 'outcome_unknown';
-  const failed = status === 'error' || business === 'error' || business === 'timeout'
-    || stage === 'not_accepted' || stage === 'failed';
-  const partial = executionStatus === 'partial' || stage === 'partial' || business === 'partial'
-    || businessFacts?.coverage === 'partial';
-  const accepted = status === 'completed' && !uncertain && !failed && !pending && !isCancelled
-    && !undispatched && !partial && (!business || business === 'waiting' || business === 'success')
-    && (!stage || stage === 'accepted' || stage === 'submitted')
-    && (executionStatus === 'accepted' || stage === 'accepted' || stage === 'submitted');
-  return { receipt, successful, allowDetails, restricted, isCancelled, uncertain, failed, accepted, partial, pending };
+  return { ...state, receipt, allowDetails };
 }

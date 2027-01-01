@@ -1,6 +1,7 @@
 /** Runtime protocol boundary for message content received from external sources. */
 
 import { narrowHistory, publicStep } from '../utils/toolStepProjection';
+import { isToolErrorCategory, type ToolErrorCategory } from '../constants/toolErrorCategories';
 import { z } from 'zod';
 import { isPresentationColor } from '../utils/messagePresentation';
 import type { ContentPart, ToolStepPart } from '../types/message';
@@ -172,6 +173,8 @@ const contentPartSchema = z.preprocess(normalizeNullEquivalentFields, z.discrimi
   }).passthrough(),
   z.object({
     type: z.literal('tool_step'),
+    error_category: z.custom<ToolErrorCategory>(isToolErrorCategory).optional().catch(undefined),
+    resolution_kind: z.literal('arguments').optional().catch(undefined),
     resolves_tool_call_ids: z.array(z.string().min(1)).optional().catch(undefined),
     presentation: z.literal('model_directed').optional(),
     tool_name: z.string(),

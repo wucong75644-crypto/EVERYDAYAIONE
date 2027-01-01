@@ -50,3 +50,15 @@ it('rejects forged paths, unsafe names, expired files, restricted and accepted-o
   expect(screen.getByText('已停止等待，结果待核实')).toBeVisible();
   expect(request).not.toHaveBeenCalled();
 });
+
+it('shows a partial receipt without success styling or download and removes it on restriction', () => {
+  const partial = { ...facts, coverage: 'partial' as const };
+  const view = render(<ToolStepCard {...props} businessFacts={partial} />);
+  expect(screen.getByText('部分完成')).toBeVisible();
+  expect(view.container.querySelector('.text-green-600')).toBeNull();
+  expect(screen.queryByText(/已完成|下载结果文件/)).toBeNull();
+  view.rerender(<ToolStepCard {...props} businessFacts={{ ...partial, restricted: true }} />);
+  expect(screen.getByText('无权查看')).toBeVisible();
+  expect(screen.queryByText(/部分完成|已完成|下载结果文件/)).toBeNull();
+  expect(request).not.toHaveBeenCalled();
+});

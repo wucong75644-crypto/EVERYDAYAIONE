@@ -1,4 +1,14 @@
 import type { ContentPart, ToolStepPart } from '../types/message';
+import { toolStepState } from './toolStepState';
+
+function conflictStep(step: ToolStepPart): ToolStepPart {
+  return {
+    type: 'tool_step', tool_name: step.tool_name, tool_call_id: step.tool_call_id,
+    status: 'unknown', projection_conflict: true, presentation: step.presentation,
+    business_facts: { dispatch: 'unknown', coverage: 'unknown', business_status: 'unknown',
+      source_ref: step.business_facts?.source_ref },
+  };
+}
 
 const workspaceNotice = '操作已结束。仅显示当前可核实的工作区条目。';
 
@@ -8,7 +18,9 @@ export function publicStep(step: ToolStepPart): ToolStepPart {
   if (!['running', 'completed', 'cancelled', 'error', 'unknown'].includes(step.status)) {
     step = { ...step, status: 'unknown' };
   }
-  if (!step.business_facts?.restricted) return step;
+  if (!step.business_facts?.restricted) {
+    return step.projection_conflict || toolStepState(step).conflict ? conflictStep(step) : step;
+  }
   return {
     type: 'tool_step', tool_name: step.tool_name, tool_call_id: step.tool_call_id,
     status: step.status, execution_status: step.execution_status,
@@ -72,11 +84,34 @@ export function mergeToolStep(content: ContentPart[], callId: string, updates: P
     return true;
   }
   const previous = stepAt(index);
+  if (previous.projection_conflict) return false;
+  if (complete) {
+    const next = updates as ToolStepPart;
+    const oldState = toolStepState(previous);
+    const newState = toolStepState(next);
+    if (next.projection_conflict || (oldState.successful && newState.failed)
+        || (oldState.failed && newState.successful)) {
+      content[index] = conflictStep(next);
+      return true;
+    }
+    if ((oldState.successful || oldState.failed) && newState.accepted) return false;
+    // An earlier copy of the same terminal receipt may lack the later explicit correction.
+    if (previous.resolves_tool_call_ids && !next.resolves_tool_call_ids
+        && previous.execution_status === next.execution_status
+        && JSON.stringify(previous.business_facts) === JSON.stringify(next.business_facts)
+        && ((oldState.successful && newState.successful) || (oldState.accepted && newState.accepted))) {
+      updates = { ...updates, resolution_kind: previous.resolution_kind, resolves_tool_call_ids: previous.resolves_tool_call_ids };
+    }
+  }
   if (updates.status === 'running' && (previous.status !== 'running'
       || (!previous.execution_status && updates.execution_status === 'not_started'))) return false;
   if (updates.status === 'unknown' && !['running', 'unknown'].includes(previous.status)) return false;
   content[index] = complete && previous.status !== 'running' ? updates as ToolStepPart : {
     ...previous, ...updates, execution_status: updates.status ? updates.execution_status : previous.execution_status,
+    ...(complete && updates.status !== 'running' ? {
+      resolution_kind: updates.resolution_kind, error_category: updates.error_category,
+      business_facts: updates.business_facts, resolves_tool_call_ids: updates.resolves_tool_call_ids,
+    } : {}),
     ...(updates.status && previous.result_files ? { result_files: updates.result_files } : {}),
   };
   return true;

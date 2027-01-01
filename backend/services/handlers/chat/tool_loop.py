@@ -243,6 +243,19 @@ def ordered_receipts(expected, rows):
     return [indexed[key] for key in expected]
 
 
+def undispatched_facts():
+    return dict(dispatch='not_started', business_status='not_started',
+                submission_state='not_dispatched', coverage='unknown')
+
+
+def mark_undispatched(block, detail=None):
+    """For host-owned refusals only. Never derive dispatch facts from prose."""
+    from .tool_argument_repairs import INVALID, EXHAUSTED
+    block.update(status='error', execution_status='not_started', business_facts=undispatched_facts())
+    if detail and detail.get('code') in (INVALID, EXHAUSTED) and not detail.get('original_code'):
+        block['error_category'] = 'arguments'
+
+
 def apply_tool_results(
     *,
     tool_results: list[tuple[Any, Any, bool, str]],
@@ -251,6 +264,7 @@ def apply_tool_results(
     start_times: dict[str, float],
     tool_context: Any,
     recorded_tool_call_ids: Collection[str] = (),
+    undispatched_tool_call_ids: Collection[str] = (),
     delivery_providers: Collection[str] = (),
     image_sources=None,
 ) -> list[str]:
@@ -292,9 +306,10 @@ def apply_tool_results(
         if call['name'] == 'code_execute' and isinstance(raw, AgentResult):
             sources = {'kernel_workspace': True, 'sources': sources}
         facts = result.business_facts() if isinstance(result, (ToolResult, AgentResult)) else None
+        undispatched = call["id"] in recorded_tool_call_ids or call["id"] in undispatched_tool_call_ids
+        if undispatched:
+            facts = undispatched_facts()
         if call["id"] in recorded_tool_call_ids:
-            facts = dict(dispatch='not_started', business_status='not_started',
-                         submission_state='not_dispatched', coverage='unknown')
             # The argument validator already appended this receipt. Keep the
             # same host dispatch evidence on the message and its step.
             if call["name"] == "code_execute":
@@ -326,7 +341,7 @@ def apply_tool_results(
             sources=sources, business_facts=facts,
             # Pre-dispatch repairs already have a host rejection and return plain
             # text. They must not lose that fact when the batch is finalized.
-            not_started=(call["id"] in recorded_tool_call_ids or isinstance(result, ToolArgumentValidationError) or
+            not_started=(undispatched or isinstance(result, ToolArgumentValidationError) or
                          isinstance(result, ToolResult) and result.execution.status == "not_started"),
             refinement=execution_status(result) if isinstance(result, ToolResult) else None,
             artifacts=(result.artifacts if call['name'] in delivery_providers and isinstance(result, ToolResult)
@@ -337,6 +352,11 @@ def apply_tool_results(
             from services.tools.mcp_resource import result_files
             if files := result_files(result):
                 closed["result_files"] = files
+        if closed and is_error:
+            if isinstance(result, ToolResult) and result.error and result.error.category != "tool":
+                closed["error_category"] = result.error.category
+            elif isinstance(result, ToolArgumentValidationError):
+                closed["error_category"] = "arguments"
         if closed and facts:
             record_attempt(messages, tool_context, call, step_state(closed))
     if tool_results:
@@ -682,6 +702,9 @@ async def publish_request_denials(denied, *, prepared, handler, runtime, request
                 blocks.append(steps[anchor])
             block = steps[anchor]
             block['execution_status'] = result.execution.status
+            block['business_facts'] = result.business_facts()
+            if result.error.category != 'tool':
+                block['error_category'] = result.error.category
             block['output'] = output if len(ids) == 1 else f'{output}（共 {len(ids)} 次请求，均未执行）'
             changed[anchor] = block
     for block in changed.values():

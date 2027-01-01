@@ -608,7 +608,7 @@ class ChatToolMixin(ChatToolResultMixin):
         self, task_id: str, conversation_id: str, message_id: str,
         user_id: str, tool_name: str, tool_call_id: str,
         success: bool, output: str, elapsed_ms: int, *, refinement: str | None = None,
-        business_facts: dict | None = None, result_files=None,
+        business_facts: dict | None = None, result_files=None, error_category: str | None = None,
     ) -> None:
         """推送 tool_step 完成/失败更新到前端（通过 content_block_add）"""
         _step_update: Dict[str, Any] = {
@@ -619,6 +619,8 @@ class ChatToolMixin(ChatToolResultMixin):
             "output": output,
             "elapsed_ms": elapsed_ms,
         }
+        if error_category:
+            _step_update["error_category"] = error_category
         if result_files:
             _step_update["result_files"] = result_files
         if business_facts:

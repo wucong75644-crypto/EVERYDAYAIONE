@@ -18,7 +18,7 @@ const reuse = new Set([
 // Derive the correction only from explicit links on the current, permission-filtered
 // message. An old receipt, matching name or subsequent success is insufficient.
 function correctedSteps(steps: Map<number, ToolStepPart>, hidden: Set<number>) {
-  const corrected = new Set<ToolStepPart>();
+  const corrected = new Map<ToolStepPart, '已纠正' | '参数已纠正'>();
   const byId = new Map<string, number | null>();
   steps.forEach((step, index) => {
     const id = step.tool_call_id;
@@ -32,18 +32,25 @@ function correctedSteps(steps: Map<number, ToolStepPart>, hidden: Set<number>) {
     if (facts?.dispatch !== 'started' || facts.has_more || facts.truncated || result.partial) return;
     const submitted = result.accepted && facts.business_status === 'waiting'
       && (facts.submission_state === 'accepted' || facts.submission_state === 'submitted');
-    if (!submitted && !(result.successful && facts.coverage === 'complete')) return;
+    const argumentsOnly = step.resolution_kind === 'arguments';
+    if (argumentsOnly) {
+      if (links.length !== 1 || !result.successful || !['complete', 'unknown'].includes(facts.coverage)) return;
+    } else if (!submitted && !(result.successful && facts.coverage === 'complete')) return;
     for (const id of links) {
       const target = byId.get(id);
       if (target == null || target >= index || hidden.has(target)) continue;
       const previous = steps.get(target)!;
       const prior = toolStepReceipt(previous);
+      const old = previous.business_facts;
+      if (argumentsOnly && (previous.error_category !== 'arguments' || previous.execution_status !== 'not_started'
+          || old?.dispatch !== 'not_started' || old.business_status !== 'not_started'
+          || old.submission_state !== 'not_dispatched')) continue;
       if (step.tool_name && previous.tool_name === step.tool_name && previous.status === 'error'
           && !prior.uncertain && !prior.partial && !prior.isCancelled && !prior.pending
           && previous.execution_status !== 'accepted'
           && (!previous.business_facts || ['error', 'timeout', 'not_started'].includes(previous.business_facts.business_status))
           && !['accepted', 'submitted', 'completed'].includes(previous.business_facts?.submission_state ?? '')) {
-        corrected.add(previous);
+        corrected.set(previous, argumentsOnly ? '参数已纠正' : '已纠正');
       }
     }
   });

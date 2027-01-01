@@ -129,7 +129,9 @@ export default function MessageContentBlocks({
             return (
               <div key={JSON.stringify([message.id, ts.tool_call_id, ts.tool_name, ts.business_facts?.source_ref, index])} className={MESSAGE_CONTENT_LAYOUT.compact}>
                 <ToolStepCard
-                  corrected={corrected.has(ts)}
+                  conflict={ts.projection_conflict}
+                  errorCategory={ts.error_category}
+                  corrected={corrected.get(ts)}
                   toolName={ts.tool_name || 'tool'}
                   initiallyExpanded={!direct && run.length === 1}
                   displayLabel={actionLabel(index)}

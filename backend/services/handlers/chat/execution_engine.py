@@ -29,6 +29,7 @@ from services.handlers.chat.tool_loop import (
     append_tool_images,
     apply_tool_results,
     build_running_step,
+    mark_undispatched,
     with_start_feedback,
     compact_tool_context,
     current_tool_context,
@@ -2000,7 +2001,8 @@ async def _run_loop(
                 notice.update(text=notice['text'] + '\n\n（本轮输出未写完。）', content_incomplete=True)
             for block in blocks:
                 if block.get('tool_call_id') in previewed_call_ids:
-                    block.update(status='error', output='工具未执行，已保留本轮正文。')
+                    mark_undispatched(block)
+                    block['output'] = '工具未执行，已保留本轮正文。'
                     await sink.on_block_update(block)
             blocks.append(notice)
             if not indexed:
@@ -2029,7 +2031,8 @@ async def _run_loop(
                                       thinking_duration_ms=getattr(prepared, 'last_thinking_duration_ms', None))
             for block in blocks:
                 if block.get('tool_call_id') in previewed_call_ids:
-                    block.update(status='error', output='本轮输出未写完，工具未执行。')
+                    mark_undispatched(block)
+                    block['output'] = '本轮输出未写完，工具未执行。'
                     await sink.on_block_update(block)
             notice = {'type': 'text', 'text': turn_text.removeprefix(prepared.sealed_narrative) + '\n\n（本轮输出未写完。）',
                       'content_incomplete': True, 'content_delivery_final': True}
@@ -3531,8 +3534,8 @@ async def _execute_tools_impl(
                     and tool_argument_repairs.internal_image_rejection(call['name'], output))
                 block = next((b for b in blocks if b.get('tool_call_id') == call['id']), None)
                 if block is not None:
-                    block.update(status='error', execution_status='not_started',
-                                 output=tool_argument_repairs.display_rejection(output) if internal else output)
+                    mark_undispatched(block, result)
+                    block['output'] = tool_argument_repairs.display_rejection(output) if internal else output
                     if not internal:
                         await sink.on_block_update(block)
                 elif call['name'] == content_objects.SAVE or rejected_activation or (model_offer and call['name'] not in offered_tools):
@@ -3540,7 +3543,8 @@ async def _execute_tools_impl(
                                           else 'not_dispatched')
                 else:
                     block = {'type': 'tool_step', 'tool_call_id': call['id'], 'tool_name': call['name'],
-                             'input': call['arguments'], 'status': 'error', 'execution_status': 'not_started', 'output': output}
+                             'input': call['arguments'], 'output': output}
+                    mark_undispatched(block, result)
                     blocks.append(block)
                     if not internal:
                         await sink.on_block(block)
@@ -3864,6 +3868,9 @@ async def _execute_tools_impl(
                         elif call['name'] == content_tools.READ and set(args) == {'image_task_id'}:
                             result = {'ok': True, **await asyncio.to_thread(content_tools.read_image_recipe,
                                 handler, request, context, args['image_task_id'])}
+                        elif call['name'] == content_tools.READ and args.get('list_tool_steps') is True:
+                            result = {'ok': True, **await asyncio.to_thread(content_tools.source_text,
+                                handler.db, request.task_id, context, args)}
                         elif (call['name'] == content_tools.READ and args.get('list_images') is True
                               and set(args) <= {'message_id', 'list_images'}):
                             result = {'ok': True, **await asyncio.to_thread(content_tools.source_text,
@@ -3928,6 +3935,10 @@ async def _execute_tools_impl(
                 for block in blocks:
                     if block.get('tool_call_id') == call['id']:
                         block.update(status='completed' if result['ok'] else 'error', output=output)
+                        if result.get('submission_state') == 'not_dispatched' and not result['ok']:
+                            mark_undispatched(block, result)
+                        elif block.get('execution_status') == 'not_started':
+                            block.pop('execution_status')
             if viewed_images and reads:
                 # Keep the visual payload outside the transcript until siblings close.
                 runtime.checkpoint_base['_pending_visual_receipt'] = dict(
@@ -4033,8 +4044,8 @@ async def _execute_tools_impl(
                 if block is None:
                     record_hidden_receipt(prepared, call, 'not_dispatched')
                 else:
-                    block.update(status='error', execution_status='not_started',
-                                 output=tool_argument_repairs.display_rejection(output) if repair else output)
+                    mark_undispatched(block, result)
+                    block['output'] = tool_argument_repairs.display_rejection(output) if repair else output
                     marked = repair_receipts.mark_waiting(block, waiting_slots)
                     if repair and tool_argument_repairs.internal_image_rejection(call['name'], output):
                         block['internal_image_repair'] = True
@@ -4971,10 +4982,11 @@ async def _execute_tools_impl(
         if call["id"] in repair_rejections:
             # Rejected input may not even decode to an object. Never present it as running.
             output = repair_rejections[call["id"]]
-            receipts.reject(call, json.loads(output))
+            detail = json.loads(output)
+            receipts.reject(call, detail)
             block = {"type": "tool_step", "tool_call_id": call["id"], "tool_name": call["name"],
-                     "input": call.get("arguments", ""), "status": "error", "execution_status": "not_started",
-                     "output": tool_argument_repairs.display_rejection(output)}
+                     "input": call.get("arguments", ""), "output": tool_argument_repairs.display_rejection(output)}
+            mark_undispatched(block, detail)
             if repair_chat_images and tool_argument_repairs.internal_image_rejection(call["name"], output):
                 block["internal_image_repair"] = True
         else:
@@ -5345,6 +5357,7 @@ async def _execute_tools_impl(
         runtime.push(command)
     image_sources = {}
     result_start = len(prepared.messages)
+    stopped = {call['id'] for call, *_ in rejected}
     image_urls = apply_tool_results(
         image_sources=image_sources,
         tool_results=results,
@@ -5353,12 +5366,12 @@ async def _execute_tools_impl(
         start_times=start_times,
         tool_context=prepared.tool_context,
         recorded_tool_call_ids=repair_rejections.keys(),
+        undispatched_tool_call_ids=stopped,
         delivery_providers={name for names in getattr(prepared, 'delivery_candidates', {}).values()
                             for name in names},
     )
     if input_rejections:
         # Only a host rejection from this batch may contribute a public code.
-        stopped = {call['id'] for call, *_ in rejected}
         for message in prepared.messages[result_start:]:
             key = message.get('tool_call_id')
             if message.get('role') == 'tool' and key in stopped and key in input_rejections:
@@ -5371,14 +5384,25 @@ async def _execute_tools_impl(
     _flush_visual_receipt(runtime, prepared.messages)
     append_tool_images(prepared.messages, image_urls, image_sources=image_sources)
     prepared.messages[:], blocks[:] = project_workspace_receipts(prepared.execution_context, prepared.messages, blocks)
-    if waiting_slots:
-        stopped = {call['id'] for call, *_ in rejected}
-        for block in blocks:
-            if block.get('tool_call_id') in stopped and repair_receipts.mark_waiting(block, waiting_slots):
-                await sink.on_block_update(public_step(block))
+    if stopped:
+        # Match the last step as _complete_tool_step does. A reused transport
+        # ID must never re-publish a previous attempt.
+        latest = {b['tool_call_id']: b for b in blocks
+                  if b.get('type') == 'tool_step' and b.get('tool_call_id') in stopped}
+        for block in latest.values():
+            if block.get('internal_image_repair'):
+                continue
+            if waiting_slots:
+                repair_receipts.mark_waiting(block, waiting_slots)
+            await sink.on_block_update(public_step(block))
     if not recovery_only:
         for block in repair_receipts.resolved_steps(runtime, request, blocks, results, batch_keys, guard):
             await sink.on_block_update(public_step(block))
+        corrected = repair_receipts.argument_resolution(
+            runtime, request, blocks, results, repair_rejections, offered_tools, proposal_arguments,
+            prepared.execution_context)
+        if corrected:
+            await sink.on_block_update(public_step(corrected))
     # Cancellation sees completed, permission-filtered receipts. It must
     # still precede plan delivery, task advancement and the next model turn.
     await _check_cancelled(
@@ -5814,8 +5838,8 @@ async def _stop_repeated_tool_calls(
         for block in blocks:
             if block.get("tool_call_id") != call_id:
                 continue
+            mark_undispatched(block)
             block.update({
-                "status": "error",
                 "output": _REPEATED_TOOL_CALL_STOP,
                 "elapsed_ms": 0,
             })
