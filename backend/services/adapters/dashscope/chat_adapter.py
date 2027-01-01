@@ -19,6 +19,7 @@ from .responses import BUILTIN_TOOLS, CACHE_MODELS, ResponseProviderError, Respo
 
 from services.public_output import PublicOutput
 from services.model_cache_usage import record_usage
+from services.agent.observability.website_wire import accepted
 from services.model_tool_offer import (
     declare_tools, post_with_offer, prepared_declaration, stream_with_offer, with_response_offer,
 )
@@ -255,6 +256,7 @@ class DashScopeChatAdapter(BaseChatAdapter):
                 if response.status_code != 200:
                     raise DashScopeAPIError.from_http(await response.aread(), response.status_code,
                         getattr(response, "headers", {}).get("x-request-id"))
+                accepted()
                 terminal = False
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):
@@ -350,10 +352,6 @@ class DashScopeChatAdapter(BaseChatAdapter):
                 body["response_format"] = response_format
                 if kwargs.get("max_tokens") is not None:
                     body["max_tokens"] = kwargs["max_tokens"]
-        from services.agent.observability.model_request import record_request
-        # Avoid re-encoding inline desktop media for telemetry or capturing schemas.
-        if not (desktop and any(isinstance(m.get('content'), list) for m in messages)):
-            record_request(body, 'dashscope.chat_completions')
         return body
 
     def _transport_options(self, body):
@@ -389,6 +387,10 @@ class DashScopeChatAdapter(BaseChatAdapter):
             thinking_mode=thinking_mode, **kwargs)
         from .prefix_cache import admit_prefix
         ticket = await admit_prefix(request_body, messages, self._session_cache_enabled)
+        from services.agent.observability.model_request import record_request
+        if not (kwargs.get("desktop_sampling") is DESKTOP_SAMPLING
+                and any(isinstance(m.get('content'), list) for m in messages)):
+            record_request(request_body, 'dashscope.chat_completions')
 
         client = await self._get_client()
 
@@ -410,6 +412,7 @@ class DashScopeChatAdapter(BaseChatAdapter):
                 desktop = kwargs.get("desktop_sampling") is DESKTOP_SAMPLING
                 pending_usage = None
                 usage_sent = False
+                accepted()
                 terminal = False
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):
@@ -518,6 +521,10 @@ class DashScopeChatAdapter(BaseChatAdapter):
             thinking_mode=thinking_mode, **kwargs)
         from .prefix_cache import admit_prefix
         ticket = await admit_prefix(request_body, messages, self._session_cache_enabled)
+        from services.agent.observability.model_request import record_request
+        if not (kwargs.get("desktop_sampling") is DESKTOP_SAMPLING
+                and any(isinstance(m.get('content'), list) for m in messages)):
+            record_request(request_body, 'dashscope.chat_completions')
 
         client = await self._get_client()
 

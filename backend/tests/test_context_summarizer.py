@@ -503,6 +503,11 @@ class TestGetContextSummary:
 class TestUpdateSummaryIfNeeded:
     """判断是否需要更新摘要 + 生成 + 存储"""
 
+    @pytest.fixture(autouse=True)
+    def isolated_lease(self, monkeypatch):
+        monkeypatch.setattr("core.redis.RedisClient.get_client", AsyncMock(return_value=AsyncMock()))
+        monkeypatch.setattr("services.handlers.context_compressor.summary_guard._local", {})
+
     def _mock_db_for_update(
         self,
         message_count: int = 25,
@@ -548,7 +553,7 @@ class TestUpdateSummaryIfNeeded:
         """功能关闭时跳过"""
         with patch("core.config.settings") as mock_settings:
             mock_settings.context_summary_enabled = False
-            await chat_handler._update_summary_if_needed("conv1")
+            await chat_handler._update_summary_if_needed("conv1", user_id="test")
 
     @pytest.mark.asyncio
     async def test_skips_when_few_messages(self, chat_handler):
@@ -556,7 +561,7 @@ class TestUpdateSummaryIfNeeded:
         mock_db, _ = self._mock_db_for_update(message_count=8)
         chat_handler.db = mock_db
 
-        await chat_handler._update_summary_if_needed("conv1")
+        await chat_handler._update_summary_if_needed("conv1", user_id="test")
 
         # 不应查询 messages 表
         calls = [c.args[0] for c in mock_db.table.call_args_list]
@@ -570,7 +575,7 @@ class TestUpdateSummaryIfNeeded:
         )
         chat_handler.db = mock_db
 
-        await chat_handler._update_summary_if_needed("conv1")
+        await chat_handler._update_summary_if_needed("conv1", user_id="test")
 
         # 只查了 conversations，没查 messages
         calls = [c.args[0] for c in mock_db.table.call_args_list]
@@ -601,7 +606,7 @@ class TestUpdateSummaryIfNeeded:
             new_callable=AsyncMock,
             return_value="压缩后的摘要内容",
         ) as mock_summarize:
-            await chat_handler._update_summary_if_needed("conv1")
+            await chat_handler._update_summary_if_needed("conv1", user_id="test")
 
         # 压缩前 5 条（25 - 20 = 5，chat_context_limit=20）
         mock_summarize.assert_called_once()
@@ -638,7 +643,7 @@ class TestUpdateSummaryIfNeeded:
             new_callable=AsyncMock,
             return_value="更新后的摘要",
         ) as mock_summarize:
-            await chat_handler._update_summary_if_needed("conv1")
+            await chat_handler._update_summary_if_needed("conv1", user_id="test")
 
         # 压缩前 15 条（35 - 20 = 15，chat_context_limit=20）
         mock_summarize.assert_called_once()
@@ -692,15 +697,15 @@ class TestUpdateSummaryIfNeeded:
             new_callable=AsyncMock,
             return_value="全量摘要",
         ) as mock_full:
-            await chat_handler._update_summary_if_needed("conv1")
+            await chat_handler._update_summary_if_needed("conv1", user_id="test")
 
         # 增量路径成功，不应调用全量
         mock_update.assert_called_once()
         mock_full.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_incremental_fails_falls_back_to_full(self, chat_handler):
-        """增量更新失败时退化为全量生成"""
+    async def test_incremental_failure_keeps_previous_without_full_retry(self, chat_handler):
+        """增量失败保留上次摘要，不重复计费"""
         messages = []
         for i in range(35):
             role = "user" if i % 2 == 0 else "assistant"
@@ -739,10 +744,11 @@ class TestUpdateSummaryIfNeeded:
             new_callable=AsyncMock,
             return_value="全量摘要兜底",
         ) as mock_full:
-            await chat_handler._update_summary_if_needed("conv1")
+            await chat_handler._update_summary_if_needed("conv1", user_id="test")
 
         mock_update.assert_called_once()
-        mock_full.assert_called_once()
+        mock_full.assert_not_called()
+        conv_table.update.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_skips_when_summarizer_fails(self, chat_handler):
@@ -764,7 +770,7 @@ class TestUpdateSummaryIfNeeded:
             new_callable=AsyncMock,
             return_value=None,
         ):
-            await chat_handler._update_summary_if_needed("conv1")
+            await chat_handler._update_summary_if_needed("conv1", user_id="test")
 
         conv_table.update.assert_not_called()
 
@@ -781,7 +787,7 @@ class TestUpdateSummaryIfNeeded:
         chat_handler.db.table.return_value = mock_table
 
         # 不应抛异常
-        await chat_handler._update_summary_if_needed("conv1")
+        await chat_handler._update_summary_if_needed("conv1", user_id="test")
 
 
 # ============ Test _call_summary_model system_prompt_override ============

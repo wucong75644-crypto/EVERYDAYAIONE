@@ -153,6 +153,8 @@ class Settings(BaseSettings):
     llm_cache_writes_enabled: bool = True
     dashscope_cache_mode: str = "explicit"
     kie_cache_mode: str = "explicit"
+    # Verified Claude channels only. Explicit empty string restores static admission.
+    kie_rolling_cache_models: str = "claude-haiku-5-5,claude-sonnet-5-6"
     llm_cache_model_modes: str = "{}"
 
     @field_validator("llm_cache_writes_enabled", mode="before")

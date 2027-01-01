@@ -365,7 +365,9 @@ class PromptBuilder:
                 if not msgs:
                     return msgs
                 try:
-                    msgs, _ = await compress_messages_if_needed(msgs, conv_source="web")
+                    msgs, _ = await compress_messages_if_needed(
+                        msgs, conv_source="web", summary_scope=(inp.org_id, inp.user_id, inp.conversation_id),
+                    )
                 except Exception as e:
                     logger.warning(f"PromptBuilder compress on rebuild failed | {e}")
                 return msgs

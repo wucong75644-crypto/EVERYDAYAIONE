@@ -1,10 +1,10 @@
-"""Desktop Claude caching is optional and limited to proven, stable system prefixes."""
+"""Desktop Claude static policies and conditional personal history caching."""
 import hashlib
 import json
 import re
 from dataclasses import dataclass, field
 
-from services import enterprise_cache
+from services import enterprise_cache, desktop_kie_rolling as rolling
 from services.cache_modes import allow_paid_write
 from services.desktop_kie_messages import claude_payload
 from services.desktop_kie_models import KIE_CHATS
@@ -79,6 +79,8 @@ class CachePlan:
         # Full context and tool declarations remain intact. Mark one boundary only.
         if not allow_paid_write('kie', payload.get('model')):
             return False
+        if isinstance(self.ticket, rolling.RollingTicket):
+            return self.ticket.verify(payload)
         if self.public_scope is not None:
             if _approved(self.org, payload) != self.public_scope:
                 return False
@@ -92,7 +94,7 @@ class CachePlan:
         return True
 
 
-async def plan_cache(model, args, actor, branch, observation_id, *, diagnostic=None):
+async def plan_cache(model, args, actor, branch, observation_id, *, diagnostic=None, validated_wire=None):
     # Only fixed decisions leave this function, never identifiers or prefix data.
     if diagnostic is None:
         diagnostic = {}
@@ -122,11 +124,17 @@ async def plan_cache(model, args, actor, branch, observation_id, *, diagnostic=N
     if branch is None:
         diagnostic.update(reason='missing_branch')
         return None
+    scope = ('desktop', org, str(actor.user_id), branch, model, 'kie.messages')
+    if rolling.enabled(model):
+        from services.desktop_kie_messages import build_payload
+        # Observe the same wire shape used by the provider, after media resolution.
+        payload = validated_wire if validated_wire is not None else build_payload(model, args)
+        ticket = await rolling.acquire(scope, model, payload, observation_id, diagnostic)
+        return CachePlan('', ticket) if ticket is not None else None
     diagnostic.update(scope='personal', reason='unstable_or_oversized')
     prefix = _prefix(args, diagnostic)
     if prefix is None:
         return None
-    scope = ('desktop', str(actor.org_id), str(actor.user_id), branch, model, 'kie.messages')
     ticket = await reserve(scope, prefix, observation_id=observation_id, observe_usage=True)
     diagnostic.update(reason=getattr(ticket, 'reason', 'unavailable'))
     return CachePlan(prefix, ticket)

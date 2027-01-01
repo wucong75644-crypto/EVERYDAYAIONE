@@ -38,6 +38,26 @@ def pytest_unconfigure(config):
 
 
 @pytest.fixture(autouse=True)
+def _finish_chat_summaries(request):
+    """Finish this loop's summary publishers before asyncio closes their loop."""
+    import asyncio
+    import pytest_asyncio
+
+    if not pytest_asyncio.is_async_test(request.node):
+        yield
+        return
+    loop = request.getfixturevalue("event_loop")
+    yield
+    module = sys.modules.get("services.agent.observability.chat_stream")
+    owned = [t for t in getattr(module, "_pending_summaries", ()) if t.get_loop() is loop]
+    if owned:
+        async def drain():
+            await asyncio.wait_for(asyncio.gather(*owned), timeout=5)
+
+        loop.run_until_complete(drain())
+
+
+@pytest.fixture(autouse=True)
 def _close_test_owned_knowledge_pool(request):
     """Close only a real KB pool owned by this test's asyncio loop.
 

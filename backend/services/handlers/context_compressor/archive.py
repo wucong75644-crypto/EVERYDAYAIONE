@@ -108,9 +108,49 @@ def _build_tc_name_map(messages: List[Dict[str, Any]]) -> Dict[str, str]:
 # ============================================================
 
 
+def protected_content(msg, names=None):
+    """Permission-bound evidence and media cannot be represented by a text digest."""
+    from services.handlers.chat.managed_receipts import KEY, controls
+    from services.handlers.chat.content_tools import MEDIA_TOOLS
+    if names and names.get(msg.get("tool_call_id")) in MEDIA_TOOLS:
+        return True
+    content = msg.get("content")
+    return (msg.get("_retain_receipt") or KEY in msg or controls.KEY in msg
+            or isinstance(content, list) and any(
+                not isinstance(part, dict) or part.get("type") != "text" for part in content))
+
+
+class _WebSummary(dict):
+    """Ownership is local to live messages. JSON only contains role and content."""
+    __slots__ = ("segments", "stalled")
+
+    def __init__(self, segments):
+        self.segments = segments
+        self.stalled = False
+        super().__init__(role="system", content="[工具循环摘要] " + "\n".join(segments))
+
+
+def archive_long_tool_run(messages, max_tokens, trigger):
+    """A single user turn can contain hundreds of tool rounds."""
+    stalled = False
+    for message in reversed(messages):
+        if message.get("role") == "user":
+            break
+        if isinstance(message, _WebSummary):
+            stalled = message.stalled
+            break
+    # A duplicate snapshot leaves more evidence in the prompt. Batch sooner
+    # (60% instead of 70% by default), retaining both most recent complete rounds.
+    high = min(trigger, 0.60) if stalled else trigger
+    if estimate_tokens(messages) > int(max_tokens * high):
+        target = 0 if stalled else int(max_tokens * 0.30)
+        compact_stale_tool_results(messages, keep_turns=2, target_tokens=target)
+
+
 def compact_stale_tool_results(
     messages: List[Dict[str, Any]],
     keep_turns: int = 2,
+    *, target_tokens=None,
 ) -> int:
     """将旧轮次的 tool 结果智能归档（原地修改）。
 
@@ -130,12 +170,15 @@ def compact_stale_tool_results(
 
     tc_id_to_name = _build_tc_name_map(messages)
 
+    remaining = estimate_tokens(messages) if target_tokens is not None else None
     stale_turns = turns[:-keep_turns]
     compacted = 0
     for tool_indices in stale_turns:
+        if remaining is not None and remaining <= target_tokens:
+            break
         for idx in tool_indices:
             msg = messages[idx]
-            if msg.get("_retain_receipt"):
+            if protected_content(msg, tc_id_to_name):
                 continue
             old_content = msg.get("content", "")
             old_text = _extract_text(old_content)
@@ -148,7 +191,10 @@ def compact_stale_tool_results(
 
             # 大结果：保留元数据，压缩数据行
             tool_name = tc_id_to_name.get(msg.get("tool_call_id", ""), "")
+            before = estimate_tokens([msg]) if remaining is not None else 0
             msg["content"] = archive_receipt(msg, old_text, tool_name)
+            if remaining is not None:
+                remaining -= before - estimate_tokens([msg])
             compacted += 1
 
     if compacted:
@@ -200,7 +246,7 @@ def compact_stale_by_user_turns(
     for start, end in stale_turns:
         for idx in range(start, end):
             msg = messages[idx]
-            if msg.get("role") != "tool":
+            if msg.get("role") != "tool" or protected_content(msg, tc_id_to_name):
                 continue
 
             old_content = msg.get("content", "")

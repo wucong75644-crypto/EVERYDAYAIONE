@@ -26,6 +26,13 @@ def capture(monkeypatch):
     return latest
 
 
+@pytest.fixture(autouse=True)
+def static_cache_compatibility(monkeypatch):
+    """Exercise the original static policy when rolling is explicitly disabled."""
+    from core.config import get_settings
+    monkeypatch.setattr(get_settings(), 'kie_rolling_cache_models', '')
+
+
 @pytest.mark.parametrize("model", [HAIKU, SONNET])
 @pytest.mark.parametrize("headers,reason", [
     ([], "missing_branch"), ([("X-Cache-Branch", "bad")], "invalid_branch"),

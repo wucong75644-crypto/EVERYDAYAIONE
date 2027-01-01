@@ -458,9 +458,10 @@ class TestCompactLoopWithSummary:
         with patch(
             "services.context_summarizer._call_summary_model",
             new=AsyncMock(return_value="摘要：查了5个工具，库存100，订单50"),
-        ):
+        ), patch("core.redis.RedisClient.get_client", AsyncMock(return_value=AsyncMock())):
             result = await compact_loop_with_summary(
                 msgs, max_tokens=10, trigger_ratio=0.01,
+                summary_scope=("org", "actor", "success"),
             )
 
         assert result is True
@@ -478,9 +479,10 @@ class TestCompactLoopWithSummary:
         with patch(
             "services.context_summarizer._call_summary_model",
             new=AsyncMock(return_value=None),
-        ):
+        ), patch("core.redis.RedisClient.get_client", AsyncMock(return_value=AsyncMock())):
             result = await compact_loop_with_summary(
                 msgs, max_tokens=10, trigger_ratio=0.01,
+                summary_scope=("org", "actor", "fail"),
             )
 
         assert result is False

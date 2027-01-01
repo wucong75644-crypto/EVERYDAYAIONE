@@ -13,6 +13,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 
 from api.routes.desktop_auth import Limited
+from services.desktop_chat_limits import CHAT_BYTES
 from services.desktop_sessions import AccessExpired, Denied, Forbidden
 
 
@@ -116,7 +117,7 @@ class InferenceRoute(APIRoute):
                     if batch or request.url.path.endswith('/chat/completions'):
                         if _header(request, 'content-type').partition(';')[0].strip().lower() != 'application/json':
                             return error(400, 'invalid_request', '请使用 JSON')
-                        limit = min(limit, 4096 if batch else 4 << 20)
+                        limit = min(limit, 4096 if batch else CHAT_BYTES)
                     if '/videos/' in request.url.path:
                         if _header(request, 'content-type').partition(';')[0].strip().lower() != 'application/json':
                             return error(400, 'invalid_request', '请使用 JSON')
@@ -126,7 +127,6 @@ class InferenceRoute(APIRoute):
                         return error(400, 'invalid_request', '请提供限制内的请求长度')
                     receive = request.receive
                     remaining = int(length)
-                    await self.before_body(request, remaining)
 
                     async def bounded():
                         nonlocal remaining
@@ -136,8 +136,11 @@ class InferenceRoute(APIRoute):
                             raise HTTPException(400)
                         return message
                     request = Request(request.scope, bounded)
+                    await self.before_body(request, remaining)
                 response = await handle(request)
             except InferenceError as exc:
+                if exc.code == "media_capacity" and self.path == "/api/v1/chat/completions":
+                    headers["Retry-After"] = "3"
                 return error(exc.status, exc.code, exc.message, exc.request_id)
             except AccessExpired:
                 return error(401, 'token_expired', '请刷新凭据')
@@ -162,16 +165,30 @@ def _hash(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def _chat_digest(alias, payload):
+    """Same canonical JSON fingerprint without joining an expanded chat twice."""
+    digest = hashlib.sha256()
+    encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True,
+                               separators=(',', ':'), allow_nan=False)
+    for piece in encoder.iterencode([alias, payload]):
+        for start in range(0, len(piece), 65536):
+            digest.update(piece[start:start + 65536].encode())
+    return digest.hexdigest()
+
+
 async def reserve(request, principal, alias, model_id, payload, maximum, *, enqueue_image=False,
                   asset_sha256=None):
     deps = request.app.state.desktop_inference
     key = _header(request, 'idempotency-key')
     task = _header(request, 'x-task-id')
-    data = json.dumps([alias, payload], ensure_ascii=False, sort_keys=True,
-                      separators=(',', ':'), allow_nan=False)
+    if request.scope.get('desktop.chat_bytes'):
+        fingerprint = await run_in_threadpool(_chat_digest, alias, payload)
+    else:
+        fingerprint = _hash(json.dumps([alias, payload], ensure_ascii=False, sort_keys=True,
+                                       separators=(',', ':'), allow_nan=False))
     op = Operation(deps.ledger, principal, request, model_id)
     await op.check()
-    args = (principal, request.url.path, _hash(key), _hash(data),
+    args = (principal, request.url.path, _hash(key), fingerprint,
             alias, model_id, maximum, _hash(task) if task else None)
     if enqueue_image:
         # The order owns this immutable server snapshot. Keep the idempotency

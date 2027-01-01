@@ -118,7 +118,12 @@ class Ticket:
                 await client.eval("""
                 if redis.call('HGET',KEYS[1],'owner') == ARGV[1] then
                   redis.call('HDEL',KEYS[1],'owner')
-                  redis.call('EXPIRE',KEYS[1],300)
+                  if redis.call('HDEL',KEYS[1],'unrepaid')==1 then
+                    redis.call('HSET',KEYS[1],'pause','unrepaid_abandon')
+                    redis.call('EXPIRE',KEYS[1],3600)
+                  else
+                    redis.call('EXPIRE',KEYS[1],300)
+                  end
                 end
                 return 0
                 """, 1, self.key, self.owner)

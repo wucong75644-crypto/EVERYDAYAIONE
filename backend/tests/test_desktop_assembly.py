@@ -74,6 +74,20 @@ def test_sensitive_provider_urls(caplog):
     assert "normal request" in caplog.text
 
 
+def test_chat_byte_limits_contract():
+    paths = export()['paths']
+    models = paths['/api/v1/models']['get']['responses']['200']['content']['application/json']
+    caps = models['schema']['properties']['data']['items']['properties']['capabilities']['properties']
+    chat = paths['/api/v1/chat/completions']['post']
+    for key, size in [('max_chat_request_bytes', 8388608), ('max_inline_media_request_bytes', 4194304)]:
+        assert caps[key]['type'] == 'integer' and caps[key]['example'] == size
+        assert key in chat['description'] and str(size) in chat['description']
+    assert 'invalid_request' in chat['responses']['400']['description']
+    busy = chat['responses']['503']
+    assert 'media_capacity' in busy['description']
+    assert busy['headers']['Retry-After']['schema']['const'] == 3
+
+
 def test_image_queue_contract():
     doc = export()
     paths = doc['paths']

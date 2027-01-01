@@ -54,4 +54,7 @@ async def test_parallel_fetch_keeps_unaffected_context(failed):
     if failed == "history":
         compress.assert_not_awaited()
     else:
-        compress.assert_awaited_once_with(history, conv_source="web")
+        compress.assert_awaited_once_with(
+            history, conv_source="web",
+            summary_scope=("test-org", "test-user", "test-thread"),
+        )

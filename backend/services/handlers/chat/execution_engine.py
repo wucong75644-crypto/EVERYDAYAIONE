@@ -5448,6 +5448,7 @@ async def _execute_tools_impl(
     await compact_tool_context(
         messages=prepared.messages,
         conversation_source=handler._get_conv_source(request.conversation_id),
+        summary_scope=(getattr(handler, "org_id", None), request.user_id, request.conversation_id),
         turn=turn,
         context_window=getattr(getattr(prepared, "model_gateway", None), "effective_context_window", None),
     )

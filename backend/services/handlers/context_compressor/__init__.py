@@ -51,6 +51,7 @@ from services.handlers.context_compressor.summary import (
 async def compress_messages_if_needed(
     messages: list,
     conv_source: str = "web",
+    *, summary_scope=None,
 ) -> tuple[list, str]:
     """V3.3: 统一压缩入口 — 跨轮加载 / cache 写入 / 冷启动复用。
 
@@ -113,14 +114,20 @@ async def compress_messages_if_needed(
     # 层 5 — LLM 摘要(超 trigger * max 才触发)
     if tokens_after_layer4 > max_tokens * summary_trigger:
         try:
-            await compact_loop_with_summary(
-                messages, max_tokens, summary_trigger,
-            )
-            state = "SUMMARIZED"
+            if await compact_loop_with_summary(
+                messages, max_tokens, summary_trigger, summary_scope=summary_scope, website=conv_source == "web",
+            ):
+                state = "SUMMARIZED"
         except Exception as e:  # noqa: BLE001
             # LLM 摘要失败不阻塞,继续走层 6 兜底
             from loguru import logger
             logger.warning(f"compact_loop_with_summary failed: {e}")
+
+        if conv_source == "web":
+            from .archive import archive_long_tool_run
+            archive_long_tool_run(messages, max_tokens, summary_trigger)
+            if state == "NORMAL" and estimate_tokens(messages) < tokens_after_layer4:
+                state = "ARCHIVED"
 
     # 层 6 — 分桶兜底(强制截断)
     tokens_after_layer5 = estimate_tokens(messages)

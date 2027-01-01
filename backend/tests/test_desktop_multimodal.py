@@ -79,6 +79,7 @@ def test_independent_permissions(system, model, vision, video):
     listing = system.client.get('/api/v1/models').json()['data']
     item = next(entry for entry in listing if entry['id'] == model.alias)
     assert item['capabilities'] == dict(type='chat', stream=True, tools=True, vision=vision,
+                                        max_chat_request_bytes=8388608, max_inline_media_request_bytes=4194304,
                                         video_input=video, thinking=model is MAX,
                                         max_workspace_images=(2048 if model is MAX else 250) if vision else 0,
                                         max_inline_images=250 if vision else 0,
@@ -105,6 +106,7 @@ def test_other_models_remain_text_only(system, model):
     system.allowed.add(model.model_id)
     entry = system.client.get('/api/v1/models').json()['data'][-1]
     assert entry['capabilities'] == dict(type='chat', stream=True, tools=True, vision=False,
+                                         max_chat_request_bytes=8388608, max_inline_media_request_bytes=4194304,
                                          max_workspace_images=0, max_inline_images=0,
                                          max_workspace_videos=0, max_inline_videos=0)
     blocked(system, question(image(), model=model), 'unsupported_capability')
@@ -231,7 +233,10 @@ def test_video_format_and_history_limit(system, clip):
     blocked(system, body, 'invalid_media')
 
 
-def test_request_limit_measures_actual_bytes(system):
+def test_request_limit_measures_actual_bytes(system, monkeypatch):
+    from unittest.mock import AsyncMock
+    # Isolate the expanded-size slot from the inline media cap being tested.
+    monkeypatch.setattr('services.desktop_chat_capacity.acquire', AsyncMock())
     enable(system)
     encoded = json.dumps(question(image()), ensure_ascii=False).encode()
     for length, declared in [(4 << 20, 4 << 20), (len(encoded), len(encoded) - 1)]:

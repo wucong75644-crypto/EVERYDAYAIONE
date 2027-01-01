@@ -18,6 +18,13 @@ BRANCH = 'branch_0123456789'
 SYSTEM = {'role': 'system', 'content': 'Stable guidance. ' * 600}
 
 
+@pytest.fixture(autouse=True)
+def static_cache_compatibility(monkeypatch):
+    """Exercise the original static policy when rolling is explicitly disabled."""
+    from core.config import get_settings
+    monkeypatch.setattr(get_settings(), 'kie_rolling_cache_models', '')
+
+
 @pytest.mark.parametrize('enabled', [False, True])
 @pytest.mark.parametrize('model,ordinary,explicit', [(SONNET,161,201), (HAIKU,13,19)])
 def test_approved_quote_before_one_dispatch(system, monkeypatch, enabled, model, ordinary, explicit):

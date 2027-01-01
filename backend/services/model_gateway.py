@@ -31,6 +31,7 @@ from services.model_gateway_retry import (
 )
 
 from services.agent.observability.model_request import record_gateway_chunk
+from services.agent.observability import website_wire
 from services.agent.observability.model_sampling import (
     ModelSamplingEvent,
     ObservabilitySamplingEventPublisher,
@@ -142,6 +143,7 @@ class ModelGatewaySession:
         self._event_publisher = event_publisher or ObservabilitySamplingEventPublisher()
         self._provider = provider
         self._request_index = 0
+        self._website_wire = {}
         self._last_attempt_context: ModelAttemptContext | None = None
         self._adapter_factory = adapter_factory
         self._open_error = open_error
@@ -551,6 +553,9 @@ class ModelGatewaySession:
                     # An opaque factory may send synchronously, even before __aiter__.
                     evidence.mark_possible()
                     evidence = None
+            self._website_wire.pop("pending", None)
+            self._website_wire.pop("summary", None)
+            self._website_wire["attempt"] = len(self._attempt_results) + 1
             provider_stream = self._adapter.stream_chat(
                 reasoning_effort=reasoning_effort,
                 thinking_mode=thinking_mode,
@@ -572,7 +577,16 @@ class ModelGatewaySession:
                     )
 
                 with capture_offer(capture), bind_dispatch(evidence):
-                    next_chunk = asyncio.create_task(provider_iterator.__anext__())
+                    # The caller may await each SSE frame in a different Task.
+                    # Bind only the provider task, never leak across a yield.
+                    attempt_token = _attempt_context.set(attempt_context)
+                    wire_token = website_wire.current.set(
+                        self._website_wire if attempt_context.usage_kind == "website_chat" else None)
+                    try:
+                        next_chunk = asyncio.create_task(provider_iterator.__anext__())
+                    finally:
+                        website_wire.current.reset(wire_token)
+                        _attempt_context.reset(attempt_token)
                 self._next_chunk = next_chunk
                 cancel_waiter = _create_cancel_waiter(
                     self.request.cancel_token,
@@ -879,6 +893,7 @@ class ModelGatewaySession:
         if self._closed:
             return
         self._closed = True
+        self._website_wire.clear()
         pending = [task for task in (self._acquire_task, self._routing_task) if task is not None]
         for task in pending:
             task.cancel()

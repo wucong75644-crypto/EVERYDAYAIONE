@@ -259,7 +259,7 @@ class ChatContextMixin:
 
         try:
             messages, state = await compress_messages_if_needed(
-                messages, conv_source="web",
+                messages, conv_source="web", summary_scope=(getattr(self, "org_id", None), getattr(self, "user_id", None), conversation_id),
             )
             if state != "NORMAL":
                 logger.debug(
@@ -277,7 +277,8 @@ class ChatContextMixin:
         return await get_context_summary(self.db, conversation_id, prefetched)
 
     async def _update_summary_if_needed(
-        self, conversation_id: str
+        self, conversation_id: str, *, user_id=None
     ) -> None:
         """检查并更新对话摘要（fire-and-forget）—— 委托 summary_manager."""
-        await update_summary_if_needed(self.db, conversation_id)
+        scope = (getattr(self, "org_id", None), user_id, conversation_id) if user_id else None
+        await update_summary_if_needed(self.db, conversation_id, summary_scope=scope)
