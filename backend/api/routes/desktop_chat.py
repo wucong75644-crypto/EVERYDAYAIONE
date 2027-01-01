@@ -254,9 +254,10 @@ def chat_router(*, catalog, provider):
             if kie:
                 from services.desktop_kie_cache import plan_cache
                 branches = request.headers.getlist('X-Cache-Branch')
+                decision = args['_kie_decision'] = dict(scope='none', reason='invalid_branch')
                 if len(branches) <= 1 and request.headers.get('Idempotency-Key'):
                     ticket = await plan_cache(model.model_id, args, actor, branches[0] if branches else None,
-                                              request.headers['Idempotency-Key'])
+                                              request.headers['Idempotency-Key'], diagnostic=decision)
                     if ticket is not None:
                         args['_kie_cache'] = ticket
             # Bound native token pricing against the configured provider window.
@@ -270,6 +271,8 @@ def chat_router(*, catalog, provider):
             desktop_workspace_inputs.check_deadline(request)
             op = await reserve(request, actor, model.alias, model.model_id,
                                payload, maximum)
+            if kie:
+                args['_kie_order'] = op.request_id
             completion = Completion(op.request_id, body)
             await op.dispatch()
             if type(session) in (ModelGatewaySession, KieSession) and session.request.dispatch_evidence is evidence:

@@ -112,5 +112,32 @@ async def stream_kie(model_id, api_key, args):
     if matched:
         await plan.ticket.finish(usage['prompt_tokens'], usage['prompt_tokens_details'] or {})
     chunk = StreamChunk(finish_reason=output.finish, credits_consumed=amount, **usage)
-    record_usage(model_id, output.protocol, chunk, desktop=True, kie_credits=amount)
+    def diagnostic(read, write):
+        from uuid import UUID
+        from services.desktop_kie_usage import cache_sources
+
+        # Only the server-issued order UUID and fixed labels. Never serialize args.
+        info = args.get('_kie_decision', {})
+        requested = matched and bool(plan)
+        scope = info.get('scope', 'none')
+        reason = info.get('reason', 'unavailable')
+        if output_type is ResponsesOutput:
+            scope, reason = 'provider', 'automatic'
+        elif output_type is GeminiOutput:
+            scope, reason = 'none', 'unsupported'
+        elif plan is not None and not matched:
+            reason = 'wire_recheck_failed'
+        read_source, write_source = cache_sources(output)
+        outcome = ('cache_hit' if read else 'cache_created' if write else
+                   'usage_unavailable' if read is None else 'cache_miss' if requested
+                   or output_type is ResponsesOutput else 'no_write_requested')
+        result = dict(request_id=str(UUID(str(args['_kie_order']))), scope=scope,
+                      reason=reason, write_requested=requested, read_source=read_source,
+                      write_source=write_source, outcome=outcome)
+        if 'public_reason' in info:
+            result['public_reason'] = info['public_reason']
+        return result
+
+    record_usage(model_id, output.protocol, chunk, desktop=True, kie_credits=amount,
+                 cache_decision=diagnostic if args.get('_kie_order') else None)
     yield chunk

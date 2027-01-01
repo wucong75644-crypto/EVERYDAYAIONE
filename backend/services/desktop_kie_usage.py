@@ -22,6 +22,56 @@ def _claude_write(usage):
     return None
 
 
+def _counter(candidates):
+    """Prefer the first present field. A reported zero is authoritative."""
+    found = [(origin, _count(obj[key])) for origin, obj, key in candidates if key in obj]
+    if not found:
+        return None, 'missing'
+    source, value = found[0]
+    if value is None:
+        return None, 'invalid'
+    if any(n != value for _, n in found[1:]):
+        source = 'conflict'
+    return value, source
+
+
+def _inclusive(usage, protocol, prompt):
+    chat = _nested(usage, 'prompt_tokens_details')
+    reads = [('prompt_tokens_details', chat, 'cached_tokens')]
+    writes = [('prompt_tokens_details', chat, 'cache_write_tokens')]
+    if protocol == 'kie.responses':
+        native = _nested(usage, 'input_tokens_details')
+        reads.insert(0, ('input_tokens_details', native, 'cached_tokens'))
+        writes.insert(0, ('input_tokens_details', native, 'cache_write_tokens'))
+        reads.extend([('usage', usage, 'cached_tokens'), ('usage', usage, 'cache_read_input_tokens')])
+        writes.extend([('usage', usage, 'cache_write_tokens'), ('usage', usage, 'cache_creation_input_tokens')])
+    read, rs = _counter(reads)
+    write, ws = _counter(writes)
+    if (read or 0) + (write or 0) > prompt:
+        # Invalid details must not change the bill or become a reported zero.
+        return None, None, ('invalid', 'invalid')
+    return read, write, (rs, ws)
+
+
+def cache_sources(output):
+    """Diagnostic labels only. No provider-defined keys or values enter logs."""
+    usage = output.usage
+    if not isinstance(usage, dict):
+        return 'invalid', 'invalid'
+    if output.protocol == 'kie.messages':
+        _, read_source = _counter([('usage', usage, 'cache_read_input_tokens')])
+        if _count(usage.get('cache_creation_input_tokens')) is not None:
+            return read_source, 'usage'
+        if _claude_write(usage) is not None:
+            return read_source, 'cache_creation'
+        present = 'cache_creation_input_tokens' in usage or 'cache_creation' in usage
+        return read_source, 'invalid' if present else 'missing'
+    prompt = _count(output.tokens()[0])
+    if prompt is None:
+        return 'invalid', 'invalid'
+    return _inclusive(usage, output.protocol, prompt)[2]
+
+
 def normalize(output):
     usage = output.usage
     prompt, completion = output.tokens()
@@ -34,12 +84,7 @@ def normalize(output):
         # include cache hits in their top-level input totals.
         prompt += (read or 0) + (write or 0)
     else:
-        # Some Responses receipts use Chat Completions aliases. Prefer native
-        # counters (including zero) per field; never add duplicate aliases.
-        fallback = _nested(usage, 'prompt_tokens_details')
-        native = _nested(usage, 'input_tokens_details') if output.protocol == 'kie.responses' else {}
-        read = _count(native.get('cached_tokens', fallback.get('cached_tokens')))
-        write = _count(native.get('cache_write_tokens', fallback.get('cache_write_tokens')))
+        read, write, _ = _inclusive(usage, output.protocol, prompt)
     if not prompt + completion or _count(prompt + completion) is None:
         raise ValueError('Invalid KIE usage')
     inputs = {}

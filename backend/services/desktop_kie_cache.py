@@ -19,17 +19,20 @@ _DYNAMIC = re.compile(
 )
 
 
-def _prefix(args):
+def _prefix(args, diagnostic=None):
     # Use wire order, including tool schemas, without copying user/media history.
     system = []
     for message in args['messages']:
         if message['role'] != 'system':
             break
         system.append(message['content'])
-    if sum(map(len, system)) < 8192:
+    length = sum(map(len, system))
+    if length < 8192:
+        if diagnostic is not None:
+            diagnostic.update(reason='insufficient_prefix')
         return None
     # Bound the extra inspection work, not the model's input length.
-    if sum(map(len, system)) > 256_000:
+    if length > 256_000:
         return None
     data = json.dumps([system, args.get('tools'), args.get('tool_choice')],
                       ensure_ascii=False, separators=(',', ':'))
@@ -89,28 +92,41 @@ class CachePlan:
         return True
 
 
-async def plan_cache(model, args, actor, branch, observation_id):
+async def plan_cache(model, args, actor, branch, observation_id, *, diagnostic=None):
+    # Only fixed decisions leave this function, never identifiers or prefix data.
+    if diagnostic is None:
+        diagnostic = {}
+    diagnostic.update(scope='none', reason='disabled')
     if (not allow_paid_write('kie', model) or not actor.org_id
             or not actor.user_id or not observation_id):
         return None
     if branch is not None and (not isinstance(branch, str) or not _BRANCH.fullmatch(branch)):
+        diagnostic.update(reason="invalid_branch")
         return None
     spec = KIE_CHATS[model]
     # Compare against the observed ordinary Messages baseline for one future reuse.
     if not beneficial(spec.input_rate, spec.explicit_write_rate, spec.explicit_read_rate, 1):
+        diagnostic.update(reason="not_economical")
         return None
     org = str(actor.org_id)
     public = _public_scope(org, model, args)
     if public is not None:
         # Observation, suspension or contention must never turn into a private write.
         ticket = await enterprise_cache.reserve_public(public, actor.user_id, observation_id)
+        diagnostic.update(scope='public', reason=getattr(ticket, 'reason', 'unavailable'))
         return CachePlan('', ticket, public, org)
     # A legacy caller has no stable identity for private history.
+    first = args['messages'][0]
+    short = first['role'] != 'system' or len(first['content']) < 8192
+    diagnostic.update(public_reason='insufficient_prefix' if short else 'unapproved_prefix')
     if branch is None:
+        diagnostic.update(reason='missing_branch')
         return None
-    prefix = _prefix(args)
+    diagnostic.update(scope='personal', reason='unstable_or_oversized')
+    prefix = _prefix(args, diagnostic)
     if prefix is None:
         return None
     scope = ('desktop', str(actor.org_id), str(actor.user_id), branch, model, 'kie.messages')
     ticket = await reserve(scope, prefix, observation_id=observation_id, observe_usage=True)
+    diagnostic.update(reason=getattr(ticket, 'reason', 'unavailable'))
     return CachePlan(prefix, ticket)

@@ -23,16 +23,16 @@ def public_details(receipt) -> dict:
     return result
 
 
-def record_usage(model: str, protocol: str, receipt, *, desktop: bool, kie_credits=None):
+def record_usage(model: str, protocol: str, receipt, *, desktop: bool, kie_credits=None, cache_decision=None):
     """Count zero-hit receipts. Unknown fields stay null, never implicitly zero."""
     try:
-        _emit(model, protocol, receipt, desktop, kie_credits)
+        _emit(model, protocol, receipt, desktop, kie_credits, cache_decision)
     except Exception:
         # A diagnostic failure must not change settlement or retry a paid call.
         return
 
 
-def _emit(model, protocol, receipt, desktop, kie_credits):
+def _emit(model, protocol, receipt, desktop, kie_credits, cache_decision):
     from services.adapters.factory import get_model_config
     from services import model_gateway
 
@@ -66,4 +66,9 @@ def _emit(model, protocol, receipt, desktop, kie_credits):
                cache_creation_input_tokens=write, uncached_tokens=normal,
                reasoning_tokens=details.get("completion_tokens_details", {}).get("reasoning_tokens"),
                kie_credits=credit)
+    if cache_decision is not None and desktop and protocol.startswith("kie."):
+        try:
+            row["cache_decision"] = cache_decision(read, write)
+        except Exception:
+            pass  # Always preserve the original aggregate counters.
     logger.info("LLM_CACHE_USAGE {}", json.dumps(row, separators=(",", ":")))

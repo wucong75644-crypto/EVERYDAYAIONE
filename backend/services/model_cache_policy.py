@@ -12,14 +12,14 @@ _ADMIT = """
 local k = KEYS[1]
 if redis.call('HGET',k,'pause') then
   redis.call('EXPIRE',k,3600)
-  return 0
+  return -1
 end
-if redis.call('HGET',k,'owner') then return 0 end
+if redis.call('HGET',k,'owner') then return -2 end
 if redis.call('HGET',k,'prefix') ~= ARGV[1] then
   redis.call('HSET',k,'prefix',ARGV[1],'seen',0,'observed',0)
 end
 if ARGV[3] ~= '' then
-  if redis.call('HGET',k,'last') == ARGV[3] or redis.call('HGET',k,'prior') == ARGV[3] then return 0 end
+  if redis.call('HGET',k,'last') == ARGV[3] or redis.call('HGET',k,'prior') == ARGV[3] then return -3 end
   redis.call('HSET',k,'prior',redis.call('HGET',k,'last') or '', 'last',ARGV[3])
 end
 local n = redis.call('HINCRBY',k,'seen',1)
@@ -106,6 +106,8 @@ class Ticket:
     owner: str = ''
     observer: str = ''
 
+    reason: str = 'unavailable'
+
     async def abandon(self):
         """Only before dispatch. A lost post-dispatch receipt must retain the lock."""
         client, self.redis = self.redis, None
@@ -150,7 +152,10 @@ async def reserve(scope: tuple[str, ...], prefix: str, *, observation_id='', obs
             state = await client.eval(_ADMIT, 1, key, digest, owner,
                                       _digest(observation_id) if observation_id else '', int(observe_usage))
         if state in (1, 2):
-            return Ticket(state == 2, client, key, digest, owner if state == 2 else '', observer)
+            return Ticket(state == 2, client, key, digest, owner if state == 2 else '', observer,
+                          'eligible' if state == 2 else 'insufficient_reuse')
+        return Ticket(reason={-1: 'temporarily_suspended', -2: 'concurrent_write',
+                              -3: 'duplicate_order'}.get(state, 'unavailable'))
     except Exception:
         logger.warning('Cache admission unavailable; using ordinary input')
     return Ticket()
