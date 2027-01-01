@@ -38,6 +38,10 @@ class DesktopRecovery:
                     # The phase lock prevents a late dispatch from authorizing an external call.
                     if await asyncio.to_thread(self.ledger.release_unsubmitted, actor):
                         continue
+                elif row.get('chat_due'):
+                    if await asyncio.to_thread(self.ledger.expire_kie_hold, actor):
+                        logger.warning('Desktop KIE hold expired | request_id={}', actor.request_id)
+                        continue
                 elif row.get('route') == '/api/v1/videos/generations':
                     if self.videos and row['provider_id']:
                         from services.desktop_video import reconcile_video
@@ -48,7 +52,10 @@ class DesktopRecovery:
                     continue
             except Exception:
                 logger.warning('Desktop recovery failed | request_id={}', actor.request_id)
-            await asyncio.to_thread(self.ledger.defer, actor)
+            try:
+                await asyncio.to_thread(self.ledger.defer, actor)
+            except Exception:
+                logger.warning('Desktop recovery defer failed | request_id={}', actor.request_id)
             unresolved.append(actor.request_id)
         if unresolved:
             logger.warning('Desktop orders pending reconciliation | request_ids={}', unresolved)

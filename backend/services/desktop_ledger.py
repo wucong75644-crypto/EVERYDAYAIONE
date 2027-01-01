@@ -13,6 +13,8 @@ from services.desktop_video_price import VERSION as VIDEO_VERSION
 from services.desktop_receipt_usage import METRICS, organization_usage, public_usage
 
 _MICROS = 1_000_000
+_KIE_HOLD = 'Desktop KIE chat hold v1 1h'
+_CHAT = '/api/v1/chat/completions'
 
 
 def _prepare_carry(cur, actor):
@@ -145,7 +147,8 @@ class DesktopLedger:
                 code = ('idempotency_conflict' if digest != old['payload_hash'] else
                         'request_in_progress' if old['actual'] is None else 'request_already_completed')
                 raise InferenceError(409, code, '请核对原请求', request_id=str(old['id']))
-            if route == '/api/v1/chat/completions' and model_id in KIE_CHATS:
+            kie_chat = route == _CHAT and model_id in KIE_CHATS
+            if kie_chat:
                 _prepare_carry(cur, actor)
             cur.execute("""UPDATE users SET credits=credits-%s,updated_at=now()
                          WHERE id=%s AND credits>=%s RETURNING credits""",
@@ -155,8 +158,9 @@ class DesktopLedger:
             # NULL excludes pending operations from cleanup_expired_credit_locks().
             cur.execute("""INSERT INTO credit_transactions
                 (id,task_id,user_id,org_id,amount,type,status,reason,expires_at)
-                VALUES (%s,%s,%s,%s,%s,'lock','pending','Desktop inference',NULL)""",
-                        (tx, actor.request_id, actor.user_id, actor.org_id, maximum))
+                VALUES (%s,%s,%s,%s,%s,'lock','pending',%s,NULL)""",
+                        (tx, actor.request_id, actor.user_id, actor.org_id, maximum,
+                         _KIE_HOLD if kie_chat else 'Desktop inference'))
         if image is not None:
             publish_image(self.redis, actor)
             return dict(request_id=str(actor.request_id), phase='queued', actual=None)
@@ -323,14 +327,39 @@ class DesktopLedger:
             self._member(cur, actor, admin=True)
             return organization_usage(cur, actor.org_id, since, until)
 
+    def expire_kie_hold(self, actor):
+        """Company absorbs unresolved cost. Race settlement under its original locks."""
+        with self._cursor(actor) as cur:
+            cur.execute("SELECT id FROM users WHERE id=%s FOR UPDATE", (actor.user_id,))
+            row = self._row(cur, actor)
+            if (row['actual'] is not None or row['route'] != _CHAT or row['image_async']
+                    or row['model_id'] not in KIE_CHATS or row['provider_id'] is not None
+                    or row['usage'] != {} or row['phase'] not in ('submitting', 'unknown')):
+                return False
+            # Only reservations made under the new policy. Never enlist generic lock expiry.
+            cur.execute("""SELECT id FROM credit_transactions
+                        WHERE id=%s AND type='lock' AND status='pending' AND reason=%s
+                        AND expires_at IS NULL AND %s <= now()-interval '1 hour' FOR UPDATE""",
+                        (row['tx_id'], _KIE_HOLD, row['created_at']))
+            if not cur.fetchone():
+                return False
+            return self._settle_row(cur, actor, row, 0, {}, 'refunded', False)
+
     def pending(self, seconds, limit=100):
         if seconds < 0 or not 1 <= limit <= 500:
             raise ValueError('Invalid reconciliation window')
         with _scoped_cursor(self.pool, DatabaseScope(None, None, Kind.WORKER)) as cur:
-            cur.execute("""SELECT id,user_id,org_id,phase,model_id,provider_id,maximum,route
+            cur.execute("""SELECT id,user_id,org_id,phase,model_id,provider_id,maximum,route,
+                        (route='/api/v1/chat/completions' AND provider_id IS NULL
+                         AND phase IN ('unknown','submitting')
+                         AND created_at <= now()-interval '1 hour') AS chat_due
                         FROM desktop_inference WHERE actual IS NULL
                         AND (NOT image_async OR (phase IN ('unknown','submitting') AND provider_id IS NULL))
-                        AND updated_at < now()-make_interval(secs=>%s)
+                        AND (updated_at < now()-make_interval(secs=>%s)
+                             OR (route='/api/v1/chat/completions' AND provider_id IS NULL
+                                 AND phase IN ('unknown','submitting')
+                                 AND updated_at < created_at + interval '1 hour'
+                                 AND created_at <= now()-interval '1 hour'))
                         ORDER BY updated_at,id LIMIT %s""", (seconds, limit))
             return [(Principal(str(r['org_id']), str(r['user_id']), str(r['id'])), r)
                     for r in cur.fetchall()]

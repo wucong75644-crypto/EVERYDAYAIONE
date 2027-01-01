@@ -1,8 +1,13 @@
 """Single-attempt KIE desktop transport. No prompt, link or response logging."""
 import asyncio
 import json
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from decimal import Decimal, InvalidOperation
+
+from uuid import UUID
+
+import httpx
+from loguru import logger
 
 from services.adapters.kie.client import KieClient
 from services.adapters.types import StreamChunk
@@ -12,6 +17,7 @@ from services.desktop_kie_usage import normalize
 from services.desktop_kie_messages import build_payload
 from services.desktop_kie_output import ClaudeOutput, GeminiOutput, ResponsesOutput
 from services.model_cache_usage import record_usage
+from services.model_gateway import ModelGatewayTimeoutError
 from services.model_tool_offer import stream_with_offer
 
 _ROUTES = {
@@ -25,6 +31,59 @@ _REJECTED = {400, 401, 402, 403, 404, 413, 415, 422, 429}
 
 class KieRejected(Exception):
     """Explicit pre-execution refusal. Network or billing ambiguity must never map here."""
+
+
+class KieNotConnected(Exception):
+    """The sole desktop HTTP attempt failed before it could send a request."""
+
+
+class KieConnectionTimeout(ModelGatewayTimeoutError):
+    """Preserve the gateway timeout contract and explicit pre-send evidence."""
+
+
+@asynccontextmanager
+async def _desktop_stream(model, api_key, protocol, path, payload, headers, order):
+    # This override belongs only to desktop chat. KIE media and website
+    # requests retain their original client defaults.
+    timeout = httpx.Timeout(connect=15.0, read=KieClient.STREAM_TIMEOUT, write=10.0, pool=5.0)
+    stage = 'connect'
+
+    async def trace(event, _info):
+        nonlocal stage
+        # Once headers may have left the client no later transport failure
+        # (even one named ConnectTimeout) is evidence of an unsent operation.
+        if stage == 'connect' and ('.send_request_' in event or '.receive_response_' in event):
+            stage = 'request'
+
+    try:
+        async with KieClient(api_key, timeout=KieClient.STREAM_TIMEOUT) as kie:
+            client = await kie._get_client()
+            async with stream_with_offer(client, protocol, 'POST', path, json=payload,
+                                         headers=headers, timeout=timeout, follow_redirects=False,
+                                         extensions={'trace': trace}) as response:
+                stage = 'response'
+                yield response
+    except httpx.TransportError as exc:
+        unsent = stage == 'connect' and isinstance(
+            exc, (httpx.ConnectTimeout, httpx.ConnectError, httpx.PoolTimeout))
+        if unsent and isinstance(exc, httpx.PoolTimeout):
+            stage = 'pool'
+        elif not unsent and stage == 'connect':
+            stage = 'request'
+        try:
+            request_id = str(UUID(str(order)))
+        except ValueError:
+            request_id = 'unknown'
+        logger.warning(
+            'Desktop KIE transport failed | request_id={} model={} stage={} error={} unsent={}',
+            request_id, model, stage, type(exc).__name__, unsent,
+        )
+        if not unsent:
+            raise
+        if isinstance(exc, httpx.TimeoutException):
+            seconds = timeout.pool if stage == 'pool' else timeout.connect
+            raise KieConnectionTimeout(model, seconds, stage) from None
+        raise KieNotConnected() from None
 
 
 def _json(raw):
@@ -87,30 +146,28 @@ async def stream_kie(model_id, api_key, args):
         await plan.ticket.abandon()
     first = True
     amount = None
-    async with KieClient(api_key, timeout=KieClient.STREAM_TIMEOUT) as kie:
-        client = await kie._get_client()
-        async with stream_with_offer(client, output.protocol, 'POST', path, json=payload,
-                                     headers=headers) as response:
-            if response.status_code in _REJECTED:
-                raise KieRejected()
-            if response.status_code != 200:
-                raise ValueError('KIE response unavailable')
-            async with aclosing(_events(response)) as events:
-                async for event in events:
-                    _check_event(event, first)
-                    first = False
-                    for chunk in output.consume(event):
-                        yield chunk
-                    response_body = event.get('response') or {}
-                    message = event.get('message') or {}
-                    for obj in (event, response_body, message, event.get('usage'),
-                                response_body.get('usage') if isinstance(response_body, dict) else None,
-                                message.get('usage') if isinstance(message, dict) else None):
-                        if isinstance(obj, dict) and 'credits_consumed' in obj:
-                            charge = _charge(obj['credits_consumed'])
-                            if amount is not None and amount != charge:
-                                raise ValueError('Conflicting KIE credits')
-                            amount = charge
+    async with _desktop_stream(model_id, api_key, output.protocol, path, payload, headers,
+                               args.get('_kie_order')) as response:
+        if response.status_code in _REJECTED:
+            raise KieRejected()
+        if response.status_code != 200:
+            raise ValueError('KIE response unavailable')
+        async with aclosing(_events(response)) as events:
+            async for event in events:
+                _check_event(event, first)
+                first = False
+                for chunk in output.consume(event):
+                    yield chunk
+                response_body = event.get('response') or {}
+                message = event.get('message') or {}
+                for obj in (event, response_body, message, event.get('usage'),
+                            response_body.get('usage') if isinstance(response_body, dict) else None,
+                            message.get('usage') if isinstance(message, dict) else None):
+                    if isinstance(obj, dict) and 'credits_consumed' in obj:
+                        charge = _charge(obj['credits_consumed'])
+                        if amount is not None and amount != charge:
+                            raise ValueError('Conflicting KIE credits')
+                        amount = charge
     if amount is None or not output.finish:
         raise ValueError('Missing KIE receipt')
     usage = normalize(output)
@@ -120,7 +177,6 @@ async def stream_kie(model_id, api_key, args):
         await plan.ticket.finish(usage['prompt_tokens'], usage['prompt_tokens_details'] or {})
     chunk = StreamChunk(finish_reason=output.finish, credits_consumed=amount, **usage)
     def diagnostic(read, write):
-        from uuid import UUID
         from services.desktop_kie_usage import cache_sources
 
         # Only the server-issued order UUID and fixed labels. Never serialize args.
