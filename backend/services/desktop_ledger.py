@@ -10,9 +10,8 @@ from services.desktop_image_events import image_statuses, publish_image, recover
 from services.desktop_inference import InferenceError, Principal
 from services.desktop_kie_models import KIE_CHATS, valid_cost
 from services.desktop_video_price import VERSION as VIDEO_VERSION
+from services.desktop_receipt_usage import METRICS, organization_usage, public_usage
 
-METRICS = frozenset(('videos', 'images', 'prompt_tokens', 'completion_tokens', 'total_tokens',
-                     'input_tokens', 'output_tokens'))
 _MICROS = 1_000_000
 
 
@@ -49,6 +48,8 @@ def _apply_carry(cur, actor, cost, maximum, usage):
 
 
 def _public(row):
+    if 'usage' in row:
+        row['usage'] = public_usage(row['usage'])
     if row.pop('image_async') and row['actual'] is None:
         row['phase'] = 'queued' if row['phase'] == 'reserved' else 'running'
     return row
@@ -320,13 +321,7 @@ class DesktopLedger:
     def usage(self, actor, since, until):
         with self._cursor(actor, Kind.RUNTIME_ADMIN) as cur:
             self._member(cur, actor, admin=True)
-            cur.execute("""SELECT user_id,alias,model_id,phase,count(*) requests,
-                        sum(actual) credits, sum((usage->>'total_tokens')::bigint) tokens,
-                        sum((usage->>'images')::bigint) images, sum((usage->>'videos')::bigint) videos
-                        FROM desktop_inference WHERE org_id=%s AND created_at>=%s AND created_at<%s
-                        GROUP BY user_id,alias,model_id,phase ORDER BY user_id,alias,model_id,phase""",
-                        (actor.org_id, since, until))
-            return cur.fetchall()
+            return organization_usage(cur, actor.org_id, since, until)
 
     def pending(self, seconds, limit=100):
         if seconds < 0 or not 1 <= limit <= 500:

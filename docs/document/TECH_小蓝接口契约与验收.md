@@ -1,6 +1,10 @@
 # XL-01 小蓝接口契约与验收
 
-## v1.10.0-rc.1 小蓝 KIE 聊天与小额结算（本地候选）
+## 2027-01-01 缓存兼容扩展（本地候选）
+
+[小蓝联调交接](TECH_小蓝联调交接.md)与 [OpenAPI](xiaolan-openapi.json)定义聊天接口可选的 `X-Cache-Branch`、输入缓存及输出思考明细。仅复用原订单 usage JSON 保存缓存读写和思考三个可选非负整数，旧单不回填。查单与幂等键找回返回嵌套明细，网站企业 owner/admin 使用 GET /api/org/desktop/usage 查看员工分组汇总。省略分支头仅能参与已审核的企业公共前缀，重复或非法头禁止显式写入。沿用 [XL-01 的用量及费用口径](XL-01_缓存优化交接.md)。下表为普通路径。Haiku 5.5 按样本估算写入 15、读取 1 credits/百万 Token，官方未确认。仅显式写入时按 18 预留（含 20% 安全余量），输出预算 420 时由 13 变为 19 积分，未指定时由 20 变为 26 积分。实际按 credits_consumed 结算。Sonnet 符合显式写入条件时计入每百万 200 的输入预留上限，对应 420 输出预算预留 201 积分，未指定时预留 303 积分。费用仍以实际回执为准。
+
+## v1.10.0-rc.1 小蓝 KIE 聊天与小额结算
 
 本节和[联调样例](TECH_小蓝联调交接.md)补充 v1.9 的聊天目录与订单回执。旧版示例中的模型列表不代表完整目录。仍使用[原有 OpenAPI 路径](xiaolan-openapi.json)，不改网站、千问默认选择、其他渠道的模型计价或生图和视频生成规则。
 
@@ -190,7 +194,7 @@ confirmed 且 result_ready=true 表示可尝试 GET /api/v1/images/{request_id}�
 
 `GET /api/v1/models` 只向有权访问的员工列出模型。分别读取 capabilities.vision 与 capabilities.video_input，仅布尔 true 可用。两者均开启才允许混合输入。不要从模型名、bootstrap 的生图或视频生成权限推断输入能力。别名、工具、思考模式和原有订阅规则不变。其余模型未新增视觉能力。能力变化后须重新检查整段历史。
 
-`POST /api/v1/chat/completions` 沿用公司登录、组织头、幂等键和 JSON。仅 user 可将 content 改为 1–64 段数组。以下为结构示意，尖括号替换为完整标准 Base64，无空白、换行或外部 URL。
+`POST /api/v1/chat/completions` 沿用公司登录、组织头、幂等键和 JSON。user 可传 1–64 段多模态内容，system 可传 1–64 段纯文本并按顺序无分隔拼接。以下为结构示意，尖括号替换为完整标准 Base64，无空白、换行或外部 URL。
 
 ```json
 {

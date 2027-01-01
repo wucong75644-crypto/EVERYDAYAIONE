@@ -40,32 +40,10 @@ def chat_messages(messages: list[dict], *, cache: bool | None) -> list[dict]:
     for message in normalize_chat_messages(wire_messages(messages)):
         item = {k: copy.deepcopy(v) for k, v in message.items()
                 if k in {"role", "content", "tool_calls", "tool_call_id", "name", "reasoning_content"}}
-        if cache is False and isinstance(item.get("content"), list):
+        if isinstance(item.get("content"), list):
             item["content"] = [{k: v for k, v in p.items() if k != "cache_control"}
                                for p in item["content"]]
         result.append(item)
-    if cache:
-        # Qwen merges system messages; keep the existing system boundary, then
-        # cache complete history at the latest user message (at most four markers).
-        markers = sum(1 for m in result if isinstance(m.get("content"), list)
-                      for p in m["content"] if p.get("cache_control"))
-        candidates = []
-        if markers == 0:
-            candidates.extend(m for m in result[:1] if m.get("role") == "system")
-        user = next((m for m in reversed(result) if m.get("role") == "user"), None)
-        if user is not None:
-            candidates.append(user)
-        for message in candidates:
-            if markers >= 4:
-                break
-            content = message.get("content")
-            if isinstance(content, str) and content:
-                content = message["content"] = [{"type": "text", "text": content}]
-            if isinstance(content, list):
-                text = next((p for p in reversed(content) if p.get("type") == "text"), None)
-                if text is not None and not text.get("cache_control"):
-                    text["cache_control"] = {"type": "ephemeral"}
-                    markers += 1
     return result
 
 
@@ -130,17 +108,16 @@ def response_tools(tools: list[dict], builtins: tuple[str, ...]) -> list[dict]:
 
 
 def usage_fields(usage: dict, *, responses: bool) -> dict:
-    details = usage.get("input_tokens_details" if responses else "prompt_tokens_details") or {}
-    creation = details.get("cache_creation_input_tokens", usage.get("cache_creation_input_tokens"))
-    if creation is None and responses:
-        # Bailian reports explicit Session-cache writes inside each billing step.
-        creation = sum((step.get("prompt_tokens_details") or {}).get("cache_creation_input_tokens", 0) or 0
-                       for step in usage.get("x_details") or [])
+    from .cache_usage import cache_details, reasoning_details
+
+    details = cache_details(usage, responses=responses)
     return {
         "prompt_tokens": usage.get("input_tokens" if responses else "prompt_tokens", 0) or 0,
         "completion_tokens": usage.get("output_tokens" if responses else "completion_tokens", 0) or 0,
         "cached_tokens": details.get("cached_tokens", 0) or 0,
-        "cache_creation_input_tokens": creation or 0,
+        "cache_creation_input_tokens": details.get("cache_creation_input_tokens", 0),
+        "prompt_tokens_details": details or None,
+        "completion_tokens_details": reasoning_details(usage, responses=responses) or None,
         "builtin_tool_usage": {name: value["count"] for name, value in (usage.get("x_tools") or {}).items()
                                if name in {"web_search", "web_extractor"} and isinstance(value, dict)
                                and type(value.get("count")) is int and value["count"] >= 0},
@@ -222,6 +199,8 @@ class ResponseStream:
 
     def consume(self, event: dict) -> list[StreamChunk]:
         kind = event.get("type", "")
+        if self.finished and kind in {"response.completed", "response.incomplete"}:
+            return []
         index = event.get("output_index", 0)
         if kind in {"error", "response.failed"}:
             response = event.get("response") or {}

@@ -364,8 +364,10 @@ async def prepare_chat_stream(
 
     model_gateway = get_model_gateway().open_chat(
         ModelCallRequest(
+            usage_kind="website_chat",
             model_id=model_id,
             org_id=handler.org_id,
+            cache_scope=tuple(str(x or "") for x in (handler.org_id, user_id, conversation_id)),
             db=handler.db,
             task_id=task_id,
             request_id=model_request_id,
