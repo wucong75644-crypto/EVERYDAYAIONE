@@ -138,6 +138,9 @@
       "ChatRequest": {
         "additionalProperties": false,
         "properties": {
+          "cache_control": {
+            "description": "兼容旧客户端，服务端忽略该提示，不向供应商透传。"
+          },
           "max_completion_tokens": {
             "anyOf": [
               {
@@ -175,6 +178,17 @@
             "minLength": 1,
             "title": "Model",
             "type": "string"
+          },
+          "prompt_cache_key": {
+            "description": "兼容旧客户端，服务端忽略该提示，不向供应商透传。"
+          },
+          "prompt_cache_retention": {
+            "description": "兼容旧客户端，服务端忽略该提示，不向供应商透传。"
+          },
+          "store": {
+            "const": false,
+            "description": "仅接受 false，忽略该值。不支持 previous_response_id。",
+            "type": "boolean"
           },
           "stream": {
             "default": false,
@@ -229,13 +243,13 @@
                 "items": {
                   "$ref": "#/components/schemas/Tool"
                 },
-                "minItems": 1,
                 "type": "array"
               },
               {
                 "type": "null"
               }
             ],
+            "description": "空数组与未传工具等价，未定义工具时不能指定 tool_choice。",
             "title": "Tools"
           }
         },
@@ -744,6 +758,9 @@
       "ImagePart": {
         "additionalProperties": false,
         "properties": {
+          "cache_control": {
+            "description": "兼容旧客户端，服务端忽略该提示，不向供应商透传。"
+          },
           "image_url": {
             "anyOf": [
               {
@@ -807,7 +824,52 @@
       },
       "Message": {
         "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "role": {
+                  "const": "system"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "content": {
+                  "items": {
+                    "$ref": "#/components/schemas/TextPart"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "role": {
+                  "enum": [
+                    "assistant",
+                    "tool"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "content": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          }
+        ],
         "properties": {
+          "cache_control": {
+            "description": "兼容旧客户端，服务端忽略该提示，不向供应商透传。"
+          },
           "content": {
             "anyOf": [
               {
@@ -843,6 +905,7 @@
                 "type": "null"
               }
             ],
+            "description": "system 可用字符串或 1–64 个纯 text 段，依次无分隔拼接。仅 user 可传图片与视频。assistant 和 tool 不接受数组。",
             "title": "Content"
           },
           "role": {
@@ -1151,6 +1214,9 @@
       "TextPart": {
         "additionalProperties": false,
         "properties": {
+          "cache_control": {
+            "description": "兼容旧客户端，服务端忽略该提示，不向供应商透传。"
+          },
           "text": {
             "minLength": 1,
             "title": "Text",
@@ -1172,6 +1238,9 @@
       "Tool": {
         "additionalProperties": false,
         "properties": {
+          "cache_control": {
+            "description": "兼容旧客户端，服务端忽略该提示，不向供应商透传。"
+          },
           "function": {
             "$ref": "#/components/schemas/Definition"
           },
@@ -1402,6 +1471,9 @@
       "VideoPart": {
         "additionalProperties": false,
         "properties": {
+          "cache_control": {
+            "description": "兼容旧客户端，服务端忽略该提示，不向供应商透传。"
+          },
           "type": {
             "const": "video_url",
             "title": "Type",
@@ -2678,7 +2750,7 @@
     },
     "/api/desktop/requests/lookup": {
       "get": {
-        "description": "按原 POST 的完整路径和幂等键找回本人原单，不发起推理。actual 是本次从余额扣除的整数积分，未结算为 null。KIE 聊天按供应商实耗 1:1 累计，满 1 分才扣整分。confirmed 且 actual=0 也可能产生费用，详见 usage 中两个可选的 KIE 字段。图片队列订单返回 queued / running 和 actual=null，或 confirmed / released / refunded 和实际积分。",
+        "description": "按原 POST 的完整路径和幂等键找回本人原单，不发起推理。actual 是本次从余额扣除的整数积分，未结算为 null。KIE 聊天按供应商实耗 1:1 累计，满 1 分才扣整分。confirmed 且 actual=0 也可能产生费用，详见 usage 中两个可选的 KIE 字段。聊天订单可返回与聊天 usage 同结构的缓存与思考计数，缺报及旧记录不补零。图片队列订单返回 queued / running 和 actual=null，或 confirmed / released / refunded 和实际积分。",
         "operationId": "lookup_api_desktop_requests_lookup_get",
         "parameters": [
           {
@@ -2732,6 +2804,19 @@
                     },
                     "usage": {
                       "properties": {
+                        "completion_tokens": {
+                          "type": "integer"
+                        },
+                        "completion_tokens_details": {
+                          "description": "思考 Token 为输出明细，不重复加总。缺报字段省略。",
+                          "properties": {
+                            "reasoning_tokens": {
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "type": "object"
+                        },
                         "kie_carry_micros": {
                           "description": "该笔结算后同企业同员工四款 KIE 聊天共享的余数快照，1,000,000 单位为 1 积分。",
                           "maximum": 999999,
@@ -2741,6 +2826,26 @@
                         "kie_cost_micros": {
                           "description": "该笔 KIE 聊天的实际费用，1,000,000 单位为 1 积分。",
                           "minimum": 0,
+                          "type": "integer"
+                        },
+                        "prompt_tokens": {
+                          "type": "integer"
+                        },
+                        "prompt_tokens_details": {
+                          "description": "缓存读取和写入均已计入输入，缺报字段省略，0 表示确认未命中或未写入。",
+                          "properties": {
+                            "cache_creation_input_tokens": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "cached_tokens": {
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "type": "object"
+                        },
+                        "total_tokens": {
                           "type": "integer"
                         }
                       },
@@ -2807,7 +2912,7 @@
     },
     "/api/desktop/requests/{request_id}": {
       "get": {
-        "description": "actual 是本次从余额扣除的整数积分，未结算为 null。KIE 聊天按供应商实耗 1:1 累计，满 1 分才扣整分。confirmed 且 actual=0 也可能产生费用，详见 usage 中两个可选的 KIE 字段。图片队列订单返回 queued / running 和 actual=null，或 confirmed / released / refunded 和实际积分。",
+        "description": "actual 是本次从余额扣除的整数积分，未结算为 null。KIE 聊天按供应商实耗 1:1 累计，满 1 分才扣整分。confirmed 且 actual=0 也可能产生费用，详见 usage 中两个可选的 KIE 字段。聊天订单可返回与聊天 usage 同结构的缓存与思考计数，缺报及旧记录不补零。图片队列订单返回 queued / running 和 actual=null，或 confirmed / released / refunded 和实际积分。",
         "operationId": "receipt_api_desktop_requests__request_id__get",
         "parameters": [
           {
@@ -2849,6 +2954,19 @@
                     },
                     "usage": {
                       "properties": {
+                        "completion_tokens": {
+                          "type": "integer"
+                        },
+                        "completion_tokens_details": {
+                          "description": "思考 Token 为输出明细，不重复加总。缺报字段省略。",
+                          "properties": {
+                            "reasoning_tokens": {
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "type": "object"
+                        },
                         "kie_carry_micros": {
                           "description": "该笔结算后同企业同员工四款 KIE 聊天共享的余数快照，1,000,000 单位为 1 积分。",
                           "maximum": 999999,
@@ -2858,6 +2976,26 @@
                         "kie_cost_micros": {
                           "description": "该笔 KIE 聊天的实际费用，1,000,000 单位为 1 积分。",
                           "minimum": 0,
+                          "type": "integer"
+                        },
+                        "prompt_tokens": {
+                          "type": "integer"
+                        },
+                        "prompt_tokens_details": {
+                          "description": "缓存读取和写入均已计入输入，缺报字段省略，0 表示确认未命中或未写入。",
+                          "properties": {
+                            "cache_creation_input_tokens": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "cached_tokens": {
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "type": "object"
+                        },
+                        "total_tokens": {
                           "type": "integer"
                         }
                       },
@@ -4017,6 +4155,7 @@
     },
     "/api/org/desktop/usage": {
       "get": {
+        "description": "只允许网站当前企业 owner 或 admin。按创建时间筛选，since 包含、until 不含，均带时区，区间大于零且不超过 31 天。按 user_id、alias、model_id、phase 分组。缓存、思考和 KIE 费用汇总仅适用于已确认聊天。可比订单需输入为正且明确上报读取量，含实报零。缺少可比样本时命中率为 null。不要将 KIE 实耗与员工积分相加。",
         "operationId": "employee_usage_api_org_desktop_usage_get",
         "parameters": [
           {
@@ -4060,6 +4199,54 @@
                           "alias": {
                             "type": "string"
                           },
+                          "cache_coverage": {
+                            "description": "可比较读取量的订单数除以本组订单数。",
+                            "maximum": 1,
+                            "minimum": 0,
+                            "type": [
+                              "number",
+                              "null"
+                            ]
+                          },
+                          "cache_creation_input_tokens": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "cache_eligible_prompt_tokens": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "cache_hit_rate": {
+                            "description": "已知读取量合计除以对应可比输入量，分母为零时为 null。",
+                            "maximum": 1,
+                            "minimum": 0,
+                            "type": [
+                              "number",
+                              "null"
+                            ]
+                          },
+                          "cache_reported_requests": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "cached_tokens": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "completion_tokens": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
                           "credits": {
                             "type": [
                               "integer",
@@ -4072,11 +4259,38 @@
                               "null"
                             ]
                           },
+                          "kie_cost_micros": {
+                            "description": "供应商实耗的百万分之一单位，不含员工历史余数。",
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "kie_credits": {
+                            "description": "KIE 实耗，十进制六位小数字符串。credits 仍为员工实扣整数积分。",
+                            "pattern": "^[0-9]+[.][0-9]{6}$",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
                           "model_id": {
                             "type": "string"
                           },
                           "phase": {
                             "type": "string"
+                          },
+                          "prompt_tokens": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "reasoning_tokens": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
                           },
                           "requests": {
                             "type": "integer"
@@ -4143,7 +4357,7 @@
     },
     "/api/v1/chat/completions": {
       "post": {
-        "description": "UTF-8 JSON 整包最多 4194304 字节，必须提供 Content-Length。保留字符串正文。仅 user 可传 1–64 段内容数组。按目录 vision / video_input 分别授权。全历史按模型 max_workspace_images/videos 与 max_inline_images/videos 分项计数，混合时同类总数不超过两上限较大值。每段仅允许标准 Base64 data URI 或本人当前企业工作区的 asset_id，二者互斥。仅 tools=true 时提交工具定义、调用和续传结果。新一轮工具结果使用新幂等键。只按聊天实际用量结算。KIE 聊天的费用和余数见原订单查询，不从聊天 Token 数推算实扣。",
+        "description": "UTF-8 JSON 整包最多 4194304 字节，必须提供 Content-Length。保留字符串正文。system 可传 1–64 个纯 text 段，按顺序无分隔拼接。user 可传 1–64 段多模态内容，按目录 vision / video_input 分别授权。忽略顶层 cache_control、prompt_cache_key、prompt_cache_retention 和 store=false。拒绝 store=true 与 previous_response_id。忽略工具、消息、内容段外层 cache_control，工具参数 schema 内的同名属性保持原样。全历史按模型 max_workspace_images/videos 与 max_inline_images/videos 分项计数，混合时同类总数不超过两上限较大值。每段仅允许标准 Base64 data URI 或本人当前企业工作区的 asset_id，二者互斥。仅 tools=true 时提交工具定义、调用和续传结果。新一轮工具结果使用新幂等键。流式请求设置 stream_options.include_usage=true 后，成功的用量帧与普通 JSON 的 usage 结构一致，只统计一次。只按聊天实际用量结算。KIE 聊天的费用和余数见原订单查询，不从聊天 Token 数推算实扣。",
         "operationId": "chat_api_v1_chat_completions_post",
         "parameters": [
           {
@@ -4167,6 +4381,16 @@
             "name": "X-Task-Id",
             "required": false,
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Haiku 5.5、Sonnet 5.6 可选缓存观察。同一会话分支使用同一随机标识。切换账号、组织、模型、权限、分支或压缩上下文后更换。缺失时仅允许经服务端审核的企业公共前缀参与显式写入。重复或非法时禁止显式写入。有效值还可参与个人分支观察，不替代认证或幂等键，不保证命中。",
+            "in": "header",
+            "name": "X-Cache-Branch",
+            "required": false,
+            "schema": {
+              "pattern": "^[A-Za-z0-9_-]{16,128}$",
               "type": "string"
             }
           }
@@ -4275,8 +4499,32 @@
                         "completion_tokens": {
                           "type": "integer"
                         },
+                        "completion_tokens_details": {
+                          "description": "思考 Token 为输出明细，不重复加总。缺报字段省略。",
+                          "properties": {
+                            "reasoning_tokens": {
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "type": "object"
+                        },
                         "prompt_tokens": {
                           "type": "integer"
+                        },
+                        "prompt_tokens_details": {
+                          "description": "缓存读取和写入均已计入输入，缺报字段省略，0 表示确认未命中或未写入。",
+                          "properties": {
+                            "cache_creation_input_tokens": {
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "cached_tokens": {
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "type": "object"
                         },
                         "total_tokens": {
                           "type": "integer"

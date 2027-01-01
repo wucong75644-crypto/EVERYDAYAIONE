@@ -11,6 +11,7 @@ from services.adapters.dashscope.chat_adapter import DESKTOP_SAMPLING
 from services.desktop_catalog import DESKTOP_PRICES
 from services.desktop_inference import InferenceError
 from services.desktop_workspace_inputs import AssetId
+from services.model_cache_usage import public_details
 
 
 class Input(BaseModel):
@@ -95,6 +96,32 @@ class ChatRequest(Input):
     tool_choice: Literal['auto', 'none', 'required'] | ToolChoice | None = None
     stream_options: StreamOptions | None = None
 
+    @model_validator(mode='before')
+    @classmethod
+    def protocol_controls(cls, data):
+        # Only protocol envelopes. Tool schemas, arguments and results are opaque.
+        if not isinstance(data, dict):
+            return data
+        clean = data.copy()
+        for key in ('cache_control', 'prompt_cache_key', 'prompt_cache_retention'):
+            clean.pop(key, None)
+        if clean.get('store') is False:
+            del clean['store']
+
+        def strip_marker(item):
+            if isinstance(item, dict):
+                return {k: v for k, v in item.items() if k != 'cache_control'}
+            return item
+
+        if isinstance(clean.get('tools'), list):
+            clean['tools'] = [strip_marker(t) for t in clean['tools']] or None
+        if isinstance(clean.get('messages'), list):
+            clean['messages'] = [strip_marker(m) for m in clean['messages']]
+            for msg in clean['messages']:
+                if isinstance(msg, dict) and isinstance(msg.get('content'), list):
+                    msg['content'] = [strip_marker(p) for p in msg['content']]
+        return clean
+
     @model_validator(mode='after')
     def check(self):
         if self.max_tokens and self.max_completion_tokens:
@@ -110,6 +137,10 @@ class ChatRequest(Input):
             raise ValueError('Unlisted tool')
         pending, seen = set(), set()
         for msg in self.messages:
+            if msg.role == 'system' and isinstance(msg.content, list):
+                if not all(isinstance(part, TextPart) for part in msg.content):
+                    raise ValueError('System messages accept only text')
+                msg.content = ''.join(part.text for part in msg.content)
             if isinstance(msg.content, list) and msg.role != 'user':
                 raise ValueError('Only user messages accept content parts')
             if msg.role == 'tool':
@@ -187,6 +218,7 @@ class Completion:
         self.calls = {}
         self.finish_reason = None
         self.usage = None
+        self.usage_details = {}
         self.api_credits = None
         self.first = True
         self.dispatch_evidence = None
@@ -196,11 +228,14 @@ class Completion:
             self.api_credits = chunk.credits_consumed
         if chunk.prompt_tokens or chunk.completion_tokens:
             counts = chunk.prompt_tokens, chunk.completion_tokens
-            if any(type(n) is not int or n < 0 for n in counts) or self.usage is not None:
+            if (any(type(n) is not int or n < 0 for n in counts)
+                    or sum(counts) >= 2**53 or self.usage is not None):
                 self.usage = None
                 raise ValueError('Invalid provider usage')
             self.usage = dict(prompt_tokens=counts[0], completion_tokens=counts[1],
                               total_tokens=sum(counts))
+            # Cache counters are informational and do not change settlement.
+            self.usage_details = public_details(chunk)
         if self.finish_reason and (chunk.finish_reason or chunk.content or chunk.tool_calls):
             raise ValueError('Output after finish')
         delta = {}
@@ -249,13 +284,13 @@ class Completion:
         message = dict(role='assistant', content=''.join(self.content) if self.content else None)
         if self.calls:
             message['tool_calls'] = [self.calls[i] for i in sorted(self.calls)]
-        return dict(**self.meta, object='chat.completion', usage=self.usage,
+        return dict(**self.meta, object='chat.completion', usage={**self.usage, **self.usage_details},
                     choices=[dict(index=0, message=message, finish_reason=self.finish_reason)])
 
     def event(self, delta=None, *, finish=False, usage=False):
         event = dict(**self.meta, object='chat.completion.chunk', choices=[])
         if usage:
-            event['usage'] = self.usage
+            event['usage'] = {**self.usage, **self.usage_details}
         else:
             event['choices'].append(dict(index=0, delta=delta or {},
                                          finish_reason=self.finish_reason if finish else None))

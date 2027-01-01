@@ -5,8 +5,11 @@ from decimal import Decimal, InvalidOperation
 
 from services.adapters.kie.client import KieClient
 from services.adapters.types import StreamChunk
+from services.desktop_kie_cache import CachePlan
+from services.desktop_kie_usage import normalize
 from services.desktop_kie_messages import build_payload
 from services.desktop_kie_output import ClaudeOutput, GeminiOutput, ResponsesOutput
+from services.model_cache_usage import record_usage
 from services.model_tool_offer import stream_with_offer
 
 _ROUTES = {
@@ -71,6 +74,12 @@ async def stream_kie(model_id, api_key, args):
     path, output_type = _ROUTES[model_id]
     headers = {'anthropic-version': '2023-06-01'} if output_type is ClaudeOutput else {}
     output = output_type()
+    plan = args.get('_kie_cache')
+    matched = output_type is ClaudeOutput and isinstance(plan, CachePlan) and plan.mark(payload, args)
+    if isinstance(plan, CachePlan) and not matched:
+        # The approved breakpoint was never sent. Do not record this ordinary
+        # request against a stale scope or hold up its other eligible callers.
+        await plan.ticket.abandon()
     first = True
     amount = None
     async with KieClient(api_key, timeout=KieClient.STREAM_TIMEOUT) as kie:
@@ -87,7 +96,11 @@ async def stream_kie(model_id, api_key, args):
                     first = False
                     for chunk in output.consume(event):
                         yield chunk
-                    for obj in (event, event.get('response'), event.get('message'), event.get('usage')):
+                    response_body = event.get('response') or {}
+                    message = event.get('message') or {}
+                    for obj in (event, response_body, message, event.get('usage'),
+                                response_body.get('usage') if isinstance(response_body, dict) else None,
+                                message.get('usage') if isinstance(message, dict) else None):
                         if isinstance(obj, dict) and 'credits_consumed' in obj:
                             charge = _charge(obj['credits_consumed'])
                             if amount is not None and amount != charge:
@@ -95,8 +108,36 @@ async def stream_kie(model_id, api_key, args):
                             amount = charge
     if amount is None or not output.finish:
         raise ValueError('Missing KIE receipt')
-    prompt, completion = output.tokens()
-    if any(type(n) is not int or n < 0 for n in (prompt, completion)) or not prompt + completion:
-        raise ValueError('Invalid KIE usage')
-    yield StreamChunk(finish_reason=output.finish, prompt_tokens=prompt,
-                      completion_tokens=completion, credits_consumed=amount)
+    usage = normalize(output)
+    if matched:
+        await plan.ticket.finish(usage['prompt_tokens'], usage['prompt_tokens_details'] or {})
+    chunk = StreamChunk(finish_reason=output.finish, credits_consumed=amount, **usage)
+    def diagnostic(read, write):
+        from uuid import UUID
+        from services.desktop_kie_usage import cache_sources
+
+        # Only the server-issued order UUID and fixed labels. Never serialize args.
+        info = args.get('_kie_decision', {})
+        requested = matched and bool(plan)
+        scope = info.get('scope', 'none')
+        reason = info.get('reason', 'unavailable')
+        if output_type is ResponsesOutput:
+            scope, reason = 'provider', 'automatic'
+        elif output_type is GeminiOutput:
+            scope, reason = 'none', 'unsupported'
+        elif plan is not None and not matched:
+            reason = 'wire_recheck_failed'
+        read_source, write_source = cache_sources(output)
+        outcome = ('cache_hit' if read else 'cache_created' if write else
+                   'usage_unavailable' if read is None else 'cache_miss' if requested
+                   or output_type is ResponsesOutput else 'no_write_requested')
+        result = dict(request_id=str(UUID(str(args['_kie_order']))), scope=scope,
+                      reason=reason, write_requested=requested, read_source=read_source,
+                      write_source=write_source, outcome=outcome)
+        if 'public_reason' in info:
+            result['public_reason'] = info['public_reason']
+        return result
+
+    record_usage(model_id, output.protocol, chunk, desktop=True, kie_credits=amount,
+                 cache_decision=diagnostic if args.get('_kie_order') else None)
+    yield chunk

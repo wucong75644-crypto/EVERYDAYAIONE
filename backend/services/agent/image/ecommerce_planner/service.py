@@ -684,6 +684,7 @@ class EcommerceImagePlanner(PositionDelivery, PageDelivery):
                     "output_characters": len(content)}
             try:
                 session = get_model_gateway().open_chat(ModelCallRequest(
+                    usage_kind="ecommerce_page" if self.page_execution else "ecommerce_planning",
                     model_id=self.selected_model or self.settings.ecom_image_planning_model, org_id=None,
                     task_id=self.owner.task_id, timeout=None,
                     idle_timeout=self.settings.ecom_image_planning_stage_timeout,

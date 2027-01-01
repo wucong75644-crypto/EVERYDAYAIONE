@@ -957,13 +957,18 @@ async def test_cache_delivery_deadline(request_case, monkeypatch, expired):
 
     def lookup(*args):
         if expired:
-            time.sleep(.55)
+            # Admission must succeed first. Wait for the actual PostgreSQL
+            # lease to expire inside the read, even under parallel suite load.
+            remaining = expiry.timestamp() - time.time()
+            assert 0 < remaining <= 3
+            time.sleep(remaining + .05)
+            assert time.time() >= expiry.timestamp()
         return "cached response"
 
     cache = Mock()
     cache.get.side_effect = lookup
     if expired:
-        set_lease(case, .5)
+        expiry = set_lease(case, 3)
     result = await case.run(sample=sample, cache=cache)
     cache.get.assert_called_once()
     assert result.execution.cached == (not expired)

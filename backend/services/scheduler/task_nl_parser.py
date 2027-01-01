@@ -97,6 +97,7 @@ async def _call_llm(text: str, tz: str, *, system_prompt: str | None = None) -> 
     )
 
     session = get_model_gateway().open_chat(ModelCallRequest(
+        usage_kind="schedule_parser",
         model_id=settings.intent_router_fallback_model,
         timeout=settings.intent_router_timeout,
     ))

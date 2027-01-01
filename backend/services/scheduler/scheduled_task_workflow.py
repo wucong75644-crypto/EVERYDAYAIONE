@@ -345,6 +345,7 @@ async def create_plan(*, db: Any, org_id: str, definition: Dict[str, Any], regis
     guard = ManagedStream(db, resolved.context, (resolved.advertised[t["name"]] for t in tool_descriptions))
     model_gateway = get_model_gateway().open_chat(
         ModelCallRequest(
+            usage_kind="scheduled_workflow",
             model_id=getattr(settings, "agent_loop_model", None) or "qwen3.8-flash",
             org_id=org_id,
             db=db,

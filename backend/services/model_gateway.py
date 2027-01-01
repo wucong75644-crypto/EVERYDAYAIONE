@@ -42,6 +42,12 @@ if TYPE_CHECKING:
     from services.adapters.base import StreamChunk
 
 
+USAGE_KINDS = frozenset({
+    "website_chat", "ecommerce_page", "ecommerce_planning", "requirement_assist",
+    "scheduled_agent", "scheduled_workflow", "schedule_parser",
+})
+
+
 @dataclass(frozen=True)
 class ModelAttemptContext:
     """一次尝试的关联字段。工具快照只供本次消费，不进入采样和持久记录。"""
@@ -55,6 +61,8 @@ class ModelAttemptContext:
     request_index: int
     turn_index: int | None = None
     tool_offer: ModelToolOffer | None = field(default=None, repr=False, compare=False)
+    cache_scope: tuple[str, ...] = field(default=(), repr=False, compare=False)
+    usage_kind: str | None = field(default=None, repr=False, compare=False)
 
 
 _attempt_context: ContextVar[ModelAttemptContext | None] = ContextVar(
@@ -104,6 +112,8 @@ class ModelCallRequest:
     prepare_stream: Callable[[Any, dict[str, Any]], Any] | None = None
     before_provider: Callable[[], Awaitable[None]] | None = None
     dispatch_evidence: DispatchEvidence | None = field(default=None, repr=False, compare=False)
+    cache_scope: tuple[str, ...] = field(default=(), repr=False, compare=False)
+    usage_kind: str | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         if self.idle_timeout is not None:
@@ -370,6 +380,8 @@ class ModelGatewaySession:
             provider=self.provider,
             request_index=request_index,
             turn_index=turn_index,
+            cache_scope=self.request.cache_scope,
+            usage_kind=self.request.usage_kind,
         )
         # stream 可能由调用方放进独立 asyncio Task 消费；ContextVar 不会
         # 回传到父 Task，因此同时保存一份会话级只读关联信息给 retry 显式使用。
