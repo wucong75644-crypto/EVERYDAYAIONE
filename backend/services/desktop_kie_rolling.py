@@ -220,9 +220,9 @@ async def acquire(scope, model, payload, observation_id, diagnostic):
                            observation=_digest(observation_id), model=model,
                            cost_key='model:kie-cost:v1:' + _digest(scope[:3] + scope[4:]))
     try:
-        points = await asyncio.to_thread(snapshot, payload)
+        points = await asyncio.to_thread(snapshot, payload, diagnostic)
         if not points:
-            diagnostic['reason'] = 'unsafe_or_empty_prefix'
+            diagnostic['reason'] = diagnostic.get('rejection_reason', 'empty_prefix')
             return None
         async with asyncio.timeout(.25):
             ticket.redis = await RedisClient.get_client()

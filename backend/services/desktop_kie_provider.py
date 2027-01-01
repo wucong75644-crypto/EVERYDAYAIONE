@@ -144,6 +144,11 @@ async def stream_kie(model_id, api_key, args):
         if rolling:
             result.update({k: info[k] for k in ('turn', 'matched_chars', 'boundary', 'change', 'observations_required') if k in info})
             result['feedback'] = plan.ticket.feedback
+        if scope == 'personal':
+            for field in ('candidate_blocks', 'safe_prefix_chars', 'rejected_block_type',
+                          'rejected_block_index', 'rejection_reason'):
+                if field in info:
+                    result[field] = info[field]
         if 'public_reason' in info:
             result['public_reason'] = info['public_reason']
         return result
