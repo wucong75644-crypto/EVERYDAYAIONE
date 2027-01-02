@@ -234,8 +234,36 @@ def _declaration_rejection(tools, choice, info, scanned=None):
     return _rejection(_wire(choice)) if choice else None
 
 
+# OpenClaw 2026.12.27 (MIT, see tests/fixtures/openclaw-2026.12.27).
+# Only complete stock lines in a system block. No URL wildcard or user data.
+_DOC_CHECK = (
+    "A missing tool is this session's limit, not OpenClaw's. Before saying OpenClaw cannot do "
+    "something, check {}the docs index https://docs.openclaw.ai/llms.txt. "
+    "Diagnose with `openclaw status` when possible."
+)
+_STOCK_LINES = (
+    _DOC_CHECK.format(""),
+    _DOC_CHECK.format("`session_status` with `capabilities=true`, then "),
+    '- Attach media with `MEDIA:<path-or-url>` on its own line per item, or with '
+    '`[name](file:///abs/path)` links on a line holding nothing else; file links inside prose '
+    'stay citations.',
+    '`[embed ...]` renders an inline bubble in the Control UI and webchat only; use regular '
+    'links elsewhere. Quote attributes. It takes hosted Canvas refs/URLs or YouTube URLs only, '
+    'never local, file://, or arbitrary URLs.',
+    '- YouTube: `[embed url="https://www.youtube.com/watch?v=VIDEO_ID" title="Video" /]` (no '
+    'widget needed).',
+)
+_STOCK_SYSTEM_LINE = re.compile(
+    r'^(?:' + '|'.join(map(re.escape, _STOCK_LINES)) + r')(?=\r?$)', re.MULTILINE,
+)
+
+
 def _kind(role, block, diagnostic=None):
     def eligible(text):
+        # Change the scanner copy only. The digest, wire and enterprise
+        # approval check always use the unmodified block.
+        if role == 'system' and '://' in text:
+            text = _STOCK_SYSTEM_LINE.sub(lambda m: m[0].replace('://', '/'), text)
         reason = _rejection(text, system=role == 'system')
         if reason and diagnostic is not None:
             diagnostic['rejection_reason'] = reason
