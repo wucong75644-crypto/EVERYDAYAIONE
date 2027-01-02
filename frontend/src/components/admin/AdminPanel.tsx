@@ -22,10 +22,11 @@ import KuaimaiIntegrationPanel from '../integrations/KuaimaiIntegrationPanel';
 const SkillAdminPanel = lazy(() => import('./SkillAdminPanel'));
 
 const ErrorMonitorPanel = lazy(() => import('./ErrorMonitorPanel'));
+const DesktopUsagePanel = lazy(() => import('./DesktopUsagePanel'));
 const ReleasePanel = lazy(() => import('./ReleasePanel'));
 const UserManagePanel = lazy(() => import('./UserManagePanel'));
 
-type Tab = 'platform' | 'org' | 'monitoring' | 'kuaimai' | 'users' | 'skills' | 'accounts' | 'releases';
+type Tab = 'platform' | 'org' | 'monitoring' | 'kuaimai' | 'users' | 'skills' | 'accounts' | 'releases' | 'usage';
 
 
 export default function AdminPanel({ onSkillNavigationStateChange }: {
@@ -67,6 +68,7 @@ export default function AdminPanel({ onSkillNavigationStateChange }: {
     { key: 'skills', label: '我的 Skill', visible: true },
     { key: 'accounts', label: '账号连接', visible: isOrgAdmin },
     { key: 'org', label: '企业管理', visible: isOrgAdmin || isSuperAdmin },
+    { key: 'usage', label: '小蓝成本', visible: isOrgAdmin },
     { key: 'monitoring', label: '系统监控', visible: isSuperAdmin },
     { key: 'kuaimai', label: '🔗 快麦接入', visible: isOrgAdmin },
   ];
@@ -134,6 +136,11 @@ export default function AdminPanel({ onSkillNavigationStateChange }: {
             <SkillAdminPanel key={`${currentOrg?.org_id ?? 'personal'}:${availableSkillScopes.join(',')}`}
               orgId={currentOrg?.org_id} availableScopes={availableSkillScopes}
               onNavigationStateChange={updateSkillNavigation} />
+          </Suspense>
+        )}
+        {selectedTab === 'usage' && isOrgAdmin && currentOrg?.org_id && user?.id && (
+          <Suspense fallback={<div>加载小蓝成本…</div>}>
+            <DesktopUsagePanel userId={user.id} key={`${currentOrg.org_id}:${user.id}`} orgId={currentOrg.org_id} />
           </Suspense>
         )}
         {selectedTab === 'monitoring' && isSuperAdmin && (

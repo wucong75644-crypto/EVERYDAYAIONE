@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 from typing import Callable
 
 from config.kie_models import KIE_MODEL_CONFIGS
-from services.adapters.dashscope.chat_adapter import DASHSCOPE_PRICING, DashScopeModelPricing
+from services.desktop_bailian_rates import reserve_points
 from services.adapters.factory import DESKTOP_QWEN, get_model_config
 from services.desktop_kie_models import KIE_CHATS
 from services.desktop_chat_limits import CHAT_BYTES, INLINE_BYTES
@@ -15,13 +15,6 @@ from services.desktop_video_price import VIDEO_MODELS, video_available
 from services.subscription_service import KNOWN_MODEL_IDS, SubscriptionService
 
 DEEPSEEK = 'deepseek-v4-pro'
-# Keep the approved employee tariff local to desktop. Website estimates are independent.
-DESKTOP_PRICES = {
-    DEEPSEEK: DashScopeModelPricing(credits_per_1m_input=29, credits_per_1m_output=113),
-    'qwen4-35b-a3b': DashScopeModelPricing(credits_per_1m_input=6, credits_per_1m_output=34),
-    'qwen4-max': DashScopeModelPricing(credits_per_1m_input=142, credits_per_1m_output=425),
-}
-
 IMAGE_ALIASES = {
     f'everydayai-image-{variant}': (
         f'gpt-image-2-5-{variant}-text-to-image',
@@ -77,7 +70,6 @@ class ChatModel:
                     and not self.video_input)
         # Other adapters need their own token cap, pricing and local-tool wire tests.
         config = get_model_config(self.model_id)
-        price = DESKTOP_PRICES.get(self.model_id) or DASHSCOPE_PRICING.get(self.model_id)
         return bool(
             self.model_id in DESKTOP_CHAT_IDS
             and (self.model_id in KNOWN_MODEL_IDS or self.model_id in DESKTOP_QWEN) and config
@@ -85,7 +77,7 @@ class ChatModel:
             and 0 < self.context_window <= config.context_window
             and 0 < self.max_output_tokens <= min(config.max_tokens, self.context_window)
             and (not self.tools or config.supports_tools)
-            and price and price.credits_per_1m_input > 0 and price.credits_per_1m_output > 0
+            and reserve_points(self.model_id, config.context_window, self.max_output_tokens)
         )
 
 

@@ -55,7 +55,7 @@ def payload(source,current,*,task_id,turn_id,model_round,usage,observation):
     updated = TaskState.model_validate({**old.model_dump(), **changes})
     result=copy.deepcopy(previous)
     result.pop(RESUME_ATTEMPT, None)
-    for key in ('checkpoint_kind','result_content','usage','credits_cost','tool_digest','_task_bootstrap','_task_read_arguments','_task_usage','_continuation_input','_inline_media_action'):
+    for key in ('checkpoint_kind','result_content','usage','credits_cost','_chat_settlement','tool_digest','_task_bootstrap','_task_read_arguments','_task_usage','_continuation_input','_inline_media_action'):
         result.pop(key,None)
     if '_task_followup_input_checkpoint' in result:
         result['_task_followup_window_history']=[*result.get('_task_followup_window_history',[]),

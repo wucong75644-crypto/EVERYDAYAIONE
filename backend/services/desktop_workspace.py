@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager, suppress
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import time
 from uuid import UUID
 
 from core.workspace import resolve_upload_relpath
@@ -19,6 +20,14 @@ from services.desktop_workspace_registry import Registry, public, unavailable
 from services.desktop_workspace_snapshots import PrivateSnapshots
 from services.file_executor import FileExecutor
 from services.workspace_coordination import drain_file_task, finish_file_io as io, workspace_lock
+
+
+def _chat_grant_seconds(ttl):
+    # Align absolute expiry across adjacent GET signatures without storing a
+    # grant or extending its lifetime. Leave short grants and edits alone.
+    if ttl < 600:
+        return ttl
+    return ttl - int(time()) % 120
 
 
 def build_workspace(storage, *, db, settings=None):
@@ -144,7 +153,9 @@ class DesktopWorkspace:
                 raise InferenceError(503, 'workspace_unavailable', '素材同步暂不可用') from None
             await self.check(actor, asset_id, kind)
             try:
-                url = await io(self.storage.bucket.sign_url, 'GET', key, min(self.storage.ttl, 900))
+                ttl = min(self.storage.ttl, 900)
+                url = await io(self.storage.bucket.sign_url, 'GET', key,
+                               ttl if edit else _chat_grant_seconds(ttl))
                 parsed = _trusted(url, {self.storage.host})
             except Exception:
                 raise InferenceError(503, 'workspace_unavailable', '素材签发暂不可用') from None

@@ -1,6 +1,7 @@
 """Public prefix admission, independent simulated employees and real isolated Redis."""
 import asyncio
 import copy
+from contextlib import AsyncExitStack
 from types import SimpleNamespace
 
 import pytest
@@ -52,6 +53,11 @@ async def test_distinct_employee_receipts_and_single_writer(isolated):
     for n in range(4):
         await observe('employee-a', str(n))
     await observe('employee-b','3')
+    # Open and return 25 independent Unix-socket connections before the race.
+    # Include neither Redis startup nor connection handshakes in the contention test.
+    async with AsyncExitStack() as sockets:
+        for _ in range(25):
+            await sockets.enter_async_context(isolated.client())
     contenders = await asyncio.gather(*(reserve_public(scope,f'emp-{n}',str(n)) for n in range(25)))
     owner, = [ticket for ticket in contenders if ticket.enabled]
     record = str(await isolated.hgetall(owner.key))
@@ -82,3 +88,70 @@ async def test_website_public_boundary_preserves_private_suffix(isolated, monkey
         assert blocks[1] == dict(type='text',text='private-memory-'+user)
         assert original == pristine and body['messages'][1] == original[1]
         await ticket.finish(9297,{} if read is None else {'cached_tokens':read})
+
+
+async def _ready_scope():
+    scope = approved_scope(ORG, MODEL, PROTOCOL, StaticLayer.render(), None, None)
+    for user in ('first', 'second'):
+        ticket = await reserve_public(scope, user, 'observe')
+        assert not ticket.enabled
+        await ticket.finish(10000, {'cached_tokens': 0})
+    return scope, ticket.key
+
+
+@pytest.mark.parametrize('failure', ['timeout', 'cancel', 'connection', 'replaced', 'cleanup_failed'])
+async def test_admission_reply_lost_before_dispatch(isolated, monkeypatch, failure):
+    from services.model_cache_policy import _ADMIT
+
+    scope, key = await _ready_scope()
+    evaluate = isolated.eval
+    applied = asyncio.Event()
+
+    async def lose_reply(script, *args):
+        if script != _ADMIT:
+            if failure == 'cleanup_failed':
+                raise ConnectionError('simulated cleanup outage')
+            return await evaluate(script, *args)
+        assert await evaluate(script, *args) == 2
+        applied.set()
+        if failure in ('timeout', 'cancel'):
+            await asyncio.Event().wait()
+        if failure == 'replaced':
+            await isolated.hset(key, 'owner', 'new-owner')
+        raise ConnectionError('simulated reply loss')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(isolated, 'eval', lose_reply)
+        task = asyncio.create_task(reserve_public(scope, 'worker', 'attempt'))
+        await asyncio.wait_for(applied.wait(), 3)
+        if failure == 'cancel':
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            result = await task
+            assert not result.enabled and result.reason == 'unavailable'
+
+    owner = await isolated.hget(key, 'owner')
+    if failure in ('replaced', 'cleanup_failed'):
+        assert owner == 'new-owner' if failure == 'replaced' else bool(owner)
+        assert await isolated.ttl(key) > 3500
+        assert (await reserve_public(scope, 'other', 'next')).reason == 'concurrent_write'
+    else:
+        assert owner is None
+        assert (await reserve_public(scope, 'other', 'next')).enabled
+
+
+async def test_post_dispatch_receipt_loss_keeps_owner(isolated, monkeypatch):
+    scope, key = await _ready_scope()
+    ticket = await reserve_public(scope, 'worker', 'attempt')
+    assert ticket.enabled
+
+    async def outage(*args):
+        raise ConnectionError('simulated post-dispatch failure')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(isolated, 'eval', outage)
+        await ticket.finish(10000, {'cached_tokens': 0, 'cache_creation_input_tokens': 9000})
+    assert await isolated.hget(key, 'owner') == ticket.owner
+    assert (await reserve_public(scope, 'other', 'next')).reason == 'concurrent_write'

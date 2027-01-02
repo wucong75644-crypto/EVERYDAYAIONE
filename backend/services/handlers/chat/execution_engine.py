@@ -1048,7 +1048,9 @@ async def _run_loop(
         from schemas.message import serialize_content_parts
         parts = (await finalize_task() if finalize_task is not None else build_content_parts(
             blocks, fallback_text=totals.text, fallback_thinking=totals.thinking))
+        from services.website_chat_cost import settlement_snapshot
         return {'checkpoint_kind': 'commit_ready',
+                **settlement_snapshot(totals.usage, getattr(handler, 'org_id', None) if request.calculate_credits else None),
                 'result_content': serialize_content_parts(parts),
                 'usage': dict(totals.usage),
                 'credits_cost': handler._calculate_credits(totals.usage) if request.calculate_credits else 0,
@@ -2625,6 +2627,8 @@ async def _read_turn_impl(
         totals.text += text
         await sink.on_text(text)
 
+    from services.website_chat_cost import TurnMeter
+    meter = TurnMeter()
     stream_iterator = stream.__aiter__()
     while True:
         next_chunk = asyncio.create_task(stream_iterator.__anext__())
@@ -2724,7 +2728,7 @@ async def _read_turn_impl(
             await runtime.safe_point(SafePoint.MODEL_CHUNK)
             if runtime.task_user_changes and any(item.attachments and not item.delivered
                                                  for item in runtime.task_user_changes.items):
-                _accumulate_usage(totals, chunk)
+                _accumulate_usage(totals, chunk, meter)
                 close = getattr(stream_iterator, 'aclose', None)
                 if close is not None:
                     await close()
@@ -2780,7 +2784,7 @@ async def _read_turn_impl(
                 turn_text += visible
                 await publish_reply(visible)
                 if strict_reply is not None and strict_reply.invalid:
-                    _accumulate_usage(totals, chunk)
+                    _accumulate_usage(totals, chunk, meter)
                     totals.last_finish_reason = 'incomplete'
                     await stream_iterator.aclose()
                     break
@@ -2831,7 +2835,7 @@ async def _read_turn_impl(
                         else:
                             public = not (reply_authoring or defer_narrative or probing_legacy)
                             await publish_preview(preview_block, len(turn_text) if public else 0)
-        _accumulate_usage(totals, chunk)
+        _accumulate_usage(totals, chunk, meter)
     if narrative_preview is not None:
         await narrative_preview.update_narrative(turn_text, blocks, sink, totals, force=True)
     if prompt_preview is not None and (not turn_text.strip() or stream_narrative):
@@ -6002,10 +6006,13 @@ async def _apply_budget_stop(
     reserved_recovery = len(messages) != len(prepared.messages)
     prior_credits = totals.usage.get("api_credits")
 
+    from services.website_chat_cost import TurnMeter
+    meter = TurnMeter()
+
     def account_summary(chunk):
-        _accumulate_usage(totals, chunk)
+        _accumulate_usage(totals, chunk, meter)
         # The provider may repeat its cumulative snapshot within this request.
-        if prior_credits is not None and getattr(chunk, "credits_consumed", None) is not None:
+        if prior_credits is not None and getattr(chunk, "credits_consumed", None) is not None and not meter.previous:
             totals.usage["api_credits"] = prior_credits + chunk.credits_consumed
 
     # Budget synthesis uses a separate, tool-free model request. Its output
@@ -6056,7 +6063,11 @@ async def _apply_budget_stop(
         await sink.on_block(block)
 
 
-def _accumulate_usage(totals: StreamTotals, chunk: Any) -> None:
+def _accumulate_usage(totals: StreamTotals, chunk: Any, meter=None) -> None:
+    if meter is not None and meter.observe(totals.usage, chunk):
+        if getattr(chunk, "finish_reason", None):
+            totals.last_finish_reason = chunk.finish_reason
+        return
     totals.usage["prompt_tokens"] += getattr(chunk, "prompt_tokens", 0) or 0
     totals.usage["completion_tokens"] += getattr(chunk, "completion_tokens", 0) or 0
     for key in ("cached_tokens", "cache_creation_input_tokens"):

@@ -22,6 +22,13 @@ class ChatStreamSupportMixin:
     def _calculate_credits(self, final_usage: Dict[str, Any]) -> int:
         """根据 API 报告或本地估算计算积分消耗"""
         import math
+        from services.website_chat_cost import net_micros
+
+        micros = net_micros(final_usage)
+        if micros is not None and getattr(self, 'org_id', None):
+            # Keep only a whole-credit fallback in the existing replay checkpoint.
+            # The live actor finalizes the fractional balance under the wallet lock.
+            return micros // 1_000_000
         api_credits = final_usage.get("api_credits")
         if api_credits is not None:
             credits_consumed = math.ceil(api_credits) + 1

@@ -49,6 +49,7 @@ def test_idempotent_receipts_and_weighted_coverage(subject, pool):
     row = groups['confirmed']
     assert row['requests'] == 3 and row['credits'] == 0 and pg.balance(pool, actor) == 100
     assert row['kie_cost_micros'] == 100000 and row['kie_credits'] == '0.100000'
+    assert row['kie_priced_requests'] == 3 and row['kie_baseline_micros'] == 37800
     assert row['tokens'] == 3030 and row['prompt_tokens'] == 3000 and row['completion_tokens'] == 30
     assert row['cached_tokens'] == 720 and row['cache_creation_input_tokens'] == 20
     assert row['reasoning_tokens'] == 3 and row['cache_reported_requests'] == 2
@@ -141,13 +142,18 @@ def test_http_receipt_lookup_and_admin_summary_match_settled_receipt(api, subjec
         direct = client.get(base + request_id)
         found = client.get(base + 'lookup', headers={'X-Original-Path': flow.PATH, 'Idempotency-Key': 'round-1'})
         assert found.status_code == direct.status_code == 200
-        assert found.json() == direct.json() == dict(request_id=request_id, actual=1, phase='confirmed', usage=usage)
+        priced = dict(usage, bailian_cost_nano_cny=83_500_000, bailian_cost_micros=2_385_714,
+                      bailian_carry_micros=385_714)
+        assert found.json() == direct.json() == dict(request_id=request_id, actual=2, phase='confirmed', usage=priced)
         end = '/api/org/desktop/usage'
         report = client.get(end, params={'since': (now - timedelta(minutes=5)).isoformat(), 'until': now.isoformat()})
         row, = report.json()['data']
+        assert row['bailian_cost_nano_cny'] == 83_500_000 and row['bailian_priced_requests'] == 1
+        assert row['bailian_baseline_nano_cny'] == 112_000_000
+        assert row['bailian_cost_micros'] == 2_385_714
         assert row['cache_hit_rate'] == 0.75 and row['cache_coverage'] == 1
         assert row['cache_creation_input_tokens'] == 0 and row['reasoning_tokens'] == 91
-        assert row['requests'] == 1 and row['credits'] == 1 and row['kie_credits'] is None
+        assert row['requests'] == 1 and row['credits'] == 2 and row['kie_credits'] is None
         assert client.get(end, params={'since': (now - timedelta(days=32)).isoformat(),
                                        'until': now.isoformat()}).status_code == 400
     assert len(api.calls) == 1

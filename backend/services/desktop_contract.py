@@ -72,10 +72,13 @@ def _responses():
         'type': 'object',
         'properties': {
             **usage['properties'],
+            'bailian_cost_nano_cny': dict(type='integer', minimum=0, description='按回执及配置费率计算，十亿分之一元。读取缺报时省略。'),
+            'bailian_cost_micros': dict(type='integer', minimum=0, description='本单折算的百万分之一积分，未含历史余数。'),
+            'bailian_carry_micros': dict(type='integer', minimum=0, maximum=999999, description='本单结算后同企业同员工聊天共享余数，百万分之一积分。'),
             'kie_cost_micros': dict(type='integer', minimum=0,
                                     description='该笔 KIE 聊天的实际费用，1,000,000 单位为 1 积分。'),
             'kie_carry_micros': dict(type='integer', minimum=0, maximum=999999,
-                                     description='该笔结算后同企业同员工四款 KIE 聊天共享的余数快照，1,000,000 单位为 1 积分。'),
+                                     description='该笔结算后同企业同员工百炼和 KIE 聊天共享的余数快照，1,000,000 单位为 1 积分。'),
         },
     }
     employee = _object(user_id=text, alias=text, model_id=text, phase=text,
@@ -89,6 +92,12 @@ def _responses():
         cache_eligible_prompt_tokens=optional_int,
         cache_coverage=dict(ratio, description='可比较读取量的订单数除以本组订单数。'),
         cache_hit_rate=dict(ratio, description='已知读取量合计除以对应可比输入量，分母为零时为 null。'),
+        bailian_cost_nano_cny=dict(optional_int, description='仅汇总有完整计价依据的百炼成本，十亿分之一元。'),
+        kie_priced_requests=dict(type='integer', minimum=0, description='有实耗的 KIE 订单数。'),
+        kie_baseline_micros=dict(optional_int, description='当前价无缓存估算，百万分之一 KIE credit，覆盖不全省略数值。'),
+        bailian_baseline_nano_cny=dict(optional_int, description='当前价无缓存估算，十亿分之一元，覆盖不全省略数值。'),
+        bailian_priced_requests=dict(type='integer', minimum=0, description='已计入人民币成本的百炼订单数。'),
+        bailian_cost_micros=dict(optional_int, description='百炼订单结转前费用合计，百万分之一积分。'),
         kie_cost_micros=dict(optional_int, description='供应商实耗的百万分之一单位，不含员工历史余数。'),
         kie_credits=dict(type=['string', 'null'], pattern=r'^[0-9]+[.][0-9]{6}$',
                          description='KIE 实耗，十进制六位小数字符串。credits 仍为员工实扣整数积分。'),
@@ -154,7 +163,7 @@ def _queue_contract(operation, responses, path):
     elif path in ('/api/desktop/requests/{request_id}', '/api/desktop/requests/lookup'):
         operation['description'] = operation.get('description', '') + (
             'actual 是本次从余额扣除的整数积分，未结算为 null。KIE 聊天按供应商实耗 1:1 累计，满 1 分才扣整分。'
-            'confirmed 且 actual=0 也可能产生费用，详见 usage 中两个可选的 KIE 字段。'
+            'confirmed 且 actual=0 也可能产生费用，百炼按缓存拆分计价，1 积分折合 0.035 元。两家共享同员工同企业的聊天余数。'
             '聊天订单可返回与聊天 usage 同结构的缓存与思考计数，缺报及旧记录不补零。'
             '图片队列订单返回 queued / running 和 actual=null，或 confirmed / released / refunded 和实际积分。'
         )
@@ -226,7 +235,7 @@ def export():
                 operation['description'] = (
                     '只允许网站当前企业 owner 或 admin。按创建时间筛选，since 包含、until 不含，'
                     '均带时区，区间大于零且不超过 31 天。按 user_id、alias、model_id、phase 分组。'
-                    '缓存、思考和 KIE 费用汇总仅适用于已确认聊天。可比订单需输入为正且明确上报读取量，含实报零。'
+                    '缓存、思考和百炼、KIE 费用汇总仅适用于已确认聊天。可比订单需输入为正且明确上报读取量，含实报零。'
                     '缺少可比样本时命中率为 null。不要将 KIE 实耗与员工积分相加。'
                 )
             if path == '/api/v1/models':
@@ -280,7 +289,7 @@ def export():
                         '全历史按模型 max_workspace_images/videos 与 max_inline_images/videos 分项计数，混合时同类总数不超过两上限较大值。每段仅允许标准 Base64 data URI 或本人当前企业工作区的 asset_id，二者互斥。'
                         '仅 tools=true 时提交工具定义、调用和续传结果。新一轮工具结果使用新幂等键。'
                         '流式请求设置 stream_options.include_usage=true 后，成功的用量帧与普通 JSON 的 usage 结构一致，只统计一次。'
-                        '只按聊天实际用量结算。KIE 聊天的费用和余数见原订单查询，不从聊天 Token 数推算实扣。'
+                        '只按聊天实际用量结算。百炼及 KIE 聊天的费用和余数见原订单查询，不从聊天 Token 数推算实扣。'
                     )
                     responses['200']['content']['text/event-stream'] = {'schema': {'type': 'string'}}
             if not admin:

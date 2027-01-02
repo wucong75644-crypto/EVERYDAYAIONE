@@ -234,7 +234,7 @@ async def apply_review(*,runtime,prepared,blocks,text,has_tool_calls,model_round
     payload=build_checkpoint(prepared.messages,blocks,turn,next_model_round=next_model_round)
     payload={**getattr(runtime,'checkpoint_base',{}),**payload,'_task_execution':updated.model_dump(mode='json'),
         '_task_revision_review':None,'_task_user_changes':runtime.task_user_changes.model_dump(mode='json')}
-    for key in ('checkpoint_kind','result_content','usage','credits_cost','tool_digest'):payload.pop(key,None)
+    for key in ('checkpoint_kind','result_content','usage','credits_cost','_chat_settlement','tool_digest'):payload.pop(key,None)
     if runtime.task_usage is not None:payload['_task_usage']={'version':1,'owner_task_id':runtime.task_id,'usage':dict(runtime.task_usage)}
     if runtime.task_requirement_review is not None:payload['_task_requirement_review']=runtime.task_requirement_review.model_dump(mode='json')
     if skills is not None:

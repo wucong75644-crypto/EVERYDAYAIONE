@@ -16,7 +16,9 @@ from services import desktop_chat_capacity, desktop_chat_media, desktop_workspac
 from services.adapters.dashscope.chat_adapter import DashScopeAPIError
 from services.adapters.types import ProviderUnavailableError
 from services.adapters.factory import get_model_config
-from services.desktop_chat import ChatRequest, Completion, actual_credits, estimate_credits
+from services.desktop_chat import ChatRequest, Completion, bailian_credits
+from services.desktop_bailian_rates import reserve_points
+from services.desktop_receipt_usage import chat_metrics
 from services.desktop_inference import InferenceError, InferenceRoute, authorize, reserve
 from services.desktop_kie_gateway import KieSession
 from services.desktop_kie_messages import build_payload
@@ -188,17 +190,13 @@ async def _sample(session, args, op, completion, maximum):
                 evidence = completion.dispatch_evidence
                 unsent = evidence is not None and evidence.seal_if_unsent()
                 if completion.usage:
-                    if session.model_id in KIE_CHATS:
-                        actual = completion.api_credits
-                        valid = valid_cost(actual, maximum)
-                    else:
-                        actual = actual_credits(session, completion.usage, completion.api_credits)
-                        valid = type(actual) is int and 0 <= actual <= maximum
-                    if not valid:
+                    metrics = chat_metrics(completion)
+                    actual = (completion.api_credits if session.model_id in KIE_CHATS
+                              else bailian_credits(session.model_id, metrics))
+                    if not valid_cost(actual, maximum):
                         await op.uncertain()
                         raise InferenceError(503, 'service_unavailable', '费用待核对')
-                    from services.desktop_receipt_usage import chat_metrics
-                    await op.finish(actual, chat_metrics(completion))
+                    await op.finish(actual, metrics)
                 elif rejected or unsent:
                     plan = args.get('_kie_cache')
                     if plan is not None:
@@ -294,10 +292,11 @@ def chat_router(*, catalog, provider):
                 del validated_wire
             # Bound native token pricing against the configured provider window.
             # Never estimate a lower limit from untrusted client token counts.
-            maximum = kie.hold(args['max_tokens'], explicit=bool(args.get('_kie_cache'))) if kie else estimate_credits(session,
-                input_tokens=get_model_config(model.model_id).context_window,
-                output_tokens=args['max_tokens'],
-            )
+            if kie:
+                maximum = kie.hold(args['max_tokens'], explicit=bool(args.get('_kie_cache')))
+            else:
+                maximum = reserve_points(model.model_id, get_model_config(model.model_id).context_window,
+                                         args['max_tokens'])
             if type(maximum) is not int or maximum <= 0:
                 raise InferenceError(503, 'service_unavailable', '模型费用上限不可用')
             desktop_workspace_inputs.check_deadline(request)

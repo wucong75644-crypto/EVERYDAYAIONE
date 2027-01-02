@@ -419,8 +419,11 @@ class ChatGenerationExecutor:
                 "turn_index": 0,
                 "tool_call_ids": [],
             }
+            from services.website_chat_cost import settlement_snapshot
+            replay_payload.pop('_chat_settlement', None)
             replay_payload = {
                 **replay_payload,
+                **settlement_snapshot(result.usage, task.get('org_id')),
                 "checkpoint_kind": "commit_ready",
                 "result_content": serialize_content_parts(result.parts),
                 "usage": result.usage,
@@ -568,7 +571,9 @@ class ChatGenerationExecutor:
         if not isinstance(payload, dict):
             raise RuntimeError("ACTOR_REPLAY_CONTEXT_INVALID")
         from .managed_receipts import checkpoint_copy
-        return checkpoint_copy(payload)
+        from services.website_chat_cost import restore_settlement
+        return restore_settlement(checkpoint_copy(payload), task=task, claim=claim,
+                                  boundary=result.get('boundary'))
 
     async def _load_input_content(
         self,

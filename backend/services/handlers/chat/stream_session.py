@@ -14,6 +14,7 @@ from schemas.websocket import (
     build_message_chunk,
     build_thinking_chunk,
 )
+from services.website_chat_cost import MeteredUsage, TurnMeter
 from services.handlers.chat_tool_mixin import accumulate_tool_call_delta
 
 
@@ -31,7 +32,7 @@ class StreamTotals:
     text: str = ""
     thinking: str = ""
     usage: dict[str, Any] = field(
-        default_factory=lambda: {"prompt_tokens": 0, "completion_tokens": 0}
+        default_factory=lambda: MeteredUsage(prompt_tokens=0, completion_tokens=0)
     )
     chunk_count: int = 0
     last_finish_reason: str | None = None
@@ -73,6 +74,7 @@ async def read_stream_turn(
     cancelled = False
     consumed_attempt = None
 
+    meter = TurnMeter()
     async for chunk in model_gateway.stream_chat(
         messages=messages,
         reasoning_effort=thinking_effort,
@@ -150,7 +152,11 @@ async def read_stream_turn(
 
         if chunk.tool_calls:
             accumulate_tool_call_delta(tool_calls, chunk.tool_calls)
-        _accumulate_usage(totals, chunk)
+        if meter.observe(totals.usage, chunk):
+            if chunk.finish_reason:
+                totals.last_finish_reason = chunk.finish_reason
+        else:
+            _accumulate_usage(totals, chunk)
 
     return StreamTurnResult(
         text=turn_text,

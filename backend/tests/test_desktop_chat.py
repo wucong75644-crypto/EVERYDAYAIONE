@@ -1,6 +1,7 @@
 """Desktop B/C, real gateway and adapter over an isolated, chunked HTTP transport."""
 
 import json
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -13,7 +14,7 @@ from api.routes.desktop_chat import chat_router
 from services.adapters.dashscope.chat_adapter import DashScopeChatAdapter
 from services.adapters.types import StreamChunk
 from services.desktop_catalog import DESKTOP_CHATS, ChatModel, DesktopCatalog, IMAGE_ALIASES, SubscribedModels
-from services.desktop_chat import actual_credits
+from services.desktop_chat import bailian_credits
 from services.desktop_inference import InferenceError, bind_inference
 from services.model_gateway import ModelGateway
 
@@ -116,9 +117,8 @@ def test_non_stream_actual_only(system):
     assert result.json()['choices'][0]['message']['content'] == '你好'
     assert len(system.posted) == 1 and system.posted[0]['max_completion_tokens'] == 30000
     assert system.posted[0]['model'] == MODEL
-    assert system.ledger.finish.call_args.args[1:] == (1, USAGE)
-    assert actual_credits(None, USAGE, 2.1) == 3
-    assert actual_credits(None, USAGE, 1) == 1
+    assert system.ledger.finish.call_args.args[1:] == (Decimal("2.057143"), USAGE)
+    assert bailian_credits(MODEL, dict(USAGE, cached_tokens=0)) == Decimal("3.200000")
     system.ledger.dispatch.assert_called_once()
 
 
@@ -137,7 +137,7 @@ def test_stream_and_usage(system):
     assert start['id'] == stop['id'] == usage['id']
 
 
-@pytest.mark.parametrize('chat,cost', zip(DESKTOP_CHATS, (1, 26, 5, 13), strict=True))
+@pytest.mark.parametrize('chat,cost', zip(DESKTOP_CHATS, ("2.057143", "25.714286", "20.571429", "18"), strict=True))
 @pytest.mark.parametrize('stream', [True, False])
 def test_parallel_tools_and_local_rejection(system, stream, chat, cost):
     system.allowed = {chat.model_id}
@@ -152,7 +152,7 @@ def test_parallel_tools_and_local_rejection(system, stream, chat, cost):
     assert system.posted[0]['model'] == expected
     cap = 'max_completion_tokens' if expected.startswith('qwen4-') else 'max_tokens'
     assert system.posted[0][cap] == 30000
-    assert system.ledger.finish.call_args.args[1:] == (cost, USAGE)
+    assert system.ledger.finish.call_args.args[1:] == (Decimal(cost), USAGE)
     assert r.status_code == 200, r.text
     assert system.posted[0]['tool_choice'] == 'auto'
     if stream:
@@ -259,12 +259,12 @@ def test_conflicting_usage_requires_reconciliation(system):
     system.ledger.finish.assert_not_called()
 
 
-def test_low_cost_same_as_existing_adapter_without_agent_markup(system):
+def test_tiny_output_carries_without_agent_markup(system):
     system.events = [part('stop', content='ok'),
                      {'usage': dict(prompt_tokens=5, completion_tokens=2)}, '[DONE]']
     result = system.client.post(PATH, json=QUESTION)
     assert result.status_code == 200
-    assert system.ledger.finish.call_args.args[1] == 0
+    assert system.ledger.finish.call_args.args[1] == Decimal("0.000137")
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -327,8 +327,8 @@ def test_desktop_deepseek_v4(system, stream):
     assert posted['max_tokens'] == 160 and posted['enable_thinking'] is False
     assert 'desktop_sampling' not in posted and posted['stream'] is True
     assert system.ledger.reserve.call_args.args[4:6] == (model, model)
-    assert system.ledger.reserve.call_args.args[6] == 29
-    assert system.ledger.finish.call_args.args[1] == 1
+    assert system.ledger.reserve.call_args.args[6] == 343
+    assert system.ledger.finish.call_args.args[1] == Decimal("0.002057")
     assert system.client.post(PATH, json=dict(body, model='siliconflow/deepseek-v3.2')).status_code == 403
     assert len(system.posted) == 1
 
@@ -369,26 +369,25 @@ def test_cached_deepseek_alias_requires_v4_grant(system):
     assert result.status_code == 200 and result.json()['model'] == body['model']
     assert system.posted[0]['model'] == 'deepseek-v4-pro'
     assert system.ledger.reserve.call_args.args[4:6] == ('deepseek-v4-pro', 'deepseek-v4-pro')
-    assert system.ledger.finish.call_args.args[1] == 5
+    assert system.ledger.finish.call_args.args[1] == Decimal("20.571429")
 
 
 def test_deepseek_v4_price_and_redaction():
     from api.routes.desktop_chat import _safe_rejection
     from services.adapters.dashscope.chat_adapter import DashScopeAPIError
-    from services.desktop_chat import estimate_credits
+    from services.desktop_bailian_rates import reserve_points
 
-    session = SimpleNamespace(model_id='deepseek-v4-pro')
-    assert estimate_credits(session, 1_000_000, 65_536) == 36
-    assert estimate_credits(session, 1, 160) == 0
-    assert actual_credits(session, USAGE, 1.2) == 2
+    assert reserve_points('deepseek-v4-pro', 1_000_000, 65_536) == 388
+    assert reserve_points('deepseek-v4-pro', 1, 160) == 1
+    assert bailian_credits('deepseek-v4-pro', dict(USAGE, cached_tokens=100000)) == Decimal("23.428571")
     exc = DashScopeAPIError('private', 400, error_code='not_a_safe_code', provider_message='secret')
     assert _safe_rejection(exc) == ('other', 'unspecified')
 
 
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('alias,model,thinking,hold,cost', [
-    ('xl-chat', 'qwen4-35b-a3b', False, 6, 0),
-    ('qwen4-max', 'qwen4-max', True, 142, 14),
+    ('xl-chat', 'qwen4-35b-a3b', False, 15, Decimal('0.008229')),
+    ('qwen4-max', 'qwen4-max', True, 358, Decimal('0.102857')),
 ])
 def test_qwen4_modes(system, stream, alias, model, thinking, hold, cost):
     system.allowed = {model}

@@ -238,7 +238,9 @@ async def test_staged_worker_is_one_shot_without_artifacts(kernel, suffix, delim
                 f"chunks = pd.read_csv('{relative}', sep={delimiter!r}, chunksize=500)\n"
                 "rows = total = 0\nfor part in chunks:\n    rows += len(part)\n    total += part.value.sum()\n"
                 "print('streamed', rows, total, part.label.iloc[-1])")
-        request = json.dumps(dict(id="r", code=code, timeout=2)).encode() + b"\n"
+        # This checks one-shot execution and cleanup, not pandas throughput.
+        # Leave room for cold imports and scheduling on a loaded test host.
+        request = json.dumps(dict(id="r", code=code, timeout=10)).encode() + b"\n"
         stdout, _ = await child.communicate(request * 2)
         assert child.returncode == 0
         ready, result = map(json.loads, stdout.splitlines())

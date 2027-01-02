@@ -206,7 +206,7 @@ class ConversationTurnRuntime:
             if knowledge_input_provider is not None:
                 from services.knowledge_workspace.input_facts import update_checkpoint
                 update_checkpoint(payload, knowledge_input_provider())
-            for key in ('checkpoint_kind','result_content','usage','credits_cost','tool_digest'):
+            for key in ('checkpoint_kind','result_content','usage','credits_cost','_chat_settlement','tool_digest'):
                 if key not in replay_payload:payload.pop(key,None)
             if self.task_revision_review is None:payload.pop('_task_revision_review',None)
             if self.task_plan_reviews is None:payload.pop('_task_plan_reviews',None)

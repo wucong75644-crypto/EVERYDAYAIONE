@@ -4,6 +4,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 
+import anyio
 from loguru import logger
 
 # One bounded record per authenticated scope. A changed prefix must establish
@@ -147,6 +148,7 @@ class Ticket:
 async def reserve(scope: tuple[str, ...], prefix: str, *, observation_id='', observe_usage=False, observer='') -> Ticket:
     if not prefix or not scope or not all(scope):
         return Ticket()
+    pending = Ticket()
     try:
         from core.redis import RedisClient
         import uuid
@@ -154,6 +156,9 @@ async def reserve(scope: tuple[str, ...], prefix: str, *, observation_id='', obs
         digest, owner = _digest(prefix), uuid.uuid4().hex
         async with asyncio.timeout(.25):
             client = await RedisClient.get_client()
+            # Redis may commit even if its reply never reaches us. Keep the
+            # exact owner token available until this pre-dispatch call returns.
+            pending = Ticket(redis=client, key=key, owner=owner)
             state = await client.eval(_ADMIT, 1, key, digest, owner,
                                       _digest(observation_id) if observation_id else '', int(observe_usage))
         if state in (1, 2):
@@ -161,6 +166,12 @@ async def reserve(scope: tuple[str, ...], prefix: str, *, observation_id='', obs
                           'eligible' if state == 2 else 'insufficient_reuse')
         return Ticket(reason={-1: 'temporarily_suspended', -2: 'concurrent_write',
                               -3: 'duplicate_order'}.get(state, 'unavailable'))
-    except Exception:
+    except (Exception, asyncio.CancelledError) as error:
+        # The owner check is atomic. Another caller's lease and any lock held
+        # after a possible model submission must remain untouched.
+        with anyio.CancelScope(shield=True):
+            await pending.abandon()
+        if isinstance(error, asyncio.CancelledError):
+            raise
         logger.warning('Cache admission unavailable; using ordinary input')
     return Ticket()

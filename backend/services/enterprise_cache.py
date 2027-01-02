@@ -25,7 +25,16 @@ def approval_digest(org, model, protocol, text, tools=None, tool_choice=None):
         raise ValueError('Invalid public prefix')
     data = json.dumps([_VERSION, _hash(org), model, protocol, text, tools, tool_choice],
                       ensure_ascii=False, allow_nan=False, separators=(',', ':'))
-    if len(data) > 256000 or _TRANSIENT.search(data):
+    scan = data
+    if protocol == 'kie.messages':
+        from services.desktop_kie_prefix import _rejection, _declaration_rejection
+        scanned = []
+        if _rejection(text, system=True) or _declaration_rejection(tools, tool_choice, {}, scanned):
+            raise ValueError('Unsafe Claude public prefix')
+        # Only the exact approved static references accepted by the system
+        # scanner are allowed. The review digest still covers original bytes.
+        scan = json.dumps([text.replace('https://', ''), scanned, tool_choice], ensure_ascii=False)
+    if len(data) > 256000 or _TRANSIENT.search(scan):
         raise ValueError('Public prefix must be stable and bounded')
     return _hash(data)
 
