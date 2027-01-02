@@ -209,6 +209,11 @@ async def stream_kie(model_id, api_key, args):
             if (info.get('rejected_block_type') == 'tools' and type(tool_index) is int
                     and 0 <= tool_index < len(payload.get('tools') or [])):
                 result['rejected_tool_index'] = tool_index
+                if info.get('rejected_tool_part') in ('name', 'description', 'input_schema', 'other'):
+                    result['rejected_tool_part'] = info['rejected_tool_part']
+                if info.get('rejected_tool_rule') in ('assignment', 'credential_field', 'inline_media',
+                                                       'opaque_or_auth', 'volatile_content', 'unapproved_url'):
+                    result['rejected_tool_rule'] = info['rejected_tool_rule']
         if 'public_reason' in info:
             result['public_reason'] = info['public_reason']
         return result

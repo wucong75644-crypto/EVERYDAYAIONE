@@ -147,9 +147,10 @@ async def test_pause(enable, isolated, data, cost, why):
     await p.ticket.report(data, Decimal(cost))
     assert p.ticket.feedback == why
     assert not await isolated.hexists(p.ticket.key, 'rolling')
+    assert 3500 < await isolated.ttl(p.ticket.key) <= 3600
     await isolated.expire(p.ticket.key, 30)
     again, info = await start(args)
-    assert await isolated.ttl(p.ticket.key) > 3500
+    assert 0 < await isolated.ttl(p.ticket.key) <= 30
     assert again is None and info['reason'] == 'temporarily_suspended'
 
 

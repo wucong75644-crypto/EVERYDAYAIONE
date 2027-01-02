@@ -14,7 +14,6 @@ from services.model_cache_policy import Ticket, _digest
 _ACQUIRE = """
 local k=KEYS[1]
 if redis.call('HEXISTS',k,'pause')==1 then
-  redis.call('EXPIRE',k,3600)
   return {'temporarily_suspended'}
 end
 if redis.call('HEXISTS',k,'owner')==1 then return {'concurrent_write'} end
@@ -29,7 +28,15 @@ if now-tonumber(redis.call('HGET',k,'updated') or '0')>=300 then state='' end
 redis.call('HDEL',k,'rolling','updated')
 redis.call('HSET',k,'owner',ARGV[1])
 redis.call('EXPIRE',k,3600)
-return {'ok',state}
+-- One short-lived observation for the employee/model, without any chat
+-- history. Only first-system boundaries (including tools) can participate.
+local base=KEYS[2]
+local mode=''
+if ARGV[3]~='' and redis.call('HGET',base,'digest')==ARGV[3] then
+  if redis.call('HGET',base,'multiple')=='1' then mode='observed' end
+  if now-tonumber(redis.call('HGET',base,'read_at') or '0')<180 then mode='warm' end
+end
+return {'ok',state,mode}
 """
 # Only explicit attempts need the second gate. A random nonce (never a
 # history digest) ties an unpaid premium to the one branch allowed to read it
@@ -72,6 +79,19 @@ if ARGV[6]=='1' then
   elseif ARGV[5]=='1' then redis.call('SET',KEYS[2],'debt:'..ARGV[1],'EX',3600)
   else redis.call('DEL',KEYS[2]) end
 end
+local base=KEYS[3]
+if ARGV[4]=='' and ARGV[7]~='' then
+  if redis.call('HGET',base,'digest')~=ARGV[7] then
+    redis.call('DEL',base)
+    redis.call('HSET',base,'digest',ARGV[7],'first',k)
+  elseif redis.call('HGET',base,'first')~=k then
+    redis.call('HSET',base,'multiple',1)
+  end
+  if ARGV[8]=='1' then redis.call('HSET',base,'read_at',redis.call('TIME')[1]) end
+  redis.call('EXPIRE',base,300)
+elseif ARGV[4]~='' then
+  redis.call('DEL',base)
+end
 redis.call('HDEL',k,'owner','prefix','observed','seen','unrepaid')
 redis.call('HSET',k,'prior',redis.call('HGET',k,'last') or '', 'last',ARGV[3])
 if ARGV[4]~='' then
@@ -101,6 +121,11 @@ class RollingTicket(Ticket):
     model: str = ''
     feedback: str = 'unknown'
     cost_key: str = field(default='', repr=False)
+    base_digest: str = field(default='', repr=False)
+
+    @property
+    def base_key(self):
+        return 'model:kie-base:v1:' + self.cost_key.rsplit(':', 1)[-1]
 
     async def abandon(self):
         client, self.redis = self.redis, None
@@ -152,6 +177,44 @@ class RollingTicket(Ticket):
             self.enabled, self.target, self.reason = True, shared, 'eligible'
         diagnostic['reason'] = self.reason
 
+    def select_base(self, previous, points, mode, diagnostic, sectioned):
+        # No previous user/assistant/tool block can become a cross-chat
+        # checkpoint. A cold base needs two different branches AND normal
+        # branch admission. After a paid-back base read another new branch
+        # can try that boundary immediately. Never skip a history reset.
+        if not self.base_digest:
+            return
+        same_base = previous.get('points', [])[:1] == [self.base_digest]
+        self.state['base_seen'] = previous.get('base_seen', 1) + 1 if same_base else 1
+        # A changed second system block never authorizes marking the new suffix.
+        # Preserve any outstanding premium instead of restarting its cost window.
+        partial = (sectioned and diagnostic['change'] == 'changed' and same_base and len(points) > 1
+                   and points[1].kind == 'system' and diagnostic['matched_chars'] == points[0].length
+                   and self.state['base_seen'] >= 3 and previous.get('tokens', 0) >= 4096
+                   and (not previous.get('marked') or previous.get('base_pending') is not None))
+        if diagnostic['change'] == 'changed' and not partial:
+            return
+        if partial:
+            self.state.update(marked=previous.get('marked', False), delta=previous.get('delta', 0),
+                              poor=previous.get('poor', 0))
+        follow = previous.get('marked') and (previous.get('base_pending')
+                                            or (previous.get('base_pending') is False and not self.enabled)
+                                            or previous.get('warm_attempt'))
+        cold = self.enabled and mode in ('observed', 'warm') and not previous.get('marked')
+        warm = mode == 'warm' and not previous
+        if not (partial or follow or cold or warm):
+            # Only the immediate transition from a repaid base to an
+            # unchanged private history gets a single fresh cost window.
+            if (self.enabled and self.target.message >= 0 and previous.get('repaid')
+                    and previous.get('base_pending') is False):
+                self.state['promotion'] = True
+                self.state['delta'] = 0
+            return
+        self.enabled, self.target, self.reason = True, points[0], 'eligible'
+        self.state['base_pending'] = True
+        self.state['warm_attempt'] = warm
+        diagnostic.update(boundary='system', matched_chars=self.target.length, reason=self.reason)
+
     def verify(self, payload):
         if not enabled(self.model) or payload.get('model') != self.model:
             return False
@@ -172,7 +235,7 @@ class RollingTicket(Ticket):
             if self.state['marked']:
                 return 'prefix_changed_after_write'
             return 'implicit' if read or write else ''
-        if not read and (self.state['marked'] or not write):
+        if not read and (self.state['marked'] or not write or self.state.get('warm_attempt')):
             return 'zero_reuse'
         spec = KIE_CHATS[self.model]
         # Compare actual microcredits to uncached input + output. A single cold
@@ -180,18 +243,27 @@ class RollingTicket(Ticket):
         baseline = total * spec.input_rate + output * spec.output_rate
         delta = cost * Decimal(1_000_000) - baseline
         self.state['delta'] += int(delta)
-        if self.state['marked'] and (self.state['delta'] > 0 or delta > 0):
+        promotion = self.state.get('promotion') and read and write
+        if self.state['marked'] and not promotion and (self.state['delta'] > 0 or delta > 0):
             return 'negative_savings'
-        if not read and delta > write * (spec.explicit_write_rate + spec.estimated_write_buffer
-                                         - spec.input_rate) + 10000:
+        premium = write * (spec.explicit_write_rate + spec.estimated_write_buffer - spec.input_rate)
+        if (not read or promotion) and delta > premium + 10000:
             return 'excessive_premium'
-        poor = write * 5 >= total * 4 or (read > 0 and read * 5 < total)
+        # A system-only checkpoint can't cover a long private suffix. Judge
+        # read-only hits by savings until the history checkpoint takes over.
+        base_saving = self.state.get('base_pending') and read and not write and delta < 0
+        poor = write * 5 >= total * 4 or (0 < read * 5 < total and not base_saving)
         self.state['poor'] = self.state['poor'] + 1 if poor else 0
         # A partial hit on the very first marked call is not evidence that
         # our purchased prefix survived. Require a subsequent actual read.
-        self.state['repaid'] = bool(self.state['marked'] and read and not poor
+        # A previously paid-back system hit with no new writes has no
+        # premium to collect. It must not lock other conversations.
+        paid = self.state['marked'] or (self.state.get('warm_attempt') and not write)
+        self.state['repaid'] = bool(paid and read and not poor
                                     and delta <= 0 and self.state['delta'] <= 0)
         self.state['marked'] = True
+        if self.state.get('base_pending') and self.state['repaid']:
+            self.state['base_pending'] = False
         return 'poor_reuse' if self.state['poor'] >= 2 else ''
 
     async def report(self, usage, cost):
@@ -201,10 +273,14 @@ class RollingTicket(Ticket):
         try:
             pause = self.assess(usage, cost)
             async with asyncio.timeout(.25):
-                saved = await client.eval(_COMMIT, 2, self.key, self.cost_key, self.owner,
+                observed = self.state.get('tokens', 0) >= 4096
+                healthy_base = (self.enabled and self.target.digest == self.base_digest
+                                and self.state.get('repaid') is True)
+                saved = await client.eval(_COMMIT, 3, self.key, self.cost_key, self.base_key, self.owner,
                                           json.dumps(self.state), self.observation, pause,
                                           int(self.state['marked'] and not self.state.get('repaid')),
-                                          int(self.enabled))
+                                          int(self.enabled), self.base_digest if observed else '',
+                                          int(healthy_base))
             if saved:
                 self.feedback = pause or 'continue'
         except Exception:
@@ -212,7 +288,7 @@ class RollingTicket(Ticket):
             self.feedback = 'unavailable'
 
 
-async def acquire(scope, model, payload, observation_id, diagnostic):
+async def acquire(scope, model, payload, observation_id, diagnostic, *, sectioned=False):
     from core.redis import RedisClient
 
     diagnostic.update(scope='personal', reason='unavailable')
@@ -224,14 +300,18 @@ async def acquire(scope, model, payload, observation_id, diagnostic):
         if not points:
             diagnostic['reason'] = diagnostic.get('rejection_reason', 'empty_prefix')
             return None
+        if points[0].kind == 'system' and points[0].length >= 8192:
+            ticket.base_digest = points[0].digest
         async with asyncio.timeout(.25):
             ticket.redis = await RedisClient.get_client()
-            status, *rows = await ticket.redis.eval(_ACQUIRE, 1, ticket.key, ticket.owner, ticket.observation)
+            status, *rows = await ticket.redis.eval(_ACQUIRE, 2, ticket.key, ticket.base_key,
+                                                    ticket.owner, ticket.observation, ticket.base_digest)
         if status != 'ok':
             diagnostic['reason'] = status
             return None
         previous = json.loads(rows[0] or '{}')
         ticket.select(previous, points, diagnostic)
+        ticket.select_base(previous, points, rows[1], diagnostic, sectioned)
         if ticket.enabled:
             async with asyncio.timeout(.25):
                 status = await ticket.redis.eval(_COST_LEASE, 2, ticket.key, ticket.cost_key, ticket.owner)

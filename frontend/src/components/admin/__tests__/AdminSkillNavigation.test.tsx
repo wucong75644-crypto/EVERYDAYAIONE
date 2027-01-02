@@ -67,3 +67,19 @@ describe('Account administration navigation', () => {
     expect(await screen.findByText('编辑工作区')).toBeInTheDocument();
   });
 });
+
+describe('小蓝成本访问权限', () => {
+  it.each(['owner', 'admin', 'member'])('按企业角色 %s 判断入口', role => {
+    auth.user.role = 'user';
+    auth.currentOrg.role = role;
+    render(<MemoryRouter><Admin /></MemoryRouter>);
+    expect(!!screen.queryByRole('button', {name: '小蓝成本'})).toBe(role !== 'member');
+  });
+  it('平台管理员没有企业管理权限时不能通过深链查看', () => {
+    auth.currentOrg.role = 'member';
+    window.history.replaceState(null, '', '/admin?tab=usage');
+    render(<MemoryRouter><Admin /></MemoryRouter>);
+    expect(screen.queryByRole('button', {name: '小蓝成本'})).toBeNull();
+    expect(screen.getByText('平台页面')).toBeInTheDocument();
+  });
+});

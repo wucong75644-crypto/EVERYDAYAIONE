@@ -2,6 +2,7 @@
 
 import base64
 from dataclasses import replace
+from decimal import Decimal
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -129,7 +130,7 @@ def test_video_without_image_permission(system, clip):
     assert system.posted[0]['messages'] == body['messages']
 
 
-@pytest.mark.parametrize('model,cost', [(FAST, 1), (MAX, 26)])
+@pytest.mark.parametrize('model,cost', [(FAST, Decimal('2.057143')), (MAX, Decimal('25.714286'))])
 @pytest.mark.parametrize('stream', [True, False])
 def test_media_mixture_and_inclusive_usage(system, clip, model, cost, stream):
     enable(system, model)
@@ -308,17 +309,17 @@ def test_real_balance_replay_and_changed_media(system, subject, pool, denied):
     else:
         assert response.status_code == 200
     request_id = response.headers['x-request-id']
-    assert db.balance(pool, identity) == (100 if denied else 99)
+    assert db.balance(pool, identity) == (100 if denied else 98)
     receipt = ledger.lookup(identity, PATH, sha256(b'sample').hexdigest())
     assert str(receipt['request_id']) == request_id
     assert receipt['phase'] == ('refunded' if denied else 'confirmed')
-    assert receipt['actual'] == (0 if denied else 1)
+    assert receipt['actual'] == (0 if denied else 2)
     for data, code in [(body, 'request_already_completed'), (question(image('jpeg')), 'idempotency_conflict')]:
         replay = system.client.post(PATH, json=data)
         assert_error(replay, 409, code)
         assert replay.headers['x-request-id'] == request_id
     assert len(system.posted) == 1
-    assert db.balance(pool, identity) == (100 if denied else 99)
+    assert db.balance(pool, identity) == (100 if denied else 98)
 
 
 def test_stream_holds_slot_and_releases_after_errors(system, monkeypatch):

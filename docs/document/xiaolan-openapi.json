@@ -2750,7 +2750,7 @@
     },
     "/api/desktop/requests/lookup": {
       "get": {
-        "description": "按原 POST 的完整路径和幂等键找回本人原单，不发起推理。actual 是本次从余额扣除的整数积分，未结算为 null。KIE 聊天按供应商实耗 1:1 累计，满 1 分才扣整分。confirmed 且 actual=0 也可能产生费用，详见 usage 中两个可选的 KIE 字段。聊天订单可返回与聊天 usage 同结构的缓存与思考计数，缺报及旧记录不补零。图片队列订单返回 queued / running 和 actual=null，或 confirmed / released / refunded 和实际积分。",
+        "description": "按原 POST 的完整路径和幂等键找回本人原单，不发起推理。actual 是本次从余额扣除的整数积分，未结算为 null。KIE 聊天按供应商实耗 1:1 累计，满 1 分才扣整分。confirmed 且 actual=0 也可能产生费用，百炼按缓存拆分计价，1 积分折合 0.035 元。两家共享同员工同企业的聊天余数。聊天订单可返回与聊天 usage 同结构的缓存与思考计数，缺报及旧记录不补零。图片队列订单返回 queued / running 和 actual=null，或 confirmed / released / refunded 和实际积分。",
         "operationId": "lookup_api_desktop_requests_lookup_get",
         "parameters": [
           {
@@ -2804,6 +2804,22 @@
                     },
                     "usage": {
                       "properties": {
+                        "bailian_carry_micros": {
+                          "description": "本单结算后同企业同员工聊天共享余数，百万分之一积分。",
+                          "maximum": 999999,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "bailian_cost_micros": {
+                          "description": "本单折算的百万分之一积分，未含历史余数。",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "bailian_cost_nano_cny": {
+                          "description": "按回执及配置费率计算，十亿分之一元。读取缺报时省略。",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
                         "completion_tokens": {
                           "type": "integer"
                         },
@@ -2818,7 +2834,7 @@
                           "type": "object"
                         },
                         "kie_carry_micros": {
-                          "description": "该笔结算后同企业同员工四款 KIE 聊天共享的余数快照，1,000,000 单位为 1 积分。",
+                          "description": "该笔结算后同企业同员工百炼和 KIE 聊天共享的余数快照，1,000,000 单位为 1 积分。",
                           "maximum": 999999,
                           "minimum": 0,
                           "type": "integer"
@@ -2912,7 +2928,7 @@
     },
     "/api/desktop/requests/{request_id}": {
       "get": {
-        "description": "actual 是本次从余额扣除的整数积分，未结算为 null。KIE 聊天按供应商实耗 1:1 累计，满 1 分才扣整分。confirmed 且 actual=0 也可能产生费用，详见 usage 中两个可选的 KIE 字段。聊天订单可返回与聊天 usage 同结构的缓存与思考计数，缺报及旧记录不补零。图片队列订单返回 queued / running 和 actual=null，或 confirmed / released / refunded 和实际积分。",
+        "description": "actual 是本次从余额扣除的整数积分，未结算为 null。KIE 聊天按供应商实耗 1:1 累计，满 1 分才扣整分。confirmed 且 actual=0 也可能产生费用，百炼按缓存拆分计价，1 积分折合 0.035 元。两家共享同员工同企业的聊天余数。聊天订单可返回与聊天 usage 同结构的缓存与思考计数，缺报及旧记录不补零。图片队列订单返回 queued / running 和 actual=null，或 confirmed / released / refunded 和实际积分。",
         "operationId": "receipt_api_desktop_requests__request_id__get",
         "parameters": [
           {
@@ -2954,6 +2970,22 @@
                     },
                     "usage": {
                       "properties": {
+                        "bailian_carry_micros": {
+                          "description": "本单结算后同企业同员工聊天共享余数，百万分之一积分。",
+                          "maximum": 999999,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "bailian_cost_micros": {
+                          "description": "本单折算的百万分之一积分，未含历史余数。",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "bailian_cost_nano_cny": {
+                          "description": "按回执及配置费率计算，十亿分之一元。读取缺报时省略。",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
                         "completion_tokens": {
                           "type": "integer"
                         },
@@ -2968,7 +3000,7 @@
                           "type": "object"
                         },
                         "kie_carry_micros": {
-                          "description": "该笔结算后同企业同员工四款 KIE 聊天共享的余数快照，1,000,000 单位为 1 积分。",
+                          "description": "该笔结算后同企业同员工百炼和 KIE 聊天共享的余数快照，1,000,000 单位为 1 积分。",
                           "maximum": 999999,
                           "minimum": 0,
                           "type": "integer"
@@ -4155,7 +4187,7 @@
     },
     "/api/org/desktop/usage": {
       "get": {
-        "description": "只允许网站当前企业 owner 或 admin。按创建时间筛选，since 包含、until 不含，均带时区，区间大于零且不超过 31 天。按 user_id、alias、model_id、phase 分组。缓存、思考和 KIE 费用汇总仅适用于已确认聊天。可比订单需输入为正且明确上报读取量，含实报零。缺少可比样本时命中率为 null。不要将 KIE 实耗与员工积分相加。",
+        "description": "只允许网站当前企业 owner 或 admin。按创建时间筛选，since 包含、until 不含，均带时区，区间大于零且不超过 31 天。按 user_id、alias、model_id、phase 分组。缓存、思考和百炼、KIE 费用汇总仅适用于已确认聊天。可比订单需输入为正且明确上报读取量，含实报零。缺少可比样本时命中率为 null。不要将 KIE 实耗与员工积分相加。",
         "operationId": "employee_usage_api_org_desktop_usage_get",
         "parameters": [
           {
@@ -4198,6 +4230,32 @@
                         "properties": {
                           "alias": {
                             "type": "string"
+                          },
+                          "bailian_baseline_nano_cny": {
+                            "description": "当前价无缓存估算，十亿分之一元，覆盖不全省略数值。",
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "bailian_cost_micros": {
+                            "description": "百炼订单结转前费用合计，百万分之一积分。",
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "bailian_cost_nano_cny": {
+                            "description": "仅汇总有完整计价依据的百炼成本，十亿分之一元。",
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "bailian_priced_requests": {
+                            "description": "已计入人民币成本的百炼订单数。",
+                            "minimum": 0,
+                            "type": "integer"
                           },
                           "cache_coverage": {
                             "description": "可比较读取量的订单数除以本组订单数。",
@@ -4259,6 +4317,13 @@
                               "null"
                             ]
                           },
+                          "kie_baseline_micros": {
+                            "description": "当前价无缓存估算，百万分之一 KIE credit，覆盖不全省略数值。",
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
                           "kie_cost_micros": {
                             "description": "供应商实耗的百万分之一单位，不含员工历史余数。",
                             "type": [
@@ -4273,6 +4338,11 @@
                               "string",
                               "null"
                             ]
+                          },
+                          "kie_priced_requests": {
+                            "description": "有实耗的 KIE 订单数。",
+                            "minimum": 0,
+                            "type": "integer"
                           },
                           "model_id": {
                             "type": "string"
@@ -4357,7 +4427,7 @@
     },
     "/api/v1/chat/completions": {
       "post": {
-        "description": "UTF-8 JSON 整包最多 8388608 字节，必须提供 Content-Length。保留字符串正文。历史或当前消息含内联媒体时整包最多 4194304 字节。工作区 asset_id 不算内联媒体。按模型目录 max_chat_request_bytes 和 max_inline_media_request_bytes 预检。system 可传 1–64 个纯 text 段，按顺序无分隔拼接。user 可传 1–64 段多模态内容，按目录 vision / video_input 分别授权。忽略顶层 cache_control、prompt_cache_key、prompt_cache_retention 和 store=false。拒绝 store=true 与 previous_response_id。忽略工具、消息、内容段外层 cache_control，工具参数 schema 内的同名属性保持原样。全历史按模型 max_workspace_images/videos 与 max_inline_images/videos 分项计数，混合时同类总数不超过两上限较大值。每段仅允许标准 Base64 data URI 或本人当前企业工作区的 asset_id，二者互斥。仅 tools=true 时提交工具定义、调用和续传结果。新一轮工具结果使用新幂等键。流式请求设置 stream_options.include_usage=true 后，成功的用量帧与普通 JSON 的 usage 结构一致，只统计一次。只按聊天实际用量结算。KIE 聊天的费用和余数见原订单查询，不从聊天 Token 数推算实扣。",
+        "description": "UTF-8 JSON 整包最多 8388608 字节，必须提供 Content-Length。保留字符串正文。历史或当前消息含内联媒体时整包最多 4194304 字节。工作区 asset_id 不算内联媒体。按模型目录 max_chat_request_bytes 和 max_inline_media_request_bytes 预检。system 可传 1–64 个纯 text 段，按顺序无分隔拼接。user 可传 1–64 段多模态内容，按目录 vision / video_input 分别授权。忽略顶层 cache_control、prompt_cache_key、prompt_cache_retention 和 store=false。拒绝 store=true 与 previous_response_id。忽略工具、消息、内容段外层 cache_control，工具参数 schema 内的同名属性保持原样。全历史按模型 max_workspace_images/videos 与 max_inline_images/videos 分项计数，混合时同类总数不超过两上限较大值。每段仅允许标准 Base64 data URI 或本人当前企业工作区的 asset_id，二者互斥。仅 tools=true 时提交工具定义、调用和续传结果。新一轮工具结果使用新幂等键。流式请求设置 stream_options.include_usage=true 后，成功的用量帧与普通 JSON 的 usage 结构一致，只统计一次。只按聊天实际用量结算。百炼及 KIE 聊天的费用和余数见原订单查询，不从聊天 Token 数推算实扣。",
         "operationId": "chat_api_v1_chat_completions_post",
         "parameters": [
           {

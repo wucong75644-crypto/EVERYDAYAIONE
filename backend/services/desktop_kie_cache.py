@@ -41,12 +41,34 @@ def _prefix(args, diagnostic=None):
     return hashlib.sha256(data.encode()).hexdigest()
 
 
+# Preserve every character and the original role. Only cut at the start of
+# an existing OpenClaw section, never inside a value, URL or JSON payload.
+_SECTION = re.compile(r'^## (?:Workspace|Project Context|Runtime|Current Date & Time|User Identity|'
+                      r'User Time Zone|Workspace Files)(?:[ \t]*\r?$|[ \t]+\()', re.M)
+
+
+def _section_wire(payload):
+    blocks = payload.get('system')
+    if not blocks or set(blocks[0]) != {'type', 'text'} or blocks[0]['type'] != 'text':
+        return payload
+    text = blocks[0]['text']
+    match = _SECTION.search(text) if isinstance(text, str) else None
+    if not match or not text[:match.start()].strip():
+        return payload
+    left = dict(type='text', text=text[:match.start()])
+    right = dict(type='text', text=text[match.start():])
+    return dict(payload, system=[left, right, *blocks[1:]])
+
+
 def _approved(org, payload):
     blocks = payload.get('system')
     if not blocks or set(blocks[0]) != {'type', 'text'} or blocks[0]['type'] != 'text':
         return None
     text = blocks[0]['text']
-    if not isinstance(text, str) or len(text) < 8192:
+    from services.desktop_kie_prefix import snapshot
+    points = snapshot({k: payload[k] for k in ('model', 'tools', 'tool_choice') if k in payload}
+                      | {'system': [blocks[0]]})
+    if not points or points[0].length < 8192:
         return None
     return enterprise_cache.approved_scope(
         org, payload['model'], 'kie.messages', text, payload.get('tools'), payload.get('tool_choice'))
@@ -54,7 +76,7 @@ def _approved(org, payload):
 
 def _public_scope(org, model, args):
     first = args['messages'][0]
-    if first['role'] != 'system' or len(first['content']) < 8192:
+    if first['role'] != 'system' or (len(first['content']) < 8192 and not args.get('tools')):
         return None
     # Reuse the wire converter without reading any private suffix or decoding media.
     # This local projection never enters the model request.
@@ -62,7 +84,7 @@ def _public_scope(org, model, args):
     for key in ('tools', 'tool_choice'):
         if args.get(key) is not None:
             projection[key] = args[key]
-    return _approved(org, claude_payload(model, projection, stream=False))
+    return _approved(org, _section_wire(claude_payload(model, projection, stream=False)))
 
 
 @dataclass(frozen=True)
@@ -80,10 +102,18 @@ class CachePlan:
         if not allow_paid_write('kie', payload.get('model')):
             return False
         if isinstance(self.ticket, rolling.RollingTicket):
-            return self.ticket.verify(payload)
-        if self.public_scope is not None:
-            if _approved(self.org, payload) != self.public_scope:
+            projected = _section_wire(payload)
+            if not self.ticket.verify(projected):
                 return False
+            if self and projected is not payload:
+                payload['system'] = projected['system']
+            return True
+        if self.public_scope is not None:
+            projected = _section_wire(payload)
+            if _approved(self.org, projected) != self.public_scope:
+                return False
+            if self and projected is not payload:
+                payload['system'] = projected['system']
             boundary = 0
         else:
             if self.prefix != _prefix(args):
@@ -112,7 +142,7 @@ async def plan_cache(model, args, actor, branch, observation_id, *, diagnostic=N
         return None
     org = str(actor.org_id)
     public = _public_scope(org, model, args)
-    if public is not None:
+    if public is not None and not (branch and rolling.enabled(model)):
         # Observation, suspension or contention must never turn into a private write.
         ticket = await enterprise_cache.reserve_public(public, actor.user_id, observation_id)
         diagnostic.update(scope='public', reason=getattr(ticket, 'reason', 'unavailable'))
@@ -120,7 +150,8 @@ async def plan_cache(model, args, actor, branch, observation_id, *, diagnostic=N
     # A legacy caller has no stable identity for private history.
     first = args['messages'][0]
     short = first['role'] != 'system' or len(first['content']) < 8192
-    diagnostic.update(public_reason='insufficient_prefix' if short else 'unapproved_prefix')
+    diagnostic.update(public_reason='personal_priority' if public else (
+        'insufficient_prefix' if short else 'unapproved_prefix'))
     if branch is None:
         diagnostic.update(reason='missing_branch')
         return None
@@ -129,7 +160,9 @@ async def plan_cache(model, args, actor, branch, observation_id, *, diagnostic=N
         from services.desktop_kie_messages import build_payload
         # Observe the same wire shape used by the provider, after media resolution.
         payload = validated_wire if validated_wire is not None else build_payload(model, args)
-        ticket = await rolling.acquire(scope, model, payload, observation_id, diagnostic)
+        projected = _section_wire(payload)
+        ticket = await rolling.acquire(scope, model, projected, observation_id, diagnostic,
+                                       sectioned=projected is not payload)
         return CachePlan('', ticket) if ticket is not None else None
     diagnostic.update(scope='personal', reason='unstable_or_oversized')
     prefix = _prefix(args, diagnostic)

@@ -1,14 +1,14 @@
 """Desktop Chat Completions protocol. Tool calls are data for the local host."""
 
 import json
-import math
 import time
+from decimal import Decimal
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from services.adapters.dashscope.chat_adapter import DESKTOP_SAMPLING
-from services.desktop_catalog import DESKTOP_PRICES
+from services.desktop_bailian_rates import cost_units
 from services.desktop_inference import InferenceError
 from services.desktop_workspace_inputs import AssetId
 from services.model_cache_usage import public_details
@@ -182,26 +182,12 @@ class ChatRequest(Input):
         return args
 
 
-def estimate_credits(session, input_tokens, output_tokens):
-    price = DESKTOP_PRICES.get(session.model_id)
-    if price is not None:
-        # Same per-direction truncation as DashScopeChatAdapter. Do not use its
-        # one-credit fallback for models without a website adapter tariff.
-        return (input_tokens * price.credits_per_1m_input // 1_000_000
-                + output_tokens * price.credits_per_1m_output // 1_000_000)
-    return session.estimate_cost_unified(
-        input_tokens=input_tokens, output_tokens=output_tokens,
-    ).estimated_credits
-
-
-def actual_credits(session, usage, api_credits):
-    """The desktop pays only the inference cost, without a website agent charge."""
-    if api_credits is not None:
-        if (type(api_credits) not in (int, float) or not math.isfinite(api_credits)
-                or api_credits < 0):
-            raise ValueError('Invalid provider cost')
-        return math.ceil(api_credits)
-    return estimate_credits(session, usage['prompt_tokens'], usage['completion_tokens'])
+def bailian_credits(model_id, usage):
+    """Round the combined charge once to the wallet's microcredit precision."""
+    units = cost_units(model_id, usage)
+    if type(units) is not int or units < 0:
+        return None
+    return Decimal((units + 17) // 35).scaleb(-6)
 
 
 class Completion:
@@ -234,7 +220,7 @@ class Completion:
                 raise ValueError('Invalid provider usage')
             self.usage = dict(prompt_tokens=counts[0], completion_tokens=counts[1],
                               total_tokens=sum(counts))
-            # Cache counters are informational and do not change settlement.
+            # Only validated supplier counters may affect the cache discount.
             self.usage_details = public_details(chunk)
         if self.finish_reason and (chunk.finish_reason or chunk.content or chunk.tool_calls):
             raise ValueError('Output after finish')

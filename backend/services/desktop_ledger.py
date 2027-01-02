@@ -6,6 +6,9 @@ from psycopg.types.json import Jsonb
 
 from core.config import settings
 from core.db_scope import DatabaseAccessKind as Kind, DatabaseScope, _scoped_cursor
+from services.desktop_bailian_rates import cost_units, fully_priced
+from services.desktop_catalog import DESKTOP_CHAT_IDS
+from services.desktop_chat import bailian_credits
 from services.desktop_image_events import image_statuses, publish_image, recover_images
 from services.desktop_inference import InferenceError, Principal
 from services.desktop_kie_models import KIE_CHATS, valid_cost
@@ -13,6 +16,7 @@ from services.desktop_video_price import VERSION as VIDEO_VERSION
 from services.desktop_receipt_usage import METRICS, organization_usage, public_usage
 
 _MICROS = 1_000_000
+_BAILIAN_VERSION = 'xl-bailian-cache-v1'
 _KIE_HOLD = 'Desktop KIE chat hold v1 1h'
 _CHAT = '/api/v1/chat/completions'
 
@@ -30,23 +34,23 @@ def _prepare_carry(cur, actor):
         raise InferenceError(503, 'service_unavailable', '计费服务暂不可用') from None
 
 
-def _apply_carry(cur, actor, cost, maximum, usage):
+def _apply_carry(cur, actor, cost, maximum, usage, provider):
     """Called only after locking the wallet and an unsettled order, in that order."""
     if not valid_cost(cost, maximum):
-        raise ValueError('Invalid KIE cost')
+        raise ValueError('Invalid chat cost')
     micros = int(cost * _MICROS)
     cur.execute("""SELECT carry_micros FROM public.desktop_kie_carry
                 WHERE org_id=%s AND user_id=%s FOR UPDATE""", (actor.org_id, actor.user_id))
     account = cur.fetchone()
     if not account:
-        raise RuntimeError('Missing KIE fractional account')
+        raise RuntimeError('Missing fractional account')
     debit, carry = divmod(account['carry_micros'] + micros, _MICROS)
     cur.execute("""UPDATE public.desktop_kie_carry SET carry_micros=%s
                 WHERE org_id=%s AND user_id=%s RETURNING carry_micros""",
                 (carry, actor.org_id, actor.user_id))
     if not cur.fetchone():
-        raise RuntimeError('KIE carry update failed')
-    return debit, dict(usage, kie_cost_micros=micros, kie_carry_micros=carry)
+        raise RuntimeError('Chat carry update failed')
+    return debit, {**usage, f'{provider}_cost_micros': micros, f'{provider}_carry_micros': carry}
 
 
 def _public(row):
@@ -126,6 +130,8 @@ class DesktopLedger:
         if type(maximum) is not int or not 0 < maximum <= 2147483647:
             raise InferenceError(400, 'unsupported_capability', '缺少可验证的价格上限')
         tx = uuid4()
+        bailian = route == _CHAT and model_id in DESKTOP_CHAT_IDS
+        version = VIDEO_VERSION if '/videos/' in route else self.price_version
         with self._cursor(actor) as cur:
             self._member(cur, actor)
             identity = (actor.org_id, actor.user_id, route, key)
@@ -136,7 +142,7 @@ class DesktopLedger:
                     CASE WHEN %s THEN clock_timestamp() END)
                 ON CONFLICT (org_id,user_id,route,key_hash) DO NOTHING RETURNING id""",
                         (*identity, actor.request_id, digest, task_id, alias, model_id,
-                         VIDEO_VERSION if '/videos/' in route else self.price_version, maximum, tx,
+                         _BAILIAN_VERSION if bailian else version, maximum, tx,
                          image is not None, Jsonb(image) if image is not None else None, image is not None))
             if not cur.fetchone():
                 cur.execute("""SELECT id,payload_hash,actual,phase,image_async FROM desktop_inference
@@ -148,7 +154,7 @@ class DesktopLedger:
                         'request_in_progress' if old['actual'] is None else 'request_already_completed')
                 raise InferenceError(409, code, '请核对原请求', request_id=str(old['id']))
             kie_chat = route == _CHAT and model_id in KIE_CHATS
-            if kie_chat:
+            if kie_chat or bailian:
                 _prepare_carry(cur, actor)
             cur.execute("""UPDATE users SET credits=credits-%s,updated_at=now()
                          WHERE id=%s AND credits>=%s RETURNING credits""",
@@ -292,9 +298,15 @@ class DesktopLedger:
             return False
         if phase == 'confirmed' and row['phase'] == 'reserved':
             raise ValueError('No dispatch evidence')
-        if (phase == 'confirmed' and row['route'] == '/api/v1/chat/completions'
-                and row['model_id'] in KIE_CHATS):
-            actual, usage = _apply_carry(cur, actor, actual, row['maximum'], usage)
+        if phase == 'confirmed' and row['route'] == _CHAT:
+            if row['model_id'] in KIE_CHATS:
+                actual, usage = _apply_carry(cur, actor, actual, row['maximum'], usage, 'kie')
+            elif row['price_version'] == _BAILIAN_VERSION:
+                if actual != bailian_credits(row['model_id'], usage):
+                    raise ValueError('Bailian charge does not match receipt')
+                actual, usage = _apply_carry(cur, actor, actual, row['maximum'], usage, 'bailian')
+                if fully_priced(row['model_id'], usage):
+                    usage['bailian_cost_nano_cny'] = cost_units(row['model_id'], usage)
         if type(actual) is not int or not 0 <= actual <= row['maximum']:
             raise ValueError('Usage outside approved bounds; reconcile original transaction')
         cur.execute("""UPDATE credit_transactions SET status=%s,confirmed_at=now(),

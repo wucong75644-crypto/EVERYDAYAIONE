@@ -453,6 +453,11 @@ class ConversationExecutionService:
                     from types import SimpleNamespace
                     database = task_database(database, SimpleNamespace(
                         actor_user_id=task['user_id'], org_id=task.get('org_id')))
+                if name == 'commit_generation_turn' and task.get('org_id'):
+                    from services.website_chat_cost import commit_with_fraction, net_micros
+                    micros = net_micros(params['p_usage'].obj)
+                    if micros is not None:
+                        return await commit_with_fraction(database, task, params, micros)
         result = await database.rpc(name, params).execute()
         if not result or not isinstance(result.data, dict):
             raise RuntimeError(f"ACTOR_RPC_RESULT_INVALID:{name}")

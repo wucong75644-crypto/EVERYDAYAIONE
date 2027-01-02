@@ -123,7 +123,11 @@ clip = mm.clip
 
 
 @pytest.mark.parametrize('model', [mm.FAST, mm.MAX])
-async def test_mixed_history_and_tool_continuation(api, clip, model):
+async def test_mixed_history_and_tool_continuation(api, pool, clip, model):
+    # Provide enough isolated balance for Max's full-window authorization.
+    if model == mm.MAX:
+        with pool.connection() as conn:
+            conn.execute('UPDATE users SET credits=650 WHERE id=%s', (api.actor.user_id,))
     api.catalog._chats[model.alias] = replace(model, vision=True, video_input=True)
     mp4 = base64.b64decode(clip['video_url']['url'].split(',')[1])
     data = {'sha256': hashlib.sha256(mp4).hexdigest()}

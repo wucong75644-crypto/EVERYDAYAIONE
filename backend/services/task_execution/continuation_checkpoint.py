@@ -22,7 +22,7 @@ def build_context(checkpoint,source,candidate,*,task,claim,message,content_block
     if pending_calls(payload['messages'])[0]:
         raise TaskError('TASK_CONTINUATION_PENDING_SOURCE_BATCH')
     payload.pop('checkpoint_kind', None)
-    for key in ('result_content','usage','credits_cost','tool_digest','_task_bootstrap'):
+    for key in ('result_content','usage','credits_cost','_chat_settlement','tool_digest','_task_bootstrap'):
         payload.pop(key, None)
     payload.pop('_task_usage',None)  # Source owner has already settled its model usage.
     payload.pop('_task_read_arguments',None)  # Native argument witnesses belong to their original Actor owner.

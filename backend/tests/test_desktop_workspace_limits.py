@@ -57,7 +57,11 @@ def capture(api, model, tool=False):
 
 @pytest.mark.parametrize('model', [mm.FAST, mm.MAX])
 @pytest.mark.parametrize('inline', [False, True])
-async def test_history_intact(api, model, inline):
+async def test_history_intact(api, pool, model, inline):
+    # Provide enough isolated balance for Max's full-window authorization.
+    if model == mm.MAX:
+        with pool.connection() as conn:
+            conn.execute('UPDATE users SET credits=650 WHERE id=%s', (api.actor.user_id,))
     api.catalog._chats[model.alias] = replace(model, vision=True)
     seen = capture(api, model)
     for n in (8, 9, 16, 30, 64, 100):
@@ -149,7 +153,11 @@ def grouped(model, part, count):
 
 @pytest.mark.parametrize('model,images', [(mm.FAST, 250), (mm.MAX, 2048)])
 @pytest.mark.parametrize('inline', [False, True])
-async def test_actual_default_limits(api, clip, model, images, inline):
+async def test_actual_default_limits(api, pool, clip, model, images, inline):
+    # Provide enough isolated balance for Max's full-window authorization.
+    if model == mm.MAX:
+        with pool.connection() as conn:
+            conn.execute('UPDATE users SET credits=650 WHERE id=%s', (api.actor.user_id,))
     api.catalog._chats[model.alias] = replace(model, vision=True, video_input=True)
     seen = capture(api, model)
     mode = 'inline' if inline else 'workspace'
@@ -175,3 +183,12 @@ async def test_actual_default_limits(api, clip, model, images, inline):
             reserve.assert_not_called()
     assert api.chat.open_chat.call_count == 2
     assert api.bucket.sign_url.call_count == (0 if inline else 2)
+
+
+async def test_max_rejects_insufficient_hold_before_dispatch(api, pool):
+    model = mm.MAX
+    api.catalog._chats[model.alias] = replace(model, vision=True)
+    seen = capture(api, model)
+    response = await post(api, history(api, model, 1))
+    assert response.status_code == 402 and response.json()['error']['code'] == 'insufficient_credits'
+    assert not seen and q.db.balance(pool, api.actor) == 300
