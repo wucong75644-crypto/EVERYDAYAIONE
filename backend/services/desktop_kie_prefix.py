@@ -65,6 +65,116 @@ def _wire(value):
     return json.dumps(value, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
 
 
+_FIELD_NAMES = {'token', 'cookie', 'password', 'base64', 'gatewayToken', 'pageToken'}
+_MESSAGE_DESCRIPTIONS = {
+    'media': 'Media URL/path. data: use buffer.',
+    'buffer': 'Base64 attachment payload; data URL ok.',
+}
+_SCHEMA_MAPS = {'$defs', 'definitions', 'dependentSchemas', 'patternProperties'}
+_SCHEMA_LISTS = {'allOf', 'anyOf', 'oneOf', 'prefixItems'}
+_SCHEMA_CHILDREN = {'items', 'additionalProperties', 'contains', 'not', 'if', 'then', 'else',
+                    'propertyNames', 'unevaluatedProperties', 'unevaluatedItems'}
+
+
+def _plain_string(node):
+    # Restrict exceptions to metadata-only declarations. Defaults, examples,
+    # constants, enums, nested constraints and extensions cannot pass here.
+    return (isinstance(node, dict) and node.get('type') == 'string'
+            and set(node) <= {'type', 'description'}
+            and isinstance(node.get('description', ''), str))
+
+
+def _attachment_scan(node):
+    # Only sessions_spawn.properties.attachments.items.properties.encoding
+    # in the inspected OpenClaw shape; never remove an actual attachment value.
+    if not isinstance(node, dict) or node.get('type') != 'array':
+        return node
+    items = node.get('items')
+    if not isinstance(items, dict) or items.get('type') != 'object':
+        return node
+    props = items.get('properties')
+    encoding = {'type': 'string', 'enum': ['utf8', 'base64']}
+    if not isinstance(props, dict) or props.get('encoding') != encoding:
+        return node
+    return dict(node, items=dict(items, properties=dict(props, encoding={'type': 'string'})))
+
+
+def _scan_schema(node, *, tool_name=None, depth=0):
+    """Copy only recognized schema paths. Preserve arbitrary values verbatim."""
+    if not isinstance(node, dict) or depth >= 32:
+        return node
+
+    def child(value):
+        return _scan_schema(value, depth=depth + 1)
+
+    scan = dict(node)
+    for key, value in node.items():
+        if key in _SCHEMA_MAPS and isinstance(value, dict):
+            scan[key] = {name: child(schema) for name, schema in value.items()}
+        elif key in _SCHEMA_LISTS and isinstance(value, list):
+            scan[key] = [child(schema) for schema in value]
+        elif key in _SCHEMA_CHILDREN:
+            scan[key] = child(value)
+    props = node.get('properties')
+    if not isinstance(props, dict) or node.get('type', 'object') != 'object':
+        return scan
+    mapped, aliases = {}, {}
+    for index, (name, schema) in enumerate(props.items()):
+        if name in _FIELD_NAMES or (tool_name == 'nodes' and name == 'requestId'):
+            alias = f'__scan_field_{index}'
+            known = schema == {'type': 'string'} or (
+                tool_name == 'pdf' and name == 'password'
+                and schema == {'type': 'string', 'description': 'Password for encrypted PDFs.'})
+            if not known or alias in props:
+                return node  # Never overwrite a sibling property.
+            aliases[name] = alias
+            mapped[alias] = schema
+        elif tool_name == 'sessions_spawn' and name == 'attachments':
+            mapped[name] = child(_attachment_scan(schema))
+        elif (tool_name == 'message' and name in _MESSAGE_DESCRIPTIONS and _plain_string(schema)
+              and schema.get('description') == _MESSAGE_DESCRIPTIONS[name]):
+            mapped[name] = dict(schema, description='')
+        else:
+            mapped[name] = child(schema)
+    scan['properties'] = mapped
+    required = node.get('required')
+    if isinstance(required, list) and all(isinstance(k, str) for k in required):
+        scan['required'] = [aliases.get(k, k) for k in required]
+    return scan
+
+
+# Full cron description in OpenClaw 3ac7729f. Different channel/help text
+# must be reviewed separately; no broad timestamp exemption.
+_CRON_HELP = '7038f1b185a7cdf7a40525eeca91ed39dfd7bbaf85e89027896af264de54b4d9'
+
+
+def _raw_credential(value):
+    # A serialized JSON assignment in a string gains a backslash before the
+    # closing quote during wire encoding. Inspect source strings as well.
+    if isinstance(value, dict):
+        return any(_raw_credential(k) or _raw_credential(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_raw_credential(v) for v in value)
+    return isinstance(value, str) and bool(_CREDENTIAL.search(value))
+
+
+def _declaration_rejection(tools, choice, info):
+    for index, tool in enumerate(tools or ()):
+        candidate = tool
+        if isinstance(tool, dict) and isinstance(tool.get('input_schema'), dict):
+            candidate = dict(tool, input_schema=_scan_schema(
+                tool['input_schema'], tool_name=tool.get('name')))
+            description = tool.get('description')
+            if (tool.get('name') == 'cron' and isinstance(description, str)
+                    and hashlib.sha256(description.encode()).hexdigest() == _CRON_HELP):
+                candidate['description'] = ''
+        reason = 'sensitive_content' if _raw_credential(candidate) else _rejection(_wire(candidate))
+        if reason:
+            info['rejected_tool_index'] = index
+            return reason
+    return _rejection(_wire(choice)) if choice else None
+
+
 def _kind(role, block, diagnostic=None):
     def eligible(text):
         reason = _rejection(text, system=role == 'system')
@@ -119,7 +229,8 @@ def snapshot(payload, diagnostic=None) -> list[Point]:
                 or 'cache_control' in payload):
             return []
         declarations = _wire([tools, choice]) if tools or choice else ''
-        rejection = _rejection(declarations)
+        # The original string remains the source of length and identity.
+        rejection = _declaration_rejection(tools, choice, info)
         if rejection:
             info.update(rejected_block_type='tools', rejected_block_index=0,
                         rejection_reason=rejection)
