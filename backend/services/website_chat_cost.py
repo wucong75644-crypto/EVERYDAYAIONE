@@ -1,6 +1,6 @@
 """Price each provider attempt once and commit fractions with the website turn."""
 
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException
 
 from core.db_scope import AsyncScopedConnectionPool
 from psycopg.rows import dict_row
@@ -10,12 +10,24 @@ from services.model_cache_usage import public_details
 _MICROS = 1_000_000
 
 
+def _reported_micros(charge):
+    if charge is None:
+        return None
+    try:
+        amount = Decimal(str(charge)) * _MICROS
+        if amount.is_finite() and 0 <= amount <= 2**53 and amount == int(amount):
+            return int(amount)
+    except (DecimalException, ValueError):
+        pass
+    return None
+
+
 class MeteredUsage(dict):
     """The additional calculation state is never a JSON key or a replay credential."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.nano = self.kie = self.pending = self.priced = 0
+        self.nano = self.reported_micros = self.pending = self.priced = 0
         # Restored legacy counters lack per-attempt model provenance.
         self.legacy = bool(self.get('prompt_tokens') or self.get('completion_tokens')
                            or self.get('api_credits'))
@@ -31,7 +43,7 @@ class TurnMeter:
         attempt = getattr(chunk, 'attempt_context', None)
         provider = getattr(attempt, 'provider', None)
         model = getattr(attempt, 'model_id', None)
-        charge = getattr(chunk, 'credits_consumed', None)
+        charge = _reported_micros(getattr(chunk, 'credits_consumed', None))
         if not isinstance(usage, MeteredUsage) or provider not in ('dashscope', 'kie'):
             return False
         fields = public_details(chunk).get('prompt_tokens_details', {})
@@ -45,32 +57,30 @@ class TurnMeter:
                 counts[f'{name}_calls'] = count
         if not counts and charge is None:
             return True
-        old, prior = self.previous.get(attempt.attempt_id, ({}, None))
+        old, prior, reported = self.previous.get(attempt.attempt_id, ({}, None, False))
         for key, number in counts.items():
             usage[key] = usage.get(key, 0) + number - old.get(key, 0)
         snapshot = {**old, **counts}
-        if provider == 'dashscope':
+        if attempt.attempt_id in self.previous:
+            usage.pending -= int(prior is None)
+            usage.priced -= int(prior is not None)
+        # A fallback adapter can report its own credits regardless of the
+        # route label. Replace any provisional token estimate exactly once.
+        if provider == 'dashscope' and charge is None and not reported:
             value = cost_units(model, dict({'prompt_tokens': 0, 'completion_tokens': 0}, **snapshot))
             usage.nano += (value or 0) - (prior or 0)
         else:
-            value = prior
-            if charge is not None:
-                try:
-                    amount = Decimal(str(charge)) * _MICROS
-                    if not amount.is_finite() or not 0 <= amount <= 2**53 or amount != int(amount):
-                        raise ValueError()
-                    value = int(amount)
-                except (InvalidOperation, ValueError):
-                    value = None
-            usage.kie += (value or 0) - (prior or 0)
+            if not reported:
+                usage.nano -= prior or 0
+                prior = None
+                reported = True
+            value = prior if charge is None else charge
+            usage.reported_micros += (value or 0) - (prior or 0)
             if value is not None:
-                usage['api_credits'] = usage.kie / _MICROS
-        if old or attempt.attempt_id in self.previous:
-            usage.pending -= int(prior is None)
-            usage.priced -= int(prior is not None)
+                usage['api_credits'] = usage.reported_micros / _MICROS
         usage.pending += int(value is None)
         usage.priced += int(value is not None)
-        self.previous[attempt.attempt_id] = snapshot, value
+        self.previous[attempt.attempt_id] = snapshot, value, reported
         return True
 
 
@@ -79,7 +89,7 @@ def net_micros(usage):
         return usage.restored_micros
     if not isinstance(usage, MeteredUsage) or usage.legacy or usage.pending or not usage.priced:
         return None
-    return (usage.nano * _MICROS + POINT_UNITS // 2) // POINT_UNITS + usage.kie
+    return (usage.nano * _MICROS + POINT_UNITS // 2) // POINT_UNITS + usage.reported_micros
 
 
 def settlement_snapshot(usage, org_id):
